@@ -4,15 +4,45 @@
 //! `out_ptr`/`out_len`; it stays valid until the next call. Inputs are copied in via `alloc`.
 
 use ml2drender::{
-    Projection, Renderer, View,
+    CompiledStyle, Projection, Renderer, View,
     reproject::{ProjectedView, TileMatrixSet},
 };
 use std::cell::RefCell;
 
 thread_local! {
+    // Handles are local to one instance and never recycled. Renderer::from_style
+    // clones the Arcs it needs, so eviction cannot invalidate a live renderer.
+    static STYLES: RefCell<Styles> = const { RefCell::new(Styles { last: 0, entries: Vec::new() }) };
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// The point `projection_forward` computed, or the numbers of `tile_matrix`, read via `xy_ptr`.
     static XY: RefCell<[f64; 6]> = const { RefCell::new([0.0; 6]) };
+}
+
+struct Styles {
+    last: u32,
+    entries: Vec<(u32, CompiledStyle)>,
+}
+
+impl Styles {
+    fn insert(&mut self, style: CompiledStyle) -> u32 {
+        let Some(handle) = self.last.checked_add(1) else {
+            set_out(b"Style handles exhausted".to_vec());
+            return 0;
+        };
+        self.last = handle;
+        self.entries.push((handle, style));
+        handle
+    }
+}
+
+/// Release the style handle. Renderers created from it remain valid.
+#[unsafe(no_mangle)]
+pub extern "C" fn style_free(handle: u32) {
+    STYLES.with_borrow_mut(|styles| {
+        if let Some(i) = styles.entries.iter().position(|(id, _)| *id == handle) {
+            styles.entries.swap_remove(i);
+        }
+    });
 }
 
 fn set_out(bytes: Vec<u8>) {
@@ -48,6 +78,46 @@ pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
     drop(unsafe { Vec::from_raw_parts(ptr, 0, len) });
 }
 
+/// Return a new instance-local style handle, or zero on error.
+///
+/// # Safety
+/// `ptr` and `len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn style_compile(ptr: *const u8, len: usize) -> u32 {
+    let json = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
+    match CompiledStyle::compile(&json) {
+        Ok(style) => STYLES.with_borrow_mut(|styles| styles.insert(style)),
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            0
+        }
+    }
+}
+
+/// Create a fresh renderer from a live style handle, with no fetched resources.
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_from_style(
+    handle: u32,
+    lng: f64,
+    lat: f64,
+    zoom: f64,
+    bearing: f64,
+    width: u32,
+    height: u32,
+    pixel_ratio: f64,
+    margin: u32,
+    tiled: u32,
+) -> *mut Renderer {
+    let view = View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio, margin, tiled: tiled != 0 };
+    STYLES.with_borrow(|styles| match styles.entries.iter().find(|(id, _)| *id == handle) {
+        Some((_, style)) => Box::into_raw(Box::new(Renderer::from_style(style, view))),
+        None => {
+            set_out(b"No compiled style".to_vec());
+            std::ptr::null_mut()
+        }
+    })
+}
+
 /// Returns a renderer handle, or null with the error message in the output buffer.
 ///
 /// # Safety
@@ -81,7 +151,7 @@ pub unsafe extern "C" fn renderer_new(
 /// the view is a tile of a grid (`View::tiled`).
 ///
 /// # Safety
-/// `r` must be a live handle from `renderer_new`.
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_set_view(
     r: *mut Renderer,
@@ -103,7 +173,7 @@ pub unsafe extern "C" fn renderer_set_view(
 /// `Renderer::set_projected_view`). Returns 1, or 0 with an error message in the output buffer.
 ///
 /// # Safety
-/// `r` must be a live handle from `renderer_new`; `projjson_ptr`/`projjson_len` must describe readable memory.
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`; `projjson_ptr`/`projjson_len` must describe readable memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_set_projected_view(
     r: *mut Renderer,
@@ -135,7 +205,7 @@ pub unsafe extern "C" fn renderer_set_projected_view(
 /// See `Renderer::set_keep_buckets`.
 ///
 /// # Safety
-/// `r` must be a live handle from `renderer_new`.
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_set_keep_buckets(r: *mut Renderer, keep: u32) {
     unsafe { &mut *r }.set_keep_buckets(keep != 0);
@@ -145,7 +215,7 @@ pub unsafe extern "C" fn renderer_set_keep_buckets(r: *mut Renderer, keep: u32) 
 /// `Renderer::set_ticket`); a JS number, an integer below 2^53.
 ///
 /// # Safety
-/// `r` must be a live handle from `renderer_new`.
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_set_ticket(r: *mut Renderer, ticket: f64) {
     unsafe { &mut *r }.set_ticket(ticket as u64);
@@ -154,7 +224,7 @@ pub unsafe extern "C" fn renderer_set_ticket(r: *mut Renderer, ticket: f64) {
 /// Writes the needed URLs, newline-separated, to the output buffer; returns their count.
 ///
 /// # Safety
-/// `r` must be a live handle from `renderer_new`.
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_needs(r: *mut Renderer) -> usize {
     let needs = unsafe { &*r }.needs();
@@ -184,7 +254,7 @@ pub unsafe extern "C" fn renderer_provide(
 /// tickets `oldest` and later (see `renderer_set_ticket`).
 ///
 /// # Safety
-/// `r` must be a live handle from `renderer_new`.
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_render(r: *mut Renderer, oldest: f64) -> u32 {
     match unsafe { &mut *r }.render_retaining(oldest as u64) {
@@ -220,7 +290,7 @@ pub unsafe extern "C" fn renderer_set_export_source(r: *mut Renderer, ptr: *cons
 /// with an error message.
 ///
 /// # Safety
-/// `r` must be a live handle from `renderer_new`.
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_export_tile(r: *mut Renderer, oldest: f64) -> u32 {
     match unsafe { &mut *r }.export_tile(oldest as u64) {
@@ -365,7 +435,7 @@ pub unsafe extern "C" fn projection_free(p: *mut Projection) {
 }
 
 /// # Safety
-/// `r` must be a live handle from `renderer_new`; it is invalid afterwards.
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`; it is invalid afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_free(r: *mut Renderer) {
     // The host has copied the last result. Release it before the next renderer allocates its style.

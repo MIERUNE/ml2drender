@@ -241,6 +241,13 @@ export interface InitOptions {
   cache?: {
     /** Milliseconds; 0 or `Infinity` included. Default: 300 000 (5 minutes). */
     ttlMs?: number;
+    /**
+     * Reuse compiled styles across resource expiration. Default is false.
+     * With zero TTL, renderers of the same WASM module share the last four
+     * style JSON snapshots and their compiled data, including inline GeoJSON.
+     * Downloaded resources still follow ttlMs.
+     */
+    reuseStyle?: boolean;
   };
 }
 
@@ -250,6 +257,9 @@ interface WasmExports {
   dealloc(ptr: number, len: number): void;
   out_ptr(): number;
   out_len(): number;
+  style_compile(ptr: number, len: number): number;
+  style_free(handle: number): void;
+  renderer_from_style(style: number, ...view: ViewArgs): number;
   renderer_new(stylePtr: number, styleLen: number, ...view: ViewArgs): number;
   renderer_set_view(handle: number, ...view: ViewArgs): void;
   renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
@@ -339,6 +349,40 @@ function withBytes<T>(w: WasmExports, bytes: Uint8Array, call: (ptr: number, len
   }
 }
 
+// Shared renderers have no retained resources. Only their compiled styles can
+// survive a render. Keys are the exact JSON snapshots, including property order.
+const STYLE_LIMIT = 4;
+const styles = new WeakMap<WasmExports, Map<string, number>>();
+
+function compileHandle(w: WasmExports, json: string): number {
+  const handle = withBytes(w, encoder.encode(json), (ptr, len) => w.style_compile(ptr, len));
+  if (!handle) throw new Error(decoder.decode(output(w)));
+  return handle;
+}
+
+// Look up the handle immediately before renderer_from_style, with no await in
+// between. A MapRenderer can outlive any number of evictions.
+function cachedStyle(w: WasmExports, json: string): number {
+  let cache = styles.get(w);
+  if (!cache) {
+    cache = new Map();
+    styles.set(w, cache);
+  }
+  let handle = cache.get(json);
+  if (handle !== undefined) {
+    cache.delete(json);
+  } else {
+    if (cache.size >= STYLE_LIMIT) {
+      const [key, old] = cache.entries().next().value!;
+      cache.delete(key);
+      w.style_free(old);
+    }
+    handle = compileHandle(w, json);
+  }
+  cache.set(json, handle);
+  return handle;
+}
+
 /**
  * One WASM instance per module (the bundled one under `undefined`), shared by renderers that keep
  * nothing between renders (`ttlMs` 0): memory freed by one render is reused by the next. (WASM memory never shrinks, and an instance per renderer holds its own until collected;
@@ -364,6 +408,7 @@ function sharedWasm(module: WebAssembly.Module | undefined): Promise<WasmExports
 /** Later loads get a new instance. */
 function discardInstance(module: WebAssembly.Module | undefined, instance: Promise<WasmExports>, w: WasmExports) {
   brokenInstances.add(w);
+  styles.delete(w);
   if (instances.get(module) === instance) instances.delete(module);
 }
 
@@ -445,11 +490,11 @@ function nonnegative(value: number, name: string): number {
   return value;
 }
 
-function prepareStyle(style: StyleSpecification): Uint8Array {
+function prepareStyle(style: StyleSpecification): string {
   if (!style || typeof style !== 'object' || !Array.isArray(style.layers)) {
     throw new Error('Style must contain a layers array');
   }
-  return encoder.encode(JSON.stringify(style));
+  return JSON.stringify(style);
 }
 
 /**
@@ -476,7 +521,7 @@ export class MapRenderer {
   private readonly module: WebAssembly.Module | undefined;
   private readonly instance: Promise<WasmExports>;
   private readonly wasm: WasmExports;
-  private readonly style: Uint8Array;
+  private readonly style: string | Uint8Array;
   /** The style as given, for `toStyle`. */
   private readonly original: StyleSpecification;
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
@@ -486,7 +531,7 @@ export class MapRenderer {
     module: WebAssembly.Module | undefined,
     instance: Promise<WasmExports>,
     wasm: WasmExports,
-    style: Uint8Array,
+    style: string | Uint8Array,
     original: StyleSpecification,
     loadResource: NonNullable<InitOptions['loadResource']>,
     ttlMs: number,
@@ -506,8 +551,10 @@ export class MapRenderer {
     if (ttlMs !== Infinity) nonnegative(ttlMs, 'cache.ttlMs');
     const loadResource = options.loadResource ?? fetchResource;
     const prepared = prepareStyle(style);
+    const input = options.cache?.reuseStyle ? prepared : encoder.encode(prepared);
+    const original = structuredClone(style);
     const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
-    return new MapRenderer(options.wasm, instance, await instance, prepared, structuredClone(style), loadResource, ttlMs);
+    return new MapRenderer(options.wasm, instance, await instance, input, original, loadResource, ttlMs);
   }
 
   /** Fetch required resources and return a new RGBA image of a Web Mercator camera. */
@@ -769,7 +816,9 @@ export class MapRenderer {
     }
     let core = this.core;
     if (!core) {
-      const handle = this.withBytes(this.style, (ptr, len) => this.wasm.renderer_new(ptr, len, ...args));
+      const handle = typeof this.style === 'string'
+        ? this.wasm.renderer_from_style(cachedStyle(this.wasm, this.style), ...args)
+        : this.withBytes(this.style, (ptr, len) => this.wasm.renderer_new(ptr, len, ...args));
       if (!handle) throw new Error(decoder.decode(this.output()));
       // A core that is not reused drops buckets as soon as they are drawn.
       if (this.ttlMs === 0) this.wasm.renderer_set_keep_buckets(handle, 0);
