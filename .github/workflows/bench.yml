@@ -60,7 +60,7 @@ jobs:
         run: |
           base=../base:target/base/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm
           if [ "$MERGED" = true ]; then
-            echo "マージ後の累積差　main \`$(git -C ../base rev-parse --short=12 HEAD)\` → performance \`$(git rev-parse --short=12 HEAD)\`" | tee bench.md
+            echo "Cumulative change after merge: main \`$(git -C ../base rev-parse --short=12 HEAD)\` → performance \`$(git rev-parse --short=12 HEAD)\`" | tee bench.md
             echo >> bench.md
             node scripts/bench.ts "main=$base" performance=. --report-only | tee -a bench.md
           else
@@ -73,8 +73,8 @@ jobs:
           # Fork PRs get a read-only token: they only get the job summary.
           COMMENT: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
-          if ! grep -q '^## ベンチマーク' bench.md 2>/dev/null; then
-            echo "ベンチマークが完了しませんでした。ジョブのログを確認してください。" >> bench.md
+          if ! grep -q '^## Benchmark:' bench.md 2>/dev/null; then
+            echo "The benchmark did not finish. Check the job log for details." >> bench.md
           fi
           cat bench.md >> "$GITHUB_STEP_SUMMARY"
           if [ "$COMMENT" = true ]; then sh scripts/pr-comment.sh ${{ github.event.pull_request.number }} ${{ github.event.action == 'closed' && 'bench-main' || 'bench' }} bench.md; fi

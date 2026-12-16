@@ -296,13 +296,13 @@ const pct = (r: number) => `${r >= 0 ? '+' : ''}${(r * 100).toFixed(1)}%`;
 const mib = (bytes: number) => `${(bytes / 2 ** 20).toFixed(1)} MiB`;
 
 const [base, ...others] = loaded;
-const head = `| ケース | ${loaded.map((v) => v.name).join(' | ')} | 差 | ばらつき | 出力 |`;
+const head = `| Case | ${loaded.map((v) => v.name).join(' | ')} | Change | Spread | RGBA |`;
 const rows = [head, `|---|${loaded.map(() => '---:|').join('')}---:|---:|---|`];
 const memory = loaded.map(() => 0);
 let regressions = 0;
 for (const c of selected) {
   if (c.crs && loaded.some((v) => typeof v.api.MapRenderer.prototype.projected !== 'function')) {
-    rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | 投影ビューのないチェックアウトあり | | |`);
+    rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | Skipped (projected views unavailable) | | |`);
     continue;
   }
   const runs = loaded.map((v) => ({v, renderer: undefined as Renderer | undefined, times: [] as number[], first: [] as number[], peak: 0, hash: '',
@@ -388,25 +388,25 @@ for (const c of selected) {
   const ratios = medians.slice(1).map((m) => m / medians[0] - 1);
   const worst = Math.max(...ratios);
   if (worst > threshold) regressions++;
-  const mark = worst > threshold ? ' ⚠️ 劣化' : Math.min(...ratios) < -threshold ? ' 改善' : '';
+  const mark = worst > threshold ? ' 🐢 Slower' : Math.min(...ratios) < -threshold ? ' 🚀 Faster' : '';
   const same = runs.every((r) => r.hash === runs[0].hash);
-  rows.push(`| ${c.name} | ${medians.map((m) => `${m.toFixed(1)} ms`).join(' | ')} | ${ratios.map(pct).join(', ')}${mark} | ${(Math.max(...runs.map((r) => spread(r.times))) * 100).toFixed(1)}% | ${same ? '同一' : '**変化あり**'} |`);
+  rows.push(`| ${c.name} | ${medians.map((m) => `${m.toFixed(1)} ms`).join(' | ')} | ${ratios.map(pct).join(', ')}${mark} | ${(Math.max(...runs.map((r) => spread(r.times))) * 100).toFixed(1)}% | ${same ? 'Identical' : '**Changed**'} |`);
   if (paired) {
     // Compare trials close together in time. Keep the existing CI threshold based on medians.
     const pairs = runs.slice(1).map((run) => {
       const delta = run.times.map((t, i) => t / runs[0].times[i] - 1);
       return `${pct(median(delta))} (${delta.filter((d) => d < 0).length}/${samples})`;
     });
-    rows.push(`| 同じ回での差の中央値 (短縮した回数) | 基準 | ${pairs.join(' | ')} | | | |`);
+    rows.push(`| Median paired change (faster runs) | Baseline | ${pairs.join(' | ')} | | | |`);
   }
   if (c.series) {
     if (pixels) {
       const diffs = runs.slice(1).map((r) => `${r.changed} / ${r.maxRgba} / ${r.maxPremul}`);
-      rows.push(`| 差のある画素数 / 最大差 (RGBA / 乗算済み) | 基準 | ${diffs.join(' | ')} | | | |`);
+      rows.push(`| Changed pixels / max difference (RGBA / premultiplied) | Baseline | ${diffs.join(' | ')} | | | |`);
     }
-    rows.push(`| 初期化から 1 枚目まで | ${runs.map((r) => `${median(r.first).toFixed(1)} ms`).join(' | ')} | | | |`);
-    rows.push(`| ${tileCount} 枚合計 | ${medians.map((m) => `${(m * tileCount).toFixed(1)} ms`).join(' | ')} | | | |`);
-    rows.push(`| WASM メモリ最大 | ${runs.map((r) => r.peak ? mib(r.peak) : '-').join(' | ')} | | | |`);
+    rows.push(`| Time to first tile including initialization | ${runs.map((r) => `${median(r.first).toFixed(1)} ms`).join(' | ')} | | | |`);
+    rows.push(`| ${tileCount} tiles total | ${medians.map((m) => `${(m * tileCount).toFixed(1)} ms`).join(' | ')} | | | |`);
+    rows.push(`| Peak WASM memory | ${runs.map((r) => r.peak ? mib(r.peak) : '-').join(' | ')} | | | |`);
   }
 }
 if (omt) {
@@ -416,15 +416,17 @@ if (omt) {
 if (loaded.some((v) => v.wasm)) {
   const sizes = loaded.map((v) => (v.wasm ? statSync(v.wasm).size : 0));
   const cell = (xs: number[], f: (x: number) => string) => `| ${xs.map((x) => (x ? f(x) : '-')).join(' | ')} | | | |`;
-  rows.push(`| WASM サイズ ${cell(sizes, (b) => `${(b / 1e6).toFixed(3)} MB`)}`);
-  rows.push(`| WASM メモリ最大 ${cell(memory, mib)}`);
+  rows.push(`| WASM size ${cell(sizes, (b) => `${(b / 1e6).toFixed(3)} MB`)}`);
+  rows.push(`| Peak WASM memory ${cell(memory, mib)}`);
 }
 
-console.log(`## ベンチマーク: ${others.map((v) => v.name).join(', ')} vs ${base.name}${threadCpu ? '（メインスレッドの CPU 時間）' : ''}
+console.log(`## Benchmark: ${others.map((v) => v.name).join(', ')} vs ${base.name}${threadCpu ? ' (main thread CPU time)' : ''}
 
 ${rows.join('\n')}
 
-各ケース ${samples} 回の中央値。${zeroTtl ? "ttlMs: 0 で描画ごとにリソースを破棄し、WASM インスタンスは共有。" : ""}${tileCount
-  ? `同じ Renderer で ${tileCount} 枚を連続描画。${paired ? '各タイルで比較順を入れ替えた。' : ''}初期化と初回描画を含む合計時間を枚数で割った。格子を一巡したら先頭に戻る。`
-  : 'ウォームアップ 2 回。通常は初回描画を計測。neighboring と reuse は同じ Renderer で 1 枚描いた後の 1 枚あたりの時間。'}差が ±${threshold * 100}% を超えると印を付ける。「ばらつき」は四分位範囲/中央値で、これより小さい差は誤差とみなす。「出力」は初回の全画面の RGBA を ${base.name} と照合。Node ${process.version}。`);
+Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources and reuses the WASM instance (ttlMs = 0). " : ""}${tileCount
+  ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. ${paired ? 'The order alternates per tile. ' : ''}Time per tile includes initialization and the first render.`
+  : 'After two warmups, each run measures the first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer.'}
+
+Negative changes mean faster rendering. Changes beyond ±${threshold * 100}% are marked. Spread is the largest IQR/median across variants. Treat changes smaller than the spread as noise. RGBA compares the first run against ${base.name}. Node ${process.version}.`);
 process.exitCode = regressions && !reportOnly ? 1 : 0;
