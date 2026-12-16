@@ -401,6 +401,24 @@ fn feature_icon(layer: &Layer, ctx: &Ctx, tile: &RenderTile, style: &LabelStyle,
     (!name.is_empty()).then_some(name)
 }
 
+/// The first layout consumes the labels. Later resource queries only need the code points.
+#[derive(Default)]
+pub struct GlyphPlan {
+    pub dependencies: super::glyphs::Dependencies,
+    pub labels: HashMap<(usize, RenderTile), Vec<SymbolFeature>>,
+}
+
+/// Delay geometry, icon lookup and sorting until the bucket is built.
+fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyle) -> Vec<SymbolFeature> {
+    ctx.filtered_features(layer, tf, None, false)
+        .into_iter()
+        .map(|f| {
+            let FeatureText { text, font_stack } = feature_text(layer, ctx, &tf.tile, style, &f);
+            SymbolFeature { f, text, font_stack, icon: None, sort_key: None }
+        })
+        .collect()
+}
+
 /// Glyph ranges a tile's features need: `(font stack, range)`.
 pub fn glyph_dependencies(
     layer: &Layer,
@@ -408,18 +426,18 @@ pub fn glyph_dependencies(
     tf: &TileFeatures,
     raw: &serde_json::Value,
     out: &mut crate::symbol::glyphs::Dependencies,
-) {
+) -> Option<Vec<SymbolFeature>> {
     let style = LabelStyle::new(layer, ctx, &tf.tile, raw);
-    if !style.has_text {
-        return;
+    if !style.has_text || tf.layer.features.is_empty() {
+        return None;
     }
     let res = Resolved::new(layer, ctx, &tf.tile);
     let keep_upright = ctx.layout(layer, "text-keep-upright", None, &tf.tile).is_truthy();
     let allow_vertical = res.placement == "point"
         && matches!(ctx.layout(layer, "text-writing-mode", None, &tf.tile), Value::Array(a) if a.iter().any(|m| m.as_str() == Some("vertical")));
-    for f in ctx.filtered_features(layer, tf, None, false) {
-        let ft = feature_text(layer, ctx, &tf.tile, &style, &f);
-        let Some(text) = ft.text else { continue };
+    let labels = prepare_labels(layer, ctx, tf, &style);
+    for ft in &labels {
+        let Some(text) = &ft.text else { continue };
         // Vertical labels may swap punctuation for its vertical form.
         let vertical_forms = ((res.text_along_line() && keep_upright) || allow_vertical)
             && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
@@ -437,6 +455,7 @@ pub fn glyph_dependencies(
             }
         }
     }
+    Some(labels)
 }
 
 struct Sizes<'a> {
@@ -463,7 +482,7 @@ impl Builder<'_> {
         num(&self.ctx.eval(self.layer.layout(name), Some(f), tile, zoom))
     }
 
-    pub fn build(&self, tf: &TileFeatures) -> SymbolBucket {
+    pub fn build(&self, tf: &TileFeatures, prepared: Option<Vec<SymbolFeature>>) -> SymbolBucket {
         let layer = self.layer;
         let tile = tf.tile;
         let zoom = tile.overscaled_z as f64;
@@ -511,7 +530,7 @@ impl Builder<'_> {
             bucket.allow_vertical_placement = modes.contains(&WritingMode::Vertical);
             bucket.writing_modes = modes;
         }
-        self.populate(&mut bucket, tf, &res);
+        self.populate(&mut bucket, tf, &res, prepared);
         let sizes = Sizes { text: layer.layout("text-size"), icon: layer.layout("icon-size") };
         let mut compare_text: HashMap<String, Vec<P>> = HashMap::default();
         let mut sdf_icons: Option<bool> = None;
@@ -524,7 +543,13 @@ impl Builder<'_> {
         bucket
     }
 
-    fn populate(&self, bucket: &mut SymbolBucket, tf: &TileFeatures, res: &Resolved) {
+    fn populate(
+        &self,
+        bucket: &mut SymbolBucket,
+        tf: &TileFeatures,
+        res: &Resolved,
+        prepared: Option<Vec<SymbolFeature>>,
+    ) {
         let tile = tf.tile;
         let has_icon = !self.layer.layout("icon-image").is_constant()
             || self.lay("icon-image", None, &tile).as_str().is_some_and(|s| !s.is_empty())
@@ -532,22 +557,26 @@ impl Builder<'_> {
         let point = res.placement == "point";
         let sort_prop = res.sort_by_key.then_some("symbol-sort-key");
         let style = LabelStyle::new(self.layer, self.ctx, &tile, self.raw);
-        let mut features = Vec::new();
-        for f in self.ctx.bucket_features(self.layer, tf, None) {
+        let mut features = prepared.unwrap_or_else(|| prepare_labels(self.layer, self.ctx, tf, &style));
+        features.retain_mut(|label| {
+            let f = &mut label.f;
+            f.geometry = tf.scaled_geometry(f.index);
             if point && !self.tiled && f.ty == GeomType::Point && f.geometry.iter().flatten().all(|p| is_outside(*p)) {
-                continue;
+                return false;
             }
-            let FeatureText { text, font_stack } = feature_text(self.layer, self.ctx, &tile, &style, &f);
-            if let Some(t) = &text {
+            let text = &label.text;
+            if let Some(t) = text {
                 bucket.has_cursive_text |= t.sections.iter().any(|s| !super::unicode::allows_letter_spacing(&s.text));
             }
-            let icon = if has_icon { feature_icon(self.layer, self.ctx, &tile, &style, &f) } else { None };
+            let icon = if has_icon { feature_icon(self.layer, self.ctx, &tile, &style, f) } else { None };
             if text.is_none() && icon.is_none() {
-                continue;
+                return false;
             }
-            let sort_key = sort_prop.map(|p| num(&self.ctx.layout(self.layer, p, Some(&f), &tile)));
-            features.push(SymbolFeature { f, text, font_stack, icon, sort_key });
-        }
+            let sort_key = sort_prop.map(|p| num(&self.ctx.layout(self.layer, p, Some(f), &tile)));
+            label.icon = icon;
+            label.sort_key = sort_key;
+            true
+        });
         if res.placement == "line" {
             let items: Vec<(Option<String>, Vec<P>)> = features
                 .iter()

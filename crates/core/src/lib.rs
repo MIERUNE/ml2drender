@@ -255,9 +255,9 @@ pub struct Renderer {
     /// Glyph range URLs returned by `needs()`, with the code points to keep from each, so
     /// `provide()` need not re-evaluate text.
     glyph_urls: std::cell::RefCell<HashMap<String, symbol::glyphs::RangeNeed>>,
-    /// The code points of the text by font stack. They depend on source data and camera, not
+    /// Prepared labels and code points by font stack. They depend on source data and camera, not
     /// on downloaded glyphs.
-    glyph_dependencies: std::cell::RefCell<Option<symbol::glyphs::Dependencies>>,
+    glyph_plan: std::cell::RefCell<Option<symbol::layout::GlyphPlan>>,
     /// Tile URLs returned by `needs()` and not yet provided, with the (source, tile) they fill.
     /// `provide` matches against these, so a view change in between does not lose them.
     requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId)>>>,
@@ -544,7 +544,7 @@ impl Renderer {
             sprites,
             glyphs,
             glyph_urls: Default::default(),
-            glyph_dependencies: Default::default(),
+            glyph_plan: Default::default(),
             requested: Default::default(),
             clock: 0,
             view,
@@ -560,7 +560,7 @@ impl Renderer {
 
     /// MapLibre's `maxZoom` map option: clamps the camera zoom and bounds tile slicing.
     pub fn set_max_zoom(&mut self, max_zoom: f64) {
-        *self.glyph_dependencies.get_mut() = None;
+        *self.glyph_plan.get_mut() = None;
         self.max_zoom = max_zoom;
         let v = self.view;
         let zoom = v.zoom.clamp(tile::MIN_ZOOM, max_zoom);
@@ -582,7 +582,7 @@ impl Renderer {
         if view == self.view {
             if view.tiled != tiled {
                 // Tiles keep more points (see `tile_layers`), whose text may need more glyphs.
-                *self.glyph_dependencies.get_mut() = None;
+                *self.glyph_plan.get_mut() = None;
             }
             return;
         }
@@ -627,7 +627,7 @@ impl Renderer {
         self.projected = Some((view.clone(), Rc::new(warp)));
         self.set_max_zoom(self.max_zoom);
         if view.tiled != tiled {
-            *self.glyph_dependencies.get_mut() = None;
+            *self.glyph_plan.get_mut() = None;
         }
         Ok(())
     }
@@ -651,7 +651,7 @@ impl Renderer {
                 src.all_layers = true;
                 src.tiles.clear();
                 src.vector_layers.get_mut().clear();
-                *self.glyph_dependencies.get_mut() = None;
+                *self.glyph_plan.get_mut() = None;
             }
         }
         self.export = source.map(String::from);
@@ -1084,13 +1084,13 @@ impl Renderer {
         if self.glyphs.url.is_none() {
             return vec![];
         }
-        if let Some(deps) = self.glyph_dependencies.borrow().as_ref() {
-            return self.glyphs.needs(deps);
+        if let Some(plan) = self.glyph_plan.borrow().as_ref() {
+            return self.glyphs.needs(&plan.dependencies);
         }
         let ctx = self.ctx();
-        let mut deps = symbol::glyphs::Dependencies::new();
+        let mut plan = symbol::layout::GlyphPlan::default();
         let no_mask = render::raster::Mask::empty();
-        for layer in &self.style.layers {
+        for (index, layer) in self.style.layers.iter().enumerate() {
             if layer.layer_type() != &LayerType::Symbol
                 || layer.is_hidden(&expression::EvalCtx::at_zoom(self.transform.zoom))
             {
@@ -1101,11 +1101,14 @@ impl Renderer {
             for (rt, tl, _) in self.tile_layers(src) {
                 let Some(l) = self.source_layer(src, layer, tl.as_deref()) else { continue };
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
-                symbol::layout::glyph_dependencies(layer, &ctx, &tf, raw, &mut deps);
+                if let Some(labels) = symbol::layout::glyph_dependencies(layer, &ctx, &tf, raw, &mut plan.dependencies)
+                {
+                    plan.labels.insert((index, rt), labels);
+                }
             }
         }
-        let needs = self.glyphs.needs(&deps);
-        *self.glyph_dependencies.borrow_mut() = Some(deps);
+        let needs = self.glyphs.needs(&plan.dependencies);
+        *self.glyph_plan.borrow_mut() = Some(plan);
         needs
     }
 
@@ -1301,7 +1304,7 @@ impl Renderer {
             }
         }
         if changed {
-            *self.glyph_dependencies.get_mut() = None;
+            *self.glyph_plan.get_mut() = None;
         }
     }
 
@@ -1550,7 +1553,8 @@ impl Renderer {
         let mut symbol_layers: Vec<(&style::Layer, &serde_json::Value, Vec<Rc<symbol::layout::SymbolBucket>>)> =
             Vec::new();
         let mut leader_of: HashMap<&str, usize> = HashMap::default();
-        for layer in &self.style.layers {
+        let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| std::mem::take(&mut plan.labels));
+        for (index, layer) in self.style.layers.iter().enumerate() {
             if layer.layer_type() != &LayerType::Symbol || layer.is_hidden(&expression::EvalCtx::at_zoom(t.zoom)) {
                 continue;
             }
@@ -1575,7 +1579,8 @@ impl Renderer {
                     pixel_ratio: t.pixel_ratio.to_bits(),
                     tiled,
                 };
-                buckets.push(tf.bucket_keyed(key, || builder.build(&tf)));
+                let prepared = labels.as_mut().and_then(|map| map.remove(&(index, rt)));
+                buckets.push(tf.bucket_keyed(key, || builder.build(&tf, prepared)));
             }
             leader_of.insert(layer.id(), symbol_layers.len());
             symbol_layers.push((layer, raw, buckets));
@@ -1811,6 +1816,46 @@ mod tests {
         renderer.provide("/glyphs/Test Font/12288-12543", None);
         assert!(renderer.needs().is_empty());
         assert!(renderer.render().is_ok());
+    }
+
+    #[test]
+    fn labels_follow_the_view_until_their_bucket_is_built() {
+        let layer = serde_json::json!({
+            "id":"base", "source":"g", "type":"symbol", "filter":["==",["get","kind"],1],
+            "layout":{"text-field":["get","name"],"text-font":["Test Font"],"text-transform":"uppercase"}
+        });
+        let style = serde_json::json!({
+            "version":8, "glyphs":"/{fontstack}/{range}",
+            "sources":{"g":{"type":"geojson","data":{"type":"FeatureCollection","features":[
+                {"type":"Feature","properties":{"kind":0,"name":"あ"},"geometry":{"type":"Point","coordinates":[45,40]}},
+                {"type":"Feature","properties":{"kind":1,"name":"a"},"geometry":{"type":"Point","coordinates":[45,40]}}
+            ]}}},
+            "layers":[layer]
+        });
+        let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        let requests = r.needs();
+        assert_eq!(requests, r.needs());
+        assert_eq!(requests, [Resource { url: "/Test Font/0-255".into() }]);
+        {
+            let plan = r.glyph_plan.borrow();
+            let plan = plan.as_ref().unwrap();
+            assert_eq!(plan.labels.len(), 1);
+            let labels = plan.labels.values().next().unwrap();
+            assert_eq!(labels.len(), 1);
+            assert_eq!(labels[0].text.as_ref().unwrap().sections[0].text, "A");
+            assert!(labels[0].f.geometry.is_empty());
+        }
+        // The response belongs to the old view. Only the glyphs can survive the switch.
+        r.set_view(View { center: [-45., 40.], ..view });
+        r.provide(&requests[0].url, None);
+        assert!(r.needs().is_empty());
+        assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+        r.set_view(view);
+        assert!(r.needs().is_empty());
+        assert_eq!(r.glyph_plan.borrow().as_ref().unwrap().labels.len(), 1);
+        r.render().unwrap();
+        assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
     }
 
     #[test]

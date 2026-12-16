@@ -311,6 +311,15 @@ pub struct TileFeatures<'a> {
 }
 
 impl TileFeatures<'_> {
+    pub(crate) fn scaled_geometry(&self, index: usize) -> Vec<Vec<[f64; 2]>> {
+        let scale = EXTENT / self.layer.extent as f64;
+        self.layer.features[index]
+            .geometry
+            .iter()
+            .map(|line| line.iter().map(|p| scale_point(p, scale)).collect())
+            .collect()
+    }
+
     /// `build`'s result for `layer` in this tile, shared by its layout group. It must depend
     /// only on the tile, the layer's source data and layout, and the CRS `ctx` projects to, if any
     /// (geometry is split for it then), not on paint or the camera: it is reused across layers and renders.
@@ -654,7 +663,6 @@ impl<'a> Ctx<'a> {
             return Vec::new();
         }
         let zoom = tf.tile.overscaled_z as f64;
-        let scale = EXTENT / tf.layer.extent as f64;
         let canonical = Self::canonical(&tf.tile);
         let mut out = Vec::new();
         let filter = match &layer.filter_slot {
@@ -690,9 +698,7 @@ impl<'a> Ctx<'a> {
                 _ => accepted,
             };
             let f = &tf.layer.features[index];
-            let scale_geometry = || -> Vec<Vec<[f64; 2]>> {
-                f.geometry.iter().map(|l| l.iter().map(|p| scale_point(p, scale)).collect()).collect()
-            };
+            let scale_geometry = || tf.scaled_geometry(index);
             // Most filters only inspect properties. Avoid allocating and transforming
             // geometry for rejected features; geometry expressions still see EXTENT units.
             let geometry = layer.needs_geometry().then(scale_geometry);
