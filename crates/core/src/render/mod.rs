@@ -235,6 +235,7 @@ pub struct Ctx<'a> {
     masks: RefCell<HashMap<(usize, usize, Vec<RenderTile>), Rc<Vec<Mask>>>>,
     /// `tiles_inside` by masks and area.
     tiles_inside: RefCell<HashMap<(usize, usize, Vec<RenderTile>, [usize; 4]), Rc<Vec<bool>>>>,
+    filter_classes: RefCell<HashMap<(usize, RenderTile), Option<Rc<crate::style::memo::Classes>>>>,
     /// Each batch belongs to one source layer. RenderTile includes the filter zoom.
     filter_masks: RefCell<HashMap<(usize, RenderTile), BatchMatches>>,
     /// Backfilled DEM tiles by source id, aligned with the source's resolved tiles.
@@ -407,6 +408,7 @@ impl<'a> Ctx<'a> {
             images,
             masks: RefCell::new(HashMap::default()),
             tiles_inside: RefCell::new(HashMap::default()),
+            filter_classes: RefCell::default(),
             filter_masks: RefCell::default(),
             dems: RefCell::new(HashMap::default()),
             rotations: RefCell::default(),
@@ -557,13 +559,34 @@ impl<'a> Ctx<'a> {
             Some(slot) if slot.exact => None,
             _ => layer.filter().map(AsRef::as_ref),
         };
+        let classes = layer.filter_memo.as_ref().and_then(|group| {
+            self.filter_classes
+                .borrow_mut()
+                .entry((group.id, tf.tile))
+                .or_insert_with(|| group.classify(&tf.layer.features).map(Rc::new))
+                .clone()
+        });
         let geometry_type = |ty| match ty {
             mvt::GeomType::Unknown => ex::GeometryType::Unknown,
             mvt::GeomType::Point => ex::GeometryType::Point,
             mvt::GeomType::LineString => ex::GeometryType::LineString,
             mvt::GeomType::Polygon => ex::GeometryType::Polygon,
         };
+        let mut decisions = Vec::<Option<bool>>::new();
         let mut prepare = |index: usize, accepted: bool| {
+            // Only cache the predicate. Sort keys, geometry, paint and feature IDs
+            // can all differ between two members of a class.
+            let decision = classes.as_ref().filter(|_| !accepted && filter.is_some()).map(|c| {
+                if decisions.is_empty() {
+                    decisions.resize(c.count, None);
+                }
+                &mut decisions[c.ids[index] as usize]
+            });
+            let accepted = match decision.as_deref() {
+                Some(Some(false)) => return,
+                Some(Some(true)) => true,
+                _ => accepted,
+            };
             let f = &tf.layer.features[index];
             let scale_geometry = || -> Vec<Vec<[f64; 2]>> {
                 f.geometry
@@ -582,7 +605,11 @@ impl<'a> Ctx<'a> {
             }
             if !accepted && let Some(filter) = filter {
                 let ctx = ex::EvalCtx::at_zoom(zoom).with_feature(&feature).with_canonical(canonical);
-                if !filter.evaluate(&ctx).is_truthy() {
+                let pass = filter.evaluate(&ctx).is_truthy();
+                if let Some(cell) = decision {
+                    *cell = Some(pass);
+                }
+                if !pass {
                     return;
                 }
             }
@@ -598,9 +625,22 @@ impl<'a> Ctx<'a> {
         if let Some(batch) = &layer.filter_batch {
             let mut cache = self.filter_masks.borrow_mut();
             let masks = cache.entry((batch.id, tf.tile)).or_insert_with(|| {
-                let masks =
-                    tf.layer.features.iter().map(|f| batch.filters.evaluate(zoom, geometry_type(f.ty), &f.properties));
-                BatchMatches::new(&batch.filters, masks)
+                let evaluate = |f: &mvt::Feature| batch.filters.evaluate(zoom, geometry_type(f.ty), &f.properties);
+                if let Some(c) = &classes {
+                    // Dense class IDs are assigned on first occurrence, in feature order.
+                    // A bailout still runs each layer's original filter in prepare().
+                    let mut unique = Vec::with_capacity(c.count);
+                    return BatchMatches::new(
+                        &batch.filters,
+                        c.ids.iter().zip(&tf.layer.features).map(|(&id, f)| {
+                            if id as usize == unique.len() {
+                                unique.push(evaluate(f));
+                            }
+                            unique[id as usize]
+                        }),
+                    );
+                }
+                BatchMatches::new(&batch.filters, tf.layer.features.iter().map(evaluate))
             });
             masks.visit(batch.slot.index(), prepare);
         } else if let Some(slot) = &layer.filter_slot {
@@ -1390,6 +1430,51 @@ mod tests {
     }
 
     #[test]
+    fn shared_classes_keep_each_features_sort_key_geometry_and_id() {
+        use serde_json::json;
+        let style = crate::style::Style::parse(json!({"layers":[
+            {"id":"roads","source":"s","type":"circle","layout":{"circle-sort-key":["get","order"]},
+             "filter":["all",["==",["get","class"],"road"],[">",["number",["get","lanes"]],1]]},
+            {"id":"selected","source":"s","type":"circle","filter":["has","class"]},
+            {"id":"one","source":"s","type":"circle","filter":["==",["id"],1]}
+        ]}));
+        let transform = Transform::new([0., 0.], 0., 0., 32., 32., 1.);
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let layer = mvt::Layer {
+            name: "points".into(),
+            extent: 4096,
+            features: [json!(2), json!(2), json!(1), json!("bad"), json!("bad")]
+                .into_iter()
+                .enumerate()
+                .map(|(i, lanes)| {
+                    let Value::Object(o) = Value::from_json(&json!({"class":"road", "lanes":lanes,"order":10-i}))
+                    else {
+                        unreachable!()
+                    };
+                    mvt::Feature {
+                        id: Some(Value::Number(i as f64)),
+                        ty: GeomType::Point,
+                        properties: ex::Properties::Object(o),
+                        geometry: vec![vec![[i as i32, 0]]],
+                    }
+                })
+                .collect(),
+        };
+        let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &layer, buckets: None };
+        let first = ctx.bucket_features(&style.layers[0], &tf, Some("circle-sort-key"));
+        assert_eq!(first.iter().map(|f| f.index).collect::<Vec<_>>(), [1, 0]);
+        assert_eq!(first[0].geometry[0][0], [2., 0.]);
+        assert_eq!(ctx.filter_classes.borrow().values().next().unwrap().as_ref().unwrap().count, 3);
+        // A failed number guard in the first filter must not suppress the second filter.
+        assert_eq!(ctx.bucket_features(&style.layers[1], &tf, None).len(), 5);
+        let by_id = ctx.bucket_features(&style.layers[2], &tf, None);
+        assert_eq!(by_id.len(), 1);
+        assert_eq!(by_id[0].index, 1);
+        assert_eq!(ctx.filter_masks.borrow().len(), 1);
+    }
+
+    #[test]
     fn shared_filters_match_individual_evaluation() {
         use ex::{Properties, TagTable};
         use serde_json::json;
@@ -1470,6 +1555,7 @@ mod tests {
             let matched = indices(layer);
             layer.filter_slot = None;
             layer.filter_batch = None;
+            layer.filter_memo = None;
             assert_eq!(matched, indices(layer), "filter {i}");
             if i == 4 {
                 assert_eq!(matched, [1, 0]);

@@ -1,6 +1,7 @@
 //! Renderer-side layer metadata and tile filter sharing.
 
 mod filter;
+pub(crate) mod memo;
 use crate::expression as ex;
 use crate::hash::HashMap;
 pub use ex::PropValue;
@@ -9,6 +10,7 @@ use serde_json::Value as J;
 pub struct Layer {
     raw_index: Option<usize>,
     pub spec: ex::style::Layer,
+    pub filter_memo: Option<std::sync::Arc<memo::Group>>,
     pub filter_batch: Option<filter::BatchSlot>,
     pub filter_slot: Option<filter::FilterSlot>,
     pub layout_group: String,
@@ -46,11 +48,13 @@ impl Style {
                 raw_index: raw_by_id.get(spec.id()).copied(),
                 layout_group,
                 filter_slot: None,
+                filter_memo: None,
                 filter_batch: None,
                 spec,
             });
         }
         filter::group_equalities(&mut layers);
+        memo::group(&mut layers);
         filter::group_compiled(&mut layers);
         Style { json, layers }
     }

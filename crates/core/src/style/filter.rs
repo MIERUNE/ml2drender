@@ -117,6 +117,12 @@ pub(super) fn group_compiled(layers: &mut [Layer]) {
             if group.iter().all(|&i| layers[i].layout_group == layers[group[0]].layout_group) {
                 continue;
             }
+            // Reuse a mask only if the class covers the inputs of every predicate.
+            if group.iter().any(|&i| layers[i].filter_memo.is_none()) {
+                for &i in group {
+                    layers[i].filter_memo = None;
+                }
+            }
             let filters = Rc::new(batch);
             for (slot, &i) in filters.slots().zip(group) {
                 layers[i].filter_batch = Some(BatchSlot { id: group[0], slot, filters: filters.clone() });
