@@ -873,7 +873,7 @@ pub fn draw_fill(
                         let w = target.w;
                         let px = raster::opaque_pixel(fill_color);
                         raster::for_each_run(target.w, target.h, p, |y, x0, x1| {
-                            if let (Some(px), Some(run), true) = (px, tf.mask.rect_run(y, x0, x1), covered.is_empty()) {
+                            if let (Some(px), Some(run), true) = (px, tf.mask.clip_run(y, x0, x1), covered.is_empty()) {
                                 target.cover_run(y * w + run.start..y * w + run.end, px);
                                 return;
                             }
@@ -978,13 +978,12 @@ fn projected_masks(tiles: &[RenderTile], w: usize, h: usize, world: &[[f64; 2]],
             ((t.canonical.z, t.wrap as i64 * (1i64 << t.canonical.z) + t.canonical.x as i64, t.canonical.y as i64), i)
         })
         .collect();
-    let mut owners = vec![u32::MAX; w * h];
     // Neighboring pixels mostly fall in the same tiles: the last lookup per zoom.
     type Lookup = ((i64, i64), Option<usize>);
     let mut last: Vec<Option<Lookup>> = vec![None; zooms.len()];
-    for (p, m) in world.iter().enumerate() {
+    let owners = world.iter().map(|m| {
         if m[0].is_nan() {
-            continue;
+            return u32::MAX;
         }
         let x = central_x.map_or(m[0], |c| m[0] - (m[0] - c).round());
         let found = zooms.iter().zip(&mut last).find_map(|(&z, last)| {
@@ -999,11 +998,9 @@ fn projected_masks(tiles: &[RenderTile], w: usize, h: usize, world: &[[f64; 2]],
                 }
             }
         });
-        if let Some(i) = found {
-            owners[p] = i as u32;
-        }
-    }
-    Mask::from_owners(w, h, owners, tiles.len())
+        found.map_or(u32::MAX, |i| i as u32)
+    });
+    Mask::from_owners(w, h, tiles.len(), owners)
 }
 
 pub(crate) fn dummy_tile() -> RenderTile {

@@ -74,7 +74,7 @@ pub fn triangle<const N: usize>(
             if let Some(m) = mask {
                 keep = v128_and(
                     keep,
-                    match m.rect_run(y, x, x + 4) {
+                    match m.clip_run(y, x, x + 4) {
                         Some(r) => v128_and(
                             u32x4_ge(k.lanes, u32x4_splat((r.start - x) as u32)),
                             u32x4_lt(k.lanes, u32x4_splat((r.end - x) as u32)),
