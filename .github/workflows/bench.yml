@@ -50,7 +50,7 @@ jobs:
           else
             cd ../base && pnpm install --frozen-lockfile --filter ./packages/ml2drender
           fi
-      - name: Benchmark
+      - name: Benchmark (Wasm)
         id: bench
         continue-on-error: true
         shell: bash
@@ -74,7 +74,7 @@ jobs:
           # Fork PRs get a read-only token: they only get the job summary.
           COMMENT: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
-          if ! grep -q '^## Benchmark:' bench.md 2>/dev/null; then
+          if ! grep -Eq '^## Benchmark( \(Wasm\))?:' bench.md 2>/dev/null; then
             echo "The benchmark did not finish. Check the job log for details." >> bench.md
           fi
           cat bench.md >> "$GITHUB_STEP_SUMMARY"

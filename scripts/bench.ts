@@ -443,7 +443,8 @@ if (loaded.some((v) => v.wasm)) {
   rows.push(`| Peak WASM memory ${cell(memory, mib)}`);
 }
 
-console.log(`## Benchmark: ${others.map((v) => v.name).join(', ')} vs ${base.name}${threadCpu ? ' (main thread CPU time)' : ''}
+const runtime = loaded.every((v) => v.wasm) ? ' (Wasm)' : '';
+console.log(`## Benchmark${runtime}: ${others.map((v) => v.name).join(', ')} vs ${base.name}${threadCpu ? ' (main thread CPU time)' : ''}
 
 ${rows.join('\n')}
 
