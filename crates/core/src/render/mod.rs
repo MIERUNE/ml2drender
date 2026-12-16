@@ -31,6 +31,9 @@ pub const EXTENT: f64 = 8192.0;
 /// Longest segment (tile units) of lines and polygon rings drawn into a projected output, where
 /// projected segments curve.
 const PROJECTED_SEGMENT: f64 = EXTENT / 32.0;
+/// Margin around a tile (tile units) and cells a side of the grid `Ctx::smooth_tile` checks.
+const SMOOTH_BUFFER: f64 = EXTENT / 4.0;
+const SMOOTH_GRID: usize = 24;
 
 /// Most a projected segment's midpoint may stray from its projected chord's, in output pixels.
 pub const BEND_PX: f64 = 0.25;
@@ -206,6 +209,8 @@ pub struct Ctx<'a> {
     rotations: RefCell<HashMap<RenderTile, Rc<RotationGrid>>>,
     /// Source feature indices in input order, by (filter group, tile) and literal.
     filter_matches: RefCell<HashMap<(usize, RenderTile), Vec<Vec<usize>>>>,
+    /// `smooth_tile` by tile.
+    smooth_tiles: RefCell<HashMap<RenderTile, bool>>,
 }
 
 /// Camera-independent bucket data of one tile, by layout group. It lives as long as the tile's
@@ -327,14 +332,18 @@ impl FillBucket {
                     // Subdivision appends vertices after the rings. Keep indices local.
                     indices = subdivide(&mut points, start, &indices, PROJECTED_SEGMENT);
                     let local = &points[start..];
-                    let crs: Vec<_> = local.iter().map(|&p| project(p)).collect();
-                    edge = crs.iter().any(|p| !p[0].is_finite())
-                        || indices.as_chunks::<3>().0.iter().any(|t| {
-                            (0..3).any(|i| {
-                                let (a, b) = (t[i], t[(i + 1) % 3]);
-                                bent(project, local[a], local[b], crs[a], crs[b], 0.0)
-                            })
-                        });
+                    // Away from the map's edge and singularities (`Ctx::smooth_tile`), no edge is `bent`.
+                    let near = |p: &[f64; 2]| p.iter().all(|v| (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(v));
+                    if !(local.iter().all(near) && ctx.smooth_tile(&tf.tile)) {
+                        let crs: Vec<_> = local.iter().map(|&p| project(p)).collect();
+                        edge = crs.iter().any(|p| !p[0].is_finite())
+                            || indices.as_chunks::<3>().0.iter().any(|t| {
+                                (0..3).any(|i| {
+                                    let (a, b) = (t[i], t[(i + 1) % 3]);
+                                    bent(project, local[a], local[b], crs[a], crs[b], 0.0)
+                                })
+                            });
+                    }
                 }
                 let tri_start = triangles.len();
                 triangles.extend_from_slice(&indices);
@@ -378,7 +387,39 @@ impl<'a> Ctx<'a> {
             dems: RefCell::new(HashMap::default()),
             rotations: RefCell::default(),
             filter_matches: RefCell::default(),
+            smooth_tiles: RefCell::default(),
         }
+    }
+
+    /// Whether a projected output's projection is smooth over `tile` and `SMOOTH_BUFFER` around it:
+    /// on the map everywhere, and every chord of a grid over it (`SMOOTH_GRID` cells a side, twice
+    /// `PROJECTED_SEGMENT` apart) within a sixteenth of its length of its projected midpoint. A
+    /// singularity or the map's edge bends chords far more near it, so no polygon edge in there
+    /// (up to `PROJECTED_SEGMENT` long) can be `bent`, nor leave the map: the per-polygon check is
+    /// skipped. Built once per render.
+    fn smooth_tile(&self, tile: &RenderTile) -> bool {
+        *self.smooth_tiles.borrow_mut().entry(*tile).or_insert_with(|| {
+            let Some((project, _)) = self.tile_to_crs(tile) else { return false };
+            let n = SMOOTH_GRID;
+            let step = (EXTENT + 2.0 * SMOOTH_BUFFER) / n as f64;
+            let at = |i: usize, j: usize| [i as f64 * step - SMOOTH_BUFFER, j as f64 * step - SMOOTH_BUFFER];
+            let grid: Vec<[f64; 2]> =
+                (0..=n).flat_map(|j| (0..=n).map(move |i| (i, j))).map(|(i, j)| project(at(i, j))).collect();
+            if grid.iter().any(|p| !(p[0].is_finite() && p[1].is_finite())) {
+                return false;
+            }
+            let straight = |(i0, j0): (usize, usize), (i1, j1): (usize, usize)| {
+                let (a, b) = (grid[j0 * (n + 1) + i0], grid[j1 * (n + 1) + i1]);
+                let [x0, y0] = at(i0, j0);
+                let [x1, y1] = at(i1, j1);
+                let m = project([(x0 + x1) / 2.0, (y0 + y1) / 2.0]);
+                let d = [(a[0] + b[0]) / 2.0 - m[0], (a[1] + b[1]) / 2.0 - m[1]];
+                let len2 = (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2);
+                len2 > 0.0 && 256.0 * (d[0] * d[0] + d[1] * d[1]) <= len2
+            };
+            (0..=n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j)) && straight((j, i), (j, i + 1))))
+                && (0..n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j + 1))))
+        })
     }
 
     /// `Transform::local_frame`'s rotations over a tile (see `RotationGrid`), built once per render.
