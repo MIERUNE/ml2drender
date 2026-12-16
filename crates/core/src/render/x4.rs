@@ -21,7 +21,6 @@ pub struct K {
     one: v128,
     f255: v128,
     half: v128,
-    sign: v128,
     lanes: v128,
     channel: [v128; 4],
     one_i: v128,
@@ -36,7 +35,7 @@ impl K {
         });
         let lanes = u32x4(0, 1, 2, std::hint::black_box(3));
         let one_i = i32x4_splat(std::hint::black_box(1));
-        K { zero: f(0.0), one: f(1.0), f255: f(255.0), half: f(0.5), sign: f(-0.0), lanes, channel, one_i }
+        K { zero: f(0.0), one: f(1.0), f255: f(255.0), half: f(0.5), lanes, channel, one_i }
     }
 }
 
@@ -100,7 +99,7 @@ pub fn triangle<const N: usize>(
                 let draw = v128_and(s.draw, keep);
                 match s.uniform {
                     Some(px) if u32x4_all_true(draw) => t.px[i..i + 4].fill(px),
-                    _ if v128_any_true(draw) => blend(t, i, &s.c, draw, &k),
+                    _ if v128_any_true(draw) => blend(t, i, s.c, draw),
                     _ => {}
                 }
             }
@@ -121,39 +120,13 @@ pub fn triangle<const N: usize>(
 
 /// `Target::blend` of the four pixels from `i` where `draw` is set (`raster::blend_pixel`'s
 /// operations, with the lanes holding pixels instead of channels).
-fn blend(t: &mut Target, i: usize, c: &[v128; 4], draw: v128, k: &K) {
-    let px = &mut t.px[i..i + 4];
-    // SAFETY: four RGBA8 pixels are 16 bytes; WASM loads and stores need no alignment.
-    let d = unsafe { v128_load(px.as_ptr() as *const v128) };
-    let (zero, one, f255) = (k.zero, k.one, k.f255);
-    // `1 - c[3].clamp(0, 1)` and the alpha-1 shortcut, per pixel.
-    let inv = f32x4_sub(one, clamp01(c[3], k));
-    let opaque = f32x4_ge(c[3], one);
-    // Drawn lanes all of alpha 1: the destination term is 0 in all of them.
-    let all_opaque = u32x4_all_true(v128_or(opaque, v128_not(draw)));
-    let mut out = zero;
-    for (j, ck) in c.iter().enumerate() {
-        let src = f32x4_min(f32x4_max(*ck, zero), one);
-        let x = if all_opaque {
-            f32x4_mul(src, f255)
-        } else {
-            let channel = u8x16_swizzle(d, k.channel[j]);
-            let dst = f32x4_convert_u32x4(channel);
-            v128_bitselect(
-                f32x4_mul(src, f255),
-                f32x4_mul(f32x4_add(src, f32x4_mul(f32x4_div(dst, f255), inv)), f255),
-                opaque,
-            )
-        };
-        let tr = f32x4_trunc(x);
-        let up = f32x4_ge(f32x4_abs(f32x4_sub(x, tr)), k.half);
-        let r = f32x4_add(tr, v128_and(up, v128_bitselect(x, one, k.sign)));
-        let v = i32x4_trunc_sat_f32x4(f32x4_min(f32x4_max(r, zero), f255));
-        out = v128_or(out, i32x4_shl(v, 8 * j as u32));
-    }
-    let out = v128_bitselect(out, d, draw);
-    // SAFETY: as above.
-    unsafe { v128_store(px.as_mut_ptr() as *mut v128, out) };
+fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
+    use fearless_simd::{SimdInto, WasmSimd128};
+
+    let simd = WasmSimd128::assume_supported();
+    let pixels = (&mut t.px[i..i + 4]).try_into().unwrap();
+    let color = c.map(|v| super::simd::clamp01(simd, v.simd_into(simd)));
+    super::simd::blend(simd, pixels, color, draw.simd_into(simd));
 }
 
 /// `f32::clamp(x, 0, 1)` per lane (NaN stays NaN, -0 stays -0).

@@ -11,6 +11,33 @@ pub(super) fn clamp01<S: Simd>(simd: S, x: f32x4<S>) -> f32x4<S> {
     x.simd_gt(one).select(one, x)
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
+/// Blend four pixels whose source channels are already in 0..=1.
+#[inline(always)]
+pub(super) fn blend<S: Simd>(simd: S, dest: &mut [[u8; 4]; 4], color: [f32x4<S>; 4], keep: fearless_simd::mask32x4<S>) {
+    let flat: [u32; 4] = dest.map(u32::from_le_bytes);
+    let dest4 = u32x4::from_slice(simd, &flat);
+    let f255 = f32x4::splat(simd, 255.0);
+    let one = f32x4::splat(simd, 1.0);
+    let inv = one - color[3];
+    let all_opaque = (color[3].simd_ge(one) | !keep).all_true();
+    let mut out = u32x4::splat(simd, 0);
+    for (channel, src) in color.into_iter().enumerate() {
+        let shift = (channel * 8) as u32;
+        let value = if all_opaque {
+            src * f255
+        } else {
+            let dst = ((dest4 >> shift) & u32x4::splat(simd, 255)).to_float::<f32x4<S>>();
+            // In mixed groups the destination term is zero in opaque lanes.
+            (src + (dst / f255) * inv) * f255
+        };
+        let bytes = round_bytes(simd, value);
+        out |= bytes << shift;
+    }
+    let res = keep.select(out, dest4);
+    *dest = res.to_array().map(u32::to_le_bytes);
+}
+
 /// Round nonnegative channels half up, saturating to the RGBA8 range.
 #[inline(always)]
 fn round_bytes<S: Simd>(simd: S, value: f32x4<S>) -> u32x4<S> {
@@ -97,5 +124,29 @@ mod tests {
                 assert_eq!(actual.to_array(), values.map(|v| u32::from(v.round() as u8)), "{n}");
             }
         });
+    }
+    #[test]
+    fn blend_matches_scalar_with_masked_lanes_and_saturation() {
+        let mut dest = [[255, 14, 240, 255], [58, 63, 72, 180], [10, 74, 36, 170], [0; 4]];
+        let colors = [[0.8, 0.0, 0.9, 0.15], [0.1, 0.4, 0.2, 0.5], [0.9, 0.7, 0.3, 1.0], [0.5 / 255.0, 0.0, 0.0, 0.0]];
+        // Both SIMD layouts share the byte conversion, so compare each to scalar arithmetic.
+        let mut expected = dest;
+        for (i, color) in colors.into_iter().enumerate() {
+            let inv = 1.0 - color[3];
+            let pixel = std::array::from_fn(|channel| {
+                let value = color[channel] + dest[i][channel] as f32 / 255.0 * inv;
+                (value * 255.0).round() as u8
+            });
+            assert_eq!(super::super::raster::blend_pixel(dest[i], color), pixel);
+            if i != 1 {
+                expected[i] = pixel;
+            }
+        }
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            let mask = u32x4::from_slice(simd, &[1, 0, 1, 1]).simd_gt(u32x4::splat(simd, 0));
+            let channels = [0, 1, 2, 3].map(|c| f32x4::from_slice(simd, &colors.map(|rgba| rgba[c])));
+            blend(simd, &mut dest, channels, mask);
+        });
+        assert_eq!(dest, expected);
     }
 }
