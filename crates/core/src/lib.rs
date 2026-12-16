@@ -793,9 +793,14 @@ impl Renderer {
                                 .map(|(k, v)| (k.to_string(), v.to_json()))
                                 .collect::<serde_json::Map<_, _>>();
                             let id = f.id.as_ref().and_then(mvt::FeatureId::wire_id);
-                            let entry = cut
-                                .entry((name.clone(), J::Object(props).to_string()))
-                                .or_insert_with(|| (mvt::Feature { geometry: vec![], ..f.clone() }, vec![], 0.0, id));
+                            let entry = cut.entry((name.clone(), J::Object(props).to_string())).or_insert_with(|| {
+                                (
+                                    mvt::Feature { geometry: mvt::Geometry::Ready(Default::default()), ..f.clone() },
+                                    vec![],
+                                    0.0,
+                                    id,
+                                )
+                            });
                             entry.1.extend(to_world(&geom));
                             entry.2 = f64::max(entry.2, 1.0 / n / 32.0);
                             if entry.3 != id {
@@ -806,7 +811,10 @@ impl Renderer {
                         // Whole, unclipped.
                         let geometry = warp.project(f.ty, to_world(&geom), 1.0 / n / 32.0, EXTENT, BUFFER);
                         if !geometry.is_empty() {
-                            layers[index].features.push(mvt::Feature { geometry, ..f.clone() });
+                            layers[index].features.push(mvt::Feature {
+                                geometry: mvt::Geometry::Ready(geometry.into_iter().collect()),
+                                ..f.clone()
+                            });
                         }
                         continue;
                     }
@@ -814,7 +822,10 @@ impl Renderer {
                     let geom = mvt::clip_axis(&mvt::clip_axis(&geom, f.ty, 0.0, e, 0), f.ty, 0.0, e, 1);
                     let geometry = warp.project(f.ty, to_world(&geom), 1.0 / n / 32.0, EXTENT, BUFFER);
                     if !geometry.is_empty() {
-                        layers[index].features.push(mvt::Feature { geometry, ..f.clone() });
+                        layers[index].features.push(mvt::Feature {
+                            geometry: mvt::Geometry::Ready(geometry.into_iter().collect()),
+                            ..f.clone()
+                        });
                     }
                 }
             }
@@ -826,7 +837,11 @@ impl Renderer {
                 let geometry = warp.project(mvt::GeomType::Polygon, shape, segment, EXTENT, BUFFER);
                 if !geometry.is_empty() {
                     let id = id.map(mvt::FeatureId::Mvt);
-                    layer.features.push(mvt::Feature { geometry, id, ..feature.clone() });
+                    layer.features.push(mvt::Feature {
+                        geometry: mvt::Geometry::Ready(geometry.into_iter().collect()),
+                        id,
+                        ..feature.clone()
+                    });
                 }
             }
         }
@@ -1878,7 +1893,7 @@ mod tests {
                     id: None,
                     ty: mvt::GeomType::Point,
                     properties: Default::default(),
-                    geometry: vec![vec![[x, 3072]]],
+                    geometry: mvt::Geometry::from_paths(vec![vec![[x, 3072]]]),
                 }],
             };
             renderer.sources.get_mut(id).unwrap().tiles.insert(parent, Some(TileData::Vector(Rc::new(vec![layer]))));
@@ -1894,10 +1909,10 @@ mod tests {
         };
         let a = layers("a", child);
         assert!(Rc::ptr_eq(&a, &layers("a", child)));
-        assert_eq!(a[0].features[0].geometry, vec![vec![[4096, 4096]]]);
+        assert_eq!(a[0].features[0].geometry.to_vec(), vec![vec![[4096, 4096]]]);
         let b = layers("b", child);
         assert!(!Rc::ptr_eq(&a, &b));
-        assert_eq!(b[0].features[0].geometry, vec![vec![[2048, 4096]]]);
+        assert_eq!(b[0].features[0].geometry.to_vec(), vec![vec![[2048, 4096]]]);
 
         // A sibling uses the same parent but needs its own clipping and coordinates.
         let sibling = layers("a", TileId { z: 2, x: 0, y: 1 });
@@ -1913,7 +1928,7 @@ mod tests {
             .unwrap()
             .1
             .unwrap();
-        assert_eq!(unsliced[0].features[0].geometry, vec![vec![[3072, 3072]]]);
+        assert_eq!(unsliced[0].features[0].geometry.to_vec(), vec![vec![[3072, 3072]]]);
     }
 
     #[test]
@@ -1926,7 +1941,7 @@ mod tests {
                 id: None,
                 ty: mvt::GeomType::LineString,
                 properties: Default::default(),
-                geometry: vec![vec![[128, 512], [896, 512]]],
+                geometry: mvt::Geometry::from_paths(vec![vec![[128, 512], [896, 512]]]),
             }],
         }]);
         let view = |i: u32| View { pixel_ratio: 0.125, ..View::tile(2, i % 4, i / 4, 512) };
@@ -2379,8 +2394,12 @@ mod tests {
         let style = r#"{"version":8,"sprite":"/sprite","sources":{"v":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":1}},"layers":[{"id":"s","type":"symbol","source":"v","source-layer":"pts","layout":{"icon-image":"marker","icon-size":8}}]}"#;
         let png = encode_png(&[0, 0, 0, 255].repeat(64), 8, 8).unwrap();
         let points: Vec<Vec<[i32; 2]>> = (0..160).map(|i| vec![[(i * 37) % 4096, (i * 53 * 7) % 4096]]).collect();
-        let feature =
-            |geometry| mvt::Feature { id: None, ty: mvt::GeomType::Point, properties: Default::default(), geometry };
+        let feature = |geometry| mvt::Feature {
+            id: None,
+            ty: mvt::GeomType::Point,
+            properties: Default::default(),
+            geometry: mvt::Geometry::from_paths(geometry),
+        };
         let tile = mvt::encode(&[mvt::Layer {
             name: "pts".into(),
             extent: 4096,
@@ -2566,7 +2585,7 @@ mod tests {
         assert_eq!(layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["g"]);
         let f = &layers[0].features[0];
         assert!(matches!(f.properties.get("k").and_then(|v| v.as_str()), Some("square")));
-        let ring = &f.geometry[0];
+        let ring = f.geometry.iter().next().unwrap();
         for (lng, lat) in [(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0)] {
             assert!(ring.iter().any(|&p| near(p, lng, lat)), "corner ({lng}, {lat}) in {ring:?}");
         }
@@ -2585,7 +2604,12 @@ mod tests {
                     ((tile::mercator_y(lat) * z - y) * 4096.0).round() as i32,
                 ]
             };
-            let feature = |ty, geometry| mvt::Feature { id: None, ty, properties: Default::default(), geometry };
+            let feature = |ty, geometry| mvt::Feature {
+                id: None,
+                ty,
+                properties: Default::default(),
+                geometry: mvt::Geometry::from_paths(geometry),
+            };
             let layer = |name: &str, f| mvt::Layer { name: name.into(), extent: 4096, features: vec![f] };
             // A square across 0°, a tile boundary at every zoom: each tile has its part, with a buffer,
             // and an id of its own (like OpenMapTiles' oceans).
@@ -2623,9 +2647,9 @@ mod tests {
         // The square's parts are merged back: one ring, no edge along the tile boundary, and the
         // orientation of an MVT outer ring (positive area in y-down coordinates).
         let polygon = &get("polygon").features;
-        assert_eq!((polygon.len(), polygon[0].geometry.len()), (1, 1), "{polygon:?}");
+        assert_eq!((polygon.len(), polygon[0].geometry.iter().len()), (1, 1), "{polygon:?}");
         assert!(polygon[0].id.is_none(), "the pieces' ids differ");
-        let ring = &polygon[0].geometry[0];
+        let ring = polygon[0].geometry.iter().next().unwrap();
         assert!(!ring.windows(2).any(|w| w[0][0] == 0 && w[1][0] == 0), "{ring:?}");
         assert!(ring.iter().any(|&p| near(p, 3.0, 8.0)) && ring.iter().any(|&p| near(p, 3.0, 2.0)));
         let area: i64 =
@@ -2730,7 +2754,7 @@ mod tests {
             renderer.set_export_source(Some(source)).unwrap();
             assert!(renderer.needs().is_empty());
             let layers = mvt::decode(&renderer.export_tile(0).unwrap(), |_| true).unwrap();
-            layers.into_iter().flat_map(|l| l.features).flat_map(|f| f.geometry).collect::<Vec<_>>()
+            layers.into_iter().flat_map(|l| l.features).flat_map(|f| f.geometry.to_vec()).collect::<Vec<_>>()
         };
         let dist = |p: [i32; 2]| ((p[0] as f64 - 2048.0).powi(2) + (p[1] as f64 - 2048.0).powi(2)).sqrt();
         let area = |ring: &[[i32; 2]]| {
@@ -2787,7 +2811,7 @@ mod tests {
         renderer.set_export_source(Some("world")).unwrap();
         assert!(renderer.needs().is_empty());
         let layers = mvt::decode(&renderer.export_tile(0).unwrap(), |_| true).unwrap();
-        let rings: Vec<_> = layers.into_iter().flat_map(|l| l.features).flat_map(|f| f.geometry).collect();
+        let rings: Vec<_> = layers.into_iter().flat_map(|l| l.features).flat_map(|f| f.geometry.to_vec()).collect();
         let dist = |p: &[i32; 2]| ((p[0] as f64 - 2048.0).powi(2) + (p[1] as f64 - 2048.0).powi(2)).sqrt();
         let area = |ring: &[[i32; 2]]| {
             ring.windows(2).map(|w| w[0][0] as f64 * w[1][1] as f64 - w[1][0] as f64 * w[0][1] as f64).sum::<f64>()

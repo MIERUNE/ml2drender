@@ -179,18 +179,52 @@ fn subdivide(points: &mut Vec<[f64; 2]>, start: usize, triangles: &[usize], max:
     out
 }
 
-/// A feature's lines or rings in `tile` as drawn with `ctx`: split for a projected output (see
-/// `densify`). Rings that leave the map follow its edge (`edge_triangles`).
-pub fn drawn_geometry<'a>(
-    ctx: &Ctx,
-    tile: &RenderTile,
-    geometry: &'a [Vec<[f64; 2]>],
-) -> std::borrow::Cow<'a, [Vec<[f64; 2]>]> {
-    match ctx.tile_to_crs(tile) {
-        Some((project, tol)) => {
-            geometry.iter().map(|l| densify(l, PROJECTED_SEGMENT, tol, &project)).collect::<Vec<_>>().into()
+/// Reused across the sorted features of one line or fill bucket.
+#[derive(Default)]
+struct BucketPaths {
+    points: Vec<[f64; 2]>,
+    offsets: Vec<u32>,
+}
+
+fn scale_point(p: &[i32; 2], scale: f64) -> [f64; 2] {
+    [(p[0] as f64 * scale).round(), (p[1] as f64 * scale).round()]
+}
+
+impl BucketPaths {
+    fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, f: &BucketFeature) {
+        self.points.clear();
+        self.offsets.clear();
+        self.offsets.push(0);
+        let scale = EXTENT / tf.layer.extent as f64;
+        let geometry = &tf.layer.features[f.index].geometry;
+        let projection = ctx.tile_to_crs(&tf.tile);
+        if projection.is_none()
+            && let mvt::Geometry::Packed(packed) = geometry
+            && packed.cached().is_none()
+        {
+            // The decoder rolls both buffers back on malformed geometry.
+            let _ = packed
+                .raw()
+                .append_paths_with_transform(&mut self.points, &mut self.offsets, |p| scale_point(&p, scale));
+            return;
         }
-        None => geometry.into(),
+        for line in geometry.iter() {
+            let scaled = line.iter().map(|p| scale_point(p, scale));
+            if let Some((project, tol)) = &projection {
+                densify_into(&mut self.points, scaled, PROJECTED_SEGMENT, *tol, project);
+            } else {
+                self.points.extend(scaled);
+            }
+            self.offsets.push(u32::try_from(self.points.len()).expect("too many bucket vertices"));
+        }
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = &[[f64; 2]]> {
+        self.offsets.windows(2).map(|pair| &self.points[pair[0] as usize..pair[1] as usize])
+    }
+
+    fn path(&self, i: usize) -> &[[f64; 2]] {
+        &self.points[self.offsets[i] as usize..self.offsets[i + 1] as usize]
     }
 }
 
@@ -344,7 +378,8 @@ struct FillPolygon {
 
 impl FillBucket {
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Self {
-        let mut features = ctx.bucket_features(layer, tf, Some("fill-sort-key"));
+        let features = ctx.filtered_features(layer, tf, Some("fill-sort-key"), false);
+        let mut rings = BucketPaths::default();
         let mut earcut = earcut::Earcut::new();
         let mut holes = Vec::new();
         let mut groups = Vec::new();
@@ -354,14 +389,13 @@ impl FillBucket {
         let mut triangles = Vec::new();
         let mut indices = Vec::new();
         let projection = ctx.tile_to_crs(&tf.tile);
-        for (i, f) in features.iter_mut().enumerate() {
-            let geometry = std::mem::take(&mut f.geometry);
+        for (i, f) in features.iter().enumerate() {
             if f.ty == GeomType::Point {
                 continue;
             }
-            let rings = drawn_geometry(ctx, &tf.tile, &geometry);
+            rings.load(ctx, tf, f);
             let first = polygons.len();
-            for polygon in classify_ring_indices(&rings, 500) {
+            for polygon in classify_paths(rings.iter(), 500) {
                 let start = points.len();
                 let ring_start = ring_lens.len();
                 holes.clear();
@@ -369,8 +403,9 @@ impl FillBucket {
                     if k != 0 {
                         holes.push(points.len() - start);
                     }
-                    ring_lens.push(rings[j].len());
-                    points.extend_from_slice(&rings[j]);
+                    let ring = rings.path(j);
+                    ring_lens.push(ring.len());
+                    points.extend_from_slice(ring);
                 }
                 indices.clear();
                 earcut.earcut_slice(&points[start..], &holes, &mut indices);
@@ -656,10 +691,7 @@ impl<'a> Ctx<'a> {
             };
             let f = &tf.layer.features[index];
             let scale_geometry = || -> Vec<Vec<[f64; 2]>> {
-                f.geometry
-                    .iter()
-                    .map(|l| l.iter().map(|p| [(p[0] as f64 * scale).round(), (p[1] as f64 * scale).round()]).collect())
-                    .collect()
+                f.geometry.iter().map(|l| l.iter().map(|p| scale_point(p, scale)).collect()).collect()
             };
             // Most filters only inspect properties. Avoid allocating and transforming
             // geometry for rejected features; geometry expressions still see EXTENT units.
@@ -1410,12 +1442,16 @@ pub fn classify_rings(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<Vec<Vec<
 
 /// `classify_rings` as indices into `rings`.
 pub fn classify_ring_indices(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<Vec<usize>> {
+    classify_paths(rings.iter().map(Vec::as_slice), max_rings)
+}
+
+fn classify_paths<'a>(rings: impl ExactSizeIterator<Item = &'a [[f64; 2]]>, max_rings: usize) -> Vec<Vec<usize>> {
     if rings.len() <= 1 {
         return vec![(0..rings.len()).collect()];
     }
     let mut polygons: Vec<Vec<(f64, usize)>> = Vec::new();
     let mut ccw: Option<bool> = None;
-    for (i, ring) in rings.iter().enumerate() {
+    for (i, ring) in rings.enumerate() {
         let area = signed_area(ring);
         if area == 0.0 {
             continue;
@@ -1443,6 +1479,58 @@ pub fn classify_ring_indices(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<V
 mod tests {
     use super::*;
     use crate::tile::TileId;
+
+    #[test]
+    fn packed_paths_are_shared_only_after_filtering() {
+        use crate::mvt::Geometry;
+        use serde_json::json;
+        let style = crate::style::Style::parse(json!({"layers":[
+            {"id":"first","source":"s","type":"circle","filter":["==","class","road"]},
+            {"id":"second","source":"s","type":"circle","filter":["has","class"]}
+        ]}));
+        let transform = Transform::new([0., 0.], 0., 0., 32., 32., 1.);
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let features = ["road", "park"]
+            .into_iter()
+            .map(|class| {
+                let Value::Object(obj) = Value::from_json(&json!({"class":class})) else { unreachable!() };
+                mvt::Feature {
+                    id: None,
+                    ty: GeomType::Point,
+                    properties: ex::Properties::Object(obj),
+                    // Multipoints stay packed until a filter selects them.
+                    geometry: Geometry::from_paths(vec![vec![[2, 3]], vec![[4, 5]]]),
+                }
+            })
+            .collect();
+        let bytes = mvt::encode(&[mvt::Layer { name: "p".into(), extent: 4096, features }]);
+        let layers = mvt::decode(&bytes, |_| true).unwrap();
+        drop(bytes);
+        let layer = &layers[0];
+        let cached = |i: usize| {
+            let Geometry::Packed(packed) = &layer.features[i].geometry else { unreachable!() };
+            packed.cached().map(std::ptr::from_ref)
+        };
+        let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer, buckets: None };
+        assert_eq!((cached(0), cached(1)), (None, None));
+        let selected = ctx.filtered_features(&style.layers[0], &tf, None, false);
+        let mut paths = BucketPaths::default();
+        paths.load(&ctx, &tf, &selected[0]);
+        assert_eq!(paths.points, [[4., 6.], [8., 10.]]);
+        assert_eq!(paths.offsets, [0, 1, 2]);
+        assert_eq!((cached(0), cached(1)), (None, None));
+        let first = ctx.bucket_features(&style.layers[0], &tf, None);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].geometry[0][0], [4., 6.]);
+        let original = cached(0).unwrap();
+        paths.load(&ctx, &tf, &selected[0]);
+        assert!(paths.iter().eq(first[0].geometry.iter().map(Vec::as_slice)));
+        assert!(cached(1).is_none());
+        assert_eq!(ctx.bucket_features(&style.layers[1], &tf, None).len(), 2);
+        assert_eq!(cached(0), Some(original));
+        assert!(cached(1).is_some());
+    }
 
     #[test]
     fn projected_fill_grid_checks_boundaries_between_samples() {
@@ -1578,7 +1666,7 @@ mod tests {
                         id: Some(mvt::FeatureId::Number(i as f64)),
                         ty: GeomType::Point,
                         properties: ex::Properties::Object(o),
-                        geometry: vec![vec![[i as i32, 0]]],
+                        geometry: crate::mvt::Geometry::from_paths(vec![vec![[i as i32, 0]]]),
                     }
                 })
                 .collect(),
@@ -1663,7 +1751,7 @@ mod tests {
                     id: None,
                     properties,
                     ty: GeomType::Point,
-                    geometry: vec![vec![[1, 2]]],
+                    geometry: crate::mvt::Geometry::from_paths(vec![vec![[1, 2]]]),
                 })
                 .collect(),
         };

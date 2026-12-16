@@ -588,7 +588,8 @@ struct LineBucket {
 
 impl LineBucket {
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Self {
-        let features = ctx.bucket_features(layer, tf, Some("line-sort-key"));
+        let features = ctx.filtered_features(layer, tf, Some("line-sort-key"), false);
+        let mut paths = super::BucketPaths::default();
         let overscaling = 2f64.powi(tf.tile.overscaled_z as i32 - tf.tile.canonical.z as i32);
         let mut clips: Vec<(f64, f64)> = Vec::new();
         let mut max_line_length: f64 = 0.0;
@@ -618,7 +619,8 @@ impl LineBucket {
                     &local
                 }
             };
-            for line in super::drawn_geometry(ctx, &tf.tile, &f.geometry).iter() {
+            paths.load(ctx, tf, f);
+            for line in paths.iter() {
                 b.add_line(
                     line,
                     f.ty == GeomType::Polygon,
@@ -634,10 +636,6 @@ impl LineBucket {
             // The bucket outlives this render; drop the growth slack.
             b.vertices.shrink_to_fit();
             lines.push((i, b));
-        }
-        let mut features = features;
-        for f in &mut features {
-            f.geometry = Vec::new();
         }
         Self { features, lines, clips, max_line_length }
     }

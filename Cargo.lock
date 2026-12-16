@@ -101,6 +101,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "flatgeom"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "297f5fa9a8e1169cc53007aea6e65f356fa898c8e205ed24d9f589ddd7bcf520"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -368,6 +377,7 @@ version = "0.0.0"
 dependencies = [
  "earcut",
  "fearless_simd",
+ "flatgeom",
  "geographiclib-rs",
  "i_overlay",
  "image-webp",
@@ -377,6 +387,7 @@ dependencies = [
  "ml-style-eval",
  "png",
  "serde_json",
+ "tinymvt",
  "unicode-bidi",
  "unicode-normalization",
  "zune-jpeg",
@@ -691,6 +702,15 @@ name = "target-lexicon"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
+
+[[package]]
+name = "tinymvt"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b12e1286b8d17910eb7c51f0636fca1e7d7a4a51cdd2b221dcdd94007f01ee38"
+dependencies = [
+ "foldhash",
+]
 
 [[package]]
 name = "tinyvec"

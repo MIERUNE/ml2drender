@@ -1,4 +1,4 @@
-//! Protobuf wire reader shared by vector tiles and glyph ranges.
+//! Protobuf wire reader for glyph ranges.
 
 pub(crate) struct Reader<'a> {
     pub buf: &'a [u8],
@@ -57,10 +57,6 @@ impl<'a> Reader<'a> {
             _ => return None,
         }
         Some(())
-    }
-
-    pub fn fixed<const N: usize>(&mut self) -> Option<[u8; N]> {
-        self.take(N)?.try_into().ok()
     }
 }
 

@@ -12,6 +12,8 @@ indexmap = "2"
 unicode-normalization = "0.1"
 unicode-bidi = "0.3"
 earcut = "0.4.12"
+flatgeom = { version = "0.2.0", default-features = false }
+tinymvt = "0.5.0"
 miniz_oxide = "0.8"
 png = "0.18"
 zune-jpeg = "0.4"

@@ -383,7 +383,7 @@ impl ClusterIndex {
                 id: id.map(Into::into),
                 ty: GeomType::Point,
                 properties: crate::expression::Properties::Object(props),
-                geometry: vec![vec![g]],
+                geometry: crate::mvt::Geometry::Point(g),
             });
         }
     }

@@ -156,7 +156,7 @@ mod tests {
     use serde_json::json;
 
     fn feature(properties: Properties) -> Feature {
-        Feature { properties, id: None, ty: GeomType::Point, geometry: Vec::new() }
+        Feature { properties, id: None, ty: GeomType::Point, geometry: crate::mvt::Geometry::from_paths(Vec::new()) }
     }
 
     fn input_group() -> Group {
