@@ -24,6 +24,7 @@ pub struct K {
     sign: v128,
     lanes: v128,
     channel: [v128; 4],
+    one_i: v128,
 }
 
 impl K {
@@ -34,7 +35,8 @@ impl K {
             u8x16(k, 255, 255, 255, k + 4, 255, 255, 255, k + 8, 255, 255, 255, k + 12, 255, 255, 255)
         });
         let lanes = u32x4(0, 1, 2, std::hint::black_box(3));
-        K { zero: f(0.0), one: f(1.0), f255: f(255.0), half: f(0.5), sign: f(-0.0), lanes, channel }
+        let one_i = i32x4_splat(std::hint::black_box(1));
+        K { zero: f(0.0), one: f(1.0), f255: f(255.0), half: f(0.5), sign: f(-0.0), lanes, channel, one_i }
     }
 }
 
@@ -306,6 +308,58 @@ impl Line {
 #[inline]
 pub fn lanes(v: v128) -> [f32; 4] {
     [f32x4_extract_lane::<0>(v), f32x4_extract_lane::<1>(v), f32x4_extract_lane::<2>(v), f32x4_extract_lane::<3>(v)]
+}
+
+/// `Texture::sample` at one level (texels, width, height, filter: `Texture::level`) of four points
+/// (lanes), channels as vectors: per lane the operations of the scalar path in its order.
+#[inline]
+pub fn sample(level: (&crate::image::Level, crate::image::Filter), u: v128, v: v128, k: &K) -> [v128; 4] {
+    let (l, filter) = level;
+    let (px, w, h) = (&l.px, l.w, l.h);
+    let (wf, hf) = (f32x4_splat(w as f32), f32x4_splat(h as f32));
+    let (tx, ty) = (f32x4_mul(u, wf), f32x4_mul(v, hf));
+    // floor(t) as i64, clamped: clamping the float to [-1, size] first keeps both the texel and
+    // its +1 neighbor where the i64 clamp puts them (NaN converts to 0 either way).
+    let int = |t: v128, size: v128| i32x4_trunc_sat_f32x4(f32x4_pmin(f32x4_pmax(t, f32x4_splat(-1.0)), size));
+    let (wmax, hmax) = (i32x4_splat(w as i32 - 1), i32x4_splat(h as i32 - 1));
+    let cl = |i: v128, max: v128| i32x4_max(i32x4_min(i, max), k.zero);
+    // One texel per lane.
+    let gather = |xi: v128, yi: v128| {
+        let idx = i32x4_add(i32x4_mul(cl(yi, hmax), i32x4_splat(w as i32)), cl(xi, wmax));
+        let at = |i: u32| u32::from_ne_bytes(px[i as usize]);
+        u32x4(
+            at(u32x4_extract_lane::<0>(idx)),
+            at(u32x4_extract_lane::<1>(idx)),
+            at(u32x4_extract_lane::<2>(idx)),
+            at(u32x4_extract_lane::<3>(idx)),
+        )
+    };
+    // `c as f32 / 255.0` per channel.
+    let channels = |g: v128| -> [v128; 4] {
+        std::array::from_fn(|c| f32x4_div(f32x4_convert_u32x4(u8x16_swizzle(g, k.channel[c])), k.f255))
+    };
+    match filter {
+        crate::image::Filter::Nearest => channels(gather(int(f32x4_floor(tx), wf), int(f32x4_floor(ty), hf))),
+        crate::image::Filter::Linear => {
+            let (x, y) = (f32x4_sub(tx, k.half), f32x4_sub(ty, k.half));
+            let (x0, y0) = (f32x4_floor(x), f32x4_floor(y));
+            let (fx, fy) = (f32x4_sub(x, x0), f32x4_sub(y, y0));
+            let (xi, yi) = (int(x0, wf), int(y0, hf));
+            let (xj, yj) = (i32x4_add(xi, k.one_i), i32x4_add(yi, k.one_i));
+            let (t00, t10, t01, t11) = (
+                channels(gather(xi, yi)),
+                channels(gather(xj, yi)),
+                channels(gather(xi, yj)),
+                channels(gather(xj, yj)),
+            );
+            let (gx, gy) = (f32x4_sub(k.one, fx), f32x4_sub(k.one, fy));
+            std::array::from_fn(|c| {
+                let top = f32x4_add(f32x4_mul(t00[c], gx), f32x4_mul(t10[c], fx));
+                let bottom = f32x4_add(f32x4_mul(t01[c], gx), f32x4_mul(t11[c], fx));
+                f32x4_add(f32x4_mul(top, gy), f32x4_mul(bottom, fy))
+            })
+        }
+    }
 }
 
 /// A constant color, drawn wherever the triangle covers.

@@ -121,10 +121,10 @@ fn decode_png(bytes: &[u8]) -> Option<Image> {
 }
 
 /// One mip level: premultiplied RGBA8.
-struct Level {
-    w: usize,
-    h: usize,
-    px: Vec<[u8; 4]>,
+pub(crate) struct Level {
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) px: Vec<[u8; 4]>,
 }
 
 pub struct Texture {
@@ -172,17 +172,22 @@ impl Texture {
         (self.levels[0].w, self.levels[0].h)
     }
 
-    /// Sample at normalized `(u, v)`. `lambda` is log2 of texels per pixel: `> 0` minifies with
-    /// `min` (and picks the nearest mip level, `*_MIPMAP_NEAREST`), otherwise `mag` applies.
-    #[inline(always)]
-    pub fn sample(&self, u: f32, v: f32, mag: Filter, min: Filter, lambda: f32) -> [f32; 4] {
+    /// Share the mip and minification thresholds between the scalar and four-pixel samplers.
+    #[inline]
+    pub(crate) fn level(&self, mag: Filter, min: Filter, lambda: f32) -> (&Level, Filter) {
         let level = if lambda <= 0.5 || self.levels.len() == 1 {
             0
         } else {
             ((lambda + 0.5).ceil() as usize - 1).min(self.levels.len() - 1)
         };
-        let filter = if lambda > 0.0 { min } else { mag };
-        let l = &self.levels[level];
+        (&self.levels[level], if lambda > 0.0 { min } else { mag })
+    }
+
+    /// Sample at normalized `(u, v)`. `lambda` is log2 of texels per pixel: `> 0` minifies with
+    /// `min` (and picks the nearest mip level, `*_MIPMAP_NEAREST`), otherwise `mag` applies.
+    #[inline(always)]
+    pub fn sample(&self, u: f32, v: f32, mag: Filter, min: Filter, lambda: f32) -> [f32; 4] {
+        let (l, filter) = self.level(mag, min, lambda);
         #[inline(always)]
         fn texel(l: &Level, x: i64, y: i64) -> [f32; 4] {
             let p = l.px[(y.clamp(0, l.h as i64 - 1) as usize) * l.w + x.clamp(0, l.w as i64 - 1) as usize];

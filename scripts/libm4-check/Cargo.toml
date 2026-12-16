@@ -1,0 +1,17 @@
+# Checks crates/core/src/render/libm4.rs against std's f32 functions inside WASM, where std
+# compiles in compiler_builtins' libm (scripts/check-libm4.ts builds and runs it).
+[package]
+name = "libm4-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "lib.rs"
+
+# Not part of the repository's workspace.
+[workspace]
+
+[profile.release]
+panic = "abort"

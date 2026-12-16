@@ -306,14 +306,9 @@ impl HillshadeParams {
     }
 }
 
-/// Draw a tile quad, pixel-aligned like rasters; `shade` gets the tile fraction (`a_pos / 8192`).
-fn draw_quad(
-    target: &mut Target,
-    ctx: &Ctx,
-    tile: &RenderTile,
-    mask: Option<&Mask>,
-    shade: &mut impl FnMut(&[f32; 2]) -> Option<Rgba>,
-) {
+/// A tile quad's two triangles, pixel-aligned like rasters: screen corners and the tile
+/// fraction (`a_pos / 8192`) as varyings.
+fn quad_triangles(ctx: &Ctx, tile: &RenderTile) -> [([[f64; 2]; 3], [[f32; 2]; 3]); 2] {
     let to_world = ctx.tile_to_world(tile);
     let off = ctx.transform.aligned_offset();
     let screen = |p: [f64; 2]| {
@@ -323,8 +318,19 @@ fn draw_quad(
     let corners = [[0.0, 0.0], [EXTENT, 0.0], [0.0, EXTENT], [EXTENT, EXTENT]];
     let pts = corners.map(screen);
     let uv = corners.map(|c| [(c[0] / EXTENT) as f32, (c[1] / EXTENT) as f32]);
-    for tri in [[1, 0, 2], [1, 2, 3]] {
-        raster::triangle(target, mask, tri.map(|i| pts[i]), tri.map(|i| uv[i]), shade);
+    [[1, 0, 2], [1, 2, 3]].map(|tri| (tri.map(|i| pts[i]), tri.map(|i| uv[i])))
+}
+
+/// Draw a tile quad; `shade` gets the tile fraction.
+fn draw_quad(
+    target: &mut Target,
+    ctx: &Ctx,
+    tile: &RenderTile,
+    mask: Option<&Mask>,
+    shade: &mut impl FnMut(&[f32; 2]) -> Option<Rgba>,
+) {
+    for (p, v) in quad_triangles(ctx, tile) {
+        raster::triangle(target, mask, p, v, shade);
     }
 }
 
@@ -347,13 +353,158 @@ pub fn draw_hillshade_tile(
     // Raster sources are not reparsed when overzoomed: their tiles keep `overscaledZ` = the
     // canonical zoom.
     let zoom = tile.canonical.z as f64;
-    draw_quad(target, ctx, tile, mask, &mut |v: &[f32; 2]| {
+    let mut shade = |v: &[f32; 2]| {
         let tp = [(v[0] * (sw - 2.0) + 1.0) / sw, (v[1] * (sh - 2.0) + 1.0) / sh];
         let px = dem.slopes(zoom).sample(tp[0], tp[1], params.filter, params.filter, 0.0);
         let scale_factor = ((lat0 - lat1) * (1.0 - v[1]) + lat1).to_radians().cos();
         let deriv = [(px[0] - 128.0 / 255.0) * 8.0 / scale_factor, (px[1] - 128.0 / 255.0) * 8.0 / scale_factor];
         Some(params.shade(deriv))
-    });
+    };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if params.method == 0 {
+        let s4 = simd::Standard::new(params, lat0, lat1, sw, sh);
+        let mut shade4 = |v: &[core::arch::wasm32::v128; 2], k: &super::x4::K| s4.shade(dem.slopes(zoom), v, k);
+        for (p, v) in quad_triangles(ctx, tile) {
+            super::x4::triangle(target, mask, p, v, &mut shade, &mut shade4);
+        }
+        return;
+    }
+    draw_quad(target, ctx, tile, mask, &mut shade);
+}
+
+/// The standard hillshade for four pixels of a row at once (WASM SIMD): the slope sampling,
+/// `scale_factor` and `HillshadeParams::shade` with the same operations in the same order per
+/// lane, and musl's trigonometry lane by lane (`libm4`), so the image is bit for bit the scalar one.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd {
+    use super::super::libm4::L4;
+    use super::super::x4;
+    use super::*;
+    use core::arch::wasm32::*;
+
+    fn f(x: f32) -> v128 {
+        f32x4_splat(core::hint::black_box(x))
+    }
+
+    /// `HillshadeParams` of the standard method, and the tile's latitudes and slope texture
+    /// size, as vectors.
+    pub struct Standard {
+        l: L4,
+        filter: Filter,
+        sw2: v128,
+        sw: v128,
+        sh2: v128,
+        sh: v128,
+        one: v128,
+        half: v128,
+        two: v128,
+        zero: v128,
+        dlat: v128,
+        lat1: v128,
+        rad: v128,
+        mid: v128,
+        eight: v128,
+        q: v128,
+        azimuth: v128,
+        pi: v128,
+        half_pi: v128,
+        k: v128,
+        /// `((base^slope - 1) / base_max) * max` unless the exaggeration is 0.5.
+        pow: Option<(f32, f32, f32)>,
+        accent: [v128; 4],
+        shadow: [v128; 4],
+        diff: [v128; 4],
+        /// The last group's v[1] and scale factor.
+        cache: core::cell::Cell<Option<(v128, v128)>>,
+    }
+
+    impl Standard {
+        pub fn new(p: &HillshadeParams, lat0: f32, lat1: f32, sw: f32, sh: f32) -> Standard {
+            let intensity = p.exaggeration;
+            let max = 0.5 * PI;
+            let (sh0, hi0) = (p.shadows[0], p.highlights[0]);
+            Standard {
+                l: L4::new(),
+                filter: p.filter,
+                sw2: f(sw - 2.0),
+                sw: f(sw),
+                sh2: f(sh - 2.0),
+                sh: f(sh),
+                one: f(1.0),
+                half: f(0.5),
+                two: f(2.0),
+                zero: f(0.0),
+                dlat: f(lat0 - lat1),
+                lat1: f(lat1),
+                rad: f(PI / 180.0),
+                mid: f(128.0 / 255.0),
+                eight: f(8.0),
+                q: f(0.625),
+                azimuth: f(p.azimuth),
+                pi: f(PI),
+                half_pi: f(PI / 2.0),
+                k: f((intensity * 2.0).clamp(0.0, 1.0)),
+                pow: (intensity != 0.5).then_some((p.base, p.base_max, max)),
+                accent: p.accent.map(f),
+                shadow: sh0.map(f),
+                diff: std::array::from_fn(|k| f(hi0[k] - sh0[k])),
+                cache: core::cell::Cell::new(None),
+            }
+        }
+
+        /// The slopes `tex` at tile fractions `v`, shaded.
+        pub fn shade(&self, tex: &Texture, v: &[v128; 2], k: &x4::K) -> x4::Shaded {
+            let tp0 = f32x4_div(f32x4_add(f32x4_mul(v[0], self.sw2), self.one), self.sw);
+            let tp1 = f32x4_div(f32x4_add(f32x4_mul(v[1], self.sh2), self.one), self.sh);
+            let px = x4::sample(tex.level(self.filter, self.filter, 0.0), tp0, tp1, k);
+            // The scale factor depends on v[1] only (constant along rows of an unrotated tile).
+            let scale_factor = if let Some((cv, cs)) = self.cache.get()
+                && u32x4_all_true(i32x4_eq(cv, v[1]))
+            {
+                cs
+            } else {
+                let lat = f32x4_add(f32x4_mul(self.dlat, f32x4_sub(self.one, v[1])), self.lat1);
+                let s = self.l.sin_cos(f32x4_mul(lat, self.rad)).1;
+                self.cache.set(Some((v[1], s)));
+                s
+            };
+            let d = [px[0], px[1]].map(|p| f32x4_div(f32x4_mul(f32x4_sub(p, self.mid), self.eight), scale_factor));
+            // `shade`, standard method.
+            let len = f32x4_sqrt(f32x4_add(f32x4_mul(d[0], d[0]), f32x4_mul(d[1], d[1])));
+            let slope = self.l.atan(f32x4_mul(self.q, len));
+            let scaled = match self.pow {
+                None => slope,
+                Some((base, base_max, max)) => {
+                    let s = [
+                        f32x4_extract_lane::<0>(slope),
+                        f32x4_extract_lane::<1>(slope),
+                        f32x4_extract_lane::<2>(slope),
+                        f32x4_extract_lane::<3>(slope),
+                    ]
+                    .map(|s| base.powf(s));
+                    let p = f32x4(s[0], s[1], s[2], s[3]);
+                    f32x4_mul(f32x4_div(f32x4_sub(p, self.one), f32x4_splat(base_max)), f32x4_splat(max))
+                }
+            };
+            let (sin, cos) = self.l.sin_cos(scaled);
+            let aspect = v128_bitselect(
+                self.l.atan2(d[1], f32x4_neg(d[0])),
+                v128_bitselect(self.half_pi, f32x4_neg(self.half_pi), f32x4_gt(d[1], self.zero)),
+                f32x4_ne(d[0], self.zero),
+            );
+            // GLSL `mod(x, 2)`.
+            let x = f32x4_add(f32x4_div(f32x4_add(aspect, self.azimuth), self.pi), self.half);
+            let m = f32x4_sub(x, f32x4_mul(self.two, f32x4_floor(f32x4_div(x, self.two))));
+            let shade = f32x4_abs(f32x4_sub(m, self.one));
+            let ka = f32x4_mul(f32x4_sub(self.one, cos), self.k);
+            let ks = f32x4_mul(sin, self.k);
+            let sc: [v128; 4] =
+                std::array::from_fn(|c| f32x4_mul(f32x4_add(self.shadow[c], f32x4_mul(self.diff[c], shade)), ks));
+            let inv = f32x4_sub(self.one, sc[3]);
+            let c = std::array::from_fn(|c| f32x4_add(f32x4_mul(f32x4_mul(self.accent[c], ka), inv), sc[c]));
+            x4::Shaded { draw: u32x4_splat(u32::MAX), c, uniform: None }
+        }
+    }
 }
 
 /// `color-relief-color` as a ramp: elevation stops and their colors (`_createColorRamp`), only

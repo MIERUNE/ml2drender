@@ -1,6 +1,8 @@
 //! Raster layers (raster tiles and image sources): MapLibre's `raster` shaders.
 
-use super::raster::{self, Mask, Target};
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+use super::raster;
+use super::raster::{Mask, Target};
 use super::{Ctx, EXTENT, num};
 use crate::image::{Filter, Texture};
 use crate::style::Layer;
@@ -111,6 +113,8 @@ pub fn draw_quad(target: &mut Target, ctx: &Ctx, q: &Quad, tex: &Texture, params
     let verts: Vec<(P, [f32; 3])> =
         (0..=g).flat_map(|y| (0..=g).map(move |x| [x as f64 / g as f64, y as f64 / g as f64])).map(vertex).collect();
     let (tw, th) = tex.size();
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let shade4 = simd::Shade::new(params);
     for y in 0..g {
         for x in 0..g {
             let v0 = y * (g + 1) + x;
@@ -119,11 +123,82 @@ pub fn draw_quad(target: &mut Target, ctx: &Ctx, q: &Quad, tex: &Texture, params
                 let p = tri.map(|i| verts[i].0);
                 let v = tri.map(|i| verts[i].1);
                 let lambda = mip_lambda(p, v, tw as f64, th as f64);
-                raster::triangle(target, mask, p, v, &mut |t: &[f32; 3]| {
+                let mut shade = |t: &[f32; 3]| {
                     let texel = tex.sample(t[0] / t[2], t[1] / t[2], params.mag, Filter::Linear, lambda);
                     Some(params.shade(texel))
-                });
+                };
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                {
+                    let level = tex.level(params.mag, Filter::Linear, lambda);
+                    super::x4::triangle(target, mask, p, v, &mut shade, &mut |t, k| shade4.shade(level, t, k));
+                }
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                raster::triangle(target, mask, p, v, &mut shade);
             }
+        }
+    }
+}
+
+/// The raster fragment shader for four pixels of a row at once (WASM SIMD): the perspective
+/// division, `Texture::sample` and `RasterParams::shade` with the same operations in the same
+/// order per lane, so the image is bit for bit the scalar one.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd {
+    use super::super::x4;
+    use super::RasterParams;
+    use crate::image::{Filter, Level};
+    use core::arch::wasm32::*;
+
+    /// `RasterParams` as vectors.
+    pub struct Shade {
+        zero: v128,
+        half: v128,
+        three: v128,
+        opacity: v128,
+        spin: [v128; 3],
+        saturation: v128,
+        contrast: v128,
+        low: v128,
+        /// `brightness_high - brightness_low`.
+        range: v128,
+    }
+
+    impl Shade {
+        pub fn new(p: &RasterParams) -> Shade {
+            let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+            Shade {
+                zero: f(0.0),
+                half: f(0.5),
+                three: f(3.0),
+                opacity: f(p.opacity),
+                spin: p.spin.map(f),
+                saturation: f(p.saturation),
+                contrast: f(p.contrast),
+                low: f(p.brightness_low),
+                range: f(p.brightness_high - p.brightness_low),
+            }
+        }
+
+        /// The texture `level` (`Texture::level`) sampled at varyings `t` and shaded.
+        #[inline]
+        pub fn shade(&self, level: (&Level, Filter), t: &[v128; 3], k: &x4::K) -> x4::Shaded {
+            let texel = x4::sample(level, f32x4_div(t[0], t[2]), f32x4_div(t[1], t[2]), k);
+            let a = texel[3];
+            let lit = f32x4_gt(a, self.zero);
+            let c: [v128; 3] = std::array::from_fn(|i| v128_bitselect(f32x4_div(texel[i], a), texel[i], lit));
+            let alpha = f32x4_mul(a, self.opacity);
+            let w = self.spin;
+            let dot = |x: v128, y: v128, z: v128| {
+                f32x4_add(f32x4_add(f32x4_mul(c[0], x), f32x4_mul(c[1], y)), f32x4_mul(c[2], z))
+            };
+            let rgb = [dot(w[0], w[1], w[2]), dot(w[2], w[0], w[1]), dot(w[1], w[2], w[0])];
+            let average = f32x4_div(f32x4_add(f32x4_add(c[0], c[1]), c[2]), self.three);
+            let rgb = rgb.map(|v| {
+                let v = f32x4_add(v, f32x4_mul(f32x4_sub(average, v), self.saturation));
+                let v = f32x4_add(f32x4_mul(f32x4_sub(v, self.half), self.contrast), self.half);
+                f32x4_mul(f32x4_add(self.low, f32x4_mul(self.range, v)), alpha)
+            });
+            x4::Shaded { draw: u32x4_splat(u32::MAX), c: [rgb[0], rgb[1], rgb[2], alpha], uniform: None }
         }
     }
 }
