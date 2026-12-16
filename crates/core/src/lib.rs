@@ -149,6 +149,8 @@ struct Source {
     /// The latest `Renderer::clock` each data tile (GeoJSON: canonical tile) was needed or
     /// provided at.
     last_used: std::cell::RefCell<HashMap<TileId, u64>>,
+    /// A hot parent can supply many distinct overzoom children. Age those slices separately.
+    slice_last_used: std::cell::RefCell<HashMap<(TileId, TileId), u64>>,
     /// Whether tiles keep every source layer, not only the style's (once exported).
     all_layers: bool,
     /// Highest exclusive style zoom of any drawable consumer, by MVT layer.
@@ -156,7 +158,7 @@ struct Source {
 }
 
 /// Records that `id` is needed at `clock`: the latest clock wins, whatever the call order.
-fn stamp(last_used: &mut HashMap<TileId, u64>, id: TileId, clock: u64) {
+fn stamp<K: Eq + std::hash::Hash>(last_used: &mut HashMap<K, u64>, id: K, clock: u64) {
     let t = last_used.entry(id).or_insert(clock);
     *t = (*t).max(clock);
 }
@@ -165,6 +167,18 @@ const ZOOM_LEVELS_TO_OVERSCALE: u8 = 4;
 // ponytail: a tile count, not bytes. Dense low-zoom tiles cost far more; bound by size if
 // memory becomes the constraint.
 const MAX_CACHED_TILES: usize = 8;
+
+fn evict_old<K: Copy + Ord + std::hash::Hash>(last_used: &mut HashMap<K, u64>, keep_since: u64) -> hash::HashSet<K> {
+    if last_used.len() <= MAX_CACHED_TILES {
+        return Default::default();
+    }
+    let excess = last_used.len() - MAX_CACHED_TILES;
+    let mut old: Vec<_> = last_used.iter().filter(|&(_, &t)| t < keep_since).map(|(&id, &t)| (t, id)).collect();
+    old.sort_unstable();
+    let evicted: hash::HashSet<_> = old.into_iter().take(excess).map(|(_, id)| id).collect();
+    last_used.retain(|id, _| !evicted.contains(id));
+    evicted
+}
 
 /// Lossless PNG of row-major RGBA8 pixels, e.g. the output of [`Renderer::render`].
 pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
@@ -517,6 +531,7 @@ impl Renderer {
                         vector_layers: Default::default(),
                         buckets: Default::default(),
                         last_used: Default::default(),
+                        slice_last_used: Default::default(),
                         all_layers: false,
                     },
                 )
@@ -822,16 +837,21 @@ impl Renderer {
     /// everything built from them. Tiles needed at `keep_since` or later stay.
     fn evict(&mut self, keep_since: u64) {
         for src in self.sources.values_mut() {
-            let last_used = src.last_used.get_mut();
-            let Some(excess) = last_used.len().checked_sub(MAX_CACHED_TILES).filter(|&n| n > 0) else { continue };
-            let mut old: Vec<(u64, TileId)> =
-                last_used.iter().filter(|&(_, &t)| t < keep_since).map(|(&id, &t)| (t, id)).collect();
-            old.sort_unstable();
-            let evicted: hash::HashSet<TileId> = old.into_iter().take(excess).map(|(_, id)| id).collect();
-            last_used.retain(|id, _| !evicted.contains(id));
-            src.tiles.retain(|id, _| !evicted.contains(id));
-            src.vector_layers.get_mut().retain(|(data, _, _), _| !evicted.contains(data));
-            src.buckets.get_mut().retain(|(data, _, _), _| !evicted.contains(data));
+            let evicted = evict_old(src.last_used.get_mut(), keep_since);
+            let slices = src.slice_last_used.get_mut();
+            if !evicted.is_empty() {
+                src.tiles.retain(|id, _| !evicted.contains(id));
+                slices.retain(|(data, _), _| !evicted.contains(data));
+            }
+            // Amortize the scan of layer and bucket maps over a batch of new children.
+            let expired =
+                if slices.len() >= 2 * MAX_CACHED_TILES { evict_old(slices, keep_since) } else { Default::default() };
+            if evicted.is_empty() && expired.is_empty() {
+                continue;
+            }
+            let keep = |data, tile| !evicted.contains(&data) && !expired.contains(&(data, tile));
+            src.vector_layers.get_mut().retain(|&(data, tile, _), _| keep(data, tile));
+            src.buckets.get_mut().retain(|&(data, tile, _), _| keep(data, tile));
         }
     }
 
@@ -977,6 +997,9 @@ impl Renderer {
                     Some(Some(_)) => {
                         stamp(&mut last_used, id, self.clock);
                         let canonical = if id == Self::data_tile(tj, t.canonical) { t.canonical } else { id };
+                        if canonical != id {
+                            stamp(&mut src.slice_last_used.borrow_mut(), (id, canonical), self.clock);
+                        }
                         let overscaled_z = if canonical == t.canonical { t.overscaled_z } else { canonical.z };
                         draw.insert((RenderTile { overscaled_z, wrap: t.wrap, canonical }, id));
                         break;
@@ -1887,6 +1910,46 @@ mod tests {
             .1
             .unwrap();
         assert_eq!(unsliced[0].features[0].geometry, vec![vec![[3072, 3072]]]);
+    }
+
+    #[test]
+    fn overzoom_evicts_children_without_refetching_their_parent() {
+        let style = r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["/s/{z}/{x}/{y}"],"maxzoom":0}},"layers":[{"type":"line","id":"l","source":"s","source-layer":"lines","paint":{"line-width":32}}]}"#;
+        let bytes = mvt::encode(&[mvt::Layer {
+            name: "lines".into(),
+            extent: 4096,
+            features: vec![mvt::Feature {
+                id: None,
+                ty: mvt::GeomType::LineString,
+                properties: Default::default(),
+                geometry: vec![vec![[128, 512], [896, 512]]],
+            }],
+        }]);
+        let view = |i: u32| View { pixel_ratio: 0.125, ..View::tile(2, i % 4, i / 4, 512) };
+        let mut renderer = Renderer::new(style, view(0)).unwrap();
+        for need in renderer.needs() {
+            renderer.provide(&need.url, Some(&bytes));
+        }
+        renderer.set_ticket(1);
+        let first = renderer.render().unwrap();
+        assert!(first.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        for i in 1..16 {
+            renderer.set_view(view(i));
+            renderer.set_ticket(u64::from(i) + 1);
+            renderer.render_retaining(1).unwrap();
+        }
+        // Keep slices needed by overlapping renders until the oldest ticket advances.
+        let src = &renderer.sources["s"];
+        assert!(src.slice_last_used.borrow().len() > MAX_CACHED_TILES);
+        renderer.render().unwrap();
+        let src = &renderer.sources["s"];
+        assert_eq!(src.tiles.len(), 1);
+        assert!(src.vector_layers.borrow().len() <= MAX_CACHED_TILES);
+        assert!(src.buckets.borrow().len() <= MAX_CACHED_TILES);
+        assert!(!src.slice_last_used.borrow().keys().any(|(_, tile)| *tile == TileId { z: 2, x: 0, y: 0 }));
+        renderer.set_view(view(0));
+        assert!(renderer.needs().is_empty());
+        assert_eq!(renderer.render().unwrap(), first);
     }
 
     #[test]

@@ -235,6 +235,11 @@ impl Projection {
         })
     }
 
+    /// Width in degrees of the latitude bands whose polynomial fits may disagree at their joins.
+    pub(crate) fn latitude_band_width(&self) -> Option<f64> {
+        matches!(self.method, Method::Robin(_)).then_some(5.0)
+    }
+
     /// The center of the longitudes the projection maps (its antimeridian is 180° away), or
     /// `None` for longlat, which maps any longitude.
     pub fn central_meridian(&self) -> Option<f64> {
@@ -399,7 +404,14 @@ impl Ellipsoid {
     }
 }
 
+/// PROJ's bound on a transverse Mercator's η.
+const TMERC_ETA_MAX: f64 = 2.623395162778;
+
 /// Ellipsoidal transverse Mercator: Krüger's series to n⁶ (Karney 2011, as PROJ's default tmerc).
+/// Its domain is PROJ's, |η| ≤ 2.623395162778 (where the series still converge), within 90° of the
+/// central meridian: a rectangle between the poles' y. Past 90° the formulas go on beyond the poles,
+/// but there the antimeridian is a slit and the far equator a seam, neither an edge that clipped
+/// polygons can be joined along.
 #[derive(Debug)]
 pub struct Tmerc {
     el: Ellipsoid,
@@ -441,17 +453,29 @@ impl Tmerc {
     fn xi_eta(&self, phi: f64, lam: f64) -> [f64; 2] {
         let taup = self.el.taup(phi.clamp(-FRAC_PI_2 + 1e-11, FRAC_PI_2 - 1e-11).tan());
         let (xi1, eta1) = (taup.atan2(lam.cos()), (lam.sin() / hypot(taup, lam.cos())).asinh());
+        // The series move η by less than 0.1 inside the domain, but diverge farther out (toward the
+        // equator 90° from the central meridian, where η goes to infinity), into points on the map.
+        if eta1.abs() > TMERC_ETA_MAX + 0.5 {
+            return [f64::NAN; 2];
+        }
         let [dxi, deta] = sin_series(&self.alpha, xi1, eta1);
         [xi1 + dxi, eta1 + deta]
     }
 
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
         let [xi, eta] = self.xi_eta(phi, lam);
+        if lam.abs() > FRAC_PI_2 || eta.abs() > TMERC_ETA_MAX {
+            return [f64::NAN; 2];
+        }
         [self.k0a * eta, self.k0a * (xi - self.xi0)]
     }
 
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let (xi, eta) = (y / self.k0a + self.xi0, x / self.k0a);
+        // 90° from the central meridian is ξ = ±π/2 before and after the series.
+        if xi.abs() > FRAC_PI_2 || eta.abs() > TMERC_ETA_MAX {
+            return [f64::NAN; 2];
+        }
         let [dxi, deta] = sin_series(&self.beta, xi, eta);
         let (xi1, eta1) = (xi - dxi, eta - deta);
         let taup = xi1.sin() / hypot(eta1.sinh(), xi1.cos());

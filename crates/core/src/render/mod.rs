@@ -31,6 +31,9 @@ pub const EXTENT: f64 = 8192.0;
 /// Longest segment (tile units) of lines and polygon rings drawn into a projected output, where
 /// projected segments curve.
 const PROJECTED_SEGMENT: f64 = EXTENT / 32.0;
+/// Margin around a tile (tile units) and cells a side of the grid `Ctx::smooth_tile` checks.
+const SMOOTH_BUFFER: f64 = EXTENT / 4.0;
+const SMOOTH_GRID: usize = 24;
 
 /// Most a projected segment's midpoint may stray from its projected chord's, in output pixels.
 pub const BEND_PX: f64 = 0.25;
@@ -244,6 +247,8 @@ pub struct Ctx<'a> {
     rotations: RefCell<HashMap<RenderTile, Rc<RotationGrid>>>,
     /// Source feature indices in input order, by (filter group, tile) and literal.
     filter_matches: RefCell<HashMap<(usize, RenderTile), Vec<Vec<usize>>>>,
+    /// `smooth_tile` by tile.
+    smooth_tiles: RefCell<HashMap<RenderTile, bool>>,
 }
 
 /// Camera-independent bucket data of one tile, by layout group. It lives as long as the tile's
@@ -365,14 +370,20 @@ impl FillBucket {
                     // Subdivision appends vertices after the rings. Keep indices local.
                     indices = subdivide(&mut points, start, &indices, PROJECTED_SEGMENT);
                     let local = &points[start..];
-                    let crs: Vec<_> = local.iter().map(|&p| project(p)).collect();
-                    edge = crs.iter().any(|p| !p[0].is_finite())
-                        || indices.as_chunks::<3>().0.iter().any(|t| {
-                            (0..3).any(|i| {
-                                let (a, b) = (t[i], t[(i + 1) % 3]);
-                                bent(project, local[a], local[b], crs[a], crs[b], 0.0)
-                            })
-                        });
+                    // Only skip checks inside the area sampled by `Ctx::smooth_tile`.
+                    let near = |p: &[f64; 2]| p.iter().all(|v| (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(v));
+                    if local.iter().all(near) && ctx.smooth_tile(&tf.tile) {
+                        edge = bent_short_edge(local, &indices, project);
+                    } else {
+                        let crs: Vec<_> = local.iter().map(|&p| project(p)).collect();
+                        edge = crs.iter().any(|p| !p[0].is_finite())
+                            || indices.as_chunks::<3>().0.iter().any(|t| {
+                                (0..3).any(|i| {
+                                    let (a, b) = (t[i], t[(i + 1) % 3]);
+                                    bent(project, local[a], local[b], crs[a], crs[b], 0.0)
+                                })
+                            });
+                    }
                 }
                 let tri_start = triangles.len();
                 triangles.extend_from_slice(&indices);
@@ -413,7 +424,50 @@ impl<'a> Ctx<'a> {
             dems: RefCell::new(HashMap::default()),
             rotations: RefCell::default(),
             filter_matches: RefCell::default(),
+            smooth_tiles: RefCell::default(),
         }
+    }
+
+    fn smooth_tile(&self, tile: &RenderTile) -> bool {
+        *self
+            .smooth_tiles
+            .borrow_mut()
+            .entry(*tile)
+            .or_insert_with(|| self.transform.warp().is_some_and(|warp| Self::grid_is_smooth(warp, tile)))
+    }
+
+    /// Estimate smoothness across the buffered tile. Sample chords twice as long as
+    /// PROJECTED_SEGMENT and allow 1/16 relative midpoint deviation (1/4 in bent).
+    /// Known projection joins and failed samples keep the per-polygon checks.
+    fn grid_is_smooth(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> bool {
+        let project = Self::tile_projector(warp, tile);
+        // The grid can miss a jump at a latitude band boundary, even for very short edges.
+        let id = tile.canonical;
+        let ntiles = (1u64 << id.z) as f64;
+        let pad = SMOOTH_BUFFER / EXTENT;
+        let y = id.y as f64;
+        if warp.crosses_latitude_join((y - pad) / ntiles, (y + 1.0 + pad) / ntiles) {
+            return false;
+        }
+        let n = SMOOTH_GRID;
+        let step = (EXTENT + 2.0 * SMOOTH_BUFFER) / n as f64;
+        let at = |i: usize, j: usize| [i as f64 * step - SMOOTH_BUFFER, j as f64 * step - SMOOTH_BUFFER];
+        let grid: Vec<[f64; 2]> =
+            (0..=n).flat_map(|j| (0..=n).map(move |i| (i, j))).map(|(i, j)| project(at(i, j))).collect();
+        if grid.iter().any(|p| !(p[0].is_finite() && p[1].is_finite())) {
+            return false;
+        }
+        let straight = |(i0, j0): (usize, usize), (i1, j1): (usize, usize)| {
+            let (a, b) = (grid[j0 * (n + 1) + i0], grid[j1 * (n + 1) + i1]);
+            let [x0, y0] = at(i0, j0);
+            let [x1, y1] = at(i1, j1);
+            let m = project([(x0 + x1) / 2.0, (y0 + y1) / 2.0]);
+            let d = [(a[0] + b[0]) / 2.0 - m[0], (a[1] + b[1]) / 2.0 - m[1]];
+            let len2 = (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2);
+            len2 > 0.0 && 256.0 * (d[0] * d[0] + d[1] * d[1]) <= len2
+        };
+        (0..=n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j)) && straight((j, i), (j, i + 1))))
+            && (0..n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j + 1))))
     }
 
     /// `Transform::local_frame`'s rotations over a tile (see `RotationGrid`), built once per render.
@@ -461,11 +515,15 @@ impl<'a> Ctx<'a> {
     /// meridian (on the map), whatever the camera (it is for buckets, which outlive it).
     pub fn tile_to_crs(&self, tile: &RenderTile) -> Option<(impl Fn([f64; 2]) -> [f64; 2] + use<'a>, f64)> {
         let warp = self.transform.warp()?;
+        let project = Self::tile_projector(warp, tile);
+        Some((project, warp.css_pixel(tile.overscaled_z as f64) * BEND_PX))
+    }
+
+    fn tile_projector(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> impl Fn([f64; 2]) -> [f64; 2] + use<'a> {
         let n = (1u64 << tile.canonical.z) as f64;
         let (x, y) = (tile.canonical.x as f64, tile.canonical.y as f64);
         let shift = warp.central_x().map_or(0.0, |c| (c - (x + 0.5) / n).round());
-        let project = move |p: [f64; 2]| warp.world_to_crs([(x + p[0] / EXTENT) / n + shift, (y + p[1] / EXTENT) / n]);
-        Some((project, warp.css_pixel(tile.overscaled_z as f64) * BEND_PX))
+        move |p: [f64; 2]| warp.world_to_crs([(x + p[0] / EXTENT) / n + shift, (y + p[1] / EXTENT) / n])
     }
 
     /// Tile units (EXTENT) → world CSS pixels.
@@ -1283,6 +1341,21 @@ fn edge_triangles(
     (points, triangles)
 }
 
+/// Subdivision can place distinct vertices a few ulps apart. At that scale projection
+/// roundoff can dominate the relative midpoint test, even on a smooth tile. Keep the
+/// original check when an edge is shorter than sqrt(epsilon) times the tile extent.
+fn bent_short_edge(points: &[[f64; 2]], indices: &[usize], project: impl Fn([f64; 2]) -> [f64; 2]) -> bool {
+    indices.as_chunks::<3>().0.iter().any(|&[a, b, c]| {
+        let check = |i: usize, j: usize| {
+            let (p, q) = (points[i], points[j]);
+            (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) < f64::EPSILON * EXTENT * EXTENT
+                && p != q
+                && bent(&project, p, q, project(p), project(q), 0.)
+        };
+        check(a, b) || check(b, c) || check(c, a)
+    })
+}
+
 /// Device pixels under which `bent` chords are not checked when drawing: they are most edges.
 pub const BENT_MIN: f64 = 32.0;
 
@@ -1361,6 +1434,46 @@ pub fn classify_ring_indices(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<V
 mod tests {
     use super::*;
     use crate::tile::TileId;
+
+    #[test]
+    fn projected_fill_grid_checks_boundaries_between_samples() {
+        use crate::projection::test_crs::{WGS84, projected};
+        use crate::reproject::{ProjectedView, Warp};
+
+        let tile = |z, x, y| RenderTile { canonical: TileId { z, x, y }, overscaled_z: z, wrap: 0 };
+        // The antipode (51 E, 34 N) falls between grid lines and midpoint samples in 5/20/12.
+        let aeqd = projected(
+            "Azimuthal Equidistant",
+            WGS84,
+            &[("Longitude of natural origin", -129.), ("Latitude of natural origin", -34.)],
+        );
+        // The eastern horizon crosses the interior of 5/23/16 near 81 E.
+        let geos = projected("Geostationary Satellite (Sweep Y)", WGS84, &[("Satellite Height", 35785863.)]);
+        let robin = projected("Robinson", WGS84, &[]);
+        for (crs, extent, boundary, interior) in [
+            (aeqd, 20_020_000., tile(5, 20, 12), tile(5, 4, 19)),
+            (geos, 5_600_000., tile(5, 23, 16), tile(5, 16, 16)),
+            // Robinson's 45° joins lie at y=5893.735 and its southern reflection.
+            (robin.clone(), 17_100_000., tile(14, 14552, 5893), tile(14, 14552, 5892)),
+            // The tile just north of the southern join includes it only in its buffer.
+            (robin, 17_100_000., tile(13, 7276, 5244), tile(13, 7276, 5243)),
+        ] {
+            let view = ProjectedView::fit(&crs, [-extent, -extent, extent, extent], 256, 1., 0);
+            let (warp, _) = Warp::new(&view).unwrap();
+            assert!(Ctx::grid_is_smooth(&warp, &interior), "{interior:?}");
+            assert!(!Ctx::grid_is_smooth(&warp, &boundary), "{boundary:?}");
+        }
+    }
+
+    #[test]
+    fn projected_fill_checks_nearly_coincident_subdivision_vertices() {
+        let points = [[1., 2.], [4., 8.], [1., 2.0_f64.next_up()], [4., 2.]];
+        let project = |p: [f64; 2]| [p[0], p[1] - 2.];
+        assert!(!bent_short_edge(&points, &[0, 1, 3], |_| panic!("unexpected projection")));
+        assert!(!bent_short_edge(&points, &[0, 3, 0], project));
+        // Only the closing edge of the second triangle is nearly collapsed.
+        assert!(bent_short_edge(&points, &[0, 1, 3, 0, 3, 2], project));
+    }
 
     #[test]
     fn subdivision_keeps_indices_relative_to_each_polygon() {
