@@ -182,6 +182,7 @@ type Case = {name: string; style: string; crs?: object} & (
   {view: View; then?: View[]; series?: never; tiles?: never} | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never}
 );
 const countOf = (c: Case) => tileCount || c.tiles || 0;
+const iconView: View = {center: berlin, zoom: 14, width: 1024, height: 1024};
 const cases: Case[] = tileCount ? [
   {name: 'bright z18, 32×32 XYZ', style: 'bright', series: grid(18)},
   {name: 'GeoJSON lines, 8 layers, 2×2 XYZ (reuse)', style: 'lines', series: grid(14)},
@@ -218,7 +219,9 @@ const cases: Case[] = tileCount ? [
   {name: 'raster', style: 'satellite', view: {center: terrain, zoom: 13.5, bearing: 17, width: 512, height: 512, pixelRatio: 2}},
   {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}},
   {name: 'GeoJSON 10k labels', style: 'labels', view: {center: berlin, zoom: 14, width: 512, height: 512}},
-  {name: 'GeoJSON 1024 icons', style: 'icons', view: {center: berlin, zoom: 14, width: 1024, height: 1024}},
+  {name: 'GeoJSON 1024 icons', style: 'icons', view: iconView},
+  // Measure redraws separately from the first render, which loads the sprite and source.
+  {name: 'GeoJSON 1024 icons (reuse)', style: 'icons', view: iconView, then: Array<View>(8).fill(iconView)},
   {name: 'bright z14, neighboring data tiles', style: 'bright', view: neighbors[0], then: neighbors.slice(1)},
   {name: 'GeoJSON lines, 8 layers, neighboring data tiles', style: 'lines', view: neighbors[0], then: neighbors.slice(1)},
   {name: 'GeoJSON lines, 32 layers, neighboring data tiles', style: 'lines32', view: neighbors[0], then: neighbors.slice(1)},
