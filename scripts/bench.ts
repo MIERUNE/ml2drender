@@ -8,34 +8,74 @@
 //   TypeScript checkouts need `pnpm install`. For WASM checkouts, <wasm> (relative to the current directory)
 //   defaults to <checkout>/target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm (`pnpm build:wasm` there).
 // Example, working tree vs main: git worktree add ../main main && (cd ../main && pnpm install) && pnpm bench main=../main head=.
+// Fresh resources per draw and a warm shared instance: --zero-ttl
+// Long runs, including initialization once per series: pnpm bench main=../main head=. --tiles 1024 --samples 3
+// Repeat selected cases and report paired differences: pnpm bench main=../main head=. --filter 'raster|hillshade' --paired
+// Compare pixel values on every tile of the first series: --tiles 1024 --paired --pixels
+// Additional check on a busy machine: --thread-cpu measures CPU time on Node's main thread.
+// Offline OpenFreeMap snapshot (styles/*.json and cache/<URL with / replaced by %2F>): --omt <dir>
+// Optional styles/americana.json (adapted to the snapshot): --omt <dir> --tiles 1 --filter americana --paired --pixels
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {rgbaDiff} from './rgba-diff.ts';
 
 const root = resolve(import.meta.dirname, '..');
 const assets = join(root, 'fixtures/render/assets');
+// A post-merge comparison reports cumulative changes without gating on them.
 const args = process.argv.slice(2);
+const reportOnly = args.includes('--report-only');
+if (reportOnly) args.splice(args.indexOf('--report-only'), 1);
+const threadCpu = args.includes('--thread-cpu');
+if (threadCpu) args.splice(args.indexOf('--thread-cpu'), 1);
+const now = threadCpu ? () => {
+  const {user, system} = process.threadCpuUsage();
+  return (user + system) / 1000;
+} : () => performance.now();
+// Measure a warm isolate creating fresh renderers and fetching resources per request.
+const zeroTtl = args.includes('--zero-ttl');
+if (zeroTtl) args.splice(args.indexOf('--zero-ttl'), 1);
+const paired = args.includes('--paired');
+if (paired) args.splice(args.indexOf('--paired'), 1);
+const pixels = args.includes('--pixels');
+if (pixels) args.splice(args.indexOf('--pixels'), 1);
 const option = (name: string, fallback: string) => {
   const i = args.indexOf(`--${name}`);
+  if (i === args.length - 1 && i >= 0) throw new Error(`--${name} requires a value`);
   return i < 0 ? fallback : args.splice(i, 2)[1];
 };
-const samples = Number(option('samples', '15'));
+const filter = new RegExp(option('filter', ''));
+const tileCount = Number(option('tiles', '0'));
+if (!Number.isSafeInteger(tileCount) || tileCount < 0) throw new Error('--tiles must be a nonnegative integer');
+if (pixels && !(paired && tileCount)) throw new Error('--pixels requires --paired and --tiles N');
+const warmups = tileCount ? 0 : 2;
+const samples = Number(option('samples', tileCount ? '3' : '15'));
+if (!Number.isSafeInteger(samples) || samples <= 0) throw new Error('--samples must be a positive integer');
 const threshold = Number(option('threshold', '0.1'));
 const pngDir = option('png', '');
+const omt = option('omt', '');
 const variants = args.map((arg) => {
   const [name, spec] = arg.split('=');
   const [dir, wasm] = spec.split(':');
   const ts = existsSync(join(dir, 'packages/ml2drender/src/core/renderer.ts'));
   return {name, dir: resolve(dir), wasm: ts ? undefined : resolve(wasm ?? join(dir, 'target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm'))};
 });
-if (variants.length < 2) throw new Error('usage: node scripts/bench.ts base=<checkout>[:<wasm>] head=<checkout>[:<wasm>] [--samples N] [--threshold R] [--png dir]');
+if (variants.length < 2) throw new Error('usage: node scripts/bench.ts base=<checkout>[:<wasm>] head=<checkout>[:<wasm>] [--samples N] [--tiles N] [--threshold R] [--png dir] [--filter regex] [--paired] [--pixels] [--thread-cpu] [--zero-ttl]');
 
 interface View {center: [number, number]; zoom: number; bearing?: number; width: number; height: number; pixelRatio?: number; margin?: number}
+interface Tile {z: number; x: number; y: number; tileSize: number}
 // Base checkouts may predate RenderedImage.toPng() and renderView().
-interface Renderer {renderView?(view: View): Promise<{data: Uint8ClampedArray; toPng?(): Uint8Array}>; render?(view: View): Promise<{data: Uint8ClampedArray; toPng?(): Uint8Array}>; renderPng?(view: View): Promise<Uint8Array>; projected?(crs: object): {renderView(view: View): Promise<{data: Uint8ClampedArray; toPng?(): Uint8Array}>}}
+interface Image {data: Uint8ClampedArray; toPng?(): Uint8Array}
+interface Renderer {
+  renderView?(view: View): Promise<Image>;
+  renderTile?(tile: Tile): Promise<Image>;
+  render?(view: View): Promise<Image>;
+  renderPng?(view: View): Promise<Uint8Array>;
+  projected?(crs: object): {renderView(view: View): Promise<Image>};
+}
 // With `crs`, a projected view (`MapRenderer.projected(crs).renderView`) of the same camera.
 const draw = (r: Renderer, view: View, crs?: object) => crs ? r.projected!(crs).renderView(view) : r.renderView ? r.renderView(view) : r.render!(view);
 interface Api {MapRenderer: {init(style: object, options: object): Promise<Renderer>; prototype: Renderer}}
@@ -50,22 +90,56 @@ const streets = (file: string) => {
   style.sources.maplibre = {type: 'vector', tiles: ['local://tiles/{z}-{x}-{y}.mvt'], maxzoom: 14};
   return style;
 };
+// Keep the paint-only variants too: ref layers inherit their type from the referenced layer.
+const brightLayers = (type: 'fill' | 'line') => {
+  const style = streets('bright-v9.json');
+  const layers: {id: string; type?: string; ref?: string}[] = style.layers;
+  const ids = new Set(layers.filter((l) => l.type === type).map((l) => l.id));
+  style.layers = layers.filter((l) => ids.has(l.ref ?? l.id));
+  return style;
+};
 const geojson = (features: object[]) => ({type: 'geojson', data: {type: 'FeatureCollection', features}});
 const point = (i: number, columns: number, step: number): [number, number] =>
   [berlin[0] - 0.02 + (i % columns) * step, berlin[1] - 0.012 + Math.floor(i / columns) * step * 0.6];
+// Vary how many filters read the same attribute. Each of the 1,500 lines still belongs to one layer.
+const lines = (count: number) => ({
+  version: 8,
+  sources: {data: geojson(Array.from({length: 1500}, (_, i) => ({type: 'Feature', properties: {kind: i % count}, geometry: {type: 'LineString', coordinates: Array.from({length: 24}, (_, j) => {
+    const [x, y] = point(i, 50, 0.0008);
+    return [x + j * 0.00002, y + j * 0.00004];
+  })}})))},
+  layers: Array.from({length: count}, (_, i) => ({id: `line-${i}`, type: 'line', source: 'data', filter: ['==', ['get', 'kind'], i], paint: {'line-width': 1 + i % 3, 'line-color': '#557799'}})),
+});
 const styles: Record<string, object> = {
   bright: streets('bright-v9.json'),
+  fill: brightLayers('fill'),
+  line: brightLayers('line'),
   basic: streets('basic-v9.json'),
+  // Real road geometries, synthetic style. Shared short-circuit checks, then
+  // disjoint length ranges and feature-dependent line paint. No equality index.
+  lengths: {
+    version: 8,
+    sources: {roads: {type: 'vector', tiles: ['local://tiles/{z}-{x}-{y}.mvt'], maxzoom: 14}},
+    layers: Array.from({length: 12}, (_, i) => {
+      const length = ['number', ['get', 'len']];
+      return {
+        id: `length-${i}`, type: 'line', source: 'roads', 'source-layer': 'road_label',
+        filter: ['all', ['has', 'len'], ['>=', length, 10], ['>=', length, 50 * i], ['<', length, i === 11 ? 1e9 : 50 * (i + 1)]],
+        paint: {
+          'line-opacity': ['step', length, 0.45, 150, 0.65, 500, 0.95],
+          'line-width': ['interpolate', ['linear'], length, 0, 0.5, 500, 3.5],
+          'line-color': i % 2 ? '#335577' : '#aa6622',
+        },
+      };
+    }),
+  },
   dem: {version: 8, sources: {dem: {type: 'raster-dem', tiles: ['local://tiles/{z}-{x}-{y}.terrain.png'], tileSize: 256, maxzoom: 12}}, layers: [
     {id: 'relief', type: 'color-relief', source: 'dem', paint: {'color-relief-color': ['interpolate', ['linear'], ['elevation'], 0, '#004400', 500, '#88aa44', 1500, '#ccaa66', 3000, '#ffffff']}},
     {id: 'shade', type: 'hillshade', source: 'dem'},
   ]},
   satellite: {version: 8, sources: {satellite: {type: 'raster', tiles: ['local://tiles/{z}-{x}-{y}.satellite.png'], tileSize: 256, maxzoom: 12}}, layers: [{id: 'satellite', type: 'raster', source: 'satellite'}]},
-  // Many layers filtering one GeoJSON source.
-  lines: {version: 8, sources: {data: geojson(Array.from({length: 1500}, (_, i) => ({type: 'Feature', properties: {kind: i % 8}, geometry: {type: 'LineString', coordinates: Array.from({length: 24}, (_, j) => {
-    const [x, y] = point(i, 50, 0.0008);
-    return [x + j * 0.00002, y + j * 0.00004];
-  })}})))}, layers: Array.from({length: 8}, (_, i) => ({id: `line-${i}`, type: 'line', source: 'data', filter: ['==', ['get', 'kind'], i], paint: {'line-width': 1 + i % 3, 'line-color': '#557799'}}))},
+  lines: lines(8),
+  lines32: lines(32),
   labels: {version: 8, glyphs: 'local://glyphs/{fontstack}/{range}.pbf', sources: {data: geojson(Array.from({length: 10000}, (_, i) => ({type: 'Feature', properties: {name: `Label ${i % 97}`}, geometry: {type: 'Point', coordinates: point(i, 100, 0.0004)}})))},
     layers: [{id: 'labels', type: 'symbol', source: 'data', layout: {'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 10}}]},
   icons: {version: 8, sprite: 'local://sprites/bright-v9', sources: {data: geojson(Array.from({length: 1024}, (_, i) => ({type: 'Feature', properties: {}, geometry: {type: 'Point', coordinates: point(i, 32, 0.0012)}})))},
@@ -88,14 +162,37 @@ const shift = ([lng, lat]: [number, number], zoom: number, dx: number, dy: numbe
 // The four quadrants of `view`, as views of half its size: neighboring output tiles of one renderer.
 const quadrants = (view: View): View[] => [[-1, -1], [1, -1], [-1, 1], [1, 1]].map(([i, j]) =>
   ({...view, center: shift(view.center, view.zoom, i * view.width / 4, j * view.height / 4), width: view.width / 2, height: view.height / 2}));
-// The fixture sprites are 1x only, so cases with icons use DPR 1. The dense tiles span 1024 px at z15.
-// With `then`, one renderer renders `view` untimed and then `then` (timed, per view), as a tile
-// server or map client does with `set_view`.
-const cases: {name: string; style: string; view: View; crs?: object; then?: View[]}[] = [
+// Keep the style and change source tiles, so the next draw still has to build buckets.
+const neighbors = [[8802, 5374], [8803, 5374], [8803, 5375], [8802, 5375]].map(([x, y]) =>
+  ({center: tile(14, x + 0.5, y + 0.5), zoom: 14, width: 512, height: 512}));
+// The fixture covers two by two z14 data tiles. At z18 these cover 1,024 distinct XYZ tiles.
+const grid = (z: number) => (i: number): Tile => {
+  const scale = 2 ** (z - 14);
+  const width = 2 * scale;
+  return {z, x: 8802 * scale + i % width, y: 5374 * scale + Math.floor(i / width) % width, tileSize: 512};
+};
+// With `then`, prime one renderer with `view` before timing. With `series`, include setup once.
+type Case = {name: string; style: string; crs?: object} & (
+  {view: View; then?: View[]; series?: never} | {series: (i: number) => Tile; view?: never; then?: never}
+);
+const cases: Case[] = tileCount ? [
+  {name: 'bright z18, 32×32 XYZ', style: 'bright', series: grid(18)},
+  {name: 'GeoJSON lines, 8 layers, 2×2 XYZ (reuse)', style: 'lines', series: grid(14)},
+] : [
+  // The fixture sprites are 1x only, so cases with icons use DPR 1. The dense tiles span 1024 px at z15.
   {name: 'bright z14', style: 'bright', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   {name: 'bright z15', style: 'bright', view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
   {name: 'bright z16.5 bearing 17°', style: 'bright', view: {center: berlin, zoom: 16.5, bearing: 17, width: 1024, height: 1024}},
   {name: 'basic z15', style: 'basic', view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
+  // With and without bucket construction, on the same dense geometry as the full style.
+  ...['fill', 'line'].flatMap((style) => {
+    const view = {center: berlin, zoom: 15, width: 1024, height: 1024};
+    return [
+      {name: `bright ${style} only z14`, style, view: {...view, zoom: 14}},
+      {name: `bright ${style} only z15 (reuse)`, style, view, then: [view, view, view, view]},
+    ];
+  }),
+  {name: 'MVT road lengths, 12 layers', style: 'lengths', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   {name: 'hillshade + color-relief', style: 'dem', view: {center: terrain, zoom: 13, width: 512, height: 512, pixelRatio: 2}},
   {name: 'hillshade + color-relief, margin 64', style: 'dem', view: {center: terrain, zoom: 13, width: 512, height: 512, pixelRatio: 2, margin: 64}},
   // Margins: one tile, whose margin reads its neighbors only for labels.
@@ -112,14 +209,62 @@ const cases: {name: string; style: string; view: View; crs?: object; then?: View
   {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}},
   {name: 'GeoJSON 10k labels', style: 'labels', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   {name: 'GeoJSON 1024 icons', style: 'icons', view: {center: berlin, zoom: 14, width: 1024, height: 1024}},
+  {name: 'bright z14, neighboring data tiles', style: 'bright', view: neighbors[0], then: neighbors.slice(1)},
+  {name: 'GeoJSON lines, 8 layers, neighboring data tiles', style: 'lines', view: neighbors[0], then: neighbors.slice(1)},
+  {name: 'GeoJSON lines, 32 layers, neighboring data tiles', style: 'lines32', view: neighbors[0], then: neighbors.slice(1)},
   // One z14 data tile: the whole of it, then its four z15 quadrants.
   ...[{name: 'bright z15, 4 tiles of one data tile (reuse)', style: 'bright', view: {center: shift(berlin, 15, -512, -512), zoom: 15, width: 1024, height: 1024}},
     {name: 'GeoJSON 10k labels, 4 tiles (reuse)', style: 'labels', view: {center: shift(berlin, 14, -256, -256), zoom: 14, width: 512, height: 512}},
   ].map((c) => ({...c, then: quadrants(c.view)})),
 ];
 
+// The z16 grid starts one row inside the available latitude range. Rounding
+// the inverse Mercator projection can otherwise request an unavailable neighbor.
+if (omt) {
+  cases.length = 0;
+  // Single-tile cold starts across zooms, including dense transportation layers.
+  // Existing snapshots without Americana keep the original case list.
+  const americana = join(omt, 'styles', 'americana.json');
+  if (tileCount === 1 && existsSync(americana)) {
+    styles.americana = JSON.parse(readFileSync(americana, 'utf8'));
+    for (const [place, tiles] of [
+      ['tokyo', [[10, 909, 403], [12, 3638, 1612], [14, 14552, 6451], [16, 58209, 25806]]],
+      ['berlin', [[10, 550, 335], [12, 2200, 1343], [14, 8801, 5372], [16, 35208, 21491]]],
+    ] as const) {
+      for (const [z, x, y] of tiles) {
+        cases.push({name: `omt americana ${place} z${z}`, style: 'americana', series: () => ({z, x, y, tileSize: 512})});
+      }
+    }
+  }
+  for (const name of ['liberty', 'bright', 'positron']) {
+    const style = 'omt-' + name;
+    styles[style] = JSON.parse(readFileSync(join(omt, 'styles', name + '.json'), 'utf8'));
+    for (const [place, x, y, lng, lat] of [['tokyo', 58204, 25801, 139.7671, 35.6812], ['berlin', 35200, 21483, 13.4033, 52.5235]] as const) {
+      if (tileCount) {
+        cases.push({name: `omt ${name} ${place} z16`, style, series: (i) => ({
+          z: 16, x: x + i % 16, y: y + Math.floor(i / 16) % 16, tileSize: 512,
+        })});
+      } else {
+        cases.push({name: `omt ${name} ${place} z14`, style, view: {center: [lng, lat], zoom: 14, width: 512, height: 512}});
+      }
+    }
+  }
+}
+const selected = cases.filter((c) => filter.test(c.name));
+if (!selected.length) throw new Error(`No benchmark cases match ${filter}`);
+
+const snapshot = new Map<string, Buffer<ArrayBuffer> | null>();
 globalThis.fetch = async (input: RequestInfo | URL) => {
   const url = input instanceof Request ? input.url : String(input);
+  if (omt) {
+    if (!url.startsWith('https://tiles.openfreemap.org/') || url.includes('\\')) throw new Error('Unexpected snapshot URL');
+    if (!snapshot.has(url)) {
+      const file = join(omt, 'cache', url.replaceAll('/', '%2F'));
+      snapshot.set(url, existsSync(file) ? readFileSync(file) : null);
+    }
+    const bytes = snapshot.get(url);
+    return bytes ? new Response(bytes) : new Response(null, {status: 404});
+  }
   try {
     return new Response(readFileSync(join(assets, decodeURIComponent(url.replace(/^local:\/\//, '')))));
   } catch {
@@ -148,65 +293,149 @@ const spread = (xs: number[]) => {
   return (s[Math.floor(s.length * 0.75)] - s[Math.floor(s.length * 0.25)]) / median(xs);
 };
 const pct = (r: number) => `${r >= 0 ? '+' : ''}${(r * 100).toFixed(1)}%`;
+// Use the displayed precision for labels, independently of the CI regression gate.
+function change(ratio: number, spreadPercent: number): string {
+  const percent = Number((ratio * 100).toFixed(1));
+  const delta = pct(ratio);
+  if (Math.abs(percent) <= Math.max(5, spreadPercent)) return `${delta} ⚪ Stable`;
+  if (percent < 0) return `${delta} ${percent <= -10 ? '🚀' : '🟢'} Faster`;
+  return `${delta} ${percent >= 10 ? '🐢' : '🟠'} Slower`;
+}
+
 const mib = (bytes: number) => `${(bytes / 2 ** 20).toFixed(1)} MiB`;
 
 const [base, ...others] = loaded;
-const head = `| ケース | ${loaded.map((v) => v.name).join(' | ')} | 差 | ばらつき | 出力 |`;
+const head = `| Case | ${loaded.map((v) => v.name).join(' | ')} | Change | Spread | RGBA |`;
 const rows = [head, `|---|${loaded.map(() => '---:|').join('')}---:|---:|---|`];
 const memory = loaded.map(() => 0);
 let regressions = 0;
-for (const c of cases) {
+for (const c of selected) {
   if (c.crs && loaded.some((v) => typeof v.api.MapRenderer.prototype.projected !== 'function')) {
-    rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | 投影ビューのないチェックアウトあり | | |`);
+    rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | Skipped (projected views unavailable) | | |`);
     continue;
   }
-  const runs = loaded.map((v) => ({v, renderer: undefined as Renderer | undefined, times: [] as number[], hash: ''}));
-  for (let i = 0; i < samples + 2; i++) {
-    // Alternate the order to spread warm-up, JIT and thermal effects; the first two rounds warm up.
-    for (const run of i % 2 ? [...runs].reverse() : runs) {
-      // A new renderer each time: renderers keep decoded tiles, and this measures a cold render.
-      run.renderer = await run.v.api.MapRenderer.init(styles[c.style], {wasm: run.v.module, cache: {ttlMs: Infinity}});
-      if (c.then) await draw(run.renderer, c.view, c.crs);
-      const views = c.then ?? [c.view];
-      const start = performance.now();
-      let image!: {data: Uint8ClampedArray};
-      for (const view of views) image = await draw(run.renderer, view, c.crs);
-      const ms = (performance.now() - start) / views.length;
-      if (i >= 2) run.times.push(ms);
-      run.hash ||= createHash('sha256').update(image.data).digest('hex');
+  const runs = loaded.map((v) => ({v, renderer: undefined as Renderer | undefined, times: [] as number[], first: [] as number[], peak: 0, hash: '',
+    changed: 0, maxRgba: 0, maxPremul: 0}));
+  for (let i = 0; i < samples + warmups; i++) {
+    // Alternate the order to spread warm-up, JIT and thermal effects.
+    const order = i % 2 ? [...runs].reverse() : runs;
+    // In a paired series, visit each XYZ in all variants before moving to the next tile.
+    // By default a renderer retains resources throughout the sample. --zero-ttl starts each draw fresh.
+    for (const batch of paired && c.series ? [order] : order.map((run) => [run])) {
+      const trials = [];
+      for (const run of batch) {
+        const init = now();
+        const renderer = await run.v.api.MapRenderer.init(styles[c.style], {wasm: run.v.module, cache: {ttlMs: zeroTtl ? 0 : Infinity}});
+        const elapsed = now() - init;
+        run.renderer = renderer;
+        trials.push({run, renderer, elapsed, hash: i === 0 ? createHash('sha256') : undefined});
+      }
+      if (c.series) {
+        // The first sample is in baseline order. Keep only the current tile,
+        // and compare it after stopping every variant's timer.
+        const buffers: Uint8ClampedArray[] | undefined = pixels && !i ? [] : undefined;
+        for (let j = 0; j < tileCount; j++) {
+          const xyz = c.series(j);
+          for (let k = 0; k < trials.length; k++) {
+            const index = (k + j) % trials.length;
+            const trial = trials[index];
+            if (!trial.renderer.renderTile) throw new Error('--tiles requires renderTile');
+            const start = now();
+            const image = await trial.renderer.renderTile(xyz);
+            trial.elapsed += now() - start;
+            if (j === 0) trial.run.first.push(trial.elapsed);
+            trial.hash?.update(image.data);
+            if (buffers) buffers[index] = image.data;
+          }
+          if (buffers) {
+            for (let k = 1; k < trials.length; k++) {
+              const run = trials[k].run;
+              const diff = rgbaDiff(buffers[0], buffers[k]);
+              run.changed += diff.changed;
+              run.maxRgba = Math.max(run.maxRgba, diff.maxRgba);
+              run.maxPremul = Math.max(run.maxPremul, diff.maxPremul);
+            }
+            buffers.length = 0;
+          }
+        }
+        for (const trial of trials) trial.run.times.push(trial.elapsed / tileCount);
+      } else {
+        const {run, renderer, hash} = trials[0];
+        if (c.then) {
+          const initial = await draw(renderer, c.view, c.crs);
+          hash?.update(initial.data);
+        }
+        const views = c.then ?? [c.view];
+        const start = now();
+        for (const view of views) {
+          const image = await draw(renderer, view, c.crs);
+          hash?.update(image.data);
+        }
+        if (i >= warmups) run.times.push((now() - start) / views.length);
+      }
+      for (const {run, renderer, hash} of trials) {
+        if (hash) run.hash = hash.digest('hex');
+        const wasm = (renderer as unknown as {wasm?: {memory: WebAssembly.Memory}}).wasm;
+        run.peak = Math.max(run.peak, wasm?.memory.buffer.byteLength ?? 0);
+      }
     }
   }
   runs.forEach((run, i) => {
-    const wasm = (run.renderer as unknown as {wasm?: {memory: WebAssembly.Memory}}).wasm;
-    memory[i] = Math.max(memory[i], wasm?.memory.buffer.byteLength ?? 0);
+    memory[i] = Math.max(memory[i], run.peak);
   });
   if (pngDir) {
     mkdirSync(pngDir, {recursive: true});
     const view = (c.then ?? [c.view]).at(-1)!;
     for (const [i, run] of runs.entries()) {
       const r = run.renderer!;
-      const png = r.renderPng && !c.crs ? await r.renderPng(view) : (await draw(r, view, c.crs)).toPng!();
+      const png = c.series ? (await r.renderTile!(c.series(tileCount - 1))).toPng!()
+        : r.renderPng && !c.crs ? await r.renderPng(view) : (await draw(r, view, c.crs)).toPng!();
       writeFileSync(join(pngDir, `${c.name.replace(/[^\w.-]+/g, '_')}.${loaded[i].name}.png`), png);
     }
   }
   const medians = runs.map((r) => median(r.times));
   const ratios = medians.slice(1).map((m) => m / medians[0] - 1);
+  const spreadPercent = (Math.max(...runs.map((r) => spread(r.times))) * 100).toFixed(1);
   const worst = Math.max(...ratios);
   if (worst > threshold) regressions++;
-  const mark = worst > threshold ? ' ⚠️ 劣化' : Math.min(...ratios) < -threshold ? ' 改善' : '';
   const same = runs.every((r) => r.hash === runs[0].hash);
-  rows.push(`| ${c.name} | ${medians.map((m) => `${m.toFixed(1)} ms`).join(' | ')} | ${ratios.map(pct).join(', ')}${mark} | ${(Math.max(...runs.map((r) => spread(r.times))) * 100).toFixed(1)}% | ${same ? '同一' : '**変化あり**'} |`);
+  rows.push(`| ${c.name} | ${medians.map((m) => `${m.toFixed(1)} ms`).join(' | ')} | ${ratios.map((r) => change(r, Number(spreadPercent))).join(', ')} | ${spreadPercent}% | ${same ? 'Identical' : '**Changed**'} |`);
+  if (paired) {
+    // Compare trials close together in time. Keep the existing CI threshold based on medians.
+    const pairs = runs.slice(1).map((run) => {
+      const delta = run.times.map((t, i) => t / runs[0].times[i] - 1);
+      return `${pct(median(delta))} (${delta.filter((d) => d < 0).length}/${samples})`;
+    });
+    rows.push(`| Median paired change (faster runs) | Baseline | ${pairs.join(' | ')} | | | |`);
+  }
+  if (c.series) {
+    if (pixels) {
+      const diffs = runs.slice(1).map((r) => `${r.changed} / ${r.maxRgba} / ${r.maxPremul}`);
+      rows.push(`| Changed pixels / max difference (RGBA / premultiplied) | Baseline | ${diffs.join(' | ')} | | | |`);
+    }
+    rows.push(`| Time to first tile including initialization | ${runs.map((r) => `${median(r.first).toFixed(1)} ms`).join(' | ')} | | | |`);
+    rows.push(`| ${tileCount} tiles total | ${medians.map((m) => `${(m * tileCount).toFixed(1)} ms`).join(' | ')} | | | |`);
+    rows.push(`| Peak WASM memory | ${runs.map((r) => r.peak ? mib(r.peak) : '-').join(' | ')} | | | |`);
+  }
+}
+if (omt) {
+  const missing = [...snapshot.values()].filter((v) => !v).length;
+  if (missing || !snapshot.size) throw new Error(`Incomplete local snapshot (${missing} missing of ${snapshot.size})`);
 }
 if (loaded.some((v) => v.wasm)) {
   const sizes = loaded.map((v) => (v.wasm ? statSync(v.wasm).size : 0));
   const cell = (xs: number[], f: (x: number) => string) => `| ${xs.map((x) => (x ? f(x) : '-')).join(' | ')} | | | |`;
-  rows.push(`| WASM サイズ ${cell(sizes, (b) => `${(b / 1e6).toFixed(3)} MB`)}`);
-  rows.push(`| WASM メモリ最大 ${cell(memory, mib)}`);
+  rows.push(`| WASM size ${cell(sizes, (b) => `${(b / 1e6).toFixed(3)} MB`)}`);
+  rows.push(`| Peak WASM memory ${cell(memory, mib)}`);
 }
 
-console.log(`## ベンチマーク: ${others.map((v) => v.name).join(', ')} vs ${base.name}
+console.log(`## Benchmark: ${others.map((v) => v.name).join(', ')} vs ${base.name}${threadCpu ? ' (main thread CPU time)' : ''}
 
 ${rows.join('\n')}
 
-各ケース ${samples} 回(ウォームアップ 2 回)の中央値。描画ごとに素材のデコードから行い、取得はメモリ上のfixture。差が ±${threshold * 100}% を超えると印を付ける。「ばらつき」は四分位範囲/中央値で、これより小さい差は誤差とみなす。「出力」は ${base.name} とのRGBA一致。Node ${process.version}。`);
-process.exitCode = regressions ? 1 : 0;
+Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources and reuses the WASM instance (ttlMs = 0). " : ""}${tileCount
+  ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. ${paired ? 'The order alternates per tile. ' : ''}Time per tile includes initialization and the first render.`
+  : 'After two warmups, each run measures the first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer.'}
+
+Negative changes mean faster rendering. ⚪ Stable covers changes within 5% or the measured spread, whichever is larger. Spread is the largest IQR/median across variants. Beyond that range, 🚀 and 🐢 mark changes of at least 10%. RGBA compares the first run against ${base.name}. Node ${process.version}.`);
+process.exitCode = regressions && !reportOnly ? 1 : 0;

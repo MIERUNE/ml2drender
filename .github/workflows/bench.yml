@@ -1,26 +1,32 @@
-# Compare the PR's WASM against its base on the same runner (scripts/bench.ts) and report the result
-# as a PR comment and job summary. Fails when a case is slower than the base by more than 10%.
+# Compare the PR's WASM against main on the same runner (scripts/bench.ts) and report the result
+# as a PR comment and job summary, so the report shows the cumulative change, not only this PR's.
+# Fails when a case is slower than main by more than 10%.
 name: Benchmark
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, closed]
 
 permissions:
   contents: read
   pull-requests: write
 
 concurrency:
-  group: bench-${{ github.event.pull_request.number }}
+  group: bench-${{ github.event.pull_request.number }}-${{ github.event.action == 'closed' }}
   cancel-in-progress: true
 
 jobs:
   bench:
+    if: github.event.action != 'closed' || (github.event.pull_request.merged && github.event.pull_request.base.ref == 'performance')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check out the base
+        with:
+          # Keep the exact result of this PR even if performance has advanced.
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || github.sha }}
+      - name: Check out main
         run: |
-          git fetch --depth 1 origin ${{ github.event.pull_request.base.sha }}
+          git fetch --no-tags --depth 1 origin refs/heads/main
           git worktree add --detach ../base FETCH_HEAD
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -36,8 +42,8 @@ jobs:
       - run: test -d fixtures/render || pnpm fixtures
       - run: pnpm install --frozen-lockfile --filter ./packages/ml2drender
       - run: pnpm build:wasm
-      # A base from the pure TypeScript era renders without WASM.
-      - name: Prepare the base
+      # A main from the pure TypeScript era renders without WASM.
+      - name: Prepare main
         run: |
           if [ -f ../base/Cargo.toml ]; then
             cd ../base && rustup target add wasm32-unknown-unknown && cargo build -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm --target-dir "$GITHUB_WORKSPACE/target/base"
@@ -47,7 +53,20 @@ jobs:
       - name: Benchmark
         id: bench
         continue-on-error: true
-        run: node scripts/bench.ts base=../base:target/base/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm pr=. | tee bench.md
+        shell: bash
+        env:
+          MERGED: ${{ github.event.action == 'closed' }}
+        run: |
+          main=../base:target/base/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm
+          if [ "$MERGED" = true ]; then
+            echo "Cumulative change after merge: main \`$(git -C ../base rev-parse --short=12 HEAD)\` → performance \`$(git rev-parse --short=12 HEAD)\`" | tee bench.md
+            echo >> bench.md
+            node scripts/bench.ts "main=$main" performance=. --report-only | tee -a bench.md
+          else
+            echo "Cumulative change: main \`$(git -C ../base rev-parse --short=12 HEAD)\` → this PR \`$(git rev-parse --short=12 HEAD)\`" | tee bench.md
+            echo >> bench.md
+            node scripts/bench.ts "main=$main" pr=. | tee -a bench.md
+          fi
       - name: Report
         if: always()
         env:
@@ -55,11 +74,13 @@ jobs:
           # Fork PRs get a read-only token: they only get the job summary.
           COMMENT: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
-          test -s bench.md || echo "ベンチマークが完了しませんでした。ジョブのログを確認してください。" > bench.md
+          if ! grep -q '^## Benchmark:' bench.md 2>/dev/null; then
+            echo "The benchmark did not finish. Check the job log for details." >> bench.md
+          fi
           cat bench.md >> "$GITHUB_STEP_SUMMARY"
-          if [ "$COMMENT" = true ]; then sh scripts/pr-comment.sh ${{ github.event.pull_request.number }} bench bench.md; fi
+          if [ "$COMMENT" = true ]; then sh scripts/pr-comment.sh ${{ github.event.pull_request.number }} ${{ github.event.action == 'closed' && 'bench-main' || 'bench' }} bench.md; fi
       - name: Fail on regression
         if: steps.bench.outcome == 'failure'
         run: |
-          echo "::error::A benchmark case is more than 10% slower than the base, or the benchmark failed. See the job summary."
+          echo "::error::A benchmark case is more than 10% slower than main, or the benchmark failed. See the job summary."
           exit 1
