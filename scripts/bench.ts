@@ -294,15 +294,12 @@ const spread = (xs: number[]) => {
 };
 const pct = (r: number) => `${r >= 0 ? '+' : ''}${(r * 100).toFixed(1)}%`;
 // Use the displayed precision for labels, independently of the CI regression gate.
-function change(ratio: number): string {
+function change(ratio: number, spreadPercent: number): string {
+  const percent = Number((ratio * 100).toFixed(1));
   const delta = pct(ratio);
-  const percent = parseFloat(delta);
-  const label = percent <= -10 ? '🚀 Faster'
-    : percent < -3 ? '🟢 Faster'
-    : percent <= 3 ? '⚪ Stable'
-    : percent < 10 ? '🟠 Slower'
-    : '🐢 Slower';
-  return `${delta} ${label}`;
+  if (Math.abs(percent) <= Math.max(5, spreadPercent)) return `${delta} ⚪ Stable`;
+  if (percent < 0) return `${delta} ${percent <= -10 ? '🚀' : '🟢'} Faster`;
+  return `${delta} ${percent >= 10 ? '🐢' : '🟠'} Slower`;
 }
 
 const mib = (bytes: number) => `${(bytes / 2 ** 20).toFixed(1)} MiB`;
@@ -398,10 +395,11 @@ for (const c of selected) {
   }
   const medians = runs.map((r) => median(r.times));
   const ratios = medians.slice(1).map((m) => m / medians[0] - 1);
+  const spreadPercent = (Math.max(...runs.map((r) => spread(r.times))) * 100).toFixed(1);
   const worst = Math.max(...ratios);
   if (worst > threshold) regressions++;
   const same = runs.every((r) => r.hash === runs[0].hash);
-  rows.push(`| ${c.name} | ${medians.map((m) => `${m.toFixed(1)} ms`).join(' | ')} | ${ratios.map(change).join(', ')} | ${(Math.max(...runs.map((r) => spread(r.times))) * 100).toFixed(1)}% | ${same ? 'Identical' : '**Changed**'} |`);
+  rows.push(`| ${c.name} | ${medians.map((m) => `${m.toFixed(1)} ms`).join(' | ')} | ${ratios.map((r) => change(r, Number(spreadPercent))).join(', ')} | ${spreadPercent}% | ${same ? 'Identical' : '**Changed**'} |`);
   if (paired) {
     // Compare trials close together in time. Keep the existing CI threshold based on medians.
     const pairs = runs.slice(1).map((run) => {
@@ -439,5 +437,5 @@ Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources 
   ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. ${paired ? 'The order alternates per tile. ' : ''}Time per tile includes initialization and the first render.`
   : 'After two warmups, each run measures the first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer.'}
 
-Negative changes mean faster rendering. ⚪ Stable covers ±3%. 🚀 and 🐢 mark changes of 10% or more. Spread is the largest IQR/median across variants. Treat changes smaller than the spread as noise. RGBA compares the first run against ${base.name}. Node ${process.version}.`);
+Negative changes mean faster rendering. ⚪ Stable covers changes within 5% or the measured spread, whichever is larger. Spread is the largest IQR/median across variants. Beyond that range, 🚀 and 🐢 mark changes of at least 10%. RGBA compares the first run against ${base.name}. Node ${process.version}.`);
 process.exitCode = regressions && !reportOnly ? 1 : 0;
