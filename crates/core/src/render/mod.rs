@@ -123,13 +123,13 @@ fn densify_into(
 /// Splits every triangle edge longer than `max` at its midpoint (appended to `points`) until none
 /// is, for projections that curve them. An edge is split the same way in both of its triangles, so
 /// the mesh stays free of T-junctions (and of cracks between triangles).
-fn subdivide(points: &mut Vec<[f64; 2]>, triangles: &[usize], max: f64) -> Vec<usize> {
+fn subdivide(points: &mut Vec<[f64; 2]>, start: usize, triangles: &[usize], max: f64) -> Vec<usize> {
     let mut mids: HashMap<(usize, usize), usize> = HashMap::default();
     let mut out = Vec::with_capacity(triangles.len());
     let mut todo: Vec<[usize; 3]> = triangles.as_chunks::<3>().0.iter().map(|t| [t[0], t[1], t[2]]).collect();
     while let Some(t) = todo.pop() {
         let long = |a: usize, b: usize, points: &[[f64; 2]]| {
-            let (p, q) = (points[a], points[b]);
+            let (p, q) = (points[start + a], points[start + b]);
             (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) > max * max
         };
         // Edge i runs from t[i] to t[(i + 1) % 3].
@@ -147,9 +147,9 @@ fn subdivide(points: &mut Vec<[f64; 2]>, triangles: &[usize], max: f64) -> Vec<u
         }
         let mut mid = |a: usize, b: usize, points: &mut Vec<[f64; 2]>| {
             *mids.entry((a.min(b), a.max(b))).or_insert_with(|| {
-                let (p, q) = (points[a], points[b]);
+                let (p, q) = (points[start + a], points[start + b]);
                 points.push([(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0]);
-                points.len() - 1
+                points.len() - start - 1
             })
         };
         // Rotate so that the split edges come first: (a, b) and, then, (b, c).
@@ -270,16 +270,18 @@ impl RotationGrid {
 /// A fill layer's polygons in one tile, triangulated.
 struct FillBucket {
     features: Vec<BucketFeature>,
-    /// Per polygon feature (by index into `features`): its polygons.
-    polygons: Vec<(usize, Vec<FillPolygon>)>,
+    groups: Vec<(usize, std::ops::Range<usize>)>,
+    polygons: Vec<FillPolygon>,
+    points: Vec<[f64; 2]>,
+    ring_lens: Vec<usize>,
+    /// Indices are relative to each polygon's slice of points.
+    triangles: Vec<usize>,
 }
 
 struct FillPolygon {
-    /// Ring vertices, concatenated (exterior first), in tile units.
-    points: Vec<[f64; 2]>,
-    ring_lens: Vec<usize>,
-    /// `earcut` indices into `points`.
-    triangles: Vec<usize>,
+    points: std::ops::Range<usize>,
+    ring_lens: std::ops::Range<usize>,
+    triangles: std::ops::Range<usize>,
     /// Whether a ring leaves the projected output's map (e.g. through an azimuthal projection's
     /// antipode, which spreads over its outline): triangles cannot follow the edge there, so the
     /// polygon is triangulated on screen instead, along the edge (`Warp::project_screen`).
@@ -291,56 +293,61 @@ impl FillBucket {
         let mut features = ctx.bucket_features(layer, tf, Some("fill-sort-key"));
         let mut earcut = earcut::Earcut::new();
         let mut holes = Vec::new();
-        let polygons = features
-            .iter_mut()
-            .enumerate()
-            // MapLibre fills any geometry as rings (a line too); points have no area.
-            .filter_map(|(i, f)| {
-                let geometry = std::mem::take(&mut f.geometry);
-                if f.ty == GeomType::Point {
-                    return None;
+        let mut groups = Vec::new();
+        let mut polygons = Vec::new();
+        let mut points = Vec::new();
+        let mut ring_lens = Vec::new();
+        let mut triangles = Vec::new();
+        let mut indices = Vec::new();
+        let projection = ctx.tile_to_crs(&tf.tile);
+        for (i, f) in features.iter_mut().enumerate() {
+            let geometry = std::mem::take(&mut f.geometry);
+            if f.ty == GeomType::Point {
+                continue;
+            }
+            let rings = drawn_geometry(ctx, &tf.tile, &geometry);
+            let first = polygons.len();
+            for polygon in classify_ring_indices(&rings, 500) {
+                let start = points.len();
+                let ring_start = ring_lens.len();
+                holes.clear();
+                for (k, j) in polygon.into_iter().enumerate() {
+                    if k != 0 {
+                        holes.push(points.len() - start);
+                    }
+                    ring_lens.push(rings[j].len());
+                    points.extend_from_slice(&rings[j]);
                 }
-                let mut rings = match drawn_geometry(ctx, &tf.tile, &geometry) {
-                    std::borrow::Cow::Borrowed(_) => geometry,
-                    std::borrow::Cow::Owned(split) => split,
-                };
-                let polygons = classify_ring_indices(&rings, 500)
-                    .into_iter()
-                    .map(|polygon| {
-                        // Classification assigns each ring to at most one polygon. Reuse the
-                        // exterior buffer directly, including for single-ring polygons.
-                        let ring_lens: Vec<_> = polygon.iter().map(|&j| rings[j].len()).collect();
-                        let mut indices = polygon.into_iter();
-                        let mut points = indices.next().map(|j| std::mem::take(&mut rings[j])).unwrap_or_default();
-                        points.reserve_exact(ring_lens.iter().skip(1).sum());
-                        holes.clear();
-                        for j in indices {
-                            holes.push(points.len());
-                            points.extend_from_slice(&rings[j]);
-                        }
-                        let mut triangles = Vec::new();
-                        earcut.earcut_slice(&points, &holes, &mut triangles);
-                        triangles.shrink_to_fit();
-                        let mut edge = false;
-                        if let Some((project, _)) = ctx.tile_to_crs(&tf.tile) {
-                            // Long interior edges curve in a projected output too (after the rings' points).
-                            triangles = subdivide(&mut points, &triangles, PROJECTED_SEGMENT);
-                            let crs: Vec<[f64; 2]> = points.iter().map(|&p| project(p)).collect();
-                            edge = crs.iter().any(|p| !p[0].is_finite())
-                                || triangles.as_chunks::<3>().0.iter().any(|t| {
-                                    (0..3).any(|i| {
-                                        let (a, b) = (t[i], t[(i + 1) % 3]);
-                                        bent(&project, points[a], points[b], crs[a], crs[b], 0.0)
-                                    })
-                                });
-                        }
-                        FillPolygon { points, ring_lens, triangles, edge }
-                    })
-                    .collect();
-                Some((i, polygons))
-            })
-            .collect();
-        Self { features, polygons }
+                indices.clear();
+                earcut.earcut_slice(&points[start..], &holes, &mut indices);
+                let mut edge = false;
+                if let Some((project, _)) = &projection {
+                    // Subdivision appends vertices after the rings. Keep indices local.
+                    indices = subdivide(&mut points, start, &indices, PROJECTED_SEGMENT);
+                    let local = &points[start..];
+                    let crs: Vec<_> = local.iter().map(|&p| project(p)).collect();
+                    edge = crs.iter().any(|p| !p[0].is_finite())
+                        || indices.as_chunks::<3>().0.iter().any(|t| {
+                            (0..3).any(|i| {
+                                let (a, b) = (t[i], t[(i + 1) % 3]);
+                                bent(project, local[a], local[b], crs[a], crs[b], 0.0)
+                            })
+                        });
+                }
+                let tri_start = triangles.len();
+                triangles.extend_from_slice(&indices);
+                polygons.push(FillPolygon {
+                    points: start..points.len(),
+                    ring_lens: ring_start..ring_lens.len(),
+                    triangles: tri_start..triangles.len(),
+                    edge,
+                });
+            }
+            groups.push((i, first..polygons.len()));
+        }
+        points.shrink_to_fit();
+        triangles.shrink_to_fit();
+        Self { features, groups, polygons, points, ring_lens, triangles }
     }
 }
 
@@ -790,14 +797,17 @@ pub fn draw_fill(
             ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
         }
     };
-    let vary_of = |tp: &pattern::TilePattern,
+    let mut screen = Vec::new();
+    let mut vary = Vec::new();
+    let vary_of = |vary: &mut Vec<[f32; 2]>,
+                   tp: &pattern::TilePattern,
                    size: Option<[f32; 2]>,
                    points: &[[f64; 2]],
-                   screen: &[[f64; 2]]|
-     -> Vec<[f32; 2]> {
+                   screen: &[[f64; 2]]| {
+        vary.clear();
         match size {
-            Some(size) => points.iter().zip(screen).map(|(p, s)| tp.pos(size, *p, *s)).collect(),
-            None => vec![[0.0; 2]; screen.len()],
+            Some(size) => vary.extend(points.iter().zip(screen).map(|(p, s)| tp.pos(size, *p, *s))),
+            None => vary.resize(screen.len(), [0.0; 2]),
         }
     };
     for tf in tiles {
@@ -805,7 +815,7 @@ pub fn draw_fill(
         let to_screen = screen_of(tf);
         let tp = pattern::TilePattern::new(ctx, &tf.tile);
         let mut outlines = Vec::new();
-        for (j, (i, polygons)) in bucket.polygons.iter().enumerate() {
+        for (j, (i, polygons)) in bucket.groups.iter().enumerate() {
             let f = &bucket.features[*i];
             let opacity = num(&ctx.paint(layer, "fill-opacity", Some(f), &tf.tile));
             let fill_color = color(&ctx.paint(layer, "fill-color", Some(f), &tf.tile), opacity);
@@ -835,6 +845,12 @@ pub fn draw_fill(
             } else {
                 FillPaint::Color(fill_color)
             };
+            // A zoom- or feature-dependent color can also be opaque. It
+            // replaces visible pixels but must not write the opaque pass's depth.
+            let opaque = match paint {
+                FillPaint::Color(c) => raster::opaque_pixel(c),
+                FillPaint::Pattern { .. } => None,
+            };
             let size = match &paint {
                 FillPaint::Pattern { img, .. } => pattern::display_size(img),
                 FillPaint::Color(_) => [1.0, 1.0],
@@ -857,44 +873,66 @@ pub fn draw_fill(
             if opacity < 0.01 || pass == Pass::Translucent {
                 continue;
             }
-            for polygon in polygons {
-                let (screen, triangles) = match ctx.transform.warp().filter(|_| polygon.edge) {
+            for polygon in &bucket.polygons[polygons.clone()] {
+                let points = &bucket.points[polygon.points.clone()];
+                let triangles = match ctx.transform.warp().filter(|_| polygon.edge) {
                     Some(warp) => {
-                        let (screen, triangles) = edge_triangles(ctx, layer, tf, warp, polygon);
-                        (screen, std::borrow::Cow::Owned(triangles))
+                        let (vertices, triangles) =
+                            edge_triangles(ctx, layer, tf, warp, points, &bucket.ring_lens[polygon.ring_lens.clone()]);
+                        screen = vertices;
+                        std::borrow::Cow::Owned(triangles)
                     }
-                    None => (polygon.points.iter().map(|p| to_screen(*p)).collect(), (&polygon.triangles).into()),
+                    None => {
+                        screen.clear();
+                        screen.extend(points.iter().map(|p| to_screen(*p)));
+                        std::borrow::Cow::Borrowed(&bucket.triangles[polygon.triangles.clone()])
+                    }
                 };
                 // Patterns of a projected output take the screen position only.
-                let vary = vary_of(&tp, pattern_size, if polygon.edge { &screen } else { &polygon.points }, &screen);
+                vary_of(&mut vary, &tp, pattern_size, if polygon.edge { &screen } else { points }, &screen);
                 for t in triangles.as_chunks::<3>().0 {
                     let p = [screen[t[0]], screen[t[1]], screen[t[2]]];
                     // Projections keep orientation and bend edges gently, except across a
                     // singularity (e.g. near the antipode of an azimuthal projection, which spreads
                     // a triangle's corners around the rim): its chord triangle would cover the map.
                     if ctx.transform.is_projected() && !polygon.edge {
-                        let tri = [polygon.points[t[0]], polygon.points[t[1]], polygon.points[t[2]]];
+                        let tri = [points[t[0]], points[t[1]], points[t[2]]];
                         if (0..3).any(|i| bent(&to_screen, tri[i], tri[(i + 1) % 3], p[i], p[(i + 1) % 3], BENT_MIN)) {
                             continue;
                         }
                     }
-                    if constant_opaque {
+                    if let Some(px) = opaque {
                         let w = target.w;
-                        let px = raster::opaque_pixel(fill_color);
+                        let [left, top, right, bottom] = target.clip;
                         raster::for_each_run(target.w, target.h, p, |y, x0, x1| {
-                            if let (Some(px), Some(run), true) = (px, tf.mask.clip_run(y, x0, x1), covered.is_empty()) {
-                                target.cover_run(y * w + run.start..y * w + run.end, px);
+                            let (x0, x1) = (x0.max(left), x1.min(right));
+                            if y < top || y >= bottom || x0 >= x1 {
+                                return;
+                            }
+                            if let Some(run) = tf.mask.clip_run(y, x0, x1) {
+                                let range = y * w + run.start..y * w + run.end;
+                                if constant_opaque {
+                                    if !covered.is_empty() {
+                                        covered[range.clone()].fill(true);
+                                    }
+                                    target.cover_run(range, px);
+                                } else {
+                                    target.replace_run(range, px);
+                                }
                                 return;
                             }
                             for x in x0..x1 {
-                                if tf.mask.get(x, y) {
-                                    if let Some(c) = covered.get_mut(y * w + x) {
+                                if !tf.mask.get(x, y) {
+                                    continue;
+                                }
+                                let i = y * w + x;
+                                if constant_opaque {
+                                    if let Some(c) = covered.get_mut(i) {
                                         *c = true;
                                     }
-                                    match px {
-                                        Some(px) => target.cover_pixel(y * w + x, px),
-                                        None => target.cover(y * w + x, fill_color),
-                                    }
+                                    target.cover_pixel(i, px);
+                                } else if target.visible(i) {
+                                    target.px[i] = px;
                                 }
                             }
                         });
@@ -931,17 +969,19 @@ pub fn draw_fill(
         let to_screen = screen_of(tf);
         let tp = pattern::TilePattern::new(ctx, &tf.tile);
         for (j, paint, pattern_size) in outlines {
-            for polygon in &bucket.polygons[j].1 {
-                let screen: Vec<[f64; 2]> = polygon.points.iter().map(|p| to_screen(*p)).collect();
-                let vary = vary_of(&tp, pattern_size, &polygon.points, &screen);
+            for polygon in &bucket.polygons[bucket.groups[j].1.clone()] {
+                let points = &bucket.points[polygon.points.clone()];
+                screen.clear();
+                screen.extend(points.iter().map(|p| to_screen(*p)));
+                vary_of(&mut vary, &tp, pattern_size, points, &screen);
                 let mut start = 0;
-                for &len in &polygon.ring_lens {
+                for &len in &bucket.ring_lens[polygon.ring_lens.clone()] {
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
-                    let open = len >= 2 && polygon.points[start] != polygon.points[start + len - 1];
+                    let open = len >= 2 && points[start] != points[start + len - 1];
                     for i in 1..len + open as usize {
                         let (a, b) = (start + i - 1, start + i % len);
                         if ctx.transform.is_projected()
-                            && bent(&to_screen, polygon.points[a], polygon.points[b], screen[a], screen[b], BENT_MIN)
+                            && bent(&to_screen, points[a], points[b], screen[a], screen[b], BENT_MIN)
                         {
                             continue;
                         }
@@ -1092,17 +1132,17 @@ fn edge_triangles(
     layer: &Layer,
     tf: &TileFeatures,
     warp: &crate::reproject::Warp,
-    polygon: &FillPolygon,
+    points: &[[f64; 2]],
+    ring_lens: &[usize],
 ) -> (Vec<[f64; 2]>, Vec<usize>) {
     let to_world = ctx.tile_to_world(&tf.tile);
     let tr = ctx.translate(layer, "fill", &tf.tile);
     let ws = ctx.transform.world_size;
     let mut start = 0;
-    let rings: Vec<Vec<[f64; 2]>> = polygon
-        .ring_lens
+    let rings: Vec<Vec<[f64; 2]>> = ring_lens
         .iter()
         .map(|&len| {
-            let ring = &polygon.points[start..start + len];
+            let ring = &points[start..start + len];
             start += len;
             ring.iter()
                 .map(|&p| {
@@ -1214,6 +1254,22 @@ pub fn classify_ring_indices(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<V
 mod tests {
     use super::*;
     use crate::tile::TileId;
+
+    #[test]
+    fn subdivision_keeps_indices_relative_to_each_polygon() {
+        let polygon = [[0., 0.], [4., 0.], [0., 4.]];
+        let mut single = polygon.to_vec();
+        let expected = subdivide(&mut single, 0, &[0, 1, 2], 2.);
+        assert!(single.len() > polygon.len());
+
+        let prefix = [[11., 10.], [10., 10.], [11., 11.]];
+        let mut shared = prefix.to_vec();
+        shared.extend_from_slice(&polygon);
+        let actual = subdivide(&mut shared, prefix.len(), &[0, 1, 2], 2.);
+        assert_eq!(actual, expected);
+        assert_eq!(&shared[..prefix.len()], &prefix);
+        assert_eq!(&shared[prefix.len()..], &single);
+    }
 
     #[test]
     fn projected_paths_append_without_joining_at_the_map_edge() {
