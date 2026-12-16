@@ -14,6 +14,8 @@ if (files.length !== 2) throw new Error('Expected two WASM files');
 const root = resolve(import.meta.dirname, '..');
 const tests = join(root, 'fixtures/render/tests');
 const assets = realpathSync(join(root, 'fixtures/render/assets'));
+const remote = realpathSync(join(root, 'fixtures/render/remote'));
+const noopOperations = new Set(['wait', 'idle', 'sleep', 'redraw']);
 const out = mkdtempSync(join(tmpdir(), 'ml2drender-compare-'));
 execFileSync(join(root, 'packages/ml2drender/node_modules/.bin/tsc'), [
   '--noCheck', '--skipLibCheck', '--target', 'es2024', '--module', 'esnext', '--outDir', out,
@@ -25,10 +27,11 @@ const modules = await Promise.all(files.map((f) => WebAssembly.compile(readFileS
 // Both renderers receive the same local resources. Missing fixture assets are 404s.
 globalThis.fetch = async (input: RequestInfo | URL) => {
   const url = input instanceof Request ? input.url : String(input);
-  if (url.startsWith('local://')) {
+  for (const [prefix, directory] of [['local://', assets], ['http://localhost:2900/', assets], ['https://', remote]]) {
+    if (!url.startsWith(prefix)) continue;
     try {
-      const path = realpathSync(resolve(assets, decodeURIComponent(url.slice(8).split('?')[0])));
-      if (path.startsWith(assets + sep)) return new Response(readFileSync(path));
+      const path = realpathSync(resolve(directory, decodeURIComponent(url.slice(prefix.length).split(/[?#]/)[0])));
+      if (path.startsWith(directory + sep)) return new Response(readFileSync(path));
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }
@@ -47,7 +50,7 @@ for (const file of styles) {
   const path = join(file.parentPath, file.name);
   const style = JSON.parse(readFileSync(path, 'utf8'));
   const options = style.metadata?.test ?? {};
-  if (style.pitch || options.operations) continue;
+  if (style.pitch || options.operations?.some(([op]: [string]) => !noopOperations.has(op))) continue;
   const view = {
     center: style.center ?? [0, 0], zoom: style.zoom ?? 0, bearing: style.bearing ?? 0,
     width: options.width ?? 512, height: options.height ?? 512, pixelRatio: options.pixelRatio ?? 1,
