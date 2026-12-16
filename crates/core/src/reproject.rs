@@ -559,7 +559,6 @@ impl Warp {
         extent: f64,
         buffer: f64,
     ) -> Vec<Vec<[i32; 2]>> {
-        use mvt::clip_axis;
         let m = self.margin as f64;
         let scale = [extent / (self.size[0] as f64 - 2.0 * m), extent / (self.size[1] as f64 - 2.0 * m)];
         let mut projected = self.project_screen(ty, geom, segment);
@@ -568,9 +567,10 @@ impl Warp {
                 *p = [(p[0] - m) * scale[0], (p[1] - m) * scale[1]];
             }
         }
-        let clipped =
-            clip_axis(&clip_axis(&projected, ty, -buffer, extent + buffer, 0), ty, -buffer, extent + buffer, 1);
-        clipped.iter().map(|r| r.iter().map(|p| [p[0].round() as i32, p[1].round() as i32]).collect()).collect()
+        for axis in 0..2 {
+            clip_if_needed(&mut projected, ty, -buffer, extent + buffer, axis);
+        }
+        projected.iter().map(|r| r.iter().map(|p| [p[0].round() as i32, p[1].round() as i32]).collect()).collect()
     }
 
     /// `project` in output device pixels (margins included), unclipped.
@@ -580,15 +580,15 @@ impl Warp {
         mut geom: Vec<Vec<[f64; 2]>>,
         segment: f64,
     ) -> Vec<Vec<[f64; 2]>> {
-        use mvt::{GeomType, clip_axis};
+        use mvt::GeomType;
         if let Some(c) = self.central_x {
-            let cut = geom.iter().flatten().any(|p| (p[0] - c).abs() > 0.5);
-            geom = clip_axis(&geom, ty, c - 0.5, c + 0.5, 0);
+            let cut = ty == GeomType::Polygon && geom.iter().flatten().any(|p| (p[0] - c).abs() > 0.5);
+            clip_if_needed(&mut geom, ty, c - 0.5, c + 0.5, 0);
             // `clip_axis` joins a ring's crossings in ring order, so a ring that crosses the
             // antimeridian several times runs back and forth along it. At a tile edge that is in the
             // buffer, but the antimeridian is the map's outline: its overlapping runs, densified at
             // different points, would leave slivers that readers' earcut triangulates into gaps.
-            if cut && ty == GeomType::Polygon {
+            if cut {
                 geom = crate::union(geom).into_iter().flatten().collect();
             }
             // Points on the antimeridian, a hair inside it: its two sides can project to the same line
@@ -630,7 +630,9 @@ impl Warp {
                         _ => runs.extend(parts),
                     }
                 }
-                projected.extend(self.rejoin(runs, &hidden));
+                if !runs.is_empty() || !hidden.is_empty() {
+                    projected.extend(self.rejoin(runs, &hidden));
+                }
             }
             GeomType::Unknown => {}
         }
@@ -646,7 +648,7 @@ impl Warp {
     fn visible_runs(&self, line: &[[f64; 2]], ring: bool) -> Vec<Run> {
         let on: Vec<Option<[f64; 2]>> = line.iter().map(|&p| self.on_map(p)).collect();
         let n = if ring { line.len().saturating_sub(1) } else { line.len() };
-        if ring && on[..n].iter().all(Option::is_some) {
+        if (ring || n > 1) && on[..n].iter().all(Option::is_some) {
             return vec![Run { points: on.into_iter().flatten().collect(), enter: None, leave: None }];
         }
         // Rings start at a point off the map, so that no run wraps.
@@ -835,6 +837,33 @@ struct Run {
     leave: Option<[f64; 2]>,
 }
 
+/// Keep the original buffers only when clipping would also preserve the path structure.
+/// The clipper drops empty paths, splits multipoints and closes open polygon rings.
+fn clip_if_needed(paths: &mut Vec<Vec<[f64; 2]>>, ty: mvt::GeomType, lo: f64, hi: f64, axis: usize) {
+    let unchanged = paths.iter().all(|path| {
+        let normalized = match ty {
+            mvt::GeomType::Point => path.len() == 1,
+            mvt::GeomType::LineString => !path.is_empty(),
+            mvt::GeomType::Polygon => !path.is_empty() && path.first() == path.last(),
+            mvt::GeomType::Unknown => false,
+        };
+        normalized && path.iter().all(|p| p[axis] >= lo && p[axis] <= hi)
+    });
+    if unchanged {
+        return;
+    }
+    // Reject only when all parts lie beyond the same edge. A segment
+    // with endpoints on opposite sides may still cross the entire tile.
+    if let Some(first) = paths.iter().flatten().next()
+        && ((first[axis] < lo && paths.iter().flatten().all(|p| p[axis] < lo))
+            || (first[axis] > hi && paths.iter().flatten().all(|p| p[axis] > hi)))
+    {
+        paths.clear();
+        return;
+    }
+    *paths = mvt::clip_axis(paths, ty, lo, hi, axis);
+}
+
 /// Polygon rings in MVT order, each outer ring (positive area in y-down coordinates) followed by
 /// the holes it contains, which readers tell apart by that order (vector-tile-js `classifyRings`).
 /// Holes in no outer ring and rings without area are left out. Before clipping: rings clipped to
@@ -847,6 +876,9 @@ fn mvt_order(rings: Vec<Vec<[f64; 2]>>) -> Vec<Vec<[f64; 2]>> {
             [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
         })
     };
+    if let [r] = rings.as_slice() {
+        return if area(r) > 0.0 { rings } else { Vec::new() };
+    }
     // Outer rings with their area, bounds and holes.
     let mut outers: Vec<(f64, [f64; 4], Ring, Vec<Ring>)> = Vec::new();
     let mut holes: Vec<Ring> = Vec::new();
@@ -906,6 +938,45 @@ fn sample(t: &Target, x: f64, y: f64) -> Rgba {
 mod tests {
     use super::*;
     use crate::projection::test_crs;
+
+    #[test]
+    fn skipping_clipping_preserves_boundaries_and_path_structure() {
+        use mvt::GeomType::{LineString, Point, Polygon, Unknown};
+        let a = [0., 0.];
+        let b = [1., 0.];
+        let c = [1., 1.];
+        for paths in [
+            vec![],
+            vec![vec![]],
+            vec![vec![a], vec![b]],
+            vec![vec![a, b, c]],
+            vec![vec![a, b, c, a]],
+            vec![vec![a, b, c, a], vec![]],
+            vec![vec![], vec![[-2., 0.], [-1., 1.]]],
+            vec![vec![[2., 0.], [3., 1.]], vec![[2., 2.]]],
+            vec![vec![[-1., 0.5], [2., 0.5]]],
+            vec![vec![[0., -1.], [1., 0.]]],
+            vec![vec![[-1., 0.5], [0.5, 0.5], [2., 1.5], b]],
+        ] {
+            for ty in [Point, LineString, Polygon, Unknown] {
+                let mut actual = paths.clone();
+                for axis in 0..2 {
+                    let expected = mvt::clip_axis(&actual, ty, 0., 1., axis);
+                    clip_if_needed(&mut actual, ty, 0., 1., axis);
+                    assert_eq!(actual, expected, "{ty:?} axis {axis} {paths:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_ring_keeps_only_positive_area() {
+        let mut ring = vec![[0., 0.], [1., 0.], [1., 1.], [0., 0.]];
+        assert_eq!(mvt_order(vec![ring.clone()]), vec![ring.clone()]);
+        ring.reverse();
+        assert!(mvt_order(vec![ring]).is_empty());
+        assert!(mvt_order(vec![vec![[0., 0.]; 3]]).is_empty());
+    }
 
     #[test]
     fn tiles_and_cameras_of_a_grid() {
