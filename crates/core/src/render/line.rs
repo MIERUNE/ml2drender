@@ -586,26 +586,40 @@ impl LineBucket {
         let overscaling = 2f64.powi(tf.tile.overscaled_z as i32 - tf.tile.canonical.z as i32);
         let mut clips: Vec<(f64, f64)> = Vec::new();
         let mut max_line_length: f64 = 0.0;
+        let layout = |f| {
+            let l = |name| ctx.layout(layer, name, f, &tf.tile);
+            (l("line-join"), l("line-cap"), num(&l("line-miter-limit")), num(&l("line-round-limit")))
+        };
+        let shared = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
+            .iter()
+            .all(|name| layer.layout(name).is_feature_constant())
+            .then(|| layout(None));
         let mut lines = Vec::new();
         for (i, f) in
             features.iter().enumerate().filter(|(_, f)| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
         {
-            let l = |name: &str| ctx.layout(layer, name, Some(f), &tf.tile);
             let mut b = Builder { clips: std::mem::take(&mut clips), ..Default::default() };
             let props = &f.feature.properties;
             b.clip = match (props.get(crate::geojson::CLIP_START), props.get(crate::geojson::CLIP_END)) {
                 (Some(s), Some(e)) => Some((num(s), num(e))),
                 _ => None,
             };
-            let (join, cap) = (l("line-join"), l("line-cap"));
+            let local;
+            let (join, cap, miter, round) = match &shared {
+                Some(values) => values,
+                None => {
+                    local = layout(Some(f));
+                    &local
+                }
+            };
             for line in super::drawn_geometry(ctx, &tf.tile, &f.geometry).iter() {
                 b.add_line(
                     line,
                     f.ty == GeomType::Polygon,
                     join.as_str().unwrap_or("miter"),
                     cap.as_str().unwrap_or("butt"),
-                    num(&l("line-miter-limit")),
-                    num(&l("line-round-limit")),
+                    *miter,
+                    *round,
                     overscaling,
                 );
             }
@@ -635,10 +649,50 @@ pub fn draw_line(
     has_pattern: bool,
 ) {
     let dpr = ctx.transform.pixel_ratio;
+    let shared_paint = ["line-opacity", "line-width", "line-gap-width", "line-offset", "line-blur", "line-color"]
+        .iter()
+        .all(|name| layer.paint(name).is_feature_constant());
     // Dash textures by dasharray and cap (MapLibre's LineAtlas).
     let mut dashes = Vec::new();
     for tf in tiles {
         let bucket = tf.bucket(layer, ctx, || LineBucket::new(layer, ctx, tf));
+        if bucket.lines.is_empty() {
+            continue;
+        }
+        // Layout lives in the bucket. Paint can change at fractional zooms even when the bucket is reused.
+        let paint = |f| {
+            let p = |name| ctx.paint(layer, name, f, &tf.tile);
+            let opacity = num(&p("line-opacity"));
+            if opacity < 0.01 {
+                return None;
+            }
+            Some(LinePaint {
+                opacity,
+                width: num(&p("line-width")),
+                gap: num(&p("line-gap-width")),
+                offset: num(&p("line-offset")),
+                blur: num(&p("line-blur")),
+                c: color(&p("line-color"), opacity),
+            })
+        };
+        let shared = if shared_paint {
+            let Some(values) = paint(None) else { continue };
+            Some(values)
+        } else {
+            None
+        };
+        // Patterns take over the whole layer. Dashes use the integer camera zoom.
+        let dash = layer.paint("line-dasharray");
+        let dasharray = |f: Option<&BucketFeature>| {
+            dash.eval(
+                ctx.transform.zoom.floor(),
+                f.map(|f| &f.feature),
+                Some(Ctx::canonical(&tf.tile)),
+                ctx.global_state,
+            )
+        };
+        let shared_dash =
+            if has_pattern { Some(Value::Null) } else { dash.is_feature_constant().then(|| dasharray(None)) };
         let to_world = ctx.tile_to_world(&tf.tile);
         let tr = ctx.translate(layer, "line", &tf.tile);
         let gradient = has_gradient.then(|| {
@@ -657,12 +711,16 @@ pub fn draw_line(
             Gradient::new(layer, ctx, &bucket.clips, width)
         });
         for (i, b) in &bucket.lines {
+            let f = &bucket.features[*i];
+            let Some(values) = shared.or_else(|| paint(Some(f))) else { continue };
             draw_feature(
                 target,
                 layer,
                 ctx,
                 tf,
-                &bucket.features[*i],
+                f,
+                values,
+                shared_dash.clone().unwrap_or_else(|| dasharray(Some(f))),
                 b,
                 &to_world,
                 tr,
@@ -677,12 +735,14 @@ pub fn draw_line(
 
 const MAX_TEXTURE_SIZE: u64 = 16384;
 
-fn feature_constant(p: &crate::style::PropValue) -> bool {
-    match p {
-        crate::style::PropValue::Constant(_) => true,
-        crate::style::PropValue::Expr(e) => e.is_feature_constant(),
-        crate::style::PropValue::Function(f) => f.is_zoom_dependent() && !f.is_composite(),
-    }
+#[derive(Clone, Copy)]
+struct LinePaint {
+    opacity: f64,
+    width: f64,
+    gap: f64,
+    offset: f64,
+    blur: f64,
+    c: Rgba,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -692,6 +752,8 @@ fn draw_feature(
     ctx: &Ctx,
     tf: &TileFeatures,
     f: &BucketFeature,
+    paint: LinePaint,
+    dasharray: Value,
     b: &Builder,
     to_world: &impl Fn(P) -> P,
     tr: P,
@@ -700,14 +762,8 @@ fn draw_feature(
     has_pattern: bool,
     dashes: &mut Vec<(Vec<f64>, bool, Dash)>,
 ) {
-    let p = |name: &str| ctx.paint(layer, name, Some(f), &tf.tile);
-    let l = |name: &str| ctx.layout(layer, name, Some(f), &tf.tile);
-    let opacity = num(&p("line-opacity"));
-    if opacity < 0.01 {
-        return;
-    }
+    let LinePaint { opacity, width, gap, offset, blur, c } = paint;
     let floor_zoom = ctx.transform.zoom.floor();
-    // `line-pattern` takes over the whole layer (the pattern program ignores dashes).
     let pattern = if has_pattern {
         let prop = layer.paint("line-pattern");
         let v = if prop.is_feature_constant() {
@@ -722,25 +778,13 @@ fn draw_feature(
     } else {
         None
     };
-    let dash = match if pattern.is_some() {
-        Value::Null
-    } else {
-        layer.paint("line-dasharray").eval(
-            floor_zoom,
-            Some(&f.feature),
-            Some(Ctx::canonical(&tf.tile)),
-            ctx.global_state,
-        )
-    } {
+    let dash = match dasharray {
         Value::Array(a) if !a.is_empty() => {
             let d: Vec<f64> = a.iter().map(num).collect();
             // A non-data-driven dasharray uses the layer's cap only if that is constant too.
-            let cap_prop = layer.layout("line-cap");
-            let round = if feature_constant(layer.paint("line-dasharray")) {
-                feature_constant(cap_prop) && l("line-cap").as_str() == Some("round")
-            } else {
-                l("line-cap").as_str() == Some("round")
-            };
+            let round = (!layer.paint("line-dasharray").is_feature_constant()
+                || layer.layout("line-cap").is_feature_constant())
+                && ctx.layout(layer, "line-cap", Some(f), &tf.tile).as_str() == Some("round");
             let i = match dashes.iter().position(|(k, r, _)| *k == d && *r == round) {
                 Some(i) => i,
                 None => {
@@ -753,11 +797,6 @@ fn draw_feature(
         }
         _ => None,
     };
-    let width = num(&p("line-width"));
-    let gap = num(&p("line-gap-width"));
-    let offset = num(&p("line-offset"));
-    let blur = num(&p("line-blur"));
-    let c: Rgba = color(&p("line-color"), opacity);
     // Vertex shader.
     let aa = 1.0 / dpr / 2.0;
     let gapwidth = gap / 2.0;
@@ -826,12 +865,16 @@ fn draw_feature(
     let blur2 = (blur + 1.0 / dpr) as f32;
     let (outset_f, inset_f) = (outset as f32, inset as f32);
     // Dash texture x per vertex: distance in pixels at the integer tile zoom, in dash periods.
-    let floorwidth = num(&layer.paint("line-width").eval(
-        floor_zoom,
-        Some(&f.feature),
-        Some(Ctx::canonical(&tf.tile)),
-        ctx.global_state,
-    ));
+    let floorwidth = if (dash.is_none() && pattern.is_none()) || floor_zoom == ctx.transform.zoom {
+        width
+    } else {
+        num(&layer.paint("line-width").eval(
+            floor_zoom,
+            Some(&f.feature),
+            Some(Ctx::canonical(&tf.tile)),
+            ctx.global_state,
+        ))
+    };
     let tileratio = 512.0 * 2f64.powf(floor_zoom.max(0.0) - tf.tile.canonical.z as f64) / EXTENT;
     let (sdfgamma, scale_x) = match (&dash, pattern) {
         // The gradient variant of the shader omits the device pixel ratio.
@@ -1061,5 +1104,38 @@ mod tests {
         assert!(!make_dash(&[2.0, 1.0], false).is_solid(gamma, 4.0));
         assert!(!make_dash(&[2.0, 0.0], true).is_solid(gamma, 4.0));
         assert!(!make_dash(&[0.0, 0.0], false).is_solid(gamma, 4.0));
+    }
+
+    #[test]
+    fn shared_line_properties_match_per_feature_evaluation() {
+        use crate::{Renderer, View};
+        // Keep the same bucket across fractional zooms. The dash period uses the integer
+        // zoom's width while the stroke itself uses the current camera zoom.
+        let mut style = serde_json::json!({
+            "version": 8,
+            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
+                {"type": "Feature", "properties": {"join": "round", "w": 3}, "geometry": {"type": "LineString", "coordinates": [[-9,1],[0,4],[9,1]]}},
+                {"type": "Feature", "properties": {"join": "round", "w": 3}, "geometry": {"type": "LineString", "coordinates": [[-9,-4],[0,-1],[9,-4]]}}
+            ]}}},
+            "layers": [{"id": "l", "source": "g", "type": "line", "layout": {"line-join": "round"},
+                "paint": {"line-color": "#0088ff", "line-dasharray": [3, 2],
+                    "line-width": ["interpolate", ["linear"], ["zoom"], 2, 3, 3, 11]}}]
+        });
+        let view = |zoom| View { center: [0.0, 0.0], zoom, tiled: false, ..View::tile(0, 0, 0, 256) };
+        let mut shared = Renderer::new(&style.to_string(), view(2.0)).unwrap();
+        style["layers"][0]["layout"]["line-join"] = serde_json::json!(["get", "join"]);
+        style["layers"][0]["paint"]["line-width"][4] = serde_json::json!(["number", ["get", "w"]]);
+        let dynamic = style.to_string();
+        let mut previous = None;
+        for zoom in [2.0, 2.75, 2.25, 2.0] {
+            let mut reference = Renderer::new(&dynamic, view(zoom)).unwrap();
+            assert!(!reference.style.layers[0].paint("line-width").is_feature_constant());
+            shared.set_view(view(zoom));
+            let rgba = shared.render().unwrap();
+            assert!(rgba.iter().any(|&v| v != 0));
+            assert!(rgba == reference.render().unwrap(), "zoom {zoom}");
+            assert!(previous.as_ref() != Some(&rgba));
+            previous = Some(rgba);
+        }
     }
 }
