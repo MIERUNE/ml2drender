@@ -38,9 +38,6 @@ struct Builder {
     line_starts: Vec<usize>,
     /// Each line's `linesofar` per unit of distance (`lineMetrics` clips scale it).
     line_scales: Vec<f64>,
-    triangles: Vec<[u32; 3]>,
-    e1: Option<usize>,
-    e2: Option<usize>,
     distance: f64,
     /// `lineMetrics` clip of the current feature (geojson-vt start/end fractions).
     clip: Option<(f64, f64)>,
@@ -86,6 +83,20 @@ fn quantize(v: f64) -> i8 {
 }
 
 impl Builder {
+    /// A fan at a round join can advance the same side repeatedly. Replay
+    /// each strip in emission order and reset both sides between paths.
+    fn triangles(&self) -> impl Iterator<Item = [usize; 3]> + '_ {
+        self.line_starts.iter().enumerate().flat_map(move |(k, &start)| {
+            let end = self.line_starts.get(k + 1).copied().unwrap_or(self.vertices.len());
+            let mut sides = [None; 2];
+            (start..end).filter_map(move |i| {
+                let [left, right] = sides;
+                sides[self.vertices[i].up as usize] = Some(i);
+                Some([left?, i, right?])
+            })
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_half_vertex(&mut self, p: P, ex: f64, ey: f64, ox: f64, oy: f64, round: bool, up: bool) {
         let total =
@@ -104,15 +115,6 @@ impl Builder {
             uv_x,
             split,
         });
-        let e = self.vertices.len() - 1;
-        if let (Some(e1), Some(e2)) = (self.e1, self.e2) {
-            self.triangles.push([e1 as u32, e as u32, e2 as u32]);
-        }
-        if up {
-            self.e2 = Some(e);
-        } else {
-            self.e1 = Some(e);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -196,8 +198,6 @@ impl Builder {
         }
         let sharp_corner_offset =
             if overscaling <= 16.0 { SHARP_CORNER_OFFSET * EXTENT / (512.0 * overscaling) } else { 0.0 };
-        self.e1 = None;
-        self.e2 = None;
         let mut current: Option<P> = None;
         let mut prev_vertex: Option<P>;
         let mut prev_normal: Option<P> = None;
@@ -605,7 +605,6 @@ impl LineBucket {
             max_line_length = max_line_length.max(b.max_line_length);
             // The bucket outlives this render; drop the growth slack.
             b.vertices.shrink_to_fit();
-            b.triangles.shrink_to_fit();
             lines.push((i, b));
         }
         let mut features = features;
@@ -876,8 +875,7 @@ fn draw_feature(
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let line4 = (dash.is_none() && pattern.is_none() && gradient.is_none())
         .then(|| super::x4::Line::new(c, outset_f, inset_f, blur2));
-    for t in &b.triangles {
-        let t = t.map(|i| i as usize);
+    for t in b.triangles() {
         if !broken.is_empty() {
             let k = t.map(|i| point_of[i] as usize);
             let (lo, hi) = (k.iter().min().unwrap(), k.iter().max().unwrap());
@@ -1011,6 +1009,18 @@ fn edge_anchored(points: &[(P, P, f64)], starts: &[usize], k: f64) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triangle_fans_reset_between_paths() {
+        let mut b = Builder::default();
+        for path in [&[false, true, true, true, false][..], &[], &[true, false, false]] {
+            b.line_starts.push(b.vertices.len());
+            for &up in path {
+                b.add_half_vertex([0.0; 2], 0.0, 0.0, 0.0, 0.0, true, up);
+            }
+        }
+        assert_eq!(b.triangles().collect::<Vec<_>>(), [[0, 2, 1], [0, 3, 2], [0, 4, 3], [6, 7, 5]]);
+    }
 
     #[test]
     fn dashes_restart_at_tile_edges() {
