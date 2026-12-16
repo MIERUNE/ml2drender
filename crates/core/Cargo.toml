@@ -21,3 +21,6 @@ geographiclib-rs = { version = "0.2.7", default-features = false }
 
 [lints]
 workspace = true
+
+[target.'cfg(any(all(target_arch = "wasm32", target_feature = "simd128"), all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64"))'.dependencies]
+fearless_simd = { version = "=1.3.0", default-features = false, features = ["std"] }
