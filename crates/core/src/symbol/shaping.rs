@@ -672,7 +672,7 @@ mod tests {
     }
 
     fn shape(text: &str, anchor: &str, justify: &str) -> Shaping {
-        let text = Formatted::from_string(arabic::shape(text).into_owned());
+        let text = Formatted::from(arabic::shape(text).into_owned());
         let size = 24.0;
         shape_text(
             &text,
@@ -700,7 +700,7 @@ mod tests {
             glyphs.insert("f", c, Metrics { width: 4.0, height: 10.0, left: 1.0, top: 0.0, advance: 6.0 });
         }
         // لَا without the ligature: alef, lam, then the fatha centered on the lam.
-        let text = Formatted::from_string(arabic::shape("\u{0644}\u{064e}\u{0627}").into_owned());
+        let text = Formatted::from(arabic::shape("\u{0644}\u{064e}\u{0627}").into_owned());
         let shaping = shape_text(
             &text,
             &glyphs,

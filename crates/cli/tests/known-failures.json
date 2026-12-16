@@ -11,12 +11,5 @@
     "text-local-glyphs/complex-script",
     "visibility/symbol/visible"
   ],
-  "expression": [
-    "collator/variable-gt",
-    "collator/variable-lteq",
-    "filter/bearing",
-    "filter/pitch",
-    "filter/pitch-with-global-state",
-    "pitch/property-unsupported"
-  ]
+  "expression": []
 }

@@ -519,10 +519,11 @@ pub struct ColorRamp {
 
 /// `RGBAImage.setPixel` (unpremultiplied bytes) followed by the premultiplying upload.
 pub fn ramp_texel(c: &crate::expression::color::Color) -> [u8; 4] {
-    let a = (c.a * 255.0).round();
-    let un = |v: f64| if c.a == 0.0 { 0.0 } else { (v * 255.0 / c.a).round() };
+    let [red, green, blue, alpha] = c.premultiplied_rgba();
+    let a = (alpha * 255.0).round();
+    let un = |v: f64| if alpha == 0.0 { 0.0 } else { (v * 255.0 / alpha).round() };
     let pm = |v: f64| (un(v) * a / 255.0).round().clamp(0.0, 255.0) as u8;
-    [pm(c.r), pm(c.g), pm(c.b), a as u8]
+    [pm(red), pm(green), pm(blue), a as u8]
 }
 
 impl ColorRamp {
@@ -531,17 +532,12 @@ impl ColorRamp {
         let prop = layer.paint("color-relief-color");
         let mut elevations = Vec::new();
         let mut colors = Vec::new();
-        if let crate::style::PropValue::Expr(e) = prop
+        if let Some(e) = prop.as_expression()
             && let (true, Some(labels)) = (e.is_zoom_constant(), e.interpolate_labels())
         {
             for &l in labels {
-                let g = crate::expression::Globals {
-                    zoom: ctx.transform.zoom,
-                    elevation: Some(l),
-                    global_state: Some(ctx.global_state.clone()),
-                    ..Default::default()
-                };
-                let c = match prop.eval_globals(g) {
+                let g = crate::expression::Globals::at_zoom(ctx.transform.zoom).with_elevation(l);
+                let c = match prop.evaluate(&crate::expression::EvalCtx::with_globals(g)) {
                     Value::Color(c) => c,
                     _ => crate::expression::color::Color::TRANSPARENT,
                 };

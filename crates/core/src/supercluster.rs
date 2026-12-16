@@ -2,10 +2,10 @@
 //! `ClusterTileIndex` (supercluster) and `kdbush`, keeping their traversal orders, which decide
 //! the order of features in a tile and the order `clusterProperties` are reduced in.
 
-use crate::expression::value::{js_number_to_string, js_round};
-use crate::expression::{EvalCtx, Expression, Feature as EvalFeature, Globals, Object, Value};
+use crate::expression::js::{number_to_string as js_number_to_string, round as js_round};
+use crate::expression::{EvalCtx, Expression, Feature as EvalFeature, Object, Value};
 use crate::mvt::{Feature, GeomType, Layer};
-use std::rc::Rc;
+use std::sync::Arc;
 
 const SCALE: f64 = 1073741824.0; // 0x40000000
 const MAX_INTEGER: f64 = 2147483647.0;
@@ -161,11 +161,11 @@ impl KdBush {
 pub struct Point {
     pub id: Option<Value>,
     pub xy: [f64; 2],
-    pub props: Rc<Object>,
+    pub props: Arc<Object>,
 }
 
 /// `clusterProperties`: per property, the map and reduce expressions.
-pub type ClusterProperties = Vec<(Rc<str>, Expression, Expression)>;
+pub type ClusterProperties = Vec<(Arc<str>, Expression, Expression)>;
 
 pub struct Options {
     pub max_zoom: u8,
@@ -201,14 +201,11 @@ pub struct ClusterIndex {
     cluster_props: Vec<Object>,
 }
 
-fn eval(e: &Expression, props: &Rc<Object>, accumulated: Option<Value>) -> Value {
-    let f = EvalFeature { properties: crate::expression::Properties::Object(props.clone()), ..Default::default() };
-    let mut ctx = EvalCtx {
-        globals: Globals { zoom: 0.0, accumulated, ..Default::default() },
-        feature: Some(&f),
-        ..Default::default()
-    };
-    e.evaluate(&mut ctx)
+fn eval(e: &Expression, props: &Arc<Object>, accumulated: Option<Value>) -> Value {
+    let f = EvalFeature::new(crate::expression::Properties::Object(props.clone()));
+    let mut ctx = EvalCtx::new(&f);
+    ctx.globals.accumulated = accumulated;
+    e.evaluate(&ctx)
 }
 
 impl ClusterIndex {
@@ -296,7 +293,7 @@ impl ClusterIndex {
                             prop_index = self.cluster_props.len() as i64;
                             self.cluster_props.push(p);
                         }
-                        let other = Rc::new(self.map(&tree.data[n]));
+                        let other = Arc::new(self.map(&tree.data[n]));
                         let acc = &mut self.cluster_props[prop_index as usize];
                         for (k, _, red) in &self.options.properties {
                             let v = eval(red, &other, acc.get(k).cloned());
@@ -360,9 +357,9 @@ impl ClusterIndex {
                     if d.prop < 0 { Object::default() } else { self.cluster_props[d.prop as usize].clone() };
                 let count = d.num as f64;
                 let abbrev = if count >= 10000.0 {
-                    Value::str(&format!("{}k", js_number_to_string(js_round(count / 1000.0))))
+                    Value::String(format!("{}k", js_number_to_string(js_round(count / 1000.0))).into())
                 } else if count >= 1000.0 {
-                    Value::str(&format!("{}k", js_number_to_string(js_round(count / 100.0) / 10.0)))
+                    Value::String(format!("{}k", js_number_to_string(js_round(count / 100.0) / 10.0)).into())
                 } else {
                     Value::Number(count)
                 };
@@ -371,7 +368,7 @@ impl ClusterIndex {
                 props.insert("point_count".into(), Value::Number(count));
                 props.insert("point_count_abbreviated".into(), abbrev);
                 (
-                    Rc::new(props),
+                    Arc::new(props),
                     decode(tree.coords[i * 2] as f64),
                     decode(tree.coords[i * 2 + 1] as f64),
                     Some(Value::Number(d.id as f64)),
@@ -398,7 +395,7 @@ mod tests {
 
     #[test]
     fn clusters_nearby_points() {
-        let pt = |x: f64, y: f64| Point { id: None, xy: [x, y], props: Rc::new(Object::default()) };
+        let pt = |x: f64, y: f64| Point { id: None, xy: [x, y], props: Arc::new(Object::default()) };
         let opts = Options {
             max_zoom: 16,
             min_points: 2,

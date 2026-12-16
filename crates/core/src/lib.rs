@@ -3,7 +3,9 @@
 //! Host loop: `new` → while `needs()` is non-empty { fetch each; `provide` } → `render`.
 //! Minimal use: `Renderer::new(style, View::tile(z, x, y, 512))` → one XYZ tile image.
 
-pub mod expression;
+use expression::style::LayerType;
+/// MapLibre style expressions, compilation and evaluation.
+pub use ml2drender_style as expression;
 pub(crate) mod geojson;
 mod hash;
 mod image;
@@ -290,7 +292,7 @@ fn cluster_properties(props: &J) -> supercluster::ClusterProperties {
             J::String(op) => serde_json::json!([op, ["accumulated"], ["get", key]]),
             e => e.clone(),
         };
-        let parse = |e: &J| expression::create_expression(e, &J::Null, None).ok();
+        let parse = |e: &J| expression::compile_expression(e, &J::Null, None).ok();
         if let (Some(m), Some(r)) = (parse(map), parse(&reduce)) {
             out.push((key.as_str().into(), m, r));
         }
@@ -305,23 +307,15 @@ fn filter_geojson(data: &J, filter: &J) -> Option<J> {
     {
         return None;
     }
-    let e = expression::create_expression(filter, &serde_json::json!({"type": "boolean"}), None).ok()?;
+    let e = expression::compile_expression(filter, &serde_json::json!({"type": "boolean"}), None).ok()?;
     let keep = |f: &J| {
         let properties = match expression::Value::from_json(&f["properties"]) {
             expression::Value::Object(o) => o,
             _ => Default::default(),
         };
-        let feature = expression::Feature {
-            id: f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json),
-            properties: expression::Properties::Object(properties),
-            ..Default::default()
-        };
-        let mut ctx = expression::EvalCtx {
-            globals: expression::Globals { zoom: 0.0, ..Default::default() },
-            feature: Some(&feature),
-            ..Default::default()
-        };
-        matches!(e.evaluate(&mut ctx), expression::Value::Bool(true))
+        let mut feature = expression::Feature::new(expression::Properties::Object(properties));
+        feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
+        matches!(e.evaluate(&expression::EvalCtx::new(&feature)), expression::Value::Bool(true))
     };
     let features: Vec<J> = data["features"].as_array().into_iter().flatten().filter(|f| keep(f)).cloned().collect();
     Some(serde_json::json!({"type": "FeatureCollection", "features": features}))
@@ -337,7 +331,7 @@ fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
         max_zoom: src["clusterMaxZoom"]
             .as_f64()
             .filter(|&z| z != 0.0)
-            .map_or(maxzoom - 1.0, expression::value::js_round)
+            .map_or(maxzoom - 1.0, expression::js::round)
             .clamp(0.0, 30.0) as u8,
         min_points: src["clusterMinPoints"].as_f64().filter(|&v| v != 0.0).unwrap_or(2.0).max(2.0) as u32,
         radius: src["clusterRadius"].as_f64().filter(|&v| v != 0.0).unwrap_or(50.0) * scale,
@@ -375,7 +369,7 @@ fn image_tile(coordinates: &[[f64; 2]; 4]) -> (TileId, [[f64; 2]; 4]) {
     let z = (-d.ln() / std::f64::consts::LN_2).floor().max(0.0) as u8;
     let n = (1u64 << z) as f64;
     let id = TileId { z, x: ((min_x + max_x) / 2.0 * n).floor() as u32, y: ((min_y + max_y) / 2.0 * n).floor() as u32 };
-    let round = expression::value::js_round;
+    let round = expression::js::round;
     let corners =
         m.map(|p| [round((p[0] * n - id.x as f64) * render::EXTENT), round((p[1] * n - id.y as f64) * render::EXTENT)]);
     (id, corners)
@@ -480,13 +474,13 @@ impl CompiledStyle {
         }
         let style = style::Style::parse(json);
         for layer in &style.layers {
-            if let (Some(id), Some(name)) = (&layer.source, &layer.source_layer)
+            if let (Some(id), Some(name)) = (layer.source(), layer.source_layer())
                 && let Some(src) = sources.get_mut(id)
                 && src.ty == "vector"
             {
-                let max = Rc::make_mut(&mut src.layer_maxzoom).entry(name.clone()).or_insert(f64::NEG_INFINITY);
-                if layer.ty != "fill-extrusion" {
-                    *max = max.max(layer.maxzoom);
+                let max = Rc::make_mut(&mut src.layer_maxzoom).entry(name.to_owned()).or_insert(f64::NEG_INFINITY);
+                if layer.layer_type() != &LayerType::FillExtrusion {
+                    *max = max.max(layer.max_zoom());
                 }
             }
         }
@@ -855,8 +849,8 @@ impl Renderer {
         self.style
             .layers
             .iter()
-            .filter(|l| !l.is_hidden(self.transform.zoom, &self.style.global_state))
-            .filter_map(|l| l.source.as_deref())
+            .filter(|l| !l.is_hidden(&expression::EvalCtx::at_zoom(self.transform.zoom)))
+            .filter_map(|l| l.source())
             .collect()
     }
 
@@ -1043,7 +1037,7 @@ impl Renderer {
     }
 
     fn ctx(&self) -> render::Ctx<'_> {
-        render::Ctx::new(&self.transform, &self.style.global_state, &self.sprites.images)
+        render::Ctx::new(&self.transform, &self.sprites.images)
     }
 
     /// Glyph ranges still to fetch for the text of the loaded tiles. Text is only known once
@@ -1059,10 +1053,12 @@ impl Renderer {
         let mut deps = symbol::glyphs::Dependencies::new();
         let no_mask = render::raster::Mask::empty();
         for layer in &self.style.layers {
-            if layer.ty != "symbol" || layer.is_hidden(self.transform.zoom, &self.style.global_state) {
+            if layer.layer_type() != &LayerType::Symbol
+                || layer.is_hidden(&expression::EvalCtx::at_zoom(self.transform.zoom))
+            {
                 continue;
             }
-            let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
+            let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
             let raw = self.style.layer_json(layer);
             for (rt, tl, _) in self.tile_layers(src) {
                 let Some(l) = self.source_layer(src, layer, tl.as_deref()) else { continue };
@@ -1096,7 +1092,7 @@ impl Renderer {
         let render_tiles: Vec<RenderTile> = layers_by_tile.iter().map(|r| r.0).collect();
         let masks = ctx.masks(&render_tiles, w, h);
         // Without a margin every pixel is inside: no tile to skip.
-        let skip_outside = matches!(layer.ty.as_str(), "fill" | "line") && inside != [0, 0, w, h];
+        let skip_outside = matches!(layer.layer_type(), LayerType::Fill | LayerType::Line) && inside != [0, 0, w, h];
         let tiles_inside = skip_outside.then(|| ctx.tiles_inside(&render_tiles, w, h, inside));
         let tiles: Vec<render::TileFeatures> = layers_by_tile
             .iter()
@@ -1115,18 +1111,19 @@ impl Renderer {
 
     /// `*-layer-opacity`, if the layer type has one.
     fn layer_opacity(&self, layer: &style::Layer) -> Option<f64> {
-        let p = layer.paint.get(&format!("{}-layer-opacity", layer.ty))?;
-        Some(render::num(&p.eval(self.transform.zoom, None, None, &self.style.global_state)))
+        let p = layer.paint(layer.layer_type().layer_opacity_key()?);
+        Some(render::num(&p.evaluate(&expression::EvalCtx::at_zoom(self.transform.zoom))))
     }
 
     /// `*-layer-blend` (`normal` if the layer type has none).
     fn layer_blend(&self, layer: &style::Layer) -> render::raster::LayerBlend {
         layer
-            .paint
-            .get(&format!("{}-layer-blend", layer.ty))
+            .layer_type()
+            .layer_blend_key()
+            .map(|key| layer.paint(key))
             .and_then(|p| {
                 render::raster::LayerBlend::parse(
-                    p.eval(self.transform.zoom, None, None, &self.style.global_state).as_str()?,
+                    p.evaluate(&expression::EvalCtx::at_zoom(self.transform.zoom)).as_str()?,
                 )
             })
             .unwrap_or(render::raster::LayerBlend::Normal)
@@ -1191,7 +1188,7 @@ impl Renderer {
         let ls = layers?;
         match &src.data {
             Data::GeoJson(_) => ls.first(),
-            _ => ls.iter().find(|l| Some(l.name.as_str()) == layer.source_layer.as_deref()),
+            _ => ls.iter().find(|l| Some(l.name.as_str()) == layer.source_layer()),
         }
     }
 
@@ -1287,12 +1284,21 @@ impl Renderer {
         let t = &self.transform;
         let (w, h) = ((t.width * t.pixel_ratio).round() as usize, (t.height * t.pixel_ratio).round() as usize);
         let visible: Vec<bool> =
-            self.style.layers.iter().map(|l| !l.is_hidden(t.zoom, &self.style.global_state)).collect();
+            self.style.layers.iter().map(|l| !l.is_hidden(&expression::EvalCtx::at_zoom(t.zoom))).collect();
         // In a projected view the Mercator picture (rasters and DEMs) is warped into `out` before
         // each layer drawn directly (and at the end); those layers are drawn with `out_ctx`.
         let warp = self.projected.as_ref().map(|(_, w)| Rc::clone(w));
         let direct = |l: &style::Layer| {
-            warp.is_some() && matches!(l.ty.as_str(), "symbol" | "fill" | "line" | "circle" | "heatmap" | "background")
+            warp.is_some()
+                && matches!(
+                    l.layer_type(),
+                    LayerType::Symbol
+                        | LayerType::Fill
+                        | LayerType::Line
+                        | LayerType::Circle
+                        | LayerType::Heatmap
+                        | LayerType::Background
+                )
         };
         // The Mercator picture, unless a projected view has no layer drawn in it.
         let mercator_drawn = warp.is_none() || self.style.layers.iter().zip(&visible).any(|(l, v)| *v && !direct(l));
@@ -1312,8 +1318,7 @@ impl Renderer {
             o
         });
         let out_transform = warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
-        let out_ctx =
-            out_transform.as_ref().map(|ot| render::Ctx::new(ot, &self.style.global_state, &self.sprites.images));
+        let out_ctx = out_transform.as_ref().map(|ot| render::Ctx::new(ot, &self.sprites.images));
         let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
         let (symbol_layers, leader_of, placements) = self.place_symbols(out_ctx);
         // Heatmaps drawn so far: MapLibre draws them without depth test, so they stay on top of
@@ -1334,8 +1339,8 @@ impl Renderer {
         if !self.keep_buckets {
             for (i, layer) in self.style.layers.iter().enumerate() {
                 if visible[i]
-                    && matches!(layer.ty.as_str(), "fill" | "line")
-                    && let Some(src) = layer.source.as_deref()
+                    && matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
+                    && let Some(src) = layer.source()
                 {
                     last_bucket_use.insert((src, layer.layout_group.as_str()), i);
                 }
@@ -1348,8 +1353,9 @@ impl Renderer {
             let raw = self.style.layer_json(layer);
             let direct = direct(layer);
             // A raster blending with the map, which a projected view holds in `out`.
-            let blended_raster =
-                warp.is_some() && layer.ty == "raster" && self.layer_blend(layer) != render::raster::LayerBlend::Normal;
+            let blended_raster = warp.is_some()
+                && layer.layer_type() == &LayerType::Raster
+                && self.layer_blend(layer) != render::raster::LayerBlend::Normal;
             if let (Some(wp), Some(o), true) = (&warp, &mut out, (direct || blended_raster) && warped_pending) {
                 wp.composite(&mut target, t, o);
                 warped_pending = false;
@@ -1357,7 +1363,7 @@ impl Renderer {
             warped_pending |= warp.is_some() && !direct;
             if let (Some(wp), Some(o), true) = (&warp, &mut out, blended_raster) {
                 // Drawn alone into the Mercator picture, warped, then blended into `out`.
-                let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
+                let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
                 let (w, h) = (target.w, target.h);
                 self.draw_raster(&mut target, layer, &ctx, src, w, h);
                 let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
@@ -1376,28 +1382,31 @@ impl Renderer {
                 render::heatmap::reapply(main, &heatmaps);
                 main.opaque = vec![false; lw * lh];
             }
-            if layer.ty == "background" {
+            if layer.layer_type() == &LayerType::Background {
                 if !opaque_drawn[i] {
                     render::draw_background(main, layer, lctx, raw, render::Pass::All);
                 }
                 continue;
             }
-            if layer.ty == "symbol" {
-                if let Some(&i) = leader_of.get(layer.id.as_str()) {
+            if layer.layer_type() == &LayerType::Symbol {
+                if let Some(&i) = leader_of.get(layer.id()) {
                     symbol::draw::draw_symbol_layer(main, layer, lctx, raw, &symbol_layers[i].2, &placements[i]);
                 }
                 continue;
             }
-            if layer.ty == "hillshade" || layer.ty == "color-relief" {
-                if let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) {
+            if layer.layer_type() == &LayerType::Hillshade || layer.layer_type() == &LayerType::ColorRelief {
+                if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
                     self.draw_dem_layer(main, layer, lctx, src, lw, lh);
                 }
                 continue;
             }
-            if !matches!(layer.ty.as_str(), "fill" | "line" | "circle" | "raster" | "heatmap") {
+            if !matches!(
+                layer.layer_type(),
+                LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::Raster | LayerType::Heatmap
+            ) {
                 continue;
             }
-            let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
+            let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
             // `*-layer-opacity` and `*-layer-blend`: the layer is drawn offscreen, then composited.
             let layer_opacity = self.layer_opacity(layer).unwrap_or(1.0);
             let blend = self.layer_blend(layer);
@@ -1407,7 +1416,7 @@ impl Renderer {
             let clip = main.clip;
             let mut offscreen = (layer_opacity < 1.0 || blend != render::raster::LayerBlend::Normal)
                 .then(|| render::raster::Target { clip, ..render::raster::Target::new(lw, lh) });
-            if layer.ty == "raster" {
+            if layer.layer_type() == &LayerType::Raster {
                 self.draw_raster(offscreen.as_mut().unwrap_or(&mut *main), layer, lctx, src, lw, lh);
                 if let Some(off) = &offscreen {
                     main.composite(off, 1.0, blend);
@@ -1415,8 +1424,8 @@ impl Renderer {
                 continue;
             }
             let dest = offscreen.as_mut().unwrap_or(&mut *main);
-            self.with_tiles(lctx, src, layer, (lw, lh, clip), |tiles| match layer.ty.as_str() {
-                "fill" => {
+            self.with_tiles(lctx, src, layer, (lw, lh, clip), |tiles| match layer.layer_type() {
+                LayerType::Fill => {
                     render::draw_fill(
                         dest,
                         layer,
@@ -1426,7 +1435,7 @@ impl Renderer {
                         if opaque_drawn[i] { render::Pass::Translucent } else { render::Pass::All },
                     );
                 }
-                "line" => {
+                LayerType::Line => {
                     let source_maxzoom = match &src.data {
                         Data::Tiled(tj) => tj.maxzoom,
                         Data::GeoJson(g) => g.maxzoom(),
@@ -1445,16 +1454,15 @@ impl Renderer {
                         has_pattern,
                     )
                 }
-                "circle" => render::draw_circle(dest, layer, lctx, tiles),
-                "heatmap" => {
+                LayerType::Circle => render::draw_circle(dest, layer, lctx, tiles),
+                LayerType::Heatmap => {
                     let colors = render::heatmap::draw_heatmap(dest, layer, lctx, tiles);
                     render::heatmap::blend(dest, &colors, None);
                     heatmaps.push(colors);
                 }
                 _ => {}
             });
-            if let Some(&last) =
-                last_bucket_use.get(&(layer.source.as_deref().unwrap_or(""), layer.layout_group.as_str()))
+            if let Some(&last) = last_bucket_use.get(&(layer.source().unwrap_or(""), layer.layout_group.as_str()))
                 && last == i
             {
                 let projected = format!("{}\0projected", layer.layout_group);
@@ -1506,14 +1514,14 @@ impl Renderer {
             Vec::new();
         let mut leader_of: HashMap<&str, usize> = HashMap::default();
         for layer in &self.style.layers {
-            if layer.ty != "symbol" || layer.is_hidden(t.zoom, &self.style.global_state) {
+            if layer.layer_type() != &LayerType::Symbol || layer.is_hidden(&expression::EvalCtx::at_zoom(t.zoom)) {
                 continue;
             }
-            let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
+            let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
             let raw = self.style.layer_json(layer);
             const REF: [&str; 7] = ["type", "source", "source-layer", "minzoom", "maxzoom", "filter", "layout"];
             if let Some(i) = symbol_layers.iter().position(|(_, r, _)| REF.iter().all(|k| r.get(*k) == raw.get(*k))) {
-                leader_of.insert(&layer.id, i);
+                leader_of.insert(layer.id(), i);
                 continue;
             }
             let tiled = self.tiled();
@@ -1527,7 +1535,7 @@ impl Renderer {
                 let key = format!("{}\0{}\0{}\0{}", layer.layout_group, rt.wrap, t.pixel_ratio, tiled);
                 buckets.push(tf.bucket_keyed(&key, || builder.build(&tf)));
             }
-            leader_of.insert(&layer.id, symbol_layers.len());
+            leader_of.insert(layer.id(), symbol_layers.len());
             symbol_layers.push((layer, raw, buckets));
         }
         let mut groups: Vec<&str> = Vec::new();
@@ -1536,7 +1544,7 @@ impl Renderer {
             .map(|(layer, raw, buckets)| {
                 let mut group = 0;
                 if !self.cross_source_collisions {
-                    let src = layer.source.as_deref().unwrap_or("");
+                    let src = layer.source().unwrap_or("");
                     group = groups.iter().position(|g| *g == src).unwrap_or_else(|| {
                         groups.push(src);
                         groups.len() - 1
@@ -1563,12 +1571,10 @@ impl Renderer {
         let cutoff =
             self.style.layers.iter().position(|l| self.layer_blend(l).in_shader()).unwrap_or(self.style.layers.len());
         let occlusion = self.style.layers.len() < u16::MAX as usize
-            && !self.style.layers.iter().zip(visible).any(|(l, v)| *v && l.ty == "heatmap")
-            && self.style.layers[..cutoff]
-                .iter()
-                .zip(visible)
-                .enumerate()
-                .any(|(i, (l, v))| *v && Some(i) > lowest && matches!(l.ty.as_str(), "background" | "fill"));
+            && !self.style.layers.iter().zip(visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap)
+            && self.style.layers[..cutoff].iter().zip(visible).enumerate().any(|(i, (l, v))| {
+                *v && Some(i) > lowest && matches!(l.layer_type(), LayerType::Background | LayerType::Fill)
+            });
         if occlusion {
             target.occ = vec![0; target.w * target.h];
             target.cull = true;
@@ -1578,13 +1584,13 @@ impl Renderer {
                 }
                 target.layer = i as u16 + 1;
                 let raw = self.style.layer_json(layer);
-                opaque_drawn[i] = match layer.ty.as_str() {
-                    "background" => render::draw_background(target, layer, ctx, raw, render::Pass::Opaque),
-                    "fill"
+                opaque_drawn[i] = match layer.layer_type() {
+                    LayerType::Background => render::draw_background(target, layer, ctx, raw, render::Pass::Opaque),
+                    LayerType::Fill
                         if self.layer_opacity(layer).is_none_or(|o| o >= 1.0)
                             && self.layer_blend(layer) == render::raster::LayerBlend::Normal =>
                     {
-                        let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
+                        let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
                         self.with_tiles(ctx, src, layer, (target.w, target.h, target.clip), |tiles| {
                             render::draw_fill(target, layer, ctx, tiles, raw, render::Pass::Opaque)
                         })
@@ -1686,12 +1692,13 @@ impl Renderer {
         w: usize,
         h: usize,
     ) {
-        let hillshade = (layer.ty == "hillshade").then(|| render::dem::HillshadeParams::new(layer, ctx));
-        let ramp = (layer.ty == "color-relief").then(|| render::dem::ColorRamp::new(layer, ctx));
+        let hillshade =
+            (layer.layer_type() == &LayerType::Hillshade).then(|| render::dem::HillshadeParams::new(layer, ctx));
+        let ramp = (layer.layer_type() == &LayerType::ColorRelief).then(|| render::dem::ColorRamp::new(layer, ctx));
         let resolved = self.resolve(src).0;
         let tiles: Vec<RenderTile> = resolved.iter().map(|r| r.0).collect();
         // The resolved tiles of a source are fixed for one render, so the source id keys them.
-        let dems = ctx.dem_tiles(layer.source.as_deref().unwrap_or_default(), || {
+        let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || {
             self.backfilled_dems(src, &resolved).into_iter().map(|d| d.map(render::dem::DemTile::new)).collect()
         });
         let mixed = tiles.iter().any(|t| t.canonical.z != tiles[0].canonical.z);
@@ -1971,8 +1978,8 @@ mod tests {
         let clustered = geojson_index(&data, &source).tile(0, 0, 0);
         assert_eq!(clustered.features.len(), 1);
         let props = &clustered.features[0].properties;
-        assert_eq!(props.get("point_count").and_then(expression::Value::as_f64), Some(2.0));
-        assert_eq!(props.get("total").and_then(expression::Value::as_f64), Some(8.0));
+        assert_eq!(props.get("point_count").and_then(|v| v.as_f64()), Some(2.0));
+        assert_eq!(props.get("total").and_then(|v| v.as_f64()), Some(8.0));
         // Source filtering also applies when clustering is disabled.
         source["cluster"] = J::Bool(false);
         let unclustered = geojson_index(&data, &source).tile(0, 0, 0);
@@ -2438,7 +2445,6 @@ mod tests {
 
     #[test]
     fn exports_sources_as_projected_vector_tiles() {
-        use expression::Value;
         // Longlat 0°–10° on 4096 units: (x°, y°) is at (409.6 x, 409.6 (10 - y)).
         let view = reproject::ProjectedView {
             projjson: test_crs::geographic(),
@@ -2467,7 +2473,7 @@ mod tests {
         let layers = mvt::decode(&r.export_tile(0).unwrap(), |_| true).unwrap();
         assert_eq!(layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["g"]);
         let f = &layers[0].features[0];
-        assert!(matches!(f.properties.get("k"), Some(Value::String(s)) if &**s == "square"));
+        assert!(matches!(f.properties.get("k").and_then(|v| v.as_str()), Some("square")));
         let ring = &f.geometry[0];
         for (lng, lat) in [(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0)] {
             assert!(ring.iter().any(|&p| near(p, lng, lat)), "corner ({lng}, {lat}) in {ring:?}");

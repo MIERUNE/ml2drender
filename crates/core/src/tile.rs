@@ -207,7 +207,7 @@ impl Transform {
     /// for rasters: rounds the center to the pixel grid, with half-pixel corrections for odd
     /// viewport sizes rotated by the bearing.
     pub fn aligned_offset(&self) -> [f64; 2] {
-        let round = crate::expression::value::js_round;
+        let round = crate::expression::js::round;
         let (x, y) = (self.center[0], self.center[1]);
         let (x_shift, y_shift) = ((self.viewport_size[0] % 2.0) / 2.0, (self.viewport_size[1] % 2.0) / 2.0);
         let bearing = -self.bearing_rad;

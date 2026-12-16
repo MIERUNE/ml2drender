@@ -575,8 +575,8 @@ impl<'a> BucketPlacer<'a> {
         let layer = lb.layer;
         let tile = bucket.tile;
         let lay = |n: &str| ctx.layout(layer, n, None, &tile);
-        let text_optional = lay("text-optional").truthy();
-        let icon_optional = lay("icon-optional").truthy();
+        let text_optional = lay("text-optional").is_truthy();
+        let icon_optional = lay("icon-optional").is_truthy();
         let text_mode = Overlap::from(overlap_mode(layer, ctx, &tile, lb.raw, "text"));
         let icon_mode = Overlap::from(overlap_mode(layer, ctx, &tile, lb.raw, "icon"));
         let has_text_data = !bucket.text.is_empty();
@@ -593,7 +593,7 @@ impl<'a> BucketPlacer<'a> {
         };
         // Not `line-center` (Native's `getAvoidEdges`): those are placed in the second pass and may
         // be cut at the border.
-        let avoid_edges = (tiled && (res.placement == "line" || lay("symbol-avoid-edges").truthy()))
+        let avoid_edges = (tiled && (res.placement == "line" || lay("symbol-avoid-edges").is_truthy()))
             .then(|| TileState::new(ctx.transform, padding).borders);
         BucketPlacer {
             ctx,
@@ -610,8 +610,8 @@ impl<'a> BucketPlacer<'a> {
             always_show_icon: icon_mode == Overlap::Always
                 && (text_mode == Overlap::Always || !has_text_data || text_optional),
             has_icon_text_fit: lay("icon-text-fit").as_str().is_some_and(|s| s != "none"),
-            text_ignore: lay("text-ignore-placement").truthy(),
-            icon_ignore: lay("icon-ignore-placement").truthy(),
+            text_ignore: lay("text-ignore-placement").is_truthy(),
+            icon_ignore: lay("icon-ignore-placement").is_truthy(),
             group: lb.group,
             text_padding: num(&lay("text-padding")),
             proj: TileProjection::new(ctx, &tile, padding),
@@ -891,7 +891,7 @@ pub fn sorted_symbol_indexes(bucket: &SymbolBucket, angle: f64) -> Vec<usize> {
     let ys: Vec<i64> = bucket
         .instances
         .iter()
-        .map(|s| crate::expression::value::js_round(sin * s.anchor[0] + cos * s.anchor[1]) as i64)
+        .map(|s| crate::expression::js::round(sin * s.anchor[0] + cos * s.anchor[1]) as i64)
         .collect();
     let mut idx: Vec<usize> = (0..bucket.instances.len()).collect();
     idx.sort_by(|&a, &b| {

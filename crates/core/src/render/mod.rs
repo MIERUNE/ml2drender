@@ -17,7 +17,7 @@ mod simd;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) mod x4;
 
-use crate::expression::{self as ex, CanonicalTileId, Object, Value};
+use crate::expression::{self as ex, CanonicalTileId, Value};
 use crate::hash::HashMap;
 use crate::mvt::{self, GeomType};
 use crate::style::{Layer, PropValue};
@@ -193,7 +193,6 @@ pub fn drawn_geometry<'a>(
 
 pub struct Ctx<'a> {
     pub transform: &'a Transform,
-    pub global_state: &'a Rc<Object>,
     pub images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>,
     // A context borrows one immutable transform and lives for one render. Keeping the
     // cache here avoids stale masks after a camera clamp or a change in resolved tiles.
@@ -364,14 +363,9 @@ pub struct BucketFeature {
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(
-        transform: &'a Transform,
-        global_state: &'a Rc<Object>,
-        images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>,
-    ) -> Self {
+    pub fn new(transform: &'a Transform, images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>) -> Self {
         Self {
             transform,
-            global_state,
             images,
             masks: RefCell::new(HashMap::default()),
             tiles_inside: RefCell::new(HashMap::default()),
@@ -518,11 +512,11 @@ impl<'a> Ctx<'a> {
         }
         let zoom = tf.tile.overscaled_z as f64;
         let scale = EXTENT / tf.layer.extent as f64;
-        let canonical = Some(Self::canonical(&tf.tile));
+        let canonical = Self::canonical(&tf.tile);
         let mut out = Vec::new();
         let filter = match &layer.filter_slot {
             Some(slot) if slot.exact => None,
-            _ => layer.filter.as_deref(),
+            _ => layer.filter().map(AsRef::as_ref),
         };
         let mut prepare = |index: usize| {
             let f = &tf.layer.features[index];
@@ -534,27 +528,29 @@ impl<'a> Ctx<'a> {
             };
             // Most filters only inspect properties. Avoid allocating and transforming
             // geometry for rejected features; geometry expressions still see EXTENT units.
-            let geometry = layer.needs_geometry.then(scale_geometry);
-            let feature = ex::Feature {
-                id: f.id.clone(),
-                geom_type: Some(f.ty.name()),
-                properties: f.properties.clone(),
-                geometry: geometry.clone(),
-            };
+            let geometry = layer.needs_geometry().then(scale_geometry);
+            let mut feature = ex::Feature::new(f.properties.clone());
+            feature.id = f.id.clone();
+            feature.geometry_type = Some(match f.ty {
+                mvt::GeomType::Unknown => ex::GeometryType::Unknown,
+                mvt::GeomType::Point => ex::GeometryType::Point,
+                mvt::GeomType::LineString => ex::GeometryType::LineString,
+                mvt::GeomType::Polygon => ex::GeometryType::Polygon,
+            });
+            if let Some(g) = &geometry {
+                feature = feature.with_geometry(g.clone());
+            }
             if let Some(filter) = filter {
-                let mut ctx = ex::EvalCtx {
-                    globals: ex::Globals { zoom, global_state: Some(self.global_state.clone()), ..Default::default() },
-                    feature: Some(&feature),
-                    canonical,
-                    ..Default::default()
-                };
-                if !filter.evaluate(&mut ctx).truthy() {
+                let ctx = ex::EvalCtx::at_zoom(zoom).with_feature(&feature).with_canonical(canonical);
+                if !filter.evaluate(&ctx).is_truthy() {
                     return;
                 }
             }
             let geometry = if with_geometry { geometry.unwrap_or_else(scale_geometry) } else { Vec::new() };
             let sort_key = match sort_key_prop.map(|p| layer.layout(p)) {
-                Some(p) if !p.is_constant() => num(&p.eval(zoom, Some(&feature), canonical, self.global_state)),
+                Some(p) if !p.is_constant() => {
+                    num(&p.evaluate(&ex::EvalCtx::at_zoom(zoom).with_feature(&feature).with_canonical(canonical)))
+                }
                 _ => 0.0,
             };
             out.push(BucketFeature { feature, ty: f.ty, geometry, sort_key, index });
@@ -586,8 +582,10 @@ impl<'a> Ctx<'a> {
         self.eval(layer.layout(name), f, tile, tile.overscaled_z as f64)
     }
 
-    fn eval(&self, p: &PropValue, f: Option<&BucketFeature>, tile: &RenderTile, zoom: f64) -> Value {
-        p.eval(zoom, f.map(|f| &f.feature), Some(Self::canonical(tile)), self.global_state)
+    pub(crate) fn eval(&self, p: &PropValue, f: Option<&BucketFeature>, tile: &RenderTile, zoom: f64) -> Value {
+        let mut input = ex::EvalCtx::at_zoom(zoom).with_canonical(Self::canonical(tile));
+        input.set_feature(f.map(|f| &f.feature));
+        p.evaluate(&input)
     }
 
     /// `translatePosition` as a world-space (CSS px) offset.
@@ -619,9 +617,7 @@ pub fn num2(v: &Value) -> [f64; 2] {
 /// Premultiplied color times opacity.
 pub fn color(v: &Value, opacity: f64) -> Rgba {
     match v {
-        Value::Color(c) => {
-            [(c.r * opacity) as f32, (c.g * opacity) as f32, (c.b * opacity) as f32, (c.a * opacity) as f32]
-        }
+        Value::Color(c) => c.premultiplied_rgba().map(|v| (v * opacity) as f32),
         _ => [0.0; 4],
     }
 }
@@ -650,7 +646,7 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, raw: &serd
     // A set pattern is cross-faded (evaluated at the integer zoom); with no resolvable image
     // MapLibre skips the layer.
     let image = if raw["paint"].get("background-pattern").is_some() {
-        let v = layer.paint("background-pattern").eval(t.zoom.floor(), None, None, ctx.global_state);
+        let v = layer.paint("background-pattern").evaluate(&ex::EvalCtx::at_zoom(t.zoom.floor()));
         match pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) {
             Some(img) => Some(img),
             None => return false,
@@ -795,13 +791,13 @@ pub fn draw_fill(
     let constant_opaque = !has_pattern
         && layer.paint("fill-color").is_constant()
         && layer.paint("fill-opacity").is_constant()
-        && matches!(ctx.paint(layer, "fill-color", None, &tiles.first().map_or(dummy_tile(), |t| t.tile)), Value::Color(c) if c.a == 1.0)
+        && matches!(ctx.paint(layer, "fill-color", None, &tiles.first().map_or(dummy_tile(), |t| t.tile)), Value::Color(c) if c.premultiplied_rgba()[3] == 1.0)
         && tiles.first().is_some_and(|t| num(&ctx.paint(layer, "fill-opacity", None, &t.tile)) == 1.0);
     if pass == Pass::Opaque && !constant_opaque {
         return false;
     }
     let antialias = pass != Pass::Opaque
-        && tiles.first().is_some_and(|t| ctx.paint(layer, "fill-antialias", None, &t.tile).truthy());
+        && tiles.first().is_some_and(|t| ctx.paint(layer, "fill-antialias", None, &t.tile).is_truthy());
     // The layer's opaque interior hides its own outline (the depth test). In `Pass::All`,
     // `covered` records the interior (tile masks are disjoint, so one buffer serves all tiles);
     // in `Pass::Translucent`, the opaque pass recorded it in `Target::occ` as this layer.
@@ -845,19 +841,9 @@ pub fn draw_fill(
             let paint = if has_pattern {
                 // Cross-faded "to" image: the integer zoom, or the tile zoom when data-driven.
                 let v = if pattern_prop.is_feature_constant() {
-                    pattern_prop.eval(
-                        ctx.transform.zoom.floor(),
-                        None,
-                        Some(Ctx::canonical(&tf.tile)),
-                        ctx.global_state,
-                    )
+                    ctx.eval(pattern_prop, None, &tf.tile, ctx.transform.zoom.floor())
                 } else {
-                    pattern_prop.eval(
-                        tf.tile.overscaled_z as f64,
-                        Some(&f.feature),
-                        Some(Ctx::canonical(&tf.tile)),
-                        ctx.global_state,
-                    )
+                    ctx.eval(pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
                 };
                 let Some(img) = pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) else { continue };
                 FillPaint::Pattern {
@@ -1333,7 +1319,7 @@ mod tests {
         let mut style = crate::style::Style::parse(json!({"version": 8, "layers": layers}));
         let transform = Transform::new([0.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
         let images = HashMap::default();
-        let ctx = Ctx::new(&transform, &style.global_state, &images);
+        let ctx = Ctx::new(&transform, &images);
         let mut properties: Vec<_> = [
             json!({"kind": -0.0, "rank": 2}),
             json!({"kind": 0, "rank": 1}),
@@ -1350,16 +1336,17 @@ mod tests {
         })
         .collect();
         // Duplicate MVT keys use the last valid tag, even if followed by a bad value index.
-        properties.push(Properties::Tags(
-            Rc::new(TagTable {
-                keys: vec!["kind".into()],
-                values: vec![Value::Bool(true), Value::Number(0.0)],
-                tags: vec![0, 0, 0, 1, 0, 2],
-            }),
-            0,
-            6,
+        properties.push(Properties::tags(
+            std::sync::Arc::new(TagTable::new(
+                vec!["kind".into()],
+                vec![Value::Bool(true), Value::Number(0.)],
+                vec![0, 0, 0, 1, 0, 2],
+            )),
+            0..6,
         ));
-        properties.push(Properties::Object(Rc::new([("kind".into(), Value::Number(f64::NAN))].into_iter().collect())));
+        properties.push(Properties::Object(std::sync::Arc::new(
+            [("kind".into(), Value::Number(f64::NAN))].into_iter().collect(),
+        )));
         let points = mvt::Layer {
             name: "p".into(),
             extent: 4096,
@@ -1375,7 +1362,7 @@ mod tests {
         };
         let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &points, buckets: None };
         for (i, layer) in style.layers.iter_mut().enumerate() {
-            assert!(layer.filter.is_some(), "filter {i}");
+            assert!(layer.filter().is_some(), "filter {i}");
             assert_eq!(layer.filter_slot.is_some(), i < 5, "filter {i}");
             let indices = |layer: &Layer| {
                 ctx.bucket_features(layer, &tf, Some("circle-sort-key")).iter().map(|f| f.index).collect::<Vec<_>>()
@@ -1393,9 +1380,8 @@ mod tests {
     #[test]
     fn masks_share_coverage_without_reusing_parent_only_or_wrapped_masks() {
         let transform = Transform::new([0.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
-        let state = Rc::new(Object::default());
         let images = HashMap::default();
-        let ctx = Ctx::new(&transform, &state, &images);
+        let ctx = Ctx::new(&transform, &images);
         let parent = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
         let child = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 1, y: 1 } };
         let parent_only = ctx.masks(&[parent], 32, 32);
@@ -1425,13 +1411,12 @@ mod tests {
 
     #[test]
     fn new_render_context_reprojects_the_same_tile_set() {
-        let state = Rc::new(Object::default());
         let images = HashMap::default();
         let tile = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 1, y: 1 } };
         let first = Transform::new([0.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
         let second = Transform::new([30.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
-        let a = Ctx::new(&first, &state, &images).masks(&[tile], 32, 32);
-        let b = Ctx::new(&second, &state, &images).masks(&[tile], 32, 32);
+        let a = Ctx::new(&first, &images).masks(&[tile], 32, 32);
+        let b = Ctx::new(&second, &images).masks(&[tile], 32, 32);
         assert!(!a[0].get(8, 24));
         assert!(b[0].get(8, 24));
     }

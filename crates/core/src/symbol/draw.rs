@@ -95,8 +95,8 @@ fn draw_pass(
         .iter()
         .any(|k| raw["layout"].get(*k).is_some_and(|v| !v.is_null()));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
-    let lay_now = |n: &str| layer.layout(n).eval(t.zoom, None, None, ctx.global_state);
-    let keep_upright = lay_now(&format!("{prefix}-keep-upright")).truthy();
+    let lay_now = |n: &str| layer.layout(n).evaluate(&crate::expression::EvalCtx::at_zoom(t.zoom));
+    let keep_upright = lay_now(&format!("{prefix}-keep-upright")).is_truthy();
     let has_sort_key = !layer.layout("symbol-sort-key").is_constant();
     let mut sort_by_key = false;
     // Screen angle of the tile x axis (`u_rotate_symbol` / rotate-with-map label planes).
@@ -358,10 +358,7 @@ impl<'a> PassPaint<'a> {
     fn new(layer: &'a Layer, prefix: &str, ctx: &Ctx, bucket: &SymbolBucket) -> Self {
         let props = ["color", "halo-color", "opacity", "halo-width", "halo-blur"]
             .map(|name| layer.paint(&format!("{prefix}-{name}")));
-        let fixed = props.map(|p| {
-            p.is_feature_constant()
-                .then(|| p.eval(ctx.transform.zoom, None, Some(Ctx::canonical(&bucket.tile)), ctx.global_state))
-        });
+        let fixed = props.map(|p| p.is_feature_constant().then(|| ctx.eval(p, None, &bucket.tile, ctx.transform.zoom)));
         Self { props, fixed }
     }
 }
@@ -377,12 +374,7 @@ fn paint_for(
     let feature = &bucket.features[sym.feature];
     let p = |i: usize| match &pass.fixed[i] {
         Some(v) => Cow::Borrowed(v),
-        None => Cow::Owned(pass.props[i].eval(
-            ctx.transform.zoom,
-            Some(&feature.f.feature),
-            Some(Ctx::canonical(&bucket.tile)),
-            ctx.global_state,
-        )),
+        None => Cow::Owned(ctx.eval(pass.props[i], Some(&feature.f), &bucket.tile, ctx.transform.zoom)),
     };
     let mut fill = p(0);
     if is_text {
@@ -576,5 +568,5 @@ fn draw_symbol(
 }
 
 fn js_round32(v: f64) -> f64 {
-    crate::expression::value::js_round(v)
+    crate::expression::js::round(v)
 }

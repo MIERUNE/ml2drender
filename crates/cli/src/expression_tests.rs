@@ -2,7 +2,7 @@
 //! test/integration/expression/expression.test.ts upstream.
 
 use crate::{Tally, find_files, read_json};
-use ml2drender::expression::{self as ex, create_property_expression};
+use ml2drender::expression::{self as ex, compile_property_expression};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -66,15 +66,16 @@ fn evaluate_fixture(fixture: &Value) -> Value {
 
     let filter = fixture["propertySpec"]["type"] == "filter";
     let root_key = if filter { FILTER_ROOT_KEY } else { ROOT_KEY };
+    let state = fixture.get("globalState").map(ex::GlobalState::from_values).transpose().unwrap();
     let compiled = if filter {
-        ex::create_filter_expression(&fixture["expression"], fixture.get("globalState"))
+        ex::compile_filter_expression(&fixture["expression"], state.as_ref())
     } else {
-        create_property_expression(&fixture["expression"], &spec, fixture.get("globalState"))
+        compile_property_expression(&fixture["expression"], &spec, state.as_ref())
     };
     match compiled {
         Err(errors) => json!({"compiled": {
             "result": "error",
-            "errors": errors.iter().map(|e| json!({"key": e.key, "error": e.message})).collect::<Vec<_>>(),
+            "errors": errors.iter().map(|e| json!({"key": e.path, "error": e.message})).collect::<Vec<_>>(),
         }}),
         Ok(expr) => {
             let is_color = expr.type_name() == "color";
@@ -92,21 +93,18 @@ fn evaluate_fixture(fixture: &Value) -> Value {
                         .as_array()
                         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect());
                     let g = &input[0];
-                    let mut ctx = ex::EvalCtx {
-                        globals: ex::Globals {
-                            zoom: g["zoom"].as_f64().unwrap_or(f64::NAN),
-                            heatmap_density: g["heatmapDensity"].as_f64(),
-                            elevation: g["elevation"].as_f64(),
-                            line_progress: g["lineProgress"].as_f64(),
-                            ..Default::default()
-                        },
-                        feature: Some(&feature),
-                        feature_state: feature_state.as_deref(),
-                        canonical,
-                        available_images: images.as_deref(),
-                    };
-                    match expr.evaluate_without_error_handling(&mut ctx) {
-                        Ok(ex::Value::Color(c)) if is_color => json!([c.r, c.g, c.b, c.a]),
+                    let mut ctx = ex::EvalCtx::new(&feature);
+                    ctx.globals.zoom = g["zoom"].as_f64().unwrap_or(f64::NAN);
+                    ctx.globals.pitch = g["pitch"].as_f64().unwrap_or_default();
+                    ctx.globals.bearing = g["bearing"].as_f64().unwrap_or_default();
+                    ctx.globals.heatmap_density = g["heatmapDensity"].as_f64();
+                    ctx.globals.elevation = g["elevation"].as_f64();
+                    ctx.globals.line_progress = g["lineProgress"].as_f64();
+                    ctx.set_feature_state(feature_state.as_deref());
+                    ctx.canonical = canonical;
+                    ctx.available_images = images.as_deref();
+                    match expr.try_evaluate(&ctx) {
+                        Ok(ex::Value::Color(c)) if is_color => json!(c.premultiplied_rgba()),
                         Ok(v) => v.to_json(),
                         Err(e) => json!({"error": format!("{root_key}{}: {}", e.path, e.message)}),
                     }
@@ -137,26 +135,23 @@ fn fixture_feature(f: &Value, canonical: &Value) -> (ex::Feature, Option<ex::Can
         ex::Value::Object(o) => o,
         _ => Default::default(),
     };
-    let mut feature = ex::Feature {
-        id: f.get("id").map(ex::Value::from_json),
-        properties: ex::Properties::Object(properties),
-        ..Default::default()
+    let mut feature = {
+        let mut input = ex::Feature::new(ex::Properties::Object(properties));
+        input.id = f.get("id").map(ex::Value::from_json);
+        input
     };
     let geom = &f["geometry"];
-    let name = |t: &str| -> &'static str {
-        match t {
-            "Point" => "Point",
-            "MultiPoint" => "MultiPoint",
-            "LineString" => "LineString",
-            "MultiLineString" => "MultiLineString",
-            "Polygon" => "Polygon",
-            "MultiPolygon" => "MultiPolygon",
-            _ => "Unknown",
-        }
+    // The upstream harness keeps the Multi prefix without a tile ID, but no
+    // fixture reads the type of such a feature. Features store base types.
+    let base_type = |t: &str| match t {
+        "Point" | "MultiPoint" => ex::GeometryType::Point,
+        "LineString" | "MultiLineString" => ex::GeometryType::LineString,
+        "Polygon" | "MultiPolygon" => ex::GeometryType::Polygon,
+        _ => ex::GeometryType::Unknown,
     };
     if let Some(t) = geom["type"].as_str() {
         match canonical {
-            None => feature.geom_type = Some(name(t)),
+            None => feature.geometry_type = Some(base_type(t)),
             Some(c) if geom.get("coordinates").is_some() => {
                 let point = |p: &Value| -> [f64; 2] {
                     let tiles = 2f64.powi(c.z as i32);
@@ -176,17 +171,16 @@ fn fixture_feature(f: &Value, canonical: &Value) -> (ex::Feature, Option<ex::Can
                 let lines =
                     |ls: &Value| -> Vec<Vec<[f64; 2]>> { ls.as_array().into_iter().flatten().map(line).collect() };
                 let c = &geom["coordinates"];
-                let (ty, g) = match t {
-                    "Point" => ("Point", vec![vec![point(c)]]),
-                    "MultiPoint" => ("Point", c.as_array().into_iter().flatten().map(|p| vec![point(p)]).collect()),
-                    "LineString" => ("LineString", vec![line(c)]),
-                    "MultiLineString" => ("LineString", lines(c)),
-                    "Polygon" => ("Polygon", lines(c)),
-                    "MultiPolygon" => ("Polygon", c.as_array().into_iter().flatten().flat_map(lines).collect()),
-                    _ => ("Unknown", vec![]),
+                let g = match t {
+                    "Point" => vec![vec![point(c)]],
+                    "MultiPoint" => c.as_array().into_iter().flatten().map(|p| vec![point(p)]).collect(),
+                    "LineString" => vec![line(c)],
+                    "MultiLineString" | "Polygon" => lines(c),
+                    "MultiPolygon" => c.as_array().into_iter().flatten().flat_map(lines).collect(),
+                    _ => vec![],
                 };
-                feature.geom_type = Some(ty);
-                feature.geometry = Some(g);
+                feature.geometry_type = Some(base_type(t));
+                feature = feature.with_geometry(g);
             }
             Some(_) => {}
         }

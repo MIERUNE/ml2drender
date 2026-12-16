@@ -8,8 +8,8 @@ use super::arabic;
 use super::glyphs::{BORDER, Glyphs};
 use super::shaping::{self, IMAGE_PADDING, ONE_EM, PositionedIcon, SHAPING_DEFAULT_OFFSET, Shaping, Tex, WritingMode};
 use super::unicode;
-use crate::expression::value::{Formatted, js_round};
 use crate::expression::{Kind, Value};
+use crate::expression::{js::round as js_round, value::Formatted};
 use crate::hash::HashMap;
 use crate::mvt::GeomType;
 use crate::render::{BucketFeature, Ctx, EXTENT, TileFeatures, num, num2};
@@ -38,9 +38,9 @@ pub enum SizeData {
 }
 
 impl SizeData {
-    fn new(p: &PropValue, tile_zoom: f64, gs: &std::rc::Rc<crate::expression::Object>) -> SizeData {
-        let (kind, stops, interp) = p.curve();
-        let eval = |z: f64| num(&p.eval(z, None, None, gs));
+    fn new(p: &PropValue, tile_zoom: f64) -> SizeData {
+        let crate::expression::analysis::ZoomCurve { kind, stops, interpolation: interp, .. } = p.curve();
+        let eval = |z: f64| num(&p.evaluate(&crate::expression::EvalCtx::at_zoom(z)));
         match kind {
             Kind::Constant => SizeData::Constant(eval(tile_zoom + 1.0)),
             Kind::Source => SizeData::Source,
@@ -61,10 +61,15 @@ impl SizeData {
                     interp,
                 }
             }
+            Kind::Camera if stops.is_empty() => SizeData::Constant(eval(tile_zoom + 1.0)),
             Kind::Camera => {
-                let sizes =
-                    stops.iter().map(|&z| eval(if z == f64::NEG_INFINITY { stops[1] - 1.0 } else { z })).collect();
-                SizeData::Camera { stops, sizes, layout_size: eval(tile_zoom + 1.0), interp }
+                let sizes = stops
+                    .iter()
+                    .map(|&z| {
+                        eval(if z == f64::NEG_INFINITY { stops.get(1).copied().unwrap_or(tile_zoom) - 1.0 } else { z })
+                    })
+                    .collect();
+                SizeData::Camera { stops: stops.into_owned(), sizes, layout_size: eval(tile_zoom + 1.0), interp }
             }
         }
     }
@@ -266,7 +271,7 @@ pub fn overlap_mode(layer: &Layer, ctx: &Ctx, tile: &RenderTile, raw: &serde_jso
             _ => {}
         }
     }
-    if ctx.layout(layer, &format!("{kind}-allow-overlap"), None, tile).truthy() { "always" } else { "never" }
+    if ctx.layout(layer, &format!("{kind}-allow-overlap"), None, tile).is_truthy() { "always" } else { "never" }
 }
 
 /// `resolveTokens`: `{name}` → the feature property (JS `String()`), or empty.
@@ -328,7 +333,7 @@ pub fn feature_text(
     let mut text = match ctx.layout(layer, "text-field", Some(f), tile) {
         Value::Formatted(t) => (*t).clone(),
         Value::Null => Formatted { sections: vec![] },
-        v => Formatted::from_string(v.to_js_string()),
+        v => Formatted::from(v.to_js_string()),
     };
     if resolves_tokens(&raw["layout"]["text-field"], field) {
         for s in &mut text.sections {
@@ -377,7 +382,7 @@ pub fn glyph_dependencies(
     out: &mut crate::symbol::glyphs::Dependencies,
 ) {
     let res = Resolved::new(layer, ctx, &tf.tile);
-    let keep_upright = ctx.layout(layer, "text-keep-upright", None, &tf.tile).truthy();
+    let keep_upright = ctx.layout(layer, "text-keep-upright", None, &tf.tile).is_truthy();
     let allow_vertical = res.placement == "point"
         && matches!(ctx.layout(layer, "text-writing-mode", None, &tf.tile), Value::Array(a) if a.iter().any(|m| m.as_str() == Some("vertical")));
     for f in ctx.filtered_features(layer, tf, None, false) {
@@ -424,7 +429,7 @@ impl Builder<'_> {
     }
 
     fn lay_at(&self, name: &str, zoom: f64, f: &BucketFeature, tile: &RenderTile) -> f64 {
-        num(&self.layer.layout(name).eval(zoom, Some(&f.feature), Some(Ctx::canonical(tile)), self.ctx.global_state))
+        num(&self.ctx.eval(self.layer.layout(name), Some(f), tile, zoom))
     }
 
     pub fn build(&self, tf: &TileFeatures) -> SymbolBucket {
@@ -434,11 +439,10 @@ impl Builder<'_> {
         let overscaling = 2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32);
         let tile_pixel_ratio = EXTENT / (512.0 * overscaling);
         let res = Resolved::new(layer, self.ctx, &tile);
-        let gs = self.ctx.global_state;
         let can_overlap = overlap_mode(layer, self.ctx, &tile, self.raw, "text") != "never"
             || overlap_mode(layer, self.ctx, &tile, self.raw, "icon") != "never"
-            || self.lay("text-ignore-placement", None, &tile).truthy()
-            || self.lay("icon-ignore-placement", None, &tile).truthy();
+            || self.lay("text-ignore-placement", None, &tile).is_truthy()
+            || self.lay("icon-ignore-placement", None, &tile).is_truthy();
         let by_y = res.z_order == "viewport-y" || (res.z_order == "auto" && !res.sort_by_key);
         let mut bucket = SymbolBucket {
             tile,
@@ -447,8 +451,8 @@ impl Builder<'_> {
             text: Vec::new(),
             icon: Vec::new(),
             line_vertices: Vec::new(),
-            text_size: SizeData::new(layer.layout("text-size"), zoom, gs),
-            icon_size: SizeData::new(layer.layout("icon-size"), zoom, gs),
+            text_size: SizeData::new(layer.layout("text-size"), zoom),
+            icon_size: SizeData::new(layer.layout("icon-size"), zoom),
             sdf_icons: false,
             icons_need_linear: false,
             has_cursive_text: false,
@@ -567,7 +571,7 @@ impl Builder<'_> {
         // (justification, shaping) in insertion order.
         let mut horizontal: Vec<(&'static str, Shaping)> = Vec::new();
         let mut vertical: Option<Shaping> = None;
-        let keep_upright = self.lay("text-keep-upright", None, &tile).truthy();
+        let keep_upright = self.lay("text-keep-upright", None, &tile).is_truthy();
         let mut text_offset = [0.0, 0.0];
         let variable = self.variable_anchor_offset(f, &tile);
         if let Some(text) = &feature.text {
@@ -1035,7 +1039,7 @@ impl Builder<'_> {
         zoom: f64,
     ) -> [f64; 2] {
         let pack = |v: f64| js_round(v * SIZE_PACK_FACTOR).min(MAX_PACKED_SIZE);
-        let at = |z: f64| num(&prop.eval(z, Some(&f.feature), Some(Ctx::canonical(tile)), self.ctx.global_state));
+        let at = |z: f64| num(&self.ctx.eval(prop, Some(f), tile, z));
         match data {
             SizeData::Source => [pack(at(zoom)), 0.0],
             SizeData::Composite { min_zoom, max_zoom, .. } => [pack(at(*min_zoom)), pack(at(*max_zoom))],

@@ -4,7 +4,7 @@
 use crate::expression::{Object, Properties, Value};
 use crate::mvt::{Feature, GeomType, Layer};
 use serde_json::Value as J;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub const EXTENT: f64 = 8192.0;
 pub const CLIP_START: &str = "geojsonvt_clip_start";
@@ -33,7 +33,7 @@ enum Geom {
 struct GFeature {
     id: Option<Value>,
     geom: Geom,
-    props: Rc<Object>,
+    props: Arc<Object>,
     min_x: f64,
     max_x: f64,
     min_y: f64,
@@ -245,7 +245,7 @@ impl GeoJsonIndex {
                         features.push(Feature {
                             id: f.id.clone(),
                             ty: GeomType::LineString,
-                            properties: Properties::Object(Rc::new(props)),
+                            properties: Properties::Object(Arc::new(props)),
                             geometry: g,
                         });
                     }
@@ -342,7 +342,7 @@ fn convert_feature(out: &mut Vec<GFeature>, f: &J, index: usize, sq_tolerance: f
     out.push(with_bbox(id, geom, props));
 }
 
-fn with_bbox(id: Option<Value>, geom: Geom, props: Rc<Object>) -> GFeature {
+fn with_bbox(id: Option<Value>, geom: Geom, props: Arc<Object>) -> GFeature {
     let (mut min_x, mut max_x, mut min_y, mut max_y) =
         (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     let mut upd = |p: &[f64; 3]| {

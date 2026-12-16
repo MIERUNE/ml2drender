@@ -26,13 +26,8 @@ fn color_ramp(layer: &Layer, ctx: &Ctx) -> Vec<[u8; 4]> {
     let prop = layer.paint("heatmap-color");
     (0..256)
         .map(|i| {
-            let g = Globals {
-                zoom: ctx.transform.zoom,
-                heatmap_density: Some(i as f64 / 255.0),
-                global_state: Some(ctx.global_state.clone()),
-                ..Default::default()
-            };
-            match prop.eval_globals(g) {
+            let g = Globals::at_zoom(ctx.transform.zoom).with_heatmap_density(i as f64 / 255.0);
+            match prop.evaluate(&crate::expression::EvalCtx::with_globals(g)) {
                 Value::Color(c) => ramp_texel(&c),
                 _ => [0; 4],
             }

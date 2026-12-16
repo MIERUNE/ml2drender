@@ -1,7 +1,7 @@
 //! Symbol anchor geometry: line clipping, anchors along lines (`get_anchors.ts`,
 //! `check_max_angle.ts`, `clip_line.ts`), line merging and the pole of inaccessibility.
 
-use crate::expression::value::js_round;
+use crate::expression::js::round as js_round;
 
 pub type P = [f64; 2];
 

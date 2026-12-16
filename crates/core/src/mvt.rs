@@ -2,7 +2,7 @@
 
 use crate::expression::{Properties, TagTable, Value};
 use crate::pbf::Reader;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeomType {
@@ -10,17 +10,6 @@ pub enum GeomType {
     Point = 1,
     LineString = 2,
     Polygon = 3,
-}
-
-impl GeomType {
-    pub fn name(self) -> &'static str {
-        match self {
-            GeomType::Unknown => "Unknown",
-            GeomType::Point => "Point",
-            GeomType::LineString => "LineString",
-            GeomType::Polygon => "Polygon",
-        }
-    }
 }
 
 /// A decoded feature in tile coordinates of its layer's extent. Rings/lines are explicit
@@ -55,7 +44,7 @@ fn decode_value(data: &[u8]) -> Option<Value> {
     let mut v = Value::Null;
     while let Some((f, w)) = r.field() {
         v = match (f, w) {
-            (1, 2) => Value::str(std::str::from_utf8(r.bytes()?).ok()?),
+            (1, 2) => Value::String(std::str::from_utf8(r.bytes()?).ok()?.into()),
             (2, 5) => Value::Number(f32::from_le_bytes(r.fixed()?) as f64),
             (3, 1) => Value::Number(f64::from_le_bytes(r.fixed()?)),
             (4, 0) => Value::Number(r.varint()? as i64 as f64),
@@ -137,14 +126,14 @@ fn decode_layer(data: &[u8]) -> Option<Layer> {
     let mut r = Reader { buf: data, pos: 0 };
     let mut name = String::new();
     let mut extent = 4096;
-    let mut table = TagTable::default();
+    let (mut keys, mut values, mut layer_tags) = (Vec::new(), Vec::new(), Vec::new());
     let mut raw_features: Vec<&[u8]> = Vec::new();
     while let Some((f, w)) = r.field() {
         match (f, w) {
             (1, 2) => name = String::from_utf8_lossy(r.bytes()?).into_owned(),
             (2, 2) => raw_features.push(r.bytes()?),
-            (3, 2) => table.keys.push(String::from_utf8_lossy(r.bytes()?).into()),
-            (4, 2) => table.values.push(decode_value(r.bytes()?)?),
+            (3, 2) => keys.push(String::from_utf8_lossy(r.bytes()?).into()),
+            (4, 2) => values.push(decode_value(r.bytes()?)?),
             (5, 0) => extent = r.varint()? as u32,
             _ => r.skip(w)?,
         }
@@ -172,18 +161,18 @@ fn decode_layer(data: &[u8]) -> Option<Layer> {
                 _ => r.skip(w)?,
             }
         }
-        let start = table.tags.len() as u32;
-        table.tags.extend_from_slice(&tags[..tags.len() & !1]);
-        decoded.push((id, ty, start, table.tags.len() as u32, decode_geometry(&geom)));
+        let start = layer_tags.len() as u32;
+        layer_tags.extend_from_slice(&tags[..tags.len() & !1]);
+        decoded.push((id, ty, start, layer_tags.len() as u32, decode_geometry(&geom)));
     }
-    table.tags.shrink_to_fit();
-    let table = Rc::new(table);
+    layer_tags.shrink_to_fit();
+    let table = Arc::new(TagTable::new(keys, values, layer_tags));
     let features = decoded
         .into_iter()
         .map(|(id, ty, start, end, geometry)| Feature {
             id,
             ty,
-            properties: Properties::Tags(table.clone(), start, end),
+            properties: Properties::tags(table.clone(), start..end),
             geometry,
         })
         .collect();
@@ -280,7 +269,7 @@ pub fn slice_layer(layer: &Layer, parent: crate::tile::TileId, target: crate::ti
         if clipped.is_empty() {
             continue;
         }
-        let round = |v: f64| crate::expression::value::js_round(v * to_extent) as i32;
+        let round = |v: f64| crate::expression::js::round(v * to_extent) as i32;
         features.push(Feature {
             id: f.id.clone(),
             ty: f.ty,
@@ -363,7 +352,7 @@ pub fn encode(layers: &[Layer]) -> Vec<u8> {
     let mut tile = Vec::new();
     for l in layers {
         let mut out = Vec::new();
-        let (mut keys, mut key_ids) = (Vec::new(), crate::hash::HashMap::<Rc<str>, u32>::default());
+        let (mut keys, mut key_ids) = (Vec::new(), crate::hash::HashMap::<Arc<str>, u32>::default());
         let (mut values, mut value_ids) = (Vec::new(), crate::hash::HashMap::<Vec<u8>, u32>::default());
         for f in &l.features {
             let geom = encode_geometry(&f.geometry, f.ty);
@@ -533,14 +522,14 @@ mod tests {
     #[test]
     fn encode_roundtrips_through_decode() {
         let mut props = Object::default();
-        props.insert("name".into(), Value::str("a"));
+        props.insert("name".into(), Value::String("a".into()));
         props.insert("n".into(), Value::Number(-3.0));
         props.insert("f".into(), Value::Number(1.5));
         props.insert("skip".into(), Value::Null);
         let feature = |ty, geometry| Feature {
             id: Some(Value::Number(7.0)),
             ty,
-            properties: Properties::Object(Rc::new(props.clone())),
+            properties: Properties::Object(Arc::new(props.clone())),
             geometry,
         };
         let layer = Layer {
@@ -559,9 +548,9 @@ mod tests {
         assert_eq!(l.features[1].geometry, vec![vec![[0, 0], [10, 10]]]);
         assert_eq!(l.features[2].geometry, vec![vec![[0, 0], [10, 0], [10, 10], [0, 0]]]);
         let p = &l.features[2].properties;
-        assert!(matches!(p.get("name"), Some(Value::String(s)) if &**s == "a"));
-        assert!(matches!(p.get("n"), Some(Value::Number(-3.0))));
-        assert!(matches!(p.get("f"), Some(Value::Number(1.5))));
+        assert!(matches!(p.get("name").map(|v| v.to_value()), Some(Value::String(s)) if &*s == "a"));
+        assert!(matches!(p.get("n").map(|v| v.to_value()), Some(Value::Number(-3.0))));
+        assert!(matches!(p.get("f").map(|v| v.to_value()), Some(Value::Number(1.5))));
         assert!(p.get("skip").is_none());
         assert!(matches!(l.features[0].id, Some(Value::Number(7.0))));
     }

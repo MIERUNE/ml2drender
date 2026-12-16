@@ -72,7 +72,7 @@ fn dist(a: P, b: P) -> f64 {
     mag(sub(a, b))
 }
 fn js_round(v: f64) -> f64 {
-    crate::expression::value::js_round(v)
+    crate::expression::js::round(v)
 }
 
 /// `Math.round(63 * v)` as stored in the vertex attributes: the extrude bytes go into a
@@ -530,23 +530,29 @@ struct Gradient {
 }
 
 impl Gradient {
-    fn new(layer: &Layer, ctx: &Ctx, clips: &[(f64, f64)], width: usize) -> Gradient {
+    fn new(layer: &Layer, clips: &[(f64, f64)], width: usize) -> Gradient {
         let prop = layer.paint("line-gradient");
-        let nearest = matches!(prop, crate::style::PropValue::Expr(e) if e.is_step());
+        let nearest = prop.as_expression().is_some_and(|e| e.is_step());
         let rows = clips
             .iter()
             .map(|&(start, end)| {
                 (0..width)
                     .map(|i| {
                         let t = i as f64 / (width - 1) as f64;
-                        let c = match prop.eval_line_progress(start * (1.0 - t) + end * t, ctx.global_state) {
+                        let c = match prop.evaluate(&crate::expression::EvalCtx::with_globals(
+                            crate::expression::Globals::at_zoom(f64::NAN)
+                                .with_line_progress(start * (1.0 - t) + end * t),
+                        )) {
                             Value::Color(c) => c,
                             _ => crate::expression::color::Color::TRANSPARENT,
                         };
-                        let a = (c.a * 255.0).round();
-                        let un = |v: f64| if c.a == 0.0 { 0.0 } else { (v * 255.0 / c.a).round().clamp(0.0, 255.0) };
+                        let [red, green, blue, alpha] = c.premultiplied_rgba();
+                        let a = (alpha * 255.0).round();
+                        let un = |v: f64| {
+                            if alpha == 0.0 { 0.0 } else { (v * 255.0 / alpha).round().clamp(0.0, 255.0) }
+                        };
                         let pm = |v: f64| (un(v) * a / 255.0).round() as u8;
-                        [pm(c.r), pm(c.g), pm(c.b), a as u8]
+                        [pm(red), pm(green), pm(blue), a as u8]
                     })
                     .collect()
             })
@@ -594,7 +600,7 @@ impl LineBucket {
             let mut b = Builder { clips: std::mem::take(&mut clips), ..Default::default() };
             let props = &f.feature.properties;
             b.clip = match (props.get(crate::geojson::CLIP_START), props.get(crate::geojson::CLIP_END)) {
-                (Some(s), Some(e)) => Some((num(s), num(e))),
+                (Some(s), Some(e)) => Some((num(&s.to_value()), num(&e.to_value()))),
                 _ => None,
             };
             let (join, cap) = (l("line-join"), l("line-cap"));
@@ -642,7 +648,7 @@ pub fn draw_line(
         let to_world = ctx.tile_to_world(&tf.tile);
         let tr = ctx.translate(layer, "line", &tf.tile);
         let gradient = has_gradient.then(|| {
-            let step = matches!(layer.paint("line-gradient"), crate::style::PropValue::Expr(e) if e.is_step());
+            let step = layer.paint("line-gradient").as_expression().is_some_and(|e| e.is_step());
             let width = if step {
                 let overzoom = if tf.tile.canonical.z == source_maxzoom {
                     (2f64.powf(map_max_zoom - tf.tile.canonical.z as f64)).ceil()
@@ -654,7 +660,7 @@ pub fn draw_line(
             } else {
                 256
             };
-            Gradient::new(layer, ctx, &bucket.clips, width)
+            Gradient::new(layer, &bucket.clips, width)
         });
         for (i, b) in &bucket.lines {
             draw_feature(
@@ -676,14 +682,6 @@ pub fn draw_line(
 }
 
 const MAX_TEXTURE_SIZE: u64 = 16384;
-
-fn feature_constant(p: &crate::style::PropValue) -> bool {
-    match p {
-        crate::style::PropValue::Constant(_) => true,
-        crate::style::PropValue::Expr(e) => e.is_feature_constant(),
-        crate::style::PropValue::Function(f) => f.is_zoom_dependent() && !f.is_composite(),
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 fn draw_feature(
@@ -711,9 +709,9 @@ fn draw_feature(
     let pattern = if has_pattern {
         let prop = layer.paint("line-pattern");
         let v = if prop.is_feature_constant() {
-            prop.eval(floor_zoom, None, Some(Ctx::canonical(&tf.tile)), ctx.global_state)
+            ctx.eval(prop, None, &tf.tile, floor_zoom)
         } else {
-            prop.eval(tf.tile.overscaled_z as f64, Some(&f.feature), Some(Ctx::canonical(&tf.tile)), ctx.global_state)
+            ctx.eval(prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
         };
         match super::pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) {
             Some(img) => Some(img),
@@ -725,19 +723,14 @@ fn draw_feature(
     let dash = match if pattern.is_some() {
         Value::Null
     } else {
-        layer.paint("line-dasharray").eval(
-            floor_zoom,
-            Some(&f.feature),
-            Some(Ctx::canonical(&tf.tile)),
-            ctx.global_state,
-        )
+        ctx.eval(layer.paint("line-dasharray"), Some(f), &tf.tile, floor_zoom)
     } {
         Value::Array(a) if !a.is_empty() => {
             let d: Vec<f64> = a.iter().map(num).collect();
             // A non-data-driven dasharray uses the layer's cap only if that is constant too.
             let cap_prop = layer.layout("line-cap");
-            let round = if feature_constant(layer.paint("line-dasharray")) {
-                feature_constant(cap_prop) && l("line-cap").as_str() == Some("round")
+            let round = if layer.paint("line-dasharray").is_feature_constant() {
+                cap_prop.is_feature_constant() && l("line-cap").as_str() == Some("round")
             } else {
                 l("line-cap").as_str() == Some("round")
             };
@@ -826,12 +819,7 @@ fn draw_feature(
     let blur2 = (blur + 1.0 / dpr) as f32;
     let (outset_f, inset_f) = (outset as f32, inset as f32);
     // Dash texture x per vertex: distance in pixels at the integer tile zoom, in dash periods.
-    let floorwidth = num(&layer.paint("line-width").eval(
-        floor_zoom,
-        Some(&f.feature),
-        Some(Ctx::canonical(&tf.tile)),
-        ctx.global_state,
-    ));
+    let floorwidth = num(&ctx.eval(layer.paint("line-width"), Some(f), &tf.tile, floor_zoom));
     let tileratio = 512.0 * 2f64.powf(floor_zoom.max(0.0) - tf.tile.canonical.z as f64) / EXTENT;
     let (sdfgamma, scale_x) = match (&dash, pattern) {
         // The gradient variant of the shader omits the device pixel ratio.
