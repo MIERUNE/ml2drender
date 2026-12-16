@@ -399,6 +399,7 @@ fn offset_near_join(normal: P, offset_normal: P) -> P {
 struct Dash {
     rows: Vec<Vec<u8>>,
     n: usize,
+    full: bool,
     /// Sum of the dasharray, in line widths.
     length: f64,
 }
@@ -491,10 +492,17 @@ fn make_dash(dasharray: &[f64], round: bool) -> Dash {
             }
         }
     }
-    Dash { rows, n, length }
+    // Removing zero-length gaps can leave a single continuous dash, e.g. [2, 0].
+    let full = !round && rows[0].iter().all(|&v| v == 255);
+    Dash { rows, n, full, length }
 }
 
 impl Dash {
+    fn is_solid(&self, gamma: f32, floorwidth: f32) -> bool {
+        // Even a full row can attenuate a thin stroke when smoothstep ends above 1.
+        self.full && gamma > 0.0 && floorwidth > 0.0 && gamma / floorwidth <= 0.5
+    }
+
     /// Bilinear `REPEAT` sample at texture x `u` (0..1 per period) and row offset `r` in
     /// 0..=2n, returning 0..1.
     fn sample(&self, u: f32, r: f32) -> f32 {
@@ -839,6 +847,8 @@ fn draw_feature(
         }
         (None, None) => (0.0, 0.0),
     };
+    let floorwidth_f = floorwidth as f32;
+    let dash = dash.filter(|d| !d.is_solid(sdfgamma, floorwidth_f));
     // Projected: the distance on the output, in pixels of the integer zoom like `linesofar * tileratio`.
     let along = (rotations.is_some() && scale_x != 0.0).then(|| {
         edge_anchored(&points, &starts, scale_x / tileratio / dpr / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)))
@@ -853,7 +863,6 @@ fn draw_feature(
         };
         offset_distances(b, along.is_none()).into_iter().map(|d| d * k).collect::<Vec<f64>>()
     });
-    let floorwidth_f = floorwidth as f32;
     let opacity_f = opacity as f32;
     // Projected: segments across a singularity of the projection are left out (see `bent`).
     let broken: Vec<bool> = match rotations {
@@ -1040,5 +1049,17 @@ mod tests {
                 assert!((x - x.round()).abs() < 1e-3, "{start} {edge} {x}");
             }
         }
+    }
+    #[test]
+    fn gapless_dash_requires_full_coverage() {
+        let dash = make_dash(&[2.0, 0.0], false);
+        let gamma = 1.0 / dash.length as f32;
+        assert!(dash.is_solid(gamma, 1.0));
+        assert!(!dash.is_solid(gamma, 0.5));
+        assert!(!dash.is_solid(gamma, 0.0));
+        assert!(raster::smoothstep(-0.5, 1.5, dash.sample(0.25, 0.0)) < 1.0);
+        assert!(!make_dash(&[2.0, 1.0], false).is_solid(gamma, 4.0));
+        assert!(!make_dash(&[2.0, 0.0], true).is_solid(gamma, 4.0));
+        assert!(!make_dash(&[0.0, 0.0], false).is_solid(gamma, 4.0));
     }
 }
