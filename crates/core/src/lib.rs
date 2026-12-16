@@ -8,6 +8,7 @@ pub(crate) mod geojson;
 mod hash;
 mod image;
 mod mvt;
+mod pbf;
 mod projection;
 mod render;
 mod sprite;

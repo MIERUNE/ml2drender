@@ -1,6 +1,7 @@
 //! Mapbox Vector Tile (protobuf) decoding and encoding.
 
 use crate::expression::{Properties, TagTable, Value};
+use crate::pbf::Reader;
 use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,63 +38,6 @@ pub struct Layer {
     pub name: String,
     pub extent: u32,
     pub features: Vec<Feature>,
-}
-
-pub(crate) struct Reader<'a> {
-    pub buf: &'a [u8],
-    pub pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    pub fn varint(&mut self) -> Option<u64> {
-        let mut v = 0u64;
-        for shift in (0..64).step_by(7) {
-            let b = *self.buf.get(self.pos)?;
-            self.pos += 1;
-            v |= ((b & 0x7f) as u64) << shift;
-            if b < 0x80 {
-                return Some(v);
-            }
-        }
-        None
-    }
-
-    pub fn bytes(&mut self) -> Option<&'a [u8]> {
-        let len = self.varint()? as usize;
-        let s = self.buf.get(self.pos..self.pos + len)?;
-        self.pos += len;
-        Some(s)
-    }
-
-    /// Next (field, wire type); `None` at end.
-    pub fn field(&mut self) -> Option<(u64, u8)> {
-        if self.pos >= self.buf.len() {
-            return None;
-        }
-        let k = self.varint()?;
-        Some((k >> 3, (k & 7) as u8))
-    }
-
-    pub fn skip(&mut self, wire: u8) -> Option<()> {
-        match wire {
-            0 => {
-                self.varint()?;
-            }
-            1 => self.pos += 8,
-            2 => {
-                self.bytes()?;
-            }
-            5 => self.pos += 4,
-            _ => return None,
-        }
-        (self.pos <= self.buf.len()).then_some(())
-    }
-
-    fn fixed<const N: usize>(&mut self) -> Option<[u8; N]> {
-        let s = self.buf.get(self.pos..self.pos + N)?;
-        self.pos += N;
-        s.try_into().ok()
-    }
 }
 
 /// Packed varints, into a reused buffer.

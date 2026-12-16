@@ -9,7 +9,7 @@
 //! code points that was not looked up yet.
 
 use crate::hash::HashMap;
-use crate::mvt::Reader;
+use crate::pbf::Reader;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
