@@ -4,7 +4,7 @@
 
 use super::arabic;
 use super::bidi;
-use super::glyphs::{BORDER, Glyph, Glyphs, Metrics};
+use super::glyphs::{BORDER, FontStack, Glyph, Glyphs, Metrics};
 use super::unicode;
 use crate::expression::value::Formatted;
 use crate::hash::HashMap;
@@ -24,18 +24,16 @@ pub enum WritingMode {
     HorizontalOnly,
 }
 
-#[derive(Debug, Clone)]
-pub enum SectionKind {
-    Text { font_stack: String },
-    Image { name: String },
+enum SectionKind<'a> {
+    Text { font: Option<&'a FontStack> },
+    Image { image: Option<&'a Rc<StyleImage>> },
 }
 
-#[derive(Debug, Clone)]
-pub struct Section {
-    pub scale: f64,
+struct Section<'a> {
+    scale: f64,
     /// `verticalAlign` factor: top 0, center 0.5, bottom 1.
-    pub valign: f64,
-    pub kind: SectionKind,
+    valign: f64,
+    kind: SectionKind<'a>,
 }
 
 #[derive(Clone)]
@@ -113,9 +111,7 @@ pub fn display_size(img: &StyleImage) -> [f64; 2] {
 }
 
 struct Ctx<'a> {
-    glyphs: &'a Glyphs,
-    images: &'a HashMap<String, Rc<StyleImage>>,
-    sections: Vec<Section>,
+    sections: Vec<Section<'a>>,
 }
 
 /// A line of text: characters and the section of each.
@@ -125,37 +121,30 @@ struct Tagged {
     section: Vec<usize>,
 }
 
-impl Ctx<'_> {
-    fn glyph(&self, s: &Section, c: char) -> Option<&Rc<Glyph>> {
-        match &s.kind {
-            SectionKind::Text { font_stack } => self.glyphs.get(font_stack, c),
-            SectionKind::Image { .. } => None,
-        }
-    }
-
-    fn image(&self, s: &Section) -> Option<&Rc<StyleImage>> {
-        match &s.kind {
-            SectionKind::Image { name } => self.images.get(name),
+impl Section<'_> {
+    fn image(&self) -> Option<&Rc<StyleImage>> {
+        match self.kind {
+            SectionKind::Image { image } => image,
             SectionKind::Text { .. } => None,
         }
     }
 
     /// `getGlyphAdvance`.
-    fn advance(&self, c: char, s: &Section, spacing: f64, layout_text_size: f64) -> f64 {
-        match &s.kind {
-            SectionKind::Text { .. } => self.glyph(s, c).map_or(0.0, |g| g.metrics.advance * s.scale + spacing),
-            SectionKind::Image { .. } => {
-                self.image(s).map_or(0.0, |img| display_size(img)[0] * s.scale * ONE_EM / layout_text_size + spacing)
+    fn advance(&self, c: char, spacing: f64, layout_text_size: f64) -> f64 {
+        match self.kind {
+            SectionKind::Text { font } => {
+                font.and_then(|f| f.get(c)).map_or(0.0, |g| g.metrics.advance * self.scale + spacing)
+            }
+            SectionKind::Image { image } => {
+                image.map_or(0.0, |img| display_size(img)[0] * self.scale * ONE_EM / layout_text_size + spacing)
             }
         }
     }
+}
 
+impl Ctx<'_> {
     fn total_width(&self, t: &Tagged, spacing: f64, layout_text_size: f64) -> f64 {
-        t.chars
-            .iter()
-            .zip(&t.section)
-            .map(|(&c, &s)| self.advance(c, &self.sections[s], spacing, layout_text_size))
-            .sum()
+        t.chars.iter().zip(&t.section).map(|(&c, &s)| self.sections[s].advance(c, spacing, layout_text_size)).sum()
     }
 
     /// `determineLineBreaks`: indices to break at, chosen by least badness.
@@ -237,7 +226,7 @@ impl Ctx<'_> {
                 }
             }
             if !unicode::is_whitespace(c) {
-                x += self.advance(c, &self.sections[t.section[i]], spacing, layout_text_size);
+                x += self.sections[t.section[i]].advance(c, spacing, layout_text_size);
             }
         }
         let last = evaluate(&breaks, t.chars.len(), x, 0.0, true);
@@ -270,7 +259,7 @@ pub fn shape_text(
     layout_text_size: f64,
     layout_text_size_this_zoom: f64,
 ) -> Option<Shaping> {
-    let mut ctx = Ctx { glyphs, images, sections: Vec::new() };
+    let mut ctx = Ctx { sections: Vec::with_capacity(text.sections.len()) };
     let mut input = Tagged { chars: Vec::new(), section: Vec::new() };
     let mut image_cp = 0xE000u32;
     for s in &text.sections {
@@ -284,11 +273,11 @@ pub fn shape_text(
                 // Each image takes a private-use code point.
                 let c = char::from_u32(image_cp).unwrap_or('\u{e000}');
                 image_cp += 1;
-                (SectionKind::Image { name: img.name.clone() }, vec![c])
+                (SectionKind::Image { image: images.get(&img.name) }, vec![c])
             }
             Some(_) => continue,
             None => {
-                let font_stack = s.font_stack.clone().unwrap_or_else(|| default_font_stack.to_string());
+                let font = glyphs.stack(s.font_stack.as_deref().unwrap_or(default_font_stack));
                 let mut chars = Vec::with_capacity(s.text.len());
                 // The alef of a lam-alef ligature the font lacks, held back until the marks of the lam
                 // (the bare ones after the ligature) are out.
@@ -299,7 +288,7 @@ pub fn shape_text(
                     }
                     // A font without this presentation form (Cairo has no mark forms, Lateef none at all)
                     // gets the unjoined letter, where GL JS draws nothing.
-                    match arabic::unshaped(c).filter(|_| glyphs.get(&font_stack, c).is_none()) {
+                    match arabic::unshaped(c).filter(|_| font.and_then(|f| f.get(c)).is_none()) {
                         Some((a, b)) => {
                             chars.push(a);
                             alef = b;
@@ -308,7 +297,7 @@ pub fn shape_text(
                     }
                 }
                 chars.extend(alef);
-                (SectionKind::Text { font_stack }, chars)
+                (SectionKind::Text { font }, chars)
             }
         };
         let scale =
@@ -409,10 +398,7 @@ fn shape_lines(
         }
         // calculateLineContentSize
         let max_image = |k: usize| {
-            line.section
-                .iter()
-                .filter_map(|&s| ctx.image(&ctx.sections[s]).map(|i| display_size(i)[k]))
-                .fold(0.0, f64::max)
+            line.section.iter().filter_map(|&s| ctx.sections[s].image().map(|i| display_size(i)[k])).fold(0.0, f64::max)
         };
         let content_height = (line_max_scale * ONE_EM).max(max_image(1) * size_factor);
         let content_width = (line_max_scale * ONE_EM).max(max_image(0) * size_factor);
@@ -432,9 +418,9 @@ fn shape_lines(
                 ctx.sections[si].scale *= size_factor;
             }
             let section = &ctx.sections[si];
-            let (tex, metrics, baseline_offset) = match &section.kind {
-                SectionKind::Text { .. } => {
-                    let Some(g) = ctx.glyph(section, c) else { continue };
+            let (tex, metrics, baseline_offset) = match section.kind {
+                SectionKind::Text { font } => {
+                    let Some(g) = font.and_then(|f| f.get(c)) else { continue };
                     let offset = if vertical {
                         content_width - section.scale * ONE_EM
                     } else {
@@ -442,8 +428,8 @@ fn shape_lines(
                     };
                     (Tex::Glyph(g.clone()), g.metrics, offset)
                 }
-                SectionKind::Image { .. } => {
-                    let Some(img) = ctx.image(section) else { continue };
+                SectionKind::Image { image } => {
+                    let Some(img) = image else { continue };
                     let size = display_size(img);
                     let metrics = Metrics {
                         width: size[0],

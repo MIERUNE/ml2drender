@@ -101,19 +101,30 @@ pub fn parse(data: &[u8], wanted: &BTreeSet<u32>) -> HashMap<u32, Rc<Glyph>> {
 /// A provided range file.
 #[derive(Default)]
 struct Range {
-    /// The kept glyphs by code point.
-    glyphs: HashMap<u32, Rc<Glyph>>,
     /// The code points looked up in it, found or not.
     looked_up: BTreeSet<u32>,
     /// The file failed to load: its glyphs are missing.
     failed: bool,
 }
 
-/// Provided glyph ranges by font stack (`"Font A,Font B"`) and range index (`codepoint / 256`).
+/// Requests are grouped by range. Shaping only needs a single code point lookup
+/// once the section's font stack has been resolved.
+#[derive(Default)]
+pub(super) struct FontStack {
+    ranges: HashMap<u32, Range>,
+    glyphs: HashMap<u32, Rc<Glyph>>,
+}
+
+impl FontStack {
+    pub fn get(&self, c: char) -> Option<&Rc<Glyph>> {
+        self.glyphs.get(&(c as u32))
+    }
+}
+
 #[derive(Default)]
 pub struct Glyphs {
     pub url: Option<String>,
-    ranges: HashMap<(String, u32), Range>,
+    stacks: HashMap<String, FontStack>,
 }
 
 /// The code points of text by font stack.
@@ -124,7 +135,7 @@ pub type RangeNeed = ((String, u32), BTreeSet<u32>);
 
 impl Glyphs {
     pub fn new(url: Option<&str>) -> Glyphs {
-        Glyphs { url: url.map(String::from), ranges: HashMap::default() }
+        Glyphs { url: url.map(String::from), stacks: HashMap::default() }
     }
 
     pub fn range_url(&self, stack: &str, range: u32) -> Option<String> {
@@ -138,11 +149,12 @@ impl Glyphs {
         // (`shape_text`), which are only asked for then, so fonts that have the forms fetch nothing more.
         let mut fallback = Dependencies::new();
         for (stack, cps) in deps {
+            let Some(font) = self.stacks.get(stack) else { continue };
             for &cp in cps.range(0xFB50..=0xFEFF) {
-                let missing = self
+                let missing = font
                     .ranges
-                    .get(&(stack.clone(), cp / 256))
-                    .is_some_and(|r| r.failed || (r.looked_up.contains(&cp) && !r.glyphs.contains_key(&cp)));
+                    .get(&(cp / 256))
+                    .is_some_and(|r| r.failed || (r.looked_up.contains(&cp) && !font.glyphs.contains_key(&cp)));
                 if let Some((a, b)) = char::from_u32(cp).filter(|_| missing).and_then(super::arabic::unshaped) {
                     let to = fallback.entry(stack.clone()).or_default();
                     to.extend(std::iter::once(a).chain(b).map(|c| c as u32));
@@ -161,19 +173,22 @@ impl Glyphs {
             &merged
         };
         let mut out: Vec<(String, RangeNeed)> = Vec::new();
-        for (stack, cp) in deps.iter().flat_map(|(stack, cps)| cps.iter().map(move |cp| (stack, cp))) {
-            let key = (stack.clone(), cp / 256);
-            if self.ranges.get(&key).is_some_and(|r| r.failed || r.looked_up.contains(cp)) {
-                continue;
-            }
-            // `deps` is sorted, so a range's code points are adjacent.
-            match out.last_mut() {
-                Some((_, (k, cps))) if *k == key => {
-                    cps.insert(*cp);
+        for (stack, cps) in deps {
+            let font = self.stacks.get(stack);
+            for &cp in cps {
+                let range = cp / 256;
+                if font.and_then(|f| f.ranges.get(&range)).is_some_and(|r| r.failed || r.looked_up.contains(&cp)) {
+                    continue;
                 }
-                _ => {
-                    let Some(url) = self.range_url(stack, key.1) else { continue };
-                    out.push((url, (key, BTreeSet::from([*cp]))));
+                // `deps` is sorted, so a range's code points are adjacent.
+                match out.last_mut() {
+                    Some((_, ((name, n), wanted))) if name == stack && *n == range => {
+                        wanted.insert(cp);
+                    }
+                    _ => {
+                        let Some(url) = self.range_url(stack, range) else { continue };
+                        out.push((url, ((stack.clone(), range), BTreeSet::from([cp]))));
+                    }
                 }
             }
         }
@@ -182,22 +197,27 @@ impl Glyphs {
 
     /// The range file `key` (`None`: failed to load), keeping the glyphs of `wanted`.
     pub fn provide(&mut self, key: (String, u32), wanted: &BTreeSet<u32>, bytes: Option<&[u8]>) {
-        let range = self.ranges.entry(key).or_default();
+        let font = self.stacks.entry(key.0).or_default();
+        let range = font.ranges.entry(key.1).or_default();
         let wanted: BTreeSet<u32> = wanted.difference(&range.looked_up).copied().collect();
         if range.failed || wanted.is_empty() {
             return;
         }
         match bytes {
-            Some(bytes) => range.glyphs.extend(parse(bytes, &wanted)),
+            Some(bytes) => font.glyphs.extend(parse(bytes, &wanted)),
             None if range.looked_up.is_empty() => range.failed = true,
             None => {}
         }
         range.looked_up.extend(wanted);
     }
 
+    pub(super) fn stack(&self, stack: &str) -> Option<&FontStack> {
+        self.stacks.get(stack)
+    }
+
+    #[cfg(test)]
     pub fn get(&self, stack: &str, c: char) -> Option<&Rc<Glyph>> {
-        let cp = c as u32;
-        self.ranges.get(&(stack.to_string(), cp / 256))?.glyphs.get(&cp)
+        self.stack(stack)?.get(c)
     }
 
     /// A blank glyph with `metrics`, for tests of text layout.
@@ -205,13 +225,37 @@ impl Glyphs {
     pub fn insert(&mut self, stack: &str, c: char, metrics: Metrics) {
         let cp = c as u32;
         let glyph = Glyph { bitmap: Vec::new(), bw: 0, bh: 0, metrics };
-        self.ranges.entry((stack.to_string(), cp / 256)).or_default().glyphs.insert(cp, Rc::new(glyph));
+        self.stacks.entry(stack.to_string()).or_default().glyphs.insert(cp, Rc::new(glyph));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shaping_keeps_stacks_separate_across_range_requests() {
+        let mut glyphs = Glyphs::new(Some("{fontstack}/{range}"));
+        let deps =
+            Dependencies::from([("A".into(), BTreeSet::from([65, 66, 0x3042])), ("B".into(), BTreeSet::from([65]))]);
+        let requests = glyphs.needs(&deps);
+        assert_eq!(
+            requests.iter().map(|(url, _)| url.as_str()).collect::<Vec<_>>(),
+            ["A/0-255", "A/12288-12543", "B/0-255"]
+        );
+        for (_, (key, wanted)) in requests {
+            // A range containing just "A", with a different advance in each stack.
+            let advance = if key.0 == "A" { 8 } else { 13 };
+            let bytes = [10, 6, 26, 4, 8, 65, 56, advance];
+            let data = (key.1 == 0).then_some(&bytes[..]);
+            glyphs.provide(key, &wanted, data);
+        }
+        assert!(glyphs.needs(&deps).is_empty());
+        assert_eq!(glyphs.stack("A").unwrap().get('A').unwrap().metrics.advance, 8.);
+        assert_eq!(glyphs.stack("B").unwrap().get('A').unwrap().metrics.advance, 13.);
+        assert!(glyphs.stack("A").unwrap().get('B').is_none());
+        assert!(glyphs.stack("A").unwrap().get('あ').is_none());
+    }
 
     #[test]
     fn fallback_letters_once_forms_are_missing() {
@@ -221,9 +265,10 @@ mod tests {
         let urls = |g: &Glyphs| g.needs(&deps).into_iter().map(|(url, _)| url).collect::<Vec<_>>();
         assert_eq!(urls(&glyphs), ["f/65024-65279.pbf"]);
         // The range has beh's form but not the fatha's: the bare fatha is asked for next.
-        let range = glyphs.ranges.entry(("f".to_string(), 0xFE)).or_default();
+        let font = glyphs.stacks.entry("f".to_string()).or_default();
+        let range = font.ranges.entry(0xFE).or_default();
         range.looked_up.extend([0xFE8F, 0xFE76]);
-        range.glyphs.insert(0xFE8F, Rc::new(Glyph { bitmap: vec![], bw: 0, bh: 0, metrics: Metrics::default() }));
+        font.glyphs.insert(0xFE8F, Rc::new(Glyph { bitmap: vec![], bw: 0, bh: 0, metrics: Metrics::default() }));
         let needs = glyphs.needs(&deps);
         assert_eq!(needs.len(), 1);
         assert_eq!(needs[0].0, "f/1536-1791.pbf");
