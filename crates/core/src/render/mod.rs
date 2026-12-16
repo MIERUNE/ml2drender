@@ -804,7 +804,12 @@ pub fn draw_fill(
     let outline_hidden = constant_opaque && antialias && !has_outline_color;
     let mut covered = vec![false; if outline_hidden && pass == Pass::All { target.w * target.h } else { 0 }];
     let pattern_prop = layer.paint("fill-pattern");
-    // Per tile: its bucket and the features to outline (index into `polygons`, outline paint,
+    // Shared layouts can have different paint, so combine groups only at draw time.
+    let shared_paint = !has_pattern
+        && layer.paint("fill-color").is_feature_constant()
+        && layer.paint("fill-opacity").is_feature_constant()
+        && (!has_outline_color || layer.paint("fill-outline-color").is_feature_constant());
+    // Per tile: its bucket and the features to outline (polygon range, outline paint,
     // and the fill pattern's size if any). The edges are computed again in the outline pass:
     // holding them meanwhile took more memory than the buckets.
     let mut prepared = Vec::new();
@@ -834,7 +839,10 @@ pub fn draw_fill(
         let to_screen = screen_of(tf);
         let tp = pattern::TilePattern::new(ctx, &tf.tile);
         let mut outlines = Vec::new();
-        for (j, (i, polygons)) in bucket.groups.iter().enumerate() {
+        let Some((first, _)) = bucket.groups.first() else { continue };
+        let shared = [(*first, 0..bucket.polygons.len())];
+        let groups = if shared_paint { &shared[..] } else { &bucket.groups };
+        for (i, polygons) in groups {
             let f = &bucket.features[*i];
             let opacity = num(&ctx.paint(layer, "fill-opacity", Some(f), &tf.tile));
             let fill_color = color(&ctx.paint(layer, "fill-color", Some(f), &tf.tile), opacity);
@@ -877,7 +885,7 @@ pub fn draw_fill(
             // Only patterns read the varying (outlines too: theirs is a color or this pattern).
             let pattern_size = matches!(paint, FillPaint::Pattern { .. }).then_some(size);
             if antialias && opacity >= 0.01 {
-                outlines.push((j, outline_paint, pattern_size));
+                outlines.push((polygons.clone(), outline_paint, pattern_size));
             }
             if opacity < 0.01 || pass == Pass::Translucent {
                 continue;
@@ -977,8 +985,8 @@ pub fn draw_fill(
     for (tf, bucket, outlines) in prepared {
         let to_screen = screen_of(tf);
         let tp = pattern::TilePattern::new(ctx, &tf.tile);
-        for (j, paint, pattern_size) in outlines {
-            for polygon in &bucket.polygons[bucket.groups[j].1.clone()] {
+        for (range, paint, pattern_size) in outlines {
+            for polygon in &bucket.polygons[range] {
                 let points = &bucket.points[polygon.points.clone()];
                 screen.clear();
                 screen.extend(points.iter().map(|p| to_screen(*p)));
@@ -1419,5 +1427,39 @@ mod tests {
         let b = Ctx::new(&second, &images).masks(&[tile], 32, 32);
         assert!(!a[0].get(8, 24));
         assert!(b[0].get(8, 24));
+    }
+
+    #[test]
+    fn shared_fill_paint_tracks_zoom_and_matches_per_feature_evaluation() {
+        use crate::{Renderer, View};
+        // The polygon crosses tile boundaries. Its hole and the second polygon both
+        // exercise the separate outline pass after reusing the vertex scratch space.
+        let mut style = serde_json::json!({
+            "version": 8,
+            "sources": {"g": {"type": "geojson", "data": {"type": "Feature", "properties": {"alpha": 0.3},
+                "geometry": {"type": "MultiPolygon", "coordinates": [
+                    [[[-10,-8],[4,-8],[4,8],[-10,8],[-10,-8]], [[-6,-3],[-6,3],[-2,3],[-2,-3],[-6,-3]]],
+                    [[[6,-5],[10,1],[6,5],[6,-5]]]
+                ]}}}},
+            "layers": [{"id": "f", "source": "g", "type": "fill",
+                "paint": {"fill-color": "#0088ff", "fill-outline-color": "#f36307",
+                    "fill-opacity": ["interpolate", ["linear"], ["zoom"], 2, 0.3, 3, 0.8]}}]
+        });
+        let view = |zoom| View { center: [0.0, 0.0], zoom, bearing: 17.0, tiled: false, ..View::tile(0, 0, 0, 256) };
+        let mut shared = Renderer::new(&style.to_string(), view(2.0)).unwrap();
+        assert!(shared.style.layers[0].paint("fill-opacity").is_feature_constant());
+        style["layers"][0]["paint"]["fill-opacity"][4] = serde_json::json!(["number", ["get", "alpha"]]);
+        let dynamic = style.to_string();
+        let mut previous = None;
+        for zoom in [2.0, 2.75, 2.25, 2.0] {
+            let mut reference = Renderer::new(&dynamic, view(zoom)).unwrap();
+            assert!(!reference.style.layers[0].paint("fill-opacity").is_feature_constant());
+            shared.set_view(view(zoom));
+            let rgba = shared.render().unwrap();
+            assert!(rgba.iter().any(|&v| v != 0));
+            assert!(rgba == reference.render().unwrap(), "zoom {zoom}");
+            assert!(previous.as_ref() != Some(&rgba));
+            previous = Some(rgba);
+        }
     }
 }
