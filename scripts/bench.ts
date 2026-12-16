@@ -176,9 +176,10 @@ const pyramid = (maxZoom: number) => {
   const tiles = Array.from({length: maxZoom - 13}, (_, i) => Array.from({length: 4 ** (i + 1)}, (_, j) => grid(14 + i)(j))).flat();
   return {series: (i: number) => tiles[i % tiles.length], tiles: tiles.length};
 };
+// `light` cases are small or exercise one part of the renderer: reported in a separate table.
 // With `then`, prime one renderer with `view` before timing. With `series`, include setup once and
 // render `tiles` XYZ tiles (--tiles N overrides it).
-type Case = {name: string; style: string; crs?: object} & (
+type Case = {name: string; style: string; crs?: object; light?: boolean} & (
   {view: View; then?: View[]; series?: never; tiles?: never} | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never}
 );
 const countOf = (c: Case) => tileCount || c.tiles || 0;
@@ -198,29 +199,29 @@ const cases: Case[] = tileCount ? [
   ...['fill', 'line'].flatMap((style) => {
     const view = {center: berlin, zoom: 15, width: 1024, height: 1024};
     return [
-      {name: `bright ${style} only z14`, style, view: {...view, zoom: 14}},
-      {name: `bright ${style} only z15 (reuse)`, style, view, then: [view, view, view, view]},
+      {name: `bright ${style} only z14`, style, view: {...view, zoom: 14}, light: true},
+      {name: `bright ${style} only z15 (reuse)`, style, view, then: [view, view, view, view], light: true},
     ];
   }),
-  {name: 'MVT road lengths, 12 layers', style: 'lengths', view: {center: berlin, zoom: 14, width: 512, height: 512}},
+  {name: 'MVT road lengths, 12 layers', style: 'lengths', view: {center: berlin, zoom: 14, width: 512, height: 512}, light: true},
   {name: 'hillshade + color-relief', style: 'dem', view: {center: terrain, zoom: 13, width: 512, height: 512, pixelRatio: 2}},
   {name: 'hillshade + color-relief, margin 64', style: 'dem', view: {center: terrain, zoom: 13, width: 512, height: 512, pixelRatio: 2, margin: 64}},
   // Margins: one tile, whose margin reads its neighbors only for labels.
-  {name: 'bright tile 15/17605/10749, margin 64', style: 'bright', view: {center: middle, zoom: 15, width: 512, height: 512, margin: 64}},
-  {name: 'bright tile 15/17605/10749 bearing 17°, margin 64', style: 'bright', view: {center: middle, zoom: 15, bearing: 17, width: 512, height: 512, margin: 64}},
+  {name: 'bright tile 15/17605/10749, margin 64', style: 'bright', view: {center: middle, zoom: 15, width: 512, height: 512, margin: 64}, light: true},
+  {name: 'bright tile 15/17605/10749 bearing 17°, margin 64', style: 'bright', view: {center: middle, zoom: 15, bearing: 17, width: 512, height: 512, margin: 64}, light: true},
   {name: 'bright LAEA Europe z15', style: 'bright', crs: laea, view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
   // Inside the middle tile (611 m of its 745 m) and reaching its neighbors with the margin.
-  {name: 'bright LAEA Europe z15, margin 64', style: 'bright', crs: laea, view: {center: middle, zoom: 15, width: 256, height: 256, pixelRatio: 2, margin: 64}},
+  {name: 'bright LAEA Europe z15, margin 64', style: 'bright', crs: laea, view: {center: middle, zoom: 15, width: 256, height: 256, pixelRatio: 2, margin: 64}, light: true},
   // One raster tile; its margin reaches the other three.
-  {name: 'raster tile 12/758/1608, margin 64', style: 'satellite', view: {center: tile(12, 758.5, 1608.5), zoom: 11, width: 256, height: 256, pixelRatio: 2, margin: 64}},
+  {name: 'raster tile 12/758/1608, margin 64', style: 'satellite', view: {center: tile(12, 758.5, 1608.5), zoom: 11, width: 256, height: 256, pixelRatio: 2, margin: 64}, light: true},
   // The same in NAD83 Conus Albers: 128 px (3.7 km) inside the tile (7.9 km), and 3.7 km more each side.
-  {name: 'raster Conus Albers, margin 128', style: 'satellite', crs: crs('EPSG:5070'), view: {center: tile(12, 758.5, 1608.5), zoom: 11.4, width: 128, height: 128, pixelRatio: 2, margin: 128}},
+  {name: 'raster Conus Albers, margin 128', style: 'satellite', crs: crs('EPSG:5070'), view: {center: tile(12, 758.5, 1608.5), zoom: 11.4, width: 128, height: 128, pixelRatio: 2, margin: 128}, light: true},
   {name: 'raster', style: 'satellite', view: {center: terrain, zoom: 13.5, bearing: 17, width: 512, height: 512, pixelRatio: 2}},
-  {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}},
+  {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}, light: true},
   {name: 'GeoJSON 10k labels', style: 'labels', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   {name: 'GeoJSON 1024 icons', style: 'icons', view: {center: berlin, zoom: 14, width: 1024, height: 1024}},
   {name: 'bright z14, neighboring data tiles', style: 'bright', view: neighbors[0], then: neighbors.slice(1)},
-  {name: 'GeoJSON lines, 8 layers, neighboring data tiles', style: 'lines', view: neighbors[0], then: neighbors.slice(1)},
+  {name: 'GeoJSON lines, 8 layers, neighboring data tiles', style: 'lines', view: neighbors[0], then: neighbors.slice(1), light: true},
   {name: 'GeoJSON lines, 32 layers, neighboring data tiles', style: 'lines32', view: neighbors[0], then: neighbors.slice(1)},
   // One z14 data tile: the whole of it, then its four z15 quadrants.
   ...[{name: 'bright z15, 4 tiles of one data tile (reuse)', style: 'bright', view: {center: shift(berlin, 15, -512, -512), zoom: 15, width: 1024, height: 1024}},
@@ -316,10 +317,12 @@ const mib = (bytes: number) => `${(bytes / 2 ** 20).toFixed(1)} MiB`;
 
 const [base, ...others] = loaded;
 const head = `| Case | ${loaded.map((v) => v.name).join(' | ')} | Change | Spread | RGBA |`;
-const rows = [head, `|---|${loaded.map(() => '---:|').join('')}---:|---:|---|`];
+const separator = `|---|${loaded.map(() => '---:|').join('')}---:|---:|---|`;
+const tables = {realistic: [head, separator], lightweight: [head, separator], overall: [head, separator]};
 const memory = loaded.map(() => 0);
 let regressions = 0;
 for (const c of selected) {
+  const rows = c.light ? tables.lightweight : tables.realistic;
   if (c.crs && loaded.some((v) => typeof v.api.MapRenderer.prototype.projected !== 'function')) {
     rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | Skipped (projected views unavailable) | | |`);
     continue;
@@ -439,13 +442,14 @@ if (omt) {
 if (loaded.some((v) => v.wasm)) {
   const sizes = loaded.map((v) => (v.wasm ? statSync(v.wasm).size : 0));
   const cell = (xs: number[], f: (x: number) => string) => `| ${xs.map((x) => (x ? f(x) : '-')).join(' | ')} | | | |`;
-  rows.push(`| WASM size ${cell(sizes, (b) => `${(b / 1e6).toFixed(3)} MB`)}`);
-  rows.push(`| Peak WASM memory ${cell(memory, mib)}`);
+  tables.overall.push(`| WASM size ${cell(sizes, (b) => `${(b / 1e6).toFixed(3)} MB`)}`);
+  tables.overall.push(`| Peak WASM memory ${cell(memory, mib)}`);
 }
 
 console.log(`## Benchmark: ${others.map((v) => v.name).join(', ')} vs ${base.name}${threadCpu ? ' (main thread CPU time)' : ''}
 
-${rows.join('\n')}
+${[['Realistic', tables.realistic], ['Lightweight', tables.lightweight], ['Overall', tables.overall]]
+  .filter(([, rows]) => rows.length > 2).map(([title, rows]) => `### ${title}\n\n${(rows as string[]).join('\n')}`).join('\n\n')}
 
 Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources and reuses the WASM instance (ttlMs = 0). " : ""}${tileCount
   ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. ${paired ? 'The order alternates per tile. ' : ''}Time per tile includes initialization and the first render.`
