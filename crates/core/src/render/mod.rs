@@ -835,6 +835,12 @@ pub fn draw_fill(
             } else {
                 FillPaint::Color(fill_color)
             };
+            // A zoom- or feature-dependent color can also be opaque. It
+            // replaces visible pixels but must not write the opaque pass's depth.
+            let opaque = match paint {
+                FillPaint::Color(c) => raster::opaque_pixel(c),
+                FillPaint::Pattern { .. } => None,
+            };
             let size = match &paint {
                 FillPaint::Pattern { img, .. } => pattern::display_size(img),
                 FillPaint::Color(_) => [1.0, 1.0],
@@ -878,23 +884,38 @@ pub fn draw_fill(
                             continue;
                         }
                     }
-                    if constant_opaque {
+                    if let Some(px) = opaque {
                         let w = target.w;
-                        let px = raster::opaque_pixel(fill_color);
+                        let [left, top, right, bottom] = target.clip;
                         raster::for_each_run(target.w, target.h, p, |y, x0, x1| {
-                            if let (Some(px), Some(run), true) = (px, tf.mask.clip_run(y, x0, x1), covered.is_empty()) {
-                                target.cover_run(y * w + run.start..y * w + run.end, px);
+                            let (x0, x1) = (x0.max(left), x1.min(right));
+                            if y < top || y >= bottom || x0 >= x1 {
+                                return;
+                            }
+                            if let Some(run) = tf.mask.clip_run(y, x0, x1) {
+                                let range = y * w + run.start..y * w + run.end;
+                                if constant_opaque {
+                                    if !covered.is_empty() {
+                                        covered[range.clone()].fill(true);
+                                    }
+                                    target.cover_run(range, px);
+                                } else {
+                                    target.replace_run(range, px);
+                                }
                                 return;
                             }
                             for x in x0..x1 {
-                                if tf.mask.get(x, y) {
-                                    if let Some(c) = covered.get_mut(y * w + x) {
+                                if !tf.mask.get(x, y) {
+                                    continue;
+                                }
+                                let i = y * w + x;
+                                if constant_opaque {
+                                    if let Some(c) = covered.get_mut(i) {
                                         *c = true;
                                     }
-                                    match px {
-                                        Some(px) => target.cover_pixel(y * w + x, px),
-                                        None => target.cover(y * w + x, fill_color),
-                                    }
+                                    target.cover_pixel(i, px);
+                                } else if target.visible(i) {
+                                    target.px[i] = px;
                                 }
                             }
                         });

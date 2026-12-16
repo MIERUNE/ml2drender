@@ -93,6 +93,21 @@ impl Target {
         }
     }
 
+    /// Store a solid opaque color during the translucent pass. Respect
+    /// occlusion without marking the pixels as occluders themselves.
+    pub fn replace_run(&mut self, range: std::ops::Range<usize>, px: [u8; 4]) {
+        let pixels = &mut self.px[range.clone()];
+        if self.cull {
+            for (dst, &depth) in pixels.iter_mut().zip(&self.occ[range]) {
+                if depth <= self.layer {
+                    *dst = px;
+                }
+            }
+        } else {
+            pixels.fill(px);
+        }
+    }
+
     /// `cover_pixel` of every pixel in `range`.
     pub fn cover_run(&mut self, range: std::ops::Range<usize>, px: [u8; 4]) {
         let layer = self.layer;
@@ -1217,6 +1232,28 @@ mod tests {
             }
         }
         assert!(opaque_pixel([1.0, 1.0, 1.0, 0.99]).is_none());
+    }
+
+    #[test]
+    fn replace_run_matches_blend_without_changing_depth() {
+        for cull in [false, true] {
+            let mut t = Target::new(8, 1);
+            t.layer = 2;
+            t.cull = cull;
+            t.occ = vec![0, 3, 1, 2, 5, 2, 0, 9];
+            t.opaque = vec![false; 8];
+            let c = [0.125, 0.75, 0.5, 1.0];
+            let mut expected = t.px.clone();
+            for i in 1..7 {
+                if t.visible(i) {
+                    expected[i] = blend_pixel(expected[i], c);
+                }
+            }
+            t.replace_run(1..7, opaque_pixel(c).unwrap());
+            assert_eq!(t.px, expected);
+            assert_eq!(t.occ, [0, 3, 1, 2, 5, 2, 0, 9]);
+            assert!(!t.opaque.contains(&true));
+        }
     }
 
     #[test]
