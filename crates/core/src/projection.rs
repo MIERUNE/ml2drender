@@ -235,6 +235,11 @@ impl Projection {
         })
     }
 
+    /// Width in degrees of the latitude bands whose polynomial fits may disagree at their joins.
+    pub(crate) fn latitude_band_width(&self) -> Option<f64> {
+        matches!(self.method, Method::Robin(_)).then_some(5.0)
+    }
+
     /// The center of the longitudes the projection maps (its antimeridian is 180° away), or
     /// `None` for longlat, which maps any longitude.
     pub fn central_meridian(&self) -> Option<f64> {

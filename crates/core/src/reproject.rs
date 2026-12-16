@@ -437,6 +437,13 @@ impl Warp {
         self.nodes.is_empty()
     }
 
+    /// Whether the Mercator y interval contains a join between projection polynomials.
+    pub(crate) fn crosses_latitude_join(&self, top: f64, bottom: f64) -> bool {
+        self.proj
+            .latitude_band_width()
+            .is_some_and(|step| (tile::mercator_lat(bottom) / step).ceil() <= (tile::mercator_lat(top) / step).floor())
+    }
+
     /// Mercator x of the projection's central meridian: drawn geometry is unwrapped to within
     /// 0.5 of it, where the projection is continuous. `None` for longlat (continuous anywhere).
     pub fn central_x(&self) -> Option<f64> {
