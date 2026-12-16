@@ -147,6 +147,8 @@ struct Source {
     last_used: std::cell::RefCell<HashMap<TileId, u64>>,
     /// Whether tiles keep every source layer, not only the style's (once exported).
     all_layers: bool,
+    /// Highest exclusive style zoom of any drawable consumer, by MVT layer.
+    layer_maxzoom: HashMap<String, f64>,
 }
 
 /// Records that `id` is needed at `clock`: the latest clock wins, whatever the call order.
@@ -469,14 +471,27 @@ impl Renderer {
                     buckets: Default::default(),
                     last_used: Default::default(),
                     all_layers: false,
+                    layer_maxzoom: Default::default(),
                 },
             );
         }
         let sprites = sprite::Sprites::new(&json["sprite"], view.pixel_ratio);
         let glyphs = symbol::glyphs::Glyphs::new(json["glyphs"].as_str());
         let sprite = json["sprite"].clone();
+        let style = style::Style::parse(json);
+        for layer in &style.layers {
+            if let (Some(id), Some(name)) = (&layer.source, &layer.source_layer)
+                && let Some(src) = sources.get_mut(id)
+                && src.ty == "vector"
+            {
+                let max = src.layer_maxzoom.entry(name.clone()).or_insert(f64::NEG_INFINITY);
+                if layer.ty != "fill-extrusion" {
+                    *max = max.max(layer.maxzoom);
+                }
+            }
+        }
         let mut r = Self {
-            style: style::Style::parse(json),
+            style,
             transform: Transform::new([0.0; 2], 0.0, 0.0, 1.0, 1.0, 1.0),
             sources,
             sprites,
@@ -1094,11 +1109,26 @@ impl Renderer {
                             .entry((rt.canonical, rt.canonical, false))
                             .or_insert_with(|| Rc::new(vec![g.tile(rt.canonical.z, rt.canonical.x, rt.canonical.y)])),
                     )),
-                    Data::Tiled(_) => match src.tiles.get(&data_id).cloned().flatten() {
+                    Data::Tiled(tj) => match src.tiles.get(&data_id).cloned().flatten() {
                         Some(TileData::Vector(ls)) if data_id == rt.canonical => Some(ls),
                         Some(TileData::Vector(ls)) => {
                             let slice = || {
-                                Rc::new(ls.iter().map(|l| mvt::slice_layer(l, data_id, rt.canonical, points)).collect())
+                                // Later views reuse this slice. Its canonical zoom is
+                                // a lower bound on covering zoom, even when overscaling is clamped.
+                                let offset = (512.0 / tj.tile_size).log2();
+                                let keep = |l: &&mvt::Layer| {
+                                    src.all_layers
+                                        || !src
+                                            .layer_maxzoom
+                                            .get(&l.name)
+                                            .is_some_and(|max| max + offset < f64::from(rt.canonical.z))
+                                };
+                                Rc::new(
+                                    ls.iter()
+                                        .filter(keep)
+                                        .map(|l| mvt::slice_layer(l, data_id, rt.canonical, points))
+                                        .collect(),
+                                )
                             };
                             let key = (data_id, rt.canonical, points);
                             Some(Rc::clone(src.vector_layers.borrow_mut().entry(key).or_insert_with(slice)))
@@ -1178,9 +1208,7 @@ impl Renderer {
                                 let all = src.all_layers;
                                 let used = |name: &[u8]| {
                                     let name = String::from_utf8_lossy(name);
-                                    all || self.style.layers.iter().any(|l| {
-                                        l.source.as_deref() == Some(id) && l.source_layer.as_deref() == Some(&*name)
-                                    })
+                                    all || src.layer_maxzoom.contains_key(name.as_ref())
                                 };
                                 Some(TileData::Vector(Rc::new(
                                     bytes.and_then(|b| mvt::decode(b, used)).unwrap_or_default(),
@@ -1731,6 +1759,37 @@ mod tests {
         assert!(renderer.needs().is_empty());
         renderer.set_max_zoom(0.0);
         assert_eq!(renderer.needs()[0].url, "/glyphs/Test Font/0-255");
+    }
+
+    #[test]
+    fn overzoom_keeps_shared_layers_and_exports() {
+        let layers = |tile_size: u32, export: bool| {
+            let style = serde_json::json!({
+                "version":8, "sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":1,"tileSize":tile_size}},
+                "layers":[
+                    {"id":"low","type":"fill","source":"s","source-layer":"land","maxzoom":1.5},
+                    {"id":"3d","type":"fill-extrusion","source":"s","source-layer":"land"},
+                    {"id":"road","type":"line","source":"s","source-layer":"roads","maxzoom":1.5},
+                    {"id":"labels","type":"symbol","source":"s","source-layer":"roads","minzoom":1.5}
+                ]
+            });
+            let mut r = Renderer::new(&style.to_string(), View::tile(2, 1, 1, tile_size)).unwrap();
+            let src = r.sources.get_mut("s").unwrap();
+            src.all_layers = export;
+            let data = ["land", "roads"].map(|name| mvt::Layer { name: name.into(), extent: 4096, features: vec![] });
+            src.tiles.insert(TileId { z: 1, x: 0, y: 0 }, Some(TileData::Vector(Rc::new(data.into()))));
+            let slice = r
+                .tile_layers(&r.sources["s"])
+                .into_iter()
+                .find(|(rt, _, _)| rt.canonical == TileId { z: 2, x: 1, y: 1 })
+                .unwrap()
+                .1
+                .unwrap();
+            slice.iter().map(|l| l.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(layers(512, false), ["roads"]);
+        assert_eq!(layers(256, false), ["land", "roads"]);
+        assert_eq!(layers(512, true), ["land", "roads"]);
     }
 
     #[test]
