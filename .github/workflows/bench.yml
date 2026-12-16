@@ -27,12 +27,12 @@ jobs:
           ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || github.sha }}
       - name: Check out main and the base
         env:
-          BASE: ${{ github.event.action != 'closed' && github.event.pull_request.base.sha || '' }}
+          # A PR into main compares against main only.
+          BASE: ${{ github.event.action != 'closed' && github.event.pull_request.base.ref != 'main' && github.event.pull_request.base.sha || '' }}
         run: |
           git fetch --no-tags --depth 1 origin refs/heads/main
           git worktree add --detach ../main FETCH_HEAD
-          # A PR into main has no separate base.
-          if [ -n "$BASE" ] && [ "$BASE" != "$(git -C ../main rev-parse HEAD)" ]; then
+          if [ -n "$BASE" ]; then
             git fetch --no-tags --depth 1 origin "$BASE"
             git worktree add --detach ../base FETCH_HEAD
           fi
