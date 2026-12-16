@@ -858,9 +858,9 @@ impl Renderer {
                 src.tiles.retain(|id, _| !evicted.contains(id));
                 slices.retain(|(data, _), _| !evicted.contains(data));
             }
-            // Amortize the scan of layer and bucket maps over a batch of new children.
-            let expired =
-                if slices.len() >= 2 * MAX_CACHED_TILES { evict_old(slices, keep_since) } else { Default::default() };
+            // A child can own a full set of geometry buckets even when
+            // every child uses the same cached parent tile.
+            let expired = evict_old(slices, keep_since);
             if evicted.is_empty() && expired.is_empty() {
                 continue;
             }
@@ -1969,6 +1969,12 @@ mod tests {
         renderer.set_view(view(0));
         assert!(renderer.needs().is_empty());
         assert_eq!(renderer.render().unwrap(), first);
+
+        // A single new slice must also evict the oldest unpinned child.
+        let src = &renderer.sources["s"];
+        assert_eq!(src.slice_last_used.borrow().len(), MAX_CACHED_TILES);
+        assert!(src.vector_layers.borrow().len() <= MAX_CACHED_TILES);
+        assert!(src.buckets.borrow().len() <= MAX_CACHED_TILES);
     }
 
     #[test]
