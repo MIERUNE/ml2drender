@@ -44,6 +44,19 @@ fn mid(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
 /// (the last on the map, by bisection), so that what is drawn of it, which ends at its last point on
 /// the map, reaches the edge.
 pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2]) -> [f64; 2]) -> Vec<[f64; 2]> {
+    let mut out = Vec::with_capacity(line.len());
+    densify_into(&mut out, line.iter().copied(), max, tol, project);
+    out
+}
+
+// Each call starts a new path, even when the destination already contains other paths.
+fn densify_into(
+    out: &mut Vec<[f64; 2]>,
+    line: impl Iterator<Item = [f64; 2]>,
+    max: f64,
+    tol: f64,
+    project: impl Fn([f64; 2]) -> [f64; 2],
+) {
     type P = ([f64; 2], [f64; 2]);
     fn bend(a: P, b: P, depth: u32, tol: f64, project: &impl Fn([f64; 2]) -> [f64; 2], out: &mut Vec<[f64; 2]>) {
         let m = mid(a.0, b.0);
@@ -57,7 +70,6 @@ pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2])
         out.push(m);
         bend((m, pm), b, depth - 1, tol, project, out);
     }
-    let mut out = Vec::with_capacity(line.len());
     let mut prev: Option<P> = None;
     let mut push = |p: [f64; 2], out: &mut Vec<[f64; 2]>| {
         let q = (p, project(p));
@@ -87,17 +99,17 @@ pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2])
         out.push(p);
         prev = Some(q);
     };
-    for (i, &p) in line.iter().enumerate() {
-        if let Some(&a) = i.checked_sub(1).map(|j| &line[j]) {
+    let mut previous = None::<[f64; 2]>;
+    for p in line {
+        if let Some(a) = previous.replace(p) {
             let n = (((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)).sqrt() / max).ceil() as usize;
             for k in 1..n {
                 let t = k as f64 / n as f64;
-                push([a[0] + (p[0] - a[0]) * t, a[1] + (p[1] - a[1]) * t], &mut out);
+                push([a[0] + (p[0] - a[0]) * t, a[1] + (p[1] - a[1]) * t], out);
             }
         }
-        push(p, &mut out);
+        push(p, out);
     }
-    out
 }
 
 /// Splits every triangle edge longer than `max` at its midpoint (appended to `points`) until none
@@ -1192,6 +1204,15 @@ pub fn classify_ring_indices(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<V
 mod tests {
     use super::*;
     use crate::tile::TileId;
+
+    #[test]
+    fn projected_paths_append_without_joining_at_the_map_edge() {
+        let project = |p: [f64; 2]| if p[0] > 1.0 { [f64::NAN; 2] } else { p };
+        let mut out = vec![[-5.0, 0.0]];
+        densify_into(&mut out, std::iter::empty(), 2.0, 0.1, project);
+        densify_into(&mut out, [[0.0, 0.0], [2.0, 0.0]].into_iter(), 2.0, 0.1, project);
+        assert_eq!(out, [[-5.0, 0.0], [0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+    }
 
     #[test]
     fn masks_share_coverage_without_reusing_parent_only_or_wrapped_masks() {
