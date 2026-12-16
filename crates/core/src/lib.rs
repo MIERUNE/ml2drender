@@ -98,6 +98,7 @@ impl View {
     }
 }
 
+#[derive(Clone)]
 struct TileJson {
     tiles: Vec<String>,
     minzoom: u8,
@@ -109,12 +110,13 @@ struct TileJson {
     encoding: Option<String>,
 }
 
+#[derive(Clone)]
 enum Data {
     /// Waiting for a TileJSON / GeoJSON document at this URL.
     Pending(String),
     Failed,
     Tiled(TileJson),
-    GeoJson(geojson::GeoJsonIndex),
+    GeoJson(Rc<geojson::GeoJsonIndex>),
     /// Image source: URL, corner coordinates (tl, tr, br, bl) and the decoded image.
     Image {
         url: String,
@@ -132,7 +134,7 @@ enum TileData {
 
 struct Source {
     ty: String,
-    json: J,
+    json: Rc<J>,
     data: Data,
     /// Decoded tiles; `None` when the host could not fetch (or decode) it.
     tiles: HashMap<TileId, Option<TileData>>,
@@ -148,7 +150,7 @@ struct Source {
     /// Whether tiles keep every source layer, not only the style's (once exported).
     all_layers: bool,
     /// Highest exclusive style zoom of any drawable consumer, by MVT layer.
-    layer_maxzoom: HashMap<String, f64>,
+    layer_maxzoom: Rc<HashMap<String, f64>>,
 }
 
 /// Records that `id` is needed at `clock`: the latest clock wins, whatever the call order.
@@ -228,12 +230,11 @@ pub fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<
 }
 
 pub struct Renderer {
-    style: style::Style,
+    style: Rc<style::Style>,
     transform: Transform,
     sources: HashMap<String, Source>,
     sprites: sprite::Sprites,
-    /// The style's `sprite`, to pick the sheet again when the pixel ratio changes.
-    sprite: J,
+
     glyphs: symbol::glyphs::Glyphs,
     /// Glyph range URLs returned by `needs()`, with the code points to keep from each, so
     /// `provide()` need not re-evaluate text.
@@ -422,9 +423,24 @@ fn union(rings: Vec<Vec<[f64; 2]>>) -> Vec<Vec<Vec<[f64; 2]>>> {
     shapes
 }
 
-impl Renderer {
-    /// The style's own `center`/`zoom`/`bearing` are ignored; `view` decides the camera.
-    pub fn new(style_json: &str, view: View) -> Result<Self, Error> {
+/// A parsed style and its inline GeoJSON indexes, reusable by multiple renderers
+/// on the same thread. Each renderer owns its resource requests, tiles and buckets.
+pub struct CompiledStyle {
+    style: Rc<style::Style>,
+    sources: HashMap<String, CompiledSource>,
+}
+
+#[derive(Clone)]
+struct CompiledSource {
+    ty: String,
+    json: Rc<J>,
+    data: Data,
+    layer_maxzoom: Rc<HashMap<String, f64>>,
+}
+
+impl CompiledStyle {
+    /// Compile the style once without fetching any resources.
+    pub fn compile(style_json: &str) -> Result<Self, Error> {
         let mut json: J = serde_json::from_str(style_json).map_err(|e| Error::Style(e.to_string()))?;
         let mut sources = HashMap::default();
         // Moved out of the style, which keeps only what layers need; an inline GeoJSON `data`
@@ -443,7 +459,7 @@ impl Renderer {
                 },
                 "geojson" => match inline {
                     J::String(url) => Data::Pending(url),
-                    data => Data::GeoJson(geojson_index(&data, &src)),
+                    data => Data::GeoJson(Rc::new(geojson_index(&data, &src))),
                 },
                 "image" => {
                     let c = |i: usize| {
@@ -460,42 +476,63 @@ impl Renderer {
                 }
                 _ => Data::Failed,
             };
-            sources.insert(
-                id,
-                Source {
-                    ty,
-                    json: src,
-                    data,
-                    tiles: HashMap::default(),
-                    vector_layers: Default::default(),
-                    buckets: Default::default(),
-                    last_used: Default::default(),
-                    all_layers: false,
-                    layer_maxzoom: Default::default(),
-                },
-            );
+            sources.insert(id, CompiledSource { ty, json: Rc::new(src), data, layer_maxzoom: Default::default() });
         }
-        let sprites = sprite::Sprites::new(&json["sprite"], view.pixel_ratio);
-        let glyphs = symbol::glyphs::Glyphs::new(json["glyphs"].as_str());
-        let sprite = json["sprite"].clone();
         let style = style::Style::parse(json);
         for layer in &style.layers {
             if let (Some(id), Some(name)) = (&layer.source, &layer.source_layer)
                 && let Some(src) = sources.get_mut(id)
                 && src.ty == "vector"
             {
-                let max = src.layer_maxzoom.entry(name.clone()).or_insert(f64::NEG_INFINITY);
+                let max = Rc::make_mut(&mut src.layer_maxzoom).entry(name.clone()).or_insert(f64::NEG_INFINITY);
                 if layer.ty != "fill-extrusion" {
                     *max = max.max(layer.maxzoom);
                 }
             }
         }
+        Ok(Self { style: Rc::new(style), sources })
+    }
+}
+
+impl Renderer {
+    /// The style's own `center`/`zoom`/`bearing` are ignored; `view` decides the camera.
+    pub fn new(style_json: &str, view: View) -> Result<Self, Error> {
+        let compiled = CompiledStyle::compile(style_json)?;
+        Ok(Self::build(compiled.style, compiled.sources, view))
+    }
+
+    /// Start a fresh renderer from a compiled style. The renderer can outlive the style handle.
+    pub fn from_style(compiled: &CompiledStyle, view: View) -> Self {
+        Self::build(compiled.style.clone(), compiled.sources.clone(), view)
+    }
+
+    fn build(style: Rc<style::Style>, definitions: HashMap<String, CompiledSource>, view: View) -> Self {
+        let sprites = sprite::Sprites::new(&style.json["sprite"], view.pixel_ratio);
+        let glyphs = symbol::glyphs::Glyphs::new(style.json["glyphs"].as_str());
+        let sources = definitions
+            .into_iter()
+            .map(|(id, def)| {
+                (
+                    id,
+                    Source {
+                        ty: def.ty,
+                        json: def.json,
+                        data: def.data,
+                        layer_maxzoom: def.layer_maxzoom,
+                        tiles: HashMap::default(),
+                        vector_layers: Default::default(),
+                        buckets: Default::default(),
+                        last_used: Default::default(),
+                        all_layers: false,
+                    },
+                )
+            })
+            .collect();
         let mut r = Self {
             style,
             transform: Transform::new([0.0; 2], 0.0, 0.0, 1.0, 1.0, 1.0),
             sources,
             sprites,
-            sprite,
             glyphs,
             glyph_urls: Default::default(),
             glyph_dependencies: Default::default(),
@@ -509,7 +546,7 @@ impl Renderer {
             export: None,
         };
         r.set_max_zoom(22.0);
-        Ok(r)
+        r
     }
 
     /// MapLibre's `maxZoom` map option: clamps the camera zoom and bounds tile slicing.
@@ -540,8 +577,8 @@ impl Renderer {
             }
             return;
         }
-        if view.pixel_ratio != self.view.pixel_ratio && !self.sprite.is_null() {
-            self.sprites = sprite::Sprites::new(&self.sprite, view.pixel_ratio);
+        if view.pixel_ratio != self.view.pixel_ratio && !self.style.json["sprite"].is_null() {
+            self.sprites = sprite::Sprites::new(&self.style.json["sprite"], view.pixel_ratio);
         }
         self.view = view;
         self.clock += 1;
@@ -1177,7 +1214,7 @@ impl Renderer {
                     changed = true;
                     let doc = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok());
                     src.data = match (doc, src.ty.as_str()) {
-                        (Some(doc), "geojson") => Data::GeoJson(geojson_index(&doc, &src.json)),
+                        (Some(doc), "geojson") => Data::GeoJson(Rc::new(geojson_index(&doc, &src.json))),
                         (Some(doc), _) => Data::Tiled(tilejson_from(&doc, &src.json)),
                         (None, _) => Data::Failed,
                     };
@@ -2039,6 +2076,26 @@ mod tests {
     }
 
     #[test]
+    fn compiled_style_keeps_requests_and_export_selection_independent() {
+        let json = r#"{"version":8,"sources":{"v":{"type":"vector","url":"/v"}},
+            "layers":[{"id":"a","type":"line","source":"v","source-layer":"roads"}]}"#;
+        let style = CompiledStyle::compile(json).unwrap();
+        let view = View::tile(0, 0, 0, 128);
+        let mut a = Renderer::from_style(&style, view);
+        let mut b = Renderer::from_style(&style, view);
+        drop(style);
+        assert!(Rc::ptr_eq(&a.style, &b.style));
+        assert_eq!(a.needs()[0].url, "/v");
+        a.provide("/v", None);
+        a.set_export_source(Some("v")).unwrap();
+        assert!(a.sources["v"].all_layers);
+        assert!(!b.sources["v"].all_layers);
+        assert_eq!(b.needs()[0].url, "/v");
+        b.provide("/v", Some(br#"{"tiles":["/tiles/{z}/{x}/{y}"]}"#));
+        assert_eq!(b.needs()[0].url, "/tiles/0/0/0");
+    }
+
+    #[test]
     fn reused_renderer_matches_fresh_renders() {
         // Polygons and round-joined lines over the whole world, so that every tile has buckets.
         let mut features = Vec::new();
@@ -2076,13 +2133,14 @@ mod tests {
         views.push(View { pixel_ratio: 2.0, ..views[9] });
         // Another world copy of a cached tile.
         views.push(View { center: [views[9].center[0] + 360.0, views[9].center[1]], ..views[9] });
-        let mut shared = Renderer::new(&style, views[0]).unwrap();
+        let compiled = CompiledStyle::compile(&style).unwrap();
+        let mut shared = Renderer::from_style(&compiled, views[0]);
         let mut drawn = 0;
         for (i, &view) in views.iter().enumerate() {
             shared.set_view(view);
             let rgba = render(&mut shared);
             assert_eq!(rgba, render(&mut Renderer::new(&style, view).unwrap()), "view {i}");
-            let mut once = Renderer::new(&style, view).unwrap();
+            let mut once = Renderer::from_style(&compiled, view);
             once.set_keep_buckets(false);
             assert_eq!(rgba, render(&mut once), "view {i} without keeping buckets");
             drawn += rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) as usize;
