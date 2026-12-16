@@ -288,30 +288,38 @@ struct FillPolygon {
 
 impl FillBucket {
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Self {
-        let features = ctx.bucket_features(layer, tf, Some("fill-sort-key"));
+        let mut features = ctx.bucket_features(layer, tf, Some("fill-sort-key"));
         let mut earcut = earcut::Earcut::new();
+        let mut holes = Vec::new();
         let polygons = features
-            .iter()
+            .iter_mut()
             .enumerate()
             // MapLibre fills any geometry as rings (a line too); points have no area.
-            .filter(|(_, f)| f.ty != GeomType::Point)
-            .map(|(i, f)| {
-                let rings = drawn_geometry(ctx, &tf.tile, &f.geometry);
+            .filter_map(|(i, f)| {
+                let geometry = std::mem::take(&mut f.geometry);
+                if f.ty == GeomType::Point {
+                    return None;
+                }
+                let mut rings = match drawn_geometry(ctx, &tf.tile, &geometry) {
+                    std::borrow::Cow::Borrowed(_) => geometry,
+                    std::borrow::Cow::Owned(split) => split,
+                };
                 let polygons = classify_ring_indices(&rings, 500)
                     .into_iter()
                     .map(|polygon| {
-                        let polygon: Vec<&Vec<[f64; 2]>> = polygon.into_iter().map(|i| &rings[i]).collect();
-                        let len = polygon.iter().map(|r| r.len()).sum();
-                        let mut points: Vec<[f64; 2]> = Vec::with_capacity(len);
-                        let mut holes = Vec::with_capacity(polygon.len().saturating_sub(1));
-                        for (i, ring) in polygon.iter().enumerate() {
-                            if i > 0 {
-                                holes.push(points.len());
-                            }
-                            points.extend_from_slice(ring);
+                        // Classification assigns each ring to at most one polygon. Reuse the
+                        // exterior buffer directly, including for single-ring polygons.
+                        let ring_lens: Vec<_> = polygon.iter().map(|&j| rings[j].len()).collect();
+                        let mut indices = polygon.into_iter();
+                        let mut points = indices.next().map(|j| std::mem::take(&mut rings[j])).unwrap_or_default();
+                        points.reserve_exact(ring_lens.iter().skip(1).sum());
+                        holes.clear();
+                        for j in indices {
+                            holes.push(points.len());
+                            points.extend_from_slice(&rings[j]);
                         }
                         let mut triangles = Vec::new();
-                        earcut.earcut(points.iter().copied(), &holes, &mut triangles);
+                        earcut.earcut_slice(&points, &holes, &mut triangles);
                         triangles.shrink_to_fit();
                         let mut edge = false;
                         if let Some((project, _)) = ctx.tile_to_crs(&tf.tile) {
@@ -326,17 +334,12 @@ impl FillBucket {
                                     })
                                 });
                         }
-                        FillPolygon { points, ring_lens: polygon.iter().map(|r| r.len()).collect(), triangles, edge }
+                        FillPolygon { points, ring_lens, triangles, edge }
                     })
                     .collect();
-                (i, polygons)
+                Some((i, polygons))
             })
             .collect();
-        // Only the triangulated polygons are drawn.
-        let mut features = features;
-        for f in &mut features {
-            f.geometry = Vec::new();
-        }
         Self { features, polygons }
     }
 }
@@ -1118,18 +1121,20 @@ fn edge_triangles(
     let rings = warp.project_screen(GeomType::Polygon, rings, segment);
     let (mut points, mut triangles) = (Vec::new(), Vec::new());
     let mut earcut = earcut::Earcut::new();
-    for polygon in classify_rings(&rings, usize::MAX) {
+    let mut holes = Vec::new();
+    let mut indices = Vec::new();
+    for polygon in classify_ring_indices(&rings, usize::MAX) {
         let base = points.len();
-        let mut holes = Vec::new();
-        for (i, ring) in polygon.iter().enumerate() {
+        holes.clear();
+        for (i, j) in polygon.into_iter().enumerate() {
             if i > 0 {
                 holes.push(points.len() - base);
             }
-            points.extend_from_slice(ring);
+            points.extend_from_slice(&rings[j]);
         }
-        let mut t = Vec::new();
-        earcut.earcut(points[base..].iter().copied(), &holes, &mut t);
-        triangles.extend(t.into_iter().map(|i| base + i));
+        indices.clear();
+        earcut.earcut_slice(&points[base..], &holes, &mut indices);
+        triangles.extend(indices.iter().map(|&i| base + i));
     }
     (points, triangles)
 }
