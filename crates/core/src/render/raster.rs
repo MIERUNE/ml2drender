@@ -96,22 +96,41 @@ impl Target {
     pub fn cover_run(&mut self, range: std::ops::Range<usize>, px: [u8; 4]) {
         let layer = self.layer;
         let pixels = &mut self.px[range.clone()];
-        match (self.cull, self.occ.is_empty()) {
-            (false, true) => pixels.fill(px),
-            (cull, false) => {
-                for (p, o) in pixels.iter_mut().zip(&mut self.occ[range.clone()]) {
-                    if !cull || *o <= layer {
-                        *p = px;
-                        *o = layer;
-                    }
+        if !self.cull {
+            pixels.fill(px);
+            if !self.occ.is_empty() {
+                self.occ[range.clone()].fill(layer);
+            }
+            if !self.opaque.is_empty() {
+                self.opaque[range].fill(true);
+            }
+            return;
+        }
+
+        let depth = &mut self.occ[range.clone()];
+        cfg_select! {
+            any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                target_arch = "x86_64",
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+            ) => {
+                if pixels.len() >= 8 && self.opaque.is_empty() {
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                        super::simd::cover_run(simd, pixels, depth, layer, px));
+                    return;
                 }
             }
-            (true, true) => unreachable!("culling reads occ"),
+            _ => {}
+        }
+        for (p, o) in pixels.iter_mut().zip(depth) {
+            if *o <= layer {
+                *p = px;
+                *o = layer;
+            }
         }
         if !self.opaque.is_empty() {
-            let covered = |i: usize| !self.cull || self.occ[i] == layer;
-            for i in range.clone() {
-                if covered(i) {
+            for (i, depth) in range.clone().zip(&self.occ[range]) {
+                if *depth == layer {
                     self.opaque[i] = true;
                 }
             }
@@ -127,15 +146,16 @@ impl Target {
     /// Non-premultiplied RGBA like the render-test harness produces from `readPixels`:
     /// each channel divided by alpha and truncated into a `Uint8Array`.
     pub fn into_unpremultiplied(mut self) -> Vec<u8> {
-        for p in &mut self.px {
-            // Dividing by an alpha of 1 (or skipping 0) leaves the channels as they are.
-            if p[3] == 255 || p[3] == 0 {
-                continue;
+        cfg_select! {
+            any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                target_arch = "x86_64",
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+            ) => {
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                    super::simd::unpremultiply(simd, &mut self.px));
             }
-            let a = p[3] as f64 / 255.0;
-            for k in 0..3 {
-                p[k] = if a == 0.0 { p[k] } else { ((p[k] as f64 / a) as u32 & 0xff) as u8 };
-            }
+            _ => unpremultiply(&mut self.px),
         }
         // A pixel array and its flattened bytes have the same layout. Reuse the framebuffer
         // allocation for the returned image instead of holding both full-size buffers.
@@ -143,43 +163,40 @@ impl Target {
     }
 }
 
+pub(super) fn unpremultiply(pixels: &mut [[u8; 4]]) {
+    for p in pixels {
+        if p[3] == 255 || p[3] == 0 {
+            continue;
+        }
+        let a = p[3] as f64 / 255.0;
+        for c in &mut p[..3] {
+            *c = (*c as f64 / a) as u32 as u8;
+        }
+    }
+}
+
 /// `gl.blendFunc(ONE, ONE_MINUS_SRC_ALPHA)` of `c` over the unorm8 pixel `d`.
 #[inline]
 pub fn blend_pixel(d: [u8; 4], c: Rgba) -> [u8; 4] {
-    // The same per-channel operations as below, four lanes at once (exact, not approximated).
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::*;
-        let one = f32x4_splat(1.0);
-        let src = f32x4_min(f32x4_max(f32x4(c[0], c[1], c[2], c[3]), f32x4_splat(0.0)), one);
-        // With alpha 1 the destination term is `dst / 255 * 0`, i.e. 0: skip reading it.
-        let x = if c[3] >= 1.0 {
-            f32x4_mul(src, f32x4_splat(255.0))
-        } else {
-            let inv = f32x4_splat(1.0 - c[3].clamp(0.0, 1.0));
-            let dst = f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(u32x4(
-                u32::from_ne_bytes(d),
-                0,
-                0,
-                0,
-            ))));
-            f32x4_mul(f32x4_add(src, f32x4_mul(f32x4_div(dst, f32x4_splat(255.0)), inv)), f32x4_splat(255.0))
-        };
-        let t = f32x4_trunc(x);
-        let up = f32x4_ge(f32x4_abs(f32x4_sub(x, t)), f32x4_splat(0.5));
-        let r = f32x4_add(t, v128_and(up, v128_bitselect(x, one, f32x4_splat(-0.0))));
-        let v = i32x4_trunc_sat_f32x4(f32x4_min(f32x4_max(r, f32x4_splat(0.0)), f32x4_splat(255.0)));
-        return u32x4_extract_lane::<0>(u8x16_narrow_i16x8(i16x8_narrow_i32x4(v, v), v)).to_ne_bytes();
+    cfg_select! {
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            target_arch = "x86_64",
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+        ) => {
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => super::simd::blend_pixel(simd, d, c))
+        }
+        _ => {
+            let mut d = d;
+            let inv = 1.0 - c[3].clamp(0.0, 1.0);
+            let opaque = c[3] >= 1.0;
+            for k in 0..4 {
+                let v = if opaque { c[k].clamp(0.0, 1.0) } else { c[k].clamp(0.0, 1.0) + d[k] as f32 / 255.0 * inv };
+                d[k] = round(v * 255.0).clamp(0.0, 255.0) as u8;
+            }
+            d
+        }
     }
-    #[allow(unreachable_code)]
-    let mut d = d;
-    let inv = 1.0 - c[3].clamp(0.0, 1.0);
-    let opaque = c[3] >= 1.0;
-    for k in 0..4 {
-        let v = if opaque { c[k].clamp(0.0, 1.0) } else { c[k].clamp(0.0, 1.0) + d[k] as f32 / 255.0 * inv };
-        d[k] = round(v * 255.0).clamp(0.0, 255.0) as u8;
-    }
-    d
 }
 
 /// What `Target::blend` writes for a color of alpha 1 (or more), whatever the pixel held: its
@@ -788,6 +805,25 @@ mod tests {
             for a in areas {
                 assert_eq!(m.has_pixel_inside(a), read(m, a), "mask {i}, {a:?}");
             }
+        }
+    }
+
+    #[test]
+    fn unpremultiply_preserves_empty_and_opaque_pixels_and_handles_tails() {
+        // One varying alpha per block, at every possible position and tail length.
+        for slot in 0..16 {
+            let mut t = Target::new(16 * 256 + slot, 1);
+            let (blocks, tail) = t.px.as_chunks_mut::<16>();
+            for (a, block) in blocks.iter_mut().enumerate() {
+                for (i, p) in block.iter_mut().enumerate() {
+                    *p = [17, 83, 255, if i % 2 == 0 { 255 } else { 0 }];
+                }
+                block[slot][3] = a as u8;
+            }
+            tail.fill([7, 37, 99, 128]);
+            let mut expected = t.px.clone();
+            unpremultiply(&mut expected);
+            assert_eq!(t.into_unpremultiplied(), expected.into_flattened());
         }
     }
 
