@@ -611,7 +611,36 @@ pub(super) struct Setup {
     y1: i64,
 }
 
+/// The first center on or to the right of a non-horizontal edge, clipped
+/// to lo..hi. Use the same two products and base point as the edge test.
+/// The intersection only supplies a guess, checked on both sides in case
+/// of rounding or cancellation near a pixel center.
+#[inline]
+fn edge_cut(mut lo: i64, mut hi: i64, x: f64, dy: f64, y_term: f64) -> i64 {
+    let y_term = if dy < 0.0 { -y_term } else { y_term };
+    let dy = dy.abs();
+    let before = |i: i64| dy * (i as f64 + 0.5 - x) < y_term;
+    let hint = ((x + y_term / dy - 0.5).ceil() as i64).clamp(lo, hi);
+    if hint > lo && !before(hint - 1) {
+        hi = hint - 1;
+    } else if hint < hi && before(hint) {
+        lo = hint + 1;
+    } else {
+        return hint;
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if before(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 impl Setup {
+    #[inline(always)]
     fn new(clip: [usize; 4], p: [[f64; 2]; 3]) -> Option<Setup> {
         let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
         if area == 0.0 || !area.is_finite() {
@@ -620,13 +649,17 @@ impl Setup {
         // Normalize to positive orientation.
         let (p, flip) = if area < 0.0 { ([p[0], p[2], p[1]], true) } else { (p, false) };
         let area = area.abs();
-        let min_x = p.iter().map(|v| v[0]).fold(f64::INFINITY, f64::min);
-        let max_x = p.iter().map(|v| v[0]).fold(f64::NEG_INFINITY, f64::max);
-        let min_y = p.iter().map(|v| v[1]).fold(f64::INFINITY, f64::min);
-        let max_y = p.iter().map(|v| v[1]).fold(f64::NEG_INFINITY, f64::max);
-        let x0 = (min_x - 0.5).ceil().max(clip[0] as f64) as i64;
+        // A finite area means finite corners (an infinite or NaN coordinate makes it infinite or
+        // NaN), so plain comparisons give the bounds: `f64::min` and `max` would also test for NaN,
+        // which costs more than the comparison in WASM. Ties between zeros of either sign round to
+        // the same integer bounds.
+        let lo = |a: f64, b: f64| if b < a { b } else { a };
+        let hi = |a: f64, b: f64| if b > a { b } else { a };
+        let (min_x, max_x) = (lo(lo(p[0][0], p[1][0]), p[2][0]), hi(hi(p[0][0], p[1][0]), p[2][0]));
+        let (min_y, max_y) = (lo(lo(p[0][1], p[1][1]), p[2][1]), hi(hi(p[0][1], p[1][1]), p[2][1]));
+        let x0 = hi((min_x - 0.5).ceil(), clip[0] as f64) as i64;
         let x1 = ((max_x - 0.5).floor() as i64).min(clip[2] as i64 - 1);
-        let y0 = (min_y - 0.5).ceil().max(clip[1] as f64) as i64;
+        let y0 = hi((min_y - 0.5).ceil(), clip[1] as f64) as i64;
         let y1 = ((max_y - 0.5).floor() as i64).min(clip[3] as i64 - 1);
         if x0 > x1 || y0 > y1 {
             return None;
@@ -650,68 +683,68 @@ impl Setup {
 
     /// Calls `f(y, x0, x1)` for each run `x0..x1` of covered pixels in row `y`.
     pub(super) fn runs(&self, mut f: impl FnMut(usize, usize, usize)) {
-        let (x0, x1) = (self.x0, self.x1);
+        #[cfg(any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        ))]
+        if self.x1 - self.x0 < 8 {
+            // Row by row, the runs of consecutive pixels inside all three edges, from the left.
+            let mut masks = [0u8; narrow::ROWS];
+            let mut y = self.y0;
+            while y <= self.y1 {
+                let n = self.narrow_masks(y, &mut masks);
+                for (i, &mask) in masks[..n].iter().enumerate() {
+                    let mut inside = mask as u32;
+                    while inside != 0 {
+                        let start = inside.trailing_zeros();
+                        let len = (!(inside >> start)).trailing_zeros();
+                        let x = self.x0 as usize + start as usize;
+                        f((y + i as i64) as usize, x, x + len as usize);
+                        inside &= !(((1u32 << len) - 1) << start);
+                    }
+                }
+                y += n as i64;
+            }
+            return;
+        }
+        let (x0, x1) = (self.x0, self.x1 + 1);
         'rows: for y in self.y0..=self.y1 {
             let cy = y as f64 + 0.5;
             let (mut row_x0, mut row_x1) = (x0, x1);
-            // Whether every pixel of row_x0..=row_x1 is known to be inside.
-            let mut exact = false;
-            // Direct testing is cheaper than span setup for short rows (e.g. glyph quads).
-            if x1 - x0 >= 8 {
-                exact = true;
-                // Each edge is monotone along a scanline. An intersection suggests its pixel
-                // boundary, but only the original edge predicate can confirm it. Binary search
-                // handles rounding/cancellation without changing coverage or shared-edge rules.
-                for &(a, dx, dy, sign, include) in &self.edges {
-                    let value = |x: i64| sign * (dx * (cy - a[1]) - dy * (x as f64 + 0.5 - a[0]));
-                    let outside = |e: f64| e < 0.0 || (e == 0.0 && !include);
-                    let (left, right) = (value(row_x0), value(row_x1));
-                    // Non-finite edge intermediates need the original per-pixel behavior.
-                    if !left.is_finite() || !right.is_finite() {
-                        exact = false;
-                        continue;
+            // Both left (inclusive) and right (exclusive) edges cut the row
+            // at the first pixel center on or to the right of the edge.
+            let mut exact = true;
+            for &(a, dx, dy, sign, include) in &self.edges {
+                let y_term = dx * (cy - a[1]);
+                if !y_term.is_finite() || !dy.is_finite() {
+                    // Overflow may give NaN in the original edge test.
+                    exact = false;
+                    continue;
+                }
+                if dy == 0.0 {
+                    let e = sign * y_term;
+                    if e < 0.0 || (e == 0.0 && !include) {
+                        continue 'rows;
                     }
-                    let (left_out, right_out) = (outside(left), outside(right));
-                    if left_out == right_out {
-                        if left_out {
-                            continue 'rows;
-                        }
-                        continue;
-                    }
-                    let (mut lo, mut hi) = (row_x0, row_x1);
-                    let crossing = a[0] + dx * (cy - a[1]) / dy - 0.5;
-                    let hint = (if left_out { crossing.ceil() } else { crossing.floor() + 1.0 }) as i64;
-                    if hint > lo
-                        && hint <= hi
-                        && outside(value(hint - 1)) == left_out
-                        && outside(value(hint)) != left_out
-                    {
-                        lo = hint - 1;
-                        hi = hint;
-                    }
-                    while hi - lo > 1 {
-                        let mid = lo + (hi - lo) / 2;
-                        if outside(value(mid)) == left_out {
-                            lo = mid;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    if left_out {
-                        row_x0 = hi;
-                    } else {
-                        row_x1 = lo;
-                    }
+                    continue;
+                }
+                let cut = edge_cut(row_x0, row_x1, a[0], dy, y_term);
+                if include {
+                    row_x0 = cut;
+                } else {
+                    row_x1 = cut;
+                }
+                if row_x0 >= row_x1 {
+                    continue 'rows;
                 }
             }
             if exact {
-                if row_x0 <= row_x1 {
-                    f(y as usize, row_x0 as usize, row_x1 as usize + 1);
-                }
+                f(y as usize, row_x0 as usize, row_x1 as usize);
                 continue;
             }
             let mut run: Option<i64> = None;
-            for x in row_x0..=row_x1 {
+            for x in row_x0..row_x1 {
                 let cx = x as f64 + 0.5;
                 let inside = self.edges.iter().all(|(a, dx, dy, sign, include)| {
                     let e = sign * (dx * (cy - a[1]) - dy * (cx - a[0]));
@@ -727,8 +760,84 @@ impl Setup {
                 }
             }
             if let Some(r) = run {
-                f(y as usize, r as usize, row_x1 as usize + 1);
+                f(y as usize, r as usize, row_x1 as usize);
             }
+        }
+    }
+}
+
+/// `Setup::runs` of triangles up to 8 pixels wide, a pair of pixels at a time.
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+    target_arch = "x86_64"
+))]
+mod narrow {
+    use super::Setup;
+
+    /// Rows per `Setup::narrow_masks` call.
+    pub(super) const ROWS: usize = 32;
+
+    impl Setup {
+        /// For a triangle up to 8 pixels wide (most line segments and many fill triangles), the
+        /// pixels of rows `y..` inside all three edges: bit `k` of `masks[i]` for pixel `x0 + k` of row
+        /// `y + i`. Returns the number of rows written (up to `ROWS`). Outside the closure of
+        /// `runs`, so that there is one copy of it.
+        #[inline(never)]
+        pub(super) fn narrow_masks(&self, y: i64, masks: &mut [u8; ROWS]) -> usize {
+            let n = ((self.y1 - y + 1) as usize).min(ROWS);
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let simd = fearless_simd::WasmSimd128::assume_supported();
+            #[cfg(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"))]
+            let simd = fearless_simd::Level::baseline().as_neon().unwrap();
+            #[cfg(target_arch = "x86_64")]
+            return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => match self.x1 - self.x0 {
+                0..4 => self.pair_masks::<_, 2>(simd, y, &mut masks[..n]),
+                _ => self.pair_masks::<_, 4>(simd, y, &mut masks[..n]),
+            });
+            #[cfg(not(target_arch = "x86_64"))]
+            match self.x1 - self.x0 {
+                0..4 => self.pair_masks::<_, 2>(simd, y, &mut masks[..n]),
+                _ => self.pair_masks::<_, 4>(simd, y, &mut masks[..n]),
+            }
+        }
+
+        /// `narrow_masks` for a triangle at most `2 P` pixels wide: each row's pixels are tested two at
+        /// a time against the edge values `sign (dx (cy - a.y) - dy (cx - a.x))` of `runs`, rounded the
+        /// same way. `dy (cx - a.x)` does not depend on the row and is computed once.
+        #[inline(always)]
+        fn pair_masks<S: fearless_simd::Simd, const P: usize>(&self, simd: S, y: i64, masks: &mut [u8]) -> usize {
+            use fearless_simd::f64x2;
+            use fearless_simd::prelude::*;
+            let x0 = self.x0 as usize;
+            let zero = f64x2::splat(simd, 0.0);
+            // Pixel centers x + 0.5 of the pairs (x0, x0 + 1), (x0 + 2, x0 + 3), ...
+            let centers: [f64x2<S>; P] = std::array::from_fn(|k| {
+                f64x2::simd_from(simd, [(x0 + 2 * k) as f64 + 0.5, (x0 + 2 * k + 1) as f64 + 0.5])
+            });
+            // `sign (row - term)` as `sign row - sign term`: negating is exact, so the edge values
+            // are the same (up to the sign of a zero, which the tests below ignore).
+            let terms: [[f64x2<S>; P]; 3] = self.edges.map(|(a, _, dy, sign, _)| {
+                let (ax, dy, sign) = (f64x2::splat(simd, a[0]), f64x2::splat(simd, dy), f64x2::splat(simd, sign));
+                centers.map(|cx| sign * (dy * (cx - ax)))
+            });
+            let row_mask = (1u32 << (self.x1 - self.x0 + 1)) - 1;
+            for (i, mask) in masks.iter_mut().enumerate() {
+                let cy = (y + i as i64) as f64 + 0.5;
+                // Lane j of pair k: pixel x0 + 2k + j is outside an edge.
+                let mut outside = [simd.splat_mask64x2(false); P];
+                for (&(a, dx, _, sign, include), terms) in self.edges.iter().zip(&terms) {
+                    let row = f64x2::splat(simd, sign * (dx * (cy - a[1])));
+                    for (out, &term) in outside.iter_mut().zip(terms) {
+                        let e = row - term;
+                        // `e < 0 || (e == 0 && !include)`, false for NaN as there.
+                        *out |= if include { e.simd_lt(zero) } else { e.simd_le(zero) };
+                    }
+                }
+                let bits = outside.iter().enumerate().fold(0, |m, (k, out)| m | (out.to_bitmask() as u32) << (2 * k));
+                *mask = (!bits & row_mask) as u8;
+            }
+            masks.len()
         }
     }
 }
@@ -1024,6 +1133,24 @@ mod tests {
                 for x in 0..w {
                     assert_eq!(mask.get(x, y), expected[y * w + x]);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn scanline_width_and_row_batch_boundaries() {
+        let (w, h) = (16, 70);
+        for width in 1..=9 {
+            let right = 2.5 + f64::from(width - 1);
+            let p = [[2.5, -0.5], [right, 65.5], [2.25, 70.5]];
+            for triangle in [p, [p[0], p[2], p[1]]] {
+                let expected = reference_pixels(w, h, triangle);
+                let mut actual = vec![None; w * h];
+                for_each_pixel(w, h, triangle, |x, y, b| {
+                    assert!(actual[y * w + x].is_none());
+                    actual[y * w + x] = Some(b.map(f64::to_bits));
+                });
+                assert_eq!(actual, expected, "width {width}");
             }
         }
     }
