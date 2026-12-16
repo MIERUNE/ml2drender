@@ -3,6 +3,7 @@
 //! Host loop: `new` → while `needs()` is non-empty { fetch each; `provide` } → `render`.
 //! Minimal use: `Renderer::new(style, View::tile(z, x, y, 512))` → one XYZ tile image.
 
+use expression::analysis::PropertyKeys;
 use expression::style::LayerType;
 /// MapLibre style expressions, compilation and evaluation.
 pub use ml2drender_style as expression;
@@ -134,6 +135,14 @@ enum TileData {
     Dem(Rc<render::dem::Dem>),
 }
 
+/// All style layers that consume this source layer share the decoded tile,
+/// including when the camera crosses a zoom boundary.
+#[derive(Clone)]
+struct LayerRequirements {
+    max_zoom: f64,
+    keys: PropertyKeys,
+}
+
 struct Source {
     ty: String,
     json: Rc<J>,
@@ -153,8 +162,8 @@ struct Source {
     slice_last_used: std::cell::RefCell<HashMap<(TileId, TileId), u64>>,
     /// Whether tiles keep every source layer, not only the style's (once exported).
     all_layers: bool,
-    /// Highest exclusive style zoom of any drawable consumer, by MVT layer.
-    layer_maxzoom: Rc<HashMap<String, f64>>,
+    /// Zoom bounds and property reads by MVT layer.
+    requirements: Rc<HashMap<String, LayerRequirements>>,
 }
 
 /// Records that `id` is needed at `clock`: the latest clock wins, whatever the call order.
@@ -443,7 +452,7 @@ struct CompiledSource {
     ty: String,
     json: Rc<J>,
     data: Data,
-    layer_maxzoom: Rc<HashMap<String, f64>>,
+    requirements: Rc<HashMap<String, LayerRequirements>>,
 }
 
 impl CompiledStyle {
@@ -484,18 +493,33 @@ impl CompiledStyle {
                 }
                 _ => Data::Failed,
             };
-            sources.insert(id, CompiledSource { ty, json: Rc::new(src), data, layer_maxzoom: Default::default() });
+            sources.insert(id, CompiledSource { ty, json: Rc::new(src), data, requirements: Default::default() });
         }
         let style = style::Style::parse(json);
+        let mut consumers = HashMap::default();
         for layer in &style.layers {
-            if let (Some(id), Some(name)) = (layer.source(), layer.source_layer())
-                && let Some(src) = sources.get_mut(id)
+            if let (Some(id), Some(name)) = (layer.source(), layer.source_layer()) {
+                consumers.entry((id, name)).or_insert_with(Vec::new).push(&layer.spec);
+            }
+        }
+        for ((id, name), layers) in consumers {
+            if let Some(src) = sources.get_mut(id)
                 && src.ty == "vector"
             {
-                let max = Rc::make_mut(&mut src.layer_maxzoom).entry(name.to_owned()).or_insert(f64::NEG_INFINITY);
-                if layer.layer_type() != &LayerType::FillExtrusion {
-                    *max = max.max(layer.max_zoom());
+                let max_zoom = layers
+                    .iter()
+                    .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
+                    .map(|l| l.max_zoom())
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let mut keys = PropertyKeys::for_layers(layers);
+                // Source-level IDs are independent of expression property reads.
+                let promote = &src.json["promoteId"];
+                if let PropertyKeys::Known(keys) = &mut keys
+                    && let Some(id) = promote.as_str().or_else(|| promote[name].as_str())
+                {
+                    keys.insert(id.to_owned());
                 }
+                Rc::make_mut(&mut src.requirements).insert(name.to_owned(), LayerRequirements { max_zoom, keys });
             }
         }
         Ok(Self { style: Rc::new(style), sources })
@@ -526,7 +550,7 @@ impl Renderer {
                         ty: def.ty,
                         json: def.json,
                         data: def.data,
-                        layer_maxzoom: def.layer_maxzoom,
+                        requirements: def.requirements,
                         tiles: HashMap::default(),
                         vector_layers: Default::default(),
                         buckets: Default::default(),
@@ -1191,9 +1215,9 @@ impl Renderer {
                                 let keep = |l: &&mvt::Layer| {
                                     src.all_layers
                                         || !src
-                                            .layer_maxzoom
+                                            .requirements
                                             .get(&l.name)
-                                            .is_some_and(|max| max + offset < f64::from(rt.canonical.z))
+                                            .is_some_and(|req| req.max_zoom + offset < f64::from(rt.canonical.z))
                                 };
                                 Rc::new(
                                     ls.iter()
@@ -1277,13 +1301,15 @@ impl Renderer {
                                 .map(|d| TileData::Dem(Rc::new(d))),
                             _ if raster => None,
                             _ => {
-                                let all = src.all_layers;
-                                let used = |name: &[u8]| {
-                                    let name = String::from_utf8_lossy(name);
-                                    all || src.layer_maxzoom.contains_key(name.as_ref())
+                                let used = |name: &str| {
+                                    if src.all_layers {
+                                        Some(&PropertyKeys::All)
+                                    } else {
+                                        src.requirements.get(name).map(|req| &req.keys)
+                                    }
                                 };
                                 Some(TileData::Vector(Rc::new(
-                                    bytes.and_then(|b| mvt::decode(b, used)).unwrap_or_default(),
+                                    bytes.and_then(|b| mvt::decode_selected(b, used)).unwrap_or_default(),
                                 )))
                             }
                         };
@@ -1845,6 +1871,25 @@ mod tests {
         assert!(renderer.needs().is_empty());
         renderer.set_max_zoom(0.0);
         assert_eq!(renderer.needs()[0].url, "/glyphs/Test Font/0-255");
+    }
+
+    #[test]
+    fn vector_keys_cover_all_consumers_and_dynamic_lookups() {
+        let style = serde_json::json!({
+            "version":8, "sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+            "layers":[
+                {"id":"low","type":"line","source":"s","source-layer":"roads","maxzoom":10,
+                 "filter":["==","class","main"],"paint":{"line-width":["get","width"]}},
+                {"id":"high","type":"symbol","source":"s","source-layer":"roads","minzoom":10,
+                 "layout":{"text-field":"{name}"}},
+                {"id":"dynamic","type":"circle","source":"s","source-layer":"places",
+                 "paint":{"circle-radius":["get",["string",["get","key"]]]}}
+            ]
+        });
+        let compiled = CompiledStyle::compile(&style.to_string()).unwrap();
+        let layers = &compiled.sources["s"].requirements;
+        assert_eq!(layers["roads"].keys, PropertyKeys::Known(["class", "width", "name"].map(String::from).into()));
+        assert_eq!(layers["places"].keys, PropertyKeys::All);
     }
 
     #[test]
@@ -2549,6 +2594,54 @@ mod tests {
                 assert_eq!(visible, margin > 0, "ratio={ratio}, margin={margin}");
                 if margin > 0 {
                     assert!(rgba.chunks_exact(size * 4).any(|row| row[(size - 1) * 4 + 3] > 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vector_selection_spans_zooms_and_export_reloads_omitted_attributes() {
+        use expression::{Properties, Value};
+        let style = r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["/s/{z}/{x}/{y}"],
+            "promoteId":{"p":"fid"}}},"layers":[
+            {"id":"low","source":"s","source-layer":"p","type":"circle","filter":["has","low"]},
+            {"id":"high","source":"s","source-layer":"p","type":"symbol","minzoom":12,"layout":{"icon-image":"{high}"}},
+            {"id":"dynamic","source":"s","source-layer":"d","type":"circle","filter":["has",["to-string",["get","low"]]]}
+        ]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        let layer = |name: &str| mvt::Layer {
+            name: name.into(),
+            extent: 4096,
+            features: vec![mvt::Feature {
+                ty: mvt::GeomType::Point,
+                id: None,
+                geometry: mvt::Geometry::Point([100, 200]),
+                properties: Properties::Object(std::sync::Arc::new(
+                    ["unused", "low", "high", "fid", geojson::CLIP_START, geojson::CLIP_END]
+                        .into_iter()
+                        .map(|k| (k.into(), Value::from(k)))
+                        .collect(),
+                )),
+            }],
+        };
+        let bytes = mvt::encode(&[layer("p"), layer("d"), layer("other")]);
+        for export in [false, true] {
+            if export {
+                r.set_export_source(Some("s")).unwrap();
+            }
+            let needs = r.needs();
+            assert!(!needs.is_empty());
+            for need in needs {
+                r.provide(&need.url, Some(&bytes));
+            }
+            let tiles = r.tile_layers(&r.sources["s"]);
+            let (_, Some(layers), _) = &tiles[0] else { panic!() };
+            assert_eq!(layers.len(), if export { 3 } else { 2 });
+            for layer in layers.iter() {
+                let props = &layer.features[0].properties;
+                assert_eq!(props.get("unused").is_some(), export || layer.name != "p");
+                for k in ["low", "high", "fid", geojson::CLIP_START, geojson::CLIP_END] {
+                    assert!(matches!(props.get(k), Some(expression::PropertyRef::String(s)) if s.as_str() == k));
                 }
             }
         }

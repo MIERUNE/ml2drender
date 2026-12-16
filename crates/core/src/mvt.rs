@@ -1,6 +1,6 @@
 //! Mapbox Vector Tile (protobuf) decoding and encoding.
 
-use crate::expression::{Properties, TagTable, TagValue, Value};
+use crate::expression::{Properties, TagTable, TagValue, Value, analysis::PropertyKeys};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,7 +206,7 @@ impl Geometry {
     }
 }
 
-fn decode_layer(entry: tinymvt::codec::LayerEntry<'_>) -> Result<Layer, tinymvt::codec::Error> {
+fn decode_layer(entry: tinymvt::codec::LayerEntry<'_>, keys: &PropertyKeys) -> Result<Layer, tinymvt::codec::Error> {
     use tinymvt::codec::{GeometryType as Kind, ValueRef as V};
     let mut tags = Vec::new();
     enum Storage {
@@ -227,7 +227,17 @@ fn decode_layer(entry: tinymvt::codec::LayerEntry<'_>) -> Result<Layer, tinymvt:
         };
         Ok((id, geometry.kind(), tags, storage))
     };
-    let layer = entry.decode_into(&mut tags, |f, range| row(f.id, f.geometry(), range))?;
+    let layer = if let PropertyKeys::Known(keep) = keys {
+        // Validate the entire dictionary before dropping unused values. Clip metrics
+        // are also read by the line renderer outside style expressions.
+        entry.decode_selected(
+            &mut tags,
+            |key| matches!(key, crate::geojson::CLIP_START | crate::geojson::CLIP_END) || keep.contains(key),
+            row,
+        )?
+    } else {
+        entry.decode_into(&mut tags, |f, range| row(f.id, f.geometry(), range))?
+    };
     let keys = layer.keys.into_iter().map(Arc::from).collect();
     let values = layer
         .values
@@ -274,7 +284,12 @@ fn decode_layer(entry: tinymvt::codec::LayerEntry<'_>) -> Result<Layer, tinymvt:
 
 /// Decode a raw or gzip-compressed vector tile, keeping only the layers whose name
 /// passes `keep` (the others are skipped undecoded).
+#[cfg(test)]
 pub fn decode(data: &[u8], keep: impl Fn(&[u8]) -> bool) -> Option<Vec<Layer>> {
+    decode_selected(data, |name| keep(name.as_bytes()).then_some(&PropertyKeys::All))
+}
+
+pub fn decode_selected<'a>(data: &[u8], select: impl Fn(&str) -> Option<&'a PropertyKeys>) -> Option<Vec<Layer>> {
     let inflated;
     let data = if data.starts_with(&[0x1f, 0x8b]) {
         inflated = inflate_gzip(data)?;
@@ -284,8 +299,8 @@ pub fn decode(data: &[u8], keep: impl Fn(&[u8]) -> bool) -> Option<Vec<Layer>> {
     };
     let mut layers = Vec::new();
     tinymvt::codec::TileRef::visit_layers(data, |entry| {
-        if keep(entry.name.as_bytes()) {
-            layers.push(decode_layer(entry)?);
+        if let Some(keys) = select(entry.name) {
+            layers.push(decode_layer(entry, keys)?);
         }
         Ok(())
     })
@@ -720,6 +735,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn property_selection_compacts_shared_values_and_empty_feature_ranges() {
+        let features = [Some(1.), None, Some(2.), Some(1.)].map(|value| {
+            let mut props = crate::expression::Object::default();
+            props.insert("unused".into(), Value::Number(9.));
+            if let Some(x) = value {
+                props.insert("n".into(), Value::Number(x));
+            }
+            Feature {
+                id: None,
+                ty: GeomType::Point,
+                properties: Properties::Object(Arc::new(props)),
+                geometry: Geometry::Point([100, 200]),
+            }
+        });
+        let bytes = encode(&[Layer { name: "p".into(), extent: 4096, features: features.into() }]);
+        for keep in [true, false] {
+            let keys = PropertyKeys::Known(if keep { ["n".to_owned()].into() } else { Default::default() });
+            let layers = decode_selected(&bytes, |_| Some(&keys)).unwrap();
+            let features = &layers[0].features;
+            let Properties::Tags(first) = &features[0].properties else { panic!() };
+            assert_eq!(first.table().values().len(), if keep { 2 } else { 0 });
+            for (feature, count) in features.iter().zip([1, 0, 1, 1]) {
+                let Properties::Tags(tags) = &feature.properties else { panic!() };
+                assert_eq!(tags.pairs().len(), if keep { count } else { 0 });
+            }
+            let actual = features.iter().map(|f| f.properties.get("n").and_then(|v| v.as_f64())).collect::<Vec<_>>();
+            assert_eq!(actual, if keep { [Some(1.), None, Some(2.), Some(1.)] } else { [None; 4] });
+        }
+    }
+
+    #[test]
+    fn selection_keeps_clip_metrics_and_packed_lines() {
+        use crate::geojson::{CLIP_END, CLIP_START};
+        let mut bytes = Vec::new();
+        let line = [[1, 2], [3, 4]];
+        tinymvt::codec::TileWriter::new(&mut bytes).layer("lines", 2, None, |layer| {
+            for (i, key) in ["unused", CLIP_START, CLIP_END].into_iter().enumerate() {
+                layer.key(key);
+                layer.value(&tinymvt::vector_tile::tile::Value {
+                    double_value: Some(i as f64 / 4.0),
+                    ..Default::default()
+                });
+            }
+            layer.feature_paths(None, tinymvt::codec::GeometryType::LineString, &[0, 0, 1, 1, 2, 2], [line]).unwrap();
+        });
+        let keys = PropertyKeys::Known(Default::default());
+        let layers = decode_selected(&bytes, |_| Some(&keys)).unwrap();
+        let f = &layers[0].features[0];
+        assert!(f.properties.get("unused").is_none());
+        assert_eq!(f.properties.get(CLIP_START).and_then(|v| v.as_f64()), Some(0.25));
+        assert_eq!(f.properties.get(CLIP_END).and_then(|v| v.as_f64()), Some(0.5));
+        assert_eq!(f.geometry.iter().next().unwrap(), line);
+        let full = decode(&bytes, |_| true).unwrap();
+        assert!(full[0].features[0].properties.get("unused").is_some());
     }
 
     #[test]
