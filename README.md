@@ -112,11 +112,11 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 |---|---|---|
 | `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Return `null` (HTTP 404) for a missing resource and rendering goes on without it; any other failure should reject. Concurrency limits, retries and caching belong here. |
 | `wasm` | bundled WASM | A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
-| `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. `0` creates and frees one per render, for the least memory; `Infinity` never expires. |
+| `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches. The last render in each batch releases them. `Infinity` never expires. |
 
 Concurrent requests for the same URL are fetched once. Fetched bytes are not cached: rely on the browser's HTTP cache, or cache inside `loadResource` (for example with the Cache API on Workers).
 
-Renderers with `cache.ttlMs: 0` share one WASM instance per module, and WASM memory never shrinks. Overlapping renders each hold their decoded data while they wait for fetches, so peak memory grows with the number of renders in flight. Where memory is tight, limit that number yourself:
+Renderers with `cache.ttlMs: 0` share one WASM instance per module, and WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. Peak memory can still grow with the number of distinct tiles in flight. Where memory is tight, limit that number yourself:
 
 ```ts
 import pLimit from 'p-limit';

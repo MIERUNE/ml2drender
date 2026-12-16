@@ -231,7 +231,9 @@ export interface InitOptions {
   /**
    * Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept inside the
    * renderer and reused by later renders; the first render ttlMs or more after they started
-   * being kept drops them. 0 disables reuse, Infinity never expires. Default: 5 minutes.
+   * being kept drops them. With 0, overlapping renders share resources in bounded batches.
+   * The last render in each batch releases them.
+   * Infinity never expires. Default: 5 minutes.
    * With 0, a render also drops each layer bucket once drawn, which lowers its peak memory
    * (e.g. on Cloudflare Workers, whose 128 MB includes WASM memory, which never shrinks).
    * Fetched bytes are not cached: rely on the HTTP cache, or cache in `loadResource`.
@@ -278,7 +280,13 @@ interface Core {
   createdAt: number;
   active: number;
   retired: boolean;
+  uses: number;
+  pending: Requests;
 }
+
+type Requests = Map<string, { request: Promise<void>; waiters: Map<Core, number> }>;
+// Bound the lifetime of a zero-TTL core even under continuous traffic.
+const OVERLAP_RENDERS = 16;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -455,12 +463,12 @@ function prepareStyle(style: StyleSpecification): Uint8Array {
  * ```
  */
 export class MapRenderer {
-  /** The reused core (none with a TTL of 0). */
+  /** The core accepting new renders. */
   private core?: Core;
   /** A trap (Rust panic or out of memory) left the WASM instance in an unknown state. */
   private broken?: unknown;
-  /** Fetches in flight, shared by overlapping renders, with the newest ticket that awaits each. */
-  private readonly pending = new Map<string, { request: Promise<void>; ticket: number }>();
+  /** Downloads shared across overlapping zero-TTL batches. */
+  private readonly pending: Requests = new Map();
   /** Tickets of the renders in progress: WASM keeps the tiles they need (`renderer_set_ticket`). */
   private readonly tickets = new Set<number>();
   private lastTicket = 0;
@@ -717,38 +725,44 @@ export class MapRenderer {
     }
   }
 
-  /**
-   * Fetch `url` once and provide it to `core`, which requested it, before it leaves `pending`. It is
-   * kept for the newest render awaiting it: while any of them is in progress, the oldest ticket in
-   * progress is at most that one.
-   */
+  // Share the download, but deliver it once per core with that core's newest ticket.
+  // Overlapping renders have separate cores only across a TTL or `OVERLAP_RENDERS` boundary.
   private fetch(core: Core, url: string, ticket: number): Promise<void> {
-    const shared = this.pending.get(url);
+    const shared = core.pending.get(url);
     if (shared) {
-      shared.ticket = Math.max(shared.ticket, ticket);
+      shared.waiters.set(core, Math.max(shared.waiters.get(core) ?? 0, ticket));
       return shared.request;
     }
-    const entry = { ticket, request: Promise.resolve() };
+    const w = this.wasm;
+    const waiters = new Map([[core, ticket]]);
+    const entry = { waiters, request: Promise.resolve() };
     entry.request = this.loadResource(url).then((bytes) => {
-      // A freed core was retired by the TTL; its successor fetches again.
-      if (core.retired && core.active === 0) return;
-      this.wasm.renderer_set_ticket(core.handle, entry.ticket);
-      this.withBytes(encoder.encode(url), (urlPtr, urlLen) =>
-        this.withBytes(bytes ?? new Uint8Array(), (dataPtr, dataLen) =>
-          this.wasm.renderer_provide(core.handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1)));
-    }).finally(() => this.pending.delete(url));
-    this.pending.set(url, entry);
+      if (brokenInstances.has(w)) return;
+      withBytes(w, encoder.encode(url), (urlPtr, urlLen) =>
+        withBytes(w, bytes ?? new Uint8Array(), (dataPtr, dataLen) => {
+          for (const [target, latest] of waiters) {
+            // A sibling request may have failed and released this core.
+            if (target.active === 0 && target.retired) continue;
+            w.renderer_set_ticket(target.handle, latest);
+            w.renderer_provide(target.handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1);
+          }
+        }));
+    }).finally(() => {
+      if (core.pending.get(url) === entry) core.pending.delete(url);
+    });
+    core.pending.set(url, entry);
     return entry.request;
   }
 
   /**
-   * The current WASM renderer, replaced once older than the cache TTL. With a TTL of 0, each
-   * render gets its own, freed when the render ends.
+   * The current WASM renderer, replaced once older than the cache TTL. With a TTL of 0, renders
+   * that overlap share one (up to `OVERLAP_RENDERS`), freed when the last of them ends.
    */
   private acquire(args: ViewArgs): Core {
     this.assertUsable();
     const now = performance.now();
-    if (this.core && now - this.core.createdAt >= this.ttlMs) {
+    const zero = this.ttlMs === 0;
+    if (this.core && (zero ? this.core.uses >= OVERLAP_RENDERS : now - this.core.createdAt >= this.ttlMs)) {
       this.core.retired = true;
       if (this.core.active === 0) this.wasm.renderer_free(this.core.handle);
       this.core = undefined;
@@ -759,16 +773,24 @@ export class MapRenderer {
       if (!handle) throw new Error(decoder.decode(this.output()));
       // A core that is not reused drops buckets as soon as they are drawn.
       if (this.ttlMs === 0) this.wasm.renderer_set_keep_buckets(handle, 0);
-      core = { handle, createdAt: now, active: 0, retired: this.ttlMs === 0 };
-      if (!core.retired) this.core = core;
+      // Expiring a positive TTL starts a new generation of requests. Zero-TTL
+      // batches may still share downloads with an earlier, active batch.
+      core = { handle, createdAt: now, active: 0, retired: false, uses: 0, pending: zero ? this.pending : new Map() };
+      this.core = core;
     }
     core.active++;
+    core.uses++;
     return core;
   }
 
   private release(core: Core) {
     core.active--;
-    if (core.retired && core.active === 0) this.wasm.renderer_free(core.handle);
+    if (core.active !== 0) return;
+    if (this.ttlMs === 0 && !core.retired) {
+      core.retired = true;
+      if (this.core === core) this.core = undefined;
+    }
+    if (core.retired) this.wasm.renderer_free(core.handle);
   }
 
   private output(): Uint8Array<ArrayBuffer> {
