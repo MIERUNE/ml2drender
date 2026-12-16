@@ -303,39 +303,76 @@ pub struct FeatureText {
     pub font_stack: String,
 }
 
-/// The text of a feature (`text-field` with tokens and `text-transform`), if the layer has text.
-pub fn feature_text(
-    layer: &Layer,
-    ctx: &Ctx,
-    tile: &RenderTile,
-    raw: &serde_json::Value,
-    f: &BucketFeature,
-) -> FeatureText {
-    let font = ctx.layout(layer, "text-font", Some(f), tile);
-    let font_stack = match &font {
+fn font_stack(font: &Value) -> String {
+    match font {
         Value::Array(a) => a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join(","),
         _ => String::new(),
+    }
+}
+
+/// What `feature_text` and `feature_icon` take from a layer's style for one tile, resolved once
+/// instead of per feature. Values that features can change are left to the feature.
+struct LabelStyle {
+    has_text: bool,
+    /// The font stack, if the same for every feature.
+    font: Option<String>,
+    /// `text-transform`, if the same for every feature.
+    transform: Option<Value>,
+    /// Whether `text-field` / `icon-image` are resolved for `{token}`s.
+    text_tokens: bool,
+    icon_tokens: bool,
+}
+
+impl LabelStyle {
+    fn new(layer: &Layer, ctx: &Ctx, tile: &RenderTile, raw: &serde_json::Value) -> Self {
+        let font_prop = layer.layout("text-font");
+        let font = font_prop.is_feature_constant().then(|| ctx.layout(layer, "text-font", None, tile));
+        let field = layer.layout("text-field");
+        let has_text = !(field.is_constant()
+            && matches!(ctx.layout(layer, "text-field", None, tile), Value::Formatted(ref t) if t.is_empty()))
+            && !(font_prop.is_constant()
+                && font.as_ref().is_some_and(|font| matches!(font, Value::Array(a) if a.is_empty())));
+        let transform = layer
+            .layout("text-transform")
+            .is_feature_constant()
+            .then(|| ctx.layout(layer, "text-transform", None, tile));
+        LabelStyle {
+            has_text,
+            font: font.as_ref().map(font_stack),
+            transform,
+            text_tokens: resolves_tokens(&raw["layout"]["text-field"], field),
+            icon_tokens: resolves_tokens(&raw["layout"]["icon-image"], layer.layout("icon-image")),
+        }
+    }
+}
+
+/// The text of a feature (`text-field` with tokens and `text-transform`), if the layer has text.
+fn feature_text(layer: &Layer, ctx: &Ctx, tile: &RenderTile, style: &LabelStyle, f: &BucketFeature) -> FeatureText {
+    let font_stack = match &style.font {
+        Some(stack) => stack.clone(),
+        None => font_stack(&ctx.layout(layer, "text-font", Some(f), tile)),
     };
-    let field = layer.layout("text-field");
-    let has_text = !(field.is_constant()
-        && matches!(ctx.layout(layer, "text-field", None, tile), Value::Formatted(ref t) if t.is_empty()))
-        && !(layer.layout("text-font").is_constant()
-            && font_stack.is_empty()
-            && matches!(&font, Value::Array(a) if a.is_empty()));
-    if !has_text {
+    if !style.has_text {
         return FeatureText { text: None, font_stack };
     }
     let mut text = match ctx.layout(layer, "text-field", Some(f), tile) {
-        Value::Formatted(t) => (*t).clone(),
+        Value::Formatted(t) => std::rc::Rc::unwrap_or_clone(t),
         Value::Null => Formatted { sections: vec![] },
         v => Formatted::from_string(v.to_js_string()),
     };
-    if resolves_tokens(&raw["layout"]["text-field"], field) {
+    if style.text_tokens {
         for s in &mut text.sections {
             s.text = resolve_tokens(&f.feature.properties, &s.text);
         }
     }
-    let transform = ctx.layout(layer, "text-transform", Some(f), tile);
+    let feature_transform;
+    let transform = match &style.transform {
+        Some(transform) => transform,
+        None => {
+            feature_transform = ctx.layout(layer, "text-transform", Some(f), tile);
+            &feature_transform
+        }
+    };
     for s in &mut text.sections {
         match transform.as_str() {
             Some("uppercase") => s.text = s.text.to_uppercase(),
@@ -349,19 +386,10 @@ pub fn feature_text(
     FeatureText { text: Some(text), font_stack }
 }
 
-fn feature_icon(
-    layer: &Layer,
-    ctx: &Ctx,
-    tile: &RenderTile,
-    raw: &serde_json::Value,
-    f: &BucketFeature,
-) -> Option<String> {
-    let prop = layer.layout("icon-image");
+fn feature_icon(layer: &Layer, ctx: &Ctx, tile: &RenderTile, style: &LabelStyle, f: &BucketFeature) -> Option<String> {
     let name = match ctx.layout(layer, "icon-image", Some(f), tile) {
         Value::ResolvedImage(i) => i.name.clone(),
-        Value::String(s) if resolves_tokens(&raw["layout"]["icon-image"], prop) => {
-            resolve_tokens(&f.feature.properties, &s)
-        }
+        Value::String(s) if style.icon_tokens => resolve_tokens(&f.feature.properties, &s),
         Value::String(s) => s.to_string(),
         _ => return None,
     };
@@ -376,17 +404,20 @@ pub fn glyph_dependencies(
     raw: &serde_json::Value,
     out: &mut crate::symbol::glyphs::Dependencies,
 ) {
+    let style = LabelStyle::new(layer, ctx, &tf.tile, raw);
+    if !style.has_text {
+        return;
+    }
     let res = Resolved::new(layer, ctx, &tf.tile);
     let keep_upright = ctx.layout(layer, "text-keep-upright", None, &tf.tile).truthy();
     let allow_vertical = res.placement == "point"
         && matches!(ctx.layout(layer, "text-writing-mode", None, &tf.tile), Value::Array(a) if a.iter().any(|m| m.as_str() == Some("vertical")));
     for f in ctx.filtered_features(layer, tf, None, false) {
-        let ft = feature_text(layer, ctx, &tf.tile, raw, &f);
+        let ft = feature_text(layer, ctx, &tf.tile, &style, &f);
         let Some(text) = ft.text else { continue };
-        let unformatted: String = text.sections.iter().map(|s| s.text.as_str()).collect();
         // Vertical labels may swap punctuation for its vertical form.
         let vertical_forms = ((res.text_along_line() && keep_upright) || allow_vertical)
-            && unicode::allows_vertical_writing_mode(&unformatted);
+            && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
         for s in text.sections.iter().filter(|s| s.image.is_none()) {
             let stack = s.font_stack.as_ref().unwrap_or(&ft.font_stack);
             let cps = match out.get_mut(stack) {
@@ -496,16 +527,17 @@ impl Builder<'_> {
             || matches!(self.lay("icon-image", None, &tile), Value::ResolvedImage(_));
         let point = res.placement == "point";
         let sort_prop = res.sort_by_key.then_some("symbol-sort-key");
+        let style = LabelStyle::new(self.layer, self.ctx, &tile, self.raw);
         let mut features = Vec::new();
         for f in self.ctx.bucket_features(self.layer, tf, None) {
             if point && !self.tiled && f.ty == GeomType::Point && f.geometry.iter().flatten().all(|p| is_outside(*p)) {
                 continue;
             }
-            let FeatureText { text, font_stack } = feature_text(self.layer, self.ctx, &tile, self.raw, &f);
+            let FeatureText { text, font_stack } = feature_text(self.layer, self.ctx, &tile, &style, &f);
             if let Some(t) = &text {
                 bucket.has_cursive_text |= t.sections.iter().any(|s| !super::unicode::allows_letter_spacing(&s.text));
             }
-            let icon = if has_icon { feature_icon(self.layer, self.ctx, &tile, self.raw, &f) } else { None };
+            let icon = if has_icon { feature_icon(self.layer, self.ctx, &tile, &style, &f) } else { None };
             if text.is_none() && icon.is_none() {
                 continue;
             }
