@@ -114,6 +114,7 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `wasm` | bundled WASM | A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
 | `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches. The last render in each batch releases them. `Infinity` never expires. |
 | `cache.reuseStyle` | `false` | Keep the compiled style across resource expiration. With `ttlMs: 0`, renderers using the same WASM module share up to four exact JSON snapshots and their compiled styles, including inline GeoJSON indexes. Fetched resources still expire normally. |
+| `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. A zero TTL always releases fetched resources. |
 
 Concurrent requests for the same URL are fetched once. Fetched bytes are not cached: rely on the browser's HTTP cache, or cache inside `loadResource` (for example with the Cache API on Workers).
 

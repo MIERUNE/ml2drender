@@ -222,6 +222,8 @@ export interface RenderedImage {
 
 export type { StyleSpecification };
 
+type TileRetention = 'lru' | 'parent' | 'none';
+
 /** Options of `MapRenderer.init`. */
 export interface InitOptions {
   /** Load complete resource bytes, or null for a missing resource (HTTP 404). Other failures must reject. */
@@ -248,6 +250,13 @@ export interface InitOptions {
      * Downloaded resources still follow ttlMs.
      */
     reuseStyle?: boolean;
+    /**
+     * Tile retention when the last overlapping render finishes. Default: 'lru'.
+     * 'parent' keeps at most one overzoom vector parent per source. 'none' drops all tiles.
+     * Both release layer buckets and reuse the style, TileJSON, sprites and glyphs until
+     * the TTL expires. With ttlMs: 0 fetched resources are discarded, regardless of this setting.
+     */
+    tiles?: TileRetention;
   };
 }
 
@@ -264,6 +273,7 @@ interface WasmExports {
   renderer_set_view(handle: number, ...view: ViewArgs): void;
   renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
   renderer_set_ticket(handle: number, ticket: number): void;
+  renderer_trim_tiles(handle: number, keepParent: number): void;
   renderer_set_keep_buckets(handle: number, keep: number): void;
   renderer_needs(handle: number): number;
   renderer_provide(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, found: number): void;
@@ -344,8 +354,12 @@ function withBytes<T>(w: WasmExports, bytes: Uint8Array, call: (ptr: number, len
   new Uint8Array(w.memory.buffer, ptr, bytes.length).set(bytes);
   try {
     return call(ptr, bytes.length);
+  } catch (error) {
+    // A trap may have left the allocator unusable, even in an outer withBytes.
+    if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
+    throw error;
   } finally {
-    w.dealloc(ptr, bytes.length);
+    if (!brokenInstances.has(w)) w.dealloc(ptr, bytes.length);
   }
 }
 
@@ -526,6 +540,7 @@ export class MapRenderer {
   private readonly original: StyleSpecification;
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
   private readonly ttlMs: number;
+  private readonly tiles: TileRetention;
 
   private constructor(
     module: WebAssembly.Module | undefined,
@@ -535,6 +550,7 @@ export class MapRenderer {
     original: StyleSpecification,
     loadResource: NonNullable<InitOptions['loadResource']>,
     ttlMs: number,
+    tiles: TileRetention,
   ) {
     this.module = module;
     this.instance = instance;
@@ -543,18 +559,23 @@ export class MapRenderer {
     this.original = original;
     this.loadResource = loadResource;
     this.ttlMs = ttlMs;
+    this.tiles = tiles;
   }
 
   /** Snapshot a style object and load the renderer. Resource URLs are passed to `loadResource` as written. */
   static async init(style: StyleSpecification, options: InitOptions = {}): Promise<MapRenderer> {
     const ttlMs = options.cache?.ttlMs ?? DEFAULT_TTL_MS;
     if (ttlMs !== Infinity) nonnegative(ttlMs, 'cache.ttlMs');
+    const tiles = options.cache?.tiles ?? 'lru';
+    if (tiles !== 'lru' && tiles !== 'parent' && tiles !== 'none') {
+      throw new TypeError("cache.tiles must be 'lru', 'parent' or 'none'");
+    }
     const loadResource = options.loadResource ?? fetchResource;
     const prepared = prepareStyle(style);
     const input = options.cache?.reuseStyle ? prepared : encoder.encode(prepared);
     const original = structuredClone(style);
     const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
-    return new MapRenderer(options.wasm, instance, await instance, input, original, loadResource, ttlMs);
+    return new MapRenderer(options.wasm, instance, await instance, input, original, loadResource, ttlMs, tiles);
   }
 
   /** Fetch required resources and return a new RGBA image of a Web Mercator camera. */
@@ -750,6 +771,7 @@ export class MapRenderer {
     try {
       // Other renders may move the camera while this one awaits resources.
       for (let round = 0; ; round++) {
+        this.assertUsable();
         setView(core.handle);
         if (!this.withBytes(source, (ptr, len) => w.renderer_set_export_source(core.handle, ptr, len))) {
           throw new Error(decoder.decode(this.output()));
@@ -766,9 +788,13 @@ export class MapRenderer {
       if (!finish(core.handle, oldest)) throw new Error(decoder.decode(this.output()));
       // Own the bytes before another render can overwrite or grow WASM memory.
       return this.output();
+    } catch (error) {
+      // Mark the instance before release tries to trim tiles or free the core.
+      if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
+      throw error;
     } finally {
       this.tickets.delete(ticket);
-      this.release(core);
+      if (!brokenInstances.has(w)) this.release(core);
     }
   }
 
@@ -840,6 +866,7 @@ export class MapRenderer {
       if (this.core === core) this.core = undefined;
     }
     if (core.retired) this.wasm.renderer_free(core.handle);
+    else if (this.tiles !== 'lru') this.wasm.renderer_trim_tiles(core.handle, this.tiles === 'parent' ? 1 : 0);
   }
 
   private output(): Uint8Array<ArrayBuffer> {

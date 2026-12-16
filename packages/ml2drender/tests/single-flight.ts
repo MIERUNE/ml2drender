@@ -57,6 +57,52 @@ const remote = { ...style, sources: { v: { type: 'vector' as const, url: 'metada
 const metadata = new TextEncoder().encode(JSON.stringify({ tiles: ['t/{z}/{x}/{y}'], maxzoom: 1 }));
 const tile = new Uint8Array([26, 5, 10, 1, 108, 120, 2]);
 const child = (x: number) => ({ z: 2, x, y: 0, tileSize: 512 });
+for (const tiles of ['none', 'parent', 'lru'] as const) {
+  const urls: string[] = [];
+  const r = await MapRenderer.init(remote, {
+    wasm,
+    cache: { tiles },
+    loadResource: async url => {
+      urls.push(url);
+      return url === 'metadata' ? metadata : tile;
+    },
+  });
+  await Promise.all([r.renderTile(child(0)), r.renderTile(child(1))]);
+  assert.deepEqual(urls, ['metadata', 't/1/0/0']);
+  await r.renderTile(child(1));
+  await r.renderTile(child(2));
+  await r.renderTile(child(0));
+  assert.equal(urls.filter(u => u === 'metadata').length, 1);
+  assert.equal(urls.filter(u => u === 't/1/0/0').length, { none: 3, parent: 2, lru: 1 }[tiles]);
+  assert.equal(urls.filter(u => u === 't/1/1/0').length, 1);
+}
+let metadataCalls = 0;
+const fresh = await MapRenderer.init(remote, {
+  wasm,
+  cache: { ttlMs: 0, tiles: 'parent' },
+  loadResource: async url => {
+    if (url !== 'metadata') return tile;
+    metadataCalls++;
+    return metadata;
+  },
+});
+await fresh.renderTile(child(0));
+await fresh.renderTile(child(1));
+assert.equal(metadataCalls, 2);
+const compiled = await MapRenderer.init(remote, {
+  wasm,
+  cache: { ttlMs: 0, reuseStyle: true },
+  loadResource: async url => {
+    if (url !== 'metadata') return tile;
+    metadataCalls++;
+    return metadata;
+  },
+});
+await compiled.renderTile(child(0));
+await compiled.renderTile(child(1));
+assert.equal(metadataCalls, 4, 'a compiled style must not retain fetched TileJSON at zero TTL');
+console.log('ok: tile retention, overlapping siblings and zero TTL');
+
 // Expiring a core must not retire the replacement when the old request completes.
 let resume!: () => void;
 let started!: () => void;
@@ -66,7 +112,7 @@ let loads = 0;
 let definitions = 0;
 const expiring = await MapRenderer.init(remote, {
   wasm,
-  cache: { ttlMs: 5 },
+  cache: { ttlMs: 5, tiles: 'parent' },
   loadResource: async url => {
     if (url === 'metadata') {
       definitions++;
@@ -181,3 +227,37 @@ await overlapping.renderTile({ z: 3, x: 0, y: 3, tileSize: 128 });
 assert.deepEqual(coreCalls, { created: 3, freed: 3 });
 assert.equal(shared.length, 20);
 console.log('ok: overlapping zero TTL renders share a core');
+
+// A trap inside nested byte transfers must not call back into the allocator
+// or release tile data on the broken instance.
+{
+  const instantiate = WebAssembly.instantiate;
+  let trapped = false;
+  const cleanup: string[] = [];
+  try {
+    WebAssembly.instantiate = (async (module: WebAssembly.Module) => {
+      const { exports } = await instantiate(module);
+      const api = exports as Record<string, (...args: number[]) => number>;
+      return { exports: {
+        ...exports,
+        renderer_provide() {
+          trapped = true;
+          throw new WebAssembly.RuntimeError('simulated tile trap');
+        },
+        dealloc(...args: number[]) {
+          if (trapped) cleanup.push('dealloc');
+          else api.dealloc(...args);
+        },
+        renderer_trim_tiles() { cleanup.push('trim'); },
+      } };
+    }) as unknown as typeof WebAssembly.instantiate;
+    const r = await MapRenderer.init(remote, {
+      wasm, cache: { tiles: 'none' }, loadResource: async () => metadata,
+    });
+    await assert.rejects(r.renderTile(child(0)), /simulated tile trap/);
+    assert.ok(trapped);
+    assert.deepEqual(cleanup, []);
+  } finally {
+    WebAssembly.instantiate = instantiate;
+  }
+}

@@ -872,6 +872,36 @@ impl Renderer {
         mvt::encode(&layers)
     }
 
+    /// Release tile data after the last outstanding render or export finishes.
+    /// Keeps the style, source definitions, sprites and glyphs. With `keep_parent`,
+    /// each source may also keep one vector tile sliced for the current view.
+    /// This discards outstanding tile requests, so do not call it between fetch rounds.
+    pub fn trim_tiles(&mut self, keep_parent: bool) {
+        self.requested.get_mut().clear();
+        self.glyph_urls.get_mut().clear();
+        *self.glyph_plan.get_mut() = None;
+        for src in self.sources.values_mut() {
+            let slices = src.slice_last_used.get_mut();
+            // Break ties deterministically when a view spans several parents.
+            let parent = if keep_parent {
+                slices
+                    .iter()
+                    .filter(|&(&(id, _), &ticket)| {
+                        ticket == self.clock && matches!(src.tiles.get(&id), Some(Some(TileData::Vector(_))))
+                    })
+                    .map(|(&(id, _), _)| id)
+                    .min()
+            } else {
+                None
+            };
+            src.tiles.retain(|id, _| Some(*id) == parent);
+            src.last_used.get_mut().retain(|id, _| Some(*id) == parent);
+            slices.clear();
+            src.vector_layers.get_mut().clear();
+            src.buckets.get_mut().clear();
+        }
+    }
+
     /// Drops the least recently needed tiles of each source beyond `MAX_CACHED_TILES`, with
     /// everything built from them. Tiles needed at `keep_since` or later stay.
     fn evict(&mut self, keep_since: u64) {
@@ -2065,6 +2095,17 @@ mod tests {
         assert_eq!(src.slice_last_used.borrow().len(), MAX_CACHED_TILES);
         assert!(src.vector_layers.borrow().len() <= MAX_CACHED_TILES);
         assert!(src.buckets.borrow().len() <= MAX_CACHED_TILES);
+
+        renderer.trim_tiles(true);
+        let src = &renderer.sources["s"];
+        assert_eq!(src.tiles.len(), 1);
+        assert!(src.vector_layers.borrow().is_empty());
+        assert!(src.buckets.borrow().is_empty());
+        assert!(src.slice_last_used.borrow().is_empty());
+        assert_eq!(renderer.render().unwrap(), first);
+        renderer.trim_tiles(false);
+        assert!(renderer.sources["s"].tiles.is_empty());
+        assert!(!renderer.needs().is_empty());
     }
 
     #[test]

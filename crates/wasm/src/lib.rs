@@ -202,6 +202,15 @@ pub unsafe extern "C" fn renderer_set_projected_view(
     }
 }
 
+/// See `Renderer::trim_tiles`.
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_trim_tiles(r: *mut Renderer, keep_parent: u32) {
+    unsafe { &mut *r }.trim_tiles(keep_parent != 0);
+}
+
 /// See `Renderer::set_keep_buckets`.
 ///
 /// # Safety
