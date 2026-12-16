@@ -738,7 +738,7 @@ impl Renderer {
         let mut layers: Vec<mvt::Layer> = Vec::new();
         // The pieces of polygons the source tiles cut, by layer and properties (ids need not be the
         // same in each tile), with the longest segment of their tiles and their id if they share it.
-        let mut cut: hash::IndexMap<(String, String), (mvt::Feature, Vec<Vec<[f64; 2]>>, f64, Option<J>)> =
+        let mut cut: hash::IndexMap<(String, String), (mvt::Feature, Vec<Vec<[f64; 2]>>, f64, Option<u64>)> =
             Default::default();
         for (rt, tl, _) in self.tile_layers(src) {
             let n = (1u64 << rt.canonical.z) as f64;
@@ -777,10 +777,10 @@ impl Renderer {
                                 .iter()
                                 .map(|(k, v)| (k.to_string(), v.to_json()))
                                 .collect::<serde_json::Map<_, _>>();
-                            let id = f.id.as_ref().map(|v| v.to_json());
-                            let entry = cut.entry((name.clone(), J::Object(props).to_string())).or_insert_with(|| {
-                                (mvt::Feature { geometry: vec![], ..f.clone() }, vec![], 0.0, id.clone())
-                            });
+                            let id = f.id.as_ref().and_then(mvt::FeatureId::wire_id);
+                            let entry = cut
+                                .entry((name.clone(), J::Object(props).to_string()))
+                                .or_insert_with(|| (mvt::Feature { geometry: vec![], ..f.clone() }, vec![], 0.0, id));
                             entry.1.extend(to_world(&geom));
                             entry.2 = f64::max(entry.2, 1.0 / n / 32.0);
                             if entry.3 != id {
@@ -810,7 +810,7 @@ impl Renderer {
             for shape in union(rings) {
                 let geometry = warp.project(mvt::GeomType::Polygon, shape, segment, EXTENT, BUFFER);
                 if !geometry.is_empty() {
-                    let id = id.as_ref().and_then(J::as_f64).map(expression::Value::Number);
+                    let id = id.map(mvt::FeatureId::Mvt);
                     layer.features.push(mvt::Feature { geometry, id, ..feature.clone() });
                 }
             }
@@ -2511,7 +2511,7 @@ mod tests {
                 layer(
                     "polygon",
                     mvt::Feature {
-                        id: Some(expression::Value::Number(zxy[1] as f64)),
+                        id: Some(mvt::FeatureId::Number(zxy[1] as f64)),
                         ..feature(mvt::GeomType::Polygon, square)
                     },
                 ),

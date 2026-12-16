@@ -380,7 +380,7 @@ impl ClusterIndex {
             };
             let g = [js_round(extent * (px * z2 - x)) as i32, js_round(extent * (py * z2 - y)) as i32];
             layer.features.push(Feature {
-                id,
+                id: id.map(Into::into),
                 ty: GeomType::Point,
                 properties: crate::expression::Properties::Object(props),
                 geometry: vec![vec![g]],

@@ -243,7 +243,7 @@ impl GeoJsonIndex {
                         props.insert(CLIP_START.into(), Value::Number(l.start / l.size));
                         props.insert(CLIP_END.into(), Value::Number(l.end / l.size));
                         features.push(Feature {
-                            id: f.id.clone(),
+                            id: f.id.clone().map(Into::into),
                             ty: GeomType::LineString,
                             properties: Properties::Object(Arc::new(props)),
                             geometry: g,
@@ -271,7 +271,12 @@ impl GeoJsonIndex {
             if geometry.is_empty() {
                 continue;
             }
-            features.push(Feature { id: f.id.clone(), ty, properties: Properties::Object(f.props.clone()), geometry });
+            features.push(Feature {
+                id: f.id.clone().map(Into::into),
+                ty,
+                properties: Properties::Object(f.props.clone()),
+                geometry,
+            });
         }
         Layer { name: String::new(), extent: EXTENT as u32, features }
     }

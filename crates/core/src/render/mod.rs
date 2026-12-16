@@ -598,7 +598,7 @@ impl<'a> Ctx<'a> {
             // geometry for rejected features; geometry expressions still see EXTENT units.
             let geometry = layer.needs_geometry().then(scale_geometry);
             let mut feature = ex::Feature::new(f.properties.clone());
-            feature.id = f.id.clone();
+            feature.id = f.id.as_ref().map(mvt::FeatureId::to_value);
             feature.geometry_type = Some(geometry_type(f.ty));
             if let Some(g) = &geometry {
                 feature = feature.with_geometry(g.clone());
@@ -1453,7 +1453,7 @@ mod tests {
                         unreachable!()
                     };
                     mvt::Feature {
-                        id: Some(Value::Number(i as f64)),
+                        id: Some(mvt::FeatureId::Number(i as f64)),
                         ty: GeomType::Point,
                         properties: ex::Properties::Object(o),
                         geometry: vec![vec![[i as i32, 0]]],

@@ -1,6 +1,6 @@
 //! Mapbox Vector Tile (protobuf) decoding and encoding.
 
-use crate::expression::{Properties, TagTable, Value};
+use crate::expression::{Properties, TagTable, TagValue, Value};
 use crate::pbf::Reader;
 use std::sync::Arc;
 
@@ -12,11 +12,47 @@ pub enum GeomType {
     Polygon = 3,
 }
 
+/// Keep numeric IDs inline. Share other GeoJSON values across tiles and clipped fragments.
+#[derive(Debug, Clone)]
+pub enum FeatureId {
+    // Retain all 64 bits for export. Only style expressions use JS numbers.
+    Mvt(u64),
+    Number(f64),
+    Other(Arc<Value>),
+}
+
+impl From<Value> for FeatureId {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::Number(x) => Self::Number(x),
+            other => Self::Other(Arc::new(other)),
+        }
+    }
+}
+
+impl FeatureId {
+    pub(crate) fn wire_id(&self) -> Option<u64> {
+        match *self {
+            Self::Mvt(id) => Some(id),
+            Self::Number(n) if n >= 0.0 && n < u64::MAX as f64 && n.fract() == 0.0 => Some(n as u64),
+            _ => None,
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        match self {
+            Self::Mvt(id) => Value::Number(*id as f64),
+            Self::Number(n) => Value::Number(*n),
+            Self::Other(v) => (**v).clone(),
+        }
+    }
+}
+
 /// A decoded feature in tile coordinates of its layer's extent. Rings/lines are explicit
 /// (polygon rings closed by repeating the first point, like vector-tile-js).
 #[derive(Debug, Clone)]
 pub struct Feature {
-    pub id: Option<Value>,
+    pub id: Option<FeatureId>,
     pub ty: GeomType,
     pub properties: Properties,
     pub geometry: Vec<Vec<[i32; 2]>>,
@@ -39,21 +75,21 @@ fn packed(data: &[u8], out: &mut Vec<u32>) -> Option<()> {
     Some(())
 }
 
-fn decode_value(data: &[u8]) -> Option<Value> {
+fn decode_value(data: &[u8]) -> Option<TagValue> {
     let mut r = Reader { buf: data, pos: 0 };
-    let mut v = Value::Null;
+    let mut v = TagValue::Null;
     while let Some((f, w)) = r.field() {
         v = match (f, w) {
-            (1, 2) => Value::String(std::str::from_utf8(r.bytes()?).ok()?.into()),
-            (2, 5) => Value::Number(f32::from_le_bytes(r.fixed()?) as f64),
-            (3, 1) => Value::Number(f64::from_le_bytes(r.fixed()?)),
-            (4, 0) => Value::Number(r.varint()? as i64 as f64),
-            (5, 0) => Value::Number(r.varint()? as f64),
+            (1, 2) => TagValue::String(std::str::from_utf8(r.bytes()?).ok()?.into()),
+            (2, 5) => TagValue::Number(f32::from_le_bytes(r.fixed()?) as f64),
+            (3, 1) => TagValue::Number(f64::from_le_bytes(r.fixed()?)),
+            (4, 0) => TagValue::Number(r.varint()? as i64 as f64),
+            (5, 0) => TagValue::Number(r.varint()? as f64),
             (6, 0) => {
                 let n = r.varint()?;
-                Value::Number(((n >> 1) as i64 ^ -((n & 1) as i64)) as f64)
+                TagValue::Number(((n >> 1) as i64 ^ -((n & 1) as i64)) as f64)
             }
-            (7, 0) => Value::Bool(r.varint()? != 0),
+            (7, 0) => TagValue::Bool(r.varint()? != 0),
             _ => {
                 r.skip(w)?;
                 continue;
@@ -147,7 +183,7 @@ fn decode_layer(data: &[u8]) -> Option<Layer> {
         geom.clear();
         while let Some((f, w)) = r.field() {
             match (f, w) {
-                (1, 0) => id = Some(Value::Number(r.varint()? as f64)),
+                (1, 0) => id = Some(FeatureId::Mvt(r.varint()?)),
                 (2, 2) => packed(r.bytes()?, &mut tags)?,
                 (3, 0) => {
                     ty = match r.varint()? {
@@ -166,7 +202,7 @@ fn decode_layer(data: &[u8]) -> Option<Layer> {
         decoded.push((id, ty, start, layer_tags.len() as u32, decode_geometry(&geom)));
     }
     layer_tags.shrink_to_fit();
-    let table = Arc::new(TagTable::new(keys, values, layer_tags));
+    let table = Arc::new(TagTable::from_tags(keys, values, layer_tags));
     let features = decoded
         .into_iter()
         .map(|(id, ty, start, end, geometry)| Feature {
@@ -372,12 +408,8 @@ pub fn encode(layers: &[Layer]) -> Vec<u8> {
                 }));
             }
             let mut feature = Vec::new();
-            if let Some(Value::Number(id)) = f.id
-                && id >= 0.0
-                && id.fract() == 0.0
-                && id < 1.8e19
-            {
-                put_varint(&mut feature, 1 << 3, id as u64);
+            if let Some(id) = f.id.as_ref().and_then(FeatureId::wire_id) {
+                put_varint(&mut feature, 1 << 3, id);
             }
             put_packed(&mut feature, 2, &tags);
             put_varint(&mut feature, 3 << 3, f.ty as u64);
@@ -520,6 +552,37 @@ mod tests {
     }
 
     #[test]
+    fn ids_preserve_wire_precision_and_expression_types() {
+        let ids = [0, (1 << 53) + 1, u64::MAX];
+        let layer = Layer {
+            name: "ids".into(),
+            extent: 4096,
+            features: ids
+                .into_iter()
+                .map(|id| Feature {
+                    id: Some(FeatureId::Mvt(id)),
+                    ty: GeomType::Point,
+                    properties: Properties::default(),
+                    geometry: vec![vec![[1, 2]]],
+                })
+                .collect(),
+        };
+        let decoded = decode(&encode(&[layer]), |_| true).unwrap();
+        for (f, expected) in decoded[0].features.iter().zip(ids) {
+            let id = f.id.as_ref().unwrap();
+            assert_eq!(id.wire_id(), Some(expected));
+            assert!(matches!(id.to_value(), Value::Number(n) if n == expected as f64));
+        }
+        assert_eq!(decoded[0].features.len(), ids.len());
+        let text = FeatureId::from(Value::from("007"));
+        assert!(matches!(text.to_value(), Value::String(s) if &*s == "007"));
+        assert_eq!(text.wire_id(), None);
+        for x in [-1., 0.5, f64::NAN, f64::INFINITY, u64::MAX as f64] {
+            assert_eq!(FeatureId::Number(x).wire_id(), None);
+        }
+    }
+
+    #[test]
     fn encode_roundtrips_through_decode() {
         let mut props = Object::default();
         props.insert("name".into(), Value::String("a".into()));
@@ -527,7 +590,7 @@ mod tests {
         props.insert("f".into(), Value::Number(1.5));
         props.insert("skip".into(), Value::Null);
         let feature = |ty, geometry| Feature {
-            id: Some(Value::Number(7.0)),
+            id: Some(FeatureId::Number(7.0)),
             ty,
             properties: Properties::Object(Arc::new(props.clone())),
             geometry,
@@ -552,6 +615,6 @@ mod tests {
         assert!(matches!(p.get("n").map(|v| v.to_value()), Some(Value::Number(-3.0))));
         assert!(matches!(p.get("f").map(|v| v.to_value()), Some(Value::Number(1.5))));
         assert!(p.get("skip").is_none());
-        assert!(matches!(l.features[0].id, Some(Value::Number(7.0))));
+        assert!(matches!(l.features[0].id, Some(FeatureId::Mvt(7))));
     }
 }
