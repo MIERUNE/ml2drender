@@ -368,5 +368,7 @@ pub unsafe extern "C" fn projection_free(p: *mut Projection) {
 /// `r` must be a live handle from `renderer_new`; it is invalid afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_free(r: *mut Renderer) {
+    // The host has copied the last result. Release it before the next renderer allocates its style.
+    set_out(Vec::new());
     drop(unsafe { Box::from_raw(r) });
 }
