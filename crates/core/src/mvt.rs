@@ -254,28 +254,56 @@ pub fn slice_layer(layer: &Layer, parent: crate::tile::TileId, target: crate::ti
     let (lo, hi) = (-buffer, extent + buffer);
     let to_extent = EXTENT / extent;
     let mut features = Vec::new();
+    let round = |v: f64| crate::expression::js::round(v * to_extent) as i32;
+    let to_child = |p: &[i32; 2]| [p[0] as f64 * scale - ox, p[1] as f64 * scale - oy];
+    // Scratch storage belongs to this slice, never to the cached child.
+    let mut input = Vec::new();
+    let mut horizontal = Vec::new();
+    let mut vertical = Vec::new();
     for f in &layer.features {
         let (lo, hi) = if points && f.ty == GeomType::Point { (-extent, 2.0 * extent) } else { (lo, hi) };
-        let geom: Vec<Vec<[f64; 2]>> = f
-            .geometry
-            .iter()
-            .filter(|path| may_intersect(path, scale, ox, oy, lo, hi))
-            .map(|r| r.iter().map(|p| [p[0] as f64 * scale - ox, p[1] as f64 * scale - oy]).collect())
-            .collect();
-        if geom.is_empty() {
-            continue;
+        let mut geometry = Vec::new();
+        // Most retained features have just one path. Allocate only on the
+        // first hit and avoid retaining spare path slots in each cached tile.
+        let mut emit = |path| {
+            if geometry.is_empty() {
+                geometry.reserve_exact(1);
+            }
+            geometry.push(path);
+        };
+        let inside = |p: &[f64; 2]| p[0] >= lo && p[0] <= hi && p[1] >= lo && p[1] <= hi;
+        let rounded = |p: &[f64; 2]| [round(p[0]), round(p[1])];
+        for path in f.geometry.iter() {
+            if f.ty == GeomType::Point {
+                for p in path.iter().map(to_child).filter(inside) {
+                    emit(vec![rounded(&p)]);
+                }
+                continue;
+            }
+            if f.ty == GeomType::Unknown || !may_intersect(path, scale, ox, oy, lo, hi) {
+                continue;
+            }
+            input.clear();
+            input.extend(path.iter().map(to_child));
+            let polygon = f.ty == GeomType::Polygon;
+            if input.iter().all(inside) {
+                if polygon && input.first() != input.last() {
+                    input.push(input[0]);
+                }
+                emit(input.iter().map(rounded).collect());
+            } else {
+                // A line can exit and re-enter. Clip each fragment independently
+                // on the second axis and round only after both intersections.
+                clip_path(&input, polygon, lo, hi, 0, &mut horizontal, |part| {
+                    clip_path(part, polygon, lo, hi, 1, &mut vertical, |line| {
+                        emit(line.iter().map(rounded).collect());
+                    });
+                });
+            }
         }
-        let clipped = clip_axis(&clip_axis(&geom, f.ty, lo, hi, 0), f.ty, lo, hi, 1);
-        if clipped.is_empty() {
-            continue;
+        if !geometry.is_empty() {
+            features.push(Feature { id: f.id.clone(), ty: f.ty, properties: f.properties.clone(), geometry });
         }
-        let round = |v: f64| crate::expression::js::round(v * to_extent) as i32;
-        features.push(Feature {
-            id: f.id.clone(),
-            ty: f.ty,
-            properties: f.properties.clone(),
-            geometry: clipped.iter().map(|r| r.iter().map(|p| [round(p[0]), round(p[1])]).collect()).collect(),
-        });
     }
     Layer { name: layer.name.clone(), extent: EXTENT as u32, features }
 }
@@ -292,57 +320,73 @@ pub(crate) fn clip_axis(geom: &[Vec<[f64; 2]>], ty: GeomType, start: f64, end: f
             }
         }
         GeomType::LineString | GeomType::Polygon => {
-            let is_polygon = ty == GeomType::Polygon;
-            let at = |p: [f64; 2], q: [f64; 2], v: f64| -> [f64; 2] {
-                let t = (v - p[axis]) / (q[axis] - p[axis]);
-                if axis == 0 { [v, p[1] + (q[1] - p[1]) * t] } else { [p[0] + (q[0] - p[0]) * t, v] }
-            };
+            let mut scratch = Vec::new();
             for line in geom {
-                let mut slice: Vec<[f64; 2]> = Vec::new();
-                for w in line.windows(2) {
-                    let (p1, p2) = (w[0], w[1]);
-                    let (a, b) = (p1[axis], p2[axis]);
-                    let mut exited = false;
-                    if a < start {
-                        if b >= start {
-                            slice.push(at(p1, p2, start));
-                        }
-                    } else if a > end {
-                        if b <= end {
-                            slice.push(at(p1, p2, end));
-                        }
-                    } else {
-                        slice.push(p1);
-                    }
-                    if b < start && a >= start {
-                        slice.push(at(p1, p2, start));
-                        exited = true;
-                    }
-                    if b > end && a <= end {
-                        slice.push(at(p1, p2, end));
-                        exited = true;
-                    }
-                    if !is_polygon && exited {
-                        out.push(std::mem::take(&mut slice));
-                    }
-                }
-                if let Some(&last) = line.last()
-                    && last[axis] >= start
-                    && last[axis] <= end
-                {
-                    slice.push(last);
-                }
-                if is_polygon && !slice.is_empty() && slice[0] != slice[slice.len() - 1] {
-                    slice.push(slice[0]);
-                }
-                if !slice.is_empty() {
-                    out.push(slice);
-                }
+                clip_path(line, ty == GeomType::Polygon, start, end, axis, &mut scratch, |part| {
+                    out.push(std::mem::take(part));
+                });
             }
         }
         GeomType::Unknown => {}
     }
     out
+}
+
+// Emit one path per line fragment, or one closed ring for a polygon.
+fn clip_path(
+    line: &[[f64; 2]],
+    is_polygon: bool,
+    start: f64,
+    end: f64,
+    axis: usize,
+    slice: &mut Vec<[f64; 2]>,
+    mut emit: impl FnMut(&mut Vec<[f64; 2]>),
+) {
+    slice.clear();
+    let at = |p: [f64; 2], q: [f64; 2], v: f64| -> [f64; 2] {
+        let t = (v - p[axis]) / (q[axis] - p[axis]);
+        if axis == 0 { [v, p[1] + (q[1] - p[1]) * t] } else { [p[0] + (q[0] - p[0]) * t, v] }
+    };
+    for w in line.windows(2) {
+        let (p1, p2) = (w[0], w[1]);
+        let (a, b) = (p1[axis], p2[axis]);
+        let mut exited = false;
+        if a < start {
+            if b >= start {
+                slice.push(at(p1, p2, start));
+            }
+        } else if a > end {
+            if b <= end {
+                slice.push(at(p1, p2, end));
+            }
+        } else {
+            slice.push(p1);
+        }
+        if b < start && a >= start {
+            slice.push(at(p1, p2, start));
+            exited = true;
+        }
+        if b > end && a <= end {
+            slice.push(at(p1, p2, end));
+            exited = true;
+        }
+        if !is_polygon && exited {
+            emit(slice);
+            slice.clear();
+        }
+    }
+    if let Some(&last) = line.last()
+        && last[axis] >= start
+        && last[axis] <= end
+    {
+        slice.push(last);
+    }
+    if is_polygon && !slice.is_empty() && slice[0] != slice[slice.len() - 1] {
+        slice.push(slice[0]);
+    }
+    if !slice.is_empty() {
+        emit(slice);
+    }
 }
 
 /// Encodes `layers` as a vector tile (MVT 2), geometry as `decode` returns it. Like vt-pbf,
@@ -491,6 +535,104 @@ fn encode_geometry(geom: &[Vec<[i32; 2]>], ty: GeomType) -> Vec<u32> {
 mod tests {
     use super::*;
     use crate::expression::Object;
+
+    #[test]
+    fn overzoom_fast_path_matches_clipping_every_path() {
+        use crate::tile::TileId;
+        // The slicing before the fast path for unclipped features.
+        fn reference(layer: &Layer, parent: TileId, target: TileId, points: bool) -> Vec<Vec<Vec<[i32; 2]>>> {
+            let extent = layer.extent as f64;
+            let scale = (1u64 << (target.z - parent.z)) as f64;
+            let ox = (target.x as f64 - parent.x as f64 * scale) * extent;
+            let oy = (target.y as f64 - parent.y as f64 * scale) * extent;
+            let buffer = 128f64.max((128.0 * extent / 4096.0).round());
+            let to_extent = 8192.0 / extent;
+            let mut out = Vec::new();
+            for f in &layer.features {
+                let (lo, hi) = if points && f.ty == GeomType::Point {
+                    (-extent, 2.0 * extent)
+                } else {
+                    (-buffer, extent + buffer)
+                };
+                let geom: Vec<Vec<[f64; 2]>> = f
+                    .geometry
+                    .iter()
+                    .filter(|path| may_intersect(path, scale, ox, oy, lo, hi))
+                    .map(|r| r.iter().map(|p| [p[0] as f64 * scale - ox, p[1] as f64 * scale - oy]).collect())
+                    .collect();
+                let clipped = clip_axis(&clip_axis(&geom, f.ty, lo, hi, 0), f.ty, lo, hi, 1);
+                if !clipped.is_empty() {
+                    let round = |v: f64| crate::expression::js::round(v * to_extent) as i32;
+                    out.push(clipped.iter().map(|r| r.iter().map(|p| [round(p[0]), round(p[1])]).collect()).collect());
+                }
+            }
+            out
+        }
+        // Small deterministic paths around and across the children of a z12 tile.
+        let mut seed = 0x2545_f491_u32;
+        let mut next = |n: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % n as u32) as i32
+        };
+        let mut features = Vec::new();
+        for i in 0..600 {
+            let ty = [GeomType::Point, GeomType::LineString, GeomType::Polygon][i % 3];
+            let (cx, cy, r) = (next(4400) - 150, next(4400) - 150, 1 + next(if i % 2 == 0 { 40 } else { 700 }));
+            let paths = (0..1 + next(3))
+                .map(|_| {
+                    let mut path: Vec<[i32; 2]> =
+                        (0..1 + next(6)).map(|_| [cx + next(2 * r) - r, cy + next(2 * r) - r]).collect();
+                    if ty == GeomType::Polygon && next(2) == 0 {
+                        path.push(path[0]);
+                    }
+                    path
+                })
+                .collect();
+            features.push(Feature { id: None, ty, properties: Properties::default(), geometry: paths });
+        }
+        for extent in [4096, 512] {
+            let layer = Layer { name: "l".into(), extent, features: features.clone() };
+            let parent = TileId { z: 12, x: 5, y: 9 };
+            for (z, x, y) in [(13, 10, 18), (13, 11, 19), (14, 21, 37), (16, 87, 151)] {
+                for points in [false, true] {
+                    let child = TileId { z, x, y };
+                    let fast: Vec<_> =
+                        slice_layer(&layer, parent, child, points).features.into_iter().map(|f| f.geometry).collect();
+                    assert_eq!(fast, reference(&layer, parent, child, points), "{child:?} {points}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overzoom_keeps_reentered_fragments_separate_across_both_axes() {
+        use crate::tile::TileId;
+        let parent = TileId { z: 0, x: 0, y: 0 };
+        let child = TileId { z: 1, x: 0, y: 0 };
+        // The clip box in parent coordinates is [-64, 2112] on each axis.
+        let line = |path| Feature {
+            id: None,
+            ty: GeomType::LineString,
+            properties: Properties::default(),
+            geometry: vec![path],
+        };
+        let layer = Layer {
+            name: "road".into(),
+            extent: 4096,
+            features: vec![
+                line(vec![[0, 0], [3000, 0], [3000, 100], [0, 100], [0, 3000], [100, 3000], [100, 100]]),
+                line(vec![[0, 0], [1, 1]]),
+            ],
+        };
+        let sliced = slice_layer(&layer, parent, child, false);
+        assert_eq!(
+            sliced.features[0].geometry,
+            vec![vec![[0, 0], [8448, 0]], vec![[8448, 400], [0, 400], [0, 8448]], vec![[400, 8448], [400, 400]],]
+        );
+        assert_eq!(sliced.features[1].geometry, vec![vec![[0, 0], [4, 4]]]);
+    }
 
     #[test]
     fn overzoom_keeps_crossings_clip_edges_and_tile_label_buffer() {
