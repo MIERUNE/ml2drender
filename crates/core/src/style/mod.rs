@@ -13,7 +13,6 @@ pub struct Layer {
     pub filter_memo: Option<std::sync::Arc<memo::Group>>,
     pub filter_batch: Option<filter::BatchSlot>,
     pub filter_slot: Option<filter::FilterSlot>,
-    pub layout_group: String,
 }
 
 impl std::ops::Deref for Layer {
@@ -42,11 +41,8 @@ impl Style {
         let compiled = ex::style::StyleCompiler::new(&json).compile();
         let mut layers: Vec<Layer> = Vec::with_capacity(compiled.len());
         for spec in compiled {
-            // Bucket keys use the first layer's ID, including for shared layouts.
-            let layout_group = layers.get(spec.layout_group_index()).map_or(spec.id(), |first| first.id()).to_owned();
             layers.push(Layer {
                 raw_index: raw_by_id.get(spec.id()).copied(),
-                layout_group,
                 filter_slot: None,
                 filter_memo: None,
                 filter_batch: None,

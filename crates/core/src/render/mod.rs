@@ -251,9 +251,21 @@ pub struct Ctx<'a> {
     smooth_tiles: RefCell<HashMap<RenderTile, bool>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum BucketKey {
+    Geometry { layout: usize, crs: Option<u64> },
+    Symbol { layout: usize, wrap: i32, pixel_ratio: u64, tiled: bool },
+}
+
+impl BucketKey {
+    pub(crate) fn geometry(layer: &Layer, ctx: &Ctx) -> Self {
+        Self::Geometry { layout: layer.layout_group_index(), crs: ctx.transform.crs_key() }
+    }
+}
+
 /// Camera-independent bucket data of one tile, by layout group. It lives as long as the tile's
 /// data stays cached, so later renders of other views reuse it.
-pub type TileBuckets = RefCell<HashMap<String, Rc<dyn std::any::Any>>>;
+pub type TileBuckets = RefCell<HashMap<BucketKey, Rc<dyn std::any::Any>>>;
 
 /// A tile's features for one style layer, with its clip mask.
 pub struct TileFeatures<'a> {
@@ -269,21 +281,18 @@ impl TileFeatures<'_> {
     /// only on the tile, the layer's source data and layout, and the CRS `ctx` projects to, if any
     /// (geometry is split for it then), not on paint or the camera: it is reused across layers and renders.
     pub fn bucket<T: 'static>(&self, layer: &Layer, ctx: &Ctx, build: impl FnOnce() -> T) -> Rc<T> {
-        if let Some(crs) = ctx.transform.crs_key() {
-            return self.bucket_keyed(&format!("{}\0{crs:x}", layer.layout_group), build);
-        }
-        self.bucket_keyed(&layer.layout_group, build)
+        self.bucket_keyed(BucketKey::geometry(layer, ctx), build)
     }
 
     /// `bucket` under an explicit key, for buckets that also depend on more than the tile's data
     /// region and layout (e.g. the world copy or the pixel ratio).
-    pub fn bucket_keyed<T: 'static>(&self, key: &str, build: impl FnOnce() -> T) -> Rc<T> {
+    pub fn bucket_keyed<T: 'static>(&self, key: BucketKey, build: impl FnOnce() -> T) -> Rc<T> {
         let Some(cache) = self.buckets else { return Rc::new(build()) };
-        if let Some(Ok(b)) = cache.borrow().get(key).map(|b| Rc::clone(b).downcast::<T>()) {
+        if let Some(Ok(b)) = cache.borrow().get(&key).map(|b| Rc::clone(b).downcast::<T>()) {
             return b;
         }
         let b = Rc::new(build());
-        cache.borrow_mut().insert(key.to_string(), b.clone());
+        cache.borrow_mut().insert(key, b.clone());
         b
     }
 }

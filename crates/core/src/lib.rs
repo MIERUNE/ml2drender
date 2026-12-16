@@ -1358,14 +1358,15 @@ impl Renderer {
         // `out` before the next layer drawn directly, and at the end.
         let mut warped_pending = false;
         // Without `keep_buckets`: the last layer drawing each (source, layout group)'s buckets.
-        let mut last_bucket_use: HashMap<(&str, &str), usize> = HashMap::default();
+        let mut last_bucket_use: HashMap<(&str, usize), usize> = HashMap::default();
         if !self.keep_buckets {
             for (i, layer) in self.style.layers.iter().enumerate() {
                 if visible[i]
                     && matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
+                    && self.layer_opacity(layer) != Some(0.0)
                     && let Some(src) = layer.source()
                 {
-                    last_bucket_use.insert((src, layer.layout_group.as_str()), i);
+                    last_bucket_use.insert((src, layer.layout_group_index()), i);
                 }
             }
         }
@@ -1485,14 +1486,12 @@ impl Renderer {
                 }
                 _ => {}
             });
-            if let Some(&last) = last_bucket_use.get(&(layer.source().unwrap_or(""), layer.layout_group.as_str()))
+            if let Some(&last) = last_bucket_use.get(&(layer.source().unwrap_or(""), layer.layout_group_index()))
                 && last == i
             {
-                let projected = format!("{}\0projected", layer.layout_group);
+                let key = render::BucketKey::geometry(layer, lctx);
                 for buckets in src.buckets.borrow().values() {
-                    let mut buckets = buckets.borrow_mut();
-                    buckets.remove(&layer.layout_group);
-                    buckets.remove(&projected);
+                    buckets.borrow_mut().remove(&key);
                 }
             }
             if let Some(off) = &offscreen {
@@ -1555,8 +1554,13 @@ impl Renderer {
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: Some(&tile_buckets) };
                 // The layout is camera-independent except for the world copy (in its tile) and the
                 // pixel ratio (icon scaling and the sprite); placement is redone each render.
-                let key = format!("{}\0{}\0{}\0{}", layer.layout_group, rt.wrap, t.pixel_ratio, tiled);
-                buckets.push(tf.bucket_keyed(&key, || builder.build(&tf)));
+                let key = render::BucketKey::Symbol {
+                    layout: layer.layout_group_index(),
+                    wrap: rt.wrap,
+                    pixel_ratio: t.pixel_ratio.to_bits(),
+                    tiled,
+                };
+                buckets.push(tf.bucket_keyed(key, || builder.build(&tf)));
             }
             leader_of.insert(layer.id(), symbol_layers.len());
             symbol_layers.push((layer, raw, buckets));
@@ -2450,14 +2454,15 @@ mod tests {
             let mut r = Renderer::new(style, View { margin, ..view }).unwrap();
             assert!(r.needs().is_empty());
             let rgba = r.render().unwrap();
-            let buckets: Vec<(TileId, Vec<String>)> = r.sources["g"]
+            let draw_keys = [0, 1]
+                .map(|i| render::BucketKey::Geometry { layout: r.style.layers[i].layout_group_index(), crs: None });
+            let buckets: Vec<_> = r.sources["g"]
                 .buckets
                 .borrow()
                 .iter()
                 .map(|((_, canonical, _), b)| {
-                    let mut groups: Vec<String> = b.borrow().keys().cloned().collect();
-                    groups.sort();
-                    (*canonical, groups)
+                    let cache = b.borrow();
+                    (*canonical, draw_keys.map(|key| cache.contains_key(&key)))
                 })
                 .collect();
             (rgba, buckets)
@@ -2468,13 +2473,37 @@ mod tests {
         // The view's own tile; the others have pixels only in the margin.
         let inside = TileId { z: 2, x: 1, y: 1 };
         assert!(buckets.len() > 1, "the margin reads the neighboring tiles");
-        for (tile, groups) in buckets {
-            let filled = groups.iter().any(|g| g == "f" || g == "l");
-            assert_eq!(filled, tile == inside, "{tile:?}: {groups:?}");
-            if tile == inside {
-                assert!(groups.iter().any(|g| g == "f") && groups.iter().any(|g| g == "l"));
-            }
+        for (tile, present) in buckets {
+            assert_eq!(present, [tile == inside; 2], "{tile:?}");
         }
+    }
+
+    #[test]
+    fn projected_geometry_is_released_after_the_last_shared_layer() {
+        let style = r#"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Polygon","coordinates":[[[-70,0],[60,15],[40,60],[-70,0]]]}}},"layers":[
+            {"id":"a","type":"fill","source":"g"},
+            {"id":"b","type":"fill","source":"g","paint":{"fill-opacity":0.5}},
+            {"id":"c","type":"line","source":"g"}
+        ]}"#;
+        let view = reproject::ProjectedView {
+            projjson: test_crs::geographic(),
+            bbox: [-180., -90., 180., 90.],
+            bearing: 0.,
+            width: 512,
+            height: 256,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&view).unwrap();
+        assert!(r.needs().is_empty());
+        let count = |r: &Renderer| r.sources["g"].buckets.borrow().values().map(|b| b.borrow().len()).sum::<usize>();
+        let expected = r.render().unwrap();
+        assert!(count(&r) >= 2);
+        r.set_keep_buckets(false);
+        assert!(r.render().unwrap() == expected);
+        assert_eq!(count(&r), 0);
     }
 
     #[test]

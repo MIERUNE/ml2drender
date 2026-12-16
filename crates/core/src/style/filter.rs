@@ -70,7 +70,7 @@ pub(super) fn group_equalities(layers: &mut [Layer]) {
         let (slots, members) = groups.entry(src).or_insert_with(|| (HashMap::default(), Vec::new()));
         let next = slots.len();
         let slot = *slots.entry(value).or_insert(next);
-        members.push((&layer.layout_group, slot, exact, &mut layer.filter_slot));
+        members.push((layer.layout_group_index(), slot, exact, &mut layer.filter_slot));
     }
     for (id, ((_, _, key), (slots, members))) in groups.into_iter().enumerate() {
         // A single layout already shares its bucket.
@@ -107,14 +107,14 @@ pub(super) fn group_compiled(layers: &mut [Layer]) {
             .push(i);
     }
     for indices in groups.values() {
-        if indices.iter().all(|&i| layers[i].layout_group == layers[indices[0]].layout_group) {
+        if indices.iter().all(|&i| layers[i].layout_group_index() == layers[indices[0]].layout_group_index()) {
             continue;
         }
         let filters = indices.iter().map(|&i| layers[i].filter().unwrap().as_ref()).collect::<Vec<_>>();
         let batches = ex::plan::FilterBatch::compile(&filters);
         for (range, batch) in batches {
             let group = &indices[range];
-            if group.iter().all(|&i| layers[i].layout_group == layers[group[0]].layout_group) {
+            if group.iter().all(|&i| layers[i].layout_group_index() == layers[group[0]].layout_group_index()) {
                 continue;
             }
             // Reuse a mask only if the class covers the inputs of every predicate.
