@@ -137,6 +137,7 @@ fn compile_property(value: &J, spec: &J, global_state: &J) -> Option<PropValue> 
 
 #[derive(Debug)]
 pub struct Layer {
+    raw_index: Option<usize>,
     pub id: String,
     pub ty: String,
     pub source: Option<String>,
@@ -208,6 +209,13 @@ impl Style {
         let state_json = J::Object(state.iter().map(|(k, v)| (k.to_string(), v.to_json())).collect());
         let mut layers: Vec<Layer> = Vec::new();
         let derefed = deref_layers(json["layers"].as_array().map(Vec::as_slice).unwrap_or_default());
+        // Keep the first match, including for duplicate IDs and layers skipped below.
+        let mut raw_by_id = HashMap::default();
+        for (i, layer) in json["layers"].as_array().into_iter().flatten().enumerate() {
+            if let Some(id) = layer["id"].as_str() {
+                raw_by_id.entry(id).or_insert(i);
+            }
+        }
         let mut grouped: Vec<&J> = Vec::new();
         for l in &derefed {
             let Some(ty) = l["type"].as_str() else { continue };
@@ -241,6 +249,7 @@ impl Style {
                 .map_or_else(|| id.clone(), |(g, _)| g.layout_group.clone());
             grouped.push(l);
             layers.push(Layer {
+                raw_index: raw_by_id.get(id.as_str()).copied(),
                 id,
                 ty: ty.to_string(),
                 source: l["source"].as_str().map(String::from),
@@ -257,9 +266,9 @@ impl Style {
         Style { json, layers, global_state: Rc::new(state) }
     }
 
-    /// Raw JSON of layer `i` (for checks like "was this property set").
-    pub fn layer_json(&self, id: &str) -> &J {
-        self.json["layers"].as_array().and_then(|ls| ls.iter().find(|l| l["id"] == id)).unwrap_or(&J::Null)
+    /// Original declaration before resolving `ref`, for checks such as "was this property set".
+    pub fn layer_json(&self, layer: &Layer) -> &J {
+        layer.raw_index.map_or(&J::Null, |i| &self.json["layers"][i])
     }
 }
 
@@ -276,6 +285,24 @@ impl Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_declarations_keep_the_first_match_before_ref_resolution() {
+        let style = Style::parse(serde_json::json!({"layers": [
+            {"id":"skip"},
+            {"id":"parent","type":"fill"},
+            {"id":"child","ref":"parent"},
+            {"id":"child","type":"line"},
+            {"type":"circle"}
+        ]}));
+        assert_eq!(style.layer_json(&style.layers[0])["type"], "fill");
+        for layer in &style.layers[1..3] {
+            let raw = style.layer_json(layer);
+            assert_eq!(raw["ref"], "parent");
+            assert!(raw.get("type").is_none());
+        }
+        assert!(style.layer_json(&style.layers[3]).is_null());
+    }
 
     #[test]
     fn global_state_layout() {

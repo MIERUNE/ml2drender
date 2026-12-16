@@ -1011,7 +1011,7 @@ impl Renderer {
                 continue;
             }
             let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
-            let raw = self.style.layer_json(&layer.id);
+            let raw = self.style.layer_json(layer);
             for (rt, tl, _) in self.tile_layers(src) {
                 let Some(l) = self.source_layer(src, layer, tl.as_deref()) else { continue };
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
@@ -1280,7 +1280,7 @@ impl Renderer {
             if !visible[i] {
                 continue;
             }
-            let raw = self.style.layer_json(&layer.id);
+            let raw = self.style.layer_json(layer);
             let direct = direct(layer);
             // A raster blending with the map, which a projected view holds in `out`.
             let blended_raster =
@@ -1445,7 +1445,7 @@ impl Renderer {
                 continue;
             }
             let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
-            let raw = self.style.layer_json(&layer.id);
+            let raw = self.style.layer_json(layer);
             const REF: [&str; 7] = ["type", "source", "source-layer", "minzoom", "maxzoom", "filter", "layout"];
             if let Some(i) = symbol_layers.iter().position(|(_, r, _)| REF.iter().all(|k| r.get(*k) == raw.get(*k))) {
                 leader_of.insert(&layer.id, i);
@@ -1512,7 +1512,7 @@ impl Renderer {
                     continue;
                 }
                 target.layer = i as u16 + 1;
-                let raw = self.style.layer_json(&layer.id);
+                let raw = self.style.layer_json(layer);
                 opaque_drawn[i] = match layer.ty.as_str() {
                     "background" => render::draw_background(target, layer, ctx, raw, render::Pass::Opaque),
                     "fill"
