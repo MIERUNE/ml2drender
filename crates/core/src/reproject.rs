@@ -76,7 +76,7 @@ impl TileMatrixSet {
     /// the CRS's axis order: `orderedAxes` when it names them (Lat/Lon, N/E), else `projjson`'s.
     pub fn parse(json: &str, projjson: &str) -> Result<TileMatrixSet, Error> {
         let bad = |m: &str| Error::Unsupported(format!("tile matrix set: {m}"));
-        let j: J = serde_json::from_str(json).map_err(|e| bad(&e.to_string()))?;
+        let j: J = json.parse().map_err(|e: serde_json::Error| bad(&e.to_string()))?;
         let num = |v: &J, name: &str| {
             v[name].as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(&format!("{name} must be a finite number")))
         };
@@ -96,7 +96,7 @@ impl TileMatrixSet {
             Some("lat" | "latitude" | "n" | "northing") => true,
             Some("lon" | "long" | "longitude" | "e" | "easting") => false,
             _ => {
-                let crs: J = serde_json::from_str(projjson).unwrap_or_default();
+                let crs: J = projjson.parse().unwrap_or_default();
                 matches!(crs["coordinate_system"]["axis"][0]["direction"].as_str(), Some("north" | "south"))
             }
         };

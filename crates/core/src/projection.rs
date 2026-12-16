@@ -58,7 +58,7 @@ impl Projection {
     /// PROJJSON of a geographic or projected CRS (or of a bound or compound CRS of one, its datum
     /// shift and vertical part ignored).
     pub fn parse(projjson: &str) -> Result<Projection, Error> {
-        let json: J = serde_json::from_str(projjson).map_err(|e| unsupported(format!("PROJJSON: {e}")))?;
+        let json: J = projjson.parse().map_err(|e: serde_json::Error| unsupported(format!("PROJJSON: {e}")))?;
         Projection::from_proj_string(&proj_string(&json)?)
     }
 

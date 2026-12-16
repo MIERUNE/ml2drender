@@ -449,7 +449,7 @@ struct CompiledSource {
 impl CompiledStyle {
     /// Compile the style once without fetching any resources.
     pub fn compile(style_json: &str) -> Result<Self, Error> {
-        let mut json: J = serde_json::from_str(style_json).map_err(|e| Error::Style(e.to_string()))?;
+        let mut json: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
         let mut sources = HashMap::default();
         // Moved out of the style, which keeps only what layers need; an inline GeoJSON `data`
         // (which can be large) is dropped once indexed.
