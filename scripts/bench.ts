@@ -171,14 +171,24 @@ const grid = (z: number) => (i: number): Tile => {
   const width = 2 * scale;
   return {z, x: 8802 * scale + i % width, y: 5374 * scale + Math.floor(i / width) % width, tileSize: 512};
 };
-// With `then`, prime one renderer with `view` before timing. With `series`, include setup once.
+// Every XYZ tile over the fixture from z14 to `maxZoom`, shallow zooms first: 4, 16, 64, ... tiles.
+const pyramid = (maxZoom: number) => {
+  const tiles = Array.from({length: maxZoom - 13}, (_, i) => Array.from({length: 4 ** (i + 1)}, (_, j) => grid(14 + i)(j))).flat();
+  return {series: (i: number) => tiles[i % tiles.length], tiles: tiles.length};
+};
+// With `then`, prime one renderer with `view` before timing. With `series`, include setup once and
+// render `tiles` XYZ tiles (--tiles N overrides it).
 type Case = {name: string; style: string; crs?: object} & (
-  {view: View; then?: View[]; series?: never} | {series: (i: number) => Tile; view?: never; then?: never}
+  {view: View; then?: View[]; series?: never; tiles?: never} | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never}
 );
+const countOf = (c: Case) => tileCount || c.tiles || 0;
 const cases: Case[] = tileCount ? [
   {name: 'bright z18, 32×32 XYZ', style: 'bright', series: grid(18)},
   {name: 'GeoJSON lines, 8 layers, 2×2 XYZ (reuse)', style: 'lines', series: grid(14)},
 ] : [
+  // One compiled style drawing many distinct XYZ tiles, as a tile server does.
+  {name: 'bright z14–17, 340 XYZ', style: 'bright', ...pyramid(17)},
+  {name: 'basic z14–17, 340 XYZ', style: 'basic', ...pyramid(17)},
   // The fixture sprites are 1x only, so cases with icons use DPR 1. The dense tiles span 1024 px at z15.
   {name: 'bright z14', style: 'bright', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   {name: 'bright z15', style: 'bright', view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
@@ -316,7 +326,11 @@ for (const c of selected) {
   }
   const runs = loaded.map((v) => ({v, renderer: undefined as Renderer | undefined, times: [] as number[], first: [] as number[], peak: 0, hash: '',
     changed: 0, maxRgba: 0, maxPremul: 0}));
-  for (let i = 0; i < samples + warmups; i++) {
+  // Series in the default run take longer per sample: fewer samples and one warmup.
+  const caseSamples = c.series && !tileCount ? Math.min(samples, 5) : samples;
+  const caseWarmups = c.series ? (tileCount ? 0 : 1) : warmups;
+  const tiles = countOf(c);
+  for (let i = 0; i < caseSamples + caseWarmups; i++) {
     // Alternate the order to spread warm-up, JIT and thermal effects.
     const order = i % 2 ? [...runs].reverse() : runs;
     // In a paired series, visit each XYZ in all variants before moving to the next tile.
@@ -334,7 +348,7 @@ for (const c of selected) {
         // The first sample is in baseline order. Keep only the current tile,
         // and compare it after stopping every variant's timer.
         const buffers: Uint8ClampedArray[] | undefined = pixels && !i ? [] : undefined;
-        for (let j = 0; j < tileCount; j++) {
+        for (let j = 0; j < tiles; j++) {
           const xyz = c.series(j);
           for (let k = 0; k < trials.length; k++) {
             const index = (k + j) % trials.length;
@@ -343,7 +357,7 @@ for (const c of selected) {
             const start = now();
             const image = await trial.renderer.renderTile(xyz);
             trial.elapsed += now() - start;
-            if (j === 0) trial.run.first.push(trial.elapsed);
+            if (j === 0 && i >= caseWarmups) trial.run.first.push(trial.elapsed);
             trial.hash?.update(image.data);
             if (buffers) buffers[index] = image.data;
           }
@@ -358,7 +372,7 @@ for (const c of selected) {
             buffers.length = 0;
           }
         }
-        for (const trial of trials) trial.run.times.push(trial.elapsed / tileCount);
+        if (i >= caseWarmups) for (const trial of trials) trial.run.times.push(trial.elapsed / tiles);
       } else {
         const {run, renderer, hash} = trials[0];
         if (c.then) {
@@ -388,7 +402,7 @@ for (const c of selected) {
     const view = (c.then ?? [c.view]).at(-1)!;
     for (const [i, run] of runs.entries()) {
       const r = run.renderer!;
-      const png = c.series ? (await r.renderTile!(c.series(tileCount - 1))).toPng!()
+      const png = c.series ? (await r.renderTile!(c.series(tiles - 1))).toPng!()
         : r.renderPng && !c.crs ? await r.renderPng(view) : (await draw(r, view, c.crs)).toPng!();
       writeFileSync(join(pngDir, `${c.name.replace(/[^\w.-]+/g, '_')}.${loaded[i].name}.png`), png);
     }
@@ -414,7 +428,7 @@ for (const c of selected) {
       rows.push(`| Changed pixels / max difference (RGBA / premultiplied) | Baseline | ${diffs.join(' | ')} | | | |`);
     }
     rows.push(`| Time to first tile including initialization | ${runs.map((r) => `${median(r.first).toFixed(1)} ms`).join(' | ')} | | | |`);
-    rows.push(`| ${tileCount} tiles total | ${medians.map((m) => `${(m * tileCount).toFixed(1)} ms`).join(' | ')} | | | |`);
+    rows.push(`| ${tiles} tiles total | ${medians.map((m) => `${(m * tiles).toFixed(1)} ms`).join(' | ')} | | | |`);
     rows.push(`| Peak WASM memory | ${runs.map((r) => r.peak ? mib(r.peak) : '-').join(' | ')} | | | |`);
   }
 }
@@ -435,7 +449,7 @@ ${rows.join('\n')}
 
 Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources and reuses the WASM instance (ttlMs = 0). " : ""}${tileCount
   ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. ${paired ? 'The order alternates per tile. ' : ''}Time per tile includes initialization and the first render.`
-  : 'After two warmups, each run measures the first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer.'}
+  : 'After two warmups, each run measures the first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 5 runs after one warmup); their time per tile includes initialization.'}
 
 Negative changes mean faster rendering. ⚪ Stable covers changes within 5% or the measured spread, whichever is larger. Spread is the largest IQR/median across variants. Beyond that range, 🚀 and 🐢 mark changes of at least 10%. RGBA compares the first run against ${base.name}. Node ${process.version}.`);
 process.exitCode = regressions && !reportOnly ? 1 : 0;
