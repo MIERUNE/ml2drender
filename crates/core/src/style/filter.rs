@@ -83,3 +83,44 @@ pub(super) fn group_equalities(layers: &mut [Layer]) {
         }
     }
 }
+
+#[derive(Debug)]
+pub struct BatchSlot {
+    pub id: usize,
+    pub slot: ex::plan::FilterSlot,
+    pub filters: Rc<ex::plan::FilterBatch>,
+}
+
+pub(super) fn group_compiled(layers: &mut [Layer]) {
+    // Keep single equality lookups on their existing indexed path. Group
+    // compound predicates only when the source feature sequence is identical.
+    let mut groups = HashMap::default();
+    for (i, l) in layers.iter().enumerate() {
+        if !l.filter().is_some_and(|f| ex::plan::FilterBatch::supports(f))
+            || l.filter_slot.as_ref().is_some_and(|s| s.exact)
+        {
+            continue;
+        }
+        groups
+            .entry((l.source().map(str::to_owned), l.source_layer().map(str::to_owned)))
+            .or_insert_with(Vec::new)
+            .push(i);
+    }
+    for indices in groups.values() {
+        if indices.iter().all(|&i| layers[i].layout_group == layers[indices[0]].layout_group) {
+            continue;
+        }
+        let filters = indices.iter().map(|&i| layers[i].filter().unwrap().as_ref()).collect::<Vec<_>>();
+        let batches = ex::plan::FilterBatch::compile(&filters);
+        for (range, batch) in batches {
+            let group = &indices[range];
+            if group.iter().all(|&i| layers[i].layout_group == layers[group[0]].layout_group) {
+                continue;
+            }
+            let filters = Rc::new(batch);
+            for (slot, &i) in filters.slots().zip(group) {
+                layers[i].filter_batch = Some(BatchSlot { id: group[0], slot, filters: filters.clone() });
+            }
+        }
+    }
+}

@@ -9,6 +9,7 @@ use serde_json::Value as J;
 pub struct Layer {
     raw_index: Option<usize>,
     pub spec: ex::style::Layer,
+    pub filter_batch: Option<filter::BatchSlot>,
     pub filter_slot: Option<filter::FilterSlot>,
     pub layout_group: String,
 }
@@ -41,9 +42,16 @@ impl Style {
         for spec in compiled {
             // Bucket keys use the first layer's ID, including for shared layouts.
             let layout_group = layers.get(spec.layout_group_index()).map_or(spec.id(), |first| first.id()).to_owned();
-            layers.push(Layer { raw_index: raw_by_id.get(spec.id()).copied(), layout_group, filter_slot: None, spec });
+            layers.push(Layer {
+                raw_index: raw_by_id.get(spec.id()).copied(),
+                layout_group,
+                filter_slot: None,
+                filter_batch: None,
+                spec,
+            });
         }
         filter::group_equalities(&mut layers);
+        filter::group_compiled(&mut layers);
         Style { json, layers }
     }
 
@@ -83,6 +91,25 @@ mod tests {
         }));
         let v = s.layers[0].layout("line-miter-limit").evaluate(&ex::EvalCtx::at_zoom(5.0));
         assert_eq!(v.as_f64(), Some(5.0));
+    }
+
+    #[test]
+    fn batch_filters_stay_within_one_source_layer_and_skip_shared_layouts() {
+        let style = Style::parse(serde_json::json!({"version":8,"layers":[
+            {"id":"a","type":"line","source":"s","source-layer":"roads","filter":["has","a"]},
+            {"id":"b","type":"line","source":"s","source-layer":"roads","filter":["has","b"]},
+            {"id":"c","type":"line","source":"other","source-layer":"roads","filter":["has","c"]},
+            {"id":"d","type":"line","source":"s","source-layer":"water","filter":["has","d"]},
+            {"id":"e","ref":"d","paint":{"line-width":2}},
+            {"id":"f","type":"line","source":"s","source-layer":"roads","filter":["==","kind",1]},
+            {"id":"g","type":"line","source":"s","source-layer":"roads","filter":["==","kind",2]}
+        ]}));
+        let [a, b, c, d, e, f, g] = style.layers.as_slice() else { unreachable!() };
+        let (a, b) = (a.filter_batch.as_ref().unwrap(), b.filter_batch.as_ref().unwrap());
+        assert!(std::rc::Rc::ptr_eq(&a.filters, &b.filters));
+        assert_ne!(a.slot.index(), b.slot.index());
+        assert!([c, d, e, f, g].iter().all(|l| l.filter_batch.is_none()));
+        assert!(f.filter_slot.is_some() && g.filter_slot.is_some());
     }
 
     #[test]

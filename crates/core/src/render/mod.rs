@@ -191,6 +191,42 @@ pub fn drawn_geometry<'a>(
     }
 }
 
+// One row per filter, plus a shared row for features that need scalar evaluation.
+struct BatchMatches {
+    words: Vec<u32>,
+    stride: usize,
+}
+
+impl BatchMatches {
+    fn new(filters: &ex::plan::FilterBatch, masks: impl ExactSizeIterator<Item = ex::plan::FilterResult>) -> Self {
+        let stride = masks.len().div_ceil(32);
+        let mut words = vec![0; (filters.slots().count() + 1) * stride];
+        for (i, mask) in masks.enumerate() {
+            let bit = 1u32 << (i % 32);
+            if let Some(slots) = mask.matching_indices() {
+                for slot in slots {
+                    words[(slot + 1) * stride + i / 32] |= bit;
+                }
+            } else {
+                words[i / 32] |= bit;
+            }
+        }
+        Self { words, stride }
+    }
+
+    fn visit(&self, slot: usize, mut prepare: impl FnMut(usize, bool)) {
+        let start = (slot + 1) * self.stride;
+        for (i, &hits) in self.words[start..start + self.stride].iter().enumerate() {
+            let mut candidates = hits | self.words[i];
+            while candidates != 0 {
+                let offset = candidates.trailing_zeros();
+                prepare(i * 32 + offset as usize, hits & (1 << offset) != 0);
+                candidates &= candidates - 1;
+            }
+        }
+    }
+}
+
 pub struct Ctx<'a> {
     pub transform: &'a Transform,
     pub images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>,
@@ -199,6 +235,8 @@ pub struct Ctx<'a> {
     masks: RefCell<HashMap<(usize, usize, Vec<RenderTile>), Rc<Vec<Mask>>>>,
     /// `tiles_inside` by masks and area.
     tiles_inside: RefCell<HashMap<(usize, usize, Vec<RenderTile>, [usize; 4]), Rc<Vec<bool>>>>,
+    /// Each batch belongs to one source layer. RenderTile includes the filter zoom.
+    filter_masks: RefCell<HashMap<(usize, RenderTile), BatchMatches>>,
     /// Backfilled DEM tiles by source id, aligned with the source's resolved tiles.
     dems: RefCell<HashMap<String, Rc<Vec<Option<dem::DemTile>>>>>,
     /// `rotations` by tile.
@@ -369,6 +407,7 @@ impl<'a> Ctx<'a> {
             images,
             masks: RefCell::new(HashMap::default()),
             tiles_inside: RefCell::new(HashMap::default()),
+            filter_masks: RefCell::default(),
             dems: RefCell::new(HashMap::default()),
             rotations: RefCell::default(),
             filter_matches: RefCell::default(),
@@ -518,7 +557,13 @@ impl<'a> Ctx<'a> {
             Some(slot) if slot.exact => None,
             _ => layer.filter().map(AsRef::as_ref),
         };
-        let mut prepare = |index: usize| {
+        let geometry_type = |ty| match ty {
+            mvt::GeomType::Unknown => ex::GeometryType::Unknown,
+            mvt::GeomType::Point => ex::GeometryType::Point,
+            mvt::GeomType::LineString => ex::GeometryType::LineString,
+            mvt::GeomType::Polygon => ex::GeometryType::Polygon,
+        };
+        let mut prepare = |index: usize, accepted: bool| {
             let f = &tf.layer.features[index];
             let scale_geometry = || -> Vec<Vec<[f64; 2]>> {
                 f.geometry
@@ -531,16 +576,11 @@ impl<'a> Ctx<'a> {
             let geometry = layer.needs_geometry().then(scale_geometry);
             let mut feature = ex::Feature::new(f.properties.clone());
             feature.id = f.id.clone();
-            feature.geometry_type = Some(match f.ty {
-                mvt::GeomType::Unknown => ex::GeometryType::Unknown,
-                mvt::GeomType::Point => ex::GeometryType::Point,
-                mvt::GeomType::LineString => ex::GeometryType::LineString,
-                mvt::GeomType::Polygon => ex::GeometryType::Polygon,
-            });
+            feature.geometry_type = Some(geometry_type(f.ty));
             if let Some(g) = &geometry {
                 feature = feature.with_geometry(g.clone());
             }
-            if let Some(filter) = filter {
+            if !accepted && let Some(filter) = filter {
                 let ctx = ex::EvalCtx::at_zoom(zoom).with_feature(&feature).with_canonical(canonical);
                 if !filter.evaluate(&ctx).is_truthy() {
                     return;
@@ -555,17 +595,27 @@ impl<'a> Ctx<'a> {
             };
             out.push(BucketFeature { feature, ty: f.ty, geometry, sort_key, index });
         };
-        if let Some(slot) = &layer.filter_slot {
+        if let Some(batch) = &layer.filter_batch {
+            let mut cache = self.filter_masks.borrow_mut();
+            let masks = cache.entry((batch.id, tf.tile)).or_insert_with(|| {
+                let masks =
+                    tf.layer.features.iter().map(|f| batch.filters.evaluate(zoom, geometry_type(f.ty), &f.properties));
+                BatchMatches::new(&batch.filters, masks)
+            });
+            masks.visit(batch.slot.index(), prepare);
+        } else if let Some(slot) = &layer.filter_slot {
             let group = &slot.group;
             let mut cache = self.filter_matches.borrow_mut();
             let matches = cache
                 .entry((group.id, tf.tile))
                 .or_insert_with(|| group.partition(tf.layer.features.iter().map(|f| &f.properties)));
             for &index in &matches[slot.slot] {
-                prepare(index);
+                prepare(index, false);
             }
         } else {
-            (0..tf.layer.features.len()).for_each(prepare);
+            for index in 0..tf.layer.features.len() {
+                prepare(index, false);
+            }
         }
         if sort_key_prop.is_some_and(|p| !layer.layout(p).is_constant()) {
             out.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
@@ -1298,6 +1348,48 @@ mod tests {
     }
 
     #[test]
+    fn batch_matches_keep_fallbacks_in_source_order_across_words() {
+        use serde_json::json;
+        use std::sync::Arc;
+        let style = crate::style::Style::parse(json!({"layers":[
+            {"id":"wide","source":"s","type":"circle","filter":[">",["number",["get","lanes"]],1]},
+            {"id":"any","source":"s","type":"circle","filter":["has","lanes"]}
+        ]}));
+        let batch = &style.layers[0].filter_batch.as_ref().unwrap().filters;
+        let masks = (0..67)
+            .map(|i| {
+                // A resolved image cannot be encoded in the batch input frame.
+                let lanes = match i {
+                    0 | 32 | 63 => {
+                        Value::ResolvedImage(Arc::new(ex::value::ResolvedImage { name: "x".into(), available: true }))
+                    }
+                    31 | 33 | 64 | 66 => Value::Number(2.),
+                    _ => Value::Number(1.),
+                };
+                let o = Arc::new([("lanes".into(), lanes)].into_iter().collect());
+                batch.evaluate(0., ex::GeometryType::Point, &ex::Properties::Object(o))
+            })
+            .collect::<Vec<_>>();
+        assert!(masks[32].matching_indices().is_none());
+        for len in [0, 1, 31, 32, 33, 64, 67] {
+            let matches = BatchMatches::new(batch, masks[..len].iter().copied());
+            for (row, slot) in batch.slots().enumerate() {
+                let expected = masks[..len]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| match m.get(slot) {
+                        Some(false) => None,
+                        hit => Some((i, hit.is_some())),
+                    })
+                    .collect::<Vec<_>>();
+                let mut actual = vec![];
+                matches.visit(row, |i, accepted| actual.push((i, accepted)));
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
     fn shared_filters_match_individual_evaluation() {
         use ex::{Properties, TagTable};
         use serde_json::json;
@@ -1377,6 +1469,7 @@ mod tests {
             };
             let matched = indices(layer);
             layer.filter_slot = None;
+            layer.filter_batch = None;
             assert_eq!(matched, indices(layer), "filter {i}");
             if i == 4 {
                 assert_eq!(matched, [1, 0]);
