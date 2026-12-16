@@ -290,6 +290,21 @@ fn inflate_gzip(data: &[u8]) -> Option<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec(data.get(pos..)?).ok()
 }
 
+/// A path can be rejected before allocating its transformed coordinates if all
+/// vertices are outside the same edge. Points on the clip boundary are included.
+fn may_intersect(path: &[[i32; 2]], scale: f64, ox: f64, oy: f64, lo: f64, hi: f64) -> bool {
+    let mut outside = 0b1111;
+    for &[x, y] in path {
+        let x = x as f64 * scale - ox;
+        let y = y as f64 * scale - oy;
+        outside &= (x < lo) as u8 | ((x > hi) as u8) << 1 | ((y < lo) as u8) << 2 | ((y > hi) as u8) << 3;
+        if outside == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// MapLibre's overzoom slicing (`sliceVectorTileLayer`): a child tile below the source's
 /// maxzoom is cut out of the parent tile, rescaled to the same extent and clipped with a buffer.
 /// The buckets read these float coordinates (not the re-encoded MVT, which only feeds queries),
@@ -307,12 +322,16 @@ pub fn slice_layer(layer: &Layer, parent: crate::tile::TileId, target: crate::ti
     let to_extent = EXTENT / extent;
     let mut features = Vec::new();
     for f in &layer.features {
+        let (lo, hi) = if points && f.ty == GeomType::Point { (-extent, 2.0 * extent) } else { (lo, hi) };
         let geom: Vec<Vec<[f64; 2]>> = f
             .geometry
             .iter()
+            .filter(|path| may_intersect(path, scale, ox, oy, lo, hi))
             .map(|r| r.iter().map(|p| [p[0] as f64 * scale - ox, p[1] as f64 * scale - oy]).collect())
             .collect();
-        let (lo, hi) = if points && f.ty == GeomType::Point { (-extent, 2.0 * extent) } else { (lo, hi) };
+        if geom.is_empty() {
+            continue;
+        }
         let clipped = clip_axis(&clip_axis(&geom, f.ty, lo, hi, 0), f.ty, lo, hi, 1);
         if clipped.is_empty() {
             continue;
@@ -539,6 +558,33 @@ fn encode_geometry(geom: &[Vec<[i32; 2]>], ty: GeomType) -> Vec<u32> {
 mod tests {
     use super::*;
     use crate::expression::Object;
+
+    #[test]
+    fn overzoom_keeps_crossings_clip_edges_and_tile_label_buffer() {
+        use crate::tile::TileId;
+        let parent = TileId { z: 0, x: 0, y: 0 };
+        let child = TileId { z: 1, x: 1, y: 0 };
+        // In the parent's coordinates this child's clip is [1984,4160] × [-64,2112].
+        // No vertex of the crossing line or surrounding polygon is inside.
+        let feature = |ty, geometry| Feature { id: None, ty, properties: Properties::default(), geometry };
+        let layer = Layer {
+            name: "l".into(),
+            extent: 4096,
+            features: vec![
+                feature(GeomType::LineString, vec![vec![[0, 50], [10, 100]], vec![[1000, 100], [5000, 100]]]),
+                feature(GeomType::Polygon, vec![vec![[0, -100], [5000, -100], [5000, 3000], [0, 3000], [0, -100]]]),
+                feature(GeomType::Point, vec![vec![[1984, -64]], vec![[4160, 2112]], vec![[0, 0]], vec![[-1, 0]]]),
+            ],
+        };
+        let camera = slice_layer(&layer, parent, child, false);
+        assert_eq!(camera.features.len(), 3);
+        assert_eq!(camera.features[0].geometry, vec![vec![[-256, 400], [8448, 400]]]);
+        assert_eq!(camera.features[1].geometry[0].len(), 5);
+        assert_eq!(camera.features[2].geometry, vec![vec![[-256, -256]], vec![[8448, 8448]]]);
+        let tiled = slice_layer(&layer, parent, child, true);
+        assert_eq!(tiled.features[0].geometry, camera.features[0].geometry);
+        assert_eq!(tiled.features[2].geometry, vec![vec![[-256, -256]], vec![[8448, 8448]], vec![[-8192, 0]]]);
+    }
 
     #[test]
     fn encode_roundtrips_through_decode() {
