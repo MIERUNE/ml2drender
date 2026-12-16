@@ -204,6 +204,8 @@ pub struct Ctx<'a> {
     dems: RefCell<HashMap<String, Rc<Vec<Option<dem::DemTile>>>>>,
     /// `rotations` by tile.
     rotations: RefCell<HashMap<RenderTile, Rc<RotationGrid>>>,
+    /// Source feature indices in input order, by (filter group, tile) and literal.
+    filter_matches: RefCell<HashMap<(usize, RenderTile), Vec<Vec<usize>>>>,
 }
 
 /// Camera-independent bucket data of one tile, by layout group. It lives as long as the tile's
@@ -375,6 +377,7 @@ impl<'a> Ctx<'a> {
             tiles_inside: RefCell::new(HashMap::default()),
             dems: RefCell::new(HashMap::default()),
             rotations: RefCell::default(),
+            filter_matches: RefCell::default(),
         }
     }
 
@@ -510,11 +513,19 @@ impl<'a> Ctx<'a> {
         sort_key_prop: Option<&str>,
         with_geometry: bool,
     ) -> Vec<BucketFeature> {
+        if tf.layer.features.is_empty() {
+            return Vec::new();
+        }
         let zoom = tf.tile.overscaled_z as f64;
         let scale = EXTENT / tf.layer.extent as f64;
         let canonical = Some(Self::canonical(&tf.tile));
         let mut out = Vec::new();
-        for (index, f) in tf.layer.features.iter().enumerate() {
+        let filter = match &layer.filter_slot {
+            Some(slot) if slot.exact => None,
+            _ => layer.filter.as_deref(),
+        };
+        let mut prepare = |index: usize| {
+            let f = &tf.layer.features[index];
             let scale_geometry = || -> Vec<Vec<[f64; 2]>> {
                 f.geometry
                     .iter()
@@ -530,7 +541,7 @@ impl<'a> Ctx<'a> {
                 properties: f.properties.clone(),
                 geometry: geometry.clone(),
             };
-            if let Some(filter) = &layer.filter {
+            if let Some(filter) = filter {
                 let mut ctx = ex::EvalCtx {
                     globals: ex::Globals { zoom, global_state: Some(self.global_state.clone()), ..Default::default() },
                     feature: Some(&feature),
@@ -538,7 +549,7 @@ impl<'a> Ctx<'a> {
                     ..Default::default()
                 };
                 if !filter.evaluate(&mut ctx).truthy() {
-                    continue;
+                    return;
                 }
             }
             let geometry = if with_geometry { geometry.unwrap_or_else(scale_geometry) } else { Vec::new() };
@@ -547,6 +558,18 @@ impl<'a> Ctx<'a> {
                 _ => 0.0,
             };
             out.push(BucketFeature { feature, ty: f.ty, geometry, sort_key, index });
+        };
+        if let Some(slot) = &layer.filter_slot {
+            let group = &slot.group;
+            let mut cache = self.filter_matches.borrow_mut();
+            let matches = cache
+                .entry((group.id, tf.tile))
+                .or_insert_with(|| group.partition(tf.layer.features.iter().map(|f| &f.properties)));
+            for &index in &matches[slot.slot] {
+                prepare(index);
+            }
+        } else {
+            (0..tf.layer.features.len()).for_each(prepare);
         }
         if sort_key_prop.is_some_and(|p| !layer.layout(p).is_constant()) {
             out.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
@@ -1278,6 +1301,93 @@ mod tests {
         densify_into(&mut out, std::iter::empty(), 2.0, 0.1, project);
         densify_into(&mut out, [[0.0, 0.0], [2.0, 0.0]].into_iter(), 2.0, 0.1, project);
         assert_eq!(out, [[-5.0, 0.0], [0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+    }
+
+    #[test]
+    fn shared_filters_match_individual_evaluation() {
+        use ex::{Properties, TagTable};
+        use serde_json::json;
+
+        let filters = json!([
+            ["==", ["get", "kind"], 0],
+            ["==", "kind", "0"],
+            ["==", true, ["get", "kind"]],
+            ["==", "kind", null],
+            ["all", ["==", ["get", "kind"], 0], ["has", "rank"]],
+            ["any", ["==", "kind", "0"], ["has", "rank"]],
+            ["==", ["get", "kind"], "A", ["collator", {"case-sensitive": false}]],
+            ["==", ["get", "kind", ["get", "nested"]], 0]
+        ]);
+        let layers: Vec<_> = filters
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                json!({
+                    "id": i.to_string(), "type": "circle", "source": "points", "filter": f,
+                    "layout": {"circle-sort-key": ["get", "rank"]}
+                })
+            })
+            .collect();
+        let mut style = crate::style::Style::parse(json!({"version": 8, "layers": layers}));
+        let transform = Transform::new([0.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &style.global_state, &images);
+        let mut properties: Vec<_> = [
+            json!({"kind": -0.0, "rank": 2}),
+            json!({"kind": 0, "rank": 1}),
+            json!({"kind": "0"}),
+            json!({"kind": true}),
+            json!({"kind": null}),
+            json!({"nested": {"kind": 0}}),
+            json!({"kind": "a"}),
+        ]
+        .iter()
+        .map(|j| {
+            let Value::Object(o) = Value::from_json(j) else { unreachable!() };
+            Properties::Object(o)
+        })
+        .collect();
+        // Duplicate MVT keys use the last valid tag, even if followed by a bad value index.
+        properties.push(Properties::Tags(
+            Rc::new(TagTable {
+                keys: vec!["kind".into()],
+                values: vec![Value::Bool(true), Value::Number(0.0)],
+                tags: vec![0, 0, 0, 1, 0, 2],
+            }),
+            0,
+            6,
+        ));
+        properties.push(Properties::Object(Rc::new([("kind".into(), Value::Number(f64::NAN))].into_iter().collect())));
+        let points = mvt::Layer {
+            name: "p".into(),
+            extent: 4096,
+            features: properties
+                .into_iter()
+                .map(|properties| mvt::Feature {
+                    id: None,
+                    properties,
+                    ty: GeomType::Point,
+                    geometry: vec![vec![[1, 2]]],
+                })
+                .collect(),
+        };
+        let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &points, buckets: None };
+        for (i, layer) in style.layers.iter_mut().enumerate() {
+            assert!(layer.filter.is_some(), "filter {i}");
+            assert_eq!(layer.filter_slot.is_some(), i < 5, "filter {i}");
+            let indices = |layer: &Layer| {
+                ctx.bucket_features(layer, &tf, Some("circle-sort-key")).iter().map(|f| f.index).collect::<Vec<_>>()
+            };
+            let matched = indices(layer);
+            layer.filter_slot = None;
+            assert_eq!(matched, indices(layer), "filter {i}");
+            if i == 4 {
+                assert_eq!(matched, [1, 0]);
+            }
+        }
+        assert_eq!(ctx.filter_matches.borrow().len(), 1);
     }
 
     #[test]

@@ -144,6 +144,7 @@ pub struct Layer {
     pub minzoom: f64,
     pub maxzoom: f64,
     pub filter: Option<Rc<Expression>>,
+    pub filter_slot: Option<filter::FilterSlot>,
     pub layout: HashMap<String, PropValue>,
     pub paint: HashMap<String, PropValue>,
     /// Whether expressions need feature geometry (`within` / `distance`).
@@ -248,12 +249,14 @@ impl Style {
                 minzoom: l["minzoom"].as_f64().unwrap_or(f64::NEG_INFINITY),
                 maxzoom: l["maxzoom"].as_f64().unwrap_or(f64::INFINITY),
                 filter,
+                filter_slot: None,
                 layout,
                 paint,
                 needs_geometry,
                 layout_group,
             });
         }
+        filter::group_equalities(&mut layers);
         Style { json, layers, global_state: Rc::new(state) }
     }
 
@@ -285,5 +288,22 @@ mod tests {
         }));
         let v = s.layers[0].layout("line-miter-limit").eval(5.0, None, None, &s.global_state);
         assert_eq!(v.as_f64(), Some(5.0));
+    }
+
+    #[test]
+    fn filters_share_only_across_layouts_of_one_source_layer_and_key() {
+        let style = Style::parse(serde_json::json!({"version": 8, "layers": [
+            {"id": "a", "type": "line", "source": "s", "source-layer": "roads", "filter": ["==", "class", 1]},
+            {"id": "b", "type": "line", "source": "s", "source-layer": "roads", "filter": ["==", "class", 2]},
+            {"id": "c", "type": "line", "source": "t", "source-layer": "roads", "filter": ["==", "class", 2]},
+            {"id": "d", "type": "line", "source": "s", "source-layer": "water", "filter": ["==", "class", 2]},
+            {"id": "e", "type": "line", "source": "s", "source-layer": "roads", "filter": ["==", "type", 2]},
+            {"id": "f", "ref": "e", "paint": {"line-color": "red"}}
+        ]}));
+        let [a, b, rest @ ..] = style.layers.as_slice() else { unreachable!() };
+        let (a, b) = (a.filter_slot.as_ref().unwrap(), b.filter_slot.as_ref().unwrap());
+        assert!(Rc::ptr_eq(&a.group, &b.group));
+        assert_ne!(a.slot, b.slot);
+        assert!(rest.iter().all(|layer| layer.filter_slot.is_none()));
     }
 }

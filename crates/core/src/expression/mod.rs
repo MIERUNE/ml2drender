@@ -43,6 +43,32 @@ pub struct Expression {
 }
 
 impl Expression {
+    /// A property equality required for a filter to pass. The flag says whether it
+    /// is the entire filter. For an `all`, recheck the full expression on matches.
+    pub(crate) fn filter_equality(&self) -> Option<(&str, &Value, bool)> {
+        fn equality(expr: &Expr) -> Option<(&str, &Value)> {
+            let (key, value) = match &expr.node {
+                Node::Compound { name, args, .. } if name == "all" => return args.iter().find_map(equality),
+                Node::Compound { name, args, .. } if name == "filter-==" => (&args[0], &args[1]),
+                Node::Comparison { op: expr::CmpOp::Eq, lhs, rhs, collator: None, .. } => {
+                    let (get, value) = if matches!(lhs.node, Node::Literal(_)) { (rhs, lhs) } else { (lhs, rhs) };
+                    let Node::Compound { name, args, .. } = &get.node else { return None };
+                    if name != "get" || args.len() != 1 {
+                        return None;
+                    }
+                    (&args[0], value.as_ref())
+                }
+                _ => return None,
+            };
+            match (&key.node, &value.node) {
+                (Node::Literal(Value::String(key)), Node::Literal(value)) => Some((key, value)),
+                _ => None,
+            }
+        }
+        let (key, value) = equality(&self.expr)?;
+        Some((key, value, self.expr.compound_name() != Some("all")))
+    }
+
     pub fn is_feature_constant(&self) -> bool {
         matches!(self.kind, Kind::Constant | Kind::Camera)
     }
