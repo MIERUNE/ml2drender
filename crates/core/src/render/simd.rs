@@ -3,6 +3,18 @@
 use fearless_simd::prelude::*;
 use fearless_simd::{f32x4, i32x4, u16x8, u32x4};
 
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+pub(super) fn line_alpha<S: Simd>(
+    [round, up]: [f32x4<S>; 2],
+    outset: f32x4<S>,
+    inset: f32x4<S>,
+    blur: f32x4<S>,
+) -> f32x4<S> {
+    let distance = (round * round + up * up).sqrt() * outset;
+    (distance - inset).min_precise(outset - distance) / blur
+}
+
 #[inline(always)]
 pub(super) fn clamp01<S: Simd>(simd: S, x: f32x4<S>) -> f32x4<S> {
     let zero = f32x4::splat(simd, 0.0);
@@ -113,6 +125,27 @@ pub(super) fn unpremultiply<S: Simd>(simd: S, pixels: &mut [[u8; 4]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_alpha_matches_scalar_at_caps_and_edges() {
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            let splat = |x| f32x4::splat(simd, x);
+            for (outset, inset, blur) in [(2.5f32, 0.0, 1.0), (5.25, 1.25, 0.75)] {
+                for round in [0.0f32, 0.5, 1.0] {
+                    let up = [-1.0f32, 0.0, 0.25, 1.0f32.next_down()];
+                    let actual = line_alpha(
+                        [splat(round), f32x4::from_slice(simd, &up)],
+                        splat(outset), splat(inset - blur), splat(blur),
+                    );
+                    let expected = up.map(|y| {
+                        let d = (round * round + y * y).sqrt() * outset;
+                        (d - (inset - blur)).min(outset - d) / blur
+                    });
+                    assert_eq!(actual.to_array().map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        });
+    }
 
     #[test]
     fn byte_rounding_matches_scalar_at_every_transition() {

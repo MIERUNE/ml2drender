@@ -270,8 +270,19 @@ impl Line {
 
     #[inline]
     pub fn shade(&self, v: &[v128; 2], k: &K) -> Shaded {
-        let d = f32x4_mul(f32x4_sqrt(f32x4_add(f32x4_mul(v[0], v[0]), f32x4_mul(v[1], v[1]))), self.outset);
-        let alpha = clamp01(f32x4_div(min(f32x4_sub(d, self.inset), f32x4_sub(self.outset, d)), self.blur2), k);
+        use super::simd::line_alpha;
+        use fearless_simd::{SimdInto, WasmSimd128};
+        let simd = WasmSimd128::assume_supported();
+        let alpha = clamp01(
+            line_alpha(
+                v.map(|v| v.simd_into(simd)),
+                self.outset.simd_into(simd),
+                self.inset.simd_into(simd),
+                self.blur2.simd_into(simd),
+            )
+            .into(),
+            k,
+        );
         let uniform = self.uniform.filter(|_| u32x4_all_true(f32x4_eq(alpha, self.one)));
         Shaded { draw: u32x4_splat(u32::MAX), c: self.c.map(|c| f32x4_mul(c, alpha)), uniform }
     }
