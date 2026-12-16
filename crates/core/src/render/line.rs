@@ -2,9 +2,12 @@
 
 use super::raster::{self, Rgba, Target};
 use super::{BucketFeature, Ctx, EXTENT, TileFeatures, color, num};
-use crate::expression::Value;
+use crate::expression::{
+    EvalCtx, Value,
+    plan::{LineBatch, LineProgram, LineValues, PartialLineProgram},
+};
 use crate::mvt::GeomType;
-use crate::style::Layer;
+use crate::style::{Layer, LinePlan};
 
 const EXTRUDE_SCALE: f64 = 63.0;
 const COS_HALF_SHARP_CORNER: f64 = 0.7933533402912352; // cos(75° / 2)
@@ -641,6 +644,34 @@ impl LineBucket {
     }
 }
 
+enum LineScan<'a> {
+    Direct(&'a LineProgram),
+    Batch(LineBatch<'a>),
+    Partial(PartialLineProgram<'a>),
+}
+
+impl<'a> LineScan<'a> {
+    fn new(layer: &'a Layer, len: usize, zoom: f64) -> Option<Self> {
+        let plan = layer.line_program.get_or_init(|| LinePlan::build(layer)).as_deref()?;
+        Some(match plan {
+            // Short scans rarely amortize a dictionary lookup table.
+            LinePlan::Full(p) if len >= 8 => Self::Batch(p.batch(zoom)),
+            LinePlan::Full(p) => Self::Direct(p),
+            LinePlan::Partial(p) => Self::Partial(p.scan()),
+        })
+    }
+
+    fn evaluate(&mut self, input: &EvalCtx) -> Option<LineValues<'_>> {
+        match self {
+            Self::Direct(p) => p.evaluate(input),
+            Self::Batch(batch) => batch.evaluate(input),
+            Self::Partial(partial) => partial.evaluate(input),
+        }
+    }
+}
+
+const MIN_OPACITY: f64 = 0.01;
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_line(
     target: &mut Target,
@@ -667,7 +698,7 @@ pub fn draw_line(
         let paint = |f| {
             let p = |name| ctx.paint(layer, name, f, &tf.tile);
             let opacity = num(&p("line-opacity"));
-            if opacity < 0.01 {
+            if opacity < MIN_OPACITY {
                 return None;
             }
             Some(LinePaint {
@@ -707,9 +738,38 @@ pub fn draw_line(
             };
             Gradient::new(layer, &bucket.clips, width)
         });
+        // Keep the tag dictionary and result memo local to this tile and paint zoom.
+        let zoom = ctx.transform.zoom;
+        let mut scan = if shared_paint { None } else { LineScan::new(layer, bucket.lines.len(), zoom) };
+        let mut input = EvalCtx::at_zoom(zoom).with_canonical(Ctx::canonical(&tf.tile));
         for (i, b) in &bucket.lines {
             let f = &bucket.features[*i];
-            let Some(values) = shared.or_else(|| paint(Some(f))) else { continue };
+            let values = if shared.is_some() {
+                shared
+            } else if let Some(v) = scan.as_mut().and_then(|scan| {
+                input.set_feature(&f.feature);
+                scan.evaluate(&input)
+            }) {
+                let values = if v.opacity < MIN_OPACITY {
+                    None
+                } else {
+                    Some(LinePaint {
+                        opacity: v.opacity,
+                        width: v.width,
+                        gap: v.gap,
+                        offset: v.offset,
+                        blur: v.blur,
+                        c: color(v.color, v.opacity),
+                    })
+                };
+                #[cfg(test)]
+                assert_eq!(values, paint(Some(f)), "{}", layer.id());
+                values
+            } else {
+                // Unsupported layer or a failed input guard for this feature.
+                paint(Some(f))
+            };
+            let Some(values) = values else { continue };
             draw_feature(
                 target,
                 layer,
@@ -733,6 +793,7 @@ pub fn draw_line(
 const MAX_TEXTURE_SIZE: u64 = 16384;
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct LinePaint {
     opacity: f64,
     width: f64,
@@ -1096,6 +1157,55 @@ mod tests {
         assert!(!make_dash(&[2.0, 1.0], false).is_solid(gamma, 4.0));
         assert!(!make_dash(&[2.0, 0.0], true).is_solid(gamma, 4.0));
         assert!(!make_dash(&[0.0, 0.0], false).is_solid(gamma, 4.0));
+    }
+
+    #[test]
+    fn line_program_matches_scalar_paint_across_zooms_and_shared_layouts() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+        let features: Vec<_> = (0..16)
+            .map(|i| {
+                let y = 1.0 + f64::from(i);
+                let w = if i == 3 { json!("bad") } else { json!(i % 3 + 1) };
+                json!({"type":"Feature","properties":{"w":w,"kind":i%2},
+                "geometry":{"type":"LineString","coordinates":[[1,y],[24,y]]}})
+            })
+            .collect();
+        let style = json!({"version":8,
+        "sources":{"g":{"type":"geojson","data":{"type":"FeatureCollection","features":features}}},
+        "layers":[
+            {"id":"casing","source":"g","type":"line","paint":{
+                "line-width":["interpolate",["linear"],["zoom"],2,["number",["get","w"]],3,6],
+                "line-color":["match",["get","kind"],1,"red","blue"]
+            }},
+            {"id":"stroke","source":"g","type":"line","paint":{
+                "line-width":["number",["get","w"]],
+                "line-opacity":["match",["get","kind"],1,0.009,0.01],
+                "line-color":"white"
+            }},
+            {"id":"ramp","source":"g","type":"line","paint":{
+                "line-offset":["number",["get","w"]],
+                "line-color":["interpolate",["linear"],["zoom"],2,"orange",3,"purple"]
+            }}
+        ]})
+        .to_string();
+        let view = |zoom| View { center: [12., 8.], zoom, tiled: false, ..View::tile(0, 0, 0, 256) };
+        let mut optimized = Renderer::new(&style, view(2.)).unwrap();
+        let mut scalar = Renderer::new(&style, view(2.)).unwrap();
+        for layer in &scalar.style.layers {
+            layer.line_program.set(None).unwrap();
+        }
+        for z in [2., 2.75, 2.25, 2.] {
+            optimized.set_view(view(z));
+            scalar.set_view(view(z));
+            let actual = optimized.render().unwrap();
+            assert!(actual.iter().any(|&v| v != 0));
+            assert!(actual == scalar.render().unwrap(), "zoom {z}");
+            let plan = |i: usize| optimized.style.layers[i].line_program.get().unwrap().as_deref();
+            assert!(matches!(plan(0), Some(LinePlan::Full(_))));
+            assert!(matches!(plan(1), Some(LinePlan::Full(_))));
+            assert!(matches!(plan(2), Some(LinePlan::Partial(_))));
+        }
     }
 
     #[test]

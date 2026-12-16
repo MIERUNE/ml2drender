@@ -7,8 +7,25 @@ use crate::hash::HashMap;
 pub use ex::PropValue;
 use serde_json::Value as J;
 
+#[derive(Debug)]
+pub(crate) enum LinePlan {
+    Full(ex::plan::LineProgram),
+    Partial(ex::plan::PartialLinePlan),
+}
+
+impl LinePlan {
+    pub fn build(layer: &Layer) -> Option<Box<Self>> {
+        ex::plan::LineProgram::build(layer)
+            .map(Self::Full)
+            .or_else(|| ex::plan::PartialLinePlan::build(layer).map(Self::Partial))
+            .map(Box::new)
+    }
+}
+
 pub struct Layer {
     raw_index: Option<usize>,
+    // Compile after filtering finds drawable lines. Layers sharing layout can have different paint.
+    pub line_program: std::sync::OnceLock<Option<Box<LinePlan>>>,
     pub spec: ex::style::Layer,
     pub filter_memo: Option<std::sync::Arc<memo::Group>>,
     pub filter_batch: Option<filter::BatchSlot>,
@@ -43,6 +60,7 @@ impl Style {
         for spec in compiled {
             layers.push(Layer {
                 raw_index: raw_by_id.get(spec.id()).copied(),
+                line_program: Default::default(),
                 filter_slot: None,
                 filter_memo: None,
                 filter_batch: None,
