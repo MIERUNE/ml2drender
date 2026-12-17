@@ -7,25 +7,10 @@ use crate::hash::HashMap;
 pub use ex::PropValue;
 use serde_json::Value as J;
 
-#[derive(Debug)]
-pub(crate) enum LinePlan {
-    Full(ex::plan::LineProgram),
-    Partial(ex::plan::PartialLinePlan),
-}
-
-impl LinePlan {
-    pub fn build(layer: &Layer) -> Option<Box<Self>> {
-        ex::plan::LineProgram::build(layer)
-            .map(Self::Full)
-            .or_else(|| ex::plan::PartialLinePlan::build(layer).map(Self::Partial))
-            .map(Box::new)
-    }
-}
-
 pub struct Layer {
     raw_index: Option<usize>,
     // Compile after filtering finds drawable lines. Layers sharing layout can have different paint.
-    pub line_program: std::sync::OnceLock<Option<Box<LinePlan>>>,
+    pub line_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
     pub spec: ex::style::Layer,
     pub filter_memo: Option<std::sync::Arc<memo::Group>>,
     pub filter_batch: Option<filter::BatchSlot>,
@@ -55,12 +40,12 @@ impl Style {
         }
 
         // The renderer keeps styles fixed. Bind state defaults at compile time.
-        let compiled = ex::style::StyleCompiler::new(&json).compile();
+        let (compiled, _) = ex::style::CompiledLayers::compile(&json);
         let mut layers: Vec<Layer> = Vec::with_capacity(compiled.len());
         for spec in compiled {
             layers.push(Layer {
                 raw_index: raw_by_id.get(spec.id()).copied(),
-                line_program: Default::default(),
+                line_plan: Default::default(),
                 filter_slot: None,
                 filter_memo: None,
                 filter_batch: None,
@@ -107,7 +92,7 @@ mod tests {
             "version": 8, "state": {"limit": {"default": 5}}, "sources": {},
             "layers": [{"id": "l", "type": "line", "source": "x", "layout": {"line-miter-limit": ["global-state", "limit"]}}]
         }));
-        let v = s.layers[0].layout("line-miter-limit").evaluate(&ex::EvalCtx::at_zoom(5.0));
+        let v = s.layers[0].layout("line-miter-limit").evaluate(&ex::EvalContext::at_zoom(5.0));
         assert_eq!(v.as_f64(), Some(5.0));
     }
 
@@ -125,9 +110,28 @@ mod tests {
         let [a, b, c, d, e, f, g] = style.layers.as_slice() else { unreachable!() };
         let (a, b) = (a.filter_batch.as_ref().unwrap(), b.filter_batch.as_ref().unwrap());
         assert!(std::rc::Rc::ptr_eq(&a.filters, &b.filters));
-        assert_ne!(a.slot.index(), b.slot.index());
+        assert_ne!(a.slot, b.slot);
         assert!([c, d, e, f, g].iter().all(|l| l.filter_batch.is_none()));
         assert!(f.filter_slot.is_some() && g.filter_slot.is_some());
+    }
+
+    #[test]
+    fn filter_masks_split_at_word_boundaries() {
+        let layers: Vec<_> = (0..34)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i.to_string(), "type": "circle", "source": "points",
+                    "filter": ["has", format!("field{i}")]
+                })
+            })
+            .collect();
+        let style = Style::parse(serde_json::json!({"layers": layers}));
+        for (i, layer) in style.layers.iter().enumerate() {
+            let batch = layer.filter_batch.as_ref().unwrap();
+            assert_eq!(batch.id, i / 32 * 32);
+            assert_eq!(batch.slot, i % 32);
+            assert_eq!(batch.filters.filter_count(), if i < 32 { 32 } else { 2 });
+        }
     }
 
     #[test]

@@ -2,12 +2,9 @@
 
 use super::raster::{self, Rgba, Target};
 use super::{BucketFeature, Ctx, EXTENT, TileFeatures, color, num};
-use crate::expression::{
-    EvalCtx, Value,
-    plan::{LineBatch, LineProgram, LineValues, PartialLineProgram},
-};
+use crate::expression::{Environment, Value, style::Paint};
 use crate::mvt::GeomType;
-use crate::style::{Layer, LinePlan};
+use crate::style::Layer;
 
 const EXTRUDE_SCALE: f64 = 63.0;
 const COS_HALF_SHARP_CORNER: f64 = 0.7933533402912352; // cos(75° / 2)
@@ -542,10 +539,10 @@ impl Gradient {
                 (0..width)
                     .map(|i| {
                         let t = i as f64 / (width - 1) as f64;
-                        let c = match prop.evaluate(&crate::expression::EvalCtx::with_globals(
-                            crate::expression::Globals::at_zoom(f64::NAN)
+                        let c = match prop.evaluate(
+                            &crate::expression::EvalContext::at_zoom(f64::NAN)
                                 .with_line_progress(start * (1.0 - t) + end * t),
-                        )) {
+                        ) {
                             Value::Color(c) => c,
                             _ => crate::expression::color::Color::TRANSPARENT,
                         };
@@ -565,7 +562,9 @@ impl Gradient {
 
     /// `CLAMP_TO_EDGE` sample of row `split` (1-based) at `u`.
     fn sample(&self, u: f32, split: usize) -> Rgba {
-        let Some(row) = split.checked_sub(1).and_then(|r| self.rows.get(r)) else { return [0.0; 4] };
+        let Some(row) = split.checked_sub(1).and_then(|r| self.rows.get(r)) else {
+            return [0.0; 4];
+        };
         let w = self.width as f32;
         let texel = |i: i64| row[i.clamp(0, self.width as i64 - 1) as usize].map(|v| v as f32 / 255.0);
         if self.nearest {
@@ -644,32 +643,6 @@ impl LineBucket {
     }
 }
 
-enum LineScan<'a> {
-    Direct(&'a LineProgram),
-    Batch(LineBatch<'a>),
-    Partial(PartialLineProgram<'a>),
-}
-
-impl<'a> LineScan<'a> {
-    fn new(layer: &'a Layer, len: usize, zoom: f64) -> Option<Self> {
-        let plan = layer.line_program.get_or_init(|| LinePlan::build(layer)).as_deref()?;
-        Some(match plan {
-            // Short scans rarely amortize a dictionary lookup table.
-            LinePlan::Full(p) if len >= 8 => Self::Batch(p.batch(zoom)),
-            LinePlan::Full(p) => Self::Direct(p),
-            LinePlan::Partial(p) => Self::Partial(p.scan()),
-        })
-    }
-
-    fn evaluate(&mut self, input: &EvalCtx) -> Option<LineValues<'_>> {
-        match self {
-            Self::Direct(p) => p.evaluate(input),
-            Self::Batch(batch) => batch.evaluate(input),
-            Self::Partial(partial) => partial.evaluate(input),
-        }
-    }
-}
-
 const MIN_OPACITY: f64 = 0.01;
 
 #[allow(clippy::too_many_arguments)]
@@ -684,9 +657,17 @@ pub fn draw_line(
     has_pattern: bool,
 ) {
     let dpr = ctx.transform.pixel_ratio;
-    let shared_paint = ["line-opacity", "line-width", "line-gap-width", "line-offset", "line-blur", "line-color"]
-        .iter()
-        .all(|&name| layer.paint(name).is_feature_constant());
+    let keys = [
+        Paint::LineOpacity,
+        Paint::LineWidth,
+        Paint::LineGapWidth,
+        Paint::LineOffset,
+        Paint::LineBlur,
+        Paint::LineColor,
+    ];
+    let shared_paint = keys.iter().all(|&key| layer.paint(key).is_feature_constant());
+    let env = Environment::at_zoom(ctx.transform.zoom);
+    let mut scan = None;
     // Dash textures by dasharray and cap (MapLibre's LineAtlas).
     let mut dashes = Vec::new();
     for tf in tiles {
@@ -738,35 +719,33 @@ pub fn draw_line(
             };
             Gradient::new(layer, &bucket.clips, width)
         });
-        // Keep the tag dictionary and result memo local to this tile and paint zoom.
-        let zoom = ctx.transform.zoom;
-        let mut scan = if shared_paint { None } else { LineScan::new(layer, bucket.lines.len(), zoom) };
-        let mut input = EvalCtx::at_zoom(zoom).with_canonical(Ctx::canonical(&tf.tile));
+        // Start on the first drawable tile and reuse the scan at this paint zoom.
+        if !shared_paint && scan.is_none() {
+            scan = layer
+                .line_plan
+                .get_or_init(|| layer.prepare_properties(keys).map(Box::new))
+                .as_ref()
+                .map(|plan| plan.scan(&env));
+        }
+        if let Some(scan) = &mut scan {
+            scan.set_tile(Ctx::canonical(&tf.tile));
+        }
         for (i, b) in &bucket.lines {
             let f = &bucket.features[*i];
             let values = if shared.is_some() {
                 shared
-            } else if let Some(v) = scan.as_mut().and_then(|scan| {
-                input.set_feature(&f.feature);
-                scan.evaluate(&input)
-            }) {
-                let values = if v.opacity < MIN_OPACITY {
+            } else if let Some(scan) = scan.as_mut() {
+                let row = scan.evaluate(&f.feature);
+                let [opacity, width, gap, offset, blur] = [0, 1, 2, 3, 4].map(|i| num(&row[i]));
+                let values = if opacity < MIN_OPACITY {
                     None
                 } else {
-                    Some(LinePaint {
-                        opacity: v.opacity,
-                        width: v.width,
-                        gap: v.gap,
-                        offset: v.offset,
-                        blur: v.blur,
-                        c: color(v.color, v.opacity),
-                    })
+                    Some(LinePaint { opacity, width, gap, offset, blur, c: color(&row[5], opacity) })
                 };
                 #[cfg(test)]
                 assert_eq!(values, paint(Some(f)), "{}", layer.id());
                 values
             } else {
-                // Unsupported layer or a failed input guard for this feature.
                 paint(Some(f))
             };
             let Some(values) = values else { continue };
@@ -1160,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn line_program_matches_scalar_paint_across_zooms_and_shared_layouts() {
+    fn line_plan_matches_scalar_paint_across_zooms_and_shared_layouts() {
         use crate::{Renderer, View};
         use serde_json::json;
         let features: Vec<_> = (0..16)
@@ -1193,7 +1172,7 @@ mod tests {
         let mut optimized = Renderer::new(&style, view(2.)).unwrap();
         let mut scalar = Renderer::new(&style, view(2.)).unwrap();
         for layer in &scalar.style.layers {
-            layer.line_program.set(None).unwrap();
+            layer.line_plan.set(None).unwrap();
         }
         for z in [2., 2.75, 2.25, 2.] {
             optimized.set_view(view(z));
@@ -1201,10 +1180,8 @@ mod tests {
             let actual = optimized.render().unwrap();
             assert!(actual.iter().any(|&v| v != 0));
             assert!(actual == scalar.render().unwrap(), "zoom {z}");
-            let plan = |i: usize| optimized.style.layers[i].line_program.get().unwrap().as_deref();
-            assert!(matches!(plan(0), Some(LinePlan::Full(_))));
-            assert!(matches!(plan(1), Some(LinePlan::Full(_))));
-            assert!(matches!(plan(2), Some(LinePlan::Partial(_))));
+            let plan = |i: usize| optimized.style.layers[i].line_plan.get().unwrap().as_deref();
+            assert!((0..3).all(|i| plan(i).is_some()));
         }
     }
 

@@ -87,8 +87,8 @@ pub(super) fn group_equalities(layers: &mut [Layer]) {
 #[derive(Debug)]
 pub struct BatchSlot {
     pub id: usize,
-    pub slot: ex::plan::FilterSlot,
-    pub filters: Rc<ex::plan::FilterBatch>,
+    pub slot: usize,
+    pub filters: Rc<ex::plan::FilterPlan>,
 }
 
 pub(super) fn group_compiled(layers: &mut [Layer]) {
@@ -96,7 +96,10 @@ pub(super) fn group_compiled(layers: &mut [Layer]) {
     // compound predicates only when the source feature sequence is identical.
     let mut groups = HashMap::default();
     for (i, l) in layers.iter().enumerate() {
-        if !l.filter().is_some_and(|f| ex::plan::FilterBatch::supports(f))
+        use ex::analysis::Dependencies as D;
+        // Mask evaluation sees only properties, geometry kind and the filter zoom.
+        let inputs = D::FEATURE_PROPERTIES | D::GEOMETRY_TYPE | D::ZOOM;
+        if !l.filter().is_some_and(|f| inputs.contains(f.dependencies()))
             || l.filter_slot.as_ref().is_some_and(|s| s.exact)
         {
             continue;
@@ -110,10 +113,8 @@ pub(super) fn group_compiled(layers: &mut [Layer]) {
         if indices.iter().all(|&i| layers[i].layout_group_index() == layers[indices[0]].layout_group_index()) {
             continue;
         }
-        let filters = indices.iter().map(|&i| layers[i].filter().unwrap().as_ref()).collect::<Vec<_>>();
-        let batches = ex::plan::FilterBatch::compile(&filters);
-        for (range, batch) in batches {
-            let group = &indices[range];
+        // Each feature mask fits in one word.
+        for group in indices.chunks(u32::BITS as usize) {
             if group.iter().all(|&i| layers[i].layout_group_index() == layers[group[0]].layout_group_index()) {
                 continue;
             }
@@ -123,8 +124,9 @@ pub(super) fn group_compiled(layers: &mut [Layer]) {
                     layers[i].filter_memo = None;
                 }
             }
-            let filters = Rc::new(batch);
-            for (slot, &i) in filters.slots().zip(group) {
+            let inputs = group.iter().map(|&i| layers[i].filter().unwrap().clone()).collect::<Vec<_>>();
+            let filters = Rc::new(ex::plan::FilterPlan::new(&inputs));
+            for (slot, &i) in group.iter().enumerate() {
                 layers[i].filter_batch = Some(BatchSlot { id: group[0], slot, filters: filters.clone() });
             }
         }

@@ -5,7 +5,7 @@
 use super::dem::ramp_texel;
 use super::raster::{self, Rgba, Target};
 use super::{Ctx, EXTENT, TileFeatures, num};
-use crate::expression::{Globals, Value};
+use crate::expression::{EvalContext, Value};
 use crate::style::Layer;
 
 const GAUSS_COEF: f32 = 0.398_942_3;
@@ -26,8 +26,8 @@ fn color_ramp(layer: &Layer, ctx: &Ctx) -> Vec<[u8; 4]> {
     let prop = layer.paint("heatmap-color");
     (0..256)
         .map(|i| {
-            let g = Globals::at_zoom(ctx.transform.zoom).with_heatmap_density(i as f64 / 255.0);
-            match prop.evaluate(&crate::expression::EvalCtx::with_globals(g)) {
+            let g = EvalContext::at_zoom(ctx.transform.zoom).with_heatmap_density(i as f64 / 255.0);
+            match prop.evaluate(&g) {
                 Value::Color(c) => ramp_texel(&c),
                 _ => [0; 4],
             }

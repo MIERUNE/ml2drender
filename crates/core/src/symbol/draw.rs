@@ -95,7 +95,7 @@ fn draw_pass(
         .iter()
         .any(|k| raw["layout"].get(*k).is_some_and(|v| !v.is_null()));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
-    let lay_now = |n: &str| layer.layout(n).evaluate(&crate::expression::EvalCtx::at_zoom(t.zoom));
+    let lay_now = |n: &str| layer.layout(n).evaluate(&crate::expression::EvalContext::at_zoom(t.zoom));
     let keep_upright = lay_now(&format!("{prefix}-keep-upright")).is_truthy();
     let has_sort_key = !layer.layout("symbol-sort-key").is_constant();
     let mut sort_by_key = false;

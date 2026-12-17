@@ -228,36 +228,33 @@ impl BucketPaths {
     }
 }
 
-// One row per filter, plus a shared row for features that need scalar evaluation.
+// One row per filter, with a bit for every matching feature.
 struct BatchMatches {
     words: Vec<u32>,
     stride: usize,
 }
 
 impl BatchMatches {
-    fn new(filters: &ex::plan::FilterBatch, masks: impl ExactSizeIterator<Item = ex::plan::FilterResult>) -> Self {
+    fn new(count: usize, masks: impl ExactSizeIterator<Item = u32>) -> Self {
         let stride = masks.len().div_ceil(32);
-        let mut words = vec![0; (filters.slots().count() + 1) * stride];
-        for (i, mask) in masks.enumerate() {
-            let bit = 1u32 << (i % 32);
-            if let Some(slots) = mask.matching_indices() {
-                for slot in slots {
-                    words[(slot + 1) * stride + i / 32] |= bit;
-                }
-            } else {
-                words[i / 32] |= bit;
+        let mut words = vec![0; count * stride];
+        for (i, mut mask) in masks.enumerate() {
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                words[slot * stride + i / 32] |= 1 << (i % 32);
+                mask &= mask - 1;
             }
         }
         Self { words, stride }
     }
 
     fn visit(&self, slot: usize, mut prepare: impl FnMut(usize, bool)) {
-        let start = (slot + 1) * self.stride;
+        let start = slot * self.stride;
         for (i, &hits) in self.words[start..start + self.stride].iter().enumerate() {
-            let mut candidates = hits | self.words[i];
+            let mut candidates = hits;
             while candidates != 0 {
                 let offset = candidates.trailing_zeros();
-                prepare(i * 32 + offset as usize, hits & (1 << offset) != 0);
+                prepare(i * 32 + offset as usize, true);
                 candidates &= candidates - 1;
             }
         }
@@ -330,7 +327,9 @@ impl TileFeatures<'_> {
     /// `bucket` under an explicit key, for buckets that also depend on more than the tile's data
     /// region and layout (e.g. the world copy or the pixel ratio).
     pub fn bucket_keyed<T: 'static>(&self, key: BucketKey, build: impl FnOnce() -> T) -> Rc<T> {
-        let Some(cache) = self.buckets else { return Rc::new(build()) };
+        let Some(cache) = self.buckets else {
+            return Rc::new(build());
+        };
         if let Some(Ok(b)) = cache.borrow().get(&key).map(|b| Rc::clone(b).downcast::<T>()) {
             return b;
         }
@@ -709,7 +708,7 @@ impl<'a> Ctx<'a> {
                 feature = feature.with_geometry(g.clone());
             }
             if !accepted && let Some(filter) = filter {
-                let ctx = ex::EvalCtx::at_zoom(zoom).with_feature(&feature).with_canonical(canonical);
+                let ctx = ex::EvalContext::at_zoom(zoom).with_feature(&feature).with_canonical(canonical);
                 let pass = filter.evaluate(&ctx).is_truthy();
                 if let Some(cell) = decision {
                     *cell = Some(pass);
@@ -721,7 +720,7 @@ impl<'a> Ctx<'a> {
             let geometry = if with_geometry { geometry.unwrap_or_else(scale_geometry) } else { Vec::new() };
             let sort_key = match sort_key_prop.map(|p| layer.layout(p)) {
                 Some(p) if !p.is_constant() => {
-                    num(&p.evaluate(&ex::EvalCtx::at_zoom(zoom).with_feature(&feature).with_canonical(canonical)))
+                    num(&p.evaluate(&ex::EvalContext::at_zoom(zoom).with_feature(&feature).with_canonical(canonical)))
                 }
                 _ => 0.0,
             };
@@ -730,13 +729,21 @@ impl<'a> Ctx<'a> {
         if let Some(batch) = &layer.filter_batch {
             let mut cache = self.filter_masks.borrow_mut();
             let masks = cache.entry((batch.id, tf.tile)).or_insert_with(|| {
-                let evaluate = |f: &mvt::Feature| batch.filters.evaluate(zoom, geometry_type(f.ty), &f.properties);
+                let mut scan = batch.filters.scan(&ex::Environment::at_zoom(zoom));
+                let count = batch.filters.filter_count();
+                let mut hits = [false; u32::BITS as usize];
+                let out = &mut hits[..count];
+                let mut evaluate = |f: &mvt::Feature| {
+                    let mut feature = ex::Feature::new(f.properties.clone());
+                    feature.geometry_type = Some(geometry_type(f.ty));
+                    scan.evaluate(&feature, out);
+                    out.iter().enumerate().fold(0u32, |mask, (i, &hit)| mask | ((hit as u32) << i))
+                };
                 if let Some(c) = &classes {
                     // Dense class IDs are assigned on first occurrence, in feature order.
-                    // A bailout still runs each layer's original filter in prepare().
                     let mut unique = Vec::with_capacity(c.count);
                     return BatchMatches::new(
-                        &batch.filters,
+                        count,
                         c.ids.iter().zip(&tf.layer.features).map(|(&id, f)| {
                             if id as usize == unique.len() {
                                 unique.push(evaluate(f));
@@ -745,9 +752,9 @@ impl<'a> Ctx<'a> {
                         }),
                     );
                 }
-                BatchMatches::new(&batch.filters, tf.layer.features.iter().map(evaluate))
+                BatchMatches::new(count, tf.layer.features.iter().map(evaluate))
             });
-            masks.visit(batch.slot.index(), prepare);
+            masks.visit(batch.slot, prepare);
         } else if let Some(slot) = &layer.filter_slot {
             let group = &slot.group;
             let mut cache = self.filter_matches.borrow_mut();
@@ -778,7 +785,7 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn eval(&self, p: &PropValue, f: Option<&BucketFeature>, tile: &RenderTile, zoom: f64) -> Value {
-        let mut input = ex::EvalCtx::at_zoom(zoom).with_canonical(Self::canonical(tile));
+        let mut input = ex::EvalContext::at_zoom(zoom).with_canonical(Self::canonical(tile));
         input.set_feature(f.map(|f| &f.feature));
         p.evaluate(&input)
     }
@@ -841,7 +848,7 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, raw: &serd
     // A set pattern is cross-faded (evaluated at the integer zoom); with no resolvable image
     // MapLibre skips the layer.
     let image = if raw["paint"].get("background-pattern").is_some() {
-        let v = layer.paint("background-pattern").evaluate(&ex::EvalCtx::at_zoom(t.zoom.floor()));
+        let v = layer.paint("background-pattern").evaluate(&ex::EvalContext::at_zoom(t.zoom.floor()));
         match pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) {
             Some(img) => Some(img),
             None => return false,
@@ -1296,7 +1303,9 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                     continue;
                 }
                 let w = to_world(*pt);
-                let Some(c) = ctx.transform.on_map(w) else { continue };
+                let Some(c) = ctx.transform.on_map(w) else {
+                    continue;
+                };
                 let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]) };
                 let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
                 let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
@@ -1612,6 +1621,7 @@ mod tests {
             {"id":"any","source":"s","type":"circle","filter":["has","lanes"]}
         ]}));
         let batch = &style.layers[0].filter_batch.as_ref().unwrap().filters;
+        let mut scan = batch.scan(&ex::Environment::at_zoom(0.));
         let masks = (0..67)
             .map(|i| {
                 // A resolved image cannot be encoded in the batch input frame.
@@ -1623,20 +1633,20 @@ mod tests {
                     _ => Value::Number(1.),
                 };
                 let o = Arc::new([("lanes".into(), lanes)].into_iter().collect());
-                batch.evaluate(0., ex::GeometryType::Point, &ex::Properties::Object(o))
+                let feature = ex::Feature::new(ex::Properties::Object(o)).with_geometry_type(ex::GeometryType::Point);
+                let mut out = [false; 2];
+                scan.evaluate(&feature, &mut out);
+                u32::from(out[0]) | (u32::from(out[1]) << 1)
             })
             .collect::<Vec<_>>();
-        assert!(masks[32].matching_indices().is_none());
+        assert_eq!(masks[32], 2);
         for len in [0, 1, 31, 32, 33, 64, 67] {
-            let matches = BatchMatches::new(batch, masks[..len].iter().copied());
-            for (row, slot) in batch.slots().enumerate() {
+            let matches = BatchMatches::new(batch.filter_count(), masks[..len].iter().copied());
+            for row in 0..batch.filter_count() {
                 let expected = masks[..len]
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, m)| match m.get(slot) {
-                        Some(false) => None,
-                        hit => Some((i, hit.is_some())),
-                    })
+                    .filter_map(|(i, m)| (m & (1 << row) != 0).then_some((i, true)))
                     .collect::<Vec<_>>();
                 let mut actual = vec![];
                 matches.visit(row, |i, accepted| actual.push((i, accepted)));

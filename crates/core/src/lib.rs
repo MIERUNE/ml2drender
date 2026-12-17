@@ -338,7 +338,7 @@ fn filter_geojson(data: &J, filter: &J) -> Option<J> {
         };
         let mut feature = expression::Feature::new(expression::Properties::Object(properties));
         feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
-        matches!(e.evaluate(&expression::EvalCtx::new(&feature)), expression::Value::Bool(true))
+        matches!(e.evaluate(&expression::EvalContext::new(&feature)), expression::Value::Bool(true))
     };
     let features: Vec<J> = data["features"].as_array().into_iter().flatten().filter(|f| keep(f)).cloned().collect();
     Some(serde_json::json!({"type": "FeatureCollection", "features": features}))
@@ -938,7 +938,7 @@ impl Renderer {
         self.style
             .layers
             .iter()
-            .filter(|l| !l.is_hidden(&expression::EvalCtx::at_zoom(self.transform.zoom)))
+            .filter(|l| !l.is_hidden(&expression::EvalContext::at_zoom(self.transform.zoom)))
             .filter_map(|l| l.source())
             .collect()
     }
@@ -1146,7 +1146,7 @@ impl Renderer {
         let no_mask = render::raster::Mask::empty();
         for (index, layer) in self.style.layers.iter().enumerate() {
             if layer.layer_type() != &LayerType::Symbol
-                || layer.is_hidden(&expression::EvalCtx::at_zoom(self.transform.zoom))
+                || layer.is_hidden(&expression::EvalContext::at_zoom(self.transform.zoom))
             {
                 continue;
             }
@@ -1207,7 +1207,7 @@ impl Renderer {
     /// `*-layer-opacity`, if the layer type has one.
     fn layer_opacity(&self, layer: &style::Layer) -> Option<f64> {
         let p = layer.paint(layer.layer_type().layer_opacity_key()?);
-        Some(render::num(&p.evaluate(&expression::EvalCtx::at_zoom(self.transform.zoom))))
+        Some(render::num(&p.evaluate(&expression::EvalContext::at_zoom(self.transform.zoom))))
     }
 
     /// `*-layer-blend` (`normal` if the layer type has none).
@@ -1218,7 +1218,7 @@ impl Renderer {
             .map(|key| layer.paint(key))
             .and_then(|p| {
                 render::raster::LayerBlend::parse(
-                    p.evaluate(&expression::EvalCtx::at_zoom(self.transform.zoom)).as_str()?,
+                    p.evaluate(&expression::EvalContext::at_zoom(self.transform.zoom)).as_str()?,
                 )
             })
             .unwrap_or(render::raster::LayerBlend::Normal)
@@ -1381,7 +1381,7 @@ impl Renderer {
         let t = &self.transform;
         let (w, h) = ((t.width * t.pixel_ratio).round() as usize, (t.height * t.pixel_ratio).round() as usize);
         let visible: Vec<bool> =
-            self.style.layers.iter().map(|l| !l.is_hidden(&expression::EvalCtx::at_zoom(t.zoom))).collect();
+            self.style.layers.iter().map(|l| !l.is_hidden(&expression::EvalContext::at_zoom(t.zoom))).collect();
         // In a projected view the Mercator picture (rasters and DEMs) is warped into `out` before
         // each layer drawn directly (and at the end); those layers are drawn with `out_ctx`.
         let warp = self.projected.as_ref().map(|(_, w)| Rc::clone(w));
@@ -1611,7 +1611,7 @@ impl Renderer {
         let mut leader_of: HashMap<&str, usize> = HashMap::default();
         let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| std::mem::take(&mut plan.labels));
         for (index, layer) in self.style.layers.iter().enumerate() {
-            if layer.layer_type() != &LayerType::Symbol || layer.is_hidden(&expression::EvalCtx::at_zoom(t.zoom)) {
+            if layer.layer_type() != &LayerType::Symbol || layer.is_hidden(&expression::EvalContext::at_zoom(t.zoom)) {
                 continue;
             }
             let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };

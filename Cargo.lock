@@ -356,9 +356,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "ml-style-eval"
+name = "ml-style-vm"
 version = "0.1.0"
-source = "git+https://github.com/MIERUNE/ml-style-eval.git?rev=c4de33cf005e6745000a530ee112c16b22fa6b36#c4de33cf005e6745000a530ee112c16b22fa6b36"
+source = "git+https://github.com/MIERUNE/ml-style-vm.git?rev=4fe816cc7f5f7c5afa9de227372e395aeeefc2c6#4fe816cc7f5f7c5afa9de227372e395aeeefc2c6"
 dependencies = [
  "crc32fast",
  "foldhash",
@@ -384,7 +384,7 @@ dependencies = [
  "indexmap",
  "jpeg-encoder",
  "miniz_oxide 0.8.9",
- "ml-style-eval",
+ "ml-style-vm",
  "png",
  "serde_json",
  "tinymvt",

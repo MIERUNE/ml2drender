@@ -93,16 +93,22 @@ fn evaluate_fixture(fixture: &Value) -> Value {
                         .as_array()
                         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect());
                     let g = &input[0];
-                    let mut ctx = ex::EvalCtx::new(&feature);
-                    ctx.globals.zoom = g["zoom"].as_f64().unwrap_or(f64::NAN);
-                    ctx.globals.pitch = g["pitch"].as_f64().unwrap_or_default();
-                    ctx.globals.bearing = g["bearing"].as_f64().unwrap_or_default();
-                    ctx.globals.heatmap_density = g["heatmapDensity"].as_f64();
-                    ctx.globals.elevation = g["elevation"].as_f64();
-                    ctx.globals.line_progress = g["lineProgress"].as_f64();
+                    let mut ctx = ex::EvalContext::new(&feature);
+                    ctx.set_zoom(g["zoom"].as_f64().unwrap_or(f64::NAN));
+                    ctx.set_globals(
+                        ctx.globals()
+                            .clone()
+                            .with_pitch(g["pitch"].as_f64().unwrap_or_default())
+                            .with_bearing(g["bearing"].as_f64().unwrap_or_default()),
+                    );
+                    ctx.heatmap_density = g["heatmapDensity"].as_f64();
+                    ctx.elevation = g["elevation"].as_f64();
+                    ctx.line_progress = g["lineProgress"].as_f64();
                     ctx.set_feature_state(feature_state.as_deref());
                     ctx.canonical = canonical;
-                    ctx.available_images = images.as_deref();
+                    if let Some(names) = images.as_deref() {
+                        ctx = ctx.with_available_images(names);
+                    }
                     match expr.try_evaluate(&ctx) {
                         Ok(ex::Value::Color(c)) if is_color => json!(c.premultiplied_rgba()),
                         Ok(v) => v.to_json(),

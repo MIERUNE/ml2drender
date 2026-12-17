@@ -3,7 +3,7 @@
 //! the order of features in a tile and the order `clusterProperties` are reduced in.
 
 use crate::expression::js::{number_to_string as js_number_to_string, round as js_round};
-use crate::expression::{EvalCtx, Expression, Feature as EvalFeature, Object, Value};
+use crate::expression::{EvalContext, Expression, Feature as EvalFeature, Object, Value};
 use crate::mvt::{Feature, GeomType, Layer};
 use std::sync::Arc;
 
@@ -203,8 +203,8 @@ pub struct ClusterIndex {
 
 fn eval(e: &Expression, props: &Arc<Object>, accumulated: Option<Value>) -> Value {
     let f = EvalFeature::new(crate::expression::Properties::Object(props.clone()));
-    let mut ctx = EvalCtx::new(&f);
-    ctx.globals.accumulated = accumulated;
+    let mut ctx = EvalContext::new(&f);
+    ctx.accumulated = accumulated;
     e.evaluate(&ctx)
 }
 
