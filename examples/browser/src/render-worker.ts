@@ -1,11 +1,11 @@
 /// <reference lib="webworker" />
-import { type Crs, MapRenderer, type SourceTile, type Tile } from '@ml2drender/wasm';
+import { type Crs, type InitOptions, MapRenderer, type SourceTile, type Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
 
 export type WorkerModule = { kind: 'module'; wasm: WebAssembly.Module };
 
 export type WorkerRequest =
-  | { kind: 'init'; generation: number; style: StyleSpecification; ttlMs: number }
+  | { kind: 'init'; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']> }
   /** A tile of the Web Mercator grid, or with `crs` of that CRS's grid. */
   | { kind: 'render'; generation: number; id: number; tile: Tile; crs?: Crs }
   | { kind: 'source'; generation: number; id: number; tile: SourceTile; crs: Crs };
@@ -35,7 +35,7 @@ worker.onmessage = (event: MessageEvent<WorkerModule | WorkerRequest>) => {
   if (request.kind === 'init') {
     generation = request.generation;
     renderer = undefined;
-    void MapRenderer.init(request.style, { wasm, cache: { ttlMs: request.ttlMs } })
+    void MapRenderer.init(request.style, { wasm, cache: request.cache })
       .then((loaded) => {
         if (request.generation !== generation) return;
         renderer = loaded;

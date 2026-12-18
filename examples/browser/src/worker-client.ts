@@ -6,12 +6,11 @@ type TileImage = Pick<Extract<WorkerResponse, { kind: 'image' }>, 'bitmap' | 're
 type SourceData = Pick<Extract<WorkerResponse, { kind: 'source' }>, 'data' | 'renderMs'>;
 
 // Each worker's WASM memory stays at its peak (hundreds of MB for a dense style in a projected CRS). Touch devices,
-// whose browsers kill a page sooner, get one worker that keeps nothing between tiles: its memory stays at the peak
-// of one tile, not of the tiles it keeps.
+// whose browsers kill a page sooner, get one worker. Keep compiled styles but release fetched resources and
+// decoded tiles between renders. Desktop workers already retain their renderer.
 const TOUCH = matchMedia('(pointer: coarse)').matches;
 const MAX_WORKERS = TOUCH ? 1 : 4;
-/** How long the workers keep fetched resources and decoded tiles (`InitOptions.cache.ttlMs`). */
-const TTL_MS = TOUCH ? 0 : Infinity;
+const CACHE = TOUCH ? { ttlMs: 0, reuseStyle: true } : { ttlMs: Infinity };
 // Leave a core for the main thread and MapLibre's own workers.
 const WORKER_COUNT = Math.min(MAX_WORKERS, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
 
@@ -101,7 +100,7 @@ export class TileWorker {
       this.rejectAll(slot, replaced);
       return new Promise<void>((resolve, reject) => {
         slot.initializing = { resolve, reject };
-        slot.worker.postMessage({ kind: 'init', generation, style, ttlMs: TTL_MS } satisfies WorkerRequest);
+        slot.worker.postMessage({ kind: 'init', generation, style, cache: CACHE } satisfies WorkerRequest);
       });
     }));
   }
