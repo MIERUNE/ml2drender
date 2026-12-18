@@ -416,12 +416,12 @@ fn sample(tex: &Tex, tx: f32, ty: f32, filter: Filter) -> Rgba {
     match tex {
         Tex::Glyph(g) => [0.0, 0.0, 0.0, sample_glyph(g, tx, ty)],
         Tex::Image(img) if img.sdf => {
-            let (w, h) = img.icon.size();
-            img.icon.sample(tx / w as f32, ty / h as f32, Filter::Linear, Filter::Linear, 0.0)
+            let (w, h) = img.icon().size();
+            img.icon().sample(tx / w as f32, ty / h as f32, Filter::Linear, Filter::Linear, 0.0)
         }
         Tex::Image(img) => {
-            let (w, h) = img.icon.size();
-            img.icon.sample(tx / w as f32, ty / h as f32, filter, filter, 0.0)
+            let (w, h) = img.icon().size();
+            img.icon().sample(tx / w as f32, ty / h as f32, filter, filter, 0.0)
         }
     }
 }
@@ -527,10 +527,10 @@ fn draw_symbol(
                 let draw = u32x4_splat(u32::MAX);
                 let dist = match &q.tex {
                     Tex::Image(img) => {
-                        let (w, h) = img.icon.size();
+                        let (w, h) = img.icon().size();
                         let filter = if img.sdf { Filter::Linear } else { m.filter };
                         let c = x4::sample(
-                            img.icon.level(filter, filter, 0.0),
+                            img.icon().level(filter, filter, 0.0),
                             f32x4_div(v[0], f(w as f32)),
                             f32x4_div(v[1], f(h as f32)),
                             k,

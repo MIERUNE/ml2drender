@@ -4,16 +4,22 @@
 use crate::hash::HashMap;
 use crate::image::{Image, Texture};
 use serde_json::Value as J;
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 pub struct StyleImage {
-    pub image: Image,
+    /// Size in sheet pixels.
+    pub w: usize,
+    pub h: usize,
+    // The sprite sheet and the image's origin in it.
+    sheet: Rc<Image>,
+    origin: [usize; 2],
     pub pixel_ratio: f64,
     pub sdf: bool,
-    /// The image with 1px wrapped padding, as packed for patterns.
-    pub pattern: Texture,
-    /// The image with 1px transparent padding, as packed for icons.
-    pub icon: Texture,
+    // Cut from the sheet on first use: a render draws few of a sprite's images, and only as one
+    // of the two.
+    pattern: OnceCell<Texture>,
+    icon: OnceCell<Texture>,
     pub stretch_x: Option<Vec<[f64; 2]>>,
     pub stretch_y: Option<Vec<[f64; 2]>>,
     /// `[x1, y1, x2, y2]` in image pixels.
@@ -22,12 +28,28 @@ pub struct StyleImage {
     pub text_fit_height: Option<String>,
 }
 
+impl StyleImage {
+    /// The image with 1px wrapped padding, as packed for patterns.
+    pub fn pattern(&self) -> &Texture {
+        self.pattern.get_or_init(|| Texture::new(&self.image().with_wrapped_padding(), false))
+    }
+
+    /// The image with 1px transparent padding, as packed for icons.
+    pub fn icon(&self) -> &Texture {
+        self.icon.get_or_init(|| Texture::new(&self.image().with_padding(), false))
+    }
+
+    fn image(&self) -> Image {
+        self.sheet.sub_image(self.origin[0], self.origin[1], self.w, self.h)
+    }
+}
+
 struct Source {
     id: String,
     json_url: String,
     png_url: String,
     json: Option<Option<J>>,
-    png: Option<Option<Image>>,
+    png: Option<Option<Rc<Image>>>,
 }
 
 #[derive(Default)]
@@ -88,7 +110,7 @@ impl Sprites {
                 changed = true;
             }
             if s.png.is_none() && s.png_url == url {
-                s.png = Some(bytes.and_then(Image::decode));
+                s.png = Some(bytes.and_then(Image::decode).map(Rc::new));
                 changed = true;
             }
         }
@@ -103,12 +125,10 @@ impl Sprites {
                     continue;
                 }
                 let n = |k: &str| e[k].as_u64().unwrap_or(0) as usize;
-                let image = sheet.sub_image(n("x"), n("y"), n("width"), n("height"));
-                if image.w == 0 || image.h == 0 {
+                let (w, h) = (n("width"), n("height"));
+                if w == 0 || h == 0 {
                     continue;
                 }
-                let pattern = Texture::new(&image.with_wrapped_padding(), false);
-                let icon = Texture::new(&image.with_padding(), false);
                 let ranges = |k: &str| {
                     e[k].as_array().map(|a| {
                         a.iter().map(|r| [r[0].as_f64().unwrap_or(0.0), r[1].as_f64().unwrap_or(0.0)]).collect()
@@ -123,9 +143,12 @@ impl Sprites {
                     Rc::new(StyleImage {
                         pixel_ratio: e["pixelRatio"].as_f64().unwrap_or(1.0),
                         sdf: e["sdf"].as_bool().unwrap_or(false),
-                        image,
-                        pattern,
-                        icon,
+                        w,
+                        h,
+                        sheet: Rc::clone(sheet),
+                        origin: [n("x"), n("y")],
+                        pattern: OnceCell::new(),
+                        icon: OnceCell::new(),
                         stretch_x: ranges("stretchX"),
                         stretch_y: ranges("stretchY"),
                         content,

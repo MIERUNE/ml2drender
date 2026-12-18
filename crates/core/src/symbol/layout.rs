@@ -1393,7 +1393,7 @@ fn icon_quads(
 ) -> Vec<Quad> {
     let image = &icon.image;
     let pixel_scale = icon_size / image.pixel_ratio;
-    let (image_w, image_h) = (image.image.w as f64, image.image.h as f64);
+    let (image_w, image_h) = (image.w as f64, image.h as f64);
     let mut b = [icon.left, icon.top, icon.right, icon.bottom];
     let full = |len: f64| vec![[0.0, len]];
     let stretch_x = image.stretch_x.clone().unwrap_or_else(|| full(image_w));
