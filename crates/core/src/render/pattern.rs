@@ -78,19 +78,19 @@ impl TilePattern {
 }
 
 pub fn display_size(img: &StyleImage) -> [f32; 2] {
-    [(img.image.w as f64 / img.pixel_ratio) as f32, (img.image.h as f64 / img.pixel_ratio) as f32]
+    [(img.w as f64 / img.pixel_ratio) as f32, (img.h as f64 / img.pixel_ratio) as f32]
 }
 
 /// `texture(u_image, mix(tl / texsize, br / texsize, mod(v_pos, 1)))` on the padded image.
 pub fn sample_fill(img: &StyleImage, v_pos: [f32; 2]) -> [f32; 4] {
-    let (pw, ph) = img.pattern.size();
-    let (w, h) = (img.image.w as f32, img.image.h as f32);
+    let (pw, ph) = img.pattern().size();
+    let (w, h) = (img.w as f32, img.h as f32);
     let u = (1.0 + gmod(v_pos[0], 1.0) * w) / pw as f32;
     let v = (1.0 + gmod(v_pos[1], 1.0) * h) / ph as f32;
-    img.pattern.sample(u, v, Filter::Linear, Filter::Linear, 0.0)
+    img.pattern().sample(u, v, Filter::Linear, Filter::Linear, 0.0)
 }
 
 /// The line pattern lookup spans the padding: normalized `(x, y)` over the padded image.
 pub fn sample_line(img: &StyleImage, x: f32, y: f32) -> [f32; 4] {
-    img.pattern.sample(x, y, Filter::Linear, Filter::Linear, 0.0)
+    img.pattern().sample(x, y, Filter::Linear, Filter::Linear, 0.0)
 }

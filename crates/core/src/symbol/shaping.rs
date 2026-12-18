@@ -47,7 +47,7 @@ impl Tex {
     pub fn rect_size(&self) -> (f64, f64) {
         match self {
             Tex::Glyph(g) => ((g.bw + 2) as f64, (g.bh + 2) as f64),
-            Tex::Image(i) => ((i.image.w + 2) as f64, (i.image.h + 2) as f64),
+            Tex::Image(i) => ((i.w + 2) as f64, (i.h + 2) as f64),
         }
     }
 }
@@ -107,7 +107,7 @@ pub fn anchor_justification(anchor: &str) -> &'static str {
 
 /// Display size of a style image in CSS px (`ImagePosition.displaySize`).
 pub fn display_size(img: &StyleImage) -> [f64; 2] {
-    [img.image.w as f64 / img.pixel_ratio, img.image.h as f64 / img.pixel_ratio]
+    [img.w as f64 / img.pixel_ratio, img.h as f64 / img.pixel_ratio]
 }
 
 struct Ctx<'a> {

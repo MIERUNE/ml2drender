@@ -26,15 +26,11 @@ impl Image {
     /// Copy a `w`×`h` region at `(x, y)` (out-of-range pixels are transparent).
     pub fn sub_image(&self, x: usize, y: usize, w: usize, h: usize) -> Image {
         let mut data = vec![0; w * h * 4];
-        for row in 0..h {
-            for col in 0..w {
-                let (sx, sy) = (x + col, y + row);
-                if sx < self.w && sy < self.h {
-                    let s = (sy * self.w + sx) * 4;
-                    let d = (row * w + col) * 4;
-                    data[d..d + 4].copy_from_slice(&self.data[s..s + 4]);
-                }
-            }
+        // The part inside the sheet, row by row.
+        let n = w.min(self.w.saturating_sub(x)) * 4;
+        for row in 0..h.min(self.h.saturating_sub(y)) {
+            let (s, d) = (((y + row) * self.w + x) * 4, row * w * 4);
+            data[d..d + n].copy_from_slice(&self.data[s..s + n]);
         }
         Image { w, h, data }
     }
