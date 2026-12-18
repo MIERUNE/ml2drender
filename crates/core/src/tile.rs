@@ -146,11 +146,6 @@ impl Transform {
         self.warp.as_ref().map(|w| w.crs_key)
     }
 
-    /// Mercator coordinates (world = 1) of each output pixel center of a projected output.
-    pub fn pixel_world(&self) -> Option<&[[f64; 2]]> {
-        self.warp.as_ref().map(|w| w.pixel_world())
-    }
-
     /// See `Warp::pixel_grid`.
     pub fn pixel_grid(&self) -> Option<crate::reproject::PixelGrid> {
         self.warp.as_ref().map(|w| w.pixel_grid())

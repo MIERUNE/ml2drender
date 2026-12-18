@@ -563,7 +563,7 @@ impl<'a> Ctx<'a> {
         if let Some(cached) = self.masks.borrow().get(&key) {
             return Rc::clone(cached);
         }
-        if let Some(world) = self.transform.pixel_world().filter(|p| p.len() == w * h) {
+        if let Some(world) = self.transform.warp().filter(|p| p.size == [w, h]) {
             let masks = Rc::new(projected_masks(tiles, w, h, world, self.transform.central_x()));
             self.masks.borrow_mut().insert(key, Rc::clone(&masks));
             return masks;
@@ -774,9 +774,10 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
             return false;
         }
         // In a projected output: wherever the projection has Mercator coordinates.
-        if let Some(world) = t.pixel_world().filter(|p| p.len() == target.w * target.h) {
-            for (i, m) in world.iter().enumerate() {
-                if m[0].is_finite() {
+        if let Some(world) = t.warp().filter(|p| p.size == [target.w, target.h]) {
+            let mut pixels = world.pixel_world();
+            for i in 0..target.w * target.h {
+                if world.all_valid || pixels.next().unwrap()[0].is_finite() {
                     if c[3] == 1.0 {
                         target.cover(i, c);
                     } else if target.visible(i) {
@@ -829,9 +830,9 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
     }
     let size = pattern::display_size(img);
     // In a projected output: the pattern on the output's pixels, wherever there is map.
-    if let Some(world) = t.pixel_world().filter(|p| p.len() == target.w * target.h) {
+    if let Some(world) = t.warp().filter(|p| p.size == [target.w, target.h]) {
         let tp = pattern::TilePattern::new(ctx, &tile);
-        for (i, m) in world.iter().enumerate() {
+        for (i, m) in world.pixel_world().enumerate() {
             if m[0].is_finite() && target.visible(i) {
                 let screen = [(i % target.w) as f64 + 0.5, (i / target.w) as f64 + 0.5];
                 let v = tp.pos(size, [0.0; 2], screen);
@@ -1177,7 +1178,13 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
 /// Tile masks of a projected output: each pixel belongs to the highest-zoom tile containing its
 /// Mercator position (tile boundaries curve there, so they are not drawn as quads), unwrapped
 /// to within 0.5 of `central_x` like the drawn geometry.
-fn projected_masks(tiles: &[RenderTile], w: usize, h: usize, world: &[[f64; 2]], central_x: Option<f64>) -> Vec<Mask> {
+fn projected_masks(
+    tiles: &[RenderTile],
+    w: usize,
+    h: usize,
+    world: &crate::reproject::Warp,
+    central_x: Option<f64>,
+) -> Vec<Mask> {
     let mut zooms: Vec<u8> = tiles.iter().map(|t| t.canonical.z).collect();
     zooms.sort_unstable_by(|a, b| b.cmp(a));
     zooms.dedup();
@@ -1192,7 +1199,7 @@ fn projected_masks(tiles: &[RenderTile], w: usize, h: usize, world: &[[f64; 2]],
     // Neighboring pixels mostly fall in the same tiles: the last lookup per zoom.
     type Lookup = ((i64, i64), Option<usize>);
     let mut last: Vec<Option<Lookup>> = vec![None; zooms.len()];
-    let owners = world.iter().map(|m| {
+    let owners = world.owners(zooms.first().copied().unwrap_or(0), |m| {
         if m[0].is_nan() {
             return u32::MAX;
         }

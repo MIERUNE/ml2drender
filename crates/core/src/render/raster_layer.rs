@@ -45,8 +45,22 @@ impl RasterParams {
         }
     }
 
+    fn neutral_color(&self) -> bool {
+        self.spin == [1.0, 0.0, 0.0]
+            && self.saturation == 0.0
+            && self.contrast == 1.0
+            && self.brightness_low == 0.0
+            && self.brightness_high == 1.0
+    }
+
     /// Fragment shader on a premultiplied texel.
-    fn shade(&self, texel: [f32; 4]) -> [f32; 4] {
+    fn shade(&self, texel: [f32; 4], neutral: bool) -> [f32; 4] {
+        if neutral && texel[3] == 1.0 {
+            // Even unit contrast rounds dark samples when subtracting 0.5.
+            // Translucent texels also need the original division by alpha.
+            let channel = |v: f32| ((v - 0.5) + 0.5) * self.opacity;
+            return [channel(texel[0]), channel(texel[1]), channel(texel[2]), self.opacity];
+        }
         let a = texel[3];
         let mut c = [texel[0], texel[1], texel[2]];
         if a > 0.0 {
@@ -113,8 +127,9 @@ pub fn draw_quad(target: &mut Target, ctx: &Ctx, q: &Quad, tex: &Texture, params
     let verts: Vec<(P, [f32; 3])> =
         (0..=g).flat_map(|y| (0..=g).map(move |x| [x as f64 / g as f64, y as f64 / g as f64])).map(vertex).collect();
     let (tw, th) = tex.size();
+    let neutral = params.neutral_color();
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let shade4 = simd::Shade::new(params);
+    let shade4 = simd::Shade::new(params, neutral);
     for y in 0..g {
         for x in 0..g {
             let v0 = y * (g + 1) + x;
@@ -125,7 +140,7 @@ pub fn draw_quad(target: &mut Target, ctx: &Ctx, q: &Quad, tex: &Texture, params
                 let lambda = mip_lambda(p, v, tw as f64, th as f64);
                 let mut shade = |t: &[f32; 3]| {
                     let texel = tex.sample(t[0] / t[2], t[1] / t[2], params.mag, Filter::Linear, lambda);
-                    Some(params.shade(texel))
+                    Some(params.shade(texel, neutral))
                 };
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
                 {
@@ -151,6 +166,7 @@ mod simd {
 
     /// `RasterParams` as vectors.
     pub struct Shade {
+        neutral: bool,
         zero: v128,
         half: v128,
         three: v128,
@@ -164,9 +180,10 @@ mod simd {
     }
 
     impl Shade {
-        pub fn new(p: &RasterParams) -> Shade {
+        pub fn new(p: &RasterParams, neutral: bool) -> Shade {
             let f = |x: f32| f32x4_splat(std::hint::black_box(x));
             Shade {
+                neutral,
                 zero: f(0.0),
                 half: f(0.5),
                 three: f(3.0),
@@ -184,6 +201,11 @@ mod simd {
         pub fn shade(&self, level: (&Level, Filter), t: &[v128; 3], k: &x4::K) -> x4::Shaded {
             let texel = x4::sample(level, f32x4_div(t[0], t[2]), f32x4_div(t[1], t[2]), k);
             let a = texel[3];
+            if self.neutral && i32x4_all_true(f32x4_eq(a, f32x4_splat(1.0))) {
+                let channel = |v| f32x4_mul(f32x4_add(f32x4_sub(v, self.half), self.half), self.opacity);
+                let c = [channel(texel[0]), channel(texel[1]), channel(texel[2]), self.opacity];
+                return x4::Shaded { draw: u32x4_splat(u32::MAX), c, uniform: None };
+            }
             let lit = f32x4_gt(a, self.zero);
             let c: [v128; 3] = std::array::from_fn(|i| v128_bitselect(f32x4_div(texel[i], a), texel[i], lit));
             let alpha = f32x4_mul(a, self.opacity);
@@ -217,4 +239,38 @@ fn mip_lambda(p: [P; 3], v: [[f32; 3]; 3], tw: f64, th: f64) -> f32 {
     let dy = [(t2[0] * e1[0] - t1[0] * e2[0]) / det, (t2[1] * e1[0] - t1[1] * e2[0]) / det];
     let rho = (dx[0].hypot(dx[1])).max(dy[0].hypot(dy[1]));
     rho.log2() as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neutral_raster_preserves_shader_rounding() {
+        let mut p = RasterParams {
+            opacity: 1.0,
+            brightness_low: 0.0,
+            brightness_high: 1.0,
+            saturation: 0.0,
+            contrast: 1.0,
+            spin: [1.0, 0.0, 0.0],
+            mag: Filter::Linear,
+        };
+        assert!(p.neutral_color());
+        for opacity in [0.0, 0.37, 1.0] {
+            p.opacity = opacity;
+            for a in [0.0, 0.5, 1.0] {
+                for i in 0..=1024 {
+                    let v = i as f32 / 1024.0;
+                    let texel = [a * v, a * v * 0.01, a * (1.0 - v), a];
+                    assert_eq!(
+                        p.shade(texel, p.neutral_color()).map(f32::to_bits),
+                        p.shade(texel, false).map(f32::to_bits)
+                    );
+                }
+            }
+        }
+        p.spin = [1.0, 0.01, 0.0];
+        assert!(!p.neutral_color());
+    }
 }
