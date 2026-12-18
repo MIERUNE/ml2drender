@@ -615,16 +615,6 @@ pub fn draw_color_relief_tile(
         );
         std::array::from_fn(|k| (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy)
     };
-    let color = |x: f32| -> Rgba {
-        // GPUs sample a NaN coordinate (equal stops: 0 / 0) as 0.
-        let x = if x.is_nan() { 0.0 } else { x };
-        let t = x * n as f32 - 0.5;
-        let i0 = t.floor();
-        let f = t - i0;
-        let c = |i: i64| ramp.colors[i.clamp(0, n as i64 - 1) as usize].map(|v| v as f32 / 255.0);
-        let (a, b) = (c(i0 as i64), c(i0 as i64 + 1));
-        std::array::from_fn(|k| a[k] * (1.0 - f) + b[k] * f)
-    };
     let scale = (stride - 4.0) / stride;
     let eps = 2.0 / stride;
     let lookup = |el: f32| {
@@ -642,9 +632,17 @@ pub fn draw_color_relief_tile(
             }
         }
         let x = (l as f32 + (el - el_l) / (el_r - el_l) + 0.5) / n as f32;
-        color(x).map(|c| c * ramp.opacity)
+        // GPUs sample a NaN coordinate (equal stops: 0 / 0) as 0.
+        let x = if x.is_nan() { 0.0 } else { x };
+        let t = x * n as f32 - 0.5;
+        let i0 = t.floor();
+        let c = |i: i64| ramp.colors[i.clamp(0, n as i64 - 1) as usize];
+        (c(i0 as i64), c(i0 as i64 + 1), t - i0)
     };
-    let mut shade = |v: &[f32; 2]| Some(lookup(unpack(sample(v[0] * scale + eps, v[1] * scale + eps))));
+    let mut shade = |v: &[f32; 2]| {
+        let (a, b, f) = lookup(unpack(sample(v[0] * scale + eps, v[1] * scale + eps)));
+        Some(std::array::from_fn(|i| (a[i] as f32 / 255.0 * (1.0 - f) + b[i] as f32 / 255.0 * f) * ramp.opacity))
+    };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         use super::x4;
@@ -655,8 +653,20 @@ pub fn draw_color_relief_tile(
             let px = x4::sample_pixels((&dem.data, dem.stride, dem.stride, ramp.filter), uv(v[0]), uv(v[1]), k);
             let part = |i: usize| f32x4_mul(f32x4_mul(px[i], f(255.)), f(u[i]));
             let el = f32x4_sub(f32x4_add(f32x4_add(part(0), part(1)), part(2)), f(u[3]));
-            let colors = x4::lanes(el).map(lookup);
-            let c = std::array::from_fn(|i| f32x4(colors[0][i], colors[1][i], colors[2][i], colors[3][i]));
+            // Each lane can land in a different interval of the elevation ramp.
+            let texels = x4::lanes(el).map(lookup);
+            let channels = |pixels: [[u8; 4]; 4]| {
+                let [a, b, c, d] = pixels.map(u32::from_ne_bytes);
+                k.channels(u32x4(a, b, c, d))
+            };
+            let a = channels(texels.map(|t| t.0));
+            let b = channels(texels.map(|t| t.1));
+            let [f0, f1, f2, f3] = texels.map(|t| t.2);
+            let f = f32x4(f0, f1, f2, f3);
+            let g = f32x4_sub(f32x4_splat(1.0), f);
+            let c = std::array::from_fn(|i| {
+                f32x4_mul(f32x4_add(f32x4_mul(a[i], g), f32x4_mul(b[i], f)), f32x4_splat(ramp.opacity))
+            });
             x4::Shaded { c, draw: u32x4_splat(u32::MAX), uniform: None }
         };
         for (p, v) in quad_triangles(ctx, tile) {

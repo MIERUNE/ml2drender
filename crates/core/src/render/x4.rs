@@ -27,6 +27,12 @@ pub struct K {
 }
 
 impl K {
+    /// Unpack one RGBA8 pixel per lane with the scalar channel normalization.
+    #[inline]
+    pub fn channels(&self, g: v128) -> [v128; 4] {
+        std::array::from_fn(|c| f32x4_div(f32x4_convert_u32x4(u8x16_swizzle(g, self.channel[c])), self.f255))
+    }
+
     pub fn new() -> K {
         let f = |x: f32| f32x4_splat(std::hint::black_box(x));
         let channel = std::array::from_fn(|k| {
@@ -324,10 +330,7 @@ pub fn sample_pixels(
             at(u32x4_extract_lane::<3>(idx)),
         )
     };
-    // `c as f32 / 255.0` per channel.
-    let channels = |g: v128| -> [v128; 4] {
-        std::array::from_fn(|c| f32x4_div(f32x4_convert_u32x4(u8x16_swizzle(g, k.channel[c])), k.f255))
-    };
+    let channels = |g| k.channels(g);
     match filter {
         crate::image::Filter::Nearest => channels(gather(int(f32x4_floor(tx), wf), int(f32x4_floor(ty), hf))),
         crate::image::Filter::Linear => {
