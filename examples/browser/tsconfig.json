@@ -4,6 +4,7 @@
     "target": "es2024",
     "module": "esnext",
     "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
     "lib": ["es2024", "dom"],
     "types": ["vite/client"],
     "noEmit": true,

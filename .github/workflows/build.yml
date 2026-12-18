@@ -80,6 +80,8 @@ jobs:
       - run: pnpm typecheck
       - name: Test on Node.js
         run: pnpm --filter @ml2drender/wasm test
+      - name: Test that @ml2drender/node gives what @ml2drender/wasm gives
+        run: pnpm build:native && pnpm test:parity
       - name: Test on Deno
         working-directory: packages/ml2drender
         run: for t in single-flight shared-instance projected-view; do deno run --allow-read tests/$t.ts; done

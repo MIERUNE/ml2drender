@@ -20,7 +20,7 @@ const style: StyleSpecification = {
   ],
 };
 const view = { center: [0.5, 0.4] as [number, number], zoom: 9, width: 512, height: 512 };
-const memory = (r: MapRenderer) => (r as unknown as { wasm: { memory: WebAssembly.Memory } }).wasm.memory;
+const memory = (r: MapRenderer) => (r as unknown as { backend: { wasm: { memory: WebAssembly.Memory } } }).backend.wasm.memory;
 
 const first = await MapRenderer.init(style, { wasm, cache: { ttlMs: 0 } });
 const expected = (await first.renderView(view)).data;

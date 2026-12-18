@@ -1,0 +1,550 @@
+// The public API of @ml2drender/wasm and @ml2drender/node: its types, and `BaseMapRenderer`, which both packages'
+// `MapRenderer` extend with `init`. One file, so that the two packages cannot drift apart; each runs the core on
+// its own `Backend` (WASM, or the Node-API addon).
+import type { LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
+
+/** A camera, of Web Mercator (`MapRenderer.renderView`) or of a CRS (`ProjectedRenderer.renderView`). */
+export interface View {
+  /** Longitude and latitude of the image center, in degrees. */
+  center: [lng: number, lat: number];
+  /** MapLibre GL JS zoom: the world (in a CRS: tile 0/0/0 of its grid) is 512 × 2^zoom CSS pixels wide. */
+  zoom: number;
+  /** Degrees clockwise from north (in a CRS: from its y axis) of the direction that is up. Default: 0. */
+  bearing?: number;
+  /** Positive integer CSS pixels. */
+  width: number;
+  /** Positive integer CSS pixels. */
+  height: number;
+  /** Output pixels per CSS pixel. Default: 1. */
+  pixelRatio?: number;
+  /** Non-negative integer CSS pixels of extra coverage, cropped from the output. Default: 0. */
+  margin?: number;
+}
+
+/** An XYZ tile of the Web Mercator grid (`tileSize` CSS pixels square). */
+export interface Tile {
+  /** Zoom level: an integer in 0..=30. */
+  z: number;
+  /** Column, from the west: an integer in 0..2^z. */
+  x: number;
+  /** Row, from the north: an integer in 0..2^z. */
+  y: number;
+  /** CSS pixels. Default: 256. */
+  tileSize?: number;
+  /** Output pixels per CSS pixel. Default: 1. */
+  pixelRatio?: number;
+  /** Non-negative integer CSS pixels of extra coverage, cropped from the output. Default: 0. */
+  margin?: number;
+}
+
+/**
+ * A longitude/latitude box in Web Mercator. The image has the box's aspect ratio, `size` on its long side,
+ * at the zoom that fits the box into it.
+ */
+export interface LngLatBox {
+  /** Degrees; `west > east` crosses the antimeridian. Latitudes are clamped to Web Mercator's ±85.0511°. */
+  bbox: [west: number, south: number, east: number, north: number];
+  /** Positive integer CSS pixels of the image's long side. */
+  size: number;
+  /** Output pixels per CSS pixel. Default: 1. */
+  pixelRatio?: number;
+  /** Non-negative integer CSS pixels of extra coverage, cropped from the output. Default: 0. */
+  margin?: number;
+}
+
+/**
+ * A CRS, with MapLibre GL JS's tile grid and name for it: what `addProjection` registers, with the CRS as PROJJSON.
+ */
+export interface Crs {
+  /**
+   * The name GL JS knows the CRS by (`addProjection`'s `name`, `projection.type` of `toStyle`'s style). Required by
+   * `toStyle` only.
+   */
+  name?: string;
+  /**
+   * PROJJSON of a geographic or projected CRS (or of a bound or compound CRS of one). Supported methods: Transverse
+   * Mercator, Mercator, Pseudo Mercator, Lambert Conic Conformal, Albers Equal Area, Equidistant Conic, Polar and
+   * Oblique Stereographic, Hotine Oblique Mercator, Krovak (North Orientated), Cassini-Soldner, American Polyconic,
+   * Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical,
+   * Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Miller Cylindrical and
+   * PROJ's Geostationary Satellite, without datum shifts.
+   */
+  projjson: object;
+  /**
+   * The CRS's tile grid, which a CRS does not have by itself. Required by `renderTile`, `getTile` and `renderView`
+   * (whose zoom is the grid's); `render` of a box works without it.
+   */
+  tileMatrixSet?: TileMatrixSet;
+}
+
+/**
+ * A box of a projected CRS (see `MapRenderer.projected`). Vector layers (background, fill, line, circle, heatmap,
+ * symbol) are drawn in it with projected vertices; raster, hillshade and color-relief are rendered in Web Mercator
+ * and warped.
+ */
+export interface ProjectedBox {
+  /**
+   * In CRS units (degrees for longlat), always easting/longitude first whatever the CRS's axis order; the CRS's y
+   * axis is up. For a rotated view, use `renderView`.
+   */
+  bbox: [minX: number, minY: number, maxX: number, maxY: number];
+  /** Positive integer CSS pixels of the image's long side; the image has the box's aspect ratio. */
+  size: number;
+  /** Output pixels per CSS pixel. Default: 1. */
+  pixelRatio?: number;
+  /** Non-negative integer CSS pixels of extra coverage, cropped from the output. Default: 0. */
+  margin?: number;
+}
+
+/**
+ * The tile grid of a CRS, which a CRS does not have by itself: MapLibre GL JS's (`addProjection`), or an OGC 2D
+ * TileMatrixSet.
+ *
+ * Which to use:
+ * - {@link QuadTileMatrixSet} when the tiles are shown by MapLibre GL JS: pass the `tileMatrixSet` given to its
+ *   `addProjection` (GL JS takes only this form, so it is the one for `getTile` tiles GL JS reads). Its zoom levels
+ *   have no limit.
+ * - {@link OgcTileMatrixSet} for a published grid (a TileMatrixSet registry, an OGC API - Tiles server, a national
+ *   grid) and for grids GL JS's form cannot describe: levels whose scales are not halved each time, tiles that are
+ *   not square or not 2^z × 2^z, a fixed list of levels.
+ *
+ * Any GL JS grid is also the OGC set whose level z has 512 × 512 px tiles, `cellSize` = `extentAtZoom0 / 512 / 2^z`
+ * and 2^z × 2^z tiles from `origin`; the two render the same tiles.
+ */
+export type TileMatrixSet = QuadTileMatrixSet | OgcTileMatrixSet;
+
+/**
+ * MapLibre GL JS's `TileMatrixSet` (`addProjection`): tile 0/0/0 is the square of side `extentAtZoom0` whose
+ * top-left corner is `origin`, and each zoom splits every tile in four; x grows east, y south.
+ */
+export interface QuadTileMatrixSet {
+  /** CRS coordinates of the top-left corner of tile 0/0/0: [min x, max y]. */
+  origin: [number, number];
+  /** Width (= height) of tile 0/0/0 in CRS units. */
+  extentAtZoom0: number;
+}
+
+/**
+ * An OGC 2D TileMatrixSet (2.0, JSON): a matrix of tiles for each zoom level, `z` its index in `tileMatrices`. Its
+ * other members (`id`, `crs`, `scaleDenominator`…) may be there and are not read.
+ */
+export interface OgcTileMatrixSet {
+  /**
+   * The CRS's axes in order. When the first is Lat, Lon, N or E (or their long names), it gives the order of each
+   * `pointOfOrigin`; otherwise the PROJJSON's axes do.
+   */
+  orderedAxes?: string[];
+  /** The zoom levels, from the coarsest. */
+  tileMatrices: TileMatrix[];
+}
+
+/** A zoom level of an {@link OgcTileMatrixSet}. `variableMatrixWidths` are not supported. */
+export interface TileMatrix {
+  /** CRS units per pixel. */
+  cellSize: number;
+  /** The corner rows and columns count from, in the CRS's axis order. */
+  pointOfOrigin: [number, number];
+  /** Rows count down from the top-left corner (default) or up from the bottom-left one. */
+  cornerOfOrigin?: 'topLeft' | 'bottomLeft';
+  /** Pixels across a tile. */
+  tileWidth: number;
+  /** Pixels down a tile. */
+  tileHeight: number;
+  /** Tiles across the matrix. */
+  matrixWidth: number;
+  /** Tiles down the matrix. */
+  matrixHeight: number;
+}
+
+/** A source of the style in a tile of a CRS's grid (see `ProjectedRenderer.getTile`). */
+export interface SourceTile {
+  /** A vector, GeoJSON, raster, raster-dem or image source of the style. */
+  source: string;
+  /** Zoom level of the CRS's grid: an integer in 0..=30 of GL JS's grid, an index of an OGC set's `tileMatrices`. */
+  z: number;
+  /** Column, from the grid's west edge: an integer below 2^z (GL JS's grid) or the level's `matrixWidth`. */
+  x: number;
+  /** Row, from the grid's north edge (south for `cornerOfOrigin: "bottomLeft"`): below 2^z or `matrixHeight`. */
+  y: number;
+}
+
+/** A `MapRenderer` drawing in a CRS (see `MapRenderer.projected`). */
+export interface ProjectedRenderer {
+  /** The CRS given to `MapRenderer.projected`. */
+  readonly crs: Crs;
+  /** Fetch required resources and return a new RGBA image of `box.bbox` (CRS units). */
+  render(box: ProjectedBox): Promise<RenderedImage>;
+  /**
+   * `render` of tile `z/x/y` of the CRS's grid, `tileSize` CSS pixels (default 256) wide and as high as the grid's
+   * tiles are (square in GL JS's grid). Zoom levels and ranges of `z`, `x` and `y` are the grid's. Labels are placed
+   * so that tiles rendered separately join, as in {@link MapRenderer.renderTile}.
+   */
+  renderTile(tile: Tile): Promise<RenderedImage>;
+  /**
+   * `render` of MapLibre GL JS's camera in the CRS (registered with `addProjection`): `center` in degrees, a tile
+   * of the grid's first level (tile 0/0/0 of GL JS's) 512 CSS pixels wide at zoom 0, turned around `center` by
+   * `bearing`.
+   */
+  renderView(view: View): Promise<RenderedImage>;
+  /**
+   * Fetch the data of `tile.source` and return it in tile `z/x/y` of the CRS's grid, for MapLibre GL JS to draw the
+   * style in the CRS from (see `toStyle`), not a picture of the map:
+   * - vector / GeoJSON: a vector tile (MVT, extent 4096). Layers, features and properties are kept as they are (a
+   *   GeoJSON source's layer is named after the source).
+   * - raster / image: a 512 px PNG of the source as a raster layer with default paint draws it.
+   * - raster-dem: a 512 px PNG of its elevations in the `terrarium` encoding.
+   *
+   * Source data is fetched at the zoom of the tile drawn at 512 CSS pixels.
+   */
+  getTile(tile: SourceTile): Promise<Uint8Array<ArrayBuffer>>;
+  /**
+   * The style for MapLibre GL JS to draw in the CRS (registered with `addProjection` as `crs.name`) from tiles of
+   * `getTile`, whose URL templates (`{z}/{x}/{y}` of the CRS's grid) `tiles` gives for each source: vector and
+   * GeoJSON sources become vector sources (layers of a GeoJSON source read the layer named after it), raster and
+   * image sources raster sources, raster-dem sources terrarium ones, all of 512 px tiles. Layers of other sources
+   * (video) are left out. The style is the one given to `init`.
+   */
+  toStyle(options: { tiles: (source: string) => string }): StyleSpecification;
+}
+
+
+/**
+ * A rendered RGBA image, with encoders. They run inside WASM (`@ml2drender/wasm`) or on libuv's thread pool
+ * (`@ml2drender/node`); don't modify `data` until they resolve.
+ */
+export interface RenderedImage {
+  /** Pixels: CSS pixels × `pixelRatio`. */
+  width: number;
+  /** Pixels: CSS pixels × `pixelRatio`. */
+  height: number;
+  /** Row-major, 8-bit RGBA pixels. */
+  data: Uint8ClampedArray<ArrayBuffer>;
+  /** Encode `data` as an owned, lossless RGBA8 PNG. */
+  toPng(): Promise<Uint8Array<ArrayBuffer>>;
+  /** Encode `data` as an owned, lossless WebP. */
+  toWebp(): Promise<Uint8Array<ArrayBuffer>>;
+  /** Encode `data` as an owned JPEG of `quality` (1–100), flattened over black. */
+  toJpeg(quality: number): Promise<Uint8Array<ArrayBuffer>>;
+}
+
+export type { StyleSpecification };
+
+/** Tile retention when the last overlapping render finishes; see `InitOptions.cache.tiles`. */
+export type TileRetention = 'lru' | 'parent' | 'none';
+
+/** Options of `MapRenderer.init`. */
+export interface InitOptions {
+  /** Load complete resource bytes, or null for a missing resource (HTTP 404). Other failures must reject. */
+  loadResource?: (url: string) => Promise<Uint8Array<ArrayBuffer> | null>;
+  /**
+   * Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept inside the
+   * renderer and reused by later renders; the first render ttlMs or more after they started
+   * being kept drops them. With 0, overlapping renders share resources in bounded batches
+   * (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time, each with its own).
+   * The last render in each batch releases them.
+   * Infinity never expires. Default: 5 minutes.
+   * With 0, a render also drops each layer bucket once drawn, which lowers its peak memory
+   * (e.g. on Cloudflare Workers, whose 128 MB includes WASM memory, which never shrinks).
+   * Fetched bytes are not cached: rely on the HTTP cache, or cache in `loadResource`.
+   */
+  cache?: {
+    /** Milliseconds; 0 or `Infinity` included. Default: 300 000 (5 minutes). */
+    ttlMs?: number;
+    /**
+     * `@ml2drender/wasm` only. Reuse compiled styles across resource expiration. Default is false.
+     * With zero TTL, renderers of the same WASM module share the last four
+     * style JSON snapshots and their compiled data, including inline GeoJSON.
+     * Downloaded resources still follow ttlMs.
+     */
+    reuseStyle?: boolean;
+    /**
+     * Tile retention when the last overlapping render finishes. Default: 'lru'.
+     * 'parent' keeps at most one overzoom vector parent per source. 'none' drops all tiles.
+     * Both release layer buckets and reuse the style, TileJSON, sprites and glyphs until
+     * the TTL expires. With ttlMs: 0 fetched resources are discarded, regardless of this setting.
+     */
+    tiles?: TileRetention;
+  };
+}
+
+/** A Mercator camera, checked and with its defaults filled in; `tiled` for a tile of the grid (the core's `View::tiled`). */
+export interface CoreView {
+  lng: number;
+  lat: number;
+  zoom: number;
+  bearing: number;
+  width: number;
+  height: number;
+  pixelRatio: number;
+  margin: number;
+  tiled: boolean;
+}
+
+/** A box of a CRS (PROJJSON text) turned around its center by `bearing`, checked and with its defaults filled in. */
+export interface CoreBox {
+  projjson: string;
+  bbox: [minX: number, minY: number, maxX: number, maxY: number];
+  bearing: number;
+  width: number;
+  height: number;
+  pixelRatio: number;
+  margin: number;
+  tiled: boolean;
+}
+
+/** What a package runs the core on. Its errors reach the caller as they are. */
+export interface Backend {
+  /** The view's RGBA pixels, after loading the resources it needs. */
+  render(view: CoreView | CoreBox): Promise<Uint8Array<ArrayBuffer>>;
+  /** `source`'s data in the box (see `ProjectedRenderer.getTile`), after loading the resources it needs. */
+  exportTile(box: CoreBox, source: string): Promise<Uint8Array<ArrayBuffer>>;
+  /** PNG, WebP, or JPEG of `quality` (an integer in 1..=100) of RGBA pixels. */
+  encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>>;
+  /**
+   * Tile z/x/y of the grid `grid` (JSON) of the CRS `projjson` (PROJJSON text): its box, its height over its width,
+   * and the grid's CRS units per CSS pixel of a camera at zoom 0. Throws a `RangeError` for a grid the core does
+   * not read or a tile not of it.
+   */
+  tileMatrix(projjson: string, grid: string, z: number, x: number, y: number): { bbox: ProjectedBox['bbox']; aspect: number; unit: number };
+  /** `[lng, lat]` in the CRS `projjson` (PROJJSON text); NaN where the CRS has no point. Throws for an unsupported CRS. */
+  forward(projjson: string, lng: number, lat: number): [x: number, y: number];
+}
+
+const DEFAULT_TTL_MS = 5 * 60 * 1000;
+
+/** `options.cache.tiles`, checked, or its default. */
+export function cacheTiles(options: InitOptions): TileRetention {
+  const tiles = options.cache?.tiles ?? 'lru';
+  if (tiles !== 'lru' && tiles !== 'parent' && tiles !== 'none') {
+    throw new TypeError("cache.tiles must be 'lru', 'parent' or 'none'");
+  }
+  return tiles;
+}
+
+/** `options.cache.ttlMs`, checked, or its default. */
+export function cacheTtl(options: InitOptions): number {
+  const ttlMs = options.cache?.ttlMs ?? DEFAULT_TTL_MS;
+  if (ttlMs !== Infinity) nonnegative(ttlMs, 'cache.ttlMs');
+  return ttlMs;
+}
+
+export async function fetchResource(url: string): Promise<Uint8Array<ArrayBuffer> | null> {
+  const response = await fetch(url);
+  if (!response.ok) {
+    await response.body?.cancel();
+    if (response.status === 404) return null;
+    throw new Error(`Resource fetch failed: HTTP ${response.status} ${url}`);
+  }
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+/** The style as JSON text. */
+export function styleJson(style: StyleSpecification): string {
+  if (!style || typeof style !== 'object' || !Array.isArray(style.layers)) {
+    throw new Error('Style must contain a layers array');
+  }
+  return JSON.stringify(style);
+}
+
+function coreView(view: View, tiled: boolean): CoreView {
+  const [lng, lat] = view.center;
+  const bearing = view.bearing ?? 0;
+  for (const [name, value] of Object.entries({ lng, lat, zoom: view.zoom, bearing })) {
+    if (!Number.isFinite(value)) throw new RangeError(`${name} must be finite`);
+  }
+  const [width, height, pixelRatio] = sizeArgs(view);
+  return { lng, lat, zoom: view.zoom, bearing, width, height, pixelRatio, margin: marginArg(view.margin), tiled };
+}
+
+/** A box turned around its center by `bearing` degrees (`renderView`), at `width` x `height` CSS pixels. */
+type SizedBox = Omit<ProjectedBox, 'size'> & { bearing?: number; width: number; height: number; tiled?: boolean };
+
+function coreBox(projjson: string, view: SizedBox): CoreBox {
+  const margin = marginArg(view.margin);
+  const [width, height, pixelRatio] = sizeArgs(view);
+  const bearing = view.bearing ?? 0;
+  if (![...view.bbox, bearing].every(Number.isFinite)) throw new RangeError('bbox and bearing must be finite');
+  return { projjson, bbox: view.bbox, bearing, width, height, pixelRatio, margin, tiled: view.tiled ?? false };
+}
+
+function sizeArgs({ width, height, pixelRatio = 1 }: { width: number; height: number; pixelRatio?: number }): [number, number, number] {
+  for (const [name, value] of [['width', width], ['height', height]] as const) {
+    if (!Number.isInteger(value) || value < 1 || value > 0xffffffff) throw new RangeError(`${name} must be a positive uint32 integer`);
+  }
+  if (!Number.isFinite(pixelRatio) || pixelRatio <= 0) throw new RangeError('pixelRatio must be finite and positive');
+  return [width, height, pixelRatio];
+}
+
+function tileView({ z, x, y, tileSize = 256, pixelRatio, margin }: Tile): View {
+  const n = 2 ** z;
+  if (!Number.isInteger(z) || z < 0 || z > 30) throw new RangeError('z must be an integer in 0..=30');
+  if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= n || y >= n) throw new RangeError('x and y must be integers in 0..2^z');
+  if (!Number.isInteger(tileSize) || tileSize < 1) throw new RangeError('tileSize must be a positive integer');
+  return {
+    center: [((x + 0.5) / n) * 360 - 180, Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 0.5)) / n))) * 180 / Math.PI],
+    // MapLibre's zoom puts the world in 512 CSS pixels at zoom 0.
+    zoom: z + Math.log2(tileSize / 512),
+    width: tileSize,
+    height: tileSize,
+    pixelRatio,
+    margin,
+  };
+}
+
+const MAX_LAT = 85.0511287798066;
+
+function fitLngLat({ bbox: [west, south, east, north], size, pixelRatio, margin }: LngLatBox): View {
+  if (east < west) east += 360;
+  [south, north] = [south, north].map((lat) => Math.max(-MAX_LAT, Math.min(MAX_LAT, lat)));
+  if (!(east > west && north > south)) throw new RangeError('bbox must be [west, south, east, north] with a non-empty area');
+  // Web Mercator y in world units (0 at the north edge, 1 at the south edge).
+  const my = (lat: number) => (1 - Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360)) / Math.PI) / 2;
+  const [y0, y1] = [my(north), my(south)];
+  const [dx, dy] = [(east - west) / 360, y1 - y0];
+  const [width, height, scale] = fitSize(dx, dy, size);
+  const lng = (west + east) / 2;
+  return {
+    center: [lng > 180 ? lng - 360 : lng, Math.atan(Math.sinh(Math.PI * (1 - (y0 + y1)))) * 180 / Math.PI],
+    // `scale` is CSS pixels per world.
+    zoom: Math.log2(scale / 512),
+    width,
+    height,
+    pixelRatio,
+    margin,
+  };
+}
+
+/** Width and height of a `dx` x `dy` box with `size` on the long side (at least 1 on the short one), and the scale. */
+function fitSize(dx: number, dy: number, size: number): [width: number, height: number, scale: number] {
+  if (!Number.isInteger(size) || size < 1 || size > 0xffffffff) throw new RangeError('size must be a positive uint32 integer');
+  const scale = size / Math.max(dx, dy);
+  return [Math.max(1, Math.round(dx * scale)), Math.max(1, Math.round(dy * scale)), scale];
+}
+
+function marginArg(value = 0): number {
+  const margin = nonnegative(value, 'margin');
+  if (!Number.isInteger(margin) || margin > 0xffffffff) throw new RangeError('margin must be a uint32 integer');
+  return margin;
+}
+
+function nonnegative(value: number, name: string): number {
+  if (!Number.isFinite(value) || value < 0) throw new RangeError(`${name} must be a finite, non-negative number`);
+  return value;
+}
+
+/**
+ * Render a MapLibre Style as a static 2D RGBA image: what `MapRenderer` of `@ml2drender/wasm` and of
+ * `@ml2drender/node` do, on their own backends.
+ */
+export abstract class BaseMapRenderer {
+  readonly #backend: Backend;
+  /** The style as given, for `toStyle`. */
+  readonly #style: StyleSpecification;
+
+  /** `style` is a snapshot, which the renderer keeps for `toStyle`. */
+  protected constructor(backend: Backend, style: StyleSpecification) {
+    this.#backend = backend;
+    this.#style = style;
+  }
+
+  /** Fetch required resources and return a new RGBA image of a Web Mercator camera. */
+  async renderView(view: View): Promise<RenderedImage> {
+    return this.#draw(coreView(view, false));
+  }
+
+  /**
+   * `renderView` of an XYZ tile of the Web Mercator grid, with labels placed so that tiles rendered separately join
+   * (like MapLibre Native's tile mode): a point label crossing the tile's border is drawn whole in both tiles or in
+   * neither. Point labels crossing a tile border are placed first, from the vector tiles' buffers, the same way in
+   * both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and
+   * `line-center` labels may be cut at the border. No `margin` is needed: a tile then needs only the vector tiles
+   * under it, as long as their buffers (e.g. Planetiler's per-layer `buffer`) hold the point labels reaching into it.
+   * Labels near the border may therefore differ from `renderView` of the same area, which places them for that image
+   * alone, as GL JS does.
+   */
+  async renderTile(tile: Tile): Promise<RenderedImage> {
+    return this.#draw(coreView(tileView(tile), true));
+  }
+
+  /** `renderView` of a longitude/latitude box, `box.size` CSS pixels on the long side. */
+  async render(box: LngLatBox): Promise<RenderedImage> {
+    return this.renderView(fitLngLat(box));
+  }
+
+  /** This renderer drawing in `crs`, on its tile grid. Resources fetched for one CRS serve the others too. */
+  projected(crs: Crs): ProjectedRenderer {
+    if (!crs.projjson || typeof crs.projjson !== 'object') throw new TypeError('crs.projjson must be a PROJJSON object');
+    const projjson = JSON.stringify(crs.projjson);
+    const grid = crs.tileMatrixSet && JSON.stringify(crs.tileMatrixSet);
+    const backend = this.#backend;
+    // Tile z/x/y of the grid (0/0/0 for the grid's scale only).
+    const tile = ({ z, x, y }: { z: number; x: number; y: number }) => {
+      if (!grid) throw new TypeError('crs.tileMatrixSet is required for tiles and cameras');
+      if (![z, x, y].every((v) => Number.isInteger(v) && v >= 0 && v < 2 ** 32)) throw new RangeError('z, x and y must be non-negative integers');
+      return backend.tileMatrix(projjson, grid, z, x, y);
+    };
+    const render = async (view: SizedBox) => this.#draw(coreBox(projjson, view));
+    return {
+      crs,
+      render: async ({ bbox, size, pixelRatio, margin }) => {
+        const [minX, minY, maxX, maxY] = bbox;
+        const [width, height] = fitSize(maxX - minX, maxY - minY, size);
+        return render({ bbox, width, height, pixelRatio, margin });
+      },
+      renderTile: async ({ tileSize = 256, pixelRatio, margin, ...zxy }) => {
+        if (!Number.isInteger(tileSize) || tileSize < 1) throw new RangeError('tileSize must be a positive integer');
+        const { bbox, aspect } = tile(zxy);
+        return render({ bbox, width: tileSize, height: Math.max(1, Math.round(tileSize * aspect)), pixelRatio, margin, tiled: true });
+      },
+      renderView: async ({ center: [lng, lat], zoom, bearing = 0, width, height, pixelRatio, margin }) => {
+        if (![lng, lat, zoom, bearing].every(Number.isFinite)) throw new RangeError('center, zoom and bearing must be finite');
+        const [x, y] = backend.forward(projjson, lng, lat);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('center is outside the CRS');
+        // CRS units per CSS pixel.
+        const unit = tile({ z: 0, x: 0, y: 0 }).unit / 2 ** zoom;
+        const [w, h] = [(width / 2) * unit, (height / 2) * unit];
+        // The box at bearing 0, which the core turns around its center.
+        return render({ bbox: [x - w, y - h, x + w, y + h], bearing, width, height, pixelRatio, margin });
+      },
+      getTile: async (sourceTile) => {
+        if (typeof sourceTile.source !== 'string' || !sourceTile.source) throw new TypeError('source must be a source id');
+        const box = coreBox(projjson, { bbox: tile(sourceTile).bbox, width: 512, height: 512 });
+        return backend.exportTile(box, sourceTile.source);
+      },
+      toStyle: ({ tiles }) => {
+        if (typeof crs.name !== 'string' || !crs.name) throw new TypeError('crs.name is required for toStyle');
+        const style = this.#style;
+        const sources: Record<string, SourceSpecification> = {};
+        for (const [id, source] of Object.entries(style.sources)) {
+          const common = { tiles: [tiles(id)], ...('attribution' in source && source.attribution ? { attribution: source.attribution } : {}) };
+          if (source.type === 'vector' || source.type === 'geojson') sources[id] = { type: 'vector', ...common };
+          else if (source.type === 'raster' || source.type === 'image') sources[id] = { type: 'raster', tileSize: 512, ...common };
+          else if (source.type === 'raster-dem') sources[id] = { type: 'raster-dem', tileSize: 512, encoding: 'terrarium', ...common };
+        }
+        const layers = style.layers.flatMap((layer): LayerSpecification[] => {
+          if (!('source' in layer) || typeof layer.source !== 'string') return [layer];
+          if (!sources[layer.source]) return [];
+          return [style.sources[layer.source].type === 'geojson' ? { ...layer, 'source-layer': layer.source } as LayerSpecification : layer];
+        });
+        return structuredClone({ ...style, projection: { type: crs.name }, sources, layers });
+      },
+    };
+  }
+
+  async #draw(view: CoreView | CoreBox): Promise<RenderedImage> {
+    const backend = this.#backend;
+    const bytes = await backend.render(view);
+    const width = Math.round(view.width * view.pixelRatio);
+    const height = Math.round(view.height * view.pixelRatio);
+    const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return {
+      width, height, data,
+      toPng: async () => backend.encode(bytes, width, height, 'png'),
+      toWebp: async () => backend.encode(bytes, width, height, 'webp'),
+      toJpeg: async (quality) => {
+        if (!Number.isFinite(quality)) throw new RangeError('quality must be finite');
+        return backend.encode(bytes, width, height, { quality: Math.min(100, Math.max(1, Math.round(quality))) });
+      },
+    };
+  }
+}

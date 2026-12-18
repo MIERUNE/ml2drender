@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-/// A Web Mercator camera (see `ml2drender::View`).
+/// A Web Mercator camera (see `ml2drender::View`); `tiled` for a tile of the grid, whose labels are
+/// placed so that the tiles join.
 #[napi(object)]
 pub struct View {
     pub lng: f64,
@@ -19,6 +20,7 @@ pub struct View {
     pub height: u32,
     pub pixel_ratio: f64,
     pub margin: u32,
+    pub tiled: bool,
 }
 
 impl From<View> for ml2drender::View {
@@ -31,37 +33,42 @@ impl From<View> for ml2drender::View {
             height: v.height,
             pixel_ratio: v.pixel_ratio,
             margin: v.margin,
-            tiled: false,
+            tiled: v.tiled,
         }
     }
 }
 
-/// A box of a CRS, given as PROJJSON text (see `ml2drender::reproject::ProjectedView`).
+/// A box of a CRS, given as PROJJSON text, turned around its center by `bearing` (see
+/// `ml2drender::reproject::ProjectedView`).
 #[napi(object)]
 pub struct ProjectedView {
     pub projjson: String,
     /// `[minX, minY, maxX, maxY]` in CRS units.
     pub bbox: Vec<f64>,
-    /// CSS pixels of the long side; the image has the box's aspect ratio.
-    pub size: u32,
+    pub bearing: f64,
+    pub width: u32,
+    pub height: u32,
     pub pixel_ratio: f64,
     pub margin: u32,
+    pub tiled: bool,
 }
 
-/// The tile grid `grid` (JSON text, see `ml2drender::reproject::TileMatrixSet::parse`) of the CRS `projjson`.
-fn grid(grid: &str, projjson: &str) -> Result<ml2drender::reproject::TileMatrixSet> {
-    ml2drender::reproject::TileMatrixSet::parse(grid, projjson).map_err(error)
+/// Tile `z/x/y` of the grid `grid` (JSON text, see `ml2drender::reproject::TileMatrixSet::parse`) of the CRS
+/// `projjson` (PROJJSON text): its box (min x, min y, max x, max y), its height over its width, and the grid's CRS
+/// units per CSS pixel of a camera at zoom 0. Throws for a grid it does not read or a tile not of it.
+#[napi]
+pub fn tile_matrix(projjson: String, grid: String, z: u32, x: u32, y: u32) -> Result<Vec<f64>> {
+    let grid = ml2drender::reproject::TileMatrixSet::parse(&grid, &projjson).map_err(error)?;
+    let (b, aspect) = grid.tile(z, x, y).map_err(error)?;
+    Ok(vec![b[0], b[1], b[2], b[3], aspect, grid.unit_at_zoom0()])
 }
 
-/// A tile of a CRS's grid, `tile_size` CSS pixels wide.
-#[napi(object)]
-pub struct Tile {
-    pub z: u32,
-    pub x: u32,
-    pub y: u32,
-    pub tile_size: u32,
-    pub pixel_ratio: f64,
-    pub margin: u32,
+/// `[lng, lat]` (degrees) in the CRS `projjson` (PROJJSON text); NaN where the CRS has no point. Throws for a CRS
+/// the core does not support.
+#[napi]
+pub fn project(projjson: String, lng: f64, lat: f64) -> Result<Vec<f64>> {
+    let projection = ml2drender::Projection::parse(&projjson).map_err(error)?;
+    Ok(projection.forward(lng, lat).to_vec())
 }
 
 fn error(e: ml2drender::Error) -> Error {
@@ -116,27 +123,16 @@ impl Renderer {
     pub fn set_projected_view(&self, view: ProjectedView) -> Result<()> {
         let bbox =
             <[f64; 4]>::try_from(view.bbox).map_err(|_| Error::from_reason("bbox must be [minX, minY, maxX, maxY]"))?;
+        let ProjectedView { projjson, bearing, width, height, pixel_ratio, margin, tiled, .. } = view;
         let view =
-            ml2drender::reproject::ProjectedView::fit(&view.projjson, bbox, view.size, view.pixel_ratio, view.margin);
+            ml2drender::reproject::ProjectedView { projjson, bbox, bearing, width, height, pixel_ratio, margin, tiled };
         with(&self.inner, |r| r.set_projected_view(&view))?.map_err(error)
     }
 
-    /// Draw a tile of the grid (JSON text) of a CRS (PROJJSON text).
+    /// The source `export_tile` returns (see `ml2drender::Renderer::set_export_source`); null for none.
     #[napi]
-    pub fn set_projected_tile(&self, projjson: String, grid_json: String, tile: Tile) -> Result<()> {
-        let grid = grid(&grid_json, &projjson)?;
-        let view = ml2drender::reproject::ProjectedView::tile(&projjson, &grid, tile.z, tile.x, tile.y, tile.tile_size)
-            .map_err(error)?;
-        let view = ml2drender::reproject::ProjectedView { pixel_ratio: tile.pixel_ratio, margin: tile.margin, ..view };
-        with(&self.inner, |r| r.set_projected_view(&view))?.map_err(error)
-    }
-
-    /// Draw MapLibre GL JS's camera in a CRS (PROJJSON text) on its grid (JSON text).
-    #[napi]
-    pub fn set_projected_camera(&self, projjson: String, grid_json: String, view: View) -> Result<()> {
-        let grid = grid(&grid_json, &projjson)?;
-        let view = ml2drender::reproject::ProjectedView::camera(&projjson, &grid, &view.into()).map_err(error)?;
-        with(&self.inner, |r| r.set_projected_view(&view))?.map_err(error)
+    pub fn set_export_source(&self, source: Option<String>) -> Result<()> {
+        with(&self.inner, |r| r.set_export_source(source.as_deref()))?.map_err(error)
     }
 
     #[napi]
@@ -147,6 +143,12 @@ impl Renderer {
     #[napi]
     pub fn set_keep_buckets(&self, keep: bool) -> Result<()> {
         with(&self.inner, |r| r.set_keep_buckets(keep))
+    }
+
+    /// See `Renderer::trim_tiles`.
+    #[napi]
+    pub fn trim_tiles(&self, keep_parent: bool) -> Result<()> {
+        with(&self.inner, |r| r.trim_tiles(keep_parent))
     }
 
     /// URLs of the resources still needed before `render`.
@@ -165,7 +167,14 @@ impl Renderer {
     /// RGBA8 pixels, keeping the tiles of renders with tickets from `oldest` on.
     #[napi(ts_return_type = "Promise<Uint8Array>")]
     pub fn render(&self, oldest: f64) -> AsyncTask<Render> {
-        AsyncTask::new(Render { inner: self.inner.clone(), oldest: oldest as u64 })
+        AsyncTask::new(Render { inner: self.inner.clone(), oldest: oldest as u64, export: false })
+    }
+
+    /// The export source's tile (see `ml2drender::Renderer::export_tile`), keeping the tiles of renders with
+    /// tickets from `oldest` on.
+    #[napi(ts_return_type = "Promise<Uint8Array>")]
+    pub fn export_tile(&self, oldest: f64) -> AsyncTask<Render> {
+        AsyncTask::new(Render { inner: self.inner.clone(), oldest: oldest as u64, export: true })
     }
 }
 
@@ -206,6 +215,8 @@ impl Task for Provide {
 pub struct Render {
     inner: Shared,
     oldest: u64,
+    /// `export_tile` instead of `render_retaining`.
+    export: bool,
 }
 
 impl Task for Render {
@@ -213,7 +224,8 @@ impl Task for Render {
     type JsValue = Uint8Array;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        with(&self.inner, |r| r.render_retaining(self.oldest))?.map_err(error)
+        let (oldest, export) = (self.oldest, self.export);
+        with(&self.inner, |r| if export { r.export_tile(oldest) } else { r.render_retaining(oldest) })?.map_err(error)
     }
 
     fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {

@@ -1,62 +1,8 @@
-"""MapLibre style 2D renderer (pure Rust, no GPU).
+"""Sans-IO bindings of the ml2drender core, as the JavaScript packages' backends use it. Not a public API.
 
-The renderer is sans-IO: it asks for the resources it needs (TileJSON, GeoJSON, sprites, tiles,
-glyph ranges) and the host loads them.
+The renderer asks for the resources it needs (TileJSON, GeoJSON, sprites, tiles, glyph ranges) and the host loads
+them; the package's ``MapRenderer`` drives it.
 """
-
-class View:
-    """A camera, of Web Mercator or of a CRS (``ProjectedRenderer.render_view`` of the package).
-
-    ``center`` is (lng, lat) in degrees, ``zoom`` is the MapLibre zoom (the world, or in a CRS
-    tile 0/0/0 of its grid, is ``512 * 2**zoom`` CSS pixels wide), ``bearing`` is in degrees
-    clockwise (in a CRS: from its y axis). The image is
-    ``width`` x ``height`` CSS pixels, times ``pixel_ratio`` in pixels. ``margin`` CSS pixels are
-    drawn around it and cropped, so that labels near the edge are placed as in a larger map.
-    """
-
-    def __init__(
-        self,
-        center: tuple[float, float],
-        zoom: float,
-        width: int,
-        height: int,
-        bearing: float = 0.0,
-        pixel_ratio: float = 1.0,
-        margin: int = 0,
-    ) -> None: ...
-    @staticmethod
-    def tile(z: int, x: int, y: int, tile_size: int = 256) -> View:
-        """The XYZ tile ``z/x/y`` of the Web Mercator grid, ``tile_size`` CSS pixels square.
-
-        Its labels are placed so that tiles rendered separately join (like MapLibre Native's tile
-        mode): point labels crossing a tile border are placed first, from the vector tiles' buffers,
-        the same way in both tiles, so no ``margin`` is needed.
-        """
-    @property
-    def pixels(self) -> tuple[int, int]:
-        """Output width and height in pixels."""
-
-class ProjectedBox:
-    """A box of a CRS (see ``Renderer.projected`` of the package).
-
-    ``bbox`` is (min x, min y, max x, max y) in CRS units (degrees for longlat),
-    easting/longitude first whatever the CRS's axis order, with the CRS's y axis up. The image
-    has the aspect ratio of ``bbox`` and ``size`` CSS pixels on its long side. ``pixel_ratio`` and ``margin`` are those of :class:`View`.
-
-    Vector layers are drawn with projected vertices; raster, hillshade and color-relief are
-    rendered in Web Mercator and warped.
-    """
-
-    def __init__(
-        self,
-        bbox: tuple[float, float, float, float],
-        size: int,
-        pixel_ratio: float = 1.0,
-        margin: int = 0,
-    ) -> None: ...
-    @property
-    def pixels(self) -> tuple[int, int]:
-        """Output width and height in pixels."""
 
 class Renderer:
     """A style (JSON string) fixed at creation, drawn for a view once the resources it needs are provided.
@@ -65,50 +11,69 @@ class Renderer:
     """
 
     def __init__(self, style: str) -> None: ...
-    def set_view(self, view: View) -> None:
-        """Point the renderer at a camera, keeping the resources and tiles it has."""
-    def set_projected_view(self, projjson: str, view: ProjectedBox) -> None:
-        """Point the renderer at a box of the CRS ``projjson`` (a JSON string), keeping the resources and tiles it has.
-
-        Raises ``RuntimeError`` for a CRS the renderer does not support.
-        """
-    def set_projected_tile(
+    def set_view(
         self,
-        projjson: str,
-        grid: str,
-        z: int,
-        x: int,
-        y: int,
-        tile_size: int,
+        lng: float,
+        lat: float,
+        zoom: float,
+        bearing: float,
+        width: int,
+        height: int,
         pixel_ratio: float,
         margin: int,
+        tiled: bool,
     ) -> None:
-        """Point the renderer at tile ``z/x/y`` of the grid ``grid`` (JSON) of the CRS ``projjson``.
-
-        Raises ``RuntimeError`` for a tile that is not of the grid.
-        """
-    def set_projected_camera(self, projjson: str, grid: str, view: View) -> None:
-        """Point the renderer at MapLibre GL JS's camera ``view`` in the CRS ``projjson`` on its grid ``grid`` (JSON).
-
-        Raises ``RuntimeError`` for a center outside the CRS.
-        """
+        """Point the renderer at a Web Mercator camera, keeping the resources and tiles it has. ``tiled`` places
+        labels so that tiles of the grid join."""
+    def set_projected_view(
+        self,
+        projjson: str,
+        bbox: tuple[float, float, float, float],
+        bearing: float,
+        width: int,
+        height: int,
+        pixel_ratio: float,
+        margin: int,
+        tiled: bool,
+    ) -> None:
+        """Point the renderer at ``bbox`` of the CRS ``projjson`` (PROJJSON text) turned around its center by
+        ``bearing``, keeping the resources and tiles it has. Raises ``RuntimeError`` for a CRS the renderer does
+        not support."""
+    def set_export_source(self, source: str | None) -> None:
+        """The source :meth:`export_tile` returns; None for none."""
+    def set_keep_buckets(self, keep: bool) -> None:
+        """Whether layer buckets are kept after they are drawn."""
     def needs(self) -> list[str]:
         """URLs still needed before :meth:`render`.
 
-        Resources come in stages, each found from the last (style sources, then tiles, then glyph
-        ranges), so repeat :meth:`needs` and :meth:`provide` until this is empty.
+        Resources come in stages, each found from the last (style sources, then tiles, then glyph ranges), so repeat
+        :meth:`needs` and :meth:`provide` until this is empty.
         """
     def provide(self, url: str, data: bytes | None) -> None:
-        """The bytes of ``url``, or None for a missing resource (like HTTP 404: a missing vector
-        tile is empty, a missing raster tile is replaced by its parent)."""
+        """The bytes of ``url``, or None for a missing resource (like HTTP 404: a missing vector tile is empty, a
+        missing raster tile is replaced by its parent)."""
     def render(self) -> bytes:
-        """Non-premultiplied RGBA8 pixels of the view, row by row (see its ``size``). Raises ``RuntimeError`` while resources are still needed."""
+        """Non-premultiplied RGBA8 pixels of the view, row by row. Raises ``RuntimeError`` while resources are still
+        needed."""
+    def export_tile(self) -> bytes:
+        """The export source's data in the view's box (an MVT or a PNG)."""
+
+def tile_matrix(
+    projjson: str, grid: str, z: int, x: int, y: int
+) -> tuple[tuple[float, float, float, float], float, float]:
+    """Tile ``z/x/y`` of the grid ``grid`` (JSON) of the CRS ``projjson`` (PROJJSON text): its box, its height over
+    its width, and the grid's CRS units per CSS pixel of a camera at zoom 0. Raises ``RuntimeError`` for a grid it
+    does not read or a tile not of it."""
+
+def project(projjson: str, lng: float, lat: float) -> tuple[float, float]:
+    """``(lng, lat)`` in the CRS ``projjson``; NaN where the CRS has no point. Raises ``RuntimeError`` for an
+    unsupported CRS."""
 
 def encode_png(rgba: bytes, width: int, height: int) -> bytes:
-    """Lossless PNG of RGBA8 pixels."""
+    """Lossless PNG of RGBA8 pixels, without the GIL."""
 
 def encode_webp(rgba: bytes, width: int, height: int) -> bytes:
-    """Lossless WebP of RGBA8 pixels."""
+    """Lossless WebP of RGBA8 pixels, without the GIL."""
 
-def encode_jpeg(rgba: bytes, width: int, height: int, quality: int = 90) -> bytes:
-    """JPEG of RGBA8 pixels at ``quality`` (1–100), flattened over black."""
+def encode_jpeg(rgba: bytes, width: int, height: int, quality: int) -> bytes:
+    """JPEG of RGBA8 pixels at ``quality`` (1–100), flattened over black, without the GIL."""

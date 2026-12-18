@@ -414,7 +414,7 @@ dependencies = [
 
 [[package]]
 name = "ml2drender-python"
-version = "0.7.3"
+version = "1.0.0"
 dependencies = [
  "ml2drender",
  "pyo3",

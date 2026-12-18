@@ -69,8 +69,8 @@ if (variants.length < 2) throw new Error('usage: node scripts/bench.ts base=<che
 
 interface View {center: [number, number]; zoom: number; bearing?: number; width: number; height: number; pixelRatio?: number; margin?: number}
 interface Tile {z: number; x: number; y: number; tileSize: number}
-// Base checkouts may predate RenderedImage.toPng() and renderView().
-interface Image {data: Uint8ClampedArray; toPng?(): Uint8Array}
+// Base checkouts may predate RenderedImage.toPng() (synchronous before 0.8) and renderView().
+interface Image {data: Uint8ClampedArray; toPng?(): Uint8Array | Promise<Uint8Array>}
 interface Renderer {
   renderView?(view: View): Promise<Image>;
   renderTile?(tile: Tile): Promise<Image>;
@@ -293,7 +293,7 @@ const tsc = join(root, 'packages/ml2drender/node_modules/.bin/tsc');
 const loaded = await Promise.all(variants.map(async (v) => {
   if (!v.wasm) return {...v, api: (await import(pathToFileURL(join(v.dir, 'packages/ml2drender/src/index.ts')).href)) as Api, module: undefined};
   const out = mkdtempSync(join(tmpdir(), 'ml2drender-bench-'));
-  execFileSync(tsc, ['--noCheck', '--skipLibCheck', '--target', 'es2024', '--module', 'esnext', '--outDir', out, join(v.dir, 'packages/ml2drender/src/index.ts')]);
+  execFileSync(tsc, ['--noCheck', '--skipLibCheck', '--rewriteRelativeImportExtensions', '--target', 'es2024', '--module', 'esnext', '--outDir', out, join(v.dir, 'packages/ml2drender/src/index.ts')]);
   const api: Api = await import(pathToFileURL(join(out, 'index.js')).href);
   return {...v, api, module: await WebAssembly.compile(readFileSync(v.wasm))};
 }));
@@ -387,7 +387,10 @@ for (const c of selected) {
       }
       for (const {run, renderer, hash} of trials) {
         if (hash) run.hash = hash.digest('hex');
-        const wasm = (renderer as unknown as {wasm?: {memory: WebAssembly.Memory}}).wasm;
+        // The WASM instance: in the renderer's backend since 0.8, in the renderer itself before.
+        type Instance = {wasm?: {memory: WebAssembly.Memory}};
+        const owner = renderer as unknown as Instance & {backend?: Instance};
+        const wasm = owner.backend?.wasm ?? owner.wasm;
         run.peak = Math.max(run.peak, wasm?.memory.buffer.byteLength ?? 0);
       }
     }
@@ -400,8 +403,8 @@ for (const c of selected) {
     const view = (c.then ?? [c.view]).at(-1)!;
     for (const [i, run] of runs.entries()) {
       const r = run.renderer!;
-      const png = c.series ? (await r.renderTile!(c.series(tiles - 1))).toPng!()
-        : r.renderPng && !c.crs ? await r.renderPng(view) : (await draw(r, view, c.crs)).toPng!();
+      const png = c.series ? await (await r.renderTile!(c.series(tiles - 1))).toPng!()
+        : r.renderPng && !c.crs ? await r.renderPng(view) : await (await draw(r, view, c.crs)).toPng!();
       writeFileSync(join(pngDir, `${c.name.replace(/[^\w.-]+/g, '_')}.${loaded[i].name}.png`), png);
     }
   }
