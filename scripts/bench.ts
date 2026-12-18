@@ -2,7 +2,7 @@
 // Each variant is a checkout driven through its own JS API (packages/ml2drender/src/index.ts), so API
 // changes between them are fine. Checkouts from before the TypeScript port render with their WASM. Renders
 // alternate between variants. The report compares the last variant with each earlier one, nearest first
-// (CI: main=… base=… pr=. shows the PR's own change, then the cumulative one). Exits 1 if the last variant
+// (CI uses base=… pr=.). Exits 1 if the last variant
 // is slower than the one before it by > threshold.
 //
 // Usage: pnpm bench <name>=<checkout>[:<wasm>] ... [--samples 15] [--threshold 0.1] [--png <dir>]
@@ -22,11 +22,12 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSyn
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {change, legend, median, pairedChanges} from './bench-report.ts';
 import {rgbaDiff} from './rgba-diff.ts';
 
 const root = resolve(import.meta.dirname, '..');
 const assets = join(root, 'fixtures/render/assets');
-// A post-merge comparison reports cumulative changes without gating on them.
+// Local comparisons can opt out of the regression gate.
 const args = process.argv.slice(2);
 const reportOnly = args.includes('--report-only');
 if (reportOnly) args.splice(args.indexOf('--report-only'), 1);
@@ -298,25 +299,11 @@ const loaded = await Promise.all(variants.map(async (v) => {
   return {...v, api, module: await WebAssembly.compile(readFileSync(v.wasm))};
 }));
 
-const median = (xs: number[]) => {
-  const s = [...xs].sort((a, b) => a - b);
-  return s.length % 2 ? s[s.length >> 1] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
-};
 // Interquartile range relative to the median: how noisy a measurement was.
 const spread = (xs: number[]) => {
   const s = [...xs].sort((a, b) => a - b);
   return (s[Math.floor(s.length * 0.75)] - s[Math.floor(s.length * 0.25)]) / median(xs);
 };
-const pct = (r: number) => `${r >= 0 ? '+' : ''}${(r * 100).toFixed(1)}%`;
-// Use the displayed precision for labels, independently of the CI regression gate.
-function change(ratio: number, spreadPercent: number): string {
-  const percent = Number((ratio * 100).toFixed(1));
-  const delta = pct(ratio);
-  if (Math.abs(percent) <= Math.max(5, spreadPercent)) return `${delta} ⚪`;
-  if (percent < 0) return `${delta} ${percent <= -10 ? '🚀' : '🟢'}`;
-  return `${delta} ${percent >= 10 ? '🐢' : '🟠'}`;
-}
-
 const mib = (bytes: number) => `${(bytes / 2 ** 20).toFixed(1)} MiB`;
 
 const base = loaded[0];
@@ -339,7 +326,7 @@ for (const c of selected) {
   const runs = loaded.map((v) => ({v, renderer: undefined as Renderer | undefined, times: [] as number[], first: [] as number[], peak: 0, hash: '',
     changed: 0, maxRgba: 0, maxPremul: 0}));
   // Series in the default run take longer per sample: fewer samples and one warmup.
-  const caseSamples = c.series && !tileCount ? Math.min(samples, 5) : samples;
+  const caseSamples = c.series && !tileCount ? Math.min(samples, 9) : samples;
   const caseWarmups = c.series ? (tileCount ? 0 : 1) : warmups;
   const tiles = countOf(c);
   for (let i = 0; i < caseSamples + caseWarmups; i++) {
@@ -420,19 +407,18 @@ for (const c of selected) {
     }
   }
   const medians = runs.map((r) => median(r.times));
-  const ratios = against.map((i) => medians[last] / medians[i] - 1);
+  const pairs = against.map((i) => pairedChanges(runs[i].times, runs[last].times));
+  const ratios = paired ? pairs.map(median) : against.map((i) => medians[last] / medians[i] - 1);
   const spreadPercent = (Math.max(...runs.map((r) => spread(r.times))) * 100).toFixed(1);
   if (ratios[0] > threshold) regressions++;
   const same = runs.every((r) => r.hash === runs[0].hash);
-  rows.push(`| ${c.name} | ${medians.map((m) => m.toFixed(1)).join(' | ')} | ${ratios.map((r) => change(r, Number(spreadPercent))).join(' | ')} | ${spreadPercent}% | ${same ? 'Identical' : '**Changed**'} |`);
-  if (paired) {
-    // Compare trials close together in time. Keep the existing CI threshold based on medians.
-    const pairs = runs.slice(1).map((run) => {
-      const delta = run.times.map((t, i) => t / runs[0].times[i] - 1);
-      return `${pct(median(delta))} (${delta.filter((d) => d < 0).length}/${samples})`;
-    });
-    rows.push(`| Median paired change (faster runs) | Baseline | ${pairs.join(' | ')}${tail}`);
-  }
+  const changes = ratios.map((ratio, i) => {
+    const label = change(ratio, pairs[i]);
+    if (!paired) return label;
+    const faster = pairs[i].filter((d) => d < 0).length;
+    return `${label} (${faster}/${pairs[i].length})`;
+  });
+  rows.push(`| ${c.name} | ${medians.map((m) => m.toFixed(1)).join(' | ')} | ${changes.join(' | ')} | ${spreadPercent}% | ${same ? 'Identical' : '**Changed**'} |`);
   if (c.series) {
     if (pixels) {
       const diffs = runs.slice(1).map((r) => `${r.changed} / ${r.maxRgba} / ${r.maxPremul}`);
@@ -461,8 +447,8 @@ ${[['Realistic', tables.realistic], ['Lightweight', tables.lightweight], ['Overa
   .filter(([, rows]) => rows.length > 2).map(([title, rows]) => `### ${title}\n\n${(rows as string[]).join('\n')}`).join('\n\n')}
 
 Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources and reuses the WASM instance (ttlMs = 0). " : ""}${tileCount
-  ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. ${paired ? 'The order alternates per tile. ' : ''}Time per tile includes initialization and the first render.`
-  : 'After two warmups, each run measures the first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 5 runs after one warmup); their time per tile includes initialization.'}
+  ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. Time per tile includes initialization and the first render.`
+  : 'After two warmups, each run measures the first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 9 runs after one warmup); their time per tile includes initialization.'}
 
-Times are per render in ms. Negative changes mean faster rendering: ⚪ stable (within 5% or the measured spread, whichever is larger), 🟢 faster, 🚀 at least 10% faster, 🟠 slower, 🐢 at least 10% slower. Spread is the largest IQR/median across variants. RGBA compares the first run against ${base.name}. Node ${process.version}.`);
+Times are per render in ms. ${paired ? 'Changes use the median of paired time ratios (faster runs / total). XYZ runs alternate per tile. ' : ''}${legend} RGBA compares the first run against ${base.name}. Node ${process.version}.`);
 process.exitCode = regressions && !reportOnly ? 1 : 0;
