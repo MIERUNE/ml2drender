@@ -72,7 +72,7 @@ pub fn draw_symbol_layer(
     placements: &[Vec<InstancePlacement>],
 ) {
     let Some(first) = buckets.first() else { return };
-    let res = Resolved::new(layer, ctx, &first.tile);
+    let res = Resolved::for_view(layer, ctx, &first.tile);
     let constant_or = |name: &str, default: f64| {
         let p = layer.paint(name);
         if p.is_feature_constant() { num(&ctx.paint(layer, name, None, &first.tile)) } else { default }
@@ -110,6 +110,7 @@ fn draw_pass(
         ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
     let lay_now = |n: &str| layer.layout(n).evaluate(&crate::expression::EvalContext::at_zoom(t.zoom));
+    let has_icon_text_fit = lay_now("icon-text-fit").as_str().is_some_and(|s| s != "none");
     let keep_upright = lay_now(&format!("{prefix}-keep-upright")).is_truthy();
     let has_sort_key = !layer.layout("symbol-sort-key").is_constant();
     let mut sort_by_key = false;
@@ -124,16 +125,15 @@ fn draw_pass(
         }
         let tile = bucket.tile;
         let to_tile = EXTENT / ctx.tile_px(&tile);
-        let tr = ctx.translate(layer, prefix, &tile);
+        // GL JS copies the shifted text anchor to the fitted icon. Its quad still
+        // uses the icon's own rotation alignment.
+        let update_text_fit_icon = !is_text && has_variable && has_icon_text_fit && !bucket.text.is_empty();
+        let anchor_prefix = if update_text_fit_icon { "text" } else { prefix };
+        let tr = ctx.translate(layer, anchor_prefix, &tile);
         let translation = [tr[0] * to_tile, tr[1] * to_tile];
         let projector = LineProjector::new(ctx, bucket, translation);
         let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
-        let update_text_fit_icon = !is_text
-            && has_variable
-            && lay_now("icon-text-fit").as_str().is_some_and(|s| s != "none")
-            && !bucket.text.is_empty();
         let text_size = &bucket.text_size;
-        let has_icon_text_fit = lay_now("icon-text-fit").as_str().is_some_and(|s| s != "none");
         // Symbol index → (instance, whether this symbol is the one drawn for it).
         let mut owner: Vec<Option<(usize, bool)>> = vec![None; symbols.len()];
         for (ii, inst) in bucket.instances.iter().enumerate() {
@@ -228,8 +228,6 @@ fn draw_pass(
                     None => continue,
                 }
             } else {
-                let base = projector.project(sym.anchor);
-                let angle = if rotate_with_map { map_angle } else { 0.0 };
                 let shift_source = if is_text {
                     has_variable.then_some(placement.variable.as_ref())
                 } else if update_text_fit_icon {
@@ -258,14 +256,14 @@ fn draw_pass(
                             (-(h - 0.5) * v.width / v.text_box_scale + v.text_offset[0]) * render_size,
                             (-(vv - 0.5) * v.height / v.text_box_scale + v.text_offset[1]) * render_size,
                         ];
-                        let shift = if rotate_with_map { rotate(shift, angle) } else { shift };
+                        let shift = if res.text_rotation_alignment == "map" { rotate(shift, map_angle) } else { shift };
                         let base = projector.project([int16(sym.anchor[0]), int16(sym.anchor[1])]);
                         (
                             [base[0] + shift[0], base[1] + shift[1]],
                             vertical_angle(placement.orientation == Some(WritingMode::Vertical)),
                         )
                     }
-                    None => (base, vertical_angle(sym.writing_mode == WritingMode::Vertical)),
+                    None => (projector.project(sym.anchor), vertical_angle(sym.writing_mode == WritingMode::Vertical)),
                 };
                 vec![(point, glyph_angle); sym.quads.len()]
             };

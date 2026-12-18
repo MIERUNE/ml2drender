@@ -3026,6 +3026,56 @@ mod tests {
         assert_eq!(count(&r), 0);
     }
 
+    fn point_symbol_pixels(layout: serde_json::Value, paint: serde_json::Value) -> Vec<u8> {
+        let style = serde_json::json!({"version":8,"sprite":"/sheet","glyphs":"/glyphs/{fontstack}/{range}",
+            "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[{"id":"i","type":"symbol","source":"s","layout":layout,"paint":paint}]});
+        let view = View { zoom: 0.75, bearing: 90., width: 128, height: 128, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.provide("/sheet.json", Some(br#"{"bar":{"x":0,"y":0,"width":16,"height":8,"pixelRatio":1}}"#));
+        r.provide("/sheet.png", Some(&encode_png(&[255; 512], 16, 8).unwrap()));
+        // A blank 4x4 glyph with a 24-unit advance. Only the fitted icon contributes pixels.
+        if r.needs().iter().any(|n| n.url == "/glyphs/Test/0-255") {
+            let mut glyph = vec![10, 116, 26, 114, 8, 65, 18, 100];
+            glyph.extend([0; 100]);
+            glyph.extend([24, 4, 32, 4, 40, 0, 48, 8, 56, 24]);
+            r.provide("/glyphs/Test/0-255", Some(&glyph));
+        }
+        let pixels = r.render().unwrap();
+        assert!(pixels.iter().any(|&v| v != 0));
+        pixels
+    }
+
+    #[test]
+    fn fitted_icon_follows_variable_text_anchor() {
+        use serde_json::json;
+        let render = |rotation, translation, icon_translation| {
+            point_symbol_pixels(
+                json!({"icon-image":"bar","icon-text-fit":"both","icon-rotation-alignment":"viewport",
+                "text-field":"A","text-font":["Test"],"text-variable-anchor":["left"],"text-rotation-alignment":rotation}),
+                json!({"text-translate":[translation,0],"text-translate-anchor":"viewport","icon-translate":[icon_translation,0]}),
+            )
+        };
+        let reference = render("map", 12, 0);
+        assert!(reference != render("viewport", 12, 0));
+        let untranslated = render("map", 0, 0);
+        for (before, after) in untranslated.as_chunks::<512>().0.iter().zip(reference.as_chunks::<512>().0) {
+            assert_eq!(&before[..116 * 4], &after[12 * 4..]);
+        }
+        assert!(reference == render("map", 12, 24));
+    }
+
+    #[test]
+    fn icon_rotation_uses_fractional_display_zoom() {
+        use serde_json::json;
+        let render =
+            |alignment| point_symbol_pixels(json!({"icon-image":"bar","icon-rotation-alignment":alignment}), json!({}));
+        let expected = render(json!("map"));
+        assert!(expected != render(json!("viewport")));
+        // Only a fractional camera zoom can select the map-aligned interval.
+        assert!(expected == render(json!(["step", ["zoom"], "viewport", 0.5, "map", 1, "viewport"])));
+    }
+
     #[test]
     fn upright_line_icons_remain_visible_on_steep_lines() {
         for coords in [[[0, -60], [1, 60]], [[1, 60], [0, -60]]] {
