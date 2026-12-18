@@ -22,7 +22,7 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSyn
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {change, legend, median, pairedChanges} from './bench-report.ts';
+import {change, legend, median, pairedChanges, workload} from './bench-report.ts';
 import {rgbaDiff} from './rgba-diff.ts';
 
 const root = resolve(import.meta.dirname, '..');
@@ -178,10 +178,9 @@ const pyramid = (maxZoom: number) => {
   const tiles = Array.from({length: maxZoom - 13}, (_, i) => Array.from({length: 4 ** (i + 1)}, (_, j) => grid(14 + i)(j))).flat();
   return {series: (i: number) => tiles[i % tiles.length], tiles: tiles.length};
 };
-// `light` cases are small or exercise one part of the renderer: reported in a separate table.
 // With `then`, prime one renderer with `view` before timing. With `series`, include setup once and
 // render `tiles` XYZ tiles (--tiles N overrides it).
-type Case = {name: string; style: string; crs?: object; light?: boolean} & (
+type Case = {name: string; style: string; crs?: object} & (
   {view: View; then?: View[]; series?: never; tiles?: never} | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never}
 );
 const countOf = (c: Case) => tileCount || c.tiles || 0;
@@ -202,31 +201,31 @@ const cases: Case[] = tileCount ? [
   ...['fill', 'line'].flatMap((style) => {
     const view = {center: berlin, zoom: 15, width: 1024, height: 1024};
     return [
-      {name: `bright ${style} only z14`, style, view: {...view, zoom: 14}, light: true},
-      {name: `bright ${style} only z15 (reuse)`, style, view, then: [view, view, view, view], light: true},
+      {name: `bright ${style} only z14`, style, view: {...view, zoom: 14}},
+      {name: `bright ${style} only z15 (reuse)`, style, view, then: [view, view, view, view]},
     ];
   }),
-  {name: 'MVT road lengths, 12 layers', style: 'lengths', view: {center: berlin, zoom: 14, width: 512, height: 512}, light: true},
+  {name: 'MVT road lengths, 12 layers', style: 'lengths', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   {name: 'hillshade + color-relief', style: 'dem', view: {center: terrain, zoom: 13, width: 512, height: 512, pixelRatio: 2}},
   {name: 'hillshade + color-relief, margin 64', style: 'dem', view: {center: terrain, zoom: 13, width: 512, height: 512, pixelRatio: 2, margin: 64}},
   // Margins: one tile, whose margin reads its neighbors only for labels.
-  {name: 'bright tile 15/17605/10749, margin 64', style: 'bright', view: {center: middle, zoom: 15, width: 512, height: 512, margin: 64}, light: true},
-  {name: 'bright tile 15/17605/10749 bearing 17°, margin 64', style: 'bright', view: {center: middle, zoom: 15, bearing: 17, width: 512, height: 512, margin: 64}, light: true},
+  {name: 'bright tile 15/17605/10749, margin 64', style: 'bright', view: {center: middle, zoom: 15, width: 512, height: 512, margin: 64}},
+  {name: 'bright tile 15/17605/10749 bearing 17°, margin 64', style: 'bright', view: {center: middle, zoom: 15, bearing: 17, width: 512, height: 512, margin: 64}},
   {name: 'bright LAEA Europe z15', style: 'bright', crs: laea, view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
   // Inside the middle tile (611 m of its 745 m) and reaching its neighbors with the margin.
-  {name: 'bright LAEA Europe z15, margin 64', style: 'bright', crs: laea, view: {center: middle, zoom: 15, width: 256, height: 256, pixelRatio: 2, margin: 64}, light: true},
+  {name: 'bright LAEA Europe z15, margin 64', style: 'bright', crs: laea, view: {center: middle, zoom: 15, width: 256, height: 256, pixelRatio: 2, margin: 64}},
   // One raster tile; its margin reaches the other three.
-  {name: 'raster tile 12/758/1608, margin 64', style: 'satellite', view: {center: tile(12, 758.5, 1608.5), zoom: 11, width: 256, height: 256, pixelRatio: 2, margin: 64}, light: true},
+  {name: 'raster tile 12/758/1608, margin 64', style: 'satellite', view: {center: tile(12, 758.5, 1608.5), zoom: 11, width: 256, height: 256, pixelRatio: 2, margin: 64}},
   // The same in NAD83 Conus Albers: 128 px (3.7 km) inside the tile (7.9 km), and 3.7 km more each side.
-  {name: 'raster Conus Albers, margin 128', style: 'satellite', crs: crs('EPSG:5070'), view: {center: tile(12, 758.5, 1608.5), zoom: 11.4, width: 128, height: 128, pixelRatio: 2, margin: 128}, light: true},
+  {name: 'raster Conus Albers, margin 128', style: 'satellite', crs: crs('EPSG:5070'), view: {center: tile(12, 758.5, 1608.5), zoom: 11.4, width: 128, height: 128, pixelRatio: 2, margin: 128}},
   {name: 'raster', style: 'satellite', view: {center: terrain, zoom: 13.5, bearing: 17, width: 512, height: 512, pixelRatio: 2}},
-  {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}, light: true},
+  {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}},
   {name: 'GeoJSON 10k labels', style: 'labels', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   {name: 'GeoJSON 1024 icons', style: 'icons', view: iconView},
   // Measure redraws separately from the first render, which loads the sprite and source.
   {name: 'GeoJSON 1024 icons (reuse)', style: 'icons', view: iconView, then: Array<View>(8).fill(iconView)},
   {name: 'bright z14, neighboring data tiles', style: 'bright', view: neighbors[0], then: neighbors.slice(1)},
-  {name: 'GeoJSON lines, 8 layers, neighboring data tiles', style: 'lines', view: neighbors[0], then: neighbors.slice(1), light: true},
+  {name: 'GeoJSON lines, 8 layers, neighboring data tiles', style: 'lines', view: neighbors[0], then: neighbors.slice(1)},
   {name: 'GeoJSON lines, 32 layers, neighboring data tiles', style: 'lines32', view: neighbors[0], then: neighbors.slice(1)},
   // One z14 data tile: the whole of it, then its four z15 quadrants.
   ...[{name: 'bright z15, 4 tiles of one data tile (reuse)', style: 'bright', view: {center: shift(berlin, 15, -512, -512), zoom: 15, width: 1024, height: 1024}},
@@ -314,11 +313,11 @@ const head = `| Case | ${loaded.map((v) => `${v.name} (ms)`).join(' | ')} | ${ag
 const separator = `|---|${loaded.map(() => '---:|').join('')}${against.map(() => '---:|').join('')}---:|---|`;
 // Empty cells after the per-variant columns.
 const tail = ' |'.repeat(against.length + 3);
-const tables = {realistic: [head, separator], lightweight: [head, separator], overall: [`| | ${loaded.map((v) => v.name).join(' | ')} |`, `|---|${loaded.map(() => '---:|').join('')}`]};
+const tables = {realistic: [head, separator], micro: [head, separator], overall: [`| | ${loaded.map((v) => v.name).join(' | ')} |`, `|---|${loaded.map(() => '---:|').join('')}`]};
 const memory = loaded.map(() => 0);
 let regressions = 0;
 for (const c of selected) {
-  const rows = c.light ? tables.lightweight : tables.realistic;
+  const rows = tables[workload(c.style)];
   if (c.crs && loaded.some((v) => typeof v.api.MapRenderer.prototype.projected !== 'function')) {
     rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | Skipped (projected views unavailable)${' |'.repeat(against.length + 2)}`);
     continue;
@@ -440,11 +439,16 @@ if (loaded.some((v) => v.wasm)) {
   tables.overall.push(`| Peak WASM memory ${cell(memory, mib)}`);
 }
 
+const sections: [string, string, string[]][] = [
+  ['Real-world workloads', 'Full map styles, satellite imagery and terrain rendered from tile data.', tables.realistic],
+  ['Microbenchmarks', 'Isolated layers and synthetic workloads for diagnosing individual rendering costs.', tables.micro],
+  ['Overall', '', tables.overall],
+];
 const runtime = loaded.every((v) => v.wasm) ? ' (Wasm)' : '';
 console.log(`## Benchmark${runtime}: ${loaded[last].name} vs ${against.map((i) => loaded[i].name).join(', ')}${threadCpu ? ' (main thread CPU time)' : ''}
 
-${[['Realistic', tables.realistic], ['Lightweight', tables.lightweight], ['Overall', tables.overall]]
-  .filter(([, rows]) => rows.length > 2).map(([title, rows]) => `### ${title}\n\n${(rows as string[]).join('\n')}`).join('\n\n')}
+${sections.filter(([, , rows]) => rows.length > 2)
+  .map(([title, description, rows]) => [`### ${title}`, description, rows.join('\n')].filter(Boolean).join('\n\n')).join('\n\n')}
 
 Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources and reuses the WASM instance (ttlMs = 0). " : ""}${tileCount
   ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. Time per tile includes initialization and the first render.`

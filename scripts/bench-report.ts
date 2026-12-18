@@ -1,3 +1,28 @@
+// Classify the workload by what the style exercises, regardless of runtime or viewport size.
+export function workload(style: string): 'realistic' | 'micro' {
+  switch (style) {
+    case 'bright':
+    case 'basic':
+    case 'dem':
+    case 'satellite':
+    case 'americana':
+    case 'omt-liberty':
+    case 'omt-bright':
+    case 'omt-positron':
+      return 'realistic';
+    case 'fill':
+    case 'line':
+    case 'lengths':
+    case 'lines':
+    case 'lines32':
+    case 'labels':
+    case 'icons':
+      return 'micro';
+    default:
+      throw new Error(`Unclassified benchmark style: ${style}`);
+  }
+}
+
 export const median = (xs: number[]) => {
   const s = [...xs].sort((a, b) => a - b);
   return s.length % 2 ? s[s.length >> 1] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {change, median, pairedChanges} from './bench-report.ts';
+import {change, median, pairedChanges, workload} from './bench-report.ts';
 
 test('markers follow the displayed percentage in both directions', () => {
   const mark = (ratio: number) => change(ratio, Array(15).fill(ratio));
@@ -29,4 +29,14 @@ test('pairing limits the effect of a speed shift during a run', () => {
   assert.equal(median(pairs), 0);
   assert.equal(change(median(pairs), pairs), '+0.0% ⚪');
   assert.equal(change(0.02, [0.02, 0.02, 0.02, 0.001, 0.001]), '+2.0% ≈');
+});
+
+test('group styles by workload even when the synthetic case is expensive', () => {
+  for (const style of ['bright', 'basic', 'satellite', 'dem', 'americana', 'omt-liberty', 'omt-bright', 'omt-positron']) {
+    assert.equal(workload(style), 'realistic');
+  }
+  for (const style of ['fill', 'line', 'lengths', 'lines', 'lines32', 'labels', 'icons']) {
+    assert.equal(workload(style), 'micro');
+  }
+  assert.throws(() => workload('new-style'), /Unclassified/);
 });
