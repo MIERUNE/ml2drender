@@ -1600,8 +1600,8 @@ impl Renderer {
                         Data::GeoJson(g) => g.maxzoom(),
                         _ => 22,
                     };
-                    let has_gradient = raw["paint"].get("line-gradient").is_some();
-                    let has_pattern = raw["paint"].get("line-pattern").is_some();
+                    let has_gradient = raw["paint"].get("line-gradient").is_some_and(|v| !v.is_null());
+                    let has_pattern = raw["paint"].get("line-pattern").is_some_and(|v| !v.is_null());
                     render::draw_line(
                         dest,
                         layer,
@@ -2343,6 +2343,37 @@ mod tests {
                 center_row.as_chunks::<4>().0.iter().any(|p| p != &center_row[..4]),
                 "A curved DEM must have varying shading"
             );
+        }
+    }
+
+    #[test]
+    fn explicit_null_paint_values_are_unset() {
+        let render = |layer: J| {
+            let style = serde_json::json!({"version":8,
+                "sources":{"g":{"type":"geojson","data":{"type":"FeatureCollection","features":[
+                    {"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[-90,-60],[90,-60],[90,60],[-90,60],[-90,-60]]]}},
+                    {"type":"Feature","properties":{},"geometry":{"type":"LineString","coordinates":[[-120,0],[120,0]]}}
+                ]}}},
+                "layers":[layer]});
+            Renderer::new(&style.to_string(), View::tile(0, 0, 0, 64)).unwrap().render().unwrap()
+        };
+        let cases = [
+            ("background", "background-color", vec!["background-pattern"]),
+            ("fill", "fill-color", vec!["fill-pattern", "fill-outline-color"]),
+            ("line", "line-color", vec!["line-pattern", "line-gradient"]),
+        ];
+        for (ty, color, nulls) in cases {
+            let mut layer = serde_json::json!({"id":"a","type":ty,"paint":{color:"#ff0000"}});
+            if ty != "background" {
+                layer["source"] = "g".into();
+                layer["paint"]["line-width"] = 8.into();
+            }
+            let plain = render(layer.clone());
+            assert!(plain.chunks(4).any(|px| px == [255, 0, 0, 255]), "{ty}");
+            for key in nulls {
+                layer["paint"][key] = J::Null;
+                assert!(render(layer.clone()) == plain, "{ty} {key}");
+            }
         }
     }
 

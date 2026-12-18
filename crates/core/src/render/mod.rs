@@ -758,7 +758,7 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, raw: &serd
     let t = ctx.transform;
     // A set pattern is cross-faded (evaluated at the integer zoom); with no resolvable image
     // MapLibre skips the layer.
-    let image = if raw["paint"].get("background-pattern").is_some() {
+    let image = if raw["paint"].get("background-pattern").is_some_and(|v| !v.is_null()) {
         let v = layer.paint("background-pattern").evaluate(&ex::EvalContext::at_zoom(t.zoom.floor()));
         match pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) {
             Some(img) => Some(img),
@@ -899,8 +899,8 @@ pub fn draw_fill(
     raw: &serde_json::Value,
     pass: Pass,
 ) -> bool {
-    let has_outline_color = raw["paint"].get("fill-outline-color").is_some();
-    let has_pattern = raw["paint"].get("fill-pattern").is_some();
+    let has_outline_color = raw["paint"].get("fill-outline-color").is_some_and(|v| !v.is_null());
+    let has_pattern = raw["paint"].get("fill-pattern").is_some_and(|v| !v.is_null());
     let constant_opaque = !has_pattern
         && layer.paint("fill-color").is_constant()
         && layer.paint("fill-opacity").is_constant()
