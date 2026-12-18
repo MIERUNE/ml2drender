@@ -1,18 +1,16 @@
 /// <reference lib="webworker" />
 import { type Crs, type ProjectedRenderer, type InitOptions, MapRenderer, type SourceTile, type Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
-import { assetMatcher, fetchBytes, requestAsset } from './shared-assets.ts';
 
 export type WorkerModule = { kind: 'module'; wasm: WebAssembly.Module };
 
 export type WorkerRequest =
-  | { kind: 'init'; generation: number; style: StyleSpecification; shareAssets: boolean; cache: NonNullable<InitOptions['cache']> }
+  | { kind: 'init'; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']> }
   /** A tile of the Web Mercator grid, or with `crs` of that CRS's grid. */
   | { kind: 'render'; generation: number; id: number; tile: Tile; crs?: Crs }
   | { kind: 'source'; generation: number; id: number; tile: SourceTile; crs: Crs };
 
 export type WorkerResponse =
-  | { kind: 'asset'; generation: number; url: string; reply: MessagePort }
   | { kind: 'ready'; generation: number }
   | { kind: 'image'; generation: number; id: number; bitmap: ImageBitmap; renderMs: number }
   | { kind: 'source'; generation: number; id: number; data: ArrayBuffer; renderMs: number }
@@ -40,15 +38,7 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     generation = request.generation;
     renderer = undefined;
     projected = undefined;
-    const shared = request.shareAssets && assetMatcher(request.style);
-    const loadResource = shared ? async (url: string) => {
-      if (!shared(url)) return fetchBytes(url);
-      const absolute = new URL(url, worker.location.href).href;
-      return requestAsset(reply => worker.postMessage({
-        kind: 'asset', generation: request.generation, url: absolute, reply,
-      } satisfies WorkerResponse, [reply]));
-    } : undefined;
-    void MapRenderer.init(request.style, { wasm, cache: request.cache, loadResource })
+    void MapRenderer.init(request.style, { wasm, cache: request.cache })
       .then((loaded) => {
         if (request.generation !== generation) return;
         renderer = loaded;
