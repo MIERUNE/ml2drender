@@ -38,7 +38,35 @@ fn zigzag(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
-fn parse_glyph(data: &[u8]) -> Option<(u32, Glyph)> {
+// Common encoding in the font fixtures: ordered fields and five one-byte metrics.
+// Check the entire suffix before trusting the ID: protobuf permits later overrides.
+#[inline]
+fn ordered_fields(data: &[u8]) -> Option<(u32, &[u8], Metrics)> {
+    let mut r = Reader { buf: data.strip_prefix(&[8])?, pos: 0 };
+    let id = r.varint()? as u32;
+    if r.buf.get(r.pos) != Some(&18) {
+        return None;
+    }
+    r.pos += 1;
+    let bitmap = r.bytes()?;
+    let &[24, width, 32, height, 40, left, 48, top, 56, advance] = &r.buf[r.pos..] else { return None };
+    if width | height | left | top | advance >= 128 {
+        return None;
+    }
+    Some((
+        id,
+        bitmap,
+        Metrics {
+            width: width as f64,
+            height: height as f64,
+            left: zigzag(left as u64) as f64,
+            top: zigzag(top as u64) as f64,
+            advance: advance as f64,
+        },
+    ))
+}
+
+fn fields(data: &[u8]) -> Option<(u32, &[u8], Metrics)> {
     let mut r = Reader { buf: data, pos: 0 };
     let (mut id, mut bytes, mut m) = (0u32, &[][..], Metrics::default());
     while let Some((field, wire)) = r.field() {
@@ -53,6 +81,10 @@ fn parse_glyph(data: &[u8]) -> Option<(u32, Glyph)> {
             (_, w) => r.skip(w)?,
         }
     }
+    Some((id, bytes, m))
+}
+
+fn make_glyph(bytes: &[u8], m: Metrics) -> Option<Glyph> {
     let (bw, bh) =
         ((m.width as usize).checked_add(2 * BORDER as usize)?, (m.height as usize).checked_add(2 * BORDER as usize)?);
     // Even an empty glyph (a space) gets a zero-filled bitmap and so an atlas rect and a quad.
@@ -62,21 +94,7 @@ fn parse_glyph(data: &[u8]) -> Option<(u32, Glyph)> {
     for (src, row) in bytes.chunks(bw).zip(bitmap.chunks_exact_mut(stride).skip(2).take(bh)) {
         row[2..2 + src.len()].copy_from_slice(src);
     }
-    Some((id, Glyph { bitmap, bw, bh, metrics: m }))
-}
-
-/// The code point (`id`) of a glyph message.
-fn glyph_id(data: &[u8]) -> Option<u32> {
-    let mut r = Reader { buf: data, pos: 0 };
-    let mut id = 0;
-    while let Some((field, wire)) = r.field() {
-        if (field, wire) == (1, 0) {
-            id = r.varint()? as u32;
-        } else {
-            r.skip(wire)?;
-        }
-    }
-    Some(id)
+    Some(Glyph { bitmap, bw, bh, metrics: m })
 }
 
 /// `parseGlyphPbf`: glyphs → stacks (field 1) → glyph (field 3), for the code points in `wanted`.
@@ -91,8 +109,9 @@ pub fn parse(data: &[u8], wanted: &BTreeSet<u32>) -> HashMap<u32, Rc<Glyph>> {
         while let Some((field, wire)) = s.field() {
             if (field, wire) == (3, 2) {
                 let Some(bytes) = s.bytes() else { break };
-                if glyph_id(bytes).is_some_and(|id| wanted.contains(&id))
-                    && let Some((id, g)) = parse_glyph(bytes)
+                if let Some((id, bitmap, metrics)) = ordered_fields(bytes).or_else(|| fields(bytes))
+                    && wanted.contains(&id)
+                    && let Some(g) = make_glyph(bitmap, metrics)
                 {
                     out.insert(id, Rc::new(g));
                 }
@@ -282,9 +301,50 @@ mod tests {
     }
 
     #[test]
+    fn ordered_glyph_matches_generic_fields() {
+        // Multibyte ID and bitmap length, negative left bearing, positive top.
+        let mut data = vec![8, 128, 156, 1, 18, 128, 1];
+        data.extend(0..128);
+        data.extend([24, 10, 32, 2, 40, 3, 48, 8, 56, 12]);
+        let (id, bitmap, m) = ordered_fields(&data).unwrap();
+        let (expected, pixels, metrics) = fields(&data).unwrap();
+        assert_eq!((id, bitmap), (expected, pixels));
+        let values = |m: Metrics| [m.width, m.height, m.left, m.top, m.advance];
+        assert_eq!(values(m), values(metrics));
+        assert_eq!(values(m), [10., 2., -2., 4., 12.]);
+        for end in 0..data.len() {
+            assert!(ordered_fields(&data[..end]).is_none());
+        }
+    }
+
+    #[test]
+    fn fallback_respects_field_order_overrides_and_multibyte_metrics() {
+        for data in [
+            &[8, 1, 18, 1, 42, 24, 1, 32, 1, 40, 0, 48, 0, 56, 7, 8, 2][..],
+            &[18, 1, 42, 56, 7, 8, 2],
+            &[8, 2, 18, 1, 42, 24, 1, 32, 1, 40, 128, 1, 48, 0, 56, 7],
+            &[8, 2, 18, 1, 42, 24, 1, 32, 1, 40, 0, 48, 0, 56, 128],
+        ] {
+            assert!(ordered_fields(data).is_none());
+            let mut pbf = vec![10, data.len() as u8 + 2, 26, data.len() as u8];
+            pbf.extend_from_slice(data);
+            assert!(parse(&pbf, &BTreeSet::from([1])).is_empty());
+            let glyphs = parse(&pbf, &BTreeSet::from([2]));
+            if data.last() == Some(&128) {
+                assert!(glyphs.is_empty());
+            } else {
+                let glyph = &glyphs[&2];
+                assert_eq!(glyph.metrics.advance, 7.);
+                assert_eq!(glyph.bitmap[2 * (glyph.bw + 4) + 2], 42);
+            }
+        }
+    }
+
+    #[test]
     fn glyph_padding_keeps_source_rows_and_zero_fills_missing_texels() {
         // A one-pixel glyph with a three-pixel SDF border and a partial second row.
-        let (_, glyph) = parse_glyph(&[24, 1, 32, 1, 18, 8, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let (_, bytes, metrics) = fields(&[24, 1, 32, 1, 18, 8, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let glyph = make_glyph(bytes, metrics).unwrap();
         assert_eq!((glyph.bw, glyph.bh), (7, 7));
         let mut expected = vec![0; 11 * 11];
         expected[24..31].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
