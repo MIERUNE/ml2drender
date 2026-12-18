@@ -3,7 +3,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import projectionHandlerUrl from './gl-projection-handler.ts?worker&url';
 import projjsonPresets from './projjson-presets.json';
-import { clipToCrs, type Crs, registerProjJson, zoomOffset } from './projections';
+import type { Crs } from './projections';
 import { type Crs as RendererCrs, projectedStyle } from '@ml2drender/wasm';
 import { stylePresets } from './styles';
 import { tileMargin } from './tile-options.ts';
@@ -77,13 +77,15 @@ let appliedStyle: string | undefined;
 /** The applied style on the main thread, for the style GL JS draws from reprojected sources (`toStyle`). */
 let styleSnapshot: StyleSpecification | undefined;
 let margin = 0;
-let appliedProjJson: string | undefined;
+// The map starts in built-in Web Mercator, which needs no custom CRS handler.
+let appliedProjJson = '';
+let projectionTools: typeof import('./projections') | undefined;
 let appliedGeojson: string | undefined;
 const emptyCollection: GeoJSONSourceSpecification['data'] = { type: 'FeatureCollection', features: [] };
 /** The overlay GL JS draws itself. */
 let checkData: GeoJSONSourceSpecification["data"] = emptyCollection;
 /** `checkData` cut to where the applied projection places it. */
-const overlay = () => projection ? clipToCrs(checkData, projection) : checkData;
+const overlay = () => projection && projectionTools ? projectionTools.clipToCrs(checkData, projection) : checkData;
 /** The applied projection; undefined renders Web Mercator without reprojection. */
 let projection: Crs | undefined;
 
@@ -157,9 +159,6 @@ addProtocol('ml2drender-source', async (request, controller) => {
 });
 
 setWorkerUrl(workerUrl);
-// GL JS imports URLs ending in `.mjs` as modules as they are (others it re-imports from a blob,
-// which breaks the module's own imports); the fragment never reaches the server.
-await importScriptInWorkers(`${projectionHandlerUrl}#.mjs`);
 const emptyStyle = (): StyleSpecification => ({ version: 8, sources: {}, layers: [] });
 // The URL hash (`#zoom/lat/lng`) keeps the location across reloads and links. A CRS's zoom can be
 // below the Mercator one's at the same scale.
@@ -275,6 +274,16 @@ async function applyStyle(): Promise<boolean> {
 async function applyProjection() {
   const text = projInput.value.trim();
   if (text === appliedProjJson) return;
+  // Applies run serially. Cache only after both the page and GL workers are ready.
+  if (!projectionTools) {
+    const [tools] = await Promise.all([
+      import('./projections'),
+      // The .mjs fragment makes GL JS import the worker script as an ES module.
+      importScriptInWorkers(`${projectionHandlerUrl}#.mjs`),
+    ]);
+    projectionTools = tools;
+  }
+  const { registerProjJson, zoomOffset } = projectionTools;
   const next = text ? registerProjJson(text) : undefined;
   let center = map.getCenter();
   const zoom = map.getZoom() - (projection ? zoomOffset(projection, center) : 0);
