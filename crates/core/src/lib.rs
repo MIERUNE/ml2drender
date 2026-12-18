@@ -478,6 +478,8 @@ impl CompiledStyle {
             let inline = src.as_object_mut().and_then(|o| o.shift_remove("data")).unwrap_or(J::Null);
             let ty = src["type"].as_str().unwrap_or("").to_string();
             let data = match ty.as_str() {
+                // Like MapLibre, a TileJSON `url` is fetched even when the style also lists
+                // `tiles`; the style's fields then override the document's.
                 "vector" | "raster" | "raster-dem" => match src["url"].as_str() {
                     Some(url) if !url.is_empty() => Data::Pending(url.to_string()),
                     _ => Data::Tiled(tilejson_from(&src, &J::Null)),
@@ -493,11 +495,10 @@ impl CompiledStyle {
                             src["coordinates"][i][1].as_f64().unwrap_or(0.0),
                         ]
                     };
-                    Data::Image {
-                        url: src["url"].as_str().unwrap_or("").to_string(),
-                        coordinates: [c(0), c(1), c(2), c(3)],
-                        texture: None,
-                    }
+                    // An image source without a `url` starts empty: there is nothing to fetch.
+                    let url = src["url"].as_str().unwrap_or("").to_string();
+                    let texture = url.is_empty().then_some(None);
+                    Data::Image { url, coordinates: [c(0), c(1), c(2), c(3)], texture }
                 }
                 _ => Data::Failed,
             };
@@ -2361,6 +2362,28 @@ mod tests {
         source["cluster"] = J::Bool(false);
         let unclustered = geojson_index(&data, &source).tile(0, 0, 0);
         assert_eq!(unclustered.features.len(), 2);
+    }
+
+    #[test]
+    fn a_tilejson_url_is_fetched_beside_inline_tiles() {
+        let style = r#"{"version":8,"sources":{"a":{"type":"raster","url":"tj.json","tiles":["inline/{z}/{x}/{y}"]}},"layers":[{"id":"a","type":"raster","source":"a"}]}"#;
+        let mut r = Renderer::new(style, View::tile(2, 1, 1, 512)).unwrap();
+        let urls = |r: &Renderer| r.needs().into_iter().map(|n| n.url).collect::<Vec<_>>();
+        assert_eq!(urls(&r), ["tj.json"]);
+        // The document supplies `maxzoom`; the style's `tiles` win over the document's.
+        r.provide("tj.json", Some(br#"{"tiles":["doc/{z}/{x}/{y}"],"maxzoom":0}"#));
+        assert_eq!(urls(&r), ["inline/0/0/0"]);
+        // An empty `url` is no document to fetch.
+        let style = style.replace("tj.json", "");
+        assert_eq!(urls(&Renderer::new(&style, View::tile(2, 1, 1, 512)).unwrap()), ["inline/2/1/1"]);
+    }
+
+    #[test]
+    fn an_image_source_without_a_url_requests_nothing() {
+        let style = r#"{"version":8,"sources":{"a":{"type":"image","coordinates":[[-10,10],[10,10],[10,-10],[-10,-10]]}},"layers":[{"id":"a","type":"raster","source":"a"}]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 64)).unwrap();
+        assert!(r.needs().is_empty());
+        r.render().unwrap();
     }
 
     #[test]
