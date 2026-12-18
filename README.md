@@ -298,6 +298,22 @@ Design constraints and conventions are described in [AGENTS.md](https://github.c
 
 ml2drender was written largely with AI coding agents, using the MapLibre GL JS implementation as the reference.
 
+### Measuring frame tile reuse
+
+Use a release build. The first command isolates tile lookups. The next two run the same test executable against an offline snapshot in the format used by `scripts/bench.ts --omt`. Set `ML2D_OMT` to the directory containing `styles/americana.json` and `cache/`. The final command compares two WASM builds and needs the full snapshot, including the Liberty, Bright and Positron styles and the Tokyo and Berlin resources.
+
+```sh
+cargo test --release -p ml2drender frame_tile_lookup_cost -- --ignored --nocapture
+export ML2D_OMT=/path/to/snapshot
+ML2D_AA=1 cargo test --release -p ml2drender frame_tile_pairs -- --ignored --nocapture
+cargo test --release -p ml2drender frame_tile_pairs -- --ignored --nocapture
+pnpm bench base=../base head=. --omt "$ML2D_OMT" --tiles 1 --filter americana --paired --thread-cpu --pixels
+```
+
+The native pairs use Tokyo z14 tiles x=14549–14556 and y=6449–6456. Each row is revisited before advancing. The two arms have independent renderers and alternate order per view and round. A/A enables sharing in both arms to estimate noise. A/B resolves tiles on every lookup in A and shares them by source in B. Compare the median paired changes against A/A variation. The WASM command covers a different, cold-start workload.
+
+The diagnostic round reports frame cache hits and how many labels were prepared while a matching symbol bucket existed. The latter counts opportunities only. Nine timed rounds check every RGBA buffer and report `needs()` and `render()` separately in milliseconds per 64 views, excluding file reads and `provide()`. The native clock measures thread CPU time on macOS and Linux and elapsed time elsewhere.
+
 ## License
 
 [BSD-3-Clause](https://github.com/Kanahiro/ml2drender/blob/main/LICENSE). Much of the code is ported from MapLibre GL JS and the MapLibre Style Spec (BSD-3-Clause), and from @maplibre/geojson-vt, supercluster, kdbush, polylabel and vt-pbf (MIT / ISC). Their copyright notices and licenses are reproduced in [LICENSE](https://github.com/Kanahiro/ml2drender/blob/main/LICENSE). The test data fetched by `pnpm fixtures` is under its own licenses.

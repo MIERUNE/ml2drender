@@ -7,6 +7,8 @@ use expression::analysis::PropertyKeys;
 use expression::style::LayerType;
 /// MapLibre style expressions, compilation and evaluation.
 pub use ml2drender_style as expression;
+#[cfg(test)]
+mod frame_bench;
 pub(crate) mod geojson;
 mod hash;
 mod image;
@@ -255,6 +257,8 @@ pub fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<
 }
 
 pub struct Renderer {
+    #[cfg(test)]
+    probe: frame_bench::Probe,
     style: Rc<style::Style>,
     transform: Transform,
     sources: HashMap<String, Source>,
@@ -531,7 +535,7 @@ type TileLayers = (RenderTile, Option<Rc<Vec<mvt::Layer>>>, Rc<render::TileBucke
 // Source coverage and fallback parents stay fixed during one render or glyph query.
 // Keep the bucket handles shared so layers still see insertions and evictions in draw order.
 #[derive(Default)]
-struct FrameTiles<'a>(HashMap<&'a str, ResolvedTiles>);
+struct FrameTiles<'a>(HashMap<&'a str, ResolvedTiles>, #[cfg(test)] Option<ResolvedTiles>);
 
 struct ResolvedTiles {
     layers: Vec<TileLayers>,
@@ -540,11 +544,21 @@ struct ResolvedTiles {
 
 impl<'a> FrameTiles<'a> {
     fn get(&mut self, renderer: &Renderer, name: &'a str, src: &Source) -> &ResolvedTiles {
-        self.0.entry(name).or_insert_with(|| {
+        let resolve = || {
             let layers = renderer.tile_layers(src);
             let tiles = layers.iter().map(|r| r.0).collect();
             ResolvedTiles { layers, tiles }
-        })
+        };
+        #[cfg(test)]
+        {
+            if renderer.probe.count {
+                renderer.probe.request(self.0.contains_key(name));
+            }
+            if renderer.probe.uncached {
+                return self.1.insert(resolve());
+            }
+        }
+        self.0.entry(name).or_insert_with(resolve)
     }
 }
 
@@ -591,6 +605,8 @@ impl Renderer {
             glyphs,
             glyph_urls: Default::default(),
             glyph_plan: Default::default(),
+            #[cfg(test)]
+            probe: Default::default(),
             requested: Default::default(),
             clock: 0,
             view,
@@ -1174,12 +1190,14 @@ impl Renderer {
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
             let raw = self.style.layer_json(layer);
-            for (rt, tl, _) in &frame.get(self, name, src).layers {
+            for (rt, tl, _buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let Some(l) = self.source_layer(src, layer, tl.as_deref()) else { continue };
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
                 if let Some(labels) = symbol::layout::glyph_dependencies(layer, &ctx, &tf, raw, &mut plan.dependencies)
                 {
+                    #[cfg(test)]
+                    self.probe.labels(self, layer, rt, _buckets, labels.len());
                     plan.labels.insert((index, rt), labels);
                 }
             }
