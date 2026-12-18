@@ -959,7 +959,10 @@ fn draw_feature(
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let line4 = (dash.is_none() && pattern.is_none() && gradient.is_none())
         .then(|| super::x4::Line::new(c, outset_f, inset_f, blur2));
-    #[cfg(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(any(
+        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    ))]
     let solid = if dash.is_none() && pattern.is_none() && gradient.is_none() {
         super::kernel::LineParams::new(c, outset_f, inset_f, blur2)
     } else {
@@ -1002,7 +1005,10 @@ fn draw_feature(
             [if v.round { 1.0 } else { 0.0 }, if v.up { 1.0 } else { -1.0 }, x as f32, v.uv_x]
         });
         let tri = [screen[t[0]], screen[t[1]], screen[t[2]]];
-        #[cfg(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(any(
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        ))]
         if let Some(lp) = &solid {
             super::kernel::triangle_line(target, Some(tf.mask), tri, vary.map(|v| [v[0], v[1]]), lp);
             continue;
