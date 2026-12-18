@@ -30,12 +30,12 @@ impl K {
     pub fn new() -> K {
         let f = |x: f32| f32x4_splat(std::hint::black_box(x));
         let channel = std::array::from_fn(|k| {
-            let k = std::hint::black_box(k as u8);
+            let k = k as u8;
             u8x16(k, 255, 255, 255, k + 4, 255, 255, 255, k + 8, 255, 255, 255, k + 12, 255, 255, 255)
         });
         let lanes = u32x4(0, 1, 2, std::hint::black_box(3));
-        let one_i = i32x4_splat(std::hint::black_box(1));
-        K { zero: f(0.0), one: f(1.0), f255: f(255.0), half: f(0.5), lanes, channel, one_i }
+        let one_i = i32x4_splat(1);
+        K { zero: f(0.0), one: f(1.0), f255: f32x4_splat(255.0), half: f32x4_splat(0.5), lanes, channel, one_i }
     }
 }
 
@@ -53,8 +53,14 @@ pub fn triangle<const N: usize>(
     let Some((setup, gx, gy)) = raster::triangle_setup(t.clip, p, v) else { return };
     let (p0x, p0y) = (p[0][0], p[0][1]);
     let k = K::new();
-    let (half64, p0x64) = (f64x2_splat(std::hint::black_box(0.5)), f64x2_splat(p0x));
+    let p0x64 = f64x2_splat(p0x);
     setup.runs(|y, x0, x1| {
+        // Clip a contiguous mask once per scanline. Only masks with holes need per-lane checks.
+        let (x0, x1, mask) = match mask.and_then(|m| m.clip_run(y, x0, x1)) {
+            Some(r) if r.is_empty() => return,
+            Some(r) => (r.start, r.end, None),
+            None => (x0, x1, mask),
+        };
         let dy = y as f64 + 0.5 - p0y;
         let row: [f64; N] = std::array::from_fn(|k| v[0][k] as f64 + gy[k] * dy);
         let mut x = x0;
@@ -71,24 +77,14 @@ pub fn triangle<const N: usize>(
                 keep = v128_and(keep, u32x4_le(occ, u32x4_splat(t.layer as u32)));
             }
             if let Some(m) = mask {
-                keep = v128_and(
-                    keep,
-                    match m.clip_run(y, x, x + 4) {
-                        Some(r) => v128_and(
-                            u32x4_ge(k.lanes, u32x4_splat((r.start - x) as u32)),
-                            u32x4_lt(k.lanes, u32x4_splat((r.end - x) as u32)),
-                        ),
-                        None => {
-                            let lane = |j: usize| if j < n as usize && m.get(x + j, y) { u32::MAX } else { 0 };
-                            u32x4(lane(0), lane(1), lane(2), lane(3))
-                        }
-                    },
-                );
+                let lane = |j: usize| if j < n as usize && m.get(x + j, y) { u32::MAX } else { 0 };
+                keep = v128_and(keep, u32x4(lane(0), lane(1), lane(2), lane(3)));
             }
             if v128_any_true(keep) {
                 // dx = x + 0.5 - p0x for each pixel, then v = (row + gx dx) as f32.
-                let dx_lo = f64x2_sub(f64x2_add(f64x2(x as f64, (x + 1) as f64), half64), p0x64);
-                let dx_hi = f64x2_sub(f64x2_add(f64x2((x + 2) as f64, (x + 3) as f64), half64), p0x64);
+                let left = f64x2_splat(x as f64);
+                let dx_lo = f64x2_sub(f64x2_add(left, f64x2(0.5, 1.5)), p0x64);
+                let dx_hi = f64x2_sub(f64x2_add(left, f64x2(2.5, 3.5)), p0x64);
                 let vary: [v128; N] = std::array::from_fn(|k| {
                     let (r, g) = (f64x2_splat(row[k]), f64x2_splat(gx[k]));
                     let lo = f32x4_demote_f64x2_zero(f64x2_add(r, f64x2_mul(g, dx_lo)));
