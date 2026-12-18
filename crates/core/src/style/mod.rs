@@ -1,20 +1,19 @@
 //! Renderer-side layer metadata and tile filter sharing.
 
 mod filter;
-pub(crate) mod memo;
 use crate::expression as ex;
 use crate::hash::HashMap;
 pub use ex::PropValue;
+pub(crate) use filter::Selection;
 use serde_json::Value as J;
+use std::rc::Rc;
 
 pub struct Layer {
     raw_index: Option<usize>,
     // Compile after filtering finds drawable lines. Layers sharing layout can have different paint.
     pub line_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
-    pub spec: ex::style::Layer,
-    pub filter_memo: Option<std::sync::Arc<memo::Group>>,
+    pub spec: Rc<ex::style::Layer>,
     pub filter_batch: Option<filter::BatchSlot>,
-    pub filter_slot: Option<filter::FilterSlot>,
 }
 
 impl std::ops::Deref for Layer {
@@ -46,14 +45,10 @@ impl Style {
             layers.push(Layer {
                 raw_index: raw_by_id.get(spec.id()).copied(),
                 line_plan: Default::default(),
-                filter_slot: None,
-                filter_memo: None,
                 filter_batch: None,
-                spec,
+                spec: Rc::new(spec),
             });
         }
-        filter::group_equalities(&mut layers);
-        memo::group(&mut layers);
         filter::group_compiled(&mut layers);
         Style { json, layers }
     }
@@ -97,7 +92,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_filters_stay_within_one_source_layer_and_skip_shared_layouts() {
+    fn batch_filters_stay_within_one_source_layer_and_share_identical_layouts() {
         let style = Style::parse(serde_json::json!({"version":8,"layers":[
             {"id":"a","type":"line","source":"s","source-layer":"roads","filter":["has","a"]},
             {"id":"b","type":"line","source":"s","source-layer":"roads","filter":["has","b"]},
@@ -109,14 +104,17 @@ mod tests {
         ]}));
         let [a, b, c, d, e, f, g] = style.layers.as_slice() else { unreachable!() };
         let (a, b) = (a.filter_batch.as_ref().unwrap(), b.filter_batch.as_ref().unwrap());
-        assert!(std::rc::Rc::ptr_eq(&a.filters, &b.filters));
+        assert!(Rc::ptr_eq(&a.group, &b.group));
         assert_ne!(a.slot, b.slot);
-        assert!([c, d, e, f, g].iter().all(|l| l.filter_batch.is_none()));
-        assert!(f.filter_slot.is_some() && g.filter_slot.is_some());
+        assert!(Rc::ptr_eq(&a.group, &f.filter_batch.as_ref().unwrap().group));
+        assert!(Rc::ptr_eq(&a.group, &g.filter_batch.as_ref().unwrap().group));
+        assert!(!Rc::ptr_eq(&a.group, &c.filter_batch.as_ref().unwrap().group));
+        assert!(!Rc::ptr_eq(&a.group, &d.filter_batch.as_ref().unwrap().group));
+        assert_eq!(d.filter_batch.as_ref().unwrap().slot, e.filter_batch.as_ref().unwrap().slot);
     }
 
     #[test]
-    fn filter_masks_split_at_word_boundaries() {
+    fn matching_has_no_word_boundary() {
         let layers: Vec<_> = (0..34)
             .map(|i| {
                 serde_json::json!({
@@ -128,26 +126,28 @@ mod tests {
         let style = Style::parse(serde_json::json!({"layers": layers}));
         for (i, layer) in style.layers.iter().enumerate() {
             let batch = layer.filter_batch.as_ref().unwrap();
-            assert_eq!(batch.id, i / 32 * 32);
-            assert_eq!(batch.slot, i % 32);
-            assert_eq!(batch.filters.filter_count(), if i < 32 { 32 } else { 2 });
+            assert_eq!(batch.id, 0);
+            assert_eq!(batch.slot, i);
         }
     }
 
     #[test]
-    fn filters_share_only_across_layouts_of_one_source_layer_and_key() {
-        let style = Style::parse(serde_json::json!({"version": 8, "layers": [
-            {"id": "a", "type": "line", "source": "s", "source-layer": "roads", "filter": ["==", "class", 1]},
-            {"id": "b", "type": "line", "source": "s", "source-layer": "roads", "filter": ["==", "class", 2]},
-            {"id": "c", "type": "line", "source": "t", "source-layer": "roads", "filter": ["==", "class", 2]},
-            {"id": "d", "type": "line", "source": "s", "source-layer": "water", "filter": ["==", "class", 2]},
-            {"id": "e", "type": "line", "source": "s", "source-layer": "roads", "filter": ["==", "type", 2]},
-            {"id": "f", "ref": "e", "paint": {"line-color": "red"}}
+    fn visible_selection_preserves_layer_positions_across_zoom_changes() {
+        let style = Style::parse(serde_json::json!({"layers":[
+            {"id":"low","type":"line","source":"s","maxzoom":10,"filter":["has","x"]},
+            {"id":"high","type":"line","source":"s","minzoom":10,"filter":["has","x"]},
+            {"id":"always","type":"line","source":"s","filter":["has","y"]},
+            {"id":"id","type":"line","source":"s","filter":["==",["id"],1]}
         ]}));
-        let [a, b, rest @ ..] = style.layers.as_slice() else { unreachable!() };
-        let (a, b) = (a.filter_slot.as_ref().unwrap(), b.filter_slot.as_ref().unwrap());
-        assert!(std::rc::Rc::ptr_eq(&a.group, &b.group));
-        assert_ne!(a.slot, b.slot);
-        assert!(rest.iter().all(|layer| layer.filter_slot.is_none()));
+        let group = &style.layers[0].filter_batch.as_ref().unwrap().group;
+        let low = group.visible(9.);
+        assert!(Rc::ptr_eq(&low, &group.visible(9.5)));
+        let high = group.visible(10.);
+        assert_eq!(low.position(0), Some(0));
+        assert_eq!(high.position(0), None);
+        assert_eq!(low.position(1), None);
+        assert_eq!(high.position(1), Some(0));
+        assert_eq!(high.position(2), Some(1));
+        assert!(style.layers[3].filter_batch.is_none());
     }
 }

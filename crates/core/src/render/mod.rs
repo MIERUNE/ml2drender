@@ -228,37 +228,9 @@ impl BucketPaths {
     }
 }
 
-// One row per filter, with a bit for every matching feature.
-struct BatchMatches {
-    words: Vec<u32>,
-    stride: usize,
-}
-
-impl BatchMatches {
-    fn new(count: usize, masks: impl ExactSizeIterator<Item = u32>) -> Self {
-        let stride = masks.len().div_ceil(32);
-        let mut words = vec![0; count * stride];
-        for (i, mut mask) in masks.enumerate() {
-            while mask != 0 {
-                let slot = mask.trailing_zeros() as usize;
-                words[slot * stride + i / 32] |= 1 << (i % 32);
-                mask &= mask - 1;
-            }
-        }
-        Self { words, stride }
-    }
-
-    fn visit(&self, slot: usize, mut prepare: impl FnMut(usize, bool)) {
-        let start = slot * self.stride;
-        for (i, &hits) in self.words[start..start + self.stride].iter().enumerate() {
-            let mut candidates = hits;
-            while candidates != 0 {
-                let offset = candidates.trailing_zeros();
-                prepare(i * 32 + offset as usize, true);
-                candidates &= candidates - 1;
-            }
-        }
-    }
+struct TileMatches {
+    selection: Rc<crate::style::Selection>,
+    matches: ex::plan::Matches,
 }
 
 pub struct Ctx<'a> {
@@ -269,15 +241,12 @@ pub struct Ctx<'a> {
     masks: RefCell<HashMap<(usize, usize, Vec<RenderTile>), Rc<Vec<Mask>>>>,
     /// `tiles_inside` by masks and area.
     tiles_inside: RefCell<HashMap<(usize, usize, Vec<RenderTile>, [usize; 4]), Rc<Vec<bool>>>>,
-    filter_classes: RefCell<HashMap<(usize, RenderTile), Option<Rc<crate::style::memo::Classes>>>>,
-    /// Each batch belongs to one source layer. RenderTile includes the filter zoom.
-    filter_masks: RefCell<HashMap<(usize, RenderTile), BatchMatches>>,
     /// Backfilled DEM tiles by source id, aligned with the source's resolved tiles.
     dems: RefCell<HashMap<String, Rc<Vec<Option<dem::DemTile>>>>>,
     /// `rotations` by tile.
     rotations: RefCell<HashMap<RenderTile, Rc<RotationGrid>>>,
-    /// Source feature indices in input order, by (filter group, tile) and literal.
-    filter_matches: RefCell<HashMap<(usize, RenderTile), Vec<Vec<usize>>>>,
+    /// One result per source layer and tile. RenderTile includes the filter zoom.
+    filter_matches: RefCell<HashMap<(usize, RenderTile), TileMatches>>,
     /// `smooth_tile` by tile.
     smooth_tiles: RefCell<HashMap<RenderTile, bool>>,
 }
@@ -471,8 +440,6 @@ impl<'a> Ctx<'a> {
             images,
             masks: RefCell::new(HashMap::default()),
             tiles_inside: RefCell::new(HashMap::default()),
-            filter_classes: RefCell::default(),
-            filter_masks: RefCell::default(),
             dems: RefCell::new(HashMap::default()),
             rotations: RefCell::default(),
             filter_matches: RefCell::default(),
@@ -664,38 +631,14 @@ impl<'a> Ctx<'a> {
         let zoom = tf.tile.overscaled_z as f64;
         let canonical = Self::canonical(&tf.tile);
         let mut out = Vec::new();
-        let filter = match &layer.filter_slot {
-            Some(slot) if slot.exact => None,
-            _ => layer.filter().map(AsRef::as_ref),
-        };
-        let classes = layer.filter_memo.as_ref().and_then(|group| {
-            self.filter_classes
-                .borrow_mut()
-                .entry((group.id, tf.tile))
-                .or_insert_with(|| group.classify(&tf.layer.features).map(Rc::new))
-                .clone()
-        });
+        let filter = layer.filter().map(AsRef::as_ref);
         let geometry_type = |ty| match ty {
             mvt::GeomType::Unknown => ex::GeometryType::Unknown,
             mvt::GeomType::Point => ex::GeometryType::Point,
             mvt::GeomType::LineString => ex::GeometryType::LineString,
             mvt::GeomType::Polygon => ex::GeometryType::Polygon,
         };
-        let mut decisions = Vec::<Option<bool>>::new();
         let mut prepare = |index: usize, accepted: bool| {
-            // Only cache the predicate. Sort keys, geometry, paint and feature IDs
-            // can all differ between two members of a class.
-            let decision = classes.as_ref().filter(|_| !accepted && filter.is_some()).map(|c| {
-                if decisions.is_empty() {
-                    decisions.resize(c.count, None);
-                }
-                &mut decisions[c.ids[index] as usize]
-            });
-            let accepted = match decision.as_deref() {
-                Some(Some(false)) => return,
-                Some(Some(true)) => true,
-                _ => accepted,
-            };
             let f = &tf.layer.features[index];
             let scale_geometry = || tf.scaled_geometry(index);
             // Most filters only inspect properties. Avoid allocating and transforming
@@ -709,11 +652,7 @@ impl<'a> Ctx<'a> {
             }
             if !accepted && let Some(filter) = filter {
                 let ctx = ex::EvalContext::at_zoom(zoom).with_feature(&feature).with_canonical(canonical);
-                let pass = filter.evaluate(&ctx).is_truthy();
-                if let Some(cell) = decision {
-                    *cell = Some(pass);
-                }
-                if !pass {
+                if !filter.evaluate(&ctx).is_truthy() {
                     return;
                 }
             }
@@ -726,43 +665,23 @@ impl<'a> Ctx<'a> {
             };
             out.push(BucketFeature { feature, ty: f.ty, geometry, sort_key, index });
         };
-        if let Some(batch) = &layer.filter_batch {
-            let mut cache = self.filter_masks.borrow_mut();
-            let masks = cache.entry((batch.id, tf.tile)).or_insert_with(|| {
-                let mut scan = batch.filters.scan(&ex::Environment::at_zoom(zoom));
-                let count = batch.filters.filter_count();
-                let mut hits = [false; u32::BITS as usize];
-                let out = &mut hits[..count];
-                let mut evaluate = |f: &mvt::Feature| {
-                    let mut feature = ex::Feature::new(f.properties.clone());
-                    feature.geometry_type = Some(geometry_type(f.ty));
-                    scan.evaluate(&feature, out);
-                    out.iter().enumerate().fold(0u32, |mask, (i, &hit)| mask | ((hit as u32) << i))
-                };
-                if let Some(c) = &classes {
-                    // Dense class IDs are assigned on first occurrence, in feature order.
-                    let mut unique = Vec::with_capacity(c.count);
-                    return BatchMatches::new(
-                        count,
-                        c.ids.iter().zip(&tf.layer.features).map(|(&id, f)| {
-                            if id as usize == unique.len() {
-                                unique.push(evaluate(f));
-                            }
-                            unique[id as usize]
-                        }),
-                    );
-                }
-                BatchMatches::new(count, tf.layer.features.iter().map(evaluate))
+        let mut cache = self.filter_matches.borrow_mut();
+        let matched = layer.filter_batch.as_ref().and_then(|batch| {
+            let result = cache.entry((batch.id, tf.tile)).or_insert_with(|| {
+                let display = self.transform.zoom;
+                let selection = batch.group.visible(display);
+                let env = ex::Environment::at_zoom(display).with_filter_zoom(zoom);
+                let matches = selection
+                    .matcher
+                    .scan(&env)
+                    .evaluate_many(&tf.layer.features, |f| (&f.properties, geometry_type(f.ty)));
+                TileMatches { selection, matches }
             });
-            masks.visit(batch.slot, prepare);
-        } else if let Some(slot) = &layer.filter_slot {
-            let group = &slot.group;
-            let mut cache = self.filter_matches.borrow_mut();
-            let matches = cache
-                .entry((group.id, tf.tile))
-                .or_insert_with(|| group.partition(tf.layer.features.iter().map(|f| &f.properties)));
-            for &index in &matches[slot.slot] {
-                prepare(index, false);
+            result.selection.position(batch.slot).map(|i| result.matches.features(i))
+        });
+        if let Some(indices) = matched {
+            for &index in indices {
+                prepare(index, true);
             }
         } else {
             for index in 0..tf.layer.features.len() {
@@ -1620,9 +1539,9 @@ mod tests {
             {"id":"wide","source":"s","type":"circle","filter":[">",["number",["get","lanes"]],1]},
             {"id":"any","source":"s","type":"circle","filter":["has","lanes"]}
         ]}));
-        let batch = &style.layers[0].filter_batch.as_ref().unwrap().filters;
-        let mut scan = batch.scan(&ex::Environment::at_zoom(0.));
-        let masks = (0..67)
+        let selection = style.layers[0].filter_batch.as_ref().unwrap().group.visible(0.);
+        let mut scan = selection.matcher.scan(&ex::Environment::at_zoom(0.));
+        let inputs = (0..67)
             .map(|i| {
                 // A resolved image cannot be encoded in the batch input frame.
                 let lanes = match i {
@@ -1633,25 +1552,13 @@ mod tests {
                     _ => Value::Number(1.),
                 };
                 let o = Arc::new([("lanes".into(), lanes)].into_iter().collect());
-                let feature = ex::Feature::new(ex::Properties::Object(o)).with_geometry_type(ex::GeometryType::Point);
-                let mut out = [false; 2];
-                scan.evaluate(&feature, &mut out);
-                u32::from(out[0]) | (u32::from(out[1]) << 1)
+                ex::Properties::Object(o)
             })
             .collect::<Vec<_>>();
-        assert_eq!(masks[32], 2);
         for len in [0, 1, 31, 32, 33, 64, 67] {
-            let matches = BatchMatches::new(batch.filter_count(), masks[..len].iter().copied());
-            for row in 0..batch.filter_count() {
-                let expected = masks[..len]
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, m)| (m & (1 << row) != 0).then_some((i, true)))
-                    .collect::<Vec<_>>();
-                let mut actual = vec![];
-                matches.visit(row, |i, accepted| actual.push((i, accepted)));
-                assert_eq!(actual, expected);
-            }
+            let matches = scan.evaluate_many(&inputs[..len], |p| (p, ex::GeometryType::Point));
+            assert_eq!(matches.features(0), [31, 33, 64, 66].into_iter().filter(|&i| i < len).collect::<Vec<_>>());
+            assert_eq!(matches.features(1), (0..len).collect::<Vec<_>>());
         }
     }
 
@@ -1691,13 +1598,12 @@ mod tests {
         let first = ctx.bucket_features(&style.layers[0], &tf, Some("circle-sort-key"));
         assert_eq!(first.iter().map(|f| f.index).collect::<Vec<_>>(), [1, 0]);
         assert_eq!(first[0].geometry[0][0], [2., 0.]);
-        assert_eq!(ctx.filter_classes.borrow().values().next().unwrap().as_ref().unwrap().count, 3);
         // A failed number guard in the first filter must not suppress the second filter.
         assert_eq!(ctx.bucket_features(&style.layers[1], &tf, None).len(), 5);
         let by_id = ctx.bucket_features(&style.layers[2], &tf, None);
         assert_eq!(by_id.len(), 1);
         assert_eq!(by_id[0].index, 1);
-        assert_eq!(ctx.filter_masks.borrow().len(), 1);
+        assert_eq!(ctx.filter_matches.borrow().len(), 1);
     }
 
     #[test]
@@ -1774,14 +1680,11 @@ mod tests {
         let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &points, buckets: None };
         for (i, layer) in style.layers.iter_mut().enumerate() {
             assert!(layer.filter().is_some(), "filter {i}");
-            assert_eq!(layer.filter_slot.is_some(), i < 5, "filter {i}");
             let indices = |layer: &Layer| {
                 ctx.bucket_features(layer, &tf, Some("circle-sort-key")).iter().map(|f| f.index).collect::<Vec<_>>()
             };
             let matched = indices(layer);
-            layer.filter_slot = None;
             layer.filter_batch = None;
-            layer.filter_memo = None;
             assert_eq!(matched, indices(layer), "filter {i}");
             if i == 4 {
                 assert_eq!(matched, [1, 0]);
