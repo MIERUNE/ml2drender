@@ -6,8 +6,8 @@ type TileImage = Pick<Extract<WorkerResponse, { kind: 'image' }>, 'bitmap' | 're
 type SourceData = Pick<Extract<WorkerResponse, { kind: 'source' }>, 'data' | 'renderMs'>;
 
 // Each worker's WASM memory stays at its peak (hundreds of MB for a dense style in a projected CRS). Touch devices,
-// whose browsers kill a page sooner, get one worker. Keep compiled styles but release fetched resources and
-// decoded tiles between renders. Desktop workers already retain their renderer.
+// whose browsers kill a page sooner, get one worker. Keep compiled styles and a few recently fetched response bodies,
+// releasing decoded tiles after each pair. Desktop workers already retain their renderer.
 const TOUCH = matchMedia('(pointer: coarse)').matches;
 const MAX_WORKERS = TOUCH ? 1 : 4;
 const CACHE = TOUCH ? { ttlMs: 0, reuseStyle: true } : { ttlMs: Infinity };
