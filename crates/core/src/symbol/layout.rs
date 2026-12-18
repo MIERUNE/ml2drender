@@ -438,6 +438,9 @@ pub fn glyph_dependencies(
     let allow_vertical = res.placement == "point"
         && matches!(ctx.layout(layer, "text-writing-mode", None, &tf.tile), Value::Array(a) if a.iter().any(|m| m.as_str() == Some("vertical")));
     let labels = prepare_labels(layer, ctx, tf, &style);
+    // Code points by font stack, deduplicated before they go into the sets: most of a tile's
+    // characters repeat, and a set insertion per character costs more than the sort.
+    let mut found: Vec<(&String, Vec<u32>)> = Vec::new();
     for ft in &labels {
         let Some(text) = &ft.text else { continue };
         // Vertical labels may swap punctuation for its vertical form.
@@ -445,15 +448,29 @@ pub fn glyph_dependencies(
             && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
         for s in text.sections.iter().filter(|s| s.image.is_none()) {
             let stack = s.font_stack.as_ref().unwrap_or(&ft.font_stack);
-            let cps = match out.get_mut(stack) {
-                Some(cps) => cps,
-                None => out.entry(stack.clone()).or_default(),
-            };
-            for c in s.text.chars() {
-                cps.insert(c as u32);
-                if let Some(v) = unicode::verticalized(c).filter(|_| vertical_forms) {
-                    cps.insert(v as u32);
+            let i = match found.iter().position(|(f, _)| *f == stack) {
+                Some(i) => i,
+                None => {
+                    found.push((stack, Vec::new()));
+                    found.len() - 1
                 }
+            };
+            let cps = &mut found[i].1;
+            for c in s.text.chars() {
+                cps.push(c as u32);
+                if let Some(v) = unicode::verticalized(c).filter(|_| vertical_forms) {
+                    cps.push(v as u32);
+                }
+            }
+        }
+    }
+    for (stack, mut cps) in found {
+        cps.sort_unstable();
+        cps.dedup();
+        match out.get_mut(stack) {
+            Some(set) => set.extend(cps),
+            None => {
+                out.insert(stack.clone(), cps.into_iter().collect());
             }
         }
     }
@@ -639,9 +656,12 @@ impl Builder<'_> {
         let mut text_offset = [0.0, 0.0];
         let variable = self.variable_anchor_offset(f, &tile);
         if let Some(text) = &feature.text {
-            let unformatted: String = text.sections.iter().map(|s| s.text.as_str()).collect();
             let spacing = num(&lay("text-letter-spacing")) * ONE_EM;
-            let spacing = if unicode::allows_letter_spacing(&unformatted) { spacing } else { 0.0 };
+            let spacing = if spacing == 0.0 || text.sections.iter().all(|s| unicode::allows_letter_spacing(&s.text)) {
+                spacing
+            } else {
+                0.0
+            };
             let text_anchor = lay("text-anchor").as_str().unwrap_or("center").to_string();
             if variable.is_none() {
                 let radial = num(&lay("text-radial-offset"));
@@ -677,7 +697,7 @@ impl Builder<'_> {
                 )
             };
             let shape = |anchor: &str, justify: &str| shape_mode(anchor, justify, WritingMode::Horizontal, false);
-            let can_vertical = unicode::allows_vertical_writing_mode(&unformatted);
+            let can_vertical = text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
             // Vertical point labels (`text-writing-mode`) use left justification.
             let point_vertical = || {
                 (bucket.allow_vertical_placement && can_vertical)
@@ -792,9 +812,9 @@ impl Builder<'_> {
                 ));
             }
         }
-        let default_shaping = horizontal.first().map(|h| h.1.clone());
+        let default_shaping = horizontal.first().map(|h| &h.1);
         // Anchors along lines measure the vertical shaping when there is one.
-        let anchor_shaping = vertical.as_ref().or(default_shaping.as_ref());
+        let anchor_shaping = vertical.as_ref().or(default_shaping);
         let label_length = shaped_label_length(anchor_shaping, shaped_icon.as_ref());
         let window = if anchor_shaping.is_some() { 3.0 / 5.0 * 24.0 * text_max_box_scale } else { 0.0 };
 
@@ -840,7 +860,7 @@ impl Builder<'_> {
                         EXTENT,
                     );
                     for anchor in found {
-                        let too_close = match &default_shaping {
+                        let too_close = match default_shaping {
                             Some(s) => {
                                 let others = compare_text.entry(s.text.clone()).or_default();
                                 let close = others
