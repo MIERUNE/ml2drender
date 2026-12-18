@@ -1,6 +1,7 @@
 /// <reference lib="webworker" />
 import { type Crs, type InitOptions, MapRenderer, type SourceTile, type Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
+import { resourceLoader } from './resource-cache.ts';
 
 export type WorkerModule = { kind: 'module'; wasm: WebAssembly.Module };
 
@@ -30,7 +31,8 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
   if (request.kind === 'init') {
     generation = request.generation;
     renderer = undefined;
-    void MapRenderer.init(request.style, { wasm, cache: request.cache })
+    const loadResource = request.cache.ttlMs === 0 ? resourceLoader() : undefined;
+    void MapRenderer.init(request.style, { wasm, cache: request.cache, loadResource })
       .then((loaded) => {
         if (request.generation !== generation) return;
         renderer = loaded;
