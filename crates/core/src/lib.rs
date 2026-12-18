@@ -380,6 +380,7 @@ fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
             tolerance: src["tolerance"].as_f64().unwrap_or(0.375) * scale,
             generate_id: src["generateId"].as_bool().unwrap_or(false),
             promote_id: src["promoteId"].as_str().map(String::from),
+            layer_promote_id: src["promoteId"]["_geojsonTileLayer"].as_str().map(String::from),
             line_metrics: src["lineMetrics"].as_bool().unwrap_or(false),
         },
     )
@@ -1223,7 +1224,6 @@ impl Renderer {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
-            let raw = self.style.layer_json(layer);
             for (rt, tl, buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let Some(l) = self.source_layer(src, layer, tl.as_deref()) else { continue };
@@ -1246,8 +1246,7 @@ impl Renderer {
                     continue;
                 }
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
-                if let Some(labels) = symbol::layout::glyph_dependencies(layer, &ctx, &tf, raw, &mut plan.dependencies)
-                {
+                if let Some(labels) = symbol::layout::glyph_dependencies(layer, &ctx, &tf, &mut plan.dependencies) {
                     #[cfg(test)]
                     self.probe.labels(self, layer, rt, buckets, labels.len());
                     plan.labels.insert((index, rt), labels);
@@ -1539,7 +1538,6 @@ impl Renderer {
             if !visible[i] {
                 continue;
             }
-            let raw = self.style.layer_json(layer);
             let direct = direct(layer);
             // A raster blending with the map, which a projected view holds in `out`.
             let blended_raster = warp.is_some()
@@ -1573,13 +1571,13 @@ impl Renderer {
             }
             if layer.layer_type() == &LayerType::Background {
                 if !opaque_drawn[i] {
-                    render::draw_background(main, layer, lctx, raw, render::Pass::All);
+                    render::draw_background(main, layer, lctx, render::Pass::All);
                 }
                 continue;
             }
             if layer.layer_type() == &LayerType::Symbol {
-                if let Some(&i) = leader_of.get(layer.id()) {
-                    symbol::draw::draw_symbol_layer(main, layer, lctx, raw, &symbol_layers[i].2, &placements[i]);
+                if let Some(i) = leader_of[layer.layout_zoom_group_index()] {
+                    symbol::draw::draw_symbol_layer(main, layer, lctx, &symbol_layers[i].1, &placements[i]);
                 }
                 continue;
             }
@@ -1621,7 +1619,6 @@ impl Renderer {
                         layer,
                         lctx,
                         tiles,
-                        raw,
                         if opaque_drawn[i] { render::Pass::Translucent } else { render::Pass::All },
                     );
                 }
@@ -1631,8 +1628,8 @@ impl Renderer {
                         Data::GeoJson(g) => g.maxzoom(),
                         _ => 22,
                     };
-                    let has_gradient = !raw["paint"]["line-gradient"].is_null();
-                    let has_pattern = !raw["paint"]["line-pattern"].is_null();
+                    let has_gradient = layer.paint_properties().is_set("line-gradient");
+                    let has_pattern = layer.paint_properties().is_set("line-pattern");
                     render::draw_line(
                         dest,
                         layer,
@@ -1688,8 +1685,8 @@ impl Renderer {
         ctx: &render::Ctx,
         frame: &mut FrameTiles<'a>,
     ) -> (
-        Vec<(&'a style::Layer, &'a serde_json::Value, Vec<Rc<symbol::layout::SymbolBucket>>)>,
-        HashMap<&'a str, usize>,
+        Vec<(&'a style::Layer, Vec<Rc<symbol::layout::SymbolBucket>>)>,
+        Vec<Option<usize>>,
         Vec<Vec<Vec<symbol::placement::InstancePlacement>>>,
     ) {
         let t = ctx.transform;
@@ -1699,10 +1696,9 @@ impl Renderer {
         let no_mask = render::raster::Mask::empty();
         // Layers with identical layout share one bucket (`groupByLayout`): it is laid out and
         // placed once, for the first layer, and drawn by each with its own paint.
-        let mut symbol_layers: Vec<(&style::Layer, &serde_json::Value, Vec<Rc<symbol::layout::SymbolBucket>>)> =
-            Vec::new();
-        let mut leaders = vec![None; self.style.symbols.len()];
-        let mut leader_of: HashMap<&str, usize> = HashMap::default();
+        let mut symbol_layers: Vec<(&style::Layer, Vec<Rc<symbol::layout::SymbolBucket>>)> = Vec::new();
+        // The VM indexes resolved layout groups in the full compiled layer list.
+        let mut leaders = vec![None; self.style.layers.len()];
         let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| std::mem::take(&mut plan.labels));
         for &(index, group) in &self.style.symbols {
             let layer = &self.style.layers[index];
@@ -1710,14 +1706,12 @@ impl Renderer {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
-            let raw = self.style.layer_json(layer);
-            if let Some(i) = leaders[group] {
-                leader_of.insert(layer.id(), i);
+            if leaders[group].is_some() {
                 continue;
             }
             leaders[group] = Some(symbol_layers.len());
             let tiled = self.tiled();
-            let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, raw, tiled };
+            let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, tiled };
             let mut buckets = Vec::new();
             for (rt, tl, tile_buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
@@ -1734,13 +1728,13 @@ impl Renderer {
                     bucket
                 }));
             }
-            leader_of.insert(layer.id(), symbol_layers.len());
-            symbol_layers.push((layer, raw, buckets));
+
+            symbol_layers.push((layer, buckets));
         }
         let mut groups: Vec<&str> = Vec::new();
         let placement_input: Vec<symbol::placement::LayerBuckets> = symbol_layers
             .iter()
-            .map(|(layer, raw, buckets)| {
+            .map(|(layer, buckets)| {
                 let mut group = 0;
                 if !self.cross_source_collisions {
                     let src = layer.source().unwrap_or("");
@@ -1750,11 +1744,11 @@ impl Renderer {
                     }) as u32
                         + 1;
                 }
-                symbol::placement::LayerBuckets { layer, raw, buckets, group }
+                symbol::placement::LayerBuckets { layer, buckets, group }
             })
             .collect();
         let placements = symbol::placement::place(ctx, &placement_input, self.tiled());
-        (symbol_layers, leader_of, placements)
+        (symbol_layers, leaders, placements)
     }
 
     /// The opaque pass of a Mercator render, top-down (see `render::Pass`): records the pixels
@@ -1788,9 +1782,8 @@ impl Renderer {
                     continue;
                 }
                 target.layer = i as u16 + 1;
-                let raw = self.style.layer_json(layer);
                 opaque_drawn[i] = match layer.layer_type() {
-                    LayerType::Background => render::draw_background(target, layer, ctx, raw, render::Pass::Opaque),
+                    LayerType::Background => render::draw_background(target, layer, ctx, render::Pass::Opaque),
                     LayerType::Fill
                         if self.layer_opacity(layer).is_none_or(|o| o >= 1.0)
                             && self.layer_blend(layer) == render::raster::LayerBlend::Normal =>
@@ -1800,7 +1793,7 @@ impl Renderer {
                         };
                         let resolved = frame.get(self, name, src);
                         self.with_tiles(resolved, ctx, src, layer, (target.w, target.h, target.clip), |tiles| {
-                            render::draw_fill(target, layer, ctx, tiles, raw, render::Pass::Opaque)
+                            render::draw_fill(target, layer, ctx, tiles, render::Pass::Opaque)
                         })
                     }
                     _ => false,
@@ -1953,6 +1946,46 @@ fn dem_from(img: &image::Image, src: &J, encoding: Option<&str>) -> Option<rende
 mod tests {
     use super::*;
     use crate::projection::test_crs;
+
+    #[test]
+    fn promoted_geojson_ids_reach_filters_even_on_cluster_leaves() {
+        use serde_json::json;
+        for (value, expected) in [(json!(true), json!(1)), (json!(false), json!(0)), (json!("007"), json!("007"))] {
+            for promote in [json!("fid"), json!({"_geojsonTileLayer":"fid"})] {
+                for cluster in [true, false] {
+                    let style = json!({"version":8,"sources":{"s":{"type":"geojson",
+                        "promoteId":promote,"cluster":cluster,"generateId":cluster,
+                        "data":{"type":"Feature","id":77,"properties":{"fid":value},
+                        "geometry":{"type":"Point","coordinates":[0,0]}}}},
+                        "layers":[{"id":"p","type":"circle","source":"s","filter":["==",["id"],expected]}]});
+                    let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+                    assert!(r.render().unwrap().iter().any(|&v| v != 0), "{style}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn geojson_id_fallbacks_preserve_unmapped_ids_and_cluster_ids() {
+        use serde_json::json;
+        let point = json!({"type":"Feature","id":77,"properties":{},"geometry":{"type":"Point","coordinates":[0,0]}});
+        for promote in [json!({"roads":"fid"}), json!({"_geojsonTileLayer":"fid"})] {
+            let tile = geojson_index(&point, &json!({"promoteId":promote})).tile(0, 0, 0);
+            assert_eq!(tile.features[0].id.as_ref().unwrap().wire_id(), Some(77));
+        }
+        let data = json!({"type":"FeatureCollection","features":[point,point]});
+        let tile = geojson_index(&data, &json!({"cluster":true,"promoteId":"fid","generateId":true})).tile(0, 0, 0);
+        assert_eq!(tile.features.len(), 1);
+        let cluster = &tile.features[0];
+        assert!(
+            cluster
+                .properties
+                .get("cluster_id")
+                .unwrap()
+                .to_value()
+                .strict_eq(&cluster.id.as_ref().unwrap().to_value())
+        );
+    }
 
     #[test]
     fn tilejson_supplies_metadata_even_with_inline_templates() {

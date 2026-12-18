@@ -47,6 +47,8 @@ pub struct Options {
     pub tolerance: f64,
     pub generate_id: bool,
     pub promote_id: Option<String>,
+    // A layer-keyed override applies only when the property exists.
+    pub layer_promote_id: Option<String>,
     pub line_metrics: bool,
     /// `cluster: true`: point clustering instead of tiling.
     pub cluster: Option<crate::supercluster::Options>,
@@ -207,7 +209,17 @@ impl GeoJsonIndex {
     /// The tile `z/x/y` as a single vector tile layer with extent 8192.
     pub fn tile(&self, z: u8, x: u32, y: u32) -> Layer {
         if let Some(c) = &self.cluster {
-            return c.tile(z, x, y);
+            let mut layer = c.tile(z, x, y);
+            // Clustering may generate new IDs. Apply promotion after that step,
+            // keeping the cluster ID when the requested property is absent.
+            if let Some(key) = self.options.promote_id.as_ref().or(self.options.layer_promote_id.as_ref()) {
+                for feature in &mut layer.features {
+                    if let Some(value) = feature.properties.get(key) {
+                        feature.id = Some(promoted_id(value.to_value()).into());
+                    }
+                }
+            }
+            return layer;
         }
         let z2 = (1u64 << z) as f64;
         let b = self.options.buffer / EXTENT;
@@ -296,6 +308,13 @@ fn rewind(ring: &mut [[f64; 3]], clockwise: bool) {
     }
 }
 
+fn promoted_id(value: Value) -> Value {
+    match value {
+        Value::Bool(b) => Value::Number(u8::from(b) as f64),
+        other => other,
+    }
+}
+
 fn convert_feature(out: &mut Vec<GFeature>, f: &J, index: usize, sq_tolerance: f64, o: &Options, depth: usize) {
     let geometry = &f["geometry"];
     if geometry.is_null() || depth > 1024 {
@@ -318,7 +337,9 @@ fn convert_feature(out: &mut Vec<GFeature>, f: &J, index: usize, sq_tolerance: f
         _ => Default::default(),
     };
     let id = if let Some(p) = &o.promote_id {
-        props.get(p.as_str()).cloned()
+        props.get(p.as_str()).cloned().map(promoted_id)
+    } else if let Some(value) = o.layer_promote_id.as_ref().and_then(|key| props.get(key.as_str())) {
+        Some(promoted_id(value.clone()))
     } else if o.generate_id {
         Some(Value::Number(index as f64))
     } else {
