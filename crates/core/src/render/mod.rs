@@ -1101,11 +1101,14 @@ pub fn draw_fill(
         for (range, paint, pattern_size) in outlines {
             for polygon in &bucket.polygons[range] {
                 let points = &bucket.points[polygon.points.clone()];
+                let rings = &bucket.ring_lens[polygon.ring_lens.clone()];
+                // Subdivision appends vertices used only by interior triangles.
+                let points = if ctx.transform.is_projected() { &points[..rings.iter().sum()] } else { points };
                 screen.clear();
                 screen.extend(points.iter().map(|p| to_screen(*p)));
                 vary_of(&mut vary, &tp, pattern_size, points, &screen);
                 let mut start = 0;
-                for &len in &bucket.ring_lens[polygon.ring_lens.clone()] {
+                for &len in rings {
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
                     let open = len >= 2 && points[start] != points[start + len - 1];
                     for i in 1..len + open as usize {
@@ -1525,6 +1528,8 @@ mod tests {
         let mut single = polygon.to_vec();
         let expected = subdivide(&mut single, 0, &[0, 1, 2], 2.);
         assert!(single.len() > polygon.len());
+        // The outline pass projects only this prefix, even after triangulation is refined.
+        assert_eq!(&single[..polygon.len()], &polygon);
 
         let prefix = [[11., 10.], [10., 10.], [11., 11.]];
         let mut shared = prefix.to_vec();
