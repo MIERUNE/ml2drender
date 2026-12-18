@@ -627,8 +627,7 @@ pub fn draw_color_relief_tile(
     };
     let scale = (stride - 4.0) / stride;
     let eps = 2.0 / stride;
-    draw_quad(target, ctx, tile, mask, &mut |v: &[f32; 2]| {
-        let el = unpack(sample(v[0] * scale + eps, v[1] * scale + eps));
+    let lookup = |el: f32| {
         // Binary search for the stops around the elevation.
         let (mut l, mut r) = (0usize, n - 1);
         let (mut el_l, mut el_r) = (stops[l], stops[r]);
@@ -643,8 +642,29 @@ pub fn draw_color_relief_tile(
             }
         }
         let x = (l as f32 + (el - el_l) / (el_r - el_l) + 0.5) / n as f32;
-        Some(color(x).map(|c| c * ramp.opacity))
-    });
+        color(x).map(|c| c * ramp.opacity)
+    };
+    let mut shade = |v: &[f32; 2]| Some(lookup(unpack(sample(v[0] * scale + eps, v[1] * scale + eps))));
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use super::x4;
+        use core::arch::wasm32::*;
+        let f = f32x4_splat;
+        let mut shade4 = |v: &[v128; 2], k: &x4::K| {
+            let uv = |x| f32x4_add(f32x4_mul(x, f(scale)), f(eps));
+            let px = x4::sample_pixels((&dem.data, dem.stride, dem.stride, ramp.filter), uv(v[0]), uv(v[1]), k);
+            let part = |i: usize| f32x4_mul(f32x4_mul(px[i], f(255.)), f(u[i]));
+            let el = f32x4_sub(f32x4_add(f32x4_add(part(0), part(1)), part(2)), f(u[3]));
+            let colors = x4::lanes(el).map(lookup);
+            let c = std::array::from_fn(|i| f32x4(colors[0][i], colors[1][i], colors[2][i], colors[3][i]));
+            x4::Shaded { c, draw: u32x4_splat(u32::MAX), uniform: None }
+        };
+        for (p, v) in quad_triangles(ctx, tile) {
+            x4::triangle(target, mask, p, v, &mut shade, &mut shade4);
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    draw_quad(target, ctx, tile, mask, &mut shade);
 }
 
 #[cfg(test)]
