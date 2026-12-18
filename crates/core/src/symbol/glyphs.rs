@@ -27,7 +27,7 @@ pub struct Metrics {
 
 #[derive(Debug)]
 pub struct Glyph {
-    /// Alpha SDF, `(width + 2*BORDER) x (height + 2*BORDER)`.
+    /// Alpha SDF with two zero texels around the logical bitmap on each side.
     pub bitmap: Vec<u8>,
     pub bw: usize,
     pub bh: usize,
@@ -40,11 +40,11 @@ fn zigzag(v: u64) -> i64 {
 
 fn parse_glyph(data: &[u8]) -> Option<(u32, Glyph)> {
     let mut r = Reader { buf: data, pos: 0 };
-    let (mut id, mut bitmap, mut m) = (0u32, Vec::new(), Metrics::default());
+    let (mut id, mut bytes, mut m) = (0u32, &[][..], Metrics::default());
     while let Some((field, wire)) = r.field() {
         match (field, wire) {
             (1, 0) => id = r.varint()? as u32,
-            (2, 2) => bitmap = r.bytes()?.to_vec(),
+            (2, 2) => bytes = r.bytes()?,
             (3, 0) => m.width = r.varint()? as f64,
             (4, 0) => m.height = r.varint()? as f64,
             (5, 0) => m.left = zigzag(r.varint()?) as f64,
@@ -53,9 +53,15 @@ fn parse_glyph(data: &[u8]) -> Option<(u32, Glyph)> {
             (_, w) => r.skip(w)?,
         }
     }
-    let (bw, bh) = (m.width as usize + 2 * BORDER as usize, m.height as usize + 2 * BORDER as usize);
+    let (bw, bh) =
+        ((m.width as usize).checked_add(2 * BORDER as usize)?, (m.height as usize).checked_add(2 * BORDER as usize)?);
     // Even an empty glyph (a space) gets a zero-filled bitmap and so an atlas rect and a quad.
-    bitmap.resize(bw * bh, 0);
+    // Clamp the origin of a 2x2 sample once. Outside the logical rect both taps see zeros.
+    let stride = bw.checked_add(4)?;
+    let mut bitmap = vec![0; stride.checked_mul(bh.checked_add(4)?)?];
+    for (src, row) in bytes.chunks(bw).zip(bitmap.chunks_exact_mut(stride).skip(2).take(bh)) {
+        row[2..2 + src.len()].copy_from_slice(src);
+    }
     Some((id, Glyph { bitmap, bw, bh, metrics: m }))
 }
 
@@ -276,6 +282,17 @@ mod tests {
     }
 
     #[test]
+    fn glyph_padding_keeps_source_rows_and_zero_fills_missing_texels() {
+        // A one-pixel glyph with a three-pixel SDF border and a partial second row.
+        let (_, glyph) = parse_glyph(&[24, 1, 32, 1, 18, 8, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!((glyph.bw, glyph.bh), (7, 7));
+        let mut expected = vec![0; 11 * 11];
+        expected[24..31].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
+        expected[35] = 8;
+        assert_eq!(glyph.bitmap, expected);
+    }
+
+    #[test]
     fn parse_fixture_range() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -285,7 +302,7 @@ mod tests {
         let glyphs = parse(&bytes, &(0..256).collect());
         let a = &glyphs[&('A' as u32)];
         assert!(a.metrics.advance > 0.0 && a.bitmap.iter().any(|&v| v > 192));
-        assert_eq!(a.bitmap.len(), a.bw * a.bh);
+        assert_eq!(a.bitmap.len(), (a.bw + 4) * (a.bh + 4));
         assert_eq!(glyphs[&(' ' as u32)].bw, 6);
     }
 }
