@@ -54,3 +54,41 @@ test('style replacement rejects both posted and waiting tiles', async () => {
   reply({ kind: 'ready', generation: 2 });
   await Promise.all([...requests, next]);
 });
+
+test('touch workers drain both Mercator requests before starting another pair', async () => {
+  posted.length = 0;
+  const pool = new TileWorker();
+  const signal = new AbortController().signal;
+  const jobs = [0, 1, 2, 3].map(x => pool.render({ z: 2, x, y: 0 }, undefined, signal));
+  const finish = (id: number) => reply({ kind: 'image', generation: 0, id, bitmap: {} as ImageBitmap, renderMs: id });
+  assert.equal(posted.length, 2);
+  finish(2);
+  assert.equal(posted.length, 2);
+  finish(1);
+  assert.equal(posted.length, 4);
+  finish(4);
+  finish(3);
+  assert.deepEqual((await Promise.all(jobs)).map(r => r.renderMs), [1, 2, 3, 4]);
+});
+
+test('projected renders and exports run alone, including across failures', async () => {
+  posted.length = 0;
+  const pool = new TileWorker();
+  const signal = new AbortController().signal;
+  const tile = { z: 2, x: 0, y: 0 };
+  const crs = { projjson: {} };
+  const first = pool.render(tile, undefined, signal);
+  const failed = assert.rejects(pool.render(tile, crs, signal), /projection error/);
+  const source = pool.getTile({ ...tile, source: 'roads' }, crs, signal);
+  const last = pool.render(tile, undefined, signal);
+  const finish = (id: number) => reply({ kind: 'image', generation: 0, id, bitmap: {} as ImageBitmap, renderMs: 0 });
+  assert.equal(posted.length, 1);
+  finish(1);
+  assert.equal(posted.length, 2);
+  reply({ kind: 'error', generation: 0, id: 2, message: 'projection error' });
+  assert.equal(posted.length, 3);
+  reply({ kind: 'source', generation: 0, id: 3, data: new ArrayBuffer(0), renderMs: 0 });
+  assert.equal(posted.length, 4);
+  finish(4);
+  await Promise.all([first, failed, source, last]);
+});
