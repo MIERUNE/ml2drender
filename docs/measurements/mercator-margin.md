@@ -54,3 +54,26 @@ startup and its measurement notes.
   Report median times, median paired percentage savings and maximum WASM
   linear memory across grids. Memory includes allocator growth and excludes
   JS allocations. These measurements exclude network and browser display.
+
+## Additional savings from an opaque background
+
+Repeat the grid comparison above using 9f6eaac as the baseline. When
+the first layer is a visible solid opaque background covering every pixel,
+initialize the target with its color and skip the final alpha conversion.
+The figures below are incremental. Times are worker CPU ms per 16-tile
+grid and memory is peak WASM MiB. Each row has 15 paired comparisons.
+
+| Style | CSS px | CPU before / after | Median paired savings | Faster pairs | Peak MiB before / after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bright | 256 | 64.44 / 63.76 | 0.8% | 10 | 7.75 / 8.3125 |
+| Bright | 512 | 79.36 / 78.06 | 1.8% | 11 | 15.9375 / 15.9375 |
+| Basic | 256 | 33.80 / 33.18 | 1.3% | 12 | 6.5 / 6 |
+| Basic | 512 | 43.10 / 40.43 | 7.8% | 15 | 14.6875 / 14.6875 |
+| Liberty | 256 | 17.45 / 16.49 | 4.1% | 13 | 5.5 / 5.5 |
+| Liberty | 512 | 25.23 / 22.26 | 12.9% | 15 | 14.125 / 12.1875 |
+
+All 90 pairs had identical RGBA output. Repeat one pair per style at
+512 px with background-opacity set to 0.5 to check the fallback. Those
+images also matched. Basic and Liberty at 512 px showed the clearest
+improvement. The small Bright differences are inconclusive. Peak memory
+varied in both directions.

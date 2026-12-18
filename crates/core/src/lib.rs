@@ -1501,9 +1501,18 @@ impl Renderer {
         };
         // The Mercator picture, unless a projected view has no layer drawn in it.
         let mercator_drawn = warp.is_none() || self.style.layers.iter().zip(&visible).any(|(l, v)| *v && !direct(l));
-        let mut target =
-            if mercator_drawn { render::raster::Target::new(w, h) } else { render::raster::Target::new(0, 0) };
         let ctx = render::Ctx::new(t, &self.sprites.images);
+        let clear = self
+            .style
+            .layers
+            .first()
+            .filter(|l| warp.is_none() && visible[0] && l.layer_type() == &LayerType::Background)
+            .and_then(|l| render::background_clear(l, &ctx, w, h));
+        let mut target = if mercator_drawn {
+            render::raster::Target::cleared(w, h, clear.unwrap_or_default())
+        } else {
+            render::raster::Target::new(0, 0)
+        };
         // Triangles skip the margin, which is cropped. Not the Mercator picture of a projected
         // view: the warp reads it around each output pixel.
         let inner =
@@ -1530,7 +1539,7 @@ impl Renderer {
         // Opaque pass, top-down (see `render::Pass`). Not for a projected view: the warp blends
         // neighboring pixels, so occluded ones must still be drawn.
         let opaque_drawn = match warp {
-            None => self.opaque_pass(&mut target, &ctx, &visible, &mut frame),
+            None => self.opaque_pass(&mut target, &ctx, &visible, &mut frame, clear.is_some()),
             Some(_) => vec![false; self.style.layers.len()],
         };
         // In a projected view, layers drawn from vertices go straight into `out` (through `out_ctx`).
@@ -1695,6 +1704,12 @@ impl Renderer {
         }
         let (rgba, w, margin) = match (warp, out) {
             (Some(warp), Some(out)) => (out.into_unpremultiplied(), warp.size[0], warp.margin),
+            // Source-over and the supported layer blends preserve an opaque
+            // backdrop. Straight and premultiplied RGBA are then identical.
+            _ if clear.is_some() => {
+                debug_assert!(target.px.iter().all(|p| p[3] == 255));
+                (target.px.into_flattened(), w, margin)
+            }
             _ => (target.into_unpremultiplied(), w, margin),
         };
         Ok(crop(rgba, w, margin))
@@ -1782,8 +1797,13 @@ impl Renderer {
         ctx: &render::Ctx,
         visible: &[bool],
         frame: &mut FrameTiles<'a>,
+        background_cleared: bool,
     ) -> Vec<bool> {
         let mut opaque_drawn = vec![false; self.style.layers.len()];
+        // The bottom layer cannot occlude anything, so it needs no depth writes.
+        if background_cleared {
+            opaque_drawn[0] = true;
+        }
         // Heatmaps stay on top of the opaque pixels of the layers above them, which the occlusion
         // buffer can't express, so they draw all layers in style order. Only a background or fill
         // above another visible layer can hide anything.
@@ -1801,7 +1821,7 @@ impl Renderer {
             target.occ = vec![0; target.w * target.h];
             target.cull = true;
             for (i, layer) in self.style.layers[..cutoff].iter().enumerate().rev() {
-                if !visible[i] {
+                if !visible[i] || opaque_drawn[i] {
                     continue;
                 }
                 target.layer = i as u16 + 1;
@@ -2580,6 +2600,42 @@ mod tests {
         assert!(r.needs().is_empty());
         let px = r.render().unwrap();
         assert_eq!(&px[..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn solid_background_matches_normal_pass_under_translucent_layers() {
+        let mut style = serde_json::json!({
+            "version": 8,
+            "sources": {"g":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers": [
+                {"id":"base","type":"background","paint":{"background-color":"#123456"}},
+                {"id":"wash","type":"background","paint":{"background-opacity":0.4}},
+                {"id":"dot","type":"circle","source":"g","paint":{"circle-radius":12,"circle-opacity":0.6,"circle-color":"red"}}
+            ]
+        });
+        let render = |style: &serde_json::Value| {
+            let view = View {
+                center: [0.0, 0.0],
+                width: 64,
+                height: 64,
+                zoom: 2.0,
+                bearing: 23.0,
+                ..View::tile(0, 0, 0, 512)
+            };
+            Renderer::new(&style.to_string(), view).unwrap().render().unwrap()
+        };
+        let solid = render(&style);
+        let pixels = solid.as_chunks::<4>().0;
+        assert!(pixels.iter().all(|p| p[3] == 255));
+        assert_ne!(pixels[0], pixels[32 * 64 + 32]);
+        // A hidden first layer forces the ordinary background draw.
+        style["layers"].as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({
+                "id":"hidden","type":"background","layout":{"visibility":"none"}
+            }),
+        );
+        assert_eq!(solid, render(&style));
     }
 
     #[test]
