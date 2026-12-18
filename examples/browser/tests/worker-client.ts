@@ -22,6 +22,9 @@ test('abort drops queued tiles and closes late images without releasing a busy s
   const init = pool.init({ version: 8, sources: {}, layers: [] });
   reply({ kind: 'ready', generation: 1 });
   await init;
+  const request = posted[0];
+  assert.ok(request.kind === 'init');
+  assert.deepEqual(request.cache, { ttlMs: 0, reuseStyle: true });
   const obsolete = new AbortController();
   const live = new AbortController();
   const tile = { z: 2, x: 0, y: 0 };
