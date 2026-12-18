@@ -230,11 +230,6 @@ impl BucketPaths {
     }
 }
 
-struct TileMatches {
-    selection: Rc<crate::style::Selection>,
-    matches: ex::plan::Matches,
-}
-
 pub struct Ctx<'a> {
     pub transform: &'a Transform,
     pub images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>,
@@ -248,7 +243,7 @@ pub struct Ctx<'a> {
     /// `rotations` by tile.
     rotations: RefCell<HashMap<RenderTile, Rc<RotationGrid>>>,
     /// One result per source layer and tile. RenderTile includes the filter zoom.
-    filter_matches: RefCell<HashMap<(usize, RenderTile), TileMatches>>,
+    filter_matches: RefCell<HashMap<(usize, RenderTile), ex::plan::Matches>>,
     /// `smooth_tile` by tile.
     smooth_tiles: RefCell<HashMap<RenderTile, bool>>,
 }
@@ -668,18 +663,13 @@ impl<'a> Ctx<'a> {
             out.push(BucketFeature { feature, ty: f.ty, geometry, sort_key, index });
         };
         let mut cache = self.filter_matches.borrow_mut();
-        let matched = layer.filter_batch.as_ref().and_then(|batch| {
-            let result = cache.entry((batch.id, tf.tile)).or_insert_with(|| {
+        let matched = layer.filter_batch.as_ref().map(|batch| {
+            let result = cache.entry((batch.index(), tf.tile)).or_insert_with(|| {
                 let display = self.transform.zoom;
-                let selection = batch.group.visible(display);
                 let env = ex::Environment::at_zoom(display).with_filter_zoom(zoom);
-                let matches = selection
-                    .matcher
-                    .scan(&env)
-                    .evaluate_many(&tf.layer.features, |f| (&f.properties, geometry_type(f.ty)));
-                TileMatches { selection, matches }
+                batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
             });
-            result.selection.position(batch.slot).map(|i| result.matches.features(i))
+            result.features(batch.slot())
         });
         if let Some(indices) = matched {
             for &index in indices {
@@ -1562,8 +1552,7 @@ mod tests {
             {"id":"wide","source":"s","type":"circle","filter":[">",["number",["get","lanes"]],1]},
             {"id":"any","source":"s","type":"circle","filter":["has","lanes"]}
         ]}));
-        let selection = style.layers[0].filter_batch.as_ref().unwrap().group.visible(0.);
-        let mut scan = selection.matcher.scan(&ex::Environment::at_zoom(0.));
+        let selection = style.layers[0].filter_batch.as_ref().unwrap();
         let inputs = (0..67)
             .map(|i| {
                 // A resolved image cannot be encoded in the batch input frame.
@@ -1579,7 +1568,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         for len in [0, 1, 31, 32, 33, 64, 67] {
-            let matches = scan.evaluate_many(&inputs[..len], |p| (p, ex::GeometryType::Point));
+            let matches = selection
+                .evaluate_many(&ex::Environment::at_zoom(0.), &inputs[..len], |p| (p, ex::GeometryType::Point));
             assert_eq!(matches.features(0), [31, 33, 64, 66].into_iter().filter(|&i| i < len).collect::<Vec<_>>());
             assert_eq!(matches.features(1), (0..len).collect::<Vec<_>>());
         }

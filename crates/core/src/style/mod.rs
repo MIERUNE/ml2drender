@@ -1,21 +1,20 @@
 //! Renderer-side layer metadata and tile filter sharing.
 
+#[cfg(test)]
 mod filter;
 use crate::expression as ex;
 use crate::hash::HashMap;
 use crate::render::raster::LayerBlend;
 pub use ex::PropValue;
-pub(crate) use filter::Selection;
 use serde_json::Value as J;
-use std::rc::Rc;
 
 pub struct Layer {
     raw_index: Option<usize>,
     pub blend: Option<LayerBlend>,
     // Compile after filtering finds drawable lines. Layers sharing layout can have different paint.
     pub line_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
-    pub spec: Rc<ex::style::Layer>,
-    pub filter_batch: Option<filter::BatchSlot>,
+    pub spec: ex::style::Layer,
+    pub filter_batch: Option<ex::plan::FilterGroup>,
 }
 
 impl std::ops::Deref for Layer {
@@ -53,11 +52,12 @@ impl Style {
         // The renderer keeps styles fixed. Bind state defaults at compile time.
         let (compiled, _) = ex::style::CompiledLayers::compile(&json);
         let mut layers: Vec<Layer> = Vec::with_capacity(compiled.len());
+        let filter_groups = compiled.filter_groups();
         // Group the original declarations once. Keep missing keys distinct from explicit
         // null and compare before resolving refs, just as symbol placement does.
         let mut groups = HashMap::default();
         let mut symbols = Vec::new();
-        for spec in compiled {
+        for (spec, filter_batch) in compiled.into_iter().zip(filter_groups) {
             let raw_index = raw_by_id.get(spec.id()).copied();
             if spec.layer_type() == &ex::style::LayerType::Symbol {
                 let raw = raw_index.map_or(&J::Null, |i| &json["layers"][i]);
@@ -72,15 +72,8 @@ impl Style {
                 .layer_blend_key()
                 .is_none_or(|key| spec.paint(key).is_input_independent())
                 .then(|| blend_at(&spec, 0.0));
-            layers.push(Layer {
-                raw_index,
-                blend,
-                line_plan: Default::default(),
-                filter_batch: None,
-                spec: Rc::new(spec),
-            });
+            layers.push(Layer { raw_index, blend, line_plan: Default::default(), filter_batch, spec });
         }
-        filter::group_compiled(&mut layers);
         Style { json, layers, symbols }
     }
 
@@ -179,13 +172,13 @@ mod tests {
         ]}));
         let [a, b, c, d, e, f, g] = style.layers.as_slice() else { unreachable!() };
         let (a, b) = (a.filter_batch.as_ref().unwrap(), b.filter_batch.as_ref().unwrap());
-        assert!(Rc::ptr_eq(&a.group, &b.group));
-        assert_ne!(a.slot, b.slot);
-        assert!(Rc::ptr_eq(&a.group, &f.filter_batch.as_ref().unwrap().group));
-        assert!(Rc::ptr_eq(&a.group, &g.filter_batch.as_ref().unwrap().group));
-        assert!(!Rc::ptr_eq(&a.group, &c.filter_batch.as_ref().unwrap().group));
-        assert!(!Rc::ptr_eq(&a.group, &d.filter_batch.as_ref().unwrap().group));
-        assert_eq!(d.filter_batch.as_ref().unwrap().slot, e.filter_batch.as_ref().unwrap().slot);
+        assert_eq!(a.index(), b.index());
+        assert_ne!(a.slot(), b.slot());
+        assert_eq!(a.index(), f.filter_batch.as_ref().unwrap().index());
+        assert_eq!(a.index(), g.filter_batch.as_ref().unwrap().index());
+        assert_ne!(a.index(), c.filter_batch.as_ref().unwrap().index());
+        assert_ne!(a.index(), d.filter_batch.as_ref().unwrap().index());
+        assert_eq!(d.filter_batch.as_ref().unwrap().slot(), e.filter_batch.as_ref().unwrap().slot());
     }
 
     #[test]
@@ -201,8 +194,8 @@ mod tests {
         let style = Style::parse(serde_json::json!({"layers": layers}));
         for (i, layer) in style.layers.iter().enumerate() {
             let batch = layer.filter_batch.as_ref().unwrap();
-            assert_eq!(batch.id, 0);
-            assert_eq!(batch.slot, i);
+            assert_eq!(batch.index(), 0);
+            assert_eq!(batch.slot(), i);
         }
     }
 
@@ -214,15 +207,18 @@ mod tests {
             {"id":"always","type":"line","source":"s","filter":["has","y"]},
             {"id":"id","type":"line","source":"s","filter":["==",["id"],1]}
         ]}));
-        let group = &style.layers[0].filter_batch.as_ref().unwrap().group;
-        let low = group.visible(9.);
-        assert!(Rc::ptr_eq(&low, &group.visible(9.5)));
-        let high = group.visible(10.);
-        assert_eq!(low.position(0), Some(0));
-        assert_eq!(high.position(0), None);
-        assert_eq!(low.position(1), None);
-        assert_eq!(high.position(1), Some(0));
-        assert_eq!(high.position(2), Some(1));
+        let group = style.layers[0].filter_batch.as_ref().unwrap();
+        let props = ex::Properties::Object(std::sync::Arc::new(
+            [("x".into(), ex::Value::Null), ("y".into(), ex::Value::Null)].into_iter().collect(),
+        ));
+        for zoom in [9., 9.5, 10., 9.] {
+            let hits = group.evaluate_many(&ex::Environment::at_zoom(zoom), std::slice::from_ref(&props), |p| {
+                (p, ex::GeometryType::Point)
+            });
+            assert_eq!(hits.features(0).len(), usize::from(zoom < 10.));
+            assert_eq!(hits.features(1).len(), usize::from(zoom >= 10.));
+            assert_eq!(hits.features(2), [0]);
+        }
         assert!(style.layers[3].filter_batch.is_none());
     }
 }

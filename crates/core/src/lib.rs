@@ -499,7 +499,7 @@ impl CompiledStyle {
         let mut consumers = HashMap::default();
         for layer in &style.layers {
             if let (Some(id), Some(name)) = (layer.source(), layer.source_layer()) {
-                consumers.entry((id, name)).or_insert_with(Vec::new).push(layer.spec.as_ref());
+                consumers.entry((id, name)).or_insert_with(Vec::new).push(&layer.spec);
             }
         }
         for ((id, name), layers) in consumers {
