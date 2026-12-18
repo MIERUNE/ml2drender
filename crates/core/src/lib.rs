@@ -347,7 +347,8 @@ fn filter_geojson(data: &J, filter: &J) -> Option<J> {
         };
         let mut feature = expression::Feature::new(expression::Properties::Object(properties));
         feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
-        matches!(e.evaluate(&expression::EvalContext::new(&feature)), expression::Value::Bool(true))
+        let ctx = expression::EvalContext::new(&feature).with_supported_script(&symbol::is_supported_script);
+        matches!(e.evaluate(&ctx), expression::Value::Bool(true))
     };
     let features: Vec<J> = data["features"].as_array().into_iter().flatten().filter(|f| keep(f)).cloned().collect();
     Some(serde_json::json!({"type": "FeatureCollection", "features": features}))
@@ -1001,7 +1002,7 @@ impl Renderer {
         self.style
             .layers
             .iter()
-            .filter(|l| !l.is_hidden(&expression::EvalContext::at_zoom(self.transform.zoom)))
+            .filter(|l| !l.is_hidden(&style::eval_context(self.transform.zoom)))
             .filter_map(|l| l.source())
             .collect()
     }
@@ -1220,7 +1221,7 @@ impl Renderer {
         let no_mask = render::raster::Mask::empty();
         for &(index, _) in &self.style.symbols {
             let layer = &self.style.layers[index];
-            if layer.is_hidden(&expression::EvalContext::at_zoom(self.transform.zoom)) {
+            if layer.is_hidden(&style::eval_context(self.transform.zoom)) {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
@@ -1300,7 +1301,7 @@ impl Renderer {
     /// `*-layer-opacity`, if the layer type has one.
     fn layer_opacity(&self, layer: &style::Layer) -> Option<f64> {
         let p = layer.paint(layer.layer_type().layer_opacity_key()?);
-        Some(render::num(&p.evaluate(&expression::EvalContext::at_zoom(self.transform.zoom))))
+        Some(render::num(&p.evaluate(&style::eval_context(self.transform.zoom))))
     }
 
     /// `*-layer-blend` (`normal` if the layer type has none).
@@ -1469,8 +1470,7 @@ impl Renderer {
         }
         self.evict(oldest.min(self.clock));
         let t = &self.transform;
-        let visible: Vec<bool> =
-            self.style.layers.iter().map(|l| !l.is_hidden(&expression::EvalContext::at_zoom(t.zoom))).collect();
+        let visible: Vec<bool> = self.style.layers.iter().map(|l| !l.is_hidden(&style::eval_context(t.zoom))).collect();
         // In a projected view the Mercator picture (rasters and DEMs) is warped into `out` before
         // each layer drawn directly (and at the end); those layers are drawn with `out_ctx`.
         let warp = self.projected.as_ref().map(|(_, w)| Rc::clone(w));
@@ -1740,7 +1740,7 @@ impl Renderer {
         let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| std::mem::take(&mut plan.labels));
         for &(index, group) in &self.style.symbols {
             let layer = &self.style.layers[index];
-            if layer.is_hidden(&expression::EvalContext::at_zoom(t.zoom)) {
+            if layer.is_hidden(&style::eval_context(t.zoom)) {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
@@ -4269,5 +4269,84 @@ mod tests {
         let dash = |p: &[u8]| p[1] < 128;
         let (limb, center) = (changes(&dashes, 12, &dash), changes(&dashes, 104, &dash));
         assert!(center >= 4 && limb.abs_diff(center) <= 1, "dash changes: limb {limb}, center {center}");
+    }
+
+    #[test]
+    fn is_supported_script_applies_to_filters_paint_and_symbol_layout() {
+        let view = View {
+            center: [0.0, 0.0],
+            zoom: 0.0,
+            bearing: 0.0,
+            width: 64,
+            height: 64,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        // Filter + PropertyPlan paint: Devanagari is unsupported (filtered out / painted blue),
+        // Arabic is supported (kept / painted red).
+        let filter_style = serde_json::json!({
+            "version": 8,
+            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
+                {"type": "Feature", "properties": {"name": "देवनागरी"}, "geometry": {"type": "Point", "coordinates": [-10, 0]}},
+                {"type": "Feature", "properties": {"name": "سلام۳۹"}, "geometry": {"type": "Point", "coordinates": [10, 0]}}
+            ]}}},
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#000000"}},
+                {"id": "c", "type": "circle", "source": "g",
+                    "filter": ["is-supported-script", ["get", "name"]],
+                    "paint": {"circle-radius": 8, "circle-color": "#ff0000"}}
+            ]
+        });
+        let mut r = Renderer::new(&filter_style.to_string(), view).unwrap();
+        let rgba = r.render().unwrap();
+        fn px(buf: &[u8], x: usize, y: usize) -> &[u8] {
+            &buf[(y * 64 + x) * 4..][..4]
+        }
+        // Left point (-10, 0) was filtered out; right point (10, 0) was kept.
+        assert_eq!(px(&rgba, 18, 32)[0], 0);
+        assert_eq!(px(&rgba, 46, 32)[0], 255);
+
+        // Line paint via PropertyPlan: supported -> red, unsupported -> blue.
+        let line_style = serde_json::json!({
+            "version": 8,
+            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
+                {"type": "Feature", "properties": {"name": "देवनागरी"}, "geometry": {"type": "LineString", "coordinates": [[-15, 10], [15, 10]]}},
+                {"type": "Feature", "properties": {"name": "سلام۳۹"}, "geometry": {"type": "LineString", "coordinates": [[-15, -10], [15, -10]]}}
+            ]}}},
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#000000"}},
+                {"id": "l", "type": "line", "source": "g",
+                    "paint": {
+                        "line-width": 6,
+                        "line-color": ["case", ["is-supported-script", ["get", "name"]], "#ff0000", "#0000ff"]
+                    }}
+            ]
+        });
+        let mut r = Renderer::new(&line_style.to_string(), view).unwrap();
+        let rgba = r.render().unwrap();
+        let has_red = rgba.as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[2] < 20);
+        let has_blue = rgba.as_chunks::<4>().0.iter().any(|p| p[2] > 200 && p[0] < 20);
+        assert!(has_red && has_blue, "line paint should distinguish supported and unsupported scripts");
+
+        // Symbol text-field: unsupported Devanagari falls back to ASCII, so glyph discovery asks
+        // for 0-255.pbf instead of 2304-2559.pbf.
+        let symbol_style = serde_json::json!({
+            "version": 8,
+            "glyphs": "local://glyphs/{fontstack}/{range}.pbf",
+            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
+                {"type": "Feature", "properties": {"name": "देवनागरी"}, "geometry": {"type": "Point", "coordinates": [0, 0]}}
+            ]}}},
+            "layers": [{
+                "id": "s", "type": "symbol", "source": "g",
+                "layout": {
+                    "text-field": ["case", ["is-supported-script", ["get", "name"]], ["get", "name"], "Fallback"],
+                    "text-font": ["Noto Sans Regular"]
+                }
+            }]
+        });
+        let r = Renderer::new(&symbol_style.to_string(), view).unwrap();
+        let urls: Vec<_> = r.needs().into_iter().map(|n| n.url).collect();
+        assert_eq!(urls, vec!["local://glyphs/Noto Sans Regular/0-255.pbf"]);
     }
 }

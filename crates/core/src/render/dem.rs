@@ -539,7 +539,7 @@ impl ColorRamp {
             && let (true, Some(labels)) = (e.is_zoom_constant(), e.interpolate_labels())
         {
             for &l in labels {
-                let g = crate::expression::EvalContext::at_zoom(ctx.transform.zoom).with_elevation(l);
+                let g = crate::style::eval_context(ctx.transform.zoom).with_elevation(l);
                 let c = match prop.evaluate(&g) {
                     Value::Color(c) => c,
                     _ => crate::expression::color::Color::TRANSPARENT,

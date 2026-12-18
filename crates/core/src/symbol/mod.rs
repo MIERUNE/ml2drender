@@ -11,3 +11,4 @@ mod projection;
 mod rtl_data;
 mod shaping;
 mod unicode;
+pub(crate) use unicode::is_supported_script;

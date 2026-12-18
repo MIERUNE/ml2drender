@@ -109,7 +109,7 @@ fn draw_pass(
     let has_variable =
         ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
-    let lay_now = |n: &str| layer.layout(n).evaluate(&crate::expression::EvalContext::at_zoom(t.zoom));
+    let lay_now = |n: &str| layer.layout(n).evaluate(&crate::style::eval_context(t.zoom));
     let keep_upright = lay_now(&format!("{prefix}-keep-upright")).is_truthy();
     let has_sort_key = !layer.layout("symbol-sort-key").is_constant();
     let mut sort_by_key = false;

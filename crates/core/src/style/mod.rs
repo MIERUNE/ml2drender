@@ -29,11 +29,19 @@ pub struct Style {
     pub symbols: Vec<(usize, usize)>,
 }
 
+pub(crate) fn eval_environment(zoom: f64) -> ex::Environment<'static> {
+    ex::Environment::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script)
+}
+
+pub(crate) fn eval_context(zoom: f64) -> ex::EvalContext<'static> {
+    ex::EvalContext::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script)
+}
+
 pub fn blend_at(layer: &ex::style::Layer, zoom: f64) -> LayerBlend {
     layer
         .layer_type()
         .layer_blend_key()
-        .and_then(|key| LayerBlend::parse(layer.paint(key).evaluate(&ex::EvalContext::at_zoom(zoom)).as_str()?))
+        .and_then(|key| LayerBlend::parse(layer.paint(key).evaluate(&eval_context(zoom)).as_str()?))
         .unwrap_or(LayerBlend::Normal)
 }
 

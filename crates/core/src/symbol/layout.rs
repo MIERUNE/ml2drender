@@ -41,7 +41,7 @@ pub enum SizeData {
 impl SizeData {
     fn new(p: &PropValue, tile_zoom: f64) -> SizeData {
         let crate::expression::analysis::ZoomCurve { kind, stops, interpolation: interp, .. } = p.curve();
-        let eval = |z: f64| num(&p.evaluate(&crate::expression::EvalContext::at_zoom(z)));
+        let eval = |z: f64| num(&p.evaluate(&crate::style::eval_context(z)));
         match kind {
             Kind::Constant => SizeData::Constant(eval(tile_zoom + 1.0)),
             Kind::Source => SizeData::Source,
