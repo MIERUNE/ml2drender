@@ -183,9 +183,48 @@ impl Target {
     }
 }
 
+// Round the 16.16 scale up so exact integer quotients stay integral.
+// Some alpha values round down in the original floating-point calculation.
+// Use zero as a sentinel for those rows and retain the original operation.
+static SCALE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut a = 1u32;
+    while a < 255 {
+        let scale = (255u32 << 16).div_ceil(a);
+        let mut c = 0;
+        while c < 256 && (c * scale) >> 16 == (c as f64 / (a as f64 / 255.0)) as u32 {
+            c += 1;
+        }
+        if c == 256 {
+            table[a as usize] = scale;
+        }
+        a += 1;
+    }
+    table
+};
+
+#[test]
+fn unpremultiply_matches_all_channel_alpha_pairs() {
+    for a in 0..=255u8 {
+        let mut pixels = std::array::from_fn::<_, 256, _>(|c| [c as u8, c as u8, c as u8, a]);
+        unpremultiply(&mut pixels);
+        for (c, pixel) in pixels.into_iter().enumerate() {
+            let v = if a == 0 || a == 255 { c as u8 } else { (c as f64 / (a as f64 / 255.0)) as u32 as u8 };
+            assert_eq!(pixel, [v, v, v, a]);
+        }
+    }
+}
+
 pub(super) fn unpremultiply(pixels: &mut [[u8; 4]]) {
     for p in pixels {
         if p[3] == 255 || p[3] == 0 {
+            continue;
+        }
+        let scale = SCALE[p[3] as usize];
+        if scale != 0 {
+            for c in &mut p[..3] {
+                *c = ((u32::from(*c) * scale) >> 16) as u8;
+            }
             continue;
         }
         let a = p[3] as f64 / 255.0;
