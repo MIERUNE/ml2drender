@@ -645,6 +645,7 @@ impl Builder<'_> {
                 return false;
             }
             let sort_key = sort_prop.map(|p| num(&self.ctx.layout(self.layer, p, Some(f), &tile)));
+            self.layer.promote_bucket_id(&mut f.feature);
             label.icon = icon;
             label.sort_key = sort_key;
             true

@@ -699,6 +699,10 @@ impl<'a> Ctx<'a> {
                 }
                 _ => 0.0,
             };
+            // Symbols also resolve text, icons and their sort key with the wire ID.
+            if layer.layer_type() != &ex::style::LayerType::Symbol {
+                layer.promote_bucket_id(&mut feature);
+            }
             out.push(BucketFeature { feature, ty: f.ty, geometry, sort_key, index });
         };
         let mut cache = self.filter_matches.borrow_mut();

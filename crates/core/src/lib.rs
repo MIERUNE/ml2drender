@@ -21,6 +21,8 @@ mod style;
 mod supercluster;
 mod symbol;
 mod tile;
+#[cfg(test)]
+mod vector_tests;
 pub use projection::Projection;
 pub mod reproject;
 
@@ -107,6 +109,7 @@ impl View {
 struct TileJson {
     tiles: Vec<String>,
     uses_ratio: bool,
+    sparse: bool,
     minzoom: u8,
     maxzoom: u8,
     tms: bool,
@@ -300,6 +303,7 @@ fn tilejson_from(json: &J, overrides: &J) -> TileJson {
         .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
         .unwrap_or_default();
     TileJson {
+        sparse: get("sparse").and_then(J::as_bool).unwrap_or(false),
         uses_ratio: tiles.iter().any(|url| url.contains("{ratio}")),
         tiles,
         minzoom: get("minzoom").and_then(J::as_f64).unwrap_or(0.0) as u8,
@@ -510,29 +514,36 @@ impl CompiledStyle {
             };
             sources.insert(id, CompiledSource { ty, json: Rc::new(src), data, requirements: Default::default() });
         }
-        let style = style::Style::parse(json);
+        let mut style = style::Style::parse(json);
         let mut consumers = HashMap::default();
-        for layer in &style.layers {
-            if let (Some(id), Some(name)) = (layer.source(), layer.source_layer()) {
-                consumers.entry((id, name)).or_insert_with(Vec::new).push(&layer.spec);
-            }
-        }
-        for ((id, name), layers) in consumers {
-            if let Some(src) = sources.get_mut(id)
+        for layer in &mut style.layers {
+            let spec = &layer.spec;
+            if let (Some(id), Some(name)) = (spec.source(), spec.source_layer())
+                && let Some(src) = sources.get(id)
                 && src.ty == "vector"
             {
+                let promote = &src.json["promoteId"];
+                // FeatureIndex.getId indexes the properties with an undefined key
+                // when the object has no entry for this source layer.
+                layer.promote_id = match promote {
+                    J::String(key) if !key.is_empty() => Some(key.clone()),
+                    J::Object(_) => Some(promote[name].as_str().unwrap_or("undefined").to_owned()),
+                    _ => None,
+                };
+                consumers.entry((id, name)).or_insert_with(|| (layer.promote_id.as_deref(), Vec::new())).1.push(spec);
+            }
+        }
+        for ((id, name), (promote, layers)) in consumers {
+            if let Some(src) = sources.get_mut(id) {
                 let max_zoom = layers
                     .iter()
                     .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
                     .map(|l| l.max_zoom())
                     .fold(f64::NEG_INFINITY, f64::max);
                 let mut keys = PropertyKeys::for_layers(layers);
-                // Source-level IDs are independent of expression property reads.
-                let promote = &src.json["promoteId"];
-                if let PropertyKeys::Known(keys) = &mut keys
-                    && let Some(id) = promote.as_str().or_else(|| promote[name].as_str())
-                {
-                    keys.insert(id.to_owned());
+                // Promotion and the cluster fallback read keys outside expressions.
+                if let (PropertyKeys::Known(keys), Some(id)) = (&mut keys, promote) {
+                    keys.extend([id.to_owned(), "cluster".into(), "cluster_id".into()]);
                 }
                 Rc::make_mut(&mut src.requirements).insert(name.to_owned(), LayerRequirements { max_zoom, keys });
             }
@@ -1115,11 +1126,14 @@ impl Renderer {
             }
             return (covering.into_iter().map(|t| (t, t.canonical)).collect(), fetch);
         };
-        // `TileManager.maxUnderzooming`: parents are only sought this far below the ideal zoom.
-        let covering = self.covering(src);
-        let min_z = covering.first().map_or(0, |t| (t.overscaled_z as i32 - 10).max(tj.minzoom as i32)) as u8;
-        for t in covering {
-            let mut id = Self::data_tile(tj, t.canonical);
+        let sparse = src.ty == "vector" && tj.sparse;
+        for t in self.covering(src) {
+            let requested = Self::data_tile(tj, t.canonical);
+            // TileManager.maxUnderzooming. Sparse vectors search from the
+            // actual request, rasters from the ideal display tile.
+            let start_z = if sparse { requested.z } else { t.overscaled_z };
+            let min_z = start_z.saturating_sub(10).max(tj.minzoom);
+            let mut id = requested;
             loop {
                 match src.tiles.get(&id) {
                     None => {
@@ -1128,7 +1142,9 @@ impl Renderer {
                     }
                     Some(Some(_)) => {
                         stamp(&mut last_used, id, self.clock);
-                        let canonical = if id == Self::data_tile(tj, t.canonical) { t.canonical } else { id };
+                        // Slice sparse ancestors to the requested child. Drawing the
+                        // entire parent would duplicate features in loaded siblings.
+                        let canonical = if sparse || id == requested { t.canonical } else { id };
                         if canonical != id {
                             stamp(&mut src.slice_last_used.borrow_mut(), (id, canonical), self.clock);
                         }
@@ -1372,8 +1388,8 @@ impl Renderer {
     }
 
     /// Hand over fetched bytes for `url` (as returned by `needs()`). `None` means the host could
-    /// not fetch it (e.g. 404): a vector tile is then empty, a raster tile is replaced by an
-    /// ancestor, a glyph range leaves its glyphs missing.
+    /// not fetch it (e.g. 404). Raster and sparse vector sources try an ancestor.
+    /// Other vector tiles are empty. Missing glyph ranges leave their glyphs unavailable.
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
         let image_count = self.sprites.images.len();
         self.sprites.provide(url, bytes);
@@ -1407,7 +1423,7 @@ impl Renderer {
                             continue;
                         }
                         changed = true;
-                        // Like MapLibre: a missing vector tile is just empty; a missing raster
+                        // A missing non-sparse vector tile is empty. A missing raster
                         // tile lets a parent show through, while an empty raster response
                         // (HTTP 204) is a transparent tile.
                         // A DEM tile that fails to decode also lets a parent show through.
@@ -1422,6 +1438,7 @@ impl Renderer {
                             ("raster-dem", Some(b)) => image::Image::decode(b)
                                 .and_then(|i| dem_from(&i, &src.json, tj.encoding.as_deref()))
                                 .map(|d| TileData::Dem(Rc::new(d))),
+                            ("vector", None) if tj.sparse => None,
                             _ if raster => None,
                             _ => {
                                 let used = |name: &str| {

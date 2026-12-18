@@ -9,10 +9,27 @@ use serde_json::Value as J;
 
 pub struct Layer {
     pub blend: Option<LayerBlend>,
+    pub promote_id: Option<String>,
     // Compile after filtering finds drawable lines. Layers sharing layout can have different paint.
     pub line_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
     pub spec: ex::style::Layer,
     pub filter_batch: Option<ex::plan::FilterGroup>,
+}
+
+impl Layer {
+    /// GL JS builds a bucket with the promoted ID after filtering and sorting
+    /// against the original MVT feature. Keep the wire ID intact for export.
+    pub fn promote_bucket_id(&self, feature: &mut ex::Feature) {
+        let Some(key) = &self.promote_id else { return };
+        let props = &feature.properties;
+        feature.id = match props.get(key) {
+            Some(value) => Some(crate::geojson::promoted_id(value.to_value())),
+            None if props.get("cluster").is_some_and(|v| v.to_value().is_truthy()) => {
+                props.get("cluster_id").map(|v| ex::Value::Number(v.to_value().to_js_number()))
+            }
+            None => None,
+        };
+    }
 }
 
 impl std::ops::Deref for Layer {
@@ -54,7 +71,7 @@ impl Style {
                 .layer_blend_key()
                 .is_none_or(|key| spec.paint(key).is_input_independent())
                 .then(|| blend_at(&spec, 0.0));
-            layers.push(Layer { blend, line_plan: Default::default(), filter_batch, spec });
+            layers.push(Layer { blend, promote_id: None, line_plan: Default::default(), filter_batch, spec });
         }
         Style { json, layers, symbols }
     }
