@@ -1,41 +1,28 @@
-# Compare the PR's WASM against its base and main on the same runner (scripts/bench.ts) and report
-# the result as a PR comment and job summary: the PR's own change and the cumulative change.
-# Fails when a case is slower than the base by more than 10%. After a merge into performance,
-# report the cumulative change only.
+# Compare the proposed merge with its exact PR base on the same runner.
 name: Benchmark
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, closed]
 
 permissions:
   contents: read
   pull-requests: write
 
 concurrency:
-  group: bench-${{ github.event.pull_request.number }}-${{ github.event.action == 'closed' }}
+  group: bench-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   bench:
-    if: github.event.action != 'closed' || (github.event.pull_request.merged && github.event.pull_request.base.ref == 'performance')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # Keep the exact result of this PR even if performance has advanced.
-          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || github.sha }}
-      - name: Check out main and the base
+      - name: Check out the PR base
         env:
-          # A PR into main compares against main only.
-          BASE: ${{ github.event.action != 'closed' && github.event.pull_request.base.ref != 'main' && github.event.pull_request.base.sha || '' }}
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          git fetch --no-tags --depth 1 origin refs/heads/main
-          git worktree add --detach ../main FETCH_HEAD
-          if [ -n "$BASE" ]; then
-            git fetch --no-tags --depth 1 origin "$BASE"
-            git worktree add --detach ../base FETCH_HEAD
-          fi
+          git fetch --no-tags --depth 1 origin "$BASE"
+          git worktree add --detach ../base FETCH_HEAD
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -50,39 +37,22 @@ jobs:
       - run: test -d fixtures/render || pnpm fixtures
       - run: pnpm install --frozen-lockfile --filter ./packages/ml2drender
       - run: pnpm build:wasm
-      # A checkout from the pure TypeScript era renders without WASM.
-      - name: Prepare main and the base
+      - run: node --test scripts/bench-report.test.ts
+      - name: Build the PR base
+        working-directory: ../base
         run: |
-          for name in main base; do
-            [ -d "../$name" ] || continue
-            if [ -f "../$name/Cargo.toml" ]; then
-              (cd "../$name" && rustup target add wasm32-unknown-unknown && cargo build -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm --target-dir "$GITHUB_WORKSPACE/target/$name")
-            else
-              (cd "../$name" && pnpm install --frozen-lockfile --filter ./packages/ml2drender)
-            fi
-          done
+          rustup target add wasm32-unknown-unknown
+          cargo build -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm --target-dir "$GITHUB_WORKSPACE/target/base"
       - name: Benchmark (Wasm)
         id: bench
         continue-on-error: true
         shell: bash
-        env:
-          MERGED: ${{ github.event.action == 'closed' }}
         run: |
           wasm=wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm
           short() { git -C "$1" rev-parse --short=12 HEAD; }
-          if [ "$MERGED" = true ]; then
-            echo "Cumulative change after merge: main \`$(short ../main)\` → performance \`$(short .)\`" | tee bench.md
-            echo >> bench.md
-            node scripts/bench.ts "main=../main:target/main/$wasm" performance=. --report-only | tee -a bench.md
-          elif [ -d ../base ]; then
-            echo "This PR \`$(short .)\` against its base \`$(short ../base)\`, and the cumulative change against main \`$(short ../main)\`" | tee bench.md
-            echo >> bench.md
-            node scripts/bench.ts "main=../main:target/main/$wasm" "base=../base:target/base/$wasm" pr=. | tee -a bench.md
-          else
-            echo "This PR \`$(short .)\` against main \`$(short ../main)\`" | tee bench.md
-            echo >> bench.md
-            node scripts/bench.ts "main=../main:target/main/$wasm" pr=. | tee -a bench.md
-          fi
+          echo "Proposed merge \`$(short .)\` against base \`$(short ../base)\`" | tee bench.md
+          echo >> bench.md
+          node scripts/bench.ts "base=../base:target/base/$wasm" pr=. | tee -a bench.md
       - name: Report
         if: always()
         env:
@@ -94,7 +64,7 @@ jobs:
             echo "The benchmark did not finish. Check the job log for details." >> bench.md
           fi
           cat bench.md >> "$GITHUB_STEP_SUMMARY"
-          if [ "$COMMENT" = true ]; then sh scripts/pr-comment.sh ${{ github.event.pull_request.number }} ${{ github.event.action == 'closed' && 'bench-main' || 'bench' }} bench.md; fi
+          if [ "$COMMENT" = true ]; then sh scripts/pr-comment.sh ${{ github.event.pull_request.number }} bench bench.md; fi
       - name: Fail on regression
         if: steps.bench.outcome == 'failure'
         run: |
