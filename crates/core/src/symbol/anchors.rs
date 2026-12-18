@@ -206,72 +206,71 @@ fn resample(
     anchors
 }
 
-/// `mergeLines`: join lines with the same text that share endpoints. Takes `(text, line)` per
-/// feature and returns, per feature, its merged line (`None` = merged into another).
-pub fn merge_lines(items: &[(Option<String>, Vec<P>)]) -> Vec<Option<Vec<P>>> {
+/// Join equally labelled parts in input order. A chain belongs to the feature
+/// that started it, even when a later part is prepended or bridges two chains.
+pub fn merge_lines<'a>(items: impl IntoIterator<Item = (Option<String>, &'a mut Vec<Vec<P>>)>) {
     use crate::hash::HashMap;
     let key = |text: &str, p: P| format!("{text}:{}:{}", p[0], p[1]);
-    // Each merged line: owning feature, chunks (feature indices) in order.
-    let mut merged: Vec<(usize, Vec<usize>)> = Vec::new();
-    let mut alive: Vec<bool> = Vec::new();
     let (mut left, mut right): (HashMap<String, usize>, HashMap<String, usize>) = Default::default();
-    let first_pt = |m: &(usize, Vec<usize>)| items[m.1[0]].1[0];
-    let last_pt = |m: &(usize, Vec<usize>)| *items[*m.1.last().unwrap()].1.last().unwrap();
-    for (fi, (text, line)) in items.iter().enumerate() {
-        let Some(text) = text.as_deref().filter(|t| !t.is_empty() && !line.is_empty()) else {
-            merged.push((fi, vec![fi]));
-            alive.push(true);
-            continue;
-        };
-        let (lk, rk) = (key(text, line[0]), key(text, *line.last().unwrap()));
-        match (right.get(&lk).copied(), left.get(&rk).copied()) {
-            (Some(ri), Some(li)) if ri != li => {
-                // mergeFromLeft: this line goes in front of `li`.
-                left.remove(&rk);
-                left.insert(lk.clone(), li);
-                merged[li].1.insert(0, fi);
-                // mergeFromRight: `li` (now starting with this line) goes after `ri`.
-                right.remove(&lk);
-                right.insert(rk.clone(), ri);
-                let chunks = std::mem::take(&mut merged[li].1);
-                merged[ri].1.extend(chunks);
-                left.remove(&lk);
-                right.remove(&rk);
-                let end = key(text, last_pt(&merged[ri]));
-                right.insert(end, ri);
-                alive[li] = false;
-            }
-            (Some(ri), _) => {
-                right.remove(&lk);
-                right.insert(rk, ri);
-                merged[ri].1.push(fi);
-            }
-            (None, Some(li)) => {
-                left.remove(&rk);
-                left.insert(lk, li);
-                merged[li].1.insert(0, fi);
-            }
-            _ => {
-                merged.push((fi, vec![fi]));
-                alive.push(true);
-                left.insert(lk, merged.len() - 1);
-                right.insert(rk, merged.len() - 1);
+    let mut parts: Vec<Vec<P>> = Vec::new();
+    let mut owners = Vec::new();
+    // A consumed chain has no chunks left.
+    let mut merged: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (text, geometry) in items {
+        let owner = owners.len();
+        for line in geometry.drain(..) {
+            let fi = parts.len();
+            parts.push(line);
+            let line = &parts[fi];
+            let Some(text) = text.as_deref().filter(|t| !t.is_empty() && !line.is_empty()) else {
+                merged.push((owner, vec![fi]));
+                continue;
+            };
+            let (lk, rk) = (key(text, line[0]), key(text, *line.last().unwrap()));
+            match (right.get(&lk).copied(), left.get(&rk).copied()) {
+                (Some(ri), Some(li)) if ri != li => {
+                    // mergeFromLeft: this line goes in front of `li`.
+                    left.remove(&rk);
+                    left.insert(lk.clone(), li);
+                    merged[li].1.insert(0, fi);
+                    // mergeFromRight: `li` (now starting with this line) goes after `ri`.
+                    right.remove(&lk);
+                    right.insert(rk.clone(), ri);
+                    let chunks = std::mem::take(&mut merged[li].1);
+                    merged[ri].1.extend(chunks);
+                    left.remove(&lk);
+                    right.remove(&rk);
+                    let last = *merged[ri].1.last().unwrap();
+                    let end = key(text, *parts[last].last().unwrap());
+                    right.insert(end, ri);
+                }
+                (Some(ri), _) => {
+                    right.remove(&lk);
+                    right.insert(rk, ri);
+                    merged[ri].1.push(fi);
+                }
+                (None, Some(li)) => {
+                    left.remove(&rk);
+                    left.insert(lk, li);
+                    merged[li].1.insert(0, fi);
+                }
+                _ => {
+                    merged.push((owner, vec![fi]));
+                    left.insert(lk, merged.len() - 1);
+                    right.insert(rk, merged.len() - 1);
+                }
             }
         }
-        let _ = first_pt;
+        owners.push(geometry);
     }
-    let mut out = vec![None; items.len()];
-    for (m, ok) in merged.iter().zip(alive) {
-        if !ok {
-            continue;
+    for (owner, chunks) in merged {
+        let Some((&first, rest)) = chunks.split_first() else { continue };
+        let mut pts = std::mem::take(&mut parts[first]);
+        for &chunk in rest {
+            pts.extend_from_slice(&parts[chunk][1..]);
         }
-        let mut pts = items[m.1[0]].1.clone();
-        for &c in &m.1[1..] {
-            pts.extend_from_slice(&items[c].1[1..]);
-        }
-        out[m.0] = Some(pts);
+        owners[owner].push(pts);
     }
-    out
 }
 
 fn dist_to_segment_sq(p: P, a: P, b: P) -> f64 {
@@ -427,14 +426,38 @@ mod tests {
     fn clip_and_merge() {
         let clipped = clip_line(&[vec![[-10.0, 5.0], [10.0, 5.0], [10.0, 20.0]]], 0.0, 0.0, 8.0, 8.0);
         assert_eq!(clipped, vec![vec![[0.0, 5.0], [8.0, 5.0]]]);
-        let t = Some("a".to_string());
-        let merged = merge_lines(&[
-            (t.clone(), vec![[0.0, 0.0], [1.0, 0.0]]),
-            (t.clone(), vec![[2.0, 0.0], [3.0, 0.0]]),
-            (t, vec![[1.0, 0.0], [2.0, 0.0]]),
+        let mut a = vec![segment(0, 1)];
+        let mut b = vec![segment(2, 3), segment(10, 11)];
+        let mut c = vec![segment(1, 2)];
+        merge_lines([&mut a, &mut b, &mut c].map(|g| (Some("a".into()), g)));
+        assert_eq!(a, [vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]]]);
+        assert_eq!(b, [segment(10, 11)]);
+        assert!(c.is_empty());
+    }
+
+    fn segment(from: i32, to: i32) -> Vec<P> {
+        vec![[from as f64, 0.0], [to as f64, 0.0]]
+    }
+
+    #[test]
+    fn merge_each_part_and_keep_unrelated_lines_in_order() {
+        let mut a = vec![segment(0, 1)];
+        let mut b = vec![segment(1, 2), segment(5, 6), segment(4, 5), segment(9, 10)];
+        let mut c = vec![segment(6, 7)];
+        let mut icon = vec![segment(7, 8)];
+        let mut other = vec![segment(7, 8)];
+        merge_lines([
+            (Some("a".into()), &mut a),
+            (Some("a".into()), &mut b),
+            (Some("a".into()), &mut c),
+            (None, &mut icon),
+            (Some("b".into()), &mut other),
         ]);
-        assert_eq!(merged[0], Some(vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]]));
-        assert_eq!((merged[1].as_ref(), merged[2].as_ref()), (None, None));
+        assert_eq!(a, [vec![[0., 0.], [1., 0.], [2., 0.]]]);
+        assert_eq!(b, [vec![[4., 0.], [5., 0.], [6., 0.], [7., 0.]], segment(9, 10)]);
+        assert!(c.is_empty());
+        assert_eq!(icon, [segment(7, 8)]);
+        assert_eq!(other, [segment(7, 8)]);
     }
 
     #[test]
