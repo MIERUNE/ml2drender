@@ -1,18 +1,18 @@
 /// <reference lib="webworker" />
-import type { ResourceResult } from './resources.ts';
-import { type ProjectedRenderer, type InitOptions, type Crs, MapRenderer, type SourceTile, type Tile } from '@ml2drender/wasm';
+import { type Crs, type ProjectedRenderer, type InitOptions, MapRenderer, type SourceTile, type Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
+import { assetMatcher, fetchBytes, requestAsset } from './shared-assets.ts';
 
 export type WorkerModule = { kind: 'module'; wasm: WebAssembly.Module };
 
 export type WorkerRequest =
-  | { kind: 'init'; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']>; shareResources: boolean }
+  | { kind: 'init'; generation: number; style: StyleSpecification; shareAssets: boolean; cache: NonNullable<InitOptions['cache']> }
   /** A tile of the Web Mercator grid, or with `crs` of that CRS's grid. */
   | { kind: 'render'; generation: number; id: number; tile: Tile; crs?: Crs }
   | { kind: 'source'; generation: number; id: number; tile: SourceTile; crs: Crs };
 
 export type WorkerResponse =
-  | { kind: 'resource'; generation: number; url: string; port: MessagePort }
+  | { kind: 'asset'; generation: number; url: string; reply: MessagePort }
   | { kind: 'ready'; generation: number }
   | { kind: 'image'; generation: number; id: number; bitmap: ImageBitmap; renderMs: number }
   | { kind: 'source'; generation: number; id: number; data: ArrayBuffer; renderMs: number }
@@ -22,18 +22,6 @@ let wasm: WebAssembly.Module | undefined;
 let generation = 0;
 let renderer: MapRenderer | undefined;
 const worker = self as DedicatedWorkerGlobalScope;
-
-function sharedResource(generation: number, url: string): Promise<Uint8Array<ArrayBuffer> | null> {
-  return new Promise((resolve, reject) => {
-    const { port1, port2 } = new MessageChannel();
-    port1.onmessage = ({ data }: MessageEvent<ResourceResult>) => {
-      port1.close();
-      if ('error' in data) reject(new Error(data.error));
-      else resolve(data.bytes);
-    };
-    worker.postMessage({ kind: 'resource', generation, url: new URL(url, self.location.href).href, port: port2 } satisfies WorkerResponse, [port2]);
-  });
-}
 
 // The demo assigns a new projection name every time the definition or grid changes.
 let projected: ProjectedRenderer | undefined;
@@ -52,11 +40,15 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     generation = request.generation;
     renderer = undefined;
     projected = undefined;
-    void MapRenderer.init(request.style, {
-      wasm,
-      cache: request.cache,
-      loadResource: request.shareResources ? url => sharedResource(request.generation, url) : undefined,
-    })
+    const shared = request.shareAssets && assetMatcher(request.style);
+    const loadResource = shared ? async (url: string) => {
+      if (!shared(url)) return fetchBytes(url);
+      const absolute = new URL(url, worker.location.href).href;
+      return requestAsset(reply => worker.postMessage({
+        kind: 'asset', generation: request.generation, url: absolute, reply,
+      } satisfies WorkerResponse, [reply]));
+    } : undefined;
+    void MapRenderer.init(request.style, { wasm, cache: request.cache, loadResource })
       .then((loaded) => {
         if (request.generation !== generation) return;
         renderer = loaded;

@@ -1,4 +1,4 @@
-import { ResourceRequests } from './resources.ts';
+import { assetPool } from './shared-assets.ts';
 import type { Crs, SourceTile, Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
 import type { WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
@@ -6,10 +6,12 @@ import type { WorkerModule, WorkerRequest, WorkerResponse } from './render-worke
 type TileImage = Pick<Extract<WorkerResponse, { kind: 'image' }>, 'bitmap' | 'renderMs'>;
 type SourceData = Pick<Extract<WorkerResponse, { kind: 'source' }>, 'data' | 'renderMs'>;
 
-// Touch devices keep metadata and glyphs, but release decoded tiles after each pair.
+// Each worker's WASM memory stays at its peak (hundreds of MB for a dense style in a projected CRS). Touch devices,
+// whose browsers kill a page sooner, get one worker. Keep compiled styles but release fetched resources and
+// decoded tiles between renders. Desktop workers already retain their renderer.
 const TOUCH = matchMedia('(pointer: coarse)').matches;
 const MAX_WORKERS = TOUCH ? 1 : 4;
-const CACHE = TOUCH ? { tiles: 'none' as const, reuseStyle: true } : { ttlMs: Infinity };
+const CACHE = TOUCH ? { ttlMs: 0, reuseStyle: true } : { ttlMs: Infinity };
 // Leave a core for the main thread and MapLibre's own workers.
 const WORKER_COUNT = Math.min(MAX_WORKERS, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
 
@@ -43,7 +45,7 @@ export class TileWorker {
     draining: false,
     worker: new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module' }),
   }));
-  private resources = new ResourceRequests();
+  private assets = assetPool();
   private generation = 0;
   private nextId = 0;
 
@@ -51,11 +53,12 @@ export class TileWorker {
     for (const slot of this.slots) {
       slot.worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
         const response = event.data;
-        if (response.kind === 'resource') {
-          if (response.generation === this.generation) void this.resources.load(response.url, response.port);
-          else {
-            response.port.postMessage({ error: 'Style changed' });
-            response.port.close();
+        if (response.kind === 'asset') {
+          if (response.generation === this.generation) {
+            void this.assets(response.url, response.reply);
+          } else {
+            response.reply.postMessage({ error: 'Style changed' });
+            response.reply.close();
           }
           return;
         }
@@ -105,14 +108,13 @@ export class TileWorker {
   async init(style: StyleSpecification): Promise<void> {
     const replaced = new Error('Style changed');
 
-    this.resources.abort();
-    this.resources = new ResourceRequests();
     const generation = ++this.generation;
+    this.assets = assetPool();
     await Promise.all(this.slots.map((slot) => {
       this.rejectAll(slot, replaced);
       return new Promise<void>((resolve, reject) => {
         slot.initializing = { resolve, reject };
-        slot.worker.postMessage({ kind: 'init', generation, style, cache: CACHE, shareResources: this.slots.length > 1 } satisfies WorkerRequest);
+        slot.worker.postMessage({ kind: 'init', generation, style, shareAssets: this.slots.length > 1, cache: CACHE } satisfies WorkerRequest);
       });
     }));
   }
@@ -162,7 +164,7 @@ export class TileWorker {
         slot.worker.postMessage(job.request);
         slot.active.set(job.request.id, job);
         if ((TOUCH && job.request.crs) || slot.active.size === 2) {
-          // Let the touch renderer trim decoded tiles before starting the next pair.
+          // Drain the touch renderer so its zero-TTL resources can be released.
           slot.draining = TOUCH;
           return;
         }
