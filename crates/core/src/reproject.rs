@@ -272,6 +272,7 @@ pub struct Warp {
     central_x: Option<f64>,
     /// `pixel_world`, computed once.
     pixels: std::cell::OnceCell<Vec<[f64; 2]>>,
+    rows: crate::projection::LatitudeCache,
     /// `inner_world_box`, computed once.
     inner: std::cell::OnceCell<Option<[f64; 4]>>,
     /// Device pixels per CSS pixel of the output.
@@ -334,6 +335,7 @@ impl Warp {
             reference_lng: 0.0,
             central_x: None,
             pixels: Default::default(),
+            rows: Default::default(),
             inner: Default::default(),
             pixel_ratio: view.pixel_ratio,
             picture_ratio: view.pixel_ratio,
@@ -500,7 +502,7 @@ impl Warp {
 
     /// Mercator (world = 1) → CRS coordinates, unfolded like `world_to_screen`.
     pub fn world_to_crs(&self, p: [f64; 2]) -> [f64; 2] {
-        self.proj.forward_continuous(p[0] * 360.0 - 180.0, tile::mercator_lat(p[1]))
+        self.proj.project_world_row(p[0] * 360.0 - 180.0, p[1], &self.rows)
     }
 
     /// CRS coordinates → output device pixel.

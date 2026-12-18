@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { type Crs, type InitOptions, MapRenderer, type SourceTile, type Tile } from '@ml2drender/wasm';
+import { type Crs, type ProjectedRenderer, type InitOptions, MapRenderer, type SourceTile, type Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
 import { resourceLoader } from './resource-cache.ts';
 
@@ -22,6 +22,13 @@ let generation = 0;
 let renderer: MapRenderer | undefined;
 const worker = self as DedicatedWorkerGlobalScope;
 
+// The demo assigns a new projection name every time the definition or grid changes.
+let projected: ProjectedRenderer | undefined;
+function projection(active: MapRenderer, crs: Crs) {
+  if (!projected || !crs.name || projected.crs.name !== crs.name) projected = active.projected(crs);
+  return projected;
+}
+
 worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => {
   const request = event.data;
   if (request.kind === 'module') {
@@ -31,6 +38,7 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
   if (request.kind === 'init') {
     generation = request.generation;
     renderer = undefined;
+    projected = undefined;
     const loadResource = request.cache.ttlMs === 0 ? resourceLoader() : undefined;
     void MapRenderer.init(request.style, { wasm, cache: request.cache, loadResource })
       .then((loaded) => {
@@ -52,13 +60,14 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
   const started = performance.now();
   try {
     if (request.kind === 'source') {
-      const tile = await active.projected(request.crs).getTile(request.tile);
+      const tile = await projection(active, request.crs).getTile(request.tile);
       if (request.generation !== generation) return;
-      const data = tile.slice().buffer;
+      // The WASM backend returns a fresh copy. Keep the exact range for subarray outputs.
+      const data = tile.byteOffset === 0 && tile.byteLength === tile.buffer.byteLength ? tile.buffer : tile.slice().buffer;
       worker.postMessage({ kind: 'source', generation, id: request.id, data, renderMs: performance.now() - started } satisfies WorkerResponse, [data]);
       return;
     }
-    const target = request.crs ? active.projected(request.crs) : active;
+    const target = request.crs ? projection(active, request.crs) : active;
     const image = await target.renderTile(request.tile);
     if (request.generation !== generation) return;
     const renderMs = performance.now() - started;

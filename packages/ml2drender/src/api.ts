@@ -511,23 +511,7 @@ export abstract class BaseMapRenderer {
         const box = coreBox(projjson, { bbox: tile(sourceTile).bbox, width: 512, height: 512 });
         return backend.exportTile(box, sourceTile.source);
       },
-      toStyle: ({ tiles }) => {
-        if (typeof crs.name !== 'string' || !crs.name) throw new TypeError('crs.name is required for toStyle');
-        const style = this.#style;
-        const sources: Record<string, SourceSpecification> = {};
-        for (const [id, source] of Object.entries(style.sources)) {
-          const common = { tiles: [tiles(id)], ...('attribution' in source && source.attribution ? { attribution: source.attribution } : {}) };
-          if (source.type === 'vector' || source.type === 'geojson') sources[id] = { type: 'vector', ...common };
-          else if (source.type === 'raster' || source.type === 'image') sources[id] = { type: 'raster', tileSize: 512, ...common };
-          else if (source.type === 'raster-dem') sources[id] = { type: 'raster-dem', tileSize: 512, encoding: 'terrarium', ...common };
-        }
-        const layers = style.layers.flatMap((layer): LayerSpecification[] => {
-          if (!('source' in layer) || typeof layer.source !== 'string') return [layer];
-          if (!sources[layer.source]) return [];
-          return [style.sources[layer.source].type === 'geojson' ? { ...layer, 'source-layer': layer.source } as LayerSpecification : layer];
-        });
-        return structuredClone({ ...style, projection: { type: crs.name }, sources, layers });
-      },
+      toStyle: ({ tiles }) => projectedStyle(this.#style, crs.name ?? '', tiles),
     };
   }
 
@@ -547,4 +531,22 @@ export abstract class BaseMapRenderer {
       },
     };
   }
+}
+
+/** Build the style for reprojected sources without instantiating a renderer. */
+export function projectedStyle(style: StyleSpecification, name: string, tiles: (source: string) => string): StyleSpecification {
+  if (typeof name !== 'string' || !name) throw new TypeError('crs.name is required for toStyle');
+  const sources: Record<string, SourceSpecification> = {};
+  for (const [id, source] of Object.entries(style.sources)) {
+    const common = { tiles: [tiles(id)], ...('attribution' in source && source.attribution ? { attribution: source.attribution } : {}) };
+    if (source.type === 'vector' || source.type === 'geojson') sources[id] = { type: 'vector', ...common };
+    else if (source.type === 'raster' || source.type === 'image') sources[id] = { type: 'raster', tileSize: 512, ...common };
+    else if (source.type === 'raster-dem') sources[id] = { type: 'raster-dem', tileSize: 512, encoding: 'terrarium', ...common };
+  }
+  const layers = style.layers.flatMap((layer): LayerSpecification[] => {
+    if (!('source' in layer) || typeof layer.source !== 'string') return [layer];
+    if (!sources[layer.source]) return [];
+    return [style.sources[layer.source].type === 'geojson' ? { ...layer, 'source-layer': layer.source } as LayerSpecification : layer];
+  });
+  return structuredClone({ ...style, projection: { type: name }, sources, layers });
 }

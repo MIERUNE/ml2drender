@@ -1,6 +1,6 @@
 import { addProjection, type LngLat, removeProjection } from 'maplibre-gl';
 import type * as GeoJSON from 'geojson';
-import { type Converter, converter as proj4Converter } from './proj';
+import { type Converter, converter as proj4Converter } from './proj.ts';
 
 /** A CRS for the output pane: ml2drender renders its tile grid, which MapLibre shows through `addProjection`. */
 export interface Crs {
@@ -98,14 +98,18 @@ export function clipToCrs(data: GeoJSON.GeoJSON | string, c: Crs): GeoJSON.GeoJS
   // projected edge is continuous, found by halving toward the half that moves the most.
   type Gap = { exit?: Position; entry?: Position };
   const gap = (a: Position, b: Position): Gap | undefined => {
-    if (!placed(a)) return placed(b) ? { entry: edge(b, a) } : {};
-    if (!placed(b)) return { exit: edge(a, b) };
     let [lo, hi, fLo, fHi] = [0, 1, forward(a), forward(b)];
+    if (!fLo.every(Number.isFinite)) return fHi.every(Number.isFinite) ? { entry: edge(b, a) } : {};
+    if (!fHi.every(Number.isFinite)) return { exit: edge(a, b) };
     for (let i = 0; i < 50 && distance(fLo, fHi) > tolerance; i++) {
       const t = (lo + hi) / 2;
       const p = lerp(a, b, t);
       const f = forward(p);
       if (!f.every(Number.isFinite)) return { exit: edge(a, p), entry: edge(b, p) };
+      // Stop on short, locally straight segments. A jump at the seam leaves
+      // the projected midpoint far from the midpoint of the chord.
+      if (distance(fLo, fHi) < c.extent / 100 &&
+          Math.hypot(f[0] - (fLo[0] + fHi[0]) / 2, f[1] - (fLo[1] + fHi[1]) / 2) < tolerance / 4) return;
       if (distance(fLo, f) >= distance(f, fHi)) [hi, fHi] = [t, f]; else [lo, fLo] = [t, f];
     }
     return distance(fLo, fHi) > tolerance ? { exit: lerp(a, b, lo), entry: lerp(a, b, hi) } : undefined;

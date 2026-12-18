@@ -106,6 +106,7 @@ impl View {
 #[derive(Clone)]
 struct TileJson {
     tiles: Vec<String>,
+    uses_ratio: bool,
     minzoom: u8,
     maxzoom: u8,
     tms: bool,
@@ -151,6 +152,8 @@ struct Source {
     data: Data,
     /// Decoded tiles; `None` when the host could not fetch (or decode) it.
     tiles: HashMap<TileId, Option<TileData>>,
+    /// Other density of a {ratio} source. Both variants age with the same tile ID.
+    other_density: HashMap<TileId, Option<TileData>>,
     /// GeoJSON tiles and overzoom slices shared by glyph discovery and all style layers.
     /// Include the data tile so fallback parents cannot share the wrong slice, and whether the
     /// slice keeps a whole tile of buffer for points (a tile view, see `View::tiled`).
@@ -271,9 +274,9 @@ pub struct Renderer {
     /// Prepared labels and code points by font stack. They depend on source data and camera, not
     /// on downloaded glyphs.
     glyph_plan: std::cell::RefCell<Option<symbol::layout::GlyphPlan>>,
-    /// Tile URLs returned by `needs()` and not yet provided, with the (source, tile) they fill.
+    /// Tile URLs returned by `needs()` and not yet provided, with their source, tile and density.
     /// `provide` matches against these, so a view change in between does not lose them.
-    requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId)>>>,
+    requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId, bool)>>>,
     /// Advances with every view change, or set by `set_ticket`; orders tiles for eviction.
     clock: u64,
     view: View,
@@ -292,11 +295,13 @@ pub struct Renderer {
 
 fn tilejson_from(json: &J, overrides: &J) -> TileJson {
     let get = |k: &str| overrides.get(k).filter(|v| !v.is_null()).or_else(|| json.get(k));
+    let tiles: Vec<String> = get("tiles")
+        .and_then(J::as_array)
+        .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
+        .unwrap_or_default();
     TileJson {
-        tiles: get("tiles")
-            .and_then(J::as_array)
-            .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
-            .unwrap_or_default(),
+        uses_ratio: tiles.iter().any(|url| url.contains("{ratio}")),
+        tiles,
         minzoom: get("minzoom").and_then(J::as_f64).unwrap_or(0.0) as u8,
         maxzoom: get("maxzoom").and_then(J::as_f64).unwrap_or(22.0) as u8,
         tms: get("scheme").and_then(J::as_str) == Some("tms"),
@@ -375,6 +380,7 @@ fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
             tolerance: src["tolerance"].as_f64().unwrap_or(0.375) * scale,
             generate_id: src["generateId"].as_bool().unwrap_or(false),
             promote_id: src["promoteId"].as_str().map(String::from),
+            layer_promote_id: src["promoteId"]["_geojsonTileLayer"].as_str().map(String::from),
             line_metrics: src["lineMetrics"].as_bool().unwrap_or(false),
         },
     )
@@ -593,6 +599,7 @@ impl Renderer {
                         data: def.data,
                         requirements: def.requirements,
                         tiles: HashMap::default(),
+                        other_density: HashMap::default(),
                         vector_layers: Default::default(),
                         buckets: Default::default(),
                         last_used: Default::default(),
@@ -656,6 +663,16 @@ impl Renderer {
         if view.pixel_ratio != self.view.pixel_ratio && !self.style.json["sprite"].is_null() {
             self.sprites = sprite::Sprites::new(&self.style.json["sprite"], view.pixel_ratio);
         }
+        if (view.pixel_ratio > 1.0) != (self.view.pixel_ratio > 1.0) {
+            for src in self.sources.values_mut() {
+                if matches!(&src.data, Data::Tiled(tj) if tj.uses_ratio) {
+                    std::mem::swap(&mut src.tiles, &mut src.other_density);
+                    src.vector_layers.get_mut().clear();
+                    src.buckets.get_mut().clear();
+                    src.slice_last_used.get_mut().clear();
+                }
+            }
+        }
         self.view = view;
         self.clock += 1;
         self.set_max_zoom(self.max_zoom);
@@ -717,6 +734,7 @@ impl Renderer {
                 // Decoded with the style's layers only.
                 src.all_layers = true;
                 src.tiles.clear();
+                src.other_density.clear();
                 src.vector_layers.get_mut().clear();
                 *self.glyph_plan.get_mut() = None;
             }
@@ -937,6 +955,7 @@ impl Renderer {
             } else {
                 None
             };
+            src.other_density.clear();
             src.tiles.retain(|id, _| Some(*id) == parent);
             src.last_used.get_mut().retain(|id, _| Some(*id) == parent);
             slices.clear();
@@ -953,6 +972,7 @@ impl Renderer {
             let slices = src.slice_last_used.get_mut();
             if !evicted.is_empty() {
                 src.tiles.retain(|id, _| !evicted.contains(id));
+                src.other_density.retain(|id, _| !evicted.contains(id));
                 slices.retain(|(data, _), _| !evicted.contains(data));
             }
             // A child can own a full set of geometry buckets even when
@@ -1147,11 +1167,12 @@ impl Renderer {
                 }
                 Data::Tiled(tj) if !tj.tiles.is_empty() => {
                     for t in self.resolve(src).1 {
-                        let url = tile::tile_url(&tj.tiles, t, tj.tms);
+                        let hidpi = tj.uses_ratio && self.view.pixel_ratio > 1.0;
+                        let url = tile::tile_url(&tj.tiles, t, tj.tms, hidpi);
                         let mut requested = self.requested.borrow_mut();
                         let targets = requested.entry(url.clone()).or_default();
-                        if !targets.iter().any(|(s, u)| s == id && *u == t) {
-                            targets.push((id.to_string(), t));
+                        if !targets.iter().any(|(s, u, dense)| s == id && *u == t && *dense == hidpi) {
+                            targets.push((id.to_string(), t, hidpi));
                         }
                         out.insert(url);
                     }
@@ -1203,7 +1224,6 @@ impl Renderer {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
-            let raw = self.style.layer_json(layer);
             for (rt, tl, buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let Some(l) = self.source_layer(src, layer, tl.as_deref()) else { continue };
@@ -1226,8 +1246,7 @@ impl Renderer {
                     continue;
                 }
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
-                if let Some(labels) = symbol::layout::glyph_dependencies(layer, &ctx, &tf, raw, &mut plan.dependencies)
-                {
+                if let Some(labels) = symbol::layout::glyph_dependencies(layer, &ctx, &tf, &mut plan.dependencies) {
                     #[cfg(test)]
                     self.probe.labels(self, layer, rt, buckets, labels.len());
                     plan.labels.insert((index, rt), labels);
@@ -1376,8 +1395,14 @@ impl Renderer {
                     };
                 }
                 Data::Tiled(tj) => {
-                    for &(_, t) in requested.iter().filter(|(s, _)| s == id) {
-                        if src.tiles.contains_key(&t) {
+                    for &(_, t, hidpi) in requested.iter().filter(|(s, _, _)| s == id) {
+                        // Concurrent renders can switch density while the host fetches this URL.
+                        let tiles = if hidpi != (self.view.pixel_ratio > 1.0) && tj.uses_ratio {
+                            &mut src.other_density
+                        } else {
+                            &mut src.tiles
+                        };
+                        if tiles.contains_key(&t) {
                             continue;
                         }
                         changed = true;
@@ -1410,7 +1435,7 @@ impl Renderer {
                                 )))
                             }
                         };
-                        src.tiles.insert(t, decoded);
+                        tiles.insert(t, decoded);
                         stamp(src.last_used.get_mut(), t, self.clock);
                     }
                 }
@@ -1513,7 +1538,6 @@ impl Renderer {
             if !visible[i] {
                 continue;
             }
-            let raw = self.style.layer_json(layer);
             let direct = direct(layer);
             // A raster blending with the map, which a projected view holds in `out`.
             let blended_raster = warp.is_some()
@@ -1547,13 +1571,13 @@ impl Renderer {
             }
             if layer.layer_type() == &LayerType::Background {
                 if !opaque_drawn[i] {
-                    render::draw_background(main, layer, lctx, raw, render::Pass::All);
+                    render::draw_background(main, layer, lctx, render::Pass::All);
                 }
                 continue;
             }
             if layer.layer_type() == &LayerType::Symbol {
-                if let Some(&i) = leader_of.get(layer.id()) {
-                    symbol::draw::draw_symbol_layer(main, layer, lctx, raw, &symbol_layers[i].2, &placements[i]);
+                if let Some(i) = leader_of[layer.layout_zoom_group_index()] {
+                    symbol::draw::draw_symbol_layer(main, layer, lctx, &symbol_layers[i].1, &placements[i]);
                 }
                 continue;
             }
@@ -1595,7 +1619,6 @@ impl Renderer {
                         layer,
                         lctx,
                         tiles,
-                        raw,
                         if opaque_drawn[i] { render::Pass::Translucent } else { render::Pass::All },
                     );
                 }
@@ -1605,8 +1628,8 @@ impl Renderer {
                         Data::GeoJson(g) => g.maxzoom(),
                         _ => 22,
                     };
-                    let has_gradient = !raw["paint"]["line-gradient"].is_null();
-                    let has_pattern = !raw["paint"]["line-pattern"].is_null();
+                    let has_gradient = layer.paint_properties().is_set("line-gradient");
+                    let has_pattern = layer.paint_properties().is_set("line-pattern");
                     render::draw_line(
                         dest,
                         layer,
@@ -1662,8 +1685,8 @@ impl Renderer {
         ctx: &render::Ctx,
         frame: &mut FrameTiles<'a>,
     ) -> (
-        Vec<(&'a style::Layer, &'a serde_json::Value, Vec<Rc<symbol::layout::SymbolBucket>>)>,
-        HashMap<&'a str, usize>,
+        Vec<(&'a style::Layer, Vec<Rc<symbol::layout::SymbolBucket>>)>,
+        Vec<Option<usize>>,
         Vec<Vec<Vec<symbol::placement::InstancePlacement>>>,
     ) {
         let t = ctx.transform;
@@ -1673,10 +1696,9 @@ impl Renderer {
         let no_mask = render::raster::Mask::empty();
         // Layers with identical layout share one bucket (`groupByLayout`): it is laid out and
         // placed once, for the first layer, and drawn by each with its own paint.
-        let mut symbol_layers: Vec<(&style::Layer, &serde_json::Value, Vec<Rc<symbol::layout::SymbolBucket>>)> =
-            Vec::new();
-        let mut leaders = vec![None; self.style.symbols.len()];
-        let mut leader_of: HashMap<&str, usize> = HashMap::default();
+        let mut symbol_layers: Vec<(&style::Layer, Vec<Rc<symbol::layout::SymbolBucket>>)> = Vec::new();
+        // The VM indexes resolved layout groups in the full compiled layer list.
+        let mut leaders = vec![None; self.style.layers.len()];
         let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| std::mem::take(&mut plan.labels));
         for &(index, group) in &self.style.symbols {
             let layer = &self.style.layers[index];
@@ -1684,14 +1706,12 @@ impl Renderer {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
-            let raw = self.style.layer_json(layer);
-            if let Some(i) = leaders[group] {
-                leader_of.insert(layer.id(), i);
+            if leaders[group].is_some() {
                 continue;
             }
             leaders[group] = Some(symbol_layers.len());
             let tiled = self.tiled();
-            let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, raw, tiled };
+            let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, tiled };
             let mut buckets = Vec::new();
             for (rt, tl, tile_buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
@@ -1708,13 +1728,13 @@ impl Renderer {
                     bucket
                 }));
             }
-            leader_of.insert(layer.id(), symbol_layers.len());
-            symbol_layers.push((layer, raw, buckets));
+
+            symbol_layers.push((layer, buckets));
         }
         let mut groups: Vec<&str> = Vec::new();
         let placement_input: Vec<symbol::placement::LayerBuckets> = symbol_layers
             .iter()
-            .map(|(layer, raw, buckets)| {
+            .map(|(layer, buckets)| {
                 let mut group = 0;
                 if !self.cross_source_collisions {
                     let src = layer.source().unwrap_or("");
@@ -1724,11 +1744,11 @@ impl Renderer {
                     }) as u32
                         + 1;
                 }
-                symbol::placement::LayerBuckets { layer, raw, buckets, group }
+                symbol::placement::LayerBuckets { layer, buckets, group }
             })
             .collect();
         let placements = symbol::placement::place(ctx, &placement_input, self.tiled());
-        (symbol_layers, leader_of, placements)
+        (symbol_layers, leaders, placements)
     }
 
     /// The opaque pass of a Mercator render, top-down (see `render::Pass`): records the pixels
@@ -1762,9 +1782,8 @@ impl Renderer {
                     continue;
                 }
                 target.layer = i as u16 + 1;
-                let raw = self.style.layer_json(layer);
                 opaque_drawn[i] = match layer.layer_type() {
-                    LayerType::Background => render::draw_background(target, layer, ctx, raw, render::Pass::Opaque),
+                    LayerType::Background => render::draw_background(target, layer, ctx, render::Pass::Opaque),
                     LayerType::Fill
                         if self.layer_opacity(layer).is_none_or(|o| o >= 1.0)
                             && self.layer_blend(layer) == render::raster::LayerBlend::Normal =>
@@ -1774,7 +1793,7 @@ impl Renderer {
                         };
                         let resolved = frame.get(self, name, src);
                         self.with_tiles(resolved, ctx, src, layer, (target.w, target.h, target.clip), |tiles| {
-                            render::draw_fill(target, layer, ctx, tiles, raw, render::Pass::Opaque)
+                            render::draw_fill(target, layer, ctx, tiles, render::Pass::Opaque)
                         })
                     }
                     _ => false,
@@ -1874,8 +1893,12 @@ impl Renderer {
         w: usize,
         h: usize,
     ) {
-        let hillshade =
-            (layer.layer_type() == &LayerType::Hillshade).then(|| render::dem::HillshadeParams::new(layer, ctx));
+        let hillshade = if layer.layer_type() == &LayerType::Hillshade {
+            let Some(params) = render::dem::HillshadeParams::new(layer, ctx) else { return };
+            Some(params)
+        } else {
+            None
+        };
         let ramp = (layer.layer_type() == &LayerType::ColorRelief).then(|| render::dem::ColorRamp::new(layer, ctx));
         let resolved = self.resolve(src).0;
         let tiles: Vec<RenderTile> = resolved.iter().map(|r| r.0).collect();
@@ -1923,6 +1946,46 @@ fn dem_from(img: &image::Image, src: &J, encoding: Option<&str>) -> Option<rende
 mod tests {
     use super::*;
     use crate::projection::test_crs;
+
+    #[test]
+    fn promoted_geojson_ids_reach_filters_even_on_cluster_leaves() {
+        use serde_json::json;
+        for (value, expected) in [(json!(true), json!(1)), (json!(false), json!(0)), (json!("007"), json!("007"))] {
+            for promote in [json!("fid"), json!({"_geojsonTileLayer":"fid"})] {
+                for cluster in [true, false] {
+                    let style = json!({"version":8,"sources":{"s":{"type":"geojson",
+                        "promoteId":promote,"cluster":cluster,"generateId":cluster,
+                        "data":{"type":"Feature","id":77,"properties":{"fid":value},
+                        "geometry":{"type":"Point","coordinates":[0,0]}}}},
+                        "layers":[{"id":"p","type":"circle","source":"s","filter":["==",["id"],expected]}]});
+                    let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+                    assert!(r.render().unwrap().iter().any(|&v| v != 0), "{style}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn geojson_id_fallbacks_preserve_unmapped_ids_and_cluster_ids() {
+        use serde_json::json;
+        let point = json!({"type":"Feature","id":77,"properties":{},"geometry":{"type":"Point","coordinates":[0,0]}});
+        for promote in [json!({"roads":"fid"}), json!({"_geojsonTileLayer":"fid"})] {
+            let tile = geojson_index(&point, &json!({"promoteId":promote})).tile(0, 0, 0);
+            assert_eq!(tile.features[0].id.as_ref().unwrap().wire_id(), Some(77));
+        }
+        let data = json!({"type":"FeatureCollection","features":[point,point]});
+        let tile = geojson_index(&data, &json!({"cluster":true,"promoteId":"fid","generateId":true})).tile(0, 0, 0);
+        assert_eq!(tile.features.len(), 1);
+        let cluster = &tile.features[0];
+        assert!(
+            cluster
+                .properties
+                .get("cluster_id")
+                .unwrap()
+                .to_value()
+                .strict_eq(&cluster.id.as_ref().unwrap().to_value())
+        );
+    }
 
     #[test]
     fn tilejson_supplies_metadata_even_with_inline_templates() {
@@ -2365,6 +2428,33 @@ mod tests {
     }
 
     #[test]
+    fn tile_ratio_routes_late_responses_to_the_requested_density() {
+        let style = r#"{"version":8,"sources":{"s":{"type":"raster","tiles":["/t{ratio}"],"tileSize":512}},"layers":[{"id":"r","type":"raster","source":"s"}]}"#;
+        let view = View::tile(0, 0, 0, 512);
+        let mut r = Renderer::new(style, view).unwrap();
+        assert_eq!(r.needs(), [Resource { url: "/t".into() }]);
+        r.set_view(View { pixel_ratio: 1.5, ..view });
+        assert_eq!(r.needs(), [Resource { url: "/t@2x".into() }]);
+        let red = encode_png(&[255, 0, 0, 255].repeat(16), 4, 4).unwrap();
+        r.provide("/t", Some(&red));
+        assert_eq!(r.needs(), [Resource { url: "/t@2x".into() }]);
+        r.provide("/t@2x", Some(&[]));
+        r.set_view(View { pixel_ratio: 2., ..view });
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap().iter().all(|&v| v == 0));
+        r.set_view(view);
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap().as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+        r.trim_tiles(false);
+        assert_eq!(r.needs(), [Resource { url: "/t".into() }]);
+        let mut fixed = Renderer::new(&style.replace("{ratio}", ""), view).unwrap();
+        fixed.needs();
+        fixed.provide("/t", Some(&[]));
+        fixed.set_view(View { pixel_ratio: 2., ..view });
+        assert!(fixed.needs().is_empty());
+    }
+
+    #[test]
     fn a_tilejson_url_is_fetched_beside_inline_tiles() {
         let style = r#"{"version":8,"sources":{"a":{"type":"raster","url":"tj.json","tiles":["inline/{z}/{x}/{y}"]}},"layers":[{"id":"a","type":"raster","source":"a"}]}"#;
         let mut r = Renderer::new(style, View::tile(2, 1, 1, 512)).unwrap();
@@ -2394,6 +2484,20 @@ mod tests {
         assert_eq!((from_tilejson.tile_size, from_tilejson.encoding.as_deref()), (512.0, Some("terrarium")));
         let overridden = tilejson_from(&tj, &serde_json::json!({"tileSize": 256, "encoding": "mapbox"}));
         assert_eq!((overridden.tile_size, overridden.encoding.as_deref()), (256.0, Some("mapbox")));
+    }
+
+    #[test]
+    fn zero_exaggeration_leaves_the_background_untouched() {
+        let png = encode_png(&[1, 2, 3, 255].repeat(64 * 64), 64, 64).unwrap();
+        for method in ["basic", "multidirectional", "standard", "combined", "igor"] {
+            let style = serde_json::json!({"version":8,"sources":{"d":{"type":"raster-dem","tileSize":64,"tiles":["/d"]}},
+                "layers":[{"id":"h","type":"hillshade","source":"d","paint":{"hillshade-method":method,"hillshade-exaggeration":0}}]});
+            let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 64)).unwrap();
+            for req in r.needs() {
+                r.provide(&req.url, Some(&png));
+            }
+            assert!(r.render().unwrap().iter().all(|&b| b == 0), "{method}");
+        }
     }
 
     #[test]
@@ -2841,6 +2945,18 @@ mod tests {
         r.set_keep_buckets(false);
         assert!(r.render().unwrap() == expected);
         assert_eq!(count(&r), 0);
+    }
+
+    #[test]
+    fn upright_line_icons_remain_visible_on_steep_lines() {
+        for coords in [[[0, -60], [1, 60]], [[1, 60], [0, -60]]] {
+            let style = serde_json::json!({"version":8,"sprite":"/sheet","sources":{"s":{"type":"geojson","data":{"type":"LineString","coordinates":coords}}},
+                "layers":[{"id":"i","type":"symbol","source":"s","layout":{"symbol-placement":"line-center","icon-image":"dot","icon-rotation-alignment":"map","icon-keep-upright":true,"icon-allow-overlap":true}}]});
+            let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+            r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+            r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+            assert!(r.render().unwrap().iter().any(|&b| b != 0), "{coords:?}");
+        }
     }
 
     #[test]

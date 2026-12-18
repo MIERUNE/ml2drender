@@ -176,9 +176,13 @@ pub struct HillshadeParams {
 }
 
 impl HillshadeParams {
-    pub fn new(layer: &Layer, ctx: &Ctx) -> HillshadeParams {
+    pub fn new(layer: &Layer, ctx: &Ctx) -> Option<HillshadeParams> {
         let t = super::dummy_tile();
         let p = |n: &str| ctx.paint(layer, n, None, &t);
+        let exaggeration = num(&p("hillshade-exaggeration")) as f32;
+        if exaggeration == 0.0 {
+            return None;
+        }
         let numbers = |v: Value| match v {
             Value::NumberArray(a) => a.to_vec(),
             Value::Number(n) => vec![n],
@@ -223,9 +227,8 @@ impl HillshadeParams {
                 [altitudes[i].sin(), altitudes[i].cos(), cos_az, sin_az]
             })
             .collect();
-        let exaggeration = num(&p("hillshade-exaggeration")) as f32;
         let base = 1.875 - exaggeration * 1.75;
-        HillshadeParams {
+        Some(HillshadeParams {
             method,
             exaggeration,
             accent: color(&p("hillshade-accent-color"), 1.0),
@@ -237,7 +240,7 @@ impl HillshadeParams {
             highlights,
             sources,
             filter: if p("resampling").as_str() == Some("nearest") { Filter::Nearest } else { Filter::Linear },
-        }
+        })
     }
 
     /// The fragment shader for slopes `deriv`.
@@ -285,7 +288,7 @@ impl HillshadeParams {
             }
             // combined
             1 => {
-                let c = cang(boosted, self.lights[0]).acos().clamp(0.0, PI / 2.0);
+                let c = cang(boosted, self.lights[0]).clamp(0.0, 1.0).acos();
                 let s = len(boosted).atan() * 4.0 / PI / PI;
                 add(scale(self.shadows[0], c * s), scale(self.highlights[0], (PI / 2.0 - c) * s))
             }

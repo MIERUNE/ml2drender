@@ -8,6 +8,7 @@ use super::arabic;
 use super::glyphs::{BORDER, Glyphs};
 use super::shaping::{self, IMAGE_PADDING, ONE_EM, PositionedIcon, SHAPING_DEFAULT_OFFSET, Shaping, Tex, WritingMode};
 use super::unicode;
+use crate::expression::style::resolve_tokens;
 use crate::expression::{Kind, Value};
 use crate::expression::{js::round as js_round, value::Formatted};
 use crate::hash::HashMap;
@@ -264,8 +265,8 @@ impl Resolved {
 }
 
 /// `getOverlapMode`.
-pub fn overlap_mode(layer: &Layer, ctx: &Ctx, tile: &RenderTile, raw: &serde_json::Value, kind: &str) -> &'static str {
-    if raw["layout"].get(format!("{kind}-overlap")).is_some_and(|v| !v.is_null()) {
+pub fn overlap_mode(layer: &Layer, ctx: &Ctx, tile: &RenderTile, kind: &str) -> &'static str {
+    if layer.layout_properties().is_set(format!("{kind}-overlap").as_str()) {
         match ctx.layout(layer, &format!("{kind}-overlap"), None, tile).as_str() {
             Some("always") => return "always",
             Some("cooperative") => return "cooperative",
@@ -274,35 +275,6 @@ pub fn overlap_mode(layer: &Layer, ctx: &Ctx, tile: &RenderTile, raw: &serde_jso
         }
     }
     if ctx.layout(layer, &format!("{kind}-allow-overlap"), None, tile).is_truthy() { "always" } else { "never" }
-}
-
-/// `resolveTokens`: `{name}` → the feature property (JS `String()`), or empty.
-fn resolve_tokens(props: &crate::expression::Properties, s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(open) = rest.find('{') {
-        let after = &rest[open + 1..];
-        match after.find(['{', '}']) {
-            Some(close) if after.as_bytes()[close] == b'}' && close > 0 => {
-                out.push_str(&rest[..open]);
-                if let Some(v) = props.get(&after[..close]) {
-                    out.push_str(&v.to_js_string());
-                }
-                rest = &after[close + 1..];
-            }
-            _ => {
-                out.push_str(&rest[..open + 1]);
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Whether a layout value is resolved for `{token}`s (a plain or camera-function string).
-fn resolves_tokens(raw: &serde_json::Value, prop: &PropValue) -> bool {
-    !crate::expression::is_expression(raw) && prop.is_feature_constant()
 }
 
 pub struct FeatureText {
@@ -331,7 +303,7 @@ struct LabelStyle {
 }
 
 impl LabelStyle {
-    fn new(layer: &Layer, ctx: &Ctx, tile: &RenderTile, raw: &serde_json::Value) -> Self {
+    fn new(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
         let font_prop = layer.layout("text-font");
         let font = font_prop.is_feature_constant().then(|| ctx.layout(layer, "text-font", None, tile));
         let field = layer.layout("text-field");
@@ -347,8 +319,8 @@ impl LabelStyle {
             has_text,
             font: font.as_ref().map(font_stack),
             transform,
-            text_tokens: resolves_tokens(&raw["layout"]["text-field"], field),
-            icon_tokens: resolves_tokens(&raw["layout"]["icon-image"], layer.layout("icon-image")),
+            text_tokens: layer.layout_properties().resolves_tokens("text-field"),
+            icon_tokens: layer.layout_properties().resolves_tokens("icon-image"),
         }
     }
 }
@@ -426,10 +398,9 @@ pub fn glyph_dependencies(
     layer: &Layer,
     ctx: &Ctx,
     tf: &TileFeatures,
-    raw: &serde_json::Value,
     out: &mut crate::symbol::glyphs::Dependencies,
 ) -> Option<Vec<SymbolFeature>> {
-    let style = LabelStyle::new(layer, ctx, &tf.tile, raw);
+    let style = LabelStyle::new(layer, ctx, &tf.tile);
     if !style.has_text || tf.layer.features.is_empty() {
         return None;
     }
@@ -486,7 +457,6 @@ pub struct Builder<'a> {
     pub layer: &'a Layer,
     pub ctx: &'a Ctx<'a>,
     pub glyphs: &'a Glyphs,
-    pub raw: &'a serde_json::Value,
     /// A tile view (`View::tiled`): keep anchors in the tile's buffer (the view is one tile of a grid, and
     /// labels crossing its border are placed from the buffer the same way in both tiles).
     pub tiled: bool,
@@ -508,8 +478,8 @@ impl Builder<'_> {
         let overscaling = 2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32);
         let tile_pixel_ratio = EXTENT / (512.0 * overscaling);
         let res = Resolved::new(layer, self.ctx, &tile);
-        let can_overlap = overlap_mode(layer, self.ctx, &tile, self.raw, "text") != "never"
-            || overlap_mode(layer, self.ctx, &tile, self.raw, "icon") != "never"
+        let can_overlap = overlap_mode(layer, self.ctx, &tile, "text") != "never"
+            || overlap_mode(layer, self.ctx, &tile, "icon") != "never"
             || self.lay("text-ignore-placement", None, &tile).is_truthy()
             || self.lay("icon-ignore-placement", None, &tile).is_truthy();
         let by_y = res.z_order == "viewport-y" || (res.z_order == "auto" && !res.sort_by_key);
@@ -576,7 +546,7 @@ impl Builder<'_> {
             || matches!(self.lay("icon-image", None, &tile), Value::ResolvedImage(_));
         let point = res.placement == "point";
         let sort_prop = res.sort_by_key.then_some("symbol-sort-key");
-        let style = LabelStyle::new(self.layer, self.ctx, &tile, self.raw);
+        let style = LabelStyle::new(self.layer, self.ctx, &tile);
         let mut features = prepared.unwrap_or_else(|| prepare_labels(self.layer, self.ctx, tf, &style));
         features.retain_mut(|label| {
             let f = &mut label.f;
@@ -915,8 +885,8 @@ impl Builder<'_> {
 
     /// `getTextVariableAnchorOffset`: anchors with offsets in em*ONE_EM units.
     fn variable_anchor_offset(&self, f: &BucketFeature, tile: &RenderTile) -> Option<Vec<(String, P)>> {
-        let raw = &self.raw["layout"];
-        if raw.get("text-variable-anchor-offset").is_some_and(|v| !v.is_null())
+        let layout = self.layer.layout_properties();
+        if layout.is_set("text-variable-anchor-offset")
             && let Value::VariableAnchorOffsetCollection(v) = self.lay("text-variable-anchor-offset", Some(f), tile)
         {
             let mut out = Vec::new();
@@ -933,14 +903,14 @@ impl Builder<'_> {
             }
             return Some(out);
         }
-        if !raw.get("text-variable-anchor").is_some_and(|v| !v.is_null()) {
+        if !layout.is_set("text-variable-anchor") {
             return None;
         }
         let anchors = match self.lay("text-variable-anchor", Some(f), tile) {
             Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>(),
             _ => return None,
         };
-        let offset = if raw.get("text-radial-offset").is_some_and(|v| !v.is_null()) {
+        let offset = if layout.is_set("text-radial-offset") {
             [num(&self.lay("text-radial-offset", Some(f), tile)) * ONE_EM, f64::INFINITY]
         } else {
             let o = num2(&self.lay("text-offset", Some(f), tile));
@@ -1027,7 +997,8 @@ impl Builder<'_> {
                 &mut circle_diameter,
             );
             num_icon_vertices = quads.len() * 4;
-            bucket.icon.push(symbol(quads, icon_size, c.icon_offset, WritingMode::Horizontal));
+            // An upright icon may flip along the line but has no vertical text shaping to switch to.
+            bucket.icon.push(symbol(quads, icon_size, c.icon_offset, WritingMode::HorizontalOnly));
             icon_index = Some(bucket.icon.len() - 1);
             if let Some(vi) = c.vertical_icon {
                 let quads = icon_quads(vi, icon_rotate, c.is_sdf_icon, c.has_icon_text_fit, c.layout_icon_size);
@@ -1038,7 +1009,7 @@ impl Builder<'_> {
         let mut text_idx: [Option<usize>; 3] = [None; 3];
         let mut text_box = None;
         let (mut num_glyph_vertices, mut num_vertical_glyph_vertices) = (0, 0);
-        let all: Vec<&str> = c.horizontal.iter().map(|h| h.0).collect();
+
         let horizontal_mode = if c.vertical.is_some() { WritingMode::Horizontal } else { WritingMode::HorizontalOnly };
         let mut text_circle = None;
         for (j, shaping) in c.horizontal {
@@ -1060,18 +1031,21 @@ impl Builder<'_> {
             num_glyph_vertices += quads.len() * 4;
             bucket.text.push(symbol(quads, text_size, c.text_offset, horizontal_mode));
             let idx = bucket.text.len() - 1;
-            let targets: &[&str] = if single { &all } else { std::slice::from_ref(j) };
-            for t in targets {
-                let slot = match *t {
+            let mut set_justify = |t: &str| {
+                let slot = match t {
                     "right" => 0,
                     "center" => 1,
                     _ => 2,
                 };
                 text_idx[slot] = Some(idx);
-            }
+            };
             if single {
+                for (t, _) in c.horizontal {
+                    set_justify(t);
+                }
                 break;
             }
+            set_justify(j);
         }
         let mut vertical_text = None;
         if let Some(v) = c.vertical {
@@ -1313,7 +1287,7 @@ fn glyph_quads(
     allow_vertical_placement: bool,
 ) -> Vec<Quad> {
     let rotate = text_rotate_deg * std::f64::consts::PI / 180.0;
-    let mut quads = Vec::new();
+    let mut quads = Vec::with_capacity(shaping.lines.iter().map(|l| l.glyphs.len()).sum());
     for line in &shaping.lines {
         for g in &line.glyphs {
             let (mut rect_buffer, mut is_sdf, mut pixel_ratio) = (BORDER as f64 + 1.0, true, 1.0);

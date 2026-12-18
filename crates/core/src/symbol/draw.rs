@@ -37,7 +37,6 @@ pub fn draw_symbol_layer(
     target: &mut Target,
     layer: &Layer,
     ctx: &Ctx,
-    raw: &serde_json::Value,
     buckets: &[Rc<SymbolBucket>],
     placements: &[Vec<InstancePlacement>],
 ) {
@@ -66,10 +65,10 @@ pub fn draw_symbol_layer(
             .then(ra.0.total_cmp(&rb.0))
     });
     if constant_or("icon-opacity", 1.0) != 0.0 {
-        draw_pass(target, layer, ctx, raw, &res, buckets, placements, &order, false);
+        draw_pass(target, layer, ctx, &res, buckets, placements, &order, false);
     }
     if constant_or("text-opacity", 1.0) != 0.0 {
-        draw_pass(target, layer, ctx, raw, &res, buckets, placements, &order, true);
+        draw_pass(target, layer, ctx, &res, buckets, placements, &order, true);
     }
 }
 
@@ -78,7 +77,6 @@ fn draw_pass(
     target: &mut Target,
     layer: &Layer,
     ctx: &Ctx,
-    raw: &serde_json::Value,
     res: &Resolved,
     buckets: &[Rc<SymbolBucket>],
     placements: &[Vec<InstancePlacement>],
@@ -91,9 +89,8 @@ fn draw_pass(
     let rotate_with_map = rotation_alignment == "map";
     let pitch_with_map = if is_text { res.text_pitch_alignment == "map" } else { res.icon_pitch_alignment == "map" };
     let along_line = rotation_alignment != "viewport" && res.placement != "point";
-    let has_variable = ["text-variable-anchor", "text-variable-anchor-offset"]
-        .iter()
-        .any(|k| raw["layout"].get(*k).is_some_and(|v| !v.is_null()));
+    let has_variable =
+        ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
     let lay_now = |n: &str| layer.layout(n).evaluate(&crate::expression::EvalContext::at_zoom(t.zoom));
     let keep_upright = lay_now(&format!("{prefix}-keep-upright")).is_truthy();
