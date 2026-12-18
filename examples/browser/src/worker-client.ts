@@ -1,3 +1,4 @@
+import { assetPool } from './shared-assets.ts';
 import type { Crs, SourceTile, Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
 import type { WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
@@ -44,6 +45,7 @@ export class TileWorker {
     draining: false,
     worker: new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module' }),
   }));
+  private assets = assetPool();
   private generation = 0;
   private nextId = 0;
 
@@ -51,6 +53,15 @@ export class TileWorker {
     for (const slot of this.slots) {
       slot.worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
         const response = event.data;
+        if (response.kind === 'asset') {
+          if (response.generation === this.generation) {
+            void this.assets(response.url, response.reply);
+          } else {
+            response.reply.postMessage({ error: 'Style changed' });
+            response.reply.close();
+          }
+          return;
+        }
         if (response.generation !== this.generation) {
           if (response.kind === 'image') response.bitmap.close();
           return;
@@ -98,11 +109,12 @@ export class TileWorker {
     const replaced = new Error('Style changed');
 
     const generation = ++this.generation;
+    this.assets = assetPool();
     await Promise.all(this.slots.map((slot) => {
       this.rejectAll(slot, replaced);
       return new Promise<void>((resolve, reject) => {
         slot.initializing = { resolve, reject };
-        slot.worker.postMessage({ kind: 'init', generation, style, cache: CACHE } satisfies WorkerRequest);
+        slot.worker.postMessage({ kind: 'init', generation, style, shareAssets: this.slots.length > 1, cache: CACHE } satisfies WorkerRequest);
       });
     }));
   }
