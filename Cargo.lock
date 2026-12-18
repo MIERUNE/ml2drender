@@ -383,6 +383,7 @@ dependencies = [
  "image-webp",
  "indexmap",
  "jpeg-encoder",
+ "libc",
  "miniz_oxide 0.8.9",
  "ml-style-vm",
  "png",
