@@ -26,6 +26,7 @@ interface Slot {
   worker: Worker;
   active: Map<number, Job>;
   waiting: Set<Job>;
+  draining: boolean;
   initializing?: { resolve: () => void; reject: (error: Error) => void };
 }
 
@@ -41,6 +42,7 @@ export class TileWorker {
   private readonly slots: Slot[] = Array.from({ length: WORKER_COUNT }, () => ({
     active: new Map(),
     waiting: new Set(),
+    draining: false,
     worker: new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module' }),
   }));
   private generation = 0;
@@ -137,15 +139,22 @@ export class TileWorker {
     }
   }
 
-  /** Post one tile ahead so the worker can keep drawing while its last reply is in transit. */
+  /** Overlap two Mercator requests. Projected views and exports can each need many source tiles. */
   private dispatch(slot: Slot) {
-    if (slot.active.size >= 2) return;
+    if (!slot.active.size) slot.draining = false;
+    if (slot.draining || slot.active.size >= 2) return;
     for (const job of slot.waiting) {
+      if (slot.active.size && job.request.crs) return;
       slot.waiting.delete(job);
       try {
         slot.worker.postMessage(job.request);
         slot.active.set(job.request.id, job);
-        return;
+        if (job.request.crs || slot.active.size === 2) {
+          // A zero-TTL renderer releases its resources only when the last request
+          // completes. Drain each pair on touch devices before starting the next.
+          slot.draining = TOUCH || !!job.request.crs;
+          return;
+        }
       } catch (error) {
         job.reject(error);
       }
