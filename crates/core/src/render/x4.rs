@@ -295,7 +295,17 @@ pub fn lanes(v: v128) -> [f32; 4] {
 #[inline]
 pub fn sample(level: (&crate::image::Level, crate::image::Filter), u: v128, v: v128, k: &K) -> [v128; 4] {
     let (l, filter) = level;
-    let (px, w, h) = (&l.px, l.w, l.h);
+    sample_pixels((&l.px, l.w, l.h, filter), u, v, k)
+}
+
+/// Sample an RGBA buffer directly, including encoded elevation tiles.
+#[inline]
+pub fn sample_pixels(
+    (px, w, h, filter): (&[[u8; 4]], usize, usize, crate::image::Filter),
+    u: v128,
+    v: v128,
+    k: &K,
+) -> [v128; 4] {
     let (wf, hf) = (f32x4_splat(w as f32), f32x4_splat(h as f32));
     let (tx, ty) = (f32x4_mul(u, wf), f32x4_mul(v, hf));
     // floor(t) as i64, clamped: clamping the float to [-1, size] first keeps both the texel and
