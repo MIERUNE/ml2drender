@@ -650,27 +650,11 @@ impl Builder<'_> {
             true
         });
         if res.placement == "line" {
-            let items: Vec<(Option<String>, Vec<P>)> = features
-                .iter()
-                .map(|s| {
-                    (
-                        s.text.as_ref().map(|t| t.sections.iter().map(|s| s.text.as_str()).collect()),
-                        s.f.geometry.first().cloned().unwrap_or_default(),
-                    )
-                })
-                .collect();
-            let merged = anchors::merge_lines(&items);
-            features = features
-                .into_iter()
-                .zip(merged)
-                .filter_map(|(mut s, m)| {
-                    let line = m?;
-                    if let Some(g) = s.f.geometry.first_mut() {
-                        *g = line;
-                    }
-                    Some(s)
-                })
-                .collect();
+            anchors::merge_lines(features.iter_mut().map(|s| {
+                let text = s.text.as_ref().map(|t| t.sections.iter().map(|s| s.text.as_str()).collect());
+                (text, &mut s.f.geometry)
+            }));
+            features.retain(|s| !s.f.geometry.is_empty());
         }
         if res.sort_by_key {
             features.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
