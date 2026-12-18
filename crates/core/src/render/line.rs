@@ -949,7 +949,9 @@ fn draw_feature(
     let dash_shift = (dash.is_some() && offset != 0.0).then(|| {
         let k = match &along {
             Some(_) => offset / tileratio / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)) * scale_x,
-            None => offset * EXTENT / (512.0 * 2f64.powf(ctx.transform.zoom - tf.tile.overscaled_z as f64)) * scale_x,
+            // GL JS scales tileSize by the overscale factor, so u_ratio
+            // uses the canonical tile width in screen pixels.
+            None => offset * EXTENT / ctx.tile_px(&tf.tile) * scale_x,
         };
         offset_distances(b, along.is_none()).into_iter().map(|d| d * k).collect::<Vec<f64>>()
     });
