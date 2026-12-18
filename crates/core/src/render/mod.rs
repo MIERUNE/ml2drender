@@ -952,6 +952,10 @@ pub fn draw_fill(
         let to_screen = screen_of(tf);
         let tp = pattern::TilePattern::new(ctx, &tf.tile);
         let mut outlines = Vec::new();
+        // In the combined pass the outline visits the same rings in fill order.
+        // Edge polygons are retriangulated on screen and cannot share those vertices.
+        let mut projected = Vec::new();
+        let reuse = ctx.transform.is_projected() && antialias && pass == Pass::All;
         let Some((first, _)) = bucket.groups.first() else { continue };
         let shared = [(*first, 0..bucket.polygons.len())];
         let groups = if shared_paint { &shared[..] } else { &bucket.groups };
@@ -1015,6 +1019,11 @@ pub fn draw_fill(
                     None => {
                         screen.clear();
                         screen.extend(points.iter().map(|p| to_screen(*p)));
+                        if reuse && opacity >= 0.01 {
+                            // Subdivision appends interior vertices after the original rings.
+                            let n: usize = bucket.ring_lens[polygon.ring_lens.clone()].iter().sum();
+                            projected.extend_from_slice(&screen[..n]);
+                        }
                         std::borrow::Cow::Borrowed(&bucket.triangles[polygon.triangles.clone()])
                     }
                 };
@@ -1082,7 +1091,7 @@ pub fn draw_fill(
                 }
             }
         }
-        prepared.push((tf, bucket, outlines));
+        prepared.push((tf, bucket, outlines, projected));
     }
     // Outlines are drawn after all fills (MapLibre's separate outline pass). Reading `occ`
     // while drawing needs it out of the target, so its culling is applied here instead.
@@ -1095,17 +1104,27 @@ pub fn draw_fill(
         (true, _) => occ[i] < layer_index || !cull && occ[i] != layer_index,
         _ => true,
     };
-    for (tf, bucket, outlines) in prepared {
+    for (tf, bucket, outlines, projected) in prepared {
+        let mut cache = projected.as_slice();
         let to_screen = screen_of(tf);
         let tp = pattern::TilePattern::new(ctx, &tf.tile);
         for (range, paint, pattern_size) in outlines {
             for polygon in &bucket.polygons[range] {
                 let points = &bucket.points[polygon.points.clone()];
+                let rings = &bucket.ring_lens[polygon.ring_lens.clone()];
+                // Subdivision appends vertices used only by interior triangles.
+                let points = if ctx.transform.is_projected() { &points[..rings.iter().sum()] } else { points };
                 screen.clear();
-                screen.extend(points.iter().map(|p| to_screen(*p)));
+                let count: usize = bucket.ring_lens[polygon.ring_lens.clone()].iter().sum();
+                if !polygon.edge && !cache.is_empty() {
+                    screen.extend_from_slice(&cache[..count]);
+                    cache = &cache[count..];
+                } else {
+                    screen.extend(points[..count].iter().map(|p| to_screen(*p)));
+                }
                 vary_of(&mut vary, &tp, pattern_size, points, &screen);
                 let mut start = 0;
-                for &len in &bucket.ring_lens[polygon.ring_lens.clone()] {
+                for &len in rings {
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
                     let open = len >= 2 && points[start] != points[start + len - 1];
                     for i in 1..len + open as usize {
@@ -1525,6 +1544,8 @@ mod tests {
         let mut single = polygon.to_vec();
         let expected = subdivide(&mut single, 0, &[0, 1, 2], 2.);
         assert!(single.len() > polygon.len());
+        // The outline pass projects only this prefix, even after triangulation is refined.
+        assert_eq!(&single[..polygon.len()], &polygon);
 
         let prefix = [[11., 10.], [10., 10.], [11., 11.]];
         let mut shared = prefix.to_vec();

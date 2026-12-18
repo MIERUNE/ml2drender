@@ -1170,6 +1170,15 @@ impl Renderer {
         render::Ctx::new(&self.transform, &self.sprites.images)
     }
 
+    fn symbol_key(&self, layer: &style::Layer, tile: RenderTile) -> render::BucketKey {
+        render::BucketKey::Symbol {
+            layout: layer.layout_group_index(),
+            wrap: tile.wrap,
+            pixel_ratio: self.transform.pixel_ratio.to_bits(),
+            tiled: self.tiled(),
+        }
+    }
+
     /// Glyph ranges still to fetch for the text of the loaded tiles. Text is only known once
     /// its tiles are decoded, so this grows as tiles arrive.
     fn glyph_needs(&self) -> Vec<(String, symbol::glyphs::RangeNeed)> {
@@ -1190,14 +1199,32 @@ impl Renderer {
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
             let raw = self.style.layer_json(layer);
-            for (rt, tl, _buckets) in &frame.get(self, name, src).layers {
+            for (rt, tl, buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let Some(l) = self.source_layer(src, layer, tl.as_deref()) else { continue };
+                // Layout reads the tile zoom and immutable style/feature inputs. Once a
+                // render consumed these labels their glyphs have been looked up (or failed)
+                // for the lifetime of this renderer. Export can build a bucket without
+                // requesting glyphs, so a bucket hit alone is insufficient.
+                let key = self.symbol_key(layer, rt);
+                // Vector export may reload tile data under the same tile ID.
+                let reuse = !src.all_layers;
+                #[cfg(test)]
+                let reuse = reuse && !self.probe.recheck_labels;
+                if reuse
+                    && buckets
+                        .borrow()
+                        .get(&key)
+                        .and_then(|b| b.downcast_ref::<symbol::layout::SymbolBucket>())
+                        .is_some_and(|b| b.glyph_layer == Some(index))
+                {
+                    continue;
+                }
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
                 if let Some(labels) = symbol::layout::glyph_dependencies(layer, &ctx, &tf, raw, &mut plan.dependencies)
                 {
                     #[cfg(test)]
-                    self.probe.labels(self, layer, rt, _buckets, labels.len());
+                    self.probe.labels(self, layer, rt, buckets, labels.len());
                     plan.labels.insert((index, rt), labels);
                 }
             }
@@ -1667,14 +1694,14 @@ impl Renderer {
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: Some(tile_buckets) };
                 // The layout is camera-independent except for the world copy (in its tile) and the
                 // pixel ratio (icon scaling and the sprite); placement is redone each render.
-                let key = render::BucketKey::Symbol {
-                    layout: layer.layout_group_index(),
-                    wrap: rt.wrap,
-                    pixel_ratio: t.pixel_ratio.to_bits(),
-                    tiled,
-                };
+                let key = self.symbol_key(layer, rt);
                 let prepared = labels.as_mut().and_then(|map| map.remove(&(index, rt)));
-                buckets.push(tf.bucket_keyed(key, || builder.build(&tf, prepared)));
+                buckets.push(tf.bucket_keyed(key, || {
+                    let glyph_layer = (prepared.is_some() && self.export.is_none()).then_some(index);
+                    let mut bucket = builder.build(&tf, prepared);
+                    bucket.glyph_layer = glyph_layer;
+                    bucket
+                }));
             }
             leader_of.insert(layer.id(), symbol_layers.len());
             symbol_layers.push((layer, raw, buckets));
@@ -1957,8 +1984,27 @@ mod tests {
         r.set_view(view);
         assert!(r.needs().is_empty());
         assert_eq!(r.glyph_plan.borrow().as_ref().unwrap().labels.len(), 1);
-        r.render().unwrap();
+        let pixels = r.render().unwrap();
         assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+        r.set_view(View { center: [-45., 40.], ..view });
+        r.set_view(view);
+        assert!(r.needs().is_empty());
+        assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+        assert_eq!(r.render().unwrap(), pixels);
+        r.trim_tiles(false);
+        assert!(r.needs().is_empty());
+        assert_eq!(r.glyph_plan.borrow().as_ref().unwrap().labels.len(), 1);
+    }
+
+    #[test]
+    fn export_bucket_does_not_suppress_first_glyph_request() {
+        let style = r#"{"version":8,"glyphs":"/glyphs/{fontstack}/{range}","sources":{"a":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},"layers":[{"id":"a","type":"symbol","source":"a","layout":{"text-field":"A","text-font":["Test Font"]}}]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_export_source(Some("a")).unwrap();
+        assert!(r.needs().is_empty());
+        r.render().unwrap();
+        r.set_export_source(None).unwrap();
+        assert_eq!(r.needs(), [Resource { url: "/glyphs/Test Font/0-255".into() }]);
     }
 
     #[test]
@@ -1976,6 +2022,7 @@ mod tests {
         assert!(renderer.needs().is_empty());
         assert!(renderer.glyphs.get("Test Font", 'A').is_some());
         assert!(renderer.glyphs.get("Test Font", 'B').is_none());
+        renderer.render().unwrap();
         renderer.set_view(View::tile(2, 1, 1, 512));
         assert_eq!(urls(&renderer), ["/glyphs/Test Font/0-255"]);
         renderer.provide("/glyphs/Test Font/0-255", Some(&range));

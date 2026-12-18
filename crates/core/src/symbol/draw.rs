@@ -524,14 +524,28 @@ fn draw_symbol(
             });
             let (fill, halo, one, tov) = (paint.fill.map(|c| f(c * to)), paint.halo.map(|c| f(c * to)), f(1.0), f(to));
             let mut shade4 = |v: &[v128; 2], k: &x4::K| {
-                let (u, w) = (x4::lanes(v[0]), x4::lanes(v[1]));
-                let s: [Rgba; 4] = std::array::from_fn(|j| sample(&q.tex, u[j], w[j], m.filter));
-                let channel = |c: usize| f32x4(s[0][c], s[1][c], s[2][c], s[3][c]);
                 let draw = u32x4_splat(u32::MAX);
-                if !sdf {
-                    return x4::Shaded { draw, c: std::array::from_fn(|c| f32x4_mul(channel(c), tov)), uniform: None };
-                }
-                let dist = channel(3);
+                let dist = match &q.tex {
+                    Tex::Image(img) => {
+                        let (w, h) = img.icon.size();
+                        let filter = if img.sdf { Filter::Linear } else { m.filter };
+                        let c = x4::sample(
+                            img.icon.level(filter, filter, 0.0),
+                            f32x4_div(v[0], f(w as f32)),
+                            f32x4_div(v[1], f(h as f32)),
+                            k,
+                        );
+                        if !sdf {
+                            return x4::Shaded { draw, c: c.map(|x| f32x4_mul(x, tov)), uniform: None };
+                        }
+                        c[3]
+                    }
+                    Tex::Glyph(g) => {
+                        let (u, w) = (x4::lanes(v[0]), x4::lanes(v[1]));
+                        let a = |i: usize| sample_glyph(g, u[i], w[i]);
+                        f32x4(a(0), a(1), a(2), a(3))
+                    }
+                };
                 let text = match &text_ss {
                     Some(ss) => {
                         let alpha = ss.eval(dist, k);
