@@ -9,6 +9,7 @@ type SourceData = Pick<Extract<WorkerResponse, { kind: 'source' }>, 'data' | 're
 // Touch devices keep metadata and glyphs, but release decoded tiles after each pair.
 const TOUCH = matchMedia('(pointer: coarse)').matches;
 const MAX_WORKERS = TOUCH ? 1 : 4;
+const CACHE = TOUCH ? { tiles: 'none' as const, reuseStyle: true } : { ttlMs: Infinity };
 // Leave a core for the main thread and MapLibre's own workers.
 const WORKER_COUNT = Math.min(MAX_WORKERS, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
 
@@ -111,7 +112,7 @@ export class TileWorker {
       this.rejectAll(slot, replaced);
       return new Promise<void>((resolve, reject) => {
         slot.initializing = { resolve, reject };
-        slot.worker.postMessage({ kind: 'init', generation, style, touch: TOUCH, shareResources: this.slots.length > 1 } satisfies WorkerRequest);
+        slot.worker.postMessage({ kind: 'init', generation, style, cache: CACHE, shareResources: this.slots.length > 1 } satisfies WorkerRequest);
       });
     }));
   }

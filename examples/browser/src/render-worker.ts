@@ -1,12 +1,12 @@
 /// <reference lib="webworker" />
 import type { ResourceResult } from './resources.ts';
-import { type ProjectedRenderer, type Crs, MapRenderer, type SourceTile, type Tile } from '@ml2drender/wasm';
+import { type ProjectedRenderer, type InitOptions, type Crs, MapRenderer, type SourceTile, type Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
 
 export type WorkerModule = { kind: 'module'; wasm: WebAssembly.Module };
 
 export type WorkerRequest =
-  | { kind: 'init'; generation: number; style: StyleSpecification; touch: boolean; shareResources: boolean }
+  | { kind: 'init'; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']>; shareResources: boolean }
   /** A tile of the Web Mercator grid, or with `crs` of that CRS's grid. */
   | { kind: 'render'; generation: number; id: number; tile: Tile; crs?: Crs }
   | { kind: 'source'; generation: number; id: number; tile: SourceTile; crs: Crs };
@@ -54,7 +54,7 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     projected = undefined;
     void MapRenderer.init(request.style, {
       wasm,
-      cache: request.touch ? { tiles: 'none' } : { ttlMs: Infinity },
+      cache: request.cache,
       loadResource: request.shareResources ? url => sharedResource(request.generation, url) : undefined,
     })
       .then((loaded) => {
