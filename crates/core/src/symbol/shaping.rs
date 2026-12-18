@@ -241,6 +241,70 @@ impl Ctx<'_> {
     }
 }
 
+fn justification(text_justify: &str) -> f64 {
+    match text_justify {
+        "right" => 1.0,
+        "left" => 0.0,
+        _ => 0.5,
+    }
+}
+
+fn justify_line(positioned: &mut PositionedLine, base: Option<usize>, justify: f64) {
+    // justifyLine
+    if justify != 0.0 {
+        // The line ends at its last glyph with an advance, not at a mark centered on it.
+        let last = &positioned.glyphs[base.unwrap_or(positioned.glyphs.len() - 1)];
+        let indent = (last.x + last.metrics.advance * last.scale) * justify;
+        for g in &mut positioned.glyphs {
+            g.x -= indent;
+        }
+    }
+}
+
+// Keep only references while measuring. If the text wraps, no positioned
+// glyphs have been allocated or cloned. Longer runs use general shaping.
+fn single_line(text: &str, font: &FontStack, spacing: f64, max_width: f64) -> Option<(PositionedLine, f64)> {
+    const LIMIT: usize = 32;
+    if text.len() > LIMIT * 4 || text.starts_with(unicode::is_whitespace) || text.ends_with(unicode::is_whitespace) {
+        return None;
+    }
+    let mut run = [None; LIMIT];
+    let mut len = 0;
+    let mut width = 0.0;
+    for c in text.chars() {
+        if matches!(c, '\r' | '\n')
+            || (!c.is_ascii() && (bidi::is_rtl(c) || arabic::is_bare_mark(c) || arabic::unshaped(c).is_some()))
+        {
+            return None;
+        }
+        let Some(g) = font.get(c) else { continue };
+        width += g.metrics.advance + spacing;
+        if width > max_width {
+            return None;
+        }
+        *run.get_mut(len)? = Some(g);
+        len += 1;
+    }
+    if !(width > 0.0 && width <= max_width) {
+        return None;
+    }
+    let mut glyphs = Vec::with_capacity(len);
+    let mut x = 0.0;
+    for &g in run[..len].iter().flatten() {
+        glyphs.push(PositionedGlyph {
+            x,
+            y: SHAPING_DEFAULT_OFFSET,
+            vertical: false,
+            scale: 1.0,
+            section: 0,
+            metrics: g.metrics,
+            tex: Tex::Glyph(g.clone()),
+        });
+        x += g.metrics.advance + spacing;
+    }
+    Some((PositionedLine { glyphs, line_offset: 0.0 }, (width - spacing).max(0.0)))
+}
+
 /// `shapeText`. `None` when nothing could be placed (no glyphs available).
 #[allow(clippy::too_many_arguments)]
 pub fn shape_text(
@@ -259,6 +323,34 @@ pub fn shape_text(
     layout_text_size: f64,
     layout_text_size_this_zoom: f64,
 ) -> Option<Shaping> {
+    if text.sections.is_empty() || matches!(text.sections.as_slice(), [s] if s.image.is_none() && s.text.is_empty()) {
+        return None;
+    }
+    // Reuse glyph lookups for a single unstyled LTR line.
+    // The full path below handles wrapping, trimming, bidi, images and marks.
+    if writing_mode == WritingMode::Horizontal
+        && spacing >= 0.0
+        && let [s] = text.sections.as_slice()
+        && s.image.is_none()
+        && s.scale.is_none_or(|v| v == 1.0)
+        && let Some(font) = glyphs.stack(s.font_stack.as_deref().unwrap_or(default_font_stack))
+        && let Some((mut line, width)) = single_line(&s.text, font, spacing, max_width)
+    {
+        let justify = justification(text_justify);
+        justify_line(&mut line, None, justify);
+        let mut shaping = Shaping {
+            lines: vec![line],
+            top: translate[1],
+            bottom: translate[1],
+            left: translate[0],
+            right: translate[0],
+            text: s.text.clone(),
+            icons_in_text: false,
+            verticalizable: false,
+        };
+        align(&mut shaping, text_anchor, justify, line_height, width, line_height.max(0.0), line_height);
+        return Some(shaping);
+    }
     let mut ctx = Ctx { sections: Vec::with_capacity(text.sections.len()) };
     let mut input = Tagged { chars: Vec::new(), section: Vec::new() };
     let mut image_cp = 0xE000u32;
@@ -378,13 +470,8 @@ fn shape_lines(
 ) {
     let (mut x, mut y) = (0.0, 0.0);
     let (mut max_line_length, mut max_line_height): (f64, f64) = (0.0, 0.0);
-    let justify = match text_justify {
-        "right" => 1.0,
-        "left" => 0.0,
-        _ => 0.5,
-    };
+    let justify = justification(text_justify);
     let size_factor = ONE_EM / layout_text_size_this_zoom;
-    let n_lines = lines.len();
     for mut line in lines {
         // trim()
         while line.chars.first().is_some_and(|&c| unicode::is_whitespace(c)) {
@@ -493,15 +580,7 @@ fn shape_lines(
         }
         if !positioned.glyphs.is_empty() {
             max_line_length = max_line_length.max(x - spacing);
-            // justifyLine
-            if justify != 0.0 {
-                // The line ends at its last glyph with an advance, not at a mark centered on it.
-                let last = &positioned.glyphs[base.unwrap_or(positioned.glyphs.len() - 1)];
-                let indent = (last.x + last.metrics.advance * last.scale) * justify;
-                for g in &mut positioned.glyphs {
-                    g.x -= indent;
-                }
-            }
+            justify_line(&mut positioned, base, justify);
         }
         x = 0.0;
         positioned.line_offset = image_offset.max((line_max_scale - 1.0) * ONE_EM);
@@ -510,6 +589,19 @@ fn shape_lines(
         max_line_height = max_line_height.max(current_line_height);
         shaping.lines.push(positioned);
     }
+    align(shaping, text_anchor, justify, line_height, max_line_length, max_line_height, y);
+}
+
+fn align(
+    shaping: &mut Shaping,
+    text_anchor: &str,
+    justify: f64,
+    line_height: f64,
+    max_line_length: f64,
+    max_line_height: f64,
+    y: f64,
+) {
+    let n_lines = shaping.lines.len();
     let (h_align, v_align) = anchor_alignment(text_anchor);
     // align()
     let shift_x = (justify - h_align) * max_line_length;
@@ -677,6 +769,55 @@ mod tests {
             glyphs.insert("f", c, Metrics { width, height: 10.0, left: 1.0, top: 0.0, advance });
         }
         glyphs
+    }
+
+    #[test]
+    fn single_line_matches_section_layout() {
+        let mut glyphs = glyphs();
+        for c in "秋葉原 A".chars() {
+            glyphs.insert("f", c, Metrics { advance: if c.is_ascii() { 8.0 } else { 24.0 }, ..Metrics::default() });
+        }
+        let font = glyphs.stack("f").unwrap();
+        assert!(single_line("秋葉原", font, 0., 72.).is_some());
+        assert!(single_line("秋葉原", font, 0., 71.).is_none());
+        assert!(single_line(&"A".repeat(32), font, 0., 512.).is_some());
+        assert!(single_line(&"A".repeat(33), font, 0., 512.).is_none());
+        for text in ["", "?", " 秋", "葉 ", "A\n原", "A\r原", "Aم"] {
+            assert!(single_line(text, font, 0., 120.).is_none());
+        }
+        for (anchor, justify) in [("left", "right"), ("center", "center"), ("bottom-right", "left")] {
+            let shape = |text: &Formatted| {
+                shape_text(
+                    text,
+                    &glyphs,
+                    &HashMap::default(),
+                    "f",
+                    120.,
+                    28.8,
+                    anchor,
+                    justify,
+                    0.75,
+                    [2., -3.],
+                    WritingMode::Horizontal,
+                    false,
+                    12.,
+                    12.,
+                )
+                .unwrap()
+            };
+            // A second section forces general shaping. The missing '?' contributes no advance.
+            let mut text = Formatted::from("秋葉原 ?A".to_owned());
+            let fast = shape(&text);
+            let mut section = text.sections[0].clone();
+            section.text.clear();
+            text.sections.push(section);
+            let full = shape(&text);
+            let bounds = |s: &Shaping| [s.left, s.top, s.right, s.bottom];
+            assert_eq!(bounds(&fast), bounds(&full));
+            assert_eq!(fast.text, full.text);
+            let positions = |s: &Shaping| s.lines[0].glyphs.iter().map(|g| (g.x, g.y, g.section)).collect::<Vec<_>>();
+            assert_eq!(positions(&fast), positions(&full));
+        }
     }
 
     fn shape(text: &str, anchor: &str, justify: &str) -> Shaping {
