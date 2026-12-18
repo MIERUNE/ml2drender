@@ -222,7 +222,8 @@ export interface RenderedImage {
 
 export type { StyleSpecification };
 
-type TileRetention = 'lru' | 'parent' | 'none';
+/** Tile retention when the last overlapping render finishes; see `InitOptions.cache.tiles`. */
+export type TileRetention = 'lru' | 'parent' | 'none';
 
 /** Options of `MapRenderer.init`. */
 export interface InitOptions {
