@@ -1,6 +1,6 @@
 import type { Crs, SourceTile, Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
-import type { WorkerRequest, WorkerResponse } from './render-worker';
+import type { WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
 
 type TileImage = Pick<Extract<WorkerResponse, { kind: 'image' }>, 'bitmap' | 'renderMs'>;
 type SourceData = Pick<Extract<WorkerResponse, { kind: 'source' }>, 'data' | 'renderMs'>;
@@ -24,6 +24,13 @@ interface Slot {
 
 /** Owns a pool of render workers so the map only deals with images and style changes. */
 export class TileWorker {
+  /** Worker messages arrive in order, so the module is available before the first style. */
+  setModule(wasm: WebAssembly.Module) {
+    for (const slot of this.slots) {
+      slot.worker.postMessage({ kind: 'module', wasm } satisfies WorkerModule);
+    }
+  }
+
   private readonly slots: Slot[] = Array.from({ length: WORKER_COUNT }, () => ({
     worker: new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module' }),
     load: 0,
