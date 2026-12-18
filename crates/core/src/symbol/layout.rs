@@ -1039,7 +1039,7 @@ impl Builder<'_> {
         let mut text_idx: [Option<usize>; 3] = [None; 3];
         let mut text_box = None;
         let (mut num_glyph_vertices, mut num_vertical_glyph_vertices) = (0, 0);
-        let all: Vec<&str> = c.horizontal.iter().map(|h| h.0).collect();
+
         let horizontal_mode = if c.vertical.is_some() { WritingMode::Horizontal } else { WritingMode::HorizontalOnly };
         let mut text_circle = None;
         for (j, shaping) in c.horizontal {
@@ -1061,18 +1061,21 @@ impl Builder<'_> {
             num_glyph_vertices += quads.len() * 4;
             bucket.text.push(symbol(quads, text_size, c.text_offset, horizontal_mode));
             let idx = bucket.text.len() - 1;
-            let targets: &[&str] = if single { &all } else { std::slice::from_ref(j) };
-            for t in targets {
-                let slot = match *t {
+            let mut set_justify = |t: &str| {
+                let slot = match t {
                     "right" => 0,
                     "center" => 1,
                     _ => 2,
                 };
                 text_idx[slot] = Some(idx);
-            }
+            };
             if single {
+                for (t, _) in c.horizontal {
+                    set_justify(t);
+                }
                 break;
             }
+            set_justify(j);
         }
         let mut vertical_text = None;
         if let Some(v) = c.vertical {
@@ -1314,7 +1317,7 @@ fn glyph_quads(
     allow_vertical_placement: bool,
 ) -> Vec<Quad> {
     let rotate = text_rotate_deg * std::f64::consts::PI / 180.0;
-    let mut quads = Vec::new();
+    let mut quads = Vec::with_capacity(shaping.lines.iter().map(|l| l.glyphs.len()).sum());
     for line in &shaping.lines {
         for g in &line.glyphs {
             let (mut rect_buffer, mut is_sdf, mut pixel_ratio) = (BORDER as f64 + 1.0, true, 1.0);
