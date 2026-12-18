@@ -2,6 +2,8 @@
 
 pub mod dem;
 pub mod heatmap;
+#[cfg(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"))]
+mod kernel;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod libm4;
 mod line;
