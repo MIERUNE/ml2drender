@@ -304,20 +304,27 @@ pub fn shape_text(
             if matches!(kind, SectionKind::Image { .. }) { 1.0 } else { s.scale.filter(|&v| v != 0.0).unwrap_or(1.0) };
         ctx.sections.push(Section { scale, valign, kind });
         input.section.extend(std::iter::repeat_n(ctx.sections.len() - 1, chars.len()));
-        input.chars.extend(chars);
+        if input.chars.is_empty() {
+            input.chars = chars;
+        } else {
+            input.chars.extend(chars);
+        }
     }
     if writing_mode == WritingMode::Vertical {
         // No font provides vertical glyph variants (PBF glyphs), so compatibility forms are used.
         input.chars = unicode::verticalize_punctuation(&input.chars);
     }
     let breaks = ctx.line_breaks(&input, spacing, max_width, layout_text_size);
-    let mut lines = Vec::new();
+    let text = input.chars.iter().collect();
+    let mut lines = Vec::with_capacity(breaks.len());
     if bidi::contains_rtl(&input.chars) {
         // Lines are broken in logical order, then each is put in the order it is drawn.
         for line in bidi::reorder_lines(&input.chars, &breaks) {
             let (chars, section) = line.into_iter().map(|(c, from)| (c, input.section[from])).unzip();
             lines.push(Tagged { chars, section });
         }
+    } else if breaks.as_slice() == [input.chars.len()] {
+        lines.push(input);
     } else {
         let mut start = 0;
         for b in breaks {
@@ -329,12 +336,12 @@ pub fn shape_text(
         }
     }
     let mut shaping = Shaping {
-        lines: Vec::new(),
+        lines: Vec::with_capacity(lines.len()),
         top: translate[1],
         bottom: translate[1],
         left: translate[0],
         right: translate[0],
-        text: input.chars.iter().collect(),
+        text,
         icons_in_text: false,
         verticalizable: false,
     };
@@ -396,6 +403,7 @@ fn shape_lines(
             shaping.lines.push(positioned);
             continue;
         }
+        positioned.glyphs.reserve_exact(line.chars.len());
         // calculateLineContentSize
         let max_image = |k: usize| {
             line.section.iter().filter_map(|&s| ctx.sections[s].image().map(|i| display_size(i)[k])).fold(0.0, f64::max)
