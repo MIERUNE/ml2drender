@@ -31,7 +31,13 @@ jobs:
       - run: rustup toolchain install # rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: pnpm install --frozen-lockfile
-      - run: pnpm build:wasm
+      # The demo displays RGBA and exports projected tiles as PNG. Only the
+      # published package needs the JPEG and WebP encoding exports.
+      - name: Build the demo Wasm module
+        run: |
+          cargo build --locked -p ml2drender-wasm --no-default-features --target wasm32-unknown-unknown --profile wasm
+          mkdir -p packages/ml2drender/wasm
+          cp target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm packages/ml2drender/wasm/
       - run: pnpm --filter demo-browser build
       - run: pnpm build:docs && cp -r target/docs examples/browser/dist/api
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

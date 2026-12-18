@@ -336,6 +336,7 @@ pub unsafe extern "C" fn encode_png(ptr: *const u8, len: usize, width: u32, heig
 ///
 /// # Safety
 /// `ptr`/`len` must describe readable memory.
+#[cfg(feature = "extra-encoders")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn encode_webp(ptr: *const u8, len: usize, width: u32, height: u32) -> u32 {
     match ml2drender::encode_webp(unsafe { bytes(ptr, len) }, width, height) {
@@ -354,6 +355,7 @@ pub unsafe extern "C" fn encode_webp(ptr: *const u8, len: usize, width: u32, hei
 ///
 /// # Safety
 /// `ptr`/`len` must describe readable memory.
+#[cfg(feature = "extra-encoders")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn encode_jpeg(ptr: *const u8, len: usize, width: u32, height: u32, quality: u32) -> u32 {
     match ml2drender::encode_jpeg(unsafe { bytes(ptr, len) }, width, height, quality.min(100) as u8) {
