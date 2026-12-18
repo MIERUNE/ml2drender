@@ -1167,10 +1167,9 @@ impl Renderer {
         let mut plan = symbol::layout::GlyphPlan::default();
         let mut frame = FrameTiles::default();
         let no_mask = render::raster::Mask::empty();
-        for (index, layer) in self.style.layers.iter().enumerate() {
-            if layer.layer_type() != &LayerType::Symbol
-                || layer.is_hidden(&expression::EvalContext::at_zoom(self.transform.zoom))
-            {
+        for &(index, _) in &self.style.symbols {
+            let layer = &self.style.layers[index];
+            if layer.is_hidden(&expression::EvalContext::at_zoom(self.transform.zoom)) {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
@@ -1236,16 +1235,7 @@ impl Renderer {
 
     /// `*-layer-blend` (`normal` if the layer type has none).
     fn layer_blend(&self, layer: &style::Layer) -> render::raster::LayerBlend {
-        layer
-            .layer_type()
-            .layer_blend_key()
-            .map(|key| layer.paint(key))
-            .and_then(|p| {
-                render::raster::LayerBlend::parse(
-                    p.evaluate(&expression::EvalContext::at_zoom(self.transform.zoom)).as_str()?,
-                )
-            })
-            .unwrap_or(render::raster::LayerBlend::Normal)
+        layer.blend.unwrap_or_else(|| style::blend_at(layer, self.transform.zoom))
     }
 
     fn tile_layers(&self, src: &Source) -> Vec<TileLayers> {
@@ -1635,19 +1625,21 @@ impl Renderer {
         // placed once, for the first layer, and drawn by each with its own paint.
         let mut symbol_layers: Vec<(&style::Layer, &serde_json::Value, Vec<Rc<symbol::layout::SymbolBucket>>)> =
             Vec::new();
+        let mut leaders = vec![None; self.style.symbols.len()];
         let mut leader_of: HashMap<&str, usize> = HashMap::default();
         let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| std::mem::take(&mut plan.labels));
-        for (index, layer) in self.style.layers.iter().enumerate() {
-            if layer.layer_type() != &LayerType::Symbol || layer.is_hidden(&expression::EvalContext::at_zoom(t.zoom)) {
+        for &(index, group) in &self.style.symbols {
+            let layer = &self.style.layers[index];
+            if layer.is_hidden(&expression::EvalContext::at_zoom(t.zoom)) {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
             let raw = self.style.layer_json(layer);
-            const REF: [&str; 7] = ["type", "source", "source-layer", "minzoom", "maxzoom", "filter", "layout"];
-            if let Some(i) = symbol_layers.iter().position(|(_, r, _)| REF.iter().all(|k| r.get(*k) == raw.get(*k))) {
+            if let Some(i) = leaders[group] {
                 leader_of.insert(layer.id(), i);
                 continue;
             }
+            leaders[group] = Some(symbol_layers.len());
             let tiled = self.tiled();
             let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, raw, tiled };
             let mut buckets = Vec::new();

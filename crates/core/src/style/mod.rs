@@ -3,6 +3,7 @@
 mod filter;
 use crate::expression as ex;
 use crate::hash::HashMap;
+use crate::render::raster::LayerBlend;
 pub use ex::PropValue;
 pub(crate) use filter::Selection;
 use serde_json::Value as J;
@@ -10,6 +11,7 @@ use std::rc::Rc;
 
 pub struct Layer {
     raw_index: Option<usize>,
+    pub blend: Option<LayerBlend>,
     // Compile after filtering finds drawable lines. Layers sharing layout can have different paint.
     pub line_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
     pub spec: Rc<ex::style::Layer>,
@@ -26,6 +28,16 @@ impl std::ops::Deref for Layer {
 pub struct Style {
     pub json: J,
     pub layers: Vec<Layer>,
+    // (layer index, placement group), in drawing order.
+    pub symbols: Vec<(usize, usize)>,
+}
+
+pub fn blend_at(layer: &ex::style::Layer, zoom: f64) -> LayerBlend {
+    layer
+        .layer_type()
+        .layer_blend_key()
+        .and_then(|key| LayerBlend::parse(layer.paint(key).evaluate(&ex::EvalContext::at_zoom(zoom)).as_str()?))
+        .unwrap_or(LayerBlend::Normal)
 }
 
 impl Style {
@@ -41,16 +53,35 @@ impl Style {
         // The renderer keeps styles fixed. Bind state defaults at compile time.
         let (compiled, _) = ex::style::CompiledLayers::compile(&json);
         let mut layers: Vec<Layer> = Vec::with_capacity(compiled.len());
+        // Group the original declarations once. Keep missing keys distinct from explicit
+        // null and compare before resolving refs, just as symbol placement does.
+        let mut groups = HashMap::default();
+        let mut symbols = Vec::new();
         for spec in compiled {
+            let raw_index = raw_by_id.get(spec.id()).copied();
+            if spec.layer_type() == &ex::style::LayerType::Symbol {
+                let raw = raw_index.map_or(&J::Null, |i| &json["layers"][i]);
+                let key = ["type", "source", "source-layer", "minzoom", "maxzoom", "filter", "layout"]
+                    .map(|field| raw.get(field));
+                let next = groups.len();
+                symbols.push((layers.len(), *groups.entry(key).or_insert(next)));
+            }
+            // The opaque pass checks even hidden layers for a shader blend.
+            let blend = spec
+                .layer_type()
+                .layer_blend_key()
+                .is_none_or(|key| spec.paint(key).is_input_independent())
+                .then(|| blend_at(&spec, 0.0));
             layers.push(Layer {
-                raw_index: raw_by_id.get(spec.id()).copied(),
+                raw_index,
+                blend,
                 line_plan: Default::default(),
                 filter_batch: None,
                 spec: Rc::new(spec),
             });
         }
         filter::group_compiled(&mut layers);
-        Style { json, layers }
+        Style { json, layers, symbols }
     }
 
     /// Original declaration before resolving `ref`, for checks such as "was this property set".
@@ -62,6 +93,50 @@ impl Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blend_preparation_matches_direct_evaluation() {
+        let style = Style::parse(serde_json::json!({"layers":[
+            {"id":"fixed","type":"fill","source":"s","paint":{"fill-layer-blend":"multiply"}},
+            {"id":"vary","type":"fill","source":"s","paint":{
+                "fill-layer-blend":["step",["zoom"],"normal",10,"screen"]
+            }}
+        ]}));
+        assert_eq!(style.layers[0].blend, Some(LayerBlend::Multiply));
+        // Layer blend has no expression support in the current spec. Use the
+        // compiled property (including its fallback), never the raw declaration.
+        for zoom in [9.0, 10.0] {
+            for layer in &style.layers {
+                assert_eq!(layer.blend, Some(blend_at(layer, zoom)));
+            }
+        }
+    }
+
+    #[test]
+    fn symbol_groups_match_original_placement_keys() {
+        let style = Style::parse(serde_json::json!({"layers":[
+            {"id":"a","type":"symbol","source":"s","layout":{"text-field":"x"}},
+            {"id":"b","type":"symbol","source":"s","layout":{"text-field":"x"},"paint":{"text-color":"red"}},
+            {"id":"c","type":"symbol","source":"s","layout":{"text-field":"y"}},
+            {"id":"d","type":"symbol","source":"s","layout":{"text-field":"x"},"minzoom":0},
+            {"id":"e","type":"symbol","source":"s","layout":{"text-field":"x"},"filter":["has","x"]},
+            {"id":"f","type":"symbol","source":"s"},
+            {"id":"g","type":"symbol","source":"s","layout":null},
+            {"id":"h","ref":"a"},
+            {"id":"i","ref":"b"}
+        ]}));
+        assert_eq!(style.layers.len(), 9);
+        assert_eq!(style.symbols.len(), 9);
+        for &(i, first) in &style.symbols {
+            for &(j, second) in &style.symbols {
+                let (a, b) = (&style.layers[i], &style.layers[j]);
+                let same = ["type", "source", "source-layer", "minzoom", "maxzoom", "filter", "layout"]
+                    .iter()
+                    .all(|k| style.layer_json(a).get(*k) == style.layer_json(b).get(*k));
+                assert_eq!(first == second, same, "{} vs {}", a.id(), b.id());
+            }
+        }
+    }
 
     #[test]
     fn raw_declarations_keep_the_first_match_before_ref_resolution() {
