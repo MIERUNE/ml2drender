@@ -10,6 +10,7 @@ use crate::image::Filter;
 use crate::render::raster::{self, Rgba, Target};
 use crate::render::{Ctx, EXTENT, color, num};
 use crate::style::{Layer, PropValue};
+use crate::tile::{RenderTile, Transform};
 use std::borrow::Cow;
 use std::rc::Rc;
 
@@ -33,6 +34,35 @@ struct Paint {
     halo_blur: f32,
 }
 
+/// Draw higher zooms first, then top to bottom and left to right on screen.
+fn tile_draw_order(transform: &Transform) -> impl Fn(&RenderTile, &RenderTile) -> std::cmp::Ordering {
+    // Transform already stores the negative of the camera bearing.
+    let (sin, cos) = transform.bearing_rad.sin_cos();
+    let rotated = move |tile: &RenderTile| {
+        let (x, y) = (tile.canonical.x as f64, tile.canonical.y as f64);
+        (cos * x - sin * y, sin * x + cos * y)
+    };
+    move |a, b| {
+        let (ra, rb) = (rotated(a), rotated(b));
+        b.overscaled_z.cmp(&a.overscaled_z).then(ra.1.total_cmp(&rb.1)).then(ra.0.total_cmp(&rb.0))
+    }
+}
+
+#[test]
+fn adjacent_tiles_follow_screen_order_at_both_bearings() {
+    use crate::tile::TileId;
+    let tile = |x| RenderTile { overscaled_z: 2, wrap: 0, canonical: TileId { z: 2, x, y: 1 } };
+    for bearing in [-45., 0., 45.] {
+        let transform = Transform::new([0., 0.], 2., bearing, 512., 512., 1.);
+        let compare = tile_draw_order(&transform);
+        let screen = |x: f64| transform.world_to_screen([x * 512., 512.]);
+        let [x1, y1] = screen(1.);
+        let [x2, y2] = screen(2.);
+        assert_eq!(compare(&tile(1), &tile(2)), y1.total_cmp(&y2).then(x1.total_cmp(&x2)));
+        assert!(compare(&RenderTile { overscaled_z: 3, ..tile(1) }, &tile(2)).is_lt());
+    }
+}
+
 pub fn draw_symbol_layer(
     target: &mut Target,
     layer: &Layer,
@@ -46,24 +76,9 @@ pub fn draw_symbol_layer(
         let p = layer.paint(name);
         if p.is_feature_constant() { num(&ctx.paint(layer, name, None, &first.tile)) } else { default }
     };
-    // Draw order: tiles by zoom (high first), then by y and x rotated with the map.
-    let angle = -ctx.transform.bearing_rad;
-    let (sin, cos) = angle.sin_cos();
-    let rotated = |i: usize| {
-        let c = &buckets[i].tile.canonical;
-        let (x, y) = (c.x as f64, c.y as f64);
-        (cos * x - sin * y, sin * x + cos * y)
-    };
+    let compare = tile_draw_order(ctx.transform);
     let mut order: Vec<usize> = (0..buckets.len()).collect();
-    order.sort_by(|&a, &b| {
-        let (ra, rb) = (rotated(a), rotated(b));
-        buckets[b]
-            .tile
-            .overscaled_z
-            .cmp(&buckets[a].tile.overscaled_z)
-            .then(ra.1.total_cmp(&rb.1))
-            .then(ra.0.total_cmp(&rb.0))
-    });
+    order.sort_by(|&a, &b| compare(&buckets[a].tile, &buckets[b].tile));
     if constant_or("icon-opacity", 1.0) != 0.0 {
         draw_pass(target, layer, ctx, &res, buckets, placements, &order, false);
     }
