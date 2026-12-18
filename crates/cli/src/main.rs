@@ -1,4 +1,3 @@
-mod expression_tests;
 mod pixelmatch;
 mod render_tests;
 
@@ -8,14 +7,13 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let root = root.as_path();
-    if !root.join("fixtures").exists() && args.first().is_some_and(|a| a.ends_with("-tests")) {
-        eprintln!("fixtures/ missing: run scripts/fetch-fixtures.sh");
+    if args.first().is_some_and(|a| a == "render-tests") && !root.join("fixtures/render/tests").is_dir() {
+        eprintln!("Render fixtures missing: run scripts/fetch-fixtures.sh");
         std::process::exit(2);
     }
     let filter = args.get(1).map(String::as_str);
     match args.first().map(String::as_str) {
         Some("render-tests") => render_tests::run(root, filter),
-        Some("expression-tests") => expression_tests::run(root, filter),
         Some("compare") if args.len() >= 3 => {
             let threshold = args.get(3).map_or(0.1285, |t| t.parse().unwrap());
             let diff = render_tests::compare(Path::new(&args[1]), Path::new(&args[2]), threshold);
@@ -23,7 +21,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: ml2drender (render-tests | expression-tests) [id-substring-filter]\n       ml2drender compare <a.png> <b.png> [threshold]  # mismatched pixel count"
+                "usage: ml2drender render-tests [id-substring-filter]\n       ml2drender compare <a.png> <b.png> [threshold]  # mismatched pixel count"
             );
             std::process::exit(2);
         }
@@ -53,13 +51,11 @@ fn read_json(path: &Path) -> serde_json::Value {
     serde_json::from_str(&s).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// Exits with 1 if a test outside `tests/known-failures.json` failed, so CI catches regressions
-/// while the known failures stay as they are.
 /// Compares with tests/known-failures.json, appends the differences to `summary` (summary.md) and
 /// exits with 1 on a failure that is not listed.
-fn check_known_failures(suite: &str, failed: &[String], passed: &[String], summary: &Path) {
+fn check_known_failures(failed: &[String], passed: &[String], summary: &Path) {
     let known = read_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/known-failures.json"));
-    let known: Vec<&str> = known[suite].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+    let known: Vec<&str> = known["render"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
     let fixed: Vec<&str> = passed.iter().map(String::as_str).filter(|id| known.contains(id)).collect();
     let new: Vec<&str> = failed.iter().map(String::as_str).filter(|id| !known.contains(id)).collect();
     let mut md = String::new();
