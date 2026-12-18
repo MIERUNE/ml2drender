@@ -1,5 +1,5 @@
 {
-  "_doc": "Tests that fail today (see AGENTS.md, known unsupported). The runners exit with 1 on any failure not listed here; remove an entry once it passes.",
+  "_doc": "Tests that fail today (see AGENTS.md, known unsupported). The render runner exits with 1 on any failure not listed here; remove an entry once it passes.",
   "render": [
     "combinations/symbol-translucent--fill-translucent",
     "icon-text-fit/image-in-text",
@@ -10,6 +10,5 @@
     "text-field/formatted-images",
     "text-local-glyphs/complex-script",
     "visibility/symbol/visible"
-  ],
-  "expression": []
+  ]
 }
