@@ -750,7 +750,7 @@ pub enum Pass {
 }
 
 /// Returns whether anything was drawn in `Pass::Opaque`.
-pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, raw: &serde_json::Value, pass: Pass) -> bool {
+pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass) -> bool {
     let tile = dummy_tile();
     let opacity = num(&ctx.paint(layer, "background-opacity", None, &tile));
     if opacity == 0.0 {
@@ -759,7 +759,7 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, raw: &serd
     let t = ctx.transform;
     // A set pattern is cross-faded (evaluated at the integer zoom); with no resolvable image
     // MapLibre skips the layer.
-    let image = if !raw["paint"]["background-pattern"].is_null() {
+    let image = if layer.paint_properties().is_set("background-pattern") {
         let v = ctx.eval(layer.paint("background-pattern"), None, &tile, t.zoom.floor());
         match pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) {
             Some(img) => Some(img),
@@ -891,17 +891,23 @@ impl FillPaint<'_> {
     }
 }
 
+/// Reject a polygon only when every vertex lies past the same clip edge.
+/// Start with the first vertex so an on-screen polygon needs no extra scan.
+/// Leave a pixel for antialiasing and subpixel rounding.
+fn outside_clip(screen: &[[f64; 2]], [left, top, right, bottom]: [usize; 4]) -> bool {
+    let Some(&[x, y]) = screen.first() else { return true };
+    let (l, t) = (left as f64 - 1.0, top as f64 - 1.0);
+    let (r, b) = (right as f64 + 1.0, bottom as f64 + 1.0);
+    (x < l && screen.iter().all(|p| p[0] < l))
+        || (x > r && screen.iter().all(|p| p[0] > r))
+        || (y < t && screen.iter().all(|p| p[1] < t))
+        || (y > b && screen.iter().all(|p| p[1] > b))
+}
+
 /// Returns whether anything was drawn in `Pass::Opaque`.
-pub fn draw_fill(
-    target: &mut Target,
-    layer: &Layer,
-    ctx: &Ctx,
-    tiles: &[TileFeatures],
-    raw: &serde_json::Value,
-    pass: Pass,
-) -> bool {
-    let has_outline_color = !raw["paint"]["fill-outline-color"].is_null();
-    let has_pattern = !raw["paint"]["fill-pattern"].is_null();
+pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], pass: Pass) -> bool {
+    let has_outline_color = layer.paint_properties().is_set("fill-outline-color");
+    let has_pattern = layer.paint_properties().is_set("fill-pattern");
     let constant_opaque = !has_pattern
         && layer.paint("fill-color").is_constant()
         && layer.paint("fill-opacity").is_constant()
@@ -1028,6 +1034,9 @@ pub fn draw_fill(
                         std::borrow::Cow::Borrowed(&bucket.triangles[polygon.triangles.clone()])
                     }
                 };
+                if !ctx.transform.is_projected() && outside_clip(&screen, target.clip) {
+                    continue;
+                }
                 // Patterns of a projected output take the screen position only.
                 vary_of(&mut vary, &tp, pattern_size, if polygon.edge { &screen } else { points }, &screen);
                 for t in triangles.as_chunks::<3>().0 {
@@ -1122,6 +1131,9 @@ pub fn draw_fill(
                     cache = &cache[count..];
                 } else {
                     screen.extend(points[..count].iter().map(|p| to_screen(*p)));
+                }
+                if !ctx.transform.is_projected() && outside_clip(&screen, target.clip) {
+                    continue;
                 }
                 vary_of(&mut vary, &tp, pattern_size, points, &screen);
                 let mut start = 0;
@@ -1446,6 +1458,25 @@ fn classify_paths<'a>(rings: impl ExactSizeIterator<Item = &'a [[f64; 2]]>, max_
 mod tests {
     use super::*;
     use crate::tile::TileId;
+
+    #[test]
+    fn fill_clip_requires_a_common_outside_edge() {
+        let clip = [10, 20, 80, 90];
+        for ring in [
+            [[8., 25.], [6., 40.], [7., 95.]],
+            [[82., 25.], [86., 40.], [87., 95.]],
+            [[20., 18.], [45., 16.], [85., 17.]],
+            [[20., 92.], [45., 96.], [85., 97.]],
+        ] {
+            assert!(outside_clip(&ring, clip));
+        }
+        // No vertex inside, but the polygon surrounds the entire visible area.
+        assert!(!outside_clip(&[[0., 0.], [100., 0.], [100., 100.], [0., 100.]], clip));
+        // The first point is off both edges. Later points cross different edges.
+        assert!(!outside_clip(&[[0., 0.], [50., 0.], [0., 80.]], clip));
+        assert!(!outside_clip(&[[0., 30.], [9.5, 40.], [0., 50.]], clip));
+        assert!(!outside_clip(&[[30., 30.], [35., 40.], [30., 50.]], clip));
+    }
 
     #[test]
     fn packed_paths_are_shared_only_after_filtering() {

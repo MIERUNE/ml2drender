@@ -3,13 +3,11 @@
 #[cfg(test)]
 mod filter;
 use crate::expression as ex;
-use crate::hash::HashMap;
 use crate::render::raster::LayerBlend;
 pub use ex::PropValue;
 use serde_json::Value as J;
 
 pub struct Layer {
-    raw_index: Option<usize>,
     pub blend: Option<LayerBlend>,
     // Compile after filtering finds drawable lines. Layers sharing layout can have different paint.
     pub line_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
@@ -41,30 +39,14 @@ pub fn blend_at(layer: &ex::style::Layer, zoom: f64) -> LayerBlend {
 
 impl Style {
     pub fn parse(json: J) -> Self {
-        // Keep the first match, including for duplicate IDs and layers skipped below.
-        let mut raw_by_id = HashMap::default();
-        for (i, layer) in json["layers"].as_array().into_iter().flatten().enumerate() {
-            if let Some(id) = layer["id"].as_str() {
-                raw_by_id.entry(id).or_insert(i);
-            }
-        }
-
         // The renderer keeps styles fixed. Bind state defaults at compile time.
         let (compiled, _) = ex::style::CompiledLayers::compile(&json);
         let mut layers: Vec<Layer> = Vec::with_capacity(compiled.len());
         let filter_groups = compiled.filter_groups();
-        // Group the original declarations once. Keep missing keys distinct from explicit
-        // null and compare before resolving refs, just as symbol placement does.
-        let mut groups = HashMap::default();
         let mut symbols = Vec::new();
         for (spec, filter_batch) in compiled.into_iter().zip(filter_groups) {
-            let raw_index = raw_by_id.get(spec.id()).copied();
             if spec.layer_type() == &ex::style::LayerType::Symbol {
-                let raw = raw_index.map_or(&J::Null, |i| &json["layers"][i]);
-                let key = ["type", "source", "source-layer", "minzoom", "maxzoom", "filter", "layout"]
-                    .map(|field| raw.get(field));
-                let next = groups.len();
-                symbols.push((layers.len(), *groups.entry(key).or_insert(next)));
+                symbols.push((layers.len(), spec.layout_zoom_group_index()));
             }
             // The opaque pass checks even hidden layers for a shader blend.
             let blend = spec
@@ -72,14 +54,9 @@ impl Style {
                 .layer_blend_key()
                 .is_none_or(|key| spec.paint(key).is_input_independent())
                 .then(|| blend_at(&spec, 0.0));
-            layers.push(Layer { raw_index, blend, line_plan: Default::default(), filter_batch, spec });
+            layers.push(Layer { blend, line_plan: Default::default(), filter_batch, spec });
         }
         Style { json, layers, symbols }
-    }
-
-    /// Original declaration before resolving `ref`, for checks such as "was this property set".
-    pub fn layer_json(&self, layer: &Layer) -> &J {
-        layer.raw_index.map_or(&J::Null, |i| &self.json["layers"][i])
     }
 }
 
@@ -106,47 +83,22 @@ mod tests {
     }
 
     #[test]
-    fn symbol_groups_match_original_placement_keys() {
+    fn symbol_placement_uses_resolved_layout_and_child_paint() {
         let style = Style::parse(serde_json::json!({"layers":[
-            {"id":"a","type":"symbol","source":"s","layout":{"text-field":"x"}},
-            {"id":"b","type":"symbol","source":"s","layout":{"text-field":"x"},"paint":{"text-color":"red"}},
-            {"id":"c","type":"symbol","source":"s","layout":{"text-field":"y"}},
-            {"id":"d","type":"symbol","source":"s","layout":{"text-field":"x"},"minzoom":0},
-            {"id":"e","type":"symbol","source":"s","layout":{"text-field":"x"},"filter":["has","x"]},
-            {"id":"f","type":"symbol","source":"s"},
-            {"id":"g","type":"symbol","source":"s","layout":null},
-            {"id":"h","ref":"a"},
-            {"id":"i","ref":"b"}
-        ]}));
-        assert_eq!(style.layers.len(), 9);
-        assert_eq!(style.symbols.len(), 9);
-        for &(i, first) in &style.symbols {
-            for &(j, second) in &style.symbols {
-                let (a, b) = (&style.layers[i], &style.layers[j]);
-                let same = ["type", "source", "source-layer", "minzoom", "maxzoom", "filter", "layout"]
-                    .iter()
-                    .all(|k| style.layer_json(a).get(*k) == style.layer_json(b).get(*k));
-                assert_eq!(first == second, same, "{} vs {}", a.id(), b.id());
-            }
-        }
-    }
-
-    #[test]
-    fn raw_declarations_keep_the_first_match_before_ref_resolution() {
-        let style = Style::parse(serde_json::json!({"layers": [
             {"id":"skip"},
-            {"id":"parent","type":"fill"},
-            {"id":"child","ref":"parent"},
-            {"id":"child","type":"line"},
-            {"type":"circle"}
+            {"id":"base","type":"fill","source":"s"},
+            {"id":"a","type":"symbol","source":"s","layout":{"text-field":"{name}","text-overlap":"always"}},
+            {"id":"b","type":"symbol","source":"s","layout":{"text-field":["literal","{name}"]}},
+            {"id":"child-a","ref":"a","paint":{"text-color":"red"}},
+            {"id":"child-b","ref":"b"},
+            {"id":"later","type":"symbol","source":"s","minzoom":5,"layout":{"text-field":"{name}","text-overlap":"always"}}
         ]}));
-        assert_eq!(style.layer_json(&style.layers[0])["type"], "fill");
-        for layer in &style.layers[1..3] {
-            let raw = style.layer_json(layer);
-            assert_eq!(raw["ref"], "parent");
-            assert!(raw.get("type").is_none());
-        }
-        assert!(style.layer_json(&style.layers[3]).is_null());
+        assert_eq!(style.symbols, [(1, 1), (2, 2), (3, 1), (4, 2), (5, 5)]);
+        let child = &style.layers[3];
+        assert!(child.layout_properties().is_set("text-overlap"));
+        assert!(child.layout_properties().resolves_tokens("text-field"));
+        assert!(child.paint_properties().is_set("text-color"));
+        assert!(!style.layers[4].layout_properties().resolves_tokens("text-field"));
     }
 
     #[test]

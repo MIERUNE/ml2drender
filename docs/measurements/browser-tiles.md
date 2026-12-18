@@ -24,7 +24,7 @@ pixel checks, and take the median. The times exclude worker messaging,
 network activity, GL JS drawing and startup.
 
 The demo keeps the original 64px margin for styles with symbols or
-heatmaps. Circles otherwise get 8px and other styles use no margin.
+heatmaps. Circles and hillshade otherwise get 8px. Other styles use no margin.
 The circle timings above do not predict the cost of rendering symbols.
 
 ## Point labels across tile boundaries

@@ -296,7 +296,6 @@ struct BoxParams {
 /// One symbol layer's buckets, as handed to placement.
 pub struct LayerBuckets<'a> {
     pub layer: &'a Layer,
-    pub raw: &'a serde_json::Value,
     pub buckets: &'a [Rc<SymbolBucket>],
     /// Collision group (0 = collides across sources).
     pub group: u32,
@@ -577,8 +576,8 @@ impl<'a> BucketPlacer<'a> {
         let lay = |n: &str| ctx.layout(layer, n, None, &tile);
         let text_optional = lay("text-optional").is_truthy();
         let icon_optional = lay("icon-optional").is_truthy();
-        let text_mode = Overlap::from(overlap_mode(layer, ctx, &tile, lb.raw, "text"));
-        let icon_mode = Overlap::from(overlap_mode(layer, ctx, &tile, lb.raw, "icon"));
+        let text_mode = Overlap::from(overlap_mode(layer, ctx, &tile, "text"));
+        let icon_mode = Overlap::from(overlap_mode(layer, ctx, &tile, "icon"));
         let has_text_data = !bucket.text.is_empty();
         let has_icon_data = !bucket.icon.is_empty();
         let overscale = 2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32);

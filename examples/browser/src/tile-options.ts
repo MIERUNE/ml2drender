@@ -4,5 +4,6 @@ import type { StyleSpecification } from 'maplibre-gl';
 // doesn't buffer their anchors. Keep the original coverage for symbols and blur.
 export function tileMargin(style: StyleSpecification) {
   if (style.layers.some(layer => layer.type === 'symbol' || layer.type === 'heatmap')) return 64;
-  return style.layers.some(layer => layer.type === 'circle') ? 8 : 0;
+  // Hillshade samples neighboring elevations to calculate the slope at tile edges.
+  return style.layers.some(layer => layer.type === 'circle' || layer.type === 'hillshade') ? 8 : 0;
 }

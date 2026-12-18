@@ -18,6 +18,9 @@ fn unsupported(m: impl Into<String>) -> Error {
     Error::Unsupported(m.into())
 }
 
+const LATITUDE_ROWS: usize = 512;
+pub(crate) type LatitudeCache = std::cell::OnceCell<Vec<std::cell::Cell<(u64, f64, f64)>>>;
+
 /// A CRS's projection from and to longitude/latitude, as [`crate::reproject::ProjectedView`] uses it.
 #[derive(Debug)]
 pub struct Projection {
@@ -198,6 +201,30 @@ impl Projection {
             lon_0 + (lng - lon_0 + 540.0).rem_euclid(360.0) - 180.0
         };
         self.forward_continuous(lng, lat)
+    }
+
+    /// Reuse the authalic latitude on repeated Mercator rows. The cache belongs
+    /// to this view. A hash collision can only evict a row; coordinates are exact.
+    pub(crate) fn project_world_row(&self, lng: f64, y: f64, cache: &LatitudeCache) -> [f64; 2] {
+        if let Method::Laea(l) = &self.method
+            && l.pole == 0.0
+        {
+            let key = y.to_bits();
+            let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
+            let slot =
+                &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
+            let (old, sb, cb) = slot.get();
+            let (sb, cb) = if old == key && y.is_finite() {
+                (sb, cb)
+            } else {
+                let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
+                let (sb, cb) = l.authalic_sin_cos(l.el.q(phi));
+                slot.set((key, sb, cb));
+                (sb, cb)
+            };
+            return self.p.out(l.forward_row(self.p.lam(lng), sb, cb));
+        }
+        self.forward_continuous(lng, crate::tile::mercator_lat(y))
     }
 
     /// `forward` without folding the longitude into `lon_0` ± 180°: past the projection's
@@ -622,7 +649,13 @@ impl Laea {
             let rho = self.el.a * (self.qp - self.pole * q).max(0.0).sqrt();
             return [rho * lam.sin(), -self.pole * rho * lam.cos()];
         }
-        let (sb, cb) = (q / self.qp).clamp(-1.0, 1.0).asin().sin_cos();
+        let (sb, cb) = self.authalic_sin_cos(q);
+        self.forward_row(lam, sb, cb)
+    }
+    fn authalic_sin_cos(&self, q: f64) -> (f64, f64) {
+        (q / self.qp).clamp(-1.0, 1.0).asin().sin_cos()
+    }
+    fn forward_row(&self, lam: f64, sb: f64, cb: f64) -> [f64; 2] {
         let b = self.rq * (2.0 / (1.0 + self.sb1 * sb + self.cb1 * cb * lam.cos())).sqrt();
         [b * self.d * cb * lam.sin(), b / self.d * (self.cb1 * sb - self.sb1 * cb * lam.cos())]
     }
@@ -2019,6 +2052,26 @@ pub(crate) mod test_crs {
 mod tests {
     use super::test_crs::*;
     use super::*;
+
+    #[test]
+    fn repeated_world_rows_preserve_projection_bits() {
+        for spec in [
+            "+proj=laea +lat_0=52 +lon_0=10 +a=6378137 +rf=298.257222101",
+            "+proj=laea +lat_0=0 +R=6371000",
+            "+proj=laea +lat_0=90 +a=6378137 +rf=298.257223563",
+        ] {
+            let projection = Projection::from_proj_string(spec).unwrap();
+            let cache = super::LatitudeCache::default();
+            for i in -8..=1032 {
+                let y = i as f64 / 1024.0;
+                for lng in [-181.0, 0.0, 10.0, 183.0] {
+                    let direct = projection.forward_continuous(lng, crate::tile::mercator_lat(y));
+                    let cached = projection.project_world_row(lng, y, &cache);
+                    assert_eq!(direct.map(f64::to_bits), cached.map(f64::to_bits));
+                }
+            }
+        }
+    }
 
     fn close(a: [f64; 2], b: [f64; 2], tol: f64) -> bool {
         (a[0] - b[0]).abs() <= tol && (a[1] - b[1]).abs() <= tol

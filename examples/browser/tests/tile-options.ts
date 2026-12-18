@@ -29,6 +29,22 @@ test('circles at tile boundaries match a single view on both demo grids', async 
   }
 });
 
+test('symbol coverage takes priority over hillshade in either layer order', () => {
+  const style: StyleSpecification = {
+    version: 8,
+    sources: {
+      dem: { type: 'raster-dem', tiles: ['dem/{z}/{x}/{y}'] },
+      points: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
+    },
+    layers: [
+      { id: 'relief', type: 'hillshade', source: 'dem' },
+      { id: 'labels', type: 'symbol', source: 'points' },
+    ],
+  };
+  assert.equal(tileMargin(style), 64);
+  assert.equal(tileMargin({ ...style, layers: [...style.layers].reverse() }), 64);
+});
+
 test('point labels cross tile boundaries without a source buffer', async () => {
   const wasm = await WebAssembly.compile(readFileSync(new URL('../../../packages/ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url)));
   // Offline glyph PBF with just "A": a 4x4 square with a three-pixel SDF border.
