@@ -504,13 +504,29 @@ fn draw_symbol(
         let gamma_base = 0.105 / dpr as f32;
         let fs = font_scale as f32;
         let sdf = q.is_sdf;
+        let gamma = gamma_base / fs;
+        let gamma_halo = (paint.halo_blur * 1.19 / 8.0 + gamma_base) / fs;
+        let inner = 0.75 + gamma_halo;
+        let edge = (6.0 - paint.halo_width / fs) / 8.0;
+        // Below both active smoothstep edges the premultiplied source is transparent.
+        let cutoff = if !(gamma > 0.0 && gamma.is_finite())
+            || (m.halo && !(gamma_halo > 0.0 && gamma_halo.is_finite() && edge.is_finite()))
+        {
+            f32::NEG_INFINITY
+        } else if m.halo {
+            (edge - gamma_halo).min(0.75 - gamma)
+        } else {
+            0.75 - gamma
+        };
         let mut shade = |v: &[f32; 2]| -> Option<Rgba> {
             let s = sample(&q.tex, v[0], v[1], m.filter);
             if !sdf {
                 return Some(s.map(|c| c * total_opacity));
             }
             let dist = s[3];
-            let gamma = gamma_base / fs;
+            if dist < cutoff {
+                return None;
+            }
             let mut text = [0.0f32; 4];
             let mut halo = [0.0f32; 4];
             if m.plain {
@@ -518,10 +534,7 @@ fn draw_symbol(
                 text = paint.fill.map(|c| c * total_opacity * alpha);
             }
             if m.halo {
-                let gamma_halo = (paint.halo_blur * 1.19 / 8.0 + gamma_base) / fs;
-                let inner = 0.75 + gamma_halo;
                 let alpha_halo = raster::smoothstep(inner - gamma_halo, inner + gamma_halo, dist);
-                let edge = (6.0 - paint.halo_width / fs) / 8.0;
                 let a = raster::smoothstep(edge - gamma_halo, edge + gamma_halo, dist).min(1.0 - alpha_halo);
                 halo = paint.halo.map(|c| c * total_opacity * a);
             }
@@ -541,12 +554,9 @@ fn draw_symbol(
             use core::arch::wasm32::*;
             let f = |x: f32| f32x4_splat(std::hint::black_box(x));
             let to = total_opacity;
-            let gamma = gamma_base / fs;
+            let cutoff = f(cutoff);
             let text_ss = m.plain.then(|| x4::Smoothstep::new(0.75 - gamma, 0.75 + gamma));
             let halo_ss = m.halo.then(|| {
-                let gamma_halo = (paint.halo_blur * 1.19 / 8.0 + gamma_base) / fs;
-                let inner = 0.75 + gamma_halo;
-                let edge = (6.0 - paint.halo_width / fs) / 8.0;
                 (
                     x4::Smoothstep::new(inner - gamma_halo, inner + gamma_halo),
                     x4::Smoothstep::new(edge - gamma_halo, edge + gamma_halo),
@@ -572,6 +582,9 @@ fn draw_symbol(
                     }
                     Tex::Glyph(g) => sample_glyph4(g, v),
                 };
+                if u32x4_all_true(f32x4_lt(dist, cutoff)) {
+                    return x4::Shaded { draw: u32x4_splat(0), c: [f32x4_splat(0.0); 4], uniform: None };
+                }
                 let text = match &text_ss {
                     Some(ss) => {
                         let alpha = ss.eval(dist, k);
