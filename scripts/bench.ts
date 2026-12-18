@@ -59,13 +59,15 @@ if (!Number.isSafeInteger(samples) || samples <= 0) throw new Error('--samples m
 const threshold = Number(option('threshold', '0.1'));
 const pngDir = option('png', '');
 const omt = option('omt', '');
+const tokyoMvt = option('tokyo-mvt', '');
+if (tokyoMvt && (omt || tileCount)) throw new Error('--tokyo-mvt requires view benchmarks without --omt');
 const variants = args.map((arg) => {
   const [name, spec] = arg.split('=');
   const [dir, wasm] = spec.split(':');
   const ts = existsSync(join(dir, 'packages/ml2drender/src/core/renderer.ts'));
   return {name, dir: resolve(dir), wasm: ts ? undefined : resolve(wasm ?? join(dir, 'target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm'))};
 });
-if (variants.length < 2) throw new Error('usage: node scripts/bench.ts base=<checkout>[:<wasm>] head=<checkout>[:<wasm>] [--samples N] [--tiles N] [--threshold R] [--png dir] [--filter regex] [--paired] [--pixels] [--thread-cpu] [--zero-ttl]');
+if (variants.length < 2) throw new Error('usage: node scripts/bench.ts base=<checkout>[:<wasm>] head=<checkout>[:<wasm>] [--samples N] [--tiles N] [--threshold R] [--png dir] [--filter regex] [--paired] [--pixels] [--thread-cpu] [--zero-ttl] [--omt dir | --tokyo-mvt file]');
 
 interface View {center: [number, number]; zoom: number; bearing?: number; width: number; height: number; pixelRatio?: number; margin?: number}
 interface Tile {z: number; x: number; y: number; tileSize: number}
@@ -112,6 +114,19 @@ const lines = (count: number) => ({
   })}})))},
   layers: Array.from({length: count}, (_, i) => ({id: `line-${i}`, type: 'line', source: 'data', filter: ['==', ['get', 'kind'], i], paint: {'line-width': 1 + i % 3, 'line-color': '#557799'}})),
 });
+// A synthetic grid, not geographic positions. Spread Japanese labels across many
+// glyph ranges while keeping every point visible and the placement cost stable.
+const tokyoNames = [
+  '東京', '新宿', '渋谷', '品川', '池袋', '上野', '秋葉原', '銀座',
+  '丸の内', '浅草', '錦糸町', '両国', '亀戸', '御茶ノ水', '日本橋', '八重洲',
+  '中野', '荻窪', '吉祥寺', '三鷹', '高円寺', '国分寺', '立川', '八王子',
+  '五反田', '大崎', '田町', '浜松町', '有楽町', '恵比寿', '目黒', '代々木',
+  '下北沢', '三軒茶屋', '二子玉川', '自由が丘', '駒沢大学', '明大前', '調布', '府中',
+  '赤羽', '王子', '駒込', '巣鴨', '日暮里', '田端', '北千住', '綾瀬',
+  '六本木', '赤坂', '虎ノ門', '青山', '表参道', '飯田橋', '九段下', '神保町',
+  '豊洲', 'お台場', '勝どき', '月島', '築地', '新橋', 'ひばりヶ丘', '汐留',
+];
+const tokyoView: View = {center: [139.7671, 35.6812], zoom: 14, width: 1024, height: 768};
 const styles: Record<string, object> = {
   bright: streets('bright-v9.json'),
   fill: brightLayers('fill'),
@@ -144,6 +159,16 @@ const styles: Record<string, object> = {
   lines32: lines(32),
   labels: {version: 8, glyphs: 'local://glyphs/{fontstack}/{range}.pbf', sources: {data: geojson(Array.from({length: 10000}, (_, i) => ({type: 'Feature', properties: {name: `Label ${i % 97}`}, geometry: {type: 'Point', coordinates: point(i, 100, 0.0004)}})))},
     layers: [{id: 'labels', type: 'symbol', source: 'data', layout: {'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 10}}]},
+  japanese: {
+    version: 8, glyphs: 'local://glyphs/{fontstack}/{range}.pbf',
+    sources: {data: geojson(Array.from({length: 512}, (_, i) => ({
+      type: 'Feature', properties: {name: tokyoNames[i % tokyoNames.length]},
+      geometry: {type: 'Point', coordinates: shift(tokyoView.center, tokyoView.zoom, (i % 16 - 7.5) * 64, (Math.floor(i / 16) - 15.5) * 24)},
+    })))},
+    layers: [{id: 'places', type: 'symbol', source: 'data', layout: {
+      'text-field': ['get', 'name'], 'text-font': ['NotoCJK'], 'text-size': 12, 'text-allow-overlap': true,
+    }}],
+  },
   icons: {version: 8, sprite: 'local://sprites/bright-v9', sources: {data: geojson(Array.from({length: 1024}, (_, i) => ({type: 'Feature', properties: {}, geometry: {type: 'Point', coordinates: point(i, 32, 0.0012)}})))},
     layers: [{id: 'icons', type: 'symbol', source: 'data', layout: {'icon-image': 'cafe-15', 'icon-allow-overlap': true, 'icon-ignore-placement': true}}]},
 };
@@ -155,12 +180,12 @@ const laea = crs('EPSG:3035');
 // A z15 tile in the middle of the dense tiles: all its neighbors have data.
 const middle = tile(15, 17605.5, 10749.5);
 // `center` moved by (dx, dy) CSS px at `zoom`.
-const shift = ([lng, lat]: [number, number], zoom: number, dx: number, dy: number): [number, number] => {
+function shift([lng, lat]: [number, number], zoom: number, dx: number, dy: number): [number, number] {
   const size = 512 * 2 ** zoom;
   const x = (lng + 180) / 360 * size + dx;
   const y = (1 - Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360)) / Math.PI) / 2 * size + dy;
   return [x / size * 360 - 180, Math.atan(Math.sinh(Math.PI * (1 - 2 * y / size))) * 180 / Math.PI];
-};
+}
 // The four quadrants of `view`, as views of half its size: neighboring output tiles of one renderer.
 const quadrants = (view: View): View[] => [[-1, -1], [1, -1], [-1, 1], [1, 1]].map(([i, j]) =>
   ({...view, center: shift(view.center, view.zoom, i * view.width / 4, j * view.height / 4), width: view.width / 2, height: view.height / 2}));
@@ -221,6 +246,8 @@ const cases: Case[] = tileCount ? [
   {name: 'raster', style: 'satellite', view: {center: terrain, zoom: 13.5, bearing: 17, width: 512, height: 512, pixelRatio: 2}},
   {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}},
   {name: 'GeoJSON 10k labels', style: 'labels', view: {center: berlin, zoom: 14, width: 512, height: 512}},
+  {name: 'Tokyo 512 Japanese labels', style: 'japanese', view: tokyoView},
+  {name: 'Tokyo 512 Japanese labels (reuse)', style: 'japanese', view: tokyoView, then: Array<View>(4).fill(tokyoView)},
   {name: 'GeoJSON 1024 icons', style: 'icons', view: iconView},
   // Measure redraws separately from the first render, which loads the sprite and source.
   {name: 'GeoJSON 1024 icons (reuse)', style: 'icons', view: iconView, then: Array<View>(8).fill(iconView)},
@@ -232,6 +259,22 @@ const cases: Case[] = tileCount ? [
     {name: 'GeoJSON 10k labels, 4 tiles (reuse)', style: 'labels', view: {center: shift(berlin, 14, -256, -256), zoom: 14, width: 512, height: 512}},
   ].map((c) => ({...c, then: quadrants(c.view)})),
 ];
+
+// A local OpenMapTiles z14 tile around Akihabara. Keep normal collision handling
+// here and time a redraw of the same view separately from initial placement.
+if (tokyoMvt) {
+  const view = {center: tile(14, 14553.5, 6450.5), zoom: 14, width: 510, height: 510, margin: 0};
+  styles.akihabara = {
+    version: 8, glyphs: 'local://glyphs/{fontstack}/{range}.pbf',
+    sources: {data: {type: 'vector', tiles: ['local://tokyo/{z}/{x}/{y}.mvt'], maxzoom: 14}},
+    layers: ['poi', 'place'].map(id => ({id, type: 'symbol', source: 'data', 'source-layer': id, layout: {
+      'text-field': ['coalesce', ['get', 'name:ja'], ['get', 'name'], ''], 'text-font': ['NotoCJK'], 'text-size': 12,
+    }})),
+  };
+  cases.length = 0;
+  cases.push({name: 'Akihabara Japanese labels', style: 'akihabara', view},
+    {name: 'Akihabara Japanese labels (reuse)', style: 'akihabara', view, then: Array<View>(4).fill(view)});
+}
 
 // The z16 grid starts one row inside the available latitude range. Rounding
 // the inverse Mercator projection can otherwise request an unavailable neighbor.
@@ -269,8 +312,14 @@ const selected = cases.filter((c) => filter.test(c.name));
 if (!selected.length) throw new Error(`No benchmark cases match ${filter}`);
 
 const snapshot = new Map<string, Buffer<ArrayBuffer> | null>();
+const tokyoTile = tokyoMvt ? readFileSync(tokyoMvt) : undefined;
+const japaneseGlyphs = new Map<string, Buffer<ArrayBuffer> | null>();
 globalThis.fetch = async (input: RequestInfo | URL) => {
   const url = input instanceof Request ? input.url : String(input);
+  if (tokyoTile && url.startsWith('local://tokyo/')) {
+    if (url !== 'local://tokyo/14/14553/6450.mvt') throw new Error('Unexpected Tokyo tile ' + url);
+    return new Response(tokyoTile);
+  }
   if (omt) {
     if (!url.startsWith('https://tiles.openfreemap.org/') || url.includes('\\')) throw new Error('Unexpected snapshot URL');
     if (!snapshot.has(url)) {
@@ -278,6 +327,17 @@ globalThis.fetch = async (input: RequestInfo | URL) => {
       snapshot.set(url, existsSync(file) ? readFileSync(file) : null);
     }
     const bytes = snapshot.get(url);
+    return bytes ? new Response(bytes) : new Response(null, {status: 404});
+  }
+  // Warm up the filesystem cache outside measured samples. Each cold renderer
+  // still gets fresh responses and decodes every requested range.
+  if (/^local:\/\/glyphs\/NotoCJK\/\d+-\d+\.pbf$/.test(url)) {
+    if (!japaneseGlyphs.has(url)) {
+      const file = join(assets, url.slice('local://'.length));
+      // Real tiles can contain other scripts outside the fixture's coverage.
+      japaneseGlyphs.set(url, tokyoTile && !existsSync(file) ? null : readFileSync(file));
+    }
+    const bytes = japaneseGlyphs.get(url);
     return bytes ? new Response(bytes) : new Response(null, {status: 404});
   }
   try {
@@ -381,6 +441,9 @@ for (const c of selected) {
         const start = now();
         for (const view of views) {
           const image = await draw(renderer, view, c.crs);
+          if (hash && (c.style === 'japanese' || c.style === 'akihabara') && !image.data.some(Boolean)) {
+            throw new Error('Empty label image in ' + c.name);
+          }
           hash?.update(image.data);
         }
         if (i >= warmups) run.times.push((now() - start) / views.length);
@@ -458,4 +521,8 @@ Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources 
   : 'After two warmups, each run measures the first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 9 runs after one warmup); their time per tile includes initialization.'}
 
 Times are per render in ms. ${paired ? 'Changes use the median of paired time ratios (faster runs / total). XYZ runs alternate per tile. ' : ''}${legend} RGBA compares the first run against ${base.name}. Node ${process.version}.`);
+if (japaneseGlyphs.size) {
+  const missing = [...japaneseGlyphs].filter(([, bytes]) => !bytes).map(([url]) => url);
+  console.log(`\nNotoCJK ranges requested: ${japaneseGlyphs.size}. Missing: ${missing.join(', ') || 'none'}.`);
+}
 process.exitCode = regressions && !reportOnly ? 1 : 0;
