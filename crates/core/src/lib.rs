@@ -375,6 +375,7 @@ fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
             tolerance: src["tolerance"].as_f64().unwrap_or(0.375) * scale,
             generate_id: src["generateId"].as_bool().unwrap_or(false),
             promote_id: src["promoteId"].as_str().map(String::from),
+            layer_promote_id: src["promoteId"]["_geojsonTileLayer"].as_str().map(String::from),
             line_metrics: src["lineMetrics"].as_bool().unwrap_or(false),
         },
     )
@@ -1915,6 +1916,46 @@ fn dem_from(img: &image::Image, src: &J, encoding: Option<&str>) -> Option<rende
 mod tests {
     use super::*;
     use crate::projection::test_crs;
+
+    #[test]
+    fn promoted_geojson_ids_reach_filters_even_on_cluster_leaves() {
+        use serde_json::json;
+        for (value, expected) in [(json!(true), json!(1)), (json!(false), json!(0)), (json!("007"), json!("007"))] {
+            for promote in [json!("fid"), json!({"_geojsonTileLayer":"fid"})] {
+                for cluster in [true, false] {
+                    let style = json!({"version":8,"sources":{"s":{"type":"geojson",
+                        "promoteId":promote,"cluster":cluster,"generateId":cluster,
+                        "data":{"type":"Feature","id":77,"properties":{"fid":value},
+                        "geometry":{"type":"Point","coordinates":[0,0]}}}},
+                        "layers":[{"id":"p","type":"circle","source":"s","filter":["==",["id"],expected]}]});
+                    let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+                    assert!(r.render().unwrap().iter().any(|&v| v != 0), "{style}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn geojson_id_fallbacks_preserve_unmapped_ids_and_cluster_ids() {
+        use serde_json::json;
+        let point = json!({"type":"Feature","id":77,"properties":{},"geometry":{"type":"Point","coordinates":[0,0]}});
+        for promote in [json!({"roads":"fid"}), json!({"_geojsonTileLayer":"fid"})] {
+            let tile = geojson_index(&point, &json!({"promoteId":promote})).tile(0, 0, 0);
+            assert_eq!(tile.features[0].id.as_ref().unwrap().wire_id(), Some(77));
+        }
+        let data = json!({"type":"FeatureCollection","features":[point,point]});
+        let tile = geojson_index(&data, &json!({"cluster":true,"promoteId":"fid","generateId":true})).tile(0, 0, 0);
+        assert_eq!(tile.features.len(), 1);
+        let cluster = &tile.features[0];
+        assert!(
+            cluster
+                .properties
+                .get("cluster_id")
+                .unwrap()
+                .to_value()
+                .strict_eq(&cluster.id.as_ref().unwrap().to_value())
+        );
+    }
 
     #[test]
     fn tilejson_supplies_metadata_even_with_inline_templates() {
