@@ -2,6 +2,8 @@
 import { type Crs, MapRenderer, type SourceTile, type Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
 
+export type WorkerModule = { kind: 'module'; wasm: WebAssembly.Module };
+
 export type WorkerRequest =
   | { kind: 'init'; generation: number; style: StyleSpecification; ttlMs: number }
   /** A tile of the Web Mercator grid, or with `crs` of that CRS's grid. */
@@ -14,6 +16,7 @@ export type WorkerResponse =
   | { kind: 'source'; generation: number; id: number; data: ArrayBuffer; renderMs: number }
   | { kind: 'error'; generation: number; id?: number; message: string };
 
+let wasm: WebAssembly.Module | undefined;
 let generation = 0;
 let renderer: MapRenderer | undefined;
 /**
@@ -23,12 +26,16 @@ let renderer: MapRenderer | undefined;
 let queue: Promise<void> = Promise.resolve();
 const worker = self as DedicatedWorkerGlobalScope;
 
-worker.onmessage = (event: MessageEvent<WorkerRequest>) => {
+worker.onmessage = (event: MessageEvent<WorkerModule | WorkerRequest>) => {
   const request = event.data;
+  if (request.kind === 'module') {
+    wasm = request.wasm;
+    return;
+  }
   if (request.kind === 'init') {
     generation = request.generation;
     renderer = undefined;
-    void MapRenderer.init(request.style, { cache: { ttlMs: request.ttlMs } })
+    void MapRenderer.init(request.style, { wasm, cache: { ttlMs: request.ttlMs } })
       .then((loaded) => {
         if (request.generation !== generation) return;
         renderer = loaded;

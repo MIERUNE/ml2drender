@@ -46,7 +46,28 @@ const fail = (error: unknown) => {
 window.addEventListener('error', (event) => fail(event.error ?? event.message));
 window.addEventListener('unhandledrejection', (event) => fail(event.reason));
 
+// Compile alongside the GL JS worker imports. Each render worker instantiates the
+// same module with its own memory. A later style application can retry a failed load.
+async function compileRenderer() {
+  const response = await fetch(document.querySelector<HTMLLinkElement>('#renderer-wasm')!.href);
+  if (!response.ok) throw new Error(`Renderer WASM: HTTP ${response.status}`);
+  return response.headers.get('content-type') === 'application/wasm'
+    ? WebAssembly.compileStreaming(response)
+    : WebAssembly.compile(await response.arrayBuffer());
+}
+let modulePromise: Promise<WebAssembly.Module> | undefined;
+function rendererModule() {
+  if (!modulePromise) {
+    modulePromise = compileRenderer().then((wasm) => {
+      tileWorker.setModule(wasm);
+      return wasm;
+    });
+    modulePromise.catch(() => { modulePromise = undefined; });
+  }
+  return modulePromise;
+}
 const tileWorker = new TileWorker();
+void rendererModule();
 let styleGeneration = 0;
 let tileRevision = 0;
 let ready = false;
@@ -230,7 +251,8 @@ async function applyStyle(): Promise<boolean> {
   resetStats();
   status('Initializing style and WASM…');
   const started = performance.now();
-  const [renderer] = await Promise.all([MapRenderer.init(style, { cache: { ttlMs: 0 } }), tileWorker.init(style)]);
+  const wasm = await rendererModule();
+  const [renderer] = await Promise.all([MapRenderer.init(style, { wasm, cache: { ttlMs: 0 } }), tileWorker.init(style)]);
   if (generation !== styleGeneration) return false;
   initMs = performance.now() - started;
   updateStats();
