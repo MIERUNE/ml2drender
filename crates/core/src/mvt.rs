@@ -367,29 +367,45 @@ pub fn slice_layer(layer: &Layer, parent: crate::tile::TileId, target: crate::ti
     let mut out = PathBuilder::default();
     for f in &layer.features {
         let (lo, hi) = if points && f.ty == GeomType::Point { (-extent, 2.0 * extent) } else { (lo, hi) };
-        // On the first visit the ordinary path walk populates the cache.
-        // A sibling can reject the entire feature without reading its vertices.
-        if let Geometry::Packed(packed) = &f.geometry
-            && let Some(decoded) = packed.cached()
-        {
-            let min = to_child(&decoded.min);
-            let max = to_child(&decoded.max);
-            if min[0] > hi || min[1] > hi || max[0] < lo || max[1] < lo {
+        // Decoding already computes bounds. Use them on the first slice too,
+        // before iterating paths, and avoid a second bounds walk for a single path.
+        let paths = match &f.geometry {
+            Geometry::Packed(packed) => {
+                let decoded = packed.decoded();
+                let min = to_child(&decoded.min);
+                let max = to_child(&decoded.max);
+                if min[0] > hi || min[1] > hi || max[0] < lo || max[1] < lo {
+                    continue;
+                }
+                decoded.paths.iter()
+            }
+            Geometry::Ready(paths) => paths.iter(),
+            Geometry::Point(p) => {
+                let [x, y] = to_child(p);
+                if x >= lo && x <= hi && y >= lo && y <= hi {
+                    features.push(Feature {
+                        id: f.id.clone(),
+                        ty: f.ty,
+                        properties: f.properties.clone(),
+                        geometry: Geometry::Point([round(x), round(y)]),
+                    });
+                }
                 continue;
             }
-        }
+        };
+        let check_path = paths.len() != 1 || !matches!(f.geometry, Geometry::Packed(_));
         out.points.clear();
         out.offsets.clear();
         let inside = |p: &[f64; 2]| p[0] >= lo && p[0] <= hi && p[1] >= lo && p[1] <= hi;
         let rounded = |p: &[f64; 2]| [round(p[0]), round(p[1])];
-        for path in f.geometry.iter() {
+        for path in paths {
             if f.ty == GeomType::Point {
                 for p in path.iter().map(to_child).filter(inside) {
                     out.push([rounded(&p)]);
                 }
                 continue;
             }
-            if f.ty == GeomType::Unknown || !may_intersect(path, scale, ox, oy, lo, hi) {
+            if f.ty == GeomType::Unknown || (check_path && !may_intersect(path, scale, ox, oy, lo, hi)) {
                 continue;
             }
             input.clear();
@@ -878,6 +894,19 @@ mod tests {
                 feature(GeomType::Point, vec![vec![[1984, -64]], vec![[4160, 2112]], vec![[0, 0]], vec![[-1, 0]]]),
             ],
         };
+        // Exercise the bounds check on both the first decode and a cached
+        // sibling. The ready geometry below clips without the packed bounds.
+        let packed = decode(&encode(std::slice::from_ref(&layer)), |_| true).unwrap();
+        for tile in [child, TileId { x: 0, ..child }] {
+            let sliced = |source: &Layer| {
+                slice_layer(source, parent, tile, false)
+                    .features
+                    .into_iter()
+                    .map(|f| f.geometry.to_vec())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(sliced(&packed[0]), sliced(&layer));
+        }
         let camera = slice_layer(&layer, parent, child, false);
         assert_eq!(camera.features.len(), 3);
         assert_eq!(camera.features[0].geometry.to_vec(), vec![vec![[-256, 400], [8448, 400]]]);

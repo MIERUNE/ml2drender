@@ -33,11 +33,15 @@ pub type Rgba = [f32; 4];
 
 impl Target {
     pub fn new(w: usize, h: usize) -> Target {
+        Self::cleared(w, h, [0; 4])
+    }
+
+    pub fn cleared(w: usize, h: usize, pixel: [u8; 4]) -> Target {
         let memo = ([0; 4], [0; 4], blend_pixel([0; 4], [0.0; 4]));
         Target {
             w,
             h,
-            px: vec![[0; 4]; w * h],
+            px: vec![pixel; w * h],
             opaque: Vec::new(),
             occ: Vec::new(),
             layer: 0,

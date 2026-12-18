@@ -749,6 +749,27 @@ pub enum Pass {
     Translucent,
 }
 
+fn covers_view(t: &Transform, w: usize, h: usize) -> bool {
+    // Drawn over the covering tiles, i.e. only within the world's vertical extent. The world
+    // position is affine in the pixel, so the corner pixels bound it; a margin absorbs rounding.
+    let corners = [[0.5, 0.5], [w as f64 - 0.5, 0.5], [0.5, h as f64 - 0.5], [w as f64 - 0.5, h as f64 - 0.5]];
+    let margin = t.world_size * 1e-9;
+    corners.iter().all(|&p| {
+        let wy = t.screen_to_world(p)[1];
+        wy >= margin && wy < t.world_size - margin
+    })
+}
+
+/// Clear a Mercator target directly to a solid bottom background.
+pub fn background_clear(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<[u8; 4]> {
+    if layer.paint_properties().is_set("background-pattern") || !covers_view(ctx.transform, w, h) {
+        return None;
+    }
+    let tile = dummy_tile();
+    let opacity = num(&ctx.paint(layer, "background-opacity", None, &tile));
+    raster::opaque_pixel(color(&ctx.paint(layer, "background-color", None, &tile), opacity))
+}
+
 /// Returns whether anything was drawn in `Pass::Opaque`.
 pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass) -> bool {
     let tile = dummy_tile();
@@ -787,20 +808,7 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
             }
             return true;
         }
-        // Drawn over the covering tiles, i.e. only within the world's vertical extent. The world
-        // position is affine in the pixel, so the corner pixels bound it; a margin absorbs rounding.
-        let corners = [
-            [0.5, 0.5],
-            [target.w as f64 - 0.5, 0.5],
-            [0.5, target.h as f64 - 0.5],
-            [target.w as f64 - 0.5, target.h as f64 - 0.5],
-        ];
-        let margin = t.world_size * 1e-9;
-        let inside = corners.iter().all(|&p| {
-            let wy = t.screen_to_world(p)[1];
-            wy >= margin && wy < t.world_size - margin
-        });
-        if inside {
+        if covers_view(t, target.w, target.h) {
             match raster::opaque_pixel(c) {
                 Some(px) => target.cover_run(0..target.w * target.h, px),
                 None => (0..target.w * target.h).for_each(|i| {

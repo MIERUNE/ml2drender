@@ -37,6 +37,7 @@ pub fn draw_symbol_layer(
     target: &mut Target,
     layer: &Layer,
     ctx: &Ctx,
+    placement_margin: f64,
     buckets: &[Rc<SymbolBucket>],
     placements: &[Vec<InstancePlacement>],
 ) {
@@ -65,10 +66,10 @@ pub fn draw_symbol_layer(
             .then(ra.0.total_cmp(&rb.0))
     });
     if constant_or("icon-opacity", 1.0) != 0.0 {
-        draw_pass(target, layer, ctx, &res, buckets, placements, &order, false);
+        draw_pass(target, layer, ctx, placement_margin, &res, buckets, placements, &order, false);
     }
     if constant_or("text-opacity", 1.0) != 0.0 {
-        draw_pass(target, layer, ctx, &res, buckets, placements, &order, true);
+        draw_pass(target, layer, ctx, placement_margin, &res, buckets, placements, &order, true);
     }
 }
 
@@ -77,6 +78,7 @@ fn draw_pass(
     target: &mut Target,
     layer: &Layer,
     ctx: &Ctx,
+    placement_margin: f64,
     res: &Resolved,
     buckets: &[Rc<SymbolBucket>],
     placements: &[Vec<InstancePlacement>],
@@ -157,7 +159,9 @@ fn draw_pass(
         if along_line {
             let mut use_vertical = false;
             let rotate_to_line = res.text_rotation_alignment == "map";
-            let buf = 256.0 / t.pixel_ratio;
+            // Cull anchors against the placement view, even when the framebuffer
+            // omits its margin. A long label can still reach into the output.
+            let buf = 256.0 / t.pixel_ratio + placement_margin;
             for (si, sym) in symbols.iter().enumerate() {
                 let visible = owner[si].is_some_and(|o| o.1);
                 if !visible || (sym.writing_mode == WritingMode::Vertical && !use_vertical) {

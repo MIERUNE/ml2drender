@@ -70,7 +70,7 @@ pub struct View {
     pub width: u32,
     pub height: u32,
     pub pixel_ratio: f64,
-    /// CSS pixels rendered around the view before cropping to the requested output size.
+    /// Extra coverage in CSS pixels for sources and label placement around the output.
     pub margin: u32,
     /// The view is one tile of a grid of equal, unrotated views rendered independently (set by
     /// [`View::tile`]): labels are placed so that the tiles join, like MapLibre Native's
@@ -1278,8 +1278,9 @@ impl Renderer {
         let empty = mvt::Layer { name: String::new(), extent: 4096, features: vec![] };
         let ResolvedTiles { layers: layers_by_tile, tiles: render_tiles } = resolved;
         let masks = ctx.masks(render_tiles, w, h);
-        // Without a margin every pixel is inside: no tile to skip.
-        let skip_outside = matches!(layer.layer_type(), LayerType::Fill | LayerType::Line) && inside != [0, 0, w, h];
+        // A compact Mercator target still resolves tiles in the source margin.
+        let skip_outside = matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
+            && (inside != [0, 0, w, h] || (self.projected.is_none() && self.view.margin != 0));
         let tiles_inside = skip_outside.then(|| ctx.tiles_inside(render_tiles, w, h, inside));
         let tiles: Vec<render::TileFeatures> = layers_by_tile
             .iter()
@@ -1468,12 +1469,24 @@ impl Renderer {
         }
         self.evict(oldest.min(self.clock));
         let t = &self.transform;
-        let (w, h) = ((t.width * t.pixel_ratio).round() as usize, (t.height * t.pixel_ratio).round() as usize);
         let visible: Vec<bool> =
             self.style.layers.iter().map(|l| !l.is_hidden(&expression::EvalContext::at_zoom(t.zoom))).collect();
         // In a projected view the Mercator picture (rasters and DEMs) is warped into `out` before
         // each layer drawn directly (and at the end); those layers are drawn with `out_ctx`.
         let warp = self.projected.as_ref().map(|(_, w)| Rc::clone(w));
+        // Resolve sources and place labels on the padded view. Only the drawing
+        // camera loses the margin. Heatmaps still need their surrounding samples.
+        let compact = warp.is_none()
+            && self.view.margin != 0
+            && !self.style.layers.iter().zip(&visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap);
+        let inner_view = compact.then(|| {
+            let mut view = t.clone();
+            view.set_margin(0);
+            view
+        });
+        let t = inner_view.as_ref().unwrap_or(t);
+        let (w, h) = ((t.width * t.pixel_ratio).round() as usize, (t.height * t.pixel_ratio).round() as usize);
+        let margin = if compact { 0 } else { (self.view.margin as f64 * t.pixel_ratio).round() as usize };
         let direct = |l: &style::Layer| {
             warp.is_some()
                 && matches!(
@@ -1488,15 +1501,24 @@ impl Renderer {
         };
         // The Mercator picture, unless a projected view has no layer drawn in it.
         let mercator_drawn = warp.is_none() || self.style.layers.iter().zip(&visible).any(|(l, v)| *v && !direct(l));
-        let mut target =
-            if mercator_drawn { render::raster::Target::new(w, h) } else { render::raster::Target::new(0, 0) };
-        let ctx = self.ctx();
+        let ctx = render::Ctx::new(t, &self.sprites.images);
+        let clear = self
+            .style
+            .layers
+            .first()
+            .filter(|l| warp.is_none() && visible[0] && l.layer_type() == &LayerType::Background)
+            .and_then(|l| render::background_clear(l, &ctx, w, h));
+        let mut target = if mercator_drawn {
+            render::raster::Target::cleared(w, h, clear.unwrap_or_default())
+        } else {
+            render::raster::Target::new(0, 0)
+        };
         // Triangles skip the margin, which is cropped. Not the Mercator picture of a projected
         // view: the warp reads it around each output pixel.
         let inner =
             |t: &mut render::raster::Target, m: usize| t.clip = [m, m, t.w.saturating_sub(m), t.h.saturating_sub(m)];
         if warp.is_none() {
-            inner(&mut target, (self.view.margin as f64 * t.pixel_ratio).round() as usize);
+            inner(&mut target, margin);
         }
         let mut out = warp.as_ref().map(|w| {
             let mut o = render::raster::Target::new(w.size[0], w.size[1]);
@@ -1507,14 +1529,17 @@ impl Renderer {
         let out_ctx = out_transform.as_ref().map(|ot| render::Ctx::new(ot, &self.sprites.images));
         let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
         let mut frame = FrameTiles::default();
-        let (symbol_layers, leader_of, placements) = self.place_symbols(out_ctx, &mut frame);
+        let placement_ctx = compact.then(|| self.ctx());
+        let placement_margin = if compact { self.transform.margin() } else { 0.0 };
+        let (symbol_layers, leader_of, placements) =
+            self.place_symbols(placement_ctx.as_ref().unwrap_or(out_ctx), &mut frame);
         // Heatmaps drawn so far: MapLibre draws them without depth test, so they stay on top of
         // the opaque-pass pixels (opaque backgrounds and fill interiors) of layers above them.
         let mut heatmaps: Vec<Vec<render::raster::Rgba>> = Vec::new();
         // Opaque pass, top-down (see `render::Pass`). Not for a projected view: the warp blends
         // neighboring pixels, so occluded ones must still be drawn.
         let opaque_drawn = match warp {
-            None => self.opaque_pass(&mut target, &ctx, &visible, &mut frame),
+            None => self.opaque_pass(&mut target, &ctx, &visible, &mut frame, clear.is_some()),
             Some(_) => vec![false; self.style.layers.len()],
         };
         // In a projected view, layers drawn from vertices go straight into `out` (through `out_ctx`).
@@ -1577,7 +1602,14 @@ impl Renderer {
             }
             if layer.layer_type() == &LayerType::Symbol {
                 if let Some(i) = leader_of[layer.layout_zoom_group_index()] {
-                    symbol::draw::draw_symbol_layer(main, layer, lctx, &symbol_layers[i].1, &placements[i]);
+                    symbol::draw::draw_symbol_layer(
+                        main,
+                        layer,
+                        lctx,
+                        placement_margin,
+                        &symbol_layers[i].1,
+                        &placements[i],
+                    );
                 }
                 continue;
             }
@@ -1672,7 +1704,13 @@ impl Renderer {
         }
         let (rgba, w, margin) = match (warp, out) {
             (Some(warp), Some(out)) => (out.into_unpremultiplied(), warp.size[0], warp.margin),
-            _ => (target.into_unpremultiplied(), w, (self.view.margin as f64 * t.pixel_ratio).round() as usize),
+            // Source-over and the supported layer blends preserve an opaque
+            // backdrop. Straight and premultiplied RGBA are then identical.
+            _ if clear.is_some() => {
+                debug_assert!(target.px.iter().all(|p| p[3] == 255));
+                (target.px.into_flattened(), w, margin)
+            }
+            _ => (target.into_unpremultiplied(), w, margin),
         };
         Ok(crop(rgba, w, margin))
     }
@@ -1759,8 +1797,13 @@ impl Renderer {
         ctx: &render::Ctx,
         visible: &[bool],
         frame: &mut FrameTiles<'a>,
+        background_cleared: bool,
     ) -> Vec<bool> {
         let mut opaque_drawn = vec![false; self.style.layers.len()];
+        // The bottom layer cannot occlude anything, so it needs no depth writes.
+        if background_cleared {
+            opaque_drawn[0] = true;
+        }
         // Heatmaps stay on top of the opaque pixels of the layers above them, which the occlusion
         // buffer can't express, so they draw all layers in style order. Only a background or fill
         // above another visible layer can hide anything.
@@ -1778,7 +1821,7 @@ impl Renderer {
             target.occ = vec![0; target.w * target.h];
             target.cull = true;
             for (i, layer) in self.style.layers[..cutoff].iter().enumerate().rev() {
-                if !visible[i] {
+                if !visible[i] || opaque_drawn[i] {
                     continue;
                 }
                 target.layer = i as u16 + 1;
@@ -2560,6 +2603,42 @@ mod tests {
     }
 
     #[test]
+    fn solid_background_matches_normal_pass_under_translucent_layers() {
+        let mut style = serde_json::json!({
+            "version": 8,
+            "sources": {"g":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers": [
+                {"id":"base","type":"background","paint":{"background-color":"#123456"}},
+                {"id":"wash","type":"background","paint":{"background-opacity":0.4}},
+                {"id":"dot","type":"circle","source":"g","paint":{"circle-radius":12,"circle-opacity":0.6,"circle-color":"red"}}
+            ]
+        });
+        let render = |style: &serde_json::Value| {
+            let view = View {
+                center: [0.0, 0.0],
+                width: 64,
+                height: 64,
+                zoom: 2.0,
+                bearing: 23.0,
+                ..View::tile(0, 0, 0, 512)
+            };
+            Renderer::new(&style.to_string(), view).unwrap().render().unwrap()
+        };
+        let solid = render(&style);
+        let pixels = solid.as_chunks::<4>().0;
+        assert!(pixels.iter().all(|p| p[3] == 255));
+        assert_ne!(pixels[0], pixels[32 * 64 + 32]);
+        // A hidden first layer forces the ordinary background draw.
+        style["layers"].as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({
+                "id":"hidden","type":"background","layout":{"visibility":"none"}
+            }),
+        );
+        assert_eq!(solid, render(&style));
+    }
+
+    #[test]
     fn overlapping_renders_keep_each_others_tiles() {
         // Render 1 is given its tiles, then renders 2.. draw many other tiles meanwhile: with
         // ticket 1 still in progress, its tiles stay; without, they are evicted.
@@ -2979,6 +3058,8 @@ mod tests {
                 let rgba = renderer.render().unwrap();
                 let size = (512.0 * ratio).round() as usize;
                 assert_eq!(rgba.len(), size * size * 4);
+                // Cropping a padded Vec would leave the larger allocation attached.
+                assert_eq!(rgba.capacity(), rgba.len());
                 let visible = rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0);
                 assert_eq!(visible, margin > 0, "ratio={ratio}, margin={margin}");
                 if margin > 0 {
