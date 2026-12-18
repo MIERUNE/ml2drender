@@ -61,7 +61,9 @@ pub struct Sprites {
 /// `normalizeSpriteURL`: append `@2x` and the extension to the path, before any query.
 fn sprite_url(url: &str, format: &str, ext: &str) -> String {
     let split = url.find(['?', '#']).unwrap_or(url.len());
-    format!("{}{format}{ext}{}", &url[..split], &url[split..])
+    let (path, suffix) = url.split_at(split);
+    let slash = if path.split_once("://").is_some_and(|(_, host)| !host.contains('/')) { "/" } else { "" };
+    format!("{path}{slash}{format}{ext}{suffix}")
 }
 
 impl Sprites {
@@ -77,6 +79,7 @@ impl Sprites {
         Sprites {
             sources: list
                 .into_iter()
+                .filter(|(_, url)| !url.is_empty())
                 .map(|(id, url)| Source {
                     id,
                     json_url: sprite_url(&url, format, ".json"),
@@ -124,9 +127,10 @@ impl Sprites {
                 if self.images.contains_key(&key) {
                     continue;
                 }
-                let n = |k: &str| e[k].as_u64().unwrap_or(0) as usize;
+                let n = |k: &str| e[k].as_f64().filter(|n| n.fract() == 0.0).unwrap_or(0.0) as usize;
                 let (w, h) = (n("width"), n("height"));
-                if w == 0 || h == 0 {
+                let origin = [n("x"), n("y")];
+                if w == 0 || h == 0 || w > sheet.w.saturating_sub(origin[0]) || h > sheet.h.saturating_sub(origin[1]) {
                     continue;
                 }
                 let ranges = |k: &str| {
@@ -146,7 +150,7 @@ impl Sprites {
                         w,
                         h,
                         sheet: Rc::clone(sheet),
-                        origin: [n("x"), n("y")],
+                        origin,
                         pattern: OnceCell::new(),
                         icon: OnceCell::new(),
                         stretch_x: ranges("stretchX"),
@@ -169,5 +173,6 @@ mod tests {
     fn urls() {
         assert_eq!(sprite_url("http://a/s", "@2x", ".json"), "http://a/s@2x.json");
         assert_eq!(sprite_url("http://a/s?k=1", "", ".png"), "http://a/s.png?k=1");
+        assert_eq!(sprite_url("https://example.org?q=1", "@2x", ".png"), "https://example.org/@2x.png?q=1");
     }
 }

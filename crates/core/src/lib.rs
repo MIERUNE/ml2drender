@@ -382,7 +382,7 @@ fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
 
 /// `getCoordinatesCenterTileID`: the tile an image source is drawn in, and its corners in
 /// that tile's units (rounded, like MapLibre).
-fn image_tile(coordinates: &[[f64; 2]; 4]) -> (TileId, [[f64; 2]; 4]) {
+fn image_tile(coordinates: &[[f64; 2]; 4]) -> Option<(TileId, [[f64; 2]; 4])> {
     let m = coordinates.map(|c| [tile::mercator_x(c[0]), tile::mercator_y(c[1])]);
     let (min_x, max_x) = (
         m.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
@@ -393,13 +393,17 @@ fn image_tile(coordinates: &[[f64; 2]; 4]) -> (TileId, [[f64; 2]; 4]) {
         m.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
     );
     let d = (max_x - min_x).max(max_y - min_y);
-    let z = (-d.ln() / std::f64::consts::LN_2).floor().max(0.0) as u8;
+    if !d.is_finite() || d == 0.0 {
+        return None;
+    }
+    // Keep the synthetic tile address representable even for subpixel images.
+    let z = (-d.ln() / std::f64::consts::LN_2).floor().clamp(0.0, 30.0) as u8;
     let n = (1u64 << z) as f64;
     let id = TileId { z, x: ((min_x + max_x) / 2.0 * n).floor() as u32, y: ((min_y + max_y) / 2.0 * n).floor() as u32 };
     let round = expression::js::round;
     let corners =
         m.map(|p| [round((p[0] * n - id.x as f64) * render::EXTENT), round((p[1] * n - id.y as f64) * render::EXTENT)]);
-    (id, corners)
+    Some((id, corners))
 }
 
 /// The image warp for the corners (`calculateImageWarp` with warp 'auto').
@@ -475,7 +479,7 @@ impl CompiledStyle {
             let ty = src["type"].as_str().unwrap_or("").to_string();
             let data = match ty.as_str() {
                 "vector" | "raster" | "raster-dem" => match src["url"].as_str() {
-                    Some(url) if src.get("tiles").is_none() => Data::Pending(url.to_string()),
+                    Some(url) if !url.is_empty() => Data::Pending(url.to_string()),
                     _ => Data::Tiled(tilejson_from(&src, &J::Null)),
                 },
                 "geojson" => match inline {
@@ -1151,7 +1155,7 @@ impl Renderer {
                         out.insert(url);
                     }
                 }
-                Data::Image { url, texture: None, .. } => {
+                Data::Image { url, texture: None, .. } if !url.is_empty() => {
                     out.insert(url.clone());
                 }
                 _ => {}
@@ -1600,8 +1604,8 @@ impl Renderer {
                         Data::GeoJson(g) => g.maxzoom(),
                         _ => 22,
                     };
-                    let has_gradient = raw["paint"].get("line-gradient").is_some();
-                    let has_pattern = raw["paint"].get("line-pattern").is_some();
+                    let has_gradient = !raw["paint"]["line-gradient"].is_null();
+                    let has_pattern = !raw["paint"]["line-pattern"].is_null();
                     render::draw_line(
                         dest,
                         layer,
@@ -1792,7 +1796,7 @@ impl Renderer {
         use render::raster_layer::{Quad, RasterParams, draw_quad};
         let params = RasterParams::new(layer, ctx);
         if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
-            let (id, corners) = image_tile(coordinates);
+            let Some((id, corners)) = image_tile(coordinates) else { return };
             let warp = image_warp(&corners);
             let parallelogram = warp == [0.0, 0.0, 1.0] && {
                 let [tl, tr, br, bl] = corners;
@@ -1918,6 +1922,66 @@ fn dem_from(img: &image::Image, src: &J, encoding: Option<&str>) -> Option<rende
 mod tests {
     use super::*;
     use crate::projection::test_crs;
+
+    #[test]
+    fn tilejson_supplies_metadata_even_with_inline_templates() {
+        let style = r#"{"version":8,"sources":{"s":{"type":"vector","url":"/meta","tiles":["/inline/{z}/{x}/{y}"]}},"layers":[{"id":"a","type":"line","source":"s","source-layer":"a"}]}"#;
+        let mut r = Renderer::new(style, View::tile(2, 1, 1, 512)).unwrap();
+        assert_eq!(r.needs(), [Resource { url: "/meta".into() }]);
+        r.provide("/meta", Some(br#"{"scheme":"tms","tiles":["/remote"]}"#));
+        assert_eq!(r.needs(), [Resource { url: "/inline/2/1/2".into() }]);
+        let empty = style.replace("/meta", "");
+        let r = Renderer::new(&empty, View::tile(2, 1, 1, 512)).unwrap();
+        assert_eq!(r.needs(), [Resource { url: "/inline/2/1/1".into() }]);
+    }
+
+    #[test]
+    fn empty_resources_and_degenerate_images_are_transparent() {
+        let style = r#"{"version":8,"sprite":"","sources":{"s":{"type":"image","coordinates":[[0,0],[0,0],[0,0],[0,0]]}},"layers":[{"id":"r","type":"raster","source":"s"}]}"#;
+        let view = View::tile(0, 0, 0, 128);
+        let mut r = Renderer::new(style, view).unwrap();
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap().iter().all(|b| *b == 0));
+        let mut r = Renderer::new(&style.replace("\"coordinates\"", "\"url\":\"/img\",\"coordinates\""), view).unwrap();
+        r.provide("/img", Some(&encode_png(&[255; 16], 2, 2).unwrap()));
+        assert!(r.render().unwrap().iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn background_pattern_resolves_the_first_available_sprite() {
+        let style = r#"{"version":8,"sprite":"/sheet","sources":{},"layers":[{"type":"background","id":"b","paint":{"background-pattern":["coalesce",["image","absent"],["image","red"],["image","missing"]]}}]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 128)).unwrap();
+        r.provide("/sheet.json", Some(br#"{"red":{"x":0,"y":0,"width":4.0,"height":4.0,"pixelRatio":1}}"#));
+        r.provide("/sheet.png", Some(&encode_png(&[255, 0, 0, 255].repeat(16), 4, 4).unwrap()));
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap().as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn null_patterns_leave_solid_paint_intact() {
+        let mut style = serde_json::json!({"version":8,"sources":{"s":{"type":"geojson","data":{"type":"Polygon","coordinates":[[[-40,-40],[40,-40],[40,40],[-40,40],[-40,-40]]]}}},"layers":[
+          {"id":"b","type":"background","paint":{"background-color":"red"}},
+          {"id":"f","type":"fill","source":"s","paint":{"fill-color":"blue"}},
+          {"id":"l","type":"line","source":"s","paint":{"line-color":"green","line-width":4}}
+        ]});
+        let draw =
+            |s: &serde_json::Value| Renderer::new(&s.to_string(), View::tile(0, 0, 0, 512)).unwrap().render().unwrap();
+        let pixels = draw(&style);
+        for (i, key) in [
+            (0, "background-pattern"),
+            (1, "fill-pattern"),
+            (1, "fill-outline-color"),
+            (2, "line-gradient"),
+            (2, "line-pattern"),
+        ] {
+            style["layers"][i]["paint"][key] = serde_json::Value::Null;
+            assert!(draw(&style) == pixels, "{key}");
+        }
+        style["layers"][2]["paint"] = serde_json::json!({"line-width":0,"line-gap-width":4});
+        let zero = draw(&style);
+        style["layers"].as_array_mut().unwrap().pop();
+        assert!(draw(&style) == zero);
+    }
 
     #[test]
     fn glyph_requests_follow_staged_sources_and_failed_ranges() {

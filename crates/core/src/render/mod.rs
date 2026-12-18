@@ -696,7 +696,8 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn eval(&self, p: &PropValue, f: Option<&BucketFeature>, tile: &RenderTile, zoom: f64) -> Value {
-        let mut input = ex::EvalContext::at_zoom(zoom).with_canonical(Self::canonical(tile));
+        let lookup = |name: &str| self.images.contains_key(name);
+        let mut input = ex::EvalContext::at_zoom(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
         input.set_feature(f.map(|f| &f.feature));
         p.evaluate(&input)
     }
@@ -758,8 +759,8 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, raw: &serd
     let t = ctx.transform;
     // A set pattern is cross-faded (evaluated at the integer zoom); with no resolvable image
     // MapLibre skips the layer.
-    let image = if raw["paint"].get("background-pattern").is_some() {
-        let v = layer.paint("background-pattern").evaluate(&ex::EvalContext::at_zoom(t.zoom.floor()));
+    let image = if !raw["paint"]["background-pattern"].is_null() {
+        let v = ctx.eval(layer.paint("background-pattern"), None, &tile, t.zoom.floor());
         match pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) {
             Some(img) => Some(img),
             None => return false,
@@ -899,8 +900,8 @@ pub fn draw_fill(
     raw: &serde_json::Value,
     pass: Pass,
 ) -> bool {
-    let has_outline_color = raw["paint"].get("fill-outline-color").is_some();
-    let has_pattern = raw["paint"].get("fill-pattern").is_some();
+    let has_outline_color = !raw["paint"]["fill-outline-color"].is_null();
+    let has_pattern = !raw["paint"]["fill-pattern"].is_null();
     let constant_opaque = !has_pattern
         && layer.paint("fill-color").is_constant()
         && layer.paint("fill-opacity").is_constant()
