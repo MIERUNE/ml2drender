@@ -52,7 +52,7 @@ jobs:
           short() { git -C "$1" rev-parse --short=12 HEAD; }
           echo "Proposed merge \`$(short .)\` against base \`$(short ../base)\`" | tee bench.md
           echo >> bench.md
-          node scripts/bench.ts "base=../base:target/base/$wasm" pr=. | tee -a bench.md
+          node scripts/bench.ts "base=../base:target/base/$wasm" pr=. --paired --thread-cpu | tee -a bench.md
       - name: Report
         if: always()
         env:
