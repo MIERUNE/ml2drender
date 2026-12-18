@@ -686,7 +686,8 @@ impl<'a> Ctx<'a> {
                 feature = feature.with_geometry(g.clone());
             }
             if !accepted && let Some(filter) = filter {
-                let ctx = ex::EvalContext::at_zoom(zoom).with_feature(&feature).with_canonical(canonical);
+                let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
+                let ctx = ex::EvalContext::with_globals(globals).with_feature(&feature).with_canonical(canonical);
                 if !filter.evaluate(&ctx).is_truthy() {
                     return;
                 }
@@ -704,7 +705,8 @@ impl<'a> Ctx<'a> {
         let matched = layer.filter_batch.as_ref().map(|batch| {
             let result = cache.entry((batch.index(), tf.tile)).or_insert_with(|| {
                 let display = self.transform.zoom;
-                let env = ex::Environment::at_zoom(display).with_filter_zoom(zoom);
+                let globals = ex::Globals::at_zoom(display).with_bearing(self.transform.bearing_deg);
+                let env = ex::Environment::new(globals).with_filter_zoom(zoom);
                 batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
             });
             result.features(batch.slot())

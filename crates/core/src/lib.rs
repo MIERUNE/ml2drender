@@ -1759,12 +1759,19 @@ impl Renderer {
             let tiled = self.tiled();
             let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, tiled };
             let mut buckets = Vec::new();
+            // A bearing filter changes bucket membership as the camera turns. Avoid
+            // caching a stale selection or accumulating one bucket per angle.
+            let dynamic =
+                layer.filter().is_some_and(|f| f.dependencies().contains(expression::analysis::Dependencies::BEARING));
             for (rt, tl, tile_buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let l = self.source_layer(src, layer, tl.as_deref()).unwrap_or(&empty);
-                let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: Some(tile_buckets) };
-                // The layout is camera-independent except for the world copy (in its tile) and the
-                // pixel ratio (icon scaling and the sprite); placement is redone each render.
+                let tf = render::TileFeatures {
+                    tile: rt,
+                    mask: &no_mask,
+                    layer: l,
+                    buckets: (!dynamic).then_some(tile_buckets),
+                };
                 let key = self.symbol_key(layer, rt);
                 let prepared = labels.as_mut().and_then(|map| map.remove(&(index, rt)));
                 buckets.push(tf.bucket_keyed(key, || {
@@ -3080,6 +3087,20 @@ mod tests {
         r.set_keep_buckets(false);
         assert!(r.render().unwrap() == expected);
         assert_eq!(count(&r), 0);
+    }
+
+    #[test]
+    fn bearing_filter_tracks_rotation_on_reused_tiles() {
+        let style = r#"{"version":8,"sprite":"/sheet","sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[{"id":"i","type":"symbol","source":"s","filter":[">",["bearing"],45],"layout":{"icon-image":"dot"}}]}"#;
+        let view = View { width: 128, height: 128, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let mut r = Renderer::new(style, view).unwrap();
+        r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+        r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+        for (bearing, visible) in [(0., false), (90., true), (-90., false)] {
+            r.set_view(View { bearing, ..view });
+            assert_eq!(r.render().unwrap().iter().any(|&b| b != 0), visible);
+        }
     }
 
     #[test]
