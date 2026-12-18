@@ -265,7 +265,7 @@ impl Transform {
 }
 
 /// Fill a tile URL template.
-pub fn tile_url(templates: &[String], id: TileId, scheme_tms: bool) -> String {
+pub fn tile_url(templates: &[String], id: TileId, scheme_tms: bool, hidpi: bool) -> String {
     let t = &templates[((id.x + id.y) as usize) % templates.len().max(1)];
     let y = if scheme_tms { (1u32 << id.z) - 1 - id.y } else { id.y };
     let mut quadkey = String::new();
@@ -285,7 +285,8 @@ pub fn tile_url(templates: &[String], id: TileId, scheme_tms: bool) -> String {
         .replace("{y}", &y.to_string())
         .replace("{quadkey}", &quadkey)
         .replace("{bbox-epsg-3857}", &bbox)
-        .replace("{ratio}", "")
+        .replace("{bbox}", &bbox)
+        .replace("{ratio}", if hidpi { "@2x" } else { "" })
 }
 
 #[cfg(test)]
@@ -326,8 +327,12 @@ mod tests {
     #[test]
     fn urls() {
         let id = TileId { z: 3, x: 1, y: 2 };
-        assert_eq!(tile_url(&["t/{z}/{x}/{y}.pbf".into()], id, false), "t/3/1/2.pbf");
-        assert_eq!(tile_url(&["{z}-{x}-{y}".into()], id, true), "3-1-5");
-        assert_eq!(tile_url(&["{quadkey}".into()], id, false), "021");
+        assert_eq!(tile_url(&["t/{z}/{x}/{y}.pbf".into()], id, false, false), "t/3/1/2.pbf");
+        assert_eq!(tile_url(&["{z}-{x}-{y}".into()], id, true, false), "3-1-5");
+        assert_eq!(tile_url(&["{quadkey}".into()], id, false, false), "021");
+        assert_eq!(
+            tile_url(&["{bbox}".into()], id, true, true),
+            tile_url(&["{bbox-epsg-3857}".into()], id, false, false)
+        );
     }
 }

@@ -1027,7 +1027,8 @@ impl Builder<'_> {
                 &mut circle_diameter,
             );
             num_icon_vertices = quads.len() * 4;
-            bucket.icon.push(symbol(quads, icon_size, c.icon_offset, WritingMode::Horizontal));
+            // An upright icon may flip along the line but has no vertical text shaping to switch to.
+            bucket.icon.push(symbol(quads, icon_size, c.icon_offset, WritingMode::HorizontalOnly));
             icon_index = Some(bucket.icon.len() - 1);
             if let Some(vi) = c.vertical_icon {
                 let quads = icon_quads(vi, icon_rotate, c.is_sdf_icon, c.has_icon_text_fit, c.layout_icon_size);
