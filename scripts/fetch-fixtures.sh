@@ -1,7 +1,7 @@
 #!/bin/sh
 # Fetch upstream test fixtures (BSD-3, see fixtures/LICENSE-*.txt) at pinned commits into fixtures/.
 set -eu
-GL_JS_COMMIT=99db4c8b80c0c2edd160fb753468cc6c2d7987a8
+GL_JS_COMMIT=2f4208c906b34574205ffef6562422a389dba203
 # Remote resources that render tests fetch from the network upstream (served as fixtures/render/remote/<host>/).
 DEMOTILES_COMMIT=601ae60796ceceda2cbd2ed3d2ea92d17a84be4b # gh-pages = https://demotiles.maplibre.org/
 
