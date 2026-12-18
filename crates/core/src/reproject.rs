@@ -270,8 +270,8 @@ pub struct Warp {
     reference_lng: f64,
     /// Mercator x (world = 1) of the projection's central meridian; `None` for longlat.
     central_x: Option<f64>,
-    /// `pixel_world`, computed once.
-    pixels: std::cell::OnceCell<Vec<[f64; 2]>>,
+    /// True when every output pixel has a finite Mercator x.
+    pub all_valid: bool,
     rows: crate::projection::LatitudeCache,
     /// `inner_world_box`, computed once.
     inner: std::cell::OnceCell<Option<[f64; 4]>>,
@@ -334,7 +334,7 @@ impl Warp {
             cols,
             reference_lng: 0.0,
             central_x: None,
-            pixels: Default::default(),
+            all_valid: false,
             rows: Default::default(),
             inner: Default::default(),
             pixel_ratio: view.pixel_ratio,
@@ -368,10 +368,16 @@ impl Warp {
         // view, which has the view's bearing.
         warp.nodes = nodes;
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for n in warp.pixel_world().iter().filter(|n| n[0].is_finite()) {
+        let mut all_valid = true;
+        for n in warp.pixel_world() {
+            if !n[0].is_finite() {
+                all_valid = false;
+                continue;
+            }
             let r = [n[0] * cos - n[1] * sin, n[0] * sin + n[1] * cos];
             (x0, y0, x1, y1) = (x0.min(r[0]), y0.min(r[1]), x1.max(r[0]), y1.max(r[1]));
         }
+        warp.all_valid = all_valid;
         let (w, h) = ((x1 - x0) * 512.0 * 2f64.powf(zoom), (y1 - y0) * 512.0 * 2f64.powf(zoom));
         // ponytail: one picture resolution for the whole view; far from the center (e.g. continental
         // or polar views) it is resampled up or down. Coarser instead of a lower zoom where it is
@@ -517,40 +523,95 @@ impl Warp {
     /// Mercator coordinates (world = 1) of each output pixel center, row-major; NaN outside the
     /// projection's domain. Interpolated in the mesh; exact in cells on the domain's edge (e.g.
     /// a globe's limb), and NaN in cells with no corner in it.
-    pub fn pixel_world(&self) -> &[[f64; 2]] {
-        self.pixels.get_or_init(|| {
-            if self.is_empty() {
-                return vec![[f64::NAN; 2]; self.size[0] * self.size[1]];
-            }
-            let [w, h] = self.size;
-            let g = GRID as f64;
-            let mut out = Vec::with_capacity(w * h);
-            for y in 0..h {
-                let gy = (y as f64 + 0.5) / g;
-                let (j, fy) = (gy as usize, gy.fract());
-                for x in 0..w {
-                    let gx = (x as f64 + 0.5) / g;
-                    let (i, fx) = (gx as usize, gx.fract());
-                    let k = j * self.cols + i;
-                    let [a, b, c, d] =
-                        [self.nodes[k], self.nodes[k + 1], self.nodes[k + self.cols], self.nodes[k + self.cols + 1]];
-                    let lerp =
-                        |q: usize| (a[q] * (1.0 - fx) + b[q] * fx) * (1.0 - fy) + (c[q] * (1.0 - fx) + d[q] * fx) * fy;
-                    let m = [lerp(0), lerp(1)];
-                    // A cell across the cut where longitudes unwrap (e.g. the meridian opposite
-                    // a polar view's reference point) spans about a world: exact too.
-                    let xs = [a[0], b[0], c[0], d[0]];
-                    let span = xs.iter().fold(f64::MIN, |s, &v| s.max(v)) - xs.iter().fold(f64::MAX, |s, &v| s.min(v));
-                    out.push(if m[0].is_finite() && span <= 0.5 {
-                        m
-                    } else if [a, b, c, d].iter().any(|n| n[0].is_finite()) {
-                        self.merc(x as f64 + 0.5, y as f64 + 0.5)
+    pub fn pixel_world(&self) -> impl Iterator<Item = [f64; 2]> + '_ {
+        let [w, h] = self.size;
+        (0..h).flat_map(move |y| self.world_row(y, 0, w))
+    }
+
+    /// Emit tile owners in row order, storing one strip of mesh cells.
+    /// The lookup must depend only on tile coordinates at `zoom` or coarser.
+    pub fn owners(&self, zoom: u8, mut lookup: impl FnMut([f64; 2]) -> u32) -> impl Iterator<Item = u32> {
+        let [w, h] = self.size;
+        let n = (1u64 << zoom) as f64;
+        let mut block = vec![0u32; w * GRID];
+        (0..w * h).map(move |idx| {
+            let pos = idx % block.len();
+            if pos == 0 {
+                let y = idx / w;
+                for i in 0..w.div_ceil(GRID) {
+                    let k = (y / GRID) * self.cols + i;
+                    let x = i * GRID;
+                    let right = (x + GRID).min(w);
+                    let common = if self.is_empty() {
+                        None
                     } else {
-                        [f64::NAN; 2]
-                    });
+                        let nodes = [
+                            self.nodes[k],
+                            self.nodes[k + 1],
+                            self.nodes[k + self.cols],
+                            self.nodes[k + self.cols + 1],
+                        ];
+                        let a = nodes[0];
+                        // Bilinear interpolation stays in the convex hull. Keep a guard
+                        // band for rounding, and fall back at longitude cuts and any
+                        // cell spanning half a world (where world_row uses exact samples).
+                        // Keep each x within a quarter world of the first so the
+                        // full span stays below half a world. Allow for rounding in
+                        // both interpolation stages at the scale of these coordinates.
+                        let guard = 32.0 * f64::EPSILON * a[0].abs().max(a[1].abs()).max(1.0);
+                        let safe = nodes.iter().all(|p| {
+                            (p[0] - a[0]).abs() < 0.25 - guard
+                                && self.central_x.is_none_or(|c| (p[0] - c).abs() < 0.5 - guard)
+                                && (0..2).all(|q| {
+                                    let delta = p[q] * n - (a[q] * n).floor();
+                                    let eps = guard * n;
+                                    delta > eps && delta < 1.0 - eps
+                                })
+                        });
+                        safe.then(|| lookup(a))
+                    };
+                    for j in 0..GRID.min(h - y) {
+                        let part = &mut block[j * w + x..j * w + right];
+                        if let Some(id) = common {
+                            part.fill(id);
+                        } else {
+                            for (slot, m) in part.iter_mut().zip(self.world_row(y + j, x, right)) {
+                                *slot = lookup(m);
+                            }
+                        }
+                    }
                 }
             }
-            out
+            block[pos]
+        })
+    }
+
+    fn world_row(&self, y: usize, left: usize, right: usize) -> impl Iterator<Item = [f64; 2]> + '_ {
+        let gy = (y as f64 + 0.5) / GRID as f64;
+        let (j, fy) = (gy as usize, gy.fract());
+        (left / GRID..right.div_ceil(GRID)).flat_map(move |i| {
+            let k = j * self.cols + i;
+            let [a, b, c, d] = if self.is_empty() {
+                [[f64::NAN; 2]; 4]
+            } else {
+                [self.nodes[k], self.nodes[k + 1], self.nodes[k + self.cols], self.nodes[k + self.cols + 1]]
+            };
+            let xs = [a[0], b[0], c[0], d[0]];
+            let span = xs.iter().fold(f64::MIN, |s, &v| s.max(v)) - xs.iter().fold(f64::MAX, |s, &v| s.min(v));
+            let any = xs.iter().any(|v| v.is_finite());
+            ((i * GRID).max(left)..((i + 1) * GRID).min(right)).map(move |x| {
+                let fx = ((x as f64 + 0.5) / GRID as f64).fract();
+                let lerp =
+                    |q: usize| (a[q] * (1.0 - fx) + b[q] * fx) * (1.0 - fy) + (c[q] * (1.0 - fx) + d[q] * fx) * fy;
+                let m = [lerp(0), lerp(1)];
+                if m[0].is_finite() && span <= 0.5 {
+                    m
+                } else if any {
+                    self.merc(x as f64 + 0.5, y as f64 + 0.5)
+                } else {
+                    [f64::NAN; 2]
+                }
+            })
         })
     }
 
@@ -812,11 +873,10 @@ impl Warp {
     }
 
     /// `pixel_world` inside the margin (the pixels kept when it is cropped), with their indices.
-    fn inner_pixels(&self) -> impl Iterator<Item = (usize, &[f64; 2])> {
+    fn inner_pixels(&self) -> impl Iterator<Item = (usize, [f64; 2])> + '_ {
         // The output is at least a pixel wider and higher than its margins (`new`).
         let ([w, h], m) = (self.size, self.margin);
-        let world = self.pixel_world();
-        (m..h - m).flat_map(move |y| (y * w + m..y * w + w - m).map(move |i| (i, &world[i])))
+        (m..h - m).flat_map(move |y| (y * w + m..).zip(self.world_row(y, m, w - m)))
     }
 
     /// Draws the Mercator picture `src` (rendered with `t`) over `dst` inside the margin, which is
@@ -1251,10 +1311,49 @@ mod tests {
             tiled: false,
         };
         let (warp, _) = Warp::new(&view).unwrap();
-        for (i, m) in warp.pixel_world().iter().enumerate() {
+        for (i, m) in warp.pixel_world().enumerate() {
             let exact = warp.merc((i % 128) as f64 + 0.5, (i / 128) as f64 + 0.5);
             if m[0].is_finite() {
                 assert!((m[0] - exact[0]).abs() < 0.01, "pixel {i}: {m:?} vs {exact:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cell_owners_match_individual_pixels() {
+        for bbox in [[-5., -5., 5., 5.], [173., -4., 187., 10.], [-180., -89., 180., 89.]] {
+            let view = ProjectedView {
+                projjson: test_crs::geographic(),
+                bbox,
+                bearing: 17.,
+                width: 117,
+                height: 89,
+                pixel_ratio: 1.,
+                margin: 3,
+                tiled: false,
+            };
+            let (warp, _) = Warp::new(&view).unwrap();
+            for zoom in [0, 2, 5, 12, 18] {
+                let n = (1u64 << zoom) as f64;
+                let owner = |[x, y]: [f64; 2]| {
+                    if x.is_nan() {
+                        return u32::MAX;
+                    }
+                    let x = warp.central_x.map_or(x, |c| x - (x - c).round());
+                    ((x * n).floor() as i32 as u32).rotate_left(16) ^ ((y * n).floor() as i32 as u32)
+                };
+                let expected: Vec<_> = warp.pixel_world().map(owner).collect();
+                let mut calls = 0;
+                let actual: Vec<_> = warp
+                    .owners(zoom, |m| {
+                        calls += 1;
+                        owner(m)
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+                if zoom == 2 && bbox[0] == -5. {
+                    assert!(calls < expected.len() / 2);
+                }
             }
         }
     }
