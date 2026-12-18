@@ -5,7 +5,7 @@ import wasm from '@ml2drender/wasm/renderer.wasm';
 async function pngResponse() {
   const style: StyleSpecification = await (await fetch('https://example.com/style.json')).json();
   const renderer = await MapRenderer.init(style, { wasm });
-  const png: Uint8Array<ArrayBuffer> = (await renderer.renderView({ center: [0, 0], zoom: 0, width: 256, height: 256 })).toPng();
+  const png: Uint8Array<ArrayBuffer> = await (await renderer.renderView({ center: [0, 0], zoom: 0, width: 256, height: 256 })).toPng();
   return new Response(png, { headers: { 'Content-Type': 'image/png' } });
 }
 
@@ -20,7 +20,7 @@ async function projectedPngs(renderer: MapRenderer): Promise<Uint8Array<ArrayBuf
   // The same camera as `renderer.renderView`.
   const view: Parameters<MapRenderer['renderView']>[0] = { center: [139.76, 35.68], zoom: 4, width: 512, height: 512 };
   const camera = await utmRenderer.renderView(view);
-  return [box.toPng(), tile.toWebp(), tile.toJpeg(80), camera.toPng()];
+  return Promise.all([box.toPng(), tile.toWebp(), tile.toJpeg(80), camera.toPng()]);
 }
 
 async function sourceTile(renderer: MapRenderer): Promise<Response> {
@@ -38,7 +38,7 @@ function glStyle(renderer: MapRenderer): StyleSpecification {
 async function mercatorPngs(renderer: MapRenderer): Promise<Uint8Array<ArrayBuffer>[]> {
   const tile = await renderer.renderTile({ z: 3, x: 7, y: 3 });
   const tokyo = await renderer.render({ bbox: [139.5, 35.5, 140, 36], size: 1024 });
-  return [tile.toPng(), tokyo.toPng()];
+  return Promise.all([tile.toPng(), tokyo.toPng()]);
 }
 
 async function wrongPath(renderer: MapRenderer) {

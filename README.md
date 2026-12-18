@@ -22,7 +22,7 @@ const style = await (await fetch('https://demotiles.maplibre.org/style.json')).j
 const renderer = await MapRenderer.init(style);
 
 const image = await renderer.renderView({ center: [139.767, 35.681], zoom: 5, width: 512, height: 512 });
-const png = image.toPng(); // or image.toWebp(), image.toJpeg(80); raw RGBA in image.data
+const png = await image.toPng(); // or image.toWebp(), image.toJpeg(80); raw RGBA in image.data
 ```
 
 The renderer works out which tiles, TileJSON, sprites and glyphs it needs, and fetches them. In browsers (with Vite or similar), the bundled WASM loads automatically. Elsewhere, pass the compiled module as the `wasm` option: `await WebAssembly.compile(readFileSync(new URL(import.meta.resolve('@ml2drender/wasm/renderer.wasm'))))` in Node.js and Deno, or `import wasm from '@ml2drender/wasm/renderer.wasm'` in Cloudflare Workers (Wrangler).
@@ -38,8 +38,8 @@ pip install ml2drender         # Python
 | Package | Runs in | API |
 |---|---|---|
 | [`@ml2drender/wasm`](#javascript-api) | browsers, Node.js, Deno, Cloudflare Workers | Everything below: fetching, Web Mercator and projected views, reprojected sources for GL JS. |
-| [`@ml2drender/node`](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme) | Node.js (Linux, macOS, Windows) | HTTP fetching by default, with an optional `loadResource(url)` callback. Web Mercator cameras; boxes, tiles and cameras of a projected CRS. Renders run in parallel off the JS thread. |
-| [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme) | CPython 3.11+ (Linux, macOS, Windows) | Async HTTP fetching with HTTPX by default, with an optional async `load(url)` callback. Web Mercator cameras; boxes, tiles and cameras of a projected CRS. |
+| [`@ml2drender/node`](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme) | Node.js (Linux, macOS, Windows) | The same [JavaScript API](#javascript-api) (without the `wasm` option), on a native addon: renders and encodes run in parallel on libuv's thread pool, off the JS thread. |
+| [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme) | CPython 3.11+ (Linux, macOS, Windows) | The same API as the JavaScript packages, with Python names (`MapRenderer(style)`, `await renderer.render_tile(Tile(z, x, y))`…). Async HTTP fetching with HTTPX by default, with an optional async `load_resource(url)` callback. |
 
 All three draw with the same Rust core. To build from source, see [Development](#development).
 
@@ -102,7 +102,7 @@ new Map({ container: 'map', style: glStyle });
 
 ## JavaScript API
 
-The `@ml2drender/wasm` package (WebAssembly). This section is an overview. Every type and option is documented in the [API reference](https://kanahiro.github.io/ml2drender/api/).
+`@ml2drender/wasm` (WebAssembly) and `@ml2drender/node` (Node-API) share this API: one TypeScript implementation on two backends, checked to give the same pixels, bytes and errors. This section is an overview. Every type and option is documented in the [API reference](https://kanahiro.github.io/ml2drender/api/).
 
 ### MapRenderer.init(style, options?)
 
@@ -111,9 +111,9 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | Option | Default | Description |
 |---|---|---|
 | `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Return `null` (HTTP 404) for a missing resource and rendering goes on without it; any other failure should reject. Concurrency limits, retries and caching belong here. |
-| `wasm` | bundled WASM | A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
-| `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches. The last render in each batch releases them. `Infinity` never expires. |
-| `cache.reuseStyle` | `false` | Keep the compiled style across resource expiration. With `ttlMs: 0`, renderers using the same WASM module share up to four exact JSON snapshots and their compiled styles, including inline GeoJSON indexes. Fetched resources still expire normally. |
+| `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
+| `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. |
+| `cache.reuseStyle` | `false` | `@ml2drender/wasm` only. Keep the compiled style across resource expiration. With `ttlMs: 0`, renderers using the same WASM module share up to four exact JSON snapshots and their compiled styles, including inline GeoJSON indexes. Fetched resources still expire normally. |
 | `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. A zero TTL always releases fetched resources. |
 
 Concurrent requests for the same URL are fetched once. Fetched bytes are not cached: rely on the browser's HTTP cache, or cache inside `loadResource` (for example with the Cache API on Workers).
@@ -151,8 +151,10 @@ A `RenderedImage` has:
 
 - `width` and `height`.
 - `data`: row-major RGBA pixels in a `Uint8ClampedArray`.
-- `toPng()` and `toWebp()`: a lossless PNG or WebP, encoded inside WASM. WebP is about 30% smaller than PNG.
-- `toJpeg(quality)`: a JPEG encoded inside WASM. `quality` is 1–100, chroma is subsampled 4:2:0, and transparent pixels become black.
+- `toPng()` and `toWebp()`: a promise of a lossless PNG or WebP, encoded inside WASM (on the thread pool in `@ml2drender/node`). WebP is about 30% smaller than PNG.
+- `toJpeg(quality)`: a promise of a JPEG. `quality` is 1–100, chroma is subsampled 4:2:0, and transparent pixels become black.
+
+Don't modify `data` until an encoder's promise resolves.
 
 ### renderer.projected(crs)
 
@@ -230,10 +232,12 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| Render tests (1008 applicable) | 1000 pass / 8 fail (99.2%) |
-| Expression tests (Style Spec, 583) | 581 pass / 2 fail (99.7%) |
+| GL JS render tests (1096 applicable) | 1087 pass / 9 fail (99.2%) |
+| Projected view snapshots | 11 pass / 0 fail (100%) |
 
-The 727 tests out of scope cover 3D, pitch, non-Mercator GL projections and runtime style changes. Main known gaps:
+[ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
+
+The 744 tests out of scope cover 3D, pitch, non-Mercator GL projections and runtime style changes. Main known gaps:
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
@@ -270,7 +274,6 @@ pnpm typecheck         # TypeScript type checks, including the API type tests
 pnpm lint              # rustfmt, clippy and Ruff
 pnpm fixtures          # fetches the upstream test data (first time only, about 144 MB)
 pnpm test:render       # render tests → target/test-report/render/
-pnpm test:expression   # expression tests → target/test-report/expression/
 pnpm build:native      # Node-API addon → packages/ml2drender-node/native/
 pnpm test:node         # Node-API addon tests
 pnpm test:python       # Python binding tests (uses uv)

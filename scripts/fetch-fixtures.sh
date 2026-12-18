@@ -2,7 +2,6 @@
 # Fetch upstream test fixtures (BSD-3, see fixtures/LICENSE-*.txt) at pinned commits into fixtures/.
 set -eu
 GL_JS_COMMIT=99db4c8b80c0c2edd160fb753468cc6c2d7987a8
-STYLE_SPEC_COMMIT=979879f16c894270eb26bf913ab5711914dc28a1
 # Remote resources that render tests fetch from the network upstream (served as fixtures/render/remote/<host>/).
 DEMOTILES_COMMIT=601ae60796ceceda2cbd2ed3d2ea92d17a84be4b # gh-pages = https://demotiles.maplibre.org/
 
@@ -20,17 +19,14 @@ fetch() { # repo commit sparse-paths...
 }
 
 fetch maplibre-gl-js "$GL_JS_COMMIT" /test/integration/render/tests /test/integration/assets
-fetch maplibre-style-spec "$STYLE_SPEC_COMMIT" /test/integration/expression/tests
 fetch demotiles "$DEMOTILES_COMMIT" "/font/Open Sans Regular,Arial Unicode MS Regular/0-255.pbf"
 
 rm -rf "$root/fixtures"
-mkdir -p "$root/fixtures/render/remote/demotiles.maplibre.org" "$root/fixtures/expression"
+mkdir -p "$root/fixtures/render/remote/demotiles.maplibre.org"
 mv "$tmp/maplibre-gl-js/test/integration/render/tests" "$root/fixtures/render/tests"
 mv "$tmp/maplibre-gl-js/test/integration/assets" "$root/fixtures/render/assets"
-mv "$tmp/maplibre-style-spec/test/integration/expression/tests" "$root/fixtures/expression/tests"
 cp "$tmp/maplibre-gl-js/LICENSE.txt" "$root/fixtures/LICENSE-maplibre-gl-js.txt"
 mv "$tmp/demotiles/font" "$root/fixtures/render/remote/demotiles.maplibre.org/"
-cp "$tmp/maplibre-style-spec/LICENSE.txt" "$root/fixtures/LICENSE-maplibre-style-spec.txt"
 cp "$tmp/demotiles/LICENSE" "$root/fixtures/LICENSE-demotiles.txt"
-printf 'maplibre-gl-js %s\nmaplibre-style-spec %s\ndemotiles %s\n' "$GL_JS_COMMIT" "$STYLE_SPEC_COMMIT" "$DEMOTILES_COMMIT" > "$root/fixtures/VERSION"
-echo "fixtures ready: $(find "$root/fixtures/render/tests" -name style.json | wc -l) render, $(find "$root/fixtures/expression/tests" -name test.json | wc -l) expression"
+printf 'maplibre-gl-js %s\ndemotiles %s\n' "$GL_JS_COMMIT" "$DEMOTILES_COMMIT" > "$root/fixtures/VERSION"
+echo "fixtures ready: $(find "$root/fixtures/render/tests" -name style.json | wc -l) render tests"

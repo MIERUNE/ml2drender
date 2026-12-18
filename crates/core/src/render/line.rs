@@ -670,6 +670,9 @@ pub fn draw_line(
     let mut scan = None;
     // Dash textures by dasharray and cap (MapLibre's LineAtlas).
     let mut dashes = Vec::new();
+    let dash = layer.paint("line-dasharray");
+    let shared_dash = dash.is_feature_constant();
+    let floor_zoom = ctx.transform.zoom.floor();
     for tf in tiles {
         let bucket = tf.bucket(layer, ctx, || LineBucket::new(layer, ctx, tf));
         if bucket.lines.is_empty() {
@@ -698,10 +701,26 @@ pub fn draw_line(
             None
         };
         // Patterns take over the whole layer. Dashes use the integer camera zoom.
-        let dash = layer.paint("line-dasharray");
-        let dasharray = |f: Option<&BucketFeature>| ctx.eval(dash, f, &tf.tile, ctx.transform.zoom.floor());
-        let shared_dash =
-            if has_pattern { Some(Value::Null) } else { dash.is_feature_constant().then(|| dasharray(None)) };
+        let dash_index = |dashes: &mut Vec<(Vec<f64>, bool, Dash)>, f: Option<&BucketFeature>| {
+            let Value::Array(a) = ctx.eval(dash, f, &tf.tile, floor_zoom) else {
+                return None;
+            };
+            if a.is_empty() {
+                return None;
+            }
+            // A non-data-driven dasharray uses the layer's cap only if that is constant too.
+            let round = (!shared_dash || layer.layout("line-cap").is_feature_constant())
+                && ctx.layout(layer, "line-cap", f, &tf.tile).as_str() == Some("round");
+            let d: Vec<f64> = a.iter().map(num).collect();
+            Some(dashes.iter().position(|(k, r, _)| *k == d && *r == round).unwrap_or_else(|| {
+                let texture = make_dash(&d, round);
+                dashes.push((d, round, texture));
+                dashes.len() - 1
+            }))
+        };
+        // Resolve the texture once for a feature-independent dash (including solid lines).
+        let tile_dash = if has_pattern { Some(None) } else { shared_dash.then(|| dash_index(&mut dashes, None)) };
+        let tileratio = 512.0 * 2f64.powf(floor_zoom.max(0.0) - tf.tile.canonical.z as f64) / EXTENT;
         let to_world = ctx.tile_to_world(&tf.tile);
         let tr = ctx.translate(layer, "line", &tf.tile);
         let gradient = has_gradient.then(|| {
@@ -749,6 +768,7 @@ pub fn draw_line(
                 paint(Some(f))
             };
             let Some(values) = values else { continue };
+            let index = tile_dash.unwrap_or_else(|| dash_index(&mut dashes, Some(f)));
             draw_feature(
                 target,
                 layer,
@@ -756,14 +776,14 @@ pub fn draw_line(
                 tf,
                 f,
                 values,
-                shared_dash.clone().unwrap_or_else(|| dasharray(Some(f))),
+                index.map(|i| &dashes[i].2),
+                tileratio,
                 b,
                 &to_world,
                 tr,
                 dpr,
                 gradient.as_ref(),
                 has_pattern,
-                &mut dashes,
             );
         }
     }
@@ -790,14 +810,14 @@ fn draw_feature(
     tf: &TileFeatures,
     f: &BucketFeature,
     paint: LinePaint,
-    dasharray: Value,
+    dash: Option<&Dash>,
+    tileratio: f64,
     b: &Builder,
     to_world: &impl Fn(P) -> P,
     tr: P,
     dpr: f64,
     gradient: Option<&Gradient>,
     has_pattern: bool,
-    dashes: &mut Vec<(Vec<f64>, bool, Dash)>,
 ) {
     let LinePaint { opacity, width, gap, offset, blur, c } = paint;
     let floor_zoom = ctx.transform.zoom.floor();
@@ -814,25 +834,6 @@ fn draw_feature(
         }
     } else {
         None
-    };
-    let dash = match dasharray {
-        Value::Array(a) if !a.is_empty() => {
-            let d: Vec<f64> = a.iter().map(num).collect();
-            // A non-data-driven dasharray uses the layer's cap only if that is constant too.
-            let round = (!layer.paint("line-dasharray").is_feature_constant()
-                || layer.layout("line-cap").is_feature_constant())
-                && ctx.layout(layer, "line-cap", Some(f), &tf.tile).as_str() == Some("round");
-            let i = match dashes.iter().position(|(k, r, _)| *k == d && *r == round) {
-                Some(i) => i,
-                None => {
-                    let dash = make_dash(&d, round);
-                    dashes.push((d, round, dash));
-                    dashes.len() - 1
-                }
-            };
-            Some(&dashes[i].2)
-        }
-        _ => None,
     };
     // Vertex shader.
     let aa = 1.0 / dpr / 2.0;
@@ -852,53 +853,65 @@ fn draw_feature(
     let mut points: Vec<(P, P, f64)> = Vec::new();
     let mut starts: Vec<usize> = Vec::new();
     let mut point_of: Vec<u32> = Vec::new();
-    let mut line_starts = b.line_starts.iter().peekable();
-    let screen: Vec<P> = b
-        .vertices
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let normal_y = if v.up { 1.0 } else { -1.0 };
-            let w = to_world(v.pos);
-            let [ex, ey] = v.extrude.map(|e| e as f64 / EXTRUDE_SCALE);
-            let [nx, ny] = v.offset.map(|o| o as f64 / EXTRUDE_SCALE);
-            let ox = offset * nx * normal_y + outset * ex;
-            let oy = offset * ny * normal_y + outset * ey;
-            let Some(rotations) = &rotations else {
-                return ctx.transform.world_to_screen([w[0] + ox + tr[0], w[1] + oy + tr[1]]);
-            };
-            // Projected: the point is projected and the width extruded in screen pixels.
-            // Vertices run along each line from its start (which may be the previous line's end).
-            // (Lines that added no vertices start at the same index as the next.)
-            let mut line_start = false;
-            while line_starts.next_if(|&&s| s <= i).is_some() {
-                line_start = true;
-            }
-            let (c, (sin, cos)) = match frame {
-                Some((p, f)) if p == v.pos && !line_start => f,
-                _ => {
-                    let f = (ctx.transform.world_to_screen(w), rotations.at(v.pos));
-                    frame = Some((v.pos, f));
-                    let d = match points.last() {
-                        Some(&(_, prev, d)) if !line_start => {
-                            // Steps to or from a point off the map (not drawn) add nothing.
-                            let step = ((f.0[0] - prev[0]).powi(2) + (f.0[1] - prev[1]).powi(2)).sqrt();
-                            d + if step.is_finite() { step } else { 0.0 }
-                        }
-                        _ => {
-                            starts.push(points.len());
-                            0.0
-                        }
-                    };
-                    points.push((v.pos, f.0, d));
-                    f
+    // Choose the vertex loop once per line so the Mercator path has no
+    // projected-distance bookkeeping or per-vertex rotation lookup.
+    let extrude = |v: &Vertex| {
+        let normal_y = if v.up { 1.0 } else { -1.0 };
+        let w = to_world(v.pos);
+        let [ex, ey] = v.extrude.map(|e| e as f64 / EXTRUDE_SCALE);
+        let [nx, ny] = v.offset.map(|o| o as f64 / EXTRUDE_SCALE);
+        let ox = offset * nx * normal_y + outset * ex;
+        let oy = offset * ny * normal_y + outset * ey;
+        (w, ox, oy)
+    };
+    let screen: Vec<P> = if let Some(rotations) = &rotations {
+        let mut line_starts = b.line_starts.iter().peekable();
+        b.vertices
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let (w, ox, oy) = extrude(v);
+                // Projected: the point is projected and the width extruded in screen pixels.
+                // Vertices run along each line from its start (which may be the previous line's end).
+                // (Lines that added no vertices start at the same index as the next.)
+                let mut line_start = false;
+                while line_starts.next_if(|&&s| s <= i).is_some() {
+                    line_start = true;
                 }
-            };
-            point_of.push(points.len() as u32 - 1);
-            let (ox, oy) = (ox + tr[0], oy + tr[1]);
-            [c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]
-        })
-        .collect();
+                let (c, (sin, cos)) = match frame {
+                    Some((p, f)) if p == v.pos && !line_start => f,
+                    _ => {
+                        let f = (ctx.transform.world_to_screen(w), rotations.at(v.pos));
+                        frame = Some((v.pos, f));
+                        let d = match points.last() {
+                            Some(&(_, prev, d)) if !line_start => {
+                                // Steps to or from a point off the map (not drawn) add nothing.
+                                let step = ((f.0[0] - prev[0]).powi(2) + (f.0[1] - prev[1]).powi(2)).sqrt();
+                                d + if step.is_finite() { step } else { 0.0 }
+                            }
+                            _ => {
+                                starts.push(points.len());
+                                0.0
+                            }
+                        };
+                        points.push((v.pos, f.0, d));
+                        f
+                    }
+                };
+                point_of.push(points.len() as u32 - 1);
+                let (ox, oy) = (ox + tr[0], oy + tr[1]);
+                [c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]
+            })
+            .collect()
+    } else {
+        b.vertices
+            .iter()
+            .map(|v| {
+                let (w, ox, oy) = extrude(v);
+                ctx.transform.world_to_screen([w[0] + ox + tr[0], w[1] + oy + tr[1]])
+            })
+            .collect()
+    };
     let blur2 = (blur + 1.0 / dpr) as f32;
     let (outset_f, inset_f) = (outset as f32, inset as f32);
     // Dash texture x per vertex: distance in pixels at the integer tile zoom, in dash periods.
@@ -907,7 +920,6 @@ fn draw_feature(
     } else {
         num(&ctx.eval(layer.paint("line-width"), Some(f), &tf.tile, floor_zoom))
     };
-    let tileratio = 512.0 * 2f64.powf(floor_zoom.max(0.0) - tf.tile.canonical.z as f64) / EXTENT;
     let (sdfgamma, scale_x) = match (&dash, pattern) {
         // The gradient variant of the shader omits the device pixel ratio.
         (Some(d), _) => {
@@ -1221,11 +1233,14 @@ mod tests {
         let mut shared = Renderer::new(&style.to_string(), view(2.0)).unwrap();
         style["layers"][0]["layout"]["line-join"] = serde_json::json!(["get", "join"]);
         style["layers"][0]["paint"]["line-width"][4] = serde_json::json!(["number", ["get", "w"]]);
+        style["layers"][0]["paint"]["line-dasharray"] =
+            serde_json::json!(["case", ["has", "w"], ["literal", [3, 2]], ["literal", [2, 3]]]);
         let dynamic = style.to_string();
         let mut previous = None;
         for zoom in [2.0, 2.75, 2.25, 2.0] {
             let mut reference = Renderer::new(&dynamic, view(zoom)).unwrap();
             assert!(!reference.style.layers[0].paint("line-width").is_feature_constant());
+            assert!(!reference.style.layers[0].paint("line-dasharray").is_feature_constant());
             shared.set_view(view(zoom));
             let rgba = shared.render().unwrap();
             assert!(rgba.iter().any(|&v| v != 0));

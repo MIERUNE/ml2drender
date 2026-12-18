@@ -2,7 +2,7 @@
 // Each variant is a checkout driven through its own JS API (packages/ml2drender/src/index.ts), so API
 // changes between them are fine. Checkouts from before the TypeScript port render with their WASM. Renders
 // alternate between variants. The report compares the last variant with each earlier one, nearest first
-// (CI: main=… base=… pr=. shows the PR's own change, then the cumulative one). Exits 1 if the last variant
+// (CI uses base=… pr=.). Exits 1 if the last variant
 // is slower than the one before it by > threshold.
 //
 // Usage: pnpm bench <name>=<checkout>[:<wasm>] ... [--samples 15] [--threshold 0.1] [--png <dir>]
@@ -22,11 +22,12 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSyn
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {change, legend, median, pairedChanges, workload} from './bench-report.ts';
 import {rgbaDiff} from './rgba-diff.ts';
 
 const root = resolve(import.meta.dirname, '..');
 const assets = join(root, 'fixtures/render/assets');
-// A post-merge comparison reports cumulative changes without gating on them.
+// Local comparisons can opt out of the regression gate.
 const args = process.argv.slice(2);
 const reportOnly = args.includes('--report-only');
 if (reportOnly) args.splice(args.indexOf('--report-only'), 1);
@@ -68,8 +69,8 @@ if (variants.length < 2) throw new Error('usage: node scripts/bench.ts base=<che
 
 interface View {center: [number, number]; zoom: number; bearing?: number; width: number; height: number; pixelRatio?: number; margin?: number}
 interface Tile {z: number; x: number; y: number; tileSize: number}
-// Base checkouts may predate RenderedImage.toPng() and renderView().
-interface Image {data: Uint8ClampedArray; toPng?(): Uint8Array}
+// Base checkouts may predate RenderedImage.toPng() (synchronous before 0.8) and renderView().
+interface Image {data: Uint8ClampedArray; toPng?(): Uint8Array | Promise<Uint8Array>}
 interface Renderer {
   renderView?(view: View): Promise<Image>;
   renderTile?(tile: Tile): Promise<Image>;
@@ -177,10 +178,9 @@ const pyramid = (maxZoom: number) => {
   const tiles = Array.from({length: maxZoom - 13}, (_, i) => Array.from({length: 4 ** (i + 1)}, (_, j) => grid(14 + i)(j))).flat();
   return {series: (i: number) => tiles[i % tiles.length], tiles: tiles.length};
 };
-// `light` cases are small or exercise one part of the renderer: reported in a separate table.
 // With `then`, prime one renderer with `view` before timing. With `series`, include setup once and
 // render `tiles` XYZ tiles (--tiles N overrides it).
-type Case = {name: string; style: string; crs?: object; light?: boolean} & (
+type Case = {name: string; style: string; crs?: object} & (
   {view: View; then?: View[]; series?: never; tiles?: never} | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never}
 );
 const countOf = (c: Case) => tileCount || c.tiles || 0;
@@ -201,31 +201,31 @@ const cases: Case[] = tileCount ? [
   ...['fill', 'line'].flatMap((style) => {
     const view = {center: berlin, zoom: 15, width: 1024, height: 1024};
     return [
-      {name: `bright ${style} only z14`, style, view: {...view, zoom: 14}, light: true},
-      {name: `bright ${style} only z15 (reuse)`, style, view, then: [view, view, view, view], light: true},
+      {name: `bright ${style} only z14`, style, view: {...view, zoom: 14}},
+      {name: `bright ${style} only z15 (reuse)`, style, view, then: [view, view, view, view]},
     ];
   }),
-  {name: 'MVT road lengths, 12 layers', style: 'lengths', view: {center: berlin, zoom: 14, width: 512, height: 512}, light: true},
+  {name: 'MVT road lengths, 12 layers', style: 'lengths', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   {name: 'hillshade + color-relief', style: 'dem', view: {center: terrain, zoom: 13, width: 512, height: 512, pixelRatio: 2}},
   {name: 'hillshade + color-relief, margin 64', style: 'dem', view: {center: terrain, zoom: 13, width: 512, height: 512, pixelRatio: 2, margin: 64}},
   // Margins: one tile, whose margin reads its neighbors only for labels.
-  {name: 'bright tile 15/17605/10749, margin 64', style: 'bright', view: {center: middle, zoom: 15, width: 512, height: 512, margin: 64}, light: true},
-  {name: 'bright tile 15/17605/10749 bearing 17°, margin 64', style: 'bright', view: {center: middle, zoom: 15, bearing: 17, width: 512, height: 512, margin: 64}, light: true},
+  {name: 'bright tile 15/17605/10749, margin 64', style: 'bright', view: {center: middle, zoom: 15, width: 512, height: 512, margin: 64}},
+  {name: 'bright tile 15/17605/10749 bearing 17°, margin 64', style: 'bright', view: {center: middle, zoom: 15, bearing: 17, width: 512, height: 512, margin: 64}},
   {name: 'bright LAEA Europe z15', style: 'bright', crs: laea, view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
   // Inside the middle tile (611 m of its 745 m) and reaching its neighbors with the margin.
-  {name: 'bright LAEA Europe z15, margin 64', style: 'bright', crs: laea, view: {center: middle, zoom: 15, width: 256, height: 256, pixelRatio: 2, margin: 64}, light: true},
+  {name: 'bright LAEA Europe z15, margin 64', style: 'bright', crs: laea, view: {center: middle, zoom: 15, width: 256, height: 256, pixelRatio: 2, margin: 64}},
   // One raster tile; its margin reaches the other three.
-  {name: 'raster tile 12/758/1608, margin 64', style: 'satellite', view: {center: tile(12, 758.5, 1608.5), zoom: 11, width: 256, height: 256, pixelRatio: 2, margin: 64}, light: true},
+  {name: 'raster tile 12/758/1608, margin 64', style: 'satellite', view: {center: tile(12, 758.5, 1608.5), zoom: 11, width: 256, height: 256, pixelRatio: 2, margin: 64}},
   // The same in NAD83 Conus Albers: 128 px (3.7 km) inside the tile (7.9 km), and 3.7 km more each side.
-  {name: 'raster Conus Albers, margin 128', style: 'satellite', crs: crs('EPSG:5070'), view: {center: tile(12, 758.5, 1608.5), zoom: 11.4, width: 128, height: 128, pixelRatio: 2, margin: 128}, light: true},
+  {name: 'raster Conus Albers, margin 128', style: 'satellite', crs: crs('EPSG:5070'), view: {center: tile(12, 758.5, 1608.5), zoom: 11.4, width: 128, height: 128, pixelRatio: 2, margin: 128}},
   {name: 'raster', style: 'satellite', view: {center: terrain, zoom: 13.5, bearing: 17, width: 512, height: 512, pixelRatio: 2}},
-  {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}, light: true},
+  {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}},
   {name: 'GeoJSON 10k labels', style: 'labels', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   {name: 'GeoJSON 1024 icons', style: 'icons', view: iconView},
   // Measure redraws separately from the first render, which loads the sprite and source.
   {name: 'GeoJSON 1024 icons (reuse)', style: 'icons', view: iconView, then: Array<View>(8).fill(iconView)},
   {name: 'bright z14, neighboring data tiles', style: 'bright', view: neighbors[0], then: neighbors.slice(1)},
-  {name: 'GeoJSON lines, 8 layers, neighboring data tiles', style: 'lines', view: neighbors[0], then: neighbors.slice(1), light: true},
+  {name: 'GeoJSON lines, 8 layers, neighboring data tiles', style: 'lines', view: neighbors[0], then: neighbors.slice(1)},
   {name: 'GeoJSON lines, 32 layers, neighboring data tiles', style: 'lines32', view: neighbors[0], then: neighbors.slice(1)},
   // One z14 data tile: the whole of it, then its four z15 quadrants.
   ...[{name: 'bright z15, 4 tiles of one data tile (reuse)', style: 'bright', view: {center: shift(berlin, 15, -512, -512), zoom: 15, width: 1024, height: 1024}},
@@ -293,30 +293,16 @@ const tsc = join(root, 'packages/ml2drender/node_modules/.bin/tsc');
 const loaded = await Promise.all(variants.map(async (v) => {
   if (!v.wasm) return {...v, api: (await import(pathToFileURL(join(v.dir, 'packages/ml2drender/src/index.ts')).href)) as Api, module: undefined};
   const out = mkdtempSync(join(tmpdir(), 'ml2drender-bench-'));
-  execFileSync(tsc, ['--noCheck', '--skipLibCheck', '--target', 'es2024', '--module', 'esnext', '--outDir', out, join(v.dir, 'packages/ml2drender/src/index.ts')]);
+  execFileSync(tsc, ['--noCheck', '--skipLibCheck', '--rewriteRelativeImportExtensions', '--target', 'es2024', '--module', 'esnext', '--outDir', out, join(v.dir, 'packages/ml2drender/src/index.ts')]);
   const api: Api = await import(pathToFileURL(join(out, 'index.js')).href);
   return {...v, api, module: await WebAssembly.compile(readFileSync(v.wasm))};
 }));
 
-const median = (xs: number[]) => {
-  const s = [...xs].sort((a, b) => a - b);
-  return s.length % 2 ? s[s.length >> 1] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
-};
 // Interquartile range relative to the median: how noisy a measurement was.
 const spread = (xs: number[]) => {
   const s = [...xs].sort((a, b) => a - b);
   return (s[Math.floor(s.length * 0.75)] - s[Math.floor(s.length * 0.25)]) / median(xs);
 };
-const pct = (r: number) => `${r >= 0 ? '+' : ''}${(r * 100).toFixed(1)}%`;
-// Use the displayed precision for labels, independently of the CI regression gate.
-function change(ratio: number, spreadPercent: number): string {
-  const percent = Number((ratio * 100).toFixed(1));
-  const delta = pct(ratio);
-  if (Math.abs(percent) <= Math.max(5, spreadPercent)) return `${delta} ⚪`;
-  if (percent < 0) return `${delta} ${percent <= -10 ? '🚀' : '🟢'}`;
-  return `${delta} ${percent >= 10 ? '🐢' : '🟠'}`;
-}
-
 const mib = (bytes: number) => `${(bytes / 2 ** 20).toFixed(1)} MiB`;
 
 const base = loaded[0];
@@ -327,11 +313,11 @@ const head = `| Case | ${loaded.map((v) => `${v.name} (ms)`).join(' | ')} | ${ag
 const separator = `|---|${loaded.map(() => '---:|').join('')}${against.map(() => '---:|').join('')}---:|---|`;
 // Empty cells after the per-variant columns.
 const tail = ' |'.repeat(against.length + 3);
-const tables = {realistic: [head, separator], lightweight: [head, separator], overall: [`| | ${loaded.map((v) => v.name).join(' | ')} |`, `|---|${loaded.map(() => '---:|').join('')}`]};
+const tables = {realistic: [head, separator], micro: [head, separator], overall: [`| | ${loaded.map((v) => v.name).join(' | ')} |`, `|---|${loaded.map(() => '---:|').join('')}`]};
 const memory = loaded.map(() => 0);
 let regressions = 0;
 for (const c of selected) {
-  const rows = c.light ? tables.lightweight : tables.realistic;
+  const rows = tables[workload(c.style)];
   if (c.crs && loaded.some((v) => typeof v.api.MapRenderer.prototype.projected !== 'function')) {
     rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | Skipped (projected views unavailable)${' |'.repeat(against.length + 2)}`);
     continue;
@@ -339,7 +325,7 @@ for (const c of selected) {
   const runs = loaded.map((v) => ({v, renderer: undefined as Renderer | undefined, times: [] as number[], first: [] as number[], peak: 0, hash: '',
     changed: 0, maxRgba: 0, maxPremul: 0}));
   // Series in the default run take longer per sample: fewer samples and one warmup.
-  const caseSamples = c.series && !tileCount ? Math.min(samples, 5) : samples;
+  const caseSamples = c.series && !tileCount ? Math.min(samples, 9) : samples;
   const caseWarmups = c.series ? (tileCount ? 0 : 1) : warmups;
   const tiles = countOf(c);
   for (let i = 0; i < caseSamples + caseWarmups; i++) {
@@ -401,7 +387,10 @@ for (const c of selected) {
       }
       for (const {run, renderer, hash} of trials) {
         if (hash) run.hash = hash.digest('hex');
-        const wasm = (renderer as unknown as {wasm?: {memory: WebAssembly.Memory}}).wasm;
+        // The WASM instance: in the renderer's backend since 0.8, in the renderer itself before.
+        type Instance = {wasm?: {memory: WebAssembly.Memory}};
+        const owner = renderer as unknown as Instance & {backend?: Instance};
+        const wasm = owner.backend?.wasm ?? owner.wasm;
         run.peak = Math.max(run.peak, wasm?.memory.buffer.byteLength ?? 0);
       }
     }
@@ -414,25 +403,24 @@ for (const c of selected) {
     const view = (c.then ?? [c.view]).at(-1)!;
     for (const [i, run] of runs.entries()) {
       const r = run.renderer!;
-      const png = c.series ? (await r.renderTile!(c.series(tiles - 1))).toPng!()
-        : r.renderPng && !c.crs ? await r.renderPng(view) : (await draw(r, view, c.crs)).toPng!();
+      const png = c.series ? await (await r.renderTile!(c.series(tiles - 1))).toPng!()
+        : r.renderPng && !c.crs ? await r.renderPng(view) : await (await draw(r, view, c.crs)).toPng!();
       writeFileSync(join(pngDir, `${c.name.replace(/[^\w.-]+/g, '_')}.${loaded[i].name}.png`), png);
     }
   }
   const medians = runs.map((r) => median(r.times));
-  const ratios = against.map((i) => medians[last] / medians[i] - 1);
+  const pairs = against.map((i) => pairedChanges(runs[i].times, runs[last].times));
+  const ratios = paired ? pairs.map(median) : against.map((i) => medians[last] / medians[i] - 1);
   const spreadPercent = (Math.max(...runs.map((r) => spread(r.times))) * 100).toFixed(1);
   if (ratios[0] > threshold) regressions++;
   const same = runs.every((r) => r.hash === runs[0].hash);
-  rows.push(`| ${c.name} | ${medians.map((m) => m.toFixed(1)).join(' | ')} | ${ratios.map((r) => change(r, Number(spreadPercent))).join(' | ')} | ${spreadPercent}% | ${same ? 'Identical' : '**Changed**'} |`);
-  if (paired) {
-    // Compare trials close together in time. Keep the existing CI threshold based on medians.
-    const pairs = runs.slice(1).map((run) => {
-      const delta = run.times.map((t, i) => t / runs[0].times[i] - 1);
-      return `${pct(median(delta))} (${delta.filter((d) => d < 0).length}/${samples})`;
-    });
-    rows.push(`| Median paired change (faster runs) | Baseline | ${pairs.join(' | ')}${tail}`);
-  }
+  const changes = ratios.map((ratio, i) => {
+    const label = change(ratio, pairs[i]);
+    if (!paired) return label;
+    const faster = pairs[i].filter((d) => d < 0).length;
+    return `${label} (${faster}/${pairs[i].length})`;
+  });
+  rows.push(`| ${c.name} | ${medians.map((m) => m.toFixed(1)).join(' | ')} | ${changes.join(' | ')} | ${spreadPercent}% | ${same ? 'Identical' : '**Changed**'} |`);
   if (c.series) {
     if (pixels) {
       const diffs = runs.slice(1).map((r) => `${r.changed} / ${r.maxRgba} / ${r.maxPremul}`);
@@ -454,15 +442,20 @@ if (loaded.some((v) => v.wasm)) {
   tables.overall.push(`| Peak WASM memory ${cell(memory, mib)}`);
 }
 
+const sections: [string, string, string[]][] = [
+  ['Real-world workloads', 'Full map styles, satellite imagery and terrain rendered from tile data.', tables.realistic],
+  ['Microbenchmarks', 'Isolated layers and synthetic workloads for diagnosing individual rendering costs.', tables.micro],
+  ['Overall', '', tables.overall],
+];
 const runtime = loaded.every((v) => v.wasm) ? ' (Wasm)' : '';
 console.log(`## Benchmark${runtime}: ${loaded[last].name} vs ${against.map((i) => loaded[i].name).join(', ')}${threadCpu ? ' (main thread CPU time)' : ''}
 
-${[['Realistic', tables.realistic], ['Lightweight', tables.lightweight], ['Overall', tables.overall]]
-  .filter(([, rows]) => rows.length > 2).map(([title, rows]) => `### ${title}\n\n${(rows as string[]).join('\n')}`).join('\n\n')}
+${sections.filter(([, , rows]) => rows.length > 2)
+  .map(([title, description, rows]) => [`### ${title}`, description, rows.join('\n')].filter(Boolean).join('\n\n')).join('\n\n')}
 
 Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources and reuses the WASM instance (ttlMs = 0). " : ""}${tileCount
-  ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. ${paired ? 'The order alternates per tile. ' : ''}Time per tile includes initialization and the first render.`
-  : 'After two warmups, each run measures the first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 5 runs after one warmup); their time per tile includes initialization.'}
+  ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. Time per tile includes initialization and the first render.`
+  : 'After two warmups, each run measures the first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 9 runs after one warmup); their time per tile includes initialization.'}
 
-Times are per render in ms. Negative changes mean faster rendering: ⚪ stable (within 5% or the measured spread, whichever is larger), 🟢 faster, 🚀 at least 10% faster, 🟠 slower, 🐢 at least 10% slower. Spread is the largest IQR/median across variants. RGBA compares the first run against ${base.name}. Node ${process.version}.`);
+Times are per render in ms. ${paired ? 'Changes use the median of paired time ratios (faster runs / total). XYZ runs alternate per tile. ' : ''}${legend} RGBA compares the first run against ${base.name}. Node ${process.version}.`);
 process.exitCode = regressions && !reportOnly ? 1 : 0;

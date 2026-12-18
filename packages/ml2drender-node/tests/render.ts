@@ -1,9 +1,10 @@
-// The addon renders views of a style, loading what they need, and encodes the result.
+// The addon renders views of a style, loading what they need, and encodes the result, with the API of
+// @ml2drender/wasm (tests/parity.ts compares the two).
 // Run: node tests/render.ts (after pnpm build:native)
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { encodeJpeg, encodePng, encodeWebp, Renderer, type RendererOptions } from '../src/index.ts';
+import { type InitOptions, MapRenderer } from '../src/index.ts';
 
 const style: StyleSpecification = {
   version: 8,
@@ -18,83 +19,123 @@ const points = new TextEncoder().encode(JSON.stringify({
   features: [{ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [140, 37] } }],
 }));
 
-const view = { lng: 140, lat: 37, zoom: 4, bearing: 0, width: 64, height: 32, pixelRatio: 1, margin: 0 };
+const view = { center: [140, 37] as [number, number], zoom: 4, width: 64, height: 32 };
 const loaded: string[] = [];
-const renderer = new Renderer(style, { loadResource: async (url) => {
+const renderer = await MapRenderer.init(style, { loadResource: async (url) => {
   loaded.push(url);
   return points;
 } });
-const rgba = await renderer.renderView(view);
+const image = await renderer.renderView(view);
+const rgba = image.data;
 assert.deepEqual(loaded, ['test://points.geojson']);
-assert.equal(rgba.length, 64 * 32 * 4);
+assert.deepEqual([image.width, image.height, rgba.length], [64, 32, 64 * 32 * 4]);
 const pixel = (x: number, y: number) => [...rgba.subarray((y * 64 + x) * 4, (y * 64 + x) * 4 + 4)];
 assert.deepEqual(pixel(0, 0), [255, 255, 255, 255]);
 assert.deepEqual(pixel(32, 16), [255, 0, 0, 255]);
 
-assert.deepEqual([...(await encodePng(rgba, 64, 32)).subarray(1, 4)], [0x50, 0x4e, 0x47]);
-assert.deepEqual([...(await encodeWebp(rgba, 64, 32)).subarray(8, 12)], [0x57, 0x45, 0x42, 0x50]);
-assert.deepEqual([...(await encodeJpeg(rgba, 64, 32, 80)).subarray(0, 2)], [0xff, 0xd8]);
+assert.deepEqual([...(await image.toPng()).subarray(1, 4)], [0x50, 0x4e, 0x47]);
+assert.deepEqual([...(await image.toWebp()).subarray(8, 12)], [0x57, 0x45, 0x42, 0x50]);
+assert.deepEqual([...(await image.toJpeg(80)).subarray(0, 2)], [0xff, 0xd8]);
 // A JSON string is not a style.
-assert.throws(() => new Renderer(JSON.stringify(style) as any), TypeError);
+await assert.rejects(MapRenderer.init(JSON.stringify(style) as any), /layers array/);
+await assert.rejects(MapRenderer.init(style, { cache: { ttlMs: -1 } }), RangeError);
 
 // A renderer keeps what it loaded, and overlapping renders of other views take turns.
-const west = { ...view, lng: 120 };
+const west = { ...view, center: [120, 37] as [number, number] };
 const [moved, again] = await Promise.all([renderer.renderView(west), renderer.renderView(view)]);
-assert.deepEqual(again, rgba);
-assert.deepEqual([...moved.subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [255, 255, 255, 255]);
+assert.deepEqual(again.data, rgba);
+assert.deepEqual([...moved.data.subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [255, 255, 255, 255]);
 assert.deepEqual(loaded, ['test://points.geojson']);
+// With a TTL of 0, nothing is kept.
+const fresh = await MapRenderer.init(style, { cache: { ttlMs: 0 }, loadResource: async (url) => (loaded.push(url), points) });
+assert.deepEqual((await fresh.renderView(view)).data, rgba);
+assert.deepEqual((await fresh.renderView(view)).data, rgba);
+assert.equal(loaded.length, 3);
+
+// A tile of the Web Mercator grid, and a longitude/latitude box: the point is at 140°E 37°N.
+const tile = await renderer.renderTile({ z: 5, x: 28, y: 12 });
+assert.deepEqual([tile.width, tile.height], [256, 256]);
+assert.ok(tile.data.some((v, i) => i % 4 === 1 && v === 0), 'the circle is in tile 5/28/12');
+assert.deepEqual((await renderer.renderTile({ z: 5, x: 28, y: 12, tileSize: 512, pixelRatio: 2 })).width, 1024);
+await assert.rejects(renderer.renderTile({ z: 2, x: 4, y: 0 }), RangeError);
+const box = await renderer.render({ bbox: [130, 32, 150, 42], size: 64 });
+assert.equal(box.width, 64);
+assert.deepEqual([...box.data.subarray((Math.floor(box.height / 2) * 64 + 32) * 4).subarray(0, 4)], [255, 0, 0, 255]);
+
+// Tiles place labels so that they join: an icon crossing the right border of tile 2/1/1 (at 0°E) is placed
+// before one 12 px inside the tile, which it hides, while a view of the same area places the inner one.
+const sprite = await (await (await MapRenderer.init({ version: 8, sources: {}, layers: [{ id: 'b', type: 'background', paint: { 'background-color': '#f00' } }] }))
+  .renderView({ center: [0, 0], zoom: 0, width: 16, height: 16 })).toPng();
+const icon = (lng: number) => ({ type: 'Feature' as const, properties: {}, geometry: { type: 'Point' as const, coordinates: [lng, 40] } });
+const icons = await MapRenderer.init({
+  version: 8,
+  sprite: 'test://sprite',
+  sources: { g: { type: 'geojson', data: { type: 'FeatureCollection', features: [icon(-12 * 90 / 256), icon(0)] } } },
+  layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#fff' } }, { id: 's', type: 'symbol', source: 'g', layout: { 'icon-image': 'dot' } }],
+}, { loadResource: async (url) => url.endsWith('.json')
+  ? new TextEncoder().encode(JSON.stringify({ dot: { x: 0, y: 0, width: 16, height: 16, pixelRatio: 1 } }))
+  : url.endsWith('.png') ? sprite : null });
+const red = ({ data }: { data: Uint8ClampedArray }) => data.filter((v, i) => i % 4 === 1 && v < 128).length;
+const tileLat = Math.atan(Math.sinh(Math.PI * (1 - 2 * 1.5 / 4))) * 180 / Math.PI;
+assert.equal(red(await icons.renderTile({ z: 2, x: 1, y: 1 })), 8 * 16, 'half of the border icon');
+assert.equal(red(await icons.renderView({ center: [-45, tileLat], zoom: 1, width: 256, height: 256 })), 16 * 16, 'the inner icon');
 
 // A box of a CRS (PROJJSON), here longitude/latitude: the point is in the middle of 130..150°E, 32..42°N.
 const longlat = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
-const box = { bbox: [130, 32, 150, 42] as [number, number, number, number], size: 64, pixelRatio: 2, margin: 0 };
+const lonLatBox = { bbox: [130, 32, 150, 42] as [number, number, number, number], size: 64, pixelRatio: 2 };
 const crs = renderer.projected({ projjson: longlat });
-const projected = await crs.render(box);
+const projected = (await crs.render(lonLatBox)).data;
 assert.equal(projected.length, 128 * 64 * 4);
 assert.deepEqual([...projected.subarray(0, 4)], [255, 255, 255, 255]);
 assert.deepEqual([...projected.subarray((32 * 128 + 64) * 4, (32 * 128 + 64) * 4 + 4)], [255, 0, 0, 255]);
 // With the box 3.125° further east, the circle (10 device px in radius) is 20 device px left of the middle.
-const offCenter = { ...box, bbox: [133.125, 32, 153.125, 42] as [number, number, number, number] };
-const at = (rgba: Uint8Array, x: number, y: number) => [...rgba.subarray((y * 128 + x) * 4, (y * 128 + x) * 4 + 4)];
-const moved20 = await crs.render(offCenter);
+const offCenter = { ...lonLatBox, bbox: [133.125, 32, 153.125, 42] as [number, number, number, number] };
+const at = (rgba: Uint8ClampedArray, x: number, y: number) => [...rgba.subarray((y * 128 + x) * 4, (y * 128 + x) * 4 + 4)];
+const moved20 = (await crs.render(offCenter)).data;
 assert.deepEqual([at(moved20, 44, 32), at(moved20, 64, 32)], [[255, 0, 0, 255], [255, 255, 255, 255]]);
 // An unsupported CRS rejects, a first render in a CRS works, and Mercator views still draw afterwards.
-await assert.rejects(renderer.projected({ projjson: { type: 'ProjectedCRS', conversion: { method: { name: 'Bonne' } } } }).render(box), /unsupported/);
+await assert.rejects(renderer.projected({ projjson: { type: 'ProjectedCRS', conversion: { method: { name: 'Bonne' } } } }).render(lonLatBox), /unsupported/);
 assert.throws(() => renderer.projected({ projjson: '+proj=longlat' as any }), TypeError);
-await assert.rejects(crs.render({ ...box, bbox: [130, 32, Infinity, 42] }), /unsupported/);
-assert.deepEqual(await new Renderer(style, { loadResource: async () => points }).projected({ projjson: longlat }).render(box), projected);
+await assert.rejects(crs.render({ ...lonLatBox, bbox: [130, 32, Infinity, 42] }), RangeError);
+assert.deepEqual((await (await MapRenderer.init(style, { loadResource: async () => points })).projected({ projjson: longlat }).render(lonLatBox)).data, projected);
 // On a grid whose tile 0/0/0 is 80° wide from 90°E 62°N, a tile and GL JS's camera are boxes: tile 2/2/1 is
 // 130..150°E, 22..42°N, and at zoom -1 (80° in 256 CSS pixels) 64 x 32 CSS pixels are the box above.
 const grid = renderer.projected({ projjson: longlat, tileMatrixSet: { origin: [90, 62], extentAtZoom0: 80 } });
-assert.deepEqual(await grid.renderTile({ z: 2, x: 2, y: 1, tileSize: 64, pixelRatio: 1, margin: 0 }), await crs.render({ ...box, bbox: [130, 22, 150, 42], pixelRatio: 1 }));
-assert.deepEqual(await grid.renderView({ ...view, zoom: -1, pixelRatio: 2 }), projected);
+const gridTile = (await grid.renderTile({ z: 2, x: 2, y: 1, tileSize: 64 })).data;
+assert.deepEqual(gridTile, (await crs.render({ ...lonLatBox, bbox: [130, 22, 150, 42], pixelRatio: 1 })).data);
+assert.deepEqual((await grid.renderView({ ...view, zoom: -1, pixelRatio: 2 })).data, projected);
 // The same tiles as an OGC TileMatrixSet's level (latitude first), and tiles half as high as wide.
-const level = { cellSize: 20 / 64, pointOfOrigin: [62, 90], tileWidth: 64, tileHeight: 64, matrixWidth: 4, matrixHeight: 4 };
-const ogc = (m: object) => renderer.projected({ projjson: longlat, tileMatrixSet: { orderedAxes: ['Lat', 'Lon'], tileMatrices: [{ ...level, ...m }] } as any });
-assert.deepEqual(await ogc({}).renderTile({ z: 0, x: 2, y: 1, tileSize: 64, pixelRatio: 1, margin: 0 }), await grid.renderTile({ z: 2, x: 2, y: 1, tileSize: 64, pixelRatio: 1, margin: 0 }));
-assert.deepEqual(await ogc({ tileHeight: 32 }).renderTile({ z: 0, x: 2, y: 1, tileSize: 64, pixelRatio: 1, margin: 0 }), await crs.render({ ...box, bbox: [130, 42, 150, 52], pixelRatio: 1 }));
-await assert.rejects(ogc({}).renderTile({ z: 1, x: 0, y: 0, tileSize: 64, pixelRatio: 1, margin: 0 }), /unsupported/);
-assert.deepEqual(await grid.renderView({ ...view, lng: 143.125, zoom: -1, pixelRatio: 2 }), moved20);
+const level = { cellSize: 20 / 64, pointOfOrigin: [62, 90] as [number, number], tileWidth: 64, tileHeight: 64, matrixWidth: 4, matrixHeight: 4 };
+const ogc = (m: object) => renderer.projected({ projjson: longlat, tileMatrixSet: { orderedAxes: ['Lat', 'Lon'], tileMatrices: [{ ...level, ...m }] } });
+assert.deepEqual((await ogc({}).renderTile({ z: 0, x: 2, y: 1, tileSize: 64 })).data, gridTile);
+assert.deepEqual((await ogc({ tileHeight: 32 }).renderTile({ z: 0, x: 2, y: 1, tileSize: 64 })).data, (await crs.render({ ...lonLatBox, bbox: [130, 42, 150, 52], pixelRatio: 1 })).data);
+await assert.rejects(ogc({}).renderTile({ z: 1, x: 0, y: 0, tileSize: 64 }), RangeError);
+assert.deepEqual((await grid.renderView({ ...view, center: [143.125, 37], zoom: -1, pixelRatio: 2 })).data, moved20);
 // Turned 90° around the center of that box, east is up, so the circle is below the middle.
-const turned = await grid.renderView({ ...view, lng: 143.125, zoom: -1, bearing: 90, pixelRatio: 2 });
+const turned = (await grid.renderView({ ...view, center: [143.125, 37], zoom: -1, bearing: 90, pixelRatio: 2 })).data;
 assert.deepEqual([at(turned, 64, 52), at(turned, 64, 32), at(turned, 44, 32)], [[255, 0, 0, 255], [255, 255, 255, 255], [255, 255, 255, 255]]);
-await assert.rejects(grid.renderTile({ z: 2, x: 4, y: 1, tileSize: 64, pixelRatio: 1, margin: 0 }), /unsupported/);
-await assert.rejects(crs.renderTile({ z: 0, x: 0, y: 0, tileSize: 64, pixelRatio: 1, margin: 0 }), TypeError);
+await assert.rejects(grid.renderTile({ z: 2, x: 4, y: 1, tileSize: 64 }), RangeError);
+await assert.rejects(crs.renderTile({ z: 0, x: 0, y: 0, tileSize: 64 }), TypeError);
 await assert.rejects(crs.renderView(view), TypeError);
-assert.deepEqual(await renderer.renderView(view), rgba);
-assert.deepEqual(loaded, ['test://points.geojson']);
+// A source's data in a tile of the grid, for GL JS: the GeoJSON source as a vector tile.
+const mvt = await grid.getTile({ source: 'points', z: 2, x: 2, y: 1 });
+assert.ok(mvt.length > 0 && new TextDecoder().decode(mvt).includes('points'));
+await assert.rejects(grid.getTile({ source: '', z: 2, x: 2, y: 1 }), TypeError);
+assert.deepEqual((await renderer.renderView(view)).data, rgba);
+assert.deepEqual(loaded.slice(0, 1), ['test://points.geojson']);
 
-const render = (style: StyleSpecification, options?: RendererOptions) => new Renderer(style, options).renderView(view);
+const render = async (style: StyleSpecification, options?: InitOptions) => (await (await MapRenderer.init(style, options)).renderView(view)).data;
 const missing = await render(style, { loadResource: async () => null });
-assert.deepEqual(missing, new Uint8Array(64 * 32 * 4).fill(255));
+assert.deepEqual(missing, new Uint8ClampedArray(64 * 32 * 4).fill(255));
 // A failed render rejects and leaves the renderer usable.
 let offline: Error | undefined = new Error('offline');
-const flaky = new Renderer(style, { loadResource: async () => {
+const flaky = await MapRenderer.init(style, { loadResource: async () => {
   if (offline) throw offline;
   return points;
 } });
 await assert.rejects(flaky.renderView(view), (error) => error === offline);
 offline = undefined;
-assert.deepEqual(await flaky.renderView(view), rgba);
+assert.deepEqual((await flaky.renderView(view)).data, rgba);
 
 // Layers of types the renderer does not draw are left out.
 const extruded: StyleSpecification = {

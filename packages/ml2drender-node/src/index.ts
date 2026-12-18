@@ -1,197 +1,51 @@
 /**
- * The ml2drender renderer as a native Node.js addon (Node-API).
+ * The ml2drender renderer as a native Node.js addon (Node-API), with the API of `@ml2drender/wasm`.
  *
- * A {@link Renderer} draws views of a style, fetching the resources they need (or loading them
- * through `loadResource`). The work runs on libuv's thread pool, so the JavaScript thread stays
- * free and several renderers draw in parallel. It draws Web Mercator cameras, and boxes, tiles and cameras of a
- * CRS (PROJJSON); for reprojected sources for MapLibre GL JS, use the WebAssembly package `@ml2drender/wasm`, which
- * also runs in Node.js.
+ * A {@link MapRenderer} draws views of a style, fetching the resources they need (or loading them through
+ * `loadResource`). The work (decoding, drawing, encoding) runs on libuv's thread pool, so the JavaScript thread
+ * stays free and several renderers draw in parallel; renders of one renderer take turns.
  *
  * @module
  */
 import { createRequire } from 'node:module';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
+import {
+  type Backend, BaseMapRenderer, type CoreBox, type CoreView, cacheTiles, cacheTtl, fetchResource, type InitOptions, styleJson,
+  type TileRetention,
+} from '../../ml2drender/src/api.ts';
 
-/**
- * A camera, of Web Mercator ({@link Renderer.renderView}) or of a CRS ({@link ProjectedRenderer.renderView}). Every
- * field is required.
- */
-export interface View {
-  /** Longitude of the center, in degrees. */
-  lng: number;
-  /** Latitude of the center, in degrees. */
-  lat: number;
-  /** MapLibre zoom: the world (in a CRS: tile 0/0/0 of its grid) is `512 * 2^zoom` CSS pixels wide. */
-  zoom: number;
-  /** Degrees clockwise from north (in a CRS: from its y axis) of the direction that is up. */
-  bearing: number;
-  /** Output width in CSS pixels. */
-  width: number;
-  /** Output height in CSS pixels. */
-  height: number;
-  /** Device pixels per CSS pixel: the image is `round(width * pixelRatio)` pixels wide. */
-  pixelRatio: number;
-  /** CSS pixels drawn around the view and cropped, so that labels near the edge are placed as in a larger map. */
-  margin: number;
-}
-
-/** A CRS, with a tile grid for it: the `Crs` of `@ml2drender/wasm`, whose `name` is not read here. */
-export interface Crs {
-  /**
-   * PROJJSON of a geographic or projected CRS (or of a bound or compound CRS of one). Supported methods: Transverse
-   * Mercator, Mercator, Pseudo Mercator, Lambert Conic Conformal, Albers Equal Area, Equidistant Conic, Polar and
-   * Oblique Stereographic, Hotine Oblique Mercator, Krovak (North Orientated), Cassini-Soldner, American Polyconic,
-   * Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical,
-   * Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Miller Cylindrical and
-   * PROJ's Geostationary Satellite, without datum shifts.
-   */
-  projjson: object;
-  /**
-   * The CRS's tile grid, which a CRS does not have by itself. Required by `renderTile` and `renderView` (whose
-   * zoom is the grid's); `render` of a box works without it.
-   */
-  tileMatrixSet?: TileMatrixSet;
-}
-
-/**
- * The tile grid of a CRS, which a CRS does not have by itself: MapLibre GL JS's (`addProjection`), or an OGC 2D
- * TileMatrixSet.
- *
- * Which to use:
- * - {@link QuadTileMatrixSet} when the tiles are shown by MapLibre GL JS: pass the `tileMatrixSet` given to its
- *   `addProjection` (GL JS takes only this form). Its zoom levels have no limit.
- * - {@link OgcTileMatrixSet} for a published grid (a TileMatrixSet registry, an OGC API - Tiles server, a national
- *   grid) and for grids GL JS's form cannot describe: levels whose scales are not halved each time, tiles that are
- *   not square or not 2^z × 2^z, a fixed list of levels.
- *
- * Any GL JS grid is also the OGC set whose level z has 512 × 512 px tiles, `cellSize` = `extentAtZoom0 / 512 / 2^z`
- * and 2^z × 2^z tiles from `origin`; the two render the same tiles.
- */
-export type TileMatrixSet = QuadTileMatrixSet | OgcTileMatrixSet;
-
-/**
- * MapLibre GL JS's `TileMatrixSet` (`addProjection`): tile 0/0/0 is the square of side `extentAtZoom0` whose
- * top-left corner is `origin`, and each zoom splits every tile in four; x grows east, y south.
- */
-export interface QuadTileMatrixSet {
-  /** CRS coordinates of the top-left corner of tile 0/0/0: [min x, max y]. */
-  origin: [number, number];
-  /** Width (= height) of tile 0/0/0 in CRS units. */
-  extentAtZoom0: number;
-}
-
-/**
- * An OGC 2D TileMatrixSet (2.0, JSON): a matrix of tiles for each zoom level, `z` its index in `tileMatrices`. Its
- * other members (`id`, `crs`, `scaleDenominator`…) may be there and are not read.
- */
-export interface OgcTileMatrixSet {
-  /**
-   * The CRS's axes in order. When the first is Lat, Lon, N or E (or their long names), it gives the order of each
-   * `pointOfOrigin`; otherwise the PROJJSON's axes do.
-   */
-  orderedAxes?: string[];
-  /** The zoom levels, from the coarsest. */
-  tileMatrices: TileMatrix[];
-}
-
-/** A zoom level of an {@link OgcTileMatrixSet}. `variableMatrixWidths` are not supported. */
-export interface TileMatrix {
-  /** CRS units per pixel. */
-  cellSize: number;
-  /** The corner rows and columns count from, in the CRS's axis order. */
-  pointOfOrigin: [number, number];
-  /** Rows count down from the top-left corner (default) or up from the bottom-left one. */
-  cornerOfOrigin?: 'topLeft' | 'bottomLeft';
-  /** Pixels across a tile. */
-  tileWidth: number;
-  /** Pixels down a tile. */
-  tileHeight: number;
-  /** Tiles across the matrix. */
-  matrixWidth: number;
-  /** Tiles down the matrix. */
-  matrixHeight: number;
-}
-
-/** A tile of a CRS's grid. Every field is required. */
-export interface Tile {
-  /** Zoom level: an integer in 0..=30 of GL JS's grid, an index of an OGC set's `tileMatrices`. */
-  z: number;
-  /** Column, from the grid's west edge: an integer below 2^z (GL JS's grid) or the level's `matrixWidth`. */
-  x: number;
-  /** Row, from the grid's north edge (south for `cornerOfOrigin: "bottomLeft"`): below 2^z or `matrixHeight`. */
-  y: number;
-  /** Width in CSS pixels; the height follows the grid's tile shape (square in GL JS's grid). */
-  tileSize: number;
-  /** Device pixels per CSS pixel: the image is `round(tileSize * pixelRatio)` pixels wide. */
-  pixelRatio: number;
-  /** CSS pixels drawn around the tile and cropped, so that labels near the edge are placed as in a larger map. */
-  margin: number;
-}
-
-/**
- * A box of a CRS (see {@link Renderer.projected}). Every field is required. Vector layers are drawn in it with
- * projected vertices; raster, hillshade and color-relief are rendered in Web Mercator and warped.
- */
-export interface ProjectedBox {
-  /** In CRS units (degrees for longlat), easting/longitude first whatever the CRS's axis order; the CRS's y axis is up. */
-  bbox: [minX: number, minY: number, maxX: number, maxY: number];
-  /** CSS pixels of the image's long side; the image has the box's aspect ratio. */
-  size: number;
-  /** Device pixels per CSS pixel. */
-  pixelRatio: number;
-  /** CSS pixels drawn around the view and cropped, so that labels near the edge are placed as in a larger map. */
-  margin: number;
-}
-
-/** A {@link Renderer} drawing in a CRS (see {@link Renderer.projected}). */
-export interface ProjectedRenderer {
-  /**
-   * `renderView` of a box of the CRS, in an image of its aspect ratio with `size * pixelRatio` pixels (rounded) on
-   * the long side. A CRS the renderer does not support rejects.
-   */
-  render(box: ProjectedBox): Promise<Uint8Array>;
-  /** `render` of tile `z/x/y` of the CRS's grid. Rejects without `crs.tileMatrixSet`. */
-  renderTile(tile: Tile): Promise<Uint8Array>;
-  /**
-   * `render` of MapLibre GL JS's camera in the CRS (registered with `addProjection`): `lng` and `lat` in degrees
-   * in the middle, a tile of the grid's first level (tile 0/0/0 of GL JS's) 512 CSS pixels wide at zoom 0, turned
-   * around the center by `bearing`.
-   * Rejects without `crs.tileMatrixSet`, and for a center outside the CRS.
-   */
-  renderView(view: View): Promise<Uint8Array>;
-}
-
-/** Options of {@link Renderer}. */
-export interface RendererOptions {
-  /**
-   * Load bytes for a URL, or `null` for a missing resource (HTTP 404). Other failures must
-   * reject. Use this for authentication, caching, retries or non-HTTP resources. URLs are passed
-   * through as written in the style. Loads within each stage run concurrently. Default: `fetch`.
-   */
-  loadResource?: (url: string) => Promise<Uint8Array | null>;
-}
+export type {
+  Crs, InitOptions, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet, RenderedImage,
+  SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
+} from '../../ml2drender/src/api.ts';
 
 /** The addon's sans-IO renderer. Calls on one renderer must not overlap. */
 interface NativeRenderer {
-  setView(view: View): void;
+  setView(view: CoreView): void;
   /** Throws for a CRS the renderer does not support. */
-  setProjectedView(view: ProjectedBox & { projjson: string }): void;
-  /** `grid` is the tile matrix set as JSON text. */
-  setProjectedTile(projjson: string, grid: string, tile: Tile): void;
-  setProjectedCamera(projjson: string, grid: string, view: View): void;
+  setProjectedView(view: CoreBox): void;
+  /** The source `exportTile` returns; null for none. */
+  setExportSource(source: string | null): void;
+  setKeepBuckets(keep: boolean): void;
+  /** Drop tiles (all, or all but one overzoom vector parent per source) and layer buckets. */
+  trimTiles(keepParent: boolean): void;
   /** URLs still needed: sources, then tiles, then glyph ranges, each stage found from the last. */
   needs(): Promise<string[]>;
   /** `null` is a missing resource. The bytes are read in place until this resolves. */
   provide(url: string, bytes: Uint8Array | null): Promise<void>;
   /** `oldest` is the oldest ticket of renders in progress; 0 without tickets. */
-  render(oldest: number): Promise<Uint8Array>;
+  render(oldest: number): Promise<Uint8Array<ArrayBuffer>>;
+  exportTile(oldest: number): Promise<Uint8Array<ArrayBuffer>>;
 }
 
 interface Binding {
   Renderer: new (style: string) => NativeRenderer;
-  encodePng(rgba: Uint8Array, width: number, height: number): Promise<Uint8Array>;
-  encodeWebp(rgba: Uint8Array, width: number, height: number): Promise<Uint8Array>;
-  encodeJpeg(rgba: Uint8Array, width: number, height: number, quality: number): Promise<Uint8Array>;
+  /** Box (4 numbers), height over width, CRS units per CSS pixel at zoom 0. */
+  tileMatrix(projjson: string, grid: string, z: number, x: number, y: number): number[];
+  project(projjson: string, lng: number, lat: number): number[];
+  encodePng(rgba: Uint8Array, width: number, height: number): Promise<Uint8Array<ArrayBuffer>>;
+  encodeWebp(rgba: Uint8Array, width: number, height: number): Promise<Uint8Array<ArrayBuffer>>;
+  encodeJpeg(rgba: Uint8Array, width: number, height: number, quality: number): Promise<Uint8Array<ArrayBuffer>>;
 }
 
 /** The npm package with the addon for this platform. */
@@ -214,104 +68,124 @@ function load(): Binding {
 
 const binding = load();
 
-async function fetchResource(url: string): Promise<Uint8Array | null> {
-  const response = await fetch(url);
-  if (!response.ok) {
-    await response.body?.cancel();
-    if (response.status === 404) return null;
-    throw new Error(`Resource fetch failed: HTTP ${response.status} ${url}`);
-  }
-  return new Uint8Array(await response.arrayBuffer());
-}
+/** The core in the addon, one render at a time. */
+class NativeBackend implements Backend {
+  readonly #style: string;
+  readonly #loadResource: NonNullable<InitOptions['loadResource']>;
+  readonly #ttlMs: number;
+  readonly #tiles: TileRetention;
+  /** The reused core (none with a TTL of 0). */
+  #core: { native: NativeRenderer; createdAt: number } | undefined;
+  #queue: Promise<unknown> = Promise.resolve();
 
-function styleJson(style: StyleSpecification): string {
-  // A JSON string would stringify to a valid, empty style and draw nothing.
-  if (!style || typeof style !== 'object' || !Array.isArray(style.layers)) throw new TypeError('style must be a style object with layers');
-  return JSON.stringify(style);
+  constructor(style: string, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention) {
+    this.#style = style;
+    this.#loadResource = loadResource;
+    this.#ttlMs = ttlMs;
+    this.#tiles = tiles;
+  }
+
+  render(view: CoreView | CoreBox): Promise<Uint8Array<ArrayBuffer>> {
+    return this.#enqueue(view, null, (native) => native.render(0));
+  }
+
+  exportTile(box: CoreBox, source: string): Promise<Uint8Array<ArrayBuffer>> {
+    return this.#enqueue(box, source, (native) => native.exportTile(0));
+  }
+
+  encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>> {
+    if (format === 'png') return binding.encodePng(rgba, width, height);
+    if (format === 'webp') return binding.encodeWebp(rgba, width, height);
+    return binding.encodeJpeg(rgba, width, height, format.quality);
+  }
+
+  tileMatrix(projjson: string, grid: string, z: number, x: number, y: number) {
+    let matrix: number[];
+    try {
+      matrix = binding.tileMatrix(projjson, grid, z, x, y);
+    } catch (error) {
+      throw new RangeError((error as Error).message);
+    }
+    const [minX, minY, maxX, maxY, aspect, unit] = matrix;
+    return { bbox: [minX, minY, maxX, maxY] as CoreBox['bbox'], aspect, unit };
+  }
+
+  forward(projjson: string, lng: number, lat: number): [x: number, y: number] {
+    const [x, y] = binding.project(projjson, lng, lat);
+    return [x, y];
+  }
+
+  #enqueue(
+    view: CoreView | CoreBox,
+    source: string | null,
+    finish: (native: NativeRenderer) => Promise<Uint8Array<ArrayBuffer>>,
+  ): Promise<Uint8Array<ArrayBuffer>> {
+    // The native renderer takes one call at a time and has one view.
+    const result = this.#queue.then(() => this.#run(view, source, finish));
+    this.#queue = result.catch(() => {});
+    return result;
+  }
+
+  async #run(
+    view: CoreView | CoreBox,
+    source: string | null,
+    finish: (native: NativeRenderer) => Promise<Uint8Array<ArrayBuffer>>,
+  ): Promise<Uint8Array<ArrayBuffer>> {
+    const native = this.#acquire();
+    try {
+      if ('projjson' in view) native.setProjectedView(view);
+      else native.setView(view);
+      native.setExportSource(source);
+      for (let round = 0; ; round++) {
+        const urls = await native.needs();
+        if (urls.length === 0) break;
+        if (round >= 32) throw new Error('Resource requests did not settle');
+        const resources = await Promise.all(urls.map((url) => this.#loadResource(url)));
+        // Only fetching overlaps: calls on the native renderer are awaited one at a time.
+        for (let i = 0; i < urls.length; i++) await native.provide(urls[i], resources[i]);
+      }
+      const result = await finish(native);
+      // Renders take turns, so each is the last one in progress.
+      if (this.#core?.native === native && this.#tiles !== 'lru') native.trimTiles(this.#tiles === 'parent');
+      return result;
+    } catch (error) {
+      // A core whose call failed may be inconsistent (e.g. after a panic): the next render gets a new one.
+      if (this.#core?.native === native) this.#core = undefined;
+      throw error;
+    }
+  }
+
+  /** The current core, replaced once older than the cache TTL. With a TTL of 0, each render gets its own. */
+  #acquire(): NativeRenderer {
+    const now = performance.now();
+    if (this.#core && now - this.#core.createdAt < this.#ttlMs) return this.#core.native;
+    const native = new binding.Renderer(this.#style);
+    if (this.#ttlMs === 0) {
+      // A core that is not reused drops buckets as soon as they are drawn.
+      native.setKeepBuckets(false);
+      this.#core = undefined;
+    } else {
+      this.#core = { native, createdAt: now };
+    }
+    return native;
+  }
 }
 
 /**
- * A style fixed at creation, drawn for any number of views. Decoded resources and tiles are kept
- * and reused by later renders.
+ * Render a MapLibre Style as a static 2D RGBA image.
  *
  * @example
  * ```ts
- * const renderer = new Renderer(style);
- * const rgba = await renderer.renderView({ lng: 139.767, lat: 35.681, zoom: 5, bearing: 0, width: 512, height: 512, pixelRatio: 1, margin: 0 });
+ * const renderer = await MapRenderer.init(style);
+ * const image = await renderer.renderTile({ z: 5, x: 28, y: 12 });
+ * const png = await image.toPng();
  * ```
  */
-export class Renderer {
-  readonly #style: string;
-  readonly #loadResource: NonNullable<RendererOptions['loadResource']>;
-  #native: NativeRenderer | undefined;
-  #queue: Promise<unknown> = Promise.resolve();
-
-  /**
-   * @param style - The style, with absolute resource URLs. Throws a `TypeError` if it is not a style object.
-   */
-  constructor(style: StyleSpecification, options: RendererOptions = {}) {
-    this.#style = styleJson(style);
-    this.#loadResource = options.loadResource ?? fetchResource;
-  }
-
-  /**
-   * Non-premultiplied RGBA8 pixels of `view`, row by row, after loading the resources it needs.
-   * Loading and rendering errors reject. Renders of one renderer take turns; use several
-   * renderers to draw in parallel.
-   */
-  renderView(view: View): Promise<Uint8Array> {
-    return this.#enqueue((native) => native.setView(view));
-  }
-
-  /**
-   * This renderer drawing in `crs`. Resources loaded for one CRS serve the others, and Web Mercator views, too.
-   * Throws a `TypeError` if `crs.projjson` is not a PROJJSON object.
-   */
-  projected(crs: Crs): ProjectedRenderer {
-    if (!crs.projjson || typeof crs.projjson !== 'object') throw new TypeError('crs.projjson must be a PROJJSON object');
-    const projjson = JSON.stringify(crs.projjson);
-    const grid = (): string => {
-      if (!crs.tileMatrixSet) throw new TypeError('crs.tileMatrixSet is required for tiles and cameras');
-      return JSON.stringify(crs.tileMatrixSet);
-    };
-    return {
-      render: ({ bbox, size, pixelRatio, margin }) =>
-        this.#enqueue((native) => native.setProjectedView({ bbox, size, pixelRatio, margin, projjson })),
-      renderTile: (tile) => this.#enqueue((native) => native.setProjectedTile(projjson, grid(), tile)),
-      renderView: (view) => this.#enqueue((native) => native.setProjectedCamera(projjson, grid(), view)),
-    };
-  }
-
-  #enqueue(setView: (native: NativeRenderer) => void): Promise<Uint8Array> {
-    // The native renderer takes one call at a time and has one view.
-    const rgba = this.#queue.then(() => this.#draw(setView));
-    this.#queue = rgba.catch(() => {});
-    return rgba;
-  }
-
-  async #draw(setView: (native: NativeRenderer) => void): Promise<Uint8Array> {
-    const native = this.#native ??= new binding.Renderer(this.#style);
-    setView(native);
-    for (let round = 0; ; round++) {
-      const urls = await native.needs();
-      if (urls.length === 0) break;
-      if (round >= 32) throw new Error('Resource requests did not settle');
-      const resources = await Promise.all(urls.map((url) => this.#loadResource(url)));
-      // Only fetching overlaps: calls on the native renderer must be awaited one at a time.
-      for (let i = 0; i < urls.length; i++) await native.provide(urls[i], resources[i]);
-    }
-    return native.render(0);
+export class MapRenderer extends BaseMapRenderer {
+  /** Snapshot a style object and load the renderer. Resource URLs are passed to `loadResource` as written. */
+  static async init(style: StyleSpecification, options: InitOptions = {}): Promise<MapRenderer> {
+    const ttlMs = cacheTtl(options);
+    const backend = new NativeBackend(styleJson(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options));
+    return new MapRenderer(backend, structuredClone(style));
   }
 }
-
-/** Lossless PNG of RGBA8 pixels. Runs on the thread pool; don't modify `rgba` until it resolves. */
-export const encodePng: (rgba: Uint8Array, width: number, height: number) => Promise<Uint8Array> = binding.encodePng;
-
-/** Lossless WebP of RGBA8 pixels. Runs on the thread pool; don't modify `rgba` until it resolves. */
-export const encodeWebp: (rgba: Uint8Array, width: number, height: number) => Promise<Uint8Array> = binding.encodeWebp;
-
-/**
- * JPEG of RGBA8 pixels at `quality` (1–100), flattened over black. Runs on the thread pool; don't
- * modify `rgba` until it resolves.
- */
-export const encodeJpeg: (rgba: Uint8Array, width: number, height: number, quality: number) => Promise<Uint8Array> = binding.encodeJpeg;

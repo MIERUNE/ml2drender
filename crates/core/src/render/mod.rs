@@ -1192,16 +1192,37 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
     let dpr = ctx.transform.pixel_ratio;
     for tf in tiles {
         let features = ctx.bucket_features(layer, tf, Some("circle-sort-key"));
+        if features.is_empty() {
+            continue;
+        }
         let to_world = ctx.tile_to_world(&tf.tile);
         let tr = ctx.translate(layer, "circle", &tf.tile);
+        use ex::style::Paint;
+        // Bind camera-only inputs once per tile. Keep the hot loop on numbers
+        // and premultiplied colors even when just the radius varies by feature.
+        let eval = |prop: &PropValue, f| ctx.eval(prop, f, &tf.tile, ctx.transform.zoom);
+        let number = |key: Paint| {
+            let prop = layer.paint(key);
+            let fixed = prop.is_feature_constant().then(|| num(&eval(prop, None)));
+            move |f| fixed.unwrap_or_else(|| num(&eval(prop, Some(f))))
+        };
+        let tint = |key: Paint, alpha: Paint| {
+            let (prop, opacity) = (layer.paint(key), layer.paint(alpha));
+            let evaluate = move |f| color(&eval(prop, f), num(&eval(opacity, f)));
+            let fixed = (prop.is_feature_constant() && opacity.is_feature_constant()).then(|| evaluate(None));
+            move |f| fixed.unwrap_or_else(|| evaluate(Some(f)))
+        };
+        let radius = number(Paint::CircleRadius);
+        let blur = number(Paint::CircleBlur);
+        let stroke_width = number(Paint::CircleStrokeWidth);
+        let fill = tint(Paint::CircleColor, Paint::CircleOpacity);
+        let stroke = tint(Paint::CircleStrokeColor, Paint::CircleStrokeOpacity);
         for f in &features {
-            let p = |name: &str| ctx.paint(layer, name, Some(f), &tf.tile);
-            let radius = num(&p("circle-radius")) as f32;
-            let blur = num(&p("circle-blur")) as f32;
-            let opacity = num(&p("circle-opacity"));
-            let stroke_width = num(&p("circle-stroke-width")) as f32;
-            let fill = color(&p("circle-color"), opacity);
-            let stroke = color(&p("circle-stroke-color"), num(&p("circle-stroke-opacity")));
+            let radius = radius(f) as f32;
+            let blur = blur(f) as f32;
+            let stroke_width = stroke_width(f) as f32;
+            let fill = fill(f);
+            let stroke = stroke(f);
             let size = (radius + stroke_width) as f64 * dpr;
             let aa_blur = -(1.0 / dpr as f32 / (radius + stroke_width)).max(blur);
             // The color where `opacity_t` is 1 and `color_t` 0 (see `shade`), with its visibility.
@@ -1727,6 +1748,36 @@ mod tests {
         let b = Ctx::new(&second, &images).masks(&[tile], 32, 32);
         assert!(!a[0].get(8, 24));
         assert!(b[0].get(8, 24));
+    }
+
+    #[test]
+    fn shared_circle_paint_tracks_zoom_and_per_feature_opacity() {
+        use crate::{Renderer, View};
+        let mut style = serde_json::json!({
+            "version":8,
+            "sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":[
+                {"type":"Feature","properties":{"r":4,"a":0.25},"geometry":{"type":"Point","coordinates":[-8,0]}},
+                {"type":"Feature","properties":{"r":7,"a":0.75},"geometry":{"type":"Point","coordinates":[8,0]}}
+            ]}}},
+            "layers":[{"id":"c","source":"s","type":"circle","paint":{
+                "circle-radius":["get","r"], "circle-opacity":["get","a"], "circle-color":"#0088ff",
+                "circle-stroke-width":["interpolate",["linear"],["zoom"],2,1,3,5],
+                "circle-stroke-color":"#ee8800", "circle-stroke-opacity":0.6
+            }}]
+        });
+        let view = |zoom| View { center: [0., 0.], zoom, tiled: false, ..View::tile(0, 0, 0, 256) };
+        let mut shared = Renderer::new(&style.to_string(), view(2.)).unwrap();
+        let paint = &mut style["layers"][0]["paint"];
+        paint["circle-stroke-opacity"] = serde_json::json!(["case", ["has", "r"], 0.6, 0.]);
+        paint["circle-stroke-width"][4] = serde_json::json!(["case", ["has", "r"], 1, 0]);
+        for z in [2., 2.75, 2.25, 2.] {
+            let mut reference = Renderer::new(&style.to_string(), view(z)).unwrap();
+            assert!(!reference.style.layers[0].paint("circle-stroke-width").is_feature_constant());
+            shared.set_view(view(z));
+            let actual = shared.render().unwrap();
+            assert!(actual.iter().any(|&v| v != 0));
+            assert!(actual == reference.render().unwrap(), "zoom {z}");
+        }
     }
 
     #[test]
