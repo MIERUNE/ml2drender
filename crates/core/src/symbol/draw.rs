@@ -285,7 +285,7 @@ fn draw_pass(
     }
     let pass = PassPaint::new(layer, prefix, ctx, &buckets[0]);
     let halo_const = pass.fixed[3].as_ref().map(num);
-    let letter_spacing = if layer.layout("text-letter-spacing").is_feature_constant() {
+    let letter_spacing = if is_text && layer.layout("text-letter-spacing").is_feature_constant() {
         num(&lay_now("text-letter-spacing"))
     } else {
         0.0
@@ -322,13 +322,8 @@ fn draw_pass(
         } else {
             Filter::Nearest
         };
-        let mode = |halo: bool, plain: bool| Mode { halo, plain, is_text, filter };
-        let passes: Vec<Mode> = if has_halo && (glyph_overlap || is_text && bucket.has_cursive_text) {
-            vec![mode(true, false), mode(false, true)]
-        } else {
-            vec![mode(has_halo, true)]
-        };
-        for m in passes {
+        let mode = Mode { halo: has_halo, plain: true, is_text, filter };
+        for m in mode.passes(glyph_overlap || bucket.has_cursive_text) {
             for item in &items[i..j] {
                 let symbols = if is_text { &bucket.text } else { &bucket.icon };
                 let sym = &symbols[item.symbol];
@@ -355,6 +350,16 @@ struct Mode {
     plain: bool,
     is_text: bool,
     filter: Filter,
+}
+
+impl Mode {
+    /// Overlapping glyphs need all halos behind all fills. SDF icons always
+    /// composite their own halo and fill together, in symbol order.
+    fn passes(self, overlap: bool) -> impl Iterator<Item = Self> {
+        let split = self.is_text && self.halo && overlap;
+        let halo = split.then_some(Self { plain: false, ..self });
+        halo.into_iter().chain(std::iter::once(Self { halo: self.halo && !split, ..self }))
+    }
 }
 
 fn rotate(v: P, a: f64) -> P {
@@ -641,4 +646,23 @@ fn draw_symbol(
 
 fn js_round32(v: f64) -> f64 {
     crate::expression::js::round(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_overlapping_text_splits_the_halo_pass() {
+        let passes = |is_text, halo, overlap| {
+            Mode { is_text, halo, plain: true, filter: Filter::Linear }
+                .passes(overlap)
+                .map(|m| (m.halo, m.plain))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(passes(false, true, true), [(true, true)]);
+        assert_eq!(passes(true, true, true), [(true, false), (false, true)]);
+        assert_eq!(passes(true, true, false), [(true, true)]);
+        assert_eq!(passes(true, false, true), [(false, true)]);
+    }
 }
