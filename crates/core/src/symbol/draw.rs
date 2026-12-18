@@ -283,7 +283,9 @@ fn draw_pass(
     if items.is_empty() {
         return;
     }
-    let pass = PassPaint::new(layer, prefix, ctx, &buckets[0]);
+    let lookup = |name: &str| ctx.images.contains_key(name);
+    let env = crate::expression::Environment::at_zoom(t.zoom).with_image_lookup(&lookup);
+    let mut pass = PassPaint::new(layer, is_text, prefix, ctx, &buckets[0], &env);
     let halo_const = pass.fixed[3].as_ref().map(num);
     let letter_spacing = if is_text && layer.layout("text-letter-spacing").is_feature_constant() {
         num(&lay_now("text-letter-spacing"))
@@ -322,6 +324,7 @@ fn draw_pass(
         } else {
             Filter::Nearest
         };
+        pass.set_tile(Ctx::canonical(&bucket.tile));
         let mode = Mode { halo: has_halo, plain: true, is_text, filter };
         for m in mode.passes(glyph_overlap || bucket.has_cursive_text) {
             for item in &items[i..j] {
@@ -329,7 +332,7 @@ fn draw_pass(
                 let sym = &symbols[item.symbol];
                 draw_symbol(
                     target,
-                    &pass,
+                    &mut pass,
                     ctx,
                     bucket,
                     sym,
@@ -370,22 +373,65 @@ fn rotate(v: P, a: f64) -> P {
 /// Color, halo color, opacity, halo width and halo blur for one icon or text pass.
 /// All buckets use the same display zoom. Keep feature-dependent values local
 /// to each symbol and apply formatted text overrides per section.
-struct PassPaint<'a> {
+struct PassPaint<'a, 'env> {
     props: [&'a PropValue; 5],
     fixed: [Option<Value>; 5],
+    scan: Option<crate::expression::plan::PropertyScan<'env>>,
 }
 
-impl<'a> PassPaint<'a> {
-    fn new(layer: &'a Layer, prefix: &str, ctx: &Ctx, bucket: &SymbolBucket) -> Self {
+impl<'a: 'env, 'env> PassPaint<'a, 'env> {
+    fn new(
+        layer: &'a Layer,
+        is_text: bool,
+        prefix: &str,
+        ctx: &Ctx,
+        bucket: &SymbolBucket,
+        env: &crate::expression::Environment<'env>,
+    ) -> Self {
+        use crate::expression::style::Paint as PaintKey;
         let props = ["color", "halo-color", "opacity", "halo-width", "halo-blur"]
             .map(|name| layer.paint(&format!("{prefix}-{name}")));
         let fixed = props.map(|p| p.is_feature_constant().then(|| ctx.eval(p, None, &bucket.tile, ctx.transform.zoom)));
-        Self { props, fixed }
+        let scan = if fixed.iter().all(Option::is_some) {
+            None
+        } else {
+            let (slot, keys) = if is_text {
+                (
+                    &layer.text_paint_plan,
+                    [
+                        PaintKey::TextColor,
+                        PaintKey::TextHaloColor,
+                        PaintKey::TextOpacity,
+                        PaintKey::TextHaloWidth,
+                        PaintKey::TextHaloBlur,
+                    ],
+                )
+            } else {
+                (
+                    &layer.icon_paint_plan,
+                    [
+                        PaintKey::IconColor,
+                        PaintKey::IconHaloColor,
+                        PaintKey::IconOpacity,
+                        PaintKey::IconHaloWidth,
+                        PaintKey::IconHaloBlur,
+                    ],
+                )
+            };
+            slot.get_or_init(|| layer.prepare_properties(keys).map(Box::new)).as_ref().map(|plan| plan.scan(env))
+        };
+        Self { props, fixed, scan }
+    }
+
+    fn set_tile(&mut self, tile: crate::expression::CanonicalTileId) {
+        if let Some(scan) = &mut self.scan {
+            scan.set_tile(tile);
+        }
     }
 }
 
 fn paint_for(
-    pass: &PassPaint,
+    pass: &mut PassPaint<'_, '_>,
     ctx: &Ctx,
     bucket: &SymbolBucket,
     sym: &PlacedSymbol,
@@ -393,16 +439,32 @@ fn paint_for(
     is_text: bool,
 ) -> Paint {
     let feature = &bucket.features[sym.feature];
+    let override_color = if is_text {
+        feature.text.as_ref().and_then(|t| t.sections.get(section)).and_then(|s| s.text_color)
+    } else {
+        None
+    };
+    if let Some(scan) = pass.scan.as_mut() {
+        let row = scan.evaluate(&feature.f.feature);
+        let fill = match override_color {
+            Some(c) => color(&Value::Color(c), 1.0),
+            None => color(&row[0], 1.0),
+        };
+        return Paint {
+            fill,
+            halo: color(&row[1], 1.0),
+            opacity: num(&row[2]) as f32,
+            halo_width: num(&row[3]) as f32,
+            halo_blur: num(&row[4]) as f32,
+        };
+    }
     let p = |i: usize| match &pass.fixed[i] {
         Some(v) => Cow::Borrowed(v),
         None => Cow::Owned(ctx.eval(pass.props[i], Some(&feature.f), &bucket.tile, ctx.transform.zoom)),
     };
     let mut fill = p(0);
-    if is_text {
-        let override_color = feature.text.as_ref().and_then(|t| t.sections.get(section)).and_then(|s| s.text_color);
-        if let Some(c) = override_color {
-            fill = Cow::Owned(Value::Color(c));
-        }
+    if let Some(c) = override_color {
+        fill = Cow::Owned(Value::Color(c));
     }
     Paint {
         fill: color(&fill, 1.0),
@@ -483,7 +545,7 @@ fn sample(tex: &Tex, tx: f32, ty: f32, filter: Filter) -> Rgba {
 #[allow(clippy::too_many_arguments)]
 fn draw_symbol(
     target: &mut Target,
-    pass: &PassPaint,
+    pass: &mut PassPaint<'_, '_>,
     ctx: &Ctx,
     bucket: &SymbolBucket,
     sym: &PlacedSymbol,
