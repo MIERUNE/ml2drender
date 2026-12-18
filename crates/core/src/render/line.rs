@@ -820,6 +820,9 @@ fn draw_feature(
     has_pattern: bool,
 ) {
     let LinePaint { opacity, width, gap, offset, blur, c } = paint;
+    if width == 0.0 {
+        return;
+    }
     let floor_zoom = ctx.transform.zoom.floor();
     let pattern = if has_pattern {
         let prop = layer.paint("line-pattern");
