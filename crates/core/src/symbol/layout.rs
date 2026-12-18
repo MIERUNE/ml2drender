@@ -188,6 +188,8 @@ pub struct SymbolFeature {
 }
 
 pub struct SymbolBucket {
+    /// Layer whose prepared labels this bucket consumed after glyph discovery.
+    pub(crate) glyph_layer: Option<usize>,
     pub tile: RenderTile,
     pub features: Vec<SymbolFeature>,
     pub instances: Vec<SymbolInstance>,
@@ -495,6 +497,7 @@ impl Builder<'_> {
             || self.lay("icon-ignore-placement", None, &tile).is_truthy();
         let by_y = res.z_order == "viewport-y" || (res.z_order == "auto" && !res.sort_by_key);
         let mut bucket = SymbolBucket {
+            glyph_layer: None,
             tile,
             features: Vec::new(),
             instances: Vec::new(),
