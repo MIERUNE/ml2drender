@@ -20,7 +20,7 @@ pub const IMAGE_PADDING: f64 = 1.0;
 pub enum WritingMode {
     Horizontal,
     Vertical,
-    /// Horizontal text without a vertical alternative.
+    /// Horizontal text or icon without a vertical line-label alternative.
     HorizontalOnly,
 }
 

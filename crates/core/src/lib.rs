@@ -106,6 +106,7 @@ impl View {
 #[derive(Clone)]
 struct TileJson {
     tiles: Vec<String>,
+    uses_ratio: bool,
     minzoom: u8,
     maxzoom: u8,
     tms: bool,
@@ -151,6 +152,8 @@ struct Source {
     data: Data,
     /// Decoded tiles; `None` when the host could not fetch (or decode) it.
     tiles: HashMap<TileId, Option<TileData>>,
+    /// Other density of a {ratio} source. Both variants age with the same tile ID.
+    other_density: HashMap<TileId, Option<TileData>>,
     /// GeoJSON tiles and overzoom slices shared by glyph discovery and all style layers.
     /// Include the data tile so fallback parents cannot share the wrong slice, and whether the
     /// slice keeps a whole tile of buffer for points (a tile view, see `View::tiled`).
@@ -271,9 +274,9 @@ pub struct Renderer {
     /// Prepared labels and code points by font stack. They depend on source data and camera, not
     /// on downloaded glyphs.
     glyph_plan: std::cell::RefCell<Option<symbol::layout::GlyphPlan>>,
-    /// Tile URLs returned by `needs()` and not yet provided, with the (source, tile) they fill.
+    /// Tile URLs returned by `needs()` and not yet provided, with their source, tile and density.
     /// `provide` matches against these, so a view change in between does not lose them.
-    requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId)>>>,
+    requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId, bool)>>>,
     /// Advances with every view change, or set by `set_ticket`; orders tiles for eviction.
     clock: u64,
     view: View,
@@ -292,11 +295,13 @@ pub struct Renderer {
 
 fn tilejson_from(json: &J, overrides: &J) -> TileJson {
     let get = |k: &str| overrides.get(k).filter(|v| !v.is_null()).or_else(|| json.get(k));
+    let tiles: Vec<String> = get("tiles")
+        .and_then(J::as_array)
+        .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
+        .unwrap_or_default();
     TileJson {
-        tiles: get("tiles")
-            .and_then(J::as_array)
-            .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
-            .unwrap_or_default(),
+        uses_ratio: tiles.iter().any(|url| url.contains("{ratio}")),
+        tiles,
         minzoom: get("minzoom").and_then(J::as_f64).unwrap_or(0.0) as u8,
         maxzoom: get("maxzoom").and_then(J::as_f64).unwrap_or(22.0) as u8,
         tms: get("scheme").and_then(J::as_str) == Some("tms"),
@@ -593,6 +598,7 @@ impl Renderer {
                         data: def.data,
                         requirements: def.requirements,
                         tiles: HashMap::default(),
+                        other_density: HashMap::default(),
                         vector_layers: Default::default(),
                         buckets: Default::default(),
                         last_used: Default::default(),
@@ -656,6 +662,16 @@ impl Renderer {
         if view.pixel_ratio != self.view.pixel_ratio && !self.style.json["sprite"].is_null() {
             self.sprites = sprite::Sprites::new(&self.style.json["sprite"], view.pixel_ratio);
         }
+        if (view.pixel_ratio > 1.0) != (self.view.pixel_ratio > 1.0) {
+            for src in self.sources.values_mut() {
+                if matches!(&src.data, Data::Tiled(tj) if tj.uses_ratio) {
+                    std::mem::swap(&mut src.tiles, &mut src.other_density);
+                    src.vector_layers.get_mut().clear();
+                    src.buckets.get_mut().clear();
+                    src.slice_last_used.get_mut().clear();
+                }
+            }
+        }
         self.view = view;
         self.clock += 1;
         self.set_max_zoom(self.max_zoom);
@@ -717,6 +733,7 @@ impl Renderer {
                 // Decoded with the style's layers only.
                 src.all_layers = true;
                 src.tiles.clear();
+                src.other_density.clear();
                 src.vector_layers.get_mut().clear();
                 *self.glyph_plan.get_mut() = None;
             }
@@ -937,6 +954,7 @@ impl Renderer {
             } else {
                 None
             };
+            src.other_density.clear();
             src.tiles.retain(|id, _| Some(*id) == parent);
             src.last_used.get_mut().retain(|id, _| Some(*id) == parent);
             slices.clear();
@@ -953,6 +971,7 @@ impl Renderer {
             let slices = src.slice_last_used.get_mut();
             if !evicted.is_empty() {
                 src.tiles.retain(|id, _| !evicted.contains(id));
+                src.other_density.retain(|id, _| !evicted.contains(id));
                 slices.retain(|(data, _), _| !evicted.contains(data));
             }
             // A child can own a full set of geometry buckets even when
@@ -1147,11 +1166,12 @@ impl Renderer {
                 }
                 Data::Tiled(tj) if !tj.tiles.is_empty() => {
                     for t in self.resolve(src).1 {
-                        let url = tile::tile_url(&tj.tiles, t, tj.tms);
+                        let hidpi = tj.uses_ratio && self.view.pixel_ratio > 1.0;
+                        let url = tile::tile_url(&tj.tiles, t, tj.tms, hidpi);
                         let mut requested = self.requested.borrow_mut();
                         let targets = requested.entry(url.clone()).or_default();
-                        if !targets.iter().any(|(s, u)| s == id && *u == t) {
-                            targets.push((id.to_string(), t));
+                        if !targets.iter().any(|(s, u, dense)| s == id && *u == t && *dense == hidpi) {
+                            targets.push((id.to_string(), t, hidpi));
                         }
                         out.insert(url);
                     }
@@ -1376,8 +1396,14 @@ impl Renderer {
                     };
                 }
                 Data::Tiled(tj) => {
-                    for &(_, t) in requested.iter().filter(|(s, _)| s == id) {
-                        if src.tiles.contains_key(&t) {
+                    for &(_, t, hidpi) in requested.iter().filter(|(s, _, _)| s == id) {
+                        // Concurrent renders can switch density while the host fetches this URL.
+                        let tiles = if hidpi != (self.view.pixel_ratio > 1.0) && tj.uses_ratio {
+                            &mut src.other_density
+                        } else {
+                            &mut src.tiles
+                        };
+                        if tiles.contains_key(&t) {
                             continue;
                         }
                         changed = true;
@@ -1410,7 +1436,7 @@ impl Renderer {
                                 )))
                             }
                         };
-                        src.tiles.insert(t, decoded);
+                        tiles.insert(t, decoded);
                         stamp(src.last_used.get_mut(), t, self.clock);
                     }
                 }
@@ -1874,8 +1900,12 @@ impl Renderer {
         w: usize,
         h: usize,
     ) {
-        let hillshade =
-            (layer.layer_type() == &LayerType::Hillshade).then(|| render::dem::HillshadeParams::new(layer, ctx));
+        let hillshade = if layer.layer_type() == &LayerType::Hillshade {
+            let Some(params) = render::dem::HillshadeParams::new(layer, ctx) else { return };
+            Some(params)
+        } else {
+            None
+        };
         let ramp = (layer.layer_type() == &LayerType::ColorRelief).then(|| render::dem::ColorRamp::new(layer, ctx));
         let resolved = self.resolve(src).0;
         let tiles: Vec<RenderTile> = resolved.iter().map(|r| r.0).collect();
@@ -2365,6 +2395,33 @@ mod tests {
     }
 
     #[test]
+    fn tile_ratio_routes_late_responses_to_the_requested_density() {
+        let style = r#"{"version":8,"sources":{"s":{"type":"raster","tiles":["/t{ratio}"],"tileSize":512}},"layers":[{"id":"r","type":"raster","source":"s"}]}"#;
+        let view = View::tile(0, 0, 0, 512);
+        let mut r = Renderer::new(style, view).unwrap();
+        assert_eq!(r.needs(), [Resource { url: "/t".into() }]);
+        r.set_view(View { pixel_ratio: 1.5, ..view });
+        assert_eq!(r.needs(), [Resource { url: "/t@2x".into() }]);
+        let red = encode_png(&[255, 0, 0, 255].repeat(16), 4, 4).unwrap();
+        r.provide("/t", Some(&red));
+        assert_eq!(r.needs(), [Resource { url: "/t@2x".into() }]);
+        r.provide("/t@2x", Some(&[]));
+        r.set_view(View { pixel_ratio: 2., ..view });
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap().iter().all(|&v| v == 0));
+        r.set_view(view);
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap().as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+        r.trim_tiles(false);
+        assert_eq!(r.needs(), [Resource { url: "/t".into() }]);
+        let mut fixed = Renderer::new(&style.replace("{ratio}", ""), view).unwrap();
+        fixed.needs();
+        fixed.provide("/t", Some(&[]));
+        fixed.set_view(View { pixel_ratio: 2., ..view });
+        assert!(fixed.needs().is_empty());
+    }
+
+    #[test]
     fn a_tilejson_url_is_fetched_beside_inline_tiles() {
         let style = r#"{"version":8,"sources":{"a":{"type":"raster","url":"tj.json","tiles":["inline/{z}/{x}/{y}"]}},"layers":[{"id":"a","type":"raster","source":"a"}]}"#;
         let mut r = Renderer::new(style, View::tile(2, 1, 1, 512)).unwrap();
@@ -2394,6 +2451,20 @@ mod tests {
         assert_eq!((from_tilejson.tile_size, from_tilejson.encoding.as_deref()), (512.0, Some("terrarium")));
         let overridden = tilejson_from(&tj, &serde_json::json!({"tileSize": 256, "encoding": "mapbox"}));
         assert_eq!((overridden.tile_size, overridden.encoding.as_deref()), (256.0, Some("mapbox")));
+    }
+
+    #[test]
+    fn zero_exaggeration_leaves_the_background_untouched() {
+        let png = encode_png(&[1, 2, 3, 255].repeat(64 * 64), 64, 64).unwrap();
+        for method in ["basic", "multidirectional", "standard", "combined", "igor"] {
+            let style = serde_json::json!({"version":8,"sources":{"d":{"type":"raster-dem","tileSize":64,"tiles":["/d"]}},
+                "layers":[{"id":"h","type":"hillshade","source":"d","paint":{"hillshade-method":method,"hillshade-exaggeration":0}}]});
+            let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 64)).unwrap();
+            for req in r.needs() {
+                r.provide(&req.url, Some(&png));
+            }
+            assert!(r.render().unwrap().iter().all(|&b| b == 0), "{method}");
+        }
     }
 
     #[test]
@@ -2841,6 +2912,18 @@ mod tests {
         r.set_keep_buckets(false);
         assert!(r.render().unwrap() == expected);
         assert_eq!(count(&r), 0);
+    }
+
+    #[test]
+    fn upright_line_icons_remain_visible_on_steep_lines() {
+        for coords in [[[0, -60], [1, 60]], [[1, 60], [0, -60]]] {
+            let style = serde_json::json!({"version":8,"sprite":"/sheet","sources":{"s":{"type":"geojson","data":{"type":"LineString","coordinates":coords}}},
+                "layers":[{"id":"i","type":"symbol","source":"s","layout":{"symbol-placement":"line-center","icon-image":"dot","icon-rotation-alignment":"map","icon-keep-upright":true,"icon-allow-overlap":true}}]});
+            let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+            r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+            r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+            assert!(r.render().unwrap().iter().any(|&b| b != 0), "{coords:?}");
+        }
     }
 
     #[test]
