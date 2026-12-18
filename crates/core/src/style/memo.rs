@@ -7,10 +7,10 @@ use crate::hash::HashMap;
 use crate::mvt::Feature;
 use std::sync::Arc;
 
-// Reserve the last word for geometry. Keep the common key at 32 bytes
-// and match FilterPlan's property budget for wider groups.
+// Reserve the last word for geometry. Keep common keys at 32 bytes and
+// allow up to 16 properties across all filter batches on a source layer.
 const SMALL_WORDS: usize = 8;
-const MAX_KEYS: usize = 12;
+const MAX_KEYS: usize = 16;
 const MISSING: u32 = u32::MAX;
 const SAMPLE: usize = 64;
 
