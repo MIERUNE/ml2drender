@@ -17,7 +17,6 @@
     "test:node": "pnpm --filter @ml2drender/node test",
     "test:python": "uv run --project crates/python --reinstall-package ml2drender python -m unittest discover crates/python/tests",
     "test:render": "cargo run --release -p ml2drender-cli -- render-tests",
-    "test:expression": "cargo run --release -p ml2drender-cli -- expression-tests",
     "test:libm4": "node scripts/check-libm4.ts",
     "bench": "node scripts/bench.ts",
     "demo": "pnpm build:wasm && pnpm --filter demo-browser dev",

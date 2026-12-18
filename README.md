@@ -230,10 +230,12 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| Render tests (1008 applicable) | 1000 pass / 8 fail (99.2%) |
-| Expression tests (Style Spec, 583) | 581 pass / 2 fail (99.7%) |
+| GL JS render tests (1096 applicable) | 1087 pass / 9 fail (99.2%) |
+| Projected view snapshots | 11 pass / 0 fail (100%) |
 
-The 727 tests out of scope cover 3D, pitch, non-Mercator GL projections and runtime style changes. Main known gaps:
+[ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
+
+The 744 tests out of scope cover 3D, pitch, non-Mercator GL projections and runtime style changes. Main known gaps:
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
@@ -270,7 +272,6 @@ pnpm typecheck         # TypeScript type checks, including the API type tests
 pnpm lint              # rustfmt, clippy and Ruff
 pnpm fixtures          # fetches the upstream test data (first time only, about 144 MB)
 pnpm test:render       # render tests → target/test-report/render/
-pnpm test:expression   # expression tests → target/test-report/expression/
 pnpm build:native      # Node-API addon → packages/ml2drender-node/native/
 pnpm test:node         # Node-API addon tests
 pnpm test:python       # Python binding tests (uses uv)

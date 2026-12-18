@@ -526,6 +526,28 @@ impl CompiledStyle {
     }
 }
 
+type TileLayers = (RenderTile, Option<Rc<Vec<mvt::Layer>>>, Rc<render::TileBuckets>);
+
+// Source coverage and fallback parents stay fixed during one render or glyph query.
+// Keep the bucket handles shared so layers still see insertions and evictions in draw order.
+#[derive(Default)]
+struct FrameTiles<'a>(HashMap<&'a str, ResolvedTiles>);
+
+struct ResolvedTiles {
+    layers: Vec<TileLayers>,
+    tiles: Vec<RenderTile>,
+}
+
+impl<'a> FrameTiles<'a> {
+    fn get(&mut self, renderer: &Renderer, name: &'a str, src: &Source) -> &ResolvedTiles {
+        self.0.entry(name).or_insert_with(|| {
+            let layers = renderer.tile_layers(src);
+            let tiles = layers.iter().map(|r| r.0).collect();
+            ResolvedTiles { layers, tiles }
+        })
+    }
+}
+
 impl Renderer {
     /// The style's own `center`/`zoom`/`bearing` are ignored; `view` decides the camera.
     pub fn new(style_json: &str, view: View) -> Result<Self, Error> {
@@ -1143,16 +1165,17 @@ impl Renderer {
         }
         let ctx = self.ctx();
         let mut plan = symbol::layout::GlyphPlan::default();
+        let mut frame = FrameTiles::default();
         let no_mask = render::raster::Mask::empty();
-        for (index, layer) in self.style.layers.iter().enumerate() {
-            if layer.layer_type() != &LayerType::Symbol
-                || layer.is_hidden(&expression::EvalContext::at_zoom(self.transform.zoom))
-            {
+        for &(index, _) in &self.style.symbols {
+            let layer = &self.style.layers[index];
+            if layer.is_hidden(&expression::EvalContext::at_zoom(self.transform.zoom)) {
                 continue;
             }
-            let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
+            let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
             let raw = self.style.layer_json(layer);
-            for (rt, tl, _) in self.tile_layers(src) {
+            for (rt, tl, _) in &frame.get(self, name, src).layers {
+                let rt = *rt;
                 let Some(l) = self.source_layer(src, layer, tl.as_deref()) else { continue };
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
                 if let Some(labels) = symbol::layout::glyph_dependencies(layer, &ctx, &tf, raw, &mut plan.dependencies)
@@ -1176,6 +1199,7 @@ impl Renderer {
     /// a margin), and build no bucket for it.
     fn with_tiles<R>(
         &self,
+        resolved: &ResolvedTiles,
         ctx: &render::Ctx,
         src: &Source,
         layer: &style::Layer,
@@ -1183,12 +1207,11 @@ impl Renderer {
         f: impl FnOnce(&[render::TileFeatures]) -> R,
     ) -> R {
         let empty = mvt::Layer { name: String::new(), extent: 4096, features: vec![] };
-        let layers_by_tile = self.tile_layers(src);
-        let render_tiles: Vec<RenderTile> = layers_by_tile.iter().map(|r| r.0).collect();
-        let masks = ctx.masks(&render_tiles, w, h);
+        let ResolvedTiles { layers: layers_by_tile, tiles: render_tiles } = resolved;
+        let masks = ctx.masks(render_tiles, w, h);
         // Without a margin every pixel is inside: no tile to skip.
         let skip_outside = matches!(layer.layer_type(), LayerType::Fill | LayerType::Line) && inside != [0, 0, w, h];
-        let tiles_inside = skip_outside.then(|| ctx.tiles_inside(&render_tiles, w, h, inside));
+        let tiles_inside = skip_outside.then(|| ctx.tiles_inside(render_tiles, w, h, inside));
         let tiles: Vec<render::TileFeatures> = layers_by_tile
             .iter()
             .zip(masks.iter())
@@ -1212,19 +1235,10 @@ impl Renderer {
 
     /// `*-layer-blend` (`normal` if the layer type has none).
     fn layer_blend(&self, layer: &style::Layer) -> render::raster::LayerBlend {
-        layer
-            .layer_type()
-            .layer_blend_key()
-            .map(|key| layer.paint(key))
-            .and_then(|p| {
-                render::raster::LayerBlend::parse(
-                    p.evaluate(&expression::EvalContext::at_zoom(self.transform.zoom)).as_str()?,
-                )
-            })
-            .unwrap_or(render::raster::LayerBlend::Normal)
+        layer.blend.unwrap_or_else(|| style::blend_at(layer, self.transform.zoom))
     }
 
-    fn tile_layers(&self, src: &Source) -> Vec<(RenderTile, Option<Rc<Vec<mvt::Layer>>>, Rc<render::TileBuckets>)> {
+    fn tile_layers(&self, src: &Source) -> Vec<TileLayers> {
         // A tile view slices overzoomed tiles with a whole tile of buffer for points.
         let points = self.tiled();
         self.resolve(src)
@@ -1417,14 +1431,15 @@ impl Renderer {
         let out_transform = warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
         let out_ctx = out_transform.as_ref().map(|ot| render::Ctx::new(ot, &self.sprites.images));
         let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
-        let (symbol_layers, leader_of, placements) = self.place_symbols(out_ctx);
+        let mut frame = FrameTiles::default();
+        let (symbol_layers, leader_of, placements) = self.place_symbols(out_ctx, &mut frame);
         // Heatmaps drawn so far: MapLibre draws them without depth test, so they stay on top of
         // the opaque-pass pixels (opaque backgrounds and fill interiors) of layers above them.
         let mut heatmaps: Vec<Vec<render::raster::Rgba>> = Vec::new();
         // Opaque pass, top-down (see `render::Pass`). Not for a projected view: the warp blends
         // neighboring pixels, so occluded ones must still be drawn.
         let opaque_drawn = match warp {
-            None => self.opaque_pass(&mut target, &ctx, &visible),
+            None => self.opaque_pass(&mut target, &ctx, &visible, &mut frame),
             Some(_) => vec![false; self.style.layers.len()],
         };
         // In a projected view, layers drawn from vertices go straight into `out` (through `out_ctx`).
@@ -1504,7 +1519,7 @@ impl Renderer {
             ) {
                 continue;
             }
-            let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
+            let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
             // `*-layer-opacity` and `*-layer-blend`: the layer is drawn offscreen, then composited.
             let layer_opacity = self.layer_opacity(layer).unwrap_or(1.0);
             let blend = self.layer_blend(layer);
@@ -1522,7 +1537,8 @@ impl Renderer {
                 continue;
             }
             let dest = offscreen.as_mut().unwrap_or(&mut *main);
-            self.with_tiles(lctx, src, layer, (lw, lh, clip), |tiles| match layer.layer_type() {
+            let resolved = frame.get(self, name, src);
+            self.with_tiles(resolved, lctx, src, layer, (lw, lh, clip), |tiles| match layer.layer_type() {
                 LayerType::Fill => {
                     render::draw_fill(
                         dest,
@@ -1594,6 +1610,7 @@ impl Renderer {
     fn place_symbols<'a>(
         &'a self,
         ctx: &render::Ctx,
+        frame: &mut FrameTiles<'a>,
     ) -> (
         Vec<(&'a style::Layer, &'a serde_json::Value, Vec<Rc<symbol::layout::SymbolBucket>>)>,
         HashMap<&'a str, usize>,
@@ -1608,25 +1625,28 @@ impl Renderer {
         // placed once, for the first layer, and drawn by each with its own paint.
         let mut symbol_layers: Vec<(&style::Layer, &serde_json::Value, Vec<Rc<symbol::layout::SymbolBucket>>)> =
             Vec::new();
+        let mut leaders = vec![None; self.style.symbols.len()];
         let mut leader_of: HashMap<&str, usize> = HashMap::default();
         let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| std::mem::take(&mut plan.labels));
-        for (index, layer) in self.style.layers.iter().enumerate() {
-            if layer.layer_type() != &LayerType::Symbol || layer.is_hidden(&expression::EvalContext::at_zoom(t.zoom)) {
+        for &(index, group) in &self.style.symbols {
+            let layer = &self.style.layers[index];
+            if layer.is_hidden(&expression::EvalContext::at_zoom(t.zoom)) {
                 continue;
             }
-            let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
+            let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
             let raw = self.style.layer_json(layer);
-            const REF: [&str; 7] = ["type", "source", "source-layer", "minzoom", "maxzoom", "filter", "layout"];
-            if let Some(i) = symbol_layers.iter().position(|(_, r, _)| REF.iter().all(|k| r.get(*k) == raw.get(*k))) {
+            if let Some(i) = leaders[group] {
                 leader_of.insert(layer.id(), i);
                 continue;
             }
+            leaders[group] = Some(symbol_layers.len());
             let tiled = self.tiled();
             let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, raw, tiled };
             let mut buckets = Vec::new();
-            for (rt, tl, tile_buckets) in self.tile_layers(src) {
+            for (rt, tl, tile_buckets) in &frame.get(self, name, src).layers {
+                let rt = *rt;
                 let l = self.source_layer(src, layer, tl.as_deref()).unwrap_or(&empty);
-                let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: Some(&tile_buckets) };
+                let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: Some(tile_buckets) };
                 // The layout is camera-independent except for the world copy (in its tile) and the
                 // pixel ratio (icon scaling and the sprite); placement is redone each render.
                 let key = render::BucketKey::Symbol {
@@ -1663,7 +1683,13 @@ impl Renderer {
 
     /// The opaque pass of a Mercator render, top-down (see `render::Pass`): records the pixels
     /// hidden under opaque backgrounds and fill interiors. Returns which layers drew in it.
-    fn opaque_pass(&self, target: &mut render::raster::Target, ctx: &render::Ctx, visible: &[bool]) -> Vec<bool> {
+    fn opaque_pass<'a>(
+        &'a self,
+        target: &mut render::raster::Target,
+        ctx: &render::Ctx,
+        visible: &[bool],
+        frame: &mut FrameTiles<'a>,
+    ) -> Vec<bool> {
         let mut opaque_drawn = vec![false; self.style.layers.len()];
         // Heatmaps stay on top of the opaque pixels of the layers above them, which the occlusion
         // buffer can't express, so they draw all layers in style order. Only a background or fill
@@ -1693,8 +1719,11 @@ impl Renderer {
                         if self.layer_opacity(layer).is_none_or(|o| o >= 1.0)
                             && self.layer_blend(layer) == render::raster::LayerBlend::Normal =>
                     {
-                        let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
-                        self.with_tiles(ctx, src, layer, (target.w, target.h, target.clip), |tiles| {
+                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
+                            continue;
+                        };
+                        let resolved = frame.get(self, name, src);
+                        self.with_tiles(resolved, ctx, src, layer, (target.w, target.h, target.clip), |tiles| {
                             render::draw_fill(target, layer, ctx, tiles, raw, render::Pass::Opaque)
                         })
                     }

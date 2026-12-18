@@ -16,7 +16,7 @@ jobs:
   build:
     uses: ./.github/workflows/build.yml
 
-  # The render / expression test summaries as a PR comment (updated in place on every push).
+  # The render test summary as a PR comment (updated in place on every push).
   test-report:
     needs: build
     # Fork PRs get a read-only token: they only get the job summary.
@@ -36,6 +36,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cat summary/*/summary.md > report.md 2>/dev/null || echo "The tests did not run. See the build / rust job." > report.md
+          cat summary/summary.md > report.md 2>/dev/null || echo "The tests did not run. See the build / rust job." > report.md
           echo "[Workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})" >> report.md
           sh scripts/pr-comment.sh ${{ github.event.pull_request.number }} test-report report.md
