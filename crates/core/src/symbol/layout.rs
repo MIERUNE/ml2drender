@@ -448,9 +448,83 @@ pub fn glyph_dependencies(
     Some(labels)
 }
 
-struct Sizes<'a> {
+// A tile's layout environment is fixed while its symbol bucket is built.
+// Resolve feature-independent inputs once, at the zoom used by each consumer.
+enum LayoutInput<'a> {
+    Shared(Value),
+    Dynamic(&'a PropValue, f64),
+}
+
+impl LayoutInput<'_> {
+    fn get(&self, ctx: &Ctx, tile: &RenderTile, f: &BucketFeature) -> Cow<'_, Value> {
+        match self {
+            Self::Shared(value) => Cow::Borrowed(value),
+            Self::Dynamic(prop, zoom) => Cow::Owned(ctx.eval(prop, Some(f), tile, *zoom)),
+        }
+    }
+}
+
+struct LayoutInputs<'a> {
     text: &'a PropValue,
     icon: &'a PropValue,
+    text_size: LayoutInput<'a>,
+    text_line_height: LayoutInput<'a>,
+    text_letter_spacing: LayoutInput<'a>,
+    text_anchor: LayoutInput<'a>,
+    text_radial_offset: LayoutInput<'a>,
+    text_offset: LayoutInput<'a>,
+    text_justify: LayoutInput<'a>,
+    text_max_width: LayoutInput<'a>,
+    icon_offset: LayoutInput<'a>,
+    symbol_spacing: LayoutInput<'a>,
+    text_padding: LayoutInput<'a>,
+    icon_padding: LayoutInput<'a>,
+    text_max_angle: LayoutInput<'a>,
+    icon_text_fit: LayoutInput<'a>,
+    text_rotate: LayoutInput<'a>,
+    icon_rotate: LayoutInput<'a>,
+    keep_upright: bool,
+    next_text: LayoutInput<'a>,
+    next_icon: LayoutInput<'a>,
+    max_text: LayoutInput<'a>,
+}
+
+impl<'a> LayoutInputs<'a> {
+    fn new(layer: &'a Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
+        let zoom = tile.overscaled_z as f64;
+        let bind = |name: &str, z| {
+            let prop = layer.layout(name);
+            if prop.is_feature_constant() {
+                LayoutInput::Shared(ctx.eval(prop, None, tile, z))
+            } else {
+                LayoutInput::Dynamic(prop, z)
+            }
+        };
+        Self {
+            text: layer.layout("text-size"),
+            icon: layer.layout("icon-size"),
+            text_size: bind("text-size", zoom),
+            text_line_height: bind("text-line-height", zoom),
+            text_letter_spacing: bind("text-letter-spacing", zoom),
+            text_anchor: bind("text-anchor", zoom),
+            text_radial_offset: bind("text-radial-offset", zoom),
+            text_offset: bind("text-offset", zoom),
+            text_justify: bind("text-justify", zoom),
+            text_max_width: bind("text-max-width", zoom),
+            icon_offset: bind("icon-offset", zoom),
+            symbol_spacing: bind("symbol-spacing", zoom),
+            text_padding: bind("text-padding", zoom),
+            icon_padding: bind("icon-padding", zoom),
+            text_max_angle: bind("text-max-angle", zoom),
+            icon_text_fit: bind("icon-text-fit", zoom),
+            text_rotate: bind("text-rotate", zoom),
+            icon_rotate: bind("icon-rotate", zoom),
+            keep_upright: ctx.layout(layer, "text-keep-upright", None, tile).is_truthy(),
+            next_text: bind("text-size", zoom + 1.0),
+            next_icon: bind("icon-size", zoom + 1.0),
+            max_text: bind("text-size", 18.0),
+        }
+    }
 }
 
 pub struct Builder<'a> {
@@ -465,10 +539,6 @@ pub struct Builder<'a> {
 impl Builder<'_> {
     fn lay(&self, name: &str, f: Option<&BucketFeature>, tile: &RenderTile) -> Value {
         self.ctx.layout(self.layer, name, f, tile)
-    }
-
-    fn lay_at(&self, name: &str, zoom: f64, f: &BucketFeature, tile: &RenderTile) -> f64 {
-        num(&self.ctx.eval(self.layer.layout(name), Some(f), tile, zoom))
     }
 
     pub fn build(&self, tf: &TileFeatures, prepared: Option<Vec<SymbolFeature>>) -> SymbolBucket {
@@ -521,12 +591,24 @@ impl Builder<'_> {
             bucket.writing_modes = modes;
         }
         self.populate(&mut bucket, tf, &res, prepared);
-        let sizes = Sizes { text: layer.layout("text-size"), icon: layer.layout("icon-size") };
+        if bucket.features.is_empty() {
+            return bucket;
+        }
+        let inputs = LayoutInputs::new(layer, self.ctx, &tile);
         let mut compare_text: HashMap<String, Vec<P>> = HashMap::default();
         let mut sdf_icons: Option<bool> = None;
         let features = std::mem::take(&mut bucket.features);
         for (fi, feature) in features.iter().enumerate() {
-            self.layout_feature(&mut bucket, feature, fi, &res, &sizes, &mut compare_text, &mut sdf_icons, overscaling);
+            self.layout_feature(
+                &mut bucket,
+                feature,
+                fi,
+                &res,
+                &inputs,
+                &mut compare_text,
+                &mut sdf_icons,
+                overscaling,
+            );
         }
         bucket.features = features;
         bucket.sdf_icons = sdf_icons.unwrap_or(false);
@@ -597,57 +679,55 @@ impl Builder<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layout_feature(
+    fn layout_feature<'a>(
         &self,
         bucket: &mut SymbolBucket,
         feature: &SymbolFeature,
         fi: usize,
         res: &Resolved,
-        sizes: &Sizes,
+        inputs: &'a LayoutInputs,
         compare_text: &mut HashMap<String, Vec<P>>,
         sdf_icons: &mut Option<bool>,
         overscaling: f64,
     ) {
         let tile = bucket.tile;
-        let zoom = tile.overscaled_z as f64;
         let f = &feature.f;
-        let lay = |n: &str| self.lay(n, Some(f), &tile);
-        let layout_text_size_this_zoom = num(&lay("text-size"));
-        let layout_text_size = self.lay_at("text-size", zoom + 1.0, f, &tile);
-        let layout_icon_size = self.lay_at("icon-size", zoom + 1.0, f, &tile);
-        let line_height = num(&lay("text-line-height")) * ONE_EM;
+        let get = |input: &'a LayoutInput| input.get(self.ctx, &tile, f);
+        let layout_text_size_this_zoom = num(&get(&inputs.text_size));
+        let layout_text_size = num(&get(&inputs.next_text));
+        let layout_icon_size = num(&get(&inputs.next_icon));
+        let line_height = num(&get(&inputs.text_line_height)) * ONE_EM;
         let along_line = res.text_along_line();
         let fontstack = &feature.font_stack;
 
         // (justification, shaping) in insertion order.
         let mut horizontal: Vec<(&'static str, Shaping)> = Vec::new();
         let mut vertical: Option<Shaping> = None;
-        let keep_upright = self.lay("text-keep-upright", None, &tile).is_truthy();
+        let keep_upright = inputs.keep_upright;
         let mut text_offset = [0.0, 0.0];
         let variable = self.variable_anchor_offset(f, &tile);
         if let Some(text) = &feature.text {
-            let spacing = num(&lay("text-letter-spacing")) * ONE_EM;
+            let spacing = num(&get(&inputs.text_letter_spacing)) * ONE_EM;
             let spacing = if spacing == 0.0 || text.sections.iter().all(|s| unicode::allows_letter_spacing(&s.text)) {
                 spacing
             } else {
                 0.0
             };
-            let text_anchor = lay("text-anchor").as_str().unwrap_or("center").to_string();
+            let anchor = get(&inputs.text_anchor);
+            let text_anchor = anchor.as_str().unwrap_or("center");
             if variable.is_none() {
-                let radial = num(&lay("text-radial-offset"));
+                let radial = num(&get(&inputs.text_radial_offset));
                 text_offset = if radial != 0.0 {
-                    evaluate_variable_offset(&text_anchor, [radial * ONE_EM, f64::INFINITY])
+                    evaluate_variable_offset(text_anchor, [radial * ONE_EM, f64::INFINITY])
                 } else {
-                    let o = num2(&lay("text-offset"));
+                    let o = num2(&get(&inputs.text_offset));
                     [o[0] * ONE_EM, o[1] * ONE_EM]
                 };
             }
-            let mut justify = if along_line {
-                "center".to_string()
-            } else {
-                lay("text-justify").as_str().unwrap_or("center").to_string()
-            };
-            let max_width = if res.placement == "point" { num(&lay("text-max-width")) * ONE_EM } else { f64::INFINITY };
+            let justification = get(&inputs.text_justify);
+            let mut justify = if along_line { "center" } else { justification.as_str().unwrap_or("center") };
+            let max_width =
+                if res.placement == "point" { num(&get(&inputs.text_max_width)) * ONE_EM } else { f64::INFINITY };
             let shape_mode = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
                 shaping::shape_text(
                     text,
@@ -667,11 +747,12 @@ impl Builder<'_> {
                 )
             };
             let shape = |anchor: &str, justify: &str| shape_mode(anchor, justify, WritingMode::Horizontal, false);
-            let can_vertical = text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
+            let can_vertical = (bucket.allow_vertical_placement || (along_line && keep_upright))
+                && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
             // Vertical point labels (`text-writing-mode`) use left justification.
             let point_vertical = || {
                 (bucket.allow_vertical_placement && can_vertical)
-                    .then(|| shape_mode(&text_anchor, "left", WritingMode::Vertical, true))
+                    .then(|| shape_mode(text_anchor, "left", WritingMode::Vertical, true))
                     .flatten()
             };
             let static_j = |j: &str| -> &'static str {
@@ -691,7 +772,7 @@ impl Builder<'_> {
                         }
                     }
                 } else {
-                    justifications.push(static_j(&justify));
+                    justifications.push(static_j(justify));
                 }
                 let mut single_line = false;
                 for j in justifications {
@@ -706,15 +787,15 @@ impl Builder<'_> {
                 vertical = point_vertical();
             } else {
                 if justify == "auto" {
-                    justify = shaping::anchor_justification(&text_anchor).to_string();
+                    justify = shaping::anchor_justification(text_anchor);
                 }
-                if let Some(s) = shape(&text_anchor, &justify) {
-                    horizontal.push((static_j(&justify), s));
+                if let Some(s) = shape(text_anchor, justify) {
+                    horizontal.push((static_j(justify), s));
                 }
                 vertical = point_vertical();
                 // Verticalized line label.
                 if can_vertical && along_line && keep_upright {
-                    vertical = shape_mode(&text_anchor, &justify, WritingMode::Vertical, false);
+                    vertical = shape_mode(text_anchor, justify, WritingMode::Vertical, false);
                 }
             }
         }
@@ -722,9 +803,12 @@ impl Builder<'_> {
         let mut shaped_icon = None;
         let mut is_sdf_icon = false;
         if let Some(img) = feature.icon.as_ref().and_then(|n| self.ctx.images.get(n)) {
-            let offset = num2(&lay("icon-offset"));
-            shaped_icon =
-                Some(shaping::shape_icon(img.clone(), offset, lay("icon-anchor").as_str().unwrap_or("center")));
+            let offset = num2(&get(&inputs.icon_offset));
+            shaped_icon = Some(shaping::shape_icon(
+                img.clone(),
+                offset,
+                self.lay("icon-anchor", Some(f), &tile).as_str().unwrap_or("center"),
+            ));
             is_sdf_icon = img.sdf;
             if sdf_icons.is_none() {
                 *sdf_icons = Some(is_sdf_icon);
@@ -744,37 +828,38 @@ impl Builder<'_> {
         }
 
         // addFeature
-        let text_max_size = self.lay_at("text-size", 18.0, f, &tile);
-        let icon_offset = num2(&lay("icon-offset"));
+        let text_max_size = num(&get(&inputs.max_text));
+        let icon_offset = num2(&get(&inputs.icon_offset));
         let font_scale = layout_text_size / 24.0;
         let tpr = bucket.tile_pixel_ratio;
         let text_box_scale = tpr * font_scale;
         let text_max_box_scale = tpr * text_max_size / 24.0;
         let icon_box_scale = tpr * layout_icon_size;
-        let symbol_min_distance = tpr * num(&lay("symbol-spacing"));
-        let text_padding = num(&lay("text-padding")) * tpr;
-        let icon_padding = match lay("icon-padding") {
+        let symbol_min_distance = tpr * num(&get(&inputs.symbol_spacing));
+        let text_padding = num(&get(&inputs.text_padding)) * tpr;
+        let icon_padding = match get(&inputs.icon_padding).as_ref() {
             Value::Padding(p) => p.map(|v| v * tpr),
-            v => [num(&v) * tpr; 4],
+            v => [num(v) * tpr; 4],
         };
-        let text_max_angle = num(&lay("text-max-angle")) / 180.0 * std::f64::consts::PI;
+        let text_max_angle = num(&get(&inputs.text_max_angle)) / 180.0 * std::f64::consts::PI;
         let text_repeat_distance = symbol_min_distance / 2.0;
-        let fit = lay("icon-text-fit").as_str().unwrap_or("none").to_string();
+        let fit = get(&inputs.icon_text_fit);
+        let fit = fit.as_str().unwrap_or("none");
         let mut vertical_icon = None;
         if let (Some(icon), true) = (&shaped_icon, fit != "none") {
-            let padding = match lay("icon-text-fit-padding") {
+            let padding = match self.lay("icon-text-fit-padding", Some(f), &tile) {
                 Value::Array(a) if a.len() == 4 => std::array::from_fn(|i| num(&a[i])),
                 _ => [0.0; 4],
             };
             if let (true, Some(v)) = (bucket.allow_vertical_placement, &vertical) {
                 vertical_icon =
-                    Some(shaping::fit_icon_to_text(icon, v, &fit, padding, icon_offset, font_scale, layout_icon_size));
+                    Some(shaping::fit_icon_to_text(icon, v, fit, padding, icon_offset, font_scale, layout_icon_size));
             }
             if let Some((_, text)) = horizontal.first() {
                 shaped_icon = Some(shaping::fit_icon_to_text(
                     icon,
                     text,
-                    &fit,
+                    fit,
                     padding,
                     icon_offset,
                     font_scale,
@@ -804,7 +889,7 @@ impl Builder<'_> {
             icon_offset,
             layout_text_size,
             layout_icon_size,
-            sizes,
+            inputs,
             has_icon_text_fit: fit != "none",
             variable: &variable,
         };
@@ -938,10 +1023,10 @@ impl Builder<'_> {
         let tile = bucket.tile;
         let zoom = tile.overscaled_z as f64;
         let f = &feature.f;
-        let text_rotate = num(&self.lay("text-rotate", Some(f), &tile));
-        let icon_rotate = num(&self.lay("icon-rotate", Some(f), &tile));
-        let text_size = self.packed_size(&bucket.text_size, c.sizes.text, f, &tile, zoom);
-        let icon_size = self.packed_size(&bucket.icon_size, c.sizes.icon, f, &tile, zoom);
+        let text_rotate = num(&c.inputs.text_rotate.get(self.ctx, &tile, f));
+        let icon_rotate = num(&c.inputs.icon_rotate.get(self.ctx, &tile, f));
+        let text_size = self.packed_size(&bucket.text_size, c.inputs.text, f, &tile, zoom);
+        let icon_size = self.packed_size(&bucket.icon_size, c.inputs.icon, f, &tile, zoom);
         let (line_start, line_length) = add_line_vertices(bucket, &anchor, line);
         let allow_vertical = bucket.allow_vertical_placement;
         let mut circle_diameter: Option<f64> = None;
@@ -1122,7 +1207,7 @@ struct AddSymbol<'a> {
     icon_offset: P,
     layout_text_size: f64,
     layout_icon_size: f64,
-    sizes: &'a Sizes<'a>,
+    inputs: &'a LayoutInputs<'a>,
     has_icon_text_fit: bool,
     variable: &'a Option<Vec<(String, P)>>,
 }
@@ -1452,4 +1537,42 @@ fn icon_quads(
         }
     }
     quads
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expression::{Feature, Properties};
+    use crate::tile::{TileId, Transform};
+
+    #[test]
+    fn layout_binds_camera_sizes_at_each_zoom_but_keeps_feature_rotation() {
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version":8, "sources":{"s":{"type":"vector"}},
+            "layers":[{"id":"l","type":"symbol","source":"s","source-layer":"poi","layout":{
+                "text-size":["step",["zoom"],10,15,16,18,24],
+                "text-rotate":["number",["id"]]
+            }}]
+        }));
+        let tile = RenderTile { overscaled_z: 14, wrap: 0, canonical: TileId { z: 12, x: 0, y: 0 } };
+        let transform = Transform::new([0., 0.], 14.5, 0., 512., 512., 1.);
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let inputs = LayoutInputs::new(&style.layers[0], &ctx, &tile);
+        let mut f = BucketFeature {
+            feature: Feature::new(Properties::Object(Default::default())),
+            ty: GeomType::Point,
+            geometry: Vec::new(),
+            sort_key: 0.,
+            index: 0,
+        };
+        for (input, expected) in [(&inputs.text_size, 10.), (&inputs.next_text, 16.), (&inputs.max_text, 24.)] {
+            assert!(matches!(input, LayoutInput::Shared(_)));
+            assert_eq!(num(&input.get(&ctx, &tile, &f)), expected);
+        }
+        for angle in [10., 25.] {
+            f.feature.id = Some(Value::Number(angle));
+            assert_eq!(num(&inputs.text_rotate.get(&ctx, &tile, &f)), angle);
+        }
+    }
 }
