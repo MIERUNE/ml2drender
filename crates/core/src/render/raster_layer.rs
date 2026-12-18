@@ -67,6 +67,10 @@ impl RasterParams {
             c = c.map(|v| v / a);
         }
         let alpha = a * self.opacity;
+        if neutral {
+            let [r, g, b] = c.map(|v| ((v - 0.5) + 0.5) * alpha);
+            return [r, g, b, alpha];
+        }
         let w = self.spin;
         let mut rgb = [
             c[0] * w[0] + c[1] * w[1] + c[2] * w[2],
@@ -209,6 +213,10 @@ mod simd {
             let lit = f32x4_gt(a, self.zero);
             let c: [v128; 3] = std::array::from_fn(|i| v128_bitselect(f32x4_div(texel[i], a), texel[i], lit));
             let alpha = f32x4_mul(a, self.opacity);
+            if self.neutral {
+                let [r, g, b] = c.map(|v| f32x4_mul(f32x4_add(f32x4_sub(v, self.half), self.half), alpha));
+                return x4::Shaded { draw: u32x4_splat(u32::MAX), c: [r, g, b, alpha], uniform: None };
+            }
             let w = self.spin;
             let dot = |x: v128, y: v128, z: v128| {
                 f32x4_add(f32x4_add(f32x4_mul(c[0], x), f32x4_mul(c[1], y)), f32x4_mul(c[2], z))
@@ -259,7 +267,7 @@ mod tests {
         assert!(p.neutral_color());
         for opacity in [0.0, 0.37, 1.0] {
             p.opacity = opacity;
-            for a in [0.0, 0.5, 1.0] {
+            for a in [0.0, 1.0 / 255.0, 0.37, 0.5, 254.0 / 255.0, 1.0] {
                 for i in 0..=1024 {
                     let v = i as f32 / 1024.0;
                     let texel = [a * v, a * v * 0.01, a * (1.0 - v), a];
