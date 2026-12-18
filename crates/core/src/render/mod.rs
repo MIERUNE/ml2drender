@@ -750,7 +750,7 @@ pub enum Pass {
 }
 
 /// Returns whether anything was drawn in `Pass::Opaque`.
-pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, raw: &serde_json::Value, pass: Pass) -> bool {
+pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass) -> bool {
     let tile = dummy_tile();
     let opacity = num(&ctx.paint(layer, "background-opacity", None, &tile));
     if opacity == 0.0 {
@@ -759,7 +759,7 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, raw: &serd
     let t = ctx.transform;
     // A set pattern is cross-faded (evaluated at the integer zoom); with no resolvable image
     // MapLibre skips the layer.
-    let image = if !raw["paint"]["background-pattern"].is_null() {
+    let image = if layer.paint_properties().is_set("background-pattern") {
         let v = ctx.eval(layer.paint("background-pattern"), None, &tile, t.zoom.floor());
         match pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) {
             Some(img) => Some(img),
@@ -892,16 +892,9 @@ impl FillPaint<'_> {
 }
 
 /// Returns whether anything was drawn in `Pass::Opaque`.
-pub fn draw_fill(
-    target: &mut Target,
-    layer: &Layer,
-    ctx: &Ctx,
-    tiles: &[TileFeatures],
-    raw: &serde_json::Value,
-    pass: Pass,
-) -> bool {
-    let has_outline_color = !raw["paint"]["fill-outline-color"].is_null();
-    let has_pattern = !raw["paint"]["fill-pattern"].is_null();
+pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], pass: Pass) -> bool {
+    let has_outline_color = layer.paint_properties().is_set("fill-outline-color");
+    let has_pattern = layer.paint_properties().is_set("fill-pattern");
     let constant_opaque = !has_pattern
         && layer.paint("fill-color").is_constant()
         && layer.paint("fill-opacity").is_constant()
