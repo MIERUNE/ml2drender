@@ -1222,6 +1222,8 @@ pub use line::draw_line;
 
 pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) {
     let dpr = ctx.transform.pixel_ratio;
+    let sort_tiles = tiles.len() > 1 && !layer.layout("circle-sort-key").is_feature_constant();
+    let mut batches = Vec::new();
     for tf in tiles {
         let features = ctx.bucket_features(layer, tf, Some("circle-sort-key"));
         if features.is_empty() {
@@ -1232,24 +1234,24 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         use ex::style::Paint;
         // Bind camera-only inputs once per tile. Keep the hot loop on numbers
         // and premultiplied colors even when just the radius varies by feature.
-        let eval = |prop: &PropValue, f| ctx.eval(prop, f, &tf.tile, ctx.transform.zoom);
+        let eval = move |prop: &PropValue, f: Option<&BucketFeature>| ctx.eval(prop, f, &tf.tile, ctx.transform.zoom);
         let number = |key: Paint| {
             let prop = layer.paint(key);
             let fixed = prop.is_feature_constant().then(|| num(&eval(prop, None)));
-            move |f| fixed.unwrap_or_else(|| num(&eval(prop, Some(f))))
+            move |f: &BucketFeature| fixed.unwrap_or_else(|| num(&eval(prop, Some(f))))
         };
         let tint = |key: Paint, alpha: Paint| {
             let (prop, opacity) = (layer.paint(key), layer.paint(alpha));
-            let evaluate = move |f| color(&eval(prop, f), num(&eval(opacity, f)));
+            let evaluate = move |f: Option<&BucketFeature>| color(&eval(prop, f), num(&eval(opacity, f)));
             let fixed = (prop.is_feature_constant() && opacity.is_feature_constant()).then(|| evaluate(None));
-            move |f| fixed.unwrap_or_else(|| evaluate(Some(f)))
+            move |f: &BucketFeature| fixed.unwrap_or_else(|| evaluate(Some(f)))
         };
         let radius = number(Paint::CircleRadius);
         let blur = number(Paint::CircleBlur);
         let stroke_width = number(Paint::CircleStrokeWidth);
         let fill = tint(Paint::CircleColor, Paint::CircleOpacity);
         let stroke = tint(Paint::CircleStrokeColor, Paint::CircleStrokeOpacity);
-        for f in &features {
+        let draw = move |target: &mut Target, f: &BucketFeature| {
             let radius = radius(f) as f32;
             let blur = blur(f) as f32;
             let stroke_width = stroke_width(f) as f32;
@@ -1306,6 +1308,28 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                     raster::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade);
                 }
             }
+        };
+        if sort_tiles {
+            batches.push((draw, features));
+        } else {
+            for f in &features {
+                draw(target, f);
+            }
+        }
+    }
+
+    // Each tile is already sorted. Stable sorting equal-key runs preserves
+    // tile order on ties and keeps the paint bindings with their source tile.
+    let mut runs = Vec::new();
+    for (draw, features) in &batches {
+        for run in features.chunk_by(|a, b| a.sort_key == b.sort_key) {
+            runs.push((draw, run));
+        }
+    }
+    runs.sort_by(|(_, a), (_, b)| a[0].sort_key.partial_cmp(&b[0].sort_key).unwrap_or(std::cmp::Ordering::Equal));
+    for (draw, run) in runs {
+        for f in run {
+            draw(target, f);
         }
     }
 }
@@ -1801,6 +1825,44 @@ mod tests {
         let b = Ctx::new(&second, &images).masks(&[tile], 32, 32);
         assert!(!a[0].get(8, 24));
         assert!(b[0].get(8, 24));
+    }
+
+    #[test]
+    fn circle_sort_key_orders_overlapping_points_across_tiles() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+
+        // Longitude zero is a tile boundary. Both rows use the same two tiles but need opposite draw orders.
+        let point = |lng: f64, lat: f64, color: &str, rank: i32| {
+            json!({
+                "type":"Feature", "properties":{"color":color,"rank":rank},
+                "geometry":{"type":"Point","coordinates":[lng,lat]}
+            })
+        };
+        let mut style = json!({
+            "version":8,
+            "sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":[
+                point(-0.5, 14., "red", 3), point(0.5, 14., "blue", 2),
+                point(-0.5, 6., "red", 0), point(0.5, 6., "blue", 1)
+            ]}}},
+            "layers":[{"id":"points","source":"s","type":"circle",
+                "layout":{"circle-sort-key":["get","rank"]},
+                "paint":{"circle-radius":12,"circle-color":["get","color"]}}]
+        });
+        let view = View { center: [0., 10.], zoom: 2., tiled: false, ..View::tile(0, 0, 0, 128) };
+        let render = |style: &serde_json::Value| Renderer::new(&style.to_string(), view).unwrap().render().unwrap();
+        let pixels = render(&style);
+        let center = |y: usize| &pixels[(128 * y + 64) * 4..][..4];
+        assert_eq!(center(41), [255, 0, 0, 255]);
+        assert_eq!(center(87), [0, 0, 255, 255]);
+
+        // Equal keys preserve the original tile and feature order.
+        for feature in style["sources"]["s"]["data"]["features"].as_array_mut().unwrap() {
+            feature["properties"]["rank"] = json!(1);
+        }
+        let tied = render(&style);
+        style["layers"][0]["layout"] = json!({});
+        assert!(tied == render(&style));
     }
 
     #[test]
