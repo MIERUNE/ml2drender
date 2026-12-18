@@ -853,53 +853,65 @@ fn draw_feature(
     let mut points: Vec<(P, P, f64)> = Vec::new();
     let mut starts: Vec<usize> = Vec::new();
     let mut point_of: Vec<u32> = Vec::new();
-    let mut line_starts = b.line_starts.iter().peekable();
-    let screen: Vec<P> = b
-        .vertices
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let normal_y = if v.up { 1.0 } else { -1.0 };
-            let w = to_world(v.pos);
-            let [ex, ey] = v.extrude.map(|e| e as f64 / EXTRUDE_SCALE);
-            let [nx, ny] = v.offset.map(|o| o as f64 / EXTRUDE_SCALE);
-            let ox = offset * nx * normal_y + outset * ex;
-            let oy = offset * ny * normal_y + outset * ey;
-            let Some(rotations) = &rotations else {
-                return ctx.transform.world_to_screen([w[0] + ox + tr[0], w[1] + oy + tr[1]]);
-            };
-            // Projected: the point is projected and the width extruded in screen pixels.
-            // Vertices run along each line from its start (which may be the previous line's end).
-            // (Lines that added no vertices start at the same index as the next.)
-            let mut line_start = false;
-            while line_starts.next_if(|&&s| s <= i).is_some() {
-                line_start = true;
-            }
-            let (c, (sin, cos)) = match frame {
-                Some((p, f)) if p == v.pos && !line_start => f,
-                _ => {
-                    let f = (ctx.transform.world_to_screen(w), rotations.at(v.pos));
-                    frame = Some((v.pos, f));
-                    let d = match points.last() {
-                        Some(&(_, prev, d)) if !line_start => {
-                            // Steps to or from a point off the map (not drawn) add nothing.
-                            let step = ((f.0[0] - prev[0]).powi(2) + (f.0[1] - prev[1]).powi(2)).sqrt();
-                            d + if step.is_finite() { step } else { 0.0 }
-                        }
-                        _ => {
-                            starts.push(points.len());
-                            0.0
-                        }
-                    };
-                    points.push((v.pos, f.0, d));
-                    f
+    // Choose the vertex loop once per line so the Mercator path has no
+    // projected-distance bookkeeping or per-vertex rotation lookup.
+    let extrude = |v: &Vertex| {
+        let normal_y = if v.up { 1.0 } else { -1.0 };
+        let w = to_world(v.pos);
+        let [ex, ey] = v.extrude.map(|e| e as f64 / EXTRUDE_SCALE);
+        let [nx, ny] = v.offset.map(|o| o as f64 / EXTRUDE_SCALE);
+        let ox = offset * nx * normal_y + outset * ex;
+        let oy = offset * ny * normal_y + outset * ey;
+        (w, ox, oy)
+    };
+    let screen: Vec<P> = if let Some(rotations) = &rotations {
+        let mut line_starts = b.line_starts.iter().peekable();
+        b.vertices
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let (w, ox, oy) = extrude(v);
+                // Projected: the point is projected and the width extruded in screen pixels.
+                // Vertices run along each line from its start (which may be the previous line's end).
+                // (Lines that added no vertices start at the same index as the next.)
+                let mut line_start = false;
+                while line_starts.next_if(|&&s| s <= i).is_some() {
+                    line_start = true;
                 }
-            };
-            point_of.push(points.len() as u32 - 1);
-            let (ox, oy) = (ox + tr[0], oy + tr[1]);
-            [c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]
-        })
-        .collect();
+                let (c, (sin, cos)) = match frame {
+                    Some((p, f)) if p == v.pos && !line_start => f,
+                    _ => {
+                        let f = (ctx.transform.world_to_screen(w), rotations.at(v.pos));
+                        frame = Some((v.pos, f));
+                        let d = match points.last() {
+                            Some(&(_, prev, d)) if !line_start => {
+                                // Steps to or from a point off the map (not drawn) add nothing.
+                                let step = ((f.0[0] - prev[0]).powi(2) + (f.0[1] - prev[1]).powi(2)).sqrt();
+                                d + if step.is_finite() { step } else { 0.0 }
+                            }
+                            _ => {
+                                starts.push(points.len());
+                                0.0
+                            }
+                        };
+                        points.push((v.pos, f.0, d));
+                        f
+                    }
+                };
+                point_of.push(points.len() as u32 - 1);
+                let (ox, oy) = (ox + tr[0], oy + tr[1]);
+                [c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]
+            })
+            .collect()
+    } else {
+        b.vertices
+            .iter()
+            .map(|v| {
+                let (w, ox, oy) = extrude(v);
+                ctx.transform.world_to_screen([w[0] + ox + tr[0], w[1] + oy + tr[1]])
+            })
+            .collect()
+    };
     let blur2 = (blur + 1.0 / dpr) as f32;
     let (outset_f, inset_f) = (outset as f32, inset as f32);
     // Dash texture x per vertex: distance in pixels at the integer tile zoom, in dash periods.
