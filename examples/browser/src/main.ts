@@ -4,11 +4,13 @@ import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import projectionHandlerUrl from './gl-projection-handler.ts?worker&url';
 import projjsonPresets from './projjson-presets.json';
 import { clipToCrs, type Crs, registerProjJson, zoomOffset } from './projections';
-import { type Crs as RendererCrs, MapRenderer } from '@ml2drender/wasm';
+import { type Crs as RendererCrs, projectedStyle } from '@ml2drender/wasm';
 import { stylePresets } from './styles';
+import { tileMargin } from './tile-options.ts';
 import { TileWorker } from './worker-client';
 
-const TILE_SIZE = 256;
+// Match GL JS's 512px world at zoom zero. Bound per-tile memory on touch devices.
+const TILE_SIZE = matchMedia('(pointer: coarse)').matches ? 256 : 512;
 /** Output pixels per CSS pixel of the rendered tiles. At most 2: a render's memory grows with its pixels (at 3, 2.25 times as many). */
 const PIXEL_RATIO = Math.min(devicePixelRatio, 2);
 /** Sources of a Mercator map for GL JS: EPSG:3857 on GL JS's own tile grid. */
@@ -24,7 +26,6 @@ const rendererCrs = (): RendererCrs | undefined => projection && {
   tileMatrixSet: { origin: projection.origin, extentAtZoom0: projection.extent },
 };
 const modeSelect = document.getElementById('mode') as HTMLSelectElement;
-const MARGIN = 64;
 const styleInput = document.getElementById('style') as HTMLTextAreaElement;
 const projInput = document.getElementById('projjson') as HTMLTextAreaElement;
 const stylePresetSelect = document.getElementById('style-preset') as HTMLSelectElement;
@@ -74,7 +75,8 @@ let ready = false;
 /** The applied inputs: the renderer follows these. */
 let appliedStyle: string | undefined;
 /** The applied style on the main thread, for the style GL JS draws from reprojected sources (`toStyle`). */
-let appliedRenderer: MapRenderer | undefined;
+let styleSnapshot: StyleSpecification | undefined;
+let margin = 0;
 let appliedProjJson: string | undefined;
 let appliedGeojson: string | undefined;
 const emptyCollection: GeoJSONSourceSpecification['data'] = { type: 'FeatureCollection', features: [] };
@@ -133,7 +135,7 @@ function recordTile(renderMs: number, started: number) {
 addProtocol('ml2drender', async (request, controller) => {
   const { z, x, y, checkActive } = tileRequest(request.url, controller.signal);
   const started = performance.now();
-  const { bitmap, renderMs } = await tileWorker.render({ z, x, y, tileSize: TILE_SIZE, pixelRatio: PIXEL_RATIO, margin: MARGIN }, rendererCrs(), controller.signal);
+  const { bitmap, renderMs } = await tileWorker.render({ z, x, y, tileSize: TILE_SIZE, pixelRatio: PIXEL_RATIO, margin }, rendererCrs(), controller.signal);
   try {
     checkActive();
     recordTile(renderMs, started);
@@ -185,39 +187,45 @@ const popup = new Popup({ closeButton: false, closeOnClick: false, maxWidth: '32
 const checkLayers = ['check-fill', 'check-line', 'check'];
 /** Layers whose features show on hover (set by `redraw`). */
 let hoverLayers = checkLayers;
+let hoverFrame: number | undefined;
 const hideHover = () => {
+  if (hoverFrame !== undefined) cancelAnimationFrame(hoverFrame);
+  hoverFrame = undefined;
   map.getCanvas().style.cursor = '';
   popup.remove();
 };
 map.on('mousemove', (event) => {
-  const layers = hoverLayers.filter((id) => map.getLayer(id));
-  const feature = layers.length ? map.queryRenderedFeatures(event.point, { layers })[0] : undefined;
-  if (!feature) return hideHover();
-  map.getCanvas().style.cursor = 'pointer';
-  const pre = document.createElement('pre');
-  pre.style.cssText = 'margin:0;max-height:240px;overflow:auto;font-size:11px';
-  const title = `[${feature.layer.id}${feature.sourceLayer ? ` · ${feature.sourceLayer}` : ''}]`;
-  const id = feature.id === undefined ? [] : [`id: ${feature.id}`];
-  pre.textContent = [title, ...id, ...Object.entries(feature.properties).map(([k, v]) => `${k}: ${v}`)].join('\n');
-  popup.setLngLat(event.lngLat).setDOMContent(pre).addTo(map);
+  if (hoverFrame !== undefined) cancelAnimationFrame(hoverFrame);
+  hoverFrame = requestAnimationFrame(() => {
+    hoverFrame = undefined;
+    const layers = hoverLayers.filter((id) => map.getLayer(id));
+    const feature = layers.length ? map.queryRenderedFeatures(event.point, { layers })[0] : undefined;
+    if (!feature) return hideHover();
+    map.getCanvas().style.cursor = 'pointer';
+    const pre = document.createElement('pre');
+    pre.style.cssText = 'margin:0;max-height:240px;overflow:auto;font-size:11px';
+    const title = `[${feature.layer.id}${feature.sourceLayer ? ` · ${feature.sourceLayer}` : ''}]`;
+    const id = feature.id === undefined ? [] : [`id: ${feature.id}`];
+    pre.textContent = [title, ...id, ...Object.entries(feature.properties).map(([k, v]) => `${k}: ${v}`)].join('\n');
+    popup.setLngLat(event.lngLat).setDOMContent(pre).addTo(map);
+  });
 });
 map.getCanvas().addEventListener('mouseleave', hideHover);
 
 /** Shows the rendered tiles of the applied style and projection again. */
 function redraw() {
   if (!ready) return;
+  hideHover();
   status('Rendering tiles…');
   // A new URL revision bypasses GL JS's tile cache on explicit redraw.
   const revision = `revision=${++tileRevision}${projection ? `&crs=${encodeURIComponent(projection.name)}` : ''}`;
   const crs = projection?.name ?? 'mercator';
   const tiles: StyleSpecification = modeSelect.value === 'gl'
-    ? appliedRenderer!.projected(rendererCrs() ?? WEB_MERCATOR).toStyle({
-      tiles: (source) => `ml2drender-source://${styleGeneration}/{z}/{x}/{y}?source=${encodeURIComponent(source)}&${revision}`,
-    })
+    ? projectedStyle(styleSnapshot!, crs, (source) => `ml2drender-source://${styleGeneration}/{z}/{x}/{y}?source=${encodeURIComponent(source)}&${revision}`)
     : {
       version: 8,
       projection: { type: crs },
-      sources: { rendered: { type: 'raster', tiles: [`ml2drender://${styleGeneration}/{z}/{x}/{y}?${revision}`], tileSize: TILE_SIZE, maxzoom: 23 } },
+      sources: { rendered: { type: 'raster', tiles: [`ml2drender://${styleGeneration}/{z}/{x}/{y}?${revision}`], tileSize: TILE_SIZE, maxzoom: TILE_SIZE === 512 ? 22 : 23 } },
       layers: [{ id: 'rendered', type: 'raster', source: 'rendered', paint: { 'raster-fade-duration': 0 } }],
     };
   hoverLayers = [...checkLayers, ...tiles.layers.filter((l) => l.type !== 'background' && l.id !== 'rendered').map((l) => l.id)];
@@ -251,13 +259,14 @@ async function applyStyle(): Promise<boolean> {
   resetStats();
   status('Initializing style and WASM…');
   const started = performance.now();
-  const wasm = await rendererModule();
-  const [renderer] = await Promise.all([MapRenderer.init(style, { wasm, cache: { ttlMs: 0 } }), tileWorker.init(style)]);
+  await rendererModule();
+  await tileWorker.init(style);
   if (generation !== styleGeneration) return false;
   initMs = performance.now() - started;
   updateStats();
   appliedStyle = text;
-  appliedRenderer = renderer;
+  styleSnapshot = style;
+  margin = tileMargin(style);
   ready = true;
   return true;
 }

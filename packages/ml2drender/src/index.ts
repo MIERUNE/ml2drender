@@ -4,6 +4,8 @@ import {
   styleJson, type TileRetention,
 } from './api.ts';
 
+export { projectedStyle } from './api.ts';
+
 export type {
   Crs, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet, RenderedImage, SourceTile,
   StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
@@ -75,9 +77,16 @@ async function loadWasm(module: WebAssembly.Module | undefined): Promise<WasmExp
     // never fetch or compile WASM at runtime. Fetched directly: `loadResource` serves the style.
     if (!bundled) {
       const url = new URL('../wasm/ml2drender_wasm.wasm', import.meta.url).href;
-      bundled = fetchResource(url).then((bytes) => {
-        if (bytes === null) throw new Error(`WASM not found: ${url}`);
-        return WebAssembly.compile(bytes);
+      bundled = fetch(url).then(async (response) => {
+        if (!response.ok) {
+          await response.body?.cancel();
+          if (response.status === 404) throw new Error(`WASM not found: ${url}`);
+          throw new Error(`Resource fetch failed: HTTP ${response.status} ${url}`);
+        }
+        if (response.headers.get('content-type') === 'application/wasm' && WebAssembly.compileStreaming) {
+          return WebAssembly.compileStreaming(response);
+        }
+        return WebAssembly.compile(await response.arrayBuffer());
       });
       // A failed load is retried by the next call.
       bundled.catch(() => { bundled = undefined; });
