@@ -54,3 +54,28 @@ For label i (zero based) of N use longitude `(i % 5 - 2) * 1.8` and latitude
 RGBA bytes after each sample of 24 sequential renders. Discard 11 warmup
 pairs. With infinite TTL no additional PBF files were requested during timing.
 These are label-only scenes. A map with other layers may see a smaller effect.
+
+## Script range lookups
+
+A separate change in the same pull request searches the code point range
+tables in `symbol/unicode.rs` by bisection. They were scanned from the
+start for every character, and Latin text matches none of the ranges.
+
+| View | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Bright z14 | 13.89 | 13.67 | −1.6% |
+| Bright z15 | 8.29 | 8.24 | −0.6% |
+
+Native on macOS arm64, in billions of instructions retired for 40 renders
+as reported by `/usr/bin/time -l`. Each cell is the median of three
+alternating runs. The ranges were 13.88 to 13.91 and 13.67 to 13.69 at
+z14 and 8.29 to 8.30 and 8.24 at z15. Cycle counts moved the same way
+within their noise. Wall time was not compared.
+
+Each render creates a renderer from `bright-v9.json` with the `streets`
+source of `scripts/bench.ts`, serves fixture files from memory and draws
+a 1024 × 1024 view centered on the corner of tile 14/8803/5375. The
+fixtures lack two of the style's font stacks, so their labels are not
+drawn. RGBA hashes matched at z14, z15 and z16.5 and for `basic-v9.json`
+at z14. WASM and non-Latin text were not measured. The driver is not in
+the repository.
