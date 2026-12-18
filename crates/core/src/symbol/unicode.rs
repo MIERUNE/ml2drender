@@ -1,8 +1,11 @@
 //! Script properties used by shaping (`unicode_properties.g.ts` / `script_detection.ts`),
 //! as code point ranges.
 
+/// `ranges` are ascending and disjoint.
 fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
-    ranges.iter().any(|&(a, b)| (a..=b).contains(&cp))
+    debug_assert!(ranges.windows(2).all(|w| w[0].1 < w[1].0));
+    let i = ranges.partition_point(|&(_, end)| end < cp);
+    ranges.get(i).is_some_and(|&(start, _)| start <= cp)
 }
 
 /// JS `/\s/u`.
