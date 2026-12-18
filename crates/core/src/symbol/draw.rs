@@ -392,23 +392,56 @@ fn paint_for(
     }
 }
 
-/// Bilinear/nearest sample of a glyph SDF (alpha) at texel coordinates of its padded rect.
+/// Bilinear SDF sample. The quad includes one transparent texel around the glyph.
+/// A second transparent texel in storage lets us read both neighbors at either edge.
 fn sample_glyph(g: &super::glyphs::Glyph, tx: f32, ty: f32) -> f32 {
-    let texel = |x: i64, y: i64| -> f32 {
-        // The padded rect has a 1px empty border around the bitmap.
-        let (bx, by) = (x - 1, y - 1);
-        if bx < 0 || by < 0 || bx >= g.bw as i64 || by >= g.bh as i64 {
-            0.0
-        } else {
-            g.bitmap[by as usize * g.bw + bx as usize] as f32 / 255.0
-        }
-    };
+    if g.bitmap.is_empty() {
+        return 0.0;
+    }
     let (x, y) = (tx - 0.5, ty - 0.5);
     let (x0, y0) = (x.floor(), y.floor());
     let (fx, fy) = (x - x0, y - y0);
-    let (x0, y0) = (x0 as i64, y0 as i64);
-    let (a, b, c, d) = (texel(x0, y0), texel(x0 + 1, y0), texel(x0, y0 + 1), texel(x0 + 1, y0 + 1));
+    let stride = g.bw + 4;
+    let i = ((y0 as i32).clamp(-1, g.bh as i32 + 1) + 1) as usize * stride
+        + ((x0 as i32).clamp(-1, g.bw as i32 + 1) + 1) as usize;
+    let texel = |j: usize| g.bitmap[j] as f32 / 255.0;
+    let (a, b, c, d) = (texel(i), texel(i + 1), texel(i + stride), texel(i + stride + 1));
     (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + d * fx) * fy
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn sample_glyph4(g: &super::glyphs::Glyph, v: &[core::arch::wasm32::v128; 2]) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    if g.bitmap.is_empty() {
+        return f32x4_splat(0.);
+    }
+    let coord = |t, size: usize| {
+        let x = f32x4_sub(t, f32x4_splat(0.5));
+        let x0 = f32x4_floor(x);
+        let i = f32x4_add(x0, f32x4_splat(1.));
+        (u32x4_min(u32x4_trunc_sat_f32x4(i), u32x4_splat(size as u32 + 2)), f32x4_sub(x, x0))
+    };
+    let (x, fx) = coord(v[0], g.bw);
+    let (y, fy) = coord(v[1], g.bh);
+    let stride = g.bw + 4;
+    let indices = i32x4_add(x, i32x4_mul(y, i32x4_splat(stride as i32)));
+    let read = |i: u32| {
+        let i = i as usize;
+        let top = &g.bitmap[i..i + 2];
+        let bottom = &g.bitmap[i + stride..i + stride + 2];
+        u32::from_le_bytes([top[0], top[1], bottom[0], bottom[1]])
+    };
+    // Pack each 2x2 footprint into one lane, then interpolate the four lanes together.
+    let pixels = u32x4(
+        read(u32x4_extract_lane::<0>(indices)),
+        read(u32x4_extract_lane::<1>(indices)),
+        read(u32x4_extract_lane::<2>(indices)),
+        read(u32x4_extract_lane::<3>(indices)),
+    );
+    let byte = |n| f32x4_div(f32x4_convert_u32x4(v128_and(u32x4_shr(pixels, n), u32x4_splat(255))), f32x4_splat(255.));
+    let lerp = |a, b, t| f32x4_add(f32x4_mul(a, f32x4_sub(f32x4_splat(1.), t)), f32x4_mul(b, t));
+    lerp(lerp(byte(0), byte(8), fx), lerp(byte(16), byte(24), fx), fy)
 }
 
 /// Sample a quad's texture at texel coordinates of the padded rect: (sdf alpha, rgba).
@@ -504,7 +537,7 @@ fn draw_symbol(
             };
             Some(out)
         };
-        // `shade` with the texture sampled per pixel and the rest four pixels at a time.
+        // Sample the texture and shade four adjacent pixels at a time.
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use crate::render::x4;
@@ -540,11 +573,7 @@ fn draw_symbol(
                         }
                         c[3]
                     }
-                    Tex::Glyph(g) => {
-                        let (u, w) = (x4::lanes(v[0]), x4::lanes(v[1]));
-                        let a = |i: usize| sample_glyph(g, u[i], w[i]);
-                        f32x4(a(0), a(1), a(2), a(3))
-                    }
+                    Tex::Glyph(g) => sample_glyph4(g, v),
                 };
                 let text = match &text_ss {
                     Some(ss) => {
