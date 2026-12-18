@@ -133,7 +133,7 @@ function recordTile(renderMs: number, started: number) {
 addProtocol('ml2drender', async (request, controller) => {
   const { z, x, y, checkActive } = tileRequest(request.url, controller.signal);
   const started = performance.now();
-  const { bitmap, renderMs } = await tileWorker.render({ z, x, y, tileSize: TILE_SIZE, pixelRatio: PIXEL_RATIO, margin: MARGIN }, rendererCrs());
+  const { bitmap, renderMs } = await tileWorker.render({ z, x, y, tileSize: TILE_SIZE, pixelRatio: PIXEL_RATIO, margin: MARGIN }, rendererCrs(), controller.signal);
   try {
     checkActive();
     recordTile(renderMs, started);
@@ -148,7 +148,7 @@ addProtocol('ml2drender', async (request, controller) => {
 addProtocol('ml2drender-source', async (request, controller) => {
   const { url, z, x, y, checkActive } = tileRequest(request.url, controller.signal);
   const started = performance.now();
-  const { data, renderMs } = await tileWorker.getTile({ source: url.searchParams.get('source')!, z, x, y }, rendererCrs() ?? WEB_MERCATOR);
+  const { data, renderMs } = await tileWorker.getTile({ source: url.searchParams.get('source')!, z, x, y }, rendererCrs() ?? WEB_MERCATOR, controller.signal);
   checkActive();
   recordTile(renderMs, started);
   return { data };

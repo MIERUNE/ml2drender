@@ -15,10 +15,17 @@ const TTL_MS = TOUCH ? 0 : Infinity;
 // Leave a core for the main thread and MapLibre's own workers.
 const WORKER_COUNT = Math.min(MAX_WORKERS, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
 
+interface Job {
+  request: Exclude<WorkerRequest, { kind: 'init' }>;
+  signal: AbortSignal;
+  resolve: (tile: TileImage | SourceData) => void;
+  reject: (error: unknown) => void;
+}
+
 interface Slot {
   worker: Worker;
-  /** Renders posted to this worker and not yet answered. */
-  load: number;
+  active: Map<number, Job>;
+  waiting: Set<Job>;
   initializing?: { resolve: () => void; reject: (error: Error) => void };
 }
 
@@ -32,12 +39,12 @@ export class TileWorker {
   }
 
   private readonly slots: Slot[] = Array.from({ length: WORKER_COUNT }, () => ({
+    active: new Map(),
+    waiting: new Set(),
     worker: new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module' }),
-    load: 0,
   }));
   private generation = 0;
   private nextId = 0;
-  private readonly pending = new Map<number, { slot: Slot; resolve: (tile: TileImage | SourceData) => void; reject: (error: Error) => void }>();
 
   constructor() {
     for (const slot of this.slots) {
@@ -50,42 +57,48 @@ export class TileWorker {
         if (response.kind === 'ready') {
           slot.initializing?.resolve();
           slot.initializing = undefined;
-        } else if (response.kind === 'image') {
-          const request = this.settle(response.id);
-          if (request) request.resolve({ bitmap: response.bitmap, renderMs: response.renderMs });
-          else response.bitmap.close();
-        } else if (response.kind === 'source') {
-          this.settle(response.id)?.resolve({ data: response.data, renderMs: response.renderMs });
-        } else if (response.id === undefined) {
+        } else if (response.kind === 'error' && response.id === undefined) {
           slot.initializing?.reject(new Error(response.message));
           slot.initializing = undefined;
         } else {
-          this.settle(response.id)?.reject(new Error(response.message));
+          const job = response.id === undefined ? undefined : slot.active.get(response.id);
+          if (!job) {
+            if (response.kind === 'image') response.bitmap.close();
+            return;
+          }
+          slot.active.delete(job.request.id);
+          if (job.signal.aborted) {
+            if (response.kind === 'image') response.bitmap.close();
+          } else if (response.kind === 'error') {
+            job.reject(new Error(response.message));
+          } else {
+            job.resolve(response);
+          }
+          this.dispatch(slot);
         }
       };
       slot.worker.onerror = (event) => {
         const error = new Error(event.message);
-        slot.initializing?.reject(error);
-        slot.initializing = undefined;
-        for (const [id, request] of this.pending) {
-          if (request.slot !== slot) continue;
-          request.reject(error);
-          this.pending.delete(id);
-        }
-        slot.load = 0;
+        this.rejectAll(slot, error);
       };
     }
   }
 
+  private rejectAll(slot: Slot, error: Error) {
+    slot.initializing?.reject(error);
+    slot.initializing = undefined;
+    for (const job of slot.waiting) job.reject(error);
+    slot.waiting.clear();
+    for (const job of slot.active.values()) job.reject(error);
+    slot.active.clear();
+  }
+
   async init(style: StyleSpecification): Promise<void> {
-    this.generation++;
     const replaced = new Error('Style changed');
-    for (const request of this.pending.values()) request.reject(replaced);
-    this.pending.clear();
-    const generation = this.generation;
+
+    const generation = ++this.generation;
     await Promise.all(this.slots.map((slot) => {
-      slot.initializing?.reject(replaced);
-      slot.load = 0;
+      this.rejectAll(slot, replaced);
       return new Promise<void>((resolve, reject) => {
         slot.initializing = { resolve, reject };
         slot.worker.postMessage({ kind: 'init', generation, style, ttlMs: TTL_MS } satisfies WorkerRequest);
@@ -93,31 +106,49 @@ export class TileWorker {
     }));
   }
 
-  private settle(id: number) {
-    const request = this.pending.get(id);
-    this.pending.delete(id);
-    if (request) request.slot.load--;
-    return request;
-  }
-
   /** A tile of the Web Mercator grid, or with `crs` of that CRS's grid. */
-  render(tile: Tile, crs?: Crs): Promise<TileImage> {
-    return this.request({ kind: 'render', tile, crs }) as Promise<TileImage>;
+  render(tile: Tile, crs: Crs | undefined, signal: AbortSignal): Promise<TileImage> {
+    return this.request({ kind: 'render', tile, crs }, signal) as Promise<TileImage>;
   }
 
   /** A tile of a source of the style in `crs` (see `ProjectedRenderer.getTile`). */
-  getTile(tile: SourceTile, crs: Crs): Promise<SourceData> {
-    return this.request({ kind: 'source', tile, crs }) as Promise<SourceData>;
+  getTile(tile: SourceTile, crs: Crs, signal: AbortSignal): Promise<SourceData> {
+    return this.request({ kind: 'source', tile, crs }, signal) as Promise<SourceData>;
   }
 
-  /** Posts to the least loaded worker. */
-  private request(body: { kind: 'render'; tile: Tile; crs?: Crs } | { kind: 'source'; tile: SourceTile; crs: Crs }): Promise<TileImage | SourceData> {
-    const id = ++this.nextId;
-    const slot = this.slots.reduce((least, candidate) => candidate.load < least.load ? candidate : least);
-    slot.load++;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { slot, resolve, reject });
-      slot.worker.postMessage({ ...body, generation: this.generation, id } satisfies WorkerRequest);
-    });
+  private async request(body: { kind: 'render'; tile: Tile; crs?: Crs } | { kind: 'source'; tile: SourceTile; crs: Crs }, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const { promise, resolve, reject } = Promise.withResolvers<TileImage | SourceData>();
+    const job = { request: { ...body, generation: this.generation, id: ++this.nextId }, signal, resolve, reject };
+    const load = (slot: Slot) => slot.waiting.size + slot.active.size;
+    const slot = this.slots.reduce((a, b) => load(a) <= load(b) ? a : b);
+    const abort = () => {
+      // A running render still owns its slot until the worker replies.
+      slot.waiting.delete(job);
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      slot.waiting.add(job);
+      this.dispatch(slot);
+      return await promise;
+    } finally {
+      signal.removeEventListener('abort', abort);
+    }
+  }
+
+  /** Post one tile ahead so the worker can keep drawing while its last reply is in transit. */
+  private dispatch(slot: Slot) {
+    if (slot.active.size >= 2) return;
+    for (const job of slot.waiting) {
+      slot.waiting.delete(job);
+      try {
+        slot.worker.postMessage(job.request);
+        slot.active.set(job.request.id, job);
+        return;
+      } catch (error) {
+        job.reject(error);
+      }
+    }
   }
 }
