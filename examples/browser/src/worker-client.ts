@@ -1,3 +1,4 @@
+import { ResourceRequests } from './resources.ts';
 import type { Crs, SourceTile, Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
 import type { WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
@@ -5,13 +6,9 @@ import type { WorkerModule, WorkerRequest, WorkerResponse } from './render-worke
 type TileImage = Pick<Extract<WorkerResponse, { kind: 'image' }>, 'bitmap' | 'renderMs'>;
 type SourceData = Pick<Extract<WorkerResponse, { kind: 'source' }>, 'data' | 'renderMs'>;
 
-// Each worker's WASM memory stays at its peak (hundreds of MB for a dense style in a projected CRS). Touch devices,
-// whose browsers kill a page sooner, get one worker that keeps nothing between tiles: its memory stays at the peak
-// of one tile, not of the tiles it keeps.
+// Touch devices keep metadata and glyphs, but release decoded tiles after each pair.
 const TOUCH = matchMedia('(pointer: coarse)').matches;
 const MAX_WORKERS = TOUCH ? 1 : 4;
-/** How long the workers keep fetched resources and decoded tiles (`InitOptions.cache.ttlMs`). */
-const TTL_MS = TOUCH ? 0 : Infinity;
 // Leave a core for the main thread and MapLibre's own workers.
 const WORKER_COUNT = Math.min(MAX_WORKERS, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
 
@@ -45,6 +42,7 @@ export class TileWorker {
     draining: false,
     worker: new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module' }),
   }));
+  private resources = new ResourceRequests();
   private generation = 0;
   private nextId = 0;
 
@@ -52,6 +50,14 @@ export class TileWorker {
     for (const slot of this.slots) {
       slot.worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
         const response = event.data;
+        if (response.kind === 'resource') {
+          if (response.generation === this.generation) void this.resources.load(response.url, response.port);
+          else {
+            response.port.postMessage({ error: 'Style changed' });
+            response.port.close();
+          }
+          return;
+        }
         if (response.generation !== this.generation) {
           if (response.kind === 'image') response.bitmap.close();
           return;
@@ -98,12 +104,14 @@ export class TileWorker {
   async init(style: StyleSpecification): Promise<void> {
     const replaced = new Error('Style changed');
 
+    this.resources.abort();
+    this.resources = new ResourceRequests();
     const generation = ++this.generation;
     await Promise.all(this.slots.map((slot) => {
       this.rejectAll(slot, replaced);
       return new Promise<void>((resolve, reject) => {
         slot.initializing = { resolve, reject };
-        slot.worker.postMessage({ kind: 'init', generation, style, ttlMs: TTL_MS } satisfies WorkerRequest);
+        slot.worker.postMessage({ kind: 'init', generation, style, touch: TOUCH, shareResources: this.slots.length > 1 } satisfies WorkerRequest);
       });
     }));
   }
@@ -123,7 +131,10 @@ export class TileWorker {
     const { promise, resolve, reject } = Promise.withResolvers<TileImage | SourceData>();
     const job = { request: { ...body, generation: this.generation, id: ++this.nextId }, signal, resolve, reject };
     const load = (slot: Slot) => slot.waiting.size + slot.active.size;
-    const slot = this.slots.reduce((a, b) => load(a) <= load(b) ? a : b);
+    // Prefer the same worker for a 2x2 block of sibling tiles when loads tie.
+    const { x, y } = body.tile;
+    const preferred = this.slots[(Math.floor(x / 2) + 3 * Math.floor(y / 2)) % this.slots.length];
+    const slot = this.slots.reduce((a, b) => load(a) <= load(b) ? a : b, preferred);
     const abort = () => {
       // A running render still owns its slot until the worker replies.
       slot.waiting.delete(job);
@@ -139,20 +150,19 @@ export class TileWorker {
     }
   }
 
-  /** Overlap two Mercator requests. Projected views and exports can each need many source tiles. */
+  /** Bound overlapping renders. A single projected tile can fill a touch device's memory. */
   private dispatch(slot: Slot) {
     if (!slot.active.size) slot.draining = false;
     if (slot.draining || slot.active.size >= 2) return;
     for (const job of slot.waiting) {
-      if (slot.active.size && job.request.crs) return;
+      if (TOUCH && slot.active.size && job.request.crs) return;
       slot.waiting.delete(job);
       try {
         slot.worker.postMessage(job.request);
         slot.active.set(job.request.id, job);
-        if (job.request.crs || slot.active.size === 2) {
-          // A zero-TTL renderer releases its resources only when the last request
-          // completes. Drain each pair on touch devices before starting the next.
-          slot.draining = TOUCH || !!job.request.crs;
+        if ((TOUCH && job.request.crs) || slot.active.size === 2) {
+          // Let the touch renderer trim decoded tiles before starting the next pair.
+          slot.draining = TOUCH;
           return;
         }
       } catch (error) {
