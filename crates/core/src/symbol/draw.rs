@@ -109,7 +109,7 @@ fn draw_pass(
     let has_variable =
         ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
-    let lay_now = |n: &str| layer.layout(n).evaluate(&crate::expression::EvalContext::at_zoom(t.zoom));
+    let lay_now = |n: &str| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
     let keep_upright = lay_now(&format!("{prefix}-keep-upright")).is_truthy();
     let has_sort_key = !layer.layout("symbol-sort-key").is_constant();
     let mut sort_by_key = false;
@@ -371,6 +371,7 @@ fn rotate(v: P, a: f64) -> P {
 /// All buckets use the same display zoom. Keep feature-dependent values local
 /// to each symbol and apply formatted text overrides per section.
 struct PassPaint<'a> {
+    layer: &'a Layer,
     props: [&'a PropValue; 5],
     fixed: [Option<Value>; 5],
 }
@@ -380,7 +381,7 @@ impl<'a> PassPaint<'a> {
         let props = ["color", "halo-color", "opacity", "halo-width", "halo-blur"]
             .map(|name| layer.paint(&format!("{prefix}-{name}")));
         let fixed = props.map(|p| p.is_feature_constant().then(|| ctx.eval(p, None, &bucket.tile, ctx.transform.zoom)));
-        Self { props, fixed }
+        Self { layer, props, fixed }
     }
 }
 
@@ -395,7 +396,9 @@ fn paint_for(
     let feature = &bucket.features[sym.feature];
     let p = |i: usize| match &pass.fixed[i] {
         Some(v) => Cow::Borrowed(v),
-        None => Cow::Owned(ctx.eval(pass.props[i], Some(&feature.f), &bucket.tile, ctx.transform.zoom)),
+        None => {
+            Cow::Owned(ctx.eval_paint(pass.layer, pass.props[i], Some(&feature.f), &bucket.tile, ctx.transform.zoom))
+        }
     };
     let mut fill = p(0);
     if is_text {

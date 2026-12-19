@@ -135,6 +135,18 @@ impl Renderer {
         with(&self.inner, |r| r.set_export_source(source.as_deref()))?.map_err(error)
     }
 
+    /// Runtime `["global-state", ...]` overrides as a JSON object; null restores style defaults.
+    #[napi]
+    pub fn set_global_state(&self, json: Option<String>) -> Result<()> {
+        with(&self.inner, |r| r.set_global_state_json(json.as_deref()))?.map_err(error)
+    }
+
+    /// Runtime `["feature-state", ...]` overrides as a JSON array of entries; null clears them.
+    #[napi]
+    pub fn set_feature_states(&self, json: Option<String>) -> Result<()> {
+        with(&self.inner, |r| r.set_feature_states_json(json.as_deref()))?.map_err(error)
+    }
+
     #[napi]
     pub fn set_ticket(&self, ticket: f64) -> Result<()> {
         with(&self.inner, |r| r.set_ticket(ticket as u64))

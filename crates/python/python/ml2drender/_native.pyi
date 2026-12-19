@@ -41,6 +41,10 @@ class Renderer:
         not support."""
     def set_export_source(self, source: str | None) -> None:
         """The source :meth:`export_tile` returns; None for none."""
+    def set_global_state(self, json: str | None) -> None:
+        """Runtime ``["global-state", ...]`` overrides as a JSON object; None restores style defaults."""
+    def set_feature_states(self, json: str | None) -> None:
+        """Runtime ``["feature-state", ...]`` overrides as a JSON array of entries; None clears them."""
     def set_keep_buckets(self, keep: bool) -> None:
         """Whether layer buckets are kept after they are drawn."""
     def needs(self) -> list[str]:

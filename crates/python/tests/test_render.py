@@ -443,5 +443,64 @@ class HttpRenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(render(style, self.view), timeout=4), expected)
 
 
+class TestStateOverrides(unittest.IsolatedAsyncioTestCase):
+    async def test_global_and_feature_state(self):
+        style = {
+            "version": 8,
+            "state": {"bg": {"default": "#000000"}},
+            "sources": {
+                "g": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "Feature",
+                        "id": 1,
+                        "geometry": {"type": "Point", "coordinates": [0, 0]},
+                        "properties": {},
+                    },
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": ["global-state", "bg"]}},
+                {
+                    "id": "pt",
+                    "type": "circle",
+                    "source": "g",
+                    "paint": {
+                        "circle-radius": 6,
+                        "circle-color": ["coalesce", ["feature-state", "color"], "#ffffff"],
+                    },
+                },
+            ],
+        }
+        view = ml2drender.View(center=(0, 0), zoom=0, width=32, height=32)
+        renderer = ml2drender.MapRenderer(style)
+
+        def px(img, x, y):
+            i = (y * img.width + x) * 4
+            return tuple(img.data[i : i + 4])
+
+        base = await renderer.render_view(view)
+        self.assertEqual(px(base, 0, 0), (0, 0, 0, 255))
+        self.assertEqual(px(base, 16, 16), (255, 255, 255, 255))
+
+        overridden = await renderer.render_view(
+            view,
+            global_state={"bg": "#112233"},
+            feature_state=[ml2drender.FeatureState(source="g", id=1, state={"color": "#ff0000"})],
+        )
+        self.assertEqual(px(overridden, 0, 0), (0x11, 0x22, 0x33, 255))
+        self.assertEqual(px(overridden, 16, 16), (255, 0, 0, 255))
+
+        # Subsequent render without overrides restores defaults.
+        self.assertEqual((await renderer.render_view(view)).data, base.data)
+
+        with self.assertRaises(TypeError):
+            await renderer.render_view(view, global_state=["bad"])  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            await renderer.render_view(
+                view, feature_state=[ml2drender.FeatureState(source="g", id=float("nan"), state={})]
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

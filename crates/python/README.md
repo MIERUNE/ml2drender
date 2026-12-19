@@ -66,9 +66,10 @@ async with httpx.AsyncClient(headers={"Authorization": "Bearer ..."}, follow_red
 | | |
 |---|---|
 | `MapRenderer(style, load_resource=None, cache_ttl=300.0)` | A renderer of `style` (the style JSON as a `dict`), fixed for its life. `load_resource` is an optional async `load_resource(url) -> bytes \| None`. Decoded resources are reused by renders within `cache_ttl` seconds of when they started being kept; `0` disables reuse (and lowers peak memory), `math.inf` never expires. Not thread-safe. Requires asyncio. |
-| `await renderer.render_view(view)` | A `RenderedImage` of the Web Mercator camera `view`, after loading the resources it needs. |
-| `await renderer.render_tile(tile)` | A `RenderedImage` of the XYZ tile `tile`. Its labels are placed so that tiles join (see below). |
-| `await renderer.render(box)` | A `RenderedImage` of the `LngLatBox` `box`. |
+| `await renderer.render_view(view, *, global_state=None, feature_state=None)` | A `RenderedImage` of the Web Mercator camera `view`, after loading the resources it needs. Optional `global_state` (`dict`) and `feature_state` (sequence of `FeatureState`) override `["global-state", ...]` and `["feature-state", ...]` for this render. |
+| `await renderer.render_tile(tile, *, global_state=None, feature_state=None)` | A `RenderedImage` of the XYZ tile `tile`. Its labels are placed so that tiles join (see below). |
+| `await renderer.render(box, *, global_state=None, feature_state=None)` | A `RenderedImage` of the `LngLatBox` `box`. |
+| `FeatureState(source, id, state, source_layer=None)` | Per-render `["feature-state", ...]` override for a feature in `source` (and `source_layer` for vector sources), matched by stringified `id`. |
 | `renderer.projected(crs)` | A `ProjectedRenderer`: the renderer drawing in the `Crs` `crs`. One renderer can mix CRSs and Web Mercator views, and they share loaded resources. |
 | `View(center, zoom, width, height, bearing=0.0, pixel_ratio=1.0, margin=0)` | A camera. `center` is (lng, lat) in degrees; `zoom` is the MapLibre zoom (the world is `512 * 2**zoom` CSS pixels wide); `bearing` is degrees clockwise. The image is `width` x `height` CSS pixels, times `pixel_ratio` in pixels. `margin` CSS pixels are drawn around it and cropped, so labels near the edge are placed as in a larger map. |
 | `Tile(z, x, y, tile_size=256, pixel_ratio=1.0, margin=0)` | An XYZ tile, `tile_size` CSS pixels square. |

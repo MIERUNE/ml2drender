@@ -39,9 +39,9 @@ pub enum SizeData {
 }
 
 impl SizeData {
-    fn new(p: &PropValue, tile_zoom: f64) -> SizeData {
+    fn new(p: &PropValue, tile_zoom: f64, ctx: &Ctx) -> SizeData {
         let crate::expression::analysis::ZoomCurve { kind, stops, interpolation: interp, .. } = p.curve();
-        let eval = |z: f64| num(&p.evaluate(&crate::expression::EvalContext::at_zoom(z)));
+        let eval = |z: f64| num(&p.evaluate(&ctx.eval_context(z)));
         match kind {
             Kind::Constant => SizeData::Constant(eval(tile_zoom + 1.0)),
             Kind::Source => SizeData::Source,
@@ -561,8 +561,8 @@ impl Builder<'_> {
             text: Vec::new(),
             icon: Vec::new(),
             line_vertices: Vec::new(),
-            text_size: SizeData::new(layer.layout("text-size"), zoom),
-            icon_size: SizeData::new(layer.layout("icon-size"), zoom),
+            text_size: SizeData::new(layer.layout("text-size"), zoom, self.ctx),
+            icon_size: SizeData::new(layer.layout("icon-size"), zoom, self.ctx),
             sdf_icons: false,
             icons_need_linear: false,
             has_cursive_text: false,
@@ -646,6 +646,9 @@ impl Builder<'_> {
             }
             let sort_key = sort_prop.map(|p| num(&self.ctx.layout(self.layer, p, Some(f), &tile)));
             self.layer.promote_bucket_id(&mut f.feature);
+            if self.layer.promote_id.is_some() {
+                f.id = f.feature.id.clone().map(crate::mvt::FeatureId::from);
+            }
             label.icon = icon;
             label.sort_key = sort_key;
             true
@@ -1546,6 +1549,7 @@ mod tests {
         let inputs = LayoutInputs::new(&style.layers[0], &ctx, &tile);
         let mut f = BucketFeature {
             feature: Feature::new(Properties::Object(Default::default())),
+            id: None,
             ty: GeomType::Point,
             geometry: Vec::new(),
             sort_key: 0.,

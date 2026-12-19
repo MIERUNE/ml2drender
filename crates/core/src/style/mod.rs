@@ -46,17 +46,17 @@ pub struct Style {
     pub symbols: Vec<(usize, usize)>,
 }
 
-pub fn blend_at(layer: &ex::style::Layer, zoom: f64) -> LayerBlend {
+pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
     layer
         .layer_type()
         .layer_blend_key()
-        .and_then(|key| LayerBlend::parse(layer.paint(key).evaluate(&ex::EvalContext::at_zoom(zoom)).as_str()?))
+        .and_then(|key| LayerBlend::parse(layer.paint(key).evaluate(ctx).as_str()?))
         .unwrap_or(LayerBlend::Normal)
 }
 
 impl Style {
     pub fn parse(json: J) -> Self {
-        // The renderer keeps styles fixed. Bind state defaults at compile time.
+        // Compile layers with the style's state defaults (overridable per render via global_state).
         let (compiled, _) = ex::style::CompiledLayers::compile(&json);
         let mut layers: Vec<Layer> = Vec::with_capacity(compiled.len());
         let filter_groups = compiled.filter_groups();
@@ -70,7 +70,7 @@ impl Style {
                 .layer_type()
                 .layer_blend_key()
                 .is_none_or(|key| spec.paint(key).is_input_independent())
-                .then(|| blend_at(&spec, 0.0));
+                .then(|| blend_at(&spec, &ex::EvalContext::at_zoom(0.0)));
             layers.push(Layer { blend, promote_id: None, line_plan: Default::default(), filter_batch, spec });
         }
         Style { json, layers, symbols }
@@ -94,7 +94,7 @@ mod tests {
         // compiled property (including its fallback), never the raw declaration.
         for zoom in [9.0, 10.0] {
             for layer in &style.layers {
-                assert_eq!(layer.blend, Some(blend_at(layer, zoom)));
+                assert_eq!(layer.blend, Some(blend_at(layer, &ex::EvalContext::at_zoom(zoom))));
             }
         }
     }

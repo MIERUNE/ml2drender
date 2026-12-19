@@ -294,6 +294,42 @@ pub struct Renderer {
     keep_buckets: bool,
     /// Set by `set_export_source`: the source `needs` and `export_tile` are about.
     export: Option<String>,
+    /// Runtime overrides for `["global-state", ...]` expressions (`None` uses the style defaults).
+    global_state: Option<expression::GlobalState>,
+    /// Runtime `["feature-state", ...]` values, by source, optional source layer and stringified ID.
+    feature_states: render::FeatureStates,
+}
+
+fn global_state_eq(a: &expression::GlobalState, b: &expression::GlobalState) -> bool {
+    let (a, b) = (a.values(), b.values());
+    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| value_same(v, w)))
+}
+
+fn value_same(a: &expression::Value, b: &expression::Value) -> bool {
+    use expression::Value as V;
+    match (a, b) {
+        (V::Null, V::Null) => true,
+        (V::Bool(x), V::Bool(y)) => x == y,
+        (V::Number(x), V::Number(y)) => x.to_bits() == y.to_bits(),
+        (V::String(x), V::String(y)) => x == y,
+        (V::Array(x), V::Array(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(u, v)| value_same(u, v)),
+        (V::Object(x), V::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| value_same(v, w)))
+        }
+        _ => a.to_json() == b.to_json(),
+    }
+}
+
+fn json_feature_id_key(id: Option<&J>) -> Option<String> {
+    match id? {
+        J::String(s) => Some(s.clone()),
+        J::Number(n) => n
+            .as_u64()
+            .map(|u| u.to_string())
+            .or_else(|| n.as_i64().map(|i| i.to_string()))
+            .or_else(|| n.as_f64().filter(|x| x.is_finite()).map(expression::js::number_to_string)),
+        _ => None,
+    }
 }
 
 fn tilejson_from(json: &J, overrides: &J) -> TileJson {
@@ -638,6 +674,8 @@ impl Renderer {
             projected: None,
             keep_buckets: true,
             export: None,
+            global_state: None,
+            feature_states: HashMap::default(),
         };
         r.set_max_zoom(22.0);
         r
@@ -687,6 +725,158 @@ impl Renderer {
         self.view = view;
         self.clock += 1;
         self.set_max_zoom(self.max_zoom);
+    }
+
+    /// Override `["global-state", ...]` values for subsequent renders. Keys absent from `state`
+    /// still fall back to the style's declared `state` defaults; `None` restores all defaults.
+    /// Changing global state clears cached layer buckets and label plans while keeping decoded
+    /// tiles, sprites and glyphs.
+    pub fn set_global_state(&mut self, state: Option<expression::GlobalState>) {
+        let state = state.filter(|s| !s.values().is_empty());
+        let same = match (&self.global_state, &state) {
+            (None, None) => true,
+            (Some(a), Some(b)) => global_state_eq(a, b),
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.global_state = state;
+        *self.glyph_plan.get_mut() = None;
+        for src in self.sources.values_mut() {
+            src.buckets.get_mut().clear();
+        }
+    }
+
+    /// Parse a JSON object of `global-state` overrides (`None` or empty string restores defaults).
+    pub fn set_global_state_json(&mut self, json: Option<&str>) -> Result<(), Error> {
+        let Some(json) = json.filter(|s| !s.is_empty()) else {
+            self.set_global_state(None);
+            return Ok(());
+        };
+        let value: J = serde_json::from_str(json).map_err(|e| Error::Style(format!("global state: {e}")))?;
+        let state =
+            expression::GlobalState::from_values(&value).map_err(|e| Error::Style(format!("global state: {e}")))?;
+        self.set_global_state(Some(state));
+        Ok(())
+    }
+
+    /// Merge `state` properties into the `feature-state` of `(source, source_layer, id)`.
+    /// Mirrors MapLibre GL JS's `setFeatureState`: existing keys not in `state` are preserved.
+    pub fn set_feature_state(
+        &mut self,
+        source: &str,
+        source_layer: Option<&str>,
+        id: &str,
+        state: &expression::Object,
+    ) {
+        let entry = self
+            .feature_states
+            .entry(source.to_owned())
+            .or_default()
+            .map_for_mut(source_layer)
+            .entry(id.to_owned())
+            .or_insert_with(|| std::sync::Arc::new(expression::Object::new()));
+        let obj = std::sync::Arc::make_mut(entry);
+        for (k, v) in state.iter() {
+            obj.insert(k.to_owned(), v.clone());
+        }
+    }
+
+    /// Remove `feature-state` entries matching `(source, source_layer, id, key)`, mirroring
+    /// MapLibre GL JS's `removeFeatureState`.
+    pub fn remove_feature_state(
+        &mut self,
+        source: &str,
+        source_layer: Option<&str>,
+        id: Option<&str>,
+        key: Option<&str>,
+    ) {
+        let Some(src) = self.feature_states.get_mut(source) else {
+            return;
+        };
+        match (source_layer, id, key) {
+            (None, None, _) => {
+                self.feature_states.remove(source);
+                return;
+            }
+            (Some(layer), None, _) => {
+                src.layers.remove(layer);
+            }
+            (layer, Some(id), None) => {
+                if let Some(map) = match layer {
+                    None => Some(&mut src.geojson),
+                    Some(l) => src.layers.get_mut(l),
+                } {
+                    map.remove(id);
+                }
+            }
+            (layer, Some(id), Some(key)) => {
+                if let Some(map) = match layer {
+                    None => Some(&mut src.geojson),
+                    Some(l) => src.layers.get_mut(l),
+                } && let Some(obj) = map.get_mut(id)
+                {
+                    let o = std::sync::Arc::make_mut(obj);
+                    o.remove(key);
+                    if o.is_empty() {
+                        map.remove(id);
+                    }
+                }
+            }
+        }
+        src.layers.retain(|_, m| !m.is_empty());
+        if src.is_empty() {
+            self.feature_states.remove(source);
+        }
+    }
+
+    /// Clear all `feature-state` overrides.
+    pub fn clear_feature_states(&mut self) {
+        self.feature_states.clear();
+    }
+
+    /// Replace all `feature-state` overrides from a JSON array of
+    /// `{ "source": string, "sourceLayer"?: string, "id": string | number, "state": object }`
+    /// entries. `None` or empty string clears all feature states.
+    pub fn set_feature_states_json(&mut self, json: Option<&str>) -> Result<(), Error> {
+        let Some(json) = json.filter(|s| !s.is_empty()) else {
+            self.feature_states.clear();
+            return Ok(());
+        };
+        let parsed: J = serde_json::from_str(json).map_err(|e| Error::Style(format!("feature state: {e}")))?;
+        let entries = parsed.as_array().ok_or_else(|| Error::Style("feature state must be a JSON array".into()))?;
+        let mut next: render::FeatureStates = HashMap::default();
+        for entry in entries {
+            let source = entry["source"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::Style("feature state entry requires a non-empty string source".into()))?;
+            let source_layer = match entry.get("sourceLayer") {
+                None | Some(J::Null) => None,
+                Some(J::String(s)) => Some(s.as_str()),
+                _ => return Err(Error::Style("feature state sourceLayer must be a string".into())),
+            };
+            let id = json_feature_id_key(entry.get("id"))
+                .ok_or_else(|| Error::Style("feature state entry requires a string or finite number id".into()))?;
+            let state_json = entry
+                .get("state")
+                .filter(|v| v.is_object())
+                .ok_or_else(|| Error::Style("feature state entry requires a state object".into()))?;
+            let expression::Value::Object(state) = expression::Value::from_json(state_json) else { unreachable!() };
+            let target = next
+                .entry(source.to_owned())
+                .or_default()
+                .map_for_mut(source_layer)
+                .entry(id)
+                .or_insert_with(|| std::sync::Arc::new(expression::Object::new()));
+            let obj = std::sync::Arc::make_mut(target);
+            for (k, v) in state.iter() {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        self.feature_states = next;
+        Ok(())
     }
 
     /// For hosts running overlapping renders on one renderer (each one's `set_view`, `needs`,
@@ -1012,7 +1202,7 @@ impl Renderer {
         self.style
             .layers
             .iter()
-            .filter(|l| !l.is_hidden(&expression::EvalContext::at_zoom(self.transform.zoom)))
+            .filter(|l| !l.is_hidden(&self.eval_context(self.transform.zoom)))
             .filter_map(|l| l.source())
             .collect()
     }
@@ -1208,8 +1398,22 @@ impl Renderer {
         out.into_iter().map(|url| Resource { url }).collect()
     }
 
+    fn eval_context(&self, zoom: f64) -> expression::EvalContext<'static> {
+        let globals = expression::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
+        let mut ctx = expression::EvalContext::with_globals(globals);
+        if let Some(state) = &self.global_state {
+            ctx = ctx.with_global_state(state.clone());
+        }
+        ctx
+    }
+
     fn ctx(&self) -> render::Ctx<'_> {
-        render::Ctx::new(&self.transform, &self.sprites.images)
+        self.ctx_for(&self.transform)
+    }
+
+    fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
+        render::Ctx::new(transform, &self.sprites.images)
+            .with_state(self.global_state.as_ref(), Some(&self.feature_states))
     }
 
     fn symbol_key(&self, layer: &style::Layer, tile: RenderTile) -> render::BucketKey {
@@ -1236,7 +1440,7 @@ impl Renderer {
         let no_mask = render::raster::Mask::empty();
         for &(index, _) in &self.style.symbols {
             let layer = &self.style.layers[index];
-            if layer.is_hidden(&expression::EvalContext::at_zoom(self.transform.zoom)) {
+            if layer.is_hidden(&self.eval_context(self.transform.zoom)) {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
@@ -1316,12 +1520,12 @@ impl Renderer {
     /// `*-layer-opacity`, if the layer type has one.
     fn layer_opacity(&self, layer: &style::Layer) -> Option<f64> {
         let p = layer.paint(layer.layer_type().layer_opacity_key()?);
-        Some(render::num(&p.evaluate(&expression::EvalContext::at_zoom(self.transform.zoom))))
+        Some(render::num(&p.evaluate(&self.eval_context(self.transform.zoom))))
     }
 
     /// `*-layer-blend` (`normal` if the layer type has none).
     fn layer_blend(&self, layer: &style::Layer) -> render::raster::LayerBlend {
-        layer.blend.unwrap_or_else(|| style::blend_at(layer, self.transform.zoom))
+        layer.blend.unwrap_or_else(|| style::blend_at(layer, &self.eval_context(self.transform.zoom)))
     }
 
     fn tile_layers(&self, src: &Source) -> Vec<TileLayers> {
@@ -1486,8 +1690,8 @@ impl Renderer {
         }
         self.evict(oldest.min(self.clock));
         let t = &self.transform;
-        let visible: Vec<bool> =
-            self.style.layers.iter().map(|l| !l.is_hidden(&expression::EvalContext::at_zoom(t.zoom))).collect();
+        let visible_ctx = self.eval_context(t.zoom);
+        let visible: Vec<bool> = self.style.layers.iter().map(|l| !l.is_hidden(&visible_ctx)).collect();
         // In a projected view the Mercator picture (rasters and DEMs) is warped into `out` before
         // each layer drawn directly (and at the end); those layers are drawn with `out_ctx`.
         let warp = self.projected.as_ref().map(|(_, w)| Rc::clone(w));
@@ -1518,7 +1722,7 @@ impl Renderer {
         };
         // The Mercator picture, unless a projected view has no layer drawn in it.
         let mercator_drawn = warp.is_none() || self.style.layers.iter().zip(&visible).any(|(l, v)| *v && !direct(l));
-        let ctx = render::Ctx::new(t, &self.sprites.images);
+        let ctx = self.ctx_for(t);
         let clear = self
             .style
             .layers
@@ -1543,7 +1747,7 @@ impl Renderer {
             o
         });
         let out_transform = warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
-        let out_ctx = out_transform.as_ref().map(|ot| render::Ctx::new(ot, &self.sprites.images));
+        let out_ctx = out_transform.as_ref().map(|ot| self.ctx_for(ot));
         let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
         let mut frame = FrameTiles::default();
         let placement_ctx = compact.then(|| self.ctx());
@@ -1765,7 +1969,7 @@ impl Renderer {
         let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| std::mem::take(&mut plan.labels));
         for &(index, group) in &self.style.symbols {
             let layer = &self.style.layers[index];
-            if layer.is_hidden(&expression::EvalContext::at_zoom(t.zoom)) {
+            if layer.is_hidden(&self.eval_context(t.zoom)) {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
@@ -1789,6 +1993,8 @@ impl Renderer {
                     layer: l,
                     buckets: (!dynamic).then_some(tile_buckets),
                 };
+                // The layout is camera-independent except for the world copy (in its tile) and the
+                // pixel ratio (icon scaling and the sprite); placement is redone each render.
                 let key = self.symbol_key(layer, rt);
                 let prepared = labels.as_mut().and_then(|map| map.remove(&(index, rt)));
                 buckets.push(tf.bucket_keyed(key, || {
@@ -4363,5 +4569,148 @@ mod tests {
         let dash = |p: &[u8]| p[1] < 128;
         let (limb, center) = (changes(&dashes, 12, &dash), changes(&dashes, 104, &dash));
         assert!(center >= 4 && limb.abs_diff(center) <= 1, "dash changes: limb {limb}, center {center}");
+    }
+
+    #[test]
+    fn global_state_overrides_and_restores_defaults_on_reused_renderer() {
+        let style = serde_json::json!({
+            "version": 8,
+            "state": {
+                "color": { "default": "#ff0000" },
+                "show": { "default": true }
+            },
+            "sources": {
+                "g": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "Feature",
+                        "geometry": { "type": "Point", "coordinates": [0, 0] },
+                        "properties": {}
+                    }
+                }
+            },
+            "layers": [
+                { "id": "bg", "type": "background", "paint": { "background-color": "#000000" } },
+                {
+                    "id": "pt",
+                    "type": "circle",
+                    "source": "g",
+                    "filter": ["global-state", "show"],
+                    "paint": {
+                        "circle-radius": 8,
+                        "circle-color": ["global-state", "color"]
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let view = View {
+            center: [0.0, 0.0],
+            zoom: 0.0,
+            bearing: 0.0,
+            width: 32,
+            height: 32,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let center_px = |rgba: &[u8]| -> [u8; 4] { rgba[(16 * 32 + 16) * 4..][..4].try_into().unwrap() };
+
+        let mut r = Renderer::new(&style, view).unwrap();
+        let default_img = r.render().unwrap();
+        assert_eq!(center_px(&default_img), [255, 0, 0, 255]);
+
+        // Override paint color via global-state on the same renderer.
+        r.set_global_state_json(Some(r##"{"color":"#00ff00"}"##)).unwrap();
+        let green_img = r.render().unwrap();
+        assert_eq!(center_px(&green_img), [0, 255, 0, 255]);
+
+        // Override filter expression via global-state; must invalidate cached bucket.
+        r.set_global_state_json(Some(r##"{"show":false}"##)).unwrap();
+        let hidden_img = r.render().unwrap();
+        assert_eq!(center_px(&hidden_img), [0, 0, 0, 255]);
+
+        // Clearing global-state restores style defaults identically to a fresh renderer.
+        r.set_global_state_json(None).unwrap();
+        let restored_img = r.render().unwrap();
+        assert_eq!(restored_img, default_img);
+    }
+
+    #[test]
+    fn feature_state_overrides_and_removal_on_reused_renderer() {
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {
+                "g": {
+                    "type": "geojson",
+                    "promoteId": "key",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "type": "Feature",
+                                "geometry": { "type": "Point", "coordinates": [-10, 0] },
+                                "properties": { "key": "9007199254740992" }
+                            },
+                            {
+                                "type": "Feature",
+                                "geometry": { "type": "Point", "coordinates": [10, 0] },
+                                "properties": { "key": "9007199254740993" }
+                            }
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                { "id": "bg", "type": "background", "paint": { "background-color": "#000000" } },
+                {
+                    "id": "pt",
+                    "type": "circle",
+                    "source": "g",
+                    "paint": {
+                        "circle-radius": 6,
+                        "circle-color": ["coalesce", ["feature-state", "color"], "#ffffff"]
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let view = View {
+            center: [0.0, 0.0],
+            zoom: 0.0,
+            bearing: 0.0,
+            width: 64,
+            height: 64,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let px = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] { rgba[(y * 64 + x) * 4..][..4].try_into().unwrap() };
+        // At zoom 0 (world = 512px), 10 deg = 512 * 10 / 360 ~= 14.22px from center (32, 32).
+        let (lx, rx) = (18usize, 46usize);
+
+        let mut r = Renderer::new(&style, view).unwrap();
+        let base = r.render().unwrap();
+        assert_eq!(px(&base, lx, 32), [255, 255, 255, 255]);
+        assert_eq!(px(&base, rx, 32), [255, 255, 255, 255]);
+
+        // Set state for promoted string IDs that would collide as f64.
+        r.set_feature_states_json(Some(
+            r##"[{"source":"g","id":"9007199254740992","state":{"color":"#ff0000"}},{"source":"g","id":"9007199254740993","state":{"color":"#0000ff"}}]"##,
+        ))
+        .unwrap();
+        let colored = r.render().unwrap();
+        assert_eq!(px(&colored, lx, 32), [255, 0, 0, 255]);
+        assert_eq!(px(&colored, rx, 32), [0, 0, 255, 255]);
+
+        // Remove only one feature's key; the other retains its state.
+        r.remove_feature_state("g", None, Some("9007199254740992"), Some("color"));
+        let partial = r.render().unwrap();
+        assert_eq!(px(&partial, lx, 32), [255, 255, 255, 255]);
+        assert_eq!(px(&partial, rx, 32), [0, 0, 255, 255]);
+
+        // Clearing feature states matches the original render bit for bit.
+        r.set_feature_states_json(None).unwrap();
+        assert_eq!(r.render().unwrap(), base);
     }
 }

@@ -45,6 +45,19 @@ impl FeatureId {
             Self::Other(v) => (**v).clone(),
         }
     }
+
+    /// Key used by `feature-state` lookups (`String(id)` in MapLibre GL JS), keeping full 64-bit
+    /// integer precision for MVT IDs and exact string IDs for promoted properties.
+    pub(crate) fn state_key(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Mvt(id) => std::borrow::Cow::Owned(id.to_string()),
+            Self::Number(n) => std::borrow::Cow::Owned(crate::expression::js::number_to_string(*n)),
+            Self::Other(v) => match v.as_ref() {
+                Value::String(s) => std::borrow::Cow::Borrowed(s),
+                other => std::borrow::Cow::Owned(other.to_js_string()),
+            },
+        }
+    }
 }
 
 /// Geometry stays in layer coordinates. Iterating a feature expands packed
