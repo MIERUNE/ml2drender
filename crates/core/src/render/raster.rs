@@ -415,12 +415,19 @@ impl Target {
     /// GL JS's `drawLayerComposite`: the layer drawn offscreen into `layer`, times `opacity`,
     /// composited with `mode` into the pixels of `self` it isn't hidden from.
     pub fn composite(&mut self, layer: &Target, opacity: f32, mode: LayerBlend) {
+        if opacity == 0.0 {
+            return;
+        }
         for (i, p) in layer.px.iter().enumerate() {
-            // The shader discards transparent texels.
             if p[3] == 0 || !self.visible(i) {
                 continue;
             }
             let s = p.map(|c| c as f32 / 255.0 * opacity);
+            // Like the shader, discard alpha that underflowed when applying opacity
+            // before blend modes unpremultiply the source.
+            if s[3] == 0.0 {
+                continue;
+            }
             if mode == LayerBlend::Normal {
                 self.blend(i, s);
                 continue;
@@ -1013,6 +1020,19 @@ pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_effective_alpha_preserves_the_backdrop() {
+        use LayerBlend::*;
+        let backdrop = [41, 72, 94, 120];
+        for mode in [SoftLight, ColorDodge, ColorBurn, Hue, Saturation, Color, Luminosity] {
+            for (pixel, opacity) in [([30, 20, 10, 64], 0.0), ([1, 0, 0, 1], f32::from_bits(1))] {
+                let mut dst = Target::cleared(1, 1, backdrop);
+                dst.composite(&Target::cleared(1, 1, pixel), opacity, mode);
+                assert_eq!(dst.px[0], backdrop, "{mode:?} at {opacity}");
+            }
+        }
+    }
 
     #[test]
     fn has_pixel_inside_matches_pixels() {

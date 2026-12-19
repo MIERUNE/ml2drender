@@ -565,6 +565,9 @@ impl Gradient {
         let Some(row) = split.checked_sub(1).and_then(|r| self.rows.get(r)) else {
             return [0.0; 4];
         };
+        // A zero-length clip has no normalized progress. Use its first texel.
+        // Clamp before scaling so interpolation and the adjacent index stay finite.
+        let u = if u.is_nan() { 0.0 } else { u.clamp(0.0, 1.0) };
         let w = self.width as f32;
         let texel = |i: i64| row[i.clamp(0, self.width as i64 - 1) as usize].map(|v| v as f32 / 255.0);
         if self.nearest {
@@ -1127,6 +1130,16 @@ fn edge_anchored(points: &[(P, P, f64)], starts: &[usize], k: f64) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn degenerate_gradient_coordinates_sample_the_clip_start() {
+        for nearest in [false, true] {
+            let gradient = Gradient { width: 2, rows: vec![vec![[255, 0, 0, 255], [0, 0, 255, 255]]], nearest };
+            assert_eq!(gradient.sample(f32::NAN, 1), [1.0, 0.0, 0.0, 1.0]);
+            assert_eq!(gradient.sample(f32::MAX, 1), [0.0, 0.0, 1.0, 1.0]);
+            assert_eq!(gradient.sample(0.5, 1), if nearest { [0.0, 0.0, 1.0, 1.0] } else { [0.5, 0.0, 0.5, 1.0] });
+        }
+    }
 
     #[test]
     fn triangle_fans_reset_between_paths() {

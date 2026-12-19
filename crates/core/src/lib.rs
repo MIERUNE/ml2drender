@@ -3904,6 +3904,24 @@ mod tests {
     }
 
     #[test]
+    fn fill_opacity_underflow_preserves_every_background_pixel() {
+        let render = |opacity: f64| {
+            let style = serde_json::json!({"version":8,"sources":{
+                "g":{"type":"geojson","data":{"type":"Polygon",
+                    "coordinates":[[[-60,-60],[60,-60],[60,60],[-60,60],[-60,-60]]]}}
+            },"layers":[
+                {"id":"bg","type":"background","paint":{"background-color":"#4781ab"}},
+                {"id":"f","type":"fill","source":"g","paint":{
+                    "fill-color":"white","fill-layer-blend":"soft-light","fill-layer-opacity":opacity}}
+            ]});
+            Renderer::new(&style.to_string(), View::tile(0, 0, 0, 64)).unwrap().render().unwrap()
+        };
+        let background = render(0.0);
+        assert!(render(1.0) != background);
+        assert!(render(1e-50) == background);
+    }
+
+    #[test]
     fn projected_rasters_blend_with_the_layers_drawn_directly() {
         // A gray image multiplied over a fill: the fill is drawn into the output, the image is
         // warped from the Mercator picture, and the blend needs both.
