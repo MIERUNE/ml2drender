@@ -857,7 +857,10 @@ impl Renderer {
                 let (mw, mh) =
                     ((t.width * t.pixel_ratio).round() as usize, (t.height * t.pixel_ratio).round() as usize);
                 let mut picture = render::raster::Target::new(mw, mh);
-                self.draw_raster(&mut picture, &layer, &self.ctx(), src, mw, mh);
+                let ctx = self.ctx();
+                if let Some(params) = render::raster_layer::RasterParams::new(&layer, &ctx) {
+                    self.draw_raster(&mut picture, &params, &ctx, src);
+                }
                 let mut out = render::raster::Target::new(warp.size[0], warp.size[1]);
                 warp.composite(&mut picture, t, &mut out);
                 encode_png(&crop(out.into_unpremultiplied(), warp.size[0], warp.margin), w as u32, h as u32)
@@ -893,7 +896,9 @@ impl Renderer {
                     elevation = dem.elevation_at(x * d, y * d);
                 }
             }
-            // Terrarium: (r * 256 + g + b / 256) - 32768.
+            // Terrarium: (r * 256 + g + b / 256) - 32768. `clamp` keeps NaN, which would
+            // encode as -32768 m, so write it as 0 m like a pixel without data.
+            let elevation = if elevation.is_nan() { 0.0 } else { elevation };
             let v = (elevation + 32768.0).clamp(0.0, 65535.0 + 255.0 / 256.0);
             rgba.extend_from_slice(&[
                 (v / 256.0).floor() as u8,
@@ -1424,7 +1429,10 @@ impl Renderer {
     /// `*-layer-opacity`, if the layer type has one.
     fn layer_opacity(&self, layer: &style::Layer) -> Option<f64> {
         let p = layer.paint(layer.layer_type().layer_opacity_key()?);
-        Some(render::num(&p.evaluate(&expression::EvalContext::at_zoom(self.transform.zoom))))
+        let opacity = render::num(&p.evaluate(&expression::EvalContext::at_zoom(self.transform.zoom)));
+        // Both bucket retention and drawing must skip layers that composite at zero alpha.
+        // Keep the original precision for the opaque-pass threshold.
+        Some(if opacity as f32 == 0.0 { 0.0 } else { opacity })
     }
 
     /// `*-layer-blend` (`normal` if the layer type has none).
@@ -1753,24 +1761,29 @@ impl Renderer {
                 continue;
             }
             let direct = direct(layer);
-            // A raster blending with the map, which a projected view holds in `out`.
+            // A skipped raster must not split a pending Mercator picture or allocate a blend target.
+            let raster = if layer.layer_type() == &LayerType::Raster {
+                let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
+                let Some(params) = render::raster_layer::RasterParams::new(layer, &ctx) else { continue };
+                Some((src, params, self.layer_blend(layer)))
+            } else {
+                None
+            };
             let blended_raster = warp.is_some()
-                && layer.layer_type() == &LayerType::Raster
-                && self.layer_blend(layer) != render::raster::LayerBlend::Normal;
+                && raster.as_ref().is_some_and(|(_, _, blend)| *blend != render::raster::LayerBlend::Normal);
             if let (Some(wp), Some(o), true) = (&warp, &mut out, (direct || blended_raster) && warped_pending) {
                 wp.composite(&mut target, t, o);
                 warped_pending = false;
             }
-            warped_pending |= warp.is_some() && !direct;
-            if let (Some(wp), Some(o), true) = (&warp, &mut out, blended_raster) {
-                // Drawn alone into the Mercator picture, warped, then blended into `out`.
-                let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
-                let (w, h) = (target.w, target.h);
-                self.draw_raster(&mut target, layer, &ctx, src, w, h);
-                let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
-                wp.composite(&mut target, t, &mut off);
-                o.composite(&off, 1.0, self.layer_blend(layer));
-                warped_pending = false;
+            if let (Some(wp), Some(o), Some((src, params, blend))) = (&warp, &mut out, &raster)
+                && blended_raster
+            {
+                // Draw alone into the Mercator picture, warp, then blend into the map.
+                if self.draw_raster(&mut target, params, &ctx, src) {
+                    let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
+                    wp.composite(&mut target, t, &mut off);
+                    o.composite(&off, 1.0, *blend);
+                }
                 continue;
             }
             let (main, lctx) = match &mut out {
@@ -1805,14 +1818,25 @@ impl Renderer {
             }
             if layer.layer_type() == &LayerType::Hillshade || layer.layer_type() == &LayerType::ColorRelief {
                 if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
-                    self.draw_dem_layer(main, layer, lctx, src, lw, lh);
+                    let drawn = self.draw_dem_layer(main, layer, lctx, src, lw, lh);
+                    warped_pending |= warp.is_some() && drawn;
                 }
                 continue;
             }
-            if !matches!(
-                layer.layer_type(),
-                LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::Raster | LayerType::Heatmap
-            ) {
+            if let Some((src, params, blend)) = raster {
+                if blend == render::raster::LayerBlend::Normal {
+                    let drawn = self.draw_raster(main, &params, lctx, src);
+                    warped_pending |= warp.is_some() && drawn;
+                } else {
+                    let mut off = render::raster::Target { clip: main.clip, ..render::raster::Target::new(lw, lh) };
+                    if self.draw_raster(&mut off, &params, lctx, src) {
+                        main.composite(&off, 1.0, blend);
+                    }
+                }
+                continue;
+            }
+            if !matches!(layer.layer_type(), LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::Heatmap)
+            {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
@@ -1825,13 +1849,6 @@ impl Renderer {
             let clip = main.clip;
             let mut offscreen = (layer_opacity < 1.0 || blend != render::raster::LayerBlend::Normal)
                 .then(|| render::raster::Target { clip, ..render::raster::Target::new(lw, lh) });
-            if layer.layer_type() == &LayerType::Raster {
-                self.draw_raster(offscreen.as_mut().unwrap_or(&mut *main), layer, lctx, src, lw, lh);
-                if let Some(off) = &offscreen {
-                    main.composite(off, 1.0, blend);
-                }
-                continue;
-            }
             let dest = offscreen.as_mut().unwrap_or(&mut *main);
             let resolved = frame.get(self, name, src);
             self.with_tiles(resolved, lctx, src, layer, (lw, lh, clip), |tiles| match layer.layer_type() {
@@ -2051,19 +2068,18 @@ impl Renderer {
         opaque_drawn
     }
 
+    /// Whether a quad was submitted, so an empty picture needs no warp.
     fn draw_raster(
         &self,
         target: &mut render::raster::Target,
-        layer: &style::Layer,
+        params: &render::raster_layer::RasterParams,
         ctx: &render::Ctx,
         src: &Source,
-        w: usize,
-        h: usize,
-    ) {
-        use render::raster_layer::{Quad, RasterParams, draw_quad};
-        let params = RasterParams::new(layer, ctx);
+    ) -> bool {
+        use render::raster_layer::{Quad, draw_quad};
+        let (w, h) = (target.w, target.h);
         if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
-            let Some((id, corners)) = image_tile(coordinates) else { return };
+            let Some((id, corners)) = image_tile(coordinates) else { return false };
             let warp = image_warp(&corners);
             let parallelogram = warp == [0.0, 0.0, 1.0] && {
                 let [tl, tr, br, bl] = corners;
@@ -2078,9 +2094,9 @@ impl Renderer {
             for wrap in (x0 / ws).floor() as i32 - 1..=(x1 / ws).floor() as i32 + 1 {
                 let tile = RenderTile { overscaled_z: id.z, wrap, canonical: id };
                 let q = Quad { tile, corners, warp, subdivided: warp[2] > 0.0 && !parallelogram };
-                draw_quad(target, ctx, &q, tex, &params, None);
+                draw_quad(target, ctx, &q, tex, params, None);
             }
-            return;
+            return true;
         }
         let resolved = self.resolve(src).0;
         let tiles: Vec<RenderTile> = resolved.iter().map(|r| r.0).collect();
@@ -2088,11 +2104,14 @@ impl Renderer {
         // clipped so that the higher zoom wins.
         let mixed = tiles.iter().any(|t| t.canonical.z != tiles[0].canonical.z);
         let masks = if mixed { Some(ctx.masks(&tiles, w, h)) } else { None };
+        let mut drawn = false;
         for (i, (rt, data_id)) in resolved.iter().enumerate() {
             if let Some(Some(TileData::Raster(tex))) = src.tiles.get(data_id) {
-                draw_quad(target, ctx, &Quad::tile(*rt), tex, &params, masks.as_ref().map(|m| &m[i]));
+                drawn = true;
+                draw_quad(target, ctx, &Quad::tile(*rt), tex, params, masks.as_ref().map(|m| &m[i]));
             }
         }
+        drawn
     }
 
     /// Hillshade / color-relief: each drawn DEM tile takes its 2px border from the drawn tiles
@@ -2139,9 +2158,9 @@ impl Renderer {
         src: &Source,
         w: usize,
         h: usize,
-    ) {
+    ) -> bool {
         let hillshade = if layer.layer_type() == &LayerType::Hillshade {
-            let Some(params) = render::dem::HillshadeParams::new(layer, ctx) else { return };
+            let Some(params) = render::dem::HillshadeParams::new(layer, ctx) else { return false };
             Some(params)
         } else {
             None
@@ -2155,8 +2174,10 @@ impl Renderer {
         });
         let mixed = tiles.iter().any(|t| t.canonical.z != tiles[0].canonical.z);
         let masks = if mixed { Some(ctx.masks(&tiles, w, h)) } else { None };
+        let mut drawn = false;
         for (i, t) in tiles.iter().enumerate() {
             let Some(dem) = &dems[i] else { continue };
+            drawn = true;
             let mask = masks.as_ref().map(|m| &m[i]);
             if let Some(params) = &hillshade {
                 render::dem::draw_hillshade_tile(target, ctx, t, dem, params, mask);
@@ -2165,6 +2186,7 @@ impl Renderer {
                 render::dem::draw_color_relief_tile(target, ctx, t, &dem.dem, ramp, mask);
             }
         }
+        drawn
     }
 }
 
@@ -3535,6 +3557,32 @@ mod tests {
     }
 
     #[test]
+    fn dem_export_writes_nan_elevations_as_zero() {
+        let view = reproject::ProjectedView {
+            projjson: test_crs::geographic(),
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            bearing: 0.0,
+            width: 16,
+            height: 16,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        // The red factor overflows f32, and infinity times a zero channel is NaN.
+        let style = r#"{"version":8,"sources":{"d":{"type":"raster-dem","tiles":["d/{z}/{x}/{y}"],
+            "tileSize":256,"encoding":"custom","redFactor":1e39}},"layers":[]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&view).unwrap();
+        r.set_export_source(Some("d")).unwrap();
+        let tile = encode_png(&[0, 0, 0, 255].repeat(256 * 256), 256, 256).unwrap();
+        for n in r.needs() {
+            r.provide(&n.url, Some(&tile));
+        }
+        let img = image::Image::decode(&r.export_tile(0).unwrap()).unwrap();
+        assert!(img.data.chunks(4).all(|p| p == [128, 0, 0, 255]));
+    }
+
+    #[test]
     fn exports_rasters_images_and_dems_on_the_output_grid() {
         // Longlat 0°–10° on 100 px: pixel x is at longitude (x + 0.5) / 10.
         let view = reproject::ProjectedView {
@@ -4117,6 +4165,80 @@ mod tests {
         for x in 6..58 {
             assert_eq!(rgba[(16 * 64 + x) * 4 + 3], 255, "x {x}");
         }
+    }
+
+    #[test]
+    fn zero_length_geojson_line_has_finite_clip_metrics() {
+        let style = r#"{"version":8,"sources":{"g":{"type":"geojson","lineMetrics":true,
+            "tolerance":0,"data":{"type":"LineString","coordinates":[[0,0],[0,0]]}}},
+            "layers":[{"id":"l","type":"line","source":"g"}]}"#;
+        let r = Renderer::new(style, View::tile(0, 0, 0, 64)).unwrap();
+        let Data::GeoJson(g) = &r.sources["g"].data else { unreachable!() };
+        let tile = g.tile(0, 0, 0);
+        for key in [geojson::CLIP_START, geojson::CLIP_END] {
+            assert_eq!(tile.features[0].properties.get(key).unwrap().to_value().as_f64(), Some(0.0));
+        }
+    }
+
+    #[test]
+    fn skipped_rasters_preserve_pending_pixels() {
+        use serde_json::json;
+        let png = encode_png(&[60, 80, 120, 255].repeat(16), 4, 4).unwrap();
+        let render = |projected: bool, extra: Option<J>| {
+            let mut style = json!({"version":8,"sources":{
+                "i":{"type":"image","url":"/i.png","coordinates":[[-90,60],[90,60],[90,-60],[-90,-60]]}},
+                "layers":[{"id":"image","type":"raster","source":"i"}]});
+            if let Some(extra) = extra {
+                style["layers"].as_array_mut().unwrap().push(extra);
+            }
+            let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 64)).unwrap();
+            if projected {
+                r.set_projected_view(&reproject::ProjectedView {
+                    projjson: test_crs::projected("Popular Visualisation Pseudo Mercator", test_crs::WGS84, &[]),
+                    bbox: [-1e7, -1e7, 1e7, 1e7],
+                    bearing: 0.0,
+                    width: 64,
+                    height: 64,
+                    pixel_ratio: 1.0,
+                    margin: 0,
+                    tiled: false,
+                })
+                .unwrap();
+            }
+            for need in r.needs() {
+                r.provide(&need.url, Some(&png));
+            }
+            r.render().unwrap()
+        };
+        for projected in [false, true] {
+            let expected = render(projected, None);
+            assert!(expected.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+            for blend in ["normal", "multiply"] {
+                for (source, opacity) in [("i", 0.0), ("i", 1e-50), ("missing", 1.0)] {
+                    let layer = json!({"id":"skip","type":"raster","source":source,
+                        "paint":{"raster-opacity":opacity,"raster-layer-blend":blend}});
+                    assert!(render(projected, Some(layer)) == expected, "{projected} {blend} {source} {opacity}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_opacity_underflow_preserves_every_background_pixel() {
+        let render = |opacity: f64| {
+            let style = serde_json::json!({"version":8,"sources":{
+                "g":{"type":"geojson","data":{"type":"Polygon",
+                    "coordinates":[[[-60,-60],[60,-60],[60,60],[-60,60],[-60,-60]]]}}
+            },"layers":[
+                {"id":"bg","type":"background","paint":{"background-color":"#4781ab"}},
+                {"id":"f","type":"fill","source":"g","paint":{
+                    "fill-color":"white","fill-layer-blend":"soft-light","fill-layer-opacity":opacity}}
+            ]});
+            Renderer::new(&style.to_string(), View::tile(0, 0, 0, 64)).unwrap().render().unwrap()
+        };
+        let background = render(0.0);
+        assert!(render(1.0) != background);
+        assert!(render(1e-50) == background);
     }
 
     #[test]

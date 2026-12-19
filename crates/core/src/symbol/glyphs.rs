@@ -84,7 +84,14 @@ fn fields(data: &[u8]) -> Option<(u32, &[u8], Metrics)> {
     Some((id, bytes, m))
 }
 
+/// Largest glyph side accepted from a PBF. The bitmap is allocated from the declared
+/// size whatever the data length, and SDF glyphs are rendered at 24 px.
+const MAX_SIDE: f64 = 256.0;
+
 fn make_glyph(bytes: &[u8], m: Metrics) -> Option<Glyph> {
+    if m.width > MAX_SIDE || m.height > MAX_SIDE {
+        return None;
+    }
     let (bw, bh) =
         ((m.width as usize).checked_add(2 * BORDER as usize)?, (m.height as usize).checked_add(2 * BORDER as usize)?);
     // Even an empty glyph (a space) gets a zero-filled bitmap and so an atlas rect and a quad.
@@ -350,6 +357,16 @@ mod tests {
         expected[24..31].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
         expected[35] = 8;
         assert_eq!(glyph.bitmap, expected);
+    }
+
+    #[test]
+    fn oversized_glyphs_are_dropped_before_allocating() {
+        // Width and height 1,000,000 without a bitmap.
+        let (_, bytes, metrics) = fields(&[24, 192, 132, 61, 32, 192, 132, 61]).unwrap();
+        assert_eq!((metrics.width, metrics.height), (1e6, 1e6));
+        assert!(make_glyph(bytes, metrics).is_none());
+        let (_, bytes, metrics) = fields(&[24, 128, 2, 32, 128, 2]).unwrap();
+        assert_eq!(make_glyph(bytes, metrics).unwrap().bw, 262);
     }
 
     #[test]

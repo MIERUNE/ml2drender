@@ -22,16 +22,20 @@ pub struct RasterParams {
 }
 
 impl RasterParams {
-    pub fn new(layer: &Layer, ctx: &Ctx) -> RasterParams {
+    pub fn new(layer: &Layer, ctx: &Ctx) -> Option<RasterParams> {
         let t = super::dummy_tile();
         let p = |n: &str| ctx.paint(layer, n, None, &t);
+        let opacity = num(&p("raster-opacity")) as f32;
+        if opacity == 0.0 {
+            return None;
+        }
         let hue = num(&p("raster-hue-rotate")).to_radians();
         let (s, c) = hue.sin_cos();
         let sat = num(&p("raster-saturation"));
         let con = num(&p("raster-contrast"));
         let nearest = p("resampling").as_str() == Some("nearest") || p("raster-resampling").as_str() == Some("nearest");
-        RasterParams {
-            opacity: num(&p("raster-opacity")) as f32,
+        Some(RasterParams {
+            opacity,
             brightness_low: num(&p("raster-brightness-min")) as f32,
             brightness_high: num(&p("raster-brightness-max")) as f32,
             saturation: (if sat > 0.0 { 1.0 - 1.0 / (1.001 - sat) } else { -sat }) as f32,
@@ -42,7 +46,7 @@ impl RasterParams {
                 ((3f64.sqrt() * s - c + 1.0) / 3.0) as f32,
             ],
             mag: if nearest { Filter::Nearest } else { Filter::Linear },
-        }
+        })
     }
 
     fn neutral_color(&self) -> bool {
