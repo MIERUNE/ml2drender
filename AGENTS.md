@@ -86,7 +86,7 @@ pnpm lint                          # cargo fmt --check・clippy -D warnings(ネ�
 
 - **テスト特化のハードコード、特定ケースへの分岐は禁止。** 仕様に基づく実装のみ。通らないケースは通らないまま残す。
 - 差が大きい失敗(アンチエイリアスやジョイン形状以外)は個別に原因を調査する。アンチエイリアスやジョイン形状は MapLibre(GPU)と差が出るので許容差で吸収する。
-- **描画変更の合否は MapLibre GL JS の参照画像と各ケースの許容差で判断する。** 高速化・省メモリ化でも `pnpm test:render` を実行し、新しい失敗がないことを確認する。既知の失敗が通ったら `crates/cli/tests/known-failures.json` から該当項目を外す。DEM を含め、変更前の RGBA とのバイト一致は求めない。`results.json` の `hash` や `pnpm bench` の出力差は調査の手掛かりに使う。画素が変わった場合は GL JS との画像差分率がどう変わったかを PR に記す。
+- **描画変更の合否は MapLibre GL JS の参照画像と各ケースの許容差で判断する。** 高速化・省メモリ化でも `pnpm test:render` を実行し、新しい失敗がないことを確認する。既知の失敗が通ったら `crates/cli/tests/known-failures.json` から該当項目を外す。DEM を含め、変更前の RGBA とのバイト一致は求めない。ただし出力を変えない前提の変更では `results.json` の `hash` と `pnpm bench` の RGBA が変更前と一致することを確認し、画素が変わる場合は変わったケース・画素数・最大差(および GL JS 参照画像がある場合は差分率の変化)を PR に記す。
 - 同じビルドで同一条件の再描画を比較するキャッシュ整合性テストでは、引き続き RGBA の完全一致を確認する。GL JS に参照画像のない投影ビューは既存のスナップショットの許容差で判定する。
 - メモリは WASM の `memory.buffer.byteLength`(ピーク)で測り、密なタイル(都市部の z14 など)でも確かめる。計測は `pnpm bench`(中央値)で前後を比較し、効果が誤差の範囲の試作は採用しない。
 - **メルカトル固有の仮定を増やさない。** 将来は他の投影も対応する予定なので、最適化の適用可否は地理座標・緯度・bearing 0 ではなく投影後の画面形状から判断する。
@@ -96,7 +96,7 @@ pnpm lint                          # cargo fmt --check・clippy -D warnings(ネ�
 
 - x86_64 のネイティブビルド(CLI・napi・python)は x86-64-v2(`.cargo/config.toml`。SSE4.1 の丸め命令で libm 呼び出しを避ける。出力は変わらない)。
 - `pnpm build:wasm` で専用 `wasm` プロファイル(opt-level 3 / fat LTO / codegen-units 1 / panic abort / strip)と simd128 を使用。成果物は `target/wasm32-unknown-unknown/wasm/` から公開パッケージへコピーする。
-- 明示的 SIMD(`core::arch::wasm32`)は `wasm32` かつ `simd128` のときだけ使う。ネイティブのテストランナーはこの経路を通らないため、`x4.rs` 等を変更したら WASM でも対象の render テストを描画し、GL JS の参照画像と同じ許容差で判定する。
+- 明示的 SIMD(`core::arch::wasm32`)は `wasm32` かつ `simd128` のときだけ使う。ネイティブのテストランナーはこの経路を通らないため、`x4.rs` 等を変更したら `node scripts/compare-wasm.ts before.wasm after.wasm`(微小な丸め差を許容する変更は `--allow-diff`)で変更前後の WASM 出力を比較し、意図しない差がないことを確認する(差がある場合は変わったケース・画素数・最大差を PR に記す)。
 
 ## 既知の非対応(仕様上・設計上の理由で通らないもの)
 
