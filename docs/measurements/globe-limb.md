@@ -1,6 +1,6 @@
 # Globe horizon outline
 
-Base commit `7ee4cc4`. MapLibre GL JS draws the globe's backgrounds and
+Base commit `1d850c9`, fixtures at MapLibre GL JS `e99b5ba` (`scripts/fetch-fixtures.sh`). MapLibre GL JS draws the globe's backgrounds and
 rasters as flat triangles between vertices on the sphere, cut at the horizon
 plane. The outline is a polygon just inside the horizon's circle, and its
 edge has no anti-aliasing. Drawing up to the circle itself covered up to
@@ -21,8 +21,8 @@ cut at the same outline here.
 
 | | Pass | Fail | Skip |
 |---|---:|---:|---:|
-| `7ee4cc4` | 1,142 | 30 | 679 |
-| This change | 1,153 | 19 | 679 |
+| `1d850c9` | 1,151 | 30 | 696 |
+| This change | 1,162 | 19 | 696 |
 
 The 11 tests that now pass are globe views: `fill-layer-opacity/globe`,
 `line-layer-opacity/globe`, five under `projection/globe/antimeridian-overdraw`,
@@ -47,7 +47,7 @@ The 10 globe tests that still fail are not limited by the outline:
 The outline is built once per view when the horizon is in it. Background-only views on an Apple M-series CPU, native
 release build, three runs each:
 
-| View | `7ee4cc4` ms | This change ms |
+| View | Before ms | This change ms |
 |---|---:|---:|
 | Zoom 0, 512 square | 3.2 to 4.4 | 3.2 to 3.4 |
 | Zoom 2, 512 square | 3.9 to 5.3 | 4.0 to 4.1 |
