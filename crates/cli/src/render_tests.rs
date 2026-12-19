@@ -348,9 +348,17 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
     if nonzero(&style["roll"]) {
         return Some("roll != 0 (3D)".into());
     }
-    if style.get("projection").is_some_and(|p| p["type"] != "mercator") {
+    if style.get("projection").is_some_and(|p| match p.get("type") {
+        None | Some(Value::Array(_)) => false,
+        Some(Value::String(s)) => !matches!(s.as_str(), "mercator" | "globe" | "vertical-perspective"),
+        _ => true,
+    }) {
         return Some("non-mercator projection".into());
     }
+    let sky_disabled = style
+        .get("sky")
+        .and_then(Value::as_object)
+        .is_some_and(|sky| sky.len() == 1 && sky.get("atmosphere-blend").and_then(Value::as_f64) == Some(0.0));
     let t = &style["metadata"]["test"];
     let ops = t["operations"].as_array().into_iter().flatten().filter_map(|o| o[0].as_str());
     if let Some(op) = ops.into_iter().find(|op| !NOOP_OPERATIONS.contains(op)) {
@@ -360,9 +368,14 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
     let sources = style["sources"].as_object().into_iter().flat_map(|o| o.values());
     let checks = [
         layers.clone().find_map(|l| rule("layer_types", l["type"].as_str()?)),
+        layers.clone().find_map(|l| l["layout"].as_object()?.keys().find_map(|k| rule("layout_properties", k))),
         sources.clone().find_map(|s| rule("source_types", s["type"].as_str()?)),
         sources.clone().find_map(|s| rule("source_encodings", s["encoding"].as_str()?)),
-        style.as_object()?.keys().find_map(|k| rule("style_properties", k)),
+        style
+            .as_object()?
+            .keys()
+            .filter(|k| !(sky_disabled && k.as_str() == "sky"))
+            .find_map(|k| rule("style_properties", k)),
         t.as_object().into_iter().flat_map(|o| o.keys()).find_map(|k| rule("test_options", k)),
     ];
     checks.into_iter().flatten().next()

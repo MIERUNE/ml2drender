@@ -55,6 +55,7 @@ enum Method {
     NatEarth(NatEarth),
     Wintri(Wintri),
     Mill(Mill),
+    Globe(Globe),
 }
 
 impl Projection {
@@ -63,6 +64,15 @@ impl Projection {
     pub fn parse(projjson: &str) -> Result<Projection, Error> {
         let json: J = projjson.parse().map_err(|e: serde_json::Error| unsupported(format!("PROJJSON: {e}")))?;
         Projection::from_proj_string(&proj_string(&json)?)
+    }
+
+    /// MapLibre GL JS's vertical-perspective globe (and its transition to Web Mercator), returning
+    /// CSS pixels centered on `center` at `bearing = 0` (+x east, +y north).
+    pub(crate) fn globe(center: [f64; 2], radius_px: f64, dist_px: f64, world_size: f64, globeness: f64) -> Projection {
+        Projection {
+            method: Method::Globe(Globe::new(center[1], radius_px, dist_px, world_size, globeness)),
+            p: Origin { lon_0: center[0], origin: [0.0, 0.0], to_meter: 1.0 },
+        }
     }
 
     /// The PROJ string `proj_string` makes of a PROJJSON CRS.
@@ -259,6 +269,7 @@ impl Projection {
             Method::NatEarth(m) => m.forward(lam, phi),
             Method::Wintri(m) => m.forward(lam, phi),
             Method::Mill(m) => m.forward(lam, phi),
+            Method::Globe(m) => m.forward(lam, phi),
         })
     }
 
@@ -279,6 +290,7 @@ impl Projection {
     pub fn center(&self) -> [f64; 2] {
         let lat = match &self.method {
             Method::Ortho(o) => o.lat_0,
+            Method::Globe(g) => g.lat_0,
             _ => 0.0,
         };
         [self.p.lon_0, lat]
@@ -287,9 +299,92 @@ impl Projection {
     /// CRS units in a turn of Web Mercator's equator: the zoom of a scale is read as Web Mercator's
     /// (OGC scale denominators).
     pub fn units_per_turn(&self) -> f64 {
-        match self.method {
+        match &self.method {
             Method::LongLat => 360.0,
+            Method::Globe(g) => g.world_size,
             _ => 2.0 * PI * 6378137.0 / self.p.to_meter,
+        }
+    }
+
+    /// For a `Globe` projection: perspective scale factor `d / w` (`camera_to_center / clip_w`) at
+    /// `(lng, lat)` in degrees. Returns `1.0` for non-globe projections.
+    pub(crate) fn globe_perspective_scale(&self, lng: f64, lat: f64) -> f64 {
+        let Method::Globe(g) = &self.method else { return 1.0 };
+        let phi = lat.clamp(-90.0, 90.0).to_radians();
+        let lam = self.p.lam(lng);
+        let (_, gw, _) = g.forward_vp(lam, phi);
+        let w = g.dist * (1.0 - g.globeness) + gw * g.globeness;
+        if w > 1e-12 { g.dist / w } else { 1.0 }
+    }
+
+    /// For a `Globe` projection: globe radius in CSS pixels (`0.0` for non-globe projections).
+    pub(crate) fn globe_radius_px(&self) -> f64 {
+        match &self.method {
+            Method::Globe(g) => g.radius,
+            _ => 0.0,
+        }
+    }
+
+    /// For a `Globe` projection: rotate the surface unit vector at `(lng, lat)` along its local
+    /// east/south tangent frame by angles `(ax, ay)` (radians, matching GL JS `globeRotateVector`)
+    /// and return `([x_clip, y_clip, w_clip], clip_dist)` where `[x_clip / w_clip, y_clip / w_clip]`
+    /// is CRS CSS pixels and `clip_dist >= 0.0` is in front of the globe horizon.
+    pub(crate) fn globe_rotate_clip(&self, lng: f64, lat: f64, ax: f64, ay: f64) -> Option<([f64; 3], f64)> {
+        let Method::Globe(g) = &self.method else { return None };
+        let phi = lat.clamp(-90.0, 90.0).to_radians();
+        let lam = self.p.lam(lng);
+        let (sinphi, cosphi) = phi.sin_cos();
+        let (sinlam, coslam) = lam.sin_cos();
+        // Unit vector in central-meridian-aligned globe frame (+x east, +y north, +z toward lon_0).
+        let vx = sinlam * cosphi;
+        let vy = sinphi;
+        let vz = coslam * cosphi;
+        // Local east (`cross((0,1,0), v)`) and local south (`cross(east, v)`), matching GL JS `globeRotateVector`.
+        let mut rx = vz;
+        let mut rz = -vx;
+        let rlen = (rx * rx + rz * rz).sqrt();
+        if rlen > 1e-12 {
+            rx /= rlen;
+            rz /= rlen;
+        } else {
+            rx = 1.0;
+            rz = 0.0;
+        }
+        let ux = -rz * vy;
+        let uy = rz * vx - rx * vz;
+        let uz = rx * vy;
+        let (tx, ty) = (ax.tan(), ay.tan());
+        let nx = vx + rx * tx + ux * ty;
+        let ny = vy + uy * ty;
+        let nz = vz + rz * tx + uz * ty;
+        let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+        let (nx, ny, nz) = (nx / nlen, ny / nlen, nz / nlen);
+        let xp = nx;
+        let yp = ny * g.cosph0 - nz * g.sinph0;
+        let zp = ny * g.sinph0 + nz * g.cosph0;
+        let gw = g.dist + g.radius * (1.0 - zp);
+        let clip_d = if g.globeness >= 0.9999 { zp - g.horizon_z } else { 1.0 };
+        Some(([g.radius * xp * g.dist, g.radius * yp * g.dist, gw], clip_d))
+    }
+
+    /// For a `Globe` projection: rotate the surface unit vector at `(lng, lat)` along its local
+    /// east/south tangent frame by angles `(ax, ay)` (radians, matching GL JS `globeRotateVector`)
+    /// and project to CRS CSS pixels (`[NaN, NaN]` if behind the horizon).
+    pub(crate) fn globe_rotate_forward(&self, lng: f64, lat: f64, ax: f64, ay: f64) -> [f64; 2] {
+        let Some(([xc, yc, gw], clip_d)) = self.globe_rotate_clip(lng, lat, ax, ay) else {
+            return [f64::NAN; 2];
+        };
+        if clip_d < -1e-12 {
+            return [f64::NAN; 2];
+        }
+        [xc / gw, yc / gw]
+    }
+
+    /// For a `Globe` projection: exact maximum visible disk radius in CSS pixels (`f64::INFINITY` if not a pure globe disk).
+    pub(crate) fn globe_disk_radius_px(&self) -> f64 {
+        match &self.method {
+            Method::Globe(g) if g.globeness >= 0.9999 => g.radius * (g.h_over_r / (2.0 + g.h_over_r)).sqrt(),
+            _ => f64::INFINITY,
         }
     }
 
@@ -325,6 +420,7 @@ impl Projection {
             Method::NatEarth(m) => m.inverse(xy),
             Method::Wintri(m) => m.inverse(xy),
             Method::Mill(m) => m.inverse(xy),
+            Method::Globe(m) => m.inverse(xy),
         };
         let lon_0 = self.p.lon_0;
         let r = [(lon_0 + lam.to_degrees() + 540.0).rem_euclid(360.0) - 180.0, phi.to_degrees()];
@@ -1094,6 +1190,142 @@ impl Aeqd {
             return [f64::NAN; 2];
         }
         [lon.to_radians(), lat.to_radians()]
+    }
+}
+
+/// MapLibre GL JS's vertical-perspective globe (`pitch = 0`) and its linear clip-space transition
+/// to Web Mercator (`globeness` in `(0, 1]`). Coordinates are CSS pixels centered on the camera's
+/// center (+x east, +y north).
+#[derive(Debug)]
+pub struct Globe {
+    lat_0: f64,
+    phi_0: f64,
+    sinph0: f64,
+    cosph0: f64,
+    /// Globe radius in CSS pixels (`worldSize / (2*PI) / cos(min(|lat_0|, MAX_LAT))`).
+    radius: f64,
+    /// Camera-to-center distance in CSS pixels (`1.5 * height`, matching GL JS's default FOV `atan(3/4)`).
+    dist: f64,
+    /// `dist / radius` (`P - 1`, where `P = 1 + dist / radius`).
+    h_over_r: f64,
+    /// Horizon clipping threshold `1 / P = radius / (radius + dist)`.
+    horizon_z: f64,
+    world_size: f64,
+    center_my: f64,
+    globeness: f64,
+}
+
+impl Globe {
+    fn new(lat_0: f64, radius: f64, dist: f64, world_size: f64, globeness: f64) -> Self {
+        let phi_0 = lat_0.clamp(-90.0, 90.0).to_radians();
+        let (sinph0, cosph0) = phi_0.sin_cos();
+        let h_over_r = dist / radius;
+        let horizon_z = 1.0 / (1.0 + h_over_r);
+        let center_my = crate::tile::mercator_y(lat_0.clamp(-crate::tile::MAX_LAT, crate::tile::MAX_LAT));
+        Self { lat_0, phi_0, sinph0, cosph0, radius, dist, h_over_r, horizon_z, world_size, center_my, globeness }
+    }
+
+    fn forward_vp(&self, lam: f64, phi: f64) -> ([f64; 2], f64, f64) {
+        let (sinphi, cosphi) = phi.sin_cos();
+        let (sinlam, coslam) = lam.sin_cos();
+        let half_dphi = 0.5 * (phi - self.phi_0);
+        let half_lam = 0.5 * lam;
+        let s_dphi = half_dphi.sin();
+        let s_lam = half_lam.sin();
+        // `1 - z'` via haversine to avoid cancellation near the center at high zoom.
+        let one_minus_z = 2.0 * (s_dphi * s_dphi + cosphi * self.cosph0 * s_lam * s_lam);
+        let z = 1.0 - one_minus_z;
+        let x = cosphi * sinlam;
+        let y = sinphi * self.cosph0 - cosphi * self.sinph0 * coslam;
+        let w = self.dist + self.radius * one_minus_z;
+        ([self.radius * x, self.radius * y], w, z)
+    }
+
+    fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+        let ([gx, gy], gw, z) = self.forward_vp(lam, phi);
+        if self.globeness >= 0.9999 {
+            if z < self.horizon_z - 1e-12 {
+                return [f64::NAN; 2];
+            }
+            let s = self.dist / gw;
+            return [gx * s, gy * s];
+        }
+        // During transition (0 < globeness < 1), match `_projection_globe.vertex.glsl`:
+        // clip backfacing sphere points once past the z threshold (0.2), blend xyw linearly.
+        if self.globeness > 0.2 && z < self.horizon_z - 1e-12 {
+            return [f64::NAN; 2];
+        }
+        let my = crate::tile::mercator_y(phi.to_degrees().clamp(-crate::tile::MAX_LAT, crate::tile::MAX_LAT));
+        let fx = lam / (2.0 * PI) * self.world_size;
+        let fy = -(my - self.center_my) * self.world_size;
+        let g = self.globeness;
+        let w = self.dist * (1.0 - g) + gw * g;
+        if w <= 1e-12 {
+            return [f64::NAN; 2];
+        }
+        let s = self.dist / w;
+        [(fx * (1.0 - g) + gx * g) * s, (fy * (1.0 - g) + gy * g) * s]
+    }
+
+    fn inverse_vp(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        let (a, b) = (x / self.dist, y / self.dist);
+        let r2 = a * a + b * b;
+        let p2_m1 = self.h_over_r * (2.0 + self.h_over_r);
+        let disc = 1.0 - r2 * p2_m1;
+        if disc < 0.0 {
+            return [f64::NAN; 2];
+        }
+        let p = 1.0 + self.h_over_r;
+        // Rationalized `(P - sqrt(disc)) / (1 + r2)` avoids cancellation at high zoom.
+        let s = p2_m1 / (p + disc.sqrt());
+        let (xp, yp, zp) = (a * s, b * s, p - s);
+        let sin_phi = (yp * self.cosph0 + zp * self.sinph0).clamp(-1.0, 1.0);
+        let z_eq = zp * self.cosph0 - yp * self.sinph0;
+        [xp.atan2(z_eq), sin_phi.asin()]
+    }
+
+    fn inverse(&self, xy: [f64; 2]) -> [f64; 2] {
+        if self.globeness >= 0.9999 {
+            return self.inverse_vp(xy);
+        }
+        // Start from vertical-perspective inverse when inside the disk, else flat Mercator.
+        let mut lp = self.inverse_vp(xy);
+        if !lp[0].is_finite() {
+            let lam = (xy[0] / self.world_size) * 2.0 * PI;
+            let my = self.center_my - xy[1] / self.world_size;
+            if !(0.0..=1.0).contains(&my) {
+                return [f64::NAN; 2];
+            }
+            lp = [lam, crate::tile::mercator_lat(my).to_radians()];
+        }
+        // 2D Newton-Raphson on `forward(lam, phi) = xy`.
+        let eps = 1e-7;
+        for _ in 0..8 {
+            let f = self.forward(lp[0], lp[1]);
+            if !f[0].is_finite() {
+                return [f64::NAN; 2];
+            }
+            let (rx, ry) = (f[0] - xy[0], f[1] - xy[1]);
+            if rx * rx + ry * ry < 1e-18 {
+                return lp;
+            }
+            let fl = self.forward(lp[0] + eps, lp[1]);
+            let fp = self.forward(lp[0], (lp[1] + eps).min(FRAC_PI_2));
+            let dphi = (lp[1] + eps).min(FRAC_PI_2) - lp[1];
+            if !fl[0].is_finite() || !fp[0].is_finite() || dphi.abs() < 1e-12 {
+                return [f64::NAN; 2];
+            }
+            let (j00, j10) = ((fl[0] - f[0]) / eps, (fl[1] - f[1]) / eps);
+            let (j01, j11) = ((fp[0] - f[0]) / dphi, (fp[1] - f[1]) / dphi);
+            let det = j00 * j11 - j01 * j10;
+            if det.abs() < 1e-24 {
+                return [f64::NAN; 2];
+            }
+            lp[0] -= (j11 * rx - j01 * ry) / det;
+            lp[1] = (lp[1] - (-j10 * rx + j00 * ry) / det).clamp(-FRAC_PI_2, FRAC_PI_2);
+        }
+        let f = self.forward(lp[0], lp[1]);
+        if f[0].is_finite() && (f[0] - xy[0]).hypot(f[1] - xy[1]) < 1e-3 { lp } else { [f64::NAN; 2] }
     }
 }
 
@@ -2863,5 +3095,42 @@ mod tests {
         .unwrap();
         let apex = aea.forward(0.0, 90.0);
         assert_eq!(aea.inverse([1e6, apex[1] + 5e6]), None);
+    }
+
+    #[test]
+    fn globe_projection_roundtrip_horizon_and_transition() {
+        let make = |center: [f64; 2], zoom: f64, globeness: f64| {
+            let ws = 512.0 * 2f64.powf(zoom);
+            let planet_scale = center[1].abs().min(85.0511287798066).to_radians().cos();
+            let radius = ws / (2.0 * PI) / planet_scale;
+            Projection::globe(center, radius, 1.5 * 512.0, ws, globeness)
+        };
+        // Full globe at zoom 1: equator, mid-latitude, high-latitude roundtrip, far side is NaN.
+        let g = make([15.0, 20.0], 1.0, 1.0);
+        for [lng, lat] in [[15.0, 20.0], [45.0, -10.0], [-20.0, 60.0], [15.0, 85.0]] {
+            let xy = g.forward(lng, lat);
+            assert!(xy[0].is_finite() && xy[1].is_finite(), "visible point {lng},{lat} -> {xy:?}");
+            let back = g.inverse(xy).unwrap();
+            assert!(close(back, [lng, lat], 1e-9), "roundtrip {lng},{lat} -> {back:?}");
+        }
+        assert!(g.forward(-165.0, -20.0)[0].is_nan(), "antipode must be behind horizon");
+        assert!(g.inverse([g.globe_disk_radius_px() + 10.0, 0.0]).is_none(), "outside disk");
+
+        // Zoom 11.5 clip-space transition (globeness = 0.5) roundtrips cleanly.
+        let mid = make([139.7, 35.7], 11.5, 0.5);
+        for [lng, lat] in [[139.7, 35.7], [139.75, 35.72], [139.65, 35.68]] {
+            let xy = mid.forward(lng, lat);
+            assert!(xy[0].is_finite() && xy[1].is_finite());
+            let back = mid.inverse(xy).unwrap();
+            assert!(close(back, [lng, lat], 1e-6), "transition roundtrip {lng},{lat} -> {back:?}");
+        }
+
+        // High-zoom vertical-perspective (zoom 20) stays numerically accurate via haversine & rationalization.
+        let z20 = make([139.7671, 35.6812], 20.0, 1.0);
+        let p = [139.7672, 35.6813];
+        let xy = z20.forward(p[0], p[1]);
+        assert!(xy[0].is_finite() && xy[1].is_finite());
+        let back = z20.inverse(xy).unwrap();
+        assert!(close(back, p, 1e-9), "z20 roundtrip {p:?} -> {back:?}");
     }
 }

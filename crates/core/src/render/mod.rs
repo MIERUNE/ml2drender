@@ -881,8 +881,18 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
         return false;
     }
     let size = pattern::display_size(img);
-    // In a projected output: the pattern on the output's pixels, wherever there is map.
+    // In a projected output: the pattern on the output's pixels (or Mercator world for globe), wherever there is map.
     if let Some(world) = t.warp().filter(|p| p.size == [target.w, target.h]) {
+        if world.is_globe() {
+            let world_px = 512.0 * 2f64.powf(t.zoom.floor().max(0.0));
+            for (i, m) in world.pixel_world().enumerate() {
+                if m[0].is_finite() && target.visible(i) {
+                    let v = [(m[0] * world_px) as f32 / size[0], (m[1] * world_px) as f32 / size[1]];
+                    target.blend(i, pattern::sample_fill(img, v).map(|c| c * opacity as f32));
+                }
+            }
+            return true;
+        }
         let tp = pattern::TilePattern::new(ctx, &tile);
         for (i, m) in world.pixel_world().enumerate() {
             if m[0].is_finite() && target.visible(i) {
@@ -1107,17 +1117,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 }
                 // Patterns of a projected output take the screen position only.
                 vary_of(&mut vary, &tp, pattern_size, if polygon.edge { &screen } else { points }, &screen);
-                for t in triangles.as_chunks::<3>().0 {
-                    let p = [screen[t[0]], screen[t[1]], screen[t[2]]];
-                    // Projections keep orientation and bend edges gently, except across a
-                    // singularity (e.g. near the antipode of an azimuthal projection, which spreads
-                    // a triangle's corners around the rim): its chord triangle would cover the map.
-                    if ctx.transform.is_projected() && !polygon.edge {
-                        let tri = [points[t[0]], points[t[1]], points[t[2]]];
-                        if (0..3).any(|i| bent(&to_screen, tri[i], tri[(i + 1) % 3], p[i], p[(i + 1) % 3], BENT_MIN)) {
-                            continue;
-                        }
-                    }
+                let mut draw_tri = |p: [[f64; 2]; 3], v: [[f32; 2]; 3]| {
                     if let Some(px) = opaque {
                         let w = target.w;
                         let [left, top, right, bottom] = target.clip;
@@ -1153,7 +1153,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                                 }
                             }
                         });
-                        continue;
+                        return;
                     }
                     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
                     if let FillPaint::Color(c) = paint {
@@ -1161,11 +1161,83 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                         x4::triangle(target, Some(tf.mask), p, [[]; 3], &mut |_: &[f32; 0]| Some(c), &mut |_, _| {
                             c4.shade()
                         });
-                        continue;
+                        return;
                     }
-                    let v = [vary[t[0]], vary[t[1]], vary[t[2]]];
                     let g = raster::varying_gradients(p, v);
                     raster::triangle(target, Some(tf.mask), p, v, &mut |v: &[f32; 2]| Some(paint.shade(*v, &g)));
+                };
+                let clip_z0 =
+                    ctx.transform.warp().is_some_and(|w| w.is_globe()) && tf.tile.canonical.z == 0 && !polygon.edge;
+                for t in triangles.as_chunks::<3>().0 {
+                    let p = [screen[t[0]], screen[t[1]], screen[t[2]]];
+                    let v = [vary[t[0]], vary[t[1]], vary[t[2]]];
+                    // Projections keep orientation and bend edges gently, except across a
+                    // singularity (e.g. near the antipode of an azimuthal projection, which spreads
+                    // a triangle's corners around the rim): its chord triangle would cover the map.
+                    if ctx.transform.is_projected() && !polygon.edge {
+                        let tri = [points[t[0]], points[t[1]], points[t[2]]];
+                        if clip_z0 && tri.iter().any(|q| q[0] < 0.0 || q[0] > EXTENT) {
+                            let clipped = clip_tri_x(tri, v, 0.0, EXTENT);
+                            if clipped.len() >= 3 {
+                                let sc: Vec<[f64; 2]> = clipped.iter().map(|(q, _)| to_screen(*q)).collect();
+                                for k in 1..clipped.len() - 1 {
+                                    let cp = [sc[0], sc[k], sc[k + 1]];
+                                    let ct = [clipped[0].0, clipped[k].0, clipped[k + 1].0];
+                                    if (0..3).any(|i| {
+                                        bent(&to_screen, ct[i], ct[(i + 1) % 3], cp[i], cp[(i + 1) % 3], BENT_MIN)
+                                    }) {
+                                        continue;
+                                    }
+                                    draw_tri(cp, [clipped[0].1, clipped[k].1, clipped[k + 1].1]);
+                                }
+                            }
+                            continue;
+                        }
+                        if (0..3).any(|i| bent(&to_screen, tri[i], tri[(i + 1) % 3], p[i], p[(i + 1) % 3], BENT_MIN)) {
+                            continue;
+                        }
+                    }
+                    draw_tri(p, v);
+                }
+                // On a globe, extend fill polygons bordering Mercator's north/south edge to the pole
+                // (mirroring MapLibre GL JS's `Subdivider::_fillPoles`).
+                if let Some(warp) = ctx.transform.warp().filter(|w| w.is_globe()) {
+                    let north = (tf.tile.canonical.y == 0).then(|| warp.north_pole()).flatten();
+                    let south =
+                        (tf.tile.canonical.y == (1u32 << tf.tile.canonical.z) - 1).then(|| warp.south_pole()).flatten();
+                    if north.is_some() || south.is_some() {
+                        let tile_tris = &bucket.triangles[polygon.triangles.clone()];
+                        let mut emit_pole = |a: [f64; 2], b: [f64; 2], pole: [f64; 2]| {
+                            let (sa, sb) = (to_screen(a), to_screen(b));
+                            if !(sa[0].is_finite() && sb[0].is_finite()) {
+                                return;
+                            }
+                            let p = [sa, sb, pole];
+                            let v = match pattern_size {
+                                Some(sz) => [tp.pos(sz, a, sa), tp.pos(sz, b, sb), tp.pos(sz, a, pole)],
+                                None => [[0.0; 2]; 3],
+                            };
+                            draw_tri(p, v);
+                        };
+                        for t in tile_tris.as_chunks::<3>().0 {
+                            let tri = [points[t[0]], points[t[1]], points[t[2]]];
+                            for i in 0..3 {
+                                let (a, b) = (tri[i], tri[(i + 1) % 3]);
+                                if let Some(pole) = north
+                                    && a[1] <= 0.0
+                                    && b[1] <= 0.0
+                                {
+                                    emit_pole(a, b, pole);
+                                }
+                                if let Some(pole) = south
+                                    && a[1] >= EXTENT
+                                    && b[1] >= EXTENT
+                                {
+                                    emit_pole(a, b, pole);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1204,24 +1276,50 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     continue;
                 }
                 vary_of(&mut vary, &tp, pattern_size, points, &screen);
+                let clip_z0 = ctx.transform.warp().is_some_and(|w| w.is_globe()) && tf.tile.canonical.z == 0;
                 let mut start = 0;
                 for &len in rings {
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
                     let open = len >= 2 && points[start] != points[start + len - 1];
                     for i in 1..len + open as usize {
                         let (a, b) = (start + i - 1, start + i % len);
-                        if ctx.transform.is_projected()
-                            && bent(&to_screen, points[a], points[b], screen[a], screen[b], BENT_MIN)
-                        {
+                        let (mut pa, mut pb) = (points[a], points[b]);
+                        let (mut sa, mut sb) = (screen[a], screen[b]);
+                        let (mut va, mut vb) = (vary[a], vary[b]);
+                        if clip_z0 {
+                            // Half-open `[0, EXTENT)` matching GL JS `clipAntimeridian()`.
+                            if (pa[0] < 0.0 && pb[0] < 0.0) || (pa[0] >= EXTENT && pb[0] >= EXTENT) {
+                                continue;
+                            }
+                            if pa[0] < 0.0 || pa[0] >= EXTENT || pb[0] < 0.0 || pb[0] >= EXTENT {
+                                let dx = pb[0] - pa[0];
+                                if dx == 0.0 {
+                                    continue;
+                                }
+                                let (t0, t1) = if dx > 0.0 {
+                                    (((0.0 - pa[0]) / dx).max(0.0), ((EXTENT - pa[0]) / dx).min(1.0))
+                                } else {
+                                    (((EXTENT - pa[0]) / dx).max(0.0), ((0.0 - pa[0]) / dx).min(1.0))
+                                };
+                                if t0 >= t1 {
+                                    continue;
+                                }
+                                let lerp_p = |t: f64| [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t];
+                                let lerp_v = |t: f32| [va[0] + (vb[0] - va[0]) * t, va[1] + (vb[1] - va[1]) * t];
+                                (pa, pb) = (lerp_p(t0), lerp_p(t1));
+                                (sa, sb) = (to_screen(pa), to_screen(pb));
+                                (va, vb) = (lerp_v(t0 as f32), lerp_v(t1 as f32));
+                            }
+                        }
+                        if ctx.transform.is_projected() && bent(&to_screen, pa, pb, sa, sb, BENT_MIN) {
                             continue;
                         }
-                        let (va, vb) = (vary[a], vary[b]);
                         let none = [[0.0; 2]; 2];
                         raster::line(
                             target,
                             &|x, y| tf.mask.get(x, y) && visible(y * w + x),
-                            screen[a],
-                            screen[b],
+                            sa,
+                            sb,
                             &mut |dist, t| {
                                 let alpha = 1.0 - raster::smoothstep(0.0, 1.0, dist as f32);
                                 let t = t as f32;
@@ -1325,13 +1423,18 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         let stroke_width = number(Paint::CircleStrokeWidth);
         let fill = tint(Paint::CircleColor, Paint::CircleOpacity);
         let stroke = tint(Paint::CircleStrokeColor, Paint::CircleStrokeOpacity);
+        let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
+        let pitch_with_map =
+            globe_warp.is_some() && ctx.paint(layer, "circle-pitch-alignment", None, &tf.tile).as_str() == Some("map");
+        let scale_with_map =
+            globe_warp.is_some() && ctx.paint(layer, "circle-pitch-scale", None, &tf.tile).as_str() != Some("viewport");
         let draw = move |target: &mut Target, f: &BucketFeature| {
             let radius = radius(f) as f32;
             let blur = blur(f) as f32;
             let stroke_width = stroke_width(f) as f32;
             let fill = fill(f);
             let stroke = stroke(f);
-            let size = (radius + stroke_width) as f64 * dpr;
+            let base_size = (radius + stroke_width) as f64 * dpr;
             let aa_blur = -(1.0 / dpr as f32 / (radius + stroke_width)).max(blur);
             // The color where `opacity_t` is 1 and `color_t` 0 (see `shade`), with its visibility.
             let interior: Rgba = std::array::from_fn(|k| 1.0 * (fill[k] + (stroke[k] - fill[k]) * 0.0));
@@ -1346,10 +1449,11 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                 let Some(c) = ctx.transform.on_map(w) else {
                     continue;
                 };
-                let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]) };
-                let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
-                let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
-                let v = q.map(|e| [e[0] as f32, e[1] as f32]);
+                let shifted = [w[0] + tr[0], w[1] + tr[1]];
+                let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen(shifted) };
+                if !c[0].is_finite() {
+                    continue;
+                }
                 let mut shade = |e: &[f32; 2]| {
                     let len2 = e[0] * e[0] + e[1] * e[1];
                     // Outside the unit circle `opacity_t` is 0 (`aa_blur` < 0), so nothing is drawn.
@@ -1370,6 +1474,68 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                     let c: Rgba = std::array::from_fn(|k| opacity_t * (fill[k] + (stroke[k] - fill[k]) * color_t));
                     (c.iter().any(|&x| x >= 0.5 / 255.0)).then_some(c)
                 };
+                if let Some(warp) = globe_warp
+                    && pitch_with_map
+                {
+                    // `circle-pitch-alignment: map` on a globe: subdivide `[-1, 1]^2` onto the
+                    // sphere's surface tangent frame (`granularitySettingsGlobe.circle = 3`).
+                    let m = [shifted[0] / ctx.transform.world_size, shifted[1] / ctx.transform.world_size];
+                    let persp = warp.globe_perspective_scale(m);
+                    let mut angle_scale = (radius + stroke_width) as f64 / warp.globe_radius_px().max(1e-6);
+                    if !scale_with_map {
+                        angle_scale /= persp;
+                    }
+                    const N: usize = 4;
+                    let mut grid = [[None; N + 1]; N + 1];
+                    for gy in 0..=N {
+                        let ey = -1.0 + 2.0 * gy as f64 / N as f64;
+                        for gx in 0..=N {
+                            let ex = -1.0 + 2.0 * gx as f64 / N as f64;
+                            grid[gy][gx] = warp.globe_rotate_to_screen(m, ex * angle_scale, ey * angle_scale);
+                        }
+                    }
+                    for gy in 0..N {
+                        let (ey0, ey1) = (
+                            (-1.0 + 2.0 * gy as f64 / N as f64) as f32,
+                            (-1.0 + 2.0 * (gy + 1) as f64 / N as f64) as f32,
+                        );
+                        for gx in 0..N {
+                            let (ex0, ex1) = (
+                                (-1.0 + 2.0 * gx as f64 / N as f64) as f32,
+                                (-1.0 + 2.0 * (gx + 1) as f64 / N as f64) as f32,
+                            );
+                            if let (Some(p00), Some(p10), Some(p11), Some(p01)) =
+                                (grid[gy][gx], grid[gy][gx + 1], grid[gy + 1][gx + 1], grid[gy + 1][gx])
+                            {
+                                raster::triangle(
+                                    target,
+                                    None,
+                                    [p00, p10, p11],
+                                    [[ex0, ey0], [ex1, ey0], [ex1, ey1]],
+                                    &mut shade,
+                                );
+                                raster::triangle(
+                                    target,
+                                    None,
+                                    [p00, p11, p01],
+                                    [[ex0, ey0], [ex1, ey1], [ex0, ey1]],
+                                    &mut shade,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let size = match globe_warp {
+                    Some(warp) if scale_with_map => {
+                        let m = [shifted[0] / ctx.transform.world_size, shifted[1] / ctx.transform.world_size];
+                        base_size * warp.globe_perspective_scale(m)
+                    }
+                    _ => base_size,
+                };
+                let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+                let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
+                let v = q.map(|e| [e[0] as f32, e[1] as f32]);
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
                 {
                     let mut shade4 = |e: &[core::arch::wasm32::v128; 2], k: &x4::K| circle4.shade(e, k);
@@ -1408,6 +1574,35 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
     }
 }
 
+/// Clip a tile-space triangle (carrying its varying) to `x ∈ [lo, hi]` for zoom-0 globe antimeridian clipping.
+fn clip_tri_x(tri: [[f64; 2]; 3], vary: [[f32; 2]; 3], lo: f64, hi: f64) -> Vec<([f64; 2], [f32; 2])> {
+    let mut poly: Vec<([f64; 2], [f32; 2])> = tri.into_iter().zip(vary).collect();
+    for &(bound, keep_ge) in &[(lo, true), (hi, false)] {
+        let mut out = Vec::with_capacity(poly.len() + 1);
+        for i in 0..poly.len() {
+            let (pa, va) = poly[i];
+            let (pb, vb) = poly[(i + 1) % poly.len()];
+            let ia = if keep_ge { pa[0] >= bound } else { pa[0] <= bound };
+            let ib = if keep_ge { pb[0] >= bound } else { pb[0] <= bound };
+            if ia {
+                out.push((pa, va));
+            }
+            if ia != ib {
+                let t = (bound - pa[0]) / (pb[0] - pa[0]);
+                let p = [bound, pa[1] + (pb[1] - pa[1]) * t];
+                let tf = t as f32;
+                let v = [va[0] + (vb[0] - va[0]) * tf, va[1] + (vb[1] - va[1]) * tf];
+                out.push((p, v));
+            }
+        }
+        poly = out;
+        if poly.len() < 3 {
+            break;
+        }
+    }
+    poly
+}
+
 /// An `edge` polygon's rings projected along the edge of the map, in output device pixels, and their
 /// triangles.
 fn edge_triangles(
@@ -1422,7 +1617,7 @@ fn edge_triangles(
     let tr = ctx.translate(layer, "fill", &tf.tile);
     let ws = ctx.transform.world_size;
     let mut start = 0;
-    let rings: Vec<Vec<[f64; 2]>> = ring_lens
+    let mut rings: Vec<Vec<[f64; 2]>> = ring_lens
         .iter()
         .map(|&len| {
             let ring = &points[start..start + len];
@@ -1435,6 +1630,10 @@ fn edge_triangles(
                 .collect()
         })
         .collect();
+    let (lo, hi) = (tf.tile.wrap as f64, tf.tile.wrap as f64 + 1.0);
+    if warp.is_globe() && tf.tile.canonical.z == 0 && rings.iter().flatten().any(|p| p[0] < lo || p[0] > hi) {
+        rings = mvt::clip_axis(&rings, GeomType::Polygon, lo, hi, 0);
+    }
     // As densified in the bucket: the union in `project_screen` merges collinear points again,
     // and an edge with both ends off the map would lose what is on it in between.
     let segment = PROJECTED_SEGMENT / EXTENT / (1u64 << tf.tile.canonical.z) as f64;
