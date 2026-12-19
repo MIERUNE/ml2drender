@@ -238,6 +238,8 @@ pub struct VariableOffset {
 /// Placement result of one symbol instance.
 #[derive(Debug, Clone, Default)]
 pub struct InstancePlacement {
+    /// Animated opacity for text and icon, or None for static rendering.
+    pub fade: Option<[f32; 2]>,
     pub text: bool,
     pub icon: bool,
     pub variable: Option<VariableOffset>,

@@ -263,6 +263,9 @@ pub fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<
 }
 
 pub struct Renderer {
+    fades: Option<Box<symbol::fade::Fades>>,
+    // Only true inside render_inner while the current view is missing resources.
+    preview: bool,
     #[cfg(test)]
     probe: frame_bench::Probe,
     style: Rc<style::Style>,
@@ -627,6 +630,8 @@ impl Renderer {
             sprites,
             glyphs,
             glyph_urls: Default::default(),
+            fades: None,
+            preview: false,
             glyph_plan: Default::default(),
             #[cfg(test)]
             probe: Default::default(),
@@ -1111,6 +1116,42 @@ impl Renderer {
         if id.z > tj.maxzoom { id.parent_at(tj.maxzoom) } else { id }
     }
 
+    /// Reuse resident data without requesting extra tiles. Children take
+    /// precedence over a coarse ancestor. Slice vector parents to cover just
+    /// the missing area: symbols and circles are not clipped by the tile mask.
+    fn preview_tiles(&self, src: &Source, t: RenderTile, min_z: u8, draw: &mut BTreeSet<(RenderTile, TileId)>) {
+        let id = t.canonical;
+        let cached = |id: &TileId| src.tiles.get(id).is_some_and(Option::is_some);
+        let parent = (min_z..id.z).rev().map(|z| id.parent_at(z)).find(cached);
+        let mut add = |tile: RenderTile, data| {
+            if tile.canonical != data {
+                stamp(&mut src.slice_last_used.borrow_mut(), (data, tile.canonical), self.clock);
+            }
+            draw.insert((tile, data));
+        };
+        let children = [0, 1, 2, 3].map(|i| TileId { z: id.z + 1, x: id.x * 2 + i % 2, y: id.y * 2 + i / 2 });
+        if children.iter().any(cached) {
+            for child in children {
+                let tile = RenderTile { canonical: child, overscaled_z: child.z, wrap: t.wrap };
+                if cached(&child) {
+                    add(tile, child);
+                } else if let Some(p) = parent {
+                    if src.ty == "vector" {
+                        add(tile, p);
+                    } else {
+                        add(RenderTile { canonical: p, overscaled_z: p.z, wrap: t.wrap }, p);
+                    }
+                }
+            }
+        } else if let Some(p) = parent {
+            if src.ty == "vector" {
+                add(t, p);
+            } else {
+                add(RenderTile { canonical: p, overscaled_z: p.z, wrap: t.wrap }, p);
+            }
+        }
+    }
+
     /// Tiles to draw: each ideal tile, or for one that failed to load, its nearest loaded
     /// ancestor (MapLibre retains parents for missing tiles). Also returns tiles still to fetch.
     fn resolve(&self, src: &Source) -> (Vec<(RenderTile, TileId)>, BTreeSet<TileId>) {
@@ -1138,6 +1179,9 @@ impl Renderer {
                 match src.tiles.get(&id) {
                     None => {
                         fetch.insert(id);
+                        if self.preview {
+                            self.preview_tiles(src, t, min_z, &mut draw);
+                        }
                         break;
                     }
                     Some(Some(_)) => {
@@ -1160,6 +1204,11 @@ impl Renderer {
                         id = id.parent_at(id.z - 1);
                     }
                 }
+            }
+        }
+        if self.preview {
+            for &(_, id) in &draw {
+                stamp(&mut last_used, id, self.clock);
             }
         }
         (draw.into_iter().collect(), fetch)
@@ -1368,6 +1417,10 @@ impl Renderer {
                 };
                 let buckets =
                     Rc::clone(src.buckets.borrow_mut().entry((data_id, rt.canonical, rt.overscaled_z)).or_default());
+                // Reuse finished buckets, but don't cache layouts built with
+                // incomplete glyph ranges, sprites or fallback geometries.
+                let buckets =
+                    if self.preview { Rc::new(std::cell::RefCell::new(buckets.borrow().clone())) } else { buckets };
                 (rt, layers, buckets)
             })
             .collect()
@@ -1481,12 +1534,54 @@ impl Renderer {
         if !self.needs().is_empty() {
             return Err(Error::NotReady);
         }
+        self.fades = None;
+        self.render_inner(oldest, None)
+    }
+
+    /// Render successive camera views with symbol fades. Supply a monotonic
+    /// timestamp in units of one fade duration. Pass None to disable fades.
+    /// Unlike render(), this draws available data while needs() is nonempty.
+    /// Provide outstanding resources and draw again as they arrive. Tiles
+    /// still require complete resources. The first frame is settled.
+    /// The flag requests another frame even if the camera has stopped moving.
+    /// A static render resets the sequence. Use one renderer per animated view.
+    pub fn render_frame(&mut self, oldest: u64, time: Option<f64>) -> Result<(Vec<u8>, bool), Error> {
+        if self.tiled() {
+            return self.render_retaining(oldest).map(|rgba| (rgba, false));
+        }
+        self.preview = !self.needs().is_empty();
+        let mut fades = self.fades.take();
+        let animation =
+            time.filter(|t| t.is_finite()).map(|t| (fades.get_or_insert_with(Default::default).as_mut(), t));
+        let animated = animation.is_some();
+        let result = self.render_inner(oldest, animation);
+        if self.preview {
+            self.preview = false;
+            self.evict(oldest.min(self.clock));
+        }
+        if animated {
+            self.fades = fades;
+        }
+        result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending)))
+    }
+
+    fn render_inner(
+        &mut self,
+        oldest: u64,
+        animation: Option<(&mut symbol::fade::Fades, f64)>,
+    ) -> Result<Vec<u8>, Error> {
         if let Some((_, w)) = self.projected.as_ref().filter(|(_, w)| w.is_empty()) {
+            if let Some((fades, _)) = animation {
+                *fades = Default::default();
+            }
             return Ok(vec![0; (w.size[0] - 2 * w.margin) * (w.size[1] - 2 * w.margin) * 4]);
         }
-        self.evict(oldest.min(self.clock));
+        // Preview resolution stamps fallback tiles during drawing.
+        if !self.preview {
+            self.evict(oldest.min(self.clock));
+        }
         let t = &self.transform;
-        let visible: Vec<bool> =
+        let mut visible: Vec<bool> =
             self.style.layers.iter().map(|l| !l.is_hidden(&expression::EvalContext::at_zoom(t.zoom))).collect();
         // In a projected view the Mercator picture (rasters and DEMs) is warped into `out` before
         // each layer drawn directly (and at the end); those layers are drawn with `out_ctx`.
@@ -1548,8 +1643,21 @@ impl Renderer {
         let mut frame = FrameTiles::default();
         let placement_ctx = compact.then(|| self.ctx());
         let placement_margin = if compact { self.transform.margin() } else { 0.0 };
-        let (symbol_layers, leader_of, placements) =
+        let (mut symbol_layers, mut leader_of, mut placements) =
             self.place_symbols(placement_ctx.as_ref().unwrap_or(out_ctx), &mut frame);
+        if let Some((fades, time)) = animation {
+            fades.update(
+                time,
+                out_ctx.transform.zoom,
+                &self.style,
+                &mut symbol_layers,
+                &mut leader_of,
+                &mut placements,
+            );
+            for &(index, group) in &self.style.symbols {
+                visible[index] |= leader_of[group].is_some();
+            }
+        }
         // Heatmaps drawn so far: MapLibre draws them without depth test, so they stay on top of
         // the opaque-pass pixels (opaque backgrounds and fill interiors) of layers above them.
         let mut heatmaps: Vec<Vec<render::raster::Rgba>> = Vec::new();

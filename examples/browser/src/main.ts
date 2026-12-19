@@ -7,6 +7,7 @@ import type { Crs } from './projections';
 import { type Crs as RendererCrs, projectedStyle } from '@ml2drender/wasm';
 import { stylePresets } from './styles';
 import { tileMargin } from './tile-options.ts';
+import { continuousView } from './continuous';
 import { TileWorker } from './worker-client';
 
 // Match GL JS's 512px world at zoom zero. Bound per-tile memory on touch devices.
@@ -74,6 +75,7 @@ let tileRevision = 0;
 let ready = false;
 /** The applied inputs: the renderer follows these. */
 let appliedStyle: string | undefined;
+let continuousStyle = false;
 /** The applied style on the main thread, for the style GL JS draws from reprojected sources (`toStyle`). */
 let styleSnapshot: StyleSpecification | undefined;
 let margin = 0;
@@ -82,7 +84,7 @@ let appliedProjJson = '';
 let projectionTools: typeof import('./projections') | undefined;
 let appliedGeojson: string | undefined;
 const emptyCollection: GeoJSONSourceSpecification['data'] = { type: 'FeatureCollection', features: [] };
-/** The overlay GL JS draws itself. */
+let workerGeojson: string | undefined;
 let checkData: GeoJSONSourceSpecification["data"] = emptyCollection;
 /** `checkData` cut to where the applied projection places it. */
 const overlay = () => projection && projectionTools ? projectionTools.clipToCrs(checkData, projection) : checkData;
@@ -91,7 +93,7 @@ let projection: Crs | undefined;
 
 // Bound the sample window so long pan/zoom sessions do not grow memory indefinitely.
 const samples: { renderMs: number; roundTripMs: number }[] = [];
-let completedTiles = 0;
+let completedRenders = 0;
 let initMs: number | undefined;
 const metric = (id: string, value: string) => { document.getElementById(id)!.textContent = value; };
 const milliseconds = (value: number | undefined) => value === undefined ? '—' : `${value.toFixed(1)} ms`;
@@ -99,7 +101,7 @@ function updateStats() {
   const sorted = samples.map((sample) => sample.renderMs).sort((a, b) => a - b);
   const mean = (key: 'renderMs' | 'roundTripMs') => samples.length
     ? samples.reduce((sum, sample) => sum + sample[key], 0) / samples.length : undefined;
-  metric('stat-tiles', completedTiles.toLocaleString());
+  metric('stat-tiles', completedRenders.toLocaleString());
   metric('stat-mean', milliseconds(mean('renderMs')));
   metric('stat-p95', milliseconds(sorted[Math.ceil(sorted.length * 0.95) - 1]));
   metric('stat-max', milliseconds(sorted.at(-1)));
@@ -108,7 +110,7 @@ function updateStats() {
 }
 function resetStats() {
   samples.length = 0;
-  completedTiles = 0;
+  completedRenders = 0;
   updateStats();
 }
 document.getElementById('reset-stats')!.onclick = resetStats;
@@ -127,10 +129,10 @@ function tileRequest(requestUrl: string, signal: AbortSignal) {
   return { url, z, x, y, checkActive };
 }
 
-function recordTile(renderMs: number, started: number) {
+function recordRender(renderMs: number, started: number) {
   samples.push({ renderMs, roundTripMs: performance.now() - started });
   if (samples.length > 200) samples.shift();
-  completedTiles++;
+  completedRenders++;
   updateStats();
 }
 
@@ -140,7 +142,7 @@ addProtocol('ml2drender', async (request, controller) => {
   const { bitmap, renderMs } = await tileWorker.render({ z, x, y, tileSize: TILE_SIZE, pixelRatio: PIXEL_RATIO, margin }, rendererCrs(), controller.signal);
   try {
     checkActive();
-    recordTile(renderMs, started);
+    recordRender(renderMs, started);
     return { data: bitmap };
   } catch (error) {
     bitmap.close();
@@ -154,7 +156,7 @@ addProtocol('ml2drender-source', async (request, controller) => {
   const started = performance.now();
   const { data, renderMs } = await tileWorker.getTile({ source: url.searchParams.get('source')!, z, x, y }, rendererCrs() ?? WEB_MERCATOR, controller.signal);
   checkActive();
-  recordTile(renderMs, started);
+  recordRender(renderMs, started);
   return { data };
 });
 
@@ -211,15 +213,45 @@ map.on('mousemove', (event) => {
 });
 map.getCanvas().addEventListener('mouseleave', hideHover);
 
+function withOverlay(style: StyleSpecification, data: GeoJSONSourceSpecification['data'], hitOnly = false): StyleSpecification {
+  let source = 'check';
+  while (Object.hasOwn(style.sources, source) ||
+         style.layers.some(l => l.id === source || l.id === source + '-line' || l.id === source + '-fill')) {
+    source += '-overlay';
+  }
+  return {
+    ...style,
+    sources: {
+      ...style.sources,
+      [source]: { type: 'geojson', data },
+    },
+    layers: [
+      ...style.layers,
+      { id: source + '-fill', type: 'fill', source, filter: ['in', ['geometry-type'], ['literal', ['Polygon', 'MultiPolygon']]], paint: { 'fill-color': '#1e6fd9', 'fill-opacity': hitOnly ? 0 : 0.2 } },
+      { id: source + '-line', type: 'line', source, filter: ['!', ['in', ['geometry-type'], ['literal', ['Point', 'MultiPoint']]]], paint: { 'line-color': '#1e6fd9', 'line-width': 1.5, 'line-opacity': hitOnly ? 0 : 1 } },
+      { id: source, type: 'circle', source, filter: ['in', ['geometry-type'], ['literal', ['Point', 'MultiPoint']]], paint: { 'circle-opacity': hitOnly ? 0 : 1, 'circle-stroke-opacity': hitOnly ? 0 : 1, 'circle-radius': 3, 'circle-color': '#1e6fd9', 'circle-stroke-color': '#fff', 'circle-stroke-width': 1 } },
+    ],
+  };
+}
+
+let stopView: (() => void) | undefined;
+
 /** Shows the rendered tiles of the applied style and projection again. */
 function redraw() {
   if (!ready) return;
   hideHover();
-  status('Rendering tiles…');
+  stopView?.();
+  stopView = undefined;
+  const continuous = continuousStyle;
+  resetStats();
+  metric('stat-unit', continuous ? 'Frames' : 'Tiles');
+  status(continuous ? 'Rendering view…' : 'Rendering tiles…');
   // A new URL revision bypasses GL JS's tile cache on explicit redraw.
   const revision = `revision=${++tileRevision}${projection ? `&crs=${encodeURIComponent(projection.name)}` : ''}`;
   const crs = projection?.name ?? 'mercator';
-  const tiles: StyleSpecification = modeSelect.value === 'gl'
+  const tiles: StyleSpecification = continuous
+    ? { ...emptyStyle(), projection: { type: crs } }
+    : modeSelect.value === 'gl'
     ? projectedStyle(styleSnapshot!, crs, (source) => `ml2drender-source://${styleGeneration}/{z}/{x}/{y}?source=${encodeURIComponent(source)}&${revision}`)
     : {
       version: 8,
@@ -228,38 +260,34 @@ function redraw() {
       layers: [{ id: 'rendered', type: 'raster', source: 'rendered', paint: { 'raster-fade-duration': 0 } }],
     };
   hoverLayers = [...checkLayers, ...tiles.layers.filter((l) => l.type !== 'background' && l.id !== 'rendered').map((l) => l.id)];
-  map.setStyle({
-    ...tiles,
-    sources: {
-      ...tiles.sources,
-      // Drawn by GL JS itself, to check that its projection lines up with the rendered tiles.
-      check: { type: 'geojson', data: overlay() },
-    },
-    layers: [
-      ...tiles.layers,
-      { id: 'check-fill', type: 'fill', source: 'check', filter: ['in', ['geometry-type'], ['literal', ['Polygon', 'MultiPolygon']]], paint: { 'fill-color': '#1e6fd9', 'fill-opacity': 0.2 } },
-      { id: 'check-line', type: 'line', source: 'check', filter: ['!', ['in', ['geometry-type'], ['literal', ['Point', 'MultiPoint']]]], paint: { 'line-color': '#1e6fd9', 'line-width': 1.5 } },
-      { id: 'check', type: 'circle', source: 'check', filter: ['in', ['geometry-type'], ['literal', ['Point', 'MultiPoint']]], paint: { 'circle-radius': 3, 'circle-color': '#1e6fd9', 'circle-stroke-color': '#fff', 'circle-stroke-width': 1 } },
-    ],
-  }, { diff: false });
+  // Continuous frames already include the overlay. Keep transparent GL layers for hit testing.
+  map.setStyle(withOverlay(tiles, overlay(), continuous), { diff: false });
+  if (continuous) {
+    stopView = continuousView(map, tileWorker, rendererCrs(), PIXEL_RATIO, recordRender, status, fail);
+  }
 }
 
 /** Loads the style input into the render workers, if it changed. */
-async function applyStyle(): Promise<boolean> {
-  const text = styleInput.value;
-  if (text === appliedStyle) return true;
+async function applyStyle(text = styleInput.value): Promise<boolean> {
+  const continuous = modeSelect.value === 'continuous';
+  if (ready && text === appliedStyle && continuous === continuousStyle && (!continuous || (workerGeojson === appliedGeojson && projInput.value.trim() === appliedProjJson))) return true;
   const style: StyleSpecification = JSON.parse(text);
   if (!style || style.version !== 8 || !style.sources || typeof style.sources !== 'object' || Array.isArray(style.sources) || !Array.isArray(style.layers)) {
     throw new Error('Style JSON needs version: 8, a sources object and a layers array.');
   }
   const generation = ++styleGeneration;
+  stopView?.();
+  stopView = undefined;
   ready = false;
   initMs = undefined;
   resetStats();
   status('Initializing style and WASM…');
   const started = performance.now();
   await rendererModule();
-  await tileWorker.init(style);
+  // One bitmap per camera, so even a slow worker cannot separate points from their basemap.
+  await tileWorker.init(continuous && checkData !== emptyCollection ? withOverlay(style, checkData) : style, continuous);
+  workerGeojson = appliedGeojson;
+  continuousStyle = continuous;
   if (generation !== styleGeneration) return false;
   initMs = performance.now() - started;
   updateStats();
@@ -310,6 +338,7 @@ function applyGeojson() {
   if (text === appliedGeojson) return;
   checkData = text ? JSON.parse(text) : emptyCollection;
   appliedGeojson = text;
+  if (continuousStyle) return;
   const setData = () => (map.getSource('check') as GeoJSONSource | undefined)?.setData(overlay());
   // A style still loading has no sources yet.
   if (!setData()) map.once('style.load', setData);
@@ -325,7 +354,8 @@ async function apply() {
     fail(error);
   }
   try {
-    const changed = styleInput.value !== appliedStyle || projInput.value.trim() !== appliedProjJson;
+    const changed = styleInput.value !== appliedStyle || projInput.value.trim() !== appliedProjJson ||
+      (continuousStyle && workerGeojson !== appliedGeojson);
     if (!await applyStyle()) return;
     await applyProjection();
     if (changed) redraw();
@@ -354,14 +384,16 @@ for (const button of document.querySelectorAll<HTMLButtonElement>('.editor-headi
   };
 }
 map.on('idle', () => {
-  if (ready && map.isStyleLoaded() && !statusEl.classList.contains('error')) {
+  if (ready && !stopView && map.isStyleLoaded() && !statusEl.classList.contains('error')) {
     status(`Done · zoom ${map.getZoom().toFixed(2)}`);
   }
 });
 
-// Raster tiles or vector tiles: queued behind any apply, which may be loading a style.
+// Mode changes: queued behind any apply, which may be loading a style.
 modeSelect.onchange = () => {
-  applying = applying.then(redraw);
+  applying = applying.then(async () => {
+    if (appliedStyle !== undefined && await applyStyle(appliedStyle)) redraw();
+  }).catch(fail);
 };
 
 // Presets fill in an input and apply it.

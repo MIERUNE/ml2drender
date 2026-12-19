@@ -20,8 +20,8 @@
   .card { background: #fff; border: 1px solid #dce2e9; border-radius: 10px; overflow: hidden; }
   .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid #e9edf2; }
   .section-heading span { color: #738091; font-size: 12px; }
-  .pane-controls { display: flex; align-items: center; gap: 12px; }
-  .pane-controls select { font: inherit; font-size: 12px; }
+  .pane-controls { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .pane-controls select { min-width: 0; font: inherit; font-size: 12px; }
   .editor { display: flex; flex-direction: column; border-bottom: 1px solid #e9edf2; }
   .editor:has(> .editor-body:not([hidden])) { flex: 1; }
   .editor-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 18px; }
@@ -79,24 +79,24 @@
       <div class="editor-heading"><button type="button" aria-expanded="false" aria-controls="geojson-body">GeoJSON</button><select id="geojson-preset" aria-label="GeoJSON preset"></select></div>
       <div class="editor-body" id="geojson-body" hidden>
         <textarea id="geojson" spellcheck="false" aria-label="GeoJSON" aria-describedby="geojson-help" placeholder="Empty: no overlay"></textarea>
-        <small id="geojson-help">Drawn by GL JS itself over the rendered tiles, to check that the projections line up. Hover a feature for its properties.</small>
+        <small id="geojson-help">Continuous draws GeoJSON in the same frame as the map. Other modes use GL JS to check projection alignment. Hover a feature for its properties.</small>
       </div>
     </section>
     <pre id="log" role="alert"></pre>
   </aside>
   <div class="workspace">
-    <section class="card map-pane" aria-label="ml2drender output"><div class="section-heading"><h2>ml2drender</h2><div class="pane-controls"><select id="mode" aria-label="Tile type" title="ml2drender: ml2drender draws the map. GL JS: ml2drender reprojects each source of the style (vector tiles, rasters, DEMs) onto the map's grid, and GL JS draws the style from them; hover a feature for its properties."><option value="raster">Drawn by ml2drender</option><option value="gl">Drawn by GL JS (reprojected sources)</option></select><span id="crs-name">Web Mercator</span></div></div><div id="out"></div></section>
+    <section class="card map-pane" aria-label="ml2drender output"><div class="section-heading"><h2>ml2drender</h2><div class="pane-controls"><select id="mode" aria-label="Rendering mode" title="Tiles: draw fixed zoom tiles. Continuous: redraw the whole view at fractional zoom at full resolution. GL JS: ml2drender reprojects each source of the style (vector tiles, rasters, DEMs) onto the map's grid, and GL JS draws the style from them; hover a feature for its properties."><option value="raster">Drawn by ml2drender (tiles)</option><option value="continuous">Drawn by ml2drender (continuous)</option><option value="gl">Drawn by GL JS (reprojected sources)</option></select><span id="crs-name">Web Mercator</span></div></div><div id="out"></div></section>
     <section class="card stats" aria-labelledby="stats-heading">
       <div class="section-heading"><h2 id="stats-heading">Rendering stats</h2><button type="button" id="reset-stats">Reset stats</button></div>
       <dl>
-        <div><dt>Tiles</dt><dd id="stat-tiles">0</dd></div>
+        <div><dt id="stat-unit">Tiles</dt><dd id="stat-tiles">0</dd></div>
         <div><dt>Mean render</dt><dd id="stat-mean">—</dd></div>
         <div><dt>p95 render</dt><dd id="stat-p95">—</dd></div>
         <div><dt>Max render</dt><dd id="stat-max">—</dd></div>
         <div><dt>Mean round trip</dt><dd id="stat-roundtrip">—</dd></div>
         <div><dt>Init</dt><dd id="stat-init">—</dd></div>
       </dl>
-      <p class="note">Measured over the last 200 successful tiles. Render time is resource fetching plus WASM rendering; round trip also includes queueing, image conversion and worker messaging, but not display. Tiles render concurrently, so the times do not add up to the total.</p>
+      <p class="note">Measured over the last 200 successful tiles or frames. Render time is resource fetching plus WASM rendering; round trip also includes queueing, image conversion and worker messaging, but not display. Tiles render concurrently, so the times do not add up to the total.</p>
     </section>
   </div>
 </main>
