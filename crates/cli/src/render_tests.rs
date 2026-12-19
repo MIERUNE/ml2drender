@@ -6,7 +6,9 @@ use ml2drender::{Projection, Renderer, View};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
 
 /// Operations with no effect on a static render.
 const NOOP_OPERATIONS: &[&str] = &["wait", "idle", "sleep", "redraw"];
@@ -41,13 +43,37 @@ fn run_cases<T: Sync, R: Send>(cases: &[T], run: impl Fn(&T) -> R + Sync) -> Vec
     slots.into_iter().map(Option::unwrap).collect()
 }
 
+struct Suite {
+    assets: PathBuf,
+    reports: PathBuf,
+    reuse: Option<Mutex<BTreeMap<String, Value>>>,
+}
+
+// Compare the entire framebuffer, including pixels outside a fixture's report crop.
+fn compare_reuse(first: &[u8], again: &[u8]) -> Option<String> {
+    if first.len() != again.len() {
+        return Some(format!("RGBA length changed from {} to {}", first.len(), again.len()));
+    }
+    if first == again {
+        return None;
+    }
+    let mut changed =
+        first.as_chunks::<4>().0.iter().zip(again.as_chunks::<4>().0).enumerate().filter(|(_, (a, b))| a != b);
+    let (index, (a, b)) = changed.next().unwrap();
+    Some(format!("{} differing pixels on reuse, first at index {index} ({a:?} vs {b:?})", 1 + changed.count()))
+}
+
 pub fn run(root: &Path, filter: Option<&str>) {
     let tests_dir = root.join("fixtures/render/tests");
-    let assets = root.join("fixtures/render/assets");
+    let suite = Suite {
+        assets: root.join("fixtures/render/assets"),
+        reports: root.join("target/test-report/render"),
+        reuse: (std::env::var("ML2D_VERIFY_REUSE").as_deref() == Ok("1")).then(Mutex::default),
+    };
     let exclusions = read_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/exclusions.json"));
-    let out_dir = root.join("target/test-report/render");
-    let _ = fs::remove_dir_all(&out_dir);
-    fs::create_dir_all(&out_dir).unwrap();
+    let out_dir = suite.reports.as_path();
+    let _ = fs::remove_dir_all(out_dir);
+    fs::create_dir_all(out_dir).unwrap();
 
     let mut overall = Tally::default();
     let mut by_layer: BTreeMap<String, Tally> = BTreeMap::new();
@@ -72,7 +98,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
             .collect();
         let (outcome, hash) = match exclusion(&exclusions, &style) {
             Some(reason) => (Outcome::Skip(reason), None),
-            None => run_one(path.parent().unwrap(), &style, &assets, &out_dir.join(id)),
+            None => run_one(path.parent().unwrap(), &style, &suite, &out_dir.join(id)),
         };
         (layer_types, outcome, hash)
     });
@@ -101,7 +127,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
         }
     }
 
-    let projected = run_projected(filter, &assets, &out_dir, &mut results);
+    let projected = run_projected(filter, &suite, out_dir, &mut results);
 
     let mut md = format!(
         "## Render tests\n\n{}\n\nProjected views (snapshots in crates/cli/tests/projected): {}\n\n| layer type | pass | fail | skip | pass rate (excl. skip) |\n|---|---|---|---|---|\n",
@@ -119,6 +145,32 @@ pub fn run(root: &Path, filter: Option<&str>) {
     for (r, n) in &fail_reasons {
         md += &format!("- {n}: {r}\n");
     }
+    // A known difference from GL JS never excuses a difference between our own renders.
+    let mut invalid = results.is_empty() || (filter.is_none() && overall.pass + overall.fail == 0);
+    if invalid {
+        md += "\nNo matching render tests or no runnable upstream cases.\n";
+    }
+    if let Some(reuse) = suite.reuse {
+        let samples = reuse.into_inner().unwrap();
+        let expected = overall.pass + overall.fail + projected.pass + projected.fail;
+        md += &format!("\n### Renderer reuse\n\n{} of {expected} cases rendered twice.\n", samples.len());
+        if samples.len() != expected {
+            invalid = true;
+            for result in &results {
+                let id = result["id"].as_str().unwrap();
+                if result["status"] != "skip" && !samples.contains_key(id) {
+                    md += &format!("- `{id}` missing reuse check ({})\n", result["detail"]);
+                }
+            }
+        }
+        for (id, sample) in &samples {
+            if let Some(error) = sample["error"].as_str() {
+                invalid = true;
+                md += &format!("- `{id}` {error}\n");
+            }
+        }
+        fs::write(out_dir.join("reuse.json"), serde_json::to_string_pretty(&samples).unwrap()).unwrap();
+    }
     print!("{md}");
     fs::write(out_dir.join("summary.md"), &md).unwrap();
     fs::write(out_dir.join("results.json"), serde_json::to_string_pretty(&results).unwrap()).unwrap();
@@ -127,16 +179,19 @@ pub fn run(root: &Path, filter: Option<&str>) {
         results.iter().filter(|r| r["status"] == status).map(|r| r["id"].as_str().unwrap().to_string()).collect()
     };
     crate::check_known_failures(&ids("fail"), &ids("pass"), &out_dir.join("summary.md"));
+    if invalid {
+        std::process::exit(1);
+    }
 }
 
 /// The outcome, and a hash of the compared RGBA (to check that an optimization keeps the output
 /// bit for bit: compare `hash` in results.json before and after).
-fn run_one(dir: &Path, style: &Value, assets: &Path, out_dir: &Path) -> (Outcome, Option<String>) {
+fn run_one(dir: &Path, style: &Value, suite: &Suite, out_dir: &Path) -> (Outcome, Option<String>) {
     let mut hash = None;
-    (compare_one(dir, style, assets, out_dir, &mut hash), hash)
+    (compare_one(dir, style, suite, out_dir, &mut hash), hash)
 }
 
-fn compare_one(dir: &Path, style: &Value, assets: &Path, out_dir: &Path, hash: &mut Option<String>) -> Outcome {
+fn compare_one(dir: &Path, style: &Value, suite: &Suite, out_dir: &Path, hash: &mut Option<String>) -> Outcome {
     let t = &style["metadata"]["test"];
     let width = t["width"].as_u64().unwrap_or(512) as u32;
     let height = t["height"].as_u64().unwrap_or(512) as u32;
@@ -160,7 +215,7 @@ fn compare_one(dir: &Path, style: &Value, assets: &Path, out_dir: &Path, hash: &
     };
     let max_zoom = t["maxZoom"].as_f64();
     let cross_source = t["crossSourceCollisions"].as_bool().unwrap_or(true);
-    let rgba = match render(style, view, None, max_zoom, cross_source, assets) {
+    let rgba = match render(style, view, None, max_zoom, cross_source, suite, out_dir) {
         Ok(rgba) => rgba,
         Err(e) => return Outcome::Fail(e),
     };
@@ -222,7 +277,7 @@ fn hash_rgba(rgba: &[u8]) -> String {
 /// drawn in each CRS of `cases.json`, compared with the snapshot `<name>.png` like the render tests
 /// (made by this renderer, so they catch changes, not errors). `UPDATE_SNAPSHOTS=1` rewrites those
 /// that differ at all.
-fn run_projected(filter: Option<&str>, assets: &Path, out_dir: &Path, results: &mut Vec<Value>) -> Tally {
+fn run_projected(filter: Option<&str>, suite: &Suite, out_dir: &Path, results: &mut Vec<Value>) -> Tally {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projected");
     let style = read_json(&dir.join("style.json"));
     let update = std::env::var_os("UPDATE_SNAPSHOTS").is_some();
@@ -234,7 +289,7 @@ fn run_projected(filter: Option<&str>, assets: &Path, out_dir: &Path, results: &
             continue;
         }
         let snapshot = dir.join(format!("{name}.png"));
-        let (status, detail, hash) = match projected_one(&style, case, assets, &snapshot, update, &out_dir.join(&id)) {
+        let (status, detail, hash) = match projected_one(&style, case, suite, &snapshot, update, &out_dir.join(&id)) {
             Ok((hash, None)) => ("pass", Value::Null, Some(hash)),
             Ok((hash, Some(e))) => ("fail", json!(e), Some(hash)),
             Err(e) => ("fail", json!(e), None),
@@ -252,7 +307,7 @@ fn run_projected(filter: Option<&str>, assets: &Path, out_dir: &Path, results: &
 fn projected_one(
     style: &Value,
     case: &Value,
-    assets: &Path,
+    suite: &Suite,
     snapshot: &Path,
     update: bool,
     out_dir: &Path,
@@ -277,7 +332,7 @@ fn projected_one(
     };
     let (w, h) =
         ((width as f64 * view.pixel_ratio).round() as usize, (height as f64 * view.pixel_ratio).round() as usize);
-    let rgba = render(style, View::tile(0, 0, 0, 512), Some(&view), None, true, assets)?;
+    let rgba = render(style, View::tile(0, 0, 0, 512), Some(&view), None, true, suite, out_dir)?;
     let hash = hash_rgba(&rgba);
     let expected = decode_png(snapshot).filter(|&(ew, eh, _)| (ew, eh) == (w, h)).map(|(_, _, px)| px);
     if expected.as_ref() == Some(&rgba) {
@@ -309,7 +364,8 @@ fn render(
     projected: Option<&ProjectedView>,
     max_zoom: Option<f64>,
     cross_source_collisions: bool,
-    assets: &Path,
+    suite: &Suite,
+    out_dir: &Path,
 ) -> Result<Vec<u8>, String> {
     let mut r = Renderer::new(&style.to_string(), view).map_err(|e| e.to_string())?;
     if let Some(p) = projected {
@@ -334,12 +390,32 @@ fn render(
             let bytes = if res.url.contains("/sparse204/1-") {
                 Some(vec![])
             } else {
-                local_path(&res.url, assets).and_then(|p| fs::read(p).ok())
+                local_path(&res.url, &suite.assets).and_then(|p| fs::read(p).ok())
             };
             r.provide(&res.url, bytes.as_deref());
         }
     }
-    r.render().map_err(|e| e.to_string())
+    let Some(reuse) = &suite.reuse else {
+        return r.render().map_err(|e| e.to_string());
+    };
+    let start = Instant::now();
+    let rgba = r.render().map_err(|e| e.to_string())?;
+    let first = start.elapsed();
+    let id = out_dir.strip_prefix(&suite.reports).unwrap().to_string_lossy().replace('\\', "/");
+    let start = Instant::now();
+    let again = r.render();
+    let warm = start.elapsed();
+    let error = match again {
+        Err(e) => Some(e.to_string()),
+        Ok(pixels) => compare_reuse(&rgba, &pixels),
+    };
+    reuse.lock().unwrap().insert(
+        id,
+        json!({
+            "first_us": first.as_micros(), "reuse_us": warm.as_micros(), "error": error
+        }),
+    );
+    Ok(rgba)
 }
 
 /// `local://x` and the upstream harness server `http://localhost:2900/x` both map to assets/x;
@@ -430,4 +506,29 @@ fn encode_png(path: &Path, w: usize, h: usize, rgba: &[u8]) {
     let mut enc = png::Encoder::new(std::io::BufWriter::new(fs::File::create(path).unwrap()), w as u32, h as u32);
     enc.set_color(png::ColorType::Rgba);
     enc.write_header().unwrap().write_image_data(rgba).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuse_checks_every_channel_and_counts_pixels() {
+        let first = [0; 12];
+        assert_eq!(compare_reuse(&first, &first), None);
+        assert!(compare_reuse(&first, &first[..8]).unwrap().contains("length"));
+        let mut again = first;
+        again[7] = 1;
+        assert!(compare_reuse(&first, &again).unwrap().contains("index 1"));
+        again[4..12].fill(2);
+        assert!(compare_reuse(&first, &again).unwrap().starts_with("2 differing"));
+    }
+
+    #[test]
+    fn worker_results_follow_input_order() {
+        let cases: Vec<_> = (0..100).rev().collect();
+        assert_eq!(run_cases(&cases, |n| *n), cases);
+        assert!(run_cases(&[] as &[usize], |n| *n).is_empty());
+        assert_eq!(run_cases(&[42], |n| *n), [42]);
+    }
 }

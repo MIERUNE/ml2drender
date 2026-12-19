@@ -30,3 +30,13 @@ hashes and failure images. The 1,866 GL JS cases yielded 1,096 passes,
 
 These timings exclude compilation and fixture downloads. CI timing depends
 on runner CPU availability.
+
+## Renderer reuse check
+
+The table above measures one draw per case. To include the extra CI check,
+run `ML2D_VERIFY_REUSE=1 target/release/ml2drender render-tests` with the
+same fixtures and compare `results.json` with the saved control. Inspect
+`reuse.json` separately since its durations vary. In one local run the
+command took 3.04 s, all 1,116 repeated draws matched, and `results.json`
+matched the control byte for byte. This checks repeated draws of a fixed
+view. It does not exercise camera changes or cache eviction.

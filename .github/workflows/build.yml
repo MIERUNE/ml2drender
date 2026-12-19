@@ -43,6 +43,8 @@ jobs:
       - run: cargo test --release --locked
       # Upstream fixtures: fails on any failure outside crates/cli/tests/known-failures.json.
       - id: render
+        env:
+          ML2D_VERIFY_REUSE: "1"
         run: cargo run --release --locked -p ml2drender-cli -- render-tests
       # Publish the render summary even when a regression fails the step.
       - if: ${{ !cancelled() && steps.render.conclusion != 'skipped' }}
@@ -51,7 +53,10 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-summary
-          path: target/test-report/render/summary.md
+          path: |
+            target/test-report/render/summary.md
+            target/test-report/render/results.json
+            target/test-report/render/reuse.json
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
