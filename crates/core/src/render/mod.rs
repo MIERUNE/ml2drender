@@ -566,7 +566,7 @@ impl<'a> Ctx<'a> {
 
     pub(crate) fn eval_environment(&self, zoom: f64) -> ex::Environment<'a> {
         let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
-        let mut env = ex::Environment::new(globals);
+        let mut env = ex::Environment::new(globals).with_supported_script(&crate::symbol::is_supported_script);
         if let Some(state) = self.global_state {
             env = env.with_global_state(state.clone());
         }
@@ -575,7 +575,7 @@ impl<'a> Ctx<'a> {
 
     pub(crate) fn eval_context(&self, zoom: f64) -> ex::EvalContext<'a> {
         let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
-        let mut ctx = ex::EvalContext::with_globals(globals);
+        let mut ctx = ex::EvalContext::with_globals(globals).with_supported_script(&crate::symbol::is_supported_script);
         if let Some(state) = self.global_state {
             ctx = ctx.with_global_state(state.clone());
         }

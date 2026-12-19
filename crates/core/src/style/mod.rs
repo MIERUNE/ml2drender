@@ -72,11 +72,15 @@ impl Style {
                 symbols.push((layers.len(), spec.layout_zoom_group_index()));
             }
             // The opaque pass checks even hidden layers for a shader blend.
-            let blend = spec
-                .layer_type()
-                .layer_blend_key()
-                .is_none_or(|key| spec.paint(key).is_input_independent())
-                .then(|| blend_at(&spec, &ex::EvalContext::at_zoom(0.0)));
+            let blend =
+                spec.layer_type().layer_blend_key().is_none_or(|key| spec.paint(key).is_input_independent()).then(
+                    || {
+                        blend_at(
+                            &spec,
+                            &ex::EvalContext::at_zoom(0.0).with_supported_script(&crate::symbol::is_supported_script),
+                        )
+                    },
+                );
             layers.push(Layer {
                 blend,
                 promote_id: None,
@@ -106,7 +110,8 @@ impl Style {
         let Some(prop) = self.projection.as_ref().and_then(|p| p.get(ex::style::Projection::Type)) else {
             return 0.0;
         };
-        let val = prop.evaluate(&ex::EvalContext::at_zoom(zoom));
+        let val =
+            prop.evaluate(&ex::EvalContext::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script));
         let name_globeness = |name: &str| match name {
             "vertical-perspective" => 1.0,
             // MapLibre GL JS expands `"globe"` to `["interpolate", ["linear"], ["zoom"], 11, "vertical-perspective", 12, "mercator"]`.
