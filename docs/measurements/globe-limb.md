@@ -36,11 +36,11 @@ centers. The mesh outline gives 180,444 with no pixel different. In
 `projection/globe/background` and `heatmap` 8 pixels within 0.005 pixels of
 the outline still differ.
 
-The 9 globe tests that still fail are not limited by the outline:
+The 10 globe tests that still fail are not limited by the outline:
 `antimeridian-overdraw/geojson-crossing-z0`, `geojson-crossing-z3`,
 `vector-tiles-z0`, `wide-band-pole-view`, `background-pattern`,
-`icon-text-translate-viewport`, `image-non-parallelogram`, `raster-planet`
-and `raster-pole`.
+`fill-planet-pole-top`, `icon-text-translate-viewport`,
+`image-non-parallelogram`, `raster-planet` and `raster-pole`.
 
 ## Cost
 
