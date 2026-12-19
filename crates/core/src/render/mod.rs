@@ -1010,6 +1010,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
         }
     };
+    let lookup = |name: &str| ctx.images.contains_key(name);
+    let env = crate::style::eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
+    let mut fill_scan = None;
     let mut screen = Vec::new();
     let mut vary = Vec::new();
     let vary_of = |vary: &mut Vec<[f32; 2]>,
@@ -1017,10 +1020,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                    size: Option<[f32; 2]>,
                    points: &[[f64; 2]],
                    screen: &[[f64; 2]]| {
-        vary.clear();
-        match size {
-            Some(size) => vary.extend(points.iter().zip(screen).map(|(p, s)| tp.pos(size, *p, *s))),
-            None => vary.resize(screen.len(), [0.0; 2]),
+        if let Some(size) = size {
+            vary.clear();
+            vary.extend(points.iter().zip(screen).map(|(p, s)| tp.pos(size, *p, *s)));
         }
     };
     let rounding = layer
@@ -1028,6 +1030,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         .is_set("fill-rounded-corner-distance")
         .then(|| layer.paint("fill-rounded-corner-distance"));
     for tf in tiles {
+        let rect = tf.mask.rectangle_clip(target.clip);
         // Unlike other fill paint, rounding changes the shared mesh.
         let meters = rounding.map_or(0., |p| num(&ctx.eval(p, None, &tf.tile, tf.tile.overscaled_z as f64)));
         let key = if meters > 0. {
@@ -1050,10 +1053,52 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         let Some((first, _)) = bucket.groups.first() else { continue };
         let shared = [(*first, 0..bucket.polygons.len())];
         let groups = if shared_paint { &shared[..] } else { &bucket.groups };
+        if !shared_paint && fill_scan.is_none() {
+            use ex::style::Paint;
+            let keys: &[Paint] = if has_outline_color {
+                &[Paint::FillOpacity, Paint::FillColor, Paint::FillOutlineColor]
+            } else {
+                &[Paint::FillOpacity, Paint::FillColor]
+            };
+            fill_scan = layer
+                .fill_plan
+                .get_or_init(|| layer.prepare_properties(keys.iter().copied()).map(Box::new))
+                .as_ref()
+                .map(|plan| plan.scan(&env));
+        }
+        if let Some(scan) = &mut fill_scan {
+            scan.set_tile(Ctx::canonical(&tf.tile));
+        }
         for (i, polygons) in groups {
             let f = &bucket.features[*i];
-            let opacity = num(&ctx.paint(layer, "fill-opacity", Some(f), &tf.tile));
-            let fill_color = color(&ctx.paint(layer, "fill-color", Some(f), &tf.tile), opacity);
+            let (opacity, fill_color, tint_color, outline_color) = if let Some(scan) = fill_scan.as_mut() {
+                let row = scan.evaluate(&f.feature);
+                let opacity = num(&row[0]);
+                let fill_color = color(&row[1], opacity);
+                let tint_color = has_pattern.then(|| color(&row[1], 1.0));
+                let outline_color = has_outline_color.then(|| color(&row[2], opacity));
+                #[cfg(test)]
+                {
+                    let expected_opacity = num(&ctx.paint(layer, "fill-opacity", Some(f), &tf.tile));
+                    assert_eq!(opacity, expected_opacity, "{}", layer.id());
+                    assert_eq!(fill_color, color(&ctx.paint(layer, "fill-color", Some(f), &tf.tile), expected_opacity));
+                    if has_outline_color {
+                        assert_eq!(
+                            outline_color,
+                            Some(color(&ctx.paint(layer, "fill-outline-color", Some(f), &tf.tile), expected_opacity))
+                        );
+                    }
+                }
+                (opacity, fill_color, tint_color, outline_color)
+            } else {
+                let opacity = num(&ctx.paint(layer, "fill-opacity", Some(f), &tf.tile));
+                let color_value = ctx.paint(layer, "fill-color", Some(f), &tf.tile);
+                let fill_color = color(&color_value, opacity);
+                let tint_color = has_pattern.then(|| color(&color_value, 1.0));
+                let outline_color = has_outline_color
+                    .then(|| color(&ctx.paint(layer, "fill-outline-color", Some(f), &tf.tile), opacity));
+                (opacity, fill_color, tint_color, outline_color)
+            };
             let paint = if has_pattern {
                 // Cross-faded "to" image: the integer zoom, or the tile zoom when data-driven.
                 let v = if pattern_prop.is_feature_constant() {
@@ -1062,11 +1107,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     ctx.eval(pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
                 };
                 let Some(img) = pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) else { continue };
-                FillPaint::Pattern {
-                    img,
-                    tint: color(&ctx.paint(layer, "fill-color", Some(f), &tf.tile), 1.0),
-                    opacity: opacity as f32,
-                }
+                FillPaint::Pattern { img, tint: tint_color.unwrap(), opacity: opacity as f32 }
             } else {
                 FillPaint::Color(fill_color)
             };
@@ -1080,8 +1121,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 FillPaint::Pattern { img, .. } => pattern::display_size(img),
                 FillPaint::Color(_) => [1.0, 1.0],
             };
-            let outline_paint = if has_outline_color {
-                FillPaint::Color(color(&ctx.paint(layer, "fill-outline-color", Some(f), &tf.tile), opacity))
+            let outline_paint = if let Some(c) = outline_color {
+                FillPaint::Color(c)
             } else {
                 match &paint {
                     FillPaint::Color(c) => FillPaint::Color(*c),
@@ -1093,7 +1134,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             // Only patterns read the varying (outlines too: theirs is a color or this pattern).
             let pattern_size = matches!(paint, FillPaint::Pattern { .. }).then_some(size);
             if antialias && opacity >= 0.01 {
-                outlines.push((polygons.clone(), outline_paint, pattern_size));
+                let outline_size = matches!(outline_paint, FillPaint::Pattern { .. }).then_some(size);
+                outlines.push((polygons.clone(), outline_paint, outline_size));
             }
             if opacity < 0.01 || pass == Pass::Translucent {
                 continue;
@@ -1126,13 +1168,10 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 let mut draw_tri = |p: [[f64; 2]; 3], v: [[f32; 2]; 3]| {
                     if let Some(px) = opaque {
                         let w = target.w;
-                        let [left, top, right, bottom] = target.clip;
-                        raster::for_each_run(target.w, target.h, p, |y, x0, x1| {
-                            let (x0, x1) = (x0.max(left), x1.min(right));
-                            if y < top || y >= bottom || x0 >= x1 {
-                                return;
-                            }
-                            if let Some(run) = tf.mask.clip_run(y, x0, x1) {
+                        let Some(setup) = raster::Setup::new(rect.unwrap_or(target.clip), p) else { return };
+                        setup.runs(|y, x0, x1| {
+                            let run = if rect.is_some() { Some(x0..x1) } else { tf.mask.clip_run(y, x0, x1) };
+                            if let Some(run) = run {
                                 let range = y * w + run.start..y * w + run.end;
                                 if constant_opaque {
                                     if !covered.is_empty() {
@@ -1161,12 +1200,15 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                         });
                         return;
                     }
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
                     if let FillPaint::Color(c) = paint {
-                        let c4 = x4::Constant::new(c);
-                        x4::triangle(target, Some(tf.mask), p, [[]; 3], &mut |_: &[f32; 0]| Some(c), &mut |_, _| {
-                            c4.shade()
-                        });
+                        let mut solid = |_: &[f32; 0]| Some(c);
+                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        {
+                            let c4 = x4::Constant::new(c);
+                            x4::triangle(target, Some(tf.mask), p, [[]; 3], &mut solid, &mut |_, _| c4.shade());
+                        }
+                        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                        raster::triangle(target, Some(tf.mask), p, [[]; 3], &mut solid);
                         return;
                     }
                     let g = raster::varying_gradients(p, v);
@@ -1176,7 +1218,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     ctx.transform.warp().is_some_and(|w| w.is_globe()) && tf.tile.canonical.z == 0 && !polygon.edge;
                 for t in triangles.as_chunks::<3>().0 {
                     let p = [screen[t[0]], screen[t[1]], screen[t[2]]];
-                    let v = [vary[t[0]], vary[t[1]], vary[t[2]]];
+                    let v = if pattern_size.is_some() { [vary[t[0]], vary[t[1]], vary[t[2]]] } else { [[0.; 2]; 3] };
                     // Projections keep orientation and bend edges gently, except across a
                     // singularity (e.g. near the antipode of an azimuthal projection, which spreads
                     // a triangle's corners around the rim): its chord triangle would cover the map.
@@ -1291,7 +1333,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                         let (a, b) = (start + i - 1, start + i % len);
                         let (mut pa, mut pb) = (points[a], points[b]);
                         let (mut sa, mut sb) = (screen[a], screen[b]);
-                        let (mut va, mut vb) = (vary[a], vary[b]);
+                        let (mut va, mut vb) =
+                            if pattern_size.is_some() { (vary[a], vary[b]) } else { ([0.; 2], [0.; 2]) };
                         if clip_z0 {
                             // Half-open `[0, EXTENT)` matching GL JS `clipAntimeridian()`.
                             if (pa[0] < 0.0 && pb[0] < 0.0) || (pa[0] >= EXTENT && pb[0] >= EXTENT) {
@@ -1399,8 +1442,166 @@ pub(crate) fn dummy_tile() -> RenderTile {
 pub use line::draw_line;
 
 pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) {
+    use ex::style::Paint;
+    const KEYS: [Paint; 7] = [
+        Paint::CircleRadius,
+        Paint::CircleBlur,
+        Paint::CircleStrokeWidth,
+        Paint::CircleColor,
+        Paint::CircleOpacity,
+        Paint::CircleStrokeColor,
+        Paint::CircleStrokeOpacity,
+    ];
+    #[derive(Clone, Copy)]
+    struct CirclePaint {
+        radius: f32,
+        blur: f32,
+        stroke_width: f32,
+        fill: Rgba,
+        stroke: Rgba,
+    }
+    let paint_from = |row: &[Value]| CirclePaint {
+        radius: num(&row[0]) as f32,
+        blur: num(&row[1]) as f32,
+        stroke_width: num(&row[2]) as f32,
+        fill: color(&row[3], num(&row[4])),
+        stroke: color(&row[5], num(&row[6])),
+    };
     let dpr = ctx.transform.pixel_ratio;
     let sort_tiles = tiles.len() > 1 && !layer.layout("circle-sort-key").is_feature_constant();
+    let shared_paint = KEYS.iter().all(|&k| layer.paint(k).is_feature_constant());
+    let shared = shared_paint.then(|| {
+        let dummy = dummy_tile();
+        let row = KEYS.map(|k| ctx.eval(layer.paint(k), None, &dummy, ctx.transform.zoom));
+        paint_from(&row)
+    });
+    let lookup = |name: &str| ctx.images.contains_key(name);
+    let env = crate::style::eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
+    let mut scan = None;
+    let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
+    let pitch_with_map =
+        globe_warp.is_some() && ctx.paint(layer, "circle-pitch-alignment", None, &dummy_tile()).as_str() == Some("map");
+    let scale_with_map = globe_warp.is_some()
+        && ctx.paint(layer, "circle-pitch-scale", None, &dummy_tile()).as_str() != Some("viewport");
+    let draw_feature = |target: &mut Target,
+                        to_world: &dyn Fn([f64; 2]) -> [f64; 2],
+                        tr: [f64; 2],
+                        f: &BucketFeature,
+                        p: CirclePaint| {
+        let CirclePaint { radius, blur, stroke_width, fill, stroke } = p;
+        let base_size = (radius + stroke_width) as f64 * dpr;
+        let aa_blur = -(1.0 / dpr as f32 / (radius + stroke_width)).max(blur);
+        // The color where `opacity_t` is 1 and `color_t` 0 (see `shade`), with its visibility.
+        let interior: Rgba = std::array::from_fn(|k| 1.0 * (fill[k] + (stroke[k] - fill[k]) * 0.0));
+        let interior = interior.iter().any(|&x| x >= 0.5 / 255.0).then_some(interior);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let circle4 = x4::Circle::new(fill, stroke, radius, stroke_width, aa_blur, interior);
+        for pt in f.geometry.iter().flatten() {
+            if pt[0] < 0.0 || pt[0] >= EXTENT || pt[1] < 0.0 || pt[1] >= EXTENT {
+                continue;
+            }
+            let w = to_world(*pt);
+            let Some(c) = ctx.transform.on_map(w) else {
+                continue;
+            };
+            let shifted = [w[0] + tr[0], w[1] + tr[1]];
+            let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen(shifted) };
+            if !c[0].is_finite() {
+                continue;
+            }
+            let mut shade = |e: &[f32; 2]| {
+                let len2 = e[0] * e[0] + e[1] * e[1];
+                // Outside the unit circle `opacity_t` is 0 (`aa_blur` < 0), so nothing is drawn.
+                if len2 >= 1.0 {
+                    return None;
+                }
+                let len = len2.sqrt();
+                // `smoothstep(0, aa_blur, x)` is 1 for x <= aa_blur < 0: x / aa_blur >= 1.
+                if stroke_width < 0.01 && aa_blur.is_finite() && len - 1.0 <= aa_blur {
+                    return interior;
+                }
+                let opacity_t = raster::smoothstep(0.0, aa_blur, len - 1.0);
+                let color_t = if stroke_width < 0.01 {
+                    0.0
+                } else {
+                    raster::smoothstep(aa_blur, 0.0, len - radius / (radius + stroke_width))
+                };
+                let c: Rgba = std::array::from_fn(|k| opacity_t * (fill[k] + (stroke[k] - fill[k]) * color_t));
+                (c.iter().any(|&x| x >= 0.5 / 255.0)).then_some(c)
+            };
+            if let Some(warp) = globe_warp
+                && pitch_with_map
+            {
+                // `circle-pitch-alignment: map` on a globe: subdivide `[-1, 1]^2` onto the
+                // sphere's surface tangent frame (`granularitySettingsGlobe.circle = 3`).
+                let m = [shifted[0] / ctx.transform.world_size, shifted[1] / ctx.transform.world_size];
+                let persp = warp.globe_perspective_scale(m);
+                let mut angle_scale = (radius + stroke_width) as f64 / warp.globe_radius_px().max(1e-6);
+                if !scale_with_map {
+                    angle_scale /= persp;
+                }
+                const N: usize = 4;
+                let mut grid = [[None; N + 1]; N + 1];
+                for gy in 0..=N {
+                    let ey = -1.0 + 2.0 * gy as f64 / N as f64;
+                    for gx in 0..=N {
+                        let ex = -1.0 + 2.0 * gx as f64 / N as f64;
+                        grid[gy][gx] = warp.globe_rotate_to_screen(m, ex * angle_scale, ey * angle_scale);
+                    }
+                }
+                for gy in 0..N {
+                    let (ey0, ey1) =
+                        ((-1.0 + 2.0 * gy as f64 / N as f64) as f32, (-1.0 + 2.0 * (gy + 1) as f64 / N as f64) as f32);
+                    for gx in 0..N {
+                        let (ex0, ex1) = (
+                            (-1.0 + 2.0 * gx as f64 / N as f64) as f32,
+                            (-1.0 + 2.0 * (gx + 1) as f64 / N as f64) as f32,
+                        );
+                        if let (Some(p00), Some(p10), Some(p11), Some(p01)) =
+                            (grid[gy][gx], grid[gy][gx + 1], grid[gy + 1][gx + 1], grid[gy + 1][gx])
+                        {
+                            raster::triangle(
+                                target,
+                                None,
+                                [p00, p10, p11],
+                                [[ex0, ey0], [ex1, ey0], [ex1, ey1]],
+                                &mut shade,
+                            );
+                            raster::triangle(
+                                target,
+                                None,
+                                [p00, p11, p01],
+                                [[ex0, ey0], [ex1, ey1], [ex0, ey1]],
+                                &mut shade,
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            let size = match globe_warp {
+                Some(warp) if scale_with_map => {
+                    let m = [shifted[0] / ctx.transform.world_size, shifted[1] / ctx.transform.world_size];
+                    base_size * warp.globe_perspective_scale(m)
+                }
+                _ => base_size,
+            };
+            let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+            let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
+            let v = q.map(|e| [e[0] as f32, e[1] as f32]);
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                let mut shade4 = |e: &[core::arch::wasm32::v128; 2], k: &x4::K| circle4.shade(e, k);
+                x4::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade, &mut shade4);
+                x4::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade, &mut shade4);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                raster::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade);
+                raster::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade);
+            }
+        }
+    };
     let mut batches = Vec::new();
     for tf in tiles {
         let features = ctx.bucket_features(layer, tf, Some("circle-sort-key"));
@@ -1409,157 +1610,33 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         }
         let to_world = ctx.tile_to_world(&tf.tile);
         let tr = ctx.translate(layer, "circle", &tf.tile);
-        use ex::style::Paint;
-        // Bind camera-only inputs once per tile. Keep the hot loop on numbers
-        // and premultiplied colors even when just the radius varies by feature.
-        let eval = move |prop: &PropValue, f: Option<&BucketFeature>| ctx.eval(prop, f, &tf.tile, ctx.transform.zoom);
-        let number = |key: Paint| {
-            let prop = layer.paint(key);
-            let fixed = prop.is_feature_constant().then(|| num(&eval(prop, None)));
-            move |f: &BucketFeature| fixed.unwrap_or_else(|| num(&eval(prop, Some(f))))
-        };
-        let tint = |key: Paint, alpha: Paint| {
-            let (prop, opacity) = (layer.paint(key), layer.paint(alpha));
-            let evaluate = move |f: Option<&BucketFeature>| color(&eval(prop, f), num(&eval(opacity, f)));
-            let fixed = (prop.is_feature_constant() && opacity.is_feature_constant()).then(|| evaluate(None));
-            move |f: &BucketFeature| fixed.unwrap_or_else(|| evaluate(Some(f)))
-        };
-        let radius = number(Paint::CircleRadius);
-        let blur = number(Paint::CircleBlur);
-        let stroke_width = number(Paint::CircleStrokeWidth);
-        let fill = tint(Paint::CircleColor, Paint::CircleOpacity);
-        let stroke = tint(Paint::CircleStrokeColor, Paint::CircleStrokeOpacity);
-        let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
-        let pitch_with_map =
-            globe_warp.is_some() && ctx.paint(layer, "circle-pitch-alignment", None, &tf.tile).as_str() == Some("map");
-        let scale_with_map =
-            globe_warp.is_some() && ctx.paint(layer, "circle-pitch-scale", None, &tf.tile).as_str() != Some("viewport");
-        let draw = move |target: &mut Target, f: &BucketFeature| {
-            let radius = radius(f) as f32;
-            let blur = blur(f) as f32;
-            let stroke_width = stroke_width(f) as f32;
-            let fill = fill(f);
-            let stroke = stroke(f);
-            let base_size = (radius + stroke_width) as f64 * dpr;
-            let aa_blur = -(1.0 / dpr as f32 / (radius + stroke_width)).max(blur);
-            // The color where `opacity_t` is 1 and `color_t` 0 (see `shade`), with its visibility.
-            let interior: Rgba = std::array::from_fn(|k| 1.0 * (fill[k] + (stroke[k] - fill[k]) * 0.0));
-            let interior = interior.iter().any(|&x| x >= 0.5 / 255.0).then_some(interior);
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            let circle4 = x4::Circle::new(fill, stroke, radius, stroke_width, aa_blur, interior);
-            for pt in f.geometry.iter().flatten() {
-                if pt[0] < 0.0 || pt[0] >= EXTENT || pt[1] < 0.0 || pt[1] >= EXTENT {
-                    continue;
-                }
-                let w = to_world(*pt);
-                let Some(c) = ctx.transform.on_map(w) else {
-                    continue;
-                };
-                let shifted = [w[0] + tr[0], w[1] + tr[1]];
-                let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen(shifted) };
-                if !c[0].is_finite() {
-                    continue;
-                }
-                let mut shade = |e: &[f32; 2]| {
-                    let len2 = e[0] * e[0] + e[1] * e[1];
-                    // Outside the unit circle `opacity_t` is 0 (`aa_blur` < 0), so nothing is drawn.
-                    if len2 >= 1.0 {
-                        return None;
-                    }
-                    let len = len2.sqrt();
-                    // `smoothstep(0, aa_blur, x)` is 1 for x <= aa_blur < 0: x / aa_blur >= 1.
-                    if stroke_width < 0.01 && aa_blur.is_finite() && len - 1.0 <= aa_blur {
-                        return interior;
-                    }
-                    let opacity_t = raster::smoothstep(0.0, aa_blur, len - 1.0);
-                    let color_t = if stroke_width < 0.01 {
-                        0.0
-                    } else {
-                        raster::smoothstep(aa_blur, 0.0, len - radius / (radius + stroke_width))
-                    };
-                    let c: Rgba = std::array::from_fn(|k| opacity_t * (fill[k] + (stroke[k] - fill[k]) * color_t));
-                    (c.iter().any(|&x| x >= 0.5 / 255.0)).then_some(c)
-                };
-                if let Some(warp) = globe_warp
-                    && pitch_with_map
-                {
-                    // `circle-pitch-alignment: map` on a globe: subdivide `[-1, 1]^2` onto the
-                    // sphere's surface tangent frame (`granularitySettingsGlobe.circle = 3`).
-                    let m = [shifted[0] / ctx.transform.world_size, shifted[1] / ctx.transform.world_size];
-                    let persp = warp.globe_perspective_scale(m);
-                    let mut angle_scale = (radius + stroke_width) as f64 / warp.globe_radius_px().max(1e-6);
-                    if !scale_with_map {
-                        angle_scale /= persp;
-                    }
-                    const N: usize = 4;
-                    let mut grid = [[None; N + 1]; N + 1];
-                    for gy in 0..=N {
-                        let ey = -1.0 + 2.0 * gy as f64 / N as f64;
-                        for gx in 0..=N {
-                            let ex = -1.0 + 2.0 * gx as f64 / N as f64;
-                            grid[gy][gx] = warp.globe_rotate_to_screen(m, ex * angle_scale, ey * angle_scale);
-                        }
-                    }
-                    for gy in 0..N {
-                        let (ey0, ey1) = (
-                            (-1.0 + 2.0 * gy as f64 / N as f64) as f32,
-                            (-1.0 + 2.0 * (gy + 1) as f64 / N as f64) as f32,
-                        );
-                        for gx in 0..N {
-                            let (ex0, ex1) = (
-                                (-1.0 + 2.0 * gx as f64 / N as f64) as f32,
-                                (-1.0 + 2.0 * (gx + 1) as f64 / N as f64) as f32,
-                            );
-                            if let (Some(p00), Some(p10), Some(p11), Some(p01)) =
-                                (grid[gy][gx], grid[gy][gx + 1], grid[gy + 1][gx + 1], grid[gy + 1][gx])
-                            {
-                                raster::triangle(
-                                    target,
-                                    None,
-                                    [p00, p10, p11],
-                                    [[ex0, ey0], [ex1, ey0], [ex1, ey1]],
-                                    &mut shade,
-                                );
-                                raster::triangle(
-                                    target,
-                                    None,
-                                    [p00, p11, p01],
-                                    [[ex0, ey0], [ex1, ey1], [ex0, ey1]],
-                                    &mut shade,
-                                );
-                            }
-                        }
-                    }
-                    continue;
-                }
-                let size = match globe_warp {
-                    Some(warp) if scale_with_map => {
-                        let m = [shifted[0] / ctx.transform.world_size, shifted[1] / ctx.transform.world_size];
-                        base_size * warp.globe_perspective_scale(m)
-                    }
-                    _ => base_size,
-                };
-                let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
-                let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
-                let v = q.map(|e| [e[0] as f32, e[1] as f32]);
-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                {
-                    let mut shade4 = |e: &[core::arch::wasm32::v128; 2], k: &x4::K| circle4.shade(e, k);
-                    x4::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade, &mut shade4);
-                    x4::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade, &mut shade4);
-                }
-                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                {
-                    raster::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade);
-                    raster::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade);
-                }
+        if shared.is_none() && scan.is_none() {
+            scan = layer
+                .circle_plan
+                .get_or_init(|| layer.prepare_properties(KEYS).map(Box::new))
+                .as_ref()
+                .map(|plan| plan.scan(&env));
+        }
+        if let Some(scan) = &mut scan {
+            scan.set_tile(Ctx::canonical(&tf.tile));
+        }
+        let eval_paint = |scan: &mut Option<ex::plan::PropertyScan<'_>>, f: &BucketFeature| {
+            if let Some(p) = shared {
+                p
+            } else if let Some(scan) = scan.as_mut() {
+                paint_from(scan.evaluate(&f.feature))
+            } else {
+                let row = KEYS.map(|k| ctx.eval(layer.paint(k), Some(f), &tf.tile, ctx.transform.zoom));
+                paint_from(&row)
             }
         };
         if sort_tiles {
-            batches.push((draw, features));
+            let paints: Vec<CirclePaint> = features.iter().map(|f| eval_paint(&mut scan, f)).collect();
+            batches.push((to_world, tr, features, paints));
         } else {
             for f in &features {
-                draw(target, f);
+                let p = eval_paint(&mut scan, f);
+                draw_feature(target, &to_world, tr, f, p);
             }
         }
     }
@@ -1567,15 +1644,20 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
     // Each tile is already sorted. Stable sorting equal-key runs preserves
     // tile order on ties and keeps the paint bindings with their source tile.
     let mut runs = Vec::new();
-    for (draw, features) in &batches {
+    for (to_world, tr, features, paints) in &batches {
+        let mut offset = 0;
         for run in features.chunk_by(|a, b| a.sort_key == b.sort_key) {
-            runs.push((draw, run));
+            let end = offset + run.len();
+            runs.push((to_world, *tr, run, &paints[offset..end]));
+            offset = end;
         }
     }
-    runs.sort_by(|(_, a), (_, b)| a[0].sort_key.partial_cmp(&b[0].sort_key).unwrap_or(std::cmp::Ordering::Equal));
-    for (draw, run) in runs {
-        for f in run {
-            draw(target, f);
+    runs.sort_by(|(_, _, a, _), (_, _, b, _)| {
+        a[0].sort_key.partial_cmp(&b[0].sort_key).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for (to_world, tr, run, paints) in runs {
+        for (f, &p) in run.iter().zip(paints) {
+            draw_feature(target, to_world, tr, f, p);
         }
     }
 }
