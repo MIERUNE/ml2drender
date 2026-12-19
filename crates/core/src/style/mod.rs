@@ -10,8 +10,12 @@ use serde_json::Value as J;
 pub struct Layer {
     pub blend: Option<LayerBlend>,
     pub promote_id: Option<String>,
-    // Compile after filtering finds drawable lines. Layers sharing layout can have different paint.
+    // Compile after filtering finds drawable features. Layers sharing layout can have different paint.
     pub line_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
+    pub fill_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
+    pub circle_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
+    pub text_paint_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
+    pub icon_paint_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
     pub spec: ex::style::Layer,
     pub filter_batch: Option<ex::plan::FilterGroup>,
 }
@@ -73,7 +77,17 @@ impl Style {
                 .layer_blend_key()
                 .is_none_or(|key| spec.paint(key).is_input_independent())
                 .then(|| blend_at(&spec, 0.0));
-            layers.push(Layer { blend, promote_id: None, line_plan: Default::default(), filter_batch, spec });
+            layers.push(Layer {
+                blend,
+                promote_id: None,
+                line_plan: Default::default(),
+                fill_plan: Default::default(),
+                circle_plan: Default::default(),
+                text_paint_plan: Default::default(),
+                icon_paint_plan: Default::default(),
+                filter_batch,
+                spec,
+            });
         }
         let projection = json.get("projection").filter(|v| v.is_object()).and_then(|proj| {
             let mut mini = serde_json::Map::new();

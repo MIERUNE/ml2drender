@@ -1,19 +1,21 @@
 /// <reference lib="webworker" />
-import { type Crs, type ProjectedRenderer, type InitOptions, MapRenderer, type SourceTile, type Tile } from '@ml2drender/wasm';
+import { type Crs, type ProjectedRenderer, type InitOptions, MapRenderer, type SourceTile, type Tile, type View } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
 import { resourceLoader } from './resource-cache.ts';
 
 export type WorkerModule = { kind: 'module'; wasm: WebAssembly.Module };
 
 export type WorkerRequest =
-  | { kind: 'init'; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']> }
+  | { kind: 'init'; continuous?: boolean; symbolFadeDuration?: number; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']> }
   /** A tile of the Web Mercator grid, or with `crs` of that CRS's grid. */
   | { kind: 'render'; generation: number; id: number; tile: Tile; crs?: Crs }
+  | { kind: 'view'; generation: number; id: number; view: View; crs?: Crs }
   | { kind: 'source'; generation: number; id: number; tile: SourceTile; crs: Crs };
 
 export type WorkerResponse =
+  | { kind: 'invalidate'; generation: number }
   | { kind: 'ready'; generation: number }
-  | { kind: 'image'; generation: number; id: number; bitmap: ImageBitmap; renderMs: number }
+  | { kind: 'image'; generation: number; id: number; bitmap: ImageBitmap; renderMs: number; loading?: boolean; fading?: boolean }
   | { kind: 'source'; generation: number; id: number; data: ArrayBuffer; renderMs: number }
   | { kind: 'error'; generation: number; id?: number; message: string };
 
@@ -40,7 +42,10 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     renderer = undefined;
     projected = undefined;
     const loadResource = request.cache.ttlMs === 0 ? resourceLoader() : undefined;
-    void MapRenderer.init(request.style, { wasm, cache: request.cache, loadResource })
+    const onInvalidate = request.continuous ? () => {
+      if (request.generation === generation) worker.postMessage({ kind: 'invalidate', generation } satisfies WorkerResponse);
+    } : undefined;
+    void MapRenderer.init(request.style, { wasm, onInvalidate, cache: request.cache, symbolFadeDuration: request.symbolFadeDuration, loadResource })
       .then((loaded) => {
         if (request.generation !== generation) return;
         renderer = loaded;
@@ -68,7 +73,7 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
       return;
     }
     const target = request.crs ? projection(active, request.crs) : active;
-    const image = await target.renderTile(request.tile);
+    const image = request.kind === 'view' ? await target.renderView(request.view) : await target.renderTile(request.tile);
     if (request.generation !== generation) return;
     const renderMs = performance.now() - started;
     const bitmap = await createImageBitmap(new ImageData(image.data, image.width, image.height));
@@ -77,7 +82,7 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
       return;
     }
     try {
-      worker.postMessage({ kind: 'image', generation, id: request.id, bitmap, renderMs } satisfies WorkerResponse, [bitmap]);
+      worker.postMessage({ kind: 'image', generation, id: request.id, bitmap, renderMs, loading: active.isLoading, fading: active.isFading } satisfies WorkerResponse, [bitmap]);
     } catch (error) {
       bitmap.close();
       throw error;
