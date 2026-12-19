@@ -238,6 +238,8 @@ pub struct VariableOffset {
 /// Placement result of one symbol instance.
 #[derive(Debug, Clone, Default)]
 pub struct InstancePlacement {
+    /// Animated opacity for text and icon, or None for static rendering.
+    pub fade: Option<[f32; 2]>,
     pub text: bool,
     pub icon: bool,
     pub variable: Option<VariableOffset>,
@@ -409,7 +411,7 @@ pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tiled: bool) -> Vec<Vec<Vec<Ins
         .iter()
         .map(|lb| {
             let first = lb.buckets.first()?;
-            let res = Resolved::new(lb.layer, ctx, &first.tile);
+            let res = Resolved::for_view(lb.layer, ctx, &first.tile);
             // Tiles in placement order: higher zoom first, then wrap, z, x, y.
             let mut order: Vec<usize> = (0..lb.buckets.len()).collect();
             order.sort_by_key(|&i| {

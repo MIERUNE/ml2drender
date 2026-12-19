@@ -253,8 +253,10 @@ impl GeoJsonIndex {
                             continue;
                         }
                         let mut props = (*f.props).clone();
-                        props.insert(CLIP_START.into(), Value::Number(l.start / l.size));
-                        props.insert(CLIP_END.into(), Value::Number(l.end / l.size));
+                        // At zero tolerance a repeated point can survive simplification.
+                        let (start, end) = if l.size == 0.0 { (0.0, 0.0) } else { (l.start / l.size, l.end / l.size) };
+                        props.insert(CLIP_START.into(), Value::Number(start));
+                        props.insert(CLIP_END.into(), Value::Number(end));
                         features.push(Feature {
                             id: f.id.clone().map(Into::into),
                             ty: GeomType::LineString,

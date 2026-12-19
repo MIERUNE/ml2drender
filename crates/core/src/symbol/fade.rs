@@ -1,0 +1,166 @@
+//! Optional animation between successive placements of a single camera.
+//! Placement still decides collisions independently of fading symbols.
+use super::{layout::SymbolBucket, placement::InstancePlacement};
+use crate::{
+    hash::{FxHasher, HashMap},
+    render::EXTENT,
+    style::Layer,
+};
+use std::{
+    hash::{Hash, Hasher},
+    rc::Rc,
+};
+
+struct Label {
+    bucket: Rc<SymbolBucket>,
+    index: usize,
+    placement: InstancePlacement,
+    target: [bool; 2],
+}
+
+impl Label {
+    // Advance toward the previous target before reversing direction. A frame
+    // delayed by resource loads must not skip a newly discovered transition.
+    fn advance(&mut self, elapsed: f32) {
+        let mut opacity = self.placement.fade.unwrap_or([1.; 2]);
+        for (a, visible) in opacity.iter_mut().zip(self.target) {
+            *a = (*a + if visible { elapsed } else { -elapsed }).clamp(0., 1.);
+        }
+        self.placement.fade = Some(opacity);
+    }
+}
+
+// Compare anchors in the same grid even across a change of source zoom.
+// Include the world copy and label content to avoid inheriting unrelated fades.
+fn key(bucket: &SymbolBucket, index: usize, scale: f64) -> (i64, i64, u64) {
+    let inst = &bucket.instances[index];
+    let tile = bucket.tile.canonical;
+    let size = scale / (1u64 << tile.z) as f64;
+    let x = (tile.x as f64 + inst.anchor[0] / EXTENT) * size + bucket.tile.wrap as f64 * scale;
+    let y = (tile.y as f64 + inst.anchor[1] / EXTENT) * size;
+    let mut hash = FxHasher::default();
+    if let Some(sym) = inst.text.iter().flatten().next().or(inst.vertical_text.as_ref())
+        && let Some(text) = &bucket.features[bucket.text[*sym].feature].text
+    {
+        for section in &text.sections {
+            section.text.hash(&mut hash);
+        }
+    }
+    if let Some(sym) = inst.icon.or(inst.vertical_icon) {
+        bucket.features[bucket.icon[sym].feature].icon.hash(&mut hash);
+    }
+    (x.round() as i64, y.round() as i64, hash.finish())
+}
+
+#[derive(Default)]
+pub struct Fades {
+    last: Option<f64>,
+    groups: HashMap<usize, Vec<Label>>,
+    pub pending: bool,
+}
+
+type Buckets = Vec<Rc<SymbolBucket>>;
+type Placements = Vec<Vec<InstancePlacement>>;
+
+impl Fades {
+    #[allow(clippy::too_many_arguments)]
+    pub fn update<'a>(
+        &mut self,
+        time: f64,
+        zoom: f64,
+        style: &'a crate::style::Style,
+        layers: &mut Vec<(&'a Layer, Buckets)>,
+        leaders: &mut [Option<usize>],
+        placements: &mut Vec<Placements>,
+    ) {
+        let previous = self.last.replace(time);
+        let elapsed = (time - previous.unwrap_or(time)).clamp(0., 1.) as f32;
+        let scale = 512. * zoom.floor().exp2();
+        self.pending = false;
+        // A layer crossing minzoom/maxzoom still needs its old buckets to fade out.
+        for &(index, group) in &style.symbols {
+            if leaders[group].is_none() && self.groups.get(&group).is_some_and(|labels| !labels.is_empty()) {
+                leaders[group] = Some(layers.len());
+                layers.push((&style.layers[index], Vec::new()));
+                placements.push(Vec::new());
+            }
+        }
+        for ((layer, buckets), rows) in layers.iter_mut().zip(placements) {
+            let group = layer.layout_zoom_group_index();
+            let history = self.groups.entry(group).or_default();
+            // The same visible instances in the same order also match in FIFO
+            // order for duplicate keys. Verify the entire group before mutating
+            // history so a late mismatch can still use anchor matching.
+            let mut prior = history.iter();
+            let unchanged = !history.is_empty()
+                && buckets.iter().zip(rows.iter()).all(|(bucket, row)| {
+                    row.iter().enumerate().all(|(index, p)| {
+                        (!p.text && !p.icon)
+                            || prior.next().is_some_and(|label| {
+                                Rc::ptr_eq(bucket, &label.bucket)
+                                    && index == label.index
+                                    && label.target == [p.text, p.icon]
+                                    && label.target == [label.placement.text, label.placement.icon]
+                            })
+                    })
+                })
+                && prior.len() == 0;
+            if unchanged {
+                let visible = rows.iter_mut().flatten().filter(|p| p.text || p.icon);
+                for (label, p) in history.iter_mut().zip(visible) {
+                    label.advance(elapsed);
+                    p.fade = label.placement.fade;
+                    self.pending |= p.fade != Some(label.target.map(|v| u8::from(v) as f32));
+                    label.placement = p.clone();
+                }
+                continue;
+            }
+            let mut old = HashMap::default();
+            for mut label in history.drain(..).rev() {
+                label.advance(elapsed);
+                old.entry(key(&label.bucket, label.index, scale)).or_insert_with(Vec::new).push(label);
+            }
+            for (bucket, row) in buckets.iter().zip(rows.iter_mut()) {
+                for (index, p) in row.iter_mut().enumerate() {
+                    if !p.text && !p.icon {
+                        continue;
+                    }
+                    let target = [p.text, p.icon];
+                    let prior = old.get_mut(&key(bucket, index, scale)).and_then(Vec::pop);
+                    let opacity = prior.as_ref().and_then(|l| l.placement.fade).unwrap_or_else(|| {
+                        if previous.is_none() { target.map(|v| u8::from(v) as f32) } else { [0.; 2] }
+                    });
+                    self.pending |= opacity != target.map(|v| u8::from(v) as f32);
+                    if !p.text
+                        && opacity[0] > 0.
+                        && let Some(label) = prior
+                    {
+                        p.variable = label.placement.variable;
+                        p.orientation = label.placement.orientation;
+                    }
+                    p.text |= opacity[0] > 0.;
+                    p.icon |= opacity[1] > 0.;
+                    p.fade = Some(opacity);
+                    history.push(Label { bucket: Rc::clone(bucket), index, placement: p.clone(), target });
+                }
+            }
+            // Outgoing labels retain their previous anchor and orientation.
+            let mut indices = HashMap::default();
+            for mut label in old.into_values().flatten() {
+                let [text, icon] = label.placement.fade.unwrap();
+                if text == 0. && icon == 0. {
+                    continue;
+                }
+                self.pending = true;
+                label.target = [false; 2];
+                let i = *indices.entry(Rc::as_ptr(&label.bucket)).or_insert_with(|| {
+                    buckets.push(Rc::clone(&label.bucket));
+                    rows.push(vec![InstancePlacement::default(); label.bucket.instances.len()]);
+                    rows.len() - 1
+                });
+                rows[i][label.index] = label.placement.clone();
+                history.push(label);
+            }
+        }
+    }
+}

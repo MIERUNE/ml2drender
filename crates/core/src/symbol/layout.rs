@@ -230,13 +230,22 @@ pub struct Resolved {
 
 impl Resolved {
     pub fn new(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Resolved {
-        let s = |n: &str| ctx.layout(layer, n, None, tile).as_str().unwrap_or("").to_string();
+        Self::at_zoom(layer, ctx, tile, tile.overscaled_z as f64)
+    }
+
+    /// Placement and drawing use the current camera even when reusing a tile bucket.
+    pub fn for_view(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Resolved {
+        Self::at_zoom(layer, ctx, tile, ctx.transform.zoom)
+    }
+
+    fn at_zoom(layer: &Layer, ctx: &Ctx, tile: &RenderTile, zoom: f64) -> Resolved {
+        let s = |n: &str| ctx.eval(layer.layout(n), None, tile, zoom).as_str().unwrap_or("").to_string();
         let placement = s("symbol-placement");
         let auto = |v: String| {
             if v == "auto" { if placement != "point" { "map".into() } else { "viewport".into() } } else { v }
         };
         let text_rotation_alignment = auto(s("text-rotation-alignment"));
-        let icon_rotation_alignment = if layer.layout("icon-rotation-alignment").is_constant() {
+        let icon_rotation_alignment = if layer.layout("icon-rotation-alignment").is_feature_constant() {
             auto(s("icon-rotation-alignment"))
         } else {
             auto("auto".into())

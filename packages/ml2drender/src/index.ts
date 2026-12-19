@@ -15,6 +15,13 @@ export type {
 export interface InitOptions extends CommonInitOptions {
   /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers. */
   wasm?: WebAssembly.Module;
+  /** Fade text and icons between sequential non-tiled views over this many milliseconds.
+   * Default: 0 (static). Requires a positive cache TTL. Render again while isFading is true. */
+  symbolFadeDuration?: number;
+  /** Opt into progressive non-tiled views. Redraw on notification to pick up
+   * loaded resources or receive a background error. Requires retained tiles
+   * and a positive TTL. Use one renderer per camera and draw sequentially. */
+  onInvalidate?: () => void;
 }
 
 interface WasmExports {
@@ -34,6 +41,7 @@ interface WasmExports {
   renderer_set_keep_buckets(handle: number, keep: number): void;
   renderer_needs(handle: number): number;
   renderer_provide(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, found: number): void;
+  renderer_render_frame(handle: number, oldest: number, time: number): number;
   renderer_render(handle: number, oldest: number): number;
   renderer_set_export_source(handle: number, ptr: number, len: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
@@ -59,6 +67,7 @@ interface Core {
   createdAt: number;
   active: number;
   retired: boolean;
+  backgroundError?: { error: unknown };
   uses: number;
   pending: Requests;
 }
@@ -200,6 +209,9 @@ class WasmBackend implements Backend {
   /** Tickets of the renders in progress: WASM keeps the tiles they need (`renderer_set_ticket`). */
   private readonly tickets = new Set<number>();
   private lastTicket = 0;
+  isFading = false;
+  isLoading = false;
+  private readonly onInvalidate?: () => void;
 
   private readonly module: WebAssembly.Module | undefined;
   private readonly instance: Promise<WasmExports>;
@@ -209,6 +221,7 @@ class WasmBackend implements Backend {
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
   private readonly ttlMs: number;
   private readonly tiles: TileRetention;
+  private readonly fadeDuration: number;
 
   constructor(
     module: WebAssembly.Module | undefined,
@@ -218,6 +231,8 @@ class WasmBackend implements Backend {
     loadResource: NonNullable<InitOptions['loadResource']>,
     ttlMs: number,
     tiles: TileRetention,
+    fadeDuration: number,
+    onInvalidate?: () => void,
   ) {
     this.module = module;
     this.instance = instance;
@@ -226,10 +241,18 @@ class WasmBackend implements Backend {
     this.loadResource = loadResource;
     this.ttlMs = ttlMs;
     this.tiles = tiles;
+    this.fadeDuration = fadeDuration;
+    this.onInvalidate = onInvalidate;
   }
 
   render(view: CoreView | CoreBox, state?: CoreState): Promise<Uint8Array<ArrayBuffer>> {
-    return this.run(view, new Uint8Array(), state ?? { globalState: null, featureState: null }, this.wasm.renderer_render);
+    return this.run(view, new Uint8Array(), state ?? { globalState: null, featureState: null }, (handle, oldest) => {
+      const result = (this.onInvalidate || this.fadeDuration) && !view.tiled
+        ? this.wasm.renderer_render_frame(handle, oldest, this.fadeDuration ? performance.now() / this.fadeDuration : NaN)
+        : this.wasm.renderer_render(handle, oldest);
+      this.isFading = result === 2;
+      return result;
+    });
   }
 
   exportTile(box: CoreBox, source: string): Promise<Uint8Array<ArrayBuffer>> {
@@ -321,6 +344,12 @@ class WasmBackend implements Backend {
     const ticket = ++this.lastTicket;
     this.tickets.add(ticket);
     try {
+      const notify = !view.tiled && !source.length ? this.onInvalidate : undefined;
+      if (notify && core.backgroundError) {
+        const { error } = core.backgroundError;
+        core.backgroundError = undefined;
+        throw error;
+      }
       // Other renders may move the camera while this one awaits resources.
       for (let round = 0; ; round++) {
         this.assertUsable();
@@ -331,9 +360,22 @@ class WasmBackend implements Backend {
         }
         w.renderer_set_ticket(core.handle, ticket);
         const count = w.renderer_needs(core.handle);
+        if (!source.length) this.isLoading = !!notify && count > 0;
         if (count === 0) break;
         if (round >= 32) throw new Error('Resource requests did not settle');
         const urls = decoder.decode(this.output()).split('\n');
+        if (notify) {
+          for (const url of urls) {
+            const fresh = !core.pending.has(url);
+            const request = this.fetch(core, url, ticket);
+            // Update the ticket on every frame, but subscribe only once.
+            if (fresh) void request.catch(error => {
+              if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
+              core.backgroundError ??= { error };
+            }).then(() => { if (!core.retired) notify(); });
+          }
+          break;
+        }
         await Promise.all(urls.map((url) => this.fetch(core, url, ticket)));
       }
       // Tickets increase, so the first in the set is the oldest in progress.
@@ -451,15 +493,27 @@ export class MapRenderer extends BaseMapRenderer {
     this.backend = backend;
   }
 
+  /** Whether the last completed view needs another render to advance symbol fades. */
+  get isFading(): boolean { return this.backend.isFading; }
+
+  /** Whether the last rendered view was missing resources. */
+  get isLoading(): boolean { return this.backend.isLoading; }
+
   /** Snapshot a style object and load the renderer. Resource URLs are passed to `loadResource` as written. */
   static async init(style: StyleSpecification, options: InitOptions = {}): Promise<MapRenderer> {
     const ttlMs = cacheTtl(options);
     const tiles = cacheTiles(options);
+    if (options.onInvalidate && (!ttlMs || tiles !== 'lru')) {
+      throw new RangeError('onInvalidate requires a positive cache.ttlMs and LRU tile retention');
+    }
+    const duration = options.symbolFadeDuration ?? 0;
+    if (!Number.isFinite(duration) || duration < 0) throw new RangeError('symbolFadeDuration must be finite and non-negative');
+    if (duration && !ttlMs) throw new RangeError('symbolFadeDuration requires a positive cache.ttlMs');
     const loadResource = options.loadResource ?? fetchResource;
     const prepared = styleJson(style);
     const input = options.cache?.reuseStyle ? prepared : encoder.encode(prepared);
     const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
-    const backend = new WasmBackend(options.wasm, instance, await instance, input, loadResource, ttlMs, tiles);
+    const backend = new WasmBackend(options.wasm, instance, await instance, input, loadResource, ttlMs, tiles, duration, options.onInvalidate);
     return new MapRenderer(backend, structuredClone(style));
   }
 }

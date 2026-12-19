@@ -103,7 +103,11 @@ impl Builder {
             if self.clip.is_some() { self.scaled_distance * (MAX_LINE_DISTANCE - 1.0) } else { self.scaled_distance };
         // Stored as an integer of half the distance (LINE_DISTANCE_SCALE), decoded times two.
         let linesofar = ((total * 0.5) as i64 as f64) * 2.0;
-        let uv_x = self.clip.map_or(0.0, |(s, e)| (self.scaled_distance - s) / (e - s)) as f32;
+        // A collapsed clip has a constant color and no distance along its ramp.
+        let uv_x = match self.clip {
+            Some((s, e)) if e != s => ((self.scaled_distance - s) / (e - s)) as f32,
+            _ => 0.0,
+        };
         let split = self.clips.len() as u32;
         self.vertices.push(Vertex {
             pos: p,
@@ -168,6 +172,17 @@ impl Builder {
         round_limit: f64,
         overscaling: f64,
     ) {
+        let mut len = vertices.len();
+        while len >= 2 && vertices[len - 1] == vertices[len - 2] {
+            len -= 1;
+        }
+        let mut first = 0;
+        while first < len.saturating_sub(1) && vertices[first] == vertices[first + 1] {
+            first += 1;
+        }
+        if len < first + if is_polygon { 3 } else { 2 } {
+            return;
+        }
         self.line_starts.push(self.vertices.len());
         self.distance = 0.0;
         self.scaled_distance = 0.0;
@@ -182,17 +197,6 @@ impl Builder {
             Some((s, e)) => (e - s) * (MAX_LINE_DISTANCE - 1.0) / self.total_distance,
             None => 1.0,
         });
-        let mut len = vertices.len();
-        while len >= 2 && vertices[len - 1] == vertices[len - 2] {
-            len -= 1;
-        }
-        let mut first = 0;
-        while first < len.saturating_sub(1) && vertices[first] == vertices[first + 1] {
-            first += 1;
-        }
-        if len < first + if is_polygon { 3 } else { 2 } {
-            return;
-        }
         if join == "bevel" {
             miter_limit = 1.05;
         }
@@ -564,6 +568,9 @@ impl Gradient {
         let Some(row) = split.checked_sub(1).and_then(|r| self.rows.get(r)) else {
             return [0.0; 4];
         };
+        // A zero-length clip has no normalized progress. Use its first texel.
+        // Clamp before scaling so interpolation and the adjacent index stay finite.
+        let u = if u.is_nan() { 0.0 } else { u.clamp(0.0, 1.0) };
         let w = self.width as f32;
         let texel = |i: i64| row[i.clamp(0, self.width as i64 - 1) as usize].map(|v| v as f32 / 255.0);
         if self.nearest {
@@ -1175,6 +1182,28 @@ fn edge_anchored(points: &[(P, P, f64)], starts: &[usize], k: f64) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn degenerate_paths_do_not_poison_line_distances() {
+        let mut b = Builder { clip: Some((0.25, 0.25)), ..Default::default() };
+        b.add_line(&[[1.0, 1.0]; 3], false, "miter", "round", 2.0, 1.0, 1.0);
+        assert!(b.clips.is_empty() && b.line_scales.is_empty() && b.line_starts.is_empty());
+        b.add_line(&[[1.0, 1.0], [8.0, 1.0]], false, "miter", "round", 2.0, 1.0, 1.0);
+        assert_eq!(b.line_scales, [0.0]);
+        assert_eq!(b.line_starts, [0]);
+        assert!(!b.vertices.is_empty());
+        assert!(b.vertices.iter().all(|v| v.uv_x == 0.0 && v.split == 1));
+    }
+
+    #[test]
+    fn degenerate_gradient_coordinates_sample_the_clip_start() {
+        for nearest in [false, true] {
+            let gradient = Gradient { width: 2, rows: vec![vec![[255, 0, 0, 255], [0, 0, 255, 255]]], nearest };
+            assert_eq!(gradient.sample(f32::NAN, 1), [1.0, 0.0, 0.0, 1.0]);
+            assert_eq!(gradient.sample(f32::MAX, 1), [0.0, 0.0, 1.0, 1.0]);
+            assert_eq!(gradient.sample(0.5, 1), if nearest { [0.0, 0.0, 1.0, 1.0] } else { [0.5, 0.0, 0.5, 1.0] });
+        }
+    }
 
     #[test]
     fn triangle_fans_reset_between_paths() {

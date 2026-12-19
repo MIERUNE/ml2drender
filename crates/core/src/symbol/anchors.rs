@@ -107,8 +107,12 @@ pub fn check_max_angle(line: &[P], anchor: &Anchor, label_length: f64, window_si
             (((delta + 3.0 * std::f64::consts::PI) % (std::f64::consts::PI * 2.0)) - std::f64::consts::PI).abs();
         recent.push_back((anchor_distance, delta));
         recent_delta += delta;
-        while anchor_distance - recent[0].0 > window_size {
-            recent_delta -= recent.pop_front().unwrap().1;
+        // A negative window (from a negative text size) drops every corner.
+        while let Some(&(distance, delta)) = recent.front()
+            && anchor_distance - distance > window_size
+        {
+            recent.pop_front();
+            recent_delta -= delta;
         }
         if recent_delta > max_angle {
             return false;
@@ -178,11 +182,15 @@ fn resample(
     middle: bool,
     extent: f64,
 ) -> Vec<Anchor> {
+    let mut anchors = Vec::new();
+    // The walk below advances by `spacing` and never ends otherwise.
+    if !(spacing > 0.0) {
+        return anchors;
+    }
     let half = label_length / 2.0;
     let length = line_length(line);
     let mut distance = 0.0;
     let mut marked = offset - spacing;
-    let mut anchors = Vec::new();
     for i in 0..line.len().saturating_sub(1) {
         let (a, b) = (line[i], line[i + 1]);
         let d = dist(a, b);
@@ -421,6 +429,17 @@ impl<'a> PathInterpolator<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_windows_and_nonpositive_spacing_end_without_anchors_or_panics() {
+        let line = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [20.0, 10.0]];
+        let anchor = Anchor { x: 10.0, y: 5.0, segment: Some(1) };
+        assert!(check_max_angle(&line, &anchor, 12.0, -1.0, 4.0));
+        assert!(!check_max_angle(&line, &anchor, 12.0, 100.0, 1.0));
+        for spacing in [0.0, -25.0, f64::NAN] {
+            assert!(resample(&line, 0.0, spacing, 0.0, 0.0, 0.0, false, false, 4096.0).is_empty());
+        }
+    }
 
     #[test]
     fn clip_and_merge() {

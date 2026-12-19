@@ -4,6 +4,7 @@ mod anchors;
 mod arabic;
 mod bidi;
 pub mod draw;
+pub mod fade;
 pub mod glyphs;
 pub mod layout;
 pub mod placement;

@@ -278,6 +278,24 @@ pub unsafe extern "C" fn renderer_render(r: *mut Renderer, oldest: f64) -> u32 {
     }
 }
 
+/// Like renderer_render, returning 2 when another animation frame is needed.
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_render_frame(r: *mut Renderer, oldest: f64, time: f64) -> u32 {
+    match unsafe { &mut *r }.render_frame(oldest as u64, time.is_finite().then_some(time)) {
+        Ok((rgba, pending)) => {
+            set_out(rgba);
+            1 + u32::from(pending)
+        }
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            0
+        }
+    }
+}
+
 /// See `Renderer::set_export_source`; an empty name is `None`. Returns 1, or 0 with an error
 /// message in the output buffer.
 ///

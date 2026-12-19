@@ -18,6 +18,7 @@ type P = [f64; 2];
 
 /// One placed symbol to draw: bucket, symbol and where its quads go.
 struct Item {
+    opacity: f32,
     bucket: usize,
     symbol: usize,
     sort_key: f64,
@@ -78,7 +79,7 @@ pub fn draw_symbol_layer(
     placements: &[Vec<InstancePlacement>],
 ) {
     let Some(first) = buckets.first() else { return };
-    let res = Resolved::new(layer, ctx, &first.tile);
+    let res = Resolved::for_view(layer, ctx, &first.tile);
     let constant_or = |name: &str, default: f64| {
         let p = layer.paint(name);
         if p.is_feature_constant() { num(&ctx.paint(layer, name, None, &first.tile)) } else { default }
@@ -116,6 +117,7 @@ fn draw_pass(
         ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
     let lay_now = |n: &str| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
+    let has_icon_text_fit = lay_now("icon-text-fit").as_str().is_some_and(|s| s != "none");
     let keep_upright = lay_now(&format!("{prefix}-keep-upright")).is_truthy();
     let has_sort_key = !layer.layout("symbol-sort-key").is_constant();
     let is_offset = layer.layout_properties().is_set("icon-offset");
@@ -132,7 +134,11 @@ fn draw_pass(
         }
         let tile = bucket.tile;
         let to_tile = EXTENT / ctx.tile_px(&tile);
-        let tr = ctx.translate(layer, prefix, &tile);
+        // GL JS copies the shifted text anchor to the fitted icon. Its quad still
+        // uses the icon's own rotation alignment.
+        let update_text_fit_icon = !is_text && has_variable && has_icon_text_fit && !bucket.text.is_empty();
+        let anchor_prefix = if update_text_fit_icon { "text" } else { prefix };
+        let tr = ctx.translate(layer, anchor_prefix, &tile);
         let translation = [tr[0] * to_tile, tr[1] * to_tile];
         let to_world = ctx.tile_to_world(&tile);
         let globe_dist_ratio = |tile_pt: P| -> f64 {
@@ -146,12 +152,7 @@ fn draw_pass(
         };
         let projector = LineProjector::new_with_pitch(ctx, bucket, translation, pitch_with_map && along_line);
         let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
-        let update_text_fit_icon = !is_text
-            && has_variable
-            && lay_now("icon-text-fit").as_str().is_some_and(|s| s != "none")
-            && !bucket.text.is_empty();
         let text_size = &bucket.text_size;
-        let has_icon_text_fit = lay_now("icon-text-fit").as_str().is_some_and(|s| s != "none");
         // Symbol index → (instance, whether this symbol is the one drawn for it).
         let mut owner: Vec<Option<(usize, bool)>> = vec![None; symbols.len()];
         for (ii, inst) in bucket.instances.iter().enumerate() {
@@ -262,17 +263,15 @@ fn draw_pass(
                 }
             } else {
                 let base = projector.project(sym.anchor);
-                let angle = if rotate_with_map {
-                    if globe_warp.is_some() && !pitch_with_map {
-                        let east = projector.project([sym.anchor[0] + 1.0, sym.anchor[1]]);
-                        (east[1] - base[1]).atan2(east[0] - base[0])
-                    } else {
-                        map_angle
-                    }
+                let map_aligned_angle = if globe_warp.is_some() && !pitch_with_map {
+                    let east = projector.project([sym.anchor[0] + 1.0, sym.anchor[1]]);
+                    (east[1] - base[1]).atan2(east[0] - base[0])
                 } else {
-                    0.0
+                    map_angle
                 };
-                symbol_rotation = angle;
+                if rotate_with_map {
+                    symbol_rotation = map_aligned_angle;
+                }
                 let shift_source = if is_text {
                     has_variable.then_some(placement.variable.as_ref())
                 } else if update_text_fit_icon {
@@ -313,12 +312,13 @@ fn draw_pass(
                             let corr = warp.globe_pitched_correction([wp[0] / t.world_size, wp[1] / t.world_size]);
                             let px_to_tile = EXTENT / (512.0 * 2f64.powf(t.zoom - tile.overscaled_z as f64));
                             let mut tshift = [shift[0] * px_to_tile * corr, shift[1] * px_to_tile * corr];
-                            if !rotate_with_map {
+                            if res.text_rotation_alignment != "map" {
                                 tshift = rotate(tshift, -t.bearing_rad);
                             }
                             pitched_tile_anchor = Some([t_anchor[0] + tshift[0], t_anchor[1] + tshift[1]]);
                         }
-                        let shift = if rotate_with_map { rotate(shift, angle) } else { shift };
+                        let shift =
+                            if res.text_rotation_alignment == "map" { rotate(shift, map_aligned_angle) } else { shift };
                         let base = projector.project(a_tile);
                         (
                             [base[0] + shift[0], base[1] + shift[1]],
@@ -339,7 +339,9 @@ fn draw_pass(
             if has_sort_key && bucket.can_overlap {
                 sort_by_key = true;
             }
+            let opacity = placement.fade.map_or(1., |a| a[usize::from(!is_text)]);
             items.push(Item {
+                opacity,
                 bucket: bi,
                 symbol: si,
                 sort_key,
@@ -357,7 +359,9 @@ fn draw_pass(
     if items.is_empty() {
         return;
     }
-    let pass = PassPaint::new(layer, prefix, ctx, &buckets[0]);
+    let lookup = |name: &str| ctx.images.contains_key(name);
+    let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
+    let mut pass = PassPaint::new(layer, is_text, prefix, ctx, &buckets[0], &env);
     let halo_const = pass.fixed[3].as_ref().map(num);
     let letter_spacing = if is_text && layer.layout("text-letter-spacing").is_feature_constant() {
         num(&lay_now("text-letter-spacing"))
@@ -396,6 +400,7 @@ fn draw_pass(
         } else {
             Filter::Nearest
         };
+        pass.set_tile(Ctx::canonical(&bucket.tile));
         let mode = Mode { halo: has_halo, plain: true, is_text, filter };
         for m in mode.passes(glyph_overlap || bucket.has_cursive_text) {
             for item in &items[i..j] {
@@ -403,7 +408,7 @@ fn draw_pass(
                 let sym = &symbols[item.symbol];
                 draw_symbol(
                     target,
-                    &pass,
+                    &mut pass,
                     ctx,
                     bucket,
                     sym,
@@ -445,23 +450,66 @@ fn rotate(v: P, a: f64) -> P {
 /// Color, halo color, opacity, halo width and halo blur for one icon or text pass.
 /// All buckets use the same display zoom. Keep feature-dependent values local
 /// to each symbol and apply formatted text overrides per section.
-struct PassPaint<'a> {
+struct PassPaint<'a, 'env> {
     layer: &'a Layer,
     props: [&'a PropValue; 5],
     fixed: [Option<Value>; 5],
+    scan: Option<crate::expression::plan::PropertyScan<'env>>,
 }
 
-impl<'a> PassPaint<'a> {
-    fn new(layer: &'a Layer, prefix: &str, ctx: &Ctx, bucket: &SymbolBucket) -> Self {
+impl<'a: 'env, 'env> PassPaint<'a, 'env> {
+    fn new(
+        layer: &'a Layer,
+        is_text: bool,
+        prefix: &str,
+        ctx: &Ctx,
+        bucket: &SymbolBucket,
+        env: &crate::expression::Environment<'env>,
+    ) -> Self {
+        use crate::expression::style::Paint as PaintKey;
         let props = ["color", "halo-color", "opacity", "halo-width", "halo-blur"]
             .map(|name| layer.paint(&format!("{prefix}-{name}")));
         let fixed = props.map(|p| p.is_feature_constant().then(|| ctx.eval(p, None, &bucket.tile, ctx.transform.zoom)));
-        Self { layer, props, fixed }
+        let scan = if fixed.iter().all(Option::is_some) {
+            None
+        } else {
+            let (slot, keys) = if is_text {
+                (
+                    &layer.text_paint_plan,
+                    [
+                        PaintKey::TextColor,
+                        PaintKey::TextHaloColor,
+                        PaintKey::TextOpacity,
+                        PaintKey::TextHaloWidth,
+                        PaintKey::TextHaloBlur,
+                    ],
+                )
+            } else {
+                (
+                    &layer.icon_paint_plan,
+                    [
+                        PaintKey::IconColor,
+                        PaintKey::IconHaloColor,
+                        PaintKey::IconOpacity,
+                        PaintKey::IconHaloWidth,
+                        PaintKey::IconHaloBlur,
+                    ],
+                )
+            };
+            slot.get_or_init(|| layer.prepare_properties(keys).map(Box::new)).as_ref().map(|plan| plan.scan(env))
+        };
+        Self { layer, props, fixed, scan }
+    }
+
+    fn set_tile(&mut self, tile: crate::expression::CanonicalTileId) {
+        if let Some(scan) = &mut self.scan {
+            scan.set_tile(tile);
+        }
     }
 }
 
 fn paint_for(
-    pass: &PassPaint,
+    pass: &mut PassPaint<'_, '_>,
     ctx: &Ctx,
     bucket: &SymbolBucket,
     sym: &PlacedSymbol,
@@ -469,6 +517,25 @@ fn paint_for(
     is_text: bool,
 ) -> Paint {
     let feature = &bucket.features[sym.feature];
+    let override_color = if is_text {
+        feature.text.as_ref().and_then(|t| t.sections.get(section)).and_then(|s| s.text_color)
+    } else {
+        None
+    };
+    if let Some(scan) = pass.scan.as_mut() {
+        let row = scan.evaluate_with_state(&feature.f.feature, ctx.feature_state(pass.layer, &feature.f));
+        let fill = match override_color {
+            Some(c) => color(&Value::Color(c), 1.0),
+            None => color(&row[0], 1.0),
+        };
+        return Paint {
+            fill,
+            halo: color(&row[1], 1.0),
+            opacity: num(&row[2]) as f32,
+            halo_width: num(&row[3]) as f32,
+            halo_blur: num(&row[4]) as f32,
+        };
+    }
     let p = |i: usize| match &pass.fixed[i] {
         Some(v) => Cow::Borrowed(v),
         None => {
@@ -476,11 +543,8 @@ fn paint_for(
         }
     };
     let mut fill = p(0);
-    if is_text {
-        let override_color = feature.text.as_ref().and_then(|t| t.sections.get(section)).and_then(|s| s.text_color);
-        if let Some(c) = override_color {
-            fill = Cow::Owned(Value::Color(c));
-        }
+    if let Some(c) = override_color {
+        fill = Cow::Owned(Value::Color(c));
     }
     Paint {
         fill: color(&fill, 1.0),
@@ -561,7 +625,7 @@ fn sample(tex: &Tex, tx: f32, ty: f32, filter: Filter) -> Rgba {
 #[allow(clippy::too_many_arguments)]
 fn draw_symbol(
     target: &mut Target,
-    pass: &PassPaint,
+    pass: &mut PassPaint<'_, '_>,
     ctx: &Ctx,
     bucket: &SymbolBucket,
     sym: &PlacedSymbol,
@@ -598,7 +662,7 @@ fn draw_symbol(
             paint_cache = Some((q.section, paint_for(pass, ctx, bucket, sym, q.section, m.is_text)));
         }
         let paint = &paint_cache.as_ref().unwrap().1;
-        let total_opacity = paint.opacity;
+        let total_opacity = paint.opacity * item.opacity;
         if total_opacity < 0.1 {
             continue;
         }
