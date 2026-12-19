@@ -5207,6 +5207,45 @@ mod tests {
     }
 
     #[test]
+    fn globe_background_ends_at_the_outline_of_the_tile_mesh() {
+        // MapLibre GL JS draws the globe as flat triangles between points on the sphere, cut at
+        // the horizon plane: their outline is a polygon just inside the horizon's circle. Its
+        // `projection/globe/text-variable-anchor/base` (this view) covers 180,444 pixels; the
+        // circle has 100 more pixel centers.
+        let style = r##"{"version":8,"projection":{"type":"globe"},"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#fff"}}]}"##;
+        let view = View {
+            center: [0.0, 0.0],
+            zoom: 2.0,
+            bearing: 0.0,
+            width: 512,
+            height: 512,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let covered = |view: View| {
+            let rgba = Renderer::new(style, view).unwrap().render().unwrap();
+            rgba.as_chunks::<4>().0.iter().map(|p| p[3] == 255).collect::<Vec<_>>()
+        };
+        let disk = covered(view);
+        assert_eq!(disk.iter().filter(|&&v| v).count(), 180_444);
+        let radius = 2048.0 / std::f64::consts::TAU;
+        let limb = radius * (768.0 / (768.0 + 2.0 * radius)).sqrt();
+        let circle = (0..512 * 512).filter(|i| ((i % 512) as f64 - 255.5).hypot((i / 512) as f64 - 255.5) <= limb);
+        assert_eq!(circle.count(), 180_544);
+        assert!(
+            (0..512 * 512)
+                .filter(|&i| disk[i])
+                .all(|i| ((i % 512) as f64 - 255.5).hypot((i / 512) as f64 - 255.5) <= limb)
+        );
+        // The outline turns with the bearing: a quarter turn of this view maps it onto itself.
+        let turned = covered(View { bearing: 90.0, ..view });
+        assert!((0..512 * 512).all(|i| disk[i] == turned[(511 - i % 512) * 512 + i / 512]));
+        // Away from the horizon nothing changes.
+        assert!(covered(View { zoom: 6.0, ..view }).iter().all(|&v| v));
+    }
+
+    #[test]
     fn style_globe_projection_renders_disk_and_transitions_to_mercator() {
         let globe_style = r##"{
             "version": 8,

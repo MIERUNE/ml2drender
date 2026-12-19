@@ -1,0 +1,57 @@
+# Globe horizon outline
+
+Base commit `7ee4cc4`. MapLibre GL JS draws the globe's backgrounds and
+rasters as flat triangles between vertices on the sphere, cut at the horizon
+plane. The outline is a polygon just inside the horizon's circle, and its
+edge has no anti-aliasing. Drawing up to the circle itself covered up to
+100 more pixels of a 512 pixel square view than GL JS, which alone exceeds
+the 65 pixels a render test allows.
+
+Up to zoom 2 the mesh has 128 quads around the world on every tile zoom
+(`granularitySettingsGlobe.tile`), each split along its north-east to
+south-west diagonal, with a fan to each pole. Pixels outside the outline of
+that mesh are now off the map. From zoom 3 GL JS covers the horizon with
+coarser tiles than the center. That is not reproduced, and the circle is
+kept there. Fills and lines have their own subdivision in GL JS. They are
+cut at the same outline here.
+
+## Results
+
+`pnpm test:render` on both revisions with the same fixtures:
+
+| | Pass | Fail | Skip |
+|---|---:|---:|---:|
+| `7ee4cc4` | 1,142 | 30 | 679 |
+| This change | 1,153 | 19 | 679 |
+
+The 11 tests that now pass are globe views: `fill-layer-opacity/globe`,
+`line-layer-opacity/globe`, five under `projection/globe/antimeridian-overdraw`,
+`fill-planet-pole`, `fill-planet-tiles` and both `text-variable-anchor` cases.
+No test changed from pass to fail. 37 recorded hashes changed, all of globe
+views. The 11 projected snapshots are unchanged.
+
+`projection/globe/text-variable-anchor/base` (zoom 2, 512 pixels square) has
+180,444 covered pixels in the GL JS image. The circle holds 180,544 pixel
+centers. The mesh outline gives 180,444 with no pixel different. In
+`projection/globe/background` and `heatmap` 8 pixels within 0.005 pixels of
+the outline still differ.
+
+The 9 globe tests that still fail are not limited by the outline:
+`antimeridian-overdraw/geojson-crossing-z0`, `geojson-crossing-z3`,
+`vector-tiles-z0`, `wide-band-pole-view`, `background-pattern`,
+`icon-text-translate-viewport`, `image-non-parallelogram`, `raster-planet`
+and `raster-pole`.
+
+## Cost
+
+The outline is built once per view when the horizon is in it. Background-only views on an Apple M-series CPU, native
+release build, three runs each:
+
+| View | `7ee4cc4` ms | This change ms |
+|---|---:|---:|
+| Zoom 0, 512 square | 3.2 to 4.4 | 3.2 to 3.4 |
+| Zoom 2, 512 square | 3.9 to 5.3 | 4.0 to 4.1 |
+| Zoom 2, 512 square at 2x | 9.8 to 11.7 | 10.5 to 10.8 |
+
+The difference is within the spread between runs. Views with other layers
+and WASM builds were not measured.
