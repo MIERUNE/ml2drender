@@ -1559,6 +1559,8 @@ impl Renderer {
             None => self.opaque_pass(&mut target, &ctx, &visible, &mut frame, clear.is_some()),
             Some(_) => vec![false; self.style.layers.len()],
         };
+        // Only layers strictly below the highest occluder can be hidden.
+        let top_opaque = opaque_drawn.iter().rposition(|&drawn| drawn).unwrap_or(0);
         // In a projected view, layers drawn from vertices go straight into `out` (through `out_ctx`).
         // Rasters and DEMs are drawn in Mercator into `target`, which is warped into
         // `out` before the next layer drawn directly, and at the end.
@@ -1610,6 +1612,7 @@ impl Renderer {
             };
             let (lw, lh) = (main.w, main.h);
             main.layer = i as u16 + 1;
+            main.cull = i < top_opaque && !main.occ.is_empty();
             if !heatmaps.is_empty() {
                 render::heatmap::reapply(main, &heatmaps);
                 main.opaque = vec![false; lw * lh];
@@ -1851,7 +1854,9 @@ impl Renderer {
             });
         if occlusion {
             target.occ = vec![0; target.w * target.h];
-            target.cull = true;
+            // The first opaque layer can overwrite whole runs, including
+            // pixels previously covered at the same depth.
+            target.cull = false;
             for (i, layer) in self.style.layers[..cutoff].iter().enumerate().rev() {
                 if !visible[i] || opaque_drawn[i] {
                     continue;
@@ -1873,8 +1878,8 @@ impl Renderer {
                     }
                     _ => false,
                 };
+                target.cull |= opaque_drawn[i];
             }
-            target.cull = opaque_drawn.iter().rposition(|d| *d) > lowest;
         }
         opaque_drawn
     }

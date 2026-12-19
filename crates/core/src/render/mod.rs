@@ -1001,10 +1001,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                    size: Option<[f32; 2]>,
                    points: &[[f64; 2]],
                    screen: &[[f64; 2]]| {
-        vary.clear();
-        match size {
-            Some(size) => vary.extend(points.iter().zip(screen).map(|(p, s)| tp.pos(size, *p, *s))),
-            None => vary.resize(screen.len(), [0.0; 2]),
+        if let Some(size) = size {
+            vary.clear();
+            vary.extend(points.iter().zip(screen).map(|(p, s)| tp.pos(size, *p, *s)));
         }
     };
     let rounding = layer
@@ -1077,7 +1076,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             // Only patterns read the varying (outlines too: theirs is a color or this pattern).
             let pattern_size = matches!(paint, FillPaint::Pattern { .. }).then_some(size);
             if antialias && opacity >= 0.01 {
-                outlines.push((polygons.clone(), outline_paint, pattern_size));
+                let outline_size = matches!(outline_paint, FillPaint::Pattern { .. }).then_some(size);
+                outlines.push((polygons.clone(), outline_paint, outline_size));
             }
             if opacity < 0.01 || pass == Pass::Translucent {
                 continue;
@@ -1155,12 +1155,15 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                         });
                         continue;
                     }
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
                     if let FillPaint::Color(c) = paint {
-                        let c4 = x4::Constant::new(c);
-                        x4::triangle(target, Some(tf.mask), p, [[]; 3], &mut |_: &[f32; 0]| Some(c), &mut |_, _| {
-                            c4.shade()
-                        });
+                        let mut solid = |_: &[f32; 0]| Some(c);
+                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        {
+                            let c4 = x4::Constant::new(c);
+                            x4::triangle(target, Some(tf.mask), p, [[]; 3], &mut solid, &mut |_, _| c4.shade());
+                        }
+                        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                        raster::triangle(target, Some(tf.mask), p, [[]; 3], &mut solid);
                         continue;
                     }
                     let v = [vary[t[0]], vary[t[1]], vary[t[2]]];
@@ -1215,7 +1218,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                         {
                             continue;
                         }
-                        let (va, vb) = (vary[a], vary[b]);
+                        let (va, vb) = if pattern_size.is_some() { (vary[a], vary[b]) } else { ([0.0; 2], [0.0; 2]) };
                         let none = [[0.0; 2]; 2];
                         raster::line(
                             target,
