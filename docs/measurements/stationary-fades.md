@@ -1,7 +1,7 @@
 # Stationary symbol fades
 
 Compared with ml2drender 6f4ea91 on macOS arm64 using Node 26.13.0.
-The renderer uses the existing ml-style-vm layout and zoom group indices.
+This change is confined to the renderer. It uses the existing ml-style-vm layout and zoom group indices.
 It saves collision placements before applying fades, which can append outgoing
 symbols. For a stable Mercator view, it can also save the premultiplied pixels
 below the first symbol and redraw all subsequent layers in order.
@@ -12,6 +12,25 @@ The pixel cache is capped at 16 MiB. Warps, heatmaps and opaque draws above
 the first symbol use the regular background path. Resource delivery, camera
 changes, trimming, rendering option changes and completed fades invalidate
 the snapshot.
+
+## Memory and state changes
+
+The limit bounds the additional RGBA8 snapshot per renderer, especially on
+WASM where growing linear memory can raise the high-water mark permanently.
+It is a memory budget, not a measured performance crossover. Count physical
+target pixels after scaling. 1660 × 1440 costs 9.12 MiB and 2048 × 2048
+fits exactly. At 3840 × 2160 the copy would cost 31.64 MiB, so the renderer
+redraws the background but can still reuse symbol placements during a fade.
+
+When integrating #112, whichever branch lands second must call
+`invalidate_frame()` on global state changes and feature state merges,
+removals, clears and bulk replacements (including JSON entry points).
+Even paint-only updates can change pixels below the first symbol. Keep
+animation history. To reproduce, start an icon fade, render again at the
+same camera to save the background, then change a global background color
+or a feature's circle color below the icon. The next frame must show the
+new color while the fade continues. A clean Git merge alone leaves stale
+pixels with #112 at 5f843eb.
 
 ## Reproduction
 

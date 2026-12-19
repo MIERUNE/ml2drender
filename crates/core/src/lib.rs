@@ -691,6 +691,8 @@ impl Renderer {
 
     // Keep fade history for cross-tile matching, but never reuse pixels
     // across changes to the camera, resources or rendering options.
+    // State setters must also invalidate placements and background pixels,
+    // even when a paint-only update leaves all geometry buckets valid.
     fn invalidate_frame(&mut self) {
         if let Some(fades) = &mut self.fades {
             fades.invalidate_frame();
@@ -3480,6 +3482,19 @@ mod tests {
                 assert!(fades.background.is_none());
                 assert!(fades.placed.is_none());
             }
+        }
+
+        // At the physical pixel limit and one column beyond it, only
+        // the background copy is conditional on the memory budget.
+        for width in [2048, 2049] {
+            let mut r = make();
+            for (step, zoom) in [3., 4., 4.].into_iter().enumerate() {
+                r.set_view(View { width, height: 2048, zoom, ..view });
+                r.render_frame(0, Some(step as f64 / 5.)).unwrap();
+            }
+            let fades = r.fades.as_ref().unwrap();
+            assert!(fades.pending && fades.placed.is_some());
+            assert_eq!(fades.background.is_some(), width == 2048);
         }
     }
 
