@@ -9,3 +9,5 @@ dist
 __pycache__/
 /crates/python/python/ml2drender/*.so
 /crates/python/python/ml2drender/*.pyd
+/.build
+/.swiftpm

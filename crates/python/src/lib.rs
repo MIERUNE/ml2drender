@@ -80,6 +80,12 @@ impl Renderer {
         self.0.set_keep_buckets(keep);
     }
 
+    /// For overlapping renders (see `ml2drender::Renderer::set_ticket`): tiles needed or provided
+    /// from now on are kept for render `ticket`.
+    fn set_ticket(&mut self, ticket: u64) {
+        self.0.set_ticket(ticket);
+    }
+
     /// URLs of the resources still needed before `render`.
     fn needs(&self) -> Vec<String> {
         self.0.needs().into_iter().map(|r| r.url).collect()
@@ -91,14 +97,16 @@ impl Renderer {
         self.0.provide(url, data);
     }
 
-    /// RGBA8 pixels, row by row.
-    fn render<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        Ok(PyBytes::new(py, &self.0.render().map_err(error)?))
+    /// RGBA8 pixels, row by row, keeping the tiles of renders with tickets from `oldest` on (0:
+    /// none).
+    fn render<'py>(&mut self, py: Python<'py>, oldest: u64) -> PyResult<Bound<'py, PyBytes>> {
+        Ok(PyBytes::new(py, &self.0.render_retaining(oldest).map_err(error)?))
     }
 
-    /// The export source's tile (see `ml2drender::Renderer::export_tile`).
-    fn export_tile<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        Ok(PyBytes::new(py, &self.0.export_tile(0).map_err(error)?))
+    /// The export source's tile (see `ml2drender::Renderer::export_tile`), keeping tiles like
+    /// `render`.
+    fn export_tile<'py>(&mut self, py: Python<'py>, oldest: u64) -> PyResult<Bound<'py, PyBytes>> {
+        Ok(PyBytes::new(py, &self.0.export_tile(oldest).map_err(error)?))
     }
 }
 

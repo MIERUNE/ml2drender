@@ -1,0 +1,4 @@
+module Ml2drenderFFI {
+  header "ml2drender.h"
+  export *
+}

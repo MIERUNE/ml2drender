@@ -1,0 +1,316 @@
+//! C-ABI of the `ml2drender` renderer for Apple platforms (a static library in an XCFramework,
+//! see `scripts/build-apple.sh`; the header is `include/ml2drender.h`). The same sans-IO API as
+//! `crates/napi` and `crates/python`'s `_native`; the Swift package (`swift/`, a port of the
+//! JavaScript packages' `api.ts`) checks views, computes tiles and cameras, and drives it.
+//!
+//! A renderer is used from one thread at a time. Byte results are owned `Ml2dBytes` the caller
+//! frees with `ml2d_bytes_free`; a null `ptr` (or a false return) is an error, whose message
+//! `ml2d_last_error` returns. Panics are caught and reported as errors (an app must not abort on
+//! one bad tile); a renderer that reported one may be inconsistent and should be freed.
+
+use ml2drender::{Projection, Renderer, View, reproject::ProjectedView, reproject::TileMatrixSet};
+use std::{
+    cell::RefCell,
+    ffi::{CString, c_char},
+    panic::{AssertUnwindSafe, catch_unwind},
+};
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+#[repr(C)]
+pub struct Ml2dBytes {
+    pub ptr: *mut u8,
+    pub len: usize,
+}
+
+fn set_error(message: String) {
+    let message = CString::new(message.replace('\0', " ")).unwrap_or_default();
+    LAST_ERROR.with(|e| *e.borrow_mut() = message);
+}
+
+/// Runs `f`, turning a panic into an error.
+fn guard<T>(f: impl FnOnce() -> Result<T, ml2drender::Error>) -> Result<T, String> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(panic) => {
+            let message = panic.downcast_ref::<&str>().copied().or(panic.downcast_ref::<String>().map(|s| s.as_str()));
+            Err(format!("panic: {}", message.unwrap_or("?")))
+        }
+    }
+}
+
+fn bytes_result(f: impl FnOnce() -> Result<Vec<u8>, ml2drender::Error>) -> Ml2dBytes {
+    match guard(f) {
+        Ok(bytes) => {
+            let len = bytes.len();
+            Ml2dBytes { ptr: Box::into_raw(bytes.into_boxed_slice()) as *mut u8, len }
+        }
+        Err(e) => {
+            set_error(e);
+            Ml2dBytes { ptr: std::ptr::null_mut(), len: 0 }
+        }
+    }
+}
+
+fn bool_result(f: impl FnOnce() -> Result<(), ml2drender::Error>) -> bool {
+    guard(f).map_err(set_error).is_ok()
+}
+
+unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } }
+}
+
+unsafe fn text(ptr: *const u8, len: usize) -> String {
+    String::from_utf8_lossy(unsafe { bytes(ptr, len) }).into_owned()
+}
+
+/// The message of the last error on this thread; valid until the next error on it.
+#[unsafe(no_mangle)]
+pub extern "C" fn ml2d_last_error() -> *const c_char {
+    LAST_ERROR.with(|e| e.borrow().as_ptr())
+}
+
+/// # Safety
+/// `b` must come from this library and not be freed yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_bytes_free(b: Ml2dBytes) {
+    if !b.ptr.is_null() {
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(b.ptr, b.len)) });
+    }
+}
+
+/// A renderer of the style (JSON text), or null on error. Set a view before `needs`.
+///
+/// # Safety
+/// `style`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_new(style: *const u8, len: usize) -> *mut Renderer {
+    let style = unsafe { text(style, len) };
+    match guard(|| Renderer::new(&style, View::tile(0, 0, 0, 256))) {
+        Ok(r) => Box::into_raw(Box::new(r)),
+        Err(e) => {
+            set_error(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `r` must be a live renderer; it is invalid afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_free(r: *mut Renderer) {
+    drop(unsafe { Box::from_raw(r) });
+}
+
+/// A Web Mercator camera (`ml2drender::View`), keeping the resources the renderer has; `tiled`
+/// for a tile of the grid.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_set_view(
+    r: *mut Renderer,
+    lng: f64,
+    lat: f64,
+    zoom: f64,
+    bearing: f64,
+    width: u32,
+    height: u32,
+    pixel_ratio: f64,
+    margin: u32,
+    tiled: bool,
+) {
+    let view = View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio, margin, tiled };
+    unsafe { &mut *r }.set_view(view);
+}
+
+/// A box of the CRS `projjson` (PROJJSON text) turned around its center by `bearing`
+/// (`ml2drender::reproject::ProjectedView`). Returns false on error.
+///
+/// # Safety
+/// `r` must be a live renderer; `projjson`/`projjson_len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_set_projected_view(
+    r: *mut Renderer,
+    projjson: *const u8,
+    projjson_len: usize,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    bearing: f64,
+    width: u32,
+    height: u32,
+    pixel_ratio: f64,
+    margin: u32,
+    tiled: bool,
+) -> bool {
+    let projjson = unsafe { text(projjson, projjson_len) };
+    let bbox = [min_x, min_y, max_x, max_y];
+    let view = ProjectedView { projjson, bbox, bearing, width, height, pixel_ratio, margin, tiled };
+    let r = unsafe { &mut *r };
+    bool_result(|| r.set_projected_view(&view))
+}
+
+/// The source `ml2d_renderer_export_tile` returns (`Renderer::set_export_source`); empty for none.
+/// Returns false on error.
+///
+/// # Safety
+/// `r` must be a live renderer; `source`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_set_export_source(r: *mut Renderer, source: *const u8, len: usize) -> bool {
+    let source = unsafe { text(source, len) };
+    let r = unsafe { &mut *r };
+    bool_result(|| r.set_export_source(Some(&*source).filter(|s| !s.is_empty())))
+}
+
+/// See `Renderer::set_keep_buckets`.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_set_keep_buckets(r: *mut Renderer, keep: bool) {
+    unsafe { &mut *r }.set_keep_buckets(keep);
+}
+
+/// For overlapping renders (see `Renderer::set_ticket`): tiles needed or provided from now on are
+/// kept for render `ticket`.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_set_ticket(r: *mut Renderer, ticket: u64) {
+    unsafe { &mut *r }.set_ticket(ticket);
+}
+
+/// The URLs still needed, newline-separated; empty when the renderer is ready.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_needs(r: *mut Renderer) -> Ml2dBytes {
+    let r = unsafe { &*r };
+    bytes_result(|| Ok(r.needs().iter().map(|n| n.url.as_str()).collect::<Vec<_>>().join("\n").into_bytes()))
+}
+
+/// The bytes of a URL `needs` returned; `found == false` for a missing resource (like HTTP 404).
+///
+/// # Safety
+/// `r` must be a live renderer; pointers must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_provide(
+    r: *mut Renderer,
+    url: *const u8,
+    url_len: usize,
+    data: *const u8,
+    data_len: usize,
+    found: bool,
+) {
+    let r = unsafe { &mut *r };
+    let url = unsafe { text(url, url_len) };
+    let data = found.then(|| unsafe { bytes(data, data_len) });
+    // A panic here surfaces again from `render`; nothing to report it to.
+    let _ = catch_unwind(AssertUnwindSafe(|| r.provide(&url, data)));
+}
+
+/// RGBA8 pixels (straight alpha), row by row, keeping the tiles of renders with tickets from
+/// `oldest` on (0: none). Call when `needs` is empty.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_render(r: *mut Renderer, oldest: u64) -> Ml2dBytes {
+    let r = unsafe { &mut *r };
+    bytes_result(|| r.render_retaining(oldest))
+}
+
+/// The export source's tile (`Renderer::export_tile`), keeping the tiles of renders with tickets
+/// from `oldest` on. Call when `needs` is empty.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_export_tile(r: *mut Renderer, oldest: u64) -> Ml2dBytes {
+    let r = unsafe { &mut *r };
+    bytes_result(|| r.export_tile(oldest))
+}
+
+/// Tile `z/x/y` of the grid `grid` (JSON text, see `TileMatrixSet::parse`) of the CRS `projjson`
+/// (PROJJSON text) into `out`: its box (min x, min y, max x, max y), its height over its width,
+/// and the grid's CRS units per CSS pixel of a camera at zoom 0. Returns false on error.
+///
+/// # Safety
+/// Pointers must describe readable memory; `out` must hold 6 doubles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_tile_matrix(
+    projjson: *const u8,
+    projjson_len: usize,
+    grid: *const u8,
+    grid_len: usize,
+    z: u32,
+    x: u32,
+    y: u32,
+    out: *mut f64,
+) -> bool {
+    let (projjson, grid) = unsafe { (text(projjson, projjson_len), text(grid, grid_len)) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, 6) };
+    bool_result(|| {
+        let grid = TileMatrixSet::parse(&grid, &projjson)?;
+        let (b, aspect) = grid.tile(z, x, y)?;
+        out.copy_from_slice(&[b[0], b[1], b[2], b[3], aspect, grid.unit_at_zoom0()]);
+        Ok(())
+    })
+}
+
+/// (lng, lat) in degrees in the CRS `projjson` (PROJJSON text) into `out`; NaN where the CRS has
+/// no point. Returns false for a CRS the core does not support.
+///
+/// # Safety
+/// `projjson`/`len` must describe readable memory; `out` must hold 2 doubles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_project(projjson: *const u8, len: usize, lng: f64, lat: f64, out: *mut f64) -> bool {
+    let projjson = unsafe { text(projjson, len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, 2) };
+    bool_result(|| {
+        out.copy_from_slice(&Projection::parse(&projjson)?.forward(lng, lat));
+        Ok(())
+    })
+}
+
+/// Lossless PNG of RGBA8 pixels.
+///
+/// # Safety
+/// `rgba`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_encode_png(rgba: *const u8, len: usize, width: u32, height: u32) -> Ml2dBytes {
+    let rgba = unsafe { bytes(rgba, len) };
+    bytes_result(|| ml2drender::encode_png(rgba, width, height))
+}
+
+/// Lossless WebP of RGBA8 pixels.
+///
+/// # Safety
+/// `rgba`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_encode_webp(rgba: *const u8, len: usize, width: u32, height: u32) -> Ml2dBytes {
+    let rgba = unsafe { bytes(rgba, len) };
+    bytes_result(|| ml2drender::encode_webp(rgba, width, height))
+}
+
+/// JPEG of RGBA8 pixels at `quality` (1–100), flattened over black.
+///
+/// # Safety
+/// `rgba`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_encode_jpeg(
+    rgba: *const u8,
+    len: usize,
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Ml2dBytes {
+    let rgba = unsafe { bytes(rgba, len) };
+    bytes_result(|| ml2drender::encode_jpeg(rgba, width, height, quality))
+}

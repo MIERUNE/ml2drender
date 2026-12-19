@@ -1,4 +1,7 @@
 # Runs on a published GitHub release (tag v<version>, publishes to both registries) or by hand.
+# Attaches the Swift package's XCFramework to the release, whose tag's Package.swift names it (release.yml writes
+# that and makes the draft release; the zip is byte-identical on the same host triple as build.yml's apple job,
+# which checks the checksum).
 # Publish the version in the repository (all packages share it) to npm and PyPI.
 #   npm:  @ml2drender/wasm, @ml2drender/node and its platform packages (@ml2drender/node-<platform>-<arch>)
 #   PyPI: ml2drender (wheels only)
@@ -48,7 +51,11 @@ jobs:
           python=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/python/Cargo.toml)
           echo "@ml2drender/wasm $npm, @ml2drender/node $node, python $python"
           test "$npm" = "$node" && test "$npm" = "$python"
-          if [ "$GITHUB_EVENT_NAME" = release ]; then test "$TAG" = "v$npm"; fi
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            test "$TAG" = "v$npm"
+            # The tag's Package.swift must name its own XCFramework (release.yml).
+            grep -q "/releases/download/$TAG/Ml2drenderFFI.xcframework.zip" Package.swift
+          fi
           echo "version=$npm" >> "$GITHUB_OUTPUT"
 
   build:
@@ -110,3 +117,20 @@ jobs:
           UV_EXCLUDE_NEWER: 7 days
       - if: ${{ !inputs.dry_run }}
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  # SwiftPM reads Package.swift from the tag, which names this zip and its checksum (checked by the version job
+  # and build.yml). The zip only needs to be attached to the release.
+  swift:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apple
+      - run: gh release upload "$TAG" Ml2drenderFFI.xcframework.zip --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}

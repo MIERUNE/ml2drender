@@ -41,9 +41,9 @@ asyncio.run(main())
 
 HTTP 404 means a missing resource (an empty vector tile, or a raster tile replaced by its parent). Other HTTP and network errors propagate as HTTPX exceptions. Resource URLs are used exactly as the style writes them, so make `glyphs`, `sprite` and TileJSON URLs absolute.
 
-One `httpx.AsyncClient` is reused across all resource stages of a render, with redirects enabled and HTTPX's default timeouts and connection limits. Resources within each stage are fetched concurrently. A failed or cancelled render cancels and awaits its outstanding loads before closing the client. Decoding and drawing still run synchronously on the calling thread; the asynchronous API covers resource I/O and encoding (on a thread, without the GIL).
+One `httpx.AsyncClient` is shared by the renders in progress of a renderer and closed when none is left, with redirects enabled and HTTPX's default timeouts and connection limits. Resources within each stage are fetched concurrently. A failed or cancelled render cancels and awaits its outstanding loads that no other render waits for. Decoding and drawing still run synchronously on the calling thread; the asynchronous API covers resource I/O and encoding (on a thread, without the GIL).
 
-A `MapRenderer` keeps the resources and tiles it has decoded, so later images load only what is missing, for `cache_ttl` seconds. Renders of one renderer take turns. Fetched bytes are not cached.
+A `MapRenderer` keeps the resources and tiles it has decoded, so later images load only what is missing, for `cache_ttl` seconds. Renders of one renderer overlap: while one waits for resources, others fetch theirs, and a resource several of them need is fetched once. Fetched bytes are not cached.
 
 For authentication, caching, custom timeouts or non-HTTP sources, pass an async `load_resource(url)` returning `bytes` or `None` for a missing resource. Raise for other failures; the exception propagates out of the render. The loader must allow concurrent calls and cancellation. For example, inside an async function, to reuse an authenticated client:
 

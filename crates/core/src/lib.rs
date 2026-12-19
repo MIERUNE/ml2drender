@@ -1036,7 +1036,8 @@ impl Renderer {
     /// - raster-dem: a PNG of the output's size, its elevations (interpolated bilinearly) in the
     ///   `terrarium` encoding.
     ///
-    /// Keeps the cached tiles of tickets `oldest` and later, like `render_retaining`.
+    /// Keeps the cached tiles of tickets `oldest` and later, like `render_retaining` (0: those of
+    /// the current view).
     pub fn export_tile(&mut self, oldest: u64) -> Result<Vec<u8>, Error> {
         let Some(id) = self.export.clone() else { return Err(Error::Unsupported("no export source set".into())) };
         let Some(ActiveProjection::Projected(_, warp)) = &self.projected else {
@@ -1046,7 +1047,7 @@ impl Renderer {
         if !self.needs().is_empty() {
             return Err(Error::NotReady);
         }
-        self.evict(oldest.min(self.clock));
+        self.evict(oldest);
         let src = &self.sources[&id];
         let (w, h) = (warp.size[0] - 2 * warp.margin, warp.size[1] - 2 * warp.margin);
         match src.ty.as_str() {
@@ -1256,8 +1257,10 @@ impl Renderer {
     }
 
     /// Drops the least recently needed tiles of each source beyond `MAX_CACHED_TILES`, with
-    /// everything built from them. Tiles needed at `keep_since` or later stay.
-    fn evict(&mut self, keep_since: u64) {
+    /// everything built from them. Tiles needed by ticket `oldest` or later stay; 0 (no tickets)
+    /// keeps only those of the current view.
+    fn evict(&mut self, oldest: u64) {
+        let keep_since = if oldest == 0 { self.clock } else { oldest.min(self.clock) };
         for src in self.sources.values_mut() {
             let evicted = evict_old(src.last_used.get_mut(), keep_since);
             let slices = src.slice_last_used.get_mut();
@@ -1824,7 +1827,8 @@ impl Renderer {
         self.render_retaining(self.clock)
     }
 
-    /// `render`, keeping the cached tiles needed by tickets `oldest` and later (see `set_ticket`).
+    /// `render`, keeping the cached tiles needed by tickets `oldest` and later (see `set_ticket`);
+    /// 0 is `render`.
     pub fn render_retaining(&mut self, oldest: u64) -> Result<Vec<u8>, Error> {
         if !self.needs().is_empty() {
             return Err(Error::NotReady);
@@ -1885,7 +1889,7 @@ impl Renderer {
         }
         // Preview resolution stamps fallback tiles during drawing.
         if !self.preview {
-            self.evict(oldest.min(self.clock));
+            self.evict(oldest);
         }
         let t = &self.transform;
         let visible_ctx = self.eval_context(t.zoom);
@@ -3202,14 +3206,15 @@ mod tests {
     #[test]
     fn overlapping_renders_keep_each_others_tiles() {
         // Render 1 is given its tiles, then renders 2.. draw many other tiles meanwhile: with
-        // ticket 1 still in progress, its tiles stay; without, they are evicted.
+        // ticket 1 still in progress, its tiles stay; without (oldest = the current ticket, or 0 for
+        // none), they are evicted.
         let style = r#"{"version":8,"sources":{"v":{"type":"vector","tiles":["t/{z}/{x}/{y}"]}},"layers":[{"id":"f","type":"fill","source":"v","source-layer":"l"}]}"#;
         let provide_all = |r: &mut Renderer| {
             for need in r.needs() {
                 r.provide(&need.url, None);
             }
         };
-        for retain in [true, false] {
+        for (retain, zero) in [(true, false), (false, false), (false, true)] {
             let mut r = Renderer::new(style, View::tile(3, 0, 0, 512)).unwrap();
             r.set_ticket(1);
             provide_all(&mut r);
@@ -3217,12 +3222,18 @@ mod tests {
                 r.set_view(View::tile(3, ticket as u32 % 8, ticket as u32 / 8 + 2, 512));
                 r.set_ticket(ticket);
                 provide_all(&mut r);
-                let oldest = if retain { 1 } else { ticket };
+                let oldest = if retain {
+                    1
+                } else if zero {
+                    0
+                } else {
+                    ticket
+                };
                 r.render_retaining(oldest).unwrap();
             }
             r.set_view(View::tile(3, 0, 0, 512));
             r.set_ticket(1);
-            assert_eq!(r.needs().is_empty(), retain, "retain {retain}");
+            assert_eq!(r.needs().is_empty(), retain, "retain {retain}, zero {zero}");
         }
     }
 
