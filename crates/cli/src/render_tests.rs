@@ -1,6 +1,7 @@
 //! Runs maplibre-gl-js render tests (fixtures/render) and reports pass rates.
 
 use crate::{Tally, find_files, read_json};
+use ml2drender::expression;
 use ml2drender::reproject::ProjectedView;
 use ml2drender::{Projection, Renderer, View};
 use serde_json::{Value, json};
@@ -12,6 +13,8 @@ use std::time::Instant;
 
 /// Operations with no effect on a static render.
 const NOOP_OPERATIONS: &[&str] = &["wait", "idle", "sleep", "redraw"];
+/// Render-time state operations supported by `Renderer`.
+const STATE_OPERATIONS: &[&str] = &["setFeatureState", "removeFeatureState", "setGlobalStateProperty"];
 
 enum Outcome {
     Pass(f64),
@@ -375,6 +378,7 @@ fn render(
     if let Some(z) = max_zoom {
         r.set_max_zoom(z);
     }
+    apply_state_operations(&mut r, style)?;
     let mut rounds = 0;
     loop {
         let needs = r.needs();
@@ -416,6 +420,65 @@ fn render(
         }),
     );
     Ok(rgba)
+}
+
+fn apply_state_operations(r: &mut Renderer, style: &Value) -> Result<(), String> {
+    let Some(ops) = style["metadata"]["test"]["operations"].as_array() else {
+        return Ok(());
+    };
+    let mut global_state = serde_json::Map::new();
+    let mut has_global = false;
+    for op in ops {
+        let Some(name) = op.get(0).and_then(Value::as_str) else { continue };
+        match name {
+            "setGlobalStateProperty" => {
+                let Some(key) = op.get(1).and_then(Value::as_str) else { continue };
+                let value = op.get(2).cloned().unwrap_or(Value::Null);
+                if value.is_null() {
+                    global_state.remove(key);
+                } else {
+                    global_state.insert(key.to_owned(), value);
+                }
+                has_global = true;
+            }
+            "setFeatureState" => {
+                let Some(target) = op.get(1).and_then(Value::as_object) else { continue };
+                let Some(source) = target.get("source").and_then(Value::as_str) else { continue };
+                let source_layer = target.get("sourceLayer").and_then(Value::as_str);
+                let Some(id) = json_id_key(target.get("id")) else { continue };
+                let Some(state) = op.get(2) else { continue };
+                if let expression::Value::Object(obj) = expression::Value::from_json(state) {
+                    r.set_feature_state(source, source_layer, &id, &obj);
+                }
+            }
+            "removeFeatureState" => {
+                let Some(target) = op.get(1).and_then(Value::as_object) else { continue };
+                let Some(source) = target.get("source").and_then(Value::as_str) else { continue };
+                let source_layer = target.get("sourceLayer").and_then(Value::as_str);
+                let id = json_id_key(target.get("id"));
+                let key = op.get(2).and_then(Value::as_str);
+                r.remove_feature_state(source, source_layer, id.as_deref(), key);
+            }
+            _ => {}
+        }
+    }
+    if has_global {
+        let json = Value::Object(global_state).to_string();
+        r.set_global_state_json(Some(&json)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn json_id_key(id: Option<&Value>) -> Option<String> {
+    match id? {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => n
+            .as_u64()
+            .map(|u| u.to_string())
+            .or_else(|| n.as_i64().map(|i| i.to_string()))
+            .or_else(|| n.as_f64().filter(|x| x.is_finite()).map(expression::js::number_to_string)),
+        _ => None,
+    }
 }
 
 /// `local://x` and the upstream harness server `http://localhost:2900/x` both map to assets/x;
@@ -469,7 +532,7 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
         .is_some_and(|sky| sky.len() == 1 && sky.get("atmosphere-blend").and_then(Value::as_f64) == Some(0.0));
     let t = &style["metadata"]["test"];
     let ops = t["operations"].as_array().into_iter().flatten().filter_map(|o| o[0].as_str());
-    if let Some(op) = ops.into_iter().find(|op| !NOOP_OPERATIONS.contains(op)) {
+    if let Some(op) = ops.into_iter().find(|op| !NOOP_OPERATIONS.contains(op) && !STATE_OPERATIONS.contains(op)) {
         return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
     }
     let layers = style["layers"].as_array().into_iter().flatten();

@@ -2,7 +2,7 @@
 
 use super::raster::{self, Rgba, Target};
 use super::{BucketFeature, Ctx, EXTENT, TileFeatures, color, num};
-use crate::expression::{Environment, Value, style::Paint};
+use crate::expression::{Value, style::Paint};
 use crate::mvt::GeomType;
 use crate::style::Layer;
 
@@ -534,7 +534,7 @@ struct Gradient {
 }
 
 impl Gradient {
-    fn new(layer: &Layer, clips: &[(f64, f64)], width: usize) -> Gradient {
+    fn new(layer: &Layer, ctx: &Ctx, clips: &[(f64, f64)], width: usize) -> Gradient {
         let prop = layer.paint("line-gradient");
         let nearest = prop.as_expression().is_some_and(|e| e.is_step());
         let rows = clips
@@ -543,10 +543,9 @@ impl Gradient {
                 (0..width)
                     .map(|i| {
                         let t = i as f64 / (width - 1) as f64;
-                        let c = match prop.evaluate(
-                            &crate::expression::EvalContext::at_zoom(f64::NAN)
-                                .with_line_progress(start * (1.0 - t) + end * t),
-                        ) {
+                        let c = match prop
+                            .evaluate(&ctx.eval_context(f64::NAN).with_line_progress(start * (1.0 - t) + end * t))
+                        {
                             Value::Color(c) => c,
                             _ => crate::expression::color::Color::TRANSPARENT,
                         };
@@ -673,7 +672,8 @@ pub fn draw_line(
         Paint::LineColor,
     ];
     let shared_paint = keys.iter().all(|&key| layer.paint(key).is_feature_constant());
-    let env = Environment::at_zoom(ctx.transform.zoom);
+    let env = ctx.eval_environment(ctx.transform.zoom);
+    let layer_states = ctx.layer_feature_states(layer);
     let mut scan = None;
     // Dash textures by dasharray and cap (MapLibre's LineAtlas).
     let mut dashes = Vec::new();
@@ -709,7 +709,7 @@ pub fn draw_line(
         };
         // Patterns take over the whole layer. Dashes use the integer camera zoom.
         let dash_index = |dashes: &mut Vec<(Vec<f64>, bool, Dash)>, f: Option<&BucketFeature>| {
-            let Value::Array(a) = ctx.eval(dash, f, &tf.tile, floor_zoom) else {
+            let Value::Array(a) = ctx.eval_paint(layer, dash, f, &tf.tile, floor_zoom) else {
                 return None;
             };
             if a.is_empty() {
@@ -743,7 +743,7 @@ pub fn draw_line(
             } else {
                 256
             };
-            Gradient::new(layer, &bucket.clips, width)
+            Gradient::new(layer, ctx, &bucket.clips, width)
         });
         // Start on the first drawable tile and reuse the scan at this paint zoom.
         if !shared_paint && scan.is_none() {
@@ -761,7 +761,10 @@ pub fn draw_line(
             let values = if shared.is_some() {
                 shared
             } else if let Some(scan) = scan.as_mut() {
-                let row = scan.evaluate(&f.feature);
+                let state = layer_states
+                    .and_then(|states| f.id.as_ref().and_then(|id| states.get(id.state_key().as_ref())))
+                    .map(std::sync::Arc::as_ref);
+                let row = scan.evaluate_with_state(&f.feature, state);
                 let [opacity, width, gap, offset, blur] = [0, 1, 2, 3, 4].map(|i| num(&row[i]));
                 let values = if opacity < MIN_OPACITY {
                     None
@@ -836,7 +839,7 @@ fn draw_feature(
         let v = if prop.is_feature_constant() {
             ctx.eval(prop, None, &tf.tile, floor_zoom)
         } else {
-            ctx.eval(prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
+            ctx.eval_paint(layer, prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
         };
         match super::pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) {
             Some(img) => Some(img),
@@ -957,7 +960,7 @@ fn draw_feature(
     let floorwidth = if (dash.is_none() && pattern.is_none()) || floor_zoom == ctx.transform.zoom {
         width
     } else {
-        num(&ctx.eval(layer.paint("line-width"), Some(f), &tf.tile, floor_zoom))
+        num(&ctx.eval_paint(layer, layer.paint("line-width"), Some(f), &tf.tile, floor_zoom))
     };
     let (sdfgamma, scale_x) = match (&dash, pattern) {
         // The gradient variant of the shader omits the device pixel ratio.

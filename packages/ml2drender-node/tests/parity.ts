@@ -10,19 +10,20 @@ import { MapRenderer as NodeRenderer } from '../src/index.ts';
 const wasm = await WebAssembly.compile(readFileSync(new URL('../../ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url)));
 const sprite = await (await (await NodeRenderer.init({ version: 8, sources: {}, layers: [{ id: 'b', type: 'background', paint: { 'background-color': '#36c' } }] }))
   .renderView({ center: [0, 0], zoom: 0, width: 16, height: 16 })).toPng();
-const point = (lng: number, lat: number) => ({ type: 'Feature' as const, properties: { k: lng }, geometry: { type: 'Point' as const, coordinates: [lng, lat] } });
+const point = (id: number, lng: number, lat: number) => ({ type: 'Feature' as const, id, properties: { k: lng }, geometry: { type: 'Point' as const, coordinates: [lng, lat] } });
 const style: StyleSpecification = {
   version: 8,
+  state: { bg: { default: '#fff' } },
   sprite: 'test://sprite',
   sources: {
-    g: { type: 'geojson', data: { type: 'FeatureCollection', features: [point(-4.2, 40), point(0, 40), point(139.7, 35.7), point(140, 37)] } },
+    g: { type: 'geojson', data: { type: 'FeatureCollection', features: [point(1, -4.2, 40), point(2, 0, 40), point(3, 139.7, 35.7), point(4, 140, 37)] } },
     area: { type: 'geojson', data: { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [[[-30, 20], [30, 20], [10, 60], [-30, 20]]] } } },
   },
   layers: [
-    { id: 'bg', type: 'background', paint: { 'background-color': '#fff' } },
+    { id: 'bg', type: 'background', paint: { 'background-color': ['global-state', 'bg'] } },
     { id: 'fill', type: 'fill', source: 'area', paint: { 'fill-color': '#9c6', 'fill-opacity': 0.7 } },
     { id: 'line', type: 'line', source: 'area', paint: { 'line-width': 3, 'line-color': '#333' } },
-    { id: 'circle', type: 'circle', source: 'g', paint: { 'circle-radius': 6, 'circle-color': '#c33' } },
+    { id: 'circle', type: 'circle', source: 'g', paint: { 'circle-radius': 6, 'circle-color': ['coalesce', ['feature-state', 'color'], '#c33'] } },
     { id: 'icon', type: 'symbol', source: 'g', layout: { 'icon-image': 'dot' } },
   ],
 };
@@ -53,6 +54,8 @@ const grid = { origin: [-5_000_000, 5_000_000] as [number, number], extentAtZoom
 type R = WasmRenderer | NodeRenderer;
 const cases: [string, (r: R) => Promise<unknown>][] = [
   ['renderView', (r) => r.renderView({ center: [0, 40], zoom: 2.5, bearing: 30, width: 300, height: 200, pixelRatio: 1.5, margin: 8 })],
+  ['renderView with globalState and featureState', (r) => r.renderView({ center: [0, 40], zoom: 2.5, width: 128, height: 128 }, { globalState: { bg: '#224466' }, featureState: [{ source: 'g', id: 2, state: { color: '#00ff00' } }] })],
+  ['renderView back to default state', (r) => r.renderView({ center: [0, 40], zoom: 2.5, width: 128, height: 128 })],
   ['renderTile', (r) => r.renderTile({ z: 2, x: 1, y: 1 })],
   ['renderTile 512 @2x', (r) => r.renderTile({ z: 3, x: 3, y: 2, tileSize: 512, pixelRatio: 2, margin: 16 })],
   ['render', (r) => r.render({ bbox: [-40, 10, 40, 65], size: 256 })],
@@ -77,6 +80,8 @@ const cases: [string, (r: R) => Promise<unknown>][] = [
   ['no source', (r) => r.projected({ projjson: lcc, tileMatrixSet: grid }).getTile({ source: '', z: 0, x: 0, y: 0 })],
   ['no name', async (r) => r.projected({ projjson: lcc }).toStyle({ tiles: () => '' })],
   ['quality NaN', async (r) => (await r.renderTile({ z: 0, x: 0, y: 0 })).toJpeg(NaN)],
+  ['invalid globalState', (r) => r.renderView({ center: [0, 0], zoom: 0, width: 8, height: 8 }, { globalState: [] as unknown as Record<string, unknown> })],
+  ['invalid featureState id', (r) => r.renderView({ center: [0, 0], zoom: 0, width: 8, height: 8 }, { featureState: [{ source: 'g', id: NaN, state: {} }] })],
 ];
 
 /** What a call gives, comparable across the packages: an image with its encodings, bytes, a value or an error. */

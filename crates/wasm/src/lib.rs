@@ -313,6 +313,40 @@ pub unsafe extern "C" fn renderer_set_export_source(r: *mut Renderer, ptr: *cons
     }
 }
 
+/// See `Renderer::set_global_state_json`; empty input restores style defaults. Returns 1, or 0
+/// with an error message in the output buffer.
+///
+/// # Safety
+/// `r` must be a live handle; `ptr`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_set_global_state(r: *mut Renderer, ptr: *const u8, len: usize) -> u32 {
+    let json = (len != 0).then(|| String::from_utf8_lossy(unsafe { bytes(ptr, len) }));
+    match unsafe { &mut *r }.set_global_state_json(json.as_deref()) {
+        Ok(()) => 1,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            0
+        }
+    }
+}
+
+/// See `Renderer::set_feature_states_json`; empty input clears feature states. Returns 1, or 0
+/// with an error message in the output buffer.
+///
+/// # Safety
+/// `r` must be a live handle; `ptr`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_set_feature_states(r: *mut Renderer, ptr: *const u8, len: usize) -> u32 {
+    let json = (len != 0).then(|| String::from_utf8_lossy(unsafe { bytes(ptr, len) }));
+    match unsafe { &mut *r }.set_feature_states_json(json.as_deref()) {
+        Ok(()) => 1,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            0
+        }
+    }
+}
+
 /// Returns 1 with the export source's tile in the output buffer (see `Renderer::export_tile`), or 0
 /// with an error message.
 ///

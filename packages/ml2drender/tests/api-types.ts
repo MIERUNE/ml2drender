@@ -36,8 +36,11 @@ function glStyle(renderer: MapRenderer): StyleSpecification {
 }
 
 async function mercatorPngs(renderer: MapRenderer): Promise<Uint8Array<ArrayBuffer>[]> {
-  const tile = await renderer.renderTile({ z: 3, x: 7, y: 3 });
-  const tokyo = await renderer.render({ bbox: [139.5, 35.5, 140, 36], size: 1024 });
+  const tile = await renderer.renderTile({ z: 3, x: 7, y: 3 }, { globalState: { theme: 'dark' } });
+  const tokyo = await renderer.render(
+    { bbox: [139.5, 35.5, 140, 36], size: 1024 },
+    { featureState: [{ source: 'openmaptiles', sourceLayer: 'poi', id: 42, state: { selected: true } }] },
+  );
   return Promise.all([tile.toPng(), tokyo.toPng()]);
 }
 

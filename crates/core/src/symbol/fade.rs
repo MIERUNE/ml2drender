@@ -4,7 +4,6 @@ use super::{layout::SymbolBucket, placement::InstancePlacement};
 use crate::{
     hash::{FxHasher, HashMap},
     render::EXTENT,
-    style::Layer,
 };
 use std::{
     hash::{Hash, Hasher},
@@ -57,22 +56,34 @@ pub struct Fades {
     last: Option<f64>,
     groups: HashMap<usize, Vec<Label>>,
     pub pending: bool,
+    // Arm after a complete frame. Only copy pixels if the next frame still
+    // needs animation and the camera and resources have stayed unchanged.
+    pub stationary: bool,
+    pub placed: Option<Placed>,
+    pub background: Option<(usize, Vec<[u8; 4]>)>,
 }
 
 type Buckets = Vec<Rc<SymbolBucket>>;
 type Placements = Vec<Vec<InstancePlacement>>;
 
+// One row per layout group, before fade processing appends outgoing labels.
+// Indices refer to the immutable compiled style, not a particular frame.
+#[derive(Clone)]
+pub struct Placed {
+    pub layers: Vec<(usize, Buckets)>,
+    pub leaders: Vec<Option<usize>>,
+    pub placements: Vec<Placements>,
+}
+
 impl Fades {
-    #[allow(clippy::too_many_arguments)]
-    pub fn update<'a>(
-        &mut self,
-        time: f64,
-        zoom: f64,
-        style: &'a crate::style::Style,
-        layers: &mut Vec<(&'a Layer, Buckets)>,
-        leaders: &mut [Option<usize>],
-        placements: &mut Vec<Placements>,
-    ) {
+    pub fn invalidate_frame(&mut self) {
+        self.stationary = false;
+        self.background = None;
+        self.placed = None;
+    }
+
+    pub fn update(&mut self, time: f64, zoom: f64, style: &crate::style::Style, placed: &mut Placed) {
+        let Placed { layers, leaders, placements } = placed;
         let previous = self.last.replace(time);
         let elapsed = (time - previous.unwrap_or(time)).clamp(0., 1.) as f32;
         let scale = 512. * zoom.floor().exp2();
@@ -81,12 +92,12 @@ impl Fades {
         for &(index, group) in &style.symbols {
             if leaders[group].is_none() && self.groups.get(&group).is_some_and(|labels| !labels.is_empty()) {
                 leaders[group] = Some(layers.len());
-                layers.push((&style.layers[index], Vec::new()));
+                layers.push((index, Vec::new()));
                 placements.push(Vec::new());
             }
         }
         for ((layer, buckets), rows) in layers.iter_mut().zip(placements) {
-            let group = layer.layout_zoom_group_index();
+            let group = style.layers[*layer].layout_zoom_group_index();
             let history = self.groups.entry(group).or_default();
             // The same visible instances in the same order also match in FIFO
             // order for duplicate keys. Verify the entire group before mutating
