@@ -198,3 +198,54 @@ and draw at zoom `z0 + (z1 - z0) t`, longitude plus `0.0008 t` and bearing
 `40 t` where stated. Native runs call `set_view`, serve `needs` from disk and
 call `render_frame` with a time advancing 16.67 ms per frame for a 180 ms fade.
 WASM runs call `renderView` on a `MapRenderer` with `cache: {ttlMs: Infinity}`.
+
+## Build outlines on demand
+
+Defer construction until an opaque, non-projected draw reaches a polygon
+after screen rejection. Cache the range in a shared array per bucket, including
+empty ranges when construction failed. Single triangles use their existing
+rasterizer. This keeps the packed edge keys and paired-edge scan from c8a7edd.
+
+Build each revision in a separate target directory with SIMD enabled. Using
+the same JS host on macOS arm64 with Node 26.13.0, run
+
+```sh
+node scripts/bench.ts base=.:<6f4ea91.wasm> prior=.:<c8a7edd.wasm> lazy=.:<candidate.wasm> \
+  --paired --thread-cpu --samples 51 \
+  --filter '^bright (fill only |line only )?z14$|^bright fill only z15|^bright z15$'
+```
+
+Median paired time changes for the candidate. Counts show faster pairs.
+
+| Case | vs 6f4ea91 | vs c8a7edd |
+| --- | ---: | ---: |
+| Bright z14 | −0.9% (34/51) | −2.0% (38/51) |
+| Bright z15 | −7.0% (42/51) | +0.3% (23/51) |
+| Bright fill only z14 | −8.3% (48/51) | +0.8% (23/51) |
+| Bright fill only z15 reuse | −24.0% (51/51) | −0.2% (27/51) |
+| Bright line only z14 | −0.7% (26/51) | −0.5% (26/51) |
+
+The initial z14 regression did not recur. The incremental z14 change over
+c8a7edd fell short of the benchmark's consistency criterion. Repeated fills
+kept the speedup over 6f4ea91.
+
+Use the Berlin sweep above at z14.5 to 16.5, no rotation, DPR 1, with
+`symbolFadeDuration: 180` and a 16.67 ms time step. Start a fresh instance
+per row and version. All 964 frames (0 through 240 inclusive per row)
+matched in RGBA and isFading across all three versions. Large views extend
+beyond the four local z14 tiles. Maximum linear memory in MiB includes
+allocator slack.
+
+| View | 6f4ea91 | c8a7edd | On demand |
+| --- | ---: | ---: | ---: |
+| Bright 768 × 768 | 17.4375 | 17.9375 | 17.8125 |
+| Basic 768 × 768 | 12.375 | 12.9375 | 12.75 |
+| Bright 1660 × 1440 | 34.375 | 35.0625 | 35.125 |
+| Basic 1660 × 1440 | 24.25 | 24.75 | 24.75 |
+
+Growing the edge array can leave spare capacity. With 65,536 squares across
+four vector tiles, linear memory reached 34.1875 MiB versus 34.125 on c8a7edd
+and 32.8125 on 6f4ea91. Draw one opaque fill at [0, 0], z14, 768 × 768.
+Each extent-4096 tile has a 128 × 128 grid with a 24-unit square at the
+top left of each cell. The images matched. WASM size with `gzip -9nc`
+grew by 47 bytes over c8a7edd to 1,292,806 bytes.

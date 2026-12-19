@@ -375,7 +375,7 @@ struct FillBucket {
     /// Indices are relative to each polygon's slice of points.
     triangles: Vec<usize>,
     /// Directed outline of each polygon's triangles (see `triangle_outline`).
-    outline: Vec<[u32; 2]>,
+    outline: RefCell<Vec<[u32; 2]>>,
 }
 
 /// The edges left when a polygon's triangles, all turned the same way, cancel the edges they
@@ -415,11 +415,33 @@ struct FillPolygon {
     points: std::ops::Range<usize>,
     ring_lens: std::ops::Range<usize>,
     triangles: std::ops::Range<usize>,
-    outline: std::ops::Range<usize>,
+    outline: std::cell::OnceCell<std::ops::Range<usize>>,
     /// Whether a ring leaves the projected output's map (e.g. through an azimuthal projection's
     /// antipode, which spreads over its outline): triangles cannot follow the edge there, so the
     /// polygon is triangulated on screen instead, along the edge (`Warp::project_screen`).
     edge: bool,
+}
+
+impl FillPolygon {
+    // Build only on the first visible, opaque, non-projected draw. A lone
+    // triangle already draws one run per row and needs no outline.
+    fn boundary<'a>(
+        &self,
+        points: &[[f64; 2]],
+        triangles: &[usize],
+        storage: &'a mut Vec<[u32; 2]>,
+        edges: &mut Vec<u64>,
+    ) -> Option<&'a [[u32; 2]]> {
+        if triangles.len() <= 3 {
+            return None;
+        }
+        let range = self.outline.get_or_init(|| {
+            let start = storage.len();
+            triangle_outline(points, triangles, storage, edges);
+            start..storage.len()
+        });
+        (!range.is_empty()).then(|| &storage[range.clone()])
+    }
 }
 
 impl FillBucket {
@@ -436,8 +458,6 @@ impl FillBucket {
         let mut ring_lens = Vec::new();
         let mut triangles = Vec::new();
         let mut indices = Vec::new();
-        let mut outline = Vec::new();
-        let mut outline_edges = Vec::new();
         let projection = ctx.tile_to_crs(&tf.tile);
         for (i, f) in features.iter().enumerate() {
             if f.ty == GeomType::Point {
@@ -481,12 +501,8 @@ impl FillBucket {
                 }
                 let tri_start = triangles.len();
                 triangles.extend_from_slice(&indices);
-                let outline_start = outline.len();
-                if projection.is_none() {
-                    triangle_outline(&points[start..], &indices, &mut outline, &mut outline_edges);
-                }
                 polygons.push(FillPolygon {
-                    outline: outline_start..outline.len(),
+                    outline: Default::default(),
                     points: start..points.len(),
                     ring_lens: ring_start..ring_lens.len(),
                     triangles: tri_start..triangles.len(),
@@ -497,8 +513,7 @@ impl FillBucket {
         }
         points.shrink_to_fit();
         triangles.shrink_to_fit();
-        outline.shrink_to_fit();
-        Self { features, groups, polygons, points, ring_lens, triangles, outline }
+        Self { features, groups, polygons, points, ring_lens, triangles, outline: Default::default() }
     }
 }
 
@@ -1052,6 +1067,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let env = ex::Environment::at_zoom(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut fill_scan = None;
     let mut scan = raster::Scan::default();
+    let mut outline_edges = Vec::new();
     let mut screen = Vec::new();
     let mut vary = Vec::new();
     let vary_of = |vary: &mut Vec<[f32; 2]>,
@@ -1082,6 +1098,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             BucketKey::geometry(layer, ctx)
         };
         let bucket = tf.bucket_keyed(key, || FillBucket::new(layer, ctx, tf, meters));
+        let mut outline = bucket.outline.borrow_mut();
         let to_screen = screen_of(tf);
         let mirrored = {
             let [o, x, y] = [[0.0, 0.0], [EXTENT, 0.0], [0.0, EXTENT]].map(&to_screen);
@@ -1244,15 +1261,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 }
                 // Row by row over the whole polygon instead of triangle by triangle.
                 if let Some(px) = opaque
-                    && !polygon.outline.is_empty()
                     && !ctx.transform.is_projected()
-                    && scan.runs(
-                        rect.unwrap_or(target.clip),
-                        &screen,
-                        &bucket.outline[polygon.outline.clone()],
-                        mirrored,
-                        opaque_run!(px),
-                    )
+                    && let Some(boundary) = polygon.boundary(points, &triangles, &mut outline, &mut outline_edges)
+                    && scan.runs(rect.unwrap_or(target.clip), &screen, boundary, mirrored, opaque_run!(px))
                 {
                     continue;
                 }
@@ -1351,6 +1362,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 }
             }
         }
+        drop(outline);
         prepared.push((tf, bucket, outlines, projected));
     }
     // Outlines are drawn after all fills (MapLibre's separate outline pass). Reading `occ`
@@ -1917,6 +1929,24 @@ mod tests {
             rows.push((y, x0, x1));
         }));
         assert_eq!(rows, [(0, 0, 4), (1, 0, 4), (2, 0, 4), (3, 0, 4)]);
+    }
+
+    #[test]
+    fn fill_boundaries_share_storage_and_cache_failed_attempts() {
+        let polygon =
+            || FillPolygon { points: 0..4, ring_lens: 0..1, triangles: 0..6, outline: Default::default(), edge: false };
+        let points = [[0., 0.], [8., 0.], [8., 8.], [0., 8.]];
+        let mut storage = Vec::new();
+        let mut scratch = Vec::new();
+        let (first, second, invalid) = (polygon(), polygon(), polygon());
+        let triangles = [0, 1, 2, 2, 3, 0];
+        let expected = first.boundary(&points, &triangles, &mut storage, &mut scratch).unwrap().to_vec();
+        assert_eq!(expected.len(), 4);
+        assert!(invalid.boundary(&points, &[0, 1, 2, 2, 3, 3], &mut storage, &mut scratch).is_none());
+        assert!(invalid.outline.get().unwrap().is_empty());
+        second.boundary(&points, &triangles, &mut storage, &mut scratch).unwrap();
+        assert_eq!(first.boundary(&points, &triangles, &mut storage, &mut scratch).unwrap(), expected);
+        assert_eq!(storage.len(), 8);
     }
 
     #[test]
