@@ -381,14 +381,9 @@ struct FillBucket {
 /// The edges left when a polygon's triangles, all turned the same way, cancel the edges they
 /// share: the triangles cover what these edges wind around. Pushes nothing if a triangle has no
 /// area or the coordinates are not small integers (the signs here must be exact).
-fn triangle_outline(
-    points: &[[f64; 2]],
-    triangles: &[usize],
-    out: &mut Vec<[u32; 2]>,
-    edges: &mut Vec<([i32; 4], [u32; 2], i32)>,
-) {
+fn triangle_outline(points: &[[f64; 2]], triangles: &[usize], out: &mut Vec<[u32; 2]>, edges: &mut Vec<u64>) {
     const LIMIT: f64 = (1 << 24) as f64;
-    if !points.iter().flatten().all(|v| v.fract() == 0.0 && v.abs() < LIMIT) {
+    if points.len() > (1 << 31) || !points.iter().flatten().all(|v| v.fract() == 0.0 && v.abs() < LIMIT) {
         return;
     }
     edges.clear();
@@ -401,18 +396,15 @@ fn triangle_outline(
         let t = if area < 0.0 { [t[0], t[2], t[1]] } else { *t };
         for k in 0..3 {
             let (i, j) = (t[k], t[(k + 1) % 3]);
-            let (p, q) = (points[i].map(|v| v as i32), points[j].map(|v| v as i32));
-            if (p[0], p[1]) < (q[0], q[1]) {
-                edges.push(([p[0], p[1], q[0], q[1]], [i as u32, j as u32], 1));
-            } else {
-                edges.push(([q[0], q[1], p[0], p[1]], [j as u32, i as u32], -1));
-            }
+            // Sort by the unordered pair of vertex indices, keeping direction in the low bit.
+            // Coincident edges with distinct indices cancel later at the same scanline cut.
+            edges.push(((i.min(j) as u64) << 32) | ((i.max(j) as u64) << 1) | u64::from(i > j));
         }
     }
-    edges.sort_unstable_by_key(|e| e.0);
-    for group in edges.chunk_by(|a, b| a.0 == b.0) {
-        let net: i32 = group.iter().map(|e| e.2).sum();
-        let [i, j] = group[0].1;
+    edges.sort_unstable();
+    for group in edges.chunk_by(|a, b| a >> 1 == b >> 1) {
+        let net: i32 = group.iter().map(|e| if e & 1 == 0 { 1 } else { -1 }).sum();
+        let (i, j) = ((group[0] >> 32) as u32, (group[0] as u32) >> 1);
         for _ in 0..net.abs() {
             out.push(if net > 0 { [i, j] } else { [j, i] });
         }
@@ -1913,6 +1905,19 @@ fn classify_paths<'a>(rings: impl ExactSizeIterator<Item = &'a [[f64; 2]]>, max_
 mod tests {
     use super::*;
     use crate::tile::TileId;
+
+    #[test]
+    fn polygon_scan_cancels_a_diagonal_with_duplicated_vertices() {
+        let points = [[0., 0.], [4., 0.], [4., 4.], [0., 4.], [0., 0.], [4., 4.]];
+        // The second triangle uses copies of the diagonal's endpoints and opposite winding.
+        let mut outline = Vec::new();
+        triangle_outline(&points, &[0, 1, 2, 4, 3, 5], &mut outline, &mut Vec::new());
+        let mut rows = Vec::new();
+        assert!(raster::Scan::default().runs([0, 0, 4, 4], &points, &outline, false, |y, x0, x1| {
+            rows.push((y, x0, x1));
+        }));
+        assert_eq!(rows, [(0, 0, 4), (1, 0, 4), (2, 0, 4), (3, 0, 4)]);
+    }
 
     #[test]
     fn polygon_scan_matches_its_triangles() {

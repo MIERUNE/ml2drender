@@ -54,11 +54,94 @@ frame with both builds in alternating order.
 | Basic z14.5 ⇄ 16.5 | 1.50 / 1.50 | 1.08 / 1.06 | 2.19 | 1.54 |
 | Bright `building` only, z14.5 ⇄ 14.95 | 2.19 / 2.19 | 1.71 / 1.62 | | |
 
+## Follow-up on first render
+
+The output and timing measurements above are for the initial implementation
+(0859c17). It sorted temporary records containing both endpoint coordinates,
+two indices and a winding sign. At z14 the cost of preparing buckets for
+four tiles could outweigh the savings from scanning visible polygons.
+
+The revised implementation sorts one `u64` per triangle edge instead of
+28 bytes. The key contains the two vertex indices in ascending order and
+a direction bit. Opposing edges with different indices but coincident
+endpoints produce opposite winding changes at the same scanline cut.
+The cached outline still uses two `u32` indices per edge.
+
+With 6f4ea91 as the baseline, median paired changes in main-thread CPU
+time over 51 fresh renderers were:
+
+| First render | Initial scan | Packed indices |
+| --- | ---: | ---: |
+| Bright z14 | +10.8% | +2.0% |
+| Bright fill only z14 | +7.4% | −5.9% |
+
+These are separate paired runs. The full-style change did not meet the
+benchmark's consistency criterion in either run. The initial run exceeded
+the 10% regression threshold.
+
+Build each checkout with `pnpm build:wasm` and use the same fixture set
+(GL JS e99b5ba). From the candidate checkout, with the baseline in
+`../base`, run
+
+```sh
+pnpm bench base=../base head=. --paired --samples 51 --thread-cpu --filter '^bright (fill only )?z14$'
+pnpm bench base=../base head=. --paired --samples 15
+ML2D_VERIFY_REUSE=1 pnpm test:render
+```
+
+The full paired benchmark passed. Bright z14 took 3.9% longer on the
+first render by wall time. Reusing the z15 fill bucket reduced the
+fill-only time by 17.3%. Across 340 XYZ tiles at z14–17, time per tile
+fell by 5.5% for Bright and 11.7% for Basic (nine paired series each).
+Peak linear memory for those series went from 27.3 to 27.1 MiB for Bright
+and 11.0 to 11.9 MiB for Basic. Both builds peaked at 34.4 MiB across
+the full benchmark.
+
+On the pinned fixture set the packed version and 6f4ea91 produced identical
+`results.json` files. Of 1,866 upstream tests, 1,122 passed, 30 had known
+differences and 714 were skipped. All 11 projected snapshots passed.
+Redrawing on the same renderer matched in all 1,163 runnable cases.
+
 ## Cost
 
-- WASM: 3,558,720 → 3,578,366 bytes (gzip -9: 1,286,402 → 1,293,928, +7,526).
-- Each outline edge takes two `u32` in the fill bucket. The increase in peak
-  memory has not been measured.
+The WASM module grew from 3,558,720 to 3,575,093 bytes. On a clean rebuild
+with Rust 1.100 and SIMD enabled, `gzip -9cn` gave 1,286,392 → 1,292,425
+bytes (+6,033 or 0.47%). With the same gzip command, the initial scan
+build was 1,293,917 bytes (+7,525).
+
+Each cached outline edge uses two `u32` indices. To measure the effect on a
+renderer, compare 6f4ea91 and the packed version on the four dense Berlin tiles. The
+table shows WASM linear memory in 64 KiB pages. The last column compares
+the builds after each draw and reports the largest difference and the
+first frame where it occurred (frame 1 uses i = 0).
+
+| View | Style | After 1 frame | After 360 frames | Largest gap |
+| --- | --- | ---: | ---: | ---: |
+| 768 × 768 | Bright | 194 → 199 | 279 → 287 | 8 pages at frame 91 |
+| 768 × 768 | Basic | 150 → 156 | 198 → 206 | 8 pages at frame 31 |
+| 768 × 768 | Bright buildings | 129 → 138 | 153 → 161 | 9 pages at frame 1 |
+| 1660 × 1440 | Bright | 402 → 408 | 413 → 419 | 6 pages at frame 1 |
+| 1660 × 1440 | Basic | 348 → 354 | 350 → 356 | 6 pages at frame 1 |
+| 1660 × 1440 | Bright buildings | 312 → 318 | 312 → 318 | 6 pages at frame 1 |
+
+Use a fresh renderer per build, style and viewport. Run the sequence below
+for frames 0–359 at zero bearing, starting at z14.5 for the smaller view
+and z15 for the larger one, both reaching z16.5. For buildings keep only
+the background and `building` layers of Bright. Serve local assets as in
+`scripts/bench.ts`. All four MVTs loaded in every case. Bright lacked two
+glyph ranges in the smaller view and three in the larger one in both builds.
+Basic and the building subset had no missing resources.
+
+After each awaited `renderView`, read
+`renderer.backend.wasm.memory.buffer.byteLength / 65536` in Node 26.13.0.
+Linear memory grows in steps and never shrinks during a run. These values
+include allocator slack and temporary allocations and exclude JS memory.
+
+The largest gap on the 768 × 768 Bright sweep dropped from 26 pages
+(1.625 MiB at frame 58) with 0859c17 to 8 pages (0.5 MiB) with packed
+indices. At frame 360 both versions used 8 more pages than 6f4ea91.
+The outline remains explicit even for simple rings so that omitted
+collinear vertices and other triangulation changes are respected.
 
 ## Reproduction
 
