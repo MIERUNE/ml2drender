@@ -203,7 +203,7 @@ pub struct ClusterIndex {
 
 fn eval(e: &Expression, props: &Arc<Object>, accumulated: Option<Value>) -> Value {
     let f = EvalFeature::new(crate::expression::Properties::Object(props.clone()));
-    let mut ctx = EvalContext::new(&f);
+    let mut ctx = EvalContext::new(&f).with_supported_script(&crate::symbol::is_supported_script);
     ctx.accumulated = accumulated;
     e.evaluate(&ctx)
 }

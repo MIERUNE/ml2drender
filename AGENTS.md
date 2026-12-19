@@ -100,5 +100,5 @@ pnpm lint                          # cargo fmt --check・clippy -D warnings(ネ�
 
 - 複合文字スクリプトや取得できなかったグリフ範囲のブラウザフォント描画(TinySDF)。フォントを持たないため再現不可。
 - 配置の履歴依存(`prevAnchor`)、CrossTileSymbolIndex、retained tiles。単発の静止画描画では再現しない。
-- ロケール別照合(照合はルート照合のみ)、`number-format` は en-US のみ、`is-supported-script` は常に true、feature-state は常に空。
+- ロケール別照合(照合はルート照合のみ)、`number-format` は en-US のみ、feature-state は常に空。`is-supported-script` は PBF グリフで整形できない複合スクリプト(インド系・シンハラ・チベット・ミャンマー・クメール)で false を返す(MapLibre Native / GL JS v4 準拠。GL JS v5 のブラウザローカルフォント描画を期待する `is-supported-script/*` の render テストは非対応のまま)。
 - composite 式は表示ズームで直接評価(上流はタイルズーム前後の値をシェーダで補間。symbol のサイズのみ上流どおり)。

@@ -293,6 +293,15 @@ pub fn verticalized(c: char) -> Option<char> {
     MAP.iter().find(|m| m.0 == c).map(|m| m.1)
 }
 
+/// `isStringInSupportedScript` (`script_detection.ts` / MapLibre Native `i18n.cpp`).
+///
+/// Arabic shaping and Unicode BiDi are built in, so RTL scripts are supported.
+/// Scripts requiring complex text shaping (Indic, Sinhala, Tibetan, Myanmar, Khmer)
+/// cannot be rendered legibly from codepoint-keyed PBF glyphs.
+pub fn is_supported_script(text: &str) -> bool {
+    text.chars().all(|c| !matches!(c as u32, 0x0900..=0x0DFF | 0x0F00..=0x109F | 0x1780..=0x17FF))
+}
+
 /// `verticalizePunctuation`: punctuation between upright characters takes its vertical form.
 pub fn verticalize_punctuation(chars: &[char]) -> Vec<char> {
     let keeps = |c: Option<char>| c.is_none_or(|c| !has_rotated_vertical_orientation(c) || verticalized(c).is_some());
@@ -305,4 +314,29 @@ pub fn verticalize_punctuation(chars: &[char]) -> Vec<char> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_supported_script;
+
+    #[test]
+    fn supported_script_rejects_complex_shaping_blocks_and_keeps_rtl_and_cjk() {
+        for ok in ["", "Berlin", "東京", "서울", "سلام۳۹", "שלום", "กรุงเทพ", "ວຽງຈັນ", "Ελλάδα", "Москва"]
+        {
+            assert!(is_supported_script(ok), "expected supported: {ok}");
+        }
+        for unsupported in [
+            "देवनागरी", // Devanagari
+            "বাংলা",     // Bengali
+            "தமிழ்",    // Tamil
+            "සිංහල",    // Sinhala
+            "བོད་སྐད",   // Tibetan
+            "မြန်မာ",   // Myanmar
+            "ខ្មែរ",     // Khmer
+            "City देवनागरी",
+        ] {
+            assert!(!is_supported_script(unsupported), "expected unsupported: {unsupported}");
+        }
+    }
 }

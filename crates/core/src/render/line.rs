@@ -2,7 +2,7 @@
 
 use super::raster::{self, Rgba, Target};
 use super::{BucketFeature, Ctx, EXTENT, TileFeatures, color, num};
-use crate::expression::{Environment, Value, style::Paint};
+use crate::expression::{Value, style::Paint};
 use crate::mvt::GeomType;
 use crate::style::Layer;
 
@@ -544,8 +544,7 @@ impl Gradient {
                     .map(|i| {
                         let t = i as f64 / (width - 1) as f64;
                         let c = match prop.evaluate(
-                            &crate::expression::EvalContext::at_zoom(f64::NAN)
-                                .with_line_progress(start * (1.0 - t) + end * t),
+                            &crate::style::eval_context(f64::NAN).with_line_progress(start * (1.0 - t) + end * t),
                         ) {
                             Value::Color(c) => c,
                             _ => crate::expression::color::Color::TRANSPARENT,
@@ -673,7 +672,7 @@ pub fn draw_line(
         Paint::LineColor,
     ];
     let shared_paint = keys.iter().all(|&key| layer.paint(key).is_feature_constant());
-    let env = Environment::at_zoom(ctx.transform.zoom);
+    let env = crate::style::eval_environment(ctx.transform.zoom);
     let mut scan = None;
     // Dash textures by dasharray and cap (MapLibre's LineAtlas).
     let mut dashes = Vec::new();

@@ -687,7 +687,10 @@ impl<'a> Ctx<'a> {
             }
             if !accepted && let Some(filter) = filter {
                 let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
-                let ctx = ex::EvalContext::with_globals(globals).with_feature(&feature).with_canonical(canonical);
+                let ctx = ex::EvalContext::with_globals(globals)
+                    .with_supported_script(&crate::symbol::is_supported_script)
+                    .with_feature(&feature)
+                    .with_canonical(canonical);
                 if !filter.evaluate(&ctx).is_truthy() {
                     return;
                 }
@@ -695,7 +698,7 @@ impl<'a> Ctx<'a> {
             let geometry = if with_geometry { geometry.unwrap_or_else(scale_geometry) } else { Vec::new() };
             let sort_key = match sort_key_prop.map(|p| layer.layout(p)) {
                 Some(p) if !p.is_constant() => {
-                    num(&p.evaluate(&ex::EvalContext::at_zoom(zoom).with_feature(&feature).with_canonical(canonical)))
+                    num(&p.evaluate(&crate::style::eval_context(zoom).with_feature(&feature).with_canonical(canonical)))
                 }
                 _ => 0.0,
             };
@@ -710,7 +713,9 @@ impl<'a> Ctx<'a> {
             let result = cache.entry((batch.index(), tf.tile)).or_insert_with(|| {
                 let display = self.transform.zoom;
                 let globals = ex::Globals::at_zoom(display).with_bearing(self.transform.bearing_deg);
-                let env = ex::Environment::new(globals).with_filter_zoom(zoom);
+                let env = ex::Environment::new(globals)
+                    .with_supported_script(&crate::symbol::is_supported_script)
+                    .with_filter_zoom(zoom);
                 batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
             });
             result.features(batch.slot())
@@ -741,7 +746,8 @@ impl<'a> Ctx<'a> {
 
     pub(crate) fn eval(&self, p: &PropValue, f: Option<&BucketFeature>, tile: &RenderTile, zoom: f64) -> Value {
         let lookup = |name: &str| self.images.contains_key(name);
-        let mut input = ex::EvalContext::at_zoom(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
+        let mut input =
+            crate::style::eval_context(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
         input.set_feature(f.map(|f| &f.feature));
         p.evaluate(&input)
     }
@@ -1005,7 +1011,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         }
     };
     let lookup = |name: &str| ctx.images.contains_key(name);
-    let env = ex::Environment::at_zoom(ctx.transform.zoom).with_image_lookup(&lookup);
+    let env = crate::style::eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut fill_scan = None;
     let mut screen = Vec::new();
     let mut vary = Vec::new();
@@ -1470,7 +1476,7 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         paint_from(&row)
     });
     let lookup = |name: &str| ctx.images.contains_key(name);
-    let env = ex::Environment::at_zoom(ctx.transform.zoom).with_image_lookup(&lookup);
+    let env = crate::style::eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut scan = None;
     let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
     let pitch_with_map =
