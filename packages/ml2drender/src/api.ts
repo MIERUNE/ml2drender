@@ -168,24 +168,44 @@ export interface SourceTile {
   y: number;
 }
 
+/** A `["feature-state", ...]` override for one feature during a render. */
+export interface FeatureState {
+  /** Source id in the style. */
+  source: string;
+  /** Source layer name, for vector sources; omit for GeoJSON sources. */
+  sourceLayer?: string;
+  /** Feature id (string or finite number, matched by `String(id)` as in MapLibre GL JS). */
+  id: string | number;
+  /** Key-value state properties for `["feature-state", key]`. */
+  state: Record<string, unknown>;
+}
+
+/** Per-render state overrides (`["global-state", ...]` and `["feature-state", ...]`). */
+export interface RenderOptions {
+  /** Values for `["global-state", key]`; omitted keys fall back to the style's `state` defaults. */
+  globalState?: Record<string, unknown>;
+  /** Values for `["feature-state", key]` on matching features. */
+  featureState?: FeatureState[];
+}
+
 /** A `MapRenderer` drawing in a CRS (see `MapRenderer.projected`). */
 export interface ProjectedRenderer {
   /** The CRS given to `MapRenderer.projected`. */
   readonly crs: Crs;
   /** Fetch required resources and return a new RGBA image of `box.bbox` (CRS units). */
-  render(box: ProjectedBox): Promise<RenderedImage>;
+  render(box: ProjectedBox, options?: RenderOptions): Promise<RenderedImage>;
   /**
    * `render` of tile `z/x/y` of the CRS's grid, `tileSize` CSS pixels (default 256) wide and as high as the grid's
    * tiles are (square in GL JS's grid). Zoom levels and ranges of `z`, `x` and `y` are the grid's. Labels are placed
    * so that tiles rendered separately join, as in {@link MapRenderer.renderTile}.
    */
-  renderTile(tile: Tile): Promise<RenderedImage>;
+  renderTile(tile: Tile, options?: RenderOptions): Promise<RenderedImage>;
   /**
    * `render` of MapLibre GL JS's camera in the CRS (registered with `addProjection`): `center` in degrees, a tile
    * of the grid's first level (tile 0/0/0 of GL JS's) 512 CSS pixels wide at zoom 0, turned around `center` by
    * `bearing`.
    */
-  renderView(view: View): Promise<RenderedImage>;
+  renderView(view: View, options?: RenderOptions): Promise<RenderedImage>;
   /**
    * Fetch the data of `tile.source` and return it in tile `z/x/y` of the CRS's grid, for MapLibre GL JS to draw the
    * style in the CRS from (see `toStyle`), not a picture of the map:
@@ -292,10 +312,16 @@ export interface CoreBox {
   tiled: boolean;
 }
 
+/** Serialized per-render state overrides (`null` restores defaults / clears). */
+export interface CoreState {
+  globalState: string | null;
+  featureState: string | null;
+}
+
 /** What a package runs the core on. Its errors reach the caller as they are. */
 export interface Backend {
   /** The view's RGBA pixels, after loading the resources it needs. */
-  render(view: CoreView | CoreBox): Promise<Uint8Array<ArrayBuffer>>;
+  render(view: CoreView | CoreBox, state?: CoreState): Promise<Uint8Array<ArrayBuffer>>;
   /** `source`'s data in the box (see `ProjectedRenderer.getTile`), after loading the resources it needs. */
   exportTile(box: CoreBox, source: string): Promise<Uint8Array<ArrayBuffer>>;
   /** PNG, WebP, or JPEG of `quality` (an integer in 1..=100) of RGBA pixels. */
@@ -427,6 +453,41 @@ function marginArg(value = 0): number {
   return margin;
 }
 
+function coreState(options?: RenderOptions): CoreState {
+  let globalState: string | null = null;
+  if (options?.globalState !== undefined) {
+    if (options.globalState === null || typeof options.globalState !== 'object' || Array.isArray(options.globalState)) {
+      throw new TypeError('globalState must be an object');
+    }
+    globalState = JSON.stringify(options.globalState);
+  }
+  let featureState: string | null = null;
+  if (options?.featureState !== undefined) {
+    if (!Array.isArray(options.featureState)) {
+      throw new TypeError('featureState must be an array');
+    }
+    for (const entry of options.featureState) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new TypeError('featureState entries must be objects');
+      }
+      if (typeof entry.source !== 'string' || !entry.source) {
+        throw new TypeError('featureState.source must be a non-empty string');
+      }
+      if (entry.sourceLayer !== undefined && typeof entry.sourceLayer !== 'string') {
+        throw new TypeError('featureState.sourceLayer must be a string');
+      }
+      if (typeof entry.id !== 'string' && !(typeof entry.id === 'number' && Number.isFinite(entry.id))) {
+        throw new RangeError('featureState.id must be a string or finite number');
+      }
+      if (entry.state === null || typeof entry.state !== 'object' || Array.isArray(entry.state)) {
+        throw new TypeError('featureState.state must be an object');
+      }
+    }
+    featureState = JSON.stringify(options.featureState);
+  }
+  return { globalState, featureState };
+}
+
 function nonnegative(value: number, name: string): number {
   if (!Number.isFinite(value) || value < 0) throw new RangeError(`${name} must be a finite, non-negative number`);
   return value;
@@ -448,8 +509,8 @@ export abstract class BaseMapRenderer {
   }
 
   /** Fetch required resources and return a new RGBA image of a Web Mercator camera. */
-  async renderView(view: View): Promise<RenderedImage> {
-    return this.#draw(coreView(view, false));
+  async renderView(view: View, options?: RenderOptions): Promise<RenderedImage> {
+    return this.#draw(coreView(view, false), coreState(options));
   }
 
   /**
@@ -462,13 +523,13 @@ export abstract class BaseMapRenderer {
    * Labels near the border may therefore differ from `renderView` of the same area, which places them for that image
    * alone, as GL JS does.
    */
-  async renderTile(tile: Tile): Promise<RenderedImage> {
-    return this.#draw(coreView(tileView(tile), true));
+  async renderTile(tile: Tile, options?: RenderOptions): Promise<RenderedImage> {
+    return this.#draw(coreView(tileView(tile), true), coreState(options));
   }
 
   /** `renderView` of a longitude/latitude box, `box.size` CSS pixels on the long side. */
-  async render(box: LngLatBox): Promise<RenderedImage> {
-    return this.renderView(fitLngLat(box));
+  async render(box: LngLatBox, options?: RenderOptions): Promise<RenderedImage> {
+    return this.renderView(fitLngLat(box), options);
   }
 
   /** This renderer drawing in `crs`, on its tile grid. Resources fetched for one CRS serve the others too. */
@@ -483,20 +544,20 @@ export abstract class BaseMapRenderer {
       if (![z, x, y].every((v) => Number.isInteger(v) && v >= 0 && v < 2 ** 32)) throw new RangeError('z, x and y must be non-negative integers');
       return backend.tileMatrix(projjson, grid, z, x, y);
     };
-    const render = async (view: SizedBox) => this.#draw(coreBox(projjson, view));
+    const render = async (view: SizedBox, options?: RenderOptions) => this.#draw(coreBox(projjson, view), coreState(options));
     return {
       crs,
-      render: async ({ bbox, size, pixelRatio, margin }) => {
+      render: async ({ bbox, size, pixelRatio, margin }, options) => {
         const [minX, minY, maxX, maxY] = bbox;
         const [width, height] = fitSize(maxX - minX, maxY - minY, size);
-        return render({ bbox, width, height, pixelRatio, margin });
+        return render({ bbox, width, height, pixelRatio, margin }, options);
       },
-      renderTile: async ({ tileSize = 256, pixelRatio, margin, ...zxy }) => {
+      renderTile: async ({ tileSize = 256, pixelRatio, margin, ...zxy }, options) => {
         if (!Number.isInteger(tileSize) || tileSize < 1) throw new RangeError('tileSize must be a positive integer');
         const { bbox, aspect } = tile(zxy);
-        return render({ bbox, width: tileSize, height: Math.max(1, Math.round(tileSize * aspect)), pixelRatio, margin, tiled: true });
+        return render({ bbox, width: tileSize, height: Math.max(1, Math.round(tileSize * aspect)), pixelRatio, margin, tiled: true }, options);
       },
-      renderView: async ({ center: [lng, lat], zoom, bearing = 0, width, height, pixelRatio, margin }) => {
+      renderView: async ({ center: [lng, lat], zoom, bearing = 0, width, height, pixelRatio, margin }, options) => {
         if (![lng, lat, zoom, bearing].every(Number.isFinite)) throw new RangeError('center, zoom and bearing must be finite');
         const [x, y] = backend.forward(projjson, lng, lat);
         if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('center is outside the CRS');
@@ -504,7 +565,7 @@ export abstract class BaseMapRenderer {
         const unit = tile({ z: 0, x: 0, y: 0 }).unit / 2 ** zoom;
         const [w, h] = [(width / 2) * unit, (height / 2) * unit];
         // The box at bearing 0, which the core turns around its center.
-        return render({ bbox: [x - w, y - h, x + w, y + h], bearing, width, height, pixelRatio, margin });
+        return render({ bbox: [x - w, y - h, x + w, y + h], bearing, width, height, pixelRatio, margin }, options);
       },
       getTile: async (sourceTile) => {
         if (typeof sourceTile.source !== 'string' || !sourceTile.source) throw new TypeError('source must be a source id');
@@ -515,9 +576,9 @@ export abstract class BaseMapRenderer {
     };
   }
 
-  async #draw(view: CoreView | CoreBox): Promise<RenderedImage> {
+  async #draw(view: CoreView | CoreBox, state: CoreState): Promise<RenderedImage> {
     const backend = this.#backend;
-    const bytes = await backend.render(view);
+    const bytes = await backend.render(view, state);
     const width = Math.round(view.width * view.pixelRatio);
     const height = Math.round(view.height * view.pixelRatio);
     const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
