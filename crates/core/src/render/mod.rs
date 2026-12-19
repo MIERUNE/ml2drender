@@ -31,14 +31,20 @@ use std::rc::Rc;
 
 pub const EXTENT: f64 = 8192.0;
 
-/// Longest segment (tile units) of lines and polygon rings drawn into a projected output, where
-/// projected segments curve.
+/// Conservative step at a projection boundary or on a tile with an unreliable grid.
 const PROJECTED_SEGMENT: f64 = EXTENT / 32.0;
+
+// Cap the initial step at 1/32 of the world and one canonical tile. On
+// smooth tiles, projected error decides whether shorter segments are needed.
+fn projected_step(z: u8) -> f64 {
+    PROJECTED_SEGMENT * (1u32 << z.min(5)) as f64
+}
+
 /// Margin around a tile (tile units) and cells a side of the grid `Ctx::smooth_tile` checks.
 const SMOOTH_BUFFER: f64 = EXTENT / 4.0;
 const SMOOTH_GRID: usize = 24;
 
-/// Most a projected segment's midpoint may stray from its projected chord's, in output pixels.
+/// Tolerance for sampled deviations from the projected chord, in pixels.
 pub const BEND_PX: f64 = 0.25;
 
 /// Most halvings of a segment for `BEND_PX` (near an azimuthal projection's antipode, a short
@@ -52,11 +58,9 @@ fn mid(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]
 }
 
-/// `line` with segments longer than `max` split evenly, then halved while the midpoint projected
-/// with `project` is more than `tol` (projected units) off the middle of the projected chord, or off
-/// the map (NaN) between ends on it. A segment with an end off the map gets a point at the map's edge
-/// (the last on the map, by bisection), so that what is drawn of it, which ends at its last point on
-/// the map, reaches the edge.
+/// Split at most `max` apart in source space, then refine where projected samples
+/// stray from linear interpolation by more than `tol` or cross the map boundary.
+/// Keep the along-chord error too, since dashes and gradients depend on progress.
 pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2]) -> [f64; 2]) -> Vec<[f64; 2]> {
     let mut out = Vec::with_capacity(line.len());
     densify_into(&mut out, line.iter().copied(), max, tol, project);
@@ -73,11 +77,44 @@ fn densify_into(
 ) {
     type P = ([f64; 2], [f64; 2]);
     fn bend(a: P, b: P, depth: u32, tol: f64, project: &impl Fn([f64; 2]) -> [f64; 2], out: &mut Vec<[f64; 2]>) {
+        let visible = |p: [f64; 2]| p[0].is_finite();
+        if visible(a.1) != visible(b.1) {
+            let (mut on, mut off) = if visible(a.1) { (a, b.0) } else { (b, a.0) };
+            for _ in 0..EDGE_STEPS {
+                let m = mid(on.0, off);
+                match project(m) {
+                    pm if visible(pm) => on = (m, pm),
+                    _ => off = m,
+                }
+            }
+            if on.0 != a.0 && on.0 != b.0 {
+                if visible(a.1) {
+                    bend(a, on, depth, tol, project, out);
+                    out.push(on.0);
+                } else {
+                    out.push(on.0);
+                    bend(on, b, depth, tol, project, out);
+                }
+            }
+            return;
+        }
+        if depth == 0 {
+            return;
+        }
         let m = mid(a.0, b.0);
-        let (pm, c) = (project(m), mid(a.1, b.1));
-        // A midpoint off the map between ends on it is split too, for the map's edge to be found.
-        let off = (pm[0] - c[0]).powi(2) + (pm[1] - c[1]).powi(2);
-        if depth == 0 || !(off > tol * tol || pm[0].is_nan() && c[0].is_finite()) {
+        let pm = project(m);
+        let c = mid(a.1, b.1);
+        let deviates = |p: [f64; 2], expected: [f64; 2]| {
+            visible(p) != visible(expected) || (p[0] - expected[0]).powi(2) + (p[1] - expected[1]).powi(2) > tol * tol
+        };
+        // S curves can cross the chord at its midpoint. Probe long chords and
+        // segments hidden at both ends for a bend or a visible interval.
+        // At the default tolerance, reserve the extra projections for chords over 16 px.
+        let long = (a.1[0] - b.1[0]).powi(2) + (a.1[1] - b.1[1]).powi(2) > (64.0 * tol).powi(2);
+        let split = deviates(pm, c)
+            || ((long || !visible(c))
+                && (deviates(project(mid(a.0, m)), mid(a.1, c)) || deviates(project(mid(m, b.0)), mid(c, b.1))));
+        if !split {
             return;
         }
         bend(a, (m, pm), depth - 1, tol, project, out);
@@ -87,28 +124,8 @@ fn densify_into(
     let mut prev: Option<P> = None;
     let mut push = |p: [f64; 2], out: &mut Vec<[f64; 2]>| {
         let q = (p, project(p));
-        match prev {
-            Some(a) if a.1[0].is_finite() != q.1[0].is_finite() => {
-                let (mut on, mut off) = if a.1[0].is_finite() { (a, q.0) } else { (q, a.0) };
-                for _ in 0..EDGE_STEPS {
-                    let m = mid(on.0, off);
-                    match project(m) {
-                        pm if pm[0].is_finite() => on = (m, pm),
-                        _ => off = m,
-                    }
-                }
-                if on.0 != a.0 && on.0 != q.0 {
-                    if a.1[0].is_finite() {
-                        bend(a, on, BEND_DEPTH, tol, &project, out);
-                        out.push(on.0);
-                    } else {
-                        out.push(on.0);
-                        bend(on, q, BEND_DEPTH, tol, &project, out);
-                    }
-                }
-            }
-            Some(a) => bend(a, q, BEND_DEPTH, tol, &project, out),
-            None => {}
+        if let Some(a) = prev {
+            bend(a, q, BEND_DEPTH, tol, &project, out);
         }
         out.push(p);
         prev = Some(q);
@@ -126,17 +143,34 @@ fn densify_into(
     }
 }
 
-/// Splits every triangle edge longer than `max` at its midpoint (appended to `points`) until none
-/// is, for projections that curve them. An edge is split the same way in both of its triangles, so
-/// the mesh stays free of T-junctions (and of cracks between triangles).
-fn subdivide(points: &mut Vec<[f64; 2]>, start: usize, triangles: &[usize], max: f64) -> Vec<usize> {
+/// Refine long triangle edges that exceed the initial step or bend under projection.
+/// Stop at the conservative mesh spacing even around singularities.
+/// Both triangles sharing an edge make the same decision to avoid T-junctions.
+fn subdivide(
+    points: &mut Vec<[f64; 2]>,
+    start: usize,
+    triangles: &[usize],
+    max: f64,
+    tol: f64,
+    project: impl Fn([f64; 2]) -> [f64; 2],
+) -> Vec<usize> {
     let mut mids: HashMap<(usize, usize), usize> = HashMap::default();
     let mut out = Vec::with_capacity(triangles.len());
     let mut todo: Vec<[usize; 3]> = triangles.as_chunks::<3>().0.iter().map(|t| [t[0], t[1], t[2]]).collect();
     while let Some(t) = todo.pop() {
         let long = |a: usize, b: usize, points: &[[f64; 2]]| {
             let (p, q) = (points[start + a], points[start + b]);
-            (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) > max * max
+            let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
+            if d2 > max * max {
+                return true;
+            }
+            if d2 <= PROJECTED_SEGMENT * PROJECTED_SEGMENT {
+                return false;
+            }
+            let c = mid(project(p), project(q));
+            let m = project(mid(p, q));
+            let error = (m[0] - c[0]).powi(2) + (m[1] - c[1]).powi(2);
+            !error.is_finite() || error > tol * tol
         };
         // Edge i runs from t[i] to t[(i + 1) % 3].
         let (mut split, mut n) = ([0; 3], 0);
@@ -240,10 +274,10 @@ impl BucketPaths {
     fn append(
         &mut self,
         path: impl Iterator<Item = [f64; 2]>,
-        projection: Option<&(impl Fn([f64; 2]) -> [f64; 2], f64)>,
+        projection: Option<&(impl Fn([f64; 2]) -> [f64; 2], f64, f64)>,
     ) {
-        if let Some((project, tol)) = projection {
-            densify_into(&mut self.points, path, PROJECTED_SEGMENT, *tol, project);
+        if let Some((project, tol, step)) = projection {
+            densify_into(&mut self.points, path, *step, *tol, project);
         } else {
             self.points.extend(path);
         }
@@ -456,9 +490,9 @@ impl FillBucket {
                 indices.clear();
                 earcut.earcut_slice(&points[start..], &holes, &mut indices);
                 let mut edge = false;
-                if let Some((project, _)) = &projection {
+                if let Some((project, tol, step)) = &projection {
                     // Subdivision appends vertices after the rings. Keep indices local.
-                    indices = subdivide(&mut points, start, &indices, PROJECTED_SEGMENT);
+                    indices = subdivide(&mut points, start, &indices, *step, *tol, project);
                     let local = &points[start..];
                     // Only skip checks inside the area sampled by `Ctx::smooth_tile`.
                     let near = |p: &[f64; 2]| p.iter().all(|v| (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(v));
@@ -532,7 +566,7 @@ impl<'a> Ctx<'a> {
 
     pub(crate) fn eval_environment(&self, zoom: f64) -> ex::Environment<'a> {
         let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
-        let mut env = ex::Environment::new(globals);
+        let mut env = ex::Environment::new(globals).with_supported_script(&crate::symbol::is_supported_script);
         if let Some(state) = self.global_state {
             env = env.with_global_state(state.clone());
         }
@@ -541,7 +575,7 @@ impl<'a> Ctx<'a> {
 
     pub(crate) fn eval_context(&self, zoom: f64) -> ex::EvalContext<'a> {
         let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
-        let mut ctx = ex::EvalContext::with_globals(globals);
+        let mut ctx = ex::EvalContext::with_globals(globals).with_supported_script(&crate::symbol::is_supported_script);
         if let Some(state) = self.global_state {
             ctx = ctx.with_global_state(state.clone());
         }
@@ -645,12 +679,17 @@ impl<'a> Ctx<'a> {
     }
 
     /// Tile units (EXTENT) → CRS coordinates of a projected output, `None` for Mercator, and `BEND_PX`
-    /// in CRS units at the tile's zoom: in the copy of the tile nearest the projection's central
+    /// in CRS units plus the initial step in tile units. Use the copy nearest the central
     /// meridian (on the map), whatever the camera (it is for buckets, which outlive it).
-    pub fn tile_to_crs(&self, tile: &RenderTile) -> Option<(impl Fn([f64; 2]) -> [f64; 2] + use<'a>, f64)> {
+    pub fn tile_to_crs(&self, tile: &RenderTile) -> Option<(impl Fn([f64; 2]) -> [f64; 2] + use<'a>, f64, f64)> {
         let warp = self.transform.warp()?;
         let project = Self::tile_projector(warp, tile);
-        Some((project, warp.css_pixel(tile.overscaled_z as f64) * BEND_PX))
+        let step = if tile.canonical.z > 0 && self.smooth_tile(tile) {
+            projected_step(tile.canonical.z)
+        } else {
+            PROJECTED_SEGMENT
+        };
+        Some((project, warp.css_pixel(tile.overscaled_z as f64) * BEND_PX, step))
     }
 
     fn tile_projector(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> impl Fn([f64; 2]) -> [f64; 2] + use<'a> {
@@ -2051,10 +2090,45 @@ mod tests {
     }
 
     #[test]
+    fn smooth_globe_tile_relaxes_the_step_but_the_limb_keeps_dense_samples() {
+        let view = crate::View { zoom: 5., ..crate::View::tile(0, 0, 0, 512) };
+        let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
+        let transform = Transform::new([0., 0.], 5., 0., 512., 512., 1.).reprojected(Rc::new(warp));
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let tile = |x| RenderTile { canonical: TileId { z: 5, x, y: 16 }, overscaled_z: 5, wrap: 0 };
+        let (project, tol, step) = ctx.tile_to_crs(&tile(16)).unwrap();
+        assert_eq!(step, EXTENT);
+        let line = [[0., 0.], [EXTENT, 0.]];
+        let dense = densify(&line, PROJECTED_SEGMENT, tol, &project);
+        let adaptive = densify(&line, step, tol, &project);
+        println!("z5 globe segments: {} dense, {} adaptive", dense.len() - 1, adaptive.len() - 1);
+        assert!(adaptive.len() > 2 && adaptive.len() < dense.len());
+        assert_eq!(ctx.tile_to_crs(&tile(19)).unwrap().2, PROJECTED_SEGMENT);
+    }
+
+    #[test]
+    fn mesh_refines_shared_curved_edges_but_leaves_straight_edges_alone() {
+        let side = EXTENT / 2.;
+        let square = [[0., 0.], [side, 0.], [side, side], [0., side]];
+        let triangles = [0, 1, 2, 0, 2, 3];
+        let mut flat = square.to_vec();
+        let straight = subdivide(&mut flat, 0, &triangles, EXTENT, BEND_PX, |p| p);
+        assert_eq!(flat.len(), 4);
+        assert_eq!(straight.len(), 6);
+        let mut bent = square.to_vec();
+        let curved = subdivide(&mut bent, 0, &triangles, EXTENT, BEND_PX, |[x, y]| [x, y + 4. * (x / side).powi(2)]);
+        assert!(curved.len() > straight.len());
+        let center = [side / 2.; 2];
+        assert_eq!(bent.iter().filter(|p| **p == center).count(), 1);
+        assert!(curved.as_chunks::<3>().0.iter().all(|t| !t.contains(&0) || !t.contains(&2)));
+    }
+
+    #[test]
     fn subdivision_keeps_indices_relative_to_each_polygon() {
         let polygon = [[0., 0.], [4., 0.], [0., 4.]];
         let mut single = polygon.to_vec();
-        let expected = subdivide(&mut single, 0, &[0, 1, 2], 2.);
+        let expected = subdivide(&mut single, 0, &[0, 1, 2], 2., BEND_PX, |p| p);
         assert!(single.len() > polygon.len());
         // The outline pass projects only this prefix, even after triangulation is refined.
         assert_eq!(&single[..polygon.len()], &polygon);
@@ -2062,10 +2136,59 @@ mod tests {
         let prefix = [[11., 10.], [10., 10.], [11., 11.]];
         let mut shared = prefix.to_vec();
         shared.extend_from_slice(&polygon);
-        let actual = subdivide(&mut shared, prefix.len(), &[0, 1, 2], 2.);
+        let actual = subdivide(&mut shared, prefix.len(), &[0, 1, 2], 2., BEND_PX, |p| p);
         assert_eq!(actual, expected);
         assert_eq!(&shared[..prefix.len()], &prefix);
         assert_eq!(&shared[prefix.len()..], &single);
+    }
+
+    #[test]
+    fn projected_s_curve_refines_even_when_the_midpoint_is_exact() {
+        let line = [[-1., 0.], [1., 0.]];
+        let curve = |[x, _]: [f64; 2]| [16. * x, 8. * x * (1. - x * x)];
+        let points = densify(&line, 2., BEND_PX, curve);
+        assert!(points.len() > 2);
+        for pair in points.windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            for i in 1..64 {
+                let t = i as f64 / 64.;
+                let y = curve([a[0] + t * (b[0] - a[0]), 0.])[1];
+                assert!((y - ((1. - t) * curve(a)[1] + t * curve(b)[1])).abs() <= BEND_PX);
+            }
+        }
+        let reverse = densify(&[line[1], line[0]], 2., BEND_PX, curve);
+        assert!(points.iter().eq(reverse.iter().rev()));
+        assert_eq!(densify(&line, 2., BEND_PX, |[x, y]| [16. * x, y]), line);
+    }
+
+    #[test]
+    fn projected_quarter_sample_finds_both_edges_of_a_visible_sliver() {
+        let line = [[0., 0.], [1., 0.]];
+        let visible = |p: [f64; 2]| if (0.2..=0.3).contains(&p[0]) { p } else { [f64::NAN; 2] };
+        let points = densify(&line, 1., BEND_PX, visible);
+        let on: Vec<_> = points.into_iter().filter(|&p| visible(p)[0].is_finite()).collect();
+        assert!(on.len() >= 3);
+        assert!((on.first().unwrap()[0] - 0.2).abs() < 1e-9);
+        assert!((on.last().unwrap()[0] - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn globe_keeps_a_parallel_grazing_the_horizon() {
+        let view = crate::View { zoom: 1., ..crate::View::tile(0, 0, 0, 512) };
+        let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
+        // Choose a parallel visible only between longitudes -0.5 and +0.5 degrees.
+        let r = warp.globe_radius_px();
+        let lat = (r / (r + 768.) / 0.5_f64.to_radians().cos()).acos().to_degrees();
+        let xy = |lon: f64| [0.5 + lon / 360., crate::tile::mercator_y(lat)];
+        let line = [xy(-1.), xy(3.)];
+        let project = |p| warp.world_to_crs(p);
+        for p in [line[0], mid(line[0], line[1]), line[1]] {
+            assert!(!project(p)[0].is_finite());
+        }
+        let points = densify(&line, 1. / 64., BEND_PX, project);
+        let xs: Vec<_> = points.into_iter().map(project).map(|p| p[0]).filter(|x| x.is_finite()).collect();
+        assert!(xs.first().is_some_and(|x| *x < -0.2));
+        assert!(xs.last().is_some_and(|x| *x > 0.2));
     }
 
     #[test]
