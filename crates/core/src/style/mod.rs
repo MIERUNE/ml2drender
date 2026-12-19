@@ -44,6 +44,8 @@ pub struct Style {
     pub layers: Vec<Layer>,
     // (layer index, placement group), in drawing order.
     pub symbols: Vec<(usize, usize)>,
+    /// Compiled root `projection` section, if declared in the style.
+    pub projection: Option<ex::style::RootProperties<ex::style::Projection>>,
 }
 
 pub(crate) fn eval_environment(zoom: f64) -> ex::Environment<'static> {
@@ -81,7 +83,39 @@ impl Style {
                 .then(|| blend_at(&spec, 0.0));
             layers.push(Layer { blend, promote_id: None, line_plan: Default::default(), filter_batch, spec });
         }
-        Style { json, layers, symbols }
+        let projection = json.get("projection").filter(|v| v.is_object()).and_then(|proj| {
+            let mut mini = serde_json::Map::new();
+            mini.insert("projection".into(), proj.clone());
+            if let Some(state) = json.get("state") {
+                mini.insert("state".into(), state.clone());
+            }
+            ex::style::Style::parse_lenient(J::Object(mini)).into_parts().projection
+        });
+        Style { json, layers, symbols, projection }
+    }
+
+    /// MapLibre GL JS's `globeness` (0 = flat Web Mercator, 1 = vertical-perspective globe,
+    /// 0..1 = transition between them) for the style's `projection.type` at `zoom`.
+    pub fn globeness(&self, zoom: f64) -> f64 {
+        let Some(prop) = self.projection.as_ref().and_then(|p| p.get(ex::style::Projection::Type)) else {
+            return 0.0;
+        };
+        let val = prop.evaluate(&ex::EvalContext::at_zoom(zoom));
+        let name_globeness = |name: &str| match name {
+            "vertical-perspective" => 1.0,
+            // MapLibre GL JS expands `"globe"` to `["interpolate", ["linear"], ["zoom"], 11, "vertical-perspective", 12, "mercator"]`.
+            "globe" => (12.0 - zoom).clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+        match &val {
+            ex::Value::String(name) => name_globeness(name),
+            ex::Value::ProjectionDefinition(def) => {
+                let from = name_globeness(&def.from);
+                let to = name_globeness(&def.to);
+                (from + (to - from) * def.transition).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        }
     }
 }
 

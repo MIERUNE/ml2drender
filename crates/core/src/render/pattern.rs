@@ -47,7 +47,8 @@ impl TilePattern {
             ((i >> 16) as f32, (i & 0xFFFF) as f32)
         };
         let ((ux, lx), (uy, ly)) = (split(px), split(py));
-        let screen = ctx.transform.pixel_grid().map(|g| (g, ctx.transform.pixel_ratio));
+        let screen =
+            ctx.transform.warp().filter(|w| !w.is_globe()).map(|w| (w.pixel_grid(), ctx.transform.pixel_ratio));
         TilePattern { tile_ratio: size_at_nearest / EXTENT, pixel_upper: [ux, uy], pixel_lower: [lx, ly], screen }
     }
 
