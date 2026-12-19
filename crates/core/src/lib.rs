@@ -3001,6 +3001,50 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_fills_match_with_and_without_opaque_pass() {
+        use serde_json::json;
+
+        // A hidden shader-blended layer cuts off the opaque pass without
+        // drawing any pixels. Compare every opacity combination in style order.
+        for flags in 0..16 {
+            let mut layers = vec![json!({
+                "id": "cutoff", "type": "fill", "source": "g", "layout": {"visibility": "none"}
+            })];
+            for (i, c) in ["red", "green", "blue", "yellow"].iter().enumerate() {
+                let opacity = if flags & (1 << i) == 0 { 1.0 } else { 0.5 };
+                let mut paint = json!({
+                    "fill-color": c, "fill-opacity": opacity, "fill-translate": [8 * i, 6 * i]
+                });
+                if i == 1 {
+                    paint["fill-outline-color"] = json!("black");
+                }
+                layers.push(json!({"id":i.to_string(),"type":"fill","source":"g","paint":paint}));
+            }
+            let mut style = json!({
+                "version": 8,
+                "sources": {"g": {"type": "geojson", "data": {
+                    "type": "Polygon",
+                    "coordinates": [[[-85,-50],[70,-40],[65,65],[-85,50],[-85,-50]]]
+                }}},
+                "layers": layers
+            });
+            for bearing in [0., 17.] {
+                let mut render = |blend| {
+                    style["layers"][0]["paint"] = json!({"fill-layer-blend":blend});
+                    let mut r =
+                        Renderer::new(&style.to_string(), View { bearing, ..View::tile(0, 0, 0, 128) }).unwrap();
+                    assert_eq!(r.layer_blend(&r.style.layers[0]).in_shader(), blend == "multiply");
+                    r.render().unwrap()
+                };
+                let a = render("normal");
+                let b = render("multiply");
+                assert!(a.iter().any(|&v| v != 0));
+                assert!(a == b, "flags {flags} bearing {bearing}");
+            }
+        }
+    }
+
+    #[test]
     fn margin_builds_no_fill_or_line_buckets_for_tiles_with_no_pixel_inside() {
         // A polygon over the whole world, drawn as fill and line (and circles, which are not clipped
         // to tiles): the tiles read only for the margin get no fill or line buckets, and the

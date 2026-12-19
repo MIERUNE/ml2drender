@@ -453,6 +453,13 @@ enum Coverage {
 }
 
 impl Mask {
+    /// Intersect rectangular coverage with the target clip once per tile.
+    /// Other masks still require per-row or per-pixel coverage tests.
+    pub(super) fn rectangle_clip(&self, [left, top, right, bottom]: [usize; 4]) -> Option<[usize; 4]> {
+        let Coverage::Rectangle { x, y } = &self.coverage else { return None };
+        Some([left.max(x[0]), top.max(y[0]), right.min(x[1]), bottom.min(y[1])])
+    }
+
     pub fn empty() -> Mask {
         Mask { w: 0, h: 0, coverage: Coverage::Rectangle { x: [0, 0], y: [0, 0] } }
     }
@@ -699,7 +706,7 @@ fn edge_cut(mut lo: i64, mut hi: i64, x: f64, dy: f64, y_term: f64) -> i64 {
 
 impl Setup {
     #[inline(always)]
-    fn new(clip: [usize; 4], p: [[f64; 2]; 3]) -> Option<Setup> {
+    pub(super) fn new(clip: [usize; 4], p: [[f64; 2]; 3]) -> Option<Setup> {
         let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
         if area == 0.0 || !area.is_finite() {
             return None;

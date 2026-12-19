@@ -1011,6 +1011,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         .is_set("fill-rounded-corner-distance")
         .then(|| layer.paint("fill-rounded-corner-distance"));
     for tf in tiles {
+        let rect = tf.mask.rectangle_clip(target.clip);
         // Unlike other fill paint, rounding changes the shared mesh.
         let meters = rounding.map_or(0., |p| num(&ctx.eval(p, None, &tf.tile, tf.tile.overscaled_z as f64)));
         let key = if meters > 0. {
@@ -1120,13 +1121,10 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     }
                     if let Some(px) = opaque {
                         let w = target.w;
-                        let [left, top, right, bottom] = target.clip;
-                        raster::for_each_run(target.w, target.h, p, |y, x0, x1| {
-                            let (x0, x1) = (x0.max(left), x1.min(right));
-                            if y < top || y >= bottom || x0 >= x1 {
-                                return;
-                            }
-                            if let Some(run) = tf.mask.clip_run(y, x0, x1) {
+                        let Some(setup) = raster::Setup::new(rect.unwrap_or(target.clip), p) else { continue };
+                        setup.runs(|y, x0, x1| {
+                            let run = if rect.is_some() { Some(x0..x1) } else { tf.mask.clip_run(y, x0, x1) };
+                            if let Some(run) = run {
                                 let range = y * w + run.start..y * w + run.end;
                                 if constant_opaque {
                                     if !covered.is_empty() {
