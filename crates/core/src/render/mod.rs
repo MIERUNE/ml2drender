@@ -31,9 +31,15 @@ use std::rc::Rc;
 
 pub const EXTENT: f64 = 8192.0;
 
-/// Longest segment (tile units) of lines and polygon rings drawn into a projected output, where
-/// projected segments curve.
+/// Conservative step at a projection boundary or on a tile with an unreliable grid.
 const PROJECTED_SEGMENT: f64 = EXTENT / 32.0;
+
+// Cap the initial step at 1/32 of the world and one canonical tile. On
+// smooth tiles, projected error decides whether shorter segments are needed.
+fn projected_step(z: u8) -> f64 {
+    PROJECTED_SEGMENT * (1u32 << z.min(5)) as f64
+}
+
 /// Margin around a tile (tile units) and cells a side of the grid `Ctx::smooth_tile` checks.
 const SMOOTH_BUFFER: f64 = EXTENT / 4.0;
 const SMOOTH_GRID: usize = 24;
@@ -137,17 +143,34 @@ fn densify_into(
     }
 }
 
-/// Splits every triangle edge longer than `max` at its midpoint (appended to `points`) until none
-/// is, for projections that curve them. An edge is split the same way in both of its triangles, so
-/// the mesh stays free of T-junctions (and of cracks between triangles).
-fn subdivide(points: &mut Vec<[f64; 2]>, start: usize, triangles: &[usize], max: f64) -> Vec<usize> {
+/// Refine long triangle edges that exceed the initial step or bend under projection.
+/// Stop at the conservative mesh spacing even around singularities.
+/// Both triangles sharing an edge make the same decision to avoid T-junctions.
+fn subdivide(
+    points: &mut Vec<[f64; 2]>,
+    start: usize,
+    triangles: &[usize],
+    max: f64,
+    tol: f64,
+    project: impl Fn([f64; 2]) -> [f64; 2],
+) -> Vec<usize> {
     let mut mids: HashMap<(usize, usize), usize> = HashMap::default();
     let mut out = Vec::with_capacity(triangles.len());
     let mut todo: Vec<[usize; 3]> = triangles.as_chunks::<3>().0.iter().map(|t| [t[0], t[1], t[2]]).collect();
     while let Some(t) = todo.pop() {
         let long = |a: usize, b: usize, points: &[[f64; 2]]| {
             let (p, q) = (points[start + a], points[start + b]);
-            (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) > max * max
+            let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
+            if d2 > max * max {
+                return true;
+            }
+            if d2 <= PROJECTED_SEGMENT * PROJECTED_SEGMENT {
+                return false;
+            }
+            let c = mid(project(p), project(q));
+            let m = project(mid(p, q));
+            let error = (m[0] - c[0]).powi(2) + (m[1] - c[1]).powi(2);
+            !error.is_finite() || error > tol * tol
         };
         // Edge i runs from t[i] to t[(i + 1) % 3].
         let (mut split, mut n) = ([0; 3], 0);
@@ -251,10 +274,10 @@ impl BucketPaths {
     fn append(
         &mut self,
         path: impl Iterator<Item = [f64; 2]>,
-        projection: Option<&(impl Fn([f64; 2]) -> [f64; 2], f64)>,
+        projection: Option<&(impl Fn([f64; 2]) -> [f64; 2], f64, f64)>,
     ) {
-        if let Some((project, tol)) = projection {
-            densify_into(&mut self.points, path, PROJECTED_SEGMENT, *tol, project);
+        if let Some((project, tol, step)) = projection {
+            densify_into(&mut self.points, path, *step, *tol, project);
         } else {
             self.points.extend(path);
         }
@@ -433,9 +456,9 @@ impl FillBucket {
                 indices.clear();
                 earcut.earcut_slice(&points[start..], &holes, &mut indices);
                 let mut edge = false;
-                if let Some((project, _)) = &projection {
+                if let Some((project, tol, step)) = &projection {
                     // Subdivision appends vertices after the rings. Keep indices local.
-                    indices = subdivide(&mut points, start, &indices, PROJECTED_SEGMENT);
+                    indices = subdivide(&mut points, start, &indices, *step, *tol, project);
                     let local = &points[start..];
                     // Only skip checks inside the area sampled by `Ctx::smooth_tile`.
                     let near = |p: &[f64; 2]| p.iter().all(|v| (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(v));
@@ -576,12 +599,17 @@ impl<'a> Ctx<'a> {
     }
 
     /// Tile units (EXTENT) → CRS coordinates of a projected output, `None` for Mercator, and `BEND_PX`
-    /// in CRS units at the tile's zoom: in the copy of the tile nearest the projection's central
+    /// in CRS units plus the initial step in tile units. Use the copy nearest the central
     /// meridian (on the map), whatever the camera (it is for buckets, which outlive it).
-    pub fn tile_to_crs(&self, tile: &RenderTile) -> Option<(impl Fn([f64; 2]) -> [f64; 2] + use<'a>, f64)> {
+    pub fn tile_to_crs(&self, tile: &RenderTile) -> Option<(impl Fn([f64; 2]) -> [f64; 2] + use<'a>, f64, f64)> {
         let warp = self.transform.warp()?;
         let project = Self::tile_projector(warp, tile);
-        Some((project, warp.css_pixel(tile.overscaled_z as f64) * BEND_PX))
+        let step = if tile.canonical.z > 0 && self.smooth_tile(tile) {
+            projected_step(tile.canonical.z)
+        } else {
+            PROJECTED_SEGMENT
+        };
+        Some((project, warp.css_pixel(tile.overscaled_z as f64) * BEND_PX, step))
     }
 
     fn tile_projector(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> impl Fn([f64; 2]) -> [f64; 2] + use<'a> {
@@ -1961,10 +1989,45 @@ mod tests {
     }
 
     #[test]
+    fn smooth_globe_tile_relaxes_the_step_but_the_limb_keeps_dense_samples() {
+        let view = crate::View { zoom: 5., ..crate::View::tile(0, 0, 0, 512) };
+        let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
+        let transform = Transform::new([0., 0.], 5., 0., 512., 512., 1.).reprojected(Rc::new(warp));
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let tile = |x| RenderTile { canonical: TileId { z: 5, x, y: 16 }, overscaled_z: 5, wrap: 0 };
+        let (project, tol, step) = ctx.tile_to_crs(&tile(16)).unwrap();
+        assert_eq!(step, EXTENT);
+        let line = [[0., 0.], [EXTENT, 0.]];
+        let dense = densify(&line, PROJECTED_SEGMENT, tol, &project);
+        let adaptive = densify(&line, step, tol, &project);
+        println!("z5 globe segments: {} dense, {} adaptive", dense.len() - 1, adaptive.len() - 1);
+        assert!(adaptive.len() > 2 && adaptive.len() < dense.len());
+        assert_eq!(ctx.tile_to_crs(&tile(19)).unwrap().2, PROJECTED_SEGMENT);
+    }
+
+    #[test]
+    fn mesh_refines_shared_curved_edges_but_leaves_straight_edges_alone() {
+        let side = EXTENT / 2.;
+        let square = [[0., 0.], [side, 0.], [side, side], [0., side]];
+        let triangles = [0, 1, 2, 0, 2, 3];
+        let mut flat = square.to_vec();
+        let straight = subdivide(&mut flat, 0, &triangles, EXTENT, BEND_PX, |p| p);
+        assert_eq!(flat.len(), 4);
+        assert_eq!(straight.len(), 6);
+        let mut bent = square.to_vec();
+        let curved = subdivide(&mut bent, 0, &triangles, EXTENT, BEND_PX, |[x, y]| [x, y + 4. * (x / side).powi(2)]);
+        assert!(curved.len() > straight.len());
+        let center = [side / 2.; 2];
+        assert_eq!(bent.iter().filter(|p| **p == center).count(), 1);
+        assert!(curved.as_chunks::<3>().0.iter().all(|t| !t.contains(&0) || !t.contains(&2)));
+    }
+
+    #[test]
     fn subdivision_keeps_indices_relative_to_each_polygon() {
         let polygon = [[0., 0.], [4., 0.], [0., 4.]];
         let mut single = polygon.to_vec();
-        let expected = subdivide(&mut single, 0, &[0, 1, 2], 2.);
+        let expected = subdivide(&mut single, 0, &[0, 1, 2], 2., BEND_PX, |p| p);
         assert!(single.len() > polygon.len());
         // The outline pass projects only this prefix, even after triangulation is refined.
         assert_eq!(&single[..polygon.len()], &polygon);
@@ -1972,7 +2035,7 @@ mod tests {
         let prefix = [[11., 10.], [10., 10.], [11., 11.]];
         let mut shared = prefix.to_vec();
         shared.extend_from_slice(&polygon);
-        let actual = subdivide(&mut shared, prefix.len(), &[0, 1, 2], 2.);
+        let actual = subdivide(&mut shared, prefix.len(), &[0, 1, 2], 2., BEND_PX, |p| p);
         assert_eq!(actual, expected);
         assert_eq!(&shared[..prefix.len()], &prefix);
         assert_eq!(&shared[prefix.len()..], &single);
