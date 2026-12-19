@@ -38,7 +38,7 @@ const PROJECTED_SEGMENT: f64 = EXTENT / 32.0;
 const SMOOTH_BUFFER: f64 = EXTENT / 4.0;
 const SMOOTH_GRID: usize = 24;
 
-/// Most a projected segment's midpoint may stray from its projected chord's, in output pixels.
+/// Tolerance for sampled deviations from the projected chord, in pixels.
 pub const BEND_PX: f64 = 0.25;
 
 /// Most halvings of a segment for `BEND_PX` (near an azimuthal projection's antipode, a short
@@ -52,11 +52,9 @@ fn mid(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]
 }
 
-/// `line` with segments longer than `max` split evenly, then halved while the midpoint projected
-/// with `project` is more than `tol` (projected units) off the middle of the projected chord, or off
-/// the map (NaN) between ends on it. A segment with an end off the map gets a point at the map's edge
-/// (the last on the map, by bisection), so that what is drawn of it, which ends at its last point on
-/// the map, reaches the edge.
+/// Split at most `max` apart in source space, then refine where projected samples
+/// stray from linear interpolation by more than `tol` or cross the map boundary.
+/// Keep the along-chord error too, since dashes and gradients depend on progress.
 pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2]) -> [f64; 2]) -> Vec<[f64; 2]> {
     let mut out = Vec::with_capacity(line.len());
     densify_into(&mut out, line.iter().copied(), max, tol, project);
@@ -73,11 +71,44 @@ fn densify_into(
 ) {
     type P = ([f64; 2], [f64; 2]);
     fn bend(a: P, b: P, depth: u32, tol: f64, project: &impl Fn([f64; 2]) -> [f64; 2], out: &mut Vec<[f64; 2]>) {
+        let visible = |p: [f64; 2]| p[0].is_finite();
+        if visible(a.1) != visible(b.1) {
+            let (mut on, mut off) = if visible(a.1) { (a, b.0) } else { (b, a.0) };
+            for _ in 0..EDGE_STEPS {
+                let m = mid(on.0, off);
+                match project(m) {
+                    pm if visible(pm) => on = (m, pm),
+                    _ => off = m,
+                }
+            }
+            if on.0 != a.0 && on.0 != b.0 {
+                if visible(a.1) {
+                    bend(a, on, depth, tol, project, out);
+                    out.push(on.0);
+                } else {
+                    out.push(on.0);
+                    bend(on, b, depth, tol, project, out);
+                }
+            }
+            return;
+        }
+        if depth == 0 {
+            return;
+        }
         let m = mid(a.0, b.0);
-        let (pm, c) = (project(m), mid(a.1, b.1));
-        // A midpoint off the map between ends on it is split too, for the map's edge to be found.
-        let off = (pm[0] - c[0]).powi(2) + (pm[1] - c[1]).powi(2);
-        if depth == 0 || !(off > tol * tol || pm[0].is_nan() && c[0].is_finite()) {
+        let pm = project(m);
+        let c = mid(a.1, b.1);
+        let deviates = |p: [f64; 2], expected: [f64; 2]| {
+            visible(p) != visible(expected) || (p[0] - expected[0]).powi(2) + (p[1] - expected[1]).powi(2) > tol * tol
+        };
+        // S curves can cross the chord at its midpoint. Probe long chords and
+        // segments hidden at both ends for a bend or a visible interval.
+        // At the default tolerance, reserve the extra projections for chords over 16 px.
+        let long = (a.1[0] - b.1[0]).powi(2) + (a.1[1] - b.1[1]).powi(2) > (64.0 * tol).powi(2);
+        let split = deviates(pm, c)
+            || ((long || !visible(c))
+                && (deviates(project(mid(a.0, m)), mid(a.1, c)) || deviates(project(mid(m, b.0)), mid(c, b.1))));
+        if !split {
             return;
         }
         bend(a, (m, pm), depth - 1, tol, project, out);
@@ -87,28 +118,8 @@ fn densify_into(
     let mut prev: Option<P> = None;
     let mut push = |p: [f64; 2], out: &mut Vec<[f64; 2]>| {
         let q = (p, project(p));
-        match prev {
-            Some(a) if a.1[0].is_finite() != q.1[0].is_finite() => {
-                let (mut on, mut off) = if a.1[0].is_finite() { (a, q.0) } else { (q, a.0) };
-                for _ in 0..EDGE_STEPS {
-                    let m = mid(on.0, off);
-                    match project(m) {
-                        pm if pm[0].is_finite() => on = (m, pm),
-                        _ => off = m,
-                    }
-                }
-                if on.0 != a.0 && on.0 != q.0 {
-                    if a.1[0].is_finite() {
-                        bend(a, on, BEND_DEPTH, tol, &project, out);
-                        out.push(on.0);
-                    } else {
-                        out.push(on.0);
-                        bend(on, q, BEND_DEPTH, tol, &project, out);
-                    }
-                }
-            }
-            Some(a) => bend(a, q, BEND_DEPTH, tol, &project, out),
-            None => {}
+        if let Some(a) = prev {
+            bend(a, q, BEND_DEPTH, tol, &project, out);
         }
         out.push(p);
         prev = Some(q);
@@ -1965,6 +1976,55 @@ mod tests {
         assert_eq!(actual, expected);
         assert_eq!(&shared[..prefix.len()], &prefix);
         assert_eq!(&shared[prefix.len()..], &single);
+    }
+
+    #[test]
+    fn projected_s_curve_refines_even_when_the_midpoint_is_exact() {
+        let line = [[-1., 0.], [1., 0.]];
+        let curve = |[x, _]: [f64; 2]| [16. * x, 8. * x * (1. - x * x)];
+        let points = densify(&line, 2., BEND_PX, curve);
+        assert!(points.len() > 2);
+        for pair in points.windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            for i in 1..64 {
+                let t = i as f64 / 64.;
+                let y = curve([a[0] + t * (b[0] - a[0]), 0.])[1];
+                assert!((y - ((1. - t) * curve(a)[1] + t * curve(b)[1])).abs() <= BEND_PX);
+            }
+        }
+        let reverse = densify(&[line[1], line[0]], 2., BEND_PX, curve);
+        assert!(points.iter().eq(reverse.iter().rev()));
+        assert_eq!(densify(&line, 2., BEND_PX, |[x, y]| [16. * x, y]), line);
+    }
+
+    #[test]
+    fn projected_quarter_sample_finds_both_edges_of_a_visible_sliver() {
+        let line = [[0., 0.], [1., 0.]];
+        let visible = |p: [f64; 2]| if (0.2..=0.3).contains(&p[0]) { p } else { [f64::NAN; 2] };
+        let points = densify(&line, 1., BEND_PX, visible);
+        let on: Vec<_> = points.into_iter().filter(|&p| visible(p)[0].is_finite()).collect();
+        assert!(on.len() >= 3);
+        assert!((on.first().unwrap()[0] - 0.2).abs() < 1e-9);
+        assert!((on.last().unwrap()[0] - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn globe_keeps_a_parallel_grazing_the_horizon() {
+        let view = crate::View { zoom: 1., ..crate::View::tile(0, 0, 0, 512) };
+        let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
+        // Choose a parallel visible only between longitudes -0.5 and +0.5 degrees.
+        let r = warp.globe_radius_px();
+        let lat = (r / (r + 768.) / 0.5_f64.to_radians().cos()).acos().to_degrees();
+        let xy = |lon: f64| [0.5 + lon / 360., crate::tile::mercator_y(lat)];
+        let line = [xy(-1.), xy(3.)];
+        let project = |p| warp.world_to_crs(p);
+        for p in [line[0], mid(line[0], line[1]), line[1]] {
+            assert!(!project(p)[0].is_finite());
+        }
+        let points = densify(&line, 1. / 64., BEND_PX, project);
+        let xs: Vec<_> = points.into_iter().map(project).map(|p| p[0]).filter(|x| x.is_finite()).collect();
+        assert!(xs.first().is_some_and(|x| *x < -0.2));
+        assert!(xs.last().is_some_and(|x| *x > 0.2));
     }
 
     #[test]
