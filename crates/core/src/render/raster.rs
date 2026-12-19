@@ -919,6 +919,24 @@ impl Scan {
                 }
                 continue;
             }
+            // A pair of opposite edges bounds at most one run. Keep it until
+            // an edge ends or the next one starts, even if the two cross.
+            if let &[a, b] = self.active.as_slice()
+                && edges[a].5 != edges[b].5
+            {
+                let (left, right) = if edges[a].5 > 0 { (edges[a], edges[b]) } else { (edges[b], edges[a]) };
+                let end = (left.1.min(right.1) + 1).min(edges.get(next).map_or(i64::MAX, |e| e.0));
+                while y < end {
+                    let cy = y as f64 + 0.5;
+                    let x0 = edge_cut(lo, hi, left.2[0], left.4, left.3 * (cy - left.2[1]));
+                    let x1 = edge_cut(lo, hi, right.2[0], right.4, right.3 * (cy - right.2[1]));
+                    if x0 < x1 {
+                        f(y as usize, x0 as usize, x1 as usize);
+                    }
+                    y += 1;
+                }
+                continue;
+            }
             let cy = y as f64 + 0.5;
             // Few edges cross a row: insert each cut in order.
             self.cuts.clear();
@@ -1144,6 +1162,15 @@ pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_stops_paired_edges_at_a_hole_and_resumes_below_it() {
+        let points = [[0., 0.], [8., 0.], [8., 6.], [0., 6.], [3., 2.], [3., 4.], [5., 4.], [5., 2.]];
+        let outline = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4]];
+        let mut rows = Vec::new();
+        assert!(Scan::default().runs([1, 1, 7, 5], &points, &outline, false, |y, x0, x1| rows.push((y, x0, x1))));
+        assert_eq!(rows, [(1, 1, 7), (2, 1, 3), (2, 5, 7), (3, 1, 3), (3, 5, 7), (4, 1, 7)]);
+    }
 
     #[test]
     fn zero_effective_alpha_preserves_the_backdrop() {

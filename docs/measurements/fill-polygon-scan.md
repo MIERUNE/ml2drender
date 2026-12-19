@@ -102,7 +102,7 @@ On the pinned fixture set the packed version and 6f4ea91 produced identical
 differences and 714 were skipped. All 11 projected snapshots passed.
 Redrawing on the same renderer matched in all 1,163 runnable cases.
 
-## Cost
+## Cost of the packed version (1975d81)
 
 The WASM module grew from 3,558,720 to 3,575,093 bytes. On a clean rebuild
 with Rust 1.100 and SIMD enabled, `gzip -9cn` gave 1,286,392 → 1,292,425
@@ -142,6 +142,50 @@ The largest gap on the 768 × 768 Bright sweep dropped from 26 pages
 indices. At frame 360 both versions used 8 more pages than 6f4ea91.
 The outline remains explicit even for simple rings so that omitted
 collinear vertices and other triangulation changes are respected.
+
+## Scanning rows with two active edges
+
+Compared with 1975d81, the scan skips the list of sorted intersections
+when only a left and a right edge are active. It stops before the next
+edge starts or either active edge expires. Each row still uses the same
+pixel-center tests. A new test covers entering and leaving a hole while
+both outer edges stay active.
+
+On Node 26.13.0, the Bright fill-only z15 reuse case took 8.1% less
+main-thread CPU time (39 of 41 pairs faster). The z14 first-render
+difference was inconclusive for both Bright and its fill-only variant.
+Reproduce with 1975d81 built in `../pr` and the new build in `.`:
+
+```sh
+pnpm bench pr=../pr pair=. --paired --samples 41 --thread-cpu \
+  --filter '^bright (fill only )?z14$|^bright fill only z15|^bright z15, 4 tiles|^basic z15'
+```
+
+A full run with `pnpm bench base=../base pr=../pr pair=. --paired --samples 15 --thread-cpu`
+compared 6f4ea91, 1975d81 and this version. Over 340 XYZ tiles, the
+median paired time fell by 2.0% for Bright and 3.3% for Basic relative
+to 1975d81, or 7.5% and 14.5% relative to 6f4ea91. All nine paired
+series improved for both styles. Bright z14 first render was 3.3% slower
+than 6f4ea91 in this run (inconclusive). Peak linear memory matched
+1975d81 for both series, and all 31 benchmark image comparisons matched.
+
+For the 768 × 768 sweeps below, alternate renderer order after each
+frame and measure each awaited `renderView` with `process.threadCpuUsage`.
+Means over 300 frames after 60 warm-ups in one run were:
+
+| Style and zoom | 1975d81 (ms) | Paired edges (ms) | Linear memory after 360 frames, both builds |
+| --- | ---: | ---: | ---: |
+| Bright 14.5–16.5 | 4.30 | 4.14 | 287 pages |
+| Basic 14.5–16.5 | 1.44 | 1.29 | 206 pages |
+| Bright buildings 14.5–14.95 | 2.07 | 1.89 | 138 pages |
+
+The WASM module grew by 923 bytes to 3,576,016 bytes. With `gzip -9cn`
+it grew by 334 bytes to 1,292,759 bytes (+6,367 vs 6f4ea91).
+
+A separate experiment shared triangle fans for small, hole-free rings.
+It saved two to three pages on the Bright sweeps but showed no clear
+timing benefit in 41 pairs. The implementation here keeps earcut and
+the existing index storage.
 
 ## Reproduction
 
