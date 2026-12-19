@@ -2,6 +2,7 @@
 #   npm         @ml2drender/wasm (TypeScript + WASM) and @ml2drender/node (the addon's loader) tarballs
 #   napi-*      the Node-API addon of each platform
 #   wheel-*     the Python wheel of each platform (no sdist: installing never builds on the user's machine)
+#   apple       the Swift package's XCFramework (iOS, iOS simulator and macOS, arm64)
 # Called by ci.yml (pull requests, main) and publish.yml. Rust comes from rust-toolchain.toml.
 name: Build
 
@@ -113,6 +114,32 @@ jobs:
         with:
           name: npm
           path: ${{ runner.temp }}/npm/*.tgz
+
+  # The Swift package: its XCFramework, tested on macOS and built for iOS devices and simulators.
+  apple:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install # rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Fails if Package.swift names this version's zip with another checksum.
+      # The zip that publish.yml attaches to a release. Fails if Package.swift names this version's zip with
+      # another checksum.
+      - run: sh scripts/build-apple.sh --check | tail -1 >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - run: swift test --package-path crates/apple
+      # The root Package.swift (for apps, with the release's XCFramework) still reads.
+      - run: swift package dump-package > /dev/null
+      - name: Build for iOS
+        working-directory: crates/apple
+        run: |
+          for destination in 'generic/platform=iOS' 'generic/platform=iOS Simulator'; do
+            xcodebuild build -quiet -scheme Ml2drender -destination "$destination" CODE_SIGNING_ALLOWED=NO
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple
+          path: crates/apple/Ml2drenderFFI.xcframework.zip
 
   # The Node-API addon and the Python wheel, built and tested on each platform.
   native:

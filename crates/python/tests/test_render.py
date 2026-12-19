@@ -149,7 +149,7 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         view = ml2drender.View((140.0, 37.0), 4.0, 64, 32)
         west = ml2drender.View((120.0, 37.0), 4.0, 64, 32)
         first = (await renderer.render_view(view)).data
-        # Overlapping renders of one renderer take turns, and reuse what was loaded.
+        # Overlapping renders of one renderer reuse what was loaded.
         moved, again = (i.data for i in await asyncio.gather(renderer.render_view(west), renderer.render_view(view)))
         self.assertEqual(again, first)
         self.assertEqual(first[(16 * 64 + 32) * 4 :][:4], bytes([255, 0, 0, 255]))
@@ -299,6 +299,26 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(started, {"test://first", "test://second"})
         self.assertEqual(len(rgba), 32 * 32 * 4)
 
+    async def test_overlapping_renders(self):
+        # The renders of two tiles fetch at once (each tile's load waits for the other's), and a tile they both
+        # need is fetched once.
+        loaded = []
+        both = asyncio.Event()
+
+        async def gated(url):
+            loaded.append(url)
+            if {"test://1/0/0", "test://1/1/0"} <= set(loaded):
+                both.set()
+            await both.wait()
+
+        style = copy.deepcopy(STYLE)
+        style["sources"]["points"] = {"type": "vector", "tiles": ["test://{z}/{x}/{y}"]}
+        style["layers"] = [{**STYLE["layers"][1], "source-layer": "points"}]
+        renderer = ml2drender.MapRenderer(style, gated)
+        tiles = [ml2drender.Tile(1, 0, 0, 512), ml2drender.Tile(1, 1, 0, 512), ml2drender.Tile(1, 0, 0, 512, 2.0)]
+        await asyncio.wait_for(asyncio.gather(*(renderer.render_tile(t) for t in tiles)), timeout=2)
+        self.assertEqual(len(loaded), len(set(loaded)))
+
     async def test_failure_cancels_other_loads(self):
         started = asyncio.Event()
         finished = asyncio.Event()
@@ -314,11 +334,14 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 finished.set()
 
-        style = two_sources("test://fail", "test://pending")
-        with self.assertRaises(OSError) as raised:
-            await asyncio.wait_for(render_tile(style, tile(0, 0, 0, 32), failing), timeout=2)
-        self.assertIs(raised.exception, error)
-        self.assertTrue(finished.is_set())
+        # Whichever of the two loads comes first.
+        for order in [("test://fail", "test://pending"), ("test://pending", "test://fail")]:
+            started.clear()
+            finished.clear()
+            with self.assertRaises(OSError) as raised:
+                await asyncio.wait_for(render_tile(two_sources(*order), tile(0, 0, 0, 32), failing), timeout=2)
+            self.assertIs(raised.exception, error)
+            self.assertTrue(finished.is_set())
 
     async def test_cancellation_waits_for_load_cleanup(self):
         started = asyncio.Event()

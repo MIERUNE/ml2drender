@@ -1,0 +1,46 @@
+# Prepares a release of the version in the repository, by hand from main after the version bump is merged.
+# SwiftPM reads the checksum of the XCFramework from the tag's Package.swift, and the zip is byte-identical only
+# on the host triple of build.yml's apple job (aarch64-apple-darwin), so this builds it there, points
+# Package.swift at the zip with `build-apple.sh --write`, commits that on top of the checked-out commit (only the
+# tag holds it, main keeps its Package.swift) and pushes the tag v<version> with a draft release.
+# Publishing the draft (by a person: a release made with GITHUB_TOKEN starts no workflow) runs publish.yml, which
+# attaches CI's zip (build.yml's --check fails if its checksum differs from the tag's).
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: version
+        name: Check that the packages share a version
+        run: |
+          npm=$(node -p "require('./packages/ml2drender/package.json').version")
+          node=$(node -p "require('./packages/ml2drender-node/package.json').version")
+          python=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/python/Cargo.toml)
+          echo "@ml2drender/wasm $npm, @ml2drender/node $node, python $python"
+          test "$npm" = "$node" && test "$npm" = "$python"
+          echo "tag=v$npm" >> "$GITHUB_OUTPUT"
+      - run: rustup toolchain install # rust-toolchain.toml
+      - run: sh scripts/build-apple.sh --write
+      - name: Tag the commit that names the zip
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Release $TAG" Package.swift
+          git tag "$TAG"
+          git push origin "refs/tags/$TAG"
+      - run: gh release create "$TAG" --draft --generate-notes --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}

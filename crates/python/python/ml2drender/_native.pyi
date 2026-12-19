@@ -47,6 +47,9 @@ class Renderer:
         """Runtime ``["feature-state", ...]`` overrides as a JSON array of entries; None clears them."""
     def set_keep_buckets(self, keep: bool) -> None:
         """Whether layer buckets are kept after they are drawn."""
+    def set_ticket(self, ticket: int) -> None:
+        """For renders overlapping on one renderer, each with an increasing ticket set before each of its calls:
+        tiles needed or provided from now on are kept for render ``ticket``."""
     def needs(self) -> list[str]:
         """URLs still needed before :meth:`render`.
 
@@ -56,11 +59,12 @@ class Renderer:
     def provide(self, url: str, data: bytes | None) -> None:
         """The bytes of ``url``, or None for a missing resource (like HTTP 404: a missing vector tile is empty, a
         missing raster tile is replaced by its parent)."""
-    def render(self) -> bytes:
-        """Non-premultiplied RGBA8 pixels of the view, row by row. Raises ``RuntimeError`` while resources are still
+    def render(self, oldest: int) -> bytes:
+        """Non-premultiplied RGBA8 pixels of the view, row by row, keeping the tiles of renders with tickets from
+        ``oldest`` on (the oldest in progress; 0 for none). Raises ``RuntimeError`` while resources are still
         needed."""
-    def export_tile(self) -> bytes:
-        """The export source's data in the view's box (an MVT or a PNG)."""
+    def export_tile(self, oldest: int) -> bytes:
+        """The export source's data in the view's box (an MVT or a PNG), keeping tiles like :meth:`render`."""
 
 def tile_matrix(
     projjson: str, grid: str, z: int, x: int, y: int

@@ -11,7 +11,6 @@ import json
 import math
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -401,8 +400,8 @@ class MapRenderer:
 
     ``load_resource`` is an async ``load_resource(url)`` returning bytes, or None for a missing resource (HTTP 404);
     its exceptions propagate out of the render. By default resources are fetched with HTTPX, one
-    ``httpx.AsyncClient`` per render with redirects enabled; HTTP and network errors other than 404 propagate. URLs
-    are passed through as written in the style; use absolute URLs.
+    ``httpx.AsyncClient`` shared by the renders in progress, with redirects enabled; HTTP and network errors other
+    than 404 propagate. URLs are passed through as written in the style; use absolute URLs.
 
     Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept and reused by later renders; the
     first render ``cache_ttl`` seconds or more after they started being kept drops them. 0 disables reuse (and
@@ -410,7 +409,8 @@ class MapRenderer:
     cached.
 
     Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list. Renders of one
-    renderer take turns. Not thread-safe: use it from one thread. Requires asyncio. Decoding and drawing run
+    renderer overlap: while one waits for resources, others fetch theirs, and a resource several of them need is
+    fetched once. Not thread-safe: use it from one thread. Requires asyncio. Decoding and drawing run
     synchronously on the calling thread; the asynchronous API covers resource I/O and encoding.
     """
 
@@ -429,10 +429,16 @@ class MapRenderer:
         self._style = copy.deepcopy(style)
         self._load = load_resource
         self._ttl = cache_ttl
-        # The reused core and when it was made (none with a TTL of 0).
-        self._core: tuple[_native.Renderer, float] | None = None
-        # The native renderer has one view: renders of one renderer take turns.
-        self._lock = asyncio.Lock()
+        # The core new renders use, until its TTL expires (with a TTL of 0: until no render uses it, or after
+        # `_OVERLAP_RENDERS` renders).
+        self._current: _Slot | None = None
+        # Tickets of the renders in progress, increasing (a dict keeps their order): the core keeps the tiles they
+        # need.
+        self._tickets: dict[int, None] = {}
+        self._last_ticket = 0
+        # The default loader's client, shared by the renders in progress.
+        self._client: httpx.AsyncClient | None = None
+        self._running = 0
 
     async def render_view(
         self,
@@ -490,59 +496,143 @@ class MapRenderer:
         source: str | None,
         state: _CoreState | None = None,
     ) -> bytes:
-        async with self._lock, AsyncExitStack() as stack:
-            native = self._acquire()
-            try:
+        slot = self._acquire()
+        native = slot.native
+        self._last_ticket += 1
+        ticket = self._last_ticket
+        self._tickets[ticket] = None
+        self._running += 1
+        try:
+            load = self._load
+            if load is None:
+                if self._client is None:
+                    self._client = httpx.AsyncClient(follow_redirects=True)
+                load = functools.partial(_fetch, self._client)
+            # Each batch reveals the next: sources, then tiles, then glyph ranges or raster parents. Other renders
+            # move the core's view while this one awaits resources, so each round sets it again.
+            round = 0
+            while True:
                 if isinstance(view, _CoreBox):
                     native.set_projected_view(*view)
                 else:
                     native.set_view(*view)
-                if state is not None:
-                    native.set_global_state(state.global_state)
-                    native.set_feature_states(state.feature_state)
+                native.set_global_state(None if state is None else state.global_state)
+                native.set_feature_states(None if state is None else state.feature_state)
                 native.set_export_source(source)
-                load = self._load
-                if load is None:
-                    client = await stack.enter_async_context(httpx.AsyncClient(follow_redirects=True))
-                    load = functools.partial(_fetch, client)
+                native.set_ticket(ticket)
+                urls = native.needs()
+                if not urls:
+                    break
+                if round >= 32:
+                    raise RuntimeError("resource requests did not settle")
+                loads = [self._share_load(slot, url, ticket, load) for url in urls]
+                try:
+                    # Unlike gather, wait leaves the loads running when this render is cancelled.
+                    done, _ = await asyncio.wait([s.task for s in loads], return_when=asyncio.FIRST_EXCEPTION)
+                    for task in done:
+                        task.result()
+                except BaseException:
+                    # Cancel the loads no other render waits for, and wait for them.
+                    abandoned = []
+                    for shared in loads:
+                        shared.waiters -= 1
+                        if shared.waiters == 0:
+                            if slot.pending.get(shared.url) is shared:
+                                del slot.pending[shared.url]
+                            shared.task.cancel()
+                            abandoned.append(shared.task)
+                    await asyncio.gather(*abandoned, return_exceptions=True)
+                    raise
+                round += 1
+            # Keep the tiles of every render in progress (the first ticket is the oldest).
+            oldest = next(iter(self._tickets))
+            return native.export_tile(oldest) if source is not None else native.render(oldest)
+        except BaseException:
+            # A core whose call failed may be inconsistent: later renders get a new one.
+            if self._current is slot:
+                self._current = None
+            raise
+        finally:
+            del self._tickets[ticket]
+            self._release(slot)
+            self._running -= 1
+            if self._running == 0 and self._client is not None:
+                client, self._client = self._client, None
+                await client.aclose()
 
-                async def provide(url: str) -> None:
-                    native.provide(url, await load(url))
+    @staticmethod
+    def _share_load(slot: "_Slot", url: str, ticket: int, load: Loader) -> "_Load":
+        """The load of ``url`` into ``slot``'s core, shared by the renders that need it. It is provided once, for
+        the newest of them, so that the core keeps it until they have all drawn."""
+        shared = slot.pending.get(url)
+        if shared is not None:
+            shared.ticket = max(shared.ticket, ticket)
+            shared.waiters += 1
+            return shared
+        shared = _Load(url, ticket)
 
-                # Each batch reveals the next: sources, then tiles, then glyph ranges or raster parents.
-                round = 0
-                while urls := native.needs():
-                    if round >= 32:
-                        raise RuntimeError("resource requests did not settle")
-                    tasks = [asyncio.create_task(provide(url)) for url in urls]
-                    try:
-                        await asyncio.gather(*tasks)
-                    finally:
-                        # gather alone leaves siblings running when one load fails.
-                        for task in tasks:
-                            task.cancel()
-                        await asyncio.gather(*tasks, return_exceptions=True)
-                    round += 1
-                return native.export_tile() if source is not None else native.render()
-            except BaseException:
-                # A core whose call failed may be inconsistent: the next render gets a new one.
-                if self._core is not None and self._core[0] is native:
-                    self._core = None
-                raise
+        async def complete() -> None:
+            try:
+                data = await load(url)
+                slot.native.set_ticket(shared.ticket)
+                slot.native.provide(url, data)
+            finally:
+                if slot.pending.get(url) is shared:
+                    del slot.pending[url]
 
-    def _acquire(self) -> _native.Renderer:
-        """The current core, replaced once older than the cache TTL. With a TTL of 0, each render gets its own."""
+        shared.task = asyncio.create_task(complete())
+        slot.pending[url] = shared
+        return shared
+
+    def _acquire(self) -> "_Slot":
+        """The current core, replaced once older than the cache TTL. With a TTL of 0, renders that overlap share one
+        (up to ``_OVERLAP_RENDERS``), dropped when the last of them ends."""
         now = time.monotonic()
-        if self._core is not None and now - self._core[1] < self._ttl:
-            return self._core[0]
-        native = _native.Renderer(self._style_json)
-        if self._ttl == 0:
-            # A core that is not reused drops buckets as soon as they are drawn.
-            native.set_keep_buckets(False)
-            self._core = None
-        else:
-            self._core = (native, now)
-        return native
+        slot = self._current
+        if slot is not None and (
+            slot.uses >= _OVERLAP_RENDERS if self._ttl == 0 else now - slot.created_at >= self._ttl
+        ):
+            slot = self._current = None
+        if slot is None:
+            native = _native.Renderer(self._style_json)
+            if self._ttl == 0:
+                # A core that is not reused drops buckets as soon as they are drawn.
+                native.set_keep_buckets(False)
+            slot = self._current = _Slot(native, now)
+        slot.active += 1
+        slot.uses += 1
+        return slot
+
+    def _release(self, slot: "_Slot") -> None:
+        slot.active -= 1
+        if self._ttl == 0 and slot.active == 0 and self._current is slot:
+            self._current = None
+
+
+# Zero-TTL renders sharing one core: it keeps what every one of them needs, so too many would raise peak memory.
+_OVERLAP_RENDERS = 16
+
+
+class _Load:
+    """A load shared by renders; ``ticket`` is the newest of them."""
+
+    def __init__(self, url: str, ticket: int) -> None:
+        self.url = url
+        self.ticket = ticket
+        self.waiters = 1
+        self.task: asyncio.Task[None]
+
+
+class _Slot:
+    """A core and the loads in flight for it."""
+
+    def __init__(self, native: _native.Renderer, created_at: float) -> None:
+        self.native = native
+        self.created_at = created_at
+        # Renders using it, and renders that have used it.
+        self.active = 0
+        self.uses = 0
+        self.pending: dict[str, _Load] = {}
 
 
 class ProjectedRenderer:
