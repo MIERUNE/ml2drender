@@ -17,7 +17,7 @@ MapLibre style (style-spec JSON) を**タイルベースの2D表現に限って*
 - レイヤ: background / fill / line / circle / raster / symbol / hillshade / color-relief / heatmap
 - sprite(fill-pattern, line-pattern, icon)、glyph(SDF PBF)
 
-非対象(手を出さない): fill-extrusion / 3D / pitch / terrain / sky / light、実行時のスタイル・カメラ変更(setPaintProperty / setStyle / setFeatureState 等。render テストの `operations` は wait 系以外を含めば skip)、ネットワーク取得・キャッシュ・PMTiles 読み出し(ホストの責務)。
+非対象(手を出さない): fill-extrusion / 3D / pitch / terrain / sky / light、実行時のスタイル・カメラ変更(setPaintProperty / setStyle 等。render テストの `operations` は wait 系と描画時状態(`setFeatureState` / `removeFeatureState` / `setGlobalStateProperty`)以外を含めば skip)、ネットワーク取得・キャッシュ・PMTiles 読み出し(ホストの責務)。
 
 ## 設計制約(厳守)
 
@@ -100,5 +100,5 @@ pnpm lint                          # cargo fmt --check・clippy -D warnings(ネ�
 
 - 複合文字スクリプトや取得できなかったグリフ範囲のブラウザフォント描画(TinySDF)。フォントを持たないため再現不可。
 - 配置の履歴依存(`prevAnchor`)、CrossTileSymbolIndex、retained tiles。単発の静止画描画では再現しない。
-- ロケール別照合(照合はルート照合のみ)、`number-format` は en-US のみ、`is-supported-script` は常に true、feature-state は常に空。
+- ロケール別照合(照合はルート照合のみ)、`number-format` は en-US のみ、`is-supported-script` は常に true。
 - composite 式は表示ズームで直接評価(上流はタイルズーム前後の値をシェーダで補間。symbol のサイズのみ上流どおり)。
