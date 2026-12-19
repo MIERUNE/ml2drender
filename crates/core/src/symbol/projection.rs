@@ -18,8 +18,10 @@ pub struct LineProjector<'a> {
     bucket: &'a SymbolBucket,
     origin: P,
     scale: f64,
+    to_tile: f64,
     transform: crate::tile::Transform,
     translation: P,
+    pitch_with_map_globe: bool,
 }
 
 /// `projectionCache`, per symbol.
@@ -62,18 +64,38 @@ fn line_intersection(a1: P, a2: P, b1: P, b2: P) -> Option<P> {
 impl<'a> LineProjector<'a> {
     /// `translation` in tile units.
     pub fn new(ctx: &Ctx, bucket: &'a SymbolBucket, translation: P) -> Self {
+        Self::new_with_pitch(ctx, bucket, translation, false)
+    }
+
+    pub fn new_with_pitch(ctx: &Ctx, bucket: &'a SymbolBucket, translation: P, pitch_with_map: bool) -> Self {
+        let tile_px = ctx.tile_px(&bucket.tile);
         LineProjector {
             bucket,
             origin: ctx.tile_origin(&bucket.tile),
-            scale: ctx.tile_px(&bucket.tile) / EXTENT,
+            scale: tile_px / EXTENT,
+            to_tile: EXTENT / tile_px,
             transform: ctx.transform.clone(),
             translation,
+            pitch_with_map_globe: pitch_with_map && ctx.transform.warp().is_some_and(|w| w.is_globe()),
         }
     }
 
-    /// Tile units → label plane (CSS px).
+    /// Tile units → label plane (CSS px, or flat tile-scaled CSS px when `pitch_with_map_globe`).
     pub fn project(&self, p: P) -> P {
         let (x, y) = (p[0] + self.translation[0], p[1] + self.translation[1]);
+        if self.pitch_with_map_globe {
+            return [x / self.to_tile, y / self.to_tile];
+        }
+        let s = self.transform.world_to_screen([self.origin[0] + x * self.scale, self.origin[1] + y * self.scale]);
+        [s[0] / self.transform.pixel_ratio, s[1] / self.transform.pixel_ratio]
+    }
+
+    /// Label plane point → screen CSS px (identity unless `pitch_with_map_globe`).
+    pub fn screen_of(&self, lp: P) -> P {
+        if !self.pitch_with_map_globe {
+            return lp;
+        }
+        let (x, y) = (lp[0] * self.to_tile, lp[1] * self.to_tile);
         let s = self.transform.world_to_screen([self.origin[0] + x * self.scale, self.origin[1] + y * self.scale]);
         [s[0] / self.transform.pixel_ratio, s[1] / self.transform.pixel_ratio]
     }
@@ -275,7 +297,7 @@ impl<'a> LineProjector<'a> {
                 .ok_or(Change::NoRoom)?;
             if keep_upright
                 && !flip
-                && let Some(c) = orientation_change(first.point, last.point)
+                && let Some(c) = orientation_change(self.screen_of(first.point), self.screen_of(last.point))
             {
                 return Err(c);
             }
@@ -290,9 +312,9 @@ impl<'a> LineProjector<'a> {
             Ok(out)
         } else {
             if keep_upright && !flip {
-                let a = self.project(sym_anchor(sym));
+                let a = self.screen_of(self.project(sym_anchor(sym)));
                 let i = sym.line_start + sym.segment.unwrap_or(0) + 1;
-                let b = self.project(self.bucket.line_vertices[i].0);
+                let b = self.screen_of(self.project(self.bucket.line_vertices[i].0));
                 if let Some(c) = orientation_change(a, b) {
                     return Err(c);
                 }
