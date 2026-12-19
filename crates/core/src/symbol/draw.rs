@@ -79,7 +79,7 @@ pub fn draw_symbol_layer(
     placements: &[Vec<InstancePlacement>],
 ) {
     let Some(first) = buckets.first() else { return };
-    let res = Resolved::new(layer, ctx, &first.tile);
+    let res = Resolved::for_view(layer, ctx, &first.tile);
     let constant_or = |name: &str, default: f64| {
         let p = layer.paint(name);
         if p.is_feature_constant() { num(&ctx.paint(layer, name, None, &first.tile)) } else { default }
@@ -117,6 +117,7 @@ fn draw_pass(
         ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
     let lay_now = |n: &str| layer.layout(n).evaluate(&crate::expression::EvalContext::at_zoom(t.zoom));
+    let has_icon_text_fit = lay_now("icon-text-fit").as_str().is_some_and(|s| s != "none");
     let keep_upright = lay_now(&format!("{prefix}-keep-upright")).is_truthy();
     let has_sort_key = !layer.layout("symbol-sort-key").is_constant();
     let is_offset = layer.layout_properties().is_set("icon-offset");
@@ -133,7 +134,11 @@ fn draw_pass(
         }
         let tile = bucket.tile;
         let to_tile = EXTENT / ctx.tile_px(&tile);
-        let tr = ctx.translate(layer, prefix, &tile);
+        // GL JS copies the shifted text anchor to the fitted icon. Its quad still
+        // uses the icon's own rotation alignment.
+        let update_text_fit_icon = !is_text && has_variable && has_icon_text_fit && !bucket.text.is_empty();
+        let anchor_prefix = if update_text_fit_icon { "text" } else { prefix };
+        let tr = ctx.translate(layer, anchor_prefix, &tile);
         let translation = [tr[0] * to_tile, tr[1] * to_tile];
         let to_world = ctx.tile_to_world(&tile);
         let globe_dist_ratio = |tile_pt: P| -> f64 {
@@ -147,12 +152,7 @@ fn draw_pass(
         };
         let projector = LineProjector::new_with_pitch(ctx, bucket, translation, pitch_with_map && along_line);
         let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
-        let update_text_fit_icon = !is_text
-            && has_variable
-            && lay_now("icon-text-fit").as_str().is_some_and(|s| s != "none")
-            && !bucket.text.is_empty();
         let text_size = &bucket.text_size;
-        let has_icon_text_fit = lay_now("icon-text-fit").as_str().is_some_and(|s| s != "none");
         // Symbol index → (instance, whether this symbol is the one drawn for it).
         let mut owner: Vec<Option<(usize, bool)>> = vec![None; symbols.len()];
         for (ii, inst) in bucket.instances.iter().enumerate() {
@@ -263,17 +263,15 @@ fn draw_pass(
                 }
             } else {
                 let base = projector.project(sym.anchor);
-                let angle = if rotate_with_map {
-                    if globe_warp.is_some() && !pitch_with_map {
-                        let east = projector.project([sym.anchor[0] + 1.0, sym.anchor[1]]);
-                        (east[1] - base[1]).atan2(east[0] - base[0])
-                    } else {
-                        map_angle
-                    }
+                let map_aligned_angle = if globe_warp.is_some() && !pitch_with_map {
+                    let east = projector.project([sym.anchor[0] + 1.0, sym.anchor[1]]);
+                    (east[1] - base[1]).atan2(east[0] - base[0])
                 } else {
-                    0.0
+                    map_angle
                 };
-                symbol_rotation = angle;
+                if rotate_with_map {
+                    symbol_rotation = map_aligned_angle;
+                }
                 let shift_source = if is_text {
                     has_variable.then_some(placement.variable.as_ref())
                 } else if update_text_fit_icon {
@@ -314,12 +312,13 @@ fn draw_pass(
                             let corr = warp.globe_pitched_correction([wp[0] / t.world_size, wp[1] / t.world_size]);
                             let px_to_tile = EXTENT / (512.0 * 2f64.powf(t.zoom - tile.overscaled_z as f64));
                             let mut tshift = [shift[0] * px_to_tile * corr, shift[1] * px_to_tile * corr];
-                            if !rotate_with_map {
+                            if res.text_rotation_alignment != "map" {
                                 tshift = rotate(tshift, -t.bearing_rad);
                             }
                             pitched_tile_anchor = Some([t_anchor[0] + tshift[0], t_anchor[1] + tshift[1]]);
                         }
-                        let shift = if rotate_with_map { rotate(shift, angle) } else { shift };
+                        let shift =
+                            if res.text_rotation_alignment == "map" { rotate(shift, map_aligned_angle) } else { shift };
                         let base = projector.project(a_tile);
                         (
                             [base[0] + shift[0], base[1] + shift[1]],
