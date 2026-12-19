@@ -246,10 +246,12 @@ const GRID: usize = 8;
 /// Bound of the Mercator picture's area, in output areas.
 const MAX_PICTURE_AREA: f64 = 16.0;
 
+use std::rc::Rc;
+
 /// A projected view's mapping to and from the Web Mercator render.
 #[derive(Debug)]
 pub struct Warp {
-    proj: Projection,
+    proj: Rc<Projection>,
     /// A hash of the CRS (its PROJJSON), for caches of what depends on the projection alone.
     pub crs_key: u64,
     bbox: [f64; 4],
@@ -258,13 +260,17 @@ pub struct Warp {
     turn: Option<(f64, f64)>,
     /// Rendered size in device pixels, margins included.
     pub size: [usize; 2],
+    /// Full padded size in device pixels (`bbox`, `turn` and `nodes` use this grid).
+    full_size: [usize; 2],
+    /// Device pixel offset of `(0, 0)` within `full_size` when drawing an output-sized view.
+    offset: usize,
     /// Rendered size in CSS pixels.
     pub css_size: [f64; 2],
     /// Device pixels cropped from each side of the rendered image.
     pub margin: usize,
     /// Mercator coordinates (world = 1, unwrapped around the reference point) of the mesh nodes,
     /// row-major; NaN outside the projection's domain. Empty when the whole view is outside.
-    nodes: Vec<[f64; 2]>,
+    nodes: Rc<[[f64; 2]]>,
     cols: usize,
     /// Longitudes are unwrapped to within 180° of this one.
     reference_lng: f64,
@@ -272,7 +278,7 @@ pub struct Warp {
     central_x: Option<f64>,
     /// True when every output pixel has a finite Mercator x.
     pub all_valid: bool,
-    rows: crate::projection::LatitudeCache,
+    rows: Rc<crate::projection::LatitudeCache>,
     /// `inner_world_box`, computed once.
     inner: std::cell::OnceCell<Option<[f64; 4]>>,
     /// Device pixels per CSS pixel of the output.
@@ -451,19 +457,21 @@ impl Warp {
         let (cx, cy) = (size[0] as f64 / 2.0, size[1] as f64 / 2.0);
         let css_size = [size[0] as f64 / pixel_ratio, size[1] as f64 / pixel_ratio];
         let mut warp = Warp {
-            proj,
+            proj: Rc::new(proj),
             crs_key,
             bbox: b,
             turn: (bearing % 360.0 != 0.0).then_some((sin, cos)),
             size,
+            full_size: size,
+            offset: 0,
             css_size,
             margin,
-            nodes: Vec::new(),
+            nodes: Rc::from([]),
             cols,
             reference_lng: 0.0,
             central_x: None,
             all_valid: false,
-            rows: Default::default(),
+            rows: Rc::new(Default::default()),
             inner: Default::default(),
             pixel_ratio,
             picture_ratio: pixel_ratio,
@@ -500,7 +508,7 @@ impl Warp {
             .max(tile::MIN_ZOOM);
         // The box of the pixels, which are what is read of the picture, along the axes of the Mercator
         // view, which has the view's bearing.
-        warp.nodes = nodes;
+        warp.nodes = Rc::from(nodes);
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         let mut all_valid = true;
         for n in warp.pixel_world() {
@@ -536,10 +544,42 @@ impl Warp {
         (warp, Some(mercator))
     }
 
+    /// An output-sized view of this warp with the margin stripped, sharing the projection and
+    /// mesh nodes so every pixel inside the output gets the exact same coordinates.
+    pub fn without_margin(&self) -> Warp {
+        let m = self.margin;
+        let size = [self.size[0] - 2 * m, self.size[1] - 2 * m];
+        Warp {
+            proj: Rc::clone(&self.proj),
+            crs_key: self.crs_key,
+            bbox: self.bbox,
+            turn: self.turn,
+            size,
+            full_size: self.full_size,
+            offset: self.offset + m,
+            css_size: [size[0] as f64 / self.pixel_ratio, size[1] as f64 / self.pixel_ratio],
+            margin: 0,
+            nodes: Rc::clone(&self.nodes),
+            cols: self.cols,
+            reference_lng: self.reference_lng,
+            central_x: self.central_x,
+            all_valid: self.all_valid,
+            rows: Rc::clone(&self.rows),
+            inner: Default::default(),
+            pixel_ratio: self.pixel_ratio,
+            picture_ratio: self.picture_ratio,
+            globe: self.globe,
+            globeness: self.globeness,
+            planet_scale: self.planet_scale,
+            north_pole: self.north_pole.map(|[x, y]| [x - m as f64, y - m as f64]),
+            south_pole: self.south_pole.map(|[x, y]| [x - m as f64, y - m as f64]),
+        }
+    }
+
     /// A pixel position in the output at bearing 0 → in the output.
     fn turned(&self, p: [f64; 2]) -> [f64; 2] {
         let Some((s, c)) = self.turn else { return p };
-        let (hx, hy) = (self.size[0] as f64 / 2.0, self.size[1] as f64 / 2.0);
+        let (hx, hy) = (self.full_size[0] as f64 / 2.0, self.full_size[1] as f64 / 2.0);
         let (dx, dy) = (p[0] - hx, p[1] - hy);
         [dx * c - dy * s + hx, dx * s + dy * c + hy]
     }
@@ -547,7 +587,7 @@ impl Warp {
     /// The inverse of `turned`.
     fn unturned(&self, p: [f64; 2]) -> [f64; 2] {
         let Some((s, c)) = self.turn else { return p };
-        let (hx, hy) = (self.size[0] as f64 / 2.0, self.size[1] as f64 / 2.0);
+        let (hx, hy) = (self.full_size[0] as f64 / 2.0, self.full_size[1] as f64 / 2.0);
         let (dx, dy) = (p[0] - hx, p[1] - hy);
         [dx * c + dy * s + hx, dy * c - dx * s + hy]
     }
@@ -561,8 +601,10 @@ impl Warp {
     fn projected_lnglat(&self, x: f64, y: f64) -> Option<[f64; 2]> {
         let [x, y] = self.unturned([x, y]);
         let b = self.bbox;
-        self.proj
-            .inverse([b[0] + x / self.size[0] as f64 * (b[2] - b[0]), b[3] - y / self.size[1] as f64 * (b[3] - b[1])])
+        self.proj.inverse([
+            b[0] + x / self.full_size[0] as f64 * (b[2] - b[0]),
+            b[3] - y / self.full_size[1] as f64 * (b[3] - b[1]),
+        ])
     }
 
     /// Mercator coordinates (world = 1) at an output pixel position; NaN where there are none.
@@ -627,10 +669,11 @@ impl Warp {
     /// neighboring tiles, and turns with the map.
     pub fn pixel_grid(&self) -> PixelGrid {
         let b = self.bbox;
-        let (ux, uy) = ((b[2] - b[0]) / self.size[0] as f64, (b[3] - b[1]) / self.size[1] as f64);
+        let (ux, uy) = ((b[2] - b[0]) / self.full_size[0] as f64, (b[3] - b[1]) / self.full_size[1] as f64);
         // Of the output at bearing 0, whose pixel `q` is the output's `turned(q)`.
         let origin = [b[0] / ux, -b[3] / uy];
-        let [x, y] = self.unturned([0.0; 2]);
+        let o = self.offset as f64;
+        let [x, y] = self.unturned([o, o]);
         ([origin[0] + x, origin[1] + y], self.turn)
     }
 
@@ -653,10 +696,12 @@ impl Warp {
     /// CRS coordinates → output device pixel.
     fn crs_to_screen(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let b = self.bbox;
-        self.turned([
-            (x - b[0]) / (b[2] - b[0]) * self.size[0] as f64,
-            (b[3] - y) / (b[3] - b[1]) * self.size[1] as f64,
-        ])
+        let [sx, sy] = self.turned([
+            (x - b[0]) / (b[2] - b[0]) * self.full_size[0] as f64,
+            (b[3] - y) / (b[3] - b[1]) * self.full_size[1] as f64,
+        ]);
+        let o = self.offset as f64;
+        [sx - o, sy - o]
     }
 
     /// Mercator coordinates (world = 1) of each output pixel center, row-major; NaN outside the
@@ -664,23 +709,31 @@ impl Warp {
     /// a globe's limb), and NaN in cells with no corner in it.
     pub fn pixel_world(&self) -> impl Iterator<Item = [f64; 2]> + '_ {
         let [w, h] = self.size;
-        (0..h).flat_map(move |y| self.world_row(y, 0, w))
+        let o = self.offset;
+        (0..h).flat_map(move |y| self.world_row(y + o, o, o + w))
     }
 
     /// Emit tile owners in row order, storing one strip of mesh cells.
     /// The lookup must depend only on tile coordinates at `zoom` or coarser.
     pub fn owners(&self, zoom: u8, mut lookup: impl FnMut([f64; 2]) -> u32) -> impl Iterator<Item = u32> {
         let [w, h] = self.size;
+        let o = self.offset;
         let n = (1u64 << zoom) as f64;
         let mut block = vec![0u32; w * GRID];
+        let mut band_start = 0usize;
+        let mut band_end = 0usize;
         (0..w * h).map(move |idx| {
-            let pos = idx % block.len();
-            if pos == 0 {
-                let y = idx / w;
-                for i in 0..w.div_ceil(GRID) {
-                    let k = (y / GRID) * self.cols + i;
-                    let x = i * GRID;
-                    let right = (x + GRID).min(w);
+            let y = idx / w;
+            if y >= band_end {
+                band_start = y;
+                let fy = y + o;
+                let rows = (GRID - fy % GRID).min(h - y);
+                band_end = y + rows;
+                let row_cell = fy / GRID;
+                for i in o / GRID..(o + w).div_ceil(GRID) {
+                    let k = row_cell * self.cols + i;
+                    let x = (i * GRID).saturating_sub(o);
+                    let right = ((i + 1) * GRID - o).min(w);
                     let common = if self.is_empty() {
                         None
                     } else {
@@ -709,19 +762,19 @@ impl Warp {
                         });
                         safe.then(|| lookup(a))
                     };
-                    for j in 0..GRID.min(h - y) {
+                    for j in 0..rows {
                         let part = &mut block[j * w + x..j * w + right];
                         if let Some(id) = common {
                             part.fill(id);
                         } else {
-                            for (slot, m) in part.iter_mut().zip(self.world_row(y + j, x, right)) {
+                            for (slot, m) in part.iter_mut().zip(self.world_row(fy + j, x + o, right + o)) {
                                 *slot = lookup(m);
                             }
                         }
                     }
                 }
             }
-            block[pos]
+            block[(y - band_start) * w + idx % w]
         })
     }
 
@@ -826,8 +879,8 @@ impl Warp {
         }
         // `render::BEND_PX` in CRS units of the output's device pixels.
         let b = self.bbox;
-        let tol =
-            ((b[2] - b[0]) / self.size[0] as f64).min((b[3] - b[1]) / self.size[1] as f64) * crate::render::BEND_PX;
+        let tol = ((b[2] - b[0]) / self.full_size[0] as f64).min((b[3] - b[1]) / self.full_size[1] as f64)
+            * crate::render::BEND_PX;
         // Output pixels, as `world_to_screen`.
         let mut projected: Vec<Vec<[f64; 2]>> = Vec::new();
         match ty {
@@ -937,8 +990,12 @@ impl Warp {
     /// e.g. a polar view's center).
     fn edge_at(&self, center: [f64; 2], angle: f64) -> [f64; 2] {
         let d = [angle.cos(), angle.sin()];
+        let o = self.offset as f64;
         let at = |r: f64| [center[0] + d[0] * r, center[1] + d[1] * r];
-        let on = |r: f64| self.projected_lnglat(at(r)[0], at(r)[1]).is_some();
+        let on = |r: f64| {
+            let p = at(r);
+            self.projected_lnglat(p[0] + o, p[1] + o).is_some()
+        };
         let (mut lo, mut hi) = (0.0, 1.0);
         while on(hi) && hi < 1e15 {
             (lo, hi) = (hi, hi * 2.0);
@@ -1040,8 +1097,8 @@ impl Warp {
     /// `pixel_world` inside the margin (the pixels kept when it is cropped), with their indices.
     fn inner_pixels(&self) -> impl Iterator<Item = (usize, [f64; 2])> + '_ {
         // The output is at least a pixel wider and higher than its margins (`new`).
-        let ([w, h], m) = (self.size, self.margin);
-        (m..h - m).flat_map(move |y| (y * w + m..).zip(self.world_row(y, m, w - m)))
+        let ([w, h], m, o) = (self.size, self.margin, self.offset);
+        (m..h - m).flat_map(move |y| (y * w + m..).zip(self.world_row(y + o, o + m, o + w - m)))
     }
 
     /// Draws the Mercator picture `src` (rendered with `t`) over `dst` inside the margin, which is
@@ -1624,5 +1681,78 @@ mod tests {
         let (far, near_pole) = (warp(500e3, -2.2e6, 500e3), warp(0.0, -500e3, 500e3));
         assert_eq!(far, (near_pole.0, 2.0));
         assert!(near_pole.1 < 2.0);
+    }
+
+    #[test]
+    fn without_margin_matches_cropped_padded_warp() {
+        let views = [
+            ProjectedView {
+                projjson: test_crs::projected(
+                    "Polar Stereographic (variant B)",
+                    test_crs::WGS84,
+                    &[("Latitude of standard parallel", 70.0), ("Longitude of origin", -45.0)],
+                ),
+                bbox: [0.0, -3e6, 2e6, -2e6],
+                bearing: 17.0,
+                width: 63,
+                height: 41,
+                pixel_ratio: 1.5,
+                margin: 13,
+                tiled: false,
+            },
+            ProjectedView {
+                projjson: test_crs::projected(
+                    "Orthographic",
+                    test_crs::WGS84,
+                    &[("Latitude of natural origin", 35.0), ("Longitude of natural origin", 139.0)],
+                ),
+                bbox: [-8e6, -8e6, 8e6, 8e6],
+                bearing: 23.0,
+                width: 48,
+                height: 48,
+                pixel_ratio: 1.0,
+                margin: 11,
+                tiled: false,
+            },
+        ];
+        for view in views {
+            let (padded, _) = Warp::new(&view).unwrap();
+            let compact = padded.without_margin();
+            let m = padded.margin;
+            assert_eq!(compact.size, [padded.size[0] - 2 * m, padded.size[1] - 2 * m]);
+            assert_eq!(compact.margin, 0);
+            let expected_world: Vec<[f64; 2]> = padded.inner_pixels().map(|(_, p)| p).collect();
+            let actual_world: Vec<[f64; 2]> = compact.pixel_world().collect();
+            assert_eq!(expected_world.len(), actual_world.len());
+            for (e, a) in expected_world.iter().zip(&actual_world) {
+                assert_eq!(e[0].to_bits(), a[0].to_bits());
+                assert_eq!(e[1].to_bits(), a[1].to_bits());
+            }
+            let owner = |p: [f64; 2]| {
+                if !p[0].is_finite() {
+                    u32::MAX
+                } else {
+                    (((p[0] * 16.0).floor() as i32 & 0xff) as u32) << 8 | (((p[1] * 16.0).floor() as i32 & 0xff) as u32)
+                }
+            };
+            let padded_owners: Vec<u32> = padded.owners(4, owner).collect();
+            let expected_owners: Vec<u32> = (m..padded.size[1] - m)
+                .flat_map(|y| {
+                    padded_owners[y * padded.size[0] + m..y * padded.size[0] + padded.size[0] - m].iter().copied()
+                })
+                .collect();
+            let actual_owners: Vec<u32> = compact.owners(4, owner).collect();
+            assert_eq!(actual_owners, expected_owners);
+            for p in [[0.5, 0.5], [0.42, 0.35], [0.88, 0.39]] {
+                let s0 = padded.world_to_screen(p);
+                let s1 = compact.world_to_screen(p);
+                if s0[0].is_finite() {
+                    assert_eq!((s0[0] - m as f64).to_bits(), s1[0].to_bits());
+                    assert_eq!((s0[1] - m as f64).to_bits(), s1[1].to_bits());
+                } else {
+                    assert!(!s1[0].is_finite());
+                }
+            }
+        }
     }
 }

@@ -804,9 +804,13 @@ fn covers_view(t: &Transform, w: usize, h: usize) -> bool {
     })
 }
 
-/// Clear a Mercator target directly to a solid bottom background.
+/// Clear a target directly to a solid bottom background.
 pub fn background_clear(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<[u8; 4]> {
-    if layer.paint_properties().is_set("background-pattern") || !covers_view(ctx.transform, w, h) {
+    let covered = match ctx.transform.warp() {
+        Some(world) => world.all_valid,
+        None => covers_view(ctx.transform, w, h),
+    };
+    if layer.paint_properties().is_set("background-pattern") || !covered {
         return None;
     }
     let tile = dummy_tile();
@@ -840,9 +844,19 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
         }
         // In a projected output: wherever the projection has Mercator coordinates.
         if let Some(world) = t.warp().filter(|p| p.size == [target.w, target.h]) {
-            let mut pixels = world.pixel_world();
-            for i in 0..target.w * target.h {
-                if world.all_valid || pixels.next().unwrap()[0].is_finite() {
+            if world.all_valid {
+                match raster::opaque_pixel(c) {
+                    Some(px) => target.cover_run(0..target.w * target.h, px),
+                    None => (0..target.w * target.h).for_each(|i| {
+                        if target.visible(i) {
+                            target.blend(i, c);
+                        }
+                    }),
+                }
+                return true;
+            }
+            for (i, m) in world.pixel_world().enumerate() {
+                if m[0].is_finite() {
                     if c[3] == 1.0 {
                         target.cover(i, c);
                     } else if target.visible(i) {

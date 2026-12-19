@@ -1407,9 +1407,10 @@ impl Renderer {
         let empty = mvt::Layer { name: String::new(), extent: 4096, features: vec![] };
         let ResolvedTiles { layers: layers_by_tile, tiles: render_tiles } = resolved;
         let masks = ctx.masks(render_tiles, w, h);
-        // A compact Mercator target still resolves tiles in the source margin.
-        let skip_outside = matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
-            && (inside != [0, 0, w, h] || (self.projected.is_none() && self.view.margin != 0));
+        // A compact target still resolves tiles in the source margin.
+        let has_margin = self.active_warp().map_or(self.view.margin != 0, |w| w.margin != 0);
+        let skip_outside =
+            matches!(layer.layer_type(), LayerType::Fill | LayerType::Line) && (inside != [0, 0, w, h] || has_margin);
         let tiles_inside = skip_outside.then(|| ctx.tiles_inside(render_tiles, w, h, inside));
         let tiles: Vec<render::TileFeatures> = layers_by_tile
             .iter()
@@ -1653,11 +1654,16 @@ impl Renderer {
         // In a projected view the Mercator picture (rasters and DEMs) is warped into `out` before
         // each layer drawn directly (and at the end); those layers are drawn with `out_ctx`.
         let warp = self.active_warp().cloned();
+        let has_heatmap =
+            self.style.layers.iter().zip(&visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap);
         // Resolve sources and place labels on the padded view. Only the drawing
         // camera loses the margin. Heatmaps still need their surrounding samples.
-        let compact = warp.is_none()
-            && self.view.margin != 0
-            && !self.style.layers.iter().zip(&visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap);
+        let compact = warp.is_none() && self.view.margin != 0 && !has_heatmap;
+        let compact_projected = warp.as_ref().is_some_and(|w| w.margin != 0) && !has_heatmap;
+        let draw_warp = match &warp {
+            Some(w) if compact_projected => Some(Rc::new(w.without_margin())),
+            other => other.clone(),
+        };
         let inner_view = compact.then(|| {
             let mut view = t.clone();
             view.set_margin(0);
@@ -1681,14 +1687,18 @@ impl Renderer {
         // The Mercator picture, unless a projected view has no layer drawn in it.
         let mercator_drawn = warp.is_none() || self.style.layers.iter().zip(&visible).any(|(l, v)| *v && !direct(l));
         let ctx = render::Ctx::new(t, &self.sprites.images);
-        let clear = self
-            .style
-            .layers
-            .first()
-            .filter(|l| warp.is_none() && visible[0] && l.layer_type() == &LayerType::Background)
-            .and_then(|l| render::background_clear(l, &ctx, w, h));
+        let out_transform = draw_warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
+        let out_ctx = out_transform.as_ref().map(|ot| render::Ctx::new(ot, &self.sprites.images));
+        let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
+        let clear =
+            self.style.layers.first().filter(|l| visible[0] && l.layer_type() == &LayerType::Background).and_then(
+                |l| match &draw_warp {
+                    None => render::background_clear(l, &ctx, w, h),
+                    Some(dw) => render::background_clear(l, out_ctx, dw.size[0], dw.size[1]),
+                },
+            );
         let mut target = if mercator_drawn {
-            render::raster::Target::cleared(w, h, clear.unwrap_or_default())
+            render::raster::Target::cleared(w, h, if warp.is_none() { clear.unwrap_or_default() } else { [0; 4] })
         } else {
             render::raster::Target::new(0, 0)
         };
@@ -1699,17 +1709,27 @@ impl Renderer {
         if warp.is_none() {
             inner(&mut target, margin);
         }
-        let mut out = warp.as_ref().map(|w| {
-            let mut o = render::raster::Target::new(w.size[0], w.size[1]);
-            inner(&mut o, w.margin);
+        let mut out = draw_warp.as_ref().map(|dw| {
+            let mut o = render::raster::Target::cleared(dw.size[0], dw.size[1], clear.unwrap_or_default());
+            inner(&mut o, dw.margin);
             o
         });
-        let out_transform = warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
-        let out_ctx = out_transform.as_ref().map(|ot| render::Ctx::new(ot, &self.sprites.images));
-        let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
         let mut frame = FrameTiles::default();
-        let placement_ctx = compact.then(|| self.ctx());
-        let placement_margin = if compact { self.transform.margin() } else { 0.0 };
+        let placement_transform =
+            compact_projected.then(|| self.transform.reprojected(Rc::clone(warp.as_ref().unwrap())));
+        let placement_ctx = if compact {
+            Some(self.ctx())
+        } else {
+            placement_transform.as_ref().map(|pt| render::Ctx::new(pt, &self.sprites.images))
+        };
+        let placement_margin = if compact {
+            self.transform.margin()
+        } else if compact_projected {
+            let pw = warp.as_ref().unwrap();
+            pw.margin as f64 / pw.pixel_ratio
+        } else {
+            0.0
+        };
         let (mut symbol_layers, mut leader_of, mut placements) =
             self.place_symbols(placement_ctx.as_ref().unwrap_or(out_ctx), &mut frame);
         if let Some((fades, time)) = animation {
@@ -1729,10 +1749,16 @@ impl Renderer {
         // the opaque-pass pixels (opaque backgrounds and fill interiors) of layers above them.
         let mut heatmaps: Vec<Vec<render::raster::Rgba>> = Vec::new();
         // Opaque pass, top-down (see `render::Pass`). Not for a projected view: the warp blends
-        // neighboring pixels, so occluded ones must still be drawn.
-        let opaque_drawn = match warp {
+        // neighboring pixels, and splitting fills into two passes would project outline rings twice.
+        let opaque_drawn = match &draw_warp {
             None => self.opaque_pass(&mut target, &ctx, &visible, &mut frame, clear.is_some()),
-            Some(_) => vec![false; self.style.layers.len()],
+            Some(_) => {
+                let mut drawn = vec![false; self.style.layers.len()];
+                if clear.is_some() {
+                    drawn[0] = true;
+                }
+                drawn
+            }
         };
         // Only layers strictly below the highest occluder can be hidden.
         let top_opaque = opaque_drawn.iter().rposition(|&drawn| drawn).unwrap_or(0);
@@ -1771,11 +1797,11 @@ impl Renderer {
             };
             let blended_raster = warp.is_some()
                 && raster.as_ref().is_some_and(|(_, _, blend)| *blend != render::raster::LayerBlend::Normal);
-            if let (Some(wp), Some(o), true) = (&warp, &mut out, (direct || blended_raster) && warped_pending) {
+            if let (Some(wp), Some(o), true) = (&draw_warp, &mut out, (direct || blended_raster) && warped_pending) {
                 wp.composite(&mut target, t, o);
                 warped_pending = false;
             }
-            if let (Some(wp), Some(o), Some((src, params, blend))) = (&warp, &mut out, &raster)
+            if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster)
                 && blended_raster
             {
                 // Draw alone into the Mercator picture, warp, then blend into the map.
@@ -1905,7 +1931,7 @@ impl Renderer {
                 main.composite(off, layer_opacity as f32, blend);
             }
         }
-        match (&warp, &mut out) {
+        match (&draw_warp, &mut out) {
             (Some(wp), Some(o)) => {
                 if warped_pending {
                     wp.composite(&mut target, t, o);
@@ -1914,7 +1940,11 @@ impl Renderer {
             }
             _ => render::heatmap::reapply(&mut target, &heatmaps),
         }
-        let (rgba, w, margin) = match (warp, out) {
+        let (rgba, w, margin) = match (draw_warp, out) {
+            (Some(warp), Some(out)) if clear.is_some() => {
+                debug_assert!(out.px.iter().all(|p| p[3] == 255));
+                (out.px.into_flattened(), warp.size[0], warp.margin)
+            }
             (Some(warp), Some(out)) => (out.into_unpremultiplied(), warp.size[0], warp.margin),
             // Source-over and the supported layer blends preserve an opaque
             // backdrop. Straight and premultiplied RGBA are then identical.
@@ -3088,6 +3118,70 @@ mod tests {
         assert!((0..512).any(|y| row(&left, y, 511)));
         assert!(left == render(1, 64), "tile 2/1/1");
         assert!(right == render(2, 64), "tile 2/2/1");
+    }
+
+    #[test]
+    fn projected_compact_margin_matches_zero_margin_with_bearing_and_data_driven_paint() {
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {
+                "g": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "type": "Feature",
+                                "properties": {"c": "#cc4422", "o": 0.75},
+                                "geometry": {"type": "Polygon", "coordinates": [[[8.0, 48.0], [16.0, 48.0], [16.0, 54.0], [8.0, 54.0], [8.0, 48.0]]]}
+                            },
+                            {
+                                "type": "Feature",
+                                "properties": {"c": "#2266cc", "r": 6.0},
+                                "geometry": {"type": "Point", "coordinates": [12.0, 51.0]}
+                            }
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#eef4f8"}},
+                {"id": "poly", "type": "fill", "source": "g", "filter": ["==", ["geometry-type"], "Polygon"],
+                    "paint": {"fill-color": ["get", "c"], "fill-opacity": ["get", "o"], "fill-outline-color": "#112233"}},
+                {"id": "pt", "type": "circle", "source": "g", "filter": ["==", ["geometry-type"], "Point"],
+                    "paint": {"circle-color": ["get", "c"], "circle-radius": ["get", "r"], "circle-stroke-width": 1.5}}
+            ]
+        })
+        .to_string();
+        let crs = test_crs::projected(
+            "Lambert Azimuthal Equal Area",
+            test_crs::WGS84,
+            &[
+                ("Latitude of natural origin", 52.0),
+                ("Longitude of natural origin", 10.0),
+                ("False easting", 4321000.0),
+                ("False northing", 3210000.0),
+            ],
+        );
+        let render = |margin| {
+            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 64)).unwrap();
+            r.set_projected_view(&reproject::ProjectedView {
+                projjson: crs.clone(),
+                bbox: [4_100_000.0, 2_800_000.0, 4_800_000.0, 3_500_000.0],
+                bearing: 17.0,
+                width: 63,
+                height: 63,
+                pixel_ratio: 1.5,
+                margin,
+                tiled: false,
+            })
+            .unwrap();
+            r.render().unwrap()
+        };
+        let zero = render(0);
+        let padded = render(13);
+        assert!(zero.iter().any(|&b| b != 0));
+        assert!(zero == padded);
     }
 
     #[test]
