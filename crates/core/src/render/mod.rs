@@ -10,6 +10,7 @@ mod line;
 mod pattern;
 pub mod raster;
 pub mod raster_layer;
+mod rounded;
 #[cfg(any(
     all(target_arch = "wasm32", target_feature = "simd128"),
     target_arch = "x86_64",
@@ -194,13 +195,24 @@ fn scale_point(p: &[i32; 2], scale: f64) -> [f64; 2] {
 
 impl BucketPaths {
     fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, f: &BucketFeature) {
+        self.load_with_rounding(ctx, tf, f, None);
+    }
+
+    fn load_with_rounding(
+        &mut self,
+        ctx: &Ctx,
+        tf: &TileFeatures,
+        f: &BucketFeature,
+        mut rounding: Option<&mut Rounding>,
+    ) {
         self.points.clear();
         self.offsets.clear();
         self.offsets.push(0);
         let scale = EXTENT / tf.layer.extent as f64;
         let geometry = &tf.layer.features[f.index].geometry;
         let projection = ctx.tile_to_crs(&tf.tile);
-        if projection.is_none()
+        if rounding.is_none()
+            && projection.is_none()
             && let mvt::Geometry::Packed(packed) = geometry
             && packed.cached().is_none()
         {
@@ -212,12 +224,28 @@ impl BucketPaths {
         }
         for line in geometry.iter() {
             let scaled = line.iter().map(|p| scale_point(p, scale));
-            if let Some((project, tol)) = &projection {
-                densify_into(&mut self.points, scaled, PROJECTED_SEGMENT, *tol, project);
+            // Round the original edges before projection adds subdivision vertices.
+            if let Some(r) = rounding.as_mut() {
+                r.input.clear();
+                r.input.extend(scaled);
+                rounded::ring(&r.input, r.distance, &mut r.output);
+                self.append(r.output.iter().copied(), projection.as_ref());
             } else {
-                self.points.extend(scaled);
+                self.append(scaled, projection.as_ref());
             }
             self.offsets.push(u32::try_from(self.points.len()).expect("too many bucket vertices"));
+        }
+    }
+
+    fn append(
+        &mut self,
+        path: impl Iterator<Item = [f64; 2]>,
+        projection: Option<&(impl Fn([f64; 2]) -> [f64; 2], f64)>,
+    ) {
+        if let Some((project, tol)) = projection {
+            densify_into(&mut self.points, path, PROJECTED_SEGMENT, *tol, project);
+        } else {
+            self.points.extend(path);
         }
     }
 
@@ -251,6 +279,7 @@ pub struct Ctx<'a> {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum BucketKey {
     Geometry { layout: usize, crs: Option<u64> },
+    RoundedFill { layout: usize, crs: Option<u64>, meters: u64 },
     Symbol { layout: usize, wrap: i32, pixel_ratio: u64, tiled: bool },
 }
 
@@ -329,6 +358,13 @@ impl RotationGrid {
     }
 }
 
+#[derive(Default)]
+struct Rounding {
+    distance: f64,
+    input: Vec<[f64; 2]>,
+    output: Vec<[f64; 2]>,
+}
+
 /// A fill layer's polygons in one tile, triangulated.
 struct FillBucket {
     features: Vec<BucketFeature>,
@@ -351,7 +387,9 @@ struct FillPolygon {
 }
 
 impl FillBucket {
-    fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Self {
+    fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Self {
+        let mut rounding = (meters > 0.)
+            .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
         let features = ctx.filtered_features(layer, tf, Some("fill-sort-key"), false);
         let mut rings = BucketPaths::default();
         let mut earcut = earcut::Earcut::new();
@@ -367,7 +405,7 @@ impl FillBucket {
             if f.ty == GeomType::Point {
                 continue;
             }
-            rings.load(ctx, tf, f);
+            rings.load_with_rounding(ctx, tf, f, rounding.as_mut());
             let first = polygons.len();
             for polygon in classify_paths(rings.iter(), 500) {
                 let start = points.len();
@@ -648,7 +686,11 @@ impl<'a> Ctx<'a> {
                 feature = feature.with_geometry(g.clone());
             }
             if !accepted && let Some(filter) = filter {
-                let ctx = crate::style::eval_context(zoom).with_feature(&feature).with_canonical(canonical);
+                let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
+                let ctx = ex::EvalContext::with_globals(globals)
+                    .with_supported_script(&crate::symbol::is_supported_script)
+                    .with_feature(&feature)
+                    .with_canonical(canonical);
                 if !filter.evaluate(&ctx).is_truthy() {
                     return;
                 }
@@ -660,13 +702,20 @@ impl<'a> Ctx<'a> {
                 }
                 _ => 0.0,
             };
+            // Symbols also resolve text, icons and their sort key with the wire ID.
+            if layer.layer_type() != &ex::style::LayerType::Symbol {
+                layer.promote_bucket_id(&mut feature);
+            }
             out.push(BucketFeature { feature, ty: f.ty, geometry, sort_key, index });
         };
         let mut cache = self.filter_matches.borrow_mut();
         let matched = layer.filter_batch.as_ref().map(|batch| {
             let result = cache.entry((batch.index(), tf.tile)).or_insert_with(|| {
                 let display = self.transform.zoom;
-                let env = crate::style::eval_environment(display).with_filter_zoom(zoom);
+                let globals = ex::Globals::at_zoom(display).with_bearing(self.transform.bearing_deg);
+                let env = ex::Environment::new(globals)
+                    .with_supported_script(&crate::symbol::is_supported_script)
+                    .with_filter_zoom(zoom);
                 batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
             });
             result.features(batch.slot())
@@ -964,8 +1013,23 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             None => vary.resize(screen.len(), [0.0; 2]),
         }
     };
+    let rounding = layer
+        .paint_properties()
+        .is_set("fill-rounded-corner-distance")
+        .then(|| layer.paint("fill-rounded-corner-distance"));
     for tf in tiles {
-        let bucket = tf.bucket(layer, ctx, || FillBucket::new(layer, ctx, tf));
+        // Unlike other fill paint, rounding changes the shared mesh.
+        let meters = rounding.map_or(0., |p| num(&ctx.eval(p, None, &tf.tile, tf.tile.overscaled_z as f64)));
+        let key = if meters > 0. {
+            BucketKey::RoundedFill {
+                layout: layer.layout_group_index(),
+                crs: ctx.transform.crs_key(),
+                meters: meters.to_bits(),
+            }
+        } else {
+            BucketKey::geometry(layer, ctx)
+        };
+        let bucket = tf.bucket_keyed(key, || FillBucket::new(layer, ctx, tf, meters));
         let to_screen = screen_of(tf);
         let tp = pattern::TilePattern::new(ctx, &tf.tile);
         let mut outlines = Vec::new();

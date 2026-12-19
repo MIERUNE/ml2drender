@@ -110,11 +110,15 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 
 | Option | Default | Description |
 |---|---|---|
-| `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Return `null` (HTTP 404) for a missing resource and rendering goes on without it; any other failure should reject. Concurrency limits, retries and caching belong here. |
+| `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
 | `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
 | `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. |
 | `cache.reuseStyle` | `false` | `@ml2drender/wasm` only. Keep the compiled style across resource expiration. With `ttlMs: 0`, renderers using the same WASM module share up to four exact JSON snapshots and their compiled styles, including inline GeoJSON indexes. Fetched resources still expire normally. |
 | `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. A zero TTL always releases fetched resources. |
+
+For vector sources with `sparse: true`, a missing tile triggers a search for the nearest available ancestor, up to 10 zoom levels above the requested tile and no lower than `minzoom`. The renderer clips the ancestor to the requested tile. A successful empty response ends the search.
+
+For vector sources with `promoteId`, filters, sort keys and symbol text and icon selection use the original MVT ID. Paint expressions use the promoted ID.
 
 Concurrent requests for the same URL are fetched once. Fetched bytes are not cached: rely on the browser's HTTP cache, or cache inside `loadResource` (for example with the Cache API on Workers).
 

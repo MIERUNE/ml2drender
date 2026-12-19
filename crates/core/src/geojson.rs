@@ -308,7 +308,7 @@ fn rewind(ring: &mut [[f64; 3]], clockwise: bool) {
     }
 }
 
-fn promoted_id(value: Value) -> Value {
+pub(crate) fn promoted_id(value: Value) -> Value {
     match value {
         Value::Bool(b) => Value::Number(u8::from(b) as f64),
         other => other,

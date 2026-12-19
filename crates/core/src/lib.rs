@@ -21,6 +21,8 @@ mod style;
 mod supercluster;
 mod symbol;
 mod tile;
+#[cfg(test)]
+mod vector_tests;
 pub use projection::Projection;
 pub mod reproject;
 
@@ -107,6 +109,7 @@ impl View {
 struct TileJson {
     tiles: Vec<String>,
     uses_ratio: bool,
+    sparse: bool,
     minzoom: u8,
     maxzoom: u8,
     tms: bool,
@@ -300,6 +303,7 @@ fn tilejson_from(json: &J, overrides: &J) -> TileJson {
         .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
         .unwrap_or_default();
     TileJson {
+        sparse: get("sparse").and_then(J::as_bool).unwrap_or(false),
         uses_ratio: tiles.iter().any(|url| url.contains("{ratio}")),
         tiles,
         minzoom: get("minzoom").and_then(J::as_f64).unwrap_or(0.0) as u8,
@@ -511,29 +515,36 @@ impl CompiledStyle {
             };
             sources.insert(id, CompiledSource { ty, json: Rc::new(src), data, requirements: Default::default() });
         }
-        let style = style::Style::parse(json);
+        let mut style = style::Style::parse(json);
         let mut consumers = HashMap::default();
-        for layer in &style.layers {
-            if let (Some(id), Some(name)) = (layer.source(), layer.source_layer()) {
-                consumers.entry((id, name)).or_insert_with(Vec::new).push(&layer.spec);
-            }
-        }
-        for ((id, name), layers) in consumers {
-            if let Some(src) = sources.get_mut(id)
+        for layer in &mut style.layers {
+            let spec = &layer.spec;
+            if let (Some(id), Some(name)) = (spec.source(), spec.source_layer())
+                && let Some(src) = sources.get(id)
                 && src.ty == "vector"
             {
+                let promote = &src.json["promoteId"];
+                // FeatureIndex.getId indexes the properties with an undefined key
+                // when the object has no entry for this source layer.
+                layer.promote_id = match promote {
+                    J::String(key) if !key.is_empty() => Some(key.clone()),
+                    J::Object(_) => Some(promote[name].as_str().unwrap_or("undefined").to_owned()),
+                    _ => None,
+                };
+                consumers.entry((id, name)).or_insert_with(|| (layer.promote_id.as_deref(), Vec::new())).1.push(spec);
+            }
+        }
+        for ((id, name), (promote, layers)) in consumers {
+            if let Some(src) = sources.get_mut(id) {
                 let max_zoom = layers
                     .iter()
                     .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
                     .map(|l| l.max_zoom())
                     .fold(f64::NEG_INFINITY, f64::max);
                 let mut keys = PropertyKeys::for_layers(layers);
-                // Source-level IDs are independent of expression property reads.
-                let promote = &src.json["promoteId"];
-                if let PropertyKeys::Known(keys) = &mut keys
-                    && let Some(id) = promote.as_str().or_else(|| promote[name].as_str())
-                {
-                    keys.insert(id.to_owned());
+                // Promotion and the cluster fallback read keys outside expressions.
+                if let (PropertyKeys::Known(keys), Some(id)) = (&mut keys, promote) {
+                    keys.extend([id.to_owned(), "cluster".into(), "cluster_id".into()]);
                 }
                 Rc::make_mut(&mut src.requirements).insert(name.to_owned(), LayerRequirements { max_zoom, keys });
             }
@@ -1116,11 +1127,14 @@ impl Renderer {
             }
             return (covering.into_iter().map(|t| (t, t.canonical)).collect(), fetch);
         };
-        // `TileManager.maxUnderzooming`: parents are only sought this far below the ideal zoom.
-        let covering = self.covering(src);
-        let min_z = covering.first().map_or(0, |t| (t.overscaled_z as i32 - 10).max(tj.minzoom as i32)) as u8;
-        for t in covering {
-            let mut id = Self::data_tile(tj, t.canonical);
+        let sparse = src.ty == "vector" && tj.sparse;
+        for t in self.covering(src) {
+            let requested = Self::data_tile(tj, t.canonical);
+            // TileManager.maxUnderzooming. Sparse vectors search from the
+            // actual request, rasters from the ideal display tile.
+            let start_z = if sparse { requested.z } else { t.overscaled_z };
+            let min_z = start_z.saturating_sub(10).max(tj.minzoom);
+            let mut id = requested;
             loop {
                 match src.tiles.get(&id) {
                     None => {
@@ -1129,7 +1143,9 @@ impl Renderer {
                     }
                     Some(Some(_)) => {
                         stamp(&mut last_used, id, self.clock);
-                        let canonical = if id == Self::data_tile(tj, t.canonical) { t.canonical } else { id };
+                        // Slice sparse ancestors to the requested child. Drawing the
+                        // entire parent would duplicate features in loaded siblings.
+                        let canonical = if sparse || id == requested { t.canonical } else { id };
                         if canonical != id {
                             stamp(&mut src.slice_last_used.borrow_mut(), (id, canonical), self.clock);
                         }
@@ -1373,8 +1389,8 @@ impl Renderer {
     }
 
     /// Hand over fetched bytes for `url` (as returned by `needs()`). `None` means the host could
-    /// not fetch it (e.g. 404): a vector tile is then empty, a raster tile is replaced by an
-    /// ancestor, a glyph range leaves its glyphs missing.
+    /// not fetch it (e.g. 404). Raster and sparse vector sources try an ancestor.
+    /// Other vector tiles are empty. Missing glyph ranges leave their glyphs unavailable.
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
         let image_count = self.sprites.images.len();
         self.sprites.provide(url, bytes);
@@ -1408,7 +1424,7 @@ impl Renderer {
                             continue;
                         }
                         changed = true;
-                        // Like MapLibre: a missing vector tile is just empty; a missing raster
+                        // A missing non-sparse vector tile is empty. A missing raster
                         // tile lets a parent show through, while an empty raster response
                         // (HTTP 204) is a transparent tile.
                         // A DEM tile that fails to decode also lets a parent show through.
@@ -1423,6 +1439,7 @@ impl Renderer {
                             ("raster-dem", Some(b)) => image::Image::decode(b)
                                 .and_then(|i| dem_from(&i, &src.json, tj.encoding.as_deref()))
                                 .map(|d| TileData::Dem(Rc::new(d))),
+                            ("vector", None) if tj.sparse => None,
                             _ if raster => None,
                             _ => {
                                 let used = |name: &str| {
@@ -1547,7 +1564,7 @@ impl Renderer {
         // `out` before the next layer drawn directly, and at the end.
         let mut warped_pending = false;
         // Without `keep_buckets`: the last layer drawing each (source, layout group)'s buckets.
-        let mut last_bucket_use: HashMap<(&str, usize), usize> = HashMap::default();
+        let mut last_bucket_use: HashMap<(&str, usize), (usize, bool)> = HashMap::default();
         if !self.keep_buckets {
             for (i, layer) in self.style.layers.iter().enumerate() {
                 if visible[i]
@@ -1555,7 +1572,10 @@ impl Renderer {
                     && self.layer_opacity(layer) != Some(0.0)
                     && let Some(src) = layer.source()
                 {
-                    last_bucket_use.insert((src, layer.layout_group_index()), i);
+                    let entry = last_bucket_use.entry((src, layer.layout_group_index())).or_default();
+                    entry.0 = i;
+                    entry.1 |= *layer.layer_type() == LayerType::Fill
+                        && layer.paint_properties().is_set("fill-rounded-corner-distance");
                 }
             }
         }
@@ -1681,12 +1701,17 @@ impl Renderer {
                 }
                 _ => {}
             });
-            if let Some(&last) = last_bucket_use.get(&(layer.source().unwrap_or(""), layer.layout_group_index()))
+            if let Some(&(last, rounded)) =
+                last_bucket_use.get(&(layer.source().unwrap_or(""), layer.layout_group_index()))
                 && last == i
             {
                 let key = render::BucketKey::geometry(layer, lctx);
                 for buckets in src.buckets.borrow().values() {
-                    buckets.borrow_mut().remove(&key);
+                    let mut cache = buckets.borrow_mut();
+                    cache.remove(&key);
+                    if rounded {
+                        cache.retain(|k, _| !matches!(k, render::BucketKey::RoundedFill {layout,..} if *layout == layer.layout_group_index()));
+                    }
                 }
             }
             if let Some(off) = &offscreen {
@@ -1751,12 +1776,19 @@ impl Renderer {
             let tiled = self.tiled();
             let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, tiled };
             let mut buckets = Vec::new();
+            // A bearing filter changes bucket membership as the camera turns. Avoid
+            // caching a stale selection or accumulating one bucket per angle.
+            let dynamic =
+                layer.filter().is_some_and(|f| f.dependencies().contains(expression::analysis::Dependencies::BEARING));
             for (rt, tl, tile_buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let l = self.source_layer(src, layer, tl.as_deref()).unwrap_or(&empty);
-                let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: Some(tile_buckets) };
-                // The layout is camera-independent except for the world copy (in its tile) and the
-                // pixel ratio (icon scaling and the sprite); placement is redone each render.
+                let tf = render::TileFeatures {
+                    tile: rt,
+                    mask: &no_mask,
+                    layer: l,
+                    buckets: (!dynamic).then_some(tile_buckets),
+                };
                 let key = self.symbol_key(layer, rt);
                 let prepared = labels.as_mut().and_then(|map| map.remove(&(index, rt)));
                 buckets.push(tf.bucket_keyed(key, || {
@@ -2999,6 +3031,54 @@ mod tests {
     }
 
     #[test]
+    fn rounded_fills_share_layout_but_keep_distinct_geometry() {
+        let style = r#"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Polygon",
+            "coordinates":[[[-90,60],[90,60],[90,-60],[-90,-60],[-90,60]]]}}},
+            "layers":[
+                {"id":"base","source":"g","type":"fill","paint":{"fill-color":"red"}},
+                {"id":"rounded","source":"g","type":"fill","paint":{"fill-color":"blue",
+                    "fill-rounded-corner-distance":["step",["zoom"],5000000,0.5,0]}}
+            ]}"#;
+        let view = View { zoom: 0.75, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let mut r = Renderer::new(style, view).unwrap();
+        assert_eq!(r.style.layers[0].layout_group_index(), r.style.layers[1].layout_group_index());
+        let pixels = r.render().unwrap();
+        let pixel = |x: usize, y: usize| &pixels[(512 * y + x) * 4..][..4];
+        // The tile is still at z0. The blue layer cuts away its corner, revealing red.
+        assert_eq!(pixel(48, 82), &[255, 0, 0, 255]);
+        assert_eq!(pixel(256, 256), &[0, 0, 255, 255]);
+        r.set_keep_buckets(false);
+        assert!(r.render().unwrap() == pixels);
+        assert!(r.sources["g"].buckets.borrow().values().all(|b| b.borrow().is_empty()));
+    }
+
+    #[test]
+    fn projected_fill_rounds_outer_and_hole_before_subdivision() {
+        let style = r#"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Polygon",
+            "coordinates":[[[-90,60],[90,60],[90,-60],[-90,-60],[-90,60]],
+                           [[-45,30],[-45,-30],[45,-30],[45,30],[-45,30]]]}}},
+            "layers":[{"id":"a","type":"fill","source":"g","paint":{
+                "fill-antialias":false,"fill-rounded-corner-distance":5000000}}]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&reproject::ProjectedView {
+            projjson: test_crs::geographic(),
+            bbox: [-180., -90., 180., 90.],
+            bearing: 0.,
+            width: 720,
+            height: 360,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        })
+        .unwrap();
+        let pixels = r.render().unwrap();
+        let alpha = |x: usize, y: usize| pixels[(720 * y + x) * 4 + 3];
+        assert_eq!(alpha(185, 65), 0); // Inside the original outer corner.
+        assert_eq!(alpha(272, 122), 255); // Inside the original hole corner.
+        assert_eq!(alpha(360, 180), 0);
+    }
+
+    #[test]
     fn projected_geometry_is_released_after_the_last_shared_layer() {
         let style = r#"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Polygon","coordinates":[[[-70,0],[60,15],[40,60],[-70,0]]]}}},"layers":[
             {"id":"a","type":"fill","source":"g"},
@@ -3024,6 +3104,20 @@ mod tests {
         r.set_keep_buckets(false);
         assert!(r.render().unwrap() == expected);
         assert_eq!(count(&r), 0);
+    }
+
+    #[test]
+    fn bearing_filter_tracks_rotation_on_reused_tiles() {
+        let style = r#"{"version":8,"sprite":"/sheet","sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[{"id":"i","type":"symbol","source":"s","filter":[">",["bearing"],45],"layout":{"icon-image":"dot"}}]}"#;
+        let view = View { width: 128, height: 128, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let mut r = Renderer::new(style, view).unwrap();
+        r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+        r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+        for (bearing, visible) in [(0., false), (90., true), (-90., false)] {
+            r.set_view(View { bearing, ..view });
+            assert_eq!(r.render().unwrap().iter().any(|&b| b != 0), visible);
+        }
     }
 
     #[test]
