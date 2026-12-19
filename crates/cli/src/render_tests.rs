@@ -17,6 +17,30 @@ enum Outcome {
     Skip(String),
 }
 
+/// Assign the next case to the first free worker. Each result stays in discovery
+/// order, even when a large map takes longer than the cases that follow it.
+fn run_cases<T: Sync, R: Send>(cases: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    // Each render owns its renderer, framebuffer and PNG comparison buffers.
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4).min(cases.len());
+    if workers <= 1 {
+        return cases.iter().map(run).collect();
+    }
+    let mut slots: Vec<_> = cases.iter().map(|_| None).collect();
+    let queue = std::sync::Mutex::new(cases.iter().zip(&mut slots));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let next = queue.lock().unwrap().next();
+                    let Some((case, slot)) = next else { break };
+                    *slot = Some(run(case));
+                }
+            });
+        }
+    });
+    slots.into_iter().map(Option::unwrap).collect()
+}
+
 pub fn run(root: &Path, filter: Option<&str>) {
     let tests_dir = root.join("fixtures/render/tests");
     let assets = root.join("fixtures/render/assets");
@@ -31,20 +55,28 @@ pub fn run(root: &Path, filter: Option<&str>) {
     let mut fail_reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut results = Vec::new();
 
-    for style_path in find_files(&tests_dir, "style.json") {
-        let dir = style_path.parent().unwrap();
-        let id = dir.strip_prefix(&tests_dir).unwrap().to_string_lossy().replace('\\', "/");
-        if filter.is_some_and(|f| !id.contains(f)) {
-            continue;
-        }
-        let style = read_json(&style_path);
-        let layer_types: BTreeSet<&str> =
-            style["layers"].as_array().into_iter().flatten().filter_map(|l| l["type"].as_str()).collect();
-
+    let cases: Vec<_> = find_files(&tests_dir, "style.json")
+        .into_iter()
+        .filter_map(|path| {
+            let id = path.parent().unwrap().strip_prefix(&tests_dir).unwrap().to_string_lossy().replace('\\', "/");
+            filter.is_none_or(|f| id.contains(f)).then_some((id, path))
+        })
+        .collect();
+    let outcomes = run_cases(&cases, |(id, path)| {
+        let style = read_json(path);
+        let layer_types: BTreeSet<String> = style["layers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l["type"].as_str().map(str::to_owned))
+            .collect();
         let (outcome, hash) = match exclusion(&exclusions, &style) {
             Some(reason) => (Outcome::Skip(reason), None),
-            None => run_one(dir, &style, &assets, &out_dir.join(&id)),
+            None => run_one(path.parent().unwrap(), &style, &assets, &out_dir.join(id)),
         };
+        (layer_types, outcome, hash)
+    });
+    for ((id, _), (layer_types, outcome, hash)) in cases.into_iter().zip(outcomes) {
         let (status, detail) = match &outcome {
             Outcome::Pass(d) => ("pass", json!(d)),
             Outcome::Fail(e) => ("fail", json!(e)),
@@ -64,8 +96,8 @@ pub fn run(root: &Path, filter: Option<&str>) {
             Outcome::Pass(_) => {}
         }
         overall.add(status);
-        for t in &layer_types {
-            by_layer.entry(t.to_string()).or_default().add(status);
+        for t in layer_types {
+            by_layer.entry(t).or_default().add(status);
         }
     }
 
