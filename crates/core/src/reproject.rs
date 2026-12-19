@@ -864,7 +864,7 @@ impl Warp {
     ) -> Vec<Vec<[i32; 2]>> {
         let m = self.margin as f64;
         let scale = [extent / (self.size[0] as f64 - 2.0 * m), extent / (self.size[1] as f64 - 2.0 * m)];
-        let mut projected = self.project_screen(ty, geom, segment);
+        let mut projected = self.project_screen(ty, geom, crate::render::Split::Even(segment));
         for r in &mut projected {
             for p in r.iter_mut() {
                 *p = [(p[0] - m) * scale[0], (p[1] - m) * scale[1]];
@@ -881,7 +881,7 @@ impl Warp {
         &self,
         ty: mvt::GeomType,
         mut geom: Vec<Vec<[f64; 2]>>,
-        segment: f64,
+        split: crate::render::Split,
     ) -> Vec<Vec<[f64; 2]>> {
         use mvt::GeomType;
         if let Some(c) = self.central_x {
@@ -909,23 +909,25 @@ impl Warp {
         let b = self.bbox;
         let tol =
             ((b[2] - b[0]) / self.size[0] as f64).min((b[3] - b[1]) / self.size[1] as f64) * crate::render::BEND_PX;
+        let densify = |line: &[[f64; 2]]| match split {
+            crate::render::Split::Even(segment) => crate::render::densify(line, segment, tol, |p| self.world_to_crs(p)),
+            crate::render::Split::Grid { cell, unit } => {
+                crate::render::densify_grid(line, cell, unit, |p| self.world_to_crs(p))
+            }
+        };
         // Output pixels, as `world_to_screen`.
         let mut projected: Vec<Vec<[f64; 2]>> = Vec::new();
         match ty {
             GeomType::Point => projected.extend(geom.iter().flatten().filter_map(|&p| self.on_map(p)).map(|s| vec![s])),
             GeomType::LineString => {
                 for line in &geom {
-                    projected.extend(
-                        self.visible_runs(&crate::render::densify(line, segment, tol, |p| self.world_to_crs(p)), false)
-                            .into_iter()
-                            .map(|r| r.points),
-                    );
+                    projected.extend(self.visible_runs(&densify(line), false).into_iter().map(|r| r.points));
                 }
             }
             GeomType::Polygon => {
                 let (mut runs, mut hidden) = (Vec::new(), Vec::new());
                 for ring in &geom {
-                    let ring = crate::render::densify(ring, segment, tol, |p| self.world_to_crs(p));
+                    let ring = densify(ring);
                     let mut parts = self.visible_runs(&ring, true);
                     match parts.as_slice() {
                         [] => hidden.push(ring),
