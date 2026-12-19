@@ -249,3 +249,58 @@ and 32.8125 on 6f4ea91. Draw one opaque fill at [0, 0], z14, 768 × 768.
 Each extent-4096 tile has a 128 × 128 grid with a 24-unit square at the
 top left of each cell. The images matched. WASM size with `gzip -9nc`
 grew by 47 bytes over c8a7edd to 1,292,806 bytes.
+
+## Solid fill outlines after d02249a
+
+The Mercator solid-color outline loop visits adjacent screen vertices
+directly, adding the closing edge only for open rings. This avoids testing
+projection seams and interpolating unused pattern coordinates per segment.
+The line rasterizer can inline its acceptance test and blends directly
+without looking up the last source/destination pair. Patterned outlines
+and projected views still use the general segment traversal.
+
+Compare d02249a to this change on macOS arm64 and Node 26.13.0. Build WASM
+with SIMD and run against the same fixtures and JS host.
+
+```sh
+node scripts/bench.ts base=.:<d02249a.wasm> next=.:<candidate.wasm> \
+  --paired --thread-cpu --samples 41 \
+  --filter '^bright (fill only |line only )?z14$|^bright fill only z15|^bright z15$'
+```
+
+| WASM case | Median paired change | Faster pairs |
+| --- | ---: | ---: |
+| Bright z14 | −0.8% | 24/41 |
+| Bright z15 | −2.3% | 29/41 |
+| Bright fill only z14 | −4.0% | 35/41 |
+| Bright fill only z15 reuse | −10.2% | 38/41 |
+| Bright line only z14 | +0.6% | 18/41 |
+
+The isolated fill result does not carry over in full to a moving map.
+For the Berlin sweep above (z14.5 to 16.5 at 768 × 768, no rotation),
+native release runs used 60 warm-up frames followed by 240 measured frames
+on one renderer per run. Alternate build order across seven pairs. Median
+change in mean elapsed time per frame was −3.1% for Bright and −7.0% for
+Basic. Both improved in 7/7 pairs with matching full-frame hashes.
+
+On WASM, alternate the order each frame. Use a 180 ms fade, compare all
+241 frames and measure main-thread CPU time for the last 180. These are
+means in ms for a single sweep each, so small differences are inconclusive.
+
+| Style | View | d02249a | Candidate |
+| --- | --- | ---: | ---: |
+| Bright | 768 × 768 | 4.053 | 4.018 |
+| Basic | 768 × 768 | 1.204 | 1.196 |
+| Bright | 1660 × 1440 | 15.135 | 15.051 |
+| Basic | 1660 × 1440 | 4.457 | 4.480 |
+| Bright | 768 × 768, bearing 0–40° | 4.173 | 4.091 |
+| Basic | 768 × 768, bearing 0–40° | 1.319 | 1.297 |
+
+All 1,446 WASM frames matched in RGBA and fade status. Peak linear memory
+was unchanged for each sweep. WASM gzip -9nc grew from 1,292,806 to
+1,293,566 bytes (+760). The native fixture report was unchanged, including
+30 existing GL JS differences. All 1,163 reuse checks matched.
+
+The full paired thread-CPU benchmark passed with 31 matching image checks.
+The 340-tile series changed by −1.2% on Bright (9/9 faster) and −1.8% on
+Basic (8/9 faster, inconclusive by the benchmark criterion).

@@ -1101,7 +1101,7 @@ pub(super) fn triangle_setup<const N: usize>(
 /// the line and the position along it (0 at `a`, 1 at `b`) for interpolating varyings.
 pub fn line(
     t: &mut Target,
-    accept: &dyn Fn(usize, usize) -> bool,
+    accept: &impl Fn(usize, usize) -> bool,
     a: [f64; 2],
     b: [f64; 2],
     shade: &mut impl FnMut(f64, f64) -> Option<Rgba>,
@@ -1132,7 +1132,9 @@ pub fn line(
         }
         let dist = (j as f64 + 0.5 - minor).abs();
         if let Some(col) = shade(dist, t_param) {
-            t.blend(y * t.w + x, col);
+            // Coverage changes along the edge, so repeated blend inputs are rare.
+            let index = y * t.w + x;
+            t.px[index] = blend_pixel(t.px[index], col);
         }
     }
 }

@@ -1403,6 +1403,32 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 for &len in rings {
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
                     let open = len >= 2 && points[start] != points[start + len - 1];
+                    // The common solid Mercator outline has no varyings, seams or bent edges.
+                    if let FillPaint::Color(color) = paint
+                        && !ctx.transform.is_projected()
+                    {
+                        let ring = &screen[start..start + len];
+                        let mut segment = |a, b| {
+                            raster::line(
+                                target,
+                                &|x, y| tf.mask.get(x, y) && visible(y * w + x),
+                                a,
+                                b,
+                                &mut |dist, _| {
+                                    let alpha = 1.0 - raster::smoothstep(0.0, 1.0, dist as f32);
+                                    Some(color.map(|c| c * alpha))
+                                },
+                            );
+                        };
+                        for &[a, b] in ring.array_windows::<2>() {
+                            segment(a, b);
+                        }
+                        if open {
+                            segment(ring[len - 1], ring[0]);
+                        }
+                        start += len;
+                        continue;
+                    }
                     for i in 1..len + open as usize {
                         let (a, b) = (start + i - 1, start + i % len);
                         let (mut pa, mut pb) = (points[a], points[b]);
