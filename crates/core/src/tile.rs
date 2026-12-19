@@ -49,6 +49,8 @@ pub struct Transform {
     pub world_size: f64,
     /// World-pixel position of the screen center.
     pub center: [f64; 2],
+    /// Clockwise camera bearing for style filters, before conversion to screen rotation.
+    pub bearing_deg: f64,
     pub bearing_rad: f64,
     pub width: f64,
     pub height: f64,
@@ -96,6 +98,7 @@ impl Transform {
             zoom,
             world_size,
             center: c,
+            bearing_deg,
             bearing_rad,
             width,
             height,

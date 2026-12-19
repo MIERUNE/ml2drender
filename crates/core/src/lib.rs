@@ -21,6 +21,8 @@ mod style;
 mod supercluster;
 mod symbol;
 mod tile;
+#[cfg(test)]
+mod vector_tests;
 pub use projection::Projection;
 pub mod reproject;
 
@@ -107,6 +109,7 @@ impl View {
 struct TileJson {
     tiles: Vec<String>,
     uses_ratio: bool,
+    sparse: bool,
     minzoom: u8,
     maxzoom: u8,
     tms: bool,
@@ -259,6 +262,28 @@ pub fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<
     Ok(bytes)
 }
 
+/// Non-Mercator projection active on a `Renderer`: either an explicit PROJJSON CRS from
+/// `set_projected_view`, or the style's own `"projection": { "type": "globe" | ... }`.
+enum ActiveProjection {
+    Projected(reproject::ProjectedView, Rc<reproject::Warp>),
+    Globe { view: View, warp: Rc<reproject::Warp> },
+}
+
+impl ActiveProjection {
+    fn warp(&self) -> &Rc<reproject::Warp> {
+        match self {
+            ActiveProjection::Projected(_, w) | ActiveProjection::Globe { warp: w, .. } => w,
+        }
+    }
+
+    fn tiled(&self) -> bool {
+        match self {
+            ActiveProjection::Projected(v, _) => v.tiled,
+            ActiveProjection::Globe { view, .. } => view.tiled,
+        }
+    }
+}
+
 pub struct Renderer {
     #[cfg(test)]
     probe: frame_bench::Probe,
@@ -284,9 +309,9 @@ pub struct Renderer {
     max_zoom: f64,
     /// MapLibre map option `crossSourceCollisions` (default true).
     cross_source_collisions: bool,
-    /// Set by `set_projected_view`: `view` is then the Mercator render of its rasters and DEMs,
-    /// warped into it.
-    projected: Option<(reproject::ProjectedView, Rc<reproject::Warp>)>,
+    /// Set by `set_projected_view` or by a style declaring `projection: { type: "globe" | ... }`:
+    /// `view` is then the Mercator render of its rasters and DEMs, warped into it.
+    projected: Option<ActiveProjection>,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
     keep_buckets: bool,
     /// Set by `set_export_source`: the source `needs` and `export_tile` are about.
@@ -300,6 +325,7 @@ fn tilejson_from(json: &J, overrides: &J) -> TileJson {
         .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
         .unwrap_or_default();
     TileJson {
+        sparse: get("sparse").and_then(J::as_bool).unwrap_or(false),
         uses_ratio: tiles.iter().any(|url| url.contains("{ratio}")),
         tiles,
         minzoom: get("minzoom").and_then(J::as_f64).unwrap_or(0.0) as u8,
@@ -510,29 +536,36 @@ impl CompiledStyle {
             };
             sources.insert(id, CompiledSource { ty, json: Rc::new(src), data, requirements: Default::default() });
         }
-        let style = style::Style::parse(json);
+        let mut style = style::Style::parse(json);
         let mut consumers = HashMap::default();
-        for layer in &style.layers {
-            if let (Some(id), Some(name)) = (layer.source(), layer.source_layer()) {
-                consumers.entry((id, name)).or_insert_with(Vec::new).push(&layer.spec);
-            }
-        }
-        for ((id, name), layers) in consumers {
-            if let Some(src) = sources.get_mut(id)
+        for layer in &mut style.layers {
+            let spec = &layer.spec;
+            if let (Some(id), Some(name)) = (spec.source(), spec.source_layer())
+                && let Some(src) = sources.get(id)
                 && src.ty == "vector"
             {
+                let promote = &src.json["promoteId"];
+                // FeatureIndex.getId indexes the properties with an undefined key
+                // when the object has no entry for this source layer.
+                layer.promote_id = match promote {
+                    J::String(key) if !key.is_empty() => Some(key.clone()),
+                    J::Object(_) => Some(promote[name].as_str().unwrap_or("undefined").to_owned()),
+                    _ => None,
+                };
+                consumers.entry((id, name)).or_insert_with(|| (layer.promote_id.as_deref(), Vec::new())).1.push(spec);
+            }
+        }
+        for ((id, name), (promote, layers)) in consumers {
+            if let Some(src) = sources.get_mut(id) {
                 let max_zoom = layers
                     .iter()
                     .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
                     .map(|l| l.max_zoom())
                     .fold(f64::NEG_INFINITY, f64::max);
                 let mut keys = PropertyKeys::for_layers(layers);
-                // Source-level IDs are independent of expression property reads.
-                let promote = &src.json["promoteId"];
-                if let PropertyKeys::Known(keys) = &mut keys
-                    && let Some(id) = promote.as_str().or_else(|| promote[name].as_str())
-                {
-                    keys.insert(id.to_owned());
+                // Promotion and the cluster fallback read keys outside expressions.
+                if let (PropertyKeys::Known(keys), Some(id)) = (&mut keys, promote) {
+                    keys.extend([id.to_owned(), "cluster".into(), "cluster_id".into()]);
                 }
                 Rc::make_mut(&mut src.requirements).insert(name.to_owned(), LayerRequirements { max_zoom, keys });
             }
@@ -628,23 +661,50 @@ impl Renderer {
             keep_buckets: true,
             export: None,
         };
-        r.set_max_zoom(22.0);
+        r.apply_style_projection(view);
         r
+    }
+
+    fn active_warp(&self) -> Option<&Rc<reproject::Warp>> {
+        self.projected.as_ref().map(ActiveProjection::warp)
+    }
+
+    fn apply_style_projection(&mut self, view: View) {
+        let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
+        let globeness = self.style.globeness(zoom);
+        if globeness > 0.0 && view.width > 0 && view.height > 0 {
+            let clamped = View { zoom, ..view };
+            let (warp, mercator) = reproject::Warp::new_globe(&clamped, globeness);
+            self.view = mercator.unwrap_or(clamped);
+            self.projected = Some(ActiveProjection::Globe { view, warp: Rc::new(warp) });
+        } else {
+            self.view = view;
+            self.projected = None;
+        }
+        self.rebuild_transform();
+    }
+
+    fn rebuild_transform(&mut self) {
+        *self.glyph_plan.get_mut() = None;
+        let v = self.view;
+        let zoom = v.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
+        let (w, h) = (v.width as f64, v.height as f64);
+        self.transform = match self.active_warp() {
+            // The Mercator picture's resolution; vertices are drawn at the output's (`reprojected`).
+            Some(warp) => Transform::unconstrained(v.center, zoom, v.bearing, w, h, warp.picture_ratio),
+            None => Transform::new(v.center, zoom, v.bearing, w, h, v.pixel_ratio),
+        };
+        self.transform.set_margin(v.margin);
     }
 
     /// MapLibre's `maxZoom` map option: clamps the camera zoom and bounds tile slicing.
     pub fn set_max_zoom(&mut self, max_zoom: f64) {
-        *self.glyph_plan.get_mut() = None;
         self.max_zoom = max_zoom;
-        let v = self.view;
-        let zoom = v.zoom.clamp(tile::MIN_ZOOM, max_zoom);
-        let (w, h) = (v.width as f64, v.height as f64);
-        self.transform = match &self.projected {
-            // The Mercator picture's resolution; vertices are drawn at the output's (`reprojected`).
-            Some((_, warp)) => Transform::unconstrained(v.center, zoom, v.bearing, w, h, warp.picture_ratio),
-            None => Transform::new(v.center, zoom, v.bearing, w, h, v.pixel_ratio),
-        };
-        self.transform.set_margin(v.margin);
+        if let Some(ActiveProjection::Globe { view, .. }) = self.projected {
+            self.apply_style_projection(view);
+            return;
+        }
+        self.rebuild_transform();
     }
 
     /// Moves the camera. Fetched resources and the layer buckets built from them are kept (up
@@ -652,18 +712,28 @@ impl Renderer {
     /// Call `needs()` again afterwards. A new pixel ratio refetches the sprite.
     pub fn set_view(&mut self, view: View) {
         let tiled = self.tiled();
-        self.projected = None;
-        if view == self.view {
+        let prev_view = match &self.projected {
+            Some(ActiveProjection::Globe { view: v, .. }) => Some(*v),
+            None => Some(self.view),
+            Some(ActiveProjection::Projected(..)) => None,
+        };
+        if prev_view == Some(view) {
             if view.tiled != tiled {
                 // Tiles keep more points (see `tile_layers`), whose text may need more glyphs.
                 *self.glyph_plan.get_mut() = None;
             }
             return;
         }
-        if view.pixel_ratio != self.view.pixel_ratio && !self.style.json["sprite"].is_null() {
-            self.sprites = sprite::Sprites::new(&self.style.json["sprite"], view.pixel_ratio);
+        self.sync_pixel_ratio(view.pixel_ratio);
+        self.clock += 1;
+        self.apply_style_projection(view);
+    }
+
+    fn sync_pixel_ratio(&mut self, pixel_ratio: f64) {
+        if pixel_ratio != self.view.pixel_ratio && !self.style.json["sprite"].is_null() {
+            self.sprites = sprite::Sprites::new(&self.style.json["sprite"], pixel_ratio);
         }
-        if (view.pixel_ratio > 1.0) != (self.view.pixel_ratio > 1.0) {
+        if (pixel_ratio > 1.0) != (self.view.pixel_ratio > 1.0) {
             for src in self.sources.values_mut() {
                 if matches!(&src.data, Data::Tiled(tj) if tj.uses_ratio) {
                     std::mem::swap(&mut src.tiles, &mut src.other_density);
@@ -673,9 +743,6 @@ impl Renderer {
                 }
             }
         }
-        self.view = view;
-        self.clock += 1;
-        self.set_max_zoom(self.max_zoom);
     }
 
     /// For hosts running overlapping renders on one renderer (each one's `set_view`, `needs`,
@@ -700,16 +767,18 @@ impl Renderer {
     /// directly; rasters and DEMs are rendered in Mercator (like `set_view`) and the picture is
     /// warped. Call `needs()` again afterwards.
     pub fn set_projected_view(&mut self, view: &reproject::ProjectedView) -> Result<(), Error> {
-        if self.projected.as_ref().is_some_and(|(v, _)| v == view) {
+        if matches!(&self.projected, Some(ActiveProjection::Projected(v, _)) if v == view) {
             return Ok(());
         }
         let tiled = self.tiled();
         let (warp, mercator) = reproject::Warp::new(view)?;
+        self.sync_pixel_ratio(view.pixel_ratio);
         if let Some(mercator) = mercator {
-            self.set_view(mercator);
+            self.view = mercator;
         }
-        self.projected = Some((view.clone(), Rc::new(warp)));
-        self.set_max_zoom(self.max_zoom);
+        self.clock += 1;
+        self.projected = Some(ActiveProjection::Projected(view.clone(), Rc::new(warp)));
+        self.rebuild_transform();
         if view.tiled != tiled {
             *self.glyph_plan.get_mut() = None;
         }
@@ -718,7 +787,7 @@ impl Renderer {
 
     /// Whether the view is a tile of a grid (`View::tiled`, `ProjectedView::tiled`).
     fn tiled(&self) -> bool {
-        self.projected.as_ref().map_or(self.view.tiled, |(v, _)| v.tiled)
+        self.projected.as_ref().map_or(self.view.tiled, ActiveProjection::tiled)
     }
 
     /// With a source, `needs()` asks for the data (only) that `export_tile` takes from it; with
@@ -755,9 +824,10 @@ impl Renderer {
     /// Keeps the cached tiles of tickets `oldest` and later, like `render_retaining`.
     pub fn export_tile(&mut self, oldest: u64) -> Result<Vec<u8>, Error> {
         let Some(id) = self.export.clone() else { return Err(Error::Unsupported("no export source set".into())) };
-        let Some((_, warp)) = self.projected.clone() else {
+        let Some(ActiveProjection::Projected(_, warp)) = &self.projected else {
             return Err(Error::Unsupported("export needs a projected view".into()));
         };
+        let warp = Rc::clone(warp);
         if !self.needs().is_empty() {
             return Err(Error::NotReady);
         }
@@ -1016,8 +1086,8 @@ impl Renderer {
         let raster = matches!(src.ty.as_str(), "raster" | "raster-dem");
         // Rasters and DEMs at the resolution of a projected view's Mercator picture, which may be
         // coarser than the output (`Warp::picture_ratio`).
-        let tile_size = match &self.projected {
-            Some((_, w)) if raster && w.picture_ratio != w.pixel_ratio => tile_size * w.pixel_ratio / w.picture_ratio,
+        let tile_size = match self.active_warp() {
+            Some(w) if raster && w.picture_ratio != w.pixel_ratio => tile_size * w.pixel_ratio / w.picture_ratio,
             _ => tile_size,
         };
         let z = self.transform.covering_zoom(tile_size, raster);
@@ -1050,7 +1120,7 @@ impl Renderer {
         // A projected view's rasters are drawn in the Mercator picture, and `composite` reads it within
         // a pixel (bilinearly) of the Mercator position of each output pixel: the tiles there, for the
         // pixels inside the margin. The pad (CSS pixels) has room for the picture's turn by a bearing.
-        if let Some((_, warp)) = self.projected.as_ref().filter(|(_, w)| src.ty == "raster" && w.margin > 0) {
+        if let Some(warp) = self.active_warp().filter(|w| src.ty == "raster" && w.margin > 0) {
             let inner = warp.inner_world_box();
             let (ws, off, pad) = (t.world_size, t.aligned_offset(), 2.0 / t.pixel_ratio);
             let s = ws / (1u64 << z) as f64;
@@ -1083,7 +1153,7 @@ impl Renderer {
             // In a projected view, also the world copies that land on the map across the
             // projection's antimeridian (drawn geometry is unwrapped around its central meridian).
             // Not for rasters and DEMs, drawn in the Mercator picture.
-            if let Some((_, warp)) = self.projected.as_ref().filter(|_| !raster) {
+            if let Some(warp) = self.active_warp().filter(|_| !raster) {
                 let n = (1u64 << canonical.z) as f64;
                 let x0 = (wrap as f64 * n + canonical.x as f64) / n;
                 for k in warp.branch_shifts(x0, x0 + 1.0 / n) {
@@ -1115,11 +1185,14 @@ impl Renderer {
             }
             return (covering.into_iter().map(|t| (t, t.canonical)).collect(), fetch);
         };
-        // `TileManager.maxUnderzooming`: parents are only sought this far below the ideal zoom.
-        let covering = self.covering(src);
-        let min_z = covering.first().map_or(0, |t| (t.overscaled_z as i32 - 10).max(tj.minzoom as i32)) as u8;
-        for t in covering {
-            let mut id = Self::data_tile(tj, t.canonical);
+        let sparse = src.ty == "vector" && tj.sparse;
+        for t in self.covering(src) {
+            let requested = Self::data_tile(tj, t.canonical);
+            // TileManager.maxUnderzooming. Sparse vectors search from the
+            // actual request, rasters from the ideal display tile.
+            let start_z = if sparse { requested.z } else { t.overscaled_z };
+            let min_z = start_z.saturating_sub(10).max(tj.minzoom);
+            let mut id = requested;
             loop {
                 match src.tiles.get(&id) {
                     None => {
@@ -1128,7 +1201,9 @@ impl Renderer {
                     }
                     Some(Some(_)) => {
                         stamp(&mut last_used, id, self.clock);
-                        let canonical = if id == Self::data_tile(tj, t.canonical) { t.canonical } else { id };
+                        // Slice sparse ancestors to the requested child. Drawing the
+                        // entire parent would duplicate features in loaded siblings.
+                        let canonical = if sparse || id == requested { t.canonical } else { id };
                         if canonical != id {
                             stamp(&mut src.slice_last_used.borrow_mut(), (id, canonical), self.clock);
                         }
@@ -1152,7 +1227,7 @@ impl Renderer {
     /// Resources still required before `render` can run. May grow after `provide`
     /// (tiles → glyph ranges → ...), so call it again after every round of `provide`.
     pub fn needs(&self) -> Vec<Resource> {
-        if self.projected.as_ref().is_some_and(|(_, w)| w.is_empty()) {
+        if self.active_warp().is_some_and(|w| w.is_empty()) {
             return vec![];
         }
         let mut out: BTreeSet<String> = match self.export {
@@ -1372,8 +1447,8 @@ impl Renderer {
     }
 
     /// Hand over fetched bytes for `url` (as returned by `needs()`). `None` means the host could
-    /// not fetch it (e.g. 404): a vector tile is then empty, a raster tile is replaced by an
-    /// ancestor, a glyph range leaves its glyphs missing.
+    /// not fetch it (e.g. 404). Raster and sparse vector sources try an ancestor.
+    /// Other vector tiles are empty. Missing glyph ranges leave their glyphs unavailable.
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
         let image_count = self.sprites.images.len();
         self.sprites.provide(url, bytes);
@@ -1407,7 +1482,7 @@ impl Renderer {
                             continue;
                         }
                         changed = true;
-                        // Like MapLibre: a missing vector tile is just empty; a missing raster
+                        // A missing non-sparse vector tile is empty. A missing raster
                         // tile lets a parent show through, while an empty raster response
                         // (HTTP 204) is a transparent tile.
                         // A DEM tile that fails to decode also lets a parent show through.
@@ -1422,6 +1497,7 @@ impl Renderer {
                             ("raster-dem", Some(b)) => image::Image::decode(b)
                                 .and_then(|i| dem_from(&i, &src.json, tj.encoding.as_deref()))
                                 .map(|d| TileData::Dem(Rc::new(d))),
+                            ("vector", None) if tj.sparse => None,
                             _ if raster => None,
                             _ => {
                                 let used = |name: &str| {
@@ -1464,7 +1540,7 @@ impl Renderer {
         if !self.needs().is_empty() {
             return Err(Error::NotReady);
         }
-        if let Some((_, w)) = self.projected.as_ref().filter(|(_, w)| w.is_empty()) {
+        if let Some(w) = self.active_warp().filter(|w| w.is_empty()) {
             return Ok(vec![0; (w.size[0] - 2 * w.margin) * (w.size[1] - 2 * w.margin) * 4]);
         }
         self.evict(oldest.min(self.clock));
@@ -1473,7 +1549,7 @@ impl Renderer {
             self.style.layers.iter().map(|l| !l.is_hidden(&expression::EvalContext::at_zoom(t.zoom))).collect();
         // In a projected view the Mercator picture (rasters and DEMs) is warped into `out` before
         // each layer drawn directly (and at the end); those layers are drawn with `out_ctx`.
-        let warp = self.projected.as_ref().map(|(_, w)| Rc::clone(w));
+        let warp = self.active_warp().cloned();
         // Resolve sources and place labels on the padded view. Only the drawing
         // camera loses the margin. Heatmaps still need their surrounding samples.
         let compact = warp.is_none()
@@ -1495,8 +1571,8 @@ impl Renderer {
                         | LayerType::Fill
                         | LayerType::Line
                         | LayerType::Circle
-                        | LayerType::Heatmap
                         | LayerType::Background
+                        | LayerType::Heatmap
                 )
         };
         // The Mercator picture, unless a projected view has no layer drawn in it.
@@ -1547,7 +1623,7 @@ impl Renderer {
         // `out` before the next layer drawn directly, and at the end.
         let mut warped_pending = false;
         // Without `keep_buckets`: the last layer drawing each (source, layout group)'s buckets.
-        let mut last_bucket_use: HashMap<(&str, usize), usize> = HashMap::default();
+        let mut last_bucket_use: HashMap<(&str, usize), (usize, bool)> = HashMap::default();
         if !self.keep_buckets {
             for (i, layer) in self.style.layers.iter().enumerate() {
                 if visible[i]
@@ -1555,7 +1631,10 @@ impl Renderer {
                     && self.layer_opacity(layer) != Some(0.0)
                     && let Some(src) = layer.source()
                 {
-                    last_bucket_use.insert((src, layer.layout_group_index()), i);
+                    let entry = last_bucket_use.entry((src, layer.layout_group_index())).or_default();
+                    entry.0 = i;
+                    entry.1 |= *layer.layer_type() == LayerType::Fill
+                        && layer.paint_properties().is_set("fill-rounded-corner-distance");
                 }
             }
         }
@@ -1681,12 +1760,17 @@ impl Renderer {
                 }
                 _ => {}
             });
-            if let Some(&last) = last_bucket_use.get(&(layer.source().unwrap_or(""), layer.layout_group_index()))
+            if let Some(&(last, rounded)) =
+                last_bucket_use.get(&(layer.source().unwrap_or(""), layer.layout_group_index()))
                 && last == i
             {
                 let key = render::BucketKey::geometry(layer, lctx);
                 for buckets in src.buckets.borrow().values() {
-                    buckets.borrow_mut().remove(&key);
+                    let mut cache = buckets.borrow_mut();
+                    cache.remove(&key);
+                    if rounded {
+                        cache.retain(|k, _| !matches!(k, render::BucketKey::RoundedFill {layout,..} if *layout == layer.layout_group_index()));
+                    }
                 }
             }
             if let Some(off) = &offscreen {
@@ -1751,12 +1835,19 @@ impl Renderer {
             let tiled = self.tiled();
             let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, tiled };
             let mut buckets = Vec::new();
+            // A bearing filter changes bucket membership as the camera turns. Avoid
+            // caching a stale selection or accumulating one bucket per angle.
+            let dynamic =
+                layer.filter().is_some_and(|f| f.dependencies().contains(expression::analysis::Dependencies::BEARING));
             for (rt, tl, tile_buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let l = self.source_layer(src, layer, tl.as_deref()).unwrap_or(&empty);
-                let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: Some(tile_buckets) };
-                // The layout is camera-independent except for the world copy (in its tile) and the
-                // pixel ratio (icon scaling and the sprite); placement is redone each render.
+                let tf = render::TileFeatures {
+                    tile: rt,
+                    mask: &no_mask,
+                    layer: l,
+                    buckets: (!dynamic).then_some(tile_buckets),
+                };
                 let key = self.symbol_key(layer, rt);
                 let prepared = labels.as_mut().and_then(|map| map.remove(&(index, rt)));
                 buckets.push(tf.bucket_keyed(key, || {
@@ -2999,6 +3090,54 @@ mod tests {
     }
 
     #[test]
+    fn rounded_fills_share_layout_but_keep_distinct_geometry() {
+        let style = r#"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Polygon",
+            "coordinates":[[[-90,60],[90,60],[90,-60],[-90,-60],[-90,60]]]}}},
+            "layers":[
+                {"id":"base","source":"g","type":"fill","paint":{"fill-color":"red"}},
+                {"id":"rounded","source":"g","type":"fill","paint":{"fill-color":"blue",
+                    "fill-rounded-corner-distance":["step",["zoom"],5000000,0.5,0]}}
+            ]}"#;
+        let view = View { zoom: 0.75, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let mut r = Renderer::new(style, view).unwrap();
+        assert_eq!(r.style.layers[0].layout_group_index(), r.style.layers[1].layout_group_index());
+        let pixels = r.render().unwrap();
+        let pixel = |x: usize, y: usize| &pixels[(512 * y + x) * 4..][..4];
+        // The tile is still at z0. The blue layer cuts away its corner, revealing red.
+        assert_eq!(pixel(48, 82), &[255, 0, 0, 255]);
+        assert_eq!(pixel(256, 256), &[0, 0, 255, 255]);
+        r.set_keep_buckets(false);
+        assert!(r.render().unwrap() == pixels);
+        assert!(r.sources["g"].buckets.borrow().values().all(|b| b.borrow().is_empty()));
+    }
+
+    #[test]
+    fn projected_fill_rounds_outer_and_hole_before_subdivision() {
+        let style = r#"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Polygon",
+            "coordinates":[[[-90,60],[90,60],[90,-60],[-90,-60],[-90,60]],
+                           [[-45,30],[-45,-30],[45,-30],[45,30],[-45,30]]]}}},
+            "layers":[{"id":"a","type":"fill","source":"g","paint":{
+                "fill-antialias":false,"fill-rounded-corner-distance":5000000}}]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&reproject::ProjectedView {
+            projjson: test_crs::geographic(),
+            bbox: [-180., -90., 180., 90.],
+            bearing: 0.,
+            width: 720,
+            height: 360,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        })
+        .unwrap();
+        let pixels = r.render().unwrap();
+        let alpha = |x: usize, y: usize| pixels[(720 * y + x) * 4 + 3];
+        assert_eq!(alpha(185, 65), 0); // Inside the original outer corner.
+        assert_eq!(alpha(272, 122), 255); // Inside the original hole corner.
+        assert_eq!(alpha(360, 180), 0);
+    }
+
+    #[test]
     fn projected_geometry_is_released_after_the_last_shared_layer() {
         let style = r#"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Polygon","coordinates":[[[-70,0],[60,15],[40,60],[-70,0]]]}}},"layers":[
             {"id":"a","type":"fill","source":"g"},
@@ -3074,6 +3213,20 @@ mod tests {
         assert!(expected != render(json!("viewport")));
         // Only a fractional camera zoom can select the map-aligned interval.
         assert!(expected == render(json!(["step", ["zoom"], "viewport", 0.5, "map", 1, "viewport"])));
+    }
+
+    #[test]
+    fn bearing_filter_tracks_rotation_on_reused_tiles() {
+        let style = r#"{"version":8,"sprite":"/sheet","sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[{"id":"i","type":"symbol","source":"s","filter":[">",["bearing"],45],"layout":{"icon-image":"dot"}}]}"#;
+        let view = View { width: 128, height: 128, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let mut r = Renderer::new(style, view).unwrap();
+        r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+        r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+        for (bearing, visible) in [(0., false), (90., true), (-90., false)] {
+            r.set_view(View { bearing, ..view });
+            assert_eq!(r.render().unwrap().iter().any(|&b| b != 0), visible);
+        }
     }
 
     #[test]
@@ -3622,7 +3775,7 @@ mod tests {
         let rgba = render(&mut r, Some(&p));
         let (w, h) = (800, 1000);
         assert_eq!(rgba.len(), w * h * 4);
-        let warp = &r.projected.as_ref().unwrap().1;
+        let warp = r.active_warp().unwrap();
         let lat = 5f64;
         let [cx, cy] = warp.world_to_screen([tile::mercator_x(5.0), tile::mercator_y(lat)]);
         for (dx, dy, c) in [
@@ -3750,7 +3903,7 @@ mod tests {
             };
             assert!(rgba_shared == rgba);
         }
-        let warp = &renderer.projected.as_ref().unwrap().1;
+        let warp = renderer.active_warp().unwrap();
         let at = |x: usize, y: usize| -> [u8; 4] { rgba[(y * 256 + x) * 4..][..4].try_into().unwrap() };
         let run = |x0: usize, y0: usize, dx: usize, dy: usize, hit: &dyn Fn([u8; 4]) -> bool| {
             (0..256)
@@ -4012,7 +4165,7 @@ mod tests {
         r.set_projected_view(&view).unwrap();
         assert!(r.needs().is_empty());
         let rgba = r.render().unwrap();
-        let [_, y] = r.projected.as_ref().unwrap().1.world_to_screen([tile::mercator_x(175.0), tile::mercator_y(10.0)]);
+        let [_, y] = r.active_warp().unwrap().world_to_screen([tile::mercator_x(175.0), tile::mercator_y(10.0)]);
         let blue: Vec<usize> = (0..w)
             .filter(|&x| {
                 let p = &rgba[(y as usize * w + x) * 4..][..4];
@@ -4319,5 +4472,60 @@ mod tests {
         let dash = |p: &[u8]| p[1] < 128;
         let (limb, center) = (changes(&dashes, 12, &dash), changes(&dashes, 104, &dash));
         assert!(center >= 4 && limb.abs_diff(center) <= 1, "dash changes: limb {limb}, center {center}");
+    }
+
+    #[test]
+    fn style_globe_projection_renders_disk_and_transitions_to_mercator() {
+        let globe_style = r##"{
+            "version": 8,
+            "projection": { "type": "globe" },
+            "sources": {},
+            "layers": [{ "id": "bg", "type": "background", "paint": { "background-color": "#00ff00" } }]
+        }"##;
+        let view = |zoom: f64| View {
+            center: [0.0, 0.0],
+            zoom,
+            bearing: 0.0,
+            width: 128,
+            height: 128,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(globe_style, view(0.0)).unwrap();
+        assert_eq!(r.style.globeness(0.0), 1.0);
+        assert!((r.style.globeness(11.5) - 0.5).abs() < 1e-9);
+        assert_eq!(r.style.globeness(12.0), 0.0);
+
+        // At zoom 0, globe renders a circular disk inside 128x128: center is green, corner is transparent.
+        let img = r.render().unwrap();
+        fn px(buf: &[u8], x: usize, y: usize) -> &[u8] {
+            &buf[(y * 128 + x) * 4..][..4]
+        }
+        assert_eq!(px(&img, 64, 64), [0, 255, 0, 255]);
+        assert_eq!(px(&img, 0, 0), [0, 0, 0, 0]);
+
+        // At zoom 13, `"globe"` transitions to flat Web Mercator: corners are green too.
+        r.set_view(view(13.0));
+        let merc = r.render().unwrap();
+        assert_eq!(px(&merc, 64, 64), [0, 255, 0, 255]);
+        assert_eq!(px(&merc, 0, 0), [0, 255, 0, 255]);
+
+        // Explicit `set_projected_view` overrides style globe, and `set_view` restores it.
+        let crs = projection::test_crs::projected("Mercator (variant A)", projection::test_crs::WGS84, &[]);
+        let pv = reproject::ProjectedView::fit(&crs, [-1e6, -1e6, 1e6, 1e6], 128, 1.0, 0);
+        r.set_projected_view(&pv).unwrap();
+        let proj = r.render().unwrap();
+        assert_eq!(px(&proj, 0, 0), [0, 255, 0, 255]);
+
+        r.set_view(view(0.0));
+        let back = r.render().unwrap();
+        assert_eq!(px(&back, 64, 64), [0, 255, 0, 255]);
+        assert_eq!(px(&back, 0, 0), [0, 0, 0, 0]);
+
+        // `"vertical-perspective"` stays spherical at every zoom.
+        let vp_style = globe_style.replace("\"globe\"", "\"vertical-perspective\"");
+        let vp = Renderer::new(&vp_style, view(13.0)).unwrap();
+        assert_eq!(vp.style.globeness(13.0), 1.0);
     }
 }

@@ -3,6 +3,9 @@
   "layer_types": {
     "fill-extrusion": "3D layer"
   },
+  "layout_properties": {
+    "symbol-height-offset": "3D symbol altitude"
+  },
   "source_types": {
     "video": "video source (browser only)",
     "canvas": "canvas source (browser only)"
