@@ -45,4 +45,24 @@ The six globe tests that still fail: `vector-tiles-z0`,
 `background-pattern`, `icon-text-translate-viewport`,
 `image-non-parallelogram`, `raster-planet` and `raster-pole`.
 
-Vertex counts and render time were not measured.
+## Cost
+
+First render of the 46 globe render tests that run, native release build on
+an Apple M-series CPU, the minimum of five alternating rounds of
+`ML2D_VERIFY_REUSE=1 ml2drender render-tests globe` (`first_us` in
+`target/test-report/render/reuse.json`), summed:
+
+| Tests | Before ms | After ms | Change |
+|---|---:|---:|---:|
+| All 46 | 505.1 | 643.9 | +27.5% |
+| 19 with a fill layer | 316.8 | 453.9 | +43.3% |
+| 16 with a line layer | 243.5 | 368.4 | +51.3% |
+| 21 with neither | 133.8 | 133.2 | -0.4% |
+
+The tests with a line layer also fill the planet. The time goes to the
+triangles inside fills, not to the rings: `fill-planet-solid` has 1,040 ring
+points and 472,100 triangles before, 2,064 and 892,978 after. Ring points
+on the grid give the triangulation more thin triangles, and each is split
+along its long edges. Keeping only the grid crossings that move the
+projected outline by over 0.06 pixels did not reduce the time and lost a
+test. WASM was not measured.

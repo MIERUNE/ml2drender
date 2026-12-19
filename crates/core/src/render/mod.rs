@@ -570,10 +570,11 @@ impl FillBucket {
                 let mut edge = false;
                 if let Some((project, tol, split)) = &projection {
                     // Subdivision appends vertices after the rings. Keep indices local.
-                    // On a globe's grid a ring's segments stay whole: none is over a cell's diagonal.
+                    // On a globe's grid a ring's segments stay whole (none is over a cell's
+                    // diagonal), and the triangles inside need be no finer than elsewhere.
                     let step = match *split {
                         Split::Even(step) => step,
-                        Split::Grid { cell, .. } => cell * 1.5,
+                        Split::Grid { cell, .. } => (cell * 1.5).max(ctx.adaptive_step(&tf.tile)),
                     };
                     indices = subdivide(&mut points, start, &indices, step, *tol, project);
                     let local = &points[start..];
