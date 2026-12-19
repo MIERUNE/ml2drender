@@ -18,6 +18,7 @@ type P = [f64; 2];
 
 /// One placed symbol to draw: bucket, symbol and where its quads go.
 struct Item {
+    opacity: f32,
     bucket: usize,
     symbol: usize,
     sort_key: f64,
@@ -339,7 +340,9 @@ fn draw_pass(
             if has_sort_key && bucket.can_overlap {
                 sort_by_key = true;
             }
+            let opacity = placement.fade.map_or(1., |a| a[usize::from(!is_text)]);
             items.push(Item {
+                opacity,
                 bucket: bi,
                 symbol: si,
                 sort_key,
@@ -595,7 +598,7 @@ fn draw_symbol(
             paint_cache = Some((q.section, paint_for(pass, ctx, bucket, sym, q.section, m.is_text)));
         }
         let paint = &paint_cache.as_ref().unwrap().1;
-        let total_opacity = paint.opacity;
+        let total_opacity = paint.opacity * item.opacity;
         if total_opacity < 0.1 {
             continue;
         }

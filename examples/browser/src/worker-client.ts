@@ -1,8 +1,8 @@
-import type { Crs, SourceTile, Tile } from '@ml2drender/wasm';
+import type { Crs, SourceTile, Tile, View } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
 import type { WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
 
-type TileImage = Pick<Extract<WorkerResponse, { kind: 'image' }>, 'bitmap' | 'renderMs'>;
+type TileImage = Pick<Extract<WorkerResponse, { kind: 'image' }>, 'bitmap' | 'renderMs' | 'loading' | 'fading'>;
 type SourceData = Pick<Extract<WorkerResponse, { kind: 'source' }>, 'data' | 'renderMs'>;
 
 // Each worker's WASM memory stays at its peak (hundreds of MB for a dense style in a projected CRS). Touch devices,
@@ -44,6 +44,7 @@ export class TileWorker {
     draining: false,
     worker: new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module' }),
   }));
+  onInvalidate?: () => void;
   private generation = 0;
   private nextId = 0;
 
@@ -55,7 +56,9 @@ export class TileWorker {
           if (response.kind === 'image') response.bitmap.close();
           return;
         }
-        if (response.kind === 'ready') {
+        if (response.kind === 'invalidate') {
+          this.onInvalidate?.();
+        } else if (response.kind === 'ready') {
           slot.initializing?.resolve();
           slot.initializing = undefined;
         } else if (response.kind === 'error' && response.id === undefined) {
@@ -94,15 +97,19 @@ export class TileWorker {
     slot.active.clear();
   }
 
-  async init(style: StyleSpecification): Promise<void> {
+  async init(style: StyleSpecification, continuous = false): Promise<void> {
     const replaced = new Error('Style changed');
 
     const generation = ++this.generation;
-    await Promise.all(this.slots.map((slot) => {
+    await Promise.all(this.slots.map((slot, index) => {
       this.rejectAll(slot, replaced);
       return new Promise<void>((resolve, reject) => {
         slot.initializing = { resolve, reject };
-        slot.worker.postMessage({ kind: 'init', generation, style, cache: CACHE } satisfies WorkerRequest);
+        // One persistent renderer owns the placement history for this camera.
+        const progressive = continuous && index === 0;
+        const animate = progressive && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const cache = progressive ? { ttlMs: Infinity } : CACHE;
+        slot.worker.postMessage({ kind: 'init', generation, style, cache, continuous: progressive, symbolFadeDuration: animate ? 180 : 0 } satisfies WorkerRequest);
       });
     }));
   }
@@ -112,20 +119,28 @@ export class TileWorker {
     return this.request({ kind: 'render', tile, crs }, signal) as Promise<TileImage>;
   }
 
+  renderView(view: View, crs: Crs | undefined, signal: AbortSignal): Promise<TileImage> {
+    return this.request({ kind: 'view', view, crs }, signal) as Promise<TileImage>;
+  }
+
   /** A tile of a source of the style in `crs` (see `ProjectedRenderer.getTile`). */
   getTile(tile: SourceTile, crs: Crs, signal: AbortSignal): Promise<SourceData> {
     return this.request({ kind: 'source', tile, crs }, signal) as Promise<SourceData>;
   }
 
-  private async request(body: { kind: 'render'; tile: Tile; crs?: Crs } | { kind: 'source'; tile: SourceTile; crs: Crs }, signal: AbortSignal) {
+  private async request(body: { kind: 'view'; view: View; crs?: Crs } | { kind: 'render'; tile: Tile; crs?: Crs } | { kind: 'source'; tile: SourceTile; crs: Crs }, signal: AbortSignal) {
     signal.throwIfAborted();
     const { promise, resolve, reject } = Promise.withResolvers<TileImage | SourceData>();
     const job = { request: { ...body, generation: this.generation, id: ++this.nextId }, signal, resolve, reject };
     const load = (slot: Slot) => slot.waiting.size + slot.active.size;
     // Prefer the same worker for a 2x2 block of sibling tiles when loads tie.
-    const { x, y } = body.tile;
-    const preferred = this.slots[(Math.floor(x / 2) + 3 * Math.floor(y / 2)) % this.slots.length];
-    const slot = this.slots.reduce((a, b) => load(a) <= load(b) ? a : b, preferred);
+    // Successive views prefer worker zero to reuse decoded tiles and buckets.
+    let slot = this.slots[0];
+    if (body.kind !== 'view') {
+      const { x, y } = body.tile;
+      const preferred = this.slots[(Math.floor(x / 2) + 3 * Math.floor(y / 2)) % this.slots.length];
+      slot = this.slots.reduce((a, b) => load(a) <= load(b) ? a : b, preferred);
+    }
     const abort = () => {
       // A running render still owns its slot until the worker replies.
       slot.waiting.delete(job);
