@@ -287,6 +287,17 @@ pnpm build:docs        # API reference (TypeDoc) → target/docs/
 pnpm bench base=<dir> head=.   # compares WASM performance between two checkouts
 ```
 
+CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
+the same view twice on one renderer. A change in any RGBA byte fails the run,
+including for cases with a known difference from GL JS. Add a case substring
+to reproduce a failure, for example `ML2D_VERIFY_REUSE=1 pnpm test:render filter/bearing`.
+
+The `test-summary` artifact includes the per-case verdicts and hashes in
+`results.json` and the two render times in `reuse.json`. The times are wall
+microseconds spent inside `render()`, excluding fixture loading and image
+comparison. Use these single samples to find expensive cases and confirm
+performance changes with repeated benchmarks.
+
 ```text
 crates/core/               rendering engine (sans-IO)
 crates/wasm/               C ABI for WebAssembly

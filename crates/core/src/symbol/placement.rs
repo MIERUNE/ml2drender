@@ -281,6 +281,17 @@ impl TileProjection {
         let r = self.transform.pixel_ratio;
         [s[0] / r + self.padding, s[1] / r + self.padding]
     }
+
+    /// On a globe: `(dist_ratio, perspective_ratio, occluded, pitched_correction)` at tile point `p`.
+    fn globe_perspective(&self, p: P) -> Option<(f64, f64, bool, f64)> {
+        let warp = self.transform.warp().filter(|w| w.is_globe())?;
+        let w = self.world(p);
+        let m = [w[0] / self.transform.world_size, w[1] / self.transform.world_size];
+        let dist_ratio = warp.globe_perspective_scale(m);
+        let persp_ratio = (0.5 + 0.5 * dist_ratio).clamp(0.0, 4.0);
+        let occluded = self.transform.on_map(w).is_none();
+        Some((dist_ratio, persp_ratio, occluded, warp.globe_pitched_correction(m)))
+    }
 }
 
 /// `calculateVariableLayoutShift`.
@@ -292,6 +303,7 @@ pub fn variable_layout_shift(anchor: &str, width: f64, height: f64, text_offset:
 struct BoxParams {
     text_pixel_ratio: f64,
     rotate_with_map: bool,
+    pitch_with_map: bool,
     translation: P,
 }
 
@@ -584,11 +596,12 @@ impl<'a> BucketPlacer<'a> {
         let has_icon_data = !bucket.icon.is_empty();
         let overscale = 2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32);
         let to_tile = EXTENT / ctx.tile_px(&tile);
-        let params = |side: &str| {
+        let params = |side: &str, rotate_with_map: bool, pitch_with_map: bool| {
             let translation = ctx.translate(layer, side, &tile);
             BoxParams {
                 text_pixel_ratio: 512.0 * overscale / EXTENT,
-                rotate_with_map: res.text_rotation_alignment == "map",
+                rotate_with_map,
+                pitch_with_map,
                 translation: [translation[0] * to_tile, translation[1] * to_tile],
             }
         };
@@ -616,8 +629,8 @@ impl<'a> BucketPlacer<'a> {
             group: lb.group,
             text_padding: num(&lay("text-padding")),
             proj: TileProjection::new(ctx, &tile, padding),
-            text_params: params("text"),
-            icon_params: params("icon"),
+            text_params: params("text", res.text_rotation_alignment == "map", res.text_pitch_alignment == "map"),
+            icon_params: params("icon", res.icon_rotation_alignment == "map", res.icon_pitch_alignment == "map"),
             avoid_edges,
             has_variable_anchors: bucket.instances.iter().any(|i| !i.anchor_offsets.is_empty()),
         }
@@ -676,15 +689,93 @@ impl<'a> BucketPlacer<'a> {
         r
     }
 
-    /// `getProjectedCollisionBoundaries` at pitch 0.
+    /// `getProjectedCollisionBoundaries` at pitch 0 (with globe perspective & pitch-with-map).
     fn project_box(&self, b: &CollisionBox, p: &BoxParams, shift: Option<P>) -> [f64; 4] {
+        self.project_box_with_status(b, p, shift).0
+    }
+
+    /// Returns `(aabb, occluded, perspective_ratio)`.
+    fn project_box_with_status(&self, b: &CollisionBox, p: &BoxParams, shift: Option<P>) -> ([f64; 4], bool, f64) {
         let x = b.anchor[0] + p.translation[0];
         let y = b.anchor[1] + p.translation[1];
+        if let Some((dist_ratio, persp_ratio, anchor_occluded, pitched_corr)) = self.proj.globe_perspective([x, y]) {
+            if p.pitch_with_map {
+                let zoom_fraction = self.ctx.transform.zoom - self.bucket.tile.overscaled_z as f64;
+                let mut dist_mult = 2f64.powf(-zoom_fraction) * pitched_corr;
+                if shift.is_none() {
+                    let pitch_ratio = 1.0 / dist_ratio.max(1e-6);
+                    dist_mult *= (0.5 + 0.5 * pitch_ratio).clamp(0.0, 4.0);
+                }
+                let (ex, ey, sx, sy) = if p.rotate_with_map {
+                    (1.0, 0.0, 0.0, 1.0)
+                } else {
+                    let (s, c) = (-self.ctx.transform.bearing_rad).sin_cos();
+                    (c, s, -s, c)
+                };
+                let (mut bx, mut by) = (x, y);
+                if let Some(s) = shift {
+                    bx += ex * s[0] * dist_mult + sx * s[1] * dist_mult;
+                    by += ey * s[0] * dist_mult + sy * s[1] * dist_mult;
+                }
+                let (x1, x2, y1, y2) = (b.x1 * dist_mult, b.x2 * dist_mult, b.y1 * dist_mult, b.y2 * dist_mult);
+                let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
+                let offsets = [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]];
+                let mut any_visible = false;
+                let mut aabb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                for o in offsets {
+                    let tp = [bx + ex * o[0] + sx * o[1], by + ey * o[0] + sy * o[1]];
+                    if self.proj.in_domain(tp) {
+                        any_visible = true;
+                        let sp = self.proj.project(tp);
+                        aabb[0] = aabb[0].min(sp[0]);
+                        aabb[1] = aabb[1].min(sp[1]);
+                        aabb[2] = aabb[2].max(sp[0]);
+                        aabb[3] = aabb[3].max(sp[1]);
+                    }
+                }
+                return (aabb, !any_visible, persp_ratio);
+            }
+            if anchor_occluded {
+                return ([f64::NAN; 4], true, persp_ratio);
+            }
+            let pt = self.proj.project([x, y]);
+            let m = p.text_pixel_ratio * persp_ratio;
+            if !p.rotate_with_map {
+                let (sx, sy) = shift.map_or((0.0, 0.0), |s| (s[0] * m, s[1] * m));
+                let aabb = [pt[0] + sx + b.x1 * m, pt[1] + sy + b.y1 * m, pt[0] + sx + b.x2 * m, pt[1] + sy + b.y2 * m];
+                return (aabb, false, persp_ratio);
+            }
+            let east = self.proj.project([x + 1.0, y]);
+            let (tx, ty) = (east[0] - pt[0], east[1] - pt[1]);
+            let angle = (ty / tx).atan() + if tx < 0.0 { std::f64::consts::PI } else { 0.0 };
+            let (sin, cos) = angle.sin_cos();
+            let (ex, ey, sx, sy) = (cos, sin, -sin, cos);
+            let (mut bx, mut by) = (pt[0], pt[1]);
+            if let Some(s) = shift {
+                bx += ex * s[0] * m + sx * s[1] * m;
+                by += ey * s[0] * m + sy * s[1] * m;
+            }
+            let (x1, x2, y1, y2) = (b.x1 * m, b.x2 * m, b.y1 * m, b.y2 * m);
+            let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
+            let offsets = [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]];
+            let pts = offsets.map(|o| [bx + ex * o[0] + sx * o[1], by + ey * o[0] + sy * o[1]]);
+            let aabb = [
+                pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
+                pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
+                pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
+                pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
+            ];
+            return (aabb, false, persp_ratio);
+        }
         let pt = self.proj.project([x, y]);
         let m = p.text_pixel_ratio;
         if !p.rotate_with_map {
             let (sx, sy) = shift.map_or((0.0, 0.0), |s| (s[0] * m, s[1] * m));
-            return [pt[0] + sx + b.x1 * m, pt[1] + sy + b.y1 * m, pt[0] + sx + b.x2 * m, pt[1] + sy + b.y2 * m];
+            return (
+                [pt[0] + sx + b.x1 * m, pt[1] + sy + b.y1 * m, pt[0] + sx + b.x2 * m, pt[1] + sy + b.y2 * m],
+                false,
+                1.0,
+            );
         }
         // `_projectCollisionBox` with the screen direction of the tile's x axis.
         let east = self.proj.project([x + 1.0, y]);
@@ -701,15 +792,19 @@ impl<'a> BucketPlacer<'a> {
         let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
         let offsets = [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]];
         let pts = offsets.map(|o| [bx + ex * o[0] + sx * o[1], by + ey * o[0] + sy * o[1]]);
-        [
-            pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
-            pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
-            pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
-            pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
-        ]
+        (
+            [
+                pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
+                pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
+                pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
+                pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
+            ],
+            false,
+            1.0,
+        )
     }
 
-    /// `placeCollisionBox` at pitch 0. Returns (box, placeable).
+    /// `placeCollisionBox` at pitch 0. Returns (box, placeable, occluded).
     fn place_box(
         &self,
         index: &CollisionIndex,
@@ -717,12 +812,15 @@ impl<'a> BucketPlacer<'a> {
         mode: Overlap,
         p: &BoxParams,
         shift: Option<P>,
-    ) -> ([f64; 4], bool) {
-        let bx = self.project_box(b, p, shift);
-        let placeable = self.avoid_edges.is_none_or(|e| inside_tile(bx, e))
+    ) -> ([f64; 4], bool, bool) {
+        const PERSPECTIVE_RATIO_CUTOFF: f64 = 0.6;
+        let (bx, occluded, persp_ratio) = self.project_box_with_status(b, p, shift);
+        let placeable = !occluded
+            && persp_ratio >= PERSPECTIVE_RATIO_CUTOFF
+            && self.avoid_edges.is_none_or(|e| inside_tile(bx, e))
             && index.inside_grid(bx)
             && (mode == Overlap::Always || !index.grid.hit_test(bx, mode, self.group));
-        (bx, placeable)
+        (bx, placeable, occluded || persp_ratio < PERSPECTIVE_RATIO_CUTOFF)
     }
 
     /// `canPlaceAtVariableAnchor`: in a tile view, a label crosses the tile border only at its first
@@ -752,12 +850,13 @@ impl<'a> BucketPlacer<'a> {
         *out = InstancePlacement::default();
         let bucket = self.bucket;
         let inst = &bucket.instances[i];
+        let is_globe = self.ctx.transform.warp().is_some_and(|w| w.is_globe());
         // A world copy past a projection's antimeridian (also drawn on the map's other side).
-        if !self.proj.in_domain(inst.anchor) || self.skipped(i) {
+        if (!is_globe && !self.proj.in_domain(inst.anchor)) || self.skipped(i) {
             return false;
         }
         let (text_mode, icon_mode) = (self.text_mode, self.icon_mode);
-        let mut placed_text: Option<([f64; 4], bool)> = None;
+        let mut placed_text: Option<([f64; 4], bool, bool)> = None;
         let mut placed_vertical = false;
         let mut shift: Option<P> = None;
         if let Some(text_box) = &inst.text_box {
@@ -795,7 +894,7 @@ impl<'a> BucketPlacer<'a> {
                                 shift = Some(s);
                                 return Some(r);
                             }
-                            last = Some((r.0, false));
+                            last = Some((r.0, false, r.2));
                         }
                         mode = text_mode;
                     }
@@ -832,30 +931,46 @@ impl<'a> BucketPlacer<'a> {
             }
         }
         let mut place_text = placed_text.is_some_and(|p| p.1);
+        let mut text_occluded = placed_text.is_some_and(|p| p.2);
         let mut circles: Option<(Vec<[f64; 3]>, bool)> = None;
         if let (Some(d), Some(sym)) = (inst.collision_circle_diameter, inst.text[1]) {
-            let c = place_circles(
-                self.ctx,
-                bucket,
-                &bucket.text[sym],
-                index,
-                text_mode,
-                self.group,
-                d,
-                self.text_padding,
-                self.text_params.translation,
-                self.avoid_edges,
-            );
-            place_text = text_mode == Overlap::Always || (!c.0.is_empty() && !c.1);
-            circles = Some(c);
+            let symbol = &bucket.text[sym];
+            let anchor_occluded = self
+                .proj
+                .globe_perspective([
+                    symbol.anchor[0] + self.text_params.translation[0],
+                    symbol.anchor[1] + self.text_params.translation[1],
+                ])
+                .is_some_and(|(_, pr, occ, _)| occ || pr < 0.6);
+            if anchor_occluded {
+                place_text = false;
+                text_occluded = true;
+            } else {
+                let c = place_circles(
+                    self.ctx,
+                    bucket,
+                    symbol,
+                    index,
+                    text_mode,
+                    self.group,
+                    d,
+                    self.text_padding,
+                    self.text_params.translation,
+                    self.avoid_edges,
+                    &self.proj,
+                );
+                place_text = text_mode == Overlap::Always || (!c.0.is_empty() && !c.1);
+                circles = Some(c);
+            }
         }
-        let mut placed_icon: Option<([f64; 4], bool)> = None;
+        let mut placed_icon: Option<([f64; 4], bool, bool)> = None;
         if let Some(icon_box) = &inst.icon_box {
             let b = if placed_vertical { inst.vertical_icon_box.as_ref().unwrap_or(icon_box) } else { icon_box };
             let s = if self.has_icon_text_fit { shift } else { None };
             placed_icon = Some(self.place_box(index, b, icon_mode, &self.icon_params, s));
         }
         let mut place_icon = placed_icon.is_some_and(|p| p.1);
+        let icon_occluded = placed_icon.is_some_and(|p| p.2);
         let icon_without_text =
             self.text_optional || (inst.num_glyph_vertices == 0 && inst.num_vertical_glyph_vertices == 0);
         let text_without_icon = self.icon_optional || inst.num_icon_vertices == 0;
@@ -868,10 +983,10 @@ impl<'a> BucketPlacer<'a> {
             place_icon = place_icon && place_text;
         }
         let group = self.group;
-        if place_text && let Some((b, true)) = placed_text {
+        if place_text && let Some((b, true, _)) = placed_text {
             index.insert(b, text_mode, group, self.text_ignore);
         }
-        if place_icon && let Some((b, true)) = placed_icon {
+        if place_icon && let Some((b, true, _)) = placed_icon {
             index.insert(b, icon_mode, group, self.icon_ignore);
         }
         if let (Some((cs, _)), true) = (&circles, place_text) {
@@ -880,8 +995,8 @@ impl<'a> BucketPlacer<'a> {
                 grid.insert_circle(text_mode, group, c[0], c[1], c[2]);
             }
         }
-        out.text = place_text || self.always_show_text;
-        out.icon = place_icon || self.always_show_icon;
+        out.text = (place_text || self.always_show_text) && !text_occluded;
+        out.icon = (place_icon || self.always_show_icon) && !icon_occluded;
         out.text || out.icon
     }
 }
@@ -915,12 +1030,16 @@ fn place_circles(
     padding: f64,
     translation: P,
     avoid_edges: Option<[f64; 4]>,
+    proj: &TileProjection,
 ) -> (Vec<[f64; 3]>, bool) {
-    let font_size = bucket.text_size.for_feature(ctx.transform.zoom, symbol.size);
+    let persp = proj
+        .globe_perspective([symbol.anchor[0] + translation[0], symbol.anchor[1] + translation[1]])
+        .map_or(1.0, |(_, pr, _, _)| pr);
+    let font_size = bucket.text_size.for_feature(ctx.transform.zoom, symbol.size) * persp;
     let Some(path) = super::projection::label_path(ctx, bucket, symbol, font_size, translation) else {
         return (vec![], false);
     };
-    let radius = diameter * 0.5 + padding;
+    let radius = diameter * 0.5 * persp + padding;
     let (min, max) = ([-index.padding; 2], [index.screen_right, index.screen_bottom]);
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for p in &path {
