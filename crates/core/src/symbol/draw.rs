@@ -23,6 +23,12 @@ struct Item {
     sort_key: f64,
     /// Per-quad label-plane point and angle (line labels); otherwise the anchor for all quads.
     positions: Vec<(P, f64)>,
+    /// Tile-space translation (for globe perspective ratio evaluation).
+    translation: P,
+    /// For globe `pitch-alignment: map`, the tile-space anchor (with translation & variable shift).
+    pitched_tile_anchor: Option<P>,
+    /// Per-symbol screen rotation for `rotation-alignment: map` on a globe (varies by longitude/latitude).
+    symbol_rotation: f64,
 }
 
 /// Fragment paint of a symbol (per feature/section).
@@ -112,6 +118,8 @@ fn draw_pass(
     let lay_now = |n: &str| layer.layout(n).evaluate(&crate::expression::EvalContext::at_zoom(t.zoom));
     let keep_upright = lay_now(&format!("{prefix}-keep-upright")).is_truthy();
     let has_sort_key = !layer.layout("symbol-sort-key").is_constant();
+    let is_offset = layer.layout_properties().is_set("icon-offset");
+    let globe_warp = t.warp().filter(|w| w.is_globe());
     let mut sort_by_key = false;
     // Screen angle of the tile x axis (`u_rotate_symbol` / rotate-with-map label planes).
     let map_angle = t.bearing_rad;
@@ -126,7 +134,17 @@ fn draw_pass(
         let to_tile = EXTENT / ctx.tile_px(&tile);
         let tr = ctx.translate(layer, prefix, &tile);
         let translation = [tr[0] * to_tile, tr[1] * to_tile];
-        let projector = LineProjector::new(ctx, bucket, translation);
+        let to_world = ctx.tile_to_world(&tile);
+        let globe_dist_ratio = |tile_pt: P| -> f64 {
+            match globe_warp {
+                Some(w) => {
+                    let wp = to_world(tile_pt);
+                    w.globe_perspective_scale([wp[0] / t.world_size, wp[1] / t.world_size])
+                }
+                None => 1.0,
+            }
+        };
+        let projector = LineProjector::new_with_pitch(ctx, bucket, translation, pitch_with_map && along_line);
         let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
         let update_text_fit_icon = !is_text
             && has_variable
@@ -183,11 +201,24 @@ fn draw_pass(
                     continue;
                 }
                 use_vertical = false;
-                let a = projector.project([int16(sym.anchor[0]), int16(sym.anchor[1])]);
-                if a[0] < -buf || a[0] > t.width + buf || a[1] < -buf || a[1] > t.height + buf {
+                let a = projector.screen_of(projector.project([int16(sym.anchor[0]), int16(sym.anchor[1])]));
+                if !a[0].is_finite() || a[0] < -buf || a[0] > t.width + buf || a[1] < -buf || a[1] > t.height + buf {
                     continue;
                 }
-                let size = size_data.for_feature(t.zoom, sym.size);
+                let persp = if let Some(w) = globe_warp {
+                    let t_pt = [int16(sym.anchor[0]) + translation[0], int16(sym.anchor[1]) + translation[1]];
+                    let dr = globe_dist_ratio(t_pt);
+                    if pitch_with_map {
+                        let wp = to_world(t_pt);
+                        let corr = w.globe_pitched_correction([wp[0] / t.world_size, wp[1] / t.world_size]);
+                        (0.5 + 0.5 / dr.max(1e-6)).clamp(0.0, 4.0) * corr
+                    } else {
+                        (0.5 + 0.5 * dr).clamp(0.0, 4.0)
+                    }
+                } else {
+                    1.0
+                };
+                let size = size_data.for_feature(t.zoom, sym.size) * persp;
                 match projector.place_symbol(sym, size, keep_upright, rotate_to_line) {
                     super::projection::LinePlacement::Placed(p) => line_positions[si] = Some(p),
                     super::projection::LinePlacement::UseVertical => use_vertical = true,
@@ -222,6 +253,8 @@ fn draw_pass(
             let sym = &symbols[si];
             let inst = &bucket.instances[ii];
             let placement = &placements[bi][ii];
+            let mut pitched_tile_anchor = None;
+            let mut symbol_rotation = if rotate_with_map && !along_line { map_angle } else { 0.0 };
             let positions = if along_line {
                 match line_positions[si].take() {
                     Some(p) => p,
@@ -229,7 +262,17 @@ fn draw_pass(
                 }
             } else {
                 let base = projector.project(sym.anchor);
-                let angle = if rotate_with_map { map_angle } else { 0.0 };
+                let angle = if rotate_with_map {
+                    if globe_warp.is_some() && !pitch_with_map {
+                        let east = projector.project([sym.anchor[0] + 1.0, sym.anchor[1]]);
+                        (east[1] - base[1]).atan2(east[0] - base[0])
+                    } else {
+                        map_angle
+                    }
+                } else {
+                    0.0
+                };
+                symbol_rotation = angle;
                 let shift_source = if is_text {
                     has_variable.then_some(placement.variable.as_ref())
                 } else if update_text_fit_icon {
@@ -244,6 +287,10 @@ fn draw_pass(
                 let (point, glyph_angle) = match shift_source {
                     Some(None) => continue,
                     Some(Some(v)) => {
+                        let a_tile = [int16(sym.anchor[0]), int16(sym.anchor[1])];
+                        let t_anchor = [a_tile[0] + translation[0], a_tile[1] + translation[1]];
+                        let dr = globe_dist_ratio(t_anchor);
+                        let persp = if globe_warp.is_some() { (0.5 + 0.5 * dr).clamp(0.0, 4.0) } else { 1.0 };
                         let render_size = text_size.for_feature(
                             t.zoom,
                             inst.text
@@ -252,20 +299,39 @@ fn draw_pass(
                                 .next()
                                 .or(inst.vertical_text.as_ref())
                                 .map_or(sym.size, |&s| bucket.text[s].size),
-                        ) / ONE_EM;
+                        ) * persp
+                            / ONE_EM;
                         let (h, vv) = shaping::anchor_alignment(&v.anchor);
                         let shift = [
                             (-(h - 0.5) * v.width / v.text_box_scale + v.text_offset[0]) * render_size,
                             (-(vv - 0.5) * v.height / v.text_box_scale + v.text_offset[1]) * render_size,
                         ];
+                        if let Some(warp) = globe_warp
+                            && pitch_with_map
+                        {
+                            let wp = to_world(t_anchor);
+                            let corr = warp.globe_pitched_correction([wp[0] / t.world_size, wp[1] / t.world_size]);
+                            let px_to_tile = EXTENT / (512.0 * 2f64.powf(t.zoom - tile.overscaled_z as f64));
+                            let mut tshift = [shift[0] * px_to_tile * corr, shift[1] * px_to_tile * corr];
+                            if !rotate_with_map {
+                                tshift = rotate(tshift, -t.bearing_rad);
+                            }
+                            pitched_tile_anchor = Some([t_anchor[0] + tshift[0], t_anchor[1] + tshift[1]]);
+                        }
                         let shift = if rotate_with_map { rotate(shift, angle) } else { shift };
-                        let base = projector.project([int16(sym.anchor[0]), int16(sym.anchor[1])]);
+                        let base = projector.project(a_tile);
                         (
                             [base[0] + shift[0], base[1] + shift[1]],
                             vertical_angle(placement.orientation == Some(WritingMode::Vertical)),
                         )
                     }
-                    None => (base, vertical_angle(sym.writing_mode == WritingMode::Vertical)),
+                    None => {
+                        if globe_warp.is_some() && pitch_with_map {
+                            pitched_tile_anchor =
+                                Some([sym.anchor[0] + translation[0], sym.anchor[1] + translation[1]]);
+                        }
+                        (base, vertical_angle(sym.writing_mode == WritingMode::Vertical))
+                    }
                 };
                 vec![(point, glyph_angle); sym.quads.len()]
             };
@@ -273,7 +339,15 @@ fn draw_pass(
             if has_sort_key && bucket.can_overlap {
                 sort_by_key = true;
             }
-            items.push(Item { bucket: bi, symbol: si, sort_key, positions });
+            items.push(Item {
+                bucket: bi,
+                symbol: si,
+                sort_key,
+                positions,
+                translation,
+                pitched_tile_anchor,
+                symbol_rotation,
+            });
         }
     }
     if sort_by_key {
@@ -333,10 +407,11 @@ fn draw_pass(
                     ctx,
                     bucket,
                     sym,
-                    &item.positions,
+                    item,
                     size_data,
-                    rotate_with_map && !along_line,
-                    map_angle,
+                    rotate_with_map,
+                    pitch_with_map,
+                    is_offset,
                     &m,
                 );
             }
@@ -487,19 +562,35 @@ fn draw_symbol(
     ctx: &Ctx,
     bucket: &SymbolBucket,
     sym: &PlacedSymbol,
-    positions: &[(P, f64)],
+    item: &Item,
     size_data: &super::layout::SizeData,
-    rotate_symbol: bool,
-    map_angle: f64,
+    rotate_with_map: bool,
+    pitch_with_map: bool,
+    is_offset: bool,
     m: &Mode,
 ) {
     let t = ctx.transform;
     let dpr = t.pixel_ratio;
-    let size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
+    let mut size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
+    let globe_warp = t.warp().filter(|w| w.is_globe());
+    let to_world = ctx.tile_to_world(&bucket.tile);
+    let mut gamma_scale_factor = 1.0f32;
+    if let Some(warp) = globe_warp {
+        let wp = to_world([sym.anchor[0] + item.translation[0], sym.anchor[1] + item.translation[1]]);
+        let dr = warp.globe_perspective_scale([wp[0] / t.world_size, wp[1] / t.world_size]);
+        let distance_ratio = if pitch_with_map { 1.0 / dr.max(1e-6) } else { dr };
+        let persp_ratio = (0.5 + 0.5 * distance_ratio).clamp(0.0, 4.0);
+        if !is_offset {
+            size *= persp_ratio;
+        }
+        if pitch_with_map {
+            gamma_scale_factor = (1.0 / dr.max(1e-6)) as f32;
+        }
+    }
     let font_scale = if m.is_text { size / 24.0 } else { size };
     let mut paint_cache: Option<(usize, Paint)> = None;
     for (qi, q) in sym.quads.iter().enumerate() {
-        let Some(&(pos, glyph_angle)) = positions.get(qi) else { continue };
+        let Some(&(pos, glyph_angle)) = item.positions.get(qi) else { continue };
         if paint_cache.as_ref().is_none_or(|c| c.0 != q.section) {
             paint_cache = Some((q.section, paint_for(pass, ctx, bucket, sym, q.section, m.is_text)));
         }
@@ -508,24 +599,48 @@ fn draw_symbol(
         if total_opacity < 0.1 {
             continue;
         }
-        let angle = glyph_angle + if rotate_symbol { map_angle } else { 0.0 };
-        let (sin, cos) = angle.sin_cos();
         let pxo = |v: f64| int16(v * 16.0) / 16.0;
         let mfs = [int16(q.min_font_scale[0] * 256.0) / 256.0, int16(q.min_font_scale[1] * 256.0) / 256.0];
         let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
         let y = q.glyph_offset[1];
-        let corner = |i: usize, px: P| {
-            let o = q.corners[i];
-            let off = [int16(js_round32(o[0] * 32.0)) / 32.0, int16(js_round32((y + o[1]) * 32.0)) / 32.0];
-            let v = [off[0] * scale[0] + pxo(px[0]), off[1] * scale[1] + pxo(px[1])];
-            let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
-            [(pos[0] + r[0]) * dpr, (pos[1] + r[1]) * dpr]
-        };
         let (tl, br) = (q.pixel_offset_tl, q.pixel_offset_br);
-        let pts = [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)];
+        let pts = if let Some(warp) = globe_warp.filter(|_| pitch_with_map) {
+            let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
+            let (anchor_tile, angle) = match item.pitched_tile_anchor {
+                Some(a) => (a, glyph_angle + if rotate_with_map { 0.0 } else { -t.bearing_rad }),
+                None => ([pos[0] * to_tile, pos[1] * to_tile], glyph_angle),
+            };
+            let aw = to_world(anchor_tile);
+            let am = [aw[0] / t.world_size, aw[1] / t.world_size];
+            let proj_scale = warp.globe_pitched_correction(am) * to_tile;
+            let (sin, cos) = angle.sin_cos();
+            let corner = |i: usize, px: P| {
+                let o = q.corners[i];
+                let off = [int16(js_round32(o[0] * 32.0)) / 32.0, int16(js_round32((y + o[1]) * 32.0)) / 32.0];
+                let v = [off[0] * scale[0] + pxo(px[0]), off[1] * scale[1] + pxo(px[1])];
+                let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
+                t.world_to_screen(to_world([anchor_tile[0] + r[0] * proj_scale, anchor_tile[1] + r[1] * proj_scale]))
+            };
+            let pts = [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)];
+            if pts.iter().any(|p| !(p[0].is_finite() && p[1].is_finite())) {
+                continue;
+            }
+            pts
+        } else {
+            let angle = glyph_angle + item.symbol_rotation;
+            let (sin, cos) = angle.sin_cos();
+            let corner = |i: usize, px: P| {
+                let o = q.corners[i];
+                let off = [int16(js_round32(o[0] * 32.0)) / 32.0, int16(js_round32((y + o[1]) * 32.0)) / 32.0];
+                let v = [off[0] * scale[0] + pxo(px[0]), off[1] * scale[1] + pxo(px[1])];
+                let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
+                [(pos[0] + r[0]) * dpr, (pos[1] + r[1]) * dpr]
+            };
+            [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)]
+        };
         let [rx, ry, rw, rh] = q.rect.map(|v| v as f32);
         let uv = [[rx, ry], [rx + rw, ry], [rx, ry + rh], [rx + rw, ry + rh]];
-        let gamma_base = 0.105 / dpr as f32;
+        let gamma_base = 0.105 * gamma_scale_factor / dpr as f32;
         let fs = font_scale as f32;
         let sdf = q.is_sdf;
         let gamma = gamma_base / fs;
