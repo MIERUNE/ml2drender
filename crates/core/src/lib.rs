@@ -832,7 +832,9 @@ impl Renderer {
                     elevation = dem.elevation_at(x * d, y * d);
                 }
             }
-            // Terrarium: (r * 256 + g + b / 256) - 32768.
+            // Terrarium: (r * 256 + g + b / 256) - 32768. `clamp` keeps NaN, which would
+            // encode as -32768 m, so write it as 0 m like a pixel without data.
+            let elevation = if elevation.is_nan() { 0.0 } else { elevation };
             let v = (elevation + 32768.0).clamp(0.0, 65535.0 + 255.0 / 256.0);
             rgba.extend_from_slice(&[
                 (v / 256.0).floor() as u8,
@@ -3336,6 +3338,32 @@ mod tests {
         // Rendering again needs the style's resources, not the export's.
         r.set_export_source(None).unwrap();
         r.render().unwrap();
+    }
+
+    #[test]
+    fn dem_export_writes_nan_elevations_as_zero() {
+        let view = reproject::ProjectedView {
+            projjson: test_crs::geographic(),
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            bearing: 0.0,
+            width: 16,
+            height: 16,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        // The red factor overflows f32, and infinity times a zero channel is NaN.
+        let style = r#"{"version":8,"sources":{"d":{"type":"raster-dem","tiles":["d/{z}/{x}/{y}"],
+            "tileSize":256,"encoding":"custom","redFactor":1e39}},"layers":[]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&view).unwrap();
+        r.set_export_source(Some("d")).unwrap();
+        let tile = encode_png(&[0, 0, 0, 255].repeat(256 * 256), 256, 256).unwrap();
+        for n in r.needs() {
+            r.provide(&n.url, Some(&tile));
+        }
+        let img = image::Image::decode(&r.export_tile(0).unwrap()).unwrap();
+        assert!(img.data.chunks(4).all(|p| p == [128, 0, 0, 255]));
     }
 
     #[test]
