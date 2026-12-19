@@ -838,6 +838,123 @@ impl Setup {
     }
 }
 
+/// Row-by-row coverage of a whole polygon from the outline of its triangles.
+#[derive(Default)]
+pub struct Scan {
+    /// (first row, last row, base, dx, dy, winding)
+    edges: Vec<(i64, i64, [f64; 2], f64, f64, i32)>,
+    active: Vec<usize>,
+    cuts: Vec<(i64, i32)>,
+}
+
+impl Scan {
+    /// Calls `f(y, x0, x1)` for the pixels of each row that the triangles behind `outline` cover:
+    /// `Setup::runs` of each of them, with the runs of a row merged. `outline` is
+    /// `triangle_outline` of triangles with corners `p`, which wind around their interior
+    /// clockwise on screen (y down) unless `mirrored`.
+    ///
+    /// The outline's edges are tested like the triangles' own (`edge_cut`), and the edges they
+    /// share decide nothing: the two triangles of one get exactly negated values. A triangle
+    /// also tests the lines of its edges beyond their ends, which only matters, through rounding,
+    /// for a pixel center next to a corner. Returns false, having called nothing, if a corner is
+    /// that close to a center without being on it (where the tests are exact), or too far away
+    /// for this bound on the rounding to hold: draw the triangles then.
+    pub fn runs(
+        &mut self,
+        clip: [usize; 4],
+        p: &[[f64; 2]],
+        outline: &[[u32; 2]],
+        mirrored: bool,
+        mut f: impl FnMut(usize, usize, usize),
+    ) -> bool {
+        const LIMIT: f64 = (1 << 20) as f64;
+        const NEAR: f64 = 1e-6;
+        for q in p {
+            // Not NaN either.
+            if !(q[0].abs() < LIMIT && q[1].abs() < LIMIT) {
+                return false;
+            }
+            let (dx, dy) = ((q[0] - q[0].floor() - 0.5).abs(), (q[1] - q[1].floor() - 0.5).abs());
+            if dx < NEAR && dy < NEAR && (dx != 0.0 || dy != 0.0) {
+                return false;
+            }
+        }
+        self.edges.clear();
+        let (lo, hi) = (clip[0] as i64, clip[2] as i64);
+        let (top, bottom) = (clip[1] as i64, clip[3] as i64 - 1);
+        for &[i, j] in outline {
+            let (a, b) = (p[i as usize], p[j as usize]);
+            if a[1] == b[1] {
+                continue;
+            }
+            // A left edge runs up the screen.
+            let winding = if (b[1] < a[1]) != mirrored { 1 } else { -1 };
+            let (min_y, max_y) = if b[1] > a[1] { (a[1], b[1]) } else { (b[1], a[1]) };
+            // Rows whose center is below the upper end and not below the lower one: a center
+            // level with a corner belongs to what is above it (bottom edges are included).
+            let y0 = ((min_y - 0.5).floor() as i64 + 1).max(top);
+            let y1 = ((max_y - 0.5).floor() as i64).min(bottom);
+            if y0 > y1 {
+                continue;
+            }
+            // As `Setup::new`: from the lexicographically smaller end.
+            let (base, other) = if (b[0], b[1]) < (a[0], a[1]) { (b, a) } else { (a, b) };
+            self.edges.push((y0, y1, base, other[0] - base[0], other[1] - base[1], winding));
+        }
+        self.edges.sort_unstable_by_key(|e| e.0);
+        self.active.clear();
+        let mut next = 0;
+        let Some(mut y) = self.edges.first().map(|e| e.0) else { return true };
+        loop {
+            while next < self.edges.len() && self.edges[next].0 <= y {
+                self.active.push(next);
+                next += 1;
+            }
+            let edges = &self.edges;
+            self.active.retain(|&i| edges[i].1 >= y);
+            if self.active.is_empty() {
+                match edges.get(next) {
+                    Some(e) => y = e.0,
+                    None => return true,
+                }
+                continue;
+            }
+            let cy = y as f64 + 0.5;
+            // Few edges cross a row: insert each cut in order.
+            self.cuts.clear();
+            for &i in &self.active {
+                let (_, _, a, dx, dy, winding) = edges[i];
+                let x = edge_cut(lo, hi, a[0], dy, dx * (cy - a[1]));
+                let at = self.cuts.iter().rposition(|c| c.0 <= x).map_or(0, |k| k + 1);
+                self.cuts.insert(at, (x, winding));
+            }
+            // Inside while more left edges than right ones lie to the left. Cuts that rounding
+            // put in the wrong order leave a negative count, which covers nothing, as the
+            // empty run of the triangle between them.
+            let (mut inside, mut previous) = (0, lo);
+            let mut run: Option<(i64, i64)> = None;
+            for &(x, w) in &self.cuts {
+                if inside > 0 && x > previous {
+                    match &mut run {
+                        Some((_, end)) if *end == previous => *end = x,
+                        _ => {
+                            if let Some((start, end)) = run.replace((previous, x)) {
+                                f(y as usize, start as usize, end as usize);
+                            }
+                        }
+                    }
+                }
+                inside += w;
+                previous = x;
+            }
+            if let Some((start, end)) = run {
+                f(y as usize, start as usize, end as usize);
+            }
+            y += 1;
+        }
+    }
+}
+
 /// `Setup::runs` of triangles up to 8 pixels wide, a pair of pixels at a time.
 #[cfg(any(
     all(target_arch = "wasm32", target_feature = "simd128"),
