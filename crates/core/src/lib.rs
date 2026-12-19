@@ -1726,6 +1726,8 @@ impl Renderer {
             None => self.opaque_pass(&mut target, &ctx, &visible, &mut frame, clear.is_some()),
             Some(_) => vec![false; self.style.layers.len()],
         };
+        // Only layers strictly below the highest occluder can be hidden.
+        let top_opaque = opaque_drawn.iter().rposition(|&drawn| drawn).unwrap_or(0);
         // In a projected view, layers drawn from vertices go straight into `out` (through `out_ctx`).
         // Rasters and DEMs are drawn in Mercator into `target`, which is warped into
         // `out` before the next layer drawn directly, and at the end.
@@ -1777,6 +1779,7 @@ impl Renderer {
             };
             let (lw, lh) = (main.w, main.h);
             main.layer = i as u16 + 1;
+            main.cull = i < top_opaque && !main.occ.is_empty();
             if !heatmaps.is_empty() {
                 render::heatmap::reapply(main, &heatmaps);
                 main.opaque = vec![false; lw * lh];
@@ -2018,7 +2021,9 @@ impl Renderer {
             });
         if occlusion {
             target.occ = vec![0; target.w * target.h];
-            target.cull = true;
+            // The first opaque layer can overwrite whole runs, including
+            // pixels previously covered at the same depth.
+            target.cull = false;
             for (i, layer) in self.style.layers[..cutoff].iter().enumerate().rev() {
                 if !visible[i] || opaque_drawn[i] {
                     continue;
@@ -2040,8 +2045,8 @@ impl Renderer {
                     }
                     _ => false,
                 };
+                target.cull |= opaque_drawn[i];
             }
-            target.cull = opaque_drawn.iter().rposition(|d| *d) > lowest;
         }
         opaque_drawn
     }
@@ -3160,6 +3165,50 @@ mod tests {
         assert!(padded.needs().iter().any(|r| r.url == "/2/2/0"));
         padded.set_max_zoom(20.0);
         assert_eq!(plain.transform.center, padded.transform.center);
+    }
+
+    #[test]
+    fn overlapping_fills_match_with_and_without_opaque_pass() {
+        use serde_json::json;
+
+        // A hidden shader-blended layer cuts off the opaque pass without
+        // drawing any pixels. Compare every opacity combination in style order.
+        for flags in 0..16 {
+            let mut layers = vec![json!({
+                "id": "cutoff", "type": "fill", "source": "g", "layout": {"visibility": "none"}
+            })];
+            for (i, c) in ["red", "green", "blue", "yellow"].iter().enumerate() {
+                let opacity = if flags & (1 << i) == 0 { 1.0 } else { 0.5 };
+                let mut paint = json!({
+                    "fill-color": c, "fill-opacity": opacity, "fill-translate": [8 * i, 6 * i]
+                });
+                if i == 1 {
+                    paint["fill-outline-color"] = json!("black");
+                }
+                layers.push(json!({"id":i.to_string(),"type":"fill","source":"g","paint":paint}));
+            }
+            let mut style = json!({
+                "version": 8,
+                "sources": {"g": {"type": "geojson", "data": {
+                    "type": "Polygon",
+                    "coordinates": [[[-85,-50],[70,-40],[65,65],[-85,50],[-85,-50]]]
+                }}},
+                "layers": layers
+            });
+            for bearing in [0., 17.] {
+                let mut render = |blend| {
+                    style["layers"][0]["paint"] = json!({"fill-layer-blend":blend});
+                    let mut r =
+                        Renderer::new(&style.to_string(), View { bearing, ..View::tile(0, 0, 0, 128) }).unwrap();
+                    assert_eq!(r.layer_blend(&r.style.layers[0]).in_shader(), blend == "multiply");
+                    r.render().unwrap()
+                };
+                let a = render("normal");
+                let b = render("multiply");
+                assert!(a.iter().any(|&v| v != 0));
+                assert!(a == b, "flags {flags} bearing {bearing}");
+            }
+        }
     }
 
     #[test]

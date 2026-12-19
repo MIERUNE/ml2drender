@@ -1011,10 +1011,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                    size: Option<[f32; 2]>,
                    points: &[[f64; 2]],
                    screen: &[[f64; 2]]| {
-        vary.clear();
-        match size {
-            Some(size) => vary.extend(points.iter().zip(screen).map(|(p, s)| tp.pos(size, *p, *s))),
-            None => vary.resize(screen.len(), [0.0; 2]),
+        if let Some(size) = size {
+            vary.clear();
+            vary.extend(points.iter().zip(screen).map(|(p, s)| tp.pos(size, *p, *s)));
         }
     };
     let rounding = layer
@@ -1022,6 +1021,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         .is_set("fill-rounded-corner-distance")
         .then(|| layer.paint("fill-rounded-corner-distance"));
     for tf in tiles {
+        let rect = tf.mask.rectangle_clip(target.clip);
         // Unlike other fill paint, rounding changes the shared mesh.
         let meters = rounding.map_or(0., |p| num(&ctx.eval(p, None, &tf.tile, tf.tile.overscaled_z as f64)));
         let key = if meters > 0. {
@@ -1087,7 +1087,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             // Only patterns read the varying (outlines too: theirs is a color or this pattern).
             let pattern_size = matches!(paint, FillPaint::Pattern { .. }).then_some(size);
             if antialias && opacity >= 0.01 {
-                outlines.push((polygons.clone(), outline_paint, pattern_size));
+                let outline_size = matches!(outline_paint, FillPaint::Pattern { .. }).then_some(size);
+                outlines.push((polygons.clone(), outline_paint, outline_size));
             }
             if opacity < 0.01 || pass == Pass::Translucent {
                 continue;
@@ -1120,13 +1121,10 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 let mut draw_tri = |p: [[f64; 2]; 3], v: [[f32; 2]; 3]| {
                     if let Some(px) = opaque {
                         let w = target.w;
-                        let [left, top, right, bottom] = target.clip;
-                        raster::for_each_run(target.w, target.h, p, |y, x0, x1| {
-                            let (x0, x1) = (x0.max(left), x1.min(right));
-                            if y < top || y >= bottom || x0 >= x1 {
-                                return;
-                            }
-                            if let Some(run) = tf.mask.clip_run(y, x0, x1) {
+                        let Some(setup) = raster::Setup::new(rect.unwrap_or(target.clip), p) else { return };
+                        setup.runs(|y, x0, x1| {
+                            let run = if rect.is_some() { Some(x0..x1) } else { tf.mask.clip_run(y, x0, x1) };
+                            if let Some(run) = run {
                                 let range = y * w + run.start..y * w + run.end;
                                 if constant_opaque {
                                     if !covered.is_empty() {
@@ -1155,12 +1153,15 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                         });
                         return;
                     }
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
                     if let FillPaint::Color(c) = paint {
-                        let c4 = x4::Constant::new(c);
-                        x4::triangle(target, Some(tf.mask), p, [[]; 3], &mut |_: &[f32; 0]| Some(c), &mut |_, _| {
-                            c4.shade()
-                        });
+                        let mut solid = |_: &[f32; 0]| Some(c);
+                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        {
+                            let c4 = x4::Constant::new(c);
+                            x4::triangle(target, Some(tf.mask), p, [[]; 3], &mut solid, &mut |_, _| c4.shade());
+                        }
+                        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                        raster::triangle(target, Some(tf.mask), p, [[]; 3], &mut solid);
                         return;
                     }
                     let g = raster::varying_gradients(p, v);
@@ -1170,7 +1171,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     ctx.transform.warp().is_some_and(|w| w.is_globe()) && tf.tile.canonical.z == 0 && !polygon.edge;
                 for t in triangles.as_chunks::<3>().0 {
                     let p = [screen[t[0]], screen[t[1]], screen[t[2]]];
-                    let v = [vary[t[0]], vary[t[1]], vary[t[2]]];
+                    let v = if pattern_size.is_some() { [vary[t[0]], vary[t[1]], vary[t[2]]] } else { [[0.; 2]; 3] };
                     // Projections keep orientation and bend edges gently, except across a
                     // singularity (e.g. near the antipode of an azimuthal projection, which spreads
                     // a triangle's corners around the rim): its chord triangle would cover the map.
@@ -1285,7 +1286,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                         let (a, b) = (start + i - 1, start + i % len);
                         let (mut pa, mut pb) = (points[a], points[b]);
                         let (mut sa, mut sb) = (screen[a], screen[b]);
-                        let (mut va, mut vb) = (vary[a], vary[b]);
+                        let (mut va, mut vb) =
+                            if pattern_size.is_some() { (vary[a], vary[b]) } else { ([0.; 2], [0.; 2]) };
                         if clip_z0 {
                             // Half-open `[0, EXTENT)` matching GL JS `clipAntimeridian()`.
                             if (pa[0] < 0.0 && pb[0] < 0.0) || (pa[0] >= EXTENT && pb[0] >= EXTENT) {
