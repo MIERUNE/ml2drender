@@ -262,6 +262,28 @@ pub fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<
     Ok(bytes)
 }
 
+/// Non-Mercator projection active on a `Renderer`: either an explicit PROJJSON CRS from
+/// `set_projected_view`, or the style's own `"projection": { "type": "globe" | ... }`.
+enum ActiveProjection {
+    Projected(reproject::ProjectedView, Rc<reproject::Warp>),
+    Globe { view: View, warp: Rc<reproject::Warp> },
+}
+
+impl ActiveProjection {
+    fn warp(&self) -> &Rc<reproject::Warp> {
+        match self {
+            ActiveProjection::Projected(_, w) | ActiveProjection::Globe { warp: w, .. } => w,
+        }
+    }
+
+    fn tiled(&self) -> bool {
+        match self {
+            ActiveProjection::Projected(v, _) => v.tiled,
+            ActiveProjection::Globe { view, .. } => view.tiled,
+        }
+    }
+}
+
 pub struct Renderer {
     #[cfg(test)]
     probe: frame_bench::Probe,
@@ -287,9 +309,9 @@ pub struct Renderer {
     max_zoom: f64,
     /// MapLibre map option `crossSourceCollisions` (default true).
     cross_source_collisions: bool,
-    /// Set by `set_projected_view`: `view` is then the Mercator render of its rasters and DEMs,
-    /// warped into it.
-    projected: Option<(reproject::ProjectedView, Rc<reproject::Warp>)>,
+    /// Set by `set_projected_view` or by a style declaring `projection: { type: "globe" | ... }`:
+    /// `view` is then the Mercator render of its rasters and DEMs, warped into it.
+    projected: Option<ActiveProjection>,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
     keep_buckets: bool,
     /// Set by `set_export_source`: the source `needs` and `export_tile` are about.
@@ -677,23 +699,50 @@ impl Renderer {
             global_state: None,
             feature_states: HashMap::default(),
         };
-        r.set_max_zoom(22.0);
+        r.apply_style_projection(view);
         r
+    }
+
+    fn active_warp(&self) -> Option<&Rc<reproject::Warp>> {
+        self.projected.as_ref().map(ActiveProjection::warp)
+    }
+
+    fn apply_style_projection(&mut self, view: View) {
+        let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
+        let globeness = self.style.globeness(zoom);
+        if globeness > 0.0 && view.width > 0 && view.height > 0 {
+            let clamped = View { zoom, ..view };
+            let (warp, mercator) = reproject::Warp::new_globe(&clamped, globeness);
+            self.view = mercator.unwrap_or(clamped);
+            self.projected = Some(ActiveProjection::Globe { view, warp: Rc::new(warp) });
+        } else {
+            self.view = view;
+            self.projected = None;
+        }
+        self.rebuild_transform();
+    }
+
+    fn rebuild_transform(&mut self) {
+        *self.glyph_plan.get_mut() = None;
+        let v = self.view;
+        let zoom = v.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
+        let (w, h) = (v.width as f64, v.height as f64);
+        self.transform = match self.active_warp() {
+            // The Mercator picture's resolution; vertices are drawn at the output's (`reprojected`).
+            Some(warp) => Transform::unconstrained(v.center, zoom, v.bearing, w, h, warp.picture_ratio),
+            None => Transform::new(v.center, zoom, v.bearing, w, h, v.pixel_ratio),
+        };
+        self.transform.set_margin(v.margin);
     }
 
     /// MapLibre's `maxZoom` map option: clamps the camera zoom and bounds tile slicing.
     pub fn set_max_zoom(&mut self, max_zoom: f64) {
-        *self.glyph_plan.get_mut() = None;
         self.max_zoom = max_zoom;
-        let v = self.view;
-        let zoom = v.zoom.clamp(tile::MIN_ZOOM, max_zoom);
-        let (w, h) = (v.width as f64, v.height as f64);
-        self.transform = match &self.projected {
-            // The Mercator picture's resolution; vertices are drawn at the output's (`reprojected`).
-            Some((_, warp)) => Transform::unconstrained(v.center, zoom, v.bearing, w, h, warp.picture_ratio),
-            None => Transform::new(v.center, zoom, v.bearing, w, h, v.pixel_ratio),
-        };
-        self.transform.set_margin(v.margin);
+        if let Some(ActiveProjection::Globe { view, .. }) = self.projected {
+            self.apply_style_projection(view);
+            return;
+        }
+        self.rebuild_transform();
     }
 
     /// Moves the camera. Fetched resources and the layer buckets built from them are kept (up
@@ -701,18 +750,28 @@ impl Renderer {
     /// Call `needs()` again afterwards. A new pixel ratio refetches the sprite.
     pub fn set_view(&mut self, view: View) {
         let tiled = self.tiled();
-        self.projected = None;
-        if view == self.view {
+        let prev_view = match &self.projected {
+            Some(ActiveProjection::Globe { view: v, .. }) => Some(*v),
+            None => Some(self.view),
+            Some(ActiveProjection::Projected(..)) => None,
+        };
+        if prev_view == Some(view) {
             if view.tiled != tiled {
                 // Tiles keep more points (see `tile_layers`), whose text may need more glyphs.
                 *self.glyph_plan.get_mut() = None;
             }
             return;
         }
-        if view.pixel_ratio != self.view.pixel_ratio && !self.style.json["sprite"].is_null() {
-            self.sprites = sprite::Sprites::new(&self.style.json["sprite"], view.pixel_ratio);
+        self.sync_pixel_ratio(view.pixel_ratio);
+        self.clock += 1;
+        self.apply_style_projection(view);
+    }
+
+    fn sync_pixel_ratio(&mut self, pixel_ratio: f64) {
+        if pixel_ratio != self.view.pixel_ratio && !self.style.json["sprite"].is_null() {
+            self.sprites = sprite::Sprites::new(&self.style.json["sprite"], pixel_ratio);
         }
-        if (view.pixel_ratio > 1.0) != (self.view.pixel_ratio > 1.0) {
+        if (pixel_ratio > 1.0) != (self.view.pixel_ratio > 1.0) {
             for src in self.sources.values_mut() {
                 if matches!(&src.data, Data::Tiled(tj) if tj.uses_ratio) {
                     std::mem::swap(&mut src.tiles, &mut src.other_density);
@@ -722,9 +781,6 @@ impl Renderer {
                 }
             }
         }
-        self.view = view;
-        self.clock += 1;
-        self.set_max_zoom(self.max_zoom);
     }
 
     /// Override `["global-state", ...]` values for subsequent renders. Keys absent from `state`
@@ -901,16 +957,18 @@ impl Renderer {
     /// directly; rasters and DEMs are rendered in Mercator (like `set_view`) and the picture is
     /// warped. Call `needs()` again afterwards.
     pub fn set_projected_view(&mut self, view: &reproject::ProjectedView) -> Result<(), Error> {
-        if self.projected.as_ref().is_some_and(|(v, _)| v == view) {
+        if matches!(&self.projected, Some(ActiveProjection::Projected(v, _)) if v == view) {
             return Ok(());
         }
         let tiled = self.tiled();
         let (warp, mercator) = reproject::Warp::new(view)?;
+        self.sync_pixel_ratio(view.pixel_ratio);
         if let Some(mercator) = mercator {
-            self.set_view(mercator);
+            self.view = mercator;
         }
-        self.projected = Some((view.clone(), Rc::new(warp)));
-        self.set_max_zoom(self.max_zoom);
+        self.clock += 1;
+        self.projected = Some(ActiveProjection::Projected(view.clone(), Rc::new(warp)));
+        self.rebuild_transform();
         if view.tiled != tiled {
             *self.glyph_plan.get_mut() = None;
         }
@@ -919,7 +977,7 @@ impl Renderer {
 
     /// Whether the view is a tile of a grid (`View::tiled`, `ProjectedView::tiled`).
     fn tiled(&self) -> bool {
-        self.projected.as_ref().map_or(self.view.tiled, |(v, _)| v.tiled)
+        self.projected.as_ref().map_or(self.view.tiled, ActiveProjection::tiled)
     }
 
     /// With a source, `needs()` asks for the data (only) that `export_tile` takes from it; with
@@ -956,9 +1014,10 @@ impl Renderer {
     /// Keeps the cached tiles of tickets `oldest` and later, like `render_retaining`.
     pub fn export_tile(&mut self, oldest: u64) -> Result<Vec<u8>, Error> {
         let Some(id) = self.export.clone() else { return Err(Error::Unsupported("no export source set".into())) };
-        let Some((_, warp)) = self.projected.clone() else {
+        let Some(ActiveProjection::Projected(_, warp)) = &self.projected else {
             return Err(Error::Unsupported("export needs a projected view".into()));
         };
+        let warp = Rc::clone(warp);
         if !self.needs().is_empty() {
             return Err(Error::NotReady);
         }
@@ -1217,8 +1276,8 @@ impl Renderer {
         let raster = matches!(src.ty.as_str(), "raster" | "raster-dem");
         // Rasters and DEMs at the resolution of a projected view's Mercator picture, which may be
         // coarser than the output (`Warp::picture_ratio`).
-        let tile_size = match &self.projected {
-            Some((_, w)) if raster && w.picture_ratio != w.pixel_ratio => tile_size * w.pixel_ratio / w.picture_ratio,
+        let tile_size = match self.active_warp() {
+            Some(w) if raster && w.picture_ratio != w.pixel_ratio => tile_size * w.pixel_ratio / w.picture_ratio,
             _ => tile_size,
         };
         let z = self.transform.covering_zoom(tile_size, raster);
@@ -1251,7 +1310,7 @@ impl Renderer {
         // A projected view's rasters are drawn in the Mercator picture, and `composite` reads it within
         // a pixel (bilinearly) of the Mercator position of each output pixel: the tiles there, for the
         // pixels inside the margin. The pad (CSS pixels) has room for the picture's turn by a bearing.
-        if let Some((_, warp)) = self.projected.as_ref().filter(|(_, w)| src.ty == "raster" && w.margin > 0) {
+        if let Some(warp) = self.active_warp().filter(|w| src.ty == "raster" && w.margin > 0) {
             let inner = warp.inner_world_box();
             let (ws, off, pad) = (t.world_size, t.aligned_offset(), 2.0 / t.pixel_ratio);
             let s = ws / (1u64 << z) as f64;
@@ -1284,7 +1343,7 @@ impl Renderer {
             // In a projected view, also the world copies that land on the map across the
             // projection's antimeridian (drawn geometry is unwrapped around its central meridian).
             // Not for rasters and DEMs, drawn in the Mercator picture.
-            if let Some((_, warp)) = self.projected.as_ref().filter(|_| !raster) {
+            if let Some(warp) = self.active_warp().filter(|_| !raster) {
                 let n = (1u64 << canonical.z) as f64;
                 let x0 = (wrap as f64 * n + canonical.x as f64) / n;
                 for k in warp.branch_shifts(x0, x0 + 1.0 / n) {
@@ -1358,7 +1417,7 @@ impl Renderer {
     /// Resources still required before `render` can run. May grow after `provide`
     /// (tiles → glyph ranges → ...), so call it again after every round of `provide`.
     pub fn needs(&self) -> Vec<Resource> {
-        if self.projected.as_ref().is_some_and(|(_, w)| w.is_empty()) {
+        if self.active_warp().is_some_and(|w| w.is_empty()) {
             return vec![];
         }
         let mut out: BTreeSet<String> = match self.export {
@@ -1685,7 +1744,7 @@ impl Renderer {
         if !self.needs().is_empty() {
             return Err(Error::NotReady);
         }
-        if let Some((_, w)) = self.projected.as_ref().filter(|(_, w)| w.is_empty()) {
+        if let Some(w) = self.active_warp().filter(|w| w.is_empty()) {
             return Ok(vec![0; (w.size[0] - 2 * w.margin) * (w.size[1] - 2 * w.margin) * 4]);
         }
         self.evict(oldest.min(self.clock));
@@ -1694,7 +1753,7 @@ impl Renderer {
         let visible: Vec<bool> = self.style.layers.iter().map(|l| !l.is_hidden(&visible_ctx)).collect();
         // In a projected view the Mercator picture (rasters and DEMs) is warped into `out` before
         // each layer drawn directly (and at the end); those layers are drawn with `out_ctx`.
-        let warp = self.projected.as_ref().map(|(_, w)| Rc::clone(w));
+        let warp = self.active_warp().cloned();
         // Resolve sources and place labels on the padded view. Only the drawing
         // camera loses the margin. Heatmaps still need their surrounding samples.
         let compact = warp.is_none()
@@ -1716,8 +1775,8 @@ impl Renderer {
                         | LayerType::Fill
                         | LayerType::Line
                         | LayerType::Circle
-                        | LayerType::Heatmap
                         | LayerType::Background
+                        | LayerType::Heatmap
                 )
         };
         // The Mercator picture, unless a projected view has no layer drawn in it.
@@ -3872,7 +3931,7 @@ mod tests {
         let rgba = render(&mut r, Some(&p));
         let (w, h) = (800, 1000);
         assert_eq!(rgba.len(), w * h * 4);
-        let warp = &r.projected.as_ref().unwrap().1;
+        let warp = r.active_warp().unwrap();
         let lat = 5f64;
         let [cx, cy] = warp.world_to_screen([tile::mercator_x(5.0), tile::mercator_y(lat)]);
         for (dx, dy, c) in [
@@ -4000,7 +4059,7 @@ mod tests {
             };
             assert!(rgba_shared == rgba);
         }
-        let warp = &renderer.projected.as_ref().unwrap().1;
+        let warp = renderer.active_warp().unwrap();
         let at = |x: usize, y: usize| -> [u8; 4] { rgba[(y * 256 + x) * 4..][..4].try_into().unwrap() };
         let run = |x0: usize, y0: usize, dx: usize, dy: usize, hit: &dyn Fn([u8; 4]) -> bool| {
             (0..256)
@@ -4262,7 +4321,7 @@ mod tests {
         r.set_projected_view(&view).unwrap();
         assert!(r.needs().is_empty());
         let rgba = r.render().unwrap();
-        let [_, y] = r.projected.as_ref().unwrap().1.world_to_screen([tile::mercator_x(175.0), tile::mercator_y(10.0)]);
+        let [_, y] = r.active_warp().unwrap().world_to_screen([tile::mercator_x(175.0), tile::mercator_y(10.0)]);
         let blue: Vec<usize> = (0..w)
             .filter(|&x| {
                 let p = &rgba[(y as usize * w + x) * 4..][..4];
@@ -4712,5 +4771,60 @@ mod tests {
         // Clearing feature states matches the original render bit for bit.
         r.set_feature_states_json(None).unwrap();
         assert_eq!(r.render().unwrap(), base);
+    }
+
+    #[test]
+    fn style_globe_projection_renders_disk_and_transitions_to_mercator() {
+        let globe_style = r##"{
+            "version": 8,
+            "projection": { "type": "globe" },
+            "sources": {},
+            "layers": [{ "id": "bg", "type": "background", "paint": { "background-color": "#00ff00" } }]
+        }"##;
+        let view = |zoom: f64| View {
+            center: [0.0, 0.0],
+            zoom,
+            bearing: 0.0,
+            width: 128,
+            height: 128,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(globe_style, view(0.0)).unwrap();
+        assert_eq!(r.style.globeness(0.0), 1.0);
+        assert!((r.style.globeness(11.5) - 0.5).abs() < 1e-9);
+        assert_eq!(r.style.globeness(12.0), 0.0);
+
+        // At zoom 0, globe renders a circular disk inside 128x128: center is green, corner is transparent.
+        let img = r.render().unwrap();
+        fn px(buf: &[u8], x: usize, y: usize) -> &[u8] {
+            &buf[(y * 128 + x) * 4..][..4]
+        }
+        assert_eq!(px(&img, 64, 64), [0, 255, 0, 255]);
+        assert_eq!(px(&img, 0, 0), [0, 0, 0, 0]);
+
+        // At zoom 13, `"globe"` transitions to flat Web Mercator: corners are green too.
+        r.set_view(view(13.0));
+        let merc = r.render().unwrap();
+        assert_eq!(px(&merc, 64, 64), [0, 255, 0, 255]);
+        assert_eq!(px(&merc, 0, 0), [0, 255, 0, 255]);
+
+        // Explicit `set_projected_view` overrides style globe, and `set_view` restores it.
+        let crs = projection::test_crs::projected("Mercator (variant A)", projection::test_crs::WGS84, &[]);
+        let pv = reproject::ProjectedView::fit(&crs, [-1e6, -1e6, 1e6, 1e6], 128, 1.0, 0);
+        r.set_projected_view(&pv).unwrap();
+        let proj = r.render().unwrap();
+        assert_eq!(px(&proj, 0, 0), [0, 255, 0, 255]);
+
+        r.set_view(view(0.0));
+        let back = r.render().unwrap();
+        assert_eq!(px(&back, 64, 64), [0, 255, 0, 255]);
+        assert_eq!(px(&back, 0, 0), [0, 0, 0, 0]);
+
+        // `"vertical-perspective"` stays spherical at every zoom.
+        let vp_style = globe_style.replace("\"globe\"", "\"vertical-perspective\"");
+        let vp = Renderer::new(&vp_style, view(13.0)).unwrap();
+        assert_eq!(vp.style.globeness(13.0), 1.0);
     }
 }

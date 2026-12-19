@@ -53,7 +53,13 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
     }
     let (sx, sy) = (w4 as f64 / target.w as f64, h4 as f64 / target.h as f64);
     let mut density = vec![0f32; w4 * h4];
+    let globe_warp = t.warp().filter(|w| w.is_globe());
+    // On a globe, all world-wrap copies of a canonical tile map onto the same sphere; splat each once.
+    let mut seen_tiles = crate::hash::HashSet::default();
     for tf in tiles {
+        if globe_warp.is_some() && !seen_tiles.insert(tf.tile.canonical) {
+            continue;
+        }
         let to_world = ctx.tile_to_world(&tf.tile);
         let extrude_scale = EXTENT / ctx.tile_px(&tf.tile);
         for f in ctx.bucket_features(layer, tf, None) {
@@ -67,6 +73,78 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
             let val0 = weight * intensity * GAUSS_COEF;
             for p in f.geometry.iter().flatten() {
                 if p[0] < 0.0 || p[0] >= EXTENT || p[1] < 0.0 || p[1] >= EXTENT {
+                    continue;
+                }
+                if let Some(warp) = globe_warp {
+                    // GL JS `heatmap.vertex.glsl` (`GLOBE`) + `CircleBucket` (`granularity = 3`: `[0, 2, 5, 7]/7*2-1`),
+                    // clipped in clip space against the globe horizon plane (`clip_d >= 0`).
+                    let wp = to_world(*p);
+                    let m = [wp[0] / t.world_size, wp[1] / t.world_size];
+                    let angle_scale = (radius * s) as f64 / warp.globe_radius_px().max(1e-6);
+                    const EXTRUDES: [f64; 4] = [-1.0, -3.0 / 7.0, 3.0 / 7.0, 1.0];
+                    const N: usize = 3;
+                    let mut grid = [[([0.0f64; 3], -1.0f64); N + 1]; N + 1];
+                    for (gy, &ey) in EXTRUDES.iter().enumerate() {
+                        for (gx, &ex) in EXTRUDES.iter().enumerate() {
+                            if let Some(c) = warp.globe_rotate_clip(m, ex * angle_scale, ey * angle_scale) {
+                                grid[gy][gx] = c;
+                            }
+                        }
+                    }
+                    let mut splat_clip = |verts: [([f64; 3], f64, [f32; 2]); 3]| {
+                        if verts.iter().all(|v| v.1 < 0.0) {
+                            return;
+                        }
+                        let mut clipped: Vec<([f64; 2], [f32; 2])> = Vec::with_capacity(4);
+                        for i in 0..3 {
+                            let a = verts[i];
+                            let b = verts[(i + 1) % 3];
+                            if a.1 >= 0.0 {
+                                let pt = warp.globe_clip_to_screen(a.0);
+                                clipped.push(([pt[0] * sx, pt[1] * sy], a.2));
+                            }
+                            if (a.1 >= 0.0) != (b.1 >= 0.0) {
+                                let t = a.1 / (a.1 - b.1);
+                                let c = [
+                                    a.0[0] + (b.0[0] - a.0[0]) * t,
+                                    a.0[1] + (b.0[1] - a.0[1]) * t,
+                                    a.0[2] + (b.0[2] - a.0[2]) * t,
+                                ];
+                                let tf = t as f32;
+                                let v = [a.2[0] + (b.2[0] - a.2[0]) * tf, a.2[1] + (b.2[1] - a.2[1]) * tf];
+                                let pt = warp.globe_clip_to_screen(c);
+                                clipped.push(([pt[0] * sx, pt[1] * sy], v));
+                            }
+                        }
+                        if clipped.len() < 3 {
+                            return;
+                        }
+                        for k in 1..clipped.len() - 1 {
+                            let tri = [clipped[0].0, clipped[k].0, clipped[k + 1].0];
+                            let vary = [clipped[0].1, clipped[k].1, clipped[k + 1].1];
+                            raster::for_each_pixel(w4, h4, tri, |x, y, b| {
+                                let v = [0, 1].map(|j| {
+                                    (vary[0][j] as f64 * b[0] + vary[1][j] as f64 * b[1] + vary[2][j] as f64 * b[2])
+                                        as f32
+                                });
+                                let d = -0.5 * 3.0 * 3.0 * (v[0] * v[0] + v[1] * v[1]);
+                                let i = y * w4 + x;
+                                density[i] = f16(density[i] + f16(val0 * d.exp()));
+                            });
+                        }
+                    };
+                    for gy in 0..N {
+                        let (vy0, vy1) = (EXTRUDES[gy] as f32 * s, EXTRUDES[gy + 1] as f32 * s);
+                        for gx in 0..N {
+                            let (vx0, vx1) = (EXTRUDES[gx] as f32 * s, EXTRUDES[gx + 1] as f32 * s);
+                            let v00 = (grid[gy][gx].0, grid[gy][gx].1, [vx0, vy0]);
+                            let v10 = (grid[gy][gx + 1].0, grid[gy][gx + 1].1, [vx1, vy0]);
+                            let v11 = (grid[gy + 1][gx + 1].0, grid[gy + 1][gx + 1].1, [vx1, vy1]);
+                            let v01 = (grid[gy + 1][gx].0, grid[gy + 1][gx].1, [vx0, vy1]);
+                            splat_clip([v00, v11, v10]);
+                            splat_clip([v00, v01, v11]);
+                        }
+                    }
                     continue;
                 }
                 // Quad vertices (extrude -1/1 per axis), indices (0, 3, 1), (0, 2, 3).
@@ -120,8 +198,14 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
         let (a, b) = (c(i0 as i64), c(i0 as i64 + 1));
         std::array::from_fn(|k| a[k] * (1.0 - f) + b[k] * f)
     };
+    let mut globe_pixels = globe_warp.filter(|w| w.size == [target.w, target.h]).map(|w| w.pixel_world());
     for y in 0..target.h {
         for x in 0..target.w {
+            if let Some(gp) = globe_pixels.as_mut()
+                && !gp.next().unwrap()[0].is_finite()
+            {
+                continue;
+            }
             let u = (x as f32 + 0.5) / target.w as f32 * w4 as f32 - 0.5;
             let v = (y as f32 + 0.5) / target.h as f32 * h4 as f32 - 0.5;
             let (x0, y0) = (u.floor(), v.floor());

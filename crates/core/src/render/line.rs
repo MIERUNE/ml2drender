@@ -849,7 +849,9 @@ fn draw_feature(
     let inset = gapwidth + if gapwidth > 0.0 { aa } else { 0.0 };
     let outset =
         gapwidth + halfwidth * if gapwidth > 0.0 { 2.0 } else { 1.0 } + if halfwidth == 0.0 { 0.0 } else { aa };
-    let rotations = ctx.transform.is_projected().then(|| ctx.rotations(&tf.tile));
+    let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
+    let clip_antimeridian = globe_warp.is_some() && tf.tile.canonical.z == 0;
+    let rotations = (ctx.transform.is_projected() && globe_warp.is_none()).then(|| ctx.rotations(&tf.tile));
     // Vertices come in pairs on the same point: its projection and rotation.
     type Frame = (P, (f64, f64));
     let mut frame: Option<(P, Frame)> = None;
@@ -870,6 +872,7 @@ fn draw_feature(
         let oy = offset * ny * normal_y + outset * ey;
         (w, ox, oy)
     };
+    let mut extruded_x: Vec<f32> = Vec::new();
     let screen: Vec<P> = if let Some(rotations) = &rotations {
         let mut line_starts = b.line_starts.iter().peekable();
         b.vertices
@@ -907,6 +910,32 @@ fn draw_feature(
                 point_of.push(points.len() as u32 - 1);
                 let (ox, oy) = (ox + tr[0], oy + tr[1]);
                 [c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]
+            })
+            .collect()
+    } else if let Some(warp) = globe_warp {
+        // Globe: extrude in world space scaled by `projectLineThickness(tileY)` and project onto
+        // the sphere, matching MapLibre GL JS `line.vertex.glsl`.
+        let g = warp.globeness();
+        let planet_scale = warp.planet_scale();
+        let ws = ctx.transform.world_size;
+        let tile_px = ctx.tile_px(&tf.tile);
+        if clip_antimeridian {
+            extruded_x.reserve(b.vertices.len());
+        }
+        b.vertices
+            .iter()
+            .map(|v| {
+                let (w, ox, oy) = extrude(v);
+                let my = (w[1] / ws).clamp(0.0, 1.0);
+                let t_exp = (std::f64::consts::PI * (1.0 - 2.0 * my)).exp();
+                let cos_lat = (2.0 * t_exp) / (t_exp * t_exp + 1.0);
+                let adj = (1.0 - g) + g * (planet_scale / cos_lat.max(1e-6));
+                let dx = ox * adj + tr[0];
+                let dy = oy * adj + tr[1];
+                if clip_antimeridian {
+                    extruded_x.push((v.pos[0] + dx * super::EXTENT / tile_px) as f32);
+                }
+                ctx.transform.world_to_screen([w[0] + dx, w[1] + dy])
             })
             .collect()
     } else {
@@ -996,9 +1025,25 @@ fn draw_feature(
                 continue;
             }
         }
+        let tri = [screen[t[0]], screen[t[1]], screen[t[2]]];
+        if globe_warp.is_some() && !tri.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+            continue;
+        }
+        let tx = if clip_antimeridian { t.map(|i| extruded_x[i]) } else { [0.0; 3] };
+        let straddles_x = if clip_antimeridian {
+            if tx.iter().all(|&x| x < 0.0) || tx.iter().all(|&x| x > super::EXTENT as f32) {
+                continue;
+            }
+            tx.iter().any(|&x| !(0.0..=super::EXTENT as f32).contains(&x))
+        } else {
+            false
+        };
         // All three vertices of a triangle share the split row.
         let split = b.vertices[t[0]].split as usize;
-        let mut shade = |v: &[f32; 4]| {
+        let mut shade = |v: &[f32; 5]| {
+            if straddles_x && !(0.0..=super::EXTENT as f32).contains(&v[4]) {
+                return None;
+            }
             let d = (v[0] * v[0] + v[1] * v[1]).sqrt() * outset_f;
             let mut alpha = ((d - (inset_f - blur2)).min(outset_f - d) / blur2).clamp(0.0, 1.0);
             if let Some(dash) = &dash {
@@ -1016,25 +1061,25 @@ fn draw_feature(
                 None => Some(c.map(|k| k * alpha)),
             }
         };
-        let vary = t.map(|i| {
+        let vary = [0, 1, 2].map(|k| {
+            let i = t[k];
             let v = &b.vertices[i];
             let x = match &along {
                 Some(a) => a[point_of[i] as usize],
                 None => v.linesofar * scale_x,
             } - dash_shift.as_ref().map_or(0.0, |s| s[i]);
-            [if v.round { 1.0 } else { 0.0 }, if v.up { 1.0 } else { -1.0 }, x as f32, v.uv_x]
+            [if v.round { 1.0 } else { 0.0 }, if v.up { 1.0 } else { -1.0 }, x as f32, v.uv_x, tx[k]]
         });
-        let tri = [screen[t[0]], screen[t[1]], screen[t[2]]];
         #[cfg(any(
             all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
             target_arch = "x86_64"
         ))]
-        if let Some(lp) = &solid {
+        if !straddles_x && let Some(lp) = &solid {
             super::kernel::triangle_line(target, Some(tf.mask), tri, vary.map(|v| [v[0], v[1]]), lp);
             continue;
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if let Some(l4) = &line4 {
+        if !straddles_x && let Some(l4) = &line4 {
             // Only (round, up) are read: the other varyings are left out.
             let vary = vary.map(|v| [v[0], v[1]]);
             let mut shade = |v: &[f32; 2]| super::x4::Line::shade_scalar(c, outset_f, inset_f, blur2, v);
