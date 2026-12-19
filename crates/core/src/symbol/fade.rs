@@ -88,6 +88,33 @@ impl Fades {
         for ((layer, buckets), rows) in layers.iter_mut().zip(placements) {
             let group = layer.layout_zoom_group_index();
             let history = self.groups.entry(group).or_default();
+            // The same visible instances in the same order also match in FIFO
+            // order for duplicate keys. Verify the entire group before mutating
+            // history so a late mismatch can still use anchor matching.
+            let mut prior = history.iter();
+            let unchanged = !history.is_empty()
+                && buckets.iter().zip(rows.iter()).all(|(bucket, row)| {
+                    row.iter().enumerate().all(|(index, p)| {
+                        (!p.text && !p.icon)
+                            || prior.next().is_some_and(|label| {
+                                Rc::ptr_eq(bucket, &label.bucket)
+                                    && index == label.index
+                                    && label.target == [p.text, p.icon]
+                                    && label.target == [label.placement.text, label.placement.icon]
+                            })
+                    })
+                })
+                && prior.len() == 0;
+            if unchanged {
+                let visible = rows.iter_mut().flatten().filter(|p| p.text || p.icon);
+                for (label, p) in history.iter_mut().zip(visible) {
+                    label.advance(elapsed);
+                    p.fade = label.placement.fade;
+                    self.pending |= p.fade != Some(label.target.map(|v| u8::from(v) as f32));
+                    label.placement = p.clone();
+                }
+                continue;
+            }
             let mut old = HashMap::default();
             for mut label in history.drain(..).rev() {
                 label.advance(elapsed);

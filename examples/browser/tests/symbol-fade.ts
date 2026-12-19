@@ -62,6 +62,11 @@ test('animated views fade individual icons and labels, reverse smoothly, then ma
     assert.equal(r.isFading, false);
     assert.equal(peak(await frame(4, 600)), 0);
     assert.equal(r.isFading, true);
+    // Keep the same visible instance across frames while fading in.
+    for (const elapsed of [50, 100, 150]) {
+      assert.ok(Math.abs(peak(await frame(4, 600 + elapsed)) - 255 * elapsed / 200) <= 1);
+      assert.equal(r.isFading, true);
+    }
     assert.deepEqual(await frame(4, 820), full);
     assert.equal(r.isFading, false);
   }
