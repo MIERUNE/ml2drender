@@ -1558,13 +1558,17 @@ mod tests {
         let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
         let images = HashMap::default();
         let ctx = Ctx::new(&transform, &images);
-        let feature = BucketFeature {
-            feature: Feature::new(Properties::Object(Default::default())),
-            ty: GeomType::Point,
-            geometry: Vec::new(),
-            sort_key: 0.,
-            index: 0,
+        let points = crate::mvt::Layer {
+            name: "poi".into(),
+            extent: 4096,
+            features: vec![crate::mvt::Feature {
+                id: None,
+                ty: GeomType::Point,
+                properties: Properties::Object(Default::default()),
+                geometry: crate::mvt::Geometry::Point([2048, 2048]),
+            }],
         };
+        let tf = TileFeatures { tile, layer: &points, mask: &crate::render::raster::Mask::empty(), buckets: None };
         for (field, expected) in [
             (None, false),
             (Some(json!("")), false),
@@ -1586,9 +1590,11 @@ mod tests {
             let style = LabelStyle::new(layer, &ctx, &tile);
             assert_eq!(style.has_text, expected, "{field:?}");
             if !expected {
-                let label = feature_text(layer, &ctx, &tile, &style, &feature);
+                assert!(glyph_dependencies(layer, &ctx, &tf, &mut Default::default()).is_none());
+                let labels = prepare_labels(layer, &ctx, &tf, &style);
+                let label = &labels[0];
                 assert!(label.text.is_none() && label.font_stack.is_empty());
-                assert_eq!(feature_icon(layer, &ctx, &tile, &style, &feature).as_deref(), Some("station"));
+                assert_eq!(feature_icon(layer, &ctx, &tile, &style, &label.f).as_deref(), Some("station"));
             }
         }
     }
