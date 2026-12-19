@@ -52,25 +52,17 @@ pub struct Style {
     pub projection: Option<ex::style::RootProperties<ex::style::Projection>>,
 }
 
-pub(crate) fn eval_environment(zoom: f64) -> ex::Environment<'static> {
-    ex::Environment::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script)
-}
-
-pub(crate) fn eval_context(zoom: f64) -> ex::EvalContext<'static> {
-    ex::EvalContext::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script)
-}
-
-pub fn blend_at(layer: &ex::style::Layer, zoom: f64) -> LayerBlend {
+pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
     layer
         .layer_type()
         .layer_blend_key()
-        .and_then(|key| LayerBlend::parse(layer.paint(key).evaluate(&eval_context(zoom)).as_str()?))
+        .and_then(|key| LayerBlend::parse(layer.paint(key).evaluate(ctx).as_str()?))
         .unwrap_or(LayerBlend::Normal)
 }
 
 impl Style {
     pub fn parse(json: J) -> Self {
-        // The renderer keeps styles fixed. Bind state defaults at compile time.
+        // Compile layers with the style's state defaults (overridable per render via global_state).
         let (compiled, _) = ex::style::CompiledLayers::compile(&json);
         let mut layers: Vec<Layer> = Vec::with_capacity(compiled.len());
         let filter_groups = compiled.filter_groups();
@@ -80,11 +72,15 @@ impl Style {
                 symbols.push((layers.len(), spec.layout_zoom_group_index()));
             }
             // The opaque pass checks even hidden layers for a shader blend.
-            let blend = spec
-                .layer_type()
-                .layer_blend_key()
-                .is_none_or(|key| spec.paint(key).is_input_independent())
-                .then(|| blend_at(&spec, 0.0));
+            let blend =
+                spec.layer_type().layer_blend_key().is_none_or(|key| spec.paint(key).is_input_independent()).then(
+                    || {
+                        blend_at(
+                            &spec,
+                            &ex::EvalContext::at_zoom(0.0).with_supported_script(&crate::symbol::is_supported_script),
+                        )
+                    },
+                );
             layers.push(Layer {
                 blend,
                 promote_id: None,
@@ -114,7 +110,8 @@ impl Style {
         let Some(prop) = self.projection.as_ref().and_then(|p| p.get(ex::style::Projection::Type)) else {
             return 0.0;
         };
-        let val = prop.evaluate(&ex::EvalContext::at_zoom(zoom));
+        let val =
+            prop.evaluate(&ex::EvalContext::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script));
         let name_globeness = |name: &str| match name {
             "vertical-perspective" => 1.0,
             // MapLibre GL JS expands `"globe"` to `["interpolate", ["linear"], ["zoom"], 11, "vertical-perspective", 12, "mercator"]`.
@@ -150,7 +147,7 @@ mod tests {
         // compiled property (including its fallback), never the raw declaration.
         for zoom in [9.0, 10.0] {
             for layer in &style.layers {
-                assert_eq!(layer.blend, Some(blend_at(layer, zoom)));
+                assert_eq!(layer.blend, Some(blend_at(layer, &ex::EvalContext::at_zoom(zoom))));
             }
         }
     }

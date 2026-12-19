@@ -10,7 +10,7 @@ import functools
 import json
 import math
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -21,6 +21,7 @@ from . import _native
 
 __all__ = [
     "Crs",
+    "FeatureState",
     "LngLatBox",
     "MapRenderer",
     "ProjectedBox",
@@ -144,6 +145,21 @@ class Crs:
 
 
 @dataclass(frozen=True)
+class FeatureState:
+    """A ``["feature-state", ...]`` override for one feature during a render.
+
+    ``source`` is a source id in the style; ``source_layer`` is the source layer name for vector sources (omit for
+    GeoJSON sources); ``id`` is a string or finite number (matched by its string form as in MapLibre GL JS);
+    ``state`` is a dict of state properties for ``["feature-state", key]``.
+    """
+
+    source: str
+    id: str | int | float
+    state: dict[str, Any]
+    source_layer: str | None = None
+
+
+@dataclass(frozen=True)
 class SourceTile:
     """A source of the style in tile ``z/x/y`` of a CRS's grid (see :meth:`ProjectedRenderer.get_tile`).
 
@@ -209,6 +225,48 @@ class _CoreBox(NamedTuple):
     pixel_ratio: float
     margin: int
     tiled: bool
+
+
+class _CoreState(NamedTuple):
+    """Serialized per-render state overrides (None restores defaults / clears)."""
+
+    global_state: str | None
+    feature_state: str | None
+
+
+def _core_state(
+    global_state: dict[str, Any] | None,
+    feature_state: Sequence[FeatureState] | None,
+) -> _CoreState:
+    global_json: str | None = None
+    if global_state is not None:
+        if not isinstance(global_state, dict):
+            raise TypeError("global_state must be a dict")
+        global_json = json.dumps(global_state)
+    feature_json: str | None = None
+    if feature_state is not None:
+        if isinstance(feature_state, (str, bytes)) or not isinstance(feature_state, Sequence):
+            raise TypeError("feature_state must be a sequence of FeatureState")
+        entries = []
+        for entry in feature_state:
+            if not isinstance(entry, FeatureState):
+                raise TypeError("feature_state entries must be FeatureState")
+            if not isinstance(entry.source, str) or not entry.source:
+                raise TypeError("feature_state.source must be a non-empty string")
+            if entry.source_layer is not None and not isinstance(entry.source_layer, str):
+                raise TypeError("feature_state.source_layer must be a string")
+            if isinstance(entry.id, bool) or not (
+                isinstance(entry.id, str) or (isinstance(entry.id, (int, float)) and math.isfinite(entry.id))
+            ):
+                raise ValueError("feature_state.id must be a string or finite number")
+            if not isinstance(entry.state, dict):
+                raise TypeError("feature_state.state must be a dict")
+            item: dict[str, Any] = {"source": entry.source, "id": entry.id, "state": entry.state}
+            if entry.source_layer is not None:
+                item["sourceLayer"] = entry.source_layer
+            entries.append(item)
+        feature_json = json.dumps(entries)
+    return _CoreState(global_json, feature_json)
 
 
 _MAX_LAT = 85.0511287798066
@@ -376,11 +434,23 @@ class MapRenderer:
         # The native renderer has one view: renders of one renderer take turns.
         self._lock = asyncio.Lock()
 
-    async def render_view(self, view: View) -> RenderedImage:
+    async def render_view(
+        self,
+        view: View,
+        *,
+        global_state: dict[str, Any] | None = None,
+        feature_state: Sequence[FeatureState] | None = None,
+    ) -> RenderedImage:
         """Fetch required resources and return a new RGBA image of a Web Mercator camera."""
-        return await self._draw(_core_view(view, False))
+        return await self._draw(_core_view(view, False), _core_state(global_state, feature_state))
 
-    async def render_tile(self, tile: Tile) -> RenderedImage:
+    async def render_tile(
+        self,
+        tile: Tile,
+        *,
+        global_state: dict[str, Any] | None = None,
+        feature_state: Sequence[FeatureState] | None = None,
+    ) -> RenderedImage:
         """:meth:`render_view` of an XYZ tile of the Web Mercator grid, with labels placed so that tiles rendered
         separately join (like MapLibre Native's tile mode).
 
@@ -392,23 +462,34 @@ class MapRenderer:
         therefore differ from :meth:`render_view` of the same area, which places them for that image alone, as GL
         JS does.
         """
-        return await self._draw(_core_view(_tile_view(tile), True))
+        return await self._draw(_core_view(_tile_view(tile), True), _core_state(global_state, feature_state))
 
-    async def render(self, box: LngLatBox) -> RenderedImage:
+    async def render(
+        self,
+        box: LngLatBox,
+        *,
+        global_state: dict[str, Any] | None = None,
+        feature_state: Sequence[FeatureState] | None = None,
+    ) -> RenderedImage:
         """:meth:`render_view` of a longitude/latitude box, ``box.size`` CSS pixels on the long side."""
-        return await self.render_view(_fit_lng_lat(box))
+        return await self.render_view(_fit_lng_lat(box), global_state=global_state, feature_state=feature_state)
 
     def projected(self, crs: Crs) -> "ProjectedRenderer":
         """This renderer drawing in ``crs``, on its tile grid. Resources loaded for one CRS serve the others, and Web
         Mercator views, too. Raises ``TypeError`` if ``crs.projjson`` is not a dict."""
         return ProjectedRenderer(self, crs)
 
-    async def _draw(self, view: _CoreView | _CoreBox) -> RenderedImage:
-        data = await self._run(view, None)
+    async def _draw(self, view: _CoreView | _CoreBox, state: _CoreState) -> RenderedImage:
+        data = await self._run(view, None, state)
         width, height = (_round(side * view.pixel_ratio) for side in (view.width, view.height))
         return RenderedImage(width, height, data)
 
-    async def _run(self, view: _CoreView | _CoreBox, source: str | None) -> bytes:
+    async def _run(
+        self,
+        view: _CoreView | _CoreBox,
+        source: str | None,
+        state: _CoreState | None = None,
+    ) -> bytes:
         async with self._lock, AsyncExitStack() as stack:
             native = self._acquire()
             try:
@@ -416,6 +497,9 @@ class MapRenderer:
                     native.set_projected_view(*view)
                 else:
                     native.set_view(*view)
+                if state is not None:
+                    native.set_global_state(state.global_state)
+                    native.set_feature_states(state.feature_state)
                 native.set_export_source(source)
                 load = self._load
                 if load is None:
@@ -486,16 +570,29 @@ class ProjectedRenderer:
         except RuntimeError as error:
             raise ValueError(str(error)) from None
 
-    async def render(self, box: ProjectedBox) -> RenderedImage:
+    async def render(
+        self,
+        box: ProjectedBox,
+        *,
+        global_state: dict[str, Any] | None = None,
+        feature_state: Sequence[FeatureState] | None = None,
+    ) -> RenderedImage:
         """Fetch required resources and return a new RGBA image of ``box.bbox`` (CRS units). Raises
         ``RuntimeError`` for a CRS the renderer does not support."""
         min_x, min_y, max_x, max_y = box.bbox
         width, height, _ = _fit_size(max_x - min_x, max_y - min_y, box.size)
         return await self._renderer._draw(
-            _core_box(self._projjson, box.bbox, width, height, box.pixel_ratio, box.margin)
+            _core_box(self._projjson, box.bbox, width, height, box.pixel_ratio, box.margin),
+            _core_state(global_state, feature_state),
         )
 
-    async def render_tile(self, tile: Tile) -> RenderedImage:
+    async def render_tile(
+        self,
+        tile: Tile,
+        *,
+        global_state: dict[str, Any] | None = None,
+        feature_state: Sequence[FeatureState] | None = None,
+    ) -> RenderedImage:
         """:meth:`render` of tile ``z/x/y`` of the CRS's grid, ``tile_size`` CSS pixels wide and as high as the
         grid's tiles are (square in a :class:`TileMatrixSet`). Zoom levels and ranges of ``z``, ``x`` and ``y`` are
         the grid's. Labels are placed so that tiles rendered separately join, as in :meth:`MapRenderer.render_tile`.
@@ -505,9 +602,15 @@ class ProjectedRenderer:
         bbox, aspect, _ = self._tile(tile.z, tile.x, tile.y)
         height = max(1, _round(tile.tile_size * aspect))
         view = _core_box(self._projjson, bbox, tile.tile_size, height, tile.pixel_ratio, tile.margin, tiled=True)
-        return await self._renderer._draw(view)
+        return await self._renderer._draw(view, _core_state(global_state, feature_state))
 
-    async def render_view(self, view: View) -> RenderedImage:
+    async def render_view(
+        self,
+        view: View,
+        *,
+        global_state: dict[str, Any] | None = None,
+        feature_state: Sequence[FeatureState] | None = None,
+    ) -> RenderedImage:
         """:meth:`render` of MapLibre GL JS's camera in the CRS (registered with ``addProjection``): ``center`` in
         degrees, a tile of the grid's first level (tile 0/0/0 of a :class:`TileMatrixSet`) 512 CSS pixels wide at
         zoom 0, turned around ``center`` by ``bearing``. Raises ``TypeError`` without a ``tile_matrix_set`` and
@@ -531,7 +634,7 @@ class ProjectedRenderer:
             view.margin,
             bearing=view.bearing,
         )
-        return await self._renderer._draw(box)
+        return await self._renderer._draw(box, _core_state(global_state, feature_state))
 
     async def get_tile(self, tile: SourceTile) -> bytes:
         """Fetch the data of ``tile.source`` and return it in tile ``z/x/y`` of the CRS's grid, for MapLibre GL JS

@@ -37,18 +37,13 @@ impl Target {
     }
 
     pub fn cleared(w: usize, h: usize, pixel: [u8; 4]) -> Target {
+        Self::from_pixels(w, h, vec![pixel; w * h])
+    }
+
+    pub(crate) fn from_pixels(w: usize, h: usize, px: Vec<[u8; 4]>) -> Target {
+        debug_assert_eq!(px.len(), w * h);
         let memo = ([0; 4], [0; 4], blend_pixel([0; 4], [0.0; 4]));
-        Target {
-            w,
-            h,
-            px: vec![pixel; w * h],
-            opaque: Vec::new(),
-            occ: Vec::new(),
-            layer: 0,
-            cull: false,
-            clip: [0, 0, w, h],
-            memo,
-        }
+        Target { w, h, px, opaque: Vec::new(), occ: Vec::new(), layer: 0, cull: false, clip: [0, 0, w, h], memo }
     }
 
     /// `gl.blendFunc(ONE, ONE_MINUS_SRC_ALPHA)` into a unorm8 target.

@@ -1,14 +1,14 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  type Backend, BaseMapRenderer, type CoreBox, type CoreView, cacheTiles, cacheTtl, fetchResource, type InitOptions as CommonInitOptions,
-  styleJson, type TileRetention,
+  type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl, fetchResource,
+  type InitOptions as CommonInitOptions, styleJson, type TileRetention,
 } from './api.ts';
 
 export { projectedStyle } from './api.ts';
 
 export type {
-  Crs, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet, RenderedImage, SourceTile,
-  StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
+  Crs, FeatureState, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet, RenderedImage,
+  RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from './api.ts';
 
 /** Options of `MapRenderer.init`. */
@@ -44,6 +44,8 @@ interface WasmExports {
   renderer_render_frame(handle: number, oldest: number, time: number): number;
   renderer_render(handle: number, oldest: number): number;
   renderer_set_export_source(handle: number, ptr: number, len: number): number;
+  renderer_set_global_state(handle: number, ptr: number, len: number): number;
+  renderer_set_feature_states(handle: number, ptr: number, len: number): number;
   renderer_export_tile(handle: number, oldest: number): number;
   encode_png(ptr: number, len: number, width: number, height: number): number;
   encode_webp(ptr: number, len: number, width: number, height: number): number;
@@ -243,8 +245,8 @@ class WasmBackend implements Backend {
     this.onInvalidate = onInvalidate;
   }
 
-  render(view: CoreView | CoreBox): Promise<Uint8Array<ArrayBuffer>> {
-    return this.run(view, new Uint8Array(), (handle, oldest) => {
+  render(view: CoreView | CoreBox, state?: CoreState): Promise<Uint8Array<ArrayBuffer>> {
+    return this.run(view, new Uint8Array(), state ?? { globalState: null, featureState: null }, (handle, oldest) => {
       const result = (this.onInvalidate || this.fadeDuration) && !view.tiled
         ? this.wasm.renderer_render_frame(handle, oldest, this.fadeDuration ? performance.now() / this.fadeDuration : NaN)
         : this.wasm.renderer_render(handle, oldest);
@@ -254,7 +256,7 @@ class WasmBackend implements Backend {
   }
 
   exportTile(box: CoreBox, source: string): Promise<Uint8Array<ArrayBuffer>> {
-    return this.run(box, encoder.encode(source), this.wasm.renderer_export_tile);
+    return this.run(box, encoder.encode(source), undefined, this.wasm.renderer_export_tile);
   }
 
   async encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>> {
@@ -302,14 +304,26 @@ class WasmBackend implements Backend {
     if (!ok) throw new Error(decoder.decode(this.output()));
   }
 
+  private setState(handle: number, state: CoreState) {
+    const globalBytes = state.globalState !== null ? encoder.encode(state.globalState) : new Uint8Array();
+    if (!this.withBytes(globalBytes, (ptr, len) => this.wasm.renderer_set_global_state(handle, ptr, len))) {
+      throw new Error(decoder.decode(this.output()));
+    }
+    const featureBytes = state.featureState !== null ? encoder.encode(state.featureState) : new Uint8Array();
+    if (!this.withBytes(featureBytes, (ptr, len) => this.wasm.renderer_set_feature_states(handle, ptr, len))) {
+      throw new Error(decoder.decode(this.output()));
+    }
+  }
+
   /** The fetch loop of `view` for the export source `source` (empty: none), then `finish(handle, oldest)`'s output. */
   private async run(
     view: CoreView | CoreBox,
     source: Uint8Array,
+    state: CoreState | undefined,
     finish: (handle: number, oldest: number) => number,
   ): Promise<Uint8Array<ArrayBuffer>> {
     try {
-      return await this.runOnce(view, source, finish);
+      return await this.runOnce(view, source, state, finish);
     } catch (error) {
       if (error instanceof WebAssembly.RuntimeError) {
         this.broken = error;
@@ -322,6 +336,7 @@ class WasmBackend implements Backend {
   private async runOnce(
     view: CoreView | CoreBox,
     source: Uint8Array,
+    state: CoreState | undefined,
     finish: (handle: number, oldest: number) => number,
   ): Promise<Uint8Array<ArrayBuffer>> {
     const w = this.wasm;
@@ -339,6 +354,7 @@ class WasmBackend implements Backend {
       for (let round = 0; ; round++) {
         this.assertUsable();
         this.setView(core.handle, view);
+        if (state !== undefined) this.setState(core.handle, state);
         if (!this.withBytes(source, (ptr, len) => w.renderer_set_export_source(core.handle, ptr, len))) {
           throw new Error(decoder.decode(this.output()));
         }

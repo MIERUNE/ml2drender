@@ -319,6 +319,42 @@ pub struct Renderer {
     keep_buckets: bool,
     /// Set by `set_export_source`: the source `needs` and `export_tile` are about.
     export: Option<String>,
+    /// Runtime overrides for `["global-state", ...]` expressions (`None` uses the style defaults).
+    global_state: Option<expression::GlobalState>,
+    /// Runtime `["feature-state", ...]` values, by source, optional source layer and stringified ID.
+    feature_states: render::FeatureStates,
+}
+
+fn global_state_eq(a: &expression::GlobalState, b: &expression::GlobalState) -> bool {
+    let (a, b) = (a.values(), b.values());
+    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| value_same(v, w)))
+}
+
+fn value_same(a: &expression::Value, b: &expression::Value) -> bool {
+    use expression::Value as V;
+    match (a, b) {
+        (V::Null, V::Null) => true,
+        (V::Bool(x), V::Bool(y)) => x == y,
+        (V::Number(x), V::Number(y)) => x.to_bits() == y.to_bits(),
+        (V::String(x), V::String(y)) => x == y,
+        (V::Array(x), V::Array(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(u, v)| value_same(u, v)),
+        (V::Object(x), V::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| value_same(v, w)))
+        }
+        _ => a.to_json() == b.to_json(),
+    }
+}
+
+fn json_feature_id_key(id: Option<&J>) -> Option<String> {
+    match id? {
+        J::String(s) => Some(s.clone()),
+        J::Number(n) => n
+            .as_u64()
+            .map(|u| u.to_string())
+            .or_else(|| n.as_i64().map(|i| i.to_string()))
+            .or_else(|| n.as_f64().filter(|x| x.is_finite()).map(expression::js::number_to_string)),
+        _ => None,
+    }
 }
 
 fn tilejson_from(json: &J, overrides: &J) -> TileJson {
@@ -376,8 +412,12 @@ fn filter_geojson(data: &J, filter: &J) -> Option<J> {
         };
         let mut feature = expression::Feature::new(expression::Properties::Object(properties));
         feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
-        let ctx = expression::EvalContext::new(&feature).with_supported_script(&symbol::is_supported_script);
-        matches!(e.evaluate(&ctx), expression::Value::Bool(true))
+        matches!(
+            e.evaluate(
+                &expression::EvalContext::new(&feature).with_supported_script(&crate::symbol::is_supported_script)
+            ),
+            expression::Value::Bool(true)
+        )
     };
     let features: Vec<J> = data["features"].as_array().into_iter().flatten().filter(|f| keep(f)).cloned().collect();
     Some(serde_json::json!({"type": "FeatureCollection", "features": features}))
@@ -666,6 +706,8 @@ impl Renderer {
             projected: None,
             keep_buckets: true,
             export: None,
+            global_state: None,
+            feature_states: HashMap::default(),
         };
         r.apply_style_projection(view);
         r
@@ -690,7 +732,18 @@ impl Renderer {
         self.rebuild_transform();
     }
 
+    // Keep fade history for cross-tile matching, but never reuse pixels
+    // across changes to the camera, resources or rendering options.
+    // State setters must also invalidate placements and background pixels,
+    // even when a paint-only update leaves all geometry buckets valid.
+    fn invalidate_frame(&mut self) {
+        if let Some(fades) = &mut self.fades {
+            fades.invalidate_frame();
+        }
+    }
+
     fn rebuild_transform(&mut self) {
+        self.invalidate_frame();
         *self.glyph_plan.get_mut() = None;
         let v = self.view;
         let zoom = v.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
@@ -751,6 +804,158 @@ impl Renderer {
         }
     }
 
+    /// Override `["global-state", ...]` values for subsequent renders. Keys absent from `state`
+    /// still fall back to the style's declared `state` defaults; `None` restores all defaults.
+    /// Changing global state clears cached layer buckets and label plans while keeping decoded
+    /// tiles, sprites and glyphs.
+    pub fn set_global_state(&mut self, state: Option<expression::GlobalState>) {
+        let state = state.filter(|s| !s.values().is_empty());
+        let same = match (&self.global_state, &state) {
+            (None, None) => true,
+            (Some(a), Some(b)) => global_state_eq(a, b),
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.global_state = state;
+        *self.glyph_plan.get_mut() = None;
+        for src in self.sources.values_mut() {
+            src.buckets.get_mut().clear();
+        }
+    }
+
+    /// Parse a JSON object of `global-state` overrides (`None` or empty string restores defaults).
+    pub fn set_global_state_json(&mut self, json: Option<&str>) -> Result<(), Error> {
+        let Some(json) = json.filter(|s| !s.is_empty()) else {
+            self.set_global_state(None);
+            return Ok(());
+        };
+        let value: J = serde_json::from_str(json).map_err(|e| Error::Style(format!("global state: {e}")))?;
+        let state =
+            expression::GlobalState::from_values(&value).map_err(|e| Error::Style(format!("global state: {e}")))?;
+        self.set_global_state(Some(state));
+        Ok(())
+    }
+
+    /// Merge `state` properties into the `feature-state` of `(source, source_layer, id)`.
+    /// Mirrors MapLibre GL JS's `setFeatureState`: existing keys not in `state` are preserved.
+    pub fn set_feature_state(
+        &mut self,
+        source: &str,
+        source_layer: Option<&str>,
+        id: &str,
+        state: &expression::Object,
+    ) {
+        let entry = self
+            .feature_states
+            .entry(source.to_owned())
+            .or_default()
+            .map_for_mut(source_layer)
+            .entry(id.to_owned())
+            .or_insert_with(|| std::sync::Arc::new(expression::Object::new()));
+        let obj = std::sync::Arc::make_mut(entry);
+        for (k, v) in state.iter() {
+            obj.insert(k.to_owned(), v.clone());
+        }
+    }
+
+    /// Remove `feature-state` entries matching `(source, source_layer, id, key)`, mirroring
+    /// MapLibre GL JS's `removeFeatureState`.
+    pub fn remove_feature_state(
+        &mut self,
+        source: &str,
+        source_layer: Option<&str>,
+        id: Option<&str>,
+        key: Option<&str>,
+    ) {
+        let Some(src) = self.feature_states.get_mut(source) else {
+            return;
+        };
+        match (source_layer, id, key) {
+            (None, None, _) => {
+                self.feature_states.remove(source);
+                return;
+            }
+            (Some(layer), None, _) => {
+                src.layers.remove(layer);
+            }
+            (layer, Some(id), None) => {
+                if let Some(map) = match layer {
+                    None => Some(&mut src.geojson),
+                    Some(l) => src.layers.get_mut(l),
+                } {
+                    map.remove(id);
+                }
+            }
+            (layer, Some(id), Some(key)) => {
+                if let Some(map) = match layer {
+                    None => Some(&mut src.geojson),
+                    Some(l) => src.layers.get_mut(l),
+                } && let Some(obj) = map.get_mut(id)
+                {
+                    let o = std::sync::Arc::make_mut(obj);
+                    o.remove(key);
+                    if o.is_empty() {
+                        map.remove(id);
+                    }
+                }
+            }
+        }
+        src.layers.retain(|_, m| !m.is_empty());
+        if src.is_empty() {
+            self.feature_states.remove(source);
+        }
+    }
+
+    /// Clear all `feature-state` overrides.
+    pub fn clear_feature_states(&mut self) {
+        self.feature_states.clear();
+    }
+
+    /// Replace all `feature-state` overrides from a JSON array of
+    /// `{ "source": string, "sourceLayer"?: string, "id": string | number, "state": object }`
+    /// entries. `None` or empty string clears all feature states.
+    pub fn set_feature_states_json(&mut self, json: Option<&str>) -> Result<(), Error> {
+        let Some(json) = json.filter(|s| !s.is_empty()) else {
+            self.feature_states.clear();
+            return Ok(());
+        };
+        let parsed: J = serde_json::from_str(json).map_err(|e| Error::Style(format!("feature state: {e}")))?;
+        let entries = parsed.as_array().ok_or_else(|| Error::Style("feature state must be a JSON array".into()))?;
+        let mut next: render::FeatureStates = HashMap::default();
+        for entry in entries {
+            let source = entry["source"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::Style("feature state entry requires a non-empty string source".into()))?;
+            let source_layer = match entry.get("sourceLayer") {
+                None | Some(J::Null) => None,
+                Some(J::String(s)) => Some(s.as_str()),
+                _ => return Err(Error::Style("feature state sourceLayer must be a string".into())),
+            };
+            let id = json_feature_id_key(entry.get("id"))
+                .ok_or_else(|| Error::Style("feature state entry requires a string or finite number id".into()))?;
+            let state_json = entry
+                .get("state")
+                .filter(|v| v.is_object())
+                .ok_or_else(|| Error::Style("feature state entry requires a state object".into()))?;
+            let expression::Value::Object(state) = expression::Value::from_json(state_json) else { unreachable!() };
+            let target = next
+                .entry(source.to_owned())
+                .or_default()
+                .map_for_mut(source_layer)
+                .entry(id)
+                .or_insert_with(|| std::sync::Arc::new(expression::Object::new()));
+            let obj = std::sync::Arc::make_mut(target);
+            for (k, v) in state.iter() {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        self.feature_states = next;
+        Ok(())
+    }
+
     /// For hosts running overlapping renders on one renderer (each one's `set_view`, `needs`,
     /// `provide` rounds interleaved with the others'): tiles needed or provided from now on are
     /// kept for render `ticket`. Give each render an increasing ticket, set it before each of its
@@ -761,6 +966,7 @@ impl Renderer {
     /// drawn, instead of keeping it for later renders: a renderer that draws one view needs less
     /// memory (WASM memory never shrinks, so its peak is what a host must fit).
     pub fn set_keep_buckets(&mut self, keep: bool) {
+        self.invalidate_frame();
         self.keep_buckets = keep;
     }
 
@@ -799,6 +1005,9 @@ impl Renderer {
     /// With a source, `needs()` asks for the data (only) that `export_tile` takes from it; with
     /// `None`, for what `render` draws. A vector source's tiles keep all their layers from then on.
     pub fn set_export_source(&mut self, source: Option<&str>) -> Result<(), Error> {
+        if source.is_some() || self.export.is_some() {
+            self.invalidate_frame();
+        }
         if let Some(id) = source {
             let src = self
                 .sources
@@ -1019,6 +1228,7 @@ impl Renderer {
     /// each source may also keep one vector tile sliced for the current view.
     /// This discards outstanding tile requests, so do not call it between fetch rounds.
     pub fn trim_tiles(&mut self, keep_parent: bool) {
+        self.invalidate_frame();
         self.requested.get_mut().clear();
         self.glyph_urls.get_mut().clear();
         *self.glyph_plan.get_mut() = None;
@@ -1071,6 +1281,7 @@ impl Renderer {
     /// MapLibre's `crossSourceCollisions` map option: when off, symbols only collide with
     /// symbols of the same source.
     pub fn set_cross_source_collisions(&mut self, enabled: bool) {
+        self.invalidate_frame();
         self.cross_source_collisions = enabled;
     }
 
@@ -1082,7 +1293,7 @@ impl Renderer {
         self.style
             .layers
             .iter()
-            .filter(|l| !l.is_hidden(&style::eval_context(self.transform.zoom)))
+            .filter(|l| !l.is_hidden(&self.eval_context(self.transform.zoom)))
             .filter_map(|l| l.source())
             .collect()
     }
@@ -1322,8 +1533,23 @@ impl Renderer {
         out.into_iter().map(|url| Resource { url }).collect()
     }
 
+    fn eval_context(&self, zoom: f64) -> expression::EvalContext<'static> {
+        let globals = expression::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
+        let mut ctx =
+            expression::EvalContext::with_globals(globals).with_supported_script(&crate::symbol::is_supported_script);
+        if let Some(state) = &self.global_state {
+            ctx = ctx.with_global_state(state.clone());
+        }
+        ctx
+    }
+
     fn ctx(&self) -> render::Ctx<'_> {
-        render::Ctx::new(&self.transform, &self.sprites.images)
+        self.ctx_for(&self.transform)
+    }
+
+    fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
+        render::Ctx::new(transform, &self.sprites.images)
+            .with_state(self.global_state.as_ref(), Some(&self.feature_states))
     }
 
     fn symbol_key(&self, layer: &style::Layer, tile: RenderTile) -> render::BucketKey {
@@ -1350,7 +1576,7 @@ impl Renderer {
         let no_mask = render::raster::Mask::empty();
         for &(index, _) in &self.style.symbols {
             let layer = &self.style.layers[index];
-            if layer.is_hidden(&style::eval_context(self.transform.zoom)) {
+            if layer.is_hidden(&self.eval_context(self.transform.zoom)) {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
@@ -1430,7 +1656,7 @@ impl Renderer {
     /// `*-layer-opacity`, if the layer type has one.
     fn layer_opacity(&self, layer: &style::Layer) -> Option<f64> {
         let p = layer.paint(layer.layer_type().layer_opacity_key()?);
-        let opacity = render::num(&p.evaluate(&style::eval_context(self.transform.zoom)));
+        let opacity = render::num(&p.evaluate(&self.eval_context(self.transform.zoom)));
         // Both bucket retention and drawing must skip layers that composite at zero alpha.
         // Keep the original precision for the opaque-pass threshold.
         Some(if opacity as f32 == 0.0 { 0.0 } else { opacity })
@@ -1438,7 +1664,7 @@ impl Renderer {
 
     /// `*-layer-blend` (`normal` if the layer type has none).
     fn layer_blend(&self, layer: &style::Layer) -> render::raster::LayerBlend {
-        layer.blend.unwrap_or_else(|| style::blend_at(layer, self.transform.zoom))
+        layer.blend.unwrap_or_else(|| style::blend_at(layer, &self.eval_context(self.transform.zoom)))
     }
 
     fn tile_layers(&self, src: &Source) -> Vec<TileLayers> {
@@ -1512,6 +1738,7 @@ impl Renderer {
     /// not fetch it (e.g. 404). Raster and sparse vector sources try an ancestor.
     /// Other vector tiles are empty. Missing glyph ranges leave their glyphs unavailable.
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
+        self.invalidate_frame();
         let image_count = self.sprites.images.len();
         self.sprites.provide(url, bytes);
         let mut changed = self.sprites.images.len() != image_count;
@@ -1613,16 +1840,28 @@ impl Renderer {
     /// still require complete resources. The first frame is settled.
     /// The flag requests another frame even if the camera has stopped moving.
     /// A static render resets the sequence. Use one renderer per animated view.
+    /// During a stationary fade the renderer can retain collision placements
+    /// and up to 16 MiB of background pixels until the fade ends or inputs change.
     pub fn render_frame(&mut self, oldest: u64, time: Option<f64>) -> Result<(Vec<u8>, bool), Error> {
         if self.tiled() {
             return self.render_retaining(oldest).map(|rgba| (rgba, false));
         }
         self.preview = !self.needs().is_empty();
+        if self.preview {
+            self.invalidate_frame();
+        }
         let mut fades = self.fades.take();
         let animation =
             time.filter(|t| t.is_finite()).map(|t| (fades.get_or_insert_with(Default::default).as_mut(), t));
         let animated = animation.is_some();
         let result = self.render_inner(oldest, animation);
+        if let Some(f) = &mut fades {
+            if f.pending && !self.preview && result.is_ok() {
+                f.stationary = true;
+            } else {
+                f.invalidate_frame();
+            }
+        }
         if self.preview {
             self.preview = false;
             self.evict(oldest.min(self.clock));
@@ -1649,8 +1888,8 @@ impl Renderer {
             self.evict(oldest.min(self.clock));
         }
         let t = &self.transform;
-        let mut visible: Vec<bool> =
-            self.style.layers.iter().map(|l| !l.is_hidden(&style::eval_context(t.zoom))).collect();
+        let visible_ctx = self.eval_context(t.zoom);
+        let mut visible: Vec<bool> = self.style.layers.iter().map(|l| !l.is_hidden(&visible_ctx)).collect();
         // In a projected view the Mercator picture (rasters and DEMs) is warped into `out` before
         // each layer drawn directly (and at the end); those layers are drawn with `out_ctx`.
         let warp = self.active_warp().cloned();
@@ -1681,14 +1920,18 @@ impl Renderer {
         };
         // The Mercator picture, unless a projected view has no layer drawn in it.
         let mercator_drawn = warp.is_none() || self.style.layers.iter().zip(&visible).any(|(l, v)| *v && !direct(l));
-        let ctx = render::Ctx::new(t, &self.sprites.images);
+        let ctx = self.ctx_for(t);
         let clear = self
             .style
             .layers
             .first()
             .filter(|l| warp.is_none() && visible[0] && l.layer_type() == &LayerType::Background)
             .and_then(|l| render::background_clear(l, &ctx, w, h));
-        let mut target = if mercator_drawn {
+        let background = animation.as_ref().and_then(|(f, _)| f.background.as_ref());
+        let start = background.map_or(0, |(i, _)| *i);
+        let mut target = if let Some((_, pixels)) = background {
+            render::raster::Target::from_pixels(w, h, pixels.clone())
+        } else if mercator_drawn {
             render::raster::Target::cleared(w, h, clear.unwrap_or_default())
         } else {
             render::raster::Target::new(0, 0)
@@ -1706,24 +1949,34 @@ impl Renderer {
             o
         });
         let out_transform = warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
-        let out_ctx = out_transform.as_ref().map(|ot| render::Ctx::new(ot, &self.sprites.images));
+        let out_ctx = out_transform.as_ref().map(|ot| self.ctx_for(ot));
         let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
         let mut frame = FrameTiles::default();
         let placement_ctx = compact.then(|| self.ctx());
         let placement_margin = if compact { self.transform.margin() } else { 0.0 };
-        let (mut symbol_layers, mut leader_of, mut placements) =
-            self.place_symbols(placement_ctx.as_ref().unwrap_or(out_ctx), &mut frame);
+        let mut placed = animation
+            .as_ref()
+            .and_then(|(f, _)| f.placed.clone())
+            .unwrap_or_else(|| self.place_symbols(placement_ctx.as_ref().unwrap_or(out_ctx), &mut frame));
+        let mut save = None;
         if let Some((fades, time)) = animation {
-            fades.update(
-                time,
-                out_ctx.transform.zoom,
-                &self.style,
-                &mut symbol_layers,
-                &mut leader_of,
-                &mut placements,
-            );
+            if fades.stationary && fades.placed.is_none() {
+                fades.placed = Some(placed.clone());
+            }
+            fades.update(time, out_ctx.transform.zoom, &self.style, &mut placed);
+            // Limit the extra premultiplied buffer to 16 MiB. Heatmaps
+            // need additional compositing state and warps use two targets.
+            if fades.stationary
+                && fades.pending
+                && start == 0
+                && warp.is_none()
+                && target.px.len() <= 4 * 1024 * 1024
+                && !self.style.layers.iter().any(|l| l.layer_type() == &LayerType::Heatmap)
+            {
+                save = Some(&mut fades.background);
+            }
             for &(index, group) in &self.style.symbols {
-                visible[index] |= leader_of[group].is_some();
+                visible[index] |= placed.leaders[group].is_some();
             }
         }
         // Heatmaps drawn so far: MapLibre draws them without depth test, so they stay on top of
@@ -1732,8 +1985,8 @@ impl Renderer {
         // Opaque pass, top-down (see `render::Pass`). Not for a projected view: the warp blends
         // neighboring pixels, so occluded ones must still be drawn.
         let opaque_drawn = match warp {
-            None => self.opaque_pass(&mut target, &ctx, &visible, &mut frame, clear.is_some()),
-            Some(_) => vec![false; self.style.layers.len()],
+            None if start == 0 => self.opaque_pass(&mut target, &ctx, &visible, &mut frame, clear.is_some()),
+            _ => vec![false; self.style.layers.len()],
         };
         // Only layers strictly below the highest occluder can be hidden.
         let top_opaque = opaque_drawn.iter().rposition(|&drawn| drawn).unwrap_or(0);
@@ -1757,7 +2010,15 @@ impl Renderer {
                 }
             }
         }
-        for (i, layer) in self.style.layers.iter().enumerate() {
+        for (i, layer) in self.style.layers.iter().enumerate().skip(start) {
+            // Preserve layer order, including any overlays above symbols.
+            // A later opaque pass would require restoring the depth buffer too.
+            if layer.layer_type() == &LayerType::Symbol
+                && let Some(slot) = save.take()
+                && i > top_opaque
+            {
+                *slot = Some((i, target.px.clone()));
+            }
             if !visible[i] {
                 continue;
             }
@@ -1805,14 +2066,14 @@ impl Renderer {
                 continue;
             }
             if layer.layer_type() == &LayerType::Symbol {
-                if let Some(i) = leader_of[layer.layout_zoom_group_index()] {
+                if let Some(i) = placed.leaders[layer.layout_zoom_group_index()] {
                     symbol::draw::draw_symbol_layer(
                         main,
                         layer,
                         lctx,
                         placement_margin,
-                        &symbol_layers[i].1,
-                        &placements[i],
+                        &placed.layers[i].1,
+                        &placed.placements[i],
                     );
                 }
                 continue;
@@ -1930,16 +2191,7 @@ impl Renderer {
 
     /// Lays out (or reuses) the symbol buckets of all symbol layers and places them, from the top
     /// layer down. Layers with identical layout share their leader's buckets.
-    #[allow(clippy::type_complexity)]
-    fn place_symbols<'a>(
-        &'a self,
-        ctx: &render::Ctx,
-        frame: &mut FrameTiles<'a>,
-    ) -> (
-        Vec<(&'a style::Layer, Vec<Rc<symbol::layout::SymbolBucket>>)>,
-        Vec<Option<usize>>,
-        Vec<Vec<Vec<symbol::placement::InstancePlacement>>>,
-    ) {
+    fn place_symbols<'a>(&'a self, ctx: &render::Ctx, frame: &mut FrameTiles<'a>) -> symbol::fade::Placed {
         let t = ctx.transform;
         let empty = mvt::Layer { name: String::new(), extent: 4096, features: vec![] };
         // Symbols are laid out and placed for all layers before drawing (placement runs from
@@ -1947,13 +2199,13 @@ impl Renderer {
         let no_mask = render::raster::Mask::empty();
         // Layers with identical layout share one bucket (`groupByLayout`): it is laid out and
         // placed once, for the first layer, and drawn by each with its own paint.
-        let mut symbol_layers: Vec<(&style::Layer, Vec<Rc<symbol::layout::SymbolBucket>>)> = Vec::new();
+        let mut symbol_layers = Vec::new();
         // The VM indexes resolved layout groups in the full compiled layer list.
         let mut leaders = vec![None; self.style.layers.len()];
         let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| std::mem::take(&mut plan.labels));
         for &(index, group) in &self.style.symbols {
             let layer = &self.style.layers[index];
-            if layer.is_hidden(&style::eval_context(t.zoom)) {
+            if layer.is_hidden(&self.eval_context(t.zoom)) {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
@@ -1977,6 +2229,8 @@ impl Renderer {
                     layer: l,
                     buckets: (!dynamic).then_some(tile_buckets),
                 };
+                // The layout is camera-independent except for the world copy (in its tile) and the
+                // pixel ratio (icon scaling and the sprite); placement is redone each render.
                 let key = self.symbol_key(layer, rt);
                 let prepared = labels.as_mut().and_then(|map| map.remove(&(index, rt)));
                 buckets.push(tf.bucket_keyed(key, || {
@@ -1987,12 +2241,13 @@ impl Renderer {
                 }));
             }
 
-            symbol_layers.push((layer, buckets));
+            symbol_layers.push((index, buckets));
         }
         let mut groups: Vec<&str> = Vec::new();
         let placement_input: Vec<symbol::placement::LayerBuckets> = symbol_layers
             .iter()
-            .map(|(layer, buckets)| {
+            .map(|(index, buckets)| {
+                let layer = &self.style.layers[*index];
                 let mut group = 0;
                 if !self.cross_source_collisions {
                     let src = layer.source().unwrap_or("");
@@ -2006,7 +2261,7 @@ impl Renderer {
             })
             .collect();
         let placements = symbol::placement::place(ctx, &placement_input, self.tiled());
-        (symbol_layers, leaders, placements)
+        symbol::fade::Placed { layers: symbol_layers, leaders, placements }
     }
 
     /// The opaque pass of a Mercator render, top-down (see `render::Pass`): records the pixels
@@ -2216,6 +2471,85 @@ fn dem_from(img: &image::Image, src: &J, encoding: Option<&str>) -> Option<rende
 mod tests {
     use super::*;
     use crate::projection::test_crs;
+
+    #[test]
+    fn is_supported_script_applies_to_filters_paint_and_symbol_layout() {
+        let view = View {
+            center: [0.0, 0.0],
+            zoom: 0.0,
+            bearing: 0.0,
+            width: 64,
+            height: 64,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        // Filter + PropertyPlan paint: Devanagari is unsupported (filtered out / painted blue),
+        // Arabic is supported (kept / painted red).
+        let filter_style = serde_json::json!({
+            "version": 8,
+            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
+                {"type": "Feature", "properties": {"name": "देवनागरी"}, "geometry": {"type": "Point", "coordinates": [-10, 0]}},
+                {"type": "Feature", "properties": {"name": "سلام۳۹"}, "geometry": {"type": "Point", "coordinates": [10, 0]}}
+            ]}}},
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#000000"}},
+                {"id": "c", "type": "circle", "source": "g",
+                    "filter": ["is-supported-script", ["get", "name"]],
+                    "paint": {"circle-radius": 8, "circle-color": "#ff0000"}}
+            ]
+        });
+        let mut r = Renderer::new(&filter_style.to_string(), view).unwrap();
+        let rgba = r.render().unwrap();
+        fn px(buf: &[u8], x: usize, y: usize) -> &[u8] {
+            &buf[(y * 64 + x) * 4..][..4]
+        }
+        // Left point (-10, 0) was filtered out; right point (10, 0) was kept.
+        assert_eq!(px(&rgba, 18, 32)[0], 0);
+        assert_eq!(px(&rgba, 46, 32)[0], 255);
+
+        // Line paint via PropertyPlan: supported -> red, unsupported -> blue.
+        let line_style = serde_json::json!({
+            "version": 8,
+            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
+                {"type": "Feature", "properties": {"name": "देवनागरी"}, "geometry": {"type": "LineString", "coordinates": [[-15, 10], [15, 10]]}},
+                {"type": "Feature", "properties": {"name": "سلام۳۹"}, "geometry": {"type": "LineString", "coordinates": [[-15, -10], [15, -10]]}}
+            ]}}},
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#000000"}},
+                {"id": "l", "type": "line", "source": "g",
+                    "paint": {
+                        "line-width": 6,
+                        "line-color": ["case", ["is-supported-script", ["get", "name"]], "#ff0000", "#0000ff"]
+                    }}
+            ]
+        });
+        let mut r = Renderer::new(&line_style.to_string(), view).unwrap();
+        let rgba = r.render().unwrap();
+        let has_red = rgba.as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[2] < 20);
+        let has_blue = rgba.as_chunks::<4>().0.iter().any(|p| p[2] > 200 && p[0] < 20);
+        assert!(has_red && has_blue, "line paint should distinguish supported and unsupported scripts");
+
+        // Symbol text-field: unsupported Devanagari falls back to ASCII, so glyph discovery asks
+        // for 0-255.pbf instead of 2304-2559.pbf.
+        let symbol_style = serde_json::json!({
+            "version": 8,
+            "glyphs": "local://glyphs/{fontstack}/{range}.pbf",
+            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
+                {"type": "Feature", "properties": {"name": "देवनागरी"}, "geometry": {"type": "Point", "coordinates": [0, 0]}}
+            ]}}},
+            "layers": [{
+                "id": "s", "type": "symbol", "source": "g",
+                "layout": {
+                    "text-field": ["case", ["is-supported-script", ["get", "name"]], ["get", "name"], "Fallback"],
+                    "text-font": ["Noto Sans Regular"]
+                }
+            }]
+        });
+        let r = Renderer::new(&symbol_style.to_string(), view).unwrap();
+        let urls: Vec<_> = r.needs().into_iter().map(|n| n.url).collect();
+        assert_eq!(urls, vec!["local://glyphs/Noto Sans Regular/0-255.pbf"]);
+    }
 
     #[test]
     fn promoted_geojson_ids_reach_filters_even_on_cluster_leaves() {
@@ -3393,6 +3727,66 @@ mod tests {
         assert!(expected != render(json!("viewport")));
         // Only a fractional camera zoom can select the map-aligned interval.
         assert!(expected == render(json!(["step", ["zoom"], "viewport", 0.5, "map", 1, "viewport"])));
+    }
+
+    #[test]
+    fn stationary_fades_match_full_redraw_with_overlays_and_reversal() {
+        let style = r#"{"version":8,"sprite":"/sheet",
+            "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[
+                {"id":"bg","type":"background","paint":{"background-color":["step",["zoom"],"blue",4,"red"]}},
+                {"id":"i","type":"symbol","source":"s","minzoom":4,"layout":{"icon-image":"dot"}},
+                {"id":"overlay","type":"circle","source":"s","paint":{"circle-color":"green","circle-opacity":0.3}}
+            ]}"#;
+        let view = View { width: 128, height: 128, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let make = || {
+            let mut r = Renderer::new(style, view).unwrap();
+            r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+            r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+            r
+        };
+        let (mut cached, mut reference) = (make(), make());
+        for (step, zoom) in [3., 4., 4., 4., 3., 3., 3., 4., 4., 4., 4., 4., 4., 4.].into_iter().enumerate() {
+            let camera = View { zoom, ..view };
+            cached.set_view(camera);
+            reference.set_view(camera);
+            reference.invalidate_frame();
+            let time = Some(step as f64 / 5.);
+            let (pixels, pending) = cached.render_frame(0, time).unwrap();
+            let (expected, more) = reference.render_frame(0, time).unwrap();
+            assert_eq!(pending, more);
+            assert!(pixels == expected, "frame {step}");
+            let fades = cached.fades.as_ref().unwrap();
+            if step == 2 || step == 5 {
+                assert!(fades.background.is_some());
+                assert!(fades.placed.is_some());
+            }
+            if step == 5 {
+                // A late resource delivery invalidates both caches, even at
+                // the same camera, without resetting the current animation.
+                cached.provide("/late", None);
+                let fades = cached.fades.as_ref().unwrap();
+                assert!(fades.placed.is_none() && fades.background.is_none());
+            }
+            let fades = cached.fades.as_ref().unwrap();
+            if step == 4 || !pending {
+                assert!(fades.background.is_none());
+                assert!(fades.placed.is_none());
+            }
+        }
+
+        // At the physical pixel limit and one column beyond it, only
+        // the background copy is conditional on the memory budget.
+        for width in [2048, 2049] {
+            let mut r = make();
+            for (step, zoom) in [3., 4., 4.].into_iter().enumerate() {
+                r.set_view(View { width, height: 2048, zoom, ..view });
+                r.render_frame(0, Some(step as f64 / 5.)).unwrap();
+            }
+            let fades = r.fades.as_ref().unwrap();
+            assert!(fades.pending && fades.placed.is_some());
+            assert_eq!(fades.background.is_some(), width == 2048);
+        }
     }
 
     #[test]
@@ -4755,7 +5149,109 @@ mod tests {
     }
 
     #[test]
-    fn is_supported_script_applies_to_filters_paint_and_symbol_layout() {
+    fn global_state_overrides_and_restores_defaults_on_reused_renderer() {
+        let style = serde_json::json!({
+            "version": 8,
+            "state": {
+                "color": { "default": "#ff0000" },
+                "show": { "default": true }
+            },
+            "sources": {
+                "g": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "Feature",
+                        "geometry": { "type": "Point", "coordinates": [0, 0] },
+                        "properties": {}
+                    }
+                }
+            },
+            "layers": [
+                { "id": "bg", "type": "background", "paint": { "background-color": "#000000" } },
+                {
+                    "id": "pt",
+                    "type": "circle",
+                    "source": "g",
+                    "filter": ["global-state", "show"],
+                    "paint": {
+                        "circle-radius": 8,
+                        "circle-color": ["global-state", "color"]
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let view = View {
+            center: [0.0, 0.0],
+            zoom: 0.0,
+            bearing: 0.0,
+            width: 32,
+            height: 32,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let center_px = |rgba: &[u8]| -> [u8; 4] { rgba[(16 * 32 + 16) * 4..][..4].try_into().unwrap() };
+
+        let mut r = Renderer::new(&style, view).unwrap();
+        let default_img = r.render().unwrap();
+        assert_eq!(center_px(&default_img), [255, 0, 0, 255]);
+
+        // Override paint color via global-state on the same renderer.
+        r.set_global_state_json(Some(r##"{"color":"#00ff00"}"##)).unwrap();
+        let green_img = r.render().unwrap();
+        assert_eq!(center_px(&green_img), [0, 255, 0, 255]);
+
+        // Override filter expression via global-state; must invalidate cached bucket.
+        r.set_global_state_json(Some(r##"{"show":false}"##)).unwrap();
+        let hidden_img = r.render().unwrap();
+        assert_eq!(center_px(&hidden_img), [0, 0, 0, 255]);
+
+        // Clearing global-state restores style defaults identically to a fresh renderer.
+        r.set_global_state_json(None).unwrap();
+        let restored_img = r.render().unwrap();
+        assert_eq!(restored_img, default_img);
+    }
+
+    #[test]
+    fn feature_state_overrides_and_removal_on_reused_renderer() {
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {
+                "g": {
+                    "type": "geojson",
+                    "promoteId": "key",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "type": "Feature",
+                                "geometry": { "type": "Point", "coordinates": [-10, 0] },
+                                "properties": { "key": "9007199254740992" }
+                            },
+                            {
+                                "type": "Feature",
+                                "geometry": { "type": "Point", "coordinates": [10, 0] },
+                                "properties": { "key": "9007199254740993" }
+                            }
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                { "id": "bg", "type": "background", "paint": { "background-color": "#000000" } },
+                {
+                    "id": "pt",
+                    "type": "circle",
+                    "source": "g",
+                    "paint": {
+                        "circle-radius": 6,
+                        "circle-color": ["coalesce", ["feature-state", "color"], "#ffffff"]
+                    }
+                }
+            ]
+        })
+        .to_string();
         let view = View {
             center: [0.0, 0.0],
             zoom: 0.0,
@@ -4766,71 +5262,33 @@ mod tests {
             margin: 0,
             tiled: false,
         };
-        // Filter + PropertyPlan paint: Devanagari is unsupported (filtered out / painted blue),
-        // Arabic is supported (kept / painted red).
-        let filter_style = serde_json::json!({
-            "version": 8,
-            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
-                {"type": "Feature", "properties": {"name": "देवनागरी"}, "geometry": {"type": "Point", "coordinates": [-10, 0]}},
-                {"type": "Feature", "properties": {"name": "سلام۳۹"}, "geometry": {"type": "Point", "coordinates": [10, 0]}}
-            ]}}},
-            "layers": [
-                {"id": "bg", "type": "background", "paint": {"background-color": "#000000"}},
-                {"id": "c", "type": "circle", "source": "g",
-                    "filter": ["is-supported-script", ["get", "name"]],
-                    "paint": {"circle-radius": 8, "circle-color": "#ff0000"}}
-            ]
-        });
-        let mut r = Renderer::new(&filter_style.to_string(), view).unwrap();
-        let rgba = r.render().unwrap();
-        fn px(buf: &[u8], x: usize, y: usize) -> &[u8] {
-            &buf[(y * 64 + x) * 4..][..4]
-        }
-        // Left point (-10, 0) was filtered out; right point (10, 0) was kept.
-        assert_eq!(px(&rgba, 18, 32)[0], 0);
-        assert_eq!(px(&rgba, 46, 32)[0], 255);
+        let px = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] { rgba[(y * 64 + x) * 4..][..4].try_into().unwrap() };
+        // At zoom 0 (world = 512px), 10 deg = 512 * 10 / 360 ~= 14.22px from center (32, 32).
+        let (lx, rx) = (18usize, 46usize);
 
-        // Line paint via PropertyPlan: supported -> red, unsupported -> blue.
-        let line_style = serde_json::json!({
-            "version": 8,
-            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
-                {"type": "Feature", "properties": {"name": "देवनागरी"}, "geometry": {"type": "LineString", "coordinates": [[-15, 10], [15, 10]]}},
-                {"type": "Feature", "properties": {"name": "سلام۳۹"}, "geometry": {"type": "LineString", "coordinates": [[-15, -10], [15, -10]]}}
-            ]}}},
-            "layers": [
-                {"id": "bg", "type": "background", "paint": {"background-color": "#000000"}},
-                {"id": "l", "type": "line", "source": "g",
-                    "paint": {
-                        "line-width": 6,
-                        "line-color": ["case", ["is-supported-script", ["get", "name"]], "#ff0000", "#0000ff"]
-                    }}
-            ]
-        });
-        let mut r = Renderer::new(&line_style.to_string(), view).unwrap();
-        let rgba = r.render().unwrap();
-        let has_red = rgba.as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[2] < 20);
-        let has_blue = rgba.as_chunks::<4>().0.iter().any(|p| p[2] > 200 && p[0] < 20);
-        assert!(has_red && has_blue, "line paint should distinguish supported and unsupported scripts");
+        let mut r = Renderer::new(&style, view).unwrap();
+        let base = r.render().unwrap();
+        assert_eq!(px(&base, lx, 32), [255, 255, 255, 255]);
+        assert_eq!(px(&base, rx, 32), [255, 255, 255, 255]);
 
-        // Symbol text-field: unsupported Devanagari falls back to ASCII, so glyph discovery asks
-        // for 0-255.pbf instead of 2304-2559.pbf.
-        let symbol_style = serde_json::json!({
-            "version": 8,
-            "glyphs": "local://glyphs/{fontstack}/{range}.pbf",
-            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
-                {"type": "Feature", "properties": {"name": "देवनागरी"}, "geometry": {"type": "Point", "coordinates": [0, 0]}}
-            ]}}},
-            "layers": [{
-                "id": "s", "type": "symbol", "source": "g",
-                "layout": {
-                    "text-field": ["case", ["is-supported-script", ["get", "name"]], ["get", "name"], "Fallback"],
-                    "text-font": ["Noto Sans Regular"]
-                }
-            }]
-        });
-        let r = Renderer::new(&symbol_style.to_string(), view).unwrap();
-        let urls: Vec<_> = r.needs().into_iter().map(|n| n.url).collect();
-        assert_eq!(urls, vec!["local://glyphs/Noto Sans Regular/0-255.pbf"]);
+        // Set state for promoted string IDs that would collide as f64.
+        r.set_feature_states_json(Some(
+            r##"[{"source":"g","id":"9007199254740992","state":{"color":"#ff0000"}},{"source":"g","id":"9007199254740993","state":{"color":"#0000ff"}}]"##,
+        ))
+        .unwrap();
+        let colored = r.render().unwrap();
+        assert_eq!(px(&colored, lx, 32), [255, 0, 0, 255]);
+        assert_eq!(px(&colored, rx, 32), [0, 0, 255, 255]);
+
+        // Remove only one feature's key; the other retains its state.
+        r.remove_feature_state("g", None, Some("9007199254740992"), Some("color"));
+        let partial = r.render().unwrap();
+        assert_eq!(px(&partial, lx, 32), [255, 255, 255, 255]);
+        assert_eq!(px(&partial, rx, 32), [0, 0, 255, 255]);
+
+        // Clearing feature states matches the original render bit for bit.
+        r.set_feature_states_json(None).unwrap();
+        assert_eq!(r.render().unwrap(), base);
     }
 
     #[test]

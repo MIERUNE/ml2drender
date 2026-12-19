@@ -39,9 +39,9 @@ pub enum SizeData {
 }
 
 impl SizeData {
-    fn new(p: &PropValue, tile_zoom: f64) -> SizeData {
+    fn new(p: &PropValue, tile_zoom: f64, ctx: &Ctx) -> SizeData {
         let crate::expression::analysis::ZoomCurve { kind, stops, interpolation: interp, .. } = p.curve();
-        let eval = |z: f64| num(&p.evaluate(&crate::style::eval_context(z)));
+        let eval = |z: f64| num(&p.evaluate(&ctx.eval_context(z)));
         match kind {
             Kind::Constant => SizeData::Constant(eval(tile_zoom + 1.0)),
             Kind::Source => SizeData::Source,
@@ -300,6 +300,7 @@ fn font_stack(font: &Value) -> String {
 
 /// What `feature_text` and `feature_icon` take from a layer's style for one tile, resolved once
 /// instead of per feature. Values that features can change are left to the feature.
+#[derive(Default)]
 struct LabelStyle {
     has_text: bool,
     /// The font stack, if the same for every feature.
@@ -313,36 +314,47 @@ struct LabelStyle {
 
 impl LabelStyle {
     fn new(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
+        let icon_tokens = layer.layout_properties().resolves_tokens("icon-image");
+        // Keep dynamic fields even if a featureless evaluation would be empty.
+        if layer.layout("text-field").is_constant() {
+            let empty = match ctx.layout(layer, "text-field", None, tile) {
+                Value::String(s) => s.is_empty(),
+                Value::Formatted(t) => t.is_empty(),
+                Value::Null => true,
+                _ => false,
+            };
+            if empty {
+                return Self { icon_tokens, ..Default::default() };
+            }
+        }
         let font_prop = layer.layout("text-font");
         let font = font_prop.is_feature_constant().then(|| ctx.layout(layer, "text-font", None, tile));
-        let field = layer.layout("text-field");
-        let has_text = !(field.is_constant()
-            && matches!(ctx.layout(layer, "text-field", None, tile), Value::Formatted(ref t) if t.is_empty()))
-            && !(font_prop.is_constant()
-                && font.as_ref().is_some_and(|font| matches!(font, Value::Array(a) if a.is_empty())));
+        if font_prop.is_constant() && matches!(&font, Some(Value::Array(a)) if a.is_empty()) {
+            return Self { icon_tokens, ..Default::default() };
+        }
         let transform = layer
             .layout("text-transform")
             .is_feature_constant()
             .then(|| ctx.layout(layer, "text-transform", None, tile));
         LabelStyle {
-            has_text,
+            has_text: true,
             font: font.as_ref().map(font_stack),
             transform,
             text_tokens: layer.layout_properties().resolves_tokens("text-field"),
-            icon_tokens: layer.layout_properties().resolves_tokens("icon-image"),
+            icon_tokens,
         }
     }
 }
 
 /// The text of a feature (`text-field` with tokens and `text-transform`), if the layer has text.
 fn feature_text(layer: &Layer, ctx: &Ctx, tile: &RenderTile, style: &LabelStyle, f: &BucketFeature) -> FeatureText {
+    if !style.has_text {
+        return FeatureText { text: None, font_stack: String::new() };
+    }
     let font_stack = match &style.font {
         Some(stack) => stack.clone(),
         None => font_stack(&ctx.layout(layer, "text-font", Some(f), tile)),
     };
-    if !style.has_text {
-        return FeatureText { text: None, font_stack };
-    }
     let mut text = match ctx.layout(layer, "text-field", Some(f), tile) {
         Value::Formatted(t) => std::sync::Arc::unwrap_or_clone(t),
         Value::Null => Formatted { sections: vec![] },
@@ -570,8 +582,8 @@ impl Builder<'_> {
             text: Vec::new(),
             icon: Vec::new(),
             line_vertices: Vec::new(),
-            text_size: SizeData::new(layer.layout("text-size"), zoom),
-            icon_size: SizeData::new(layer.layout("icon-size"), zoom),
+            text_size: SizeData::new(layer.layout("text-size"), zoom, self.ctx),
+            icon_size: SizeData::new(layer.layout("icon-size"), zoom, self.ctx),
             sdf_icons: false,
             icons_need_linear: false,
             has_cursive_text: false,
@@ -655,6 +667,9 @@ impl Builder<'_> {
             }
             let sort_key = sort_prop.map(|p| num(&self.ctx.layout(self.layer, p, Some(f), &tile)));
             self.layer.promote_bucket_id(&mut f.feature);
+            if self.layer.promote_id.is_some() {
+                f.id = f.feature.id.clone().map(crate::mvt::FeatureId::from);
+            }
             label.icon = icon;
             label.sort_key = sort_key;
             true
@@ -1540,6 +1555,54 @@ mod tests {
     use crate::tile::{TileId, Transform};
 
     #[test]
+    fn icon_only_layers_skip_text_without_suppressing_dynamic_labels() {
+        use serde_json::json;
+        let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
+        let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let points = crate::mvt::Layer {
+            name: "poi".into(),
+            extent: 4096,
+            features: vec![crate::mvt::Feature {
+                id: None,
+                ty: GeomType::Point,
+                properties: Properties::Object(Default::default()),
+                geometry: crate::mvt::Geometry::Point([2048, 2048]),
+            }],
+        };
+        let tf = TileFeatures { tile, layer: &points, mask: &crate::render::raster::Mask::empty(), buckets: None };
+        for (field, expected) in [
+            (None, false),
+            (Some(json!("")), false),
+            (Some(json!(["format", "", {}])), false),
+            (Some(json!("Station")), true),
+            (Some(json!("{name}")), true),
+            (Some(json!(["get", "name"])), true),
+            (Some(json!(["step", ["zoom"], "", 10, "Station"])), true),
+        ] {
+            let mut layout = json!({"icon-image": "station"});
+            if let Some(field) = &field {
+                layout["text-field"] = field.clone();
+            }
+            let doc = crate::style::Style::parse(json!({
+                "version":8, "sources":{"s":{"type":"vector"}},
+                "layers":[{"id":"l","type":"symbol","source":"s","source-layer":"poi","layout":layout}]
+            }));
+            let layer = &doc.layers[0];
+            let style = LabelStyle::new(layer, &ctx, &tile);
+            assert_eq!(style.has_text, expected, "{field:?}");
+            if !expected {
+                assert!(glyph_dependencies(layer, &ctx, &tf, &mut Default::default()).is_none());
+                let labels = prepare_labels(layer, &ctx, &tf, &style);
+                let label = &labels[0];
+                assert!(label.text.is_none() && label.font_stack.is_empty());
+                assert_eq!(feature_icon(layer, &ctx, &tile, &style, &label.f).as_deref(), Some("station"));
+            }
+        }
+    }
+
+    #[test]
     fn layout_binds_camera_sizes_at_each_zoom_but_keeps_feature_rotation() {
         let style = crate::style::Style::parse(serde_json::json!({
             "version":8, "sources":{"s":{"type":"vector"}},
@@ -1555,6 +1618,7 @@ mod tests {
         let inputs = LayoutInputs::new(&style.layers[0], &ctx, &tile);
         let mut f = BucketFeature {
             feature: Feature::new(Properties::Object(Default::default())),
+            id: None,
             ty: GeomType::Point,
             geometry: Vec::new(),
             sort_key: 0.,

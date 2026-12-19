@@ -26,7 +26,7 @@ fn color_ramp(layer: &Layer, ctx: &Ctx) -> Vec<[u8; 4]> {
     let prop = layer.paint("heatmap-color");
     (0..256)
         .map(|i| {
-            let g = crate::style::eval_context(ctx.transform.zoom).with_heatmap_density(i as f64 / 255.0);
+            let g = ctx.eval_context(ctx.transform.zoom).with_heatmap_density(i as f64 / 255.0);
             match prop.evaluate(&g) {
                 Value::Color(c) => ramp_texel(&c),
                 _ => [0; 4],

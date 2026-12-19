@@ -116,7 +116,7 @@ fn draw_pass(
     let has_variable =
         ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
-    let lay_now = |n: &str| layer.layout(n).evaluate(&crate::style::eval_context(t.zoom));
+    let lay_now = |n: &str| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
     let has_icon_text_fit = lay_now("icon-text-fit").as_str().is_some_and(|s| s != "none");
     let keep_upright = lay_now(&format!("{prefix}-keep-upright")).is_truthy();
     let has_sort_key = !layer.layout("symbol-sort-key").is_constant();
@@ -360,7 +360,7 @@ fn draw_pass(
         return;
     }
     let lookup = |name: &str| ctx.images.contains_key(name);
-    let env = crate::style::eval_environment(t.zoom).with_image_lookup(&lookup);
+    let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
     let mut pass = PassPaint::new(layer, is_text, prefix, ctx, &buckets[0], &env);
     let halo_const = pass.fixed[3].as_ref().map(num);
     let letter_spacing = if is_text && layer.layout("text-letter-spacing").is_feature_constant() {
@@ -451,6 +451,7 @@ fn rotate(v: P, a: f64) -> P {
 /// All buckets use the same display zoom. Keep feature-dependent values local
 /// to each symbol and apply formatted text overrides per section.
 struct PassPaint<'a, 'env> {
+    layer: &'a Layer,
     props: [&'a PropValue; 5],
     fixed: [Option<Value>; 5],
     scan: Option<crate::expression::plan::PropertyScan<'env>>,
@@ -497,7 +498,7 @@ impl<'a: 'env, 'env> PassPaint<'a, 'env> {
             };
             slot.get_or_init(|| layer.prepare_properties(keys).map(Box::new)).as_ref().map(|plan| plan.scan(env))
         };
-        Self { props, fixed, scan }
+        Self { layer, props, fixed, scan }
     }
 
     fn set_tile(&mut self, tile: crate::expression::CanonicalTileId) {
@@ -522,7 +523,7 @@ fn paint_for(
         None
     };
     if let Some(scan) = pass.scan.as_mut() {
-        let row = scan.evaluate(&feature.f.feature);
+        let row = scan.evaluate_with_state(&feature.f.feature, ctx.feature_state(pass.layer, &feature.f));
         let fill = match override_color {
             Some(c) => color(&Value::Color(c), 1.0),
             None => color(&row[0], 1.0),
@@ -537,7 +538,9 @@ fn paint_for(
     }
     let p = |i: usize| match &pass.fixed[i] {
         Some(v) => Cow::Borrowed(v),
-        None => Cow::Owned(ctx.eval(pass.props[i], Some(&feature.f), &bucket.tile, ctx.transform.zoom)),
+        None => {
+            Cow::Owned(ctx.eval_paint(pass.layer, pass.props[i], Some(&feature.f), &bucket.tile, ctx.transform.zoom))
+        }
     };
     let mut fill = p(0);
     if let Some(c) = override_color {

@@ -258,9 +258,43 @@ impl BucketPaths {
     }
 }
 
+/// Per-source `feature-state` overrides, indexed by optional source layer and stringified feature ID.
+#[derive(Default, Clone)]
+pub(crate) struct SourceFeatureStates {
+    pub(crate) geojson: HashMap<String, std::sync::Arc<ex::Object>>,
+    pub(crate) layers: HashMap<String, HashMap<String, std::sync::Arc<ex::Object>>>,
+}
+
+impl SourceFeatureStates {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.geojson.is_empty() && self.layers.is_empty()
+    }
+
+    pub(crate) fn map_for(&self, source_layer: Option<&str>) -> Option<&HashMap<String, std::sync::Arc<ex::Object>>> {
+        match source_layer {
+            None => (!self.geojson.is_empty()).then_some(&self.geojson),
+            Some(layer) => self.layers.get(layer).filter(|m| !m.is_empty()),
+        }
+    }
+
+    pub(crate) fn map_for_mut(
+        &mut self,
+        source_layer: Option<&str>,
+    ) -> &mut HashMap<String, std::sync::Arc<ex::Object>> {
+        match source_layer {
+            None => &mut self.geojson,
+            Some(layer) => self.layers.entry(layer.to_owned()).or_default(),
+        }
+    }
+}
+
+pub(crate) type FeatureStates = HashMap<String, SourceFeatureStates>;
+
 pub struct Ctx<'a> {
     pub transform: &'a Transform,
     pub images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>,
+    global_state: Option<&'a ex::GlobalState>,
+    feature_states: Option<&'a FeatureStates>,
     // A context borrows one immutable transform and lives for one render. Keeping the
     // cache here avoids stale masks after a camera clamp or a change in resolved tiles.
     masks: RefCell<HashMap<(usize, usize, Vec<RenderTile>), Rc<Vec<Mask>>>>,
@@ -461,6 +495,8 @@ impl FillBucket {
 /// A feature ready for bucket building: geometry in EXTENT (8192) units.
 pub struct BucketFeature {
     pub feature: ex::Feature,
+    /// Original feature ID (preserving 64-bit MVT integers and exact promoted strings) for `feature-state`.
+    pub id: Option<mvt::FeatureId>,
     pub ty: GeomType,
     pub geometry: Vec<Vec<[f64; 2]>>,
     pub sort_key: f64,
@@ -473,6 +509,8 @@ impl<'a> Ctx<'a> {
         Self {
             transform,
             images,
+            global_state: None,
+            feature_states: None,
             masks: RefCell::new(HashMap::default()),
             tiles_inside: RefCell::new(HashMap::default()),
             dems: RefCell::new(HashMap::default()),
@@ -480,6 +518,48 @@ impl<'a> Ctx<'a> {
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
         }
+    }
+
+    pub(crate) fn with_state(
+        mut self,
+        global_state: Option<&'a ex::GlobalState>,
+        feature_states: Option<&'a FeatureStates>,
+    ) -> Self {
+        self.global_state = global_state;
+        self.feature_states = feature_states.filter(|s| !s.is_empty());
+        self
+    }
+
+    pub(crate) fn eval_environment(&self, zoom: f64) -> ex::Environment<'a> {
+        let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
+        let mut env = ex::Environment::new(globals).with_supported_script(&crate::symbol::is_supported_script);
+        if let Some(state) = self.global_state {
+            env = env.with_global_state(state.clone());
+        }
+        env
+    }
+
+    pub(crate) fn eval_context(&self, zoom: f64) -> ex::EvalContext<'a> {
+        let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
+        let mut ctx = ex::EvalContext::with_globals(globals).with_supported_script(&crate::symbol::is_supported_script);
+        if let Some(state) = self.global_state {
+            ctx = ctx.with_global_state(state.clone());
+        }
+        ctx
+    }
+
+    pub(crate) fn layer_feature_states(
+        &self,
+        layer: &Layer,
+    ) -> Option<&'a HashMap<String, std::sync::Arc<ex::Object>>> {
+        let source = layer.source()?;
+        self.feature_states?.get(source)?.map_for(layer.source_layer())
+    }
+
+    pub(crate) fn feature_state(&self, layer: &Layer, f: &BucketFeature) -> Option<&'a ex::Object> {
+        let states = self.layer_feature_states(layer)?;
+        let id = f.id.as_ref()?.state_key();
+        states.get(id.as_ref()).map(std::sync::Arc::as_ref)
     }
 
     fn smooth_tile(&self, tile: &RenderTile) -> bool {
@@ -679,18 +759,15 @@ impl<'a> Ctx<'a> {
             // Most filters only inspect properties. Avoid allocating and transforming
             // geometry for rejected features; geometry expressions still see EXTENT units.
             let geometry = layer.needs_geometry().then(scale_geometry);
+            let mut id = f.id.clone();
             let mut feature = ex::Feature::new(f.properties.clone());
-            feature.id = f.id.as_ref().map(mvt::FeatureId::to_value);
+            feature.id = id.as_ref().map(mvt::FeatureId::to_value);
             feature.geometry_type = Some(geometry_type(f.ty));
             if let Some(g) = &geometry {
                 feature = feature.with_geometry(g.clone());
             }
             if !accepted && let Some(filter) = filter {
-                let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
-                let ctx = ex::EvalContext::with_globals(globals)
-                    .with_supported_script(&crate::symbol::is_supported_script)
-                    .with_feature(&feature)
-                    .with_canonical(canonical);
+                let ctx = self.eval_context(zoom).with_feature(&feature).with_canonical(canonical);
                 if !filter.evaluate(&ctx).is_truthy() {
                     return;
                 }
@@ -698,24 +775,24 @@ impl<'a> Ctx<'a> {
             let geometry = if with_geometry { geometry.unwrap_or_else(scale_geometry) } else { Vec::new() };
             let sort_key = match sort_key_prop.map(|p| layer.layout(p)) {
                 Some(p) if !p.is_constant() => {
-                    num(&p.evaluate(&crate::style::eval_context(zoom).with_feature(&feature).with_canonical(canonical)))
+                    num(&p.evaluate(&self.eval_context(zoom).with_feature(&feature).with_canonical(canonical)))
                 }
                 _ => 0.0,
             };
             // Symbols also resolve text, icons and their sort key with the wire ID.
             if layer.layer_type() != &ex::style::LayerType::Symbol {
                 layer.promote_bucket_id(&mut feature);
+                if layer.promote_id.is_some() {
+                    id = feature.id.clone().map(mvt::FeatureId::from);
+                }
             }
-            out.push(BucketFeature { feature, ty: f.ty, geometry, sort_key, index });
+            out.push(BucketFeature { feature, id, ty: f.ty, geometry, sort_key, index });
         };
         let mut cache = self.filter_matches.borrow_mut();
         let matched = layer.filter_batch.as_ref().map(|batch| {
             let result = cache.entry((batch.index(), tf.tile)).or_insert_with(|| {
                 let display = self.transform.zoom;
-                let globals = ex::Globals::at_zoom(display).with_bearing(self.transform.bearing_deg);
-                let env = ex::Environment::new(globals)
-                    .with_supported_script(&crate::symbol::is_supported_script)
-                    .with_filter_zoom(zoom);
+                let env = self.eval_environment(display).with_filter_zoom(zoom);
                 batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
             });
             result.features(batch.slot())
@@ -737,7 +814,26 @@ impl<'a> Ctx<'a> {
 
     /// Evaluate a paint property for a feature at the current zoom.
     pub fn paint(&self, layer: &Layer, name: &str, f: Option<&BucketFeature>, tile: &RenderTile) -> Value {
-        self.eval(layer.paint(name), f, tile, self.transform.zoom)
+        self.eval_paint(layer, layer.paint(name), f, tile, self.transform.zoom)
+    }
+
+    pub(crate) fn eval_paint(
+        &self,
+        layer: &Layer,
+        p: &PropValue,
+        f: Option<&BucketFeature>,
+        tile: &RenderTile,
+        zoom: f64,
+    ) -> Value {
+        let lookup = |name: &str| self.images.contains_key(name);
+        let mut input = self.eval_context(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
+        if let Some(f) = f {
+            input.set_feature(Some(&f.feature));
+            if let Some(state) = self.feature_state(layer, f) {
+                input.set_feature_state(state);
+            }
+        }
+        p.evaluate(&input)
     }
 
     pub fn layout(&self, layer: &Layer, name: &str, f: Option<&BucketFeature>, tile: &RenderTile) -> Value {
@@ -746,8 +842,7 @@ impl<'a> Ctx<'a> {
 
     pub(crate) fn eval(&self, p: &PropValue, f: Option<&BucketFeature>, tile: &RenderTile, zoom: f64) -> Value {
         let lookup = |name: &str| self.images.contains_key(name);
-        let mut input =
-            crate::style::eval_context(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
+        let mut input = self.eval_context(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
         input.set_feature(f.map(|f| &f.feature));
         p.evaluate(&input)
     }
@@ -1011,7 +1106,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         }
     };
     let lookup = |name: &str| ctx.images.contains_key(name);
-    let env = crate::style::eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
+    let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut fill_scan = None;
     let mut screen = Vec::new();
     let mut vary = Vec::new();
@@ -1072,7 +1167,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         for (i, polygons) in groups {
             let f = &bucket.features[*i];
             let (opacity, fill_color, tint_color, outline_color) = if let Some(scan) = fill_scan.as_mut() {
-                let row = scan.evaluate(&f.feature);
+                let row = scan.evaluate_with_state(&f.feature, ctx.feature_state(layer, f));
                 let opacity = num(&row[0]);
                 let fill_color = color(&row[1], opacity);
                 let tint_color = has_pattern.then(|| color(&row[1], 1.0));
@@ -1104,7 +1199,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 let v = if pattern_prop.is_feature_constant() {
                     ctx.eval(pattern_prop, None, &tf.tile, ctx.transform.zoom.floor())
                 } else {
-                    ctx.eval(pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
+                    ctx.eval_paint(layer, pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
                 };
                 let Some(img) = pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) else { continue };
                 FillPaint::Pattern { img, tint: tint_color.unwrap(), opacity: opacity as f32 }
@@ -1476,7 +1571,7 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         paint_from(&row)
     });
     let lookup = |name: &str| ctx.images.contains_key(name);
-    let env = crate::style::eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
+    let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut scan = None;
     let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
     let pitch_with_map =
@@ -1624,9 +1719,9 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
             if let Some(p) = shared {
                 p
             } else if let Some(scan) = scan.as_mut() {
-                paint_from(scan.evaluate(&f.feature))
+                paint_from(scan.evaluate_with_state(&f.feature, ctx.feature_state(layer, f)))
             } else {
-                let row = KEYS.map(|k| ctx.eval(layer.paint(k), Some(f), &tf.tile, ctx.transform.zoom));
+                let row = KEYS.map(|k| ctx.eval_paint(layer, layer.paint(k), Some(f), &tf.tile, ctx.transform.zoom));
                 paint_from(&row)
             }
         };

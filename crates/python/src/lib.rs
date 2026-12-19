@@ -64,6 +64,18 @@ impl Renderer {
         self.0.set_export_source(source).map_err(error)
     }
 
+    /// Runtime `["global-state", ...]` overrides as a JSON object; None restores style defaults.
+    #[pyo3(signature = (json))]
+    fn set_global_state(&mut self, json: Option<&str>) -> PyResult<()> {
+        self.0.set_global_state_json(json).map_err(error)
+    }
+
+    /// Runtime `["feature-state", ...]` overrides as a JSON array of entries; None clears them.
+    #[pyo3(signature = (json))]
+    fn set_feature_states(&mut self, json: Option<&str>) -> PyResult<()> {
+        self.0.set_feature_states_json(json).map_err(error)
+    }
+
     fn set_keep_buckets(&mut self, keep: bool) {
         self.0.set_keep_buckets(keep);
     }

@@ -10,13 +10,13 @@
 import { createRequire } from 'node:module';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  type Backend, BaseMapRenderer, type CoreBox, type CoreView, cacheTiles, cacheTtl, fetchResource, type InitOptions, styleJson,
-  type TileRetention,
+  type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl, fetchResource,
+  type InitOptions, styleJson, type TileRetention,
 } from '../../ml2drender/src/api.ts';
 
 export type {
-  Crs, InitOptions, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet, RenderedImage,
-  SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
+  Crs, FeatureState, InitOptions, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
+  RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from '../../ml2drender/src/api.ts';
 
 /** The addon's sans-IO renderer. Calls on one renderer must not overlap. */
@@ -26,6 +26,8 @@ interface NativeRenderer {
   setProjectedView(view: CoreBox): void;
   /** The source `exportTile` returns; null for none. */
   setExportSource(source: string | null): void;
+  setGlobalState(json: string | null): void;
+  setFeatureStates(json: string | null): void;
   setKeepBuckets(keep: boolean): void;
   /** Drop tiles (all, or all but one overzoom vector parent per source) and layer buckets. */
   trimTiles(keepParent: boolean): void;
@@ -85,12 +87,12 @@ class NativeBackend implements Backend {
     this.#tiles = tiles;
   }
 
-  render(view: CoreView | CoreBox): Promise<Uint8Array<ArrayBuffer>> {
-    return this.#enqueue(view, null, (native) => native.render(0));
+  render(view: CoreView | CoreBox, state?: CoreState): Promise<Uint8Array<ArrayBuffer>> {
+    return this.#enqueue(view, null, state ?? { globalState: null, featureState: null }, (native) => native.render(0));
   }
 
   exportTile(box: CoreBox, source: string): Promise<Uint8Array<ArrayBuffer>> {
-    return this.#enqueue(box, source, (native) => native.exportTile(0));
+    return this.#enqueue(box, source, undefined, (native) => native.exportTile(0));
   }
 
   encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>> {
@@ -118,10 +120,11 @@ class NativeBackend implements Backend {
   #enqueue(
     view: CoreView | CoreBox,
     source: string | null,
+    state: CoreState | undefined,
     finish: (native: NativeRenderer) => Promise<Uint8Array<ArrayBuffer>>,
   ): Promise<Uint8Array<ArrayBuffer>> {
     // The native renderer takes one call at a time and has one view.
-    const result = this.#queue.then(() => this.#run(view, source, finish));
+    const result = this.#queue.then(() => this.#run(view, source, state, finish));
     this.#queue = result.catch(() => {});
     return result;
   }
@@ -129,12 +132,17 @@ class NativeBackend implements Backend {
   async #run(
     view: CoreView | CoreBox,
     source: string | null,
+    state: CoreState | undefined,
     finish: (native: NativeRenderer) => Promise<Uint8Array<ArrayBuffer>>,
   ): Promise<Uint8Array<ArrayBuffer>> {
     const native = this.#acquire();
     try {
       if ('projjson' in view) native.setProjectedView(view);
       else native.setView(view);
+      if (state !== undefined) {
+        native.setGlobalState(state.globalState);
+        native.setFeatureStates(state.featureState);
+      }
       native.setExportSource(source);
       for (let round = 0; ; round++) {
         const urls = await native.needs();
