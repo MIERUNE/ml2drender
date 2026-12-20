@@ -1,7 +1,7 @@
 //! Drawing symbol layers (`draw_symbol.ts` + the `symbol_sdf` / `symbol_icon` /
 //! `symbol_text_and_icon` shaders): glyph and icon quads rasterized with the GL rules.
 
-use super::icon_fade::IconFades;
+use super::crossfade::SymbolFades;
 use super::layout::{PlacedSymbol, Resolved, SymbolBucket, int16};
 use super::placement::InstancePlacement;
 use super::projection::LineProjector;
@@ -35,7 +35,7 @@ impl Positions {
 
 /// One placed symbol to draw: bucket, symbol and where its quads go.
 struct Item {
-    outgoing_icon: bool,
+    outgoing: bool,
     opacity: f32,
     bucket: usize,
     symbol: usize,
@@ -363,7 +363,7 @@ fn draw_pass(
             }
             let opacity = placement.fade.map_or(1., |a| a[usize::from(!is_text)]);
             items.push(Item {
-                outgoing_icon: placement.outgoing_icon,
+                outgoing: placement.outgoing[usize::from(!is_text)],
                 opacity,
                 bucket: bi,
                 symbol: si,
@@ -382,12 +382,11 @@ fn draw_pass(
     if items.is_empty() {
         return;
     }
-    let mut fades = (!is_text
-        && !buckets.iter().any(|b| b.can_overlap || b.sdf_icons)
+    let mut fades = (!buckets.iter().any(|b| b.can_overlap)
         && [true, false]
             .into_iter()
-            .all(|out| items.iter().any(|i| i.outgoing_icon == out && i.opacity > 0. && i.opacity < 1.)))
-    .then(|| IconFades::new(target.w, target.h));
+            .all(|out| items.iter().any(|i| i.outgoing == out && i.opacity > 0. && i.opacity < 1.)))
+    .then(|| SymbolFades::new(target.w, target.h, is_text || buckets.iter().any(|b| b.sdf_icons)));
     let lookup = |name: &str| ctx.images.contains_key(name);
     let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
     let mut pass = PassPaint::new(layer, is_text, ctx, &buckets[0], &env);
@@ -407,7 +406,7 @@ fn draw_pass(
     let screen_scale =
         if t.warp().is_none() { [target.w as f64 / t.width, target.h as f64 / t.height] } else { [t.pixel_ratio; 2] };
 
-    // For animated bitmap icons, find blocks touched by both directions
+    // For animated symbols, find blocks touched by both directions
     // before shading. Most quads can still use the normal SIMD path.
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let k = crate::render::x4::K::new();
@@ -1227,7 +1226,7 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
 #[allow(clippy::too_many_arguments)]
 fn draw_symbol(
     target: &mut Target,
-    mut fades: Option<&mut IconFades>,
+    mut fades: Option<&mut SymbolFades>,
     pass: &mut PassPaint<'_, '_>,
     ctx: &Ctx,
     bucket: &SymbolBucket,
@@ -1277,7 +1276,9 @@ fn draw_symbol(
         }
         let (_, paint, params) = paint_cache.as_ref().unwrap();
         let total_opacity = params.total_opacity;
-        if total_opacity < 0.1 {
+        // Keep the style cutoff, but even a small placement weight matters
+        // when its counterpart is already fading out over the same pixels.
+        if paint.opacity < 0.1 || item.opacity == 0. {
             continue;
         }
         let pxo = |v: f64| int16(v * 16.0) / 16.0;
@@ -1319,7 +1320,7 @@ fn draw_symbol(
             [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)]
         };
         let crossfade = if let Some(f) = fades.as_deref_mut() {
-            let overlap = !q.is_sdf && item.opacity < 1. && f.visit(pts, target.clip, item.outgoing_icon);
+            let overlap = item.opacity < 1. && f.visit(pts, target.clip, item.outgoing);
             if f.survey {
                 continue;
             }
@@ -1329,7 +1330,9 @@ fn draw_symbol(
         };
         let rect = q.rect.map(|v| v as f32);
         // Fast direct quad path for non-globe-pitched SDF glyphs (no triangle split, 0..255 domain).
-        if q.is_sdf
+        // Quads overlapping a counter-fading symbol fall through to the layered crossfade path below.
+        if !crossfade
+            && q.is_sdf
             && globe_pitched.is_none()
             && params.fast
             && let Tex::Glyph(g) = &q.tex
@@ -1411,6 +1414,10 @@ fn draw_symbol(
         let sdf = q.is_sdf;
         let (gamma, gamma_halo, inner, edge, cutoff) =
             (params.gamma, params.gamma_halo, params.inner, params.edge, params.cutoff);
+        // In shared blocks compose the halo and fill at their original paint
+        // opacity. The placement fade applies to the resulting image once.
+        let total_opacity =
+            if crossfade && fades.as_ref().is_some_and(|f| f.layered()) { paint.opacity } else { total_opacity };
         let mut shade = |v: &[f32; 2]| -> Option<Rgba> {
             let s = sample(&q.tex, v[0], v[1], m.filter);
             if !sdf {
@@ -1441,7 +1448,7 @@ fn draw_symbol(
             Some(out)
         };
         if crossfade && let Some(fades) = fades.as_deref_mut() {
-            let mut blend = |t: &mut Target, i: usize, c| fades.blend(t, i, c, item.opacity, item.outgoing_icon);
+            let mut blend = |t: &mut Target, i: usize, c| fades.blend(t, i, c, item.opacity, item.outgoing);
             raster::triangle_with_blend(
                 target,
                 None,

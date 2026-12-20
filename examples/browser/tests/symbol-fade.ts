@@ -71,3 +71,51 @@ test('animated views fade individual icons and labels, reverse smoothly, then ma
     assert.equal(r.isFading, false);
   }
 });
+
+test('crossfading identical SDF artwork preserves the fill and halo', async t => {
+  let time = 0;
+  t.mock.method(performance, 'now', () => time);
+  const wasm = await WebAssembly.compile(readFileSync(new URL('../../../packages/ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url)));
+  const view: View = { center: [1, 1], width: 128, height: 128, zoom: 4 };
+  const sprite = await MapRenderer.init({version: 8, sources: {}, layers: [
+    {id: 'bg', type: 'background', paint: {'background-color': 'white'}},
+  ]}, {wasm});
+  const png = await (await sprite.renderView({...view, width: 16, height: 16})).toPng();
+  const rect = {x: 0, y: 0, width: 16, height: 16, pixelRatio: 1, sdf: true};
+  const metadata = new TextEncoder().encode(JSON.stringify({a: rect, b: rect}));
+  // Give A and B the same distance field with both edge and interior samples.
+  const row = [128, 180, 210, 255, 255, 255, 255, 210, 180, 128];
+  const glyph = (id: number) => [8, id, 18, 100, ...Array(10).fill(row).flat(), 24, 4, 32, 4, 48, 16, 56, 8];
+  const stack = [65, 66].map(glyph).flatMap(bytes => [26, bytes.length, ...bytes]);
+  const font = new Uint8Array([10, (stack.length & 127) | 128, stack.length >> 7, ...stack]);
+  const loadResource = async (url: string) => url.endsWith('.png') ? png : url.endsWith('.json') ? metadata : font;
+
+  for (const text of [false, true]) {
+    for (const halo of [0, 1, 2]) {
+      const style: StyleSpecification = {
+        version: 8, sprite: 'local://sprite', glyphs: 'local://glyphs/{fontstack}/{range}.pbf',
+        sources: {p: {type: 'geojson', data: {type: 'Point', coordinates: view.center}}},
+        layers: [{id: 'switch', source: 'p', type: 'symbol',
+          layout: text ? {'text-field': ['step', ['zoom'], 'AA', 4, 'BB'], 'text-font': ['Test'], 'text-size': 24}
+            : {'icon-image': ['step', ['zoom'], 'a', 4, 'b']},
+          paint: text ? {'text-halo-width': halo, 'text-halo-color': 'red'}
+            : {'icon-halo-width': halo, 'icon-halo-color': 'red'},
+        }],
+      };
+      const r = await MapRenderer.init(style, {wasm, loadResource, symbolFadeDuration: 200});
+      await r.renderView({...view, zoom: 3.9999});
+      const start = (await r.renderView(view)).data;
+      assert.ok(r.isFading);
+      assert.ok(start.some((v, i) => i % 4 === 3 && v === 255));
+      if (text && halo > 0) assert.ok(start.some((v, i) => i % 4 === 0 && v > 0), 'red halo visible');
+      const began = time;
+      for (const elapsed of [16, 50, 100, 150, 184, 200]) {
+        time = began + elapsed;
+        const pixels = (await r.renderView(view)).data;
+        const delta = pixels.reduce((d, v, i) => Math.max(d, Math.abs(v - start[i])), 0);
+        assert.ok(delta <= 1, `text=${text} halo=${halo} after ${elapsed} ms: largest channel change ${delta}`);
+      }
+      assert.equal(r.isFading, false);
+    }
+  }
+});

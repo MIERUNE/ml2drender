@@ -3,10 +3,10 @@
 mod anchors;
 mod arabic;
 mod bidi;
+mod crossfade;
 pub mod draw;
 pub mod fade;
 pub mod glyphs;
-mod icon_fade;
 pub mod layout;
 pub mod placement;
 mod projection;
