@@ -92,6 +92,23 @@ impl Target {
         }
     }
 
+    /// Blend once per covering triangle, rounding to RGBA8 after each application.
+    /// The caller has already intersected rectangular masks with the scan clip.
+    pub(super) fn blend_run(&mut self, mask: Option<&Mask>, y: usize, xs: Range<usize>, color: Rgba, count: usize) {
+        let (xs, mask) = match mask.and_then(|m| m.clip_run(y, xs.start, xs.end)) {
+            Some(run) => (run, None),
+            None => (xs, mask),
+        };
+        for _ in 0..count {
+            for x in xs.clone() {
+                let i = y * self.w + x;
+                if self.visible(i) && mask.is_none_or(|m| m.get(x, y)) {
+                    self.blend(i, color);
+                }
+            }
+        }
+    }
+
     /// Store a solid opaque color during the translucent pass. Respect
     /// occlusion without marking the pixels as occluders themselves.
     pub fn replace_run(&mut self, range: std::ops::Range<usize>, px: [u8; 4]) {
@@ -840,13 +857,11 @@ pub struct Scan {
     edges: Vec<(i64, i64, [f64; 2], f64, f64, i32)>,
     active: Vec<usize>,
     cuts: Vec<(i64, i32)>,
-    /// Whether the last `runs` found pixels under more than one triangle.
-    pub overlapped: bool,
 }
 
 impl Scan {
-    /// Calls `f(y, x0, x1)` for the pixels of each row that the triangles behind `outline` cover:
-    /// `Setup::runs` of each of them, with the runs of a row merged. `outline` is
+    /// Calls `f(y, x0, x1, count)` for the pixels of each row that the triangles behind `outline` cover:
+    /// `Setup::runs` of each of them, with the number of covering triangles. `outline` is
     /// `triangle_outline` of triangles with corners `p`, which wind around their interior
     /// clockwise on screen (y down) unless `mirrored`.
     ///
@@ -862,7 +877,7 @@ impl Scan {
         p: &[[f64; 2]],
         outline: &[[u32; 2]],
         mirrored: bool,
-        mut f: impl FnMut(usize, usize, usize),
+        mut f: impl FnMut(usize, usize, usize, usize),
     ) -> bool {
         const LIMIT: f64 = (1 << 20) as f64;
         const NEAR: f64 = 1e-6;
@@ -877,7 +892,6 @@ impl Scan {
             }
         }
         self.edges.clear();
-        self.overlapped = false;
         let (lo, hi) = (clip[0] as i64, clip[2] as i64);
         let (top, bottom) = (clip[1] as i64, clip[3] as i64 - 1);
         for &[i, j] in outline {
@@ -929,7 +943,7 @@ impl Scan {
                     let x0 = edge_cut(lo, hi, left.2[0], left.4, left.3 * (cy - left.2[1]));
                     let x1 = edge_cut(lo, hi, right.2[0], right.4, right.3 * (cy - right.2[1]));
                     if x0 < x1 {
-                        f(y as usize, x0 as usize, x1 as usize);
+                        f(y as usize, x0 as usize, x1 as usize, 1);
                     }
                     y += 1;
                 }
@@ -948,24 +962,20 @@ impl Scan {
             // put in the wrong order leave a negative count, which covers nothing, as the
             // empty run of the triangle between them.
             let (mut inside, mut previous) = (0, lo);
-            let mut run: Option<(i64, i64)> = None;
-            for &(x, w) in &self.cuts {
-                self.overlapped |= inside > 1 && x > previous;
+            // All triangles were oriented alike before cancelling shared edges.
+            // The positive winding is the number of draws for a translucent fill.
+            for cuts in self.cuts.chunk_by(|a, b| a.0 == b.0) {
+                // Coincident opposite edges do not interrupt the run.
+                let w: i32 = cuts.iter().map(|c| c.1).sum();
+                if w == 0 {
+                    continue;
+                }
+                let x = cuts[0].0;
                 if inside > 0 && x > previous {
-                    match &mut run {
-                        Some((_, end)) if *end == previous => *end = x,
-                        _ => {
-                            if let Some((start, end)) = run.replace((previous, x)) {
-                                f(y as usize, start as usize, end as usize);
-                            }
-                        }
-                    }
+                    f(y as usize, previous as usize, x as usize, inside as usize);
                 }
                 inside += w;
                 previous = x;
-            }
-            if let Some((start, end)) = run {
-                f(y as usize, start as usize, end as usize);
             }
             y += 1;
         }
@@ -1169,7 +1179,7 @@ mod tests {
         let points = [[0., 0.], [8., 0.], [8., 6.], [0., 6.], [3., 2.], [3., 4.], [5., 4.], [5., 2.]];
         let outline = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4]];
         let mut rows = Vec::new();
-        assert!(Scan::default().runs([1, 1, 7, 5], &points, &outline, false, |y, x0, x1| rows.push((y, x0, x1))));
+        assert!(Scan::default().runs([1, 1, 7, 5], &points, &outline, false, |y, x0, x1, _| rows.push((y, x0, x1))));
         assert_eq!(rows, [(1, 1, 7), (2, 1, 3), (2, 5, 7), (3, 1, 3), (3, 5, 7), (4, 1, 7)]);
     }
 

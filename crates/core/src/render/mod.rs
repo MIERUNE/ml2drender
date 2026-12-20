@@ -1230,7 +1230,6 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let mut fill_scan = None;
     let mut scan = raster::Scan::default();
     let mut outline_edges = Vec::new();
-    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
     let mut screen = Vec::new();
     let mut vary = Vec::new();
     let vary_of = |vary: &mut Vec<[f32; 2]>,
@@ -1426,40 +1425,18 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     }};
                 }
                 // Row by row over the whole polygon instead of triangle by triangle.
-                if let Some(px) = opaque
+                if let FillPaint::Color(c) = paint
                     && !ctx.transform.is_projected()
                     && let Some(boundary) = polygon.boundary(points, &triangles, &mut outline, &mut outline_edges)
-                    && scan.runs(rect.unwrap_or(target.clip), &screen, boundary, mirrored, opaque_run!(px))
+                    && scan.runs(rect.unwrap_or(target.clip), &screen, boundary, mirrored, |y, x0, x1, count| {
+                        if let Some(px) = opaque {
+                            opaque_run!(px)(y, x0, x1);
+                        } else {
+                            target.blend_run(rect.is_none().then_some(tf.mask), y, x0..x1, c, count);
+                        }
+                    })
                 {
                     continue;
-                }
-                // The same for a translucent color, unless triangles overlap: those blend twice.
-                if opaque.is_none()
-                    && let FillPaint::Color(c) = paint
-                    && !ctx.transform.is_projected()
-                    && let Some(boundary) = polygon.boundary(points, &triangles, &mut outline, &mut outline_edges)
-                {
-                    // Defer writes until overlap is known. Bound temporary storage even for
-                    // highly fragmented polygons and fall back without blending any pixels.
-                    const MAX_SPANS: usize = 4096;
-                    spans.clear();
-                    if scan.runs(rect.unwrap_or(target.clip), &screen, boundary, mirrored, |y, x0, x1| {
-                        if spans.len() < MAX_SPANS {
-                            spans.push((y, x0, x1));
-                        }
-                    }) && spans.len() < MAX_SPANS
-                        && !scan.overlapped
-                    {
-                        let w = target.w;
-                        for &(y, x0, x1) in &spans {
-                            for x in x0..x1 {
-                                if (rect.is_some() || tf.mask.get(x, y)) && target.visible(y * w + x) {
-                                    target.blend(y * w + x, c);
-                                }
-                            }
-                        }
-                        continue;
-                    }
                 }
                 let mut draw_tri = |p: [[f64; 2]; 3], v: [[f32; 2]; 3]| {
                     if let Some(px) = opaque {
@@ -2148,7 +2125,7 @@ mod tests {
         let mut outline = Vec::new();
         triangle_outline(&points, &[0, 1, 2, 4, 3, 5], &mut outline, &mut Vec::new());
         let mut rows = Vec::new();
-        assert!(raster::Scan::default().runs([0, 0, 4, 4], &points, &outline, false, |y, x0, x1| {
+        assert!(raster::Scan::default().runs([0, 0, 4, 4], &points, &outline, false, |y, x0, x1, _| {
             rows.push((y, x0, x1));
         }));
         assert_eq!(rows, [(0, 0, 4), (1, 0, 4), (2, 0, 4), (3, 0, 4)]);
@@ -2184,6 +2161,37 @@ mod tests {
         second.boundary(&points, &triangles, &mut storage, &mut scratch).unwrap();
         assert_eq!(first.boundary(&points, &triangles, &mut storage, &mut scratch).unwrap(), expected);
         assert_eq!(storage.len(), 8);
+    }
+
+    #[test]
+    fn translucent_scan_matches_overlapping_triangles_with_mask_and_depth() {
+        let points = [[0., 0.], [6., 0.], [6., 4.], [0., 4.], [2., 0.], [8., 0.], [8., 4.], [2., 4.]];
+        // Two overlapping rectangles with opposite orientations and a repeated triangle.
+        let indices = [0, 1, 2, 2, 3, 0, 4, 6, 5, 4, 7, 6, 0, 1, 2];
+        let mut outline = Vec::new();
+        triangle_outline(&points, &indices, &mut outline, &mut Vec::new());
+        let c = [0.23, 0.07, 0.17, 0.37];
+        let mask = raster::Mask::from_owners(8, 4, 1, (0..32).map(|i| if i % 8 == 3 { u32::MAX } else { 0 }));
+        for mask in [None, Some(&mask[0])] {
+            let mut expected = raster::Target::cleared(8, 4, [27, 18, 9, 124]);
+            let mut actual = raster::Target::cleared(8, 4, [27, 18, 9, 124]);
+            for t in [&mut expected, &mut actual] {
+                t.cull = true;
+                t.occ = vec![0; 32];
+                t.occ[4] = 1;
+            }
+            for t in indices.as_chunks::<3>().0 {
+                raster::triangle(&mut expected, mask, t.map(|i| points[i]), [[]; 3], &mut |_| Some(c));
+            }
+            let mut max_count = 0;
+            assert!(raster::Scan::default().runs(actual.clip, &points, &outline, false, |y, x0, x1, count| {
+                max_count = max_count.max(count);
+                actual.blend_run(mask, y, x0..x1, c, count);
+            }));
+            assert_eq!(max_count, 3);
+            assert_eq!(actual.px, expected.px);
+            assert_eq!(actual.occ, expected.occ);
+        }
     }
 
     #[test]
@@ -2236,39 +2244,36 @@ mod tests {
                 })
                 .collect();
             let clip = [next(6) as usize, next(6) as usize, w - next(6) as usize, h - next(6) as usize];
-            let mut expected = vec![false; w * h];
-            let mut twice = false;
+            let mut expected = vec![0usize; w * h];
             for t in indices.as_chunks::<3>().0 {
                 if let Some(setup) = raster::Setup::new(clip, t.map(|i| screen[i])) {
-                    setup.runs(|y, x0, x1| {
-                        twice |= expected[y * w + x0..y * w + x1].contains(&true);
-                        expected[y * w + x0..y * w + x1].fill(true);
-                    });
+                    setup.runs(|y, x0, x1| expected[y * w + x0..y * w + x1].iter_mut().for_each(|n| *n += 1));
                 }
             }
             if outline.is_empty() {
                 continue;
             }
             outlined += 1;
-            let mut actual = vec![false; w * h];
+            let mut actual = vec![0usize; w * h];
             let mut rows = Vec::new();
-            let drawn = scan.runs(clip, &screen, &outline, mirrored, |y, x0, x1| {
+            let drawn = scan.runs(clip, &screen, &outline, mirrored, |y, x0, x1, count| {
                 assert!(x0 < x1 && clip[0] <= x0 && x1 <= clip[2] && clip[1] <= y && y < clip[3]);
                 // Runs of a row are disjoint and ascending.
                 assert!(rows.last().is_none_or(|&(py, px)| py < y || (py == y && px <= x0)), "case {case}");
                 rows.push((y, x1));
-                actual[y * w + x0..y * w + x1].fill(true);
+                actual[y * w + x0..y * w + x1].fill(count);
             });
             if !drawn {
                 assert!(rows.is_empty());
                 refused += 1;
                 continue;
             }
-            scanned += expected.iter().filter(|c| **c).count();
-            // A translucent fill blends each run once: only right if no pixel is under two triangles.
-            assert!(scan.overlapped || !twice, "case {case}");
-            overlapped += scan.overlapped as usize;
-            single += !scan.overlapped as usize;
+            scanned += expected.iter().filter(|c| **c > 0).count();
+            if expected.iter().any(|&count| count > 1) {
+                overlapped += 1;
+            } else {
+                single += 1;
+            }
             assert!(actual == expected, "case {case}: {points:?} {holes:?} scale {scale} angle {angle} shift {shift}");
         }
         assert!(outlined > 3000 && scanned > 100_000 && refused < outlined / 20, "{outlined} {scanned} {refused}");
@@ -2279,7 +2284,7 @@ mod tests {
             &[[0.0, 0.0], [1e300, 0.0], [0.0, f64::NAN]],
             &[[0, 1], [1, 2], [2, 0]],
             false,
-            |_, _, _| panic!()
+            |_, _, _, _| panic!()
         ));
     }
 
