@@ -15,6 +15,8 @@ mod image;
 mod mvt;
 mod pbf;
 mod projection;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod proptests;
 mod render;
 mod sprite;
 mod style;
