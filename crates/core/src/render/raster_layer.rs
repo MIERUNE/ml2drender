@@ -117,7 +117,7 @@ pub fn draw_quad(target: &mut Target, ctx: &Ctx, q: &Quad, tex: &Texture, params
     let [tl, tr, br, bl] = q.corners;
     let w = q.warp;
     // Vertex shader for a mesh vertex at fractional tile position `f`.
-    let vertex = |f: P| -> (P, [f32; 3]) {
+    let vertex = |f: P| -> (P, [f64; 3]) {
         let lerp = |a: P, b: P, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
         let bilinear = lerp(lerp(tl, tr, f[0]), lerp(bl, br, f[0]), f[1]);
         let den = w[0] * f[0] + w[1] * f[1] + 1.0;
@@ -127,17 +127,67 @@ pub fn draw_quad(target: &mut Target, ctx: &Ctx, q: &Quad, tex: &Texture, params
             [(across[0] * f[0] + down[0] * f[1] + tl[0]) / den, (across[1] * f[0] + down[1] * f[1] + tl[1]) / den];
         let pos = lerp(projective, bilinear, w[2]);
         let wp = to_world(pos);
-        let s = ctx.transform.world_to_screen([wp[0] + off[0], wp[1] + off[1]]);
         let ratio = 1.0 / den + (1.0 - 1.0 / den) * w[2];
-        (s, [(f[0] * ratio) as f32, (f[1] * ratio) as f32, ratio as f32])
+        (wp, [f[0] * ratio, f[1] * ratio, ratio])
     };
-    let g = if q.subdivided { 16 } else { 1 };
-    let verts: Vec<(P, [f32; 3])> =
-        (0..=g).flat_map(|y| (0..=g).map(move |x| [x as f64 / g as f64, y as f64 / g as f64])).map(vertex).collect();
     let (tw, th) = tex.size();
     let neutral = params.neutral_color();
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let shade4 = simd::Shade::new(params, neutral);
+    let mut draw = |p: [P; 3], v: [[f32; 3]; 3]| {
+        let lambda = mip_lambda(p, v, tw as f64, th as f64);
+        let mut shade = |t: &[f32; 3]| {
+            let texel = tex.sample(t[0] / t[2], t[1] / t[2], params.mag, Filter::Linear, lambda);
+            Some(params.shade(texel, neutral))
+        };
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let level = tex.level(params.mag, Filter::Linear, lambda);
+            super::x4::triangle(target, mask, p, v, &mut shade, &mut |t, k| shade4.shade(level, t, k));
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        raster::triangle(target, mask, p, v, &mut shade);
+    };
+    if let Some(globe) = ctx.transform.warp().filter(|w| w.is_globe()) {
+        let g = (128usize >> q.tile.canonical.z).max(32);
+        let inv_world = 1.0 / ctx.transform.world_size;
+        let row = |y: usize| {
+            (0..=g).map(move |x| {
+                let (wp, uv) = vertex([x as f64 / g as f64, y as f64 / g as f64]);
+                let (clip, d) =
+                    globe.globe_rotate_clip([wp[0] * inv_world, wp[1] * inv_world], 0., 0.).expect("globe warp");
+                ClipVertex { clip, d, uv }
+            })
+        };
+        // Keep two rows of the image grid, sharing each projected vertex across cells.
+        let mut top: Vec<_> = row(0).collect();
+        let mut bottom = Vec::with_capacity(g + 1);
+        for y in 1..=g {
+            bottom.extend(row(y));
+            for x in 0..g {
+                for triangle in [[top[x], bottom[x], top[x + 1]], [top[x + 1], bottom[x], bottom[x + 1]]] {
+                    clip_image(triangle, |tri| {
+                        draw(
+                            tri.map(|v| globe.globe_clip_to_screen(v.clip)),
+                            tri.map(|v| v.uv.map(|u| (u / v.clip[2]) as f32)),
+                        );
+                    });
+                }
+            }
+            std::mem::swap(&mut top, &mut bottom);
+            bottom.clear();
+        }
+        return;
+    }
+    let screen_vertex = |f| {
+        let (wp, uv) = vertex(f);
+        (ctx.transform.world_to_screen([wp[0] + off[0], wp[1] + off[1]]), uv.map(|v| v as f32))
+    };
+    let g = if q.subdivided { 16 } else { 1 };
+    let verts: Vec<(P, [f32; 3])> = (0..=g)
+        .flat_map(|y| (0..=g).map(move |x| [x as f64 / g as f64, y as f64 / g as f64]))
+        .map(screen_vertex)
+        .collect();
     for y in 0..g {
         for x in 0..g {
             let v0 = y * (g + 1) + x;
@@ -145,20 +195,44 @@ pub fn draw_quad(target: &mut Target, ctx: &Ctx, q: &Quad, tex: &Texture, params
             for tri in [[v1, v0, v2], [v1, v2, v3]] {
                 let p = tri.map(|i| verts[i].0);
                 let v = tri.map(|i| verts[i].1);
-                let lambda = mip_lambda(p, v, tw as f64, th as f64);
-                let mut shade = |t: &[f32; 3]| {
-                    let texel = tex.sample(t[0] / t[2], t[1] / t[2], params.mag, Filter::Linear, lambda);
-                    Some(params.shade(texel, neutral))
-                };
-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                {
-                    let level = tex.level(params.mag, Filter::Linear, lambda);
-                    super::x4::triangle(target, mask, p, v, &mut shade, &mut |t, k| shade4.shade(level, t, k));
-                }
-                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                raster::triangle(target, mask, p, v, &mut shade);
+                draw(p, v);
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClipVertex {
+    clip: [f64; 3],
+    uv: [f64; 3],
+    d: f64,
+}
+
+// Interpolate both homogeneous positions and texture coordinates before dividing by w.
+// One plane cuts a triangle into at most a quadrilateral.
+fn clip_image(tri: [ClipVertex; 3], mut emit: impl FnMut([ClipVertex; 3])) {
+    if tri.iter().all(|v| v.d >= 0.) {
+        emit(tri);
+        return;
+    }
+    let mut ring = [tri[0]; 4];
+    let mut n = 0;
+    for i in 0..3 {
+        let (a, b) = (tri[i], tri[(i + 1) % 3]);
+        if a.d >= 0. {
+            ring[n] = a;
+            n += 1;
+        }
+        if (a.d < 0.) != (b.d < 0.) {
+            let (a, b) = if a.d < 0. { (a, b) } else { (b, a) };
+            let t = a.d / (a.d - b.d);
+            let mix = |a: [f64; 3], b: [f64; 3]| [0, 1, 2].map(|k| a[k] + t * (b[k] - a[k]));
+            ring[n] = ClipVertex { clip: mix(a.clip, b.clip), uv: mix(a.uv, b.uv), d: 0. };
+            n += 1;
+        }
+    }
+    for i in 2..n {
+        emit([ring[0], ring[i - 1], ring[i]]);
     }
 }
 
@@ -634,6 +708,24 @@ fn mip_lambda(p: [P; 3], v: [[f32; 3]; 3], tw: f64, th: f64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_horizon_interpolates_before_perspective_division() {
+        let a = ClipVertex { clip: [0., 0., 2.], uv: [0., 0., 1.], d: 1. };
+        let b = ClipVertex { clip: [8., 0., 6.], uv: [2., 0., 2.], d: -3. };
+        let c = ClipVertex { clip: [0., 8., 2.], uv: [0., 1., 1.], d: 1. };
+        let mut triangles = Vec::new();
+        clip_image([a, b, c], |t| triangles.push(t));
+        assert_eq!(triangles.len(), 2);
+        let vertices: Vec<_> = triangles.iter().flatten().collect();
+        assert!(vertices.iter().all(|v| v.d >= 0.));
+        assert!(vertices.iter().any(|v| v.clip == [2., 0., 3.] && v.uv == [0.5, 0., 1.25]));
+        assert!(vertices.iter().any(|v| v.clip == [2., 6., 3.] && v.uv == [0.5, 0.75, 1.25]));
+        clip_image([b, b, b], |_| panic!("back face was drawn"));
+        let mut count = 0;
+        clip_image([a, b, b], |_| count += 1);
+        assert_eq!(count, 1);
+    }
 
     #[test]
     fn neutral_raster_preserves_shader_rounding() {

@@ -513,6 +513,13 @@ fn image_tile(coordinates: &[[f64; 2]; 4]) -> Option<(TileId, [[f64; 2]; 4])> {
     Some((id, corners))
 }
 
+fn is_projective_image(source: Option<&Source>) -> bool {
+    let Some(Source { data: Data::Image { coordinates, .. }, .. }) = source else {
+        return false;
+    };
+    image_tile(coordinates).is_some_and(|(_, corners)| image_warp(&corners)[2] < 1.0)
+}
+
 /// The image warp for the corners (`calculateImageWarp` with warp 'auto').
 fn image_warp(c: &[[f64; 2]; 4]) -> [f64; 3] {
     let [tl, tr, br, bl] = *c;
@@ -2017,7 +2024,12 @@ impl Renderer {
         let direct_raster = |l: &style::Layer| {
             warp.is_some()
                 && l.layer_type() == &LayerType::Raster
-                && l.source().and_then(|s| self.sources.get(s)).is_some_and(|src| matches!(src.data, Data::Tiled(_)))
+                && l.source().and_then(|s| self.sources.get(s)).is_some_and(|src| {
+                    matches!(src.data, Data::Tiled(_))
+                        || (warp.as_ref().is_some_and(|w| w.globeness() == 1.0)
+                            && is_projective_image(Some(src))
+                            && self.layer_blend(l) == render::raster::LayerBlend::Normal)
+                })
         };
         let direct = |l: &style::Layer| {
             warp.is_some()
@@ -2246,7 +2258,7 @@ impl Renderer {
             if let Some((src, params, blend)) = raster {
                 if blend == render::raster::LayerBlend::Normal {
                     let drawn = self.draw_raster(main, &params, lctx, src);
-                    warped_pending |= warp.is_some() && drawn;
+                    warped_pending |= warp.is_some() && !direct && drawn;
                 } else {
                     let mut off = render::raster::Target { clip: main.clip, ..render::raster::Target::new(lw, lh) };
                     if self.draw_raster(&mut off, &params, lctx, src) {
@@ -2506,6 +2518,13 @@ impl Renderer {
                 let [tl, tr, br, bl] = corners;
                 tl[0] + br[0] == tr[0] + bl[0] && tl[1] + br[1] == tr[1] + bl[1]
             };
+            // The globe projects longitudes periodically. Drawing additional world copies
+            // would blend a translucent image into the same pixels more than once.
+            if ctx.transform.warp().is_some() {
+                let tile = RenderTile { overscaled_z: id.z, wrap: 0, canonical: id };
+                draw_quad(target, ctx, &Quad { tile, corners, warp, subdivided: false }, tex, params, None);
+                return true;
+            }
             // World copies of the image tile that may be visible.
             let corners_world = [[0.0, 0.0], [w as f64, 0.0], [0.0, h as f64], [w as f64, h as f64]]
                 .map(|p| ctx.transform.screen_to_world(p));
@@ -6167,6 +6186,34 @@ mod tests {
             let expected = Renderer::new(style, v).unwrap().render().unwrap();
             assert_eq!(got, expected, "view {i} diverged from fresh render");
         }
+    }
+
+    #[test]
+    fn globe_image_crosses_dateline_once_and_survives_margin_crop() {
+        let style = r#"{"version":8,"projection":{"type":"globe"},"sources":{"i":{"type":"image","url":"/sheet","coordinates":[[160,20],[200,20],[198,-20],[162,-20]]}},"layers":[{"id":"i","type":"raster","source":"i","paint":{"raster-fade-duration":0}}]}"#;
+        let png = encode_png(&[255, 0, 0, 128].repeat(16), 4, 4).unwrap();
+        let render = |lng, margin| {
+            let view = View {
+                center: [lng, 0.],
+                zoom: 1.,
+                bearing: 0.,
+                width: 128,
+                height: 128,
+                pixel_ratio: 1.,
+                margin,
+                tiled: false,
+            };
+            let mut r = Renderer::new(style, view).unwrap();
+            r.provide("/sheet", Some(&png));
+            r.render().unwrap()
+        };
+        let image = render(180., 0);
+        let i = (64 * 128 + 64) * 4;
+        assert_eq!(&image[i..i + 4], &[255, 0, 0, 128]);
+        assert!(image.as_chunks::<4>().0.iter().all(|p| p[3] <= 128));
+        assert!(image == render(-180., 0));
+        assert!(image == render(180., 16));
+        assert!(render(0., 0).iter().all(|&v| v == 0));
     }
 
     #[test]
