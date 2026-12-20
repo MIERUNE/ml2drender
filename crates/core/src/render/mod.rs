@@ -506,6 +506,18 @@ impl BucketPaths {
             let world_d = max_d / (EXTENT * (1u64 << tf.tile.canonical.z) as f64);
             (warp.globe_safe_radius_sq(world_d), max_d * max_d)
         });
+        let mut flat_max = 0.0;
+        let flat_ok = projection.as_ref().is_some_and(|(_, tol, split)| {
+            if let Split::Even(max) = *split
+                && tol.is_finite()
+                && ctx.flat_tile(&tf.tile)
+            {
+                flat_max = max;
+                true
+            } else {
+                false
+            }
+        });
         if rounding.is_none()
             && projection.is_none()
             && let mvt::Geometry::Packed(packed) = geometry
@@ -517,6 +529,11 @@ impl BucketPaths {
                 .append_paths_with_transform(&mut self.points, &mut self.offsets, |p| scale_point(&p, scale));
             return;
         }
+        let near = |p: [f64; 2]| {
+            (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[0])
+                && (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[1])
+        };
+        let flat_max2 = flat_max * flat_max;
         for line in geometry.iter() {
             let scaled = line.iter().map(|p| scale_point(p, scale));
             // Round the original edges before projection adds subdivision vertices.
@@ -525,6 +542,22 @@ impl BucketPaths {
                 r.input.extend(scaled);
                 rounded::ring(&r.input, r.distance, &mut r.output);
                 self.append(r.output.iter().copied(), projection.as_ref(), safe_disk);
+            } else if flat_ok {
+                let start = self.points.len();
+                let mut ok = true;
+                let mut prev: Option<[f64; 2]> = None;
+                for p in scaled {
+                    if !near(p) || prev.is_some_and(|q| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) > flat_max2) {
+                        ok = false;
+                        break;
+                    }
+                    prev = Some(p);
+                    self.points.push(p);
+                }
+                if !ok {
+                    self.points.truncate(start);
+                    self.append(line.iter().map(|p| scale_point(p, scale)), projection.as_ref(), safe_disk);
+                }
             } else {
                 self.append(scaled, projection.as_ref(), safe_disk);
             }
@@ -602,8 +635,15 @@ pub struct Ctx<'a> {
     rotations: RefCell<HashMap<RenderTile, Rc<RotationGrid>>>,
     /// One result per source layer and tile. RenderTile includes the filter zoom.
     filter_matches: RefCell<HashMap<(usize, RenderTile), ex::plan::Matches>>,
-    /// `smooth_tile` by tile.
-    smooth_tiles: RefCell<HashMap<RenderTile, bool>>,
+    /// `tile_smoothness` by tile.
+    smooth_tiles: RefCell<HashMap<RenderTile, TileSmooth>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TileSmooth {
+    Rough,
+    Smooth,
+    Flat,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -774,6 +814,11 @@ impl FillPolygon {
         outside_clip(&[[l, t], [r, t], [r, b], [l, b]].map(to_screen), clip)
     }
 
+    fn off_screen_padded(&self, to_screen: &impl Fn([f64; 2]) -> [f64; 2], clip: [usize; 4], pad: f64) -> bool {
+        let [l, t, r, b] = self.bounds.map(f64::from);
+        outside_clip_padded(&[[l, t], [r, t], [r, b], [l, b]].map(to_screen), clip, pad)
+    }
+
     // Build only on the first visible, solid, non-projected draw. A lone
     // triangle already draws one run per row and needs no outline.
     fn boundary<'a>(
@@ -814,6 +859,7 @@ impl FillBucket {
         let projection = ctx.tile_to_crs(&tf.tile, Granularity::Fill);
         // Every polygon in the bucket shares the same buffered tile.
         let smooth = projection.is_some() && !features.is_empty() && ctx.smooth_tile(&tf.tile);
+        let flat = smooth && ctx.flat_tile(&tf.tile);
         let globe = ctx.transform.warp().filter(|w| w.is_globe());
         let tile = tf.tile.canonical;
         let north = tile.y == 0 && globe.and_then(|w| w.north_pole()).is_some();
@@ -877,52 +923,70 @@ impl FillBucket {
                         Split::Even(step) => step,
                         Split::Grid { cell, .. } => (cell * 1.5).max(ctx.adaptive_step(&tf.tile)),
                     };
-                    let step_world = step / (EXTENT * (1u64 << tile.z) as f64);
-                    let safe_r2 =
-                        if tol.is_infinite() { globe.map_or(0.0, |w| w.globe_safe_radius_sq(step_world)) } else { 0.0 };
-                    indices = subdivide(
-                        &mut points,
-                        start,
-                        &indices,
-                        step,
-                        *tol,
-                        safe_r2,
-                        project,
-                        off_map.then_some((north, south)),
-                        &mut crs,
-                    );
-                    let local = &points[start..];
-                    // Only skip checks inside the area sampled by `Ctx::smooth_tile`.
                     let near = |p: &[f64; 2]| p.iter().all(|v| (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(v));
-                    if off_map {
-                        edge = true;
-                    } else if smooth && local.iter().all(near) {
-                        edge = bent_short_edge(local, &indices, project);
-                    } else {
-                        // Fill any vertices that `subdivide` did not need to project.
-                        crs.resize(local.len(), [f64::INFINITY; 2]);
-                        for (c, &p) in crs.iter_mut().zip(local) {
-                            if c[0] == f64::INFINITY {
-                                *c = project(p);
+                    let step2 = step * step;
+                    let local_pre = &points[start..];
+                    let flat_polygon = flat
+                        && !off_map
+                        && tol.is_finite()
+                        && local_pre.iter().all(near)
+                        && indices.as_chunks::<3>().0.iter().all(|&[a, b, c]| {
+                            let short = |i: usize, j: usize| {
+                                let (p, q) = (local_pre[i], local_pre[j]);
+                                (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) <= step2
+                            };
+                            short(a, b) && short(b, c) && short(c, a)
+                        });
+                    if !flat_polygon {
+                        let step_world = step / (EXTENT * (1u64 << tile.z) as f64);
+                        let safe_r2 = if tol.is_infinite() {
+                            globe.map_or(0.0, |w| w.globe_safe_radius_sq(step_world))
+                        } else {
+                            0.0
+                        };
+                        indices = subdivide(
+                            &mut points,
+                            start,
+                            &indices,
+                            step,
+                            *tol,
+                            safe_r2,
+                            project,
+                            off_map.then_some((north, south)),
+                            &mut crs,
+                        );
+                        let local = &points[start..];
+                        // Only skip checks inside the area sampled by `Ctx::smooth_tile`.
+                        if off_map {
+                            edge = true;
+                        } else if smooth && local.iter().all(near) {
+                            edge = bent_short_edge(local, &indices, project);
+                        } else {
+                            // Fill any vertices that `subdivide` did not need to project.
+                            crs.resize(local.len(), [f64::INFINITY; 2]);
+                            for (c, &p) in crs.iter_mut().zip(local) {
+                                if c[0] == f64::INFINITY {
+                                    *c = project(p);
+                                }
                             }
+                            // On a pure globe, any subdivided edge (`<= step_world <= 45°`) with both
+                            // endpoints inside `safe_r2` cannot cross the horizon or bend by > 25%.
+                            let skip_interior_bend = safe_r2 > 0.0 && step_world <= 0.125;
+                            checked.reset(indices.len());
+                            edge = crs.iter().any(|p| !p[0].is_finite())
+                                || indices.as_chunks::<3>().0.iter().any(|t| {
+                                    (0..3).any(|i| {
+                                        let (a, b) = (t[i], t[(i + 1) % 3]);
+                                        if skip_interior_bend
+                                            && crs[a][0] * crs[a][0] + crs[a][1] * crs[a][1] < safe_r2
+                                            && crs[b][0] * crs[b][0] + crs[b][1] * crs[b][1] < safe_r2
+                                        {
+                                            return false;
+                                        }
+                                        checked.test(a, b, || bent(project, local[a], local[b], crs[a], crs[b], 0.0))
+                                    })
+                                });
                         }
-                        // On a pure globe, any subdivided edge (`<= step_world <= 45°`) with both
-                        // endpoints inside `safe_r2` cannot cross the horizon or bend by > 25%.
-                        let skip_interior_bend = safe_r2 > 0.0 && step_world <= 0.125;
-                        checked.reset(indices.len());
-                        edge = crs.iter().any(|p| !p[0].is_finite())
-                            || indices.as_chunks::<3>().0.iter().any(|t| {
-                                (0..3).any(|i| {
-                                    let (a, b) = (t[i], t[(i + 1) % 3]);
-                                    if skip_interior_bend
-                                        && crs[a][0] * crs[a][0] + crs[a][1] * crs[a][1] < safe_r2
-                                        && crs[b][0] * crs[b][0] + crs[b][1] * crs[b][1] < safe_r2
-                                    {
-                                        return false;
-                                    }
-                                    checked.test(a, b, || bent(project, local[a], local[b], crs[a], crs[b], 0.0))
-                                })
-                            });
                     }
                 }
                 let tri_start = triangles.len();
@@ -1014,18 +1078,31 @@ impl<'a> Ctx<'a> {
         states.get(id.as_ref()).map(std::sync::Arc::as_ref)
     }
 
+    fn tile_smoothness(&self, tile: &RenderTile) -> TileSmooth {
+        *self.smooth_tiles.borrow_mut().entry(*tile).or_insert_with(|| {
+            self.transform.warp().map_or(TileSmooth::Rough, |warp| Self::grid_smoothness(warp, tile))
+        })
+    }
+
     fn smooth_tile(&self, tile: &RenderTile) -> bool {
-        *self
-            .smooth_tiles
-            .borrow_mut()
-            .entry(*tile)
-            .or_insert_with(|| self.transform.warp().is_some_and(|warp| Self::grid_is_smooth(warp, tile)))
+        self.tile_smoothness(tile) != TileSmooth::Rough
+    }
+
+    fn flat_tile(&self, tile: &RenderTile) -> bool {
+        self.tile_smoothness(tile) == TileSmooth::Flat
     }
 
     /// Estimate smoothness across the buffered tile. Sample chords twice as long as
     /// PROJECTED_SEGMENT and allow 1/16 relative midpoint deviation (1/4 in bent).
     /// Known projection joins and failed samples keep the per-polygon checks.
+    /// Additionally classify non-globe tiles as `Flat` when all coarse grid chords
+    /// across the buffered tile stay within `tol / 8` of their midpoints.
+    #[cfg(test)]
     fn grid_is_smooth(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> bool {
+        Self::grid_smoothness(warp, tile) != TileSmooth::Rough
+    }
+
+    fn grid_smoothness(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> TileSmooth {
         let project = Self::tile_projector(warp, tile);
         // The grid can miss a jump at a latitude band boundary, even for very short edges.
         let id = tile.canonical;
@@ -1033,7 +1110,7 @@ impl<'a> Ctx<'a> {
         let pad = SMOOTH_BUFFER / EXTENT;
         let y = id.y as f64;
         if warp.crosses_latitude_join((y - pad) / ntiles, (y + 1.0 + pad) / ntiles) {
-            return false;
+            return TileSmooth::Rough;
         }
         let n = SMOOTH_GRID;
         let step = (EXTENT + 2.0 * SMOOTH_BUFFER) / n as f64;
@@ -1041,7 +1118,7 @@ impl<'a> Ctx<'a> {
         let grid: Vec<[f64; 2]> =
             (0..=n).flat_map(|j| (0..=n).map(move |i| (i, j))).map(|(i, j)| project(at(i, j))).collect();
         if grid.iter().any(|p| !(p[0].is_finite() && p[1].is_finite())) {
-            return false;
+            return TileSmooth::Rough;
         }
         let straight = |(i0, j0): (usize, usize), (i1, j1): (usize, usize)| {
             let (a, b) = (grid[j0 * (n + 1) + i0], grid[j1 * (n + 1) + i1]);
@@ -1052,8 +1129,48 @@ impl<'a> Ctx<'a> {
             let len2 = (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2);
             len2 > 0.0 && 256.0 * (d[0] * d[0] + d[1] * d[1]) <= len2
         };
-        (0..=n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j)) && straight((j, i), (j, i + 1))))
-            && (0..n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j + 1))))
+        let is_smooth = (0..=n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j)) && straight((j, i), (j, i + 1))))
+            && (0..n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j + 1))));
+        if !is_smooth {
+            return TileSmooth::Rough;
+        }
+        if warp.is_globe() || id.z == 0 {
+            return TileSmooth::Smooth;
+        }
+        let tol = warp.css_pixel(tile.overscaled_z as f64) * BEND_PX;
+        let flat_lim2 = (tol * 0.125).powi(2);
+        let grid_mid_ok = |(i0, j0): (usize, usize), (i1, j1): (usize, usize)| {
+            let a = grid[j0 * (n + 1) + i0];
+            let b = grid[j1 * (n + 1) + i1];
+            let m = grid[((j0 + j1) / 2) * (n + 1) + (i0 + i1) / 2];
+            let dx = (a[0] + b[0]) * 0.5 - m[0];
+            let dy = (a[1] + b[1]) * 0.5 - m[1];
+            dx * dx + dy * dy <= flat_lim2
+        };
+        let mut is_flat = true;
+        for span in [24usize, 12, 6, 2] {
+            let mut j = 0;
+            while j <= n && is_flat {
+                let mut i = 0;
+                while i <= n && is_flat {
+                    if i + span <= n && !grid_mid_ok((i, j), (i + span, j)) {
+                        is_flat = false;
+                    }
+                    if j + span <= n && !grid_mid_ok((i, j), (i, j + span)) {
+                        is_flat = false;
+                    }
+                    if i + span <= n
+                        && j + span <= n
+                        && (!grid_mid_ok((i, j), (i + span, j + span)) || !grid_mid_ok((i + span, j), (i, j + span)))
+                    {
+                        is_flat = false;
+                    }
+                    i += span;
+                }
+                j += span;
+            }
+        }
+        if is_flat { TileSmooth::Flat } else { TileSmooth::Smooth }
     }
 
     /// `Transform::local_frame`'s rotations over a tile (see `RotationGrid`), built once per render.
@@ -1543,10 +1660,14 @@ impl FillPaint<'_> {
 /// Reject a polygon only when every vertex lies past the same clip edge.
 /// Start with the first vertex so an on-screen polygon needs no extra scan.
 /// Leave a pixel for antialiasing and subpixel rounding.
-fn outside_clip(screen: &[[f64; 2]], [left, top, right, bottom]: [usize; 4]) -> bool {
+fn outside_clip(screen: &[[f64; 2]], clip: [usize; 4]) -> bool {
+    outside_clip_padded(screen, clip, 1.0)
+}
+
+fn outside_clip_padded(screen: &[[f64; 2]], [left, top, right, bottom]: [usize; 4], pad: f64) -> bool {
     let Some(&[x, y]) = screen.first() else { return true };
-    let (l, t) = (left as f64 - 1.0, top as f64 - 1.0);
-    let (r, b) = (right as f64 + 1.0, bottom as f64 + 1.0);
+    let (l, t) = (left as f64 - pad, top as f64 - pad);
+    let (r, b) = (right as f64 + pad, bottom as f64 + pad);
     (x < l && screen.iter().all(|p| p[0] < l))
         || (x > r && screen.iter().all(|p| p[0] > r))
         || (y < t && screen.iter().all(|p| p[1] < t))
@@ -1657,6 +1778,24 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         if let Some(scan) = &mut fill_scan {
             scan.set_tile(Ctx::canonical(&tf.tile));
         }
+        let tile_warp = ctx.transform.warp();
+        let tile_bounded = tile_warp.is_some_and(|w| w.bounded_aspect());
+        let no_translate = ctx.translate(layer, "fill", &tf.tile) == [0.0, 0.0];
+        let tile_smooth = tile_bounded && no_translate && ctx.smooth_tile(&tf.tile);
+        let tile_flat = tile_smooth && ctx.flat_tile(&tf.tile);
+        let flat_pad = if tile_flat {
+            let overzoom = 2f64.powf((ctx.transform.zoom - tf.tile.overscaled_z as f64).max(0.0));
+            1.0 + overzoom * ctx.transform.pixel_ratio * BEND_PX
+        } else {
+            1.0
+        };
+        let poly_near = |polygon: &FillPolygon| {
+            f64::from(polygon.bounds[0]) >= -SMOOTH_BUFFER
+                && f64::from(polygon.bounds[1]) >= -SMOOTH_BUFFER
+                && f64::from(polygon.bounds[2]) <= EXTENT + SMOOTH_BUFFER
+                && f64::from(polygon.bounds[3]) <= EXTENT + SMOOTH_BUFFER
+        };
+        let clip_z0_tile = tile_warp.is_some_and(|w| w.is_globe()) && tf.tile.canonical.z == 0;
         for (i, polygons) in groups {
             let f = &bucket.features[*i];
             let (opacity, fill_color, tint_color, outline_color) = if let Some(scan) = fill_scan.as_mut() {
@@ -1729,7 +1868,12 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 continue;
             }
             for polygon in &bucket.polygons[polygons.clone()] {
+                let is_smooth_poly = tile_smooth && !polygon.edge && !clip_z0_tile && poly_near(polygon);
+                let is_flat_poly = tile_flat && is_smooth_poly;
                 if !ctx.transform.is_projected() && polygon.off_screen(&to_screen, target.clip) {
+                    continue;
+                }
+                if is_flat_poly && polygon.off_screen_padded(&to_screen, target.clip, flat_pad) {
                     continue;
                 }
                 let points = &bucket.points[polygon.points.clone()];
@@ -1751,7 +1895,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                         std::borrow::Cow::Borrowed(&bucket.triangles[polygon.triangles.clone()])
                     }
                 };
-                if !ctx.transform.is_projected() && outside_clip(&screen, target.clip) {
+                if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(&screen, target.clip) {
                     continue;
                 }
                 // Patterns of a projected output take the screen position only.
@@ -1792,7 +1936,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 }
                 // Row by row over the whole polygon instead of triangle by triangle.
                 if let FillPaint::Color(c) = paint
-                    && !ctx.transform.is_projected()
+                    && (!ctx.transform.is_projected() || is_smooth_poly)
                     && let Some(boundary) = polygon.boundary(points, &triangles, &mut outline, &mut outline_edges)
                     && scan.runs(rect.unwrap_or(target.clip), &screen, boundary, mirrored, |y, x0, x1, count| {
                         if let Some(px) = opaque {
@@ -1824,9 +1968,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     let g = raster::varying_gradients(p, v);
                     raster::triangle(target, Some(tf.mask), p, v, &mut |v: &[f32; 2]| Some(paint.shade(*v, &g)));
                 };
-                let clip_z0 =
-                    ctx.transform.warp().is_some_and(|w| w.is_globe()) && tf.tile.canonical.z == 0 && !polygon.edge;
-                if ctx.transform.is_projected() && !polygon.edge {
+                let clip_z0 = clip_z0_tile && !polygon.edge;
+                let check_bent = ctx.transform.is_projected() && !polygon.edge && !is_smooth_poly;
+                if check_bent {
                     checked.reset(triangles.len());
                 }
                 for t in triangles.as_chunks::<3>().0 {
@@ -1835,7 +1979,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     // Projections keep orientation and bend edges gently, except across a
                     // singularity (e.g. near the antipode of an azimuthal projection, which spreads
                     // a triangle's corners around the rim): its chord triangle would cover the map.
-                    if ctx.transform.is_projected() && !polygon.edge {
+                    if check_bent {
                         let tri = [points[t[0]], points[t[1]], points[t[2]]];
                         if clip_z0 && tri.iter().any(|q| q[0] < 0.0 || q[0] > EXTENT) {
                             let clipped = clip_tri_x(tri, v, 0.0, EXTENT);
@@ -1924,9 +2068,32 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         let mut cache = projected.as_slice();
         let to_screen = screen_of(tf);
         let tp = pattern::TilePattern::new(ctx, &tf.tile);
+        let tile_warp = ctx.transform.warp();
+        let tile_bounded = tile_warp.is_some_and(|w| w.bounded_aspect());
+        let no_translate = ctx.translate(layer, "fill", &tf.tile) == [0.0, 0.0];
+        let tile_smooth = tile_bounded && no_translate && ctx.smooth_tile(&tf.tile);
+        let tile_flat = tile_smooth && ctx.flat_tile(&tf.tile);
+        let flat_pad = if tile_flat {
+            let overzoom = 2f64.powf((ctx.transform.zoom - tf.tile.overscaled_z as f64).max(0.0));
+            1.0 + overzoom * ctx.transform.pixel_ratio * BEND_PX
+        } else {
+            1.0
+        };
+        let clip_z0 = tile_warp.is_some_and(|w| w.is_globe()) && tf.tile.canonical.z == 0;
+        let poly_near = |polygon: &FillPolygon| {
+            f64::from(polygon.bounds[0]) >= -SMOOTH_BUFFER
+                && f64::from(polygon.bounds[1]) >= -SMOOTH_BUFFER
+                && f64::from(polygon.bounds[2]) <= EXTENT + SMOOTH_BUFFER
+                && f64::from(polygon.bounds[3]) <= EXTENT + SMOOTH_BUFFER
+        };
         for (range, paint, pattern_size) in outlines {
             for polygon in &bucket.polygons[range] {
+                let is_smooth_poly = tile_smooth && !polygon.edge && !clip_z0 && poly_near(polygon);
+                let is_flat_poly = tile_flat && is_smooth_poly;
                 if !ctx.transform.is_projected() && polygon.off_screen(&to_screen, target.clip) {
+                    continue;
+                }
+                if is_flat_poly && polygon.off_screen_padded(&to_screen, target.clip, flat_pad) {
                     continue;
                 }
                 let points = &bucket.points[polygon.points.clone()];
@@ -1941,18 +2108,17 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 } else {
                     screen.extend(points[..count].iter().map(|p| to_screen(*p)));
                 }
-                if !ctx.transform.is_projected() && outside_clip(&screen, target.clip) {
+                if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(&screen, target.clip) {
                     continue;
                 }
                 vary_of(&mut vary, &tp, pattern_size, points, &screen);
-                let clip_z0 = ctx.transform.warp().is_some_and(|w| w.is_globe()) && tf.tile.canonical.z == 0;
                 let mut start = 0;
                 for &len in rings {
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
                     let open = len >= 2 && points[start] != points[start + len - 1];
-                    // The common solid Mercator outline has no varyings, seams or bent edges.
+                    // The common solid Mercator (or smooth projected) outline has no varyings, seams or bent edges.
                     if let FillPaint::Color(color) = paint
-                        && !ctx.transform.is_projected()
+                        && (!ctx.transform.is_projected() || is_smooth_poly)
                     {
                         let ring = &screen[start..start + len];
                         let mut segment = |a, b| {
@@ -2060,26 +2226,31 @@ fn projected_masks(
     // Neighboring pixels mostly fall in the same tiles: the last lookup per zoom.
     type Lookup = ((i64, i64), Option<usize>);
     let mut last: Vec<Option<Lookup>> = vec![None; zooms.len()];
-    let owners = world.owners(zooms.first().copied().unwrap_or(0), |m| {
-        if m[0].is_nan() {
-            return u32::MAX;
-        }
-        let x = central_x.map_or(m[0], |c| m[0] - (m[0] - c).round());
-        let found = zooms.iter().zip(&mut last).find_map(|(&z, last)| {
-            let n = (1u64 << z) as f64;
-            let key = ((x * n).floor() as i64, (m[1] * n).floor() as i64);
-            match *last {
-                Some((k, i)) if k == key => i,
-                _ => {
-                    let i = index.get(&(z, key.0, key.1)).copied();
-                    *last = Some((key, i));
-                    i
+    Mask::from_owner_runs(w, h, tiles.len(), |emit| {
+        world.for_each_owner_run(
+            zooms.first().copied().unwrap_or(0),
+            |m| {
+                if m[0].is_nan() {
+                    return u32::MAX;
                 }
-            }
-        });
-        found.map_or(u32::MAX, |i| i as u32)
-    });
-    Mask::from_owners(w, h, tiles.len(), owners)
+                let x = central_x.map_or(m[0], |c| m[0] - (m[0] - c).round());
+                let found = zooms.iter().zip(&mut last).find_map(|(&z, last)| {
+                    let n = (1u64 << z) as f64;
+                    let key = ((x * n).floor() as i64, (m[1] * n).floor() as i64);
+                    match *last {
+                        Some((k, i)) if k == key => i,
+                        _ => {
+                            let i = index.get(&(z, key.0, key.1)).copied();
+                            *last = Some((key, i));
+                            i
+                        }
+                    }
+                });
+                found.map_or(u32::MAX, |i| i as u32)
+            },
+            emit,
+        );
+    })
 }
 
 pub(crate) fn dummy_tile() -> RenderTile {

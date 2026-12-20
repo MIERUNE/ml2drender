@@ -591,17 +591,71 @@ impl Warp {
             .unwrap_or_else(|| (warp.proj.units_per_turn() / (512.0 * (ux * uy).sqrt() * pixel_ratio)).log2())
             .max(tile::MIN_ZOOM);
         // The box of the pixels, which are what is read of the picture, along the axes of the Mercator
-        // view, which has the view's bearing.
+        // view, which has the view's bearing. Bilinear interpolation in a finite `linear_ok` cell
+        // attains its rotated extrema at the cell's four corner pixels.
         warp.nodes = Rc::from(nodes);
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         let mut all_valid = true;
-        for n in warp.pixel_world() {
-            if !n[0].is_finite() {
-                all_valid = false;
-                continue;
+        let cell_cols = size[0].div_ceil(GRID);
+        let cell_rows = size[1].div_ceil(GRID);
+        for j in 0..cell_rows {
+            let y_lo = j * GRID;
+            let y_hi = ((j + 1) * GRID).min(size[1]) - 1;
+            let fy0 = ((y_lo as f64 + 0.5) / GRID as f64).fract();
+            let fy1 = ((y_hi as f64 + 0.5) / GRID as f64).fract();
+            for i in 0..cell_cols {
+                let x_lo = i * GRID;
+                let x_hi = ((i + 1) * GRID).min(size[0]) - 1;
+                let k = j * warp.cols + i;
+                let [a, b, c, d] =
+                    [warp.nodes[k], warp.nodes[k + 1], warp.nodes[k + warp.cols], warp.nodes[k + warp.cols + 1]];
+                let xs = [a[0], b[0], c[0], d[0]];
+                let ys = [a[1], b[1], c[1], d[1]];
+                let all_finite = xs.iter().all(|v| v.is_finite()) && ys.iter().all(|v| v.is_finite());
+                if all_finite {
+                    let span = xs.iter().fold(f64::MIN, |s, &v| s.max(v)) - xs.iter().fold(f64::MAX, |s, &v| s.min(v));
+                    let yspan = ys.iter().fold(f64::MIN, |s, &v| s.max(v)) - ys.iter().fold(f64::MAX, |s, &v| s.min(v));
+                    let polar = warp.globe && ys.iter().any(|&v| v < 0.02 || v > 0.98);
+                    let linear_ok = if warp.globe { !polar && span <= 0.015 && yspan <= 0.015 } else { span <= 0.5 };
+                    if linear_ok {
+                        let fx0 = ((x_lo as f64 + 0.5) / GRID as f64).fract();
+                        let fx1 = ((x_hi as f64 + 0.5) / GRID as f64).fract();
+                        for (fx, fy) in [(fx0, fy0), (fx1, fy0), (fx0, fy1), (fx1, fy1)] {
+                            let mx =
+                                (a[0] * (1.0 - fx) + b[0] * fx) * (1.0 - fy) + (c[0] * (1.0 - fx) + d[0] * fx) * fy;
+                            let my =
+                                (a[1] * (1.0 - fx) + b[1] * fx) * (1.0 - fy) + (c[1] * (1.0 - fx) + d[1] * fx) * fy;
+                            let r = [mx * cos - my * sin, mx * sin + my * cos];
+                            (x0, y0, x1, y1) = (x0.min(r[0]), y0.min(r[1]), x1.max(r[0]), y1.max(r[1]));
+                        }
+                        continue;
+                    }
+                }
+                let any = xs.iter().any(|v| v.is_finite())
+                    || (warp.globe && {
+                        let r = warp.proj.globe_disk_radius_px() * warp.pixel_ratio;
+                        let (cx, cy) = (warp.full_size[0] as f64 / 2.0, warp.full_size[1] as f64 / 2.0);
+                        let (gx0, gx1) = ((i * GRID) as f64, ((i + 1) * GRID) as f64);
+                        let (gy0, gy1) = ((j * GRID) as f64, ((j + 1) * GRID) as f64);
+                        let dx = cx.clamp(gx0, gx1) - cx;
+                        let dy = cy.clamp(gy0, gy1) - cy;
+                        dx * dx + dy * dy <= (r + 1.0) * (r + 1.0)
+                    });
+                if !any {
+                    all_valid = false;
+                    continue;
+                }
+                for y in y_lo..=y_hi {
+                    for n in warp.world_row(y, x_lo, x_hi + 1) {
+                        if !n[0].is_finite() {
+                            all_valid = false;
+                            continue;
+                        }
+                        let r = [n[0] * cos - n[1] * sin, n[0] * sin + n[1] * cos];
+                        (x0, y0, x1, y1) = (x0.min(r[0]), y0.min(r[1]), x1.max(r[0]), y1.max(r[1]));
+                    }
+                }
             }
-            let r = [n[0] * cos - n[1] * sin, n[0] * sin + n[1] * cos];
-            (x0, y0, x1, y1) = (x0.min(r[0]), y0.min(r[1]), x1.max(r[0]), y1.max(r[1]));
         }
         warp.all_valid = all_valid;
         let (w, h) = ((x1 - x0) * 512.0 * 2f64.powf(zoom), (y1 - y0) * 512.0 * 2f64.powf(zoom));
@@ -715,6 +769,14 @@ impl Warp {
         self.nodes.is_empty()
     }
 
+    /// Whether `crs_to_screen` has aspect ratio within 2× (so CRS chord-bend bounds hold on screen).
+    pub(crate) fn bounded_aspect(&self) -> bool {
+        let b = self.bbox;
+        let ux = (b[2] - b[0]) / self.full_size[0] as f64;
+        let uy = (b[3] - b[1]) / self.full_size[1] as f64;
+        ux > 0.0 && uy > 0.0 && ux <= 2.0 * uy && uy <= 2.0 * ux
+    }
+
     /// Whether the Mercator y interval contains a join between projection polynomials.
     pub(crate) fn crosses_latitude_join(&self, top: f64, bottom: f64) -> bool {
         self.proj
@@ -805,6 +867,76 @@ impl Warp {
         let [w, h] = self.size;
         let o = self.offset;
         (0..h).flat_map(move |y| self.world_row(y + o, o, o + w))
+    }
+
+    /// Visit contiguous horizontal owner runs `(y, x0, x1, owner)` covering every output pixel
+    /// once, in strictly increasing `x` order within each row `y`.
+    pub fn for_each_owner_run(
+        &self,
+        zoom: u8,
+        mut lookup: impl FnMut([f64; 2]) -> u32,
+        mut emit: impl FnMut(usize, usize, usize, u32),
+    ) {
+        let [w, h] = self.size;
+        let o = self.offset;
+        let n = (1u64 << zoom) as f64;
+        let mut y = 0usize;
+        while y < h {
+            let fy = y + o;
+            let rows = (GRID - fy % GRID).min(h - y);
+            let row_cell = fy / GRID;
+            for i in o / GRID..(o + w).div_ceil(GRID) {
+                let k = row_cell * self.cols + i;
+                let x = (i * GRID).saturating_sub(o);
+                let right = ((i + 1) * GRID - o).min(w);
+                let common = if self.is_empty() {
+                    None
+                } else {
+                    let nodes =
+                        [self.nodes[k], self.nodes[k + 1], self.nodes[k + self.cols], self.nodes[k + self.cols + 1]];
+                    let a = nodes[0];
+                    let guard = 32.0 * f64::EPSILON * a[0].abs().max(a[1].abs()).max(1.0);
+                    let safe = nodes.iter().all(|p| {
+                        (p[0] - a[0]).abs() < 0.25 - guard
+                            && self.central_x.is_none_or(|c| (p[0] - c).abs() < 0.5 - guard)
+                            && (0..2).all(|q| {
+                                let delta = p[q] * n - (a[q] * n).floor();
+                                let eps = guard * n;
+                                delta > eps && delta < 1.0 - eps
+                            })
+                    });
+                    safe.then(|| lookup(a))
+                };
+                if let Some(id) = common {
+                    if id != u32::MAX {
+                        for j in 0..rows {
+                            emit(y + j, x, right, id);
+                        }
+                    }
+                } else {
+                    for j in 0..rows {
+                        let mut run_start = x;
+                        let mut run_id = u32::MAX;
+                        let mut cur = x;
+                        for m in self.world_row(fy + j, x + o, right + o) {
+                            let id = lookup(m);
+                            if id != run_id {
+                                if run_id != u32::MAX && cur > run_start {
+                                    emit(y + j, run_start, cur, run_id);
+                                }
+                                run_start = cur;
+                                run_id = id;
+                            }
+                            cur += 1;
+                        }
+                        if run_id != u32::MAX && cur > run_start {
+                            emit(y + j, run_start, cur, run_id);
+                        }
+                    }
+                }
+            }
+            y += rows;
+        }
     }
 
     /// Emit tile owners in row order, storing one strip of mesh cells.
@@ -1885,6 +2017,133 @@ mod tests {
                     assert!(!s1[0].is_finite());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn owner_runs_match_pixel_owners_and_masks() {
+        let views = [
+            Warp::new(&ProjectedView {
+                projjson: test_crs::projected(
+                    "Polar Stereographic (variant B)",
+                    test_crs::WGS84,
+                    &[("Latitude of standard parallel", 70.0), ("Longitude of origin", -45.0)],
+                ),
+                bbox: [0.0, -3e6, 2e6, -2e6],
+                bearing: 33.0,
+                width: 113,
+                height: 97,
+                pixel_ratio: 1.0,
+                margin: 9,
+                tiled: false,
+            })
+            .unwrap()
+            .0,
+            Warp::new_globe(
+                &View {
+                    center: [15.0, 45.0],
+                    zoom: 1.5,
+                    bearing: 17.0,
+                    width: 109,
+                    height: 91,
+                    pixel_ratio: 1.0,
+                    margin: 7,
+                    tiled: false,
+                },
+                1.0,
+            )
+            .0
+            .without_margin(),
+        ];
+        for warp in &views {
+            let [w, h] = warp.size;
+            let count = 16usize;
+            let lookup = |p: [f64; 2]| {
+                if !p[0].is_finite() {
+                    u32::MAX
+                } else {
+                    let tx = (p[0] * 16.0).floor() as i32;
+                    let ty = (p[1] * 16.0).floor() as i32;
+                    ((tx.rem_euclid(4) * 4 + ty.rem_euclid(4)) as u32) % count as u32
+                }
+            };
+            let expected: Vec<u32> = warp.owners(4, lookup).collect();
+            let mut from_runs = vec![u32::MAX; w * h];
+            warp.for_each_owner_run(4, lookup, |y, x0, x1, id| {
+                assert!(x0 < x1 && x1 <= w && y < h);
+                from_runs[y * w + x0..y * w + x1].fill(id);
+            });
+            assert_eq!(from_runs, expected);
+            let masks_expected = crate::render::raster::Mask::from_owners(w, h, count, expected.iter().copied());
+            let masks_actual = crate::render::raster::Mask::from_owner_runs(w, h, count, |emit| {
+                warp.for_each_owner_run(4, lookup, emit);
+            });
+            for id in 0..count {
+                for y in 0..h {
+                    for x in 0..w {
+                        assert_eq!(masks_actual[id].get(x, y), masks_expected[id].get(x, y));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cell_corner_bbox_matches_full_pixel_scan() {
+        let cases = [
+            Warp::new(&ProjectedView {
+                projjson: test_crs::projected(
+                    "Polar Stereographic (variant B)",
+                    test_crs::WGS84,
+                    &[("Latitude of standard parallel", 70.0), ("Longitude of origin", -45.0)],
+                ),
+                bbox: [0.0, -3e6, 2e6, -2e6],
+                bearing: 37.0,
+                width: 131,
+                height: 117,
+                pixel_ratio: 1.0,
+                margin: 5,
+                tiled: false,
+            })
+            .unwrap(),
+            Warp::new_globe(
+                &View {
+                    center: [13.4, 52.5],
+                    zoom: 2.0,
+                    bearing: 25.0,
+                    width: 125,
+                    height: 103,
+                    pixel_ratio: 1.0,
+                    margin: 6,
+                    tiled: false,
+                },
+                1.0,
+            ),
+        ];
+        for (warp, merc) in cases {
+            let m = merc.unwrap();
+            let (sin, cos) = (-m.bearing.to_radians()).sin_cos();
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+            let mut all_valid = true;
+            for n in warp.pixel_world() {
+                if !n[0].is_finite() {
+                    all_valid = false;
+                    continue;
+                }
+                let r = [n[0] * cos - n[1] * sin, n[0] * sin + n[1] * cos];
+                (x0, y0, x1, y1) = (x0.min(r[0]), y0.min(r[1]), x1.max(r[0]), y1.max(r[1]));
+            }
+            assert_eq!(warp.all_valid, all_valid);
+            let (w, h) = ((x1 - x0) * 512.0 * 2f64.powf(m.zoom), (y1 - y0) * 512.0 * 2f64.powf(m.zoom));
+            let max_area = MAX_PICTURE_AREA * warp.css_size[0] * warp.css_size[1];
+            let scale = if w * h > max_area { (max_area / (w * h)).sqrt() } else { 1.0 };
+            let pad = 2 * (1.0 / scale).ceil() as u32;
+            assert_eq!(m.width, w.ceil() as u32 + pad);
+            assert_eq!(m.height, h.ceil() as u32 + pad);
+            let (rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+            let (mx, my) = (rx * cos + ry * sin, ry * cos - rx * sin);
+            assert!((m.center[0] - (mx * 360.0 - 180.0)).abs() < 1e-12);
+            assert!((m.center[1] - tile::mercator_lat(my)).abs() < 1e-12);
         }
     }
 }

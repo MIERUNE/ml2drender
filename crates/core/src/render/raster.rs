@@ -483,7 +483,68 @@ impl Mask {
         Mask { w: 0, h: 0, coverage: Coverage::Rectangle { x: [0, 0], y: [0, 0] } }
     }
 
+    /// Disjoint masks from horizontal runs `(y, x0, x1, id)` emitted in increasing `x` order per row
+    /// (with `u32::MAX` runs omitted). Equivalent to `from_owners`, avoiding per-pixel iteration inside
+    /// uniform cells.
+    pub fn from_owner_runs(
+        w: usize,
+        h: usize,
+        count: usize,
+        visit: impl FnOnce(&mut dyn FnMut(usize, usize, usize, u32)),
+    ) -> Vec<Mask> {
+        let dense_masks = |pixels: Vec<u32>| {
+            let owners = Rc::new(pixels);
+            (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Rc::clone(&owners), i) }).collect()
+        };
+        if count.saturating_mul(size_of::<Range<usize>>()) >= w.saturating_mul(size_of::<u32>()) {
+            let mut pixels = vec![u32::MAX; w * h];
+            visit(&mut |y, x0, x1, id| {
+                if id != u32::MAX {
+                    pixels[y * w + x0..y * w + x1].fill(id);
+                }
+            });
+            return dense_masks(pixels);
+        }
+        let mut rows = vec![vec![0..0; h]; count];
+        let mut dense: Option<Vec<u32>> = None;
+        let mut max_y = 0usize;
+        visit(&mut |y, x0, x1, id| {
+            if id == u32::MAX || x0 >= x1 {
+                return;
+            }
+            if let Some(pixels) = &mut dense {
+                pixels[y * w + x0..y * w + x1].fill(id);
+                return;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+            let run = &mut rows[id as usize][y];
+            if run.end == 0 {
+                *run = x0..x1;
+            } else if run.end == x0 {
+                run.end = x1;
+            } else {
+                let mut pixels = vec![u32::MAX; w * h];
+                for (tid, tile) in rows.iter().enumerate() {
+                    for (r, span) in tile[..=max_y].iter().enumerate() {
+                        if !span.is_empty() {
+                            pixels[r * w + span.start..r * w + span.end].fill(tid as u32);
+                        }
+                    }
+                }
+                pixels[y * w + x0..y * w + x1].fill(id);
+                dense = Some(pixels);
+            }
+        });
+        match dense {
+            Some(pixels) => dense_masks(pixels),
+            None => rows.into_iter().map(|r| Mask { w, h, coverage: Coverage::Rows(r) }).collect(),
+        }
+    }
+
     /// Disjoint masks from the index of each pixel's mask (row-major, `u32::MAX` for none).
+    #[cfg(test)]
     pub fn from_owners(w: usize, h: usize, count: usize, mut owners: impl Iterator<Item = u32>) -> Vec<Mask> {
         let dense = |pixels: Vec<u32>| {
             let owners = Rc::new(pixels);
