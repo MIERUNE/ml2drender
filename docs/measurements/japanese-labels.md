@@ -44,3 +44,27 @@ The local OpenStreetMap US OpenMapTiles sample (SHA-256
 `f42e1567b0742225fe7f7beaba13968706ac479fc4229395a97b78f82105f293`)
 requested 95 ranges. The fixtures lacked 49408–49663 and 49664–49919,
 both treated as 404 in every version. All 58 grid ranges were present.
+
+## SDF placement fades
+
+After the same fixture and WASM setup, run `node scripts/bench-symbol-fade.ts`.
+It switches each Tokyo name to the next name at z14, with normal collision
+detection and a 1 px halo. The 64-point grid uses four rows and the
+512-point grid uses 32. Counts refer to inputs, not placed labels.
+The animation clock advances explicitly. Each sample times a single
+`renderView` on the main thread after loading both sets of glyphs.
+
+Median CPU milliseconds over 21 transitions after three warmups, macOS
+arm64, Node 26.13.0, SIMD WASM. These are absolute times at different
+phases of the same transition. They do not measure a change between builds.
+
+| Points | 16 ms | 50 ms | 100 ms | 150 ms | 184 ms | Settled (250 ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 2.247 | 2.262 | 2.208 | 2.208 | 2.261 | 0.342 |
+| 512 | 3.796 | 3.773 | 3.796 | 3.855 | 3.655 | 2.008 |
+
+The renderer can fall back to ordinary blending above the 1.5 MiB history
+budget. This benchmark measures either path as selected by the renderer.
+The Rust tests check the exact block limit independently. Run
+`node examples/browser/tests/symbol-fade.ts` to check frame coverage
+including rotated glyphs against the initial image.

@@ -1041,6 +1041,20 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
     }
 }
 
+/// Match the direct rotated path's affine UVs on the second triangle.
+/// Independent 1/32 px rounding can move the last vertex off the
+/// parallelogram. Keep its coverage, but sample both triangles on one plane.
+fn affine_corner_uv([a, b, c, d]: [P; 4], [x, y, width, height]: [f32; 4]) -> [f32; 2] {
+    let sub = |p: P| [p[0] - a[0], p[1] - a[1]];
+    let (u, v, w) = (sub(b), sub(c), sub(d));
+    let det = |p: P, q: P| p[0] * q[1] - p[1] * q[0];
+    let area = det(u, v);
+    if area == 0. {
+        return [x + width, y + height];
+    }
+    [x + width * (det(w, v) / area) as f32, y + height * (det(u, w) / area) as f32]
+}
+
 /// Direct rotated parallelogram SDF glyph quad rasterizer: single contiguous scanline span per
 /// row (no diagonal triangle split) and affine `f32x4` UV stepping.
 fn draw_sdf_glyph_rot<const MODE: u8>(
@@ -1331,12 +1345,13 @@ fn draw_symbol(
         let rect = q.rect.map(|v| v as f32);
         // Fast direct quad path for non-globe-pitched SDF glyphs (no triangle split, 0..255 domain).
         // Quads overlapping a counter-fading symbol fall through to the layered crossfade path below.
-        if !crossfade
-            && q.is_sdf
+        let direct_glyph = q.is_sdf
             && globe_pitched.is_none()
             && params.fast
+            && pts.iter().all(|p| p[0].abs() < 1e9 && p[1].abs() < 1e9);
+        if !crossfade
+            && direct_glyph
             && let Tex::Glyph(g) = &q.tex
-            && pts.iter().all(|p| p[0].abs() < 1e9 && p[1].abs() < 1e9)
         {
             if g.bitmap.len() < (g.bw + 4) * (g.bh + 4) {
                 if params.cutoff > 0.0 {
@@ -1448,6 +1463,8 @@ fn draw_symbol(
             Some(out)
         };
         if crossfade && let Some(fades) = fades.as_deref_mut() {
+            let corner =
+                if direct_glyph && matches!(q.tex, Tex::Glyph(_)) { affine_corner_uv(pts, rect) } else { uv[3] };
             let mut blend = |t: &mut Target, i: usize, c| fades.blend(t, i, c, item.opacity, item.outgoing);
             raster::triangle_with_blend(
                 target,
@@ -1461,7 +1478,7 @@ fn draw_symbol(
                 target,
                 None,
                 [pts[1], pts[2], pts[3]],
-                [uv[1], uv[2], uv[3]],
+                [uv[1], uv[2], corner],
                 &mut shade,
                 &mut blend,
             );

@@ -23,6 +23,7 @@ import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {change, legend, median, memoryChange, memoryRegressed, needsRetry, pairedChanges, workload} from './bench-report.ts';
+import {shift, tokyoNames, tokyoView} from './bench-labels.ts';
 import {rgbaDiff} from './rgba-diff.ts';
 
 const root = resolve(import.meta.dirname, '..');
@@ -117,19 +118,6 @@ const lines = (count: number) => ({
   })}})))},
   layers: Array.from({length: count}, (_, i) => ({id: `line-${i}`, type: 'line', source: 'data', filter: ['==', ['get', 'kind'], i], paint: {'line-width': 1 + i % 3, 'line-color': '#557799'}})),
 });
-// A synthetic grid, not geographic positions. Spread Japanese labels across many
-// glyph ranges while keeping every point visible and the placement cost stable.
-const tokyoNames = [
-  '東京', '新宿', '渋谷', '品川', '池袋', '上野', '秋葉原', '銀座',
-  '丸の内', '浅草', '錦糸町', '両国', '亀戸', '御茶ノ水', '日本橋', '八重洲',
-  '中野', '荻窪', '吉祥寺', '三鷹', '高円寺', '国分寺', '立川', '八王子',
-  '五反田', '大崎', '田町', '浜松町', '有楽町', '恵比寿', '目黒', '代々木',
-  '下北沢', '三軒茶屋', '二子玉川', '自由が丘', '駒沢大学', '明大前', '調布', '府中',
-  '赤羽', '王子', '駒込', '巣鴨', '日暮里', '田端', '北千住', '綾瀬',
-  '六本木', '赤坂', '虎ノ門', '青山', '表参道', '飯田橋', '九段下', '神保町',
-  '豊洲', 'お台場', '勝どき', '月島', '築地', '新橋', 'ひばりヶ丘', '汐留',
-];
-const tokyoView: View = {center: [139.7671, 35.6812], zoom: 14, width: 1024, height: 768};
 const styles: Record<string, object> = {
   bright: streets('bright-v9.json'),
   fill: brightLayers('fill'),
@@ -206,13 +194,6 @@ const crs = (code: string) => ({projjson: presets.find((p) => p.label.includes(c
 const laea = crs('EPSG:3035');
 // A z15 tile in the middle of the dense tiles: all its neighbors have data.
 const middle = tile(15, 17605.5, 10749.5);
-// `center` moved by (dx, dy) CSS px at `zoom`.
-function shift([lng, lat]: [number, number], zoom: number, dx: number, dy: number): [number, number] {
-  const size = 512 * 2 ** zoom;
-  const x = (lng + 180) / 360 * size + dx;
-  const y = (1 - Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360)) / Math.PI) / 2 * size + dy;
-  return [x / size * 360 - 180, Math.atan(Math.sinh(Math.PI * (1 - 2 * y / size))) * 180 / Math.PI];
-}
 // The four quadrants of `view`, as views of half its size: neighboring output tiles of one renderer.
 const quadrants = (view: View): View[] => [[-1, -1], [1, -1], [-1, 1], [1, 1]].map(([i, j]) =>
   ({...view, center: shift(view.center, view.zoom, i * view.width / 4, j * view.height / 4), width: view.width / 2, height: view.height / 2}));

@@ -232,6 +232,63 @@ mod tests {
     }
 
     #[test]
+    fn layered_quad_spans_shared_and_unshared_blocks() {
+        let mut f = SymbolFades::new(17, 17, true);
+        let clip = [0, 0, 17, 17];
+        let old = [[7., 7.], [17., 7.], [7., 17.], [17., 17.]];
+        let new = [[8., 8.], [18., 8.], [8., 18.], [18., 18.]];
+        f.visit(old, clip, true);
+        f.visit(new, clip, false);
+        f.finish_survey();
+        assert!(f.visit(old, clip, true));
+        assert!(f.visit(new, clip, false));
+        assert!(matches!(&f.history, History::Layered(v) if v.len() == 4));
+
+        let mut t = Target::new(17, 17);
+        // Include the partial blocks at the right and bottom edges. The four
+        // shared corners have the same offset within distinct history blocks.
+        for y in [7, 8, 16] {
+            for x in [7, 8, 16] {
+                f.blend(&mut t, y * 17 + x, [1., 0., 0., 1.], 0.5, true);
+            }
+        }
+        for y in [7, 8, 16] {
+            for x in [7, 8, 16] {
+                let i = y * 17 + x;
+                if x == 7 || y == 7 {
+                    assert_eq!(t.px[i], [128, 0, 0, 128]);
+                } else {
+                    f.blend(&mut t, i, [0., 0., 1., 1.], 0.5, false);
+                    assert_eq!(t.px[i], [128, 0, 128, 255]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layered_history_falls_back_for_the_whole_pass_one_block_over_budget() {
+        let limit = 1536 * 1024 / size_of::<[Endpoints; 64]>();
+        for blocks in [limit, limit + 1] {
+            let w = blocks * 8;
+            let mut f = SymbolFades::new(w, 8, true);
+            let pts = [[0., 0.], [w as f64, 0.], [0., 8.], [w as f64, 8.]];
+            for out in [true, false] {
+                f.visit(pts, [0, 0, w, 8], out);
+            }
+            f.finish_survey();
+            let active = blocks == limit;
+            let expected = if active { limit } else { 0 };
+            assert!(matches!(&f.history, History::Layered(v) if v.len() == expected));
+            for x in [0, w - 8] {
+                assert_eq!(f.visit(pts, [x, 0, x + 8, 8], true), active);
+            }
+            if !active {
+                assert!(f.index.iter().all(|&block| block == 0));
+            }
+        }
+    }
+
+    #[test]
     fn only_shared_blocks_allocate_and_large_passes_fall_back() {
         let mut f = SymbolFades::new(513, 513, false);
         let pts = [[0., 0.], [513., 0.], [0., 513.], [513., 513.]];

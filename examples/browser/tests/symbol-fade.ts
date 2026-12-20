@@ -90,13 +90,14 @@ test('crossfading identical SDF artwork preserves the fill and halo', async t =>
   const font = new Uint8Array([10, (stack.length & 127) | 128, stack.length >> 7, ...stack]);
   const loadResource = async (url: string) => url.endsWith('.png') ? png : url.endsWith('.json') ? metadata : font;
 
-  for (const text of [false, true]) {
+  const upright = new Map<number, Uint8ClampedArray>();
+  for (const [text, angle] of [[false, 0], [true, 0], [true, 37]] as const) {
     for (const halo of [0, 1, 2]) {
       const style: StyleSpecification = {
         version: 8, sprite: 'local://sprite', glyphs: 'local://glyphs/{fontstack}/{range}.pbf',
         sources: {p: {type: 'geojson', data: {type: 'Point', coordinates: view.center}}},
         layers: [{id: 'switch', source: 'p', type: 'symbol',
-          layout: text ? {'text-field': ['step', ['zoom'], 'AA', 4, 'BB'], 'text-font': ['Test'], 'text-size': 24}
+          layout: text ? {'text-field': ['step', ['zoom'], 'AA', 4, 'BB'], 'text-font': ['Test'], 'text-size': 24, 'text-rotate': angle}
             : {'icon-image': ['step', ['zoom'], 'a', 4, 'b']},
           paint: text ? {'text-halo-width': halo, 'text-halo-color': 'red'}
             : {'icon-halo-width': halo, 'icon-halo-color': 'red'},
@@ -107,13 +108,16 @@ test('crossfading identical SDF artwork preserves the fill and halo', async t =>
       const start = (await r.renderView(view)).data;
       assert.ok(r.isFading);
       assert.ok(start.some((v, i) => i % 4 === 3 && v === 255));
+      if (text && !angle) upright.set(halo, start);
+      if (angle) assert.notDeepEqual(start, upright.get(halo), 'rotation must change the rendered glyphs');
       if (text && halo > 0) assert.ok(start.some((v, i) => i % 4 === 0 && v > 0), 'red halo visible');
       const began = time;
       for (const elapsed of [16, 50, 100, 150, 184, 200]) {
         time = began + elapsed;
         const pixels = (await r.renderView(view)).data;
+        assert.equal(r.isFading, elapsed < 200);
         const delta = pixels.reduce((d, v, i) => Math.max(d, Math.abs(v - start[i])), 0);
-        assert.ok(delta <= 1, `text=${text} halo=${halo} after ${elapsed} ms: largest channel change ${delta}`);
+        assert.ok(delta <= 1, `text=${text} angle=${angle} halo=${halo} after ${elapsed} ms: largest channel change ${delta}`);
       }
       assert.equal(r.isFading, false);
     }
