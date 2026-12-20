@@ -138,6 +138,34 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             ml2drender.MapRenderer(STYLE, cache_ttl=-1)
 
+    async def test_cache_tiles(self):
+        # Tiles 2/x/0 are overzoomed from 1/0/0 (x < 2) or 1/1/0 (x = 2).
+        style = {
+            "version": 8,
+            "sources": {"v": {"type": "vector", "url": "metadata"}},
+            "layers": [{"id": "f", "type": "fill", "source": "v", "source-layer": "l"}],
+        }
+        metadata = json.dumps({"tiles": ["t/{z}/{x}/{y}"], "maxzoom": 1}).encode()
+        loaded = []
+
+        async def counting(url):
+            loaded.append(url)
+            return metadata if url == "metadata" else bytes([26, 5, 10, 1, 108, 120, 2])
+
+        for tiles, parent_loads in [("none", 3), ("parent", 2), ("lru", 1)]:
+            loaded.clear()
+            renderer = ml2drender.MapRenderer(style, counting, cache_tiles=tiles)
+            await asyncio.gather(*(renderer.render_tile(tile(2, x, 0, 512)) for x in (0, 1)))
+            self.assertEqual(loaded, ["metadata", "t/1/0/0"])
+            for x in (1, 2, 0):
+                await renderer.render_tile(tile(2, x, 0, 512))
+            with self.subTest(cache_tiles=tiles):
+                self.assertEqual(loaded.count("metadata"), 1)
+                self.assertEqual(loaded.count("t/1/0/0"), parent_loads)
+                self.assertEqual(loaded.count("t/1/1/0"), 1)
+        with self.assertRaises(TypeError):
+            ml2drender.MapRenderer(STYLE, cache_tiles="all")
+
     async def test_reuse(self):
         loaded = []
 
