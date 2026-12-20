@@ -379,26 +379,19 @@ fn render(
         r.set_max_zoom(z);
     }
     apply_state_operations(&mut r, style)?;
-    let mut rounds = 0;
-    loop {
-        let needs = r.needs();
-        if needs.is_empty() {
-            break;
-        }
-        rounds += 1;
-        if rounds > 32 {
-            return Err(format!("needs() not settling after {rounds} rounds: {:?}", needs[0].url));
-        }
-        for res in needs {
-            // The upstream test server answers 204 (empty body) for these, 404 otherwise.
-            let bytes = if res.url.contains("/sparse204/1-") {
-                Some(vec![])
-            } else {
-                local_path(&res.url, &suite.assets).and_then(|p| fs::read(p).ok())
-            };
-            r.provide(&res.url, bytes.as_deref());
+    // Settle each pre-pan view on the same renderer. Only the final view
+    // participates in the reference comparison and reuse timings.
+    let mut camera = view;
+    for op in style["metadata"]["test"]["operations"].as_array().into_iter().flatten() {
+        if op[0] == "setCenter" {
+            let center = parse_center(op)?;
+            load_resources(&mut r, suite)?;
+            r.render().map_err(|e| e.to_string())?;
+            camera.center = center;
+            r.set_view(camera);
         }
     }
+    load_resources(&mut r, suite)?;
     let Some(reuse) = &suite.reuse else {
         return r.render().map_err(|e| e.to_string());
     };
@@ -420,6 +413,38 @@ fn render(
         }),
     );
     Ok(rgba)
+}
+
+fn parse_center(op: &Value) -> Result<[f64; 2], String> {
+    let Some([x, y]) = op[1].as_array().map(Vec::as_slice) else { return Err(format!("invalid setCenter: {op}")) };
+    match (x.as_f64(), y.as_f64()) {
+        (Some(x), Some(y)) => Ok([x, y]),
+        _ => Err(format!("invalid setCenter: {op}")),
+    }
+}
+
+fn load_resources(r: &mut Renderer, suite: &Suite) -> Result<(), String> {
+    let mut rounds = 0;
+    loop {
+        let needs = r.needs();
+        if needs.is_empty() {
+            break;
+        }
+        rounds += 1;
+        if rounds > 32 {
+            return Err(format!("needs() not settling after {rounds} rounds: {:?}", needs[0].url));
+        }
+        for res in needs {
+            // The upstream test server answers 204 (empty body) for these, 404 otherwise.
+            let bytes = if res.url.contains("/sparse204/1-") {
+                Some(vec![])
+            } else {
+                local_path(&res.url, &suite.assets).and_then(|p| fs::read(p).ok())
+            };
+            r.provide(&res.url, bytes.as_deref());
+        }
+    }
+    Ok(())
 }
 
 fn apply_state_operations(r: &mut Renderer, style: &Value) -> Result<(), String> {
@@ -531,8 +556,13 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
         .and_then(Value::as_object)
         .is_some_and(|sky| sky.len() == 1 && sky.get("atmosphere-blend").and_then(Value::as_f64) == Some(0.0));
     let t = &style["metadata"]["test"];
-    let ops = t["operations"].as_array().into_iter().flatten().filter_map(|o| o[0].as_str());
-    if let Some(op) = ops.into_iter().find(|op| !NOOP_OPERATIONS.contains(op) && !STATE_OPERATIONS.contains(op)) {
+    let ops = t["operations"].as_array().into_iter().flatten();
+    // Do not reorder state changes around a pan or approximate timed fades.
+    let static_pan = t.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.0))
+        && ops.clone().all(|op| op[0] == "setCenter" || (op[0] == "wait" && op.get(1).is_none()));
+    if let Some(op) = ops.filter_map(|o| o[0].as_str()).find(|op| {
+        !NOOP_OPERATIONS.contains(op) && !STATE_OPERATIONS.contains(op) && !(static_pan && *op == "setCenter")
+    }) {
         return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
     }
     let layers = style["layers"].as_array().into_iter().flatten();
@@ -587,6 +617,26 @@ fn encode_png(path: &Path, w: usize, h: usize, rgba: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_pans_require_untimed_views_without_other_changes() {
+        let pan = json!(["setCenter", [175, -2.5]]);
+        let mut style = json!({"projection":{"type":"globe"}, "metadata":{"test":{
+            "operations":[["wait"], pan, ["wait"]]
+        }}});
+        let rules = json!({});
+        assert_eq!(exclusion(&rules, &style), None);
+        assert_eq!(parse_center(&pan).unwrap(), [175., -2.5]);
+        assert!(parse_center(&json!(["setCenter", [12]])).is_err());
+        assert!(parse_center(&json!(["setCenter", ["12", 0]])).is_err());
+        for op in [json!(["setZoom", 2]), json!(["setFeatureState", {}, {}]), json!(["wait", 100])] {
+            style["metadata"]["test"]["operations"][0] = op;
+            assert!(exclusion(&rules, &style).is_some());
+        }
+        style["metadata"]["test"]["operations"][0] = json!(["wait"]);
+        style["metadata"]["test"]["fadeDuration"] = json!(100);
+        assert!(exclusion(&rules, &style).is_some());
+    }
 
     #[test]
     fn reuse_checks_every_channel_and_counts_pixels() {
