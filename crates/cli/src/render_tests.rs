@@ -13,7 +13,8 @@ use std::time::Instant;
 
 /// Operations with no effect on a static render.
 const NOOP_OPERATIONS: &[&str] = &["wait", "idle", "sleep", "redraw"];
-/// Render-time state operations supported by `Renderer`.
+/// Operations replayed on one renderer in fixture order.
+const CAMERA_OPERATIONS: &[&str] = &["setCenter", "setZoom", "setBearing"];
 const STATE_OPERATIONS: &[&str] = &["setFeatureState", "removeFeatureState", "setGlobalStateProperty"];
 
 enum Outcome {
@@ -66,6 +67,39 @@ fn compare_reuse(first: &[u8], again: &[u8]) -> Option<String> {
     Some(format!("{} differing pixels on reuse, first at index {index} ({a:?} vs {b:?})", 1 + changed.count()))
 }
 
+// Some fixtures use an empty map solely to load a local style before
+// their first frame. Keep the harness options and check the loaded layers.
+fn initial_style(mut wrapper: Value, load_style: impl FnOnce(&str) -> Value) -> Value {
+    let test = &wrapper["metadata"]["test"];
+    let Some([load, wait]) = test["operations"].as_array().map(Vec::as_slice) else { return wrapper };
+    if load[0] != "setStyle"
+        || load.get(2).is_some()
+        || wait[0] != "wait"
+        || wait.get(1).is_some()
+        || test.get("fadeDuration").is_some_and(|d| d.as_f64() != Some(0.0))
+        || wrapper["sources"] != json!({})
+        || wrapper["layers"] != json!([])
+        || wrapper
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|k| !matches!(k.as_str(), "version" | "metadata" | "sources" | "layers"))
+    {
+        return wrapper;
+    }
+    let Some(file) = load[1]
+        .as_str()
+        .and_then(|url| url.strip_prefix("local://styles/"))
+        .filter(|name| name.ends_with(".json") && !name.contains(['/', '\\']))
+    else {
+        return wrapper;
+    };
+    let mut style = load_style(file);
+    wrapper["metadata"]["test"].as_object_mut().unwrap().remove("operations");
+    style["metadata"]["test"] = wrapper["metadata"]["test"].take();
+    style
+}
+
 pub fn run(root: &Path, filter: Option<&str>) {
     let tests_dir = root.join("fixtures/render/tests");
     let suite = Suite {
@@ -92,7 +126,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
         })
         .collect();
     let outcomes = run_cases(&cases, |(id, path)| {
-        let style = read_json(path);
+        let style = initial_style(read_json(path), |file| read_json(&suite.assets.join("styles").join(file)));
         let layer_types: BTreeSet<String> = style["layers"]
             .as_array()
             .into_iter()
@@ -378,19 +412,7 @@ fn render(
     if let Some(z) = max_zoom {
         r.set_max_zoom(z);
     }
-    apply_state_operations(&mut r, style)?;
-    // Settle each pre-pan view on the same renderer. Only the final view
-    // participates in the reference comparison and reuse timings.
-    let mut camera = view;
-    for op in style["metadata"]["test"]["operations"].as_array().into_iter().flatten() {
-        if op[0] == "setCenter" {
-            let center = parse_center(op)?;
-            load_resources(&mut r, suite)?;
-            r.render().map_err(|e| e.to_string())?;
-            camera.center = center;
-            r.set_view(camera);
-        }
-    }
+    apply_operations(&mut r, style, view, suite)?;
     load_resources(&mut r, suite)?;
     let Some(reuse) = &suite.reuse else {
         return r.render().map_err(|e| e.to_string());
@@ -413,6 +435,17 @@ fn render(
         }),
     );
     Ok(rgba)
+}
+
+fn update_camera(view: &mut View, op: &Value) -> Result<(), String> {
+    let number = || op[1].as_f64().ok_or_else(|| format!("invalid camera operation: {op}"));
+    match op[0].as_str() {
+        Some("setCenter") => view.center = parse_center(op)?,
+        Some("setZoom") => view.zoom = number()?,
+        Some("setBearing") => view.bearing = number()?,
+        _ => return Err(format!("unknown camera operation: {op}")),
+    }
+    Ok(())
 }
 
 fn parse_center(op: &Value) -> Result<[f64; 2], String> {
@@ -447,13 +480,13 @@ fn load_resources(r: &mut Renderer, suite: &Suite) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_state_operations(r: &mut Renderer, style: &Value) -> Result<(), String> {
+fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Suite) -> Result<(), String> {
     let Some(ops) = style["metadata"]["test"]["operations"].as_array() else {
         return Ok(());
     };
     let mut global_state = serde_json::Map::new();
-    let mut has_global = false;
-    for op in ops {
+    let has_camera = ops.iter().any(|op| op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name)));
+    for (index, op) in ops.iter().enumerate() {
         let Some(name) = op.get(0).and_then(Value::as_str) else { continue };
         match name {
             "setGlobalStateProperty" => {
@@ -464,7 +497,18 @@ fn apply_state_operations(r: &mut Renderer, style: &Value) -> Result<(), String>
                 } else {
                     global_state.insert(key.to_owned(), value);
                 }
-                has_global = true;
+                let json = serde_json::to_string(&global_state).map_err(|e| e.to_string())?;
+                r.set_global_state_json(Some(&json)).map_err(|e| e.to_string())?;
+            }
+            "wait" if has_camera && index + 1 < ops.len() => {
+                // Settle intermediate frames before the next state or camera change.
+                // The caller renders and measures the final frame.
+                load_resources(r, suite)?;
+                r.render().map_err(|e| e.to_string())?;
+            }
+            name if CAMERA_OPERATIONS.contains(&name) => {
+                update_camera(&mut view, op)?;
+                r.set_view(view);
             }
             "setFeatureState" => {
                 let Some(target) = op.get(1).and_then(Value::as_object) else { continue };
@@ -486,10 +530,6 @@ fn apply_state_operations(r: &mut Renderer, style: &Value) -> Result<(), String>
             }
             _ => {}
         }
-    }
-    if has_global {
-        let json = Value::Object(global_state).to_string();
-        r.set_global_state_json(Some(&json)).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -557,11 +597,20 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
         .is_some_and(|sky| sky.len() == 1 && sky.get("atmosphere-blend").and_then(Value::as_f64) == Some(0.0));
     let t = &style["metadata"]["test"];
     let ops = t["operations"].as_array().into_iter().flatten();
-    // Do not reorder state changes around a pan or approximate timed fades.
-    let static_pan = t.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.0))
-        && ops.clone().all(|op| op[0] == "setCenter" || (op[0] == "wait" && op.get(1).is_none()));
+    // Static views only: no transitions, animation delays or event options.
+    let static_camera = t.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.0))
+        && ops.clone().all(|op| match op[0].as_str() {
+            Some("wait") => op.get(1).is_none(),
+            Some(name) if CAMERA_OPERATIONS.contains(&name) => {
+                op.get(2).is_none_or(Value::is_null) && op.get(3).is_none()
+            }
+            Some(name) => STATE_OPERATIONS.contains(&name),
+            None => false,
+        });
     if let Some(op) = ops.filter_map(|o| o[0].as_str()).find(|op| {
-        !NOOP_OPERATIONS.contains(op) && !STATE_OPERATIONS.contains(op) && !(static_pan && *op == "setCenter")
+        !NOOP_OPERATIONS.contains(op)
+            && !STATE_OPERATIONS.contains(op)
+            && !(static_camera && CAMERA_OPERATIONS.contains(op))
     }) {
         return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
     }
@@ -619,7 +668,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn static_pans_require_untimed_views_without_other_changes() {
+    fn only_an_empty_wrapper_can_load_a_local_style() {
+        let wrapper = json!({"version":8, "sources":{}, "layers":[], "metadata":{"test":{
+            "width":64, "allowed":0.001, "operations":[["setStyle","local://styles/map.json"],["wait"]]
+        }}});
+        let loaded = initial_style(wrapper.clone(), |file| {
+            assert_eq!(file, "map.json");
+            json!({"version":8, "sources":{}, "layers":[{"type":"fill-extrusion"}]})
+        });
+        assert_eq!(loaded["metadata"]["test"], json!({"width":64,"allowed":0.001}));
+        let rules = json!({"layer_types":{"fill-extrusion":"3D"}});
+        assert!(exclusion(&rules, &loaded).is_some());
+        for (path, value) in [
+            ("/layers", json!([{"type":"background"}])),
+            ("/metadata/test/operations/0/1", json!("local://styles/../map.json")),
+            ("/metadata/test/operations/0/1", json!({"version":8})),
+            ("/metadata/test/operations/1", json!(["wait", 100])),
+            ("/metadata/test/operations/1", json!(["setZoom", 2])),
+        ] {
+            let mut other = wrapper.clone();
+            *other.pointer_mut(path).unwrap() = value;
+            assert_eq!(initial_style(other.clone(), |_| panic!("unexpected load")), other);
+        }
+    }
+
+    #[test]
+    fn static_camera_replay_requires_untimed_views() {
         let pan = json!(["setCenter", [175, -2.5]]);
         let mut style = json!({"projection":{"type":"globe"}, "metadata":{"test":{
             "operations":[["wait"], pan, ["wait"]]
@@ -629,7 +703,18 @@ mod tests {
         assert_eq!(parse_center(&pan).unwrap(), [175., -2.5]);
         assert!(parse_center(&json!(["setCenter", [12]])).is_err());
         assert!(parse_center(&json!(["setCenter", ["12", 0]])).is_err());
-        for op in [json!(["setZoom", 2]), json!(["setFeatureState", {}, {}]), json!(["wait", 100])] {
+        let mut view = View::tile(0, 0, 0, 512);
+        for op in [pan, json!(["setZoom", 2.5, null]), json!(["setBearing", 90])] {
+            style["metadata"]["test"]["operations"][0] = op.clone();
+            assert_eq!(exclusion(&rules, &style), None);
+            update_camera(&mut view, &op).unwrap();
+        }
+        assert_eq!((view.center, view.zoom, view.bearing), ([175., -2.5], 2.5, 90.));
+        assert!(update_camera(&mut view, &json!(["setZoom", "1"])).is_err());
+        assert!(update_camera(&mut view, &json!(["setBearing"])).is_err());
+        style["metadata"]["test"]["operations"][0] = json!(["setFeatureState", {}, {}]);
+        assert_eq!(exclusion(&rules, &style), None);
+        for op in [json!(["setZoom", 2, {}]), json!(["setPitch", 45]), json!(["wait", 100])] {
             style["metadata"]["test"]["operations"][0] = op;
             assert!(exclusion(&rules, &style).is_some());
         }
