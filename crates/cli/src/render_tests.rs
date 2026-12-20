@@ -71,9 +71,10 @@ fn compare_reuse(first: &[u8], again: &[u8]) -> Option<String> {
 // their first frame. Keep the harness options and check the loaded layers.
 fn initial_style(mut wrapper: Value, load_style: impl FnOnce(&str) -> Value) -> Value {
     let test = &wrapper["metadata"]["test"];
-    let Some([load, wait]) = test["operations"].as_array().map(Vec::as_slice) else { return wrapper };
+    let Some([load, camera @ .., wait]) = test["operations"].as_array().map(Vec::as_slice) else { return wrapper };
     if load[0] != "setStyle"
         || load.get(2).is_some()
+        || !camera.iter().all(|op| op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name)))
         || wait[0] != "wait"
         || wait.get(1).is_some()
         || test.get("fadeDuration").is_some_and(|d| d.as_f64() != Some(0.0))
@@ -95,7 +96,11 @@ fn initial_style(mut wrapper: Value, load_style: impl FnOnce(&str) -> Value) -> 
         return wrapper;
     };
     let mut style = load_style(file);
-    wrapper["metadata"]["test"].as_object_mut().unwrap().remove("operations");
+    if camera.is_empty() {
+        wrapper["metadata"]["test"].as_object_mut().unwrap().remove("operations");
+    } else {
+        wrapper["metadata"]["test"]["operations"].as_array_mut().unwrap().remove(0);
+    }
     style["metadata"]["test"] = wrapper["metadata"]["test"].take();
     style
 }
@@ -468,6 +473,13 @@ fn load_resources(r: &mut Renderer, suite: &Suite) -> Result<(), String> {
             return Err(format!("needs() not settling after {rounds} rounds: {:?}", needs[0].url));
         }
         for res in needs {
+            if let Some(tile) = res.url.strip_prefix("http://localhost:2901/") {
+                let path = real_world_tile(&suite.assets, tile).ok_or_else(|| format!("invalid tile: {tile}"))?;
+                let bytes = fs::read(&path)
+                    .map_err(|e| format!("{}: {e} (run python3 scripts/fetch-real-world.py)", path.display()))?;
+                r.provide(&res.url, Some(&bytes));
+                continue;
+            }
             // The upstream test server answers 204 (empty body) for these, 404 otherwise.
             let bytes = if res.url.contains("/sparse204/1-") {
                 Some(vec![])
@@ -544,6 +556,20 @@ fn json_id_key(id: Option<&Value>) -> Option<String> {
             .or_else(|| n.as_f64().filter(|x| x.is_finite()).map(expression::js::number_to_string)),
         _ => None,
     }
+}
+
+// GL JS serves @mapbox/mvt-fixtures on a separate port. These resources
+// must exist, unlike ordinary tile requests that may intentionally return 404.
+fn real_world_tile(assets: &Path, tile: &str) -> Option<PathBuf> {
+    let (region, file) = tile.split_once('/')?;
+    let stem = file.strip_suffix(".mvt")?;
+    if region.is_empty()
+        || !region.bytes().all(|c| c.is_ascii_lowercase())
+        || !stem.bytes().all(|c| c.is_ascii_digit() || c == b'-')
+    {
+        return None;
+    }
+    Some(assets.with_file_name("real-world").join(region).join(file))
 }
 
 /// `local://x` and the upstream harness server `http://localhost:2900/x` both map to assets/x;
@@ -666,6 +692,27 @@ fn encode_png(path: &Path, w: usize, h: usize, rgba: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_style_keeps_camera_operations_and_uses_packaged_tiles() {
+        let wrapper = json!({"version":8, "sources":{}, "layers":[], "metadata":{"test":{"operations":[
+            ["setStyle","local://styles/norway.json"], ["setZoom",12], ["setCenter",[10.8181,64.863174]], ["wait"]
+        ]}}});
+        let loaded = initial_style(wrapper, |_| json!({"version":8, "sources":{}, "layers":[]}));
+        assert_eq!(
+            loaded["metadata"]["test"]["operations"],
+            json!([["setZoom", 12], ["setCenter", [10.8181, 64.863174]], ["wait"]])
+        );
+        assert_eq!(exclusion(&json!({}), &loaded), None);
+        let assets = Path::new("render/assets");
+        assert_eq!(
+            real_world_tile(assets, "norway/12-1-2.mvt").unwrap(),
+            Path::new("render/real-world/norway/12-1-2.mvt")
+        );
+        for bad in ["../a.mvt", "norway/../a.mvt", "norway//a.mvt"] {
+            assert!(real_world_tile(assets, bad).is_none());
+        }
+    }
 
     #[test]
     fn only_an_empty_wrapper_can_load_a_local_style() {

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fetch upstream test fixtures (BSD-3, see fixtures/LICENSE-*.txt) at pinned commits into fixtures/.
+# Fetch upstream test fixtures (licenses in fixtures/ and fixtures/render/real-world/) at pinned commits into fixtures/.
 set -eu
 GL_JS_COMMIT=e99b5baab06c25354812490f9565ebd97b0dd8cf
 # Remote resources that render tests fetch from the network upstream (served as fixtures/render/remote/<host>/).
@@ -29,4 +29,5 @@ cp "$tmp/maplibre-gl-js/LICENSE.txt" "$root/fixtures/LICENSE-maplibre-gl-js.txt"
 mv "$tmp/demotiles/font" "$root/fixtures/render/remote/demotiles.maplibre.org/"
 cp "$tmp/demotiles/LICENSE" "$root/fixtures/LICENSE-demotiles.txt"
 printf 'maplibre-gl-js %s\ndemotiles %s\n' "$GL_JS_COMMIT" "$DEMOTILES_COMMIT" > "$root/fixtures/VERSION"
+python3 "$root/scripts/fetch-real-world.py"
 echo "fixtures ready: $(find "$root/fixtures/render/tests" -name style.json | wc -l) render tests"

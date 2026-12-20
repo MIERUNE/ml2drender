@@ -242,12 +242,14 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests (1183 applicable) | 1170 pass / 13 fail (98.9%) |
+| GL JS render tests (1189 applicable) | 1176 pass / 13 fail (98.9%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 
-The runner replays untimed center, zoom, bearing and state updates on one renderer. It also resolves local styles loaded into an empty map before the first frame. The 683 skipped cases include 3D views, timed camera transitions, debug overlays and runtime style edits. Main known gaps:
+If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets.
+
+The runner replays untimed center, zoom, bearing and state updates on one renderer. It also resolves local styles loaded into an empty map before the first frame. The 677 skipped cases include 3D views, timed camera transitions, debug overlays and runtime style edits. Main known gaps:
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
@@ -282,7 +284,7 @@ pnpm demo              # starts the demo (examples/browser)
 pnpm test              # Rust unit tests
 pnpm typecheck         # TypeScript type checks, including the API type tests
 pnpm lint              # rustfmt, clippy and Ruff
-pnpm fixtures          # fetches the upstream test data (first time only, about 144 MB)
+pnpm fixtures          # fetches the upstream test data (first time only, about 160 MB)
 pnpm test:render       # render tests → target/test-report/render/
 pnpm build:native      # Node-API addon → packages/ml2drender-node/native/
 pnpm test:node         # Node-API addon tests
@@ -340,4 +342,4 @@ The diagnostic round reports frame cache hits and how many labels were prepared 
 
 ## License
 
-[BSD-3-Clause](https://github.com/Kanahiro/ml2drender/blob/main/LICENSE). Much of the code is ported from MapLibre GL JS and the MapLibre Style Spec (BSD-3-Clause), and from @maplibre/geojson-vt, supercluster, kdbush, polylabel and vt-pbf (MIT / ISC). Their copyright notices and licenses are reproduced in [LICENSE](https://github.com/Kanahiro/ml2drender/blob/main/LICENSE). The test data fetched by `pnpm fixtures` is under its own licenses.
+[BSD-3-Clause](https://github.com/Kanahiro/ml2drender/blob/main/LICENSE). Much of the code is ported from MapLibre GL JS and the MapLibre Style Spec (BSD-3-Clause), and from @maplibre/geojson-vt, supercluster, kdbush, polylabel and vt-pbf (MIT / ISC). Their copyright notices and licenses are reproduced in [LICENSE](https://github.com/Kanahiro/ml2drender/blob/main/LICENSE). The test data fetched by `pnpm fixtures` is under its own licenses. The six real-world maps use [@mapbox/mvt-fixtures](https://github.com/mapbox/mvt-fixtures) with data from [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). The CC0 and ODbL licenses are installed in `fixtures/render/real-world/`.
