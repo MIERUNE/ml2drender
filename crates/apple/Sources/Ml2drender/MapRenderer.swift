@@ -332,7 +332,8 @@ private func fitLngLat(_ box: LngLatBox) throws -> View {
 ///
 /// Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept and reused by later renders; the
 /// first render `cacheTTL` seconds or more after they started being kept drops them. 0 disables reuse (and drops each
-/// layer bucket once drawn, lowering peak memory), `.infinity` never expires.
+/// layer bucket once drawn, lowering peak memory), `.infinity` never expires. `cacheTiles` is what is kept when the
+/// last overlapping render finishes (see ``TileRetention``).
 ///
 /// Renders of one renderer overlap: while one waits for resources, others fetch theirs, and a resource several of them
 /// need is fetched once. Decoding and drawing run on the renderer's actor, one at a time; the asynchronous API covers
@@ -346,6 +347,7 @@ public actor MapRenderer {
     public nonisolated let style: Data
     private let load: Loader
     private let ttl: TimeInterval
+    private let tiles: TileRetention
     /// The core new renders use, until its TTL expires (with a TTL of 0: until no render uses it, or after
     /// `overlapRenders` renders).
     private var current: Slot?
@@ -354,7 +356,7 @@ public actor MapRenderer {
     private var lastTicket: UInt64 = 0
 
     /// Throws ``Ml2drenderError/invalidArgument(_:)`` if `style` is not a JSON object with a `layers` array.
-    public init(style: Data, loadResource: Loader? = nil, cacheTTL: TimeInterval = 300) throws {
+    public init(style: Data, loadResource: Loader? = nil, cacheTTL: TimeInterval = 300, cacheTiles: TileRetention = .lru) throws {
         let json = try? JSONSerialization.jsonObject(with: style)
         guard let object = json as? [String: Any], object["layers"] is [Any] else {
             throw invalid("style must be a JSON object with a layers array")
@@ -365,6 +367,7 @@ public actor MapRenderer {
         self.style = style
         self.load = loadResource ?? defaultLoad
         self.ttl = cacheTTL
+        self.tiles = cacheTiles
     }
 
     /// Fetch required resources and return a new RGBA image of a Web Mercator camera.
@@ -507,8 +510,25 @@ public actor MapRenderer {
 
     private func release(_ slot: Slot) {
         slot.active -= 1
-        if ttl == 0, slot.active == 0, current === slot { current = nil }
+        guard slot.active == 0, current === slot else { return }
+        if ttl == 0 {
+            current = nil
+        } else if tiles != .lru {
+            slot.core.trimTiles(keepParent: tiles == .parent)
+        }
     }
+}
+
+/// The tiles a ``MapRenderer`` keeps when the last overlapping render finishes. ``parent`` and ``none`` release layer
+/// buckets and keep the style, TileJSON, sprites and glyphs until `cacheTTL` expires. With a `cacheTTL` of 0
+/// everything is dropped, whatever this is.
+public enum TileRetention: String, Sendable {
+    /// Keep the tile cache.
+    case lru
+    /// Keep at most one overzoom vector parent per source.
+    case parent
+    /// Drop all tiles.
+    case none
 }
 
 /// Zero-TTL renders sharing one core: it keeps what every one of them needs, so too many would raise peak memory.

@@ -140,6 +140,36 @@ final class RenderTests: XCTestCase {
         XCTAssertThrowsError(try MapRenderer(style: style, cacheTTL: -1)) { XCTAssert(invalidArgument($0)) }
     }
 
+    func testCacheTiles() async throws {
+        // Tiles 2/x/0 are overzoomed from 1/0/0 (x < 2) or 1/1/0 (x = 2).
+        let remote = json([
+            "version": 8,
+            "sources": ["v": ["type": "vector", "url": "metadata"]],
+            "layers": [["id": "f", "type": "fill", "source": "v", "source-layer": "l"]],
+        ])
+        let metadata = json(["tiles": ["t/{z}/{x}/{y}"], "maxzoom": 1])
+        let tile = Data([26, 5, 10, 1, 108, 120, 2])
+        func child(_ x: Int) -> Tile { Tile(z: 2, x: x, y: 0, tileSize: 512) }
+        for (tiles, parentLoads) in [(TileRetention.none, 3), (.parent, 2), (.lru, 1)] {
+            let calls = Calls()
+            let renderer = try MapRenderer(
+                style: remote,
+                loadResource: { await calls.add($0); return $0 == "metadata" ? metadata : tile },
+                cacheTiles: tiles
+            )
+            async let first = renderer.renderTile(child(0))
+            async let second = renderer.renderTile(child(1))
+            _ = try await (first, second)
+            let overlapping = await calls.urls
+            XCTAssertEqual(overlapping, ["metadata", "t/1/0/0"])
+            for x in [1, 2, 0] { _ = try await renderer.renderTile(child(x)) }
+            let urls = await calls.urls
+            XCTAssertEqual(urls.filter { $0 == "metadata" }.count, 1, "\(tiles)")
+            XCTAssertEqual(urls.filter { $0 == "t/1/0/0" }.count, parentLoads, "\(tiles)")
+            XCTAssertEqual(urls.filter { $0 == "t/1/1/0" }.count, 1, "\(tiles)")
+        }
+    }
+
     func testReuse() async throws {
         let calls = Calls()
         let renderer = try MapRenderer(style: style, loadResource: { await calls.add($0); return try await loadPoints($0) })

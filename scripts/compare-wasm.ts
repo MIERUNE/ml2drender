@@ -1,27 +1,37 @@
-// Compare the actual WASM rendering paths, including shaders not used by native render-tests.
-// node scripts/compare-wasm.ts before.wasm after.wasm [--measure-relaxed]
-import {execFileSync} from 'node:child_process';
-import {mkdtempSync, readFileSync, readdirSync, realpathSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+// Compare two WASM builds on upstream render-test styles, including wasm32 SIMD paths
+// not exercised by native render-tests.
+// Usage: node scripts/compare-wasm.ts before.wasm after.wasm [--allow-diff] [--filter <regex>] [--fixtures <dir>]
+import {readFileSync, readdirSync, realpathSync} from 'node:fs';
 import {join, relative, resolve, sep} from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {MapRenderer} from '../packages/ml2drender/src/index.ts';
 import {rgbaDiff} from './rgba-diff.ts';
 
-const files = process.argv.slice(2);
-const measure = files.at(-1) === '--measure-relaxed';
-if (measure) files.pop();
-if (files.length !== 2) throw new Error('Expected two WASM files');
+const args = process.argv.slice(2);
+let allowDiff = false;
+let filter: RegExp | undefined;
 const root = resolve(import.meta.dirname, '..');
-const tests = join(root, 'fixtures/render/tests');
-const assets = realpathSync(join(root, 'fixtures/render/assets'));
-const remote = realpathSync(join(root, 'fixtures/render/remote'));
+let fixtures = join(root, 'fixtures/render');
+const files: string[] = [];
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === '--allow-diff' || arg === '--measure-relaxed') {
+    allowDiff = true;
+  } else if (arg === '--filter' || arg === '--fixtures') {
+    const value = args[++i];
+    if (!value) throw new Error(`${arg} requires a value`);
+    if (arg === '--filter') filter = new RegExp(value);
+    else fixtures = resolve(value);
+  } else {
+    files.push(arg);
+  }
+}
+if (files.length !== 2) {
+  throw new Error('Usage: node scripts/compare-wasm.ts before.wasm after.wasm [--allow-diff] [--filter <regex>] [--fixtures <dir>]');
+}
+const tests = join(fixtures, 'tests');
+const assets = realpathSync(join(fixtures, 'assets'));
+const remote = realpathSync(join(fixtures, 'remote'));
 const noopOperations = new Set(['wait', 'idle', 'sleep', 'redraw']);
-const out = mkdtempSync(join(tmpdir(), 'ml2drender-compare-'));
-execFileSync(join(root, 'packages/ml2drender/node_modules/.bin/tsc'), [
-  '--noCheck', '--skipLibCheck', '--target', 'es2024', '--module', 'esnext', '--outDir', out,
-  join(root, 'packages/ml2drender/src/index.ts'),
-]);
-const {MapRenderer} = await import(pathToFileURL(join(out, 'index.js')).href);
 const modules = await Promise.all(files.map((f) => WebAssembly.compile(readFileSync(f))));
 
 // Both renderers receive the same local resources. Missing fixture assets are 404s.
@@ -48,6 +58,8 @@ let failures = 0;
 const styles = readdirSync(tests, {recursive: true, withFileTypes: true}).filter((e) => e.name === 'style.json');
 for (const file of styles) {
   const path = join(file.parentPath, file.name);
+  const id = relative(tests, file.parentPath).replaceAll(sep, '/');
+  if (filter && !filter.test(id)) continue;
   const style = JSON.parse(readFileSync(path, 'utf8'));
   const options = style.metadata?.test ?? {};
   if (style.pitch || options.operations?.some(([op]: [string]) => !noopOperations.has(op))) continue;
@@ -76,15 +88,17 @@ for (const file of styles) {
         return;
       }
       differences[kind]++;
-      const dem = candidate.layers.some((l: Layer) => l.type === 'hillshade' || l.type === 'color-relief');
-      if (!measure || dem) throw new Error('RGBA mismatch');
       changedPixels += changed;
       worstRgba = Math.max(worstRgba, maxRgba);
       worst = Math.max(worst, maxPremul);
+      if (!allowDiff) {
+        throw new Error(`RGBA mismatch (${changed} px, maxPremul=${maxPremul}, maxRgba=${maxRgba})`);
+      }
+      console.log(`diff ${id} (${name}): ${changed} px, maxPremul=${maxPremul}, maxRgba=${maxRgba}`);
       if (maxPremul > 2) throw new Error(`premultiplied channel difference ${maxPremul}`);
     } catch (e) {
       failures++;
-      console.error(relative(tests, path), name, (e as Error).message);
+      console.error(id, name, (e as Error).message);
     }
   };
   await run('standard', ['original', {}]);
@@ -106,5 +120,5 @@ for (const file of styles) {
   }
 }
 console.log({identical: counts, failures});
-if (measure) console.log({differences, changedPixels, worstPremultiplied: worst, worstRgba});
-if (failures || !counts.standard) process.exitCode = 1;
+if (changedPixels) console.log({differences, changedPixels, worstPremultiplied: worst, worstRgba});
+if (failures || !(counts.standard + differences.standard)) process.exitCode = 1;

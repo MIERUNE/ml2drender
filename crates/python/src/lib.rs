@@ -80,6 +80,11 @@ impl Renderer {
         self.0.set_keep_buckets(keep);
     }
 
+    /// See `ml2drender::Renderer::trim_tiles`.
+    fn trim_tiles(&mut self, keep_parent: bool) {
+        self.0.trim_tiles(keep_parent);
+    }
+
     /// For overlapping renders (see `ml2drender::Renderer::set_ticket`): tiles needed or provided
     /// from now on are kept for render `ticket`.
     fn set_ticket(&mut self, ticket: u64) {

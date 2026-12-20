@@ -330,6 +330,31 @@ fn global_state_eq(a: &expression::GlobalState, b: &expression::GlobalState) -> 
     a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| value_same(v, w)))
 }
 
+fn object_same(a: &expression::Object, b: &expression::Object) -> bool {
+    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| value_same(v, w)))
+}
+
+fn layer_feature_states_eq(
+    a: &HashMap<String, std::sync::Arc<expression::Object>>,
+    b: &HashMap<String, std::sync::Arc<expression::Object>>,
+) -> bool {
+    a.len() == b.len() && a.iter().all(|(id, obj)| b.get(id).is_some_and(|other| object_same(obj, other)))
+}
+
+fn feature_states_eq(a: &render::FeatureStates, b: &render::FeatureStates) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(src, sa)| {
+            b.get(src).is_some_and(|sb| {
+                layer_feature_states_eq(&sa.geojson, &sb.geojson)
+                    && sa.layers.len() == sb.layers.len()
+                    && sa
+                        .layers
+                        .iter()
+                        .all(|(l, ma)| sb.layers.get(l).is_some_and(|mb| layer_feature_states_eq(ma, mb)))
+            })
+        })
+}
+
 fn value_same(a: &expression::Value, b: &expression::Value) -> bool {
     use expression::Value as V;
     match (a, b) {
@@ -818,6 +843,7 @@ impl Renderer {
         if same {
             return;
         }
+        self.invalidate_frame();
         self.global_state = state;
         *self.glyph_plan.get_mut() = None;
         for src in self.sources.values_mut() {
@@ -847,6 +873,9 @@ impl Renderer {
         id: &str,
         state: &expression::Object,
     ) {
+        if state.is_empty() {
+            return;
+        }
         let entry = self
             .feature_states
             .entry(source.to_owned())
@@ -854,10 +883,14 @@ impl Renderer {
             .map_for_mut(source_layer)
             .entry(id.to_owned())
             .or_insert_with(|| std::sync::Arc::new(expression::Object::new()));
+        if !state.iter().any(|(k, v)| !entry.get(k).is_some_and(|prev| value_same(prev, v))) {
+            return;
+        }
         let obj = std::sync::Arc::make_mut(entry);
         for (k, v) in state.iter() {
             obj.insert(k.to_owned(), v.clone());
         }
+        self.invalidate_frame();
     }
 
     /// Remove `feature-state` entries matching `(source, source_layer, id, key)`, mirroring
@@ -872,20 +905,22 @@ impl Renderer {
         let Some(src) = self.feature_states.get_mut(source) else {
             return;
         };
+        let mut removed = false;
         match (source_layer, id, key) {
             (None, None, _) => {
                 self.feature_states.remove(source);
+                self.invalidate_frame();
                 return;
             }
             (Some(layer), None, _) => {
-                src.layers.remove(layer);
+                removed = src.layers.remove(layer).is_some();
             }
             (layer, Some(id), None) => {
                 if let Some(map) = match layer {
                     None => Some(&mut src.geojson),
                     Some(l) => src.layers.get_mut(l),
                 } {
-                    map.remove(id);
+                    removed = map.remove(id).is_some();
                 }
             }
             (layer, Some(id), Some(key)) => {
@@ -893,9 +928,11 @@ impl Renderer {
                     None => Some(&mut src.geojson),
                     Some(l) => src.layers.get_mut(l),
                 } && let Some(obj) = map.get_mut(id)
+                    && obj.contains_key(key)
                 {
                     let o = std::sync::Arc::make_mut(obj);
                     o.remove(key);
+                    removed = true;
                     if o.is_empty() {
                         map.remove(id);
                     }
@@ -906,11 +943,17 @@ impl Renderer {
         if src.is_empty() {
             self.feature_states.remove(source);
         }
+        if removed {
+            self.invalidate_frame();
+        }
     }
 
     /// Clear all `feature-state` overrides.
     pub fn clear_feature_states(&mut self) {
-        self.feature_states.clear();
+        if !self.feature_states.is_empty() {
+            self.feature_states.clear();
+            self.invalidate_frame();
+        }
     }
 
     /// Replace all `feature-state` overrides from a JSON array of
@@ -918,7 +961,7 @@ impl Renderer {
     /// entries. `None` or empty string clears all feature states.
     pub fn set_feature_states_json(&mut self, json: Option<&str>) -> Result<(), Error> {
         let Some(json) = json.filter(|s| !s.is_empty()) else {
-            self.feature_states.clear();
+            self.clear_feature_states();
             return Ok(());
         };
         let parsed: J = serde_json::from_str(json).map_err(|e| Error::Style(format!("feature state: {e}")))?;
@@ -952,7 +995,10 @@ impl Renderer {
                 obj.insert(k.clone(), v.clone());
             }
         }
-        self.feature_states = next;
+        if !feature_states_eq(&self.feature_states, &next) {
+            self.feature_states = next;
+            self.invalidate_frame();
+        }
         Ok(())
     }
 
@@ -1637,9 +1683,10 @@ impl Renderer {
         let empty = mvt::Layer { name: String::new(), extent: 4096, features: vec![] };
         let ResolvedTiles { layers: layers_by_tile, tiles: render_tiles } = resolved;
         let masks = ctx.masks(render_tiles, w, h);
-        // A compact Mercator target still resolves tiles in the source margin.
-        let skip_outside = matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
-            && (inside != [0, 0, w, h] || (self.projected.is_none() && self.view.margin != 0));
+        // A compact target still resolves tiles in the source margin.
+        let has_margin = self.active_warp().map_or(self.view.margin != 0, |w| w.margin != 0);
+        let skip_outside =
+            matches!(layer.layer_type(), LayerType::Fill | LayerType::Line) && (inside != [0, 0, w, h] || has_margin);
         let tiles_inside = skip_outside.then(|| ctx.tiles_inside(render_tiles, w, h, inside));
         let tiles: Vec<render::TileFeatures> = layers_by_tile
             .iter()
@@ -1897,11 +1944,16 @@ impl Renderer {
         // In a projected view the Mercator picture (rasters and DEMs) is warped into `out` before
         // each layer drawn directly (and at the end); those layers are drawn with `out_ctx`.
         let warp = self.active_warp().cloned();
+        let has_heatmap =
+            self.style.layers.iter().zip(&visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap);
         // Resolve sources and place labels on the padded view. Only the drawing
         // camera loses the margin. Heatmaps still need their surrounding samples.
-        let compact = warp.is_none()
-            && self.view.margin != 0
-            && !self.style.layers.iter().zip(&visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap);
+        let compact = warp.is_none() && self.view.margin != 0 && !has_heatmap;
+        let compact_projected = warp.as_ref().is_some_and(|w| w.margin != 0) && !has_heatmap;
+        let draw_warp = match &warp {
+            Some(w) if compact_projected => Some(Rc::new(w.without_margin())),
+            other => other.clone(),
+        };
         let inner_view = compact.then(|| {
             let mut view = t.clone();
             view.set_margin(0);
@@ -1925,18 +1977,22 @@ impl Renderer {
         // The Mercator picture, unless a projected view has no layer drawn in it.
         let mercator_drawn = warp.is_none() || self.style.layers.iter().zip(&visible).any(|(l, v)| *v && !direct(l));
         let ctx = self.ctx_for(t);
-        let clear = self
-            .style
-            .layers
-            .first()
-            .filter(|l| warp.is_none() && visible[0] && l.layer_type() == &LayerType::Background)
-            .and_then(|l| render::background_clear(l, &ctx, w, h));
+        let out_transform = draw_warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
+        let out_ctx = out_transform.as_ref().map(|ot| self.ctx_for(ot));
+        let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
+        let clear =
+            self.style.layers.first().filter(|l| visible[0] && l.layer_type() == &LayerType::Background).and_then(
+                |l| match &draw_warp {
+                    None => render::background_clear(l, &ctx, w, h),
+                    Some(dw) => render::background_clear(l, out_ctx, dw.size[0], dw.size[1]),
+                },
+            );
         let background = animation.as_ref().and_then(|(f, _)| f.background.as_ref());
         let start = background.map_or(0, |(i, _)| *i);
         let mut target = if let Some((_, pixels)) = background {
             render::raster::Target::from_pixels(w, h, pixels.clone())
         } else if mercator_drawn {
-            render::raster::Target::cleared(w, h, clear.unwrap_or_default())
+            render::raster::Target::cleared(w, h, if warp.is_none() { clear.unwrap_or_default() } else { [0; 4] })
         } else {
             render::raster::Target::new(0, 0)
         };
@@ -1947,17 +2003,24 @@ impl Renderer {
         if warp.is_none() {
             inner(&mut target, margin);
         }
-        let mut out = warp.as_ref().map(|w| {
-            let mut o = render::raster::Target::new(w.size[0], w.size[1]);
-            inner(&mut o, w.margin);
+        let mut out = draw_warp.as_ref().map(|dw| {
+            let mut o = render::raster::Target::cleared(dw.size[0], dw.size[1], clear.unwrap_or_default());
+            inner(&mut o, dw.margin);
             o
         });
-        let out_transform = warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
-        let out_ctx = out_transform.as_ref().map(|ot| self.ctx_for(ot));
-        let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
         let mut frame = FrameTiles::default();
-        let placement_ctx = compact.then(|| self.ctx());
-        let placement_margin = if compact { self.transform.margin() } else { 0.0 };
+        let placement_transform =
+            compact_projected.then(|| self.transform.reprojected(Rc::clone(warp.as_ref().unwrap())));
+        let placement_ctx =
+            if compact { Some(self.ctx()) } else { placement_transform.as_ref().map(|pt| self.ctx_for(pt)) };
+        let placement_margin = if compact {
+            self.transform.margin()
+        } else if compact_projected {
+            let pw = warp.as_ref().unwrap();
+            pw.margin as f64 / pw.pixel_ratio
+        } else {
+            0.0
+        };
         let mut placed = animation
             .as_ref()
             .and_then(|(f, _)| f.placed.clone())
@@ -1987,10 +2050,17 @@ impl Renderer {
         // the opaque-pass pixels (opaque backgrounds and fill interiors) of layers above them.
         let mut heatmaps: Vec<Vec<render::raster::Rgba>> = Vec::new();
         // Opaque pass, top-down (see `render::Pass`). Not for a projected view: the warp blends
-        // neighboring pixels, so occluded ones must still be drawn.
-        let opaque_drawn = match warp {
-            None if start == 0 => self.opaque_pass(&mut target, &ctx, &visible, &mut frame, clear.is_some()),
-            _ => vec![false; self.style.layers.len()],
+        // neighboring pixels, and splitting fills into two passes would project outline rings twice.
+        let opaque_drawn = match &draw_warp {
+            None if start != 0 => vec![false; self.style.layers.len()],
+            None => self.opaque_pass(&mut target, &ctx, &visible, &mut frame, clear.is_some()),
+            Some(_) => {
+                let mut drawn = vec![false; self.style.layers.len()];
+                if clear.is_some() {
+                    drawn[0] = true;
+                }
+                drawn
+            }
         };
         // Only layers strictly below the highest occluder can be hidden.
         let top_opaque = opaque_drawn.iter().rposition(|&drawn| drawn).unwrap_or(0);
@@ -2037,11 +2107,11 @@ impl Renderer {
             };
             let blended_raster = warp.is_some()
                 && raster.as_ref().is_some_and(|(_, _, blend)| *blend != render::raster::LayerBlend::Normal);
-            if let (Some(wp), Some(o), true) = (&warp, &mut out, (direct || blended_raster) && warped_pending) {
+            if let (Some(wp), Some(o), true) = (&draw_warp, &mut out, (direct || blended_raster) && warped_pending) {
                 wp.composite(&mut target, t, o);
                 warped_pending = false;
             }
-            if let (Some(wp), Some(o), Some((src, params, blend))) = (&warp, &mut out, &raster)
+            if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster)
                 && blended_raster
             {
                 // Draw alone into the Mercator picture, warp, then blend into the map.
@@ -2171,7 +2241,7 @@ impl Renderer {
                 main.composite(off, layer_opacity as f32, blend);
             }
         }
-        match (&warp, &mut out) {
+        match (&draw_warp, &mut out) {
             (Some(wp), Some(o)) => {
                 if warped_pending {
                     wp.composite(&mut target, t, o);
@@ -2180,7 +2250,11 @@ impl Renderer {
             }
             _ => render::heatmap::reapply(&mut target, &heatmaps),
         }
-        let (rgba, w, margin) = match (warp, out) {
+        let (rgba, w, margin) = match (draw_warp, out) {
+            (Some(warp), Some(out)) if clear.is_some() => {
+                debug_assert!(out.px.iter().all(|p| p[3] == 255));
+                (out.px.into_flattened(), warp.size[0], warp.margin)
+            }
             (Some(warp), Some(out)) => (out.into_unpremultiplied(), warp.size[0], warp.margin),
             // Source-over and the supported layer blends preserve an opaque
             // backdrop. Straight and premultiplied RGBA are then identical.
@@ -3437,6 +3511,70 @@ mod tests {
     }
 
     #[test]
+    fn projected_compact_margin_matches_zero_margin_with_bearing_and_data_driven_paint() {
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {
+                "g": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "type": "Feature",
+                                "properties": {"c": "#cc4422", "o": 0.75},
+                                "geometry": {"type": "Polygon", "coordinates": [[[8.0, 48.0], [16.0, 48.0], [16.0, 54.0], [8.0, 54.0], [8.0, 48.0]]]}
+                            },
+                            {
+                                "type": "Feature",
+                                "properties": {"c": "#2266cc", "r": 6.0},
+                                "geometry": {"type": "Point", "coordinates": [12.0, 51.0]}
+                            }
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#eef4f8"}},
+                {"id": "poly", "type": "fill", "source": "g", "filter": ["==", ["geometry-type"], "Polygon"],
+                    "paint": {"fill-color": ["get", "c"], "fill-opacity": ["get", "o"], "fill-outline-color": "#112233"}},
+                {"id": "pt", "type": "circle", "source": "g", "filter": ["==", ["geometry-type"], "Point"],
+                    "paint": {"circle-color": ["get", "c"], "circle-radius": ["get", "r"], "circle-stroke-width": 1.5}}
+            ]
+        })
+        .to_string();
+        let crs = test_crs::projected(
+            "Lambert Azimuthal Equal Area",
+            test_crs::WGS84,
+            &[
+                ("Latitude of natural origin", 52.0),
+                ("Longitude of natural origin", 10.0),
+                ("False easting", 4321000.0),
+                ("False northing", 3210000.0),
+            ],
+        );
+        let render = |margin| {
+            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 64)).unwrap();
+            r.set_projected_view(&reproject::ProjectedView {
+                projjson: crs.clone(),
+                bbox: [4_100_000.0, 2_800_000.0, 4_800_000.0, 3_500_000.0],
+                bearing: 17.0,
+                width: 63,
+                height: 63,
+                pixel_ratio: 1.5,
+                margin,
+                tiled: false,
+            })
+            .unwrap();
+            r.render().unwrap()
+        };
+        let zero = render(0);
+        let padded = render(13);
+        assert!(zero.iter().any(|&b| b != 0));
+        assert!(zero == padded);
+    }
+
+    #[test]
     fn tile_view_line_center_labels_may_cross_the_border() {
         // An icon at the center of a line across the border of the z2 tiles 1/1 and 2/1 (0°).
         // Native keeps `line` labels inside the tile, not `line-center` ones: the icon is drawn,
@@ -3738,6 +3876,100 @@ mod tests {
         assert!(expected != render(json!("viewport")));
         // Only a fractional camera zoom can select the map-aligned interval.
         assert!(expected == render(json!(["step", ["zoom"], "viewport", 0.5, "map", 1, "viewport"])));
+    }
+
+    #[test]
+    fn stationary_fades_track_state_changes() {
+        let style = r#"{"version":8,"state":{"bg":{"default":"red"}},"sprite":"/sheet",
+            "sources":{"s":{"type":"geojson","data":{"type":"Feature","id":1,"properties":{},"geometry":{"type":"Point","coordinates":[0,0]}}}},
+            "layers":[
+                {"id":"bg","type":"background","paint":{"background-color":["global-state","bg"]}},
+                {"id":"dot","type":"circle","source":"s","paint":{"circle-radius":24,"circle-color":["coalesce",["feature-state","color"],"red"]}},
+                {"id":"i","type":"symbol","source":"s","minzoom":4,"layout":{"icon-image":"dot"}},
+                {"id":"overlay","type":"circle","source":"s","paint":{"circle-color":"green","circle-opacity":0.3}}
+            ]}"#;
+        let view = View { width: 128, height: 128, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let make = || {
+            let mut r = Renderer::new(style, view).unwrap();
+            r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+            r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+            r
+        };
+        let prime_fade = |r: &mut Renderer| {
+            for (step, zoom) in [3., 4., 4.].into_iter().enumerate() {
+                r.set_view(View { zoom, ..view });
+                r.render_frame(0, Some(step as f64 / 5.)).unwrap();
+            }
+            assert!(r.fades.as_ref().unwrap().background.is_some());
+            assert!(r.fades.as_ref().unwrap().placed.is_some());
+        };
+        // Updating global-state or feature-state during a stationary fade redraws immediately while
+        // preserving fade animation history.
+        for global in [false, true] {
+            let mut r = make();
+            prime_fade(&mut r);
+            // Repeating empty state setters (as JS/WASM/Node/Python wrappers do on every draw)
+            // must not drop the cached background or placements.
+            r.set_global_state_json(None).unwrap();
+            r.set_feature_states_json(None).unwrap();
+            r.remove_feature_state("s", None, Some("1"), Some("color"));
+            assert!(r.fades.as_ref().unwrap().background.is_some());
+            assert!(r.fades.as_ref().unwrap().placed.is_some());
+
+            let x = if global {
+                r.set_global_state_json(Some(r#"{"bg":"blue"}"#)).unwrap();
+                10
+            } else {
+                r.set_feature_states_json(Some(r#"[{"source":"s","id":"1","state":{"color":"blue"}}]"#)).unwrap();
+                80
+            };
+            let (pixels, pending) = r.render_frame(0, Some(0.6)).unwrap();
+            assert!(pending);
+            let offset = (64 * 128 + x) * 4;
+            assert_eq!(&pixels[offset..offset + 4], &[0, 0, 255, 255], "global={global}");
+
+            // A subsequent stationary frame repopulates the snapshot, and repeating the same
+            // non-empty state keeps the refreshed stationary fade cache intact.
+            let (pixels, pending) = r.render_frame(0, Some(0.65)).unwrap();
+            assert!(pending);
+            assert_eq!(&pixels[offset..offset + 4], &[0, 0, 255, 255], "global={global}");
+            assert!(r.fades.as_ref().unwrap().background.is_some(), "global={global}");
+            assert!(r.fades.as_ref().unwrap().placed.is_some(), "global={global}");
+            if global {
+                r.set_global_state_json(Some(r#"{"bg":"blue"}"#)).unwrap();
+            } else {
+                r.set_feature_states_json(Some(r#"[{"source":"s","id":"1","state":{"color":"blue"}}]"#)).unwrap();
+            }
+            assert!(r.fades.as_ref().unwrap().background.is_some(), "global={global}");
+            assert!(r.fades.as_ref().unwrap().placed.is_some(), "global={global}");
+        }
+
+        // Direct set/remove/clear feature-state APIs also invalidate on real changes and stay warm on no-ops.
+        let mut r = make();
+        prime_fade(&mut r);
+        let mut obj = expression::Object::new();
+        obj.insert("color".into(), expression::Value::String("blue".into()));
+        r.set_feature_state("s", None, "1", &obj);
+        let (pixels, pending) = r.render_frame(0, Some(0.6)).unwrap();
+        assert!(pending);
+        let offset = (64 * 128 + 80) * 4;
+        assert_eq!(&pixels[offset..offset + 4], &[0, 0, 255, 255]);
+        let (_, pending) = r.render_frame(0, Some(0.65)).unwrap();
+        assert!(pending);
+        assert!(r.fades.as_ref().unwrap().background.is_some());
+        r.set_feature_state("s", None, "1", &obj);
+        assert!(r.fades.as_ref().unwrap().background.is_some());
+
+        r.remove_feature_state("s", None, Some("1"), Some("color"));
+        let (pixels, pending) = r.render_frame(0, Some(0.8)).unwrap();
+        assert!(pending);
+        assert_eq!(&pixels[offset..offset + 4], &[255, 0, 0, 255]);
+
+        r.set_feature_state("s", None, "1", &obj);
+        r.render_frame(0, Some(0.9)).unwrap();
+        r.clear_feature_states();
+        let (pixels, _) = r.render_frame(0, Some(1.0)).unwrap();
+        assert_eq!(&pixels[offset..offset + 4], &[255, 0, 0, 255]);
     }
 
     #[test]
