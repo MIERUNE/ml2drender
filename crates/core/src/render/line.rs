@@ -987,7 +987,10 @@ fn draw_feature(
     let dash = dash.filter(|d| !d.is_solid(sdfgamma, floorwidth_f));
     // Thin Mercator lines: shade each segment from the distance to its centre line instead of
     // rasterizing the extruded strip triangle by triangle.
-    if rotations.is_none()
+    let radius = outset * ctx.transform.pixel_ratio;
+    if radius > 0.0
+        && radius <= THIN_MAX_PX
+        && rotations.is_none()
         && globe_warp.is_none()
         && ctx.transform.warp().is_none()
         && pattern.is_none()
@@ -1007,6 +1010,7 @@ fn draw_feature(
             blur2,
             c,
             cap_round,
+            polygon: f.ty == GeomType::Polygon,
             join: match l("line-join").as_str() {
                 Some("round") => Join::Round(num(&l("line-round-limit"))),
                 Some("bevel") => Join::Miter(1.05),
@@ -1258,6 +1262,8 @@ struct ThinLine<'a> {
     blur2: f32,
     c: Rgba,
     cap_round: bool,
+    /// Polygon outlines wrap around with a join; line strings keep both caps even when closed.
+    polygon: bool,
     join: Join,
     dash: Option<(&'a Dash, f32, f32, f64)>,
 }
@@ -1274,10 +1280,12 @@ enum Join {
 enum End {
     /// Butt cap: cut at the end point.
     Butt,
-    /// Round cap or join: distance to the end point.
-    Round,
-    /// Join owned up to the bisector `m`, extended as a miter.
-    Miter(P),
+    RoundCap,
+    /// Split the disc at the bisector so translucent joins blend only once.
+    RoundJoin(P),
+    /// Join owned up to the bisector `m`, extended as a miter whose tip lies `r * tan(half angle)`
+    /// (the second field) beyond the join along either segment.
+    Miter(P, f64),
     /// Miter cut where the distance from the join along `outer` exceeds `limit`.
     Bevel(P, P, f64),
 }
@@ -1294,11 +1302,8 @@ impl ThinLine<'_> {
     ) -> bool {
         let k = ctx.transform.pixel_ratio;
         let r = self.outset * k;
-        if !(r > 0.0 && r <= thin_max()) {
-            return false;
-        }
         let mut paths: Vec<(usize, usize)> = Vec::new();
-        let mut pts: Vec<(P, f64)> = Vec::new();
+        let mut pts = Vec::with_capacity(b.vertices.len() / 2);
         for (pi, &start) in b.line_starts.iter().enumerate() {
             let end = b.line_starts.get(pi + 1).map_or(b.vertices.len(), |&s| s as usize);
             let first = pts.len();
@@ -1321,41 +1326,44 @@ impl ThinLine<'_> {
             }
             paths.push((first, pts.len()));
         }
-        let mut ends: Vec<[End; 2]> = Vec::new();
+        let mut ends = Vec::with_capacity(pts.len());
         for &(s, e) in &paths {
             let first = ends.len();
             if !self.ends(&pts[s..e], r, &mut ends) {
                 return false;
             }
-            debug_assert_eq!(ends.len() - first, e - s - 1);
+            debug_assert_eq!(ends.len() - first, e - s);
         }
-        let mut j = 0;
         for &(s, e) in &paths {
             for i in s..e - 1 {
                 let (a, la) = pts[i];
                 let (bp, lb) = pts[i + 1];
-                self.segment(target, mask, a, bp, la, lb, ends[j], k, r);
-                j += 1;
+                self.segment(target, mask, a, bp, la, lb, [ends[i], ends[i + 1]], k, r);
             }
         }
         true
     }
 
-    /// The two ends of each segment of a path, or false if a join folds back (flip bevel).
-    fn ends(&self, pts: &[(P, f64)], r: f64, out: &mut Vec<[End; 2]>) -> bool {
+    /// One join per vertex shared by adjacent segments, or false if a join folds back (flip bevel).
+    fn ends(&self, pts: &[(P, f64)], r: f64, out: &mut Vec<End>) -> bool {
         let n = pts.len();
-        let closed = n > 2 && pts[0].0 == pts[n - 1].0;
+        let closed = self.polygon && n > 2 && pts[0].0 == pts[n - 1].0;
+        if self.polygon && !closed {
+            return false;
+        }
         let dir = |i: usize| {
             let d = sub(pts[i + 1].0, pts[i].0);
             let l = mag(d);
             if l > 0.0 { [d[0] / l, d[1] / l] } else { [0.0, 0.0] }
         };
-        let cap = if self.cap_round { End::Round } else { End::Butt };
+        let cap = if self.cap_round { End::RoundCap } else { End::Butt };
         // The join at point `i`, between directions `u0` and `u1`.
         let join = |u0: P, u1: P| -> Option<End> {
             let m = add(u0, u1);
             let cos_half = ((1.0 + u0[0] * u1[0] + u0[1] * u1[1]) / 2.0).max(0.0).sqrt();
             let miter_length = if cos_half > 0.0 { 1.0 / cos_half } else { f64::INFINITY };
+            // `tan(half angle)`: how far the miter tip lies beyond the join along either segment.
+            let tan_half = (miter_length * miter_length - 1.0).max(0.0).sqrt();
             let turn = sub(u1, u0);
             let tl = mag(turn);
             let outer = if tl > 0.0 { [-turn[0] / tl, -turn[1] / tl] } else { [0.0, 0.0] };
@@ -1363,31 +1371,34 @@ impl ThinLine<'_> {
                 return None;
             }
             Some(match self.join {
-                Join::Round(limit) if miter_length >= limit => End::Round,
-                Join::Round(_) => End::Miter(m),
-                Join::Miter(limit) if miter_length <= limit => End::Miter(m),
+                Join::Round(limit) if miter_length >= limit => End::RoundJoin(m),
+                Join::Round(_) => End::Miter(m, tan_half),
+                Join::Miter(limit) if miter_length <= limit => End::Miter(m, tan_half),
                 Join::Miter(_) if miter_length <= 2.0 => End::Bevel(m, outer, r * cos_half),
                 Join::Miter(_) => return None,
             })
         };
-        for i in 0..n - 1 {
-            let u = dir(i);
-            if u == [0.0, 0.0] {
+        let mut prev = dir(0);
+        if prev == [0.0, 0.0] {
+            return false;
+        }
+        let edge = if closed {
+            let Some(end) = join(dir(n - 2), prev) else { return false };
+            end
+        } else {
+            cap
+        };
+        out.push(edge);
+        for i in 1..n - 1 {
+            let next = dir(i);
+            if next == [0.0, 0.0] {
                 return false;
             }
-            let start = match (i > 0, closed) {
-                (true, _) => join(dir(i - 1), u),
-                (false, true) => join(dir(n - 2), u),
-                (false, false) => Some(cap),
-            };
-            let finish = match (i + 2 < n, closed) {
-                (true, _) => join(u, dir(i + 1)),
-                (false, true) => join(u, dir(0)),
-                (false, false) => Some(cap),
-            };
-            let (Some(start), Some(finish)) = (start, finish) else { return false };
-            out.push([start, finish]);
+            let Some(end) = join(prev, next) else { return false };
+            out.push(end);
+            prev = next;
         }
+        out.push(edge);
         true
     }
 
@@ -1409,11 +1420,13 @@ impl ThinLine<'_> {
         let u = [d[0] / len, d[1] / len];
         let n = [-u[1], u[0]];
         // How far each end reaches beyond its point along the line: a miter reaches
-        // `r * tan(half angle)`, at most `r * sqrt(3)` before it becomes a bevel.
+        // `r * tan(half angle)` (unbounded for a large `line-miter-limit`); a bevel stays within
+        // `r` because its cut passes through the two strip corners.
         let reach = |e: End| match e {
             End::Butt => 0.0,
-            End::Round => r,
-            End::Miter(_) | End::Bevel(..) => 1.75 * r,
+            End::RoundJoin(_) | End::RoundCap => r,
+            End::Miter(_, tan_half) => r * tan_half,
+            End::Bevel(..) => r,
         };
         let (e0, e1) = (reach(start), reach(finish));
         let corners = [
@@ -1448,8 +1461,8 @@ impl ThinLine<'_> {
         let neg = |m: P| [-m[0], -m[1]];
         match start {
             End::Butt => plane(a, u, 0.0),
-            End::Round => {}
-            End::Miter(m) => plane(a, m, 0.0),
+            End::RoundCap => {}
+            End::RoundJoin(m) | End::Miter(m, _) => plane(a, m, 0.0),
             End::Bevel(m, outer, limit) => {
                 plane(a, m, 0.0);
                 plane(a, neg(outer), -limit);
@@ -1457,15 +1470,16 @@ impl ThinLine<'_> {
         }
         match finish {
             End::Butt => plane(b, neg(u), 0.0),
-            End::Round => {}
-            End::Miter(m) => plane(b, neg(m), 0.0),
+            End::RoundCap => {}
+            End::RoundJoin(m) | End::Miter(m, _) => plane(b, neg(m), 0.0),
             End::Bevel(m, outer, limit) => {
                 plane(b, neg(m), 0.0);
                 plane(b, neg(outer), -limit);
             }
         }
         let planes = &planes[..np];
-        let (round0, round1) = (matches!(start, End::Round), matches!(finish, End::Round));
+        let (round0, round1) =
+            (matches!(start, End::RoundJoin(_) | End::RoundCap), matches!(finish, End::RoundJoin(_) | End::RoundCap));
         let dash = self.dash.map(|(dash, sdfgamma, floorwidth, scale_x)| {
             let (lo, hi) = (0.5 - sdfgamma / floorwidth, 0.5 + sdfgamma / floorwidth);
             (dash, lo, hi, scale_x, (lb - la) / len, dash.n as f32)
@@ -1488,11 +1502,11 @@ impl ThinLine<'_> {
                     lo = lo.max(-base / m[0]);
                 } else if m[0] < 0.0 {
                     hi = hi.min(-base / m[0]);
-                } else if base < 0.0 {
+                } else if base < 0.0 || (base == 0.0 && m[1] < 0.0) {
                     hi = lo;
                 }
             }
-            if !(lo < hi) {
+            if lo >= hi {
                 continue;
             }
             let x0 = ((lo - 0.5).ceil().max(cx0 as f64)) as i64;
@@ -1544,10 +1558,6 @@ impl ThinLine<'_> {
             }
         }
     }
-}
-
-fn thin_max() -> f64 {
-    option_env!("ML2D_THIN_MAX").and_then(|v| v.parse().ok()).unwrap_or(THIN_MAX_PX)
 }
 
 /// `addOffsetDistances`: per vertex, how much longer the `line-offset` line is than the line up to
@@ -1636,6 +1646,83 @@ fn edge_anchored(points: &[(P, P, f64)], starts: &[usize], k: f64) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translucent_thin_round_joins_cover_the_corner_once() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+
+        for points in [json!([[-6, 0], [0, 0], [0, 6]]), json!([[0, 6], [0, 0], [-6, 0]])] {
+            let style = json!({"version":8,
+                "sources":{"s":{"type":"geojson","data":{"type":"Feature","properties":{},
+                    "geometry":{"type":"LineString","coordinates":points}}}},
+                "layers":[{"id":"line","type":"line","source":"s",
+                    "paint":{"line-width":2,"line-opacity":0.5,"line-color":"#ff0000"},
+                    "layout":{"line-join":"round","line-cap":"butt"}}]});
+            let view = View { center: [0., 0.], zoom: 3., tiled: false, ..View::tile(0, 0, 0, 128) };
+            let mut renderer = Renderer::new(&style.to_string(), view).unwrap();
+            let pixels = renderer.render().unwrap();
+            assert_eq!(pixels[(63 * 128 + 63) * 4 + 3], 128);
+            assert!(pixels.as_chunks::<4>().0.iter().all(|p| p[3] <= 128));
+        }
+    }
+
+    /// Alpha channel of a 128 px view around the origin with one thin line layer.
+    fn thin_line_alpha(geometry: serde_json::Value, layout: serde_json::Value) -> Vec<u8> {
+        use crate::{Renderer, View};
+        let style = serde_json::json!({"version":8,
+            "sources":{"s":{"type":"geojson","data":{"type":"Feature","properties":{},"geometry":geometry}}},
+            "layers":[{"id":"line","type":"line","source":"s",
+                "paint":{"line-width":2,"line-color":"#ff0000"},"layout":layout}]});
+        let view = View { center: [0., 0.], zoom: 3., tiled: false, ..View::tile(0, 0, 0, 128) };
+        let mut renderer = Renderer::new(&style.to_string(), view).unwrap();
+        renderer.render().unwrap().as_chunks::<4>().0.iter().map(|p| p[3]).collect()
+    }
+
+    #[test]
+    fn thin_miter_tips_reach_past_a_large_miter_limit() {
+        use serde_json::json;
+        // A hairpin opening to the left: its miter tip points right along y = 64, about ten
+        // half widths past the join at (64, 64).
+        let geometry = json!({"type":"LineString","coordinates":[[-20, 2], [0, 0], [-20, -2]]});
+        let a = thin_line_alpha(geometry, json!({"line-join":"miter","line-miter-limit":20}));
+        let reach = (64..128).take_while(|&x| a[63 * 128 + x] > 0 || a[64 * 128 + x] > 0).count();
+        assert!(reach >= 8, "miter tip covers only {reach} px");
+    }
+
+    #[test]
+    fn thin_closed_line_strings_keep_their_caps() {
+        use serde_json::json;
+        let ring = [[-3, -3], [3, -3], [3, 3], [-3, 3], [-3, -3]];
+        let alpha = |ty: &str| {
+            let coordinates = if ty == "Polygon" { json!([ring]) } else { json!(ring) };
+            thin_line_alpha(
+                json!({"type":ty,"coordinates":coordinates}),
+                json!({"line-join":"miter","line-cap":"butt"}),
+            )
+        };
+        // The outer corner pixels at the start and end point, just outside the bottom-left vertex.
+        let corner = |a: &[u8]| {
+            let col = (0..128).find(|&x| a[64 * 128 + x] > 0).unwrap();
+            let row = (0..128).rev().find(|&y| a[y * 128 + 64] > 0).unwrap();
+            [(row, col), (row + 1, col), (row, col.saturating_sub(1))]
+                .iter()
+                .map(|&(y, x)| a[y * 128 + x])
+                .max()
+                .unwrap()
+        };
+        let line = alpha("LineString");
+        let polygon = alpha("Polygon");
+        // A line string ends in two butt caps that leave the outer corner open, like the strip;
+        // a polygon outline joins its last segment to its first.
+        let top_right = |a: &[u8]| {
+            let col = (0..128).rev().find(|&x| a[64 * 128 + x] > 0).unwrap();
+            let row = (0..128).find(|&y| a[y * 128 + 64] > 0).unwrap();
+            a[row * 128 + col]
+        };
+        assert!(top_right(&line) > 0 && top_right(&polygon) > 0);
+        assert!(corner(&polygon) > corner(&line), "{} vs {}", corner(&polygon), corner(&line));
+    }
 
     #[test]
     fn degenerate_paths_do_not_poison_line_distances() {
