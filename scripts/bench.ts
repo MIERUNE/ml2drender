@@ -22,7 +22,7 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSyn
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {change, legend, median, pairedChanges, workload} from './bench-report.ts';
+import {change, legend, median, memoryChange, memoryRegressed, needsRetry, pairedChanges, workload} from './bench-report.ts';
 import {rgbaDiff} from './rgba-diff.ts';
 
 const root = resolve(import.meta.dirname, '..');
@@ -56,7 +56,10 @@ if (pixels && !(paired && tileCount)) throw new Error('--pixels requires --paire
 const warmups = tileCount ? 0 : 2;
 const samples = Number(option('samples', tileCount ? '3' : '15'));
 if (!Number.isSafeInteger(samples) || samples <= 0) throw new Error('--samples must be a positive integer');
+const retrySamples = Number(option('retry-samples', paired && !tileCount ? String(samples) : '0'));
+if (!Number.isSafeInteger(retrySamples) || retrySamples < 0) throw new Error('--retry-samples must be a nonnegative integer');
 const threshold = Number(option('threshold', '0.1'));
+const memoryThreshold = Number(option('memory-threshold', '0.1'));
 const pngDir = option('png', '');
 const omt = option('omt', '');
 const tokyoMvt = option('tokyo-mvt', '');
@@ -67,7 +70,7 @@ const variants = args.map((arg) => {
   const ts = existsSync(join(dir, 'packages/ml2drender/src/core/renderer.ts'));
   return {name, dir: resolve(dir), wasm: ts ? undefined : resolve(wasm ?? join(dir, 'target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm'))};
 });
-if (variants.length < 2) throw new Error('usage: node scripts/bench.ts base=<checkout>[:<wasm>] head=<checkout>[:<wasm>] [--samples N] [--tiles N] [--threshold R] [--png dir] [--filter regex] [--paired] [--pixels] [--thread-cpu] [--zero-ttl] [--omt dir | --tokyo-mvt file]');
+if (variants.length < 2) throw new Error('usage: node scripts/bench.ts base=<checkout>[:<wasm>] head=<checkout>[:<wasm>] [--samples N] [--retry-samples N] [--tiles N] [--threshold R] [--memory-threshold R] [--png dir] [--filter regex] [--paired] [--pixels] [--thread-cpu] [--zero-ttl] [--omt dir | --tokyo-mvt file]');
 
 interface View {center: [number, number]; zoom: number; bearing?: number; width: number; height: number; pixelRatio?: number; margin?: number}
 interface Tile {z: number; x: number; y: number; tileSize: number}
@@ -171,6 +174,30 @@ const styles: Record<string, object> = {
   },
   icons: {version: 8, sprite: 'local://sprites/bright-v9', sources: {data: geojson(Array.from({length: 1024}, (_, i) => ({type: 'Feature', properties: {}, geometry: {type: 'Point', coordinates: point(i, 32, 0.0012)}})))},
     layers: [{id: 'icons', type: 'symbol', source: 'data', layout: {'icon-image': 'cafe-15', 'icon-allow-overlap': true, 'icon-ignore-placement': true}}]},
+  globe: {
+    version: 8,
+    projection: {type: 'globe'},
+    sources: {world: {type: 'vector', tiles: ['local://tiles/{z}-{x}-{y}.mvt'], maxzoom: 0}},
+    layers: [
+      {id: 'background', type: 'background', paint: {'background-color': '#ffffff'}},
+      {id: 'water', type: 'fill', source: 'world', 'source-layer': 'water', paint: {'fill-color': '#2266cc'}},
+      {id: 'admin', type: 'line', source: 'world', 'source-layer': 'admin', paint: {'line-color': '#cc2222', 'line-width': 2, 'line-dasharray': [2, 2]}},
+    ],
+  },
+  'globe-fill': {
+    version: 8,
+    projection: {type: 'globe'},
+    sources: {
+      data: geojson([
+        {type: 'Feature', properties: {}, geometry: {type: 'Polygon', coordinates: [[[-40, -30], [20, -30], [20, 30], [-40, 30], [-40, -30]]]}},
+        {type: 'Feature', properties: {}, geometry: {type: 'Polygon', coordinates: [[[-20, -10], [40, -10], [40, 50], [-20, 50], [-20, -10]]]}},
+      ]),
+    },
+    layers: [
+      {id: 'background', type: 'background', paint: {'background-color': '#ffffff'}},
+      {id: 'fill', type: 'fill', source: 'data', paint: {'fill-color': '#0000ff', 'fill-layer-opacity': 0.5}},
+    ],
+  },
 };
 const terrain = tile(12, 759, 1609);
 // Preset CRSs on a GL JS grid whose zoom has Web Mercator's scale at the equator (so the style's zoom is the same).
@@ -210,6 +237,8 @@ type Case = {name: string; style: string; crs?: object} & (
 );
 const countOf = (c: Case) => tileCount || c.tiles || 0;
 const iconView: View = {center: berlin, zoom: 14, width: 1024, height: 1024};
+const globePoleView: View = {center: [0, 90], zoom: -0.5, width: 512, height: 512};
+const globeFillView: View = {center: [0, 0], zoom: 1, width: 256, height: 256};
 const cases: Case[] = tileCount ? [
   {name: 'bright z18, 32×32 XYZ', style: 'bright', series: grid(18)},
   {name: 'GeoJSON lines, 8 layers, 2×2 XYZ (reuse)', style: 'lines', series: grid(14)},
@@ -239,6 +268,11 @@ const cases: Case[] = tileCount ? [
   {name: 'bright LAEA Europe z15', style: 'bright', crs: laea, view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
   // Inside the middle tile (611 m of its 745 m) and reaching its neighbors with the margin.
   {name: 'bright LAEA Europe z15, margin 64', style: 'bright', crs: laea, view: {center: middle, zoom: 15, width: 256, height: 256, pixelRatio: 2, margin: 64}},
+  // Globe projection: separate first render from same-view redraws.
+  {name: 'globe world pole z-0.5', style: 'globe', view: globePoleView},
+  {name: 'globe world pole z-0.5 (reuse)', style: 'globe', view: globePoleView, then: Array<View>(4).fill(globePoleView)},
+  {name: 'globe translucent fills z1', style: 'globe-fill', view: globeFillView},
+  {name: 'globe translucent fills z1 (reuse)', style: 'globe-fill', view: globeFillView, then: Array<View>(4).fill(globeFillView)},
   // One raster tile; its margin reaches the other three.
   {name: 'raster tile 12/758/1608, margin 64', style: 'satellite', view: {center: tile(12, 758.5, 1608.5), zoom: 11, width: 256, height: 256, pixelRatio: 2, margin: 64}},
   // The same in NAD83 Conus Albers: 128 px (3.7 km) inside the tile (7.9 km), and 3.7 km more each side.
@@ -373,8 +407,16 @@ const head = `| Case | ${loaded.map((v) => `${v.name} (ms)`).join(' | ')} | ${ag
 const separator = `|---|${loaded.map(() => '---:|').join('')}${against.map(() => '---:|').join('')}---:|---|`;
 // Empty cells after the per-variant columns.
 const tail = ' |'.repeat(against.length + 3);
-const tables = {realistic: [head, separator], micro: [head, separator], overall: [`| | ${loaded.map((v) => v.name).join(' | ')} |`, `|---|${loaded.map(() => '---:|').join('')}`]};
+const tables = {
+  realistic: [head, separator],
+  micro: [head, separator],
+  overall: [
+    `| | ${loaded.map((v) => v.name).join(' | ')} | ${against.map((i) => `vs ${loaded[i].name}`).join(' | ')} |`,
+    `|---|${loaded.map(() => '---:|').join('')}${against.map(() => '---:|').join('')}`,
+  ],
+};
 const memory = loaded.map(() => 0);
+const caseMemoryRegressions: string[] = [];
 let regressions = 0;
 for (const c of selected) {
   const rows = tables[workload(c.style)];
@@ -387,8 +429,9 @@ for (const c of selected) {
   // Series in the default run take longer per sample: fewer samples and one warmup.
   const caseSamples = c.series && !tileCount ? Math.min(samples, 9) : samples;
   const caseWarmups = c.series ? (tileCount ? 0 : 1) : warmups;
+  const caseRetry = c.series ? Math.min(retrySamples, 6) : retrySamples;
   const tiles = countOf(c);
-  for (let i = 0; i < caseSamples + caseWarmups; i++) {
+  const runRound = async (i: number) => {
     // Alternate the order to spread warm-up, JIT and thermal effects.
     const order = i % 2 ? [...runs].reverse() : runs;
     // In a paired series, visit each XYZ in all variants before moving to the next tile.
@@ -446,7 +489,7 @@ for (const c of selected) {
           }
           hash?.update(image.data);
         }
-        if (i >= warmups) run.times.push((now() - start) / views.length);
+        if (i >= caseWarmups) run.times.push((now() - start) / views.length);
       }
       for (const {run, renderer, hash} of trials) {
         if (hash) run.hash = hash.digest('hex');
@@ -457,10 +500,34 @@ for (const c of selected) {
         run.peak = Math.max(run.peak, wasm?.memory.buffer.byteLength ?? 0);
       }
     }
+  };
+  for (let i = 0; i < caseSamples + caseWarmups; i++) {
+    await runRound(i);
   }
+  const summarize = () => {
+    const medians = runs.map((r) => median(r.times));
+    const pairs = against.map((i) => pairedChanges(runs[i].times, runs[last].times));
+    const ratios = paired ? pairs.map(median) : against.map((i) => medians[last] / medians[i] - 1);
+    const spreadPercent = (Math.max(...runs.map((r) => spread(r.times))) * 100).toFixed(1);
+    return {medians, pairs, ratios, spreadPercent};
+  };
+  let summary = summarize();
+  if (caseRetry > 0 && needsRetry(summary.ratios[0], summary.pairs[0], threshold)) {
+    const startRound = caseSamples + caseWarmups;
+    for (let i = 0; i < caseRetry; i++) {
+      await runRound(startRound + i);
+    }
+    summary = summarize();
+  }
+  const {medians, pairs, ratios, spreadPercent} = summary;
   runs.forEach((run, i) => {
     memory[i] = Math.max(memory[i], run.peak);
   });
+  if (memoryRegressed(runs[last - 1].peak, runs[last].peak, memoryThreshold)) {
+    caseMemoryRegressions.push(
+      `${c.name}: ${mib(runs[last - 1].peak)} → ${mib(runs[last].peak)} (${memoryChange(runs[last - 1].peak, runs[last].peak)})`,
+    );
+  }
   if (pngDir) {
     mkdirSync(pngDir, {recursive: true});
     const view = (c.then ?? [c.view]).at(-1)!;
@@ -471,10 +538,6 @@ for (const c of selected) {
       writeFileSync(join(pngDir, `${c.name.replace(/[^\w.-]+/g, '_')}.${loaded[i].name}.png`), png);
     }
   }
-  const medians = runs.map((r) => median(r.times));
-  const pairs = against.map((i) => pairedChanges(runs[i].times, runs[last].times));
-  const ratios = paired ? pairs.map(median) : against.map((i) => medians[last] / medians[i] - 1);
-  const spreadPercent = (Math.max(...runs.map((r) => spread(r.times))) * 100).toFixed(1);
   if (ratios[0] > threshold) regressions++;
   const same = runs.every((r) => r.hash === runs[0].hash);
   const changes = ratios.map((ratio, i) => {
@@ -500,9 +563,11 @@ if (omt) {
 }
 if (loaded.some((v) => v.wasm)) {
   const sizes = loaded.map((v) => (v.wasm ? statSync(v.wasm).size : 0));
-  const cell = (xs: number[], f: (x: number) => string) => `| ${xs.map((x) => (x ? f(x) : '-')).join(' | ')} |`;
-  tables.overall.push(`| WASM size ${cell(sizes, (b) => `${(b / 1e6).toFixed(3)} MB`)}`);
-  tables.overall.push(`| Peak WASM memory ${cell(memory, mib)}`);
+  const row = (label: string, xs: number[], f: (x: number) => string) =>
+    `| ${label} | ${xs.map((x) => (x ? f(x) : '-')).join(' | ')} | ${against.map((i) => memoryChange(xs[i], xs[last])).join(' | ')} |`;
+  tables.overall.push(row('WASM size', sizes, (b) => `${(b / 1e6).toFixed(3)} MB`));
+  tables.overall.push(row('Peak WASM memory', memory, mib));
+  if (memoryRegressed(memory[last - 1], memory[last], memoryThreshold)) regressions++;
 }
 
 const sections: [string, string, string[]][] = [
@@ -520,7 +585,10 @@ Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources 
   ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. Time per tile includes initialization and the first render.`
   : 'After two warmups, each run measures the first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 9 runs after one warmup); their time per tile includes initialization.'}
 
-Times are per render in ms. ${paired ? 'Changes use the median of paired time ratios (faster runs / total). XYZ runs alternate per tile. ' : ''}${legend} RGBA compares the first run against ${base.name}. Node ${process.version}.`);
+Times are per render in ms. ${paired ? 'Changes use the median of paired time ratios (faster runs / total). XYZ runs alternate per tile. ' : ''}${retrySamples ? `Inconclusive regressions above ${(threshold * 100).toFixed(0)}% re-run ${retrySamples} extra rounds before failing. ` : ''}Peak WASM memory gate: ${(memoryThreshold * 100).toFixed(0)}% (>= 1 MiB). ${legend} RGBA compares the first run against ${base.name}. Node ${process.version}.`);
+if (caseMemoryRegressions.length) {
+  console.log(`\nPer-case peak WASM memory increases (> ${(memoryThreshold * 100).toFixed(0)}% and >= 1 MiB):\n${caseMemoryRegressions.map((s) => `- ${s}`).join('\n')}`);
+}
 if (japaneseGlyphs.size) {
   const missing = [...japaneseGlyphs].filter(([, bytes]) => !bytes).map(([url]) => url);
   console.log(`\nNotoCJK ranges requested: ${japaneseGlyphs.size}. Missing: ${missing.join(', ') || 'none'}.`);

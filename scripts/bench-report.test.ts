@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {change, median, pairedChanges, workload} from './bench-report.ts';
+import {change, isConclusive, median, memoryChange, memoryRegressed, needsRetry, pairedChanges, workload} from './bench-report.ts';
 
 test('markers follow the displayed percentage in both directions', () => {
   const mark = (ratio: number) => change(ratio, Array(15).fill(ratio));
@@ -31,11 +31,36 @@ test('pairing limits the effect of a speed shift during a run', () => {
   assert.equal(change(0.02, [0.02, 0.02, 0.02, 0.001, 0.001]), '+2.0% ≈');
 });
 
+test('inconclusive regressions above threshold trigger retries, conclusive ones do not', () => {
+  const inconclusive = Array.from({length: 15}, (_, i) => i < 11 ? 0.12 : 0);
+  const conclusive = Array.from({length: 15}, (_, i) => i < 12 ? 0.12 : 0);
+  assert.equal(isConclusive(0.12, inconclusive), false);
+  assert.equal(isConclusive(0.12, conclusive), true);
+  assert.equal(needsRetry(0.12, inconclusive, 0.1), true);
+  assert.equal(needsRetry(0.12, conclusive, 0.1), false);
+  assert.equal(needsRetry(0.08, inconclusive, 0.1), false);
+});
+
+test('WASM peak memory regression check requires both relative and absolute growth', () => {
+  const mib = 1024 * 1024;
+  assert.equal(memoryRegressed(34.6 * mib, 34.6 * mib, 0.1), false);
+  assert.equal(memoryRegressed(34.6 * mib, 38.0 * mib, 0.1), false);
+  assert.equal(memoryRegressed(34.6 * mib, 38.5 * mib, 0.1), true);
+  // The gate is strictly above the threshold, even at a full MiB of growth.
+  assert.equal(memoryRegressed(10 * mib, 11 * mib, 0.1), false);
+  assert.equal(memoryRegressed(10 * mib, 11 * mib + 65536, 0.1), true);
+  // Small absolute increases under 1 MiB do not fail the gate.
+  assert.equal(memoryRegressed(4 * mib, 4.5 * mib, 0.1), false);
+  assert.equal(memoryChange(34.6 * mib, 34.6 * mib), '+0.0% ⚪');
+  assert.equal(memoryChange(34.6 * mib, 38.5 * mib), '+11.3% 🔴');
+  assert.equal(memoryChange(34.6 * mib, 31.0 * mib), '-10.4% 🚀');
+});
+
 test('group styles by workload even when the synthetic case is expensive', () => {
-  for (const style of ['bright', 'basic', 'satellite', 'dem', 'americana', 'omt-liberty', 'omt-bright', 'omt-positron']) {
+  for (const style of ['bright', 'basic', 'satellite', 'dem', 'globe', 'americana', 'omt-liberty', 'omt-bright', 'omt-positron']) {
     assert.equal(workload(style), 'realistic');
   }
-  for (const style of ['fill', 'line', 'lengths', 'lines', 'lines32', 'labels', 'japanese', 'akihabara', 'icons']) {
+  for (const style of ['fill', 'line', 'globe-fill', 'lengths', 'lines', 'lines32', 'labels', 'japanese', 'akihabara', 'icons']) {
     assert.equal(workload(style), 'micro');
   }
   assert.throws(() => workload('new-style'), /Unclassified/);

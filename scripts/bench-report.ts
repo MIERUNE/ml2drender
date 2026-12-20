@@ -5,6 +5,7 @@ export function workload(style: string): 'realistic' | 'micro' {
     case 'basic':
     case 'dem':
     case 'satellite':
+    case 'globe':
     case 'americana':
     case 'omt-liberty':
     case 'omt-bright':
@@ -12,6 +13,7 @@ export function workload(style: string): 'realistic' | 'micro' {
       return 'realistic';
     case 'fill':
     case 'line':
+    case 'globe-fill':
     case 'lengths':
     case 'lines':
     case 'lines32':
@@ -36,15 +38,49 @@ export function pairedChanges(base: number[], head: number[]): number[] {
 
 const percentOf = (ratio: number) => Number((ratio * 100).toFixed(1));
 
+export function isConclusive(ratio: number, pairs: number[]): boolean {
+  const percent = percentOf(ratio);
+  if (Math.abs(percent) < 1) return true;
+  // Compare adjacent runs in each round. Ties provide no evidence in either direction.
+  const agreeing = pairs.filter((d) => Math.sign(percent) * percentOf(d) >= 1).length;
+  return pairs.length >= 5 && agreeing >= Math.ceil(pairs.length * 0.8);
+}
+
+// Re-measure noisy spikes above the regression threshold without weakening the gate.
+export function needsRetry(ratio: number, pairs: number[], threshold: number): boolean {
+  return ratio > threshold && !isConclusive(ratio, pairs);
+}
+
 // Use the displayed precision for labels. The CI gate uses the unrounded ratio.
 export function change(ratio: number, pairs: number[]): string {
   const percent = percentOf(ratio);
   const delta = `${percent >= 0 ? '+' : ''}${percent.toFixed(1)}%`;
   const magnitude = Math.abs(percent);
   if (magnitude < 1) return `${delta} ⚪`;
-  // Compare adjacent runs in each round. Ties provide no evidence in either direction.
-  const agreeing = pairs.filter((d) => Math.sign(percent) * percentOf(d) >= 1).length;
-  if (pairs.length < 5 || agreeing < Math.ceil(pairs.length * 0.8)) return `${delta} ≈`;
+  if (!isConclusive(ratio, pairs)) return `${delta} ≈`;
+  const mark = percent < 0 ? (magnitude >= 5 ? '🚀' : '🟢') : (magnitude >= 5 ? '🔴' : '🟠');
+  return `${delta} ${mark}`;
+}
+
+export const MEMORY_REGRESSION_MIN_BYTES = 1024 * 1024;
+
+export function memoryRegressed(
+  baseBytes: number,
+  headBytes: number,
+  threshold: number,
+  minDeltaBytes = MEMORY_REGRESSION_MIN_BYTES,
+): boolean {
+  if (!(baseBytes > 0 && headBytes > baseBytes)) return false;
+  return headBytes - baseBytes >= minDeltaBytes && (headBytes - baseBytes) / baseBytes > threshold;
+}
+
+export function memoryChange(baseBytes: number, headBytes: number): string {
+  if (!(baseBytes > 0 && headBytes > 0)) return '-';
+  const ratio = headBytes / baseBytes - 1;
+  const percent = percentOf(ratio);
+  const delta = `${percent >= 0 ? '+' : ''}${percent.toFixed(1)}%`;
+  const magnitude = Math.abs(percent);
+  if (magnitude < 1) return `${delta} ⚪`;
   const mark = percent < 0 ? (magnitude >= 5 ? '🚀' : '🟢') : (magnitude >= 5 ? '🔴' : '🟠');
   return `${delta} ${mark}`;
 }
