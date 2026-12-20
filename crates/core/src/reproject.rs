@@ -386,6 +386,12 @@ impl Warp {
         self.globeness
     }
 
+    /// Squared CRS radius within which any Mercator segment of world length at most
+    /// `max_world_dist` with both endpoints inside is guaranteed visible on a pure globe.
+    pub(crate) fn globe_safe_radius_sq(&self, max_world_dist: f64) -> f64 {
+        self.proj.globe_safe_radius_sq(max_world_dist)
+    }
+
     /// `planetScaleAtLatitude(center.lat)` for a globe warp, or `1.0` otherwise.
     pub fn planet_scale(&self) -> f64 {
         self.planet_scale
@@ -972,7 +978,11 @@ impl Warp {
         let densify = |line: &[[f64; 2]]| match split {
             crate::render::Split::Even(segment) => crate::render::densify(line, segment, tol, |p| self.world_to_crs(p)),
             crate::render::Split::Grid { cell, unit } => {
-                crate::render::densify_grid(line, cell, unit, |p| self.world_to_crs(p))
+                let max_d = if cell.is_finite() { cell * std::f64::consts::SQRT_2 } else { 0.0 };
+                let safe_r2 = if max_d > 0.0 { self.globe_safe_radius_sq(max_d) } else { 0.0 };
+                crate::render::densify_grid_bounded(line, cell, unit, (safe_r2, max_d * max_d), |p| {
+                    self.world_to_crs(p)
+                })
             }
         };
         // Output pixels, as `world_to_screen`.

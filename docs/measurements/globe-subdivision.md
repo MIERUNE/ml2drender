@@ -121,3 +121,35 @@ Sum user and system time from `process.threadCpuUsage()` around the first
 The native suite after the outline update still gains four tests over
 the outline alone with no new failures. All 1181 in-scope cases passed
 the reuse check. Core tests now pass 233 with two ignored.
+
+## After safety hardening and optimization
+
+After merging #126 (`2822ac1`) into this branch, we added:
+
+- Finite-value, rounding-unit, strict-progress, and iteration/vertex-count
+  bounds to `grid_crossings`.
+- Polar triangle pruning in `subdivide` (skipping triangles that touch a
+  polar boundary at only one vertex and have no vertex beyond it).
+- Sound `tol == INFINITY` visibility fast paths via `globe_safe_radius_sq`
+  (bounding the Mercator segment's spherical arc length by `2π d` so any
+  segment whose endpoints both lie at least `π d` inside the horizon cannot
+  cross it), plus vertex/edge projection caching in `subdivide` and
+  `FillBucket`.
+- Precomputed longitude trig and row-band skipping in `globe_limb_mesh`,
+  and a `LatitudeCache` (`tanh`/`sech` Gudermannian) fast path for pure
+  globes in `project_world_row`.
+
+First render of the 46 globe tests on macOS arm64, native release build,
+10 alternating rounds of `ML2D_VERIFY_REUSE=1 ml2drender render-tests globe`
+(after one warmup round per binary), summing `first_us` from
+`target/test-report/render/reuse.json`:
+
+| Build | Median sum ms | Min sum ms | Paired median vs #126 |
+|---|---:|---:|---:|
+| #126 (`2822ac1`) | 349.72 | 347.45 | baseline |
+| #128 before optimization (`cb265a1`, 6 rounds) | 362.14 | 360.82 | +4.76% |
+| #128 after optimization (10 rounds) | 343.84 | 341.57 | −1.61% |
+
+The full native suite still passes 1,155 / fails 15 / skips 696 (11/11
+projected snapshots pass, 1,181/1,181 renderer reuse checks pass), and core
+unit tests pass 235 (2 ignored).
