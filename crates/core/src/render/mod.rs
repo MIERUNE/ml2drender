@@ -7,6 +7,7 @@ mod kernel;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod libm4;
 mod line;
+mod line_segment;
 mod pattern;
 pub mod raster;
 pub mod raster_layer;
@@ -2086,6 +2087,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let mut earcut_indices = Vec::new();
     let mut checked = CheckedEdges::default();
     let mut screen = Vec::new();
+    let mut pole_screen: Vec<Option<[f64; 2]>> = Vec::new();
     let mut vary = Vec::new();
     let vary_of = |vary: &mut Vec<[f32; 2]>,
                    tp: &pattern::TilePattern,
@@ -2499,8 +2501,13 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                         (tf.tile.canonical.y == (1u32 << tf.tile.canonical.z) - 1).then(|| warp.south_pole()).flatten();
                     if north.is_some() || south.is_some() {
                         let tile_tris = &triangles_buf[polygon.triangles.get().cloned().unwrap_or(0..0)];
-                        let mut emit_pole = |a: [f64; 2], b: [f64; 2], pole: [f64; 2]| {
-                            let (sa, sb) = (to_screen(a), to_screen(b));
+                        // Triangles around a vertex share it, so project each vertex once.
+                        pole_screen.clear();
+                        pole_screen.resize(points.len(), None);
+                        let mut emit_pole = |ia: usize, ib: usize, pole: [f64; 2]| {
+                            let (a, b) = (points[ia], points[ib]);
+                            let sa = *pole_screen[ia].get_or_insert_with(|| to_screen(a));
+                            let sb = *pole_screen[ib].get_or_insert_with(|| to_screen(b));
                             if !(sa[0].is_finite() && sb[0].is_finite()) {
                                 return;
                             }
@@ -2512,20 +2519,20 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                             draw_tri(p, v);
                         };
                         for t in tile_tris.as_chunks::<3>().0 {
-                            let tri = [points[t[0]], points[t[1]], points[t[2]]];
                             for i in 0..3 {
-                                let (a, b) = (tri[i], tri[(i + 1) % 3]);
+                                let (ia, ib) = (t[i], t[(i + 1) % 3]);
+                                let (a, b) = (points[ia], points[ib]);
                                 if let Some(pole) = north
                                     && a[1] <= 0.0
                                     && b[1] <= 0.0
                                 {
-                                    emit_pole(a, b, pole);
+                                    emit_pole(ia, ib, pole);
                                 }
                                 if let Some(pole) = south
                                     && a[1] >= EXTENT
                                     && b[1] >= EXTENT
                                 {
-                                    emit_pole(a, b, pole);
+                                    emit_pole(ia, ib, pole);
                                 }
                             }
                         }
