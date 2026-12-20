@@ -10,9 +10,11 @@
 import { createRequire } from 'node:module';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl, fetchResource,
-  type InitOptions, styleJson, type TileRetention,
+  type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
+  cloneStyleForProjection, fetchResource, type InitOptions, styleJson, type TileRetention,
 } from '../../ml2drender/src/api.ts';
+
+export { projectedStyle } from '../../ml2drender/src/api.ts';
 
 export type {
   Crs, FeatureState, InitOptions, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
@@ -194,6 +196,6 @@ export class MapRenderer extends BaseMapRenderer {
   static async init(style: StyleSpecification, options: InitOptions = {}): Promise<MapRenderer> {
     const ttlMs = cacheTtl(options);
     const backend = new NativeBackend(styleJson(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options));
-    return new MapRenderer(backend, structuredClone(style));
+    return new MapRenderer(backend, cloneStyleForProjection(style));
   }
 }
