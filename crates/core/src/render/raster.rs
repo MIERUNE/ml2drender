@@ -748,6 +748,8 @@ type Edge = ([f64; 2], f64, f64, f64, bool);
 /// A positively oriented triangle's (or, with `E = 4`, convex quad's) edge functions and pixel bounds.
 pub(super) struct Setup<const E: usize = 3> {
     edges: [Edge; E],
+    /// Each edge's rows: the y range of its ends.
+    spans: [[f64; 2]; E],
     area: f64,
     flip: bool,
     x0: i64,
@@ -813,7 +815,20 @@ impl Setup {
         // its lexicographically smaller endpoint so that a shared edge yields exactly negated
         // values in both triangles (no gaps or double hits from rounding).
         let edge = |i: usize| edge_of(p[(i + 1) % 3], p[(i + 2) % 3]);
-        Some(Setup { edges: [edge(0), edge(1), edge(2)], area, flip, x0, x1, y0, y1 })
+        let span = |i: usize| {
+            let (a, b) = (p[(i + 1) % 3][1], p[(i + 2) % 3][1]);
+            if a < b { [a, b] } else { [b, a] }
+        };
+        Some(Setup {
+            edges: [edge(0), edge(1), edge(2)],
+            spans: [span(0), span(1), span(2)],
+            area,
+            flip,
+            x0,
+            x1,
+            y0,
+            y1,
+        })
     }
 }
 
@@ -863,7 +878,12 @@ impl Setup<4> {
             return None;
         }
         let edge = |i: usize| edge_of(q[i], q[(i + 1) % 4]);
-        Some(Setup { edges: [edge(0), edge(1), edge(2), edge(3)], area: 0.0, flip: false, x0, x1, y0, y1 })
+        let span = |i: usize| {
+            let (a, b) = (q[i][1], q[(i + 1) % 4][1]);
+            if a < b { [a, b] } else { [b, a] }
+        };
+        let (edges, spans) = ([edge(0), edge(1), edge(2), edge(3)], [span(0), span(1), span(2), span(3)]);
+        Some(Setup { edges, spans, area: 0.0, flip: false, x0, x1, y0, y1 })
     }
 }
 
@@ -902,7 +922,12 @@ impl<const E: usize> Setup<E> {
             // Both left (inclusive) and right (exclusive) edges cut the row
             // at the first pixel center on or to the right of the edge.
             let mut exact = true;
-            for &(a, dx, dy, sign, include) in &self.edges {
+            for (&(a, dx, dy, sign, include), &[lo, hi]) in self.edges.iter().zip(&self.spans) {
+                // A convex polygon's row is bounded by the edges that cross it: the others'
+                // lines pass outside it.
+                if dy != 0.0 && (cy < lo || cy > hi) {
+                    continue;
+                }
                 let y_term = dx * (cy - a[1]);
                 if !y_term.is_finite() || !dy.is_finite() {
                     // Overflow may give NaN in the original edge test.
