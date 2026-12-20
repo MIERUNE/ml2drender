@@ -796,7 +796,7 @@ impl Renderer {
 
     /// Moves the camera. Fetched resources and the layer buckets built from them are kept (up
     /// to `MAX_CACHED_TILES` per source), so one renderer can draw many views of its style.
-    /// Call `needs()` again afterwards. A new pixel ratio refetches the sprite.
+    /// Call `needs()` again afterwards. Crossing the 1x / 2x threshold refetches the sprite.
     pub fn set_view(&mut self, view: View) {
         let tiled = self.tiled();
         let prev_view = match &self.projected {
@@ -817,10 +817,10 @@ impl Renderer {
     }
 
     fn sync_pixel_ratio(&mut self, pixel_ratio: f64) {
-        if pixel_ratio != self.view.pixel_ratio && !self.style.json["sprite"].is_null() {
-            self.sprites = sprite::Sprites::new(&self.style.json["sprite"], pixel_ratio);
-        }
         if (pixel_ratio > 1.0) != (self.view.pixel_ratio > 1.0) {
+            if !self.style.json["sprite"].is_null() {
+                self.sprites = sprite::Sprites::new(&self.style.json["sprite"], pixel_ratio);
+            }
             for src in self.sources.values_mut() {
                 if matches!(&src.data, Data::Tiled(tj) if tj.uses_ratio) {
                     std::mem::swap(&mut src.tiles, &mut src.other_density);
@@ -1033,8 +1033,10 @@ impl Renderer {
         }
         let tiled = self.tiled();
         let (warp, mercator) = reproject::Warp::new(view)?;
-        self.sync_pixel_ratio(view.pixel_ratio);
+        // An empty warp keeps the previous Mercator view. Its cached sprite
+        // and {ratio} tiles must stay at that view's density as well.
         if let Some(mercator) = mercator {
+            self.sync_pixel_ratio(mercator.pixel_ratio);
             self.view = mercator;
         }
         self.clock += 1;
@@ -1608,7 +1610,9 @@ impl Renderer {
         render::BucketKey::Symbol {
             layout: layer.layout_group_index(),
             wrap: tile.wrap,
-            pixel_ratio: self.transform.pixel_ratio.to_bits(),
+            // Symbols use the output DPR even when the intermediate Mercator
+            // picture is downscaled to bound raster memory.
+            pixel_ratio: self.view.pixel_ratio.to_bits(),
             tiled: self.tiled(),
         }
     }
@@ -2723,6 +2727,27 @@ mod tests {
     }
 
     #[test]
+    fn sprite_requests_follow_density_not_exact_pixel_ratio() {
+        let style = r#"{"version":8,"sprite":"/sheet","sources":{},"layers":[{"id":"b","type":"background","paint":{"background-pattern":"red"}}]}"#;
+        let view = View::tile(0, 0, 0, 128);
+        let mut r = Renderer::new(style, View { pixel_ratio: 2., ..view }).unwrap();
+        assert_eq!(r.needs().len(), 2);
+        r.provide("/sheet@2x.json", Some(br#"{"red":{"x":0,"y":0,"width":4,"height":4,"pixelRatio":2}}"#));
+        r.set_view(View { pixel_ratio: 1.25, ..view });
+        assert_eq!(r.needs(), [Resource { url: "/sheet@2x.png".into() }]);
+        r.provide("/sheet@2x.png", Some(&encode_png(&[255, 0, 0, 255].repeat(16), 4, 4).unwrap()));
+        for pixel_ratio in [1.5, 2.] {
+            r.set_view(View { pixel_ratio, ..view });
+            assert!(r.needs().is_empty());
+            assert!(r.render().unwrap().as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+        }
+        r.set_view(view);
+        let mut urls: Vec<_> = r.needs().into_iter().map(|resource| resource.url).collect();
+        urls.sort();
+        assert_eq!(urls, ["/sheet.json", "/sheet.png"]);
+    }
+
+    #[test]
     fn background_pattern_resolves_the_first_available_sprite() {
         let style = r#"{"version":8,"sprite":"/sheet","sources":{},"layers":[{"type":"background","id":"b","paint":{"background-pattern":["coalesce",["image","absent"],["image","red"],["image","missing"]]}}]}"#;
         let mut r = Renderer::new(style, View::tile(0, 0, 0, 128)).unwrap();
@@ -3136,6 +3161,74 @@ mod tests {
         source["cluster"] = J::Bool(false);
         let unclustered = geojson_index(&data, &source).tile(0, 0, 0);
         assert_eq!(unclustered.features.len(), 2);
+    }
+
+    #[test]
+    fn projected_symbol_cache_tracks_output_density_when_the_picture_is_downscaled() {
+        let style = r#"{"version":8,"sprite":"/sheet","sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[0,84]}}},"layers":[{"id":"marker","source":"g","type":"symbol","layout":{"icon-image":"red"}}]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 64)).unwrap();
+        let view = reproject::ProjectedView {
+            projjson: test_crs::projected("Orthographic", test_crs::WGS84, &[("Latitude of natural origin", 90.)]),
+            bbox: [-900000., -900000., 900000., 900000.],
+            bearing: 0.,
+            width: 96,
+            height: 96,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        };
+        r.set_projected_view(&view).unwrap();
+        assert!(r.transform.pixel_ratio < view.pixel_ratio);
+        r.provide("/sheet.json", Some(br#"{"red":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+        r.provide("/sheet.png", Some(&encode_png(&[255, 0, 0, 255].repeat(64), 8, 8).unwrap()));
+        let img = r.render_frame(0, None).unwrap().0;
+        assert!(img.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+        let mut found = false;
+        for buckets in r.sources["g"].buckets.borrow().values() {
+            for key in buckets.borrow().keys() {
+                if let render::BucketKey::Symbol { pixel_ratio, .. } = key {
+                    found = true;
+                    assert_eq!(f64::from_bits(*pixel_ratio), view.pixel_ratio);
+                }
+            }
+        }
+        assert!(found);
+    }
+
+    #[test]
+    fn empty_projected_view_preserves_the_active_sprite_density() {
+        let style = r#"{"version":8,"sprite":"/sheet","sources":{},"layers":[{"id":"b","type":"background","paint":{"background-pattern":"red"}}]}"#;
+        let crs = test_crs::projected("Orthographic", test_crs::WGS84, &[]);
+        let png = encode_png(&[255, 0, 0, 255].repeat(16), 4, 4).unwrap();
+        for (ratio, suffix, other) in [(1., "", 2.), (2., "@2x", 1.)] {
+            let view = View { pixel_ratio: ratio, tiled: false, ..View::tile(0, 0, 0, 64) };
+            let mut r = Renderer::new(style, view).unwrap();
+            r.provide(
+                &format!("/sheet{suffix}.json"),
+                Some(br#"{"red":{"x":0,"y":0,"width":4,"height":4,"pixelRatio":1}}"#),
+            );
+            r.provide(&format!("/sheet{suffix}.png"), Some(&png));
+            let first = r.render().unwrap();
+            assert!(first.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+            r.set_projected_view(&reproject::ProjectedView {
+                projjson: crs.clone(),
+                bbox: [9e6, 9e6, 10e6, 10e6],
+                bearing: 0.,
+                width: 64,
+                height: 64,
+                pixel_ratio: other,
+                margin: 0,
+                tiled: false,
+            })
+            .unwrap();
+            assert!(r.needs().is_empty());
+            let blank = r.render().unwrap();
+            assert_eq!(blank.len(), (64 * other as usize).pow(2) * 4);
+            assert!(blank.iter().all(|&byte| byte == 0));
+            r.set_view(view);
+            assert!(r.needs().is_empty());
+            assert_eq!(r.render().unwrap(), first);
+        }
     }
 
     #[test]
