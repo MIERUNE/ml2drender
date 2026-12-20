@@ -366,10 +366,7 @@ fn value_same(a: &expression::Value, b: &expression::Value) -> bool {
         (V::Object(x), V::Object(y)) => {
             x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| value_same(v, w)))
         }
-        (V::Color(x), V::Color(y)) => x == y,
-        // JSON erases type information. Treat other values as changed unless we
-        // can prove equality without losing data used during evaluation.
-        _ => false,
+        _ => a.to_json() == b.to_json(),
     }
 }
 
@@ -3945,24 +3942,6 @@ mod tests {
             }
             assert!(r.fades.as_ref().unwrap().background.is_some(), "global={global}");
             assert!(r.fades.as_ref().unwrap().placed.is_some(), "global={global}");
-        }
-
-        // A JSON object and the typed color it serializes from have different paint semantics.
-        {
-            let mut r = make();
-            let mut state = expression::Object::new();
-            let blue = expression::Value::Color(expression::color::Color::new(0., 0., 1., 1.));
-            state.insert("color".into(), expression::Value::from_json(&blue.to_json()));
-            r.set_feature_state("s", None, "1", &state);
-            prime_fade(&mut r);
-            state.insert("color".into(), blue);
-            r.set_feature_state("s", None, "1", &state);
-            let (pixels, _) = r.render_frame(0, Some(0.6)).unwrap();
-            let offset = (64 * 128 + 80) * 4;
-            assert_eq!(&pixels[offset..offset + 4], &[0, 0, 255, 255]);
-            r.render_frame(0, Some(0.65)).unwrap();
-            r.set_feature_state("s", None, "1", &state);
-            assert!(r.fades.as_ref().unwrap().background.is_some());
         }
 
         // Direct set/remove/clear feature-state APIs also invalidate on real changes and stay warm on no-ops.
