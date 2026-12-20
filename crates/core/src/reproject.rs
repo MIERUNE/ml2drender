@@ -1333,6 +1333,13 @@ impl Warp {
         (m..h - m).flat_map(move |y| (y * w + m..).zip(self.world_row(y + o, o + m, o + w - m)))
     }
 
+    /// Fill `out` with Mercator coordinates for output row `y` inside the margin (`m..w - m`).
+    pub(crate) fn fill_inner_world_row(&self, y: usize, out: &mut Vec<[f64; 2]>) {
+        let ([w, _], m, o) = (self.size, self.margin, self.offset);
+        out.clear();
+        out.extend(self.world_row(y + o, o + m, o + w - m));
+    }
+
     /// Draws the Mercator picture `src` (rendered with `t`) over `dst` inside the margin, which is
     /// cropped, then clears `src`. Rasters and DEMs are drawn moved by their pixel alignment
     /// (`aligned_offset`), so they are read there.
