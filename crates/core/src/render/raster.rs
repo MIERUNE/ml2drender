@@ -1202,7 +1202,9 @@ pub fn line(
         let c = i as f64 + 0.5;
         let t_param = (c - major_a) / (major_b - major_a);
         let minor = if x_major { a[1] + dy * t_param } else { a[0] + dx * t_param };
-        let j = minor.floor() as i64;
+        // Diamond-exit tie-breaker (OpenGL ES 3.0 §13.4.1): exact integer coordinates sit on
+        // the right/bottom boundary of pixel `j = minor - 1` (included) and left/top of `minor` (excluded).
+        let j = minor.ceil() as i64 - 1;
         let (x, y) = if x_major { (i, j) } else { (j, i) };
         if x < 0 || y < 0 || x >= t.w as i64 || y >= t.h as i64 {
             continue;
@@ -1253,6 +1255,21 @@ mod tests {
         let mut rows = Vec::new();
         assert!(Scan::default().runs([1, 1, 7, 5], &points, &outline, false, |y, x0, x1, _| rows.push((y, x0, x1))));
         assert_eq!(rows, [(1, 1, 7), (2, 1, 3), (2, 5, 7), (3, 1, 3), (3, 5, 7), (4, 1, 7)]);
+    }
+
+    #[test]
+    fn gl_line_integer_coordinate_uses_diamond_exit_tie_breaker() {
+        // Exact integer vertical line at x = 4.0 hits column 3 (right boundary of pixel 3, included)
+        // and leaves column 4 (left boundary of pixel 4, excluded) untouched.
+        let mut t = Target::new(8, 8);
+        line(&mut t, &|_, _| true, [4.0, 1.0], [4.0, 7.0], &mut |dist, _| {
+            assert!((dist - 0.5).abs() < 1e-9);
+            Some([1.0, 1.0, 1.0, 1.0])
+        });
+        for y in 1..7 {
+            assert_eq!(t.px[y * 8 + 3], [255, 255, 255, 255], "row {y} col 3");
+            assert_eq!(t.px[y * 8 + 4], [0, 0, 0, 0], "row {y} col 4");
+        }
     }
 
     #[test]

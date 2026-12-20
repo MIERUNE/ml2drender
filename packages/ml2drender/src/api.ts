@@ -594,6 +594,29 @@ export abstract class BaseMapRenderer {
   }
 }
 
+/**
+ * Snapshot the subset of a style needed by `projectedStyle` (`toStyle()`).
+ * Inline GeoJSON `data` objects are replaced with an empty FeatureCollection
+ * before `structuredClone` because `projectedStyle` turns GeoJSON sources into
+ * vector tile sources and never reads `source.data`.
+ */
+export function cloneStyleForProjection(style: StyleSpecification): StyleSpecification {
+  if (!style || typeof style !== 'object' || !style.sources || typeof style.sources !== 'object') {
+    return structuredClone(style);
+  }
+  let stripped = false;
+  const sources: Record<string, SourceSpecification> = {};
+  for (const [id, source] of Object.entries(style.sources)) {
+    if (source && source.type === 'geojson' && typeof source.data !== 'string') {
+      sources[id] = { ...source, data: { type: 'FeatureCollection', features: [] } };
+      stripped = true;
+    } else {
+      sources[id] = source;
+    }
+  }
+  return structuredClone(stripped ? { ...style, sources } : style);
+}
+
 /** Build the style for reprojected sources without instantiating a renderer. */
 export function projectedStyle(style: StyleSpecification, name: string, tiles: (source: string) => string): StyleSpecification {
   if (typeof name !== 'string' || !name) throw new TypeError('crs.name is required for toStyle');

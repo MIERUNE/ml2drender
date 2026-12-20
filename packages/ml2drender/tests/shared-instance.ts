@@ -53,6 +53,7 @@ const instantiate = WebAssembly.instantiate;
 const allocated: number[] = [];
 const freed: number[] = [];
 let trap = false;
+let encodeTrap = false;
 let instances = 0;
 try {
   WebAssembly.instantiate = (async (m: WebAssembly.Module) => {
@@ -74,6 +75,10 @@ try {
       renderer_render(...args: number[]) {
         if (trap) throw new WebAssembly.RuntimeError('simulated render trap');
         return api.renderer_render(...args);
+      },
+      encode_png(...args: number[]) {
+        if (encodeTrap) throw new WebAssembly.RuntimeError('simulated encode trap');
+        return api.encode_png(...args);
       },
     } };
   }) as unknown as typeof WebAssembly.instantiate;
@@ -126,6 +131,17 @@ try {
   assert.deepEqual((await draw('red')).data, image.data);
   assert.equal(instances, 2, 'the replacement is shared');
   assert.equal(allocated.at(-1), 1, 'the replacement starts with a new handle table');
+
+  // A trap during image encoding also retires the poisoned WASM instance.
+  const enc = await MapRenderer.init(background('red'), shared);
+  const rendered = await enc.renderView(small);
+  encodeTrap = true;
+  await assert.rejects(rendered.toPng(), WebAssembly.RuntimeError);
+  encodeTrap = false;
+  await assert.rejects(rendered.toPng(), /crashed/);
+  await assert.rejects(enc.renderView(small), /crashed/);
+  assert.deepEqual((await draw('red')).data, image.data);
+  assert.equal(instances, 3, 'encoding trap triggers a clean replacement instance');
 } finally {
   WebAssembly.instantiate = instantiate;
 }

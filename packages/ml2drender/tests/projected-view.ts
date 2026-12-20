@@ -3,7 +3,7 @@
 // Run: node tests/projected-view.ts (after pnpm build:wasm)
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { MapRenderer, type StyleSpecification } from '../src/index.ts';
+import { MapRenderer, projectedStyle, type StyleSpecification } from '../src/index.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 // Web Mercator, whose formulas fit in a line each.
@@ -64,4 +64,12 @@ assert.deepEqual((await ogc.renderTile(tile)).data, (await renderer.projected(cr
 assert.deepEqual((await ogc.renderView({ center, zoom, width: 256, height: 128 })).data, image.data);
 await assert.rejects(ogc.renderTile({ ...tile, z: 3 }), RangeError);
 await assert.rejects(renderer.projected({ projjson, tileMatrixSet: { tileMatrices: [] } }).renderTile(tile), RangeError);
+// `toStyle` matches `projectedStyle` and stays isolated from post-init mutations of inline GeoJSON styles.
+const expectedProjected = projectedStyle(style, crs.name, (source) => `https://example.test/${source}/{z}/{x}/{y}.pbf`);
+(style.sources.g as { attribution?: string }).attribution = 'mutated';
+style.layers[0].id = 'mutated';
+assert.deepEqual(
+  renderer.projected(crs).toStyle({ tiles: (source) => `https://example.test/${source}/{z}/{x}/{y}.pbf` }),
+  expectedProjected,
+);
 console.log('ok: projected renderView and render');

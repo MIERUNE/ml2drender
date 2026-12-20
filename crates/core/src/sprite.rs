@@ -42,6 +42,25 @@ impl StyleImage {
     fn image(&self) -> Image {
         self.sheet.sub_image(self.origin[0], self.origin[1], self.w, self.h)
     }
+
+    #[cfg(test)]
+    pub(crate) fn solid_for_test(w: usize, h: usize, pixel_ratio: f64) -> Rc<StyleImage> {
+        Rc::new(StyleImage {
+            w,
+            h,
+            sheet: Rc::new(Image { w, h, data: vec![255u8; w * h * 4] }),
+            origin: [0, 0],
+            pixel_ratio,
+            sdf: false,
+            pattern: OnceCell::new(),
+            icon: OnceCell::new(),
+            stretch_x: None,
+            stretch_y: None,
+            content: None,
+            text_fit_width: None,
+            text_fit_height: None,
+        })
+    }
 }
 
 struct Source {

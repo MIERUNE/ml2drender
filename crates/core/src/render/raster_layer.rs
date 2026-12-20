@@ -615,6 +615,242 @@ pub fn draw_direct_tiled<'a>(
     true
 }
 
+/// Sample an image source directly at each output pixel of a projected or globe `warp`,
+/// inverting its projective/bilinear Mercator quad without an intermediate Mercator picture.
+pub fn draw_direct_image(
+    dst: &mut Target,
+    warp: &crate::reproject::Warp,
+    corners: [P; 4],
+    warp_params: [f64; 3],
+    tex: &Texture,
+    params: &RasterParams,
+) -> bool {
+    let [tl, tr, br, bl] = corners;
+    let [wx, wy, blend] = warp_params;
+    let min_x = corners.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    let max_x = corners.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = corners.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    let max_y = corners.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+    if !(min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite())
+        || max_x <= min_x
+        || max_y <= min_y
+    {
+        return false;
+    }
+    let ([w, h], m) = (warp.size, warp.margin);
+    let inner_w = w.saturating_sub(2 * m);
+    let inner_h = h.saturating_sub(2 * m);
+    if inner_w == 0 || inner_h == 0 {
+        return false;
+    }
+    let across = [tr[0] - tl[0] + wx * tr[0], tr[1] - tl[1] + wx * tr[1]];
+    let down = [bl[0] - tl[0] + wy * bl[0], bl[1] - tl[1] + wy * bl[1]];
+    // Inverse of the projective homography H: [across, down, tl; wx, wy, 1].
+    let (a00, a01, a02) = (across[0], down[0], tl[0]);
+    let (a10, a11, a12) = (across[1], down[1], tl[1]);
+    let (a20, a21, a22) = (wx, wy, 1.0);
+    let c00 = a11 * a22 - a12 * a21;
+    let c01 = -(a10 * a22 - a12 * a20);
+    let c02 = a10 * a21 - a11 * a20;
+    let det_h = a00 * c00 + a01 * c01 + a02 * c02;
+    let inv_h = (det_h.abs() > 1e-18).then(|| {
+        let c10 = -(a01 * a22 - a02 * a21);
+        let c11 = a00 * a22 - a02 * a20;
+        let c12 = -(a00 * a21 - a01 * a20);
+        let c20 = a01 * a12 - a02 * a11;
+        let c21 = -(a00 * a12 - a02 * a10);
+        let c22 = a00 * a11 - a01 * a10;
+        [
+            [c00 / det_h, c10 / det_h, c20 / det_h],
+            [c01 / det_h, c11 / det_h, c21 / det_h],
+            [c02 / det_h, c12 / det_h, c22 / det_h],
+        ]
+    });
+    let parallelogram =
+        (tl[0] + br[0] - tr[0] - bl[0]).abs() <= 1e-12 && (tl[1] + br[1] - tr[1] - bl[1]).abs() <= 1e-12;
+    let exact_homography = (blend == 0.0 || parallelogram) && inv_h.is_some();
+    // Forward map P(u, v) and its Jacobian dP/d(u, v) = [[dx/du, dx/dv], [dy/du, dy/dv]].
+    let eval_pos_jac = |u: f64, v: f64| -> ([f64; 2], [[f64; 2]; 2]) {
+        let den = wx * u + wy * v + 1.0;
+        let inv_d = 1.0 / den;
+        let px = (across[0] * u + down[0] * v + tl[0]) * inv_d;
+        let py = (across[1] * u + down[1] * v + tl[1]) * inv_d;
+        let p_du = [(across[0] - px * wx) * inv_d, (across[1] - py * wx) * inv_d];
+        let p_dv = [(down[0] - px * wy) * inv_d, (down[1] - py * wy) * inv_d];
+        if blend == 0.0 {
+            return ([px, py], [[p_du[0], p_dv[0]], [p_du[1], p_dv[1]]]);
+        }
+        let bx = (1.0 - v) * (tl[0] + (tr[0] - tl[0]) * u) + v * (bl[0] + (br[0] - bl[0]) * u);
+        let by = (1.0 - v) * (tl[1] + (tr[1] - tl[1]) * u) + v * (bl[1] + (br[1] - bl[1]) * u);
+        let b_du =
+            [(1.0 - v) * (tr[0] - tl[0]) + v * (br[0] - bl[0]), (1.0 - v) * (tr[1] - tl[1]) + v * (br[1] - bl[1])];
+        let b_dv = [
+            (bl[0] - tl[0]) + ((br[0] - bl[0]) - (tr[0] - tl[0])) * u,
+            (bl[1] - tl[1]) + ((br[1] - bl[1]) - (tr[1] - tl[1])) * u,
+        ];
+        let mix = |a: f64, b: f64| a + (b - a) * blend;
+        (
+            [mix(px, bx), mix(py, by)],
+            [[mix(p_du[0], b_du[0]), mix(p_dv[0], b_dv[0])], [mix(p_du[1], b_du[1]), mix(p_dv[1], b_dv[1])]],
+        )
+    };
+    let invert = |x: f64, y: f64| -> Option<(f64, f64)> {
+        if let Some(inv) = inv_h {
+            let w_den = inv[2][0] * x + inv[2][1] * y + inv[2][2];
+            if exact_homography {
+                if w_den <= 0.0 {
+                    return None;
+                }
+                let u = (inv[0][0] * x + inv[0][1] * y + inv[0][2]) / w_den;
+                let v = (inv[1][0] * x + inv[1][1] * y + inv[1][2]) / w_den;
+                return ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then_some((u, v));
+            }
+            let (mut u, mut v) = if w_den.abs() > 1e-12 {
+                (
+                    ((inv[0][0] * x + inv[0][1] * y + inv[0][2]) / w_den).clamp(-0.5, 1.5),
+                    ((inv[1][0] * x + inv[1][1] * y + inv[1][2]) / w_den).clamp(-0.5, 1.5),
+                )
+            } else {
+                (0.5, 0.5)
+            };
+            for _ in 0..6 {
+                let (p, j) = eval_pos_jac(u, v);
+                let (rx, ry) = (p[0] - x, p[1] - y);
+                if rx.abs() + ry.abs() < 1e-13 {
+                    break;
+                }
+                let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+                if det.abs() < 1e-18 {
+                    return None;
+                }
+                u -= (j[1][1] * rx - j[0][1] * ry) / det;
+                v -= (-j[1][0] * rx + j[0][0] * ry) / det;
+            }
+            let (p, _) = eval_pos_jac(u, v);
+            if (p[0] - x).abs() + (p[1] - y).abs() < 1e-9 && (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                Some((u, v))
+            } else {
+                None
+            }
+        } else {
+            let (mut u, mut v) = (0.5, 0.5);
+            for _ in 0..8 {
+                let (p, j) = eval_pos_jac(u, v);
+                let (rx, ry) = (p[0] - x, p[1] - y);
+                if rx.abs() + ry.abs() < 1e-13 {
+                    break;
+                }
+                let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+                if det.abs() < 1e-18 {
+                    return None;
+                }
+                u -= (j[1][1] * rx - j[0][1] * ry) / det;
+                v -= (-j[1][0] * rx + j[0][0] * ry) / det;
+            }
+            let (p, _) = eval_pos_jac(u, v);
+            ((p[0] - x).abs() + (p[1] - y).abs() < 1e-9 && (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v))
+                .then_some((u, v))
+        }
+    };
+    let globe = warp.is_globe();
+    let neutral = params.neutral_color();
+    let (tw, th) = tex.size();
+    let (tw_f, th_f) = (tw as f64, th as f64);
+    let mut prev: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
+    let mut curr: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
+    let mut next: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
+    warp.fill_inner_world_row(m, &mut curr);
+    let diff = |a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
+        let mut dx = b[0] - a[0];
+        if dx > 0.5 {
+            dx -= 1.0;
+        } else if dx < -0.5 {
+            dx += 1.0;
+        }
+        [dx, b[1] - a[1]]
+    };
+    let smaller = |a: [f64; 2], b: [f64; 2]| {
+        if a[0] * a[0] + a[1] * a[1] <= b[0] * b[0] + b[1] * b[1] { a } else { b }
+    };
+    let mut drawn = false;
+    for row in 0..inner_h {
+        let y = m + row;
+        let has_next = row + 1 < inner_h;
+        if has_next {
+            warp.fill_inner_world_row(y + 1, &mut next);
+        } else {
+            next.clear();
+        }
+        let row_base = y * dst.w + m;
+        for col in 0..inner_w {
+            let p = curr[col];
+            if !(p[0].is_finite() && p[1].is_finite()) {
+                continue;
+            }
+            if !globe && !(0.0..=1.0).contains(&p[1]) {
+                continue;
+            }
+            let my = p[1];
+            if my < min_y || my > max_y {
+                continue;
+            }
+            let k_min = (min_x - p[0]).ceil() as i32;
+            let k_max = (max_x - p[0]).floor() as i32;
+            let mut hit = None;
+            for k in k_min..=k_max {
+                if let Some(uv) = invert(p[0] + k as f64, my) {
+                    hit = Some(uv);
+                    break;
+                }
+            }
+            let Some((u, v)) = hit else { continue };
+            let lambda = if globe && (my <= 1e-9 || my >= 1.0 - 1e-8) {
+                0.0
+            } else {
+                let dm_dx = match (
+                    col > 0 && curr[col - 1][0].is_finite(),
+                    col + 1 < inner_w && curr[col + 1][0].is_finite(),
+                ) {
+                    (true, true) => smaller(diff(curr[col - 1], p), diff(p, curr[col + 1])),
+                    (false, true) => diff(p, curr[col + 1]),
+                    (true, false) => diff(curr[col - 1], p),
+                    (false, false) => [0.0, 0.0],
+                };
+                let dm_dy = match (row > 0 && prev[col][0].is_finite(), has_next && next[col][0].is_finite()) {
+                    (true, true) => smaller(diff(prev[col], p), diff(p, next[col])),
+                    (false, true) => diff(p, next[col]),
+                    (true, false) => diff(prev[col], p),
+                    (false, false) => [0.0, 0.0],
+                };
+                let (_, j) = eval_pos_jac(u, v);
+                let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+                if det.abs() <= 1e-18 {
+                    0.0
+                } else {
+                    let du_dx = (j[1][1] * dm_dx[0] - j[0][1] * dm_dx[1]) / det * tw_f;
+                    let dv_dx = (-j[1][0] * dm_dx[0] + j[0][0] * dm_dx[1]) / det * th_f;
+                    let du_dy = (j[1][1] * dm_dy[0] - j[0][1] * dm_dy[1]) / det * tw_f;
+                    let dv_dy = (-j[1][0] * dm_dy[0] + j[0][0] * dm_dy[1]) / det * th_f;
+                    let rho2 = (du_dx * du_dx + dv_dx * dv_dx).max(du_dy * du_dy + dv_dy * dv_dy);
+                    if rho2 <= 1.0 {
+                        0.0
+                    } else if rho2 <= 2.0 {
+                        0.25
+                    } else {
+                        0.5 * rho2.log2() as f32
+                    }
+                }
+            };
+            let texel = tex.sample(u as f32, v as f32, params.mag, Filter::Linear, lambda);
+            dst.blend(row_base + col, params.shade(texel, neutral));
+            drawn = true;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+        std::mem::swap(&mut curr, &mut next);
+    }
+    drawn
+}
+
 /// log2 of texels per screen pixel for an (affine) triangle.
 fn mip_lambda(p: [P; 3], v: [[f32; 3]; 3], tw: f64, th: f64) -> f32 {
     let t = v.map(|v| [v[0] as f64 / v[2] as f64 * tw, v[1] as f64 / v[2] as f64 * th]);
@@ -662,5 +898,55 @@ mod tests {
         }
         p.spin = [1.0, 0.01, 0.0];
         assert!(!p.neutral_color());
+    }
+
+    #[test]
+    fn direct_image_inverts_projective_and_bilinear_quads() {
+        // 2x2 texture: TL=red, TR=green, BL=blue, BR=white.
+        let img = crate::image::Image {
+            w: 2,
+            h: 2,
+            data: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, // top row
+                0, 0, 255, 255, 255, 255, 255, 255, // bottom row
+            ],
+        };
+        let tex = Texture::new(&img, false);
+        let params = RasterParams {
+            opacity: 1.0,
+            brightness_low: 0.0,
+            brightness_high: 1.0,
+            saturation: 0.0,
+            contrast: 1.0,
+            spin: [1.0, 0.0, 0.0],
+            mag: Filter::Nearest,
+        };
+        let view = crate::View {
+            center: [0.0, 0.0],
+            zoom: -1.5,
+            bearing: 0.0,
+            width: 64,
+            height: 64,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.0);
+        // Non-parallelogram quad centered over [0, 0].
+        let coords = [[-60.0, 45.0], [55.0, 40.0], [65.0, -40.0], [-65.0, -30.0]];
+        let corners = coords.map(|c| [crate::tile::mercator_x(c[0]), crate::tile::mercator_y(c[1])]);
+        let [px, py, _] = crate::image_warp(&corners);
+        // Pure projective (blend = 0) and blended (blend = 0.5) both sample the 4 quadrants cleanly.
+        for blend in [0.0, 0.5] {
+            let mut dst = Target::new(64, 64);
+            assert!(draw_direct_image(&mut dst, &warp, corners, [px, py, blend], &tex, &params));
+            // Pixels near the 4 quadrants inside the quad have distinct quadrant colors.
+            assert_eq!(dst.px[24 * 64 + 24], [255, 0, 0, 255], "TL red (blend={blend})");
+            assert_eq!(dst.px[24 * 64 + 40], [0, 255, 0, 255], "TR green (blend={blend})");
+            assert_eq!(dst.px[40 * 64 + 24], [0, 0, 255, 255], "BL blue (blend={blend})");
+            assert_eq!(dst.px[40 * 64 + 40], [255, 255, 255, 255], "BR white (blend={blend})");
+            // Corners outside the globe remain transparent.
+            assert_eq!(dst.px[0], [0, 0, 0, 0]);
+        }
     }
 }

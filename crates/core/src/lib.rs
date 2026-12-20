@@ -2017,7 +2017,9 @@ impl Renderer {
         let direct_raster = |l: &style::Layer| {
             warp.is_some()
                 && l.layer_type() == &LayerType::Raster
-                && l.source().and_then(|s| self.sources.get(s)).is_some_and(|src| matches!(src.data, Data::Tiled(_)))
+                && l.source()
+                    .and_then(|s| self.sources.get(s))
+                    .is_some_and(|src| matches!(src.data, Data::Tiled(_) | Data::Image { .. }))
         };
         let direct = |l: &style::Layer| {
             warp.is_some()
@@ -2211,6 +2213,21 @@ impl Renderer {
                 } else {
                     let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
                     if render::raster_layer::draw_direct_tiled(&mut off, wp, &tiles, params) {
+                        o.composite(&off, 1.0, *blend);
+                    }
+                }
+                continue;
+            }
+            if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster)
+                && let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data
+            {
+                let corners = coordinates.map(|c| [tile::mercator_x(c[0]), tile::mercator_y(c[1])]);
+                let warp_params = image_warp(&corners);
+                if *blend == render::raster::LayerBlend::Normal {
+                    render::raster_layer::draw_direct_image(o, wp, corners, warp_params, tex, params);
+                } else {
+                    let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
+                    if render::raster_layer::draw_direct_image(&mut off, wp, corners, warp_params, tex, params) {
                         o.composite(&off, 1.0, *blend);
                     }
                 }
