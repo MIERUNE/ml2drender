@@ -4,6 +4,7 @@
 //! CRS's axis order.
 
 use crate::Error;
+use crate::trig::FastSinCos;
 use geographiclib_rs::{DirectGeodesic, Geodesic, InverseGeodesic};
 use serde_json::Value as J;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
@@ -326,6 +327,34 @@ impl Projection {
         self.forward_continuous(lng, crate::tile::mercator_lat(y))
     }
 
+    /// `project_world_row` of each point, in place: `[lng, y]` (degrees, Mercator y with world = 1)
+    /// becomes CRS coordinates. A full globe on wasm32 SIMD projects two points at a time, within
+    /// about 1 ulp of `project_world_row`.
+    pub(crate) fn project_world_rows(&self, points: &mut [[f64; 2]], cache: &LatitudeCache) {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if let Method::Globe(g) = &self.method
+            && g.globeness >= 0.9999
+        {
+            let (pairs, rest) = points.as_chunks_mut::<2>();
+            for [a, b] in pairs {
+                match g.forward_pure_rows2(self.p.lam(a[0]), self.p.lam(b[0]), a[1], b[1]) {
+                    Some([pa, pb]) => (*a, *b) = (pa, pb),
+                    None => {
+                        (*a, *b) =
+                            (self.project_world_row(a[0], a[1], cache), self.project_world_row(b[0], b[1], cache))
+                    }
+                }
+            }
+            for p in rest {
+                *p = self.project_world_row(p[0], p[1], cache);
+            }
+            return;
+        }
+        for p in points {
+            *p = self.project_world_row(p[0], p[1], cache);
+        }
+    }
+
     /// `forward` without folding the longitude into `lon_0` ± 180°: past the projection's
     /// antimeridian its formulas continue beyond the edge of the map, so geometry crossing it
     /// stays continuous.
@@ -422,8 +451,8 @@ impl Projection {
         let Method::Globe(g) = &self.method else { return None };
         let phi = lat.clamp(-90.0, 90.0).to_radians();
         let lam = self.p.lam(lng);
-        let (sinphi, cosphi) = phi.sin_cos();
-        let (sinlam, coslam) = lam.sin_cos();
+        let (sinphi, cosphi) = phi.fast_sin_cos();
+        let (sinlam, coslam) = lam.fast_sin_cos();
         // Unit vector in central-meridian-aligned globe frame (+x east, +y north, +z toward lon_0).
         let vx = sinlam * cosphi;
         let vy = sinphi;
@@ -495,7 +524,7 @@ impl Projection {
             return 0.0;
         }
         let theta = (theta_h - half_arc - 1e-9).max(0.0);
-        let (s, c) = theta.sin_cos();
+        let (s, c) = theta.fast_sin_cos();
         let r = g.radius * s * g.dist / (g.dist + g.radius * (1.0 - c));
         r * r
     }
@@ -533,7 +562,7 @@ impl Projection {
         let lon_trig: Vec<(f64, f64, f64)> = (0..=cells)
             .map(|i| {
                 let lam = self.p.lam(i as f64 / cells as f64 * 360.0 - 180.0);
-                let (sinlam, coslam) = lam.sin_cos();
+                let (sinlam, coslam) = lam.fast_sin_cos();
                 let s_lam = (0.5 * lam).sin();
                 (sinlam, coslam, s_lam * s_lam)
             })
@@ -547,7 +576,7 @@ impl Projection {
         };
         let fill_row = |j: isize, buf: &mut Vec<[f64; 3]>| -> (f64, f64) {
             let phi = row_phi(j);
-            let (sinphi, cosphi) = phi.sin_cos();
+            let (sinphi, cosphi) = phi.fast_sin_cos();
             let s_dphi = (0.5 * (phi - g.phi_0)).sin();
             let s_dphi2 = s_dphi * s_dphi;
             let cosphi_cosph0 = cosphi * g.cosph0;
@@ -755,7 +784,7 @@ impl Ellipsoid {
     /// `cos φ / √(1 − e² sin² φ)` (Snyder's m).
     #[inline]
     fn m(&self, phi: f64) -> f64 {
-        let (s, c) = phi.sin_cos();
+        let (s, c) = phi.fast_sin_cos();
         c / (1.0 - self.e2 * s * s).sqrt()
     }
 
@@ -793,7 +822,7 @@ impl Ellipsoid {
         let mut phi = beta + self.auth[0] * s2 + self.auth[1] * s4 + self.auth[2] * s6;
         let q_e2m = q / self.e2m;
         for _ in 0..10 {
-            let (s, c) = phi.sin_cos();
+            let (s, c) = phi.fast_sin_cos();
             let es = self.e * s;
             let w = 1.0 - es * es;
             let d = w * w / (2.0 * c) * (q_e2m - s / w - es.atanh() * self.inv_e);
@@ -859,7 +888,7 @@ impl Tmerc {
 
     #[inline]
     fn xi_eta_taup(&self, taup: f64, lam: f64) -> [f64; 2] {
-        let (sl, cl) = lam.sin_cos();
+        let (sl, cl) = lam.fast_sin_cos();
         let (xi1, eta1) = (taup.atan2(cl), (sl / hypot_fast(taup, cl)).asinh());
         // The series move η by less than 0.1 inside the domain, but diverge farther out (toward the
         // equator 90° from the central meridian, where η goes to infinity), into points on the map.
@@ -902,7 +931,7 @@ impl Tmerc {
         let [dxi, deta] = sin_series(&self.beta, xi, eta);
         let (xi1, eta1) = (xi - dxi, eta - deta);
         let sh = eta1.sinh();
-        let (sxi, cxi) = xi1.sin_cos();
+        let (sxi, cxi) = xi1.fast_sin_cos();
         let taup = sxi / hypot_fast(sh, cxi);
         [sh.atan2(cxi), self.el.tau(taup).atan()]
     }
@@ -911,7 +940,7 @@ impl Tmerc {
 /// Σⱼ c[j−1]·sin(2jζ) for ζ = ξ + iη, as (real, imaginary): Krüger's series summed with
 /// Clenshaw's recurrence in complex arithmetic (as PROJ does), one sin/cos and one exp in all.
 fn sin_series(c: &[f64; 6], xi: f64, eta: f64) -> [f64; 2] {
-    let (s, co) = (2.0 * xi).sin_cos();
+    let (s, co) = (2.0 * xi).fast_sin_cos();
     let e = (2.0 * eta).exp();
     let (sh, ch) = ((e - 1.0 / e) / 2.0, (e + 1.0 / e) / 2.0);
     // sin 2ζ and 2·cos 2ζ.
@@ -972,7 +1001,7 @@ impl Lcc {
     }
     #[inline]
     fn forward_row(&self, lam: f64, rho: f64) -> [f64; 2] {
-        let (st, ct) = (self.n * lam).sin_cos();
+        let (st, ct) = (self.n * lam).fast_sin_cos();
         [rho * st, self.rho0 - rho * ct]
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
@@ -1015,7 +1044,7 @@ impl Stere {
     }
     #[inline]
     fn forward_row(&self, lam: f64, rho: f64) -> [f64; 2] {
-        let (sl, cl) = lam.sin_cos();
+        let (sl, cl) = lam.fast_sin_cos();
         [rho * sl, -self.s * rho * cl]
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
@@ -1060,7 +1089,7 @@ impl Laea {
         let q = self.el.q(phi);
         if self.pole != 0.0 {
             let rho = self.el.a * (self.qp - self.pole * q).max(0.0).sqrt();
-            let (sl, cl) = lam.sin_cos();
+            let (sl, cl) = lam.fast_sin_cos();
             return [rho * sl, -self.pole * rho * cl];
         }
         let (sb, cb) = self.authalic_sin_cos(q);
@@ -1073,7 +1102,7 @@ impl Laea {
     }
     #[inline]
     fn forward_row(&self, lam: f64, sb: f64, cb: f64) -> [f64; 2] {
-        let (sl, cl) = lam.sin_cos();
+        let (sl, cl) = lam.fast_sin_cos();
         let b = self.rq * (2.0 / (1.0 + self.sb1 * sb + self.cb1 * cb * cl)).sqrt();
         [b * self.d * cb * sl, b * self.inv_d * (self.cb1 * sb - self.sb1 * cb * cl)]
     }
@@ -1247,7 +1276,7 @@ impl Aea {
     }
     #[inline]
     fn forward_row(&self, lam: f64, rho: f64) -> [f64; 2] {
-        let (st, ct) = (self.n * lam).sin_cos();
+        let (st, ct) = (self.n * lam).fast_sin_cos();
         [rho * st, self.rho0 - rho * ct]
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
@@ -1302,7 +1331,7 @@ impl Sterea {
         let phic0 = (sphi / c).asin();
         let ratexp = 0.5 * c * e;
         let k = (0.5 * phic0 + FRAC_PI_4).tan() / ((0.5 * phi0 + FRAC_PI_4).tan().powf(c) * srat(e * sphi, ratexp));
-        let (sinc0, cosc0) = phic0.sin_cos();
+        let (sinc0, cosc0) = phic0.fast_sin_cos();
         Sterea { e, c, ratexp, k, phic0, sinc0, cosc0, r2: 2.0 * rc * k_0 * el.a }
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
@@ -1311,7 +1340,7 @@ impl Sterea {
         let u2 = u * u;
         let inv = 1.0 / (u2 + 1.0);
         let (sinc, cosc) = ((u2 - 1.0) * inv, 2.0 * u * inv);
-        let (sl, cl) = (self.c * lam).sin_cos();
+        let (sl, cl) = (self.c * lam).fast_sin_cos();
         let k = self.r2 / (1.0 + self.sinc0 * sinc + self.cosc0 * cosc * cl);
         [k * cosc * sl, k * (self.cosc0 * sinc - self.sinc0 * cosc * cl)]
     }
@@ -1381,7 +1410,7 @@ impl Omerc {
         let es = el.e * el.e;
         let com = (1.0 - es).sqrt();
         let (b, a, e, d, f) = if phi0.abs() > 1e-10 {
-            let (sinph0, cosph0) = phi0.sin_cos();
+            let (sinph0, cosph0) = phi0.fast_sin_cos();
             let con = 1.0 - es * sinph0 * sinph0;
             let b = (1.0 + es * cosph0.powi(4) / (1.0 - es)).sqrt();
             let d = b * com / (cosph0 * con.sqrt());
@@ -1511,7 +1540,7 @@ impl Aeqd {
         if s >= self.max {
             return [f64::NAN; 2];
         }
-        let (sin, cos) = azi.to_radians().sin_cos();
+        let (sin, cos) = azi.to_radians().fast_sin_cos();
         [s * sin, s * cos]
     }
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
@@ -1571,7 +1600,7 @@ impl Globe {
 
     fn new(lat_0: f64, radius: f64, dist: f64, world_size: f64, globeness: f64) -> Self {
         let phi_0 = lat_0.clamp(-90.0, 90.0).to_radians();
-        let (sinph0, cosph0) = phi_0.sin_cos();
+        let (sinph0, cosph0) = phi_0.fast_sin_cos();
         let h_over_r = dist / radius;
         let horizon_z = 1.0 / (1.0 + h_over_r);
         let center_my = crate::tile::mercator_y(lat_0.clamp(-crate::tile::MAX_LAT, crate::tile::MAX_LAT));
@@ -1580,7 +1609,7 @@ impl Globe {
 
     #[inline]
     fn forward_pure_row(&self, lam: f64, sinphi: f64, cosphi: f64) -> [f64; 2] {
-        let (sinlam, coslam) = lam.sin_cos();
+        let (sinlam, coslam) = lam.fast_sin_cos();
         let z = sinphi * self.sinph0 + cosphi * self.cosph0 * coslam;
         if z < self.horizon_z - 1e-12 {
             return [f64::NAN; 2];
@@ -1598,9 +1627,54 @@ impl Globe {
         [x * s, y * s]
     }
 
+    /// `forward_pure_row` of two points from their Mercator y (world = 1), or `None` where a lane
+    /// needs the scalar function (near the center, or arguments out of the fast range).
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline]
+    fn forward_pure_rows2(&self, lam_a: f64, lam_b: f64, y_a: f64, y_b: f64) -> Option<[[f64; 2]; 2]> {
+        use crate::trig::x2;
+        use core::arch::wasm32::*;
+        let sp = f64x2_splat;
+        let lam = f64x2(lam_a, lam_b);
+        // Gudermannian, as `project_world_row`: `sin(phi) = tanh(u)`, `cos(phi) = sech(u)`.
+        let u = f64x2_mul(sp(PI), f64x2_sub(sp(1.0), f64x2_mul(sp(2.0), f64x2(y_a, y_b))));
+        let neg2u = f64x2_mul(sp(-2.0), f64x2_abs(u));
+        // Both lanes finite and in the fast ranges (NaN fails every comparison).
+        let ok = v128_and(
+            f64x2_lt(f64x2_abs(lam), sp(1.0e5)),
+            v128_and(f64x2_ge(neg2u, sp(-700.0)), f64x2_le(neg2u, sp(0.0))),
+        );
+        if !i64x2_all_true(ok) {
+            return None;
+        }
+        let e = x2::exp(neg2u);
+        let inv = f64x2_div(sp(1.0), f64x2_add(sp(1.0), e));
+        let sign = v128_and(u, sp(-0.0));
+        let sinphi = v128_or(f64x2_abs(f64x2_mul(f64x2_sub(sp(1.0), e), inv)), sign);
+        let cosphi = f64x2_mul(f64x2_mul(sp(2.0), f64x2_sqrt(e)), inv);
+        let (sinlam, coslam) = x2::sin_cos(lam);
+        let cc = f64x2_mul(cosphi, coslam);
+        let z = f64x2_add(f64x2_mul(sinphi, sp(self.sinph0)), f64x2_mul(cc, sp(self.cosph0)));
+        if !i64x2_all_true(f64x2_le(z, sp(0.9999))) {
+            return None;
+        }
+        let hidden = f64x2_lt(z, sp(self.horizon_z - 1e-12));
+        let x = f64x2_mul(sp(self.radius), f64x2_mul(cosphi, sinlam));
+        let y =
+            f64x2_mul(sp(self.radius), f64x2_sub(f64x2_mul(sinphi, sp(self.cosph0)), f64x2_mul(cc, sp(self.sinph0))));
+        let s = f64x2_div(sp(self.dist), f64x2_add(sp(self.dist), f64x2_mul(sp(self.radius), f64x2_sub(sp(1.0), z))));
+        let nan = sp(f64::NAN);
+        let x = v128_bitselect(nan, f64x2_mul(x, s), hidden);
+        let y = v128_bitselect(nan, f64x2_mul(y, s), hidden);
+        Some([
+            [f64x2_extract_lane::<0>(x), f64x2_extract_lane::<0>(y)],
+            [f64x2_extract_lane::<1>(x), f64x2_extract_lane::<1>(y)],
+        ])
+    }
+
     fn forward_vp(&self, lam: f64, phi: f64) -> ([f64; 2], f64, f64) {
-        let (sinphi, cosphi) = phi.sin_cos();
-        let (sinlam, coslam) = lam.sin_cos();
+        let (sinphi, cosphi) = phi.fast_sin_cos();
+        let (sinlam, coslam) = lam.fast_sin_cos();
         let half_dphi = 0.5 * (phi - self.phi_0);
         let half_lam = 0.5 * lam;
         let s_dphi = half_dphi.sin();
@@ -1717,13 +1791,13 @@ pub struct Ortho {
 
 impl Ortho {
     fn new(el: Ellipsoid, lat_0: f64) -> Ortho {
-        let (sinph0, cosph0) = lat_0.to_radians().sin_cos();
+        let (sinph0, cosph0) = lat_0.to_radians().fast_sin_cos();
         let es = el.e * el.e;
         Ortho { a: el.a, es, lat_0, sinph0, cosph0, nu0: 1.0 / (1.0 - es * sinph0 * sinph0).sqrt() }
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        let (sinphi, cosphi) = phi.sin_cos();
-        let (sinlam, coslam) = lam.sin_cos();
+        let (sinphi, cosphi) = phi.fast_sin_cos();
+        let (sinlam, coslam) = lam.fast_sin_cos();
         // The surface's normal away from the viewer.
         if sinphi * self.sinph0 + cosphi * self.cosph0 * coslam < -1e-10 {
             return [f64::NAN; 2];
@@ -1956,7 +2030,7 @@ pub struct Sinu {
 
 impl Sinu {
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        let (s, c) = phi.sin_cos();
+        let (s, c) = phi.fast_sin_cos();
         [self.el.a * lam * c / (1.0 - (self.el.e * s).powi(2)).sqrt(), self.m.arc(phi)]
     }
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
@@ -2005,7 +2079,7 @@ impl Krovak {
         let t0 = (FRAC_PI_4 + g0 / 2.0).tan() * ((1.0 + e * sc) / (1.0 - e * sc)).powf(e * b / 2.0)
             / (FRAC_PI_4 + phi_c / 2.0).tan().powf(b);
         let n = phi_p.sin();
-        let (sin_a, cos_a) = alpha.to_radians().sin_cos();
+        let (sin_a, cos_a) = alpha.to_radians().fast_sin_cos();
         let tan_p = (FRAC_PI_4 + phi_p / 2.0).tan().powf(n);
         Krovak { e, b, t0, sin_a, cos_a, n, tan_p, r0: k_0 * a / phi_p.tan() }
     }
@@ -2069,7 +2143,7 @@ impl Cass {
             return [a * x, a * (phi.tan().atan2(lam.cos()) - self.phi0)];
         }
         let es = self.el.e * self.el.e;
-        let (s, c) = phi.sin_cos();
+        let (s, c) = phi.fast_sin_cos();
         let nu = a / (1.0 - es * s * s).sqrt();
         let tn = phi.tan();
         let t = tn * tn;
@@ -2211,7 +2285,7 @@ impl Poly {
         let r = x * x + y * y;
         let mut phi = y;
         for _ in 0..20 {
-            let (s, c) = phi.sin_cos();
+            let (s, c) = phi.fast_sin_cos();
             let w = (1.0 - es * s * s).sqrt();
             let cc = s * w / c;
             let ml = self.m.arc(phi) / self.el.a;

@@ -1078,9 +1078,9 @@ fn draw_feature(
                 if clip_antimeridian {
                     extruded_x.push((v.pos[0] + dx * super::EXTENT / tile_px) as f32);
                 }
-                ctx.transform.world_to_screen([w[0] + dx, w[1] + dy])
+                [w[0] + dx, w[1] + dy]
             })
-            .collect()
+            .collect::<Vec<P>>()
     } else {
         b.vertices
             .iter()
@@ -1090,6 +1090,11 @@ fn draw_feature(
             })
             .collect()
     };
+    let mut screen = screen;
+    if rotations.is_none() && globe_warp.is_some() {
+        // The globe branch above leaves world points: project them together.
+        ctx.transform.world_to_screen_batch(&mut screen);
+    }
     if all_near && super::outside_clip_padded(&screen, target.clip, 1.0 + blur2 as f64) {
         return;
     }

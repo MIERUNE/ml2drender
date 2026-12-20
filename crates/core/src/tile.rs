@@ -187,6 +187,23 @@ impl Transform {
         (s, if angle.is_finite() { angle.sin_cos() } else { (0.0, 1.0) })
     }
 
+    /// `world_to_screen` of each point, in place.
+    pub fn world_to_screen_batch(&self, points: &mut [[f64; 2]]) {
+        match &self.warp {
+            Some(w) => {
+                for p in points.iter_mut() {
+                    *p = [p[0] / self.world_size, p[1] / self.world_size];
+                }
+                w.world_to_screen_batch(points);
+            }
+            None => {
+                for p in points.iter_mut() {
+                    *p = self.world_to_screen(*p);
+                }
+            }
+        }
+    }
+
     /// World pixel (CSS) → screen device pixel.
     pub fn world_to_screen(&self, p: [f64; 2]) -> [f64; 2] {
         if let Some(w) = &self.warp {

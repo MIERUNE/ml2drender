@@ -2076,6 +2076,17 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
         }
     };
+    // `screen_of` for many points, projected together (see `Transform::world_to_screen_batch`).
+    let extend_screen = |screen: &mut Vec<[f64; 2]>, tf: &TileFeatures, points: &[[f64; 2]]| {
+        let to_world = ctx.tile_to_world(&tf.tile);
+        let tr = ctx.translate(layer, "fill", &tf.tile);
+        let start = screen.len();
+        screen.extend(points.iter().map(|&p| {
+            let w = to_world(p);
+            [w[0] + tr[0], w[1] + tr[1]]
+        }));
+        ctx.transform.world_to_screen_batch(&mut screen[start..]);
+    };
     let lookup = |name: &str| ctx.images.contains_key(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut fill_scan = None;
@@ -2319,7 +2330,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                             {
                                 screen.extend(pts.iter().map(|&p| q.eval(p)));
                             } else {
-                                screen.extend(pts.iter().map(|p| to_screen(*p)));
+                                extend_screen(&mut screen, tf, pts);
                             }
                             if reuse && opacity >= 0.01 {
                                 // Subdivision appends interior vertices after the original rings.
@@ -2400,7 +2411,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     continue;
                 }
                 let active_screen = if !scanned && ring_only > 0 {
-                    screen.extend(points[ring_only..].iter().map(|p| to_screen(*p)));
+                    extend_screen(&mut screen, tf, &points[ring_only..]);
                     screen.as_slice()
                 } else {
                     active_screen
@@ -2608,7 +2619,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 {
                     screen.extend(points[..count].iter().map(|&p| q.eval(p)));
                 } else {
-                    screen.extend(points[..count].iter().map(|p| to_screen(*p)));
+                    extend_screen(&mut screen, tf, &points[..count]);
                 }
                 if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(&screen, target.clip) {
                     continue;
