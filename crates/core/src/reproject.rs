@@ -780,8 +780,30 @@ impl Warp {
         warp.nodes = Rc::from(nodes);
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         let mut all_valid = true;
+        let ref_x = tile::mercator_x(reference_lng);
         let cell_cols = size[0].div_ceil(GRID);
         let cell_rows = size[1].div_ceil(GRID);
+        let globe_poles: [Option<[f64; 2]>; 2] = if warp.globe {
+            [90.0, -90.0].map(|lat| {
+                let c = warp.proj.forward_continuous(reference_lng, lat);
+                c[0].is_finite().then(|| warp.crs_to_screen(c))
+            })
+        } else {
+            [None, None]
+        };
+        let near_pole = |x_lo: usize, x_hi: usize, y_lo: usize, y_hi: usize| -> bool {
+            let pad = GRID as f64;
+            globe_poles.into_iter().flatten().any(|[px, py]| {
+                px >= x_lo as f64 - pad
+                    && px <= x_hi as f64 + 1.0 + pad
+                    && py >= y_lo as f64 - pad
+                    && py <= y_hi as f64 + 1.0 + pad
+            })
+        };
+        let node_finite = |ni: usize, nj: usize| -> bool {
+            let p = warp.nodes[nj * warp.cols + ni];
+            p[0].is_finite() && p[1].is_finite()
+        };
         for j in 0..cell_rows {
             let y_lo = j * GRID;
             let y_hi = ((j + 1) * GRID).min(size[1]) - 1;
@@ -812,6 +834,26 @@ impl Warp {
                             let r = [mx * cos - my * sin, mx * sin + my * cos];
                             (x0, y0, x1, y1) = (x0.min(r[0]), y0.min(r[1]), x1.max(r[0]), y1.max(r[1]));
                         }
+                        continue;
+                    }
+                    // On a globe, the visible disk is convex and the projection is a smooth local
+                    // diffeomorphism away from poles and the antimeridian: an interior cell surrounded
+                    // by finite neighbor nodes and away from the poles and antimeridian seam contains
+                    // neither non-finite pixels nor global extrema of the rotated Mercator axes.
+                    let interior = i > 0
+                        && i + 1 < cell_cols
+                        && j > 0
+                        && j + 1 < cell_rows
+                        && node_finite(i - 1, j)
+                        && node_finite(i - 1, j + 1)
+                        && node_finite(i + 2, j)
+                        && node_finite(i + 2, j + 1)
+                        && node_finite(i, j - 1)
+                        && node_finite(i + 1, j - 1)
+                        && node_finite(i, j + 2)
+                        && node_finite(i + 1, j + 2);
+                    let away_from_seam = span <= 0.5 && xs.iter().all(|&x| (x - ref_x).abs() < 0.45);
+                    if warp.globe && interior && away_from_seam && !near_pole(x_lo, x_hi, y_lo, y_hi) {
                         continue;
                     }
                 }
@@ -2861,6 +2903,71 @@ mod tests {
                             (scr[0] - ref_scr[0]).abs() < 1e-9 && (scr[1] - ref_scr[1]).abs() < 1e-9,
                             "screen mismatch at {p:?}: {scr:?} vs {ref_scr:?}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn globe_interior_skip_matches_full_pixel_scan() {
+        for globeness in [0.1, 0.5, 1.0] {
+            for lat in [-85.0, 0.0, 80.0] {
+                for lon in [-179.5, 15.0] {
+                    for zoom in [-0.5, 1.0] {
+                        for bearing in [0.0, 37.0, 90.0] {
+                            let view = View {
+                                center: [lon, lat],
+                                zoom,
+                                bearing,
+                                width: 96,
+                                height: 96,
+                                pixel_ratio: 1.0,
+                                margin: 0,
+                                tiled: false,
+                            };
+                            let (warp, merc) = Warp::new_globe(&view, globeness);
+                            let (sin, cos) = (-bearing.to_radians()).sin_cos();
+                            let (mut fx0, mut fy0, mut fx1, mut fy1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+                            let mut f_all_valid = true;
+                            for p in warp.pixel_world() {
+                                if !p[0].is_finite() {
+                                    f_all_valid = false;
+                                    continue;
+                                }
+                                let r = [p[0] * cos - p[1] * sin, p[0] * sin + p[1] * cos];
+                                (fx0, fy0, fx1, fy1) = (fx0.min(r[0]), fy0.min(r[1]), fx1.max(r[0]), fy1.max(r[1]));
+                            }
+                            assert_eq!(
+                                warp.all_valid, f_all_valid,
+                                "all_valid mismatch g={globeness} lat={lat} lon={lon} z={zoom} b={bearing}"
+                            );
+                            if let Some(m) = merc {
+                                let z_eff = zoom.max(tile::MIN_ZOOM);
+                                let fw = (fx1 - fx0) * 512.0 * 2f64.powf(z_eff);
+                                let fh = (fy1 - fy0) * 512.0 * 2f64.powf(z_eff);
+                                let max_area = MAX_PICTURE_AREA * 96.0 * 96.0;
+                                let scale = if fw * fh > max_area { (max_area / (fw * fh)).sqrt() } else { 1.0 };
+                                let pad = ((1.0 / scale).ceil() as u32).saturating_mul(2);
+                                let expected_w = (fw.ceil() as u32).saturating_add(pad);
+                                let expected_h = (fh.ceil() as u32).saturating_add(pad);
+                                let (rx, ry) = ((fx0 + fx1) / 2.0, (fy0 + fy1) / 2.0);
+                                let (mx, my) = (rx * cos + ry * sin, ry * cos - rx * sin);
+                                let expected_center = [mx * 360.0 - 180.0, tile::mercator_lat(my)];
+                                assert_eq!(
+                                    (m.width, m.height),
+                                    (expected_w, expected_h),
+                                    "merc size mismatch g={globeness} lat={lat} lon={lon} z={zoom} b={bearing}"
+                                );
+                                assert!(
+                                    (m.center[0] - expected_center[0]).abs() < 1e-12
+                                        && (m.center[1] - expected_center[1]).abs() < 1e-12,
+                                    "merc center mismatch g={globeness} lat={lat} lon={lon} z={zoom} b={bearing}: {:?} vs {:?}",
+                                    m.center,
+                                    expected_center,
+                                );
+                            }
+                        }
                     }
                 }
             }
