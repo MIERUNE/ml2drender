@@ -535,8 +535,6 @@ impl Warp {
         let m = margin as f64;
         let b = [b[0] - m * ux, b[1] - m * uy, b[2] + m * ux, b[3] + m * uy];
         let (cols, rows) = (size[0].div_ceil(GRID) + 1, size[1].div_ceil(GRID) + 1);
-        let grid: Vec<(f64, f64)> =
-            (0..rows).flat_map(|j| (0..cols).map(move |i| ((i * GRID) as f64, (j * GRID) as f64))).collect();
         // The reference point longitudes are unwrapped around: the center or else, e.g. for a tile
         // on the edge of a world projection, the node nearest to it in the domain.
         let (cx, cy) = (size[0] as f64 / 2.0, size[1] as f64 / 2.0);
@@ -569,9 +567,10 @@ impl Warp {
             south_pole: None,
         };
         let in_domain = |x: f64, y: f64| warp.lnglat(x, y);
-        // Nodes by distance from the center, sorted only if the center is not in the domain.
+        // Nodes by distance from the center, built and sorted only if the center is not in the domain.
         let candidates = std::iter::once_with(|| {
-            let mut c = grid.clone();
+            let mut c: Vec<(f64, f64)> =
+                (0..rows).flat_map(|j| (0..cols).map(move |i| ((i * GRID) as f64, (j * GRID) as f64))).collect();
             let d2 = |p: &(f64, f64)| (p.0 - cx).powi(2) + (p.1 - cy).powi(2);
             c.sort_by(|a, b| d2(a).total_cmp(&d2(b)));
             c
@@ -585,14 +584,106 @@ impl Warp {
         // The central meridian itself (not a world copy of it): `world_to_screen` measures
         // longitudes from it.
         warp.central_x = warp.proj.central_meridian().map(tile::mercator_x);
-        let merc = |x: f64, y: f64| warp.merc(x, y);
-        let nodes: Vec<[f64; 2]> = grid.into_iter().map(|(x, y)| merc(x, y)).collect();
         // The zoom styles are evaluated and tiles are chosen at: CRS units per pixel read as Web
         // Mercator at the equator (OGC scale denominators), so all tiles of a grid level share it
         // wherever they are. A local scale would change across the view and seam neighboring tiles.
         let zoom = fixed_zoom
             .unwrap_or_else(|| (warp.proj.units_per_turn() / (512.0 * (ux * uy).sqrt() * pixel_ratio)).log2())
             .max(tile::MIN_ZOOM);
+        let merc = |x: f64, y: f64| warp.merc(x, y);
+        // On smooth non-globe projected views, evaluate coarse 64px blocks first and bilinearly
+        // fill interior 8px mesh nodes whenever all 5 midpoint probes agree within 0.005 device px.
+        let nodes: Vec<[f64; 2]> = if !globe && cols >= 9 && rows >= 9 {
+            const COARSE: usize = 8;
+            let mut nodes = vec![[f64::NAN; 2]; cols * rows];
+            let mut computed = vec![false; cols * rows];
+            let px_per_world = 512.0 * 2f64.powf(zoom) * pixel_ratio;
+            let tol2 = (0.005 / px_per_world).powi(2);
+            let sample = |i: usize, j: usize, nodes: &mut [[f64; 2]], computed: &mut [bool]| -> [f64; 2] {
+                let idx = j * cols + i;
+                if !computed[idx] {
+                    nodes[idx] = merc((i * GRID) as f64, (j * GRID) as f64);
+                    computed[idx] = true;
+                }
+                nodes[idx]
+            };
+            let mut j0 = 0;
+            while j0 < rows - 1 {
+                let j1 = (j0 + COARSE).min(rows - 1);
+                let mut i0 = 0;
+                while i0 < cols - 1 {
+                    let i1 = (i0 + COARSE).min(cols - 1);
+                    let a = sample(i0, j0, &mut nodes, &mut computed);
+                    let b = sample(i1, j0, &mut nodes, &mut computed);
+                    let c = sample(i0, j1, &mut nodes, &mut computed);
+                    let d = sample(i1, j1, &mut nodes, &mut computed);
+                    let corners = [a, b, c, d];
+                    let all_finite = corners.iter().all(|p| p[0].is_finite() && p[1].is_finite());
+                    let mut fast = false;
+                    if all_finite && i1 - i0 >= 2 && j1 - j0 >= 2 {
+                        let x_min = corners.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+                        let x_max = corners.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+                        let y_min = corners.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+                        let y_max = corners.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+                        if x_max - x_min <= 0.125 && !warp.crosses_latitude_join(y_min, y_max) {
+                            let im = (i0 + i1) / 2;
+                            let jm = (j0 + j1) / 2;
+                            let inv_di = 1.0 / (i1 - i0) as f64;
+                            let inv_dj = 1.0 / (j1 - j0) as f64;
+                            let bilerp = |i: usize, j: usize| -> [f64; 2] {
+                                let fx = (i - i0) as f64 * inv_di;
+                                let fy = (j - j0) as f64 * inv_dj;
+                                [
+                                    (a[0] * (1.0 - fx) + b[0] * fx) * (1.0 - fy) + (c[0] * (1.0 - fx) + d[0] * fx) * fy,
+                                    (a[1] * (1.0 - fx) + b[1] * fx) * (1.0 - fy) + (c[1] * (1.0 - fx) + d[1] * fx) * fy,
+                                ]
+                            };
+                            let probes = [(im, jm), (im, j0), (im, j1), (i0, jm), (i1, jm)];
+                            fast = probes.into_iter().all(|(pi, pj)| {
+                                let exact = sample(pi, pj, &mut nodes, &mut computed);
+                                if !(exact[0].is_finite() && exact[1].is_finite()) {
+                                    return false;
+                                }
+                                let approx = bilerp(pi, pj);
+                                let dx = exact[0] - approx[0];
+                                let dy = exact[1] - approx[1];
+                                dx * dx + dy * dy <= tol2
+                            });
+                            if fast {
+                                for j in j0..=j1 {
+                                    let fy = (j - j0) as f64 * inv_dj;
+                                    for i in i0..=i1 {
+                                        let idx = j * cols + i;
+                                        if !computed[idx] {
+                                            let fx = (i - i0) as f64 * inv_di;
+                                            nodes[idx] = [
+                                                (a[0] * (1.0 - fx) + b[0] * fx) * (1.0 - fy)
+                                                    + (c[0] * (1.0 - fx) + d[0] * fx) * fy,
+                                                (a[1] * (1.0 - fx) + b[1] * fx) * (1.0 - fy)
+                                                    + (c[1] * (1.0 - fx) + d[1] * fx) * fy,
+                                            ];
+                                            computed[idx] = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !fast {
+                        for j in j0..=j1 {
+                            for i in i0..=i1 {
+                                sample(i, j, &mut nodes, &mut computed);
+                            }
+                        }
+                    }
+                    i0 = i1;
+                }
+                j0 = j1;
+            }
+            nodes
+        } else {
+            (0..rows).flat_map(|j| (0..cols).map(move |i| merc((i * GRID) as f64, (j * GRID) as f64))).collect()
+        };
         // The box of the pixels, which are what is read of the picture, along the axes of the Mercator
         // view, which has the view's bearing. Bilinear interpolation in a finite `linear_ok` cell
         // attains its rotated extrema at the cell's four corner pixels.
@@ -858,7 +949,7 @@ impl Warp {
     }
 
     /// CRS coordinates → output device pixel.
-    fn crs_to_screen(&self, p: [f64; 2]) -> [f64; 2] {
+    pub(crate) fn crs_to_screen(&self, p: [f64; 2]) -> [f64; 2] {
         let [sx, sy] = self.crs_to_full_pixel(p);
         let o = self.offset as f64;
         [sx - o, sy - o]
@@ -2244,6 +2335,59 @@ mod tests {
             let (mx, my) = (rx * cos + ry * sin, ry * cos - rx * sin);
             assert!((m.center[0] - (mx * 360.0 - 180.0)).abs() < 1e-12);
             assert!((m.center[1] - tile::mercator_lat(my)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn coarse_to_fine_mesh_stays_within_subpixel_tolerance() {
+        let laea = test_crs::projected(
+            "Lambert Azimuthal Equal Area",
+            test_crs::WGS84,
+            &[("Latitude of natural origin", 52.0), ("Longitude of natural origin", 10.0)],
+        );
+        let polar = test_crs::projected(
+            "Polar Stereographic (variant B)",
+            test_crs::WGS84,
+            &[("Latitude of standard parallel", 70.0), ("Longitude of origin", -45.0)],
+        );
+        let views = [
+            ProjectedView {
+                projjson: laea,
+                bbox: [220_000.0, 50_000.0, 224_000.0, 54_000.0],
+                bearing: 17.0,
+                width: 256,
+                height: 256,
+                pixel_ratio: 1.0,
+                margin: 16,
+                tiled: false,
+            },
+            ProjectedView {
+                projjson: polar,
+                bbox: [0.0, -3e6, 2e6, -2e6],
+                bearing: 37.0,
+                width: 192,
+                height: 160,
+                pixel_ratio: 1.0,
+                margin: 8,
+                tiled: false,
+            },
+        ];
+        for view in views {
+            let (warp, merc) = Warp::new(&view).unwrap();
+            let m = merc.unwrap();
+            let px_per_world = 512.0 * 2f64.powf(m.zoom) * warp.pixel_ratio;
+            let rows = warp.nodes.len() / warp.cols;
+            for j in 0..rows {
+                for i in 0..warp.cols {
+                    let stored = warp.nodes[j * warp.cols + i];
+                    let exact = warp.merc((i * GRID) as f64, (j * GRID) as f64);
+                    assert_eq!(stored[0].is_finite(), exact[0].is_finite());
+                    if exact[0].is_finite() {
+                        let err_px = (stored[0] - exact[0]).hypot(stored[1] - exact[1]) * px_per_world;
+                        assert!(err_px <= 0.01, "node ({i},{j}) err_px={err_px}");
+                    }
+                }
+            }
         }
     }
 }
