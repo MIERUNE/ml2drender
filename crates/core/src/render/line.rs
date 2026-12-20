@@ -827,6 +827,9 @@ pub fn draw_line(
         if let Some(scan) = &mut scan {
             scan.set_tile(Ctx::canonical(&tf.tile));
         }
+        let tile_smooth =
+            ctx.transform.warp().is_some_and(|w| !w.is_globe() && w.bounded_aspect()) && ctx.smooth_tile(&tf.tile);
+        let tile_quad = if tile_smooth { ctx.tile_screen_quad(&tf.tile) } else { None };
         for &fl in &bucket.lines {
             let f = &bucket.features[fl.feature as usize];
             let values = if shared.is_some() {
@@ -865,6 +868,8 @@ pub fn draw_line(
                 dpr,
                 gradient.as_ref(),
                 has_pattern,
+                tile_smooth,
+                tile_quad,
             );
         }
     }
@@ -899,6 +904,8 @@ fn draw_feature(
     dpr: f64,
     gradient: Option<&Gradient>,
     has_pattern: bool,
+    tile_smooth: bool,
+    tile_quad: Option<super::TileScreenQuad>,
 ) {
     let LinePaint { opacity, width, gap, offset, blur, c } = paint;
     if width == 0.0 {
@@ -950,46 +957,100 @@ fn draw_feature(
         let oy = offset * ny * normal_y + outset * ey;
         (w, ox, oy)
     };
+    let blur2 = (blur + 1.0 / dpr) as f32;
+    let (outset_f, inset_f) = (outset as f32, inset as f32);
+    // Dash texture x per vertex: distance in pixels at the integer tile zoom, in dash periods.
+    let floorwidth = if (dash.is_none() && pattern.is_none()) || floor_zoom == ctx.transform.zoom {
+        width
+    } else {
+        num(&ctx.eval_paint(layer, layer.paint("line-width"), Some(f), &tf.tile, floor_zoom))
+    };
+    let (sdfgamma, scale_x) = match (&dash, pattern) {
+        // The gradient variant of the shader omits the device pixel ratio.
+        (Some(d), _) => {
+            ((if gradient.is_some() { 1.0 } else { 1.0 / dpr } / d.length) as f32, tileratio / d.length / floorwidth)
+        }
+        // Pattern: x = linesofar / pattern_size.x * aspect (in pattern repeats).
+        (None, Some(img)) => {
+            let ds = super::pattern::display_size(img);
+            let pattern_size_x = ds[0] as f64 / tileratio;
+            let aspect = ds[1] as f64 / floorwidth;
+            (0.0, aspect / pattern_size_x)
+        }
+        (None, None) => (0.0, 0.0),
+    };
+    let floorwidth_f = floorwidth as f32;
+    let dash = dash.filter(|d| !d.is_solid(sdfgamma, floorwidth_f));
+    let near_tile = |p: [f64; 2]| {
+        (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[0])
+            && (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[1])
+    };
+    let all_near = rotations.is_some() && tile_smooth && b.vertices.iter().all(|v| near_tile(v.pos));
+    let needs_along = rotations.is_some() && scale_x != 0.0;
+    let needs_broken = rotations.is_some() && !all_near;
     let mut extruded_x: Vec<f32> = Vec::new();
     let screen: Vec<P> = if let Some(rotations) = &rotations {
-        let mut line_starts = b.line_starts.iter().peekable();
-        b.vertices
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let (w, ox, oy) = extrude(v);
-                // Projected: the point is projected and the width extruded in screen pixels.
-                // Vertices run along each line from its start (which may be the previous line's end).
-                // (Lines that added no vertices start at the same index as the next.)
-                let mut line_start = false;
-                while line_starts.next_if(|&&s| s as usize <= i).is_some() {
-                    line_start = true;
-                }
-                let (c, (sin, cos)) = match frame {
-                    Some((p, f)) if p == v.pos && !line_start => f,
-                    _ => {
-                        let f = (ctx.transform.world_to_screen(w), rotations.at(v.pos));
-                        frame = Some((v.pos, f));
-                        let d = match points.last() {
-                            Some(&(_, prev, d)) if !line_start => {
-                                // Steps to or from a point off the map (not drawn) add nothing.
-                                let step = ((f.0[0] - prev[0]).powi(2) + (f.0[1] - prev[1]).powi(2)).sqrt();
-                                d + if step.is_finite() { step } else { 0.0 }
-                            }
-                            _ => {
-                                starts.push(points.len());
-                                0.0
-                            }
-                        };
-                        points.push((v.pos, f.0, d));
-                        f
+        let project_pt = |pos: [f64; 2], w: [f64; 2]| match tile_quad {
+            Some(q) if near_tile(pos) => q.eval(pos),
+            _ => ctx.transform.world_to_screen(w),
+        };
+        if !needs_along && !needs_broken {
+            b.vertices
+                .iter()
+                .map(|v| {
+                    let (w, ox, oy) = extrude(v);
+                    let (c, (sin, cos)) = match frame {
+                        Some((p, f)) if p == v.pos => f,
+                        _ => {
+                            let f = (project_pt(v.pos, w), rotations.at(v.pos));
+                            frame = Some((v.pos, f));
+                            f
+                        }
+                    };
+                    let (ox, oy) = (ox + tr[0], oy + tr[1]);
+                    [c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]
+                })
+                .collect()
+        } else {
+            let mut line_starts = b.line_starts.iter().peekable();
+            b.vertices
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let (w, ox, oy) = extrude(v);
+                    // Projected: the point is projected and the width extruded in screen pixels.
+                    // Vertices run along each line from its start (which may be the previous line's end).
+                    // (Lines that added no vertices start at the same index as the next.)
+                    let mut line_start = false;
+                    while line_starts.next_if(|&&s| s as usize <= i).is_some() {
+                        line_start = true;
                     }
-                };
-                point_of.push(points.len() as u32 - 1);
-                let (ox, oy) = (ox + tr[0], oy + tr[1]);
-                [c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]
-            })
-            .collect()
+                    let (c, (sin, cos)) = match frame {
+                        Some((p, f)) if p == v.pos && !line_start => f,
+                        _ => {
+                            let f = (project_pt(v.pos, w), rotations.at(v.pos));
+                            frame = Some((v.pos, f));
+                            let d = match points.last() {
+                                Some(&(_, prev, d)) if !line_start => {
+                                    // Steps to or from a point off the map (not drawn) add nothing.
+                                    let step = ((f.0[0] - prev[0]).powi(2) + (f.0[1] - prev[1]).powi(2)).sqrt();
+                                    d + if step.is_finite() { step } else { 0.0 }
+                                }
+                                _ => {
+                                    starts.push(points.len());
+                                    0.0
+                                }
+                            };
+                            points.push((v.pos, f.0, d));
+                            f
+                        }
+                    };
+                    point_of.push(points.len() as u32 - 1);
+                    let (ox, oy) = (ox + tr[0], oy + tr[1]);
+                    [c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]
+                })
+                .collect()
+        }
     } else if let Some(warp) = globe_warp {
         // Globe: extrude in world space scaled by `projectLineThickness(tileY)` and project onto
         // the sphere, matching MapLibre GL JS `line.vertex.glsl`.
@@ -1025,32 +1086,11 @@ fn draw_feature(
             })
             .collect()
     };
-    let blur2 = (blur + 1.0 / dpr) as f32;
-    let (outset_f, inset_f) = (outset as f32, inset as f32);
-    // Dash texture x per vertex: distance in pixels at the integer tile zoom, in dash periods.
-    let floorwidth = if (dash.is_none() && pattern.is_none()) || floor_zoom == ctx.transform.zoom {
-        width
-    } else {
-        num(&ctx.eval_paint(layer, layer.paint("line-width"), Some(f), &tf.tile, floor_zoom))
-    };
-    let (sdfgamma, scale_x) = match (&dash, pattern) {
-        // The gradient variant of the shader omits the device pixel ratio.
-        (Some(d), _) => {
-            ((if gradient.is_some() { 1.0 } else { 1.0 / dpr } / d.length) as f32, tileratio / d.length / floorwidth)
-        }
-        // Pattern: x = linesofar / pattern_size.x * aspect (in pattern repeats).
-        (None, Some(img)) => {
-            let ds = super::pattern::display_size(img);
-            let pattern_size_x = ds[0] as f64 / tileratio;
-            let aspect = ds[1] as f64 / floorwidth;
-            (0.0, aspect / pattern_size_x)
-        }
-        (None, None) => (0.0, 0.0),
-    };
-    let floorwidth_f = floorwidth as f32;
-    let dash = dash.filter(|d| !d.is_solid(sdfgamma, floorwidth_f));
+    if all_near && super::outside_clip_padded(&screen, target.clip, 1.0 + blur2 as f64) {
+        return;
+    }
     // Projected: the distance on the output, in pixels of the integer zoom like `linesofar * tileratio`.
-    let along = (rotations.is_some() && scale_x != 0.0).then(|| {
+    let along = needs_along.then(|| {
         edge_anchored(&points, &starts, scale_x / tileratio / dpr / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)))
     });
     // Dashes are measured along the offset line, longer or shorter than the line at its turns
@@ -1067,8 +1107,8 @@ fn draw_feature(
     });
     let opacity_f = opacity as f32;
     // Projected: segments across a singularity of the projection are left out (see `bent`).
-    let broken: Vec<bool> = match rotations {
-        Some(_) => points
+    let broken: Vec<bool> = if needs_broken {
+        points
             .windows(2)
             .map(|w| {
                 super::bent(
@@ -1080,8 +1120,9 @@ fn draw_feature(
                     super::BENT_MIN,
                 )
             })
-            .collect(),
-        None => Vec::new(),
+            .collect()
+    } else {
+        Vec::new()
     };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let line4 = (dash.is_none() && pattern.is_none() && gradient.is_none())

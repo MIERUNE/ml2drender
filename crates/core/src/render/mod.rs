@@ -635,8 +635,8 @@ pub struct Ctx<'a> {
     rotations: RefCell<HashMap<RenderTile, Rc<RotationGrid>>>,
     /// One result per source layer and tile. RenderTile includes the filter zoom.
     filter_matches: RefCell<HashMap<(usize, RenderTile), ex::plan::Matches>>,
-    /// `tile_smoothness` by tile.
-    smooth_tiles: RefCell<HashMap<RenderTile, TileSmooth>>,
+    /// `(tile_smoothness, tile_screen_quad)` by tile.
+    smooth_tiles: RefCell<HashMap<RenderTile, (TileSmooth, Option<TileScreenQuad>)>>,
     /// By layout group: whether drawing evaluates anything per feature (see [`feature_dependent_groups`]).
     feature_dependent: &'a [bool],
 }
@@ -682,6 +682,32 @@ pub(crate) fn feature_dependent_groups(layers: &[Layer]) -> Vec<bool> {
         }
     }
     groups
+}
+
+/// Certified 2D quadratic approximation of `to_screen` over `[-SMOOTH_BUFFER, EXTENT + SMOOTH_BUFFER]`,
+/// verified across the 25×25 smoothness grid to within 0.005 device pixels.
+#[derive(Clone, Copy)]
+pub(crate) struct TileScreenQuad {
+    c0: [f64; 2],
+    cu: [f64; 2],
+    cv: [f64; 2],
+    cuu: [f64; 2],
+    cvv: [f64; 2],
+    cuv: [f64; 2],
+}
+
+impl TileScreenQuad {
+    #[inline(always)]
+    pub(crate) fn eval(&self, p: [f64; 2]) -> [f64; 2] {
+        const HALF: f64 = EXTENT * 0.5;
+        const INV_SPAN: f64 = 1.0 / (EXTENT * 0.5 + SMOOTH_BUFFER);
+        let u = (p[0] - HALF) * INV_SPAN;
+        let v = (p[1] - HALF) * INV_SPAN;
+        [
+            self.c0[0] + u * (self.cu[0] + u * self.cuu[0] + v * self.cuv[0]) + v * (self.cv[0] + v * self.cvv[0]),
+            self.c0[1] + u * (self.cu[1] + u * self.cuu[1] + v * self.cuv[1]) + v * (self.cv[1] + v * self.cvv[1]),
+        ]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1317,31 +1343,36 @@ impl<'a> Ctx<'a> {
         states.get(id.as_ref()).map(std::sync::Arc::as_ref)
     }
 
-    fn tile_smoothness(&self, tile: &RenderTile) -> TileSmooth {
+    fn tile_smooth_entry(&self, tile: &RenderTile) -> (TileSmooth, Option<TileScreenQuad>) {
         *self.smooth_tiles.borrow_mut().entry(*tile).or_insert_with(|| {
-            self.transform.warp().map_or(TileSmooth::Rough, |warp| Self::grid_smoothness(warp, tile))
+            self.transform.warp().map_or((TileSmooth::Rough, None), |warp| Self::grid_smoothness(warp, tile))
         })
     }
 
-    fn smooth_tile(&self, tile: &RenderTile) -> bool {
-        self.tile_smoothness(tile) != TileSmooth::Rough
+    pub(crate) fn smooth_tile(&self, tile: &RenderTile) -> bool {
+        self.tile_smooth_entry(tile).0 != TileSmooth::Rough
     }
 
     fn flat_tile(&self, tile: &RenderTile) -> bool {
-        self.tile_smoothness(tile) == TileSmooth::Flat
+        self.tile_smooth_entry(tile).0 == TileSmooth::Flat
+    }
+
+    pub(crate) fn tile_screen_quad(&self, tile: &RenderTile) -> Option<TileScreenQuad> {
+        self.tile_smooth_entry(tile).1
     }
 
     /// Estimate smoothness across the buffered tile. Sample chords twice as long as
     /// PROJECTED_SEGMENT and allow 1/16 relative midpoint deviation (1/4 in bent).
     /// Known projection joins and failed samples keep the per-polygon checks.
     /// Additionally classify non-globe tiles as `Flat` when all coarse grid chords
-    /// across the buffered tile stay within `tol / 8` of their midpoints.
+    /// across the buffered tile stay within `tol / 8` of their midpoints, and fit a
+    /// screen-space quadratic when certified to within 0.005 device pixels across the grid.
     #[cfg(test)]
     fn grid_is_smooth(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> bool {
-        Self::grid_smoothness(warp, tile) != TileSmooth::Rough
+        Self::grid_smoothness(warp, tile).0 != TileSmooth::Rough
     }
 
-    fn grid_smoothness(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> TileSmooth {
+    fn grid_smoothness(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> (TileSmooth, Option<TileScreenQuad>) {
         let project = Self::tile_projector(warp, tile);
         // The grid can miss a jump at a latitude band boundary, even for very short edges.
         let id = tile.canonical;
@@ -1349,7 +1380,7 @@ impl<'a> Ctx<'a> {
         let pad = SMOOTH_BUFFER / EXTENT;
         let y = id.y as f64;
         if warp.crosses_latitude_join((y - pad) / ntiles, (y + 1.0 + pad) / ntiles) {
-            return TileSmooth::Rough;
+            return (TileSmooth::Rough, None);
         }
         let n = SMOOTH_GRID;
         let step = (EXTENT + 2.0 * SMOOTH_BUFFER) / n as f64;
@@ -1357,7 +1388,7 @@ impl<'a> Ctx<'a> {
         let grid: Vec<[f64; 2]> =
             (0..=n).flat_map(|j| (0..=n).map(move |i| (i, j))).map(|(i, j)| project(at(i, j))).collect();
         if grid.iter().any(|p| !(p[0].is_finite() && p[1].is_finite())) {
-            return TileSmooth::Rough;
+            return (TileSmooth::Rough, None);
         }
         let straight = |(i0, j0): (usize, usize), (i1, j1): (usize, usize)| {
             let (a, b) = (grid[j0 * (n + 1) + i0], grid[j1 * (n + 1) + i1]);
@@ -1371,10 +1402,10 @@ impl<'a> Ctx<'a> {
         let is_smooth = (0..=n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j)) && straight((j, i), (j, i + 1))))
             && (0..n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j + 1))));
         if !is_smooth {
-            return TileSmooth::Rough;
+            return (TileSmooth::Rough, None);
         }
         if warp.is_globe() || id.z == 0 {
-            return TileSmooth::Smooth;
+            return (TileSmooth::Smooth, None);
         }
         let tol = warp.css_pixel(tile.overscaled_z as f64) * BEND_PX;
         let flat_lim2 = (tol * 0.125).powi(2);
@@ -1409,7 +1440,41 @@ impl<'a> Ctx<'a> {
                 j += span;
             }
         }
-        if is_flat { TileSmooth::Flat } else { TileSmooth::Smooth }
+        let shift = warp.central_x().map_or(0.0, |c| (c - (id.x as f64 + 0.5) / ntiles).round());
+        let quad = if tile.wrap as f64 == shift {
+            let half = n / 2;
+            let s = |i: usize, j: usize| warp.crs_to_screen(grid[j * (n + 1) + i]);
+            let (smm, s0m, spm) = (s(0, 0), s(half, 0), s(n, 0));
+            let (sm0, s00, sp0) = (s(0, half), s(half, half), s(n, half));
+            let (smp, s0p, spp) = (s(0, n), s(half, n), s(n, n));
+            let q = TileScreenQuad {
+                c0: s00,
+                cu: [0.5 * (sp0[0] - sm0[0]), 0.5 * (sp0[1] - sm0[1])],
+                cv: [0.5 * (s0p[0] - s0m[0]), 0.5 * (s0p[1] - s0m[1])],
+                cuu: [0.5 * (sp0[0] + sm0[0]) - s00[0], 0.5 * (sp0[1] + sm0[1]) - s00[1]],
+                cvv: [0.5 * (s0p[0] + s0m[0]) - s00[0], 0.5 * (s0p[1] + s0m[1]) - s00[1]],
+                cuv: [0.25 * (spp[0] - smp[0] - spm[0] + smm[0]), 0.25 * (spp[1] - smp[1] - spm[1] + smm[1])],
+            };
+            const ERR2_MAX: f64 = 0.005 * 0.005;
+            let ok = (0..=n).all(|j| {
+                let v = j as f64 / half as f64 - 1.0;
+                (0..=n).all(|i| {
+                    let u = i as f64 / half as f64 - 1.0;
+                    let approx = [
+                        q.c0[0] + u * (q.cu[0] + u * q.cuu[0] + v * q.cuv[0]) + v * (q.cv[0] + v * q.cvv[0]),
+                        q.c0[1] + u * (q.cu[1] + u * q.cuu[1] + v * q.cuv[1]) + v * (q.cv[1] + v * q.cvv[1]),
+                    ];
+                    let exact = warp.crs_to_screen(grid[j * (n + 1) + i]);
+                    let dx = exact[0] - approx[0];
+                    let dy = exact[1] - approx[1];
+                    dx * dx + dy * dy <= ERR2_MAX
+                })
+            });
+            ok.then_some(q)
+        } else {
+            None
+        };
+        (if is_flat { TileSmooth::Flat } else { TileSmooth::Smooth }, quad)
     }
 
     /// `Transform::local_frame`'s rotations over a tile (see `RotationGrid`), built once per render.
@@ -2026,6 +2091,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         let no_translate = ctx.translate(layer, "fill", &tf.tile) == [0.0, 0.0];
         let tile_smooth = tile_bounded && no_translate && ctx.smooth_tile(&tf.tile);
         let tile_flat = tile_smooth && ctx.flat_tile(&tf.tile);
+        let tile_quad = if tile_smooth { ctx.tile_screen_quad(&tf.tile) } else { None };
         let flat_pad = if tile_flat {
             let overzoom = 2f64.powf((ctx.transform.zoom - tf.tile.overscaled_z as f64).max(0.0));
             1.0 + overzoom * ctx.transform.pixel_ratio * BEND_PX
@@ -2116,8 +2182,14 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 if !ctx.transform.is_projected() && polygon.off_screen(&to_screen, target.clip) {
                     continue;
                 }
-                if is_flat_poly && polygon.off_screen_padded(&to_screen, target.clip, flat_pad) {
-                    continue;
+                if is_flat_poly {
+                    let off = match tile_quad {
+                        Some(q) => polygon.off_screen_padded(&|p| q.eval(p), target.clip, flat_pad),
+                        None => polygon.off_screen_padded(&to_screen, target.clip, flat_pad),
+                    };
+                    if off {
+                        continue;
+                    }
                 }
                 let points = &bucket.points[polygon.points.clone()];
                 let ring_lens = &bucket.ring_lens[polygon.ring_lens.clone()];
@@ -2128,7 +2200,13 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     owned_edge_tris = Some(triangles);
                 } else {
                     screen.clear();
-                    screen.extend(points.iter().map(|p| to_screen(*p)));
+                    if let Some(q) = tile_quad
+                        && is_smooth_poly
+                    {
+                        screen.extend(points.iter().map(|&p| q.eval(p)));
+                    } else {
+                        screen.extend(points.iter().map(|p| to_screen(*p)));
+                    }
                     if reuse && opacity >= 0.01 {
                         // Subdivision appends interior vertices after the original rings.
                         let n: usize = ring_lens.iter().sum();
@@ -2334,6 +2412,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         let no_translate = ctx.translate(layer, "fill", &tf.tile) == [0.0, 0.0];
         let tile_smooth = tile_bounded && no_translate && ctx.smooth_tile(&tf.tile);
         let tile_flat = tile_smooth && ctx.flat_tile(&tf.tile);
+        let tile_quad = if tile_smooth { ctx.tile_screen_quad(&tf.tile) } else { None };
         let flat_pad = if tile_flat {
             let overzoom = 2f64.powf((ctx.transform.zoom - tf.tile.overscaled_z as f64).max(0.0));
             1.0 + overzoom * ctx.transform.pixel_ratio * BEND_PX
@@ -2354,8 +2433,14 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 if !ctx.transform.is_projected() && polygon.off_screen(&to_screen, target.clip) {
                     continue;
                 }
-                if is_flat_poly && polygon.off_screen_padded(&to_screen, target.clip, flat_pad) {
-                    continue;
+                if is_flat_poly {
+                    let off = match tile_quad {
+                        Some(q) => polygon.off_screen_padded(&|p| q.eval(p), target.clip, flat_pad),
+                        None => polygon.off_screen_padded(&to_screen, target.clip, flat_pad),
+                    };
+                    if off {
+                        continue;
+                    }
                 }
                 let points = &bucket.points[polygon.points.clone()];
                 let rings = &bucket.ring_lens[polygon.ring_lens.clone()];
@@ -2366,6 +2451,10 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 if !polygon.edge && !cache.is_empty() {
                     screen.extend_from_slice(&cache[..count]);
                     cache = &cache[count..];
+                } else if let Some(q) = tile_quad
+                    && is_smooth_poly
+                {
+                    screen.extend(points[..count].iter().map(|&p| q.eval(p)));
                 } else {
                     screen.extend(points[..count].iter().map(|p| to_screen(*p)));
                 }
@@ -3242,6 +3331,46 @@ mod tests {
             let (warp, _) = Warp::new(&view).unwrap();
             assert!(Ctx::grid_is_smooth(&warp, &interior), "{interior:?}");
             assert!(!Ctx::grid_is_smooth(&warp, &boundary), "{boundary:?}");
+        }
+    }
+
+    #[test]
+    fn tile_screen_quad_matches_exact_projection() {
+        use crate::projection::test_crs::{WGS84, projected};
+        use crate::reproject::{ProjectedView, Warp};
+
+        let laea = projected(
+            "Lambert Azimuthal Equal Area",
+            WGS84,
+            &[("Latitude of natural origin", 52.0), ("Longitude of natural origin", 10.0)],
+        );
+        let view = ProjectedView {
+            projjson: laea,
+            bbox: [220_000.0, 50_000.0, 224_000.0, 54_000.0],
+            bearing: 17.0,
+            width: 512,
+            height: 512,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let (warp, _) = Warp::new(&view).unwrap();
+        let tile = RenderTile { canonical: TileId { z: 14, x: 8803, y: 5375 }, overscaled_z: 14, wrap: 0 };
+        let (smooth, quad) = Ctx::grid_smoothness(&warp, &tile);
+        assert!(smooth != TileSmooth::Rough);
+        let quad = quad.expect("high-zoom LAEA tile should certify a screen quadratic");
+        let project = Ctx::tile_projector(&warp, &tile);
+        for iy in 0..=16 {
+            for ix in 0..=16 {
+                let p = [
+                    -SMOOTH_BUFFER + (EXTENT + 2.0 * SMOOTH_BUFFER) * ix as f64 / 16.0,
+                    -SMOOTH_BUFFER + (EXTENT + 2.0 * SMOOTH_BUFFER) * iy as f64 / 16.0,
+                ];
+                let exact = warp.crs_to_screen(project(p));
+                let approx = quad.eval(p);
+                let err = (exact[0] - approx[0]).hypot(exact[1] - approx[1]);
+                assert!(err <= 0.005, "point {p:?} err={err}");
+            }
         }
     }
 
