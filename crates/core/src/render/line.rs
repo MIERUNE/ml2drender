@@ -997,6 +997,43 @@ fn draw_feature(
     };
     let floorwidth_f = floorwidth as f32;
     let dash = dash.filter(|d| !d.is_solid(sdfgamma, floorwidth_f));
+    // Thin Mercator lines: shade each segment from the distance to its centre line instead of
+    // rasterizing the extruded strip triangle by triangle.
+    let radius = outset * ctx.transform.pixel_ratio;
+    if radius > 0.0
+        && radius <= THIN_MAX_PX
+        && rotations.is_none()
+        && globe_warp.is_none()
+        && ctx.transform.warp().is_none()
+        && pattern.is_none()
+        && gradient.is_none()
+        && offset == 0.0
+        && gapwidth == 0.0
+        && let Some(cap_round) = match ctx.layout(layer, "line-cap", Some(f), &tf.tile).as_str() {
+            Some("butt") | None => Some(false),
+            Some("round") => Some(true),
+            _ => None,
+        }
+    {
+        let l = |name| ctx.layout(layer, name, Some(f), &tf.tile);
+        let thin = ThinLine {
+            outset,
+            inset,
+            blur2,
+            c,
+            cap_round,
+            polygon: f.ty == GeomType::Polygon,
+            join: match l("line-join").as_str() {
+                Some("round") => Join::Round(num(&l("line-round-limit"))),
+                Some("bevel") => Join::Miter(1.05),
+                _ => Join::Miter(num(&l("line-miter-limit"))),
+            },
+            dash: dash.map(|d| (d, sdfgamma, floorwidth_f, scale_x)),
+        };
+        if thin.draw(target, tf.mask, ctx, b, to_world, tr) {
+            return;
+        }
+    }
     let near_tile = |p: [f64; 2]| {
         (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[0])
             && (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[1])
@@ -1289,6 +1326,331 @@ fn draw_feature(
     flush(target, &mut pending);
 }
 
+/// Device-pixel half widths up to which `ThinLine` replaces the triangle strip.
+const THIN_MAX_PX: f64 = 2.0;
+
+/// A thin solid or dashed Mercator line, drawn per segment. Each pixel belongs to exactly one
+/// segment: the one between the bisectors of its joins. Its distance to that segment gives the
+/// same alpha as the line shader. Joins follow the strip's choice of miter, bevel or round.
+struct ThinLine<'a> {
+    outset: f64,
+    inset: f64,
+    blur2: f32,
+    c: Rgba,
+    cap_round: bool,
+    /// Polygon outlines wrap around with a join; line strings keep both caps even when closed.
+    polygon: bool,
+    join: Join,
+    dash: Option<(&'a Dash, f32, f32, f64)>,
+}
+
+/// The layout join with its limit: `bevel` is a miter limited to 1.05.
+#[derive(Clone, Copy)]
+enum Join {
+    Miter(f64),
+    Round(f64),
+}
+
+/// How one end of a segment meets its neighbour or ends the line.
+#[derive(Clone, Copy)]
+enum End {
+    /// Butt cap: cut at the end point.
+    Butt,
+    RoundCap,
+    /// Split the disc at the bisector so translucent joins blend only once.
+    RoundJoin(P),
+    /// Join owned up to the bisector `m`, extended as a miter whose tip lies `r * tan(half angle)`
+    /// (the second field) beyond the join along either segment.
+    Miter(P, f64),
+    /// Miter cut where the distance from the join along `outer` exceeds `limit`.
+    Bevel(P, P, f64),
+}
+
+impl ThinLine<'_> {
+    fn draw(
+        &self,
+        target: &mut Target,
+        mask: &raster::Mask,
+        ctx: &Ctx,
+        b: LineSlice<'_>,
+        to_world: &impl Fn(P) -> P,
+        tr: P,
+    ) -> bool {
+        let k = ctx.transform.pixel_ratio;
+        let r = self.outset * k;
+        let project = |pos: P| {
+            let w = to_world(pos);
+            ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
+        };
+        let Some((pts, paths)) = thin_points(b, project) else { return false };
+        let mut ends = Vec::with_capacity(pts.len());
+        for &(s, e) in &paths {
+            let first = ends.len();
+            if !self.ends(&pts[s..e], r, &mut ends) {
+                return false;
+            }
+            debug_assert_eq!(ends.len() - first, e - s);
+        }
+        for &(s, e) in &paths {
+            for i in s..e - 1 {
+                let (a, _, la) = pts[i];
+                let (bp, lb, _) = pts[i + 1];
+                self.segment(target, mask, a, bp, la, lb, [ends[i], ends[i + 1]], k, r);
+            }
+        }
+        true
+    }
+
+    /// One join per vertex shared by adjacent segments, or false if a join folds back (flip bevel).
+    fn ends(&self, pts: &[(P, f64, f64)], r: f64, out: &mut Vec<End>) -> bool {
+        let n = pts.len();
+        let closed = self.polygon && n > 2 && pts[0].0 == pts[n - 1].0;
+        if self.polygon && !closed {
+            return false;
+        }
+        let dir = |i: usize| {
+            let d = sub(pts[i + 1].0, pts[i].0);
+            let l = mag(d);
+            if l > 0.0 { [d[0] / l, d[1] / l] } else { [0.0, 0.0] }
+        };
+        let cap = if self.cap_round { End::RoundCap } else { End::Butt };
+        // The join at point `i`, between directions `u0` and `u1`.
+        let join = |u0: P, u1: P| -> Option<End> {
+            let m = add(u0, u1);
+            let cos_half = ((1.0 + u0[0] * u1[0] + u0[1] * u1[1]) / 2.0).max(0.0).sqrt();
+            let miter_length = if cos_half > 0.0 { 1.0 / cos_half } else { f64::INFINITY };
+            // `tan(half angle)`: how far the miter tip lies beyond the join along either segment.
+            let tan_half = (miter_length * miter_length - 1.0).max(0.0).sqrt();
+            let turn = sub(u1, u0);
+            let tl = mag(turn);
+            let outer = if tl > 0.0 { [-turn[0] / tl, -turn[1] / tl] } else { [0.0, 0.0] };
+            if m[0].abs() + m[1].abs() < 1e-9 {
+                return None;
+            }
+            Some(match self.join {
+                Join::Round(limit) if miter_length >= limit => End::RoundJoin(m),
+                Join::Round(_) => End::Miter(m, tan_half),
+                Join::Miter(limit) if miter_length <= limit => End::Miter(m, tan_half),
+                Join::Miter(_) if miter_length <= 2.0 => End::Bevel(m, outer, r * cos_half),
+                Join::Miter(_) => return None,
+            })
+        };
+        let mut prev = dir(0);
+        if prev == [0.0, 0.0] {
+            return false;
+        }
+        let edge = if closed {
+            let Some(end) = join(dir(n - 2), prev) else { return false };
+            end
+        } else {
+            cap
+        };
+        out.push(edge);
+        for i in 1..n - 1 {
+            let next = dir(i);
+            if next == [0.0, 0.0] {
+                return false;
+            }
+            let Some(end) = join(prev, next) else { return false };
+            out.push(end);
+            prev = next;
+        }
+        out.push(edge);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn segment(
+        &self,
+        t: &mut Target,
+        mask: &raster::Mask,
+        a: P,
+        b: P,
+        la: f64,
+        lb: f64,
+        [start, finish]: [End; 2],
+        k: f64,
+        r: f64,
+    ) {
+        let d = sub(b, a);
+        let len = mag(d);
+        let u = [d[0] / len, d[1] / len];
+        let n = [-u[1], u[0]];
+        // How far each end reaches beyond its point along the line: a miter reaches
+        // `r * tan(half angle)` (unbounded for a large `line-miter-limit`); a bevel stays within
+        // `r` because its cut passes through the two strip corners.
+        let reach = |e: End| match e {
+            End::Butt => 0.0,
+            End::RoundJoin(_) | End::RoundCap => r,
+            End::Miter(_, tan_half) => r * tan_half,
+            End::Bevel(..) => r,
+        };
+        let (e0, e1) = (reach(start), reach(finish));
+        let corners = [
+            [a[0] - u[0] * e0 + n[0] * r, a[1] - u[1] * e0 + n[1] * r],
+            [b[0] + u[0] * e1 + n[0] * r, b[1] + u[1] * e1 + n[1] * r],
+            [b[0] + u[0] * e1 - n[0] * r, b[1] + u[1] * e1 - n[1] * r],
+            [a[0] - u[0] * e0 - n[0] * r, a[1] - u[1] * e0 - n[1] * r],
+        ];
+        let [cx0, cy0, cx1, cy1] = t.clip;
+        let ymin = corners.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let ymax = corners.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        let y0 = ((ymin - 0.5).ceil().max(cy0 as f64)) as i64;
+        let y1 = ((ymax - 0.5).floor().min(cy1 as f64 - 1.0)) as i64;
+        if y0 > y1 {
+            return;
+        }
+        let (outset_f, inset_f, blur2) = (self.outset as f32, self.inset as f32, self.blur2);
+        let inv_k = 1.0 / k;
+        // Edges as (y range, x at y = 0, dx/dy).
+        let edges: [(f64, f64, f64, f64); 4] = std::array::from_fn(|e| {
+            let (p, q) = (corners[e], corners[(e + 1) % 4]);
+            let slope = (q[0] - p[0]) / (q[1] - p[1]);
+            (p[1].min(q[1]), p[1].max(q[1]), p[0] - p[1] * slope, slope)
+        });
+        // Ownership and bevel cuts as half planes `dot(p - v, m) >= c` (or `> c` reversed below).
+        let mut planes: [(P, P, f64); 4] = [([0.0; 2], [0.0; 2], 0.0); 4];
+        let mut np = 0;
+        let mut plane = |v: P, m: P, c: f64| {
+            planes[np] = (v, m, c);
+            np += 1;
+        };
+        let neg = |m: P| [-m[0], -m[1]];
+        match start {
+            End::Butt => plane(a, u, 0.0),
+            End::RoundCap => {}
+            End::RoundJoin(m) | End::Miter(m, _) => plane(a, m, 0.0),
+            End::Bevel(m, outer, limit) => {
+                plane(a, m, 0.0);
+                plane(a, neg(outer), -limit);
+            }
+        }
+        match finish {
+            End::Butt => plane(b, neg(u), 0.0),
+            End::RoundCap => {}
+            End::RoundJoin(m) | End::Miter(m, _) => plane(b, neg(m), 0.0),
+            End::Bevel(m, outer, limit) => {
+                plane(b, neg(m), 0.0);
+                plane(b, neg(outer), -limit);
+            }
+        }
+        let planes = &planes[..np];
+        let (round0, round1) =
+            (matches!(start, End::RoundJoin(_) | End::RoundCap), matches!(finish, End::RoundJoin(_) | End::RoundCap));
+        let dash = self.dash.map(|(dash, sdfgamma, floorwidth, scale_x)| {
+            let (lo, hi) = (0.5 - sdfgamma / floorwidth, 0.5 + sdfgamma / floorwidth);
+            (dash, lo, hi, scale_x, (lb - la) / len, dash.n as f32)
+        });
+        let up_scale = inv_k / self.outset;
+        for y in y0..=y1 {
+            let cy = y as f64 + 0.5;
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &(ylo, yhi, x0, slope) in &edges {
+                if ylo <= cy && cy < yhi {
+                    let x = x0 + cy * slope;
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+            }
+            // Pixel centres px in [lo, hi) satisfying every plane.
+            for &(v, m, c) in planes {
+                let base = m[1] * (cy - v[1]) - m[0] * v[0] - c;
+                if m[0] > 0.0 {
+                    lo = lo.max(-base / m[0]);
+                } else if m[0] < 0.0 {
+                    hi = hi.min(-base / m[0]);
+                } else if base < 0.0 || (base == 0.0 && m[1] < 0.0) {
+                    hi = lo;
+                }
+            }
+            if lo >= hi {
+                continue;
+            }
+            let x0 = ((lo - 0.5).ceil().max(cx0 as f64)) as i64;
+            let x1 = ((hi - 0.5).ceil().min(cx1 as f64)) as i64;
+            if x0 >= x1 {
+                continue;
+            }
+            let yu = y as usize;
+            let (x0, x1, exact) = match mask.clip_run(yu, x0 as usize, x1 as usize) {
+                Some(run) => (run.start, run.end, true),
+                None => (x0 as usize, x1 as usize, false),
+            };
+            let (rx, ry) = (x0 as f64 + 0.5 - a[0], cy - a[1]);
+            let mut along = rx * u[0] + ry * u[1];
+            let mut across = rx * n[0] + ry * n[1];
+            let row = yu * t.w;
+            for x in x0..x1 {
+                let (al, ac) = (along, across);
+                along += u[0];
+                across += n[0];
+                if !exact && !mask.get(x, yu) {
+                    continue;
+                }
+                let dist = if round0 && al < 0.0 {
+                    (al * al + ac * ac).sqrt()
+                } else if round1 && al > len {
+                    ((al - len) * (al - len) + ac * ac).sqrt()
+                } else {
+                    ac.abs()
+                };
+                let dd = (dist * inv_k) as f32;
+                let mut alpha = ((dd - (inset_f - blur2)).min(outset_f - dd) / blur2).clamp(0.0, 1.0);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let i = row + x;
+                if !t.visible(i) {
+                    continue;
+                }
+                if let Some((dash, lo, hi, scale_x, dl, rows)) = dash {
+                    let ls = la + dl * al.clamp(0.0, len);
+                    let up = (ac * up_scale).clamp(-1.0, 1.0) as f32;
+                    alpha *= raster::smoothstep(lo, hi, dash.sample((ls * scale_x) as f32, rows * (1.0 - up)));
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                }
+                t.blend(i, self.c.map(|v| v * alpha));
+            }
+        }
+    }
+}
+
+/// The screen points of each path of `b` with the line distance arriving at and leaving each
+/// point, and each path's range in them, or `None` if a point does not project.
+fn thin_points(b: LineSlice<'_>, project: impl Fn(P) -> P) -> Option<(Vec<(P, f64, f64)>, Vec<(usize, usize)>)> {
+    let mut paths = Vec::new();
+    let mut pts: Vec<(P, f64, f64)> = Vec::with_capacity(b.vertices.len() / 2);
+    for (pi, &start) in b.line_starts.iter().enumerate() {
+        let end = b.line_starts.get(pi + 1).map_or(b.vertices.len(), |&s| s as usize);
+        let first = pts.len();
+        let mut last: Option<P> = None;
+        for v in &b.vertices[start as usize..end] {
+            if last == Some(v.pos) {
+                // Long lines restart `linesofar` with another vertex pair at the same point:
+                // the next segment starts from the last distance given there.
+                if let Some(pt) = pts.last_mut() {
+                    pt.2 = v.linesofar;
+                }
+                continue;
+            }
+            last = Some(v.pos);
+            let p = project(v.pos);
+            if !(p[0].is_finite() && p[1].is_finite()) {
+                return None;
+            }
+            pts.push((p, v.linesofar, v.linesofar));
+        }
+        if pts.len() - first < 2 {
+            pts.truncate(first);
+            continue;
+        }
+        paths.push((first, pts.len()));
+    }
+    Some((pts, paths))
+}
+
 /// `addOffsetDistances`: per vertex, how much longer the `line-offset` line is than the line up to
 /// it, per unit of offset (times the line's `linesofar` per distance if `scaled`). Between two
 /// vertices of a segment, the offset line is longer by the change in how far their offset vectors
@@ -1375,6 +1737,98 @@ fn edge_anchored(points: &[(P, P, f64)], starts: &[usize], k: f64) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translucent_thin_round_joins_cover_the_corner_once() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+
+        for points in [json!([[-6, 0], [0, 0], [0, 6]]), json!([[0, 6], [0, 0], [-6, 0]])] {
+            let style = json!({"version":8,
+                "sources":{"s":{"type":"geojson","data":{"type":"Feature","properties":{},
+                    "geometry":{"type":"LineString","coordinates":points}}}},
+                "layers":[{"id":"line","type":"line","source":"s",
+                    "paint":{"line-width":2,"line-opacity":0.5,"line-color":"#ff0000"},
+                    "layout":{"line-join":"round","line-cap":"butt"}}]});
+            let view = View { center: [0., 0.], zoom: 3., tiled: false, ..View::tile(0, 0, 0, 128) };
+            let mut renderer = Renderer::new(&style.to_string(), view).unwrap();
+            let pixels = renderer.render().unwrap();
+            assert_eq!(pixels[(63 * 128 + 63) * 4 + 3], 128);
+            assert!(pixels.as_chunks::<4>().0.iter().all(|p| p[3] <= 128));
+        }
+    }
+
+    /// Alpha channel of a 128 px view around the origin with one thin line layer.
+    fn thin_line_alpha(geometry: serde_json::Value, layout: serde_json::Value) -> Vec<u8> {
+        use crate::{Renderer, View};
+        let style = serde_json::json!({"version":8,
+            "sources":{"s":{"type":"geojson","data":{"type":"Feature","properties":{},"geometry":geometry}}},
+            "layers":[{"id":"line","type":"line","source":"s",
+                "paint":{"line-width":2,"line-color":"#ff0000"},"layout":layout}]});
+        let view = View { center: [0., 0.], zoom: 3., tiled: false, ..View::tile(0, 0, 0, 128) };
+        let mut renderer = Renderer::new(&style.to_string(), view).unwrap();
+        renderer.render().unwrap().as_chunks::<4>().0.iter().map(|p| p[3]).collect()
+    }
+
+    #[test]
+    fn thin_points_keep_restarted_line_distances() {
+        // Past half of `MAX_LINE_DISTANCE` the builder restarts `linesofar` at the next point
+        // with another vertex pair there (here the extra point before the sharp corner); the
+        // segment after it must start from zero.
+        let mut b = Builder::default();
+        b.add_line(&[[0.0, 0.0], [20000.0, 0.0], [20000.0, 100.0]], false, "miter", "butt", 2.0, 1.05, 1.0);
+        let (pts, paths) = thin_points(b.as_slice(), |p| p).unwrap();
+        assert_eq!(paths, [(0, pts.len())]);
+        // The restart: the point is reached past half the limit and left from zero.
+        assert!(pts.iter().any(|p| p.1 > 16000.0 && p.2 == 0.0), "{pts:?}");
+        // Every segment runs forward from the distance it leaves its start with.
+        assert!(pts.windows(2).all(|w| w[1].1 > w[0].2), "{pts:?}");
+    }
+
+    #[test]
+    fn thin_miter_tips_reach_past_a_large_miter_limit() {
+        use serde_json::json;
+        // A hairpin opening to the left: its miter tip points right along y = 64, about ten
+        // half widths past the join at (64, 64).
+        let geometry = json!({"type":"LineString","coordinates":[[-20, 2], [0, 0], [-20, -2]]});
+        let a = thin_line_alpha(geometry, json!({"line-join":"miter","line-miter-limit":20}));
+        let reach = (64..128).take_while(|&x| a[63 * 128 + x] > 0 || a[64 * 128 + x] > 0).count();
+        assert!(reach >= 8, "miter tip covers only {reach} px");
+    }
+
+    #[test]
+    fn thin_closed_line_strings_keep_their_caps() {
+        use serde_json::json;
+        let ring = [[-3, -3], [3, -3], [3, 3], [-3, 3], [-3, -3]];
+        let alpha = |ty: &str| {
+            let coordinates = if ty == "Polygon" { json!([ring]) } else { json!(ring) };
+            thin_line_alpha(
+                json!({"type":ty,"coordinates":coordinates}),
+                json!({"line-join":"miter","line-cap":"butt"}),
+            )
+        };
+        // The outer corner pixels at the start and end point, just outside the bottom-left vertex.
+        let corner = |a: &[u8]| {
+            let col = (0..128).find(|&x| a[64 * 128 + x] > 0).unwrap();
+            let row = (0..128).rev().find(|&y| a[y * 128 + 64] > 0).unwrap();
+            [(row, col), (row + 1, col), (row, col.saturating_sub(1))]
+                .iter()
+                .map(|&(y, x)| a[y * 128 + x])
+                .max()
+                .unwrap()
+        };
+        let line = alpha("LineString");
+        let polygon = alpha("Polygon");
+        // A line string ends in two butt caps that leave the outer corner open, like the strip;
+        // a polygon outline joins its last segment to its first.
+        let top_right = |a: &[u8]| {
+            let col = (0..128).rev().find(|&x| a[64 * 128 + x] > 0).unwrap();
+            let row = (0..128).find(|&y| a[y * 128 + 64] > 0).unwrap();
+            a[row * 128 + col]
+        };
+        assert!(top_right(&line) > 0 && top_right(&polygon) > 0);
+        assert!(corner(&polygon) > corner(&line), "{} vs {}", corner(&polygon), corner(&line));
+    }
 
     #[test]
     fn degenerate_paths_do_not_poison_line_distances() {
