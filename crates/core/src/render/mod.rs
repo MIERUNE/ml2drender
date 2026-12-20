@@ -128,6 +128,10 @@ fn grid_crossings(a: [f64; 2], b: [f64; 2], cell: f64, unit: f64, mut push: impl
         };
         let bound = [next(0), next(1)];
         let to_bound = [(last[0] - bound[0]).abs(), (last[1] - bound[1]).abs()];
+        // Adding one cell to a very large grid index can round back to itself.
+        if (0..2).any(|q| dir[q] != 0. && to_bound[q] == 0.) {
+            return;
+        }
         let to_end = [(last[0] - b[0]).abs(), (last[1] - b[1]).abs()];
         if (0..2).all(|q| to_end[q] <= to_bound[q] || dir[q] == 0.0) {
             return;
@@ -280,11 +284,14 @@ fn subdivide(
     let mut todo: Vec<[usize; 3]> = triangles.as_chunks::<3>().0.iter().map(|t| [t[0], t[1], t[2]]).collect();
     while let Some(t) = todo.pop() {
         // Midpoints cannot leave the parent's latitude range.
-        if let Some((north, south)) = caps
-            && !(north && t.iter().any(|&i| points[start + i][1] <= 0.))
-            && !(south && t.iter().any(|&i| points[start + i][1] >= EXTENT))
-        {
-            continue;
+        if let Some((north, south)) = caps {
+            // A single vertex exactly on the boundary can never create a cap edge.
+            // Keep crossings too: an outside vertex can create new outside midpoints.
+            let ys = t.map(|i| points[start + i][1]);
+            let reaches = |d: [f64; 3]| d.iter().any(|&y| y < 0.) || d.iter().filter(|&&y| y == 0.).count() >= 2;
+            if !(north && reaches(ys) || south && reaches(ys.map(|y| EXTENT - y))) {
+                continue;
+            }
         }
         let long = |a: usize, b: usize, points: &[[f64; 2]]| {
             let (p, q) = (points[start + a], points[start + b]);
@@ -2664,6 +2671,8 @@ mod tests {
         assert!(crossings([-1e300, 3.0], [1e300, 4.0], 16.0).is_empty());
         // Too far out to tell one grid line from the next.
         assert!(crossings([1e20, 0.0], [1e20 + 65536.0, 0.0], 16.0).is_empty());
+        // Stop before emitting a rounded point on a stationary grid line.
+        assert!(crossings([0.25, -1e20], [1., -1e20 - 65536.], 16.).is_empty());
         // The longest segment of GL JS's coordinates is still split.
         assert_eq!(crossings([-32768.0, 0.0], [32767.0, 0.0], 16.0).len(), 4095);
     }
@@ -2723,6 +2732,16 @@ mod tests {
         assert!(edges.test(2, 1, || true));
         edges.reset(6);
         assert!(edges.0.is_empty());
+    }
+
+    #[test]
+    fn cap_pruning_skips_single_boundary_contacts() {
+        for (y, north) in [(0., true), (EXTENT, false)] {
+            let mut points = vec![[0., y], [EXTENT, EXTENT / 2.], [0., EXTENT / 2.]];
+            let tris = subdivide(&mut points, 0, &[0, 1, 2], PROJECTED_SEGMENT, BEND_PX, |p| p, Some((north, !north)));
+            assert!(tris.is_empty());
+            assert_eq!(points.len(), 3);
+        }
     }
 
     #[test]
