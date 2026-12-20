@@ -148,12 +148,17 @@ fn grid_crossings(a: [f64; 2], b: [f64; 2], cell: f64, unit: f64, mut push: impl
     let (mut last, mut pushed) = (a, a);
     let mut emitted = 0usize;
     let limit = GRID_CROSSINGS_MAX as usize;
+    // Far from the origin the next line can round back onto the last one.
     for _ in 0..=limit {
         let next = |q: usize| {
             if dir[q] > 0.0 { ((last[q] / cell).floor() + 1.0) * cell } else { ((last[q] / cell).ceil() - 1.0) * cell }
         };
         let bound = [next(0), next(1)];
         let to_bound = [(last[0] - bound[0]).abs(), (last[1] - bound[1]).abs()];
+        // Adding one cell to a very large grid index can round back to itself.
+        if (0..2).any(|q| dir[q] != 0. && to_bound[q] == 0.) {
+            return;
+        }
         let to_end = [(last[0] - b[0]).abs(), (last[1] - b[1]).abs()];
         if (0..2).all(|q| to_end[q] <= to_bound[q] || dir[q] == 0.0) {
             return;
@@ -371,16 +376,13 @@ fn subdivide(
         }
     };
     while let Some(t) = todo.pop() {
-        // Midpoints cannot leave the parent's latitude range. A triangle touching a polar
-        // boundary at only one vertex (with none beyond it) can never yield a polar edge.
+        // Midpoints cannot leave the parent's latitude range.
         if let Some((north, south)) = caps {
-            let has_north = north
-                && (t.iter().filter(|&&i| points[start + i][1] <= 0.0).count() >= 2
-                    || t.iter().any(|&i| points[start + i][1] < 0.0));
-            let has_south = south
-                && (t.iter().filter(|&&i| points[start + i][1] >= EXTENT).count() >= 2
-                    || t.iter().any(|&i| points[start + i][1] > EXTENT));
-            if !has_north && !has_south {
+            // A single vertex exactly on the boundary can never create a cap edge.
+            // Keep crossings too: an outside vertex can create new outside midpoints.
+            let ys = t.map(|i| points[start + i][1]);
+            let reaches = |d: [f64; 3]| d.iter().any(|&y| y < 0.) || d.iter().filter(|&&y| y == 0.).count() >= 2;
+            if !(north && reaches(ys) || south && reaches(ys.map(|y| EXTENT - y))) {
                 continue;
             }
         }
@@ -2825,6 +2827,10 @@ mod tests {
         assert!(crossings([-1e300, 3.0], [1e300, 4.0], 16.0).is_empty());
         // Huge coordinates where `last / cell + 1.0` loses precision must terminate cleanly.
         assert!(crossings([1e18, 0.0], [1e18 + 1024.0, 0.0], 16.0).is_empty());
+        // Too far out to tell one grid line from the next.
+        assert!(crossings([1e20, 0.0], [1e20 + 65536.0, 0.0], 16.0).is_empty());
+        // Stop before emitting a rounded point on a stationary grid line.
+        assert!(crossings([0.25, -1e20], [1., -1e20 - 65536.], 16.).is_empty());
         // Non-positive or non-finite rounding units are rejected.
         for bad_unit in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             let mut out = Vec::new();
@@ -2899,6 +2905,26 @@ mod tests {
         assert!(edges.test(2, 1, || true));
         edges.reset(6);
         assert!(edges.0.is_empty());
+    }
+
+    #[test]
+    fn cap_pruning_skips_single_boundary_contacts() {
+        for (y, north) in [(0., true), (EXTENT, false)] {
+            let mut points = vec![[0., y], [EXTENT, EXTENT / 2.], [0., EXTENT / 2.]];
+            let tris = subdivide(
+                &mut points,
+                0,
+                &[0, 1, 2],
+                PROJECTED_SEGMENT,
+                BEND_PX,
+                0.0,
+                |p| p,
+                Some((north, !north)),
+                &mut Vec::new(),
+            );
+            assert!(tris.is_empty());
+            assert_eq!(points.len(), 3);
+        }
     }
 
     #[test]
