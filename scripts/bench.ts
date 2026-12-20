@@ -352,6 +352,15 @@ if (omt) {
 const selected = cases.filter((c) => filter.test(c.name));
 if (!selected.length) throw new Error(`No benchmark cases match ${filter}`);
 
+// The fixtures lack the regular and italic stacks that most road and water labels of the streets styles
+// use. Serve a stack with the same coverage so those labels are shaped and drawn.
+const glyphSubstitutes: Record<string, string> = {
+  'Open Sans Regular,Arial Unicode MS Regular': 'Open Sans Semibold,Arial Unicode MS Bold',
+  'Open Sans Italic,Arial Unicode MS Regular': 'Open Sans Semibold,Arial Unicode MS Bold',
+};
+const substituteGlyphs = (path: string) =>
+  path.replace(/^glyphs\/([^/]+)\//, (whole, stack: string) => (glyphSubstitutes[stack] ? `glyphs/${glyphSubstitutes[stack]}/` : whole));
+
 const snapshot = new Map<string, Buffer<ArrayBuffer> | null>();
 const tokyoTile = tokyoMvt ? readFileSync(tokyoMvt) : undefined;
 const japaneseGlyphs = new Map<string, Buffer<ArrayBuffer> | null>();
@@ -382,7 +391,8 @@ globalThis.fetch = async (input: RequestInfo | URL) => {
     return bytes ? new Response(bytes) : new Response(null, {status: 404});
   }
   try {
-    return new Response(readFileSync(join(assets, decodeURIComponent(url.replace(/^local:\/\//, '')))));
+    const path = decodeURIComponent(url.replace(/^local:\/\//, ''));
+    return new Response(readFileSync(join(assets, substituteGlyphs(path))));
   } catch {
     return new Response(null, {status: 404});
   }

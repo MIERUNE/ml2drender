@@ -5743,6 +5743,129 @@ mod tests {
     }
 
     #[test]
+    fn camera_round_trip_matches_fresh_renders() {
+        use crate::projection::test_crs;
+        use serde_json::json;
+
+        // Keep the same source and layout across the antimeridian. The two sides
+        // of the seam have different shapes so stale geometry is visible.
+        let mut style = json!({
+            "version": 8,
+            "sources": {"s": {"type":"geojson", "data": {
+                "type":"MultiPolygon", "coordinates":[
+                    [[[160,62],[180,62],[180,83],[160,62]]],
+                    [[[-180,65],[-154,72],[-174,82],[-180,65]]]
+                ]
+            }}},
+            "layers": [
+                {"id":"land","type":"fill","source":"s","paint":{"fill-color":"red"}},
+                {"id":"border","type":"line","source":"s","paint":{"line-color":"blue","line-width":2}}
+            ]
+        });
+        let a = View {
+            center: [176., 72.],
+            zoom: 1.,
+            bearing: 0.,
+            width: 192,
+            height: 144,
+            pixel_ratio: 2.,
+            margin: 17,
+            tiled: false,
+        };
+        let b = View { center: [-173., 78.], bearing: 37., ..a };
+        let check = |name: &str, style: &str, set: &dyn Fn(&mut Renderer, bool)| {
+            let fresh = |at_b| {
+                let mut r = Renderer::new(style, if at_b { b } else { a }).unwrap();
+                set(&mut r, at_b);
+                let image = r.render().unwrap();
+                assert!(image.as_chunks::<4>().0.iter().any(|px| px[0] > 0), "{name}: missing fill");
+                assert!(image.as_chunks::<4>().0.iter().any(|px| px[2] > 0), "{name}: missing line");
+                image
+            };
+            let (first, second) = (fresh(false), fresh(true));
+            assert!(first != second, "{name}: the camera change must affect visible pixels");
+            let mut reused = Renderer::new(style, a).unwrap();
+            for (step, at_b, expected) in [("A", false, &first), ("B", true, &second), ("back to A", false, &first)] {
+                set(&mut reused, at_b);
+                let actual = reused.render().unwrap();
+                assert_eq!(actual.len(), expected.len(), "{name} at {step}");
+                if let Some(i) = actual.iter().zip(expected).position(|(x, y)| x != y) {
+                    panic!("{name} at {step}: byte {i} was {}, expected {}", actual[i], expected[i]);
+                }
+            }
+        };
+        let move_camera = |r: &mut Renderer, at_b| r.set_view(if at_b { b } else { a });
+        check("Mercator", &style.to_string(), &move_camera);
+        let mut ortho = reproject::ProjectedView::fit(
+            &test_crs::projected("Orthographic", test_crs::WGS84, &[("Latitude of natural origin", 90.)]),
+            [-4e6, -4e6, 4e6, 4e6],
+            192,
+            2.,
+            17,
+        );
+        let north = ortho.clone();
+        ortho.bearing = b.bearing;
+        // Move the triangles from the polar disk to the horizon. Reusing
+        // geometry from the first projection changes coverage at the limb.
+        ortho.projjson = test_crs::projected("Orthographic", test_crs::WGS84, &[("Latitude of natural origin", 15.)]);
+        ortho.bbox = [-4e6, 0., 4e6, 8e6];
+        check("Orthographic", &style.to_string(), &|r, at_b| {
+            r.set_projected_view(if at_b { &ortho } else { &north }).unwrap();
+        });
+        style["projection"] = json!({"type":"globe"});
+        check("Globe", &style.to_string(), &move_camera);
+    }
+
+    #[test]
+    fn zoom_round_trip_matches_fresh_renders_across_globe_transition() {
+        // The same z10 GeoJSON tile supplies multiple overscaled zooms. The
+        // filtered fill must enter at z12 and disappear again on the way back.
+        let mut style = serde_json::json!({
+            "version": 8,
+            "sources": {"s": {"type": "geojson", "maxzoom": 10, "data": {
+                "type": "Polygon", "coordinates": [[
+                    [139.744,35.676], [139.756,35.676], [139.756,35.684],
+                    [139.744,35.684], [139.744,35.676]
+                ]]
+            }}},
+            "layers": [
+                {"id":"land", "type":"fill", "source":"s", "paint":{"fill-color":"red"}},
+                {"id":"detail", "type":"fill", "source":"s", "filter":[">=",["zoom"],12],
+                 "paint":{"fill-color":"blue"}}
+            ]
+        });
+        let view = |zoom| View {
+            center: [139.75, 35.68],
+            zoom,
+            bearing: 23.,
+            width: 160,
+            height: 128,
+            pixel_ratio: 1.,
+            margin: 8,
+            tiled: false,
+        };
+        for globe in [false, true] {
+            if globe {
+                style["projection"] = serde_json::json!({"type":"globe"});
+            }
+            let json = style.to_string();
+            let mut reused = Renderer::new(&json, view(11.)).unwrap();
+            for zoom in [11., 11.5, 12., 11.5, 11.] {
+                let camera = view(zoom);
+                reused.set_view(camera);
+                let expected_warp = (globe && zoom < 12.).then_some(12. - zoom);
+                assert_eq!(reused.active_warp().map(|w| w.globeness()), expected_warp, "globe={globe}, zoom={zoom}");
+                let fresh = Renderer::new(&json, camera).unwrap().render().unwrap();
+                let center = ((camera.height / 2 * camera.width + camera.width / 2) * 4) as usize;
+                let color = if zoom >= 12. { [0, 0, 255, 255] } else { [255, 0, 0, 255] };
+                assert_eq!(&fresh[center..center + 4], &color, "globe={globe}, zoom={zoom}");
+                let actual = reused.render().unwrap();
+                assert!(actual == fresh, "globe={globe}, zoom={zoom}");
+            }
+        }
+    }
+
+    #[test]
     fn globe_background_ends_at_the_outline_of_the_tile_mesh() {
         // MapLibre GL JS draws the globe as flat triangles between points on the sphere, cut at
         // the horizon plane: their outline is a polygon just inside the horizon's circle. Its
