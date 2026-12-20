@@ -1302,30 +1302,11 @@ impl ThinLine<'_> {
     ) -> bool {
         let k = ctx.transform.pixel_ratio;
         let r = self.outset * k;
-        let mut paths: Vec<(usize, usize)> = Vec::new();
-        let mut pts = Vec::with_capacity(b.vertices.len() / 2);
-        for (pi, &start) in b.line_starts.iter().enumerate() {
-            let end = b.line_starts.get(pi + 1).map_or(b.vertices.len(), |&s| s as usize);
-            let first = pts.len();
-            let mut last: Option<P> = None;
-            for v in &b.vertices[start as usize..end] {
-                if last == Some(v.pos) {
-                    continue;
-                }
-                last = Some(v.pos);
-                let w = to_world(v.pos);
-                let p = ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]);
-                if !(p[0].is_finite() && p[1].is_finite()) {
-                    return false;
-                }
-                pts.push((p, v.linesofar));
-            }
-            if pts.len() - first < 2 {
-                pts.truncate(first);
-                continue;
-            }
-            paths.push((first, pts.len()));
-        }
+        let project = |pos: P| {
+            let w = to_world(pos);
+            ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
+        };
+        let Some((pts, paths)) = thin_points(b, project) else { return false };
         let mut ends = Vec::with_capacity(pts.len());
         for &(s, e) in &paths {
             let first = ends.len();
@@ -1336,8 +1317,8 @@ impl ThinLine<'_> {
         }
         for &(s, e) in &paths {
             for i in s..e - 1 {
-                let (a, la) = pts[i];
-                let (bp, lb) = pts[i + 1];
+                let (a, _, la) = pts[i];
+                let (bp, lb, _) = pts[i + 1];
                 self.segment(target, mask, a, bp, la, lb, [ends[i], ends[i + 1]], k, r);
             }
         }
@@ -1345,7 +1326,7 @@ impl ThinLine<'_> {
     }
 
     /// One join per vertex shared by adjacent segments, or false if a join folds back (flip bevel).
-    fn ends(&self, pts: &[(P, f64)], r: f64, out: &mut Vec<End>) -> bool {
+    fn ends(&self, pts: &[(P, f64, f64)], r: f64, out: &mut Vec<End>) -> bool {
         let n = pts.len();
         let closed = self.polygon && n > 2 && pts[0].0 == pts[n - 1].0;
         if self.polygon && !closed {
@@ -1560,6 +1541,40 @@ impl ThinLine<'_> {
     }
 }
 
+/// The screen points of each path of `b` with the line distance arriving at and leaving each
+/// point, and each path's range in them, or `None` if a point does not project.
+fn thin_points(b: LineSlice<'_>, project: impl Fn(P) -> P) -> Option<(Vec<(P, f64, f64)>, Vec<(usize, usize)>)> {
+    let mut paths = Vec::new();
+    let mut pts: Vec<(P, f64, f64)> = Vec::with_capacity(b.vertices.len() / 2);
+    for (pi, &start) in b.line_starts.iter().enumerate() {
+        let end = b.line_starts.get(pi + 1).map_or(b.vertices.len(), |&s| s as usize);
+        let first = pts.len();
+        let mut last: Option<P> = None;
+        for v in &b.vertices[start as usize..end] {
+            if last == Some(v.pos) {
+                // Long lines restart `linesofar` with another vertex pair at the same point:
+                // the next segment starts from the last distance given there.
+                if let Some(pt) = pts.last_mut() {
+                    pt.2 = v.linesofar;
+                }
+                continue;
+            }
+            last = Some(v.pos);
+            let p = project(v.pos);
+            if !(p[0].is_finite() && p[1].is_finite()) {
+                return None;
+            }
+            pts.push((p, v.linesofar, v.linesofar));
+        }
+        if pts.len() - first < 2 {
+            pts.truncate(first);
+            continue;
+        }
+        paths.push((first, pts.len()));
+    }
+    Some((pts, paths))
+}
+
 /// `addOffsetDistances`: per vertex, how much longer the `line-offset` line is than the line up to
 /// it, per unit of offset (times the line's `linesofar` per distance if `scaled`). Between two
 /// vertices of a segment, the offset line is longer by the change in how far their offset vectors
@@ -1677,6 +1692,21 @@ mod tests {
         let view = View { center: [0., 0.], zoom: 3., tiled: false, ..View::tile(0, 0, 0, 128) };
         let mut renderer = Renderer::new(&style.to_string(), view).unwrap();
         renderer.render().unwrap().as_chunks::<4>().0.iter().map(|p| p[3]).collect()
+    }
+
+    #[test]
+    fn thin_points_keep_restarted_line_distances() {
+        // Past half of `MAX_LINE_DISTANCE` the builder restarts `linesofar` at the next point
+        // with another vertex pair there (here the extra point before the sharp corner); the
+        // segment after it must start from zero.
+        let mut b = Builder::default();
+        b.add_line(&[[0.0, 0.0], [20000.0, 0.0], [20000.0, 100.0]], false, "miter", "butt", 2.0, 1.05, 1.0);
+        let (pts, paths) = thin_points(b.as_slice(), |p| p).unwrap();
+        assert_eq!(paths, [(0, pts.len())]);
+        // The restart: the point is reached past half the limit and left from zero.
+        assert!(pts.iter().any(|p| p.1 > 16000.0 && p.2 == 0.0), "{pts:?}");
+        // Every segment runs forward from the distance it leaves its start with.
+        assert!(pts.windows(2).all(|w| w[1].1 > w[0].2), "{pts:?}");
     }
 
     #[test]
