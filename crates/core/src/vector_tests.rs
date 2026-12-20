@@ -138,3 +138,28 @@ fn symbol_text_and_sort_key_use_wire_id_before_promotion() {
     assert_eq!(label.sort_key, Some(7.));
     assert!(matches!(label.f.feature.id, Some(Value::Number(42.))));
 }
+
+#[test]
+fn zoom_out_preview_keeps_vector_data_while_intermediate_requests_are_pending() {
+    let style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+        "layers":[{"id":"dots","type":"circle","source":"s","source-layer":"p",
+        "paint":{"circle-color":"#00ff00"}}]});
+    let view = |z: u8| {
+        let mut v = View::tile(z, 1 << (z - 1), 1 << (z - 1), 512);
+        v.tiled = false;
+        v
+    };
+    let mut r = Renderer::new(&style.to_string(), view(5)).unwrap();
+    let data = tile(mvt::GeomType::Point, vec![[2048, 2048]], &[]);
+    r.provide(&request(&r), Some(&data));
+    for z in (1..=4).rev() {
+        r.set_view(view(z));
+        let url = format!("/{z}/{0}/{0}", 1 << (z - 1));
+        assert_eq!(request(&r), url);
+        let pixels = r.render_frame(0, None).unwrap().0;
+        let center = 256 >> (5 - z);
+        let pixel = pixels.as_chunks::<4>().0[center * 512 + center];
+        assert_eq!(pixel, if z >= 2 { [0, 255, 0, 255] } else { [0; 4] }, "z{z}");
+        assert_eq!(request(&r), url);
+    }
+}

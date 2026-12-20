@@ -1465,6 +1465,31 @@ impl Renderer {
             }
             draw.insert((tile, data));
         };
+        // A fast zoom out can outrun multiple requests. With no parent to
+        // fill gaps, use GL JS TileManager's best resident generation (up
+        // to three levels). Never draw nested copies of unclipped features.
+        if parent.is_none() && src.ty == "vector" {
+            let mut generations = [Vec::new(), Vec::new(), Vec::new()];
+            for (&child, data) in &src.tiles {
+                let depth = child.z.saturating_sub(id.z);
+                if (1..=3).contains(&depth) && data.is_some() && child.parent_at(id.z) == id {
+                    generations[usize::from(depth - 1)].push(child);
+                }
+            }
+            // Count coverage in units of 1/64 of the ideal tile. Prefer
+            // the closest zoom on ties (max_by_key returns the last tie).
+            let (_, best) = generations
+                .into_iter()
+                .zip([16, 4, 1])
+                .rev()
+                .map(|(tiles, weight)| (tiles.len() * weight, tiles))
+                .max_by_key(|(coverage, _)| *coverage)
+                .unwrap();
+            for child in best {
+                add(RenderTile { canonical: child, overscaled_z: child.z, wrap: t.wrap }, child);
+            }
+            return;
+        }
         let children = [0, 1, 2, 3].map(|i| TileId { z: id.z + 1, x: id.x * 2 + i % 2, y: id.y * 2 + i / 2 });
         if children.iter().any(cached) {
             for child in children {
