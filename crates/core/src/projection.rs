@@ -418,19 +418,25 @@ impl Projection {
             return None;
         }
         // Rows -1 and `cells + 1` are the poles (`extendToNorthPole`, `extendToSouthPole`).
-        let row = |j: isize| -> Vec<[f64; 3]> {
+        // Each longitude is shared by every row, including the polar caps.
+        let columns: Vec<_> = (0..=cells)
+            .map(|i| {
+                let lam = self.p.lam(i as f64 / cells as f64 * 360.0 - 180.0);
+                (lam.sin_cos(), (0.5 * lam).sin())
+            })
+            .collect();
+        let row = |j: isize, out: &mut Vec<[f64; 3]>| {
             let phi = match j {
                 -1 => std::f64::consts::FRAC_PI_2,
                 j if j > cells as isize => -std::f64::consts::FRAC_PI_2,
                 j => crate::tile::mercator_lat(j as f64 / cells as f64).to_radians(),
             };
-            (0..=cells)
-                .map(|i| {
-                    let lam = self.p.lam(i as f64 / cells as f64 * 360.0 - 180.0);
-                    let (xy, _, z) = g.forward_vp(lam, phi);
-                    [xy[0], xy[1], z]
-                })
-                .collect()
+            let lat = (phi.sin_cos(), (0.5 * (phi - g.phi_0)).sin());
+            out.clear();
+            out.extend(columns.iter().map(|&lon| {
+                let (xy, _, z) = g.forward_vp_trig(lon, lat);
+                [xy[0], xy[1], z]
+            }));
         };
         let mut triangles = Vec::new();
         let mut cut = |corners: [[f64; 3]; 3]| {
@@ -456,15 +462,16 @@ impl Projection {
                 triangles.push([ring[0], ring[i], ring[i + 1]]);
             }
         };
-        let mut upper = row(-1);
+        let (mut upper, mut lower) = (Vec::new(), Vec::new());
+        row(-1, &mut upper);
         for j in 0..=cells as isize + 1 {
-            let lower = row(j);
+            row(j, &mut lower);
             for i in 0..cells {
                 // `createTileMesh`: each quad is split along its north-east to south-west diagonal.
                 cut([upper[i], lower[i], upper[i + 1]]);
                 cut([upper[i + 1], lower[i], lower[i + 1]]);
             }
-            upper = lower;
+            std::mem::swap(&mut upper, &mut lower);
         }
         Some((triangles, inner))
     }
@@ -1321,12 +1328,14 @@ impl Globe {
     }
 
     fn forward_vp(&self, lam: f64, phi: f64) -> ([f64; 2], f64, f64) {
-        let (sinphi, cosphi) = phi.sin_cos();
-        let (sinlam, coslam) = lam.sin_cos();
-        let half_dphi = 0.5 * (phi - self.phi_0);
-        let half_lam = 0.5 * lam;
-        let s_dphi = half_dphi.sin();
-        let s_lam = half_lam.sin();
+        self.forward_vp_trig((lam.sin_cos(), (0.5 * lam).sin()), (phi.sin_cos(), (0.5 * (phi - self.phi_0)).sin()))
+    }
+
+    fn forward_vp_trig(
+        &self,
+        ((sinlam, coslam), s_lam): ((f64, f64), f64),
+        ((sinphi, cosphi), s_dphi): ((f64, f64), f64),
+    ) -> ([f64; 2], f64, f64) {
         // `1 - z'` via haversine to avoid cancellation near the center at high zoom.
         let one_minus_z = 2.0 * (s_dphi * s_dphi + cosphi * self.cosph0 * s_lam * s_lam);
         let z = 1.0 - one_minus_z;

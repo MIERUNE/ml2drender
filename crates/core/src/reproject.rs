@@ -884,7 +884,7 @@ impl Warp {
             let any = xs.iter().any(|v| v.is_finite())
                 || (self.globe && {
                     let r = self.proj.globe_disk_radius_px() * self.pixel_ratio;
-                    let (cx, cy) = (self.size[0] as f64 / 2.0, self.size[1] as f64 / 2.0);
+                    let (cx, cy) = (self.full_size[0] as f64 / 2.0, self.full_size[1] as f64 / 2.0);
                     let (x0, x1) = ((i * GRID) as f64, ((i + 1) * GRID) as f64);
                     let (y0, y1) = ((j * GRID) as f64, ((j + 1) * GRID) as f64);
                     let dx = cx.clamp(x0, x1) - cx;
@@ -1769,6 +1769,38 @@ mod tests {
         let (far, near_pole) = (warp(500e3, -2.2e6, 500e3), warp(0.0, -500e3, 500e3));
         assert_eq!(far, (near_pole.0, 2.0));
         assert!(near_pole.1 < 2.0);
+    }
+
+    #[test]
+    fn cropped_globe_uses_full_grid_for_the_limb_and_empty_cells() {
+        let view = View {
+            center: [12., 20.],
+            zoom: 0.,
+            bearing: 17.,
+            width: 263,
+            height: 241,
+            pixel_ratio: 2.,
+            margin: 37,
+            tiled: false,
+        };
+        let (mut padded, _) = Warp::new_globe(&view, 1.);
+        for empty in [false, true] {
+            if empty {
+                // Force the exact fallback used by cells with no visible corner.
+                padded.nodes = Rc::from([]);
+            }
+            let compact = padded.without_margin();
+            assert!(Rc::ptr_eq(&compact.limb, &padded.limb));
+            let m = padded.margin;
+            for y in 0..compact.size[1] {
+                let expected = padded.world_row(y + m, m, m + compact.size[0]);
+                let actual = compact.world_row(y + compact.offset, compact.offset, compact.offset + compact.size[0]);
+                assert!(
+                    expected.map(|p| p.map(f64::to_bits)).eq(actual.map(|p| p.map(f64::to_bits))),
+                    "row {y}, empty={empty}"
+                );
+            }
+        }
     }
 
     #[test]
