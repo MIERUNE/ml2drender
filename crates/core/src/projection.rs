@@ -388,6 +388,87 @@ impl Projection {
         }
     }
 
+    /// For a pure `Globe` projection: what MapLibre GL JS's tile mesh draws along the horizon.
+    /// GL JS draws backgrounds and rasters as flat triangles between vertices on the sphere,
+    /// `cells` quads around the world, cut at the horizon plane. Their outline is inside the
+    /// sphere's by up to a chord's sagitta. Returns the cut triangles near the horizon (CRS CSS
+    /// pixels) and the radius within which the mesh covers everything, or `None` if `skip`
+    /// says that radius already holds all that is needed.
+    pub(crate) fn globe_limb_mesh(&self, skip: impl FnOnce(f64) -> bool) -> Option<(Vec<[[f64; 2]; 3]>, f64)> {
+        let Method::Globe(g) = &self.method else { return None };
+        if g.globeness < 0.9999 {
+            return None;
+        }
+        let cells = Globe::limb_cells(g.world_size)?;
+        let screen = |[x, y, z]: [f64; 3]| {
+            let s = g.dist / (g.dist + g.radius * (1.0 - z));
+            [x * s, y * s]
+        };
+        let ring = |z: f64| screen([g.radius * (1.0 - z * z).sqrt(), 0.0, z])[0];
+        // The longest chord is a pole's (from Web Mercator's last latitude). Triangles wholly more
+        // than `band` in front of the horizon plane end inside `inner`, four of its sagittas in.
+        let sagitta = ring(g.horizon_z) * (1.0 - (45f64.to_radians() - crate::tile::MAX_LAT.to_radians() / 2.0).cos());
+        let mut band = 0.01;
+        while band < (1.0 - g.horizon_z) / 2.0 && ring(g.horizon_z) - ring(g.horizon_z + band) < 4.0 * sagitta {
+            band *= 1.25;
+        }
+        let band = band.min((1.0 - g.horizon_z) / 2.0);
+        let inner = ring(g.horizon_z + band) * (1.0 - 1e-9);
+        if skip(inner) {
+            return None;
+        }
+        // Rows -1 and `cells + 1` are the poles (`extendToNorthPole`, `extendToSouthPole`).
+        let row = |j: isize| -> Vec<[f64; 3]> {
+            let phi = match j {
+                -1 => std::f64::consts::FRAC_PI_2,
+                j if j > cells as isize => -std::f64::consts::FRAC_PI_2,
+                j => crate::tile::mercator_lat(j as f64 / cells as f64).to_radians(),
+            };
+            (0..=cells)
+                .map(|i| {
+                    let lam = self.p.lam(i as f64 / cells as f64 * 360.0 - 180.0);
+                    let (xy, _, z) = g.forward_vp(lam, phi);
+                    [xy[0], xy[1], z]
+                })
+                .collect()
+        };
+        let mut triangles = Vec::new();
+        let mut cut = |corners: [[f64; 3]; 3]| {
+            let d = corners.map(|p| p[2] - g.horizon_z);
+            if d.iter().all(|&v| v < 0.0) || d.iter().all(|&v| v > band) {
+                return;
+            }
+            let mut ring = [[0.0; 2]; 4];
+            let mut n = 0;
+            for i in 0..3 {
+                let (p, q, dp, dq) = (corners[i], corners[(i + 1) % 3], d[i], d[(i + 1) % 3]);
+                if dp >= 0.0 {
+                    ring[n] = screen(p);
+                    n += 1;
+                }
+                if (dp < 0.0) != (dq < 0.0) {
+                    let t = dp / (dp - dq);
+                    ring[n] = screen([0, 1, 2].map(|k| p[k] + t * (q[k] - p[k])));
+                    n += 1;
+                }
+            }
+            for i in 1..n.saturating_sub(1) {
+                triangles.push([ring[0], ring[i], ring[i + 1]]);
+            }
+        };
+        let mut upper = row(-1);
+        for j in 0..=cells as isize + 1 {
+            let lower = row(j);
+            for i in 0..cells {
+                // `createTileMesh`: each quad is split along its north-east to south-west diagonal.
+                cut([upper[i], lower[i], upper[i + 1]]);
+                cut([upper[i + 1], lower[i], lower[i + 1]]);
+            }
+            upper = lower;
+        }
+        Some((triangles, inner))
+    }
+
     /// CRS units → degrees, `None` outside the projection's domain.
     pub fn inverse(&self, xy: [f64; 2]) -> Option<[f64; 2]> {
         if matches!(self.method, Method::LongLat) {
@@ -1216,6 +1297,20 @@ pub struct Globe {
 }
 
 impl Globe {
+    // GL JS halves subdivisions per tile down to 32. Across the world this gives
+    // 128 cells through z2 and 256 at z3. Bound the cost at higher zooms, where
+    // the horizon may span several tile LODs and a uniform mesh is less useful.
+    fn limb_cells(world_size: f64) -> Option<usize> {
+        const Z3: f64 = 512.0 * 8.0 * (1.0 - 1e-9);
+        if world_size >= 2.0 * Z3 {
+            None
+        } else if world_size >= Z3 {
+            Some(256)
+        } else {
+            Some(128)
+        }
+    }
+
     fn new(lat_0: f64, radius: f64, dist: f64, world_size: f64, globeness: f64) -> Self {
         let phi_0 = lat_0.clamp(-90.0, 90.0).to_radians();
         let (sinph0, cosph0) = phi_0.sin_cos();
@@ -3095,6 +3190,15 @@ mod tests {
         .unwrap();
         let apex = aea.forward(0.0, 90.0);
         assert_eq!(aea.inverse([1e6, apex[1] + 5e6]), None);
+    }
+
+    #[test]
+    fn globe_limb_resolution_at_integer_zooms() {
+        let cells = |z: f64| Globe::limb_cells(512.0 * 2f64.powf(z));
+        assert_eq!(cells(2.999999), Some(128));
+        assert_eq!(cells(3.0), Some(256));
+        assert_eq!(cells(3.999999), Some(256));
+        assert_eq!(cells(4.0), None);
     }
 
     #[test]

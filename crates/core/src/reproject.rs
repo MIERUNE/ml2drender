@@ -296,6 +296,83 @@ pub struct Warp {
     /// Screen device pixel of the north/south pole when visible on a globe (`globeness > 0.98`).
     north_pole: Option<[f64; 2]>,
     south_pole: Option<[f64; 2]>,
+    /// `Limb::new`, computed once and shared across `without_margin`.
+    limb: Rc<std::cell::OnceCell<Option<Limb>>>,
+}
+
+/// The outline of MapLibre GL JS's tile mesh along a globe's horizon (`Projection::globe_limb_mesh`),
+/// in device pixels of `full_size`, as `Warp::merc` takes them.
+#[derive(Debug)]
+struct Limb {
+    center: [f64; 2],
+    /// Squared radius within which every point is on the mesh.
+    inner: f64,
+    /// The triangles by their direction from `center`, and those too wide for that.
+    sectors: Vec<Vec<[[f64; 2]; 3]>>,
+    wide: Vec<[[f64; 2]; 3]>,
+}
+
+impl Limb {
+    fn new(warp: &Warp) -> Option<Limb> {
+        let to_pixel = |p: [f64; 2]| warp.crs_to_full_pixel(p);
+        let center = to_pixel([0.0, 0.0]);
+        let radius = |r: f64| {
+            let p = to_pixel([r, 0.0]);
+            (p[0] - center[0]).hypot(p[1] - center[1])
+        };
+        // Nothing to cut when the mesh covers the full view (and the nodes around it).
+        let far = [0.0, warp.full_size[0] as f64]
+            .into_iter()
+            .flat_map(|x| [0.0, warp.full_size[1] as f64].map(|y| (x - center[0]).hypot(y - center[1])))
+            .fold(0.0, f64::max)
+            + 2.0 * GRID as f64;
+        let (triangles, inner) = warp.proj.globe_limb_mesh(|inner| radius(inner) > far)?;
+        let count = 512;
+        let mut limb =
+            Limb { center, inner: radius(inner).powi(2), sectors: vec![Vec::new(); count], wide: Vec::new() };
+        for t in triangles {
+            let t = t.map(to_pixel);
+            if (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) == (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]) {
+                continue;
+            }
+            let angle = |p: [f64; 2]| (p[1] - center[1]).atan2(p[0] - center[0]);
+            let first = angle(t[0]);
+            let (mut lo, mut hi) = (0.0f64, 0.0f64);
+            for p in &t[1..] {
+                let turn =
+                    (angle(*p) - first + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+                (lo, hi) = (lo.min(turn), hi.max(turn));
+            }
+            if !(hi - lo < std::f64::consts::FRAC_PI_2) {
+                limb.wide.push(t);
+                continue;
+            }
+            let (a, b) = (limb.sector(first + lo) + count - 1, limb.sector(first + hi) + count + 1);
+            let b = if b < a { b + count } else { b };
+            for i in a..=b {
+                limb.sectors[i % count].push(t);
+            }
+        }
+        Some(limb)
+    }
+
+    fn sector(&self, angle: f64) -> usize {
+        let n = self.sectors.len();
+        ((angle.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU * n as f64) as usize).min(n - 1)
+    }
+
+    fn contains(&self, x: f64, y: f64) -> bool {
+        let (dx, dy) = (x - self.center[0], y - self.center[1]);
+        if dx * dx + dy * dy < self.inner {
+            return true;
+        }
+        let inside = |t: &[[f64; 2]; 3]| {
+            let side = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+            let s = [side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0])];
+            s.iter().all(|&v| v >= 0.0) || s.iter().all(|&v| v <= 0.0)
+        };
+        self.sectors[self.sector(dy.atan2(dx))].iter().chain(&self.wide).any(inside)
+    }
 }
 
 impl Warp {
@@ -479,6 +556,7 @@ impl Warp {
             globeness,
             planet_scale: 1.0,
             north_pole: None,
+            limb: Default::default(),
             south_pole: None,
         };
         let in_domain = |x: f64, y: f64| warp.lnglat(x, y);
@@ -566,6 +644,7 @@ impl Warp {
             all_valid: self.all_valid,
             rows: Rc::clone(&self.rows),
             inner: Default::default(),
+            limb: Rc::clone(&self.limb),
             pixel_ratio: self.pixel_ratio,
             picture_ratio: self.picture_ratio,
             globe: self.globe,
@@ -612,6 +691,10 @@ impl Warp {
         let Some([lng, lat]) = self.lnglat(x, y) else {
             return [f64::NAN; 2];
         };
+        // On a globe, MapLibre GL JS draws no further than its tile mesh's outline.
+        if self.globe && self.limb.get_or_init(|| Limb::new(self)).as_ref().is_some_and(|l| !l.contains(x, y)) {
+            return [f64::NAN; 2];
+        }
         let lng = self.reference_lng + (lng - self.reference_lng + 540.0).rem_euclid(360.0) - 180.0;
         let my = if self.globe {
             tile::mercator_y(lat.clamp(-85.05112877980659, 85.05112877980659)).clamp(0.0, 1.0 - 1e-9)
@@ -693,13 +776,18 @@ impl Warp {
         self.proj.project_world_row(p[0] * 360.0 - 180.0, p[1], &self.rows)
     }
 
-    /// CRS coordinates → output device pixel.
-    fn crs_to_screen(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+    /// CRS coordinates → device pixel of `full_size`, as `Warp::merc` takes them.
+    fn crs_to_full_pixel(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let b = self.bbox;
-        let [sx, sy] = self.turned([
+        self.turned([
             (x - b[0]) / (b[2] - b[0]) * self.full_size[0] as f64,
             (b[3] - y) / (b[3] - b[1]) * self.full_size[1] as f64,
-        ]);
+        ])
+    }
+
+    /// CRS coordinates → output device pixel.
+    fn crs_to_screen(&self, p: [f64; 2]) -> [f64; 2] {
+        let [sx, sy] = self.crs_to_full_pixel(p);
         let o = self.offset as f64;
         [sx - o, sy - o]
     }
