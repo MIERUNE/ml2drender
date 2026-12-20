@@ -218,19 +218,25 @@ fn resample(
 /// that started it, even when a later part is prepended or bridges two chains.
 pub fn merge_lines<'a>(items: impl IntoIterator<Item = (Option<String>, &'a mut Vec<Vec<P>>)>) {
     use crate::hash::HashMap;
-    let key = |text: &str, p: P| format!("{text}:{}:{}", p[0], p[1]);
-    let (mut left, mut right): (HashMap<String, usize>, HashMap<String, usize>) = Default::default();
+    // Equal texts share an id; equal coordinates share their bits (they are integers in tile units).
+    let mut texts: HashMap<String, u32> = HashMap::default();
+    let key = |text: u32, p: P| (text, p[0].to_bits(), p[1].to_bits());
+    let (mut left, mut right): (HashMap<(u32, u64, u64), usize>, HashMap<(u32, u64, u64), usize>) = Default::default();
     let mut parts: Vec<Vec<P>> = Vec::new();
     let mut owners = Vec::new();
     // A consumed chain has no chunks left.
     let mut merged: Vec<(usize, Vec<usize>)> = Vec::new();
     for (text, geometry) in items {
         let owner = owners.len();
+        let text = text.filter(|t| !t.is_empty()).map(|t| {
+            let next = texts.len() as u32;
+            *texts.entry(t).or_insert(next)
+        });
         for line in geometry.drain(..) {
             let fi = parts.len();
             parts.push(line);
             let line = &parts[fi];
-            let Some(text) = text.as_deref().filter(|t| !t.is_empty() && !line.is_empty()) else {
+            let Some(text) = text.filter(|_| !line.is_empty()) else {
                 merged.push((owner, vec![fi]));
                 continue;
             };
@@ -239,11 +245,11 @@ pub fn merge_lines<'a>(items: impl IntoIterator<Item = (Option<String>, &'a mut 
                 (Some(ri), Some(li)) if ri != li => {
                     // mergeFromLeft: this line goes in front of `li`.
                     left.remove(&rk);
-                    left.insert(lk.clone(), li);
+                    left.insert(lk, li);
                     merged[li].1.insert(0, fi);
                     // mergeFromRight: `li` (now starting with this line) goes after `ri`.
                     right.remove(&lk);
-                    right.insert(rk.clone(), ri);
+                    right.insert(rk, ri);
                     let chunks = std::mem::take(&mut merged[li].1);
                     merged[ri].1.extend(chunks);
                     left.remove(&lk);
@@ -477,6 +483,27 @@ mod tests {
         assert!(c.is_empty());
         assert_eq!(icon, [segment(7, 8)]);
         assert_eq!(other, [segment(7, 8)]);
+    }
+
+    #[test]
+    fn merge_only_lines_with_the_same_nonempty_text() {
+        let mut a = vec![segment(0, 1)];
+        let mut b = vec![segment(1, 2)];
+        let mut empty = vec![segment(2, 3)];
+        let mut also_empty = vec![segment(3, 4)];
+        let mut other = vec![segment(2, 3)];
+        merge_lines([
+            (Some("Main St".into()), &mut a),
+            (Some("Main St".into()), &mut b),
+            (Some(String::new()), &mut empty),
+            (Some(String::new()), &mut also_empty),
+            (Some("Main".into()), &mut other),
+        ]);
+        assert_eq!(a, [vec![[0., 0.], [1., 0.], [2., 0.]]]);
+        assert!(b.is_empty());
+        assert_eq!(empty, [segment(2, 3)]);
+        assert_eq!(also_empty, [segment(3, 4)]);
+        assert_eq!(other, [segment(2, 3)]);
     }
 
     #[test]
