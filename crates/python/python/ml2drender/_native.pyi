@@ -47,6 +47,9 @@ class Renderer:
         """Runtime ``["feature-state", ...]`` overrides as a JSON array of entries; None clears them."""
     def set_keep_buckets(self, keep: bool) -> None:
         """Whether layer buckets are kept after they are drawn."""
+    def trim_tiles(self, keep_parent: bool) -> None:
+        """Drop tiles and layer buckets, keeping the style, sources, sprites and glyphs; with ``keep_parent``, each
+        source keeps one vector tile sliced for the current view. Call only when no render is in progress."""
     def set_ticket(self, ticket: int) -> None:
         """For renders overlapping on one renderer, each with an increasing ticket set before each of its calls:
         tiles needed or provided from now on are kept for render ``ticket``."""

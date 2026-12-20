@@ -78,7 +78,7 @@ The symbols carry documentation comments, which Xcode shows in Quick Help and Do
 
 | | |
 |---|---|
-| `MapRenderer(style:loadResource:cacheTTL:)` | A renderer of `style` (the style JSON as `Data`), fixed for its life. `loadResource` is an optional `MapRenderer.Loader`, `@Sendable (String) async throws -> Data?`. Decoded resources are reused by renders within `cacheTTL` seconds (default 300) of when they started being kept; `0` disables reuse (and lowers peak memory), `.infinity` never expires. An actor: safe to call from any task. |
+| `MapRenderer(style:loadResource:cacheTTL:cacheTiles:)` | A renderer of `style` (the style JSON as `Data`), fixed for its life. `loadResource` is an optional `MapRenderer.Loader`, `@Sendable (String) async throws -> Data?`. Decoded resources are reused by renders within `cacheTTL` seconds (default 300) of when they started being kept; `0` disables reuse (and lowers peak memory), `.infinity` never expires. `cacheTiles` (a `TileRetention`) is what is kept when the last overlapping render finishes: the tile cache (`.lru`, default), at most one overzoom vector parent per source (`.parent`) or no tiles (`.none`); the last two release layer buckets and keep the style, TileJSON, sprites and glyphs until `cacheTTL` expires. An actor: safe to call from any task. |
 | `try await renderer.renderView(view)` | A `RenderedImage` of the Web Mercator camera `view`, after loading the resources it needs. |
 | `try await renderer.renderTile(tile)` | A `RenderedImage` of the XYZ tile `tile`. Its labels are placed so that tiles join (see below). |
 | `try await renderer.render(box)` | A `RenderedImage` of the `LngLatBox` `box`. |

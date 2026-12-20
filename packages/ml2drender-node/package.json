@@ -1,6 +1,6 @@
 {
   "name": "@ml2drender/node",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "MapLibre style 2D renderer in pure Rust, as a native Node.js addon (Node-API)",
   "license": "BSD-3-Clause",
   "repository": {
