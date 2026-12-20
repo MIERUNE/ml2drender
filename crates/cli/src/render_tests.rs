@@ -105,6 +105,97 @@ fn initial_style(mut wrapper: Value, load_style: impl FnOnce(&str) -> Value) -> 
     style
 }
 
+// A single local image installed before the first drawable frame can use
+// the normal sprite path. Never collapse image replacement or layer edits.
+struct InitialImage {
+    name: String,
+    file: PathBuf,
+    ratio: f64,
+    sdf: bool,
+}
+
+fn initial_image(style: &mut Value) -> Option<InitialImage> {
+    let test = &style["metadata"]["test"];
+    if style.get("sprite").is_some() || test.get("fadeDuration").is_some_and(|v| v.as_f64() != Some(0.)) {
+        return None;
+    }
+    let ops = test["operations"].as_array()?;
+    let (wait, setup) = ops.split_last()?;
+    if wait != &json!(["wait"]) {
+        return None;
+    }
+    let empty = style["layers"].as_array()?.is_empty();
+    // Untimed waits before adding the first layer only settle an empty map.
+    let mut setup = setup.iter().filter(|op| !(empty && op[0] == "wait" && op.get(1).is_none()));
+    let image = setup.next()?;
+    let (source, layer) = match (setup.next(), setup.next(), setup.next()) {
+        (None, None, None) => (None, None),
+        (Some(layer), None, None) if empty => (None, Some(layer)),
+        (Some(source), Some(layer), None) if empty => (Some(source), Some(layer)),
+        _ => return None,
+    };
+    if image[0] != "addImage" || image.get(4).is_some() {
+        return None;
+    }
+    let path = image[2].as_str()?;
+    let file = Path::new(path.strip_prefix("./").unwrap_or(path));
+    if !file.components().all(|c| matches!(c, std::path::Component::Normal(_))) || !path.ends_with(".png") {
+        return None;
+    }
+    if let Some(options) = image.get(3) {
+        for (key, value) in options.as_object()? {
+            match key.as_str() {
+                "pixelRatio" if value.as_f64()? > 0. => (),
+                "sdf" if value.is_boolean() => (),
+                _ => return None,
+            }
+        }
+    }
+    let image = InitialImage {
+        name: image[1].as_str()?.to_owned(),
+        file: file.to_owned(),
+        ratio: image[3]["pixelRatio"].as_f64().unwrap_or(1.),
+        sdf: image[3]["sdf"].as_bool().unwrap_or(false),
+    };
+    if let Some(layer) = layer {
+        if layer[0] != "addLayer" || !layer[1].is_object() || layer.get(2).is_some() {
+            return None;
+        }
+        let layer = layer[1].clone();
+        if let Some(source) = source {
+            let id = source[1].as_str()?.to_owned();
+            if source[0] != "addSource"
+                || source.get(3).is_some()
+                || !source[2].is_object()
+                || !style["sources"].as_object()?.is_empty()
+                || layer["source"] != id
+            {
+                return None;
+            }
+            style["sources"][id] = source[2].clone();
+        }
+        style["layers"] = json!([layer]);
+    }
+    style["metadata"]["test"].as_object_mut()?.remove("operations");
+    style["sprite"] = json!("local://fixture/image");
+    Some(image)
+}
+
+impl InitialImage {
+    fn provide(&self, r: &mut Renderer, assets: &Path, pixel_ratio: f64) -> Result<(), String> {
+        let file = assets.join(&self.file);
+        let png = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let reader = png::Decoder::new(std::io::Cursor::new(&png)).read_info().map_err(|e| e.to_string())?;
+        let (width, height) = reader.info().size();
+        let entry = json!({(self.name.clone()): {"x":0,"y":0,"width":width,"height":height,
+            "pixelRatio":self.ratio,"sdf":self.sdf}});
+        let density = if pixel_ratio > 1. { "@2x" } else { "" };
+        r.provide(&format!("local://fixture/image{density}.json"), Some(entry.to_string().as_bytes()));
+        r.provide(&format!("local://fixture/image{density}.png"), Some(&png));
+        Ok(())
+    }
+}
+
 pub fn run(root: &Path, filter: Option<&str>) {
     let tests_dir = root.join("fixtures/render/tests");
     let suite = Suite {
@@ -131,7 +222,8 @@ pub fn run(root: &Path, filter: Option<&str>) {
         })
         .collect();
     let outcomes = run_cases(&cases, |(id, path)| {
-        let style = initial_style(read_json(path), |file| read_json(&suite.assets.join("styles").join(file)));
+        let mut style = initial_style(read_json(path), |file| read_json(&suite.assets.join("styles").join(file)));
+        let image = initial_image(&mut style);
         let layer_types: BTreeSet<String> = style["layers"]
             .as_array()
             .into_iter()
@@ -140,7 +232,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
             .collect();
         let (outcome, hash) = match exclusion(&exclusions, &style) {
             Some(reason) => (Outcome::Skip(reason), None),
-            None => run_one(path.parent().unwrap(), &style, &suite, &out_dir.join(id)),
+            None => run_one(path.parent().unwrap(), &style, image.as_ref(), &suite, &out_dir.join(id)),
         };
         (layer_types, outcome, hash)
     });
@@ -228,12 +320,25 @@ pub fn run(root: &Path, filter: Option<&str>) {
 
 /// The outcome, and a hash of the compared RGBA (to check that an optimization keeps the output
 /// bit for bit: compare `hash` in results.json before and after).
-fn run_one(dir: &Path, style: &Value, suite: &Suite, out_dir: &Path) -> (Outcome, Option<String>) {
+fn run_one(
+    dir: &Path,
+    style: &Value,
+    image: Option<&InitialImage>,
+    suite: &Suite,
+    out_dir: &Path,
+) -> (Outcome, Option<String>) {
     let mut hash = None;
-    (compare_one(dir, style, suite, out_dir, &mut hash), hash)
+    (compare_one(dir, style, image, suite, out_dir, &mut hash), hash)
 }
 
-fn compare_one(dir: &Path, style: &Value, suite: &Suite, out_dir: &Path, hash: &mut Option<String>) -> Outcome {
+fn compare_one(
+    dir: &Path,
+    style: &Value,
+    image: Option<&InitialImage>,
+    suite: &Suite,
+    out_dir: &Path,
+    hash: &mut Option<String>,
+) -> Outcome {
     let t = &style["metadata"]["test"];
     let width = t["width"].as_u64().unwrap_or(512) as u32;
     let height = t["height"].as_u64().unwrap_or(512) as u32;
@@ -255,9 +360,7 @@ fn compare_one(dir: &Path, style: &Value, suite: &Suite, out_dir: &Path, hash: &
         margin: 0,
         tiled: false,
     };
-    let max_zoom = t["maxZoom"].as_f64();
-    let cross_source = t["crossSourceCollisions"].as_bool().unwrap_or(true);
-    let rgba = match render(style, view, None, max_zoom, cross_source, suite, out_dir) {
+    let rgba = match render(style, view, None, image, suite, out_dir) {
         Ok(rgba) => rgba,
         Err(e) => return Outcome::Fail(e),
     };
@@ -374,7 +477,7 @@ fn projected_one(
     };
     let (w, h) =
         ((width as f64 * view.pixel_ratio).round() as usize, (height as f64 * view.pixel_ratio).round() as usize);
-    let rgba = render(style, View::tile(0, 0, 0, 512), Some(&view), None, true, suite, out_dir)?;
+    let rgba = render(style, View::tile(0, 0, 0, 512), Some(&view), None, suite, out_dir)?;
     let hash = hash_rgba(&rgba);
     let expected = decode_png(snapshot).filter(|&(ew, eh, _)| (ew, eh) == (w, h)).map(|(_, _, px)| px);
     if expected.as_ref() == Some(&rgba) {
@@ -404,18 +507,22 @@ fn render(
     style: &Value,
     view: View,
     projected: Option<&ProjectedView>,
-    max_zoom: Option<f64>,
-    cross_source_collisions: bool,
+    image: Option<&InitialImage>,
     suite: &Suite,
     out_dir: &Path,
 ) -> Result<Vec<u8>, String> {
     let mut r = Renderer::new(&style.to_string(), view).map_err(|e| e.to_string())?;
     if let Some(p) = projected {
         r.set_projected_view(p).map_err(|e| e.to_string())?;
+    } else {
+        let t = &style["metadata"]["test"];
+        r.set_cross_source_collisions(t["crossSourceCollisions"].as_bool().unwrap_or(true));
+        if let Some(z) = t["maxZoom"].as_f64() {
+            r.set_max_zoom(z);
+        }
     }
-    r.set_cross_source_collisions(cross_source_collisions);
-    if let Some(z) = max_zoom {
-        r.set_max_zoom(z);
+    if let Some(image) = image {
+        image.provide(&mut r, &suite.assets, view.pixel_ratio)?;
     }
     apply_operations(&mut r, style, view, suite)?;
     load_resources(&mut r, suite)?;
@@ -692,6 +799,40 @@ fn encode_png(path: &Path, w: usize, h: usize, rgba: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_image_preserves_density_and_checks_added_layers() {
+        let mut style = json!({"version":8, "sources":{}, "layers":[], "metadata":{"test":{"operations":[
+            ["wait"], ["addImage","pin","./image/pin.png",{"pixelRatio":1.5,"sdf":true}], ["wait"],
+            ["addSource","s",{"type":"geojson"}], ["wait"],
+            ["addLayer",{"id":"pins","source":"s","type":"symbol"}], ["wait"]
+        ]}}});
+        let image = initial_image(&mut style).unwrap();
+        assert_eq!(image.file, Path::new("image/pin.png"));
+        assert_eq!(image.ratio, 1.5);
+        assert!(image.sdf);
+        assert_eq!(style["sources"]["s"]["type"], "geojson");
+        assert_eq!(exclusion(&json!({}), &style), None);
+        assert!(exclusion(&json!({"layer_types":{"symbol":"excluded"}}), &style).is_some());
+    }
+
+    #[test]
+    fn unsupported_image_sequences_are_left_intact() {
+        let add = json!(["addImage", "pin", "image/pin.png"]);
+        for ops in [
+            json!([add, ["wait"], ["removeImage", "pin"], add, ["wait"]]),
+            json!([add,["wait",50],["addLayer",{"id":"x"}],["wait"]]),
+            json!([["addImage", "pin", "../pin.png"], ["wait"]]),
+            json!([["addImage","pin","image/pin.png",{"pixelRatio":0}],["wait"]]),
+            json!([["addImage","pin","image/pin.png",{"stretchX":[]}],["wait"]]),
+        ] {
+            let mut style = json!({"version":8,"sources":{},"layers":[],"metadata":{"test":{"operations":ops}}});
+            let original = style.clone();
+            assert!(initial_image(&mut style).is_none());
+            assert_eq!(style, original);
+            assert!(exclusion(&json!({}), &style).is_some());
+        }
+    }
 
     #[test]
     fn local_style_keeps_camera_operations_and_uses_packaged_tiles() {
