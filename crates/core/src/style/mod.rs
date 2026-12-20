@@ -93,25 +93,17 @@ impl Style {
                 spec,
             });
         }
-        let projection = json.get("projection").filter(|v| v.is_object()).and_then(|proj| {
-            let mut mini = serde_json::Map::new();
-            mini.insert("projection".into(), proj.clone());
-            if let Some(state) = json.get("state") {
-                mini.insert("state".into(), state.clone());
-            }
-            ex::style::Style::parse_lenient(J::Object(mini)).into_parts().projection
-        });
+        let projection = ex::style::RootProperties::from_style(&json);
         Style { json, layers, symbols, projection }
     }
 
     /// MapLibre GL JS's `globeness` (0 = flat Web Mercator, 1 = vertical-perspective globe,
     /// 0..1 = transition between them) for the style's `projection.type` at `zoom`.
     pub fn globeness(&self, zoom: f64) -> f64 {
-        let Some(prop) = self.projection.as_ref().and_then(|p| p.get(ex::style::Projection::Type)) else {
+        let env = ex::Environment::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script);
+        let Some(val) = self.projection.as_ref().and_then(|p| p.evaluate(ex::style::Projection::Type, &env)) else {
             return 0.0;
         };
-        let val =
-            prop.evaluate(&ex::EvalContext::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script));
         let name_globeness = |name: &str| match name {
             "vertical-perspective" => 1.0,
             // MapLibre GL JS expands `"globe"` to `["interpolate", ["linear"], ["zoom"], 11, "vertical-perspective", 12, "mercator"]`.

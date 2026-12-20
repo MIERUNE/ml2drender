@@ -482,6 +482,22 @@ impl Warp {
         (1.0 - self.globeness) + self.globeness * (self.planet_scale / cos_lat)
     }
 
+    /// `(dist_ratio, occluded, pitched_correction)` at Mercator world point `p` (world = 1) in one pass.
+    pub fn globe_perspective_info(&self, p: [f64; 2]) -> (f64, bool, f64) {
+        let in_meridian = !self.central_x.is_some_and(|c| (p[0] - c).abs() > 0.5);
+        let (dist_ratio, in_front, cos_lat) = self.proj.globe_perspective_info(p[0] * 360.0 - 180.0, p[1], &self.rows);
+        let corr = (1.0 - self.globeness) + self.globeness * (self.planet_scale / cos_lat.max(1e-6));
+        (dist_ratio, !(in_meridian && in_front), corr)
+    }
+
+    /// Project a pure-globe Mercator point `p` (world = 1) to output device pixels and report
+    /// whether it is visible (`in_domain`), computing both in a single cached pass.
+    pub fn globe_pure_project_screen(&self, p: [f64; 2]) -> ([f64; 2], bool) {
+        let in_meridian = !self.central_x.is_some_and(|c| (p[0] - c).abs() > 0.5);
+        let (crs, in_front) = self.proj.globe_pure_project_world_row(p[0] * 360.0 - 180.0, p[1], &self.rows);
+        (self.crs_to_screen(crs), in_meridian && in_front && crs[0].is_finite())
+    }
+
     /// Globe radius in CSS pixels (`0.0` for non-globe warps).
     pub fn globe_radius_px(&self) -> f64 {
         self.proj.globe_radius_px()
@@ -825,24 +841,35 @@ impl Warp {
                 }
             }
         }
+        if !(x0 <= x1 && y0 <= y1) {
+            warp.nodes = Rc::from([]);
+            warp.all_valid = false;
+            return (warp, None);
+        }
         warp.all_valid = all_valid;
         let (w, h) = ((x1 - x0) * 512.0 * 2f64.powf(zoom), (y1 - y0) * 512.0 * 2f64.powf(zoom));
         // ponytail: one picture resolution for the whole view; far from the center (e.g. continental
         // or polar views) it is resampled up or down. Coarser instead of a lower zoom where it is
         // large, so the zoom (and the vector tiles) stay the grid level's.
         let max_area = MAX_PICTURE_AREA * css_size[0] * css_size[1];
-        let scale = if w * h > max_area { (max_area / (w * h)).sqrt() } else { 1.0 };
+        let area = w * h;
+        let scale = if area > max_area { (max_area / area).sqrt() } else { 1.0 };
+        if !(w.is_finite() && h.is_finite() && scale > 0.0 && scale.is_finite()) {
+            warp.nodes = Rc::from([]);
+            warp.all_valid = false;
+            return (warp, None);
+        }
         warp.picture_ratio = pixel_ratio * scale;
         // A pixel of padding on each side for bilinear sampling (at least one of the picture's).
-        let pad = 2 * (1.0 / scale).ceil() as u32;
+        let pad = ((1.0 / scale).ceil() as u32).saturating_mul(2);
         let (rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
         let (mx, my) = (rx * cos + ry * sin, ry * cos - rx * sin);
         let mercator = View {
             center: [mx * 360.0 - 180.0, tile::mercator_lat(my)],
             zoom,
             bearing,
-            width: w.ceil() as u32 + pad,
-            height: h.ceil() as u32 + pad,
+            width: (w.ceil() as u32).saturating_add(pad),
+            height: (h.ceil() as u32).saturating_add(pad),
             pixel_ratio,
             margin: 0,
             tiled: false,
@@ -1008,6 +1035,17 @@ impl Warp {
     /// CRS units of a CSS pixel at `zoom`, as the view's zoom reads them (OGC scale denominators).
     pub fn css_pixel(&self, zoom: f64) -> f64 {
         self.proj.units_per_turn() / (512.0 * 2f64.powf(zoom))
+    }
+
+    /// `world_to_screen` of each point, in place (two at a time on a globe with wasm32 SIMD).
+    pub fn world_to_screen_batch(&self, points: &mut [[f64; 2]]) {
+        for p in points.iter_mut() {
+            p[0] = p[0] * 360.0 - 180.0;
+        }
+        self.proj.project_world_rows(points, &self.rows);
+        for p in points.iter_mut() {
+            *p = self.crs_to_screen(*p);
+        }
     }
 
     /// Mercator (world = 1) → CRS coordinates, unfolded like `world_to_screen`.
@@ -2755,6 +2793,77 @@ mod tests {
                 bp.cov16,
                 bp.center_inside
             );
+        }
+    }
+
+    #[test]
+    fn orthographic_limb_without_valid_pixel_centers_is_empty() {
+        let projjson = test_crs::projected(
+            "Orthographic",
+            test_crs::WGS84,
+            &[("Latitude of natural origin", 0.0), ("Longitude of natural origin", 0.0)],
+        );
+        let r = 6_378_137.0;
+        // 8x8 at 100 m/px starting 1 m inside the limb on y = 0: grid corner (0, 0) is inside the
+        // disk (x = R - 1, y = 0), while every pixel center has x >= R + 49 and falls outside.
+        let outside = ProjectedView {
+            projjson: projjson.clone(),
+            bbox: [r - 1.0, -800.0, r + 799.0, 0.0],
+            bearing: 0.0,
+            width: 8,
+            height: 8,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let (empty, merc) = Warp::new(&outside).unwrap();
+        assert!(empty.is_empty());
+        assert!(merc.is_none());
+
+        // Shifting 100 m inward brings the leftmost column of 8 pixel centers inside the limb.
+        let inside = ProjectedView { bbox: [r - 101.0, -800.0, r + 699.0, 0.0], ..outside };
+        let (warp, merc) = Warp::new(&inside).unwrap();
+        assert!(!warp.is_empty());
+        assert!(merc.is_some());
+        let valid: Vec<usize> =
+            warp.pixel_world().enumerate().filter_map(|(i, p)| p[0].is_finite().then_some(i)).collect();
+        assert_eq!(valid, (0..8).map(|y| y * 8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn globe_fast_helpers_match_separate_projection_methods() {
+        for (center, zoom, bearing, globeness) in [
+            ([0.0, 0.0], 1.6, 0.0, 1.0),
+            ([0.0, 60.0], 1.6, 27.0, 1.0),
+            ([170.0, -30.0], 3.0, -15.0, 1.0),
+            ([10.0, 45.0], 5.5, 12.0, 0.5),
+        ] {
+            let view =
+                View { center, zoom, bearing, width: 512, height: 512, pixel_ratio: 1.0, margin: 0, tiled: false };
+            let (warp, _) = Warp::new_globe(&view, globeness);
+            for mx in [-0.2, 0.05, 0.25, 0.45, 0.5, 0.55, 0.75, 0.95, 1.2] {
+                for my in [0.05, 0.25, 0.5, 0.75, 0.95] {
+                    let p = [mx, my];
+                    let (dr, occ, corr) = warp.globe_perspective_info(p);
+                    let ref_dr = warp.globe_perspective_scale(p);
+                    let ref_occ = warp.on_map(p).is_none();
+                    let ref_corr = warp.globe_pitched_correction(p);
+                    assert!((dr - ref_dr).abs() < 1e-11, "dr mismatch at {p:?}: {dr} vs {ref_dr}");
+                    assert_eq!(occ, ref_occ, "occ mismatch at {p:?} (g={globeness})");
+                    assert!((corr - ref_corr).abs() < 1e-11, "corr mismatch at {p:?}: {corr} vs {ref_corr}");
+                    if globeness == 1.0 {
+                        let (scr, vis) = warp.globe_pure_project_screen(p);
+                        let ref_vis = warp.in_domain(p);
+                        assert_eq!(vis, ref_vis, "vis mismatch at {p:?}");
+                        let (clip, _) = warp.globe_rotate_clip(p, 0., 0.).unwrap();
+                        let ref_scr = warp.globe_clip_to_screen(clip);
+                        assert!(
+                            (scr[0] - ref_scr[0]).abs() < 1e-9 && (scr[1] - ref_scr[1]).abs() < 1e-9,
+                            "screen mismatch at {p:?}: {scr:?} vs {ref_scr:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -1356,21 +1356,17 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn eval_environment(&self, zoom: f64) -> ex::Environment<'a> {
-        let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
-        let mut env = ex::Environment::new(globals).with_supported_script(&crate::symbol::is_supported_script);
-        if let Some(state) = self.global_state {
-            env = env.with_global_state(state.clone());
+        let env = ex::Environment::at_zoom(zoom)
+            .with_bearing(self.transform.bearing_deg)
+            .with_supported_script(&crate::symbol::is_supported_script);
+        match self.global_state {
+            Some(state) => env.with_global_state(state.clone()),
+            None => env,
         }
-        env
     }
 
     pub(crate) fn eval_context(&self, zoom: f64) -> ex::EvalContext<'a> {
-        let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
-        let mut ctx = ex::EvalContext::with_globals(globals).with_supported_script(&crate::symbol::is_supported_script);
-        if let Some(state) = self.global_state {
-            ctx = ctx.with_global_state(state.clone());
-        }
-        ctx
+        self.eval_environment(zoom).context()
     }
 
     pub(crate) fn layer_feature_states(
@@ -1785,8 +1781,19 @@ impl<'a> Ctx<'a> {
 
     /// `translatePosition` as a world-space (CSS px) offset.
     pub fn translate(&self, layer: &Layer, prefix: &str, tile: &RenderTile) -> [f64; 2] {
-        let t = num2(&self.paint(layer, &format!("{prefix}-translate"), None, tile));
-        let anchor = self.paint(layer, &format!("{prefix}-translate-anchor"), None, tile);
+        use ex::style::Paint as K;
+        let (translate, anchor) = match prefix {
+            "fill" => (K::FillTranslate, K::FillTranslateAnchor),
+            "line" => (K::LineTranslate, K::LineTranslateAnchor),
+            "circle" => (K::CircleTranslate, K::CircleTranslateAnchor),
+            "icon" => (K::IconTranslate, K::IconTranslateAnchor),
+            "text" => (K::TextTranslate, K::TextTranslateAnchor),
+            "fill-extrusion" => (K::FillExtrusionTranslate, K::FillExtrusionTranslateAnchor),
+            _ => return [0.0, 0.0],
+        };
+        let zoom = self.transform.zoom;
+        let t = num2(&self.eval_paint(layer, layer.paint(translate), None, tile, zoom));
+        let anchor = self.eval_paint(layer, layer.paint(anchor), None, tile, zoom);
         if anchor.as_str() == Some("viewport") {
             // Screen-aligned: undo the map rotation.
             let a = -self.transform.bearing_rad;
@@ -2041,6 +2048,24 @@ fn outside_clip_padded(screen: &[[f64; 2]], [left, top, right, bottom]: [usize; 
 }
 
 /// Returns whether anything was drawn in `Pass::Opaque`.
+/// Appends the screen positions of `points`. Warped views project them together
+/// (see `Transform::world_to_screen_batch`); Mercator maps each point directly.
+fn extend_screen(
+    screen: &mut Vec<[f64; 2]>,
+    transform: &Transform,
+    points: &[[f64; 2]],
+    to_world: impl Fn([f64; 2]) -> [f64; 2],
+    to_screen: impl Fn([f64; 2]) -> [f64; 2],
+) {
+    if transform.warp().is_some() {
+        let start = screen.len();
+        screen.extend(points.iter().map(|&p| to_world(p)));
+        transform.world_to_screen_batch(&mut screen[start..]);
+    } else {
+        screen.extend(points.iter().map(|&p| to_screen(p)));
+    }
+}
+
 pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], pass: Pass) -> bool {
     let has_outline_color = layer.paint_properties().is_set("fill-outline-color");
     let has_pattern = layer.paint_properties().is_set("fill-pattern");
@@ -2069,12 +2094,13 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     // and the fill pattern's size if any). The edges are computed again in the outline pass:
     // holding them meanwhile took more memory than the buckets.
     let mut prepared = Vec::new();
-    let screen_of = |tf: &TileFeatures| {
+    // Tile point → translated world pixel; `world_to_screen` of it is the screen position.
+    let world_of = |tf: &TileFeatures| {
         let to_world = ctx.tile_to_world(&tf.tile);
         let tr = ctx.translate(layer, "fill", &tf.tile);
         move |p: [f64; 2]| {
             let w = to_world(p);
-            ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
+            [w[0] + tr[0], w[1] + tr[1]]
         }
     };
     let lookup = |name: &str| ctx.images.contains_key(name);
@@ -2120,7 +2146,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         let mut outline = bucket.outline.borrow_mut();
         let mut triangles_buf = bucket.triangles.borrow_mut();
         let mut edge_cache = ctx.transform.is_projected().then(|| bucket.edge_cache.borrow_mut());
-        let to_screen = screen_of(tf);
+        let to_world = world_of(tf);
+        let to_screen = |p: [f64; 2]| ctx.transform.world_to_screen(to_world(p));
         let (pure_globe_untranslated, tr_key) = if let Some(warp) = ctx.transform.warp() {
             let tr = ctx.translate(layer, "fill", &tf.tile);
             let tr_key = [(tr[0] / ctx.transform.world_size).to_bits(), (tr[1] / ctx.transform.world_size).to_bits()];
@@ -2320,7 +2347,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                             {
                                 screen.extend(pts.iter().map(|&p| q.eval(p)));
                             } else {
-                                screen.extend(pts.iter().map(|p| to_screen(*p)));
+                                extend_screen(&mut screen, ctx.transform, pts, &to_world, to_screen);
                             }
                             if reuse && opacity >= 0.01 {
                                 // Subdivision appends interior vertices after the original rings.
@@ -2401,7 +2428,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     continue;
                 }
                 let active_screen = if !scanned && ring_only > 0 {
-                    screen.extend(points[ring_only..].iter().map(|p| to_screen(*p)));
+                    extend_screen(&mut screen, ctx.transform, &points[ring_only..], &to_world, to_screen);
                     screen.as_slice()
                 } else {
                     active_screen
@@ -2473,7 +2500,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                                         let cp = [sc[0], sc[k], sc[k + 1]];
                                         let ct = [clipped[0].0, clipped[k].0, clipped[k + 1].0];
                                         if (0..3).any(|i| {
-                                            bent(&to_screen, ct[i], ct[(i + 1) % 3], cp[i], cp[(i + 1) % 3], BENT_MIN)
+                                            bent(to_screen, ct[i], ct[(i + 1) % 3], cp[i], cp[(i + 1) % 3], BENT_MIN)
                                         }) {
                                             continue;
                                         }
@@ -2484,7 +2511,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                             }
                             if (0..3).any(|i| {
                                 checked.test(t[i], t[(i + 1) % 3], || {
-                                    bent(&to_screen, tri[i], tri[(i + 1) % 3], p[i], p[(i + 1) % 3], BENT_MIN)
+                                    bent(to_screen, tri[i], tri[(i + 1) % 3], p[i], p[(i + 1) % 3], BENT_MIN)
                                 })
                             }) {
                                 continue;
@@ -2558,7 +2585,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     };
     for (tf, bucket, outlines, projected) in prepared {
         let mut cache = projected.as_slice();
-        let to_screen = screen_of(tf);
+        let to_world = world_of(tf);
+        let to_screen = |p: [f64; 2]| ctx.transform.world_to_screen(to_world(p));
         let tp = pattern::TilePattern::new(ctx, &tf.tile);
         let tile_warp = ctx.transform.warp();
         let tile_bounded = tile_warp.is_some_and(|w| w.bounded_aspect());
@@ -2609,7 +2637,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 {
                     screen.extend(points[..count].iter().map(|&p| q.eval(p)));
                 } else {
-                    screen.extend(points[..count].iter().map(|p| to_screen(*p)));
+                    extend_screen(&mut screen, ctx.transform, &points[..count], &to_world, to_screen);
                 }
                 if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(&screen, target.clip) {
                     continue;
@@ -2680,7 +2708,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                                 (va, vb) = (lerp_v(t0 as f32), lerp_v(t1 as f32));
                             }
                         }
-                        if ctx.transform.is_projected() && bent(&to_screen, pa, pb, sa, sb, BENT_MIN) {
+                        if ctx.transform.is_projected() && bent(to_screen, pa, pb, sa, sb, BENT_MIN) {
                             continue;
                         }
                         let none = [[0.0; 2]; 2];
