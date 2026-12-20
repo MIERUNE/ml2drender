@@ -230,10 +230,15 @@ const pyramid = (maxZoom: number) => {
   const tiles = Array.from({length: maxZoom - 13}, (_, i) => Array.from({length: 4 ** (i + 1)}, (_, j) => grid(14 + i)(j))).flat();
   return {series: (i: number) => tiles[i % tiles.length], tiles: tiles.length};
 };
+// A single `view` is drawn by a renderer that already drew it once outside the samples and drops its
+// tiles after every render (cache.tiles 'none'): each sample fetches and decodes the tiles and builds
+// buckets and labels again, while the compiled style, sprites and glyphs stay, as in a long-lived
+// renderer that moves to new tiles. `cold` times a new renderer's first render instead.
 // With `then`, prime one renderer with `view` before timing. With `series`, include setup once and
 // render `tiles` XYZ tiles (--tiles N overrides it).
 type Case = {name: string; style: string; crs?: object} & (
-  {view: View; then?: View[]; series?: never; tiles?: never} | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never}
+  {view: View; then?: View[]; cold?: boolean; series?: never; tiles?: never}
+  | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never; cold?: never}
 );
 const countOf = (c: Case) => tileCount || c.tiles || 0;
 const iconView: View = {center: berlin, zoom: 14, width: 1024, height: 1024};
@@ -248,6 +253,8 @@ const cases: Case[] = tileCount ? [
   {name: 'basic z14–17, 340 XYZ', style: 'basic', ...pyramid(17)},
   // The fixture sprites are 1x only, so cases with icons use DPR 1. The dense tiles span 1024 px at z15.
   {name: 'bright z14', style: 'bright', view: {center: berlin, zoom: 14, width: 512, height: 512}},
+  // Includes what a renderer prepares once: glyphs, sprites, filter and paint plans.
+  {name: 'bright z14, cold start', style: 'bright', view: {center: berlin, zoom: 14, width: 512, height: 512}, cold: true},
   {name: 'bright z15', style: 'bright', view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
   {name: 'bright z16.5 bearing 17°', style: 'bright', view: {center: berlin, zoom: 16.5, bearing: 17, width: 1024, height: 1024}},
   {name: 'basic z15', style: 'basic', view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
@@ -431,6 +438,8 @@ for (const c of selected) {
   const caseWarmups = c.series ? (tileCount ? 0 : 1) : warmups;
   const caseRetry = c.series ? Math.min(retrySamples, 6) : retrySamples;
   const tiles = countOf(c);
+  // See `Case`. With --zero-ttl every draw starts fresh anyway.
+  const warm = !c.series && !c.then && !c.cold && !zeroTtl;
   const runRound = async (i: number) => {
     // Alternate the order to spread warm-up, JIT and thermal effects.
     const order = i % 2 ? [...runs].reverse() : runs;
@@ -439,11 +448,18 @@ for (const c of selected) {
     for (const batch of paired && c.series ? [order] : order.map((run) => [run])) {
       const trials = [];
       for (const run of batch) {
+        const hash = i === 0 ? createHash('sha256') : undefined;
+        if (warm && run.renderer) {
+          trials.push({run, renderer: run.renderer, elapsed: 0, hash});
+          continue;
+        }
         const init = now();
-        const renderer = await run.v.api.MapRenderer.init(styles[c.style], {wasm: run.v.module, cache: {ttlMs: zeroTtl ? 0 : Infinity}});
+        const cache = warm ? {ttlMs: Infinity, tiles: 'none' as const} : {ttlMs: zeroTtl ? 0 : Infinity};
+        const renderer = await run.v.api.MapRenderer.init(styles[c.style], {wasm: run.v.module, cache});
         const elapsed = now() - init;
         run.renderer = renderer;
-        trials.push({run, renderer, elapsed, hash: i === 0 ? createHash('sha256') : undefined});
+        if (warm) await draw(renderer, c.view!, c.crs);
+        trials.push({run, renderer, elapsed, hash});
       }
       if (c.series) {
         // The first sample is in baseline order. Keep only the current tile,
@@ -583,7 +599,7 @@ ${sections.filter(([, , rows]) => rows.length > 2)
 
 Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources and reuses the WASM instance (ttlMs = 0). " : ""}${tileCount
   ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. Time per tile includes initialization and the first render.`
-  : 'After two warmups, each run measures the first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 9 runs after one warmup); their time per tile includes initialization.'}
+  : 'After two warmups, each run measures a render of new tiles on a renderer that has drawn the view once and drops its tiles after each render (compiled style, sprites and glyphs stay); cold start measures a new renderer\'s first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 9 runs after one warmup); their time per tile includes initialization.'}
 
 Times are per render in ms. ${paired ? 'Changes use the median of paired time ratios (faster runs / total). XYZ runs alternate per tile. ' : ''}${retrySamples ? `Inconclusive regressions above ${(threshold * 100).toFixed(0)}% re-run ${retrySamples} extra rounds before failing. ` : ''}Peak WASM memory gate: ${(memoryThreshold * 100).toFixed(0)}% (>= 1 MiB). ${legend} RGBA compares the first run against ${base.name}. Node ${process.version}.`);
 if (caseMemoryRegressions.length) {
