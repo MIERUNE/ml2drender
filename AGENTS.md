@@ -87,7 +87,9 @@ pnpm lint                          # cargo fmt --check・clippy -D warnings(ネ�
 
 - **テスト特化のハードコード、特定ケースへの分岐は禁止。** 仕様に基づく実装のみ。通らないケースは通らないまま残す。
 - 差が大きい失敗(アンチエイリアスやジョイン形状以外)は個別に原因を調査する。アンチエイリアスやジョイン形状は MapLibre(GPU)と差が出るので許容差で吸収する。
-- **高速化・省メモリ化は render テストの判定を変えない。** `pnpm test:render` の全件の判定が変更前と一致することを確認する(`results.json` の `hash` は比較した RGBA の SipHash なので、変更前の結果と突き合わせれば出力のビット一致も確かめられる)。メモリは WASM の `memory.buffer.byteLength`(ピーク)で測り、密なタイル(都市部の z14 など)でも確かめる。出力が変わる近似は、差が 8bit の量子化程度に収まるものに限り、差分率の変化と `pnpm bench` の出力差を PR に書く。ただし DEM(hillshade / color-relief)は画素単位の差も許容せず、RGBA をビット一致させる(libm を近似に置き換えない)。計測は `pnpm bench`(中央値)で前後を比較し、効果が誤差の範囲の試作は採用しない。
+- **描画変更の合否は MapLibre GL JS の参照画像と各ケースの許容差で判断する。** 高速化・省メモリ化でも `pnpm test:render` を実行し、新しい失敗がないことを確認する。既知の失敗が通ったら `crates/cli/tests/known-failures.json` から該当項目を外す。DEM を含め、変更前の RGBA とのバイト一致は求めない。ただし出力を変えない前提の変更では `results.json` の `hash` と `pnpm bench` の RGBA が変更前と一致することを確認し、画素が変わる場合は変わったケース・画素数・最大差(および GL JS 参照画像がある場合は差分率の変化)を PR に記す。
+- 同じビルドで同一条件の再描画を比較するキャッシュ整合性テストでは、引き続き RGBA の完全一致を確認する。GL JS に参照画像のない投影ビューは既存のスナップショットの許容差で判定する。
+- メモリは WASM の `memory.buffer.byteLength`(ピーク)で測り、密なタイル(都市部の z14 など)でも確かめる。計測は `pnpm bench`(中央値)で前後を比較し、効果が誤差の範囲の試作は採用しない。
 - **メルカトル固有の仮定を増やさない。** 将来は他の投影も対応する予定なので、最適化の適用可否は地理座標・緯度・bearing 0 ではなく投影後の画面形状から判断する。
 - タイル単位のキャッシュは、中身が依存するものをすべてキーに含める(例: symbol バケットは layout グループ・wrap・ピクセル比、線/塗りは overscaled zoom)。`set_view` で使い回したレンダラと新しいレンダラの出力一致は `reused_renderer_matches_fresh_renders` で検査する。
 
@@ -95,7 +97,7 @@ pnpm lint                          # cargo fmt --check・clippy -D warnings(ネ�
 
 - x86_64 のネイティブビルド(CLI・napi・python)は x86-64-v2(`.cargo/config.toml`。SSE4.1 の丸め命令で libm 呼び出しを避ける。出力は変わらない)。
 - `pnpm build:wasm` で専用 `wasm` プロファイル(opt-level 3 / fat LTO / codegen-units 1 / panic abort / strip)と simd128 を使用。成果物は `target/wasm32-unknown-unknown/wasm/` から公開パッケージへコピーする。
-- 明示的 SIMD(`core::arch::wasm32`)はスカラー版と演算の種類・順序を揃え、`wasm32` かつ `simd128` のときだけ使う。ネイティブ(テストランナー)はスカラー版しか通らないので、`x4.rs` 等を変更したら render テストのスタイルを変更前後の WASM で描いて RGBA の一致を確かめる。
+- 明示的 SIMD(`core::arch::wasm32`)は `wasm32` かつ `simd128` のときだけ使う。ネイティブのテストランナーはこの経路を通らないため、`x4.rs` 等を変更したら `node scripts/compare-wasm.ts before.wasm after.wasm`(微小な丸め差を許容する変更は `--allow-diff`)で変更前後の WASM 出力を比較し、意図しない差がないことを確認する(差がある場合は変わったケース・画素数・最大差を PR に記す)。
 
 ## 既知の非対応(仕様上・設計上の理由で通らないもの)
 
