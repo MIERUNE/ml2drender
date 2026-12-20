@@ -1,7 +1,7 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl, fetchResource,
-  type InitOptions as CommonInitOptions, styleJson, type TileRetention,
+  type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
+  cloneStyleForProjection, fetchResource, type InitOptions as CommonInitOptions, styleJson, type TileRetention,
 } from './api.ts';
 
 export { projectedStyle } from './api.ts';
@@ -260,33 +260,53 @@ class WasmBackend implements Backend {
   }
 
   async encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>> {
-    const w = this.wasm;
-    const ok = this.withBytes(rgba, (ptr, len) => format === 'png'
-      ? w.encode_png(ptr, len, width, height)
-      : format === 'webp' ? w.encode_webp(ptr, len, width, height) : w.encode_jpeg(ptr, len, width, height, format.quality));
-    if (!ok) throw new Error(decoder.decode(this.output()));
-    return this.output();
+    return this.guardWasm(() => {
+      const w = this.wasm;
+      const ok = this.withBytes(rgba, (ptr, len) => format === 'png'
+        ? w.encode_png(ptr, len, width, height)
+        : format === 'webp' ? w.encode_webp(ptr, len, width, height) : w.encode_jpeg(ptr, len, width, height, format.quality));
+      if (!ok) throw new Error(decoder.decode(this.output()));
+      return this.output();
+    });
   }
 
   tileMatrix(projjson: string, grid: string, z: number, x: number, y: number) {
-    this.assertUsable();
-    const w = this.wasm;
-    const ok = this.withBytes(encoder.encode(projjson), (pp, pl) =>
-      this.withBytes(encoder.encode(grid), (gp, gl) => w.tile_matrix(pp, pl, gp, gl, z, x, y)));
-    if (!ok) throw new RangeError(decoder.decode(this.output()));
-    const [minX, minY, maxX, maxY, aspect, unit] = new Float64Array(w.memory.buffer, w.xy_ptr(), 6);
-    return { bbox: [minX, minY, maxX, maxY] as CoreBox['bbox'], aspect, unit };
+    return this.guardWasm(() => {
+      const w = this.wasm;
+      const ok = this.withBytes(encoder.encode(projjson), (pp, pl) =>
+        this.withBytes(encoder.encode(grid), (gp, gl) => w.tile_matrix(pp, pl, gp, gl, z, x, y)));
+      if (!ok) throw new RangeError(decoder.decode(this.output()));
+      const [minX, minY, maxX, maxY, aspect, unit] = new Float64Array(w.memory.buffer, w.xy_ptr(), 6);
+      return { bbox: [minX, minY, maxX, maxY] as CoreBox['bbox'], aspect, unit };
+    });
   }
 
   forward(projjson: string, lng: number, lat: number): [x: number, y: number] {
+    return this.guardWasm(() => {
+      const w = this.wasm;
+      const handle = this.withBytes(encoder.encode(projjson), (ptr, len) => w.projection_new(ptr, len));
+      if (!handle) throw new Error(decoder.decode(this.output()));
+      try {
+        w.projection_forward(handle, lng, lat);
+        const [x, y] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
+        return [x, y] as [x: number, y: number];
+      } finally {
+        if (!brokenInstances.has(w)) w.projection_free(handle);
+      }
+    });
+  }
+
+  private guardWasm<T>(fn: () => T): T {
     this.assertUsable();
-    const w = this.wasm;
-    const handle = this.withBytes(encoder.encode(projjson), (ptr, len) => w.projection_new(ptr, len));
-    if (!handle) throw new Error(decoder.decode(this.output()));
-    w.projection_forward(handle, lng, lat);
-    const [x, y] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
-    w.projection_free(handle);
-    return [x, y];
+    try {
+      return fn();
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError) {
+        this.broken = error;
+        discardInstance(this.module, this.instance, this.wasm);
+      }
+      throw error;
+    }
   }
 
   private assertUsable() {
@@ -514,6 +534,6 @@ export class MapRenderer extends BaseMapRenderer {
     const input = options.cache?.reuseStyle ? prepared : encoder.encode(prepared);
     const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
     const backend = new WasmBackend(options.wasm, instance, await instance, input, loadResource, ttlMs, tiles, duration, options.onInvalidate);
-    return new MapRenderer(backend, structuredClone(style));
+    return new MapRenderer(backend, cloneStyleForProjection(style));
   }
 }
