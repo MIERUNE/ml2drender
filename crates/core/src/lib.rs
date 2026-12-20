@@ -1033,8 +1033,10 @@ impl Renderer {
         }
         let tiled = self.tiled();
         let (warp, mercator) = reproject::Warp::new(view)?;
-        self.sync_pixel_ratio(view.pixel_ratio);
+        // An empty warp keeps the previous Mercator view. Its cached sprite
+        // and {ratio} tiles must stay at that view's density as well.
         if let Some(mercator) = mercator {
+            self.sync_pixel_ratio(mercator.pixel_ratio);
             self.view = mercator;
         }
         self.clock += 1;
@@ -3131,6 +3133,42 @@ mod tests {
         source["cluster"] = J::Bool(false);
         let unclustered = geojson_index(&data, &source).tile(0, 0, 0);
         assert_eq!(unclustered.features.len(), 2);
+    }
+
+    #[test]
+    fn empty_projected_view_preserves_the_active_sprite_density() {
+        let style = r#"{"version":8,"sprite":"/sheet","sources":{},"layers":[{"id":"b","type":"background","paint":{"background-pattern":"red"}}]}"#;
+        let crs = test_crs::projected("Orthographic", test_crs::WGS84, &[]);
+        let png = encode_png(&[255, 0, 0, 255].repeat(16), 4, 4).unwrap();
+        for (ratio, suffix, other) in [(1., "", 2.), (2., "@2x", 1.)] {
+            let view = View { pixel_ratio: ratio, tiled: false, ..View::tile(0, 0, 0, 64) };
+            let mut r = Renderer::new(style, view).unwrap();
+            r.provide(
+                &format!("/sheet{suffix}.json"),
+                Some(br#"{"red":{"x":0,"y":0,"width":4,"height":4,"pixelRatio":1}}"#),
+            );
+            r.provide(&format!("/sheet{suffix}.png"), Some(&png));
+            let first = r.render().unwrap();
+            assert!(first.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+            r.set_projected_view(&reproject::ProjectedView {
+                projjson: crs.clone(),
+                bbox: [9e6, 9e6, 10e6, 10e6],
+                bearing: 0.,
+                width: 64,
+                height: 64,
+                pixel_ratio: other,
+                margin: 0,
+                tiled: false,
+            })
+            .unwrap();
+            assert!(r.needs().is_empty());
+            let blank = r.render().unwrap();
+            assert_eq!(blank.len(), (64 * other as usize).pow(2) * 4);
+            assert!(blank.iter().all(|&byte| byte == 0));
+            r.set_view(view);
+            assert!(r.needs().is_empty());
+            assert_eq!(r.render().unwrap(), first);
+        }
     }
 
     #[test]
