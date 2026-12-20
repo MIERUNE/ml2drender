@@ -59,6 +59,52 @@ pub(super) fn triangle_line(t: &mut Target, mask: Option<&Mask>, p: [[f64; 2]; 3
     });
 }
 
+/// `triangle_line` for two triangles `a` (with corner `q[0]`) and `b` (with `q[2]`) that share
+/// their edge `q[1]`–`q[3]` and make up the strictly convex quad `q`: the quad's rows are walked once, and each pixel takes the
+/// varyings of the triangle that `triangle_line` would draw it with.
+pub(super) fn quad_line(
+    t: &mut Target,
+    mask: Option<&Mask>,
+    q: [[f64; 2]; 4],
+    a: ([[f64; 2]; 3], [[f32; 2]; 3]),
+    b: ([[f64; 2]; 3], [[f32; 2]; 3]),
+    lp: &LineParams,
+) {
+    let w = t.w;
+    let Some(quad) = raster::QuadSetup::new(t.clip, q, a, b) else { return };
+    quad.setup.runs(|y, x0, x1| {
+        let (x0, x1, masked) = match mask.map(|m| m.clip_run(y, x0, x1)) {
+            None => (x0, x1, false),
+            Some(Some(r)) => (r.start, r.end, false),
+            Some(None) => (x0, x1, true),
+        };
+        if x0 >= x1 {
+            return;
+        }
+        let (cut, l, r) = quad.row(y, x0, x1);
+        if masked {
+            scalar_run(t, mask, y, x0..cut, l.row, l.gx, l.p0x, lp);
+            return scalar_run(t, mask, y, cut..x1, r.row, r.gx, r.p0x, lp);
+        }
+        let n = x1 - x0;
+        if n == 1 {
+            let s = if x0 < cut { l } else { r };
+            return scalar_run(t, None, y, x0..x1, s.row, s.gx, s.p0x, lp);
+        }
+        let i = y * w + x0;
+        let available = if t.cull { t.px.len().min(t.occ.len()) } else { t.px.len() };
+        let n4 = n.min(available.saturating_sub(i) & !3);
+        if n4 > 0 {
+            portable::run2(t, i, n4, x0, cut, l, r, lp);
+        }
+        let tail = x0 + n4;
+        scalar_run(t, None, y, tail..cut.max(tail), l.row, l.gx, l.p0x, lp);
+        scalar_run(t, None, y, cut.max(tail)..x1, r.row, r.gx, r.p0x, lp);
+    });
+}
+
+type Plane = raster::RowPlane<2>;
+
 #[allow(clippy::too_many_arguments)]
 fn scalar_run(
     t: &mut Target,
@@ -86,6 +132,62 @@ mod portable;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quads_match_their_two_triangles() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let lp = LineParams::new([0.2, 0.4, 0.1, 0.7], 2.5, 0.3, 0.8).unwrap();
+        let mut quads = 0;
+        for case in 0..4000 {
+            let (w, h) = (23, 17);
+            // A line segment from a to b with miter-like ends of different widths and slants.
+            let scale = if case % 3 == 0 { 3.0 } else { 30.0 };
+            let a = [rand() * w as f64, rand() * h as f64];
+            let b = [a[0] + (rand() - 0.5) * scale, a[1] + (rand() - 0.5) * scale];
+            let mut n = |s: f64| [(rand() - 0.5) * s, (rand() - 0.5) * s];
+            let (na, nb) = (n(6.0), n(6.0));
+            // Parallelograms (straight segments) take `QuadSetup`'s single plane.
+            let nb = if case % 4 == 1 { na } else { nb };
+            let p = [
+                [a[0] + na[0], a[1] + na[1]],
+                [a[0] - na[0], a[1] - na[1]],
+                [b[0] + nb[0], b[1] + nb[1]],
+                [b[0] - nb[0], b[1] - nb[1]],
+            ];
+            let v = [[0.0, 1.0], [0.0, -1.0], [(case % 5 == 0) as u8 as f32, 1.0], [0.0, -1.0]];
+            // The strip's triangles [1, 2, 0] and [1, 3, 2] (down, new, up as in `draw_line`).
+            let (ta, tb) = ([1, 2, 0], [1, 3, 2]);
+            let Some(q) = raster::convex_quad(ta, tb, &p) else { continue };
+            quads += 1;
+            for cull in [false, true] {
+                let make = || {
+                    let mut t = Target::new(w, h);
+                    t.cull = cull;
+                    t.layer = 2;
+                    if cull {
+                        t.occ = (0..t.px.len()).map(|i| (i % 5) as u16).collect();
+                    }
+                    t.px.fill([12, 72, 128, 235]);
+                    t
+                };
+                let (mut expected, mut actual) = (make(), make());
+                let tri = |t: [usize; 3]| (t.map(|i| p[i]), t.map(|i| v[i]));
+                for t in [ta, tb] {
+                    let (tp, tv) = tri(t);
+                    triangle_line(&mut expected, None, tp, tv, &lp);
+                }
+                quad_line(&mut actual, None, q, tri(ta), tri(tb), &lp);
+                assert_eq!(actual.px, expected.px, "case {case}, cull={cull}, p={p:?}");
+            }
+        }
+        assert!(quads > 1000, "{quads}");
+    }
 
     #[test]
     fn solid_spans_match_scalar_with_occlusion_and_tails() {

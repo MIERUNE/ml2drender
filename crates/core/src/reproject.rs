@@ -482,6 +482,22 @@ impl Warp {
         (1.0 - self.globeness) + self.globeness * (self.planet_scale / cos_lat)
     }
 
+    /// `(dist_ratio, occluded, pitched_correction)` at Mercator world point `p` (world = 1) in one pass.
+    pub fn globe_perspective_info(&self, p: [f64; 2]) -> (f64, bool, f64) {
+        let in_meridian = !self.central_x.is_some_and(|c| (p[0] - c).abs() > 0.5);
+        let (dist_ratio, in_front, cos_lat) = self.proj.globe_perspective_info(p[0] * 360.0 - 180.0, p[1], &self.rows);
+        let corr = (1.0 - self.globeness) + self.globeness * (self.planet_scale / cos_lat.max(1e-6));
+        (dist_ratio, !(in_meridian && in_front), corr)
+    }
+
+    /// Project a pure-globe Mercator point `p` (world = 1) to output device pixels and report
+    /// whether it is visible (`in_domain`), computing both in a single cached pass.
+    pub fn globe_pure_project_screen(&self, p: [f64; 2]) -> ([f64; 2], bool) {
+        let in_meridian = !self.central_x.is_some_and(|c| (p[0] - c).abs() > 0.5);
+        let (crs, in_front) = self.proj.globe_pure_project_world_row(p[0] * 360.0 - 180.0, p[1], &self.rows);
+        (self.crs_to_screen(crs), in_meridian && in_front && crs[0].is_finite())
+    }
+
     /// Globe radius in CSS pixels (`0.0` for non-globe warps).
     pub fn globe_radius_px(&self) -> f64 {
         self.proj.globe_radius_px()
@@ -2812,5 +2828,42 @@ mod tests {
         let valid: Vec<usize> =
             warp.pixel_world().enumerate().filter_map(|(i, p)| p[0].is_finite().then_some(i)).collect();
         assert_eq!(valid, (0..8).map(|y| y * 8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn globe_fast_helpers_match_separate_projection_methods() {
+        for (center, zoom, bearing, globeness) in [
+            ([0.0, 0.0], 1.6, 0.0, 1.0),
+            ([0.0, 60.0], 1.6, 27.0, 1.0),
+            ([170.0, -30.0], 3.0, -15.0, 1.0),
+            ([10.0, 45.0], 5.5, 12.0, 0.5),
+        ] {
+            let view =
+                View { center, zoom, bearing, width: 512, height: 512, pixel_ratio: 1.0, margin: 0, tiled: false };
+            let (warp, _) = Warp::new_globe(&view, globeness);
+            for mx in [-0.2, 0.05, 0.25, 0.45, 0.5, 0.55, 0.75, 0.95, 1.2] {
+                for my in [0.05, 0.25, 0.5, 0.75, 0.95] {
+                    let p = [mx, my];
+                    let (dr, occ, corr) = warp.globe_perspective_info(p);
+                    let ref_dr = warp.globe_perspective_scale(p);
+                    let ref_occ = warp.on_map(p).is_none();
+                    let ref_corr = warp.globe_pitched_correction(p);
+                    assert!((dr - ref_dr).abs() < 1e-11, "dr mismatch at {p:?}: {dr} vs {ref_dr}");
+                    assert_eq!(occ, ref_occ, "occ mismatch at {p:?} (g={globeness})");
+                    assert!((corr - ref_corr).abs() < 1e-11, "corr mismatch at {p:?}: {corr} vs {ref_corr}");
+                    if globeness == 1.0 {
+                        let (scr, vis) = warp.globe_pure_project_screen(p);
+                        let ref_vis = warp.in_domain(p);
+                        assert_eq!(vis, ref_vis, "vis mismatch at {p:?}");
+                        let (clip, _) = warp.globe_rotate_clip(p, 0., 0.).unwrap();
+                        let ref_scr = warp.globe_clip_to_screen(clip);
+                        assert!(
+                            (scr[0] - ref_scr[0]).abs() < 1e-9 && (scr[1] - ref_scr[1]).abs() < 1e-9,
+                            "screen mismatch at {p:?}: {scr:?} vs {ref_scr:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

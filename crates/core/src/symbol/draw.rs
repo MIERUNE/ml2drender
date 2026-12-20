@@ -229,15 +229,10 @@ fn draw_pass(
                     continue;
                 }
                 let persp = if let Some(w) = globe_warp {
-                    let t_pt = [int16(sym.anchor[0]) + translation[0], int16(sym.anchor[1]) + translation[1]];
-                    let dr = globe_dist_ratio(t_pt);
-                    if pitch_with_map {
-                        let wp = to_world(t_pt);
-                        let corr = w.globe_pitched_correction([wp[0] / t.world_size, wp[1] / t.world_size]);
-                        (0.5 + 0.5 / dr.max(1e-6)).clamp(0.0, 4.0) * corr
-                    } else {
-                        (0.5 + 0.5 * dr).clamp(0.0, 4.0)
-                    }
+                    let wp = to_world([int16(sym.anchor[0]) + translation[0], int16(sym.anchor[1]) + translation[1]]);
+                    let (dr, _, corr) = w.globe_perspective_info([wp[0] / t.world_size, wp[1] / t.world_size]);
+                    let pr = (0.5 + 0.5 * dr).clamp(0.0, 4.0);
+                    if pitch_with_map { corr / pr } else { pr }
                 } else {
                     1.0
                 };
@@ -1041,18 +1036,13 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
     }
 }
 
-/// Match the direct rotated path's affine UVs on the second triangle.
-/// Independent 1/32 px rounding can move the last vertex off the
-/// parallelogram. Keep its coverage, but sample both triangles on one plane.
-fn affine_corner_uv([a, b, c, d]: [P; 4], [x, y, width, height]: [f32; 4]) -> [f32; 2] {
-    let sub = |p: P| [p[0] - a[0], p[1] - a[1]];
-    let (u, v, w) = (sub(b), sub(c), sub(d));
-    let det = |p: P, q: P| p[0] * q[1] - p[1] * q[0];
-    let area = det(u, v);
-    if area == 0. {
-        return [x + width, y + height];
-    }
-    [x + width * (det(w, v) / area) as f32, y + height * (det(u, w) / area) as f32]
+// Independent 1/32 rounding of rotated glyph corners can break the affine UV map.
+// Allow floating-point noise from the final screen transform only.
+fn affine_glyph_quad([a, b, c, d]: &[P; 4]) -> bool {
+    (0..2).all(|i| {
+        let scale = a[i].abs() + b[i].abs() + c[i].abs() + d[i].abs();
+        ((a[i] + d[i]) - (b[i] + c[i])).abs() <= 8.0 * f64::EPSILON * scale.max(1.0)
+    })
 }
 
 /// Direct rotated parallelogram SDF glyph quad rasterizer: single contiguous scanline span per
@@ -1345,13 +1335,13 @@ fn draw_symbol(
         let rect = q.rect.map(|v| v as f32);
         // Fast direct quad path for non-globe-pitched SDF glyphs (no triangle split, 0..255 domain).
         // Quads overlapping a counter-fading symbol fall through to the layered crossfade path below.
-        let direct_glyph = q.is_sdf
+        if !crossfade
+            && q.is_sdf
             && globe_pitched.is_none()
             && params.fast
-            && pts.iter().all(|p| p[0].abs() < 1e9 && p[1].abs() < 1e9);
-        if !crossfade
-            && direct_glyph
             && let Tex::Glyph(g) = &q.tex
+            && pts.iter().all(|p| p[0].abs() < 1e9 && p[1].abs() < 1e9)
+            && affine_glyph_quad(&pts)
         {
             if g.bitmap.len() < (g.bw + 4) * (g.bh + 4) {
                 if params.cutoff > 0.0 {
@@ -1463,8 +1453,6 @@ fn draw_symbol(
             Some(out)
         };
         if crossfade && let Some(fades) = fades.as_deref_mut() {
-            let corner =
-                if direct_glyph && matches!(q.tex, Tex::Glyph(_)) { affine_corner_uv(pts, rect) } else { uv[3] };
             let mut blend = |t: &mut Target, i: usize, c| fades.blend(t, i, c, item.opacity, item.outgoing);
             raster::triangle_with_blend(
                 target,
@@ -1478,7 +1466,7 @@ fn draw_symbol(
                 target,
                 None,
                 [pts[1], pts[2], pts[3]],
-                [uv[1], uv[2], corner],
+                [uv[1], uv[2], uv[3]],
                 &mut shade,
                 &mut blend,
             );
@@ -1545,8 +1533,16 @@ fn draw_symbol(
                 };
                 x4::Shaded { draw, c, uniform: None }
             };
-            x4::triangle(target, None, [pts[0], pts[2], pts[1]], [uv[0], uv[2], uv[1]], &mut shade, &mut shade4);
-            x4::triangle(target, None, [pts[1], pts[2], pts[3]], [uv[1], uv[2], uv[3]], &mut shade, &mut shade4);
+            let (a, b) = ([0, 2, 1], [1, 2, 3]);
+            let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv[i]));
+            if let Some(q) = raster::convex_quad(a, b, &pts) {
+                x4::quad(target, None, q, tri(a), tri(b), &mut shade, &mut shade4);
+            } else {
+                for t in [a, b] {
+                    let (p, v) = tri(t);
+                    x4::triangle(target, None, p, v, &mut shade, &mut shade4);
+                }
+            }
         }
         // Index order (0, 2, 1), (1, 2, 3).
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -1564,6 +1560,16 @@ fn js_round32(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quantized_rotation_can_require_two_uv_maps() {
+        let (s, c) = 17_f64.to_radians().sin_cos();
+        let pts = [[-10., -16.], [6., -16.], [-10., 14.], [6., 14.]].map(|[x, y]| [x * c - y * s, x * s + y * c]);
+        assert!(affine_glyph_quad(&pts));
+        let rounded = pts.map(|p| p.map(|v| js_round32(v * 32.) / 32.));
+        assert!(!affine_glyph_quad(&rounded));
+        assert!(!affine_glyph_quad(&rounded.map(|[x, y]| [y, x])));
+    }
 
     #[test]
     fn only_overlapping_text_splits_the_halo_pass() {
