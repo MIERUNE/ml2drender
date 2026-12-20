@@ -104,12 +104,12 @@ impl Projection {
             ),
             _ => return Err(unsupported("no ellipsoid")),
         };
-        let el = Ellipsoid { a, e: (f * (2.0 - f)).sqrt() };
+        let el = Ellipsoid::new(a, (f * (2.0 - f)).sqrt());
         // PROJ's spherical forms of EPSG methods: the sphere of the ellipsoid's area.
         // PROJ's series for its radius (exact to ~1e-11).
         let el = if get("R_A").is_some() {
             let es = el.e * el.e;
-            Ellipsoid { a: a * (1.0 - es * (1.0 / 6.0 + es * (17.0 / 360.0 + es * 67.0 / 3024.0))), e: 0.0 }
+            Ellipsoid::new(a * (1.0 - es * (1.0 / 6.0 + es * (17.0 / 360.0 + es * 67.0 / 3024.0))), 0.0)
         } else {
             el
         };
@@ -126,7 +126,7 @@ impl Projection {
             "tmerc" => Method::Tmerc(Tmerc::new(el, lat_0, k_0)),
             "merc" => Method::Merc(Merc::new(el, num("lat_ts")?, k_0)),
             // Web Mercator: spherical formulas with the ellipsoid's semi-major axis.
-            "webmerc" => Method::Merc(Merc::new(Ellipsoid { a, e: 0.0 }, None, 1.0)),
+            "webmerc" => Method::Merc(Merc::new(Ellipsoid::new(a, 0.0), None, 1.0)),
             "lcc" => {
                 let lat_1 = num("lat_1")?.unwrap_or(lat_0);
                 Method::Lcc(Lcc::new(el, lat_0, lat_1, num("lat_2")?.unwrap_or(lat_1), k_0))
@@ -255,6 +255,73 @@ impl Projection {
                 (sb, cb)
             };
             return self.p.out(l.forward_row(self.p.lam(lng), sb, cb));
+        }
+        match &self.method {
+            Method::Aea(a) => {
+                let key = y.to_bits();
+                let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
+                let slot =
+                    &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
+                let (old, rho, _) = slot.get();
+                let rho = if old == key && y.is_finite() {
+                    rho
+                } else {
+                    let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
+                    let rho = a.rho(phi);
+                    slot.set((key, rho, 0.0));
+                    rho
+                };
+                return self.p.out(a.forward_row(self.p.lam(lng), rho));
+            }
+            Method::Lcc(l) => {
+                let key = y.to_bits();
+                let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
+                let slot =
+                    &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
+                let (old, rho, _) = slot.get();
+                let rho = if old == key && y.is_finite() {
+                    rho
+                } else {
+                    let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
+                    let rho = l.af * l.el.t(phi).powf(l.n);
+                    slot.set((key, rho, 0.0));
+                    rho
+                };
+                return self.p.out(l.forward_row(self.p.lam(lng), rho));
+            }
+            Method::Stere(s) => {
+                let key = y.to_bits();
+                let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
+                let slot =
+                    &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
+                let (old, rho, _) = slot.get();
+                let rho = if old == key && y.is_finite() {
+                    rho
+                } else {
+                    let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
+                    let rho = s.k * s.el.t(s.s * phi);
+                    slot.set((key, rho, 0.0));
+                    rho
+                };
+                return self.p.out(s.forward_row(self.p.lam(lng), rho));
+            }
+            Method::Tmerc(t) => {
+                let key = y.to_bits();
+                let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
+                let slot =
+                    &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
+                let (old, taup, _) = slot.get();
+                let taup = if old == key && y.is_finite() {
+                    taup
+                } else {
+                    let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
+                    let taup = t.el.taup(phi.clamp(-FRAC_PI_2 + 1e-11, FRAC_PI_2 - 1e-11).tan());
+                    slot.set((key, taup, 0.0));
+                    taup
+                };
+                return self.p.out(t.forward_row(self.p.lam(lng), taup));
+            }
+            _ => {}
         }
         self.forward_continuous(lng, crate::tile::mercator_lat(y))
     }
@@ -608,22 +675,58 @@ impl Origin {
 struct Ellipsoid {
     a: f64,
     e: f64,
+    e2: f64,
+    e2m: f64,
+    inv_e: f64,
+    qp: f64,
+    inv_qp: f64,
+    /// Snyder/PROJ authalic-to-geodetic series coefficients (sin 2β, sin 4β, sin 6β).
+    auth: [f64; 3],
+}
+
+#[inline(always)]
+fn hypot_fast(x: f64, y: f64) -> f64 {
+    if x.abs().max(y.abs()) < 1e150 { (x * x + y * y).sqrt() } else { hypot(x, y) }
 }
 
 impl Ellipsoid {
+    fn new(a: f64, e: f64) -> Ellipsoid {
+        let e2 = e * e;
+        let e2m = 1.0 - e2;
+        let inv_e = if e == 0.0 { 0.0 } else { 1.0 / e };
+        let qp = if e == 0.0 { 2.0 } else { e2m * (1.0 / e2m + e.atanh() * inv_e) };
+        let e4 = e2 * e2;
+        let e6 = e4 * e2;
+        let auth = [
+            e2 / 3.0 + 31.0 * e4 / 180.0 + 517.0 * e6 / 5040.0,
+            23.0 * e4 / 360.0 + 251.0 * e6 / 3780.0,
+            761.0 * e6 / 45360.0,
+        ];
+        Ellipsoid { a, e, e2, e2m, inv_e, qp, inv_qp: 1.0 / qp, auth }
+    }
+
     /// τ′, the tangent of the conformal latitude, from τ = tan φ (Karney 2011).
+    #[inline]
     fn taup(&self, tau: f64) -> f64 {
-        let s = (self.e * (self.e * tau / hypot(tau, 1.0)).atanh()).sinh();
-        tau * hypot(s, 1.0) - s * hypot(tau, 1.0)
+        if self.e == 0.0 {
+            return tau;
+        }
+        let ht = hypot_fast(tau, 1.0);
+        let s = (self.e * (self.e * tau / ht).atanh()).sinh();
+        tau * hypot_fast(s, 1.0) - s * ht
     }
 
     /// τ from τ′ by Newton's method (Karney 2011, eq. 19–21).
+    #[inline]
     fn tau(&self, taup: f64) -> f64 {
-        let e2m = 1.0 - self.e * self.e;
+        if self.e == 0.0 {
+            return taup;
+        }
+        let e2m = self.e2m;
         let mut tau = taup / e2m;
         for _ in 0..5 {
             let tp = self.taup(tau);
-            let d = (taup - tp) / hypot(tp, 1.0) * (1.0 + e2m * tau * tau) / (e2m * hypot(tau, 1.0));
+            let d = (taup - tp) / hypot_fast(tp, 1.0) * (1.0 + e2m * tau * tau) / (e2m * hypot_fast(tau, 1.0));
             tau += d;
             if d.abs() < 1e-14 * tau.abs().max(1.0) {
                 break;
@@ -633,44 +736,67 @@ impl Ellipsoid {
     }
 
     /// `tan(π/4 − χ/2)` for the conformal latitude χ of `phi` (Snyder's t).
+    #[inline]
     fn t(&self, phi: f64) -> f64 {
         let s = self.e * phi.sin();
         (FRAC_PI_4 - phi / 2.0).tan() / ((1.0 - s) / (1.0 + s)).powf(self.e / 2.0)
     }
 
     /// The latitude whose Snyder's t is `t`.
+    /// Uses `tan(π/2 - 2·atan(t)) = (1 - t²) / (2t)` to avoid two trig calls.
+    #[inline]
     fn phi_from_t(&self, t: f64) -> f64 {
-        self.tau((FRAC_PI_2 - 2.0 * t.atan()).tan()).atan()
+        if t == 0.0 {
+            return FRAC_PI_2;
+        }
+        self.tau((1.0 - t * t) / (2.0 * t)).atan()
     }
 
     /// `cos φ / √(1 − e² sin² φ)` (Snyder's m).
+    #[inline]
     fn m(&self, phi: f64) -> f64 {
-        phi.cos() / (1.0 - (self.e * phi.sin()).powi(2)).sqrt()
+        let (s, c) = phi.sin_cos();
+        c / (1.0 - self.e2 * s * s).sqrt()
     }
 
     /// Snyder's q, for the authalic latitude.
+    #[inline]
     fn q(&self, phi: f64) -> f64 {
         let s = phi.sin();
-        let e = self.e;
-        let atanh_e = if e == 0.0 { s } else { (e * s).atanh() / e };
-        (1.0 - e * e) * (s / (1.0 - (e * s).powi(2)) + atanh_e)
+        if self.e == 0.0 {
+            return 2.0 * s;
+        }
+        let es = self.e * s;
+        self.e2m * (s / (1.0 - es * es) + es.atanh() * self.inv_e)
     }
 
     /// The latitude whose q is `q` (Snyder eq. 3-16); NaN past the poles.
+    #[inline]
     fn phi_from_q(&self, q: f64) -> f64 {
-        let e = self.e;
-        let qp = self.q(FRAC_PI_2);
-        if (q.abs() - qp).abs() < 1e-12 {
+        if (q.abs() - self.qp).abs() < 1e-12 {
             return FRAC_PI_2.copysign(q);
         }
-        let mut phi = (q / 2.0).asin();
-        if e == 0.0 || !phi.is_finite() {
-            return if q.abs() > qp { f64::NAN } else { phi };
+        let sb = q * self.inv_qp;
+        if sb.abs() > 1.0 || !sb.is_finite() {
+            return f64::NAN;
         }
-        for _ in 0..15 {
+        let beta = sb.asin();
+        if self.e == 0.0 {
+            return beta;
+        }
+        // 3-term authalic series starts within ~1e-10 rad on WGS84, so 1 Newton step reaches < 1e-15.
+        let cb = (1.0 - sb * sb).sqrt();
+        let s2 = 2.0 * sb * cb;
+        let c2 = 1.0 - 2.0 * sb * sb;
+        let s4 = 2.0 * s2 * c2;
+        let s6 = s2 * (4.0 * c2 * c2 - 1.0);
+        let mut phi = beta + self.auth[0] * s2 + self.auth[1] * s4 + self.auth[2] * s6;
+        let q_e2m = q / self.e2m;
+        for _ in 0..10 {
             let (s, c) = phi.sin_cos();
-            let w = 1.0 - (e * s).powi(2);
-            let d = w * w / (2.0 * c) * (q / (1.0 - e * e) - s / w - (e * s).atanh() / e);
+            let es = self.e * s;
+            let w = 1.0 - es * es;
+            let d = w * w / (2.0 * c) * (q_e2m - s / w - es.atanh() * self.inv_e);
             phi += d;
             if d.abs() < 1e-14 {
                 break;
@@ -728,7 +854,13 @@ impl Tmerc {
 
     fn xi_eta(&self, phi: f64, lam: f64) -> [f64; 2] {
         let taup = self.el.taup(phi.clamp(-FRAC_PI_2 + 1e-11, FRAC_PI_2 - 1e-11).tan());
-        let (xi1, eta1) = (taup.atan2(lam.cos()), (lam.sin() / hypot(taup, lam.cos())).asinh());
+        self.xi_eta_taup(taup, lam)
+    }
+
+    #[inline]
+    fn xi_eta_taup(&self, taup: f64, lam: f64) -> [f64; 2] {
+        let (sl, cl) = lam.sin_cos();
+        let (xi1, eta1) = (taup.atan2(cl), (sl / hypot_fast(taup, cl)).asinh());
         // The series move η by less than 0.1 inside the domain, but diverge farther out (toward the
         // equator 90° from the central meridian, where η goes to infinity), into points on the map.
         if eta1.abs() > TMERC_ETA_MAX + 0.5 {
@@ -739,8 +871,23 @@ impl Tmerc {
     }
 
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+        if lam.abs() > FRAC_PI_2 {
+            return [f64::NAN; 2];
+        }
         let [xi, eta] = self.xi_eta(phi, lam);
-        if lam.abs() > FRAC_PI_2 || eta.abs() > TMERC_ETA_MAX {
+        if eta.abs() > TMERC_ETA_MAX {
+            return [f64::NAN; 2];
+        }
+        [self.k0a * eta, self.k0a * (xi - self.xi0)]
+    }
+
+    #[inline]
+    fn forward_row(&self, lam: f64, taup: f64) -> [f64; 2] {
+        if lam.abs() > FRAC_PI_2 {
+            return [f64::NAN; 2];
+        }
+        let [xi, eta] = self.xi_eta_taup(taup, lam);
+        if eta.abs() > TMERC_ETA_MAX {
             return [f64::NAN; 2];
         }
         [self.k0a * eta, self.k0a * (xi - self.xi0)]
@@ -754,8 +901,10 @@ impl Tmerc {
         }
         let [dxi, deta] = sin_series(&self.beta, xi, eta);
         let (xi1, eta1) = (xi - dxi, eta - deta);
-        let taup = xi1.sin() / hypot(eta1.sinh(), xi1.cos());
-        [eta1.sinh().atan2(xi1.cos()), self.el.tau(taup).atan()]
+        let sh = eta1.sinh();
+        let (sxi, cxi) = xi1.sin_cos();
+        let taup = sxi / hypot_fast(sh, cxi);
+        [sh.atan2(cxi), self.el.tau(taup).atan()]
     }
 }
 
@@ -802,8 +951,10 @@ impl Merc {
 pub struct Lcc {
     el: Ellipsoid,
     n: f64,
+    inv_n: f64,
     /// a·k₀·F.
     af: f64,
+    inv_af: f64,
     rho0: f64,
 }
 
@@ -817,23 +968,27 @@ impl Lcc {
             phi1.sin()
         };
         let af = el.a * k_0 * m1 / (n * t1.powf(n));
-        Lcc { el, n, af, rho0: af * el.t(phi0).powf(n) }
+        Lcc { el, n, inv_n: 1.0 / n, af, inv_af: 1.0 / af, rho0: af * el.t(phi0).powf(n) }
+    }
+    #[inline]
+    fn forward_row(&self, lam: f64, rho: f64) -> [f64; 2] {
+        let (st, ct) = (self.n * lam).sin_cos();
+        [rho * st, self.rho0 - rho * ct]
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        let rho = self.af * self.el.t(phi).powf(self.n);
-        let theta = self.n * lam;
-        [rho * theta.sin(), self.rho0 - rho * theta.cos()]
+        self.forward_row(lam, self.af * self.el.t(phi).powf(self.n))
     }
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let s = self.n.signum();
         let dy = self.rho0 - y;
-        let rho = s * hypot(x, dy);
         let theta = (s * x).atan2(s * dy);
+        let lam = theta * self.inv_n;
         // Points in the cone's gap (beyond lon_0 ± 180°) are off the map.
-        if (theta / self.n).abs() > std::f64::consts::PI {
+        if lam.abs() > std::f64::consts::PI {
             return [f64::NAN; 2];
         }
-        [theta / self.n, self.el.phi_from_t((rho / self.af).powf(1.0 / self.n))]
+        let rho = s * hypot_fast(x, dy);
+        [lam, self.el.phi_from_t((rho * self.inv_af).powf(self.inv_n))]
     }
 }
 
@@ -845,6 +1000,7 @@ pub struct Stere {
     s: f64,
     /// ρ / t.
     k: f64,
+    inv_k: f64,
 }
 
 impl Stere {
@@ -855,15 +1011,19 @@ impl Stere {
             Some(ts) => el.a * el.m(ts) / el.t(ts),
             None => 2.0 * el.a * k_0 / ((1.0 + e).powf(1.0 + e) * (1.0 - e).powf(1.0 - e)).sqrt(),
         };
-        Stere { el, s, k }
+        Stere { el, s, k, inv_k: 1.0 / k }
+    }
+    #[inline]
+    fn forward_row(&self, lam: f64, rho: f64) -> [f64; 2] {
+        let (sl, cl) = lam.sin_cos();
+        [rho * sl, -self.s * rho * cl]
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        let rho = self.k * self.el.t(self.s * phi);
-        [rho * lam.sin(), -self.s * rho * lam.cos()]
+        self.forward_row(lam, self.k * self.el.t(self.s * phi))
     }
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
-        let rho = hypot(x, y);
-        [x.atan2(-self.s * y), self.s * self.el.phi_from_t(rho / self.k)]
+        let rho = hypot_fast(x, y);
+        [x.atan2(-self.s * y), self.s * self.el.phi_from_t(rho * self.inv_k)]
     }
 }
 
@@ -872,53 +1032,68 @@ impl Stere {
 pub struct Laea {
     el: Ellipsoid,
     qp: f64,
+    inv_qp: f64,
     /// Authalic radius.
     rq: f64,
+    inv_2rq: f64,
     /// +1 / −1 at the north / south pole; 0 otherwise (oblique and equatorial).
     pole: f64,
     /// sin and cos of the origin's authalic latitude, and Snyder's D.
     sb1: f64,
     cb1: f64,
     d: f64,
+    inv_d: f64,
 }
 
 impl Laea {
     fn new(el: Ellipsoid, lat_0: f64) -> Laea {
-        let qp = el.q(FRAC_PI_2);
+        let qp = el.qp;
         let rq = el.a * (qp / 2.0).sqrt();
         let phi0 = lat_0.to_radians();
         let pole = if (lat_0.abs() - 90.0).abs() < 1e-10 { lat_0.signum() } else { 0.0 };
-        let (sb1, cb1) = (el.q(phi0) / qp).clamp(-1.0, 1.0).asin().sin_cos();
+        let sb1 = (el.q(phi0) / qp).clamp(-1.0, 1.0);
+        let cb1 = (1.0 - sb1 * sb1).max(0.0).sqrt();
         let d = if pole == 0.0 { el.a * el.m(phi0) / (rq * cb1) } else { 1.0 };
-        Laea { el, qp, rq, pole, sb1, cb1, d }
+        Laea { el, qp, inv_qp: 1.0 / qp, rq, inv_2rq: 0.5 / rq, pole, sb1, cb1, d, inv_d: 1.0 / d }
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
         let q = self.el.q(phi);
         if self.pole != 0.0 {
             let rho = self.el.a * (self.qp - self.pole * q).max(0.0).sqrt();
-            return [rho * lam.sin(), -self.pole * rho * lam.cos()];
+            let (sl, cl) = lam.sin_cos();
+            return [rho * sl, -self.pole * rho * cl];
         }
         let (sb, cb) = self.authalic_sin_cos(q);
         self.forward_row(lam, sb, cb)
     }
+    #[inline]
     fn authalic_sin_cos(&self, q: f64) -> (f64, f64) {
-        (q / self.qp).clamp(-1.0, 1.0).asin().sin_cos()
+        let sb = (q * self.inv_qp).clamp(-1.0, 1.0);
+        (sb, (1.0 - sb * sb).max(0.0).sqrt())
     }
+    #[inline]
     fn forward_row(&self, lam: f64, sb: f64, cb: f64) -> [f64; 2] {
-        let b = self.rq * (2.0 / (1.0 + self.sb1 * sb + self.cb1 * cb * lam.cos())).sqrt();
-        [b * self.d * cb * lam.sin(), b / self.d * (self.cb1 * sb - self.sb1 * cb * lam.cos())]
+        let (sl, cl) = lam.sin_cos();
+        let b = self.rq * (2.0 / (1.0 + self.sb1 * sb + self.cb1 * cb * cl)).sqrt();
+        [b * self.d * cb * sl, b * self.inv_d * (self.cb1 * sb - self.sb1 * cb * cl)]
     }
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         if self.pole != 0.0 {
-            let r = hypot(x, y) / self.el.a;
+            let r = hypot_fast(x, y) / self.el.a;
             return [x.atan2(-self.pole * y), self.el.phi_from_q(self.pole * (self.qp - r * r))];
         }
-        let (x, y) = (x / self.d, y * self.d);
-        let rho = hypot(x, y);
+        let (x, y) = (x * self.inv_d, y * self.d);
+        let rho = hypot_fast(x, y);
         if rho == 0.0 {
             return [0.0, self.el.phi_from_q(self.qp * self.sb1)];
         }
-        let (sc, cc) = (2.0 * (rho / (2.0 * self.rq)).asin()).sin_cos();
+        let t = rho * self.inv_2rq;
+        if t > 1.0 {
+            return [f64::NAN; 2];
+        }
+        let t2 = t * t;
+        let sc = 2.0 * t * (1.0 - t2).sqrt();
+        let cc = 1.0 - 2.0 * t2;
         let sb = cc * self.sb1 + y * sc * self.cb1 / rho;
         [(x * sc).atan2(rho * self.cb1 * cc - y * self.sb1 * sc), self.el.phi_from_q(self.qp * sb)]
     }
@@ -1038,6 +1213,9 @@ impl Geos {
 pub struct Aea {
     el: Ellipsoid,
     n: f64,
+    inv_n: f64,
+    a_over_n: f64,
+    n_over_a: f64,
     c: f64,
     /// q at the pole.
     qp: f64,
@@ -1058,31 +1236,36 @@ impl Aea {
             phi1.sin()
         };
         let c = m1 * m1 + n * q1;
-        let mut aea = Aea { el, n, c, qp: el.q(FRAC_PI_2), rho0: 0.0 };
+        let mut aea = Aea { el, n, inv_n: 1.0 / n, a_over_n: el.a / n, n_over_a: n / el.a, c, qp: el.qp, rho0: 0.0 };
         aea.rho0 = aea.rho(phi0);
         Ok(aea)
     }
     /// NaN where the cone does not reach (a pole beyond a cone near it).
+    #[inline]
     fn rho(&self, phi: f64) -> f64 {
-        self.el.a / self.n * (self.c - self.n * self.el.q(phi)).sqrt()
+        self.a_over_n * (self.c - self.n * self.el.q(phi)).sqrt()
+    }
+    #[inline]
+    fn forward_row(&self, lam: f64, rho: f64) -> [f64; 2] {
+        let (st, ct) = (self.n * lam).sin_cos();
+        [rho * st, self.rho0 - rho * ct]
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        let rho = self.rho(phi);
-        let theta = self.n * lam;
-        [rho * theta.sin(), self.rho0 - rho * theta.cos()]
+        self.forward_row(lam, self.rho(phi))
     }
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let s = self.n.signum();
         let dy = self.rho0 - y;
         let theta = (s * x).atan2(s * dy);
+        let lam = theta * self.inv_n;
         // Points in the cone's gap (beyond lon_0 ± 180°) are off the map.
-        if (theta / self.n).abs() > PI {
+        if lam.abs() > PI {
             return [f64::NAN; 2];
         }
-        let r = hypot(x, dy) * self.n / self.el.a;
-        let q = (self.c - r * r) / self.n;
+        let r = hypot_fast(x, dy) * self.n_over_a;
+        let q = (self.c - r * r) * self.inv_n;
         let phi = if (self.qp - q.abs()).abs() > 1e-7 { self.el.phi_from_q(q) } else { FRAC_PI_2.copysign(q) };
-        [theta / self.n, phi]
+        [lam, phi]
     }
 }
 
@@ -1123,19 +1306,22 @@ impl Sterea {
         Sterea { e, c, ratexp, k, phic0, sinc0, cosc0, r2: 2.0 * rc * k_0 * el.a }
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        let chi = 2.0
-            * (self.k * (0.5 * phi + FRAC_PI_4).tan().powf(self.c) * srat(self.e * phi.sin(), self.ratexp)).atan()
-            - FRAC_PI_2;
-        let lam = self.c * lam;
-        let (sinc, cosc) = chi.sin_cos();
-        let cosl = lam.cos();
-        let k = self.r2 / (1.0 + self.sinc0 * sinc + self.cosc0 * cosc * cosl);
-        [k * cosc * lam.sin(), k * (self.cosc0 * sinc - self.sinc0 * cosc * cosl)]
+        let u = self.k * (0.5 * phi + FRAC_PI_4).tan().powf(self.c) * srat(self.e * phi.sin(), self.ratexp);
+        // `chi = 2·atan(u) - π/2` => `sin(chi) = (u² - 1)/(u² + 1)`, `cos(chi) = 2u/(u² + 1)`.
+        let u2 = u * u;
+        let inv = 1.0 / (u2 + 1.0);
+        let (sinc, cosc) = ((u2 - 1.0) * inv, 2.0 * u * inv);
+        let (sl, cl) = (self.c * lam).sin_cos();
+        let k = self.r2 / (1.0 + self.sinc0 * sinc + self.cosc0 * cosc * cl);
+        [k * cosc * sl, k * (self.cosc0 * sinc - self.sinc0 * cosc * cl)]
     }
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
-        let rho = hypot(x, y);
+        let rho = hypot_fast(x, y);
         let (chi, lam) = if rho != 0.0 {
-            let (sinc, cosc) = (2.0 * rho.atan2(self.r2)).sin_cos();
+            let t = rho / self.r2;
+            let t2 = t * t;
+            let inv = 1.0 / (1.0 + t2);
+            let (sinc, cosc) = (2.0 * t * inv, (1.0 - t2) * inv);
             (
                 (cosc * self.sinc0 + y * sinc * self.cosc0 / rho).asin(),
                 (x * sinc).atan2(rho * self.cosc0 * cosc - y * self.sinc0 * sinc),
