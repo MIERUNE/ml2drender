@@ -372,6 +372,12 @@ fn draw_pass(
     let icon_size_const =
         if layer.layout("icon-size").is_feature_constant() { num(&lay_now("icon-size")) } else { 0.0 };
 
+    // GL projects CSS coordinates into the integer drawing buffer. At
+    // fractional DPR the effective x and y scales can differ. Keep the
+    // requested DPR for shader parameters such as SDF smoothing.
+    let screen_scale =
+        if t.warp().is_none() { [target.w as f64 / t.width, target.h as f64 / t.height] } else { [t.pixel_ratio; 2] };
+
     // Each tile is drawn (halo pass, then fill pass) before the next; with sort keys the
     // segments of all tiles interleave.
     let mut i = 0;
@@ -417,6 +423,7 @@ fn draw_pass(
                     rotate_with_map,
                     pitch_with_map,
                     is_offset,
+                    screen_scale,
                     &m,
                 );
             }
@@ -630,6 +637,7 @@ fn draw_symbol(
     rotate_with_map: bool,
     pitch_with_map: bool,
     is_offset: bool,
+    screen_scale: P,
     m: &Mode,
 ) {
     let t = ctx.transform;
@@ -697,7 +705,7 @@ fn draw_symbol(
                 let off = [int16(js_round32(o[0] * 32.0)) / 32.0, int16(js_round32((y + o[1]) * 32.0)) / 32.0];
                 let v = [off[0] * scale[0] + pxo(px[0]), off[1] * scale[1] + pxo(px[1])];
                 let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
-                [(pos[0] + r[0]) * dpr, (pos[1] + r[1]) * dpr]
+                [(pos[0] + r[0]) * screen_scale[0], (pos[1] + r[1]) * screen_scale[1]]
             };
             [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)]
         };
