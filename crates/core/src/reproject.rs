@@ -298,6 +298,8 @@ pub struct Warp {
     south_pole: Option<[f64; 2]>,
     /// `Limb::new`, computed once and shared across `without_margin`.
     limb: Rc<std::cell::OnceCell<Option<Limb>>>,
+    // The padded and compact views share the projection but have different pixel indices.
+    coverage: Rc<[std::cell::OnceCell<Vec<std::ops::Range<usize>>>; 2]>,
 }
 
 /// The outline of MapLibre GL JS's tile mesh along a globe's horizon (`Projection::globe_limb_mesh`),
@@ -563,6 +565,7 @@ impl Warp {
             planet_scale: 1.0,
             north_pole: None,
             limb: Default::default(),
+            coverage: Default::default(),
             south_pole: None,
         };
         let in_domain = |x: f64, y: f64| warp.lnglat(x, y);
@@ -705,6 +708,7 @@ impl Warp {
             rows: Rc::clone(&self.rows),
             inner: Default::default(),
             limb: Rc::clone(&self.limb),
+            coverage: Rc::clone(&self.coverage),
             pixel_ratio: self.pixel_ratio,
             picture_ratio: self.picture_ratio,
             globe: self.globe,
@@ -1001,6 +1005,66 @@ impl Warp {
                 }
             }
             block[(y - band_start) * w + idx % w]
+        })
+    }
+
+    /// Cache only the occupied runs. A new camera creates a new Warp.
+    pub(crate) fn globe_coverage(&self) -> &[std::ops::Range<usize>] {
+        debug_assert_eq!(self.globeness, 1.0);
+        self.coverage[usize::from(self.offset != 0)].get_or_init(|| {
+            let [w, h] = self.size;
+            let o = self.offset;
+            let [fw, fh] = self.full_size.map(|v| v as f64);
+            let [x0, y0, x1, y1] = self.bbox;
+            let sx = fw / (x1 - x0);
+            let sy = fh / (y1 - y0);
+            let radius = self.proj.globe_disk_radius_px();
+            let limb = self.limb.get_or_init(|| Limb::new(self));
+            // Rounding the device dimensions can give the two axes different scales.
+            // The inner disk must lie inside both the analytic and the mesh outline.
+            let inside = (radius * sx.min(sy)).min(limb.as_ref().map_or(f64::INFINITY, |l| l.inner.sqrt()));
+            // Keep every cell that could straddle the limb on the original interpolation path.
+            let guard = 2. * GRID as f64 + 1.;
+            let inner = (inside.min(radius * self.pixel_ratio) - guard).max(0.);
+            let outer = radius * sx.max(sy) + guard;
+            let mut runs = Vec::with_capacity(h);
+            for y in 0..h {
+                let dy = (y + o) as f64 + 0.5 - fh / 2.;
+                if dy.abs() >= outer {
+                    continue;
+                }
+                let span = |r: f64| {
+                    let dx = (r * r - dy * dy).max(0.).sqrt();
+                    let cx = fw / 2. - o as f64;
+                    (((cx - dx).ceil() as usize).min(w), ((cx + dx).floor() as usize).min(w))
+                };
+                let (left, right) = span(outer);
+                let (l, r) = span(inner);
+                let edge = |a: usize, b: usize, runs: &mut Vec<std::ops::Range<usize>>| {
+                    if a >= b {
+                        return;
+                    }
+                    let mut start = None;
+                    for (x, p) in (a..b).zip(self.world_row(y + o, a + o, b + o)) {
+                        if p[0].is_finite() {
+                            start.get_or_insert(x);
+                        } else if let Some(first) = start.take() {
+                            runs.push(y * w + first..y * w + x);
+                        }
+                    }
+                    if let Some(first) = start {
+                        runs.push(y * w + first..y * w + b);
+                    }
+                };
+                if l < r {
+                    edge(left, l, &mut runs);
+                    runs.push(y * w + l..y * w + r);
+                    edge(r, right, &mut runs);
+                } else {
+                    edge(left, right, &mut runs);
+                }
+            }
+            runs
         })
     }
 
@@ -1920,6 +1984,35 @@ mod tests {
         let (far, near_pole) = (warp(500e3, -2.2e6, 500e3), warp(0.0, -500e3, 500e3));
         assert_eq!(far, (near_pole.0, 2.0));
         assert!(near_pole.1 < 2.0);
+    }
+
+    #[test]
+    fn globe_background_runs_match_pixel_world_for_both_margin_views() {
+        for (latitude, zoom, ratio) in [(0., 0., 1.), (78., -0.5, 1.5), (-25., 1., 2.)] {
+            let view = View {
+                center: [-175., latitude],
+                zoom,
+                bearing: 31.,
+                width: 267,
+                height: 205,
+                pixel_ratio: ratio,
+                margin: 17,
+                tiled: false,
+            };
+            let (full, _) = Warp::new_globe(&view, 1.);
+            let small = full.without_margin();
+            for warp in [&small, &full, &full.without_margin()] {
+                let expected: Vec<_> = warp.pixel_world().map(|p| p[0].is_finite()).collect();
+                let mut actual = vec![false; expected.len()];
+                for run in warp.globe_coverage() {
+                    assert!(!run.is_empty());
+                    assert!(actual[run.clone()].iter().all(|p| !*p));
+                    actual[run.clone()].fill(true);
+                }
+                assert!(expected == actual);
+            }
+            assert!(std::ptr::eq(small.globe_coverage(), full.without_margin().globe_coverage()));
+        }
     }
 
     #[test]

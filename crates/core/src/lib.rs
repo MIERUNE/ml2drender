@@ -5887,6 +5887,15 @@ mod tests {
             rgba.as_chunks::<4>().0.iter().map(|p| p[3] == 255).collect::<Vec<_>>()
         };
         let disk = covered(view);
+        // Translucent backgrounds must blend exactly once, including where runs meet.
+        let translucent = style.replace("#fff", "rgba(255,255,255,0.5)");
+        let mut renderer = Renderer::new(&translucent, View { margin: 16, ..view }).unwrap();
+        for _ in 0..2 {
+            let rgba = renderer.render().unwrap();
+            for (pixel, &inside) in rgba.as_chunks::<4>().0.iter().zip(&disk) {
+                assert_eq!(pixel[3], if inside { 128 } else { 0 });
+            }
+        }
         assert_eq!(disk.iter().filter(|&&v| v).count(), 180_444);
         let radius = 2048.0 / std::f64::consts::TAU;
         let limb = radius * (768.0 / (768.0 + 2.0 * radius)).sqrt();
