@@ -79,6 +79,18 @@ fn line_length(line: &[P]) -> f64 {
 
 /// `checkMaxAngle`: whether the label fits along the line without bending too sharply.
 pub fn check_max_angle(line: &[P], anchor: &Anchor, label_length: f64, window_size: f64, max_angle: f64) -> bool {
+    let mut recent = std::collections::VecDeque::new();
+    check_max_angle_with_buf(line, anchor, label_length, window_size, max_angle, &mut recent)
+}
+
+fn check_max_angle_with_buf(
+    line: &[P],
+    anchor: &Anchor,
+    label_length: f64,
+    window_size: f64,
+    max_angle: f64,
+    recent: &mut std::collections::VecDeque<(f64, f64)>,
+) -> bool {
     let Some(segment) = anchor.segment else { return true };
     if label_length == 0.0 {
         return true;
@@ -97,7 +109,7 @@ pub fn check_max_angle(line: &[P], anchor: &Anchor, label_length: f64, window_si
     let mut index = index as usize;
     anchor_distance += dist(line[index], line[index + 1]);
     index += 1;
-    let mut recent: std::collections::VecDeque<(f64, f64)> = Default::default();
+    recent.clear();
     let mut recent_delta = 0.0;
     while anchor_distance < label_length / 2.0 {
         let (prev, current) = (line[index - 1], line[index]);
@@ -191,6 +203,7 @@ fn resample(
     let length = line_length(line);
     let mut distance = 0.0;
     let mut marked = offset - spacing;
+    let mut recent = std::collections::VecDeque::new();
     for i in 0..line.len().saturating_sub(1) {
         let (a, b) = (line[i], line[i + 1]);
         let d = dist(a, b);
@@ -201,7 +214,9 @@ fn resample(
             if x >= 0.0 && x < extent && y >= 0.0 && y < extent && marked - half >= 0.0 && marked + half <= length {
                 let p = round([x, y]);
                 let anchor = Anchor { x: p[0], y: p[1], segment: Some(i) };
-                if window == 0.0 || check_max_angle(line, &anchor, label_length, window, max_angle) {
+                if window == 0.0
+                    || check_max_angle_with_buf(line, &anchor, label_length, window, max_angle, &mut recent)
+                {
                     anchors.push(anchor);
                 }
             }
@@ -214,70 +229,103 @@ fn resample(
     anchors
 }
 
+/// Canonicalize NaNs while keeping `-0.0` distinct from `+0.0` (matching `f64::Display`).
+#[inline]
+fn coord_bits(v: f64) -> u64 {
+    if v.is_nan() { f64::NAN.to_bits() } else { v.to_bits() }
+}
+
 /// Join equally labelled parts in input order. A chain belongs to the feature
 /// that started it, even when a later part is prepended or bridges two chains.
-pub fn merge_lines<'a>(items: impl IntoIterator<Item = (Option<String>, &'a mut Vec<Vec<P>>)>) {
+pub fn merge_lines<'a>(items: impl IntoIterator<Item = (Option<std::borrow::Cow<'a, str>>, &'a mut Vec<Vec<P>>)>) {
     use crate::hash::HashMap;
-    let key = |text: &str, p: P| format!("{text}:{}:{}", p[0], p[1]);
-    let (mut left, mut right): (HashMap<String, usize>, HashMap<String, usize>) = Default::default();
-    let mut parts: Vec<Vec<P>> = Vec::new();
-    let mut owners = Vec::new();
-    // A consumed chain has no chunks left.
-    let mut merged: Vec<(usize, Vec<usize>)> = Vec::new();
-    for (text, geometry) in items {
+    use std::borrow::Cow;
+    const NONE: u32 = u32::MAX;
+    struct Chain {
+        owner: usize,
+        head: u32,
+        tail: u32,
+    }
+    type Key = (u32, u64, u64);
+    let key = |id: u32, p: P| -> Key { (id, coord_bits(p[0]), coord_bits(p[1])) };
+    let iter = items.into_iter();
+    let cap = iter.size_hint().0;
+    let mut text_ids: HashMap<Cow<'a, str>, u32> = HashMap::with_capacity_and_hasher(cap / 2, Default::default());
+    let mut left: HashMap<Key, usize> = HashMap::with_capacity_and_hasher(cap, Default::default());
+    let mut right: HashMap<Key, usize> = HashMap::with_capacity_and_hasher(cap, Default::default());
+    let mut parts: Vec<Vec<P>> = Vec::with_capacity(cap);
+    let mut next: Vec<u32> = Vec::with_capacity(cap);
+    let mut owners = Vec::with_capacity(cap);
+    // A consumed chain has `head == NONE`.
+    let mut chains: Vec<Chain> = Vec::with_capacity(cap);
+    for (text, geometry) in iter {
         let owner = owners.len();
+        let text_id = text.filter(|t| !t.is_empty()).map(|t| {
+            if let Some(&id) = text_ids.get(t.as_ref()) {
+                id
+            } else {
+                let id = text_ids.len() as u32;
+                text_ids.insert(t, id);
+                id
+            }
+        });
         for line in geometry.drain(..) {
-            let fi = parts.len();
+            let fi = parts.len() as u32;
             parts.push(line);
-            let line = &parts[fi];
-            let Some(text) = text.as_deref().filter(|t| !t.is_empty() && !line.is_empty()) else {
-                merged.push((owner, vec![fi]));
+            next.push(NONE);
+            let line = &parts[fi as usize];
+            let Some(text_id) = text_id.filter(|_| !line.is_empty()) else {
+                chains.push(Chain { owner, head: fi, tail: fi });
                 continue;
             };
-            let (lk, rk) = (key(text, line[0]), key(text, *line.last().unwrap()));
+            let (lk, rk) = (key(text_id, line[0]), key(text_id, *line.last().unwrap()));
             match (right.get(&lk).copied(), left.get(&rk).copied()) {
                 (Some(ri), Some(li)) if ri != li => {
-                    // mergeFromLeft: this line goes in front of `li`.
+                    // Bridge `ri` -> `fi` -> `li`.
                     left.remove(&rk);
-                    left.insert(lk.clone(), li);
-                    merged[li].1.insert(0, fi);
-                    // mergeFromRight: `li` (now starting with this line) goes after `ri`.
                     right.remove(&lk);
-                    right.insert(rk.clone(), ri);
-                    let chunks = std::mem::take(&mut merged[li].1);
-                    merged[ri].1.extend(chunks);
                     left.remove(&lk);
                     right.remove(&rk);
-                    let last = *merged[ri].1.last().unwrap();
-                    let end = key(text, *parts[last].last().unwrap());
+                    next[chains[ri].tail as usize] = fi;
+                    next[fi as usize] = chains[li].head;
+                    chains[ri].tail = chains[li].tail;
+                    chains[li].head = NONE;
+                    let end = key(text_id, *parts[chains[ri].tail as usize].last().unwrap());
                     right.insert(end, ri);
                 }
                 (Some(ri), _) => {
                     right.remove(&lk);
                     right.insert(rk, ri);
-                    merged[ri].1.push(fi);
+                    next[chains[ri].tail as usize] = fi;
+                    chains[ri].tail = fi;
                 }
                 (None, Some(li)) => {
                     left.remove(&rk);
                     left.insert(lk, li);
-                    merged[li].1.insert(0, fi);
+                    next[fi as usize] = chains[li].head;
+                    chains[li].head = fi;
                 }
                 _ => {
-                    merged.push((owner, vec![fi]));
-                    left.insert(lk, merged.len() - 1);
-                    right.insert(rk, merged.len() - 1);
+                    let ci = chains.len();
+                    chains.push(Chain { owner, head: fi, tail: fi });
+                    left.insert(lk, ci);
+                    right.insert(rk, ci);
                 }
             }
         }
         owners.push(geometry);
     }
-    for (owner, chunks) in merged {
-        let Some((&first, rest)) = chunks.split_first() else { continue };
-        let mut pts = std::mem::take(&mut parts[first]);
-        for &chunk in rest {
-            pts.extend_from_slice(&parts[chunk][1..]);
+    for chain in chains {
+        if chain.head == NONE {
+            continue;
         }
-        owners[owner].push(pts);
+        let mut pts = std::mem::take(&mut parts[chain.head as usize]);
+        let mut cur = next[chain.head as usize];
+        while cur != NONE {
+            pts.extend_from_slice(&parts[cur as usize][1..]);
+            cur = next[cur as usize];
+        }
+        owners[chain.owner].push(pts);
     }
 }
 
@@ -484,5 +532,28 @@ mod tests {
         let sq = vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]];
         let p = pole_of_inaccessibility(&sq, 0.1);
         assert!((p[0] - 5.0).abs() < 0.2 && (p[1] - 5.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn merge_lines_bridges_chains_and_handles_closed_loops() {
+        let mut a = vec![segment(0, 1), segment(1, 2)];
+        let mut b = vec![segment(3, 4), segment(4, 5)];
+        let mut bridge = vec![segment(2, 3)];
+        merge_lines([(Some("r".into()), &mut a), (Some("r".into()), &mut b), (Some("r".into()), &mut bridge)]);
+        assert_eq!(a, [vec![[0., 0.], [1., 0.], [2., 0.], [3., 0.], [4., 0.], [5., 0.]]]);
+        assert!(b.is_empty());
+        assert!(bridge.is_empty());
+
+        let mut loop_a = vec![vec![[0., 0.], [1., 0.]]];
+        let mut loop_b = vec![vec![[1., 0.], [1., 1.]]];
+        let mut loop_c = vec![vec![[1., 1.], [0., 0.]]];
+        merge_lines([
+            (Some("ring".into()), &mut loop_a),
+            (Some("ring".into()), &mut loop_b),
+            (Some("ring".into()), &mut loop_c),
+        ]);
+        assert_eq!(loop_a, [vec![[0., 0.], [1., 0.], [1., 1.], [0., 0.]]]);
+        assert!(loop_b.is_empty());
+        assert!(loop_c.is_empty());
     }
 }
