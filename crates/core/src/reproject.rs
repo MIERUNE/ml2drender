@@ -386,6 +386,12 @@ impl Warp {
         self.globeness
     }
 
+    /// Squared CRS radius within which any Mercator segment of world length at most
+    /// `max_world_dist` with both endpoints inside is guaranteed visible on a pure globe.
+    pub(crate) fn globe_safe_radius_sq(&self, max_world_dist: f64) -> f64 {
+        self.proj.globe_safe_radius_sq(max_world_dist)
+    }
+
     /// `planetScaleAtLatitude(center.lat)` for a globe warp, or `1.0` otherwise.
     pub fn planet_scale(&self) -> f64 {
         self.planet_scale
@@ -924,7 +930,7 @@ impl Warp {
     ) -> Vec<Vec<[i32; 2]>> {
         let m = self.margin as f64;
         let scale = [extent / (self.size[0] as f64 - 2.0 * m), extent / (self.size[1] as f64 - 2.0 * m)];
-        let mut projected = self.project_screen(ty, geom, segment);
+        let mut projected = self.project_screen(ty, geom, crate::render::Split::Even(segment));
         for r in &mut projected {
             for p in r.iter_mut() {
                 *p = [(p[0] - m) * scale[0], (p[1] - m) * scale[1]];
@@ -941,7 +947,7 @@ impl Warp {
         &self,
         ty: mvt::GeomType,
         mut geom: Vec<Vec<[f64; 2]>>,
-        segment: f64,
+        split: crate::render::Split,
     ) -> Vec<Vec<[f64; 2]>> {
         use mvt::GeomType;
         if let Some(c) = self.central_x {
@@ -969,23 +975,29 @@ impl Warp {
         let b = self.bbox;
         let tol = ((b[2] - b[0]) / self.full_size[0] as f64).min((b[3] - b[1]) / self.full_size[1] as f64)
             * crate::render::BEND_PX;
+        let densify = |line: &[[f64; 2]]| match split {
+            crate::render::Split::Even(segment) => crate::render::densify(line, segment, tol, |p| self.world_to_crs(p)),
+            crate::render::Split::Grid { cell, unit } => {
+                let max_d = if cell.is_finite() { cell * std::f64::consts::SQRT_2 } else { 0.0 };
+                let safe_r2 = if max_d > 0.0 { self.globe_safe_radius_sq(max_d) } else { 0.0 };
+                crate::render::densify_grid_bounded(line, cell, unit, (safe_r2, max_d * max_d), |p| {
+                    self.world_to_crs(p)
+                })
+            }
+        };
         // Output pixels, as `world_to_screen`.
         let mut projected: Vec<Vec<[f64; 2]>> = Vec::new();
         match ty {
             GeomType::Point => projected.extend(geom.iter().flatten().filter_map(|&p| self.on_map(p)).map(|s| vec![s])),
             GeomType::LineString => {
                 for line in &geom {
-                    projected.extend(
-                        self.visible_runs(&crate::render::densify(line, segment, tol, |p| self.world_to_crs(p)), false)
-                            .into_iter()
-                            .map(|r| r.points),
-                    );
+                    projected.extend(self.visible_runs(&densify(line), false).into_iter().map(|r| r.points));
                 }
             }
             GeomType::Polygon => {
                 let (mut runs, mut hidden) = (Vec::new(), Vec::new());
                 for ring in &geom {
-                    let ring = crate::render::densify(ring, segment, tol, |p| self.world_to_crs(p));
+                    let ring = densify(ring);
                     let mut parts = self.visible_runs(&ring, true);
                     match parts.as_slice() {
                         [] => hidden.push(ring),

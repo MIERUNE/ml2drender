@@ -216,6 +216,28 @@ impl Projection {
     /// Reuse the authalic latitude on repeated Mercator rows. The cache belongs
     /// to this view. A hash collision can only evict a row; coordinates are exact.
     pub(crate) fn project_world_row(&self, lng: f64, y: f64, cache: &LatitudeCache) -> [f64; 2] {
+        if let Method::Globe(g) = &self.method
+            && g.globeness >= 0.9999
+        {
+            let key = y.to_bits();
+            let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
+            let slot =
+                &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
+            let (old, sinphi, cosphi) = slot.get();
+            let (sinphi, cosphi) = if old == key && y.is_finite() {
+                (sinphi, cosphi)
+            } else {
+                // Gudermannian: `sin(phi) = tanh(u)`, `cos(phi) = sech(u)` for `u = pi*(1 - 2y)`.
+                let u = PI * (1.0 - 2.0 * y);
+                let e = (-2.0 * u.abs()).exp();
+                let inv = 1.0 / (1.0 + e);
+                let sinphi = ((1.0 - e) * inv).copysign(u);
+                let cosphi = 2.0 * e.sqrt() * inv;
+                slot.set((key, sinphi, cosphi));
+                (sinphi, cosphi)
+            };
+            return g.forward_pure_row(self.p.lam(lng), sinphi, cosphi);
+        }
         if let Method::Laea(l) = &self.method
             && l.pole == 0.0
         {
@@ -388,6 +410,29 @@ impl Projection {
         }
     }
 
+    /// Squared CRS radius within which any Mercator segment of world length at most
+    /// `max_world_dist` whose endpoints both lie inside this radius is guaranteed to stay
+    /// strictly inside the visible globe hemisphere. Returns `0.0` outside pure Globe.
+    pub(crate) fn globe_safe_radius_sq(&self, max_world_dist: f64) -> f64 {
+        let Method::Globe(g) = &self.method else { return 0.0 };
+        if g.globeness < 0.9999 || !(max_world_dist >= 0.0 && max_world_dist.is_finite()) {
+            return 0.0;
+        }
+        // Web Mercator's local spherical scale is `2π cos(φ) <= 2π`, so a segment of Mercator
+        // length `d` has spherical arc length at most `2π d`. Every point on it is within
+        // `π d` of an endpoint, so keeping both endpoints at least `π d` inside the horizon
+        // guarantees the whole segment is visible.
+        let half_arc = std::f64::consts::PI * max_world_dist;
+        let theta_h = g.horizon_z.clamp(-1.0, 1.0).acos();
+        if half_arc >= theta_h {
+            return 0.0;
+        }
+        let theta = (theta_h - half_arc - 1e-9).max(0.0);
+        let (s, c) = theta.sin_cos();
+        let r = g.radius * s * g.dist / (g.dist + g.radius * (1.0 - c));
+        r * r
+    }
+
     /// For a pure `Globe` projection: what MapLibre GL JS's tile mesh draws along the horizon.
     /// GL JS draws backgrounds and rasters as flat triangles between vertices on the sphere,
     /// `cells` quads around the world, cut at the horizon plane. Their outline is inside the
@@ -417,20 +462,41 @@ impl Projection {
         if skip(inner) {
             return None;
         }
-        // Rows -1 and `cells + 1` are the poles (`extendToNorthPole`, `extendToSouthPole`).
-        let row = |j: isize| -> Vec<[f64; 3]> {
-            let phi = match j {
+        // Precompute longitude trig once (`cells + 1` values instead of `(cells + 3) * (cells + 1)`).
+        let lon_trig: Vec<(f64, f64, f64)> = (0..=cells)
+            .map(|i| {
+                let lam = self.p.lam(i as f64 / cells as f64 * 360.0 - 180.0);
+                let (sinlam, coslam) = lam.sin_cos();
+                let s_lam = (0.5 * lam).sin();
+                (sinlam, coslam, s_lam * s_lam)
+            })
+            .collect();
+        let row_phi = |j: isize| -> f64 {
+            match j {
                 -1 => std::f64::consts::FRAC_PI_2,
                 j if j > cells as isize => -std::f64::consts::FRAC_PI_2,
                 j => crate::tile::mercator_lat(j as f64 / cells as f64).to_radians(),
-            };
-            (0..=cells)
-                .map(|i| {
-                    let lam = self.p.lam(i as f64 / cells as f64 * 360.0 - 180.0);
-                    let (xy, _, z) = g.forward_vp(lam, phi);
-                    [xy[0], xy[1], z]
-                })
-                .collect()
+            }
+        };
+        let fill_row = |j: isize, buf: &mut Vec<[f64; 3]>| -> (f64, f64) {
+            let phi = row_phi(j);
+            let (sinphi, cosphi) = phi.sin_cos();
+            let s_dphi = (0.5 * (phi - g.phi_0)).sin();
+            let s_dphi2 = s_dphi * s_dphi;
+            let cosphi_cosph0 = cosphi * g.cosph0;
+            let r_cosphi = g.radius * cosphi;
+            let r_sinphi_cosph0 = g.radius * sinphi * g.cosph0;
+            let r_cosphi_sinph0 = g.radius * cosphi * g.sinph0;
+            buf.clear();
+            for &(sinlam, coslam, s_lam2) in &lon_trig {
+                let z = 1.0 - 2.0 * (s_dphi2 + cosphi_cosph0 * s_lam2);
+                let x = r_cosphi * sinlam;
+                let y = r_sinphi_cosph0 - r_cosphi_sinph0 * coslam;
+                buf.push([x, y, z]);
+            }
+            let z_max = sinphi * g.sinph0 + cosphi_cosph0;
+            let z_min = sinphi * g.sinph0 - cosphi_cosph0;
+            (z_min, z_max)
         };
         let mut triangles = Vec::new();
         let mut cut = |corners: [[f64; 3]; 3]| {
@@ -456,15 +522,21 @@ impl Projection {
                 triangles.push([ring[0], ring[i], ring[i + 1]]);
             }
         };
-        let mut upper = row(-1);
+        let mut upper = Vec::with_capacity(cells + 1);
+        let mut lower = Vec::with_capacity(cells + 1);
+        let (mut u_min, mut u_max) = fill_row(-1, &mut upper);
+        let hi_z = g.horizon_z + band;
         for j in 0..=cells as isize + 1 {
-            let lower = row(j);
-            for i in 0..cells {
-                // `createTileMesh`: each quad is split along its north-east to south-west diagonal.
-                cut([upper[i], lower[i], upper[i + 1]]);
-                cut([upper[i + 1], lower[i], lower[i + 1]]);
+            let (l_min, l_max) = fill_row(j, &mut lower);
+            if !(u_max < g.horizon_z && l_max < g.horizon_z) && !(u_min > hi_z && l_min > hi_z) {
+                for i in 0..cells {
+                    // `createTileMesh`: each quad is split along its north-east to south-west diagonal.
+                    cut([upper[i], lower[i], upper[i + 1]]);
+                    cut([upper[i + 1], lower[i], lower[i + 1]]);
+                }
             }
-            upper = lower;
+            std::mem::swap(&mut upper, &mut lower);
+            (u_min, u_max) = (l_min, l_max);
         }
         Some((triangles, inner))
     }
@@ -1318,6 +1390,26 @@ impl Globe {
         let horizon_z = 1.0 / (1.0 + h_over_r);
         let center_my = crate::tile::mercator_y(lat_0.clamp(-crate::tile::MAX_LAT, crate::tile::MAX_LAT));
         Self { lat_0, phi_0, sinph0, cosph0, radius, dist, h_over_r, horizon_z, world_size, center_my, globeness }
+    }
+
+    #[inline]
+    fn forward_pure_row(&self, lam: f64, sinphi: f64, cosphi: f64) -> [f64; 2] {
+        let (sinlam, coslam) = lam.sin_cos();
+        let z = sinphi * self.sinph0 + cosphi * self.cosph0 * coslam;
+        if z < self.horizon_z - 1e-12 {
+            return [f64::NAN; 2];
+        }
+        let one_minus_z = if z > 0.9999 {
+            let s_dphi = (0.5 * (sinphi.asin() - self.phi_0)).sin();
+            let s_lam = (0.5 * lam).sin();
+            2.0 * (s_dphi * s_dphi + cosphi * self.cosph0 * s_lam * s_lam)
+        } else {
+            1.0 - z
+        };
+        let x = self.radius * cosphi * sinlam;
+        let y = self.radius * (sinphi * self.cosph0 - cosphi * self.sinph0 * coslam);
+        let s = self.dist / (self.dist + self.radius * one_minus_z);
+        [x * s, y * s]
     }
 
     fn forward_vp(&self, lam: f64, phi: f64) -> ([f64; 2], f64, f64) {
@@ -3236,5 +3328,49 @@ mod tests {
         assert!(xy[0].is_finite() && xy[1].is_finite());
         let back = z20.inverse(xy).unwrap();
         assert!(close(back, p, 1e-9), "z20 roundtrip {p:?} -> {back:?}");
+    }
+
+    #[test]
+    fn globe_row_cache_matches_forward_and_safe_radius_is_sound() {
+        let ws = 512.0 * 2.0;
+        let center: [f64; 2] = [15.0, 20.0];
+        let planet_scale = center[1].abs().to_radians().cos();
+        let g = Projection::globe(center, ws / (2.0 * PI) / planet_scale, 1.5 * 512.0, ws, 1.0);
+        let cache = LatitudeCache::default();
+        for yi in 1..20 {
+            let y = yi as f64 / 20.0;
+            let lat = crate::tile::mercator_lat(y);
+            for li in 0..12 {
+                let lng = li as f64 * 30.0 - 180.0;
+                let a = g.project_world_row(lng, y, &cache);
+                let b = g.forward_continuous(lng, lat);
+                assert_eq!(a[0].is_finite(), b[0].is_finite(), "lng={lng} y={y}");
+                if a[0].is_finite() {
+                    assert!(close(a, b, 1e-10), "lng={lng} y={y}: {a:?} vs {b:?}");
+                }
+            }
+        }
+        // Any Mercator segment of length <= max_d with both ends inside safe_r2 stays visible.
+        let max_d = 64.0 * std::f64::consts::SQRT_2 / 8192.0;
+        let safe_r2 = g.globe_safe_radius_sq(max_d);
+        assert!(safe_r2 > 0.0 && safe_r2 < g.globe_disk_radius_px().powi(2));
+        for yi in 1..32 {
+            let y0 = yi as f64 / 32.0;
+            for xi in 0..64 {
+                let x0 = xi as f64 / 64.0;
+                let p0 = g.project_world_row(x0 * 360.0 - 180.0, y0, &cache);
+                if !(p0[0].is_finite() && p0[0] * p0[0] + p0[1] * p0[1] < safe_r2) {
+                    continue;
+                }
+                for (dx, dy) in [(max_d, 0.0), (0.0, max_d), (max_d * 0.7, max_d * 0.7)] {
+                    let (x1, y1) = (x0 + dx, (y0 + dy).min(0.999));
+                    let p1 = g.project_world_row(x1 * 360.0 - 180.0, y1, &cache);
+                    if p1[0].is_finite() && p1[0] * p1[0] + p1[1] * p1[1] < safe_r2 {
+                        let pm = g.project_world_row((x0 + x1) * 180.0 - 180.0, (y0 + y1) * 0.5, &cache);
+                        assert!(pm[0].is_finite(), "midpoint hid inside safe_r2: ({x0},{y0})-({x1},{y1})");
+                    }
+                }
+            }
+        }
     }
 }
