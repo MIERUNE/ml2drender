@@ -34,10 +34,11 @@ struct Vertex {
 #[derive(Default)]
 struct Builder {
     vertices: Vec<Vertex>,
-    /// Index of each line's first vertex.
-    line_starts: Vec<usize>,
+    /// Index of each line's first vertex, relative to `vertex_base`.
+    line_starts: Vec<u32>,
     /// Each line's `linesofar` per unit of distance (`lineMetrics` clips scale it).
     line_scales: Vec<f64>,
+    vertex_base: usize,
     distance: f64,
     /// `lineMetrics` clip of the current feature (geojson-vt start/end fractions).
     clip: Option<(f64, f64)>,
@@ -45,6 +46,30 @@ struct Builder {
     total_distance: f64,
     scaled_distance: f64,
     max_line_length: f64,
+}
+
+#[derive(Clone, Copy)]
+struct LineSlice<'a> {
+    vertices: &'a [Vertex],
+    line_starts: &'a [u32],
+    line_scales: &'a [f64],
+}
+
+impl<'a> LineSlice<'a> {
+    /// A fan at a round join can advance the same side repeatedly. Replay
+    /// each strip in emission order and reset both sides between paths.
+    fn triangles(self) -> impl Iterator<Item = [usize; 3]> + 'a {
+        self.line_starts.iter().enumerate().flat_map(move |(k, &start)| {
+            let start = start as usize;
+            let end = self.line_starts.get(k + 1).map_or(self.vertices.len(), |&s| s as usize);
+            let mut sides = [None; 2];
+            (start..end).filter_map(move |i| {
+                let [left, right] = sides;
+                sides[self.vertices[i].up as usize] = Some(i);
+                Some([left?, i, right?])
+            })
+        })
+    }
 }
 
 type P = [f64; 2];
@@ -83,18 +108,9 @@ fn quantize(v: f64) -> i8 {
 }
 
 impl Builder {
-    /// A fan at a round join can advance the same side repeatedly. Replay
-    /// each strip in emission order and reset both sides between paths.
-    fn triangles(&self) -> impl Iterator<Item = [usize; 3]> + '_ {
-        self.line_starts.iter().enumerate().flat_map(move |(k, &start)| {
-            let end = self.line_starts.get(k + 1).copied().unwrap_or(self.vertices.len());
-            let mut sides = [None; 2];
-            (start..end).filter_map(move |i| {
-                let [left, right] = sides;
-                sides[self.vertices[i].up as usize] = Some(i);
-                Some([left?, i, right?])
-            })
-        })
+    #[cfg(test)]
+    fn as_slice(&self) -> LineSlice<'_> {
+        LineSlice { vertices: &self.vertices, line_starts: &self.line_starts, line_scales: &self.line_scales }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -183,7 +199,8 @@ impl Builder {
         if len < first + if is_polygon { 3 } else { 2 } {
             return;
         }
-        self.line_starts.push(self.vertices.len());
+        self.line_starts
+            .push(u32::try_from(self.vertices.len() - self.vertex_base).expect("too many line vertices in feature"));
         self.distance = 0.0;
         self.scaled_distance = 0.0;
         self.total_distance = 0.0;
@@ -584,23 +601,43 @@ impl Gradient {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FeatureLines {
+    feature: u32,
+    vertices_start: u32,
+    vertices_end: u32,
+    lines_start: u32,
+    lines_end: u32,
+}
+
 /// A line layer's tessellated features in one tile (`LineBucket`).
 struct LineBucket {
     features: Vec<BucketFeature>,
-    /// Built lines, by index into `features`.
-    lines: Vec<(usize, Builder)>,
+    /// Flattened vertices and per-line metadata for all features in this bucket.
+    vertices: Vec<Vertex>,
+    /// First vertex index of each line, relative to its feature's vertex slice.
+    line_starts: Vec<u32>,
+    line_scales: Vec<f64>,
+    /// Built line ranges, by index into `features`.
+    lines: Vec<FeatureLines>,
     /// `lineMetrics` clips of all lines; the gradient texture covers the whole tile bucket.
     clips: Vec<(f64, f64)>,
     max_line_length: f64,
 }
 
 impl LineBucket {
+    fn slice(&self, fl: FeatureLines) -> LineSlice<'_> {
+        LineSlice {
+            vertices: &self.vertices[fl.vertices_start as usize..fl.vertices_end as usize],
+            line_starts: &self.line_starts[fl.lines_start as usize..fl.lines_end as usize],
+            line_scales: &self.line_scales[fl.lines_start as usize..fl.lines_end as usize],
+        }
+    }
+
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Self {
         let features = ctx.filtered_features(layer, tf, Some("line-sort-key"), false);
         let mut paths = super::BucketPaths::default();
         let overscaling = 2f64.powi(tf.tile.overscaled_z as i32 - tf.tile.canonical.z as i32);
-        let mut clips: Vec<(f64, f64)> = Vec::new();
-        let mut max_line_length: f64 = 0.0;
         let layout = |f| {
             let l = |name| ctx.layout(layer, name, f, &tf.tile);
             (l("line-join"), l("line-cap"), num(&l("line-miter-limit")), num(&l("line-round-limit")))
@@ -609,11 +646,11 @@ impl LineBucket {
             .iter()
             .all(|&name| layer.layout(name).is_feature_constant())
             .then(|| layout(None));
+        let mut b = Builder::default();
         let mut lines = Vec::new();
         for (i, f) in
             features.iter().enumerate().filter(|(_, f)| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
         {
-            let mut b = Builder { clips: std::mem::take(&mut clips), ..Default::default() };
             let props = &f.feature.properties;
             b.clip = match (props.get(crate::geojson::CLIP_START), props.get(crate::geojson::CLIP_END)) {
                 (Some(s), Some(e)) => Some((num(&s.to_value()), num(&e.to_value()))),
@@ -627,6 +664,9 @@ impl LineBucket {
                     &local
                 }
             };
+            let vertices_start = b.vertices.len();
+            let lines_start = b.line_starts.len();
+            b.vertex_base = vertices_start;
             paths.load(ctx, tf, f);
             for line in paths.iter() {
                 b.add_line(
@@ -639,13 +679,31 @@ impl LineBucket {
                     overscaling,
                 );
             }
-            clips = std::mem::take(&mut b.clips);
-            max_line_length = max_line_length.max(b.max_line_length);
-            // The bucket outlives this render; drop the growth slack.
-            b.vertices.shrink_to_fit();
-            lines.push((i, b));
+            if b.vertices.len() > vertices_start {
+                lines.push(FeatureLines {
+                    feature: u32::try_from(i).expect("too many line features"),
+                    vertices_start: u32::try_from(vertices_start).expect("too many line vertices"),
+                    vertices_end: u32::try_from(b.vertices.len()).expect("too many line vertices"),
+                    lines_start: u32::try_from(lines_start).expect("too many line paths"),
+                    lines_end: u32::try_from(b.line_starts.len()).expect("too many line paths"),
+                });
+            }
         }
-        Self { features, lines, clips, max_line_length }
+        // The bucket outlives this render; drop the growth slack once for the whole tile.
+        b.vertices.shrink_to_fit();
+        b.line_starts.shrink_to_fit();
+        b.line_scales.shrink_to_fit();
+        b.clips.shrink_to_fit();
+        lines.shrink_to_fit();
+        Self {
+            features,
+            vertices: b.vertices,
+            line_starts: b.line_starts,
+            line_scales: b.line_scales,
+            lines,
+            clips: b.clips,
+            max_line_length: b.max_line_length,
+        }
     }
 }
 
@@ -756,8 +814,8 @@ pub fn draw_line(
         if let Some(scan) = &mut scan {
             scan.set_tile(Ctx::canonical(&tf.tile));
         }
-        for (i, b) in &bucket.lines {
-            let f = &bucket.features[*i];
+        for &fl in &bucket.lines {
+            let f = &bucket.features[fl.feature as usize];
             let values = if shared.is_some() {
                 shared
             } else if let Some(scan) = scan.as_mut() {
@@ -788,7 +846,7 @@ pub fn draw_line(
                 values,
                 index.map(|i| &dashes[i].2),
                 tileratio,
-                b,
+                bucket.slice(fl),
                 &to_world,
                 tr,
                 dpr,
@@ -822,7 +880,7 @@ fn draw_feature(
     paint: LinePaint,
     dash: Option<&Dash>,
     tileratio: f64,
-    b: &Builder,
+    b: LineSlice<'_>,
     to_world: &impl Fn(P) -> P,
     tr: P,
     dpr: f64,
@@ -891,7 +949,7 @@ fn draw_feature(
                 // Vertices run along each line from its start (which may be the previous line's end).
                 // (Lines that added no vertices start at the same index as the next.)
                 let mut line_start = false;
-                while line_starts.next_if(|&&s| s <= i).is_some() {
+                while line_starts.next_if(|&&s| s as usize <= i).is_some() {
                     line_start = true;
                 }
                 let (c, (sin, cos)) = match frame {
@@ -1101,10 +1159,11 @@ fn draw_feature(
 /// it, per unit of offset (times the line's `linesofar` per distance if `scaled`). Between two
 /// vertices of a segment, the offset line is longer by the change in how far their offset vectors
 /// reach along it; the vertices of a join share a position and add nothing.
-fn offset_distances(b: &Builder, scaled: bool) -> Vec<f64> {
+fn offset_distances(b: LineSlice<'_>, scaled: bool) -> Vec<f64> {
     let mut out = Vec::with_capacity(b.vertices.len());
     for (k, &start) in b.line_starts.iter().enumerate() {
-        let end = b.line_starts.get(k + 1).copied().unwrap_or(b.vertices.len());
+        let start = start as usize;
+        let end = b.line_starts.get(k + 1).map_or(b.vertices.len(), |&s| s as usize);
         let scale = if scaled { b.line_scales[k] } else { 1.0 };
         let mut d = 0.0;
         let mut prev: Option<(P, P)> = None;
@@ -1209,12 +1268,66 @@ mod tests {
     fn triangle_fans_reset_between_paths() {
         let mut b = Builder::default();
         for path in [&[false, true, true, true, false][..], &[], &[true, false, false]] {
-            b.line_starts.push(b.vertices.len());
+            b.line_starts.push(b.vertices.len() as u32);
             for &up in path {
                 b.add_half_vertex([0.0; 2], 0.0, 0.0, 0.0, 0.0, true, up);
             }
         }
-        assert_eq!(b.triangles().collect::<Vec<_>>(), [[0, 2, 1], [0, 3, 2], [0, 4, 3], [6, 7, 5]]);
+        assert_eq!(b.as_slice().triangles().collect::<Vec<_>>(), [[0, 2, 1], [0, 3, 2], [0, 4, 3], [6, 7, 5]]);
+    }
+
+    #[test]
+    fn flat_line_bucket_keeps_per_feature_slices_and_skips_degenerate_lines() {
+        let doc = crate::style::Style::parse(serde_json::json!({
+            "version": 8,
+            "sources": { "s": { "type": "vector" } },
+            "layers": [{ "id": "l", "type": "line", "source": "s", "source-layer": "roads" }]
+        }));
+        let mvt_layer = crate::mvt::Layer {
+            name: "roads".into(),
+            extent: 4096,
+            features: vec![
+                crate::mvt::Feature {
+                    id: None,
+                    ty: GeomType::LineString,
+                    properties: crate::expression::Properties::Object(Default::default()),
+                    geometry: crate::mvt::Geometry::from_paths(vec![vec![[0, 0], [1000, 0]]]),
+                },
+                crate::mvt::Feature {
+                    id: None,
+                    ty: GeomType::LineString,
+                    properties: crate::expression::Properties::Object(Default::default()),
+                    geometry: crate::mvt::Geometry::from_paths(vec![vec![[500, 500]]]),
+                },
+                crate::mvt::Feature {
+                    id: None,
+                    ty: GeomType::LineString,
+                    properties: crate::expression::Properties::Object(Default::default()),
+                    geometry: crate::mvt::Geometry::from_paths(vec![
+                        vec![[0, 100], [1000, 100]],
+                        vec![[0, 200], [1000, 200]],
+                    ]),
+                },
+            ],
+        };
+        let tile =
+            crate::tile::RenderTile { canonical: crate::tile::TileId { z: 0, x: 0, y: 0 }, overscaled_z: 0, wrap: 0 };
+        let transform = crate::tile::Transform::new([0.0, 0.0], 0.0, 0.0, 512.0, 512.0, 1.0);
+        let images = crate::hash::HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let tf = TileFeatures { tile, layer: &mvt_layer, mask: &raster::Mask::empty(), buckets: None };
+        let bucket = LineBucket::new(&doc.layers[0], &ctx, &tf);
+        assert_eq!(bucket.lines.len(), 2);
+        assert_eq!(bucket.lines[0].feature, 0);
+        assert_eq!(bucket.lines[1].feature, 2);
+        let first = bucket.slice(bucket.lines[0]);
+        let second = bucket.slice(bucket.lines[1]);
+        assert_eq!(first.line_starts, &[0]);
+        assert_eq!(second.line_starts.len(), 2);
+        assert_eq!(second.line_starts[0], 0);
+        assert!(second.line_starts[1] > 0 && (second.line_starts[1] as usize) < second.vertices.len());
+        assert_eq!(first.vertices.len() + second.vertices.len(), bucket.vertices.len());
+        assert_eq!(offset_distances(second, true).len(), second.vertices.len());
     }
 
     #[test]
