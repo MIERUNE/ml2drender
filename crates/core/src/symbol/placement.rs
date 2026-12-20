@@ -720,9 +720,19 @@ impl<'a> BucketPlacer<'a> {
                 let mut aabb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
                 for o in offsets {
                     let tp = [bx + ex * o[0] + sx * o[1], by + ey * o[0] + sy * o[1]];
-                    if self.proj.in_domain(tp) {
-                        any_visible = true;
-                        let sp = self.proj.project(tp);
+                    // GL JS tests visibility separately from the bounds of all eight points.
+                    let visible = self.proj.in_domain(tp);
+                    any_visible |= visible;
+                    let sp = if visible {
+                        self.proj.project(tp)
+                    } else if let Some(warp) = self.proj.transform.warp().filter(|w| w.globeness() == 1.) {
+                        let world = self.proj.world(tp).map(|v| v / self.proj.transform.world_size);
+                        let Some((clip, _)) = warp.globe_rotate_clip(world, 0., 0.) else { continue };
+                        warp.globe_clip_to_screen(clip).map(|v| v / self.proj.transform.pixel_ratio + self.proj.padding)
+                    } else {
+                        continue;
+                    };
+                    if sp[0].is_finite() && sp[1].is_finite() {
                         aabb[0] = aabb[0].min(sp[0]);
                         aabb[1] = aabb[1].min(sp[1]);
                         aabb[2] = aabb[2].max(sp[0]);
@@ -952,6 +962,7 @@ impl<'a> BucketPlacer<'a> {
                     d,
                     self.text_padding,
                     self.text_params.translation,
+                    self.text_params.pitch_with_map,
                     self.avoid_edges,
                     &self.proj,
                 );
@@ -1025,14 +1036,14 @@ fn place_circles(
     diameter: f64,
     padding: f64,
     translation: P,
+    pitch_with_map: bool,
     avoid_edges: Option<[f64; 4]>,
     proj: &TileProjection,
 ) -> (Vec<[f64; 3]>, bool) {
-    let persp = proj
-        .globe_perspective([symbol.anchor[0] + translation[0], symbol.anchor[1] + translation[1]])
-        .map_or(1.0, |(_, pr, _, _)| pr);
-    let font_size = bucket.text_size.for_feature(ctx.transform.zoom, symbol.size) * persp;
-    let Some(path) = super::projection::label_path(ctx, bucket, symbol, font_size, translation) else {
+    let (persp, correction) = proj.globe_perspective(symbol.anchor).map_or((1., 1.), |(_, pr, _, corr)| (pr, corr));
+    let scale = if pitch_with_map { correction / persp } else { persp };
+    let font_size = bucket.text_size.for_feature(ctx.transform.zoom, symbol.size) * scale;
+    let Some(path) = super::projection::label_path(ctx, bucket, symbol, font_size, translation, pitch_with_map) else {
         return (vec![], false);
     };
     let radius = diameter * 0.5 * persp + padding;
@@ -1070,4 +1081,108 @@ fn place_circles(
         }
     }
     (if in_grid { circles } else { vec![] }, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbol::layout::SizeData;
+    use crate::tile::{RenderTile, TileId, Transform};
+
+    #[test]
+    fn globe_pitched_box_straddling_horizon_projects_occluded_corners() {
+        let view =
+            crate::View { center: [0., 0.], zoom: 1.6, width: 512, height: 512, ..crate::View::tile(0, 0, 0, 512) };
+        let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
+        let transform = Transform::new(view.center, view.zoom, 0., 512., 512., 1.).reprojected(Rc::new(warp));
+        let images = crate::hash::HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let tile = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 1, y: 0 } };
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version": 8,
+            "sources": {"s": {"type": "vector"}},
+            "layers": [{
+                "id": "l",
+                "type": "symbol",
+                "source": "s",
+                "source-layer": "poi",
+                "layout": {
+                    "text-field": "x",
+                    "text-pitch-alignment": "map",
+                    "text-rotation-alignment": "map"
+                }
+            }]
+        }));
+        let bucket = Rc::new(SymbolBucket {
+            glyph_layer: None,
+            tile,
+            features: vec![],
+            instances: vec![],
+            text: vec![],
+            icon: vec![],
+            line_vertices: vec![],
+            text_size: SizeData::Constant(16.),
+            icon_size: SizeData::Constant(1.),
+            sdf_icons: false,
+            icons_need_linear: false,
+            has_cursive_text: false,
+            icons_in_text: false,
+            sort_key_ranges: vec![],
+            tile_pixel_ratio: 1.,
+            can_overlap: false,
+            sort_features_by_y: false,
+            allow_vertical_placement: false,
+            writing_modes: vec![],
+        });
+        let buckets = [bucket.clone()];
+        let lb = LayerBuckets { layer: &style.layers[0], buckets: &buckets, group: 0 };
+        let res = Resolved::for_view(lb.layer, &ctx, &tile);
+        let owned = OwnedTiles::default();
+        let placer = BucketPlacer::new(&ctx, &lb, &res, &bucket, 100., &owned, false);
+
+        // Find a point near the eastern limb on the equator (tile y = EXTENT is equator for z=1, y=0)
+        // where a wide pitched collision box has both visible and occluded corners.
+        let y = EXTENT - 100.;
+        let mut straddling = None;
+        for step in 1..160 {
+            let x = step as f64 * 50.;
+            let cbox = CollisionBox { anchor: [x, y], x1: -250., y1: -80., x2: 250., y2: 80. };
+            let (dist_ratio, _, _, pitched_corr) = placer.proj.globe_perspective([x, y]).unwrap();
+            let zoom_fraction = ctx.transform.zoom - tile.overscaled_z as f64;
+            let dist_mult = 2f64.powf(-zoom_fraction) * pitched_corr * (0.5 + 0.5 / dist_ratio.max(1e-6)).clamp(0., 4.);
+            let (x1, x2, y1, y2) = (cbox.x1 * dist_mult, cbox.x2 * dist_mult, cbox.y1 * dist_mult, cbox.y2 * dist_mult);
+            let (xh, yh) = ((x1 + x2) / 2., (y1 + y2) / 2.);
+            let offsets = [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]];
+            let mut vis = 0usize;
+            let mut vis_aabb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for o in offsets {
+                let tp = [x + o[0], y + o[1]];
+                if placer.proj.in_domain(tp) {
+                    vis += 1;
+                    let sp = placer.proj.project(tp);
+                    vis_aabb[0] = vis_aabb[0].min(sp[0]);
+                    vis_aabb[1] = vis_aabb[1].min(sp[1]);
+                    vis_aabb[2] = vis_aabb[2].max(sp[0]);
+                    vis_aabb[3] = vis_aabb[3].max(sp[1]);
+                }
+            }
+            if vis > 0 && vis < 8 {
+                straddling = Some((cbox, vis_aabb));
+                break;
+            }
+        }
+        let (cbox, vis_aabb) = straddling.expect("expected a box straddling the globe horizon");
+        let (aabb, occluded, _) = placer.project_box_with_status(&cbox, &placer.text_params, None);
+        assert!(!occluded, "partially visible box must not be marked occluded");
+        assert!(aabb.iter().all(|v| v.is_finite()));
+        assert!(
+            aabb[0] < vis_aabb[0] || aabb[1] < vis_aabb[1] || aabb[2] > vis_aabb[2] || aabb[3] > vis_aabb[3],
+            "expected occluded corners to expand AABB beyond visible-only bounds: {aabb:?} vs {vis_aabb:?}"
+        );
+
+        // A box wholly on the far side of the globe stays occluded.
+        let far = CollisionBox { anchor: [EXTENT - 200., y], x1: -50., y1: -50., x2: 50., y2: 50. };
+        let (_, far_occluded, _) = placer.project_box_with_status(&far, &placer.text_params, None);
+        assert!(far_occluded, "box entirely behind the horizon must remain occluded");
+    }
 }

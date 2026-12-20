@@ -124,7 +124,7 @@ pub enum Split {
 const GRID_CROSSINGS_MAX: f64 = 2.0 * 65536.0 / 16.0;
 
 /// The points of `a`–`b` on the lines of a grid of `cell`, in order, as GL JS's `subdivideVertexLine`.
-fn grid_crossings(a: [f64; 2], b: [f64; 2], cell: f64, unit: f64, mut push: impl FnMut([f64; 2])) {
+pub(crate) fn grid_crossings(a: [f64; 2], b: [f64; 2], cell: f64, unit: f64, mut push: impl FnMut([f64; 2])) {
     if !(a[0].is_finite()
         && a[1].is_finite()
         && b[0].is_finite()

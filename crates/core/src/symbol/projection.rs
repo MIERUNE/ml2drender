@@ -63,10 +63,6 @@ fn line_intersection(a1: P, a2: P, b1: P, b2: P) -> Option<P> {
 
 impl<'a> LineProjector<'a> {
     /// `translation` in tile units.
-    pub fn new(ctx: &Ctx, bucket: &'a SymbolBucket, translation: P) -> Self {
-        Self::new_with_pitch(ctx, bucket, translation, false)
-    }
-
     pub fn new_with_pitch(ctx: &Ctx, bucket: &'a SymbolBucket, translation: P, pitch_with_map: bool) -> Self {
         let tile_px = ctx.tile_px(&bucket.tile);
         LineProjector {
@@ -353,15 +349,16 @@ fn sym_anchor(sym: &PlacedSymbol) -> P {
     [super::layout::int16(sym.anchor[0]), super::layout::int16(sym.anchor[1])]
 }
 
-/// `placeFirstAndLastGlyph` path for collision circles (label plane, unflipped).
+/// `placeFirstAndLastGlyph` path for collision circles (screen CSS pixels, unflipped).
 pub fn label_path(
     ctx: &Ctx,
     bucket: &SymbolBucket,
     sym: &PlacedSymbol,
     font_size: f64,
     translation: P,
+    pitch_with_map: bool,
 ) -> Option<Vec<P>> {
-    let proj = LineProjector::new(ctx, bucket, translation);
+    let proj = LineProjector::new_with_pitch(ctx, bucket, translation, pitch_with_map);
     let font_scale = font_size / 24.0;
     let (lox, loy) = (sym.line_offset[0] * font_scale, sym.line_offset[1] * font_scale);
     let first_off = sym.quads.first()?.glyph_offset[0] as f32 as f64;
@@ -371,5 +368,172 @@ pub fn label_path(
     let last = proj.place_glyph(sym, font_scale * last_off, lox, loy, false, false, &mut cache)?;
     let mut path: Vec<P> = first.path[1..].iter().rev().copied().collect();
     path.extend_from_slice(&last.path[1..]);
-    Some(path)
+    if proj.pitch_with_map_globe {
+        // The label plane is flat, but its image on the globe is curved. Use the
+        // line grid on just the occupied span, without changing cached geometry.
+        let cell = crate::render::Granularity::Line.cell(bucket.tile.canonical.z);
+        let mut screen = Vec::with_capacity(path.len());
+        let mut previous = None;
+        for point in path {
+            let tile = point.map(|v| v * proj.to_tile);
+            if let Some(start) = previous {
+                crate::render::grid_crossings(start, tile, cell, 1., |q| {
+                    screen.push(proj.screen_of(q.map(|v| v / proj.to_tile)));
+                });
+            }
+            screen.push(proj.screen_of(point));
+            previous = Some(tile);
+        }
+        path = screen;
+        keep_longest_visible(&mut path);
+    }
+    (!path.is_empty()).then_some(path)
+}
+
+// GL JS pathSlicedToLongestUnoccluded chooses by vertex count and keeps the first tie.
+fn keep_longest_visible(path: &mut Vec<P>) {
+    let (mut start, mut best) = (0, 0..0);
+    for (i, p) in path.iter().enumerate() {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            start = i + 1;
+        } else if i + 1 - start > best.len() {
+            best = start..i + 1;
+        }
+    }
+    let len = best.len();
+    path.copy_within(best, 0);
+    path.truncate(len);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbol::glyphs::{Glyph, Metrics};
+    use crate::symbol::layout::{Quad, SizeData};
+    use crate::symbol::shaping::Tex;
+    use crate::tile::{RenderTile, TileId, Transform};
+    use std::rc::Rc;
+
+    #[test]
+    fn horizon_keeps_first_longest_visible_run() {
+        let hidden = [f64::NAN; 2];
+        let mut path = vec![hidden, [0., 0.], hidden, [1., 1.], [2., 2.], hidden, [3., 3.], [4., 4.]];
+        keep_longest_visible(&mut path);
+        assert_eq!(path, [[1., 1.], [2., 2.]]);
+        let mut path = vec![hidden, hidden];
+        keep_longest_visible(&mut path);
+        assert!(path.is_empty());
+    }
+
+    fn dummy_quad(offset_x: f64) -> Quad {
+        let glyph = Rc::new(Glyph {
+            bitmap: vec![],
+            bw: 0,
+            bh: 0,
+            metrics: Metrics { width: 0., height: 0., left: 0., top: 0., advance: 0. },
+        });
+        Quad {
+            corners: [[0.; 2]; 4],
+            tex: Tex::Glyph(glyph),
+            rect: [0.; 4],
+            pixel_offset_tl: [0.; 2],
+            pixel_offset_br: [0.; 2],
+            min_font_scale: [0.; 2],
+            glyph_offset: [offset_x, 0.],
+            section: 0,
+            is_sdf: true,
+        }
+    }
+
+    fn line_bucket(tile: RenderTile, line: &[[f64; 2]]) -> SymbolBucket {
+        SymbolBucket {
+            glyph_layer: None,
+            tile,
+            features: vec![],
+            instances: vec![],
+            text: vec![],
+            icon: vec![],
+            line_vertices: line.iter().map(|&p| (p, 0.)).collect(),
+            text_size: SizeData::Constant(24.),
+            icon_size: SizeData::Constant(1.),
+            sdf_icons: false,
+            icons_need_linear: false,
+            has_cursive_text: false,
+            icons_in_text: false,
+            sort_key_ranges: vec![],
+            tile_pixel_ratio: 1.,
+            can_overlap: false,
+            sort_features_by_y: false,
+            allow_vertical_placement: false,
+            writing_modes: vec![],
+        }
+    }
+
+    #[test]
+    fn globe_pitched_label_path_subdivides_occupied_span_along_line_grid() {
+        let view =
+            crate::View { center: [0., 60.], zoom: 1.6, width: 512, height: 512, ..crate::View::tile(0, 0, 0, 512) };
+        let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
+        let transform = Transform::new(view.center, view.zoom, 0., 512., 512., 1.).reprojected(Rc::new(warp));
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let tile = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 0, y: 0 } };
+        let bucket = line_bucket(tile, &[[1000., 4096.], [7000., 4096.]]);
+        let sym = PlacedSymbol {
+            anchor: [4096., 4096.],
+            quads: vec![dummy_quad(-60.), dummy_quad(60.)],
+            size: [0., 0.],
+            line_offset: [0., 0.],
+            line_start: 0,
+            line_length: 2,
+            segment: Some(0),
+            writing_mode: WritingMode::Horizontal,
+            feature: 0,
+        };
+
+        let viewport_path = label_path(&ctx, &bucket, &sym, 24., [0., 0.], false).unwrap();
+        assert_eq!(viewport_path.len(), 2);
+
+        let pitched_path = label_path(&ctx, &bucket, &sym, 24., [0., 0.], true).unwrap();
+        assert!(pitched_path.len() > 2, "expected grid crossings along high-latitude globe line");
+        assert!(pitched_path.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+
+        // The middle vertex should bow away from the straight screen chord connecting the endpoints.
+        let a = pitched_path[0];
+        let b = *pitched_path.last().unwrap();
+        let mid = pitched_path[pitched_path.len() / 2];
+        let chord_y = a[1] + (b[1] - a[1]) * ((mid[0] - a[0]) / (b[0] - a[0]));
+        assert!((mid[1] - chord_y).abs() > 0.2, "expected curved globe path, got deviation {}", mid[1] - chord_y);
+    }
+
+    #[test]
+    fn globe_pitched_label_path_clips_occluded_horizon_tail() {
+        let view =
+            crate::View { center: [0., 0.], zoom: 0.5, width: 512, height: 512, ..crate::View::tile(0, 0, 0, 512) };
+        let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
+        let transform = Transform::new(view.center, view.zoom, 0., 512., 512., 1.).reprojected(Rc::new(warp));
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
+        let bucket = line_bucket(tile, &[[4096., 4096.], [8192., 4096.]]);
+        // Anchor near the eastern limb: left end stays visible while right end crosses behind the horizon.
+        let sym = PlacedSymbol {
+            anchor: [5500., 4096.],
+            quads: vec![dummy_quad(-60.), dummy_quad(60.)],
+            size: [0., 0.],
+            line_offset: [0., 0.],
+            line_start: 0,
+            line_length: 2,
+            segment: Some(0),
+            writing_mode: WritingMode::Horizontal,
+            feature: 0,
+        };
+
+        let path = label_path(&ctx, &bucket, &sym, 24., [0., 0.], true).unwrap();
+        assert!(path.len() >= 2);
+        assert!(path.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+        let right_end = LineProjector::new_with_pitch(&ctx, &bucket, [0., 0.], true)
+            .screen_of(LineProjector::new_with_pitch(&ctx, &bucket, [0., 0.], true).project([7600., 4096.]));
+        assert!(!right_end[0].is_finite(), "sanity check: right tail should lie behind horizon");
+    }
 }
