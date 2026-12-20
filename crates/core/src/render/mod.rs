@@ -1333,7 +1333,6 @@ impl<'a> Ctx<'a> {
         }
         let zoom = tf.tile.overscaled_z as f64;
         let canonical = Self::canonical(&tf.tile);
-        let mut out = Vec::new();
         let filter = layer.filter().map(AsRef::as_ref);
         let geometry_type = |ty| match ty {
             mvt::GeomType::Unknown => ex::GeometryType::Unknown,
@@ -1341,6 +1340,23 @@ impl<'a> Ctx<'a> {
             mvt::GeomType::LineString => ex::GeometryType::LineString,
             mvt::GeomType::Polygon => ex::GeometryType::Polygon,
         };
+        let mut cache = self.filter_matches.borrow_mut();
+        let matched = layer.filter_batch.as_ref().map(|batch| {
+            let result = cache.entry((batch.index(), tf.tile)).or_insert_with(|| {
+                let display = self.transform.zoom;
+                let env = self.eval_environment(display).with_filter_zoom(zoom);
+                batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
+            });
+            result.features(batch.slot())
+        });
+        // Size the list once when the accepted count is known: growing it copied every
+        // feature again on each doubling.
+        let mut out = Vec::with_capacity(match matched {
+            Some(indices) => indices.len(),
+            None if filter.is_none() => tf.layer.features.len(),
+            None => 0,
+        });
+        let sort_key = sort_key_prop.map(|p| layer.layout(p)).filter(|p| !p.is_constant());
         let mut prepare = |index: usize, accepted: bool| {
             let f = &tf.layer.features[index];
             let scale_geometry = || tf.scaled_geometry(index);
@@ -1361,11 +1377,9 @@ impl<'a> Ctx<'a> {
                 }
             }
             let geometry = if with_geometry { geometry.unwrap_or_else(scale_geometry) } else { Vec::new() };
-            let sort_key = match sort_key_prop.map(|p| layer.layout(p)) {
-                Some(p) if !p.is_constant() => {
-                    num(&p.evaluate(&self.eval_context(zoom).with_feature(&feature).with_canonical(canonical)))
-                }
-                _ => 0.0,
+            let sort_key = match sort_key {
+                Some(p) => num(&p.evaluate(&self.eval_context(zoom).with_feature(&feature).with_canonical(canonical))),
+                None => 0.0,
             };
             // Symbols also resolve text, icons and their sort key with the wire ID.
             if layer.layer_type() != &ex::style::LayerType::Symbol {
@@ -1376,15 +1390,6 @@ impl<'a> Ctx<'a> {
             }
             out.push(BucketFeature { feature, id, ty: f.ty, geometry, sort_key, index });
         };
-        let mut cache = self.filter_matches.borrow_mut();
-        let matched = layer.filter_batch.as_ref().map(|batch| {
-            let result = cache.entry((batch.index(), tf.tile)).or_insert_with(|| {
-                let display = self.transform.zoom;
-                let env = self.eval_environment(display).with_filter_zoom(zoom);
-                batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
-            });
-            result.features(batch.slot())
-        });
         if let Some(indices) = matched {
             for &index in indices {
                 prepare(index, true);
@@ -1394,7 +1399,7 @@ impl<'a> Ctx<'a> {
                 prepare(index, false);
             }
         }
-        if sort_key_prop.is_some_and(|p| !layer.layout(p).is_constant()) {
+        if sort_key.is_some() {
             out.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
         }
         out
