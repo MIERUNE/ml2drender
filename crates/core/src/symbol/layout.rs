@@ -450,7 +450,8 @@ pub fn glyph_dependencies(
             let cps = &mut found[i].1;
             for c in s.text.chars() {
                 cps.push(c as u32);
-                if let Some(v) = unicode::verticalized(c).filter(|_| vertical_forms) {
+                // Only look up the vertical form when it can be used: the lookup scans a table.
+                if vertical_forms && let Some(v) = unicode::verticalized(c) {
                     cps.push(v as u32);
                 }
             }
