@@ -121,7 +121,8 @@ fn grid_crossings(a: [f64; 2], b: [f64; 2], cell: f64, unit: f64, mut push: impl
         return;
     }
     let (mut last, mut pushed) = (a, a);
-    loop {
+    // Far from the origin the next line can round back onto the last one.
+    for _ in 0..=GRID_CROSSINGS_MAX as usize {
         let next = |q: usize| {
             if dir[q] > 0.0 { ((last[q] / cell).floor() + 1.0) * cell } else { ((last[q] / cell).ceil() - 1.0) * cell }
         };
@@ -2661,6 +2662,8 @@ mod tests {
         // An `i32` coordinate of a tile with a small extent, scaled to 8192.
         assert!(crossings([0.0, 0.0], [i32::MAX as f64 * 8192.0, 7.0], 16.0).is_empty());
         assert!(crossings([-1e300, 3.0], [1e300, 4.0], 16.0).is_empty());
+        // Too far out to tell one grid line from the next.
+        assert!(crossings([1e20, 0.0], [1e20 + 65536.0, 0.0], 16.0).is_empty());
         // The longest segment of GL JS's coordinates is still split.
         assert_eq!(crossings([-32768.0, 0.0], [32767.0, 0.0], 16.0).len(), 4095);
     }
