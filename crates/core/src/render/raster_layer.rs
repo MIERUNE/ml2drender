@@ -207,19 +207,25 @@ mod simd {
         /// The texture `level` (`Texture::level`) sampled at varyings `t` and shaded.
         #[inline]
         pub fn shade(&self, level: (&Level, Filter), t: &[v128; 3], k: &x4::K) -> x4::Shaded {
-            let texel = x4::sample(level, f32x4_div(t[0], t[2]), f32x4_div(t[1], t[2]), k);
+            let c = self.shade_uv(level, f32x4_div(t[0], t[2]), f32x4_div(t[1], t[2]), k);
+            x4::Shaded { draw: u32x4_splat(u32::MAX), c, uniform: None }
+        }
+
+        /// The texture `level` sampled at normalized coordinates `(u, v)` and shaded.
+        #[inline]
+        pub fn shade_uv(&self, level: (&Level, Filter), u: v128, v: v128, k: &x4::K) -> [v128; 4] {
+            let texel = x4::sample(level, u, v, k);
             let a = texel[3];
             if self.neutral && i32x4_all_true(f32x4_eq(a, f32x4_splat(1.0))) {
                 let channel = |v| f32x4_mul(f32x4_add(f32x4_sub(v, self.half), self.half), self.opacity);
-                let c = [channel(texel[0]), channel(texel[1]), channel(texel[2]), self.opacity];
-                return x4::Shaded { draw: u32x4_splat(u32::MAX), c, uniform: None };
+                return [channel(texel[0]), channel(texel[1]), channel(texel[2]), self.opacity];
             }
             let lit = f32x4_gt(a, self.zero);
             let c: [v128; 3] = std::array::from_fn(|i| v128_bitselect(f32x4_div(texel[i], a), texel[i], lit));
             let alpha = f32x4_mul(a, self.opacity);
             if self.neutral {
                 let [r, g, b] = c.map(|v| f32x4_mul(f32x4_add(f32x4_sub(v, self.half), self.half), alpha));
-                return x4::Shaded { draw: u32x4_splat(u32::MAX), c: [r, g, b, alpha], uniform: None };
+                return [r, g, b, alpha];
             }
             let w = self.spin;
             let dot = |x: v128, y: v128, z: v128| {
@@ -232,17 +238,22 @@ mod simd {
                 let v = f32x4_add(f32x4_mul(f32x4_sub(v, self.half), self.contrast), self.half);
                 f32x4_mul(f32x4_add(self.low, f32x4_mul(self.range, v)), alpha)
             });
-            x4::Shaded { draw: u32x4_splat(u32::MAX), c: [rgb[0], rgb[1], rgb[2], alpha], uniform: None }
+            [rgb[0], rgb[1], rgb[2], alpha]
         }
     }
 }
 
+#[inline(always)]
+fn wrap_unit(x: f64) -> f64 {
+    if (0.0..1.0).contains(&x) { x } else { x - x.floor() }
+}
+
 /// Sample tiled raster textures directly at each output pixel of a projected or globe `warp`,
 /// bypassing the intermediate Mercator picture and using per-pixel Jacobian mipmap LOD.
-pub fn draw_direct_tiled(
+pub fn draw_direct_tiled<'a>(
     dst: &mut Target,
     warp: &crate::reproject::Warp,
-    tiles: &[(crate::tile::TileId, &Texture)],
+    tiles: &[(crate::tile::TileId, &'a Texture)],
     params: &RasterParams,
 ) -> bool {
     if tiles.is_empty() {
@@ -251,7 +262,7 @@ pub fn draw_direct_tiled(
     let mut zooms: Vec<u8> = tiles.iter().map(|(id, _)| id.z).collect();
     zooms.sort_unstable_by(|a, b| b.cmp(a));
     zooms.dedup();
-    let mut by_id: crate::hash::HashMap<(u8, u32, u32), &Texture> = crate::hash::HashMap::default();
+    let mut by_id: crate::hash::HashMap<(u8, u32, u32), &'a Texture> = crate::hash::HashMap::default();
     for &(id, tex) in tiles {
         by_id.insert((id.z, id.x, id.y), tex);
     }
@@ -269,11 +280,80 @@ pub fn draw_direct_tiled(
     warp.fill_inner_world_row(m, &mut curr);
     let diff = |a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
         let mut dx = b[0] - a[0];
-        dx -= dx.round();
+        if dx > 0.5 {
+            dx -= 1.0;
+        } else if dx < -0.5 {
+            dx += 1.0;
+        }
         [dx, b[1] - a[1]]
     };
+    let smaller = |a: [f64; 2], b: [f64; 2]| {
+        if a[0] * a[0] + a[1] * a[1] <= b[0] * b[0] + b[1] * b[1] { a } else { b }
+    };
     let single_zoom = (zooms.len() == 1).then_some(zooms[0]);
-    let mut last_tile: Option<(u8, u32, u32, &Texture)> = None;
+    let mut last_tile: Option<(u8, u32, u32, &'a Texture)> = None;
+    let resolve = |z: u8,
+                   mx: f64,
+                   my: f64,
+                   last_tile: &mut Option<(u8, u32, u32, &'a Texture)>|
+     -> Option<(u8, f64, f64, f64, u32, u32, &'a Texture)> {
+        let n = 1u32 << z;
+        let mask = n - 1;
+        let scale = n as f64;
+        let fx = mx * scale;
+        let fy = my * scale;
+        let tx = (fx as u32) & mask;
+        let ty = (fy as u32).min(mask);
+        let tex = match *last_tile {
+            Some((lz, lx, ly, t)) if lz == z && lx == tx && ly == ty => Some(t),
+            _ => by_id.get(&(z, tx, ty)).copied().inspect(|&t| *last_tile = Some((z, tx, ty, t))),
+        }?;
+        Some((z, scale, fx, fy, tx, ty, tex))
+    };
+    let pixel_lambda = |row: usize,
+                        col: usize,
+                        p: [f64; 2],
+                        prev: &[[f64; 2]],
+                        curr: &[[f64; 2]],
+                        next: &[[f64; 2]],
+                        has_next: bool,
+                        scale: f64,
+                        tex: &Texture|
+     -> f32 {
+        let at_pole = globe && (p[1] <= 1e-9 || p[1] >= 1.0 - 1e-8);
+        if at_pole {
+            return 0.0;
+        }
+        let dm_dx = match (col > 0 && curr[col - 1][0].is_finite(), col + 1 < inner_w && curr[col + 1][0].is_finite()) {
+            (true, true) => smaller(diff(curr[col - 1], p), diff(p, curr[col + 1])),
+            (false, true) => diff(p, curr[col + 1]),
+            (true, false) => diff(curr[col - 1], p),
+            (false, false) => [0.0, 0.0],
+        };
+        let dm_dy = match (row > 0 && prev[col][0].is_finite(), has_next && next[col][0].is_finite()) {
+            (true, true) => smaller(diff(prev[col], p), diff(p, next[col])),
+            (false, true) => diff(p, next[col]),
+            (true, false) => diff(prev[col], p),
+            (false, false) => [0.0, 0.0],
+        };
+        let (tw, th) = tex.size();
+        let sx = scale * tw as f64;
+        let sy = scale * th as f64;
+        let dx_x = dm_dx[0] * sx;
+        let dx_y = dm_dx[1] * sy;
+        let dy_x = dm_dy[0] * sx;
+        let dy_y = dm_dy[1] * sy;
+        let rho2 = (dx_x * dx_x + dx_y * dx_y).max(dy_x * dy_x + dy_y * dy_y);
+        if rho2 <= 1.0 {
+            0.0
+        } else if rho2 <= 2.0 {
+            0.25
+        } else {
+            0.5 * rho2.log2() as f32
+        }
+    };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let (s4, k_simd) = (simd::Shade::new(params, neutral), super::x4::K::new());
     for row in 0..inner_h {
         let y = m + row;
         let has_next = row + 1 < inner_h;
@@ -283,87 +363,251 @@ pub fn draw_direct_tiled(
             next.clear();
         }
         let row_base = y * dst.w + m;
-        for col in 0..inner_w {
-            let p = curr[col];
-            if !(p[0].is_finite() && p[1].is_finite()) {
-                continue;
-            }
-            let my = if globe {
-                p[1].clamp(0.0, 1.0 - 1e-12)
-            } else if (0.0..1.0).contains(&p[1]) {
-                p[1]
-            } else {
-                continue;
-            };
-            let mx = p[0].rem_euclid(1.0);
-            let smaller = |a: [f64; 2], b: [f64; 2]| {
-                if a[0] * a[0] + a[1] * a[1] <= b[0] * b[0] + b[1] * b[1] { a } else { b }
-            };
-            let dm_dx =
-                match (col > 0 && curr[col - 1][0].is_finite(), col + 1 < inner_w && curr[col + 1][0].is_finite()) {
-                    (true, true) => smaller(diff(curr[col - 1], p), diff(p, curr[col + 1])),
-                    (false, true) => diff(p, curr[col + 1]),
-                    (true, false) => diff(curr[col - 1], p),
-                    (false, false) => [0.0, 0.0],
-                };
-            let dm_dy = match (row > 0 && prev[col][0].is_finite(), has_next && next[col][0].is_finite()) {
-                (true, true) => smaller(diff(prev[col], p), diff(p, next[col])),
-                (false, true) => diff(p, next[col]),
-                (true, false) => diff(prev[col], p),
-                (false, false) => [0.0, 0.0],
-            };
-            let hit = if let Some(z) = single_zoom {
-                let n = 1u32 << z;
-                let scale = n as f64;
-                let fx = mx * scale;
-                let fy = my * scale;
-                let tx = (fx.floor() as u32) % n;
-                let ty = (fy.floor() as u32).min(n - 1);
-                let tex = match last_tile {
-                    Some((lz, lx, ly, t)) if lz == z && lx == tx && ly == ty => Some(t),
-                    _ => by_id.get(&(z, tx, ty)).copied().inspect(|&t| last_tile = Some((z, tx, ty, t))),
-                };
-                tex.map(|t| (scale, fx, fy, tx, ty, t))
-            } else {
-                zooms.iter().find_map(|&z| {
-                    let n = 1u32 << z;
-                    let scale = n as f64;
-                    let fx = mx * scale;
-                    let fy = my * scale;
-                    let tx = (fx.floor() as u32) % n;
-                    let ty = (fy.floor() as u32).min(n - 1);
-                    let tex = match last_tile {
-                        Some((lz, lx, ly, t)) if lz == z && lx == tx && ly == ty => Some(t),
-                        _ => by_id.get(&(z, tx, ty)).copied().inspect(|&t| last_tile = Some((z, tx, ty, t))),
-                    }?;
-                    Some((scale, fx, fy, tx, ty, tex))
-                })
-            };
-            let Some((scale, fx, fy, tx, ty, tex)) = hit else { continue };
-            let (tw, th) = tex.size();
-            let sx = scale * tw as f64;
-            let sy = scale * th as f64;
-            let at_pole = globe && (p[1] <= 1e-9 || p[1] >= 1.0 - 1e-8);
-            let lambda = if at_pole {
-                0.0
-            } else {
-                let dx_x = dm_dx[0] * sx;
-                let dx_y = dm_dx[1] * sy;
-                let dy_x = dm_dy[0] * sx;
-                let dy_y = dm_dy[1] * sy;
-                let rho2 = (dx_x * dx_x + dx_y * dx_y).max(dy_x * dy_x + dy_y * dy_y);
-                if rho2 <= 1.0 {
-                    0.0
-                } else if rho2 <= 2.0 {
-                    0.25
-                } else {
-                    0.5 * rho2.log2() as f32
+        let mut col = 0usize;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let interior_row = row > 0 && has_next;
+            while col + 4 <= inner_w {
+                let mut ok = true;
+                let mut shared_tile: Option<(u8, u32, u32, &'a Texture)> = None;
+                let mut shared_level: Option<(&'a crate::image::Level, Filter)> = None;
+                let mut us = [0.0f32; 4];
+                let mut vs = [0.0f32; 4];
+                // Fast path: 4 interior pixels in a single zoom tile with magnified/1:1 Jacobian (lambda == 0).
+                if let Some(z) = single_zoom
+                    && interior_row
+                    && col > 0
+                    && col + 4 < inner_w
+                {
+                    let (p0, p1, p2, p3) = (curr[col], curr[col + 1], curr[col + 2], curr[col + 3]);
+                    let all_ok = p0[0].is_finite()
+                        && p1[0].is_finite()
+                        && p2[0].is_finite()
+                        && p3[0].is_finite()
+                        && if globe {
+                            p0[1].is_finite() && p1[1].is_finite() && p2[1].is_finite() && p3[1].is_finite()
+                        } else {
+                            (0.0..1.0).contains(&p0[1])
+                                && (0.0..1.0).contains(&p1[1])
+                                && (0.0..1.0).contains(&p2[1])
+                                && (0.0..1.0).contains(&p3[1])
+                        };
+                    if all_ok {
+                        let n = 1u32 << z;
+                        let mask = n - 1;
+                        let scale = n as f64;
+                        let mx0 = wrap_unit(p0[0]);
+                        let mx3 = wrap_unit(p3[0]);
+                        let my0 = if globe { p0[1].clamp(0.0, 1.0 - 1e-12) } else { p0[1] };
+                        let my3 = if globe { p3[1].clamp(0.0, 1.0 - 1e-12) } else { p3[1] };
+                        let (fx0, fy0) = (mx0 * scale, my0 * scale);
+                        let (fx3, fy3) = (mx3 * scale, my3 * scale);
+                        let (tx0, ty0) = ((fx0 as u32) & mask, (fy0 as u32).min(mask));
+                        let (tx3, ty3) = ((fx3 as u32) & mask, (fy3 as u32).min(mask));
+                        if tx0 == tx3
+                            && ty0 == ty3
+                            && (p3[0] - p0[0]).abs() < 0.25
+                            && let Some(tex) = match last_tile {
+                                Some((lz, lx, ly, t)) if lz == z && lx == tx0 && ly == ty0 => Some(t),
+                                _ => {
+                                    by_id.get(&(z, tx0, ty0)).copied().inspect(|&t| last_tile = Some((z, tx0, ty0, t)))
+                                }
+                            }
+                        {
+                            let mx1 = wrap_unit(p1[0]);
+                            let mx2 = wrap_unit(p2[0]);
+                            let my1 = if globe { p1[1].clamp(0.0, 1.0 - 1e-12) } else { p1[1] };
+                            let my2 = if globe { p2[1].clamp(0.0, 1.0 - 1e-12) } else { p2[1] };
+                            let (fx1, fy1) = (mx1 * scale, my1 * scale);
+                            let (fx2, fy2) = (mx2 * scale, my2 * scale);
+                            let same_mid = ((fx1 as u32) & mask) == tx0
+                                && ((fy1 as u32).min(mask)) == ty0
+                                && ((fx2 as u32) & mask) == tx0
+                                && ((fy2 as u32).min(mask)) == ty0;
+                            if same_mid {
+                                // Check whether all 4 pixels are guaranteed magnified (rho2 <= 1.0 => lambda = 0).
+                                let (tw, th) = tex.size();
+                                let (sx, sy) = (scale * tw as f64, scale * th as f64);
+                                let pl = curr[col - 1];
+                                let pr = curr[col + 4];
+                                let mut mag_all = pl[0].is_finite() && pr[0].is_finite();
+                                if mag_all {
+                                    let steps_x = [
+                                        [p0[0] - pl[0], p0[1] - pl[1]],
+                                        [p1[0] - p0[0], p1[1] - p0[1]],
+                                        [p2[0] - p1[0], p2[1] - p1[1]],
+                                        [p3[0] - p2[0], p3[1] - p2[1]],
+                                        [pr[0] - p3[0], pr[1] - p3[1]],
+                                    ];
+                                    for d in steps_x {
+                                        let a = d[0] * sx;
+                                        let b = d[1] * sy;
+                                        if d[0].abs() >= 0.5 || a * a + b * b > 1.0 {
+                                            mag_all = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if mag_all {
+                                    for j in 0..4 {
+                                        let c_idx = col + j;
+                                        let (pu, pd, pm) = (prev[c_idx], next[c_idx], curr[c_idx]);
+                                        if !(pu[0].is_finite() && pd[0].is_finite()) {
+                                            mag_all = false;
+                                            break;
+                                        }
+                                        let du = [pm[0] - pu[0], pm[1] - pu[1]];
+                                        let dd = [pd[0] - pm[0], pd[1] - pm[1]];
+                                        if du[0].abs() >= 0.5 || dd[0].abs() >= 0.5 {
+                                            mag_all = false;
+                                            break;
+                                        }
+                                        let nu = (du[0] * sx).powi(2) + (du[1] * sy).powi(2);
+                                        let nd = (dd[0] * sx).powi(2) + (dd[1] * sy).powi(2);
+                                        if nu.min(nd) > 1.0 {
+                                            mag_all = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if mag_all {
+                                    let lvl = tex.level(params.mag, Filter::Linear, 0.0);
+                                    let tx_f = tx0 as f64;
+                                    let ty_f = ty0 as f64;
+                                    let c = s4.shade_uv(
+                                        lvl,
+                                        f32x4(
+                                            (fx0 - tx_f).clamp(0.0, 1.0) as f32,
+                                            (fx1 - tx_f).clamp(0.0, 1.0) as f32,
+                                            (fx2 - tx_f).clamp(0.0, 1.0) as f32,
+                                            (fx3 - tx_f).clamp(0.0, 1.0) as f32,
+                                        ),
+                                        f32x4(
+                                            (fy0 - ty_f).clamp(0.0, 1.0) as f32,
+                                            (fy1 - ty_f).clamp(0.0, 1.0) as f32,
+                                            (fy2 - ty_f).clamp(0.0, 1.0) as f32,
+                                            (fy3 - ty_f).clamp(0.0, 1.0) as f32,
+                                        ),
+                                        &k_simd,
+                                    );
+                                    super::x4::blend_row4(dst, row_base + col, c);
+                                    col += 4;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                 }
-            };
-            let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
-            let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
-            let texel = tex.sample(u, v, params.mag, Filter::Linear, lambda);
-            dst.blend(row_base + col, params.shade(texel, neutral));
+                for j in 0..4 {
+                    let c_idx = col + j;
+                    let p = curr[c_idx];
+                    if !(p[0].is_finite() && p[1].is_finite()) {
+                        ok = false;
+                        break;
+                    }
+                    let my = if globe {
+                        p[1].clamp(0.0, 1.0 - 1e-12)
+                    } else if (0.0..1.0).contains(&p[1]) {
+                        p[1]
+                    } else {
+                        ok = false;
+                        break;
+                    };
+                    let mx = wrap_unit(p[0]);
+                    let hit = if let Some(z) = single_zoom {
+                        resolve(z, mx, my, &mut last_tile)
+                    } else {
+                        zooms.iter().find_map(|&z| resolve(z, mx, my, &mut last_tile))
+                    };
+                    let Some((z, scale, fx, fy, tx, ty, tex)) = hit else {
+                        ok = false;
+                        break;
+                    };
+                    if let Some((sz, sx, sy, _)) = shared_tile {
+                        if sz != z || sx != tx || sy != ty {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        shared_tile = Some((z, tx, ty, tex));
+                    }
+                    let lambda = pixel_lambda(row, c_idx, p, &prev, &curr, &next, has_next, scale, tex);
+                    let lvl = tex.level(params.mag, Filter::Linear, lambda);
+                    if let Some((l0, f0)) = shared_level {
+                        if !std::ptr::eq(l0, lvl.0) || f0 != lvl.1 {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        shared_level = Some(lvl);
+                    }
+                    us[j] = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                    vs[j] = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                }
+                if ok && let Some(lvl) = shared_level {
+                    let c =
+                        s4.shade_uv(lvl, f32x4(us[0], us[1], us[2], us[3]), f32x4(vs[0], vs[1], vs[2], vs[3]), &k_simd);
+                    super::x4::blend_row4(dst, row_base + col, c);
+                    col += 4;
+                    continue;
+                }
+                for j in 0..4 {
+                    let c_idx = col + j;
+                    let p = curr[c_idx];
+                    if !(p[0].is_finite() && p[1].is_finite()) {
+                        continue;
+                    }
+                    let my = if globe {
+                        p[1].clamp(0.0, 1.0 - 1e-12)
+                    } else if (0.0..1.0).contains(&p[1]) {
+                        p[1]
+                    } else {
+                        continue;
+                    };
+                    let mx = wrap_unit(p[0]);
+                    let hit = if let Some(z) = single_zoom {
+                        resolve(z, mx, my, &mut last_tile)
+                    } else {
+                        zooms.iter().find_map(|&z| resolve(z, mx, my, &mut last_tile))
+                    };
+                    let Some((_, scale, fx, fy, tx, ty, tex)) = hit else { continue };
+                    let lambda = pixel_lambda(row, c_idx, p, &prev, &curr, &next, has_next, scale, tex);
+                    let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                    let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                    let texel = tex.sample(u, v, params.mag, Filter::Linear, lambda);
+                    dst.blend(row_base + c_idx, params.shade(texel, neutral));
+                }
+                col += 4;
+            }
+        }
+        while col < inner_w {
+            let p = curr[col];
+            if p[0].is_finite() && p[1].is_finite() {
+                let my_opt = if globe {
+                    Some(p[1].clamp(0.0, 1.0 - 1e-12))
+                } else if (0.0..1.0).contains(&p[1]) {
+                    Some(p[1])
+                } else {
+                    None
+                };
+                if let Some(my) = my_opt {
+                    let mx = wrap_unit(p[0]);
+                    let hit = if let Some(z) = single_zoom {
+                        resolve(z, mx, my, &mut last_tile)
+                    } else {
+                        zooms.iter().find_map(|&z| resolve(z, mx, my, &mut last_tile))
+                    };
+                    if let Some((_, scale, fx, fy, tx, ty, tex)) = hit {
+                        let lambda = pixel_lambda(row, col, p, &prev, &curr, &next, has_next, scale, tex);
+                        let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                        let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                        let texel = tex.sample(u, v, params.mag, Filter::Linear, lambda);
+                        dst.blend(row_base + col, params.shade(texel, neutral));
+                    }
+                }
+            }
+            col += 1;
         }
         std::mem::swap(&mut prev, &mut curr);
         std::mem::swap(&mut curr, &mut next);
