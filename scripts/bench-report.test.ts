@@ -46,6 +46,9 @@ test('WASM peak memory regression check requires both relative and absolute grow
   assert.equal(memoryRegressed(34.6 * mib, 34.6 * mib, 0.1), false);
   assert.equal(memoryRegressed(34.6 * mib, 38.0 * mib, 0.1), false);
   assert.equal(memoryRegressed(34.6 * mib, 38.5 * mib, 0.1), true);
+  // The gate is strictly above the threshold, even at a full MiB of growth.
+  assert.equal(memoryRegressed(10 * mib, 11 * mib, 0.1), false);
+  assert.equal(memoryRegressed(10 * mib, 11 * mib + 65536, 0.1), true);
   // Small absolute increases under 1 MiB do not fail the gate.
   assert.equal(memoryRegressed(4 * mib, 4.5 * mib, 0.1), false);
   assert.equal(memoryChange(34.6 * mib, 34.6 * mib), '+0.0% ⚪');

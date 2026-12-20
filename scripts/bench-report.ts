@@ -71,7 +71,7 @@ export function memoryRegressed(
   minDeltaBytes = MEMORY_REGRESSION_MIN_BYTES,
 ): boolean {
   if (!(baseBytes > 0 && headBytes > baseBytes)) return false;
-  return headBytes - baseBytes >= minDeltaBytes && headBytes / baseBytes - 1 > threshold;
+  return headBytes - baseBytes >= minDeltaBytes && (headBytes - baseBytes) / baseBytes > threshold;
 }
 
 export function memoryChange(baseBytes: number, headBytes: number): string {
