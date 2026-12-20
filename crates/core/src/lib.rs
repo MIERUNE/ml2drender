@@ -5812,6 +5812,55 @@ mod tests {
     }
 
     #[test]
+    fn zoom_round_trip_matches_fresh_renders_across_globe_transition() {
+        // The same z10 GeoJSON tile supplies multiple overscaled zooms. The
+        // filtered fill must enter at z12 and disappear again on the way back.
+        let mut style = serde_json::json!({
+            "version": 8,
+            "sources": {"s": {"type": "geojson", "maxzoom": 10, "data": {
+                "type": "Polygon", "coordinates": [[
+                    [139.744,35.676], [139.756,35.676], [139.756,35.684],
+                    [139.744,35.684], [139.744,35.676]
+                ]]
+            }}},
+            "layers": [
+                {"id":"land", "type":"fill", "source":"s", "paint":{"fill-color":"red"}},
+                {"id":"detail", "type":"fill", "source":"s", "filter":[">=",["zoom"],12],
+                 "paint":{"fill-color":"blue"}}
+            ]
+        });
+        let view = |zoom| View {
+            center: [139.75, 35.68],
+            zoom,
+            bearing: 23.,
+            width: 160,
+            height: 128,
+            pixel_ratio: 1.,
+            margin: 8,
+            tiled: false,
+        };
+        for globe in [false, true] {
+            if globe {
+                style["projection"] = serde_json::json!({"type":"globe"});
+            }
+            let json = style.to_string();
+            let mut reused = Renderer::new(&json, view(11.)).unwrap();
+            for zoom in [11., 11.5, 12., 11.5, 11.] {
+                let camera = view(zoom);
+                reused.set_view(camera);
+                let expected_warp = (globe && zoom < 12.).then_some(12. - zoom);
+                assert_eq!(reused.active_warp().map(|w| w.globeness()), expected_warp, "globe={globe}, zoom={zoom}");
+                let fresh = Renderer::new(&json, camera).unwrap().render().unwrap();
+                let center = ((camera.height / 2 * camera.width + camera.width / 2) * 4) as usize;
+                let color = if zoom >= 12. { [0, 0, 255, 255] } else { [255, 0, 0, 255] };
+                assert_eq!(&fresh[center..center + 4], &color, "globe={globe}, zoom={zoom}");
+                let actual = reused.render().unwrap();
+                assert!(actual == fresh, "globe={globe}, zoom={zoom}");
+            }
+        }
+    }
+
+    #[test]
     fn globe_background_ends_at_the_outline_of_the_tile_mesh() {
         // MapLibre GL JS draws the globe as flat triangles between points on the sphere, cut at
         // the horizon plane: their outline is a polygon just inside the horizon's circle. Its
