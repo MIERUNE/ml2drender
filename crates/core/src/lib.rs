@@ -5578,6 +5578,8 @@ mod tests {
             assert_eq!(plain.len(), padded.len());
             assert_eq!(plain.iter().zip(&padded).filter(|(a, b)| a != b).count(), 0, "zoom {zoom}");
         }
+        let rotated = View { zoom: 2.0, bearing: 37.0, width: 256, height: 256, pixel_ratio: 2.0, ..view };
+        assert_eq!(covered(rotated), covered(View { margin: 32, ..rotated }));
     }
 
     #[test]
