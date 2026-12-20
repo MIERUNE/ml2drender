@@ -34,31 +34,47 @@ def report(head, base=None):
         else:
             rows.append((name, w*h, case["refs"][best(case)], None))
 
-    print("\n### GL JS · OKLab HyAB (including AA)\n")
+    print("\n### Rendering accuracy · GL JS (including AA)\n")
     paired = [row for row in rows if row[3] is not None]
-    if paired:
-        print(f"Matched {len(paired):,} fixtures · unpaired base {len(old)-len(paired)} "
-              f"· unpaired head {len(rows)-len(paired)}. Positive deltas mean more error.\n")
-        rows = paired
-    else:
-        print("No matching baseline. Showing absolute values.\n")
+    unpaired = len(rows) - len(paired)
+    rows = paired or rows
     pixels = sum(r[1] for r in rows)
     if not pixels:
         print("No comparable pixels.\n")
         return
-    print(f"{len(rows):,} fixtures · {pixels:,} pixels · cumulative share above each distance\n")
+    current = dict(metrics([r[2] for r in rows], pixels, levels))
     previous = dict(metrics([r[3] for r in rows], pixels, levels)) if paired else {}
-    print("| Metric | Current | Δ vs base |")
-    print("|---|---:|---:|")
-    for label, value in metrics([r[2] for r in rows], pixels, levels):
-        tail = label.startswith(">")
-        current = f"{value:.5%}" if tail else f"{value:.8f}"
-        delta = "—"
-        if paired:
-            d = value - previous[label]
-            delta = f"{100*d:+.6f} pp" if tail else f"{d:+.8f}"
-        print(f"| {label} | {current} | {delta} |")
-    print()
+    rmse = current["RMSE"]
+    baseline = previous.get("RMSE")
+    if baseline is None:
+        change = "No matching baseline"
+    elif rmse == baseline:
+        change = "Unchanged vs base"
+    elif baseline == 0:
+        change = "↑ from zero on base"
+    else:
+        arrow = "↓" if rmse < baseline else "↑"
+        relative = abs(rmse - baseline) / baseline
+        percent = f"{relative:.2%}" if relative >= 0.0001 else "<0.01%"
+        change = f"{arrow} {percent} vs base ({baseline:.8f})"
+    print(f"**HyAB RMSE {rmse:.8f}** · {change} · Lower is better\n")
+    print("#### Cumulative histogram · share of pixels above each threshold\n")
+    print("| HyAB | Current | Distribution (log scale) | Δ vs base | Δ pixels |")
+    print("|---:|---:|:---|---:|---:|")
+    for level in levels:
+        label = f"> {level:g}"
+        share = current[label]
+        # Fixed scale in basis points, independent of fixture count.
+        width = math.ceil(24 * math.log1p(share * 10000) / math.log1p(10000))
+        bar = "█" * width + "·" * (24 - width)
+        delta = f"{100 * (share - previous[label]):+.6f} pp" if paired else "—"
+        count = f"{round((share - previous[label]) * pixels):+,}" if paired else "—"
+        print(f"| {label} | {share:.5%} | `{bar}` | {delta} | {count} |")
+    print(f"\n{len(rows):,} fixtures · {pixels:,} pixels · Mean HyAB {current['Mean']:.8f}", end="")
+    if paired:
+        print(f" ({current['Mean'] - previous['Mean']:+.8f} vs base)")
+        print(f"\nUnpaired fixtures excluded · base {len(old) - len(rows)} · head {unpaired}")
+    print("\n")
     if paired:
         changes = []
         for name, n, now, before in rows:
