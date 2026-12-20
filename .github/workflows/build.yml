@@ -42,11 +42,30 @@ jobs:
           key: fixtures-${{ hashFiles('scripts/fetch-fixtures.sh') }}
       - run: test -d fixtures/render || sh scripts/fetch-fixtures.sh
       - run: cargo test --release --locked
+      - run: python3 scripts/test_hyab.py
+      - name: Restore exact PR base distances
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: target/hyab-base.json
+          key: hyab-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-fixtures.sh') }}-${{ github.event.pull_request.base.sha }}
       # Upstream fixtures: fails on any failure outside crates/cli/tests/known-failures.json.
       - id: render
         env:
           ML2D_VERIFY_REUSE: "1"
         run: cargo run --release --locked -p ml2drender-cli -- render-tests
+      - name: Report pixel distances
+        if: ${{ !cancelled() && steps.render.conclusion != 'skipped' && hashFiles('target/test-report/render/hyab.json') != '' }}
+        run: |
+          python3 scripts/hyab.py target/test-report/render/hyab.json target/hyab-base.json >> target/test-report/render/summary.md
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: cp target/test-report/render/hyab.json target/hyab-base.json
+      - name: Save main distances
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: target/hyab-base.json
+          key: hyab-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-fixtures.sh') }}-${{ github.sha }}
       # Publish the render summary even when a regression fails the step.
       - if: ${{ !cancelled() && steps.render.conclusion != 'skipped' }}
         run: cat target/test-report/render/summary.md >> "$GITHUB_STEP_SUMMARY" || true
@@ -57,6 +76,7 @@ jobs:
           path: |
             target/test-report/render/summary.md
             target/test-report/render/results.json
+            target/test-report/render/hyab.json
             target/test-report/render/reuse.json
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

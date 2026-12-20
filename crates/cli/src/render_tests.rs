@@ -48,6 +48,7 @@ fn run_cases<T: Sync, R: Send>(cases: &[T], run: impl Fn(&T) -> R + Sync) -> Vec
 }
 
 struct Suite {
+    quality: Mutex<BTreeMap<String, Value>>,
     assets: PathBuf,
     reports: PathBuf,
     reuse: Option<Mutex<BTreeMap<String, Value>>>,
@@ -199,6 +200,7 @@ impl InitialImage {
 pub fn run(root: &Path, filter: Option<&str>) {
     let tests_dir = root.join("fixtures/render/tests");
     let suite = Suite {
+        quality: Mutex::default(),
         assets: root.join("fixtures/render/assets"),
         reports: root.join("target/test-report/render"),
         reuse: (std::env::var("ML2D_VERIFY_REUSE").as_deref() == Ok("1")).then(Mutex::default),
@@ -305,6 +307,9 @@ pub fn run(root: &Path, filter: Option<&str>) {
         }
         fs::write(out_dir.join("reuse.json"), serde_json::to_string_pretty(&samples).unwrap()).unwrap();
     }
+    let quality = suite.quality.lock().unwrap();
+    fs::write(out_dir.join("hyab.json"), json!({"levels": crate::pixelmatch::LEVELS,"cases": *quality}).to_string())
+        .unwrap();
     print!("{md}");
     fs::write(out_dir.join("summary.md"), &md).unwrap();
     fs::write(out_dir.join("results.json"), serde_json::to_string_pretty(&results).unwrap()).unwrap();
@@ -376,6 +381,7 @@ fn compare_one(
 
     // Like upstream: compare against every expected*.png, keep the closest.
     let mut best: Option<(f64, Vec<u8>, Vec<u8>)> = None;
+    let mut references = BTreeMap::new();
     for entry in fs::read_dir(dir).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if !(name.starts_with("expected") && name.ends_with(".png")) {
@@ -388,6 +394,10 @@ fn compare_one(
         let mut diff_img = vec![0; w * h * 4];
         let diff =
             crate::pixelmatch::pixelmatch(&rgba, &expected, &mut diff_img, w, h, threshold) as f64 / (w * h) as f64;
+        // Record every valid candidate so PRs can use the base reference even if the winner changes.
+        let mut sample = crate::pixelmatch::distances(&rgba, &expected);
+        sample["diff"] = json!(diff);
+        references.insert(hash_rgba(&expected), sample);
         if best.as_ref().is_none_or(|b| diff < b.0) {
             best = Some((diff, diff_img, expected));
         }
@@ -395,6 +405,8 @@ fn compare_one(
     let Some((diff, diff_img, expected)) = best else {
         return Outcome::Fail(format!("no expected*.png of size {w}x{h}"));
     };
+    let id = out_dir.strip_prefix(&suite.reports).unwrap().to_string_lossy().replace('\\', "/");
+    suite.quality.lock().unwrap().insert(id, json!({"size":[w,h],"refs":references}));
     if diff <= allowed {
         return Outcome::Pass(diff);
     }

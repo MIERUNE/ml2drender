@@ -154,6 +154,15 @@ fn lms(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
 
 /// 0 if within threshold, else ±1 (negative if img2 is darker). OKLab HyAB distance.
 fn color_delta(img1: &[u8], img2: &[u8], k: usize, max_delta: f64) -> i32 {
+    let (d_lr, da, db) = components(img1, img2, k);
+    let rest = max_delta - d_lr.abs();
+    if rest >= 0.0 && da * da + db * db <= rest * rest {
+        return 0;
+    }
+    if d_lr > 0.0 { -1 } else { 1 }
+}
+
+fn components(img1: &[u8], img2: &[u8], k: usize) -> (f64, f64, f64) {
     let [r1, g1, b1, a1] = [img1[k], img1[k + 1], img1[k + 2], img1[k + 3]].map(f64::from);
     let [r2, g2, b2, a2] = [img2[k], img2[k + 1], img2[k + 2], img2[k + 3]].map(f64::from);
     let (p1, p2) = if a1 == 255.0 && a2 == 255.0 {
@@ -173,15 +182,55 @@ fn color_delta(img1: &[u8], img2: &[u8], k: usize, max_delta: f64) -> i32 {
     let (l2, m2, s2) = p2;
     let d_lr = lightness(l1, m1, s1) - lightness(l2, m2, s2);
     let (dl, dm, ds) = (l1 - l2, m1 - m2, s1 - s2);
-    let rest = max_delta - d_lr.abs();
-    if rest >= 0.0 {
-        let da = 1.9779984951 * dl - 2.4285922050 * dm + 0.4505937099 * ds;
-        let db = 0.0259040371 * dl + 0.7827717662 * dm - 0.8086757660 * ds;
-        if da * da + db * db <= rest * rest {
-            return 0;
+    let da = 1.9779984951 * dl - 2.4285922050 * dm + 0.4505937099 * ds;
+    let db = 0.0259040371 * dl + 0.7827717662 * dm - 0.8086757660 * ds;
+    (d_lr, da, db)
+}
+
+// Same coordinates and alpha background as pixelmatch, including every AA pixel.
+pub fn distances(a: &[u8], b: &[u8]) -> serde_json::Value {
+    assert_eq!(a.len(), b.len());
+    let mut sum = 0.0;
+    let mut squares = 0.0;
+    let mut above = [0u64; LEVELS.len()];
+    for k in (0..a.len()).step_by(4) {
+        if a[k..k + 4] == b[k..k + 4] {
+            continue;
+        }
+        let (l, x, y) = components(a, b, k);
+        let d = l.abs() + (x * x + y * y).sqrt();
+        sum += d;
+        squares += d * d;
+        for (count, level) in above.iter_mut().zip(LEVELS) {
+            if d <= level {
+                break;
+            }
+            *count += 1;
         }
     }
-    if d_lr > 0.0 { -1 } else { 1 }
+    serde_json::json!({"sum":sum,"squares":squares,"above":above})
+}
+
+pub const LEVELS: [f64; 8] = [0., 0.005, 0.01, 0.02, 0.05, 0.08, 0.1, 0.1285];
+
+#[test]
+fn one_pixel_shift_includes_aa_edges() {
+    let stroke = |offset: usize| {
+        let mut image = vec![255u8; 7 * 5 * 4];
+        for row in image.as_chunks_mut::<28>().0 {
+            for (x, v) in [160, 0, 160].into_iter().enumerate() {
+                row[(offset + x) * 4..(offset + x) * 4 + 3].fill(v);
+            }
+        }
+        image
+    };
+    let a = stroke(1);
+    let b = stroke(2);
+    assert_eq!(distances(&a, &a)["sum"], 0.0);
+    let shifted = distances(&a, &b);
+    assert_eq!(shifted["above"][7], 20);
+    assert!(shifted["squares"].as_f64().unwrap() > 0.0);
+    assert_eq!(distances(&[0, 0, 0, 0], &[255, 255, 255, 0])["sum"], 0.0);
 }
 
 /// Toe-corrected OKLab lightness from cube-rooted LMS.
