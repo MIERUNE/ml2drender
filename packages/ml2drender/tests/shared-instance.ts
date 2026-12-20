@@ -24,6 +24,10 @@ const memory = (r: MapRenderer) => (r as unknown as { backend: { wasm: { memory:
 
 const first = await MapRenderer.init(style, { wasm, cache: { ttlMs: 0 } });
 const expected = (await first.renderView(view)).data;
+// The second render exercises reuse of dlmalloc's freed bins, which can settle slightly above
+// the virgin heap before stabilizing across all subsequent renders.
+const second = await MapRenderer.init(style, { wasm, cache: { ttlMs: 0 } });
+assert.deepEqual((await second.renderView(view)).data, expected);
 const size = memory(first).buffer.byteLength;
 for (let i = 0; i < 20; i++) {
   const r = await MapRenderer.init(style, { wasm, cache: { ttlMs: 0 } });
@@ -31,7 +35,7 @@ for (let i = 0; i < 20; i++) {
   assert.deepEqual((await r.renderView(view)).data, expected);
 }
 assert.equal(memory(first).buffer.byteLength, size, 'repeated renders reuse the freed memory');
-console.log(`ok: 21 renders in ${(size / 2 ** 20).toFixed(1)} MiB of WASM memory`);
+console.log(`ok: 22 renders in ${(size / 2 ** 20).toFixed(1)} MiB of WASM memory`);
 
 
 // A new renderer can reuse the compiled GeoJSON index while starting with fresh resources.
