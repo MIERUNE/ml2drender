@@ -5738,6 +5738,77 @@ mod tests {
     }
 
     #[test]
+    fn camera_round_trip_matches_fresh_renders() {
+        use crate::projection::test_crs;
+        use serde_json::json;
+
+        // Keep the same source and layout across the antimeridian. The two sides
+        // of the seam have different shapes so stale geometry is visible.
+        let mut style = json!({
+            "version": 8,
+            "sources": {"s": {"type":"geojson", "data": {
+                "type":"MultiPolygon", "coordinates":[
+                    [[[160,62],[180,62],[180,83],[160,62]]],
+                    [[[-180,65],[-154,72],[-174,82],[-180,65]]]
+                ]
+            }}},
+            "layers": [
+                {"id":"land","type":"fill","source":"s","paint":{"fill-color":"red"}},
+                {"id":"border","type":"line","source":"s","paint":{"line-color":"blue","line-width":2}}
+            ]
+        });
+        let a = View {
+            center: [176., 72.],
+            zoom: 1.,
+            bearing: 0.,
+            width: 192,
+            height: 144,
+            pixel_ratio: 2.,
+            margin: 17,
+            tiled: false,
+        };
+        let b = View { center: [-173., 78.], bearing: 37., ..a };
+        let check = |name: &str, style: &str, set: &dyn Fn(&mut Renderer, bool)| {
+            let fresh = |at_b| {
+                let mut r = Renderer::new(style, if at_b { b } else { a }).unwrap();
+                set(&mut r, at_b);
+                let image = r.render().unwrap();
+                assert!(image.as_chunks::<4>().0.iter().any(|px| px[0] > 0), "{name}: missing fill");
+                assert!(image.as_chunks::<4>().0.iter().any(|px| px[2] > 0), "{name}: missing line");
+                image
+            };
+            let (first, second) = (fresh(false), fresh(true));
+            assert!(first != second, "{name}: the camera change must affect visible pixels");
+            let mut reused = Renderer::new(style, a).unwrap();
+            for (step, at_b, expected) in [("A", false, &first), ("B", true, &second), ("back to A", false, &first)] {
+                set(&mut reused, at_b);
+                let actual = reused.render().unwrap();
+                assert_eq!(actual.len(), expected.len(), "{name} at {step}");
+                if let Some(i) = actual.iter().zip(expected).position(|(x, y)| x != y) {
+                    panic!("{name} at {step}: byte {i} was {}, expected {}", actual[i], expected[i]);
+                }
+            }
+        };
+        let move_camera = |r: &mut Renderer, at_b| r.set_view(if at_b { b } else { a });
+        check("Mercator", &style.to_string(), &move_camera);
+        let mut ortho = reproject::ProjectedView::fit(
+            &test_crs::projected("Orthographic", test_crs::WGS84, &[("Latitude of natural origin", 90.)]),
+            [-4e6, -4e6, 4e6, 4e6],
+            192,
+            2.,
+            17,
+        );
+        let north = ortho.clone();
+        ortho.bearing = b.bearing;
+        ortho.bbox = [-3e6, -3e6, 5e6, 5e6];
+        check("Orthographic", &style.to_string(), &|r, at_b| {
+            r.set_projected_view(if at_b { &ortho } else { &north }).unwrap();
+        });
+        style["projection"] = json!({"type":"globe"});
+        check("Globe", &style.to_string(), &move_camera);
+    }
+
+    #[test]
     fn globe_background_ends_at_the_outline_of_the_tile_mesh() {
         // MapLibre GL JS draws the globe as flat triangles between points on the sphere, cut at
         // the horizon plane: their outline is a polygon just inside the horizon's circle. Its
