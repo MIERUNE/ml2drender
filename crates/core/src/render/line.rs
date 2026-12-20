@@ -6,6 +6,8 @@ use crate::expression::{Value, style::Paint};
 use crate::mvt::GeomType;
 use crate::style::Layer;
 
+mod thin_dash;
+
 const EXTRUDE_SCALE: f64 = 63.0;
 const COS_HALF_SHARP_CORNER: f64 = 0.7933533402912352; // cos(75° / 2)
 const SHARP_CORNER_OFFSET: f64 = 15.0;
@@ -985,6 +987,45 @@ fn draw_feature(
     };
     let floorwidth_f = floorwidth as f32;
     let dash = dash.filter(|d| !d.is_solid(sdfgamma, floorwidth_f));
+    // The segment path still needs the strip distances for dash phase.
+    let radius = outset * ctx.transform.pixel_ratio;
+    if let Some(d) = dash
+        && radius > 0.0
+        && radius <= thin_dash::MAX_RADIUS
+        && floorwidth_f > 0.0
+        && ctx.transform.warp().is_none()
+        && pattern.is_none()
+        && gradient.is_none()
+        && offset == 0.0
+        && gapwidth == 0.0
+        && let Some(cap_round) = match ctx.layout(layer, "line-cap", Some(f), &tf.tile).as_str() {
+            Some("butt") | None => Some(false),
+            Some("round") => Some(true),
+            _ => None,
+        }
+    {
+        let l = |name| ctx.layout(layer, name, Some(f), &tf.tile);
+        use thin_dash::Join;
+        let thin = thin_dash::Painter {
+            outset,
+            inset,
+            blur2,
+            c,
+            cap_round,
+            join: match l("line-join").as_str() {
+                Some("round") => Join::Round(num(&l("line-round-limit"))),
+                Some("bevel") => Join::Miter(1.05),
+                _ => Join::Miter(num(&l("line-miter-limit"))),
+            },
+            dash: d,
+            sdfgamma,
+            floorwidth: floorwidth_f,
+            scale_x,
+        };
+        if thin.draw(target, tf.mask, ctx, b, to_world, tr) {
+            return;
+        }
+    }
     let near_tile = |p: [f64; 2]| {
         (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[0])
             && (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[1])
@@ -1299,6 +1340,26 @@ fn edge_anchored(points: &[(P, P, f64)], starts: &[usize], k: f64) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translucent_thin_dash_round_joins_cover_the_corner_once() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+
+        for points in [json!([[-6, 0], [0, 0], [0, 6]]), json!([[0, 6], [0, 0], [-6, 0]])] {
+            let style = json!({"version":8,
+                "sources":{"s":{"type":"geojson","data":{"type":"Feature","properties":{},
+                    "geometry":{"type":"LineString","coordinates":points}}}},
+                "layers":[{"id":"line","type":"line","source":"s",
+                    "paint":{"line-width":2,"line-opacity":0.5,"line-color":"#ff0000","line-dasharray":[48,4]},
+                    "layout":{"line-join":"round","line-cap":"butt"}}]});
+            let view = View { center: [0., 0.], zoom: 3., tiled: false, ..View::tile(0, 0, 0, 128) };
+            let mut renderer = Renderer::new(&style.to_string(), view).unwrap();
+            let pixels = renderer.render().unwrap();
+            assert_eq!(pixels[(63 * 128 + 63) * 4 + 3], 128);
+            assert!(pixels.chunks_exact(4).all(|p| p[3] <= 128));
+        }
+    }
 
     #[test]
     fn degenerate_paths_do_not_poison_line_distances() {
