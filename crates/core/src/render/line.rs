@@ -1145,9 +1145,20 @@ fn draw_feature(
     } else {
         Vec::new()
     };
+    // Solid lines use a SIMD kernel, for single triangles and for pairs making up a quad.
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let line4 = (dash.is_none() && pattern.is_none() && gradient.is_none())
+    let solid = (dash.is_none() && pattern.is_none() && gradient.is_none())
         .then(|| super::x4::Line::new(c, outset_f, inset_f, blur2));
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let scalar = |v: &[f32; 2]| super::x4::Line::shade_scalar(c, outset_f, inset_f, blur2, v);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let draw_tri = |target: &mut raster::Target, l4: &super::x4::Line, tri, vary| {
+        super::x4::triangle(target, line_mask, tri, vary, &mut { scalar }, &mut |v, k| l4.shade(v, k));
+    };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let draw_quad = |target: &mut raster::Target, l4: &super::x4::Line, q, a, b| {
+        super::x4::quad(target, line_mask, q, a, b, &mut { scalar }, &mut |v, k| l4.shade(v, k));
+    };
     #[cfg(any(
         all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
         target_arch = "x86_64"
@@ -1156,6 +1167,39 @@ fn draw_feature(
         super::kernel::LineParams::new(c, outset_f, inset_f, blur2)
     } else {
         None
+    };
+    #[cfg(any(
+        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    ))]
+    let draw_tri = |target: &mut raster::Target, lp: &super::kernel::LineParams, tri, vary| {
+        super::kernel::triangle_line(target, Some(tf.mask), tri, vary, lp);
+    };
+    #[cfg(any(
+        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    ))]
+    let draw_quad = |target: &mut raster::Target, lp: &super::kernel::LineParams, q, a, b| {
+        super::kernel::quad_line(target, Some(tf.mask), q, a, b, lp);
+    };
+    // A solid triangle waiting for the next one, to be drawn together as a quad if they make one.
+    #[cfg(any(
+        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    let mut pending: Option<([usize; 3], [[f64; 2]; 3], [[f32; 2]; 3])> = None;
+    #[cfg(any(
+        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    let flush = |target: &mut raster::Target, pending: &mut Option<([usize; 3], [[f64; 2]; 3], [[f32; 2]; 3])>| {
+        if let Some((_, tri, vary)) = pending.take()
+            && let Some(s) = &solid
+        {
+            draw_tri(target, s, tri, vary);
+        }
     };
     for t in b.triangles() {
         if !broken.is_empty() {
@@ -1212,22 +1256,37 @@ fn draw_feature(
         });
         #[cfg(any(
             all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
         ))]
-        if !straddles_x && let Some(lp) = &solid {
-            super::kernel::triangle_line(target, Some(tf.mask), tri, vary.map(|v| [v[0], v[1]]), lp);
-            continue;
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if !straddles_x && let Some(l4) = &line4 {
+        if !straddles_x && let Some(s) = &solid {
             // Only (round, up) are read: the other varyings are left out.
             let vary = vary.map(|v| [v[0], v[1]]);
-            let mut shade = |v: &[f32; 2]| super::x4::Line::shade_scalar(c, outset_f, inset_f, blur2, v);
-            super::x4::triangle(target, line_mask, tri, vary, &mut shade, &mut |v, k| l4.shade(v, k));
+            if let Some((pt, ptri, pvary)) = pending
+                && let Some(q) = raster::convex_quad(pt, t, &screen)
+            {
+                pending = None;
+                draw_quad(target, s, q, (ptri, pvary), (tri, vary));
+                continue;
+            }
+            flush(target, &mut pending);
+            pending = Some((t, tri, vary));
             continue;
         }
+        #[cfg(any(
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        ))]
+        flush(target, &mut pending);
         raster::triangle(target, Some(tf.mask), tri, vary, &mut shade);
     }
+    #[cfg(any(
+        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    flush(target, &mut pending);
 }
 
 /// `addOffsetDistances`: per vertex, how much longer the `line-offset` line is than the line up to
