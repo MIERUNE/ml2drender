@@ -7,6 +7,7 @@ mod kernel;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod libm4;
 mod line;
+mod line_segment;
 mod pattern;
 pub mod raster;
 pub mod raster_layer;
