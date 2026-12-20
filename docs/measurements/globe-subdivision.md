@@ -66,3 +66,26 @@ on the grid give the triangulation more thin triangles, and each is split
 along its long edges. Keeping only the grid crossings that move the
 projected outline by over 0.06 pixels did not reduce the time and lost a
 test. WASM was not measured.
+
+## After the pruned fill subdivision
+
+Merged with `2c256e0`, which skips or prunes the triangles inside fills that
+leave the map (`docs/measurements/projected-fill-pruning.md`). The results
+are the same: 1,166 pass, 15 fail, 696 skip, the same four tests gained and
+the same six globe tests failing. `geojson-crossing-z0` still passes at
+0.000248. `vector-tiles-z0` is at 0.00042 (0.00048 before this change, 0.00058
+on `2c256e0`). Core tests: 232 passed.
+
+First render of the 46 globe tests, the minimum of six alternating rounds,
+summed, against `2c256e0` itself:
+
+| Tests | `2c256e0` ms | Outline change ms | This change ms | Change from `2c256e0` |
+|---|---:|---:|---:|---:|
+| All 46 | 335.1 | 341.7 | 356.0 | +6.2% |
+| 12 named for a fill or a GeoJSON source | 124.7 | 125.7 | 130.1 | +4.3% |
+| 10 named for a line | 63.2 | 65.7 | 73.9 | +17.0% |
+
+The groups are by test name here, not by layer type as above. The largest
+remaining costs are `fill-layer-opacity/globe` (9.8 to 15.7 ms),
+`fill-planet-pole-top` (14.3 to 21.5 ms) and `line-spiral` (6.1 to 8.5 ms).
+WASM was not measured.
