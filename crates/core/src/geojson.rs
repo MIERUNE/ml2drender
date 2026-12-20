@@ -155,6 +155,7 @@ fn convert_line(ring: &J, sq_tolerance: f64, is_polygon: bool) -> Option<Slice> 
 
 impl GeoJsonIndex {
     pub fn new(data: &J, mut options: Options) -> GeoJsonIndex {
+        options.maxzoom = options.maxzoom.min(crate::tile::MAX_TILE_ZOOM);
         let mut features = Vec::new();
         let sq_tolerance = (options.tolerance / ((1u64 << options.maxzoom) as f64 * EXTENT)).powi(2);
         let mut add = |f: &J, index: usize| convert_feature(&mut features, f, index, sq_tolerance, &options, 0);
@@ -221,7 +222,7 @@ impl GeoJsonIndex {
             }
             return layer;
         }
-        let z2 = (1u64 << z) as f64;
+        let z2 = (1u64 << z.min(crate::tile::MAX_TILE_ZOOM)) as f64;
         let b = self.options.buffer / EXTENT;
         let cx = clip(&self.features, (x as f64 - b) / z2, (x as f64 + 1.0 + b) / z2, Axis::X);
         let clipped = clip(&cx, (y as f64 - b) / z2, (y as f64 + 1.0 + b) / z2, Axis::Y);

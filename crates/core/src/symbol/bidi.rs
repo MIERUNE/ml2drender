@@ -37,8 +37,11 @@ fn is_regional_indicator(c: char) -> bool {
 // ponytail: an approximation of extended grapheme clusters (marks, joiners and what a ZWJ joins,
 // emoji modifiers, flags and CR LF), which is what keeps a right-to-left letter and its marks together.
 fn extends_cluster(prev: char, c: char, open_flag: bool) -> bool {
-    // A bidi control is dropped with its cluster, so nothing is attached to it.
-    !is_bidi_control(prev) && unicode_normalization::char::is_combining_mark(c)
+    // A bidi control is dropped with its cluster, so break on both sides of it.
+    if is_bidi_control(prev) || is_bidi_control(c) {
+        return false;
+    }
+    unicode_normalization::char::is_combining_mark(c)
         || matches!(c, '\u{200c}' | '\u{200d}' | '\u{1f3fb}'..='\u{1f3ff}')
         || prev == '\u{200d}'
         || (open_flag && is_regional_indicator(c))
@@ -248,5 +251,22 @@ mod tests {
         let chars: Vec<char> = "a\u{200f}בג".chars().collect();
         let line = &reorder_lines(&chars, &[])[0];
         assert_eq!(line, &[('a', 0), ('ג', 3), ('ב', 2)]);
+    }
+
+    #[test]
+    fn controls_are_cluster_boundaries() {
+        // RLM followed by ZWJ and א must not swallow ZWJ or א into the dropped control's cluster.
+        let chars: Vec<char> = "\u{200f}\u{200d}א".chars().collect();
+        let line = &reorder_lines(&chars, &[])[0];
+        assert_eq!(line, &[('\u{200d}', 1), ('א', 1)]);
+
+        // A control after ZWJ must not drag the preceding letter/joiner into a dropped cluster.
+        let chars: Vec<char> = "א\u{200d}\u{200f}ב".chars().collect();
+        let line = &reorder_lines(&chars, &[])[0];
+        assert_eq!(line, &[('ב', 3), ('א', 0), ('\u{200d}', 0)]);
+
+        // ZWNJ and emoji skin-tone modifiers after a bidi control stay visible.
+        assert_eq!(lines("\u{200f}\u{200c}א", &[]), ["א\u{200c}"]);
+        assert_eq!(lines("\u{200f}\u{1f3fd}א", &[]), ["א\u{1f3fd}"]);
     }
 }

@@ -40,6 +40,8 @@ pub fn mercator_lat(y: f64) -> f64 {
 pub const MAX_LAT: f64 = 85.051129;
 /// MapLibre's minimum zoom: views are clamped to it.
 pub const MIN_ZOOM: f64 = -2.0;
+/// Highest tile zoom whose world width (`1i32 << z`) fits in a signed 32-bit integer.
+pub const MAX_TILE_ZOOM: u8 = 30;
 
 /// Camera for a 2D Web Mercator map: world coordinates are in CSS pixels at `zoom`
 /// (world is `512 * 2^zoom` wide), screen coordinates in device pixels.
@@ -225,8 +227,10 @@ impl Transform {
 
     /// Tile zoom for a source with `tile_size` (MapLibre `coveringZoomLevel`).
     pub fn covering_zoom(&self, tile_size: f64, round: bool) -> i32 {
+        let tile_size = if tile_size.is_finite() && tile_size >= 1.0 { tile_size } else { 512.0 };
         let z = self.zoom + (512.0 / tile_size).log2();
-        (if round { z.round() } else { z.floor() }).max(0.0) as i32
+        let z = if round { z.round() } else { z.floor() };
+        if !z.is_finite() { 0 } else { z.clamp(0.0, MAX_TILE_ZOOM as f64) as i32 }
     }
 
     /// Tiles at `z` (unclamped, possibly wrapped x) intersecting the viewport.
@@ -238,6 +242,7 @@ impl Transform {
     /// The tiles at zoom `z` under the box `b` ([x0, y0, x1, y1] device pixels), with its world positions
     /// moved by `shift` (CSS pixels).
     pub fn covering_tiles_of(&self, z: i32, b: [f64; 4], shift: [f64; 2]) -> Vec<(i32, i32, i32)> {
+        let z = z.clamp(0, MAX_TILE_ZOOM as i32);
         let corners = [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]].map(|p| {
             let [x, y] = self.screen_to_world(p);
             [x + shift[0], y + shift[1]]
@@ -250,12 +255,20 @@ impl Transform {
             x1 = x1.max(c[0] * scale);
             y1 = y1.max(c[1] * scale);
         }
-        let n = 1i32 << z;
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return Vec::new();
+        }
+        let n = 1i64 << z;
+        let ty0 = (y0.floor() as i64).max(0);
+        let ty1 = (y1.ceil() as i64).saturating_sub(1).min(n - 1);
+        let tx0 = x0.floor() as i64;
+        let tx1 = (x1.ceil() as i64).saturating_sub(1);
         let mut out = Vec::new();
-        for ty in (y0.floor() as i32).max(0)..=(y1.ceil() as i32 - 1).min(n - 1) {
-            for tx in x0.floor() as i32..=x1.ceil() as i32 - 1 {
-                let wrap = tx.div_euclid(n);
-                out.push((tx.rem_euclid(n), ty, wrap));
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                if let Ok(wrap) = i32::try_from(tx.div_euclid(n)) {
+                    out.push((tx.rem_euclid(n) as i32, ty as i32, wrap));
+                }
             }
         }
         out
@@ -332,5 +345,27 @@ mod tests {
             tile_url(&["{bbox}".into()], id, true, true),
             tile_url(&["{bbox-epsg-3857}".into()], id, false, false)
         );
+    }
+
+    #[test]
+    fn coverage_limits() {
+        let t = Transform::new([180.0, 0.0], 30.0, 0.0, 256.0, 256.0, 1.0);
+        // 256 px tiles at z=30 would request z=31; clamp to MAX_TILE_ZOOM (30) and cover both sides
+        // of the antimeridian without signed 32-bit overflow.
+        let z = t.covering_zoom(256.0, false);
+        assert_eq!(z, MAX_TILE_ZOOM as i32);
+        let tiles = t.covering_tiles(z);
+        assert_eq!(tiles.len(), 4);
+        let n = 1i32 << MAX_TILE_ZOOM;
+        assert_eq!(tiles.iter().filter(|&&(x, _, w)| x == n - 1 && w == 0).count(), 2);
+        assert_eq!(tiles.iter().filter(|&&(x, _, w)| x == 0 && w == 1).count(), 2);
+
+        // Direct calls past MAX_TILE_ZOOM or with sub-pixel tileSize stay safe and clamped.
+        assert_eq!(t.covering_tiles(31), tiles);
+        assert_eq!(t.covering_zoom(0.0, false), MAX_TILE_ZOOM as i32);
+        assert_eq!(t.covering_zoom(0.5, true), MAX_TILE_ZOOM as i32);
+        assert_eq!(t.covering_zoom(-10.0, false), MAX_TILE_ZOOM as i32);
+        let low = Transform::new([0.0, 0.0], 2.0, 0.0, 256.0, 256.0, 1.0);
+        assert_eq!(low.covering_zoom(0.5, false), 2);
     }
 }
