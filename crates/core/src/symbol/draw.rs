@@ -1,6 +1,7 @@
 //! Drawing symbol layers (`draw_symbol.ts` + the `symbol_sdf` / `symbol_icon` /
 //! `symbol_text_and_icon` shaders): glyph and icon quads rasterized with the GL rules.
 
+use super::icon_fade::IconFades;
 use super::layout::{PlacedSymbol, Resolved, SymbolBucket, int16};
 use super::placement::InstancePlacement;
 use super::projection::LineProjector;
@@ -18,6 +19,7 @@ type P = [f64; 2];
 
 /// One placed symbol to draw: bucket, symbol and where its quads go.
 struct Item {
+    outgoing_icon: bool,
     opacity: f32,
     bucket: usize,
     symbol: usize,
@@ -341,6 +343,7 @@ fn draw_pass(
             }
             let opacity = placement.fade.map_or(1., |a| a[usize::from(!is_text)]);
             items.push(Item {
+                outgoing_icon: placement.outgoing_icon,
                 opacity,
                 bucket: bi,
                 symbol: si,
@@ -359,6 +362,12 @@ fn draw_pass(
     if items.is_empty() {
         return;
     }
+    let mut fades = (!is_text
+        && !buckets.iter().any(|b| b.can_overlap || b.sdf_icons)
+        && [true, false]
+            .into_iter()
+            .all(|out| items.iter().any(|i| i.outgoing_icon == out && i.opacity > 0. && i.opacity < 1.)))
+    .then(|| IconFades::new(target.w, target.h));
     let lookup = |name: &str| ctx.images.contains_key(name);
     let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
     let mut pass = PassPaint::new(layer, is_text, prefix, ctx, &buckets[0], &env);
@@ -378,57 +387,70 @@ fn draw_pass(
     let screen_scale =
         if t.warp().is_none() { [target.w as f64 / t.width, target.h as f64 / t.height] } else { [t.pixel_ratio; 2] };
 
-    // Each tile is drawn (halo pass, then fill pass) before the next; with sort keys the
-    // segments of all tiles interleave.
-    let mut i = 0;
-    while i < items.len() {
-        let mut j = i + 1;
-        while j < items.len() && items[j].bucket == items[i].bucket && !sort_by_key {
-            j += 1;
-        }
-        if sort_by_key {
-            while j < items.len() && items[j].bucket == items[i].bucket && items[j].sort_key == items[i].sort_key {
+    // For animated bitmap icons, find blocks touched by both directions
+    // before shading. Most quads can still use the normal SIMD path.
+    loop {
+        let survey = fades.as_ref().is_some_and(|f| f.survey);
+        // Each tile is drawn (halo pass, then fill pass) before the next; with sort keys the
+        // segments of all tiles interleave.
+        let mut i = 0;
+        while i < items.len() {
+            let mut j = i + 1;
+            while j < items.len() && items[j].bucket == items[i].bucket && !sort_by_key {
                 j += 1;
             }
-        }
-        let bucket = &buckets[items[i].bucket];
-        let is_sdf = is_text || bucket.sdf_icons;
-        let has_halo = is_sdf && halo_const.unwrap_or(1.0) != 0.0;
-        let icon_linear = is_sdf || icon_size_const != 1.0 || bucket.icons_need_linear || pitch_with_map;
-        let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
-        // Glyphs are always LINEAR; images inside text only when transformed or sized by zoom.
-        let zoom_sized =
-            matches!(size_data, super::layout::SizeData::Camera { .. } | super::layout::SizeData::Composite { .. });
-        let filter = if is_text {
-            if pitch_with_map || zoom_sized { Filter::Linear } else { Filter::Nearest }
-        } else if icon_linear {
-            Filter::Linear
-        } else {
-            Filter::Nearest
-        };
-        pass.set_tile(Ctx::canonical(&bucket.tile));
-        let mode = Mode { halo: has_halo, plain: true, is_text, filter };
-        for m in mode.passes(glyph_overlap || bucket.has_cursive_text) {
-            for item in &items[i..j] {
-                let symbols = if is_text { &bucket.text } else { &bucket.icon };
-                let sym = &symbols[item.symbol];
-                draw_symbol(
-                    target,
-                    &mut pass,
-                    ctx,
-                    bucket,
-                    sym,
-                    item,
-                    size_data,
-                    rotate_with_map,
-                    pitch_with_map,
-                    is_offset,
-                    screen_scale,
-                    &m,
-                );
+            if sort_by_key {
+                while j < items.len() && items[j].bucket == items[i].bucket && items[j].sort_key == items[i].sort_key {
+                    j += 1;
+                }
             }
+            let bucket = &buckets[items[i].bucket];
+            let is_sdf = is_text || bucket.sdf_icons;
+            let has_halo = is_sdf && halo_const.unwrap_or(1.0) != 0.0;
+            let icon_linear = is_sdf || icon_size_const != 1.0 || bucket.icons_need_linear || pitch_with_map;
+            let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
+            // Glyphs are always LINEAR; images inside text only when transformed or sized by zoom.
+            let zoom_sized =
+                matches!(size_data, super::layout::SizeData::Camera { .. } | super::layout::SizeData::Composite { .. });
+            let filter = if is_text {
+                if pitch_with_map || zoom_sized { Filter::Linear } else { Filter::Nearest }
+            } else if icon_linear {
+                Filter::Linear
+            } else {
+                Filter::Nearest
+            };
+            pass.set_tile(Ctx::canonical(&bucket.tile));
+            let mode = Mode { halo: has_halo, plain: true, is_text, filter };
+            for m in mode.passes(glyph_overlap || bucket.has_cursive_text) {
+                for item in &items[i..j] {
+                    if survey && (item.opacity <= 0. || item.opacity >= 1.) {
+                        continue;
+                    }
+                    let symbols = if is_text { &bucket.text } else { &bucket.icon };
+                    let sym = &symbols[item.symbol];
+                    draw_symbol(
+                        target,
+                        fades.as_mut(),
+                        &mut pass,
+                        ctx,
+                        bucket,
+                        sym,
+                        item,
+                        size_data,
+                        rotate_with_map,
+                        pitch_with_map,
+                        is_offset,
+                        screen_scale,
+                        &m,
+                    );
+                }
+            }
+            i = j;
         }
-        i = j;
+        match &mut fades {
+            Some(f) if f.survey => f.finish_survey(),
+            _ => break,
+        }
     }
 }
 
@@ -628,6 +650,7 @@ fn sample(tex: &Tex, tx: f32, ty: f32, filter: Filter) -> Rgba {
 #[allow(clippy::too_many_arguments)]
 fn draw_symbol(
     target: &mut Target,
+    mut fades: Option<&mut IconFades>,
     pass: &mut PassPaint<'_, '_>,
     ctx: &Ctx,
     bucket: &SymbolBucket,
@@ -709,6 +732,15 @@ fn draw_symbol(
             };
             [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)]
         };
+        let crossfade = if let Some(f) = fades.as_deref_mut() {
+            let overlap = !q.is_sdf && item.opacity < 1. && f.visit(pts, target.clip, item.outgoing_icon);
+            if f.survey {
+                continue;
+            }
+            overlap
+        } else {
+            false
+        };
         let [rx, ry, rw, rh] = q.rect.map(|v| v as f32);
         let uv = [[rx, ry], [rx + rw, ry], [rx, ry + rh], [rx + rw, ry + rh]];
         let gamma_base = 0.105 * gamma_scale_factor / dpr as f32;
@@ -757,6 +789,26 @@ fn draw_symbol(
             };
             Some(out)
         };
+        if crossfade && let Some(fades) = fades.as_deref_mut() {
+            let mut blend = |t: &mut Target, i: usize, c| fades.blend(t, i, c, item.opacity, item.outgoing_icon);
+            raster::triangle_with_blend(
+                target,
+                None,
+                [pts[0], pts[2], pts[1]],
+                [uv[0], uv[2], uv[1]],
+                &mut shade,
+                &mut blend,
+            );
+            raster::triangle_with_blend(
+                target,
+                None,
+                [pts[1], pts[2], pts[3]],
+                [uv[1], uv[2], uv[3]],
+                &mut shade,
+                &mut blend,
+            );
+            continue;
+        }
         // Sample the texture and shade four adjacent pixels at a time.
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {

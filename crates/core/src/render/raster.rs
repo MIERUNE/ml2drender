@@ -1129,6 +1129,17 @@ pub fn triangle<const N: usize>(
     v: [[f32; N]; 3],
     shade: &mut impl FnMut(&[f32; N]) -> Option<Rgba>,
 ) {
+    triangle_with_blend(t, mask, p, v, shade, Target::blend);
+}
+
+pub(crate) fn triangle_with_blend<const N: usize>(
+    t: &mut Target,
+    mask: Option<&Mask>,
+    p: [[f64; 2]; 3],
+    v: [[f32; N]; 3],
+    shade: &mut impl FnMut(&[f32; N]) -> Option<Rgba>,
+    mut blend: impl FnMut(&mut Target, usize, Rgba),
+) {
     let w = t.w;
     let Some((setup, gx, gy)) = triangle_setup(t.clip, p, v) else { return };
     setup.runs(|y, x0, x1| {
@@ -1141,7 +1152,7 @@ pub fn triangle<const N: usize>(
             let dx = x as f64 + 0.5 - p[0][0];
             let vary: [f32; N] = std::array::from_fn(|k| (row[k] + gx[k] * dx) as f32);
             if let Some(c) = shade(&vary) {
-                t.blend(y * w + x, c);
+                blend(t, y * w + x, c);
             }
         }
     });

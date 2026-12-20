@@ -4250,6 +4250,34 @@ mod tests {
     }
 
     #[test]
+    fn changing_icons_interpolate_over_the_current_background() {
+        let style = r#"{"version":8,"sprite":"/sheet",
+            "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[{"id":"i","type":"symbol","source":"s","layout":{
+                "icon-image":["step",["zoom"],"red",4,"blue"]}}]}"#;
+        let view = View { width: 128, height: 128, tiled: false, zoom: 3., ..View::tile(0, 0, 0, 512) };
+        let mut r = Renderer::new(style, view).unwrap();
+        r.provide("/sheet.json", Some(br#"{"red":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1},"blue":{"x":0,"y":8,"width":8,"height":8,"pixelRatio":1}}"#));
+        let mut rgba = [255, 0, 0, 255].repeat(64);
+        rgba.extend([0, 0, 255, 255].repeat(64));
+        r.provide("/sheet.png", Some(&encode_png(&rgba, 8, 16).unwrap()));
+        let mut draw = |zoom, time| {
+            r.set_view(View { zoom, ..view });
+            let (frame, _) = r.render_frame(0, Some(time)).unwrap();
+            frame.as_chunks::<4>().0[64 * 128 + 64]
+        };
+        assert_eq!(draw(3., 0.), [255, 0, 0, 255]);
+        assert_eq!(draw(4., 1.), [255, 0, 0, 255]);
+        let mid = draw(4., 1.5);
+        assert_eq!(mid[3], 255);
+        assert!(mid[0].abs_diff(128) <= 1 && mid[2].abs_diff(128) <= 1, "{mid:?}");
+        assert_eq!(draw(3., 1.5), mid);
+        assert_eq!(draw(3., 2.), [255, 0, 0, 255]);
+        draw(4., 3.);
+        assert_eq!(draw(4., 4.), [0, 0, 255, 255]);
+    }
+
+    #[test]
     fn stationary_fades_match_full_redraw_with_overlays_and_reversal() {
         let style = r#"{"version":8,"sprite":"/sheet",
             "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},

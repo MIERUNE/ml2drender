@@ -148,6 +148,7 @@ impl Fades {
                         p.orientation = label.placement.orientation;
                     }
                     p.text |= opacity[0] > 0.;
+                    p.outgoing_icon = !p.icon && opacity[1] > 0.;
                     p.icon |= opacity[1] > 0.;
                     p.fade = Some(opacity);
                     history.push(Label { bucket: Rc::clone(bucket), index, placement: p.clone(), target });
@@ -162,6 +163,7 @@ impl Fades {
                 }
                 self.pending = true;
                 label.target = [false; 2];
+                label.placement.outgoing_icon = true;
                 let i = *indices.entry(Rc::as_ptr(&label.bucket)).or_insert_with(|| {
                     buckets.push(Rc::clone(&label.bucket));
                     rows.push(vec![InstancePlacement::default(); label.bucket.instances.len()]);
