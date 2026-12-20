@@ -1759,16 +1759,18 @@ impl Warp {
             } else {
                 let fg_u8 = target.px[bp.idx];
                 let fg = fg_u8.map(|c| c as f32 * (1.0 / 255.0));
-                if fg[3] > cov {
-                    let s = cov / fg[3];
+                let bg = bg_u8.map(|c| c as f32 * (1.0 / 255.0));
+                // Preserve material opacity on translucent layers that span both sides of the
+                // horizon (e.g. a 50%-opaque heatmap or fill) while still capping overhangs
+                // and borrowing uncovered surface color from the inward neighbor.
+                let max_a = fg[3].max(bg[3]) * cov;
+                if fg[3] > max_a {
+                    let s = max_a / fg[3];
                     target.px[bp.idx] = fg.map(|c| (c * s * 255.0).round().clamp(0.0, 255.0) as u8);
-                } else if bg_u8[3] != 0 {
-                    let bg = bg_u8.map(|c| c as f32 * (1.0 / 255.0));
-                    let s = (cov - fg[3]).min(cov * bg[3]) / bg[3];
-                    if s > 0.0 {
-                        target.px[bp.idx] =
-                            std::array::from_fn(|k| ((fg[k] + bg[k] * s) * 255.0).round().clamp(0.0, 255.0) as u8);
-                    }
+                } else if fg[3] < max_a && bg[3] > 0.0 {
+                    let s = (max_a - fg[3]) / bg[3];
+                    target.px[bp.idx] =
+                        std::array::from_fn(|k| ((fg[k] + bg[k] * s) * 255.0).round().clamp(0.0, 255.0) as u8);
                 }
             }
         }
@@ -2645,6 +2647,42 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn boundary_aa_preserves_translucent_surface_opacity_across_horizon() {
+        let ortho = test_crs::projected(
+            "Orthographic",
+            test_crs::WGS84,
+            &[("Latitude of natural origin", 35.0), ("Longitude of natural origin", 135.0)],
+        );
+        let e = 7_000_000.0;
+        let view = ProjectedView {
+            projjson: ortho,
+            bbox: [-e, -e, e, e],
+            bearing: 0.0,
+            width: 128,
+            height: 128,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let (warp, _) = Warp::new(&view).unwrap();
+        // Uniform 50%-opaque premultiplied surface spanning both sides of the horizon (e.g. heatmap).
+        let mut target = Target::cleared(128, 128, [128, 0, 0, 128]);
+        warp.apply_boundary_aa(&mut target);
+        let pixels = warp.boundary_pixels();
+        assert!(pixels.iter().any(|bp| !bp.center_inside && bp.cov16 > 0));
+        for bp in pixels {
+            let expected = (128.0 * (bp.cov16 as f32 / 16.0)).round() as u8;
+            let got = target.px[bp.idx][3];
+            assert!(
+                got.abs_diff(expected) <= 1,
+                "cov16={} center_inside={}: expected alpha ~{expected}, got {got}",
+                bp.cov16,
+                bp.center_inside
+            );
         }
     }
 }

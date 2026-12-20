@@ -2143,17 +2143,19 @@ impl Renderer {
                 }
             }
         }
-        // Anti-alias non-globe projection domain boundaries once after surface layers and before
-        // markers/labels (`Circle` / `Symbol`) so overhanging labels stay crisp and unclipped.
-        let boundary_aa_at = draw_warp.as_ref().filter(|w| !w.is_globe() && !w.all_valid && !w.is_empty()).map(|_| {
-            self.style.layers.iter().enumerate().skip(start).find_map(|(idx, l)| {
-                (visible[idx] && matches!(l.layer_type(), LayerType::Circle | LayerType::Symbol)).then_some(idx)
-            })
-        });
+        // Anti-alias non-globe projection domain boundaries once immediately after the last visible
+        // surface layer (non-`Circle` / non-`Symbol`), so interleaved surface layers above earlier
+        // markers are still covered while top markers/labels stay crisp and unclipped.
+        let boundary_aa_before =
+            draw_warp.as_ref().filter(|w| !w.is_globe() && !w.all_valid && !w.is_empty()).and_then(|_| {
+                self.style.layers.iter().enumerate().skip(start).rev().find_map(|(idx, l)| {
+                    (visible[idx] && !matches!(l.layer_type(), LayerType::Circle | LayerType::Symbol))
+                        .then_some(idx + 1)
+                })
+            });
         let mut boundary_aa_done = false;
         for (i, layer) in self.style.layers.iter().enumerate().skip(start) {
-            if let Some(Some(aa_idx)) = boundary_aa_at
-                && i == aa_idx
+            if boundary_aa_before == Some(i)
                 && !boundary_aa_done
                 && let (Some(wp), Some(o)) = (&draw_warp, &mut out)
             {
@@ -2354,7 +2356,7 @@ impl Renderer {
                     wp.composite(&mut target, t, o);
                 }
                 render::heatmap::reapply(o, &heatmaps);
-                if boundary_aa_at.is_some() && !boundary_aa_done {
+                if boundary_aa_before.is_some() && !boundary_aa_done {
                     wp.apply_boundary_aa(o);
                 }
             }
@@ -5714,6 +5716,24 @@ mod tests {
         assert!(alphas.contains(&0), "exterior pixels must remain transparent");
         assert!(alphas.contains(&255), "interior pixels must remain opaque");
         assert!(intermediate >= 4, "orthographic horizon must have multi-level subpixel AA, got {alphas:?}");
+
+        // An empty visible marker layer before a surface layer must not run boundary AA early
+        // or change the final silhouette.
+        let interleaved = r##"{"version":8,"sources":{"e":{"type":"geojson","data":{"type":"FeatureCollection","features":[]}}},"layers":[{"id":"c","type":"circle","source":"e","paint":{"circle-color":"#ff0000","circle-radius":3}},{"id":"bg","type":"background","paint":{"background-color":"#ffffff"}}]}"##;
+        let e = 7_000_000.0;
+        let view = reproject::ProjectedView {
+            projjson: ortho,
+            bbox: [-e, -e, e, e],
+            bearing: 0.0,
+            width: 128,
+            height: 128,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(interleaved, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&view).unwrap();
+        assert_eq!(r.render().unwrap(), img0, "empty circle before background must not alter boundary AA");
     }
 
     #[test]
