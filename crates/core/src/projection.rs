@@ -399,13 +399,7 @@ impl Projection {
         if g.globeness < 0.9999 {
             return None;
         }
-        // `granularitySettingsGlobe.tile` has 128 quads a tile at zoom 0, halved each zoom and 32 at
-        // least: 128 around the world up to zoom 2, whichever tiles GL JS covers the horizon with.
-        // Past that it draws the horizon with coarser tiles than the center, which this does not follow.
-        if g.world_size >= 512.0 * 8.0 * (1.0 - 1e-9) {
-            return None;
-        }
-        let cells = 128usize;
+        let cells = Globe::limb_cells(g.world_size)?;
         let screen = |[x, y, z]: [f64; 3]| {
             let s = g.dist / (g.dist + g.radius * (1.0 - z));
             [x * s, y * s]
@@ -1303,6 +1297,20 @@ pub struct Globe {
 }
 
 impl Globe {
+    // GL JS halves subdivisions per tile down to 32. Across the world this gives
+    // 128 cells through z2 and 256 at z3. Bound the cost at higher zooms, where
+    // the horizon may span several tile LODs and a uniform mesh is less useful.
+    fn limb_cells(world_size: f64) -> Option<usize> {
+        const Z3: f64 = 512.0 * 8.0 * (1.0 - 1e-9);
+        if world_size >= 2.0 * Z3 {
+            None
+        } else if world_size >= Z3 {
+            Some(256)
+        } else {
+            Some(128)
+        }
+    }
+
     fn new(lat_0: f64, radius: f64, dist: f64, world_size: f64, globeness: f64) -> Self {
         let phi_0 = lat_0.clamp(-90.0, 90.0).to_radians();
         let (sinph0, cosph0) = phi_0.sin_cos();
@@ -3182,6 +3190,15 @@ mod tests {
         .unwrap();
         let apex = aea.forward(0.0, 90.0);
         assert_eq!(aea.inverse([1e6, apex[1] + 5e6]), None);
+    }
+
+    #[test]
+    fn globe_limb_resolution_at_integer_zooms() {
+        let cells = |z: f64| Globe::limb_cells(512.0 * 2f64.powf(z));
+        assert_eq!(cells(2.999999), Some(128));
+        assert_eq!(cells(3.0), Some(256));
+        assert_eq!(cells(3.999999), Some(256));
+        assert_eq!(cells(4.0), None);
     }
 
     #[test]
