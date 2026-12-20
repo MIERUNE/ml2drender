@@ -55,3 +55,23 @@ release build, three runs each:
 
 The difference is within the spread between runs. Views with other layers
 and WASM builds were not measured.
+
+## Step at zoom 3
+
+The mesh outline is used below zoom 3 and the horizon's circle from there
+on, so the outline moves outward at once when a view zooms through 3. A
+background-only view 1920 by 1080, `b12f6a3`, compared pixel by pixel with
+the circle at zoom 2.999 (at zoom 3 no pixel differs):
+
+| Center latitude | Pixels inside the circle left bare, 1x | Farthest from the circle, 1x | Left bare, 2x | Farthest, 2x |
+|---:|---:|---:|---:|---:|
+| 0 | 264 | 0.23 px | 1,100 | 0.51 px |
+| 20 | 464 | 0.38 px | 1,728 | 1.02 px |
+| 25 | 358 | 0.30 px | 1,568 | 0.64 px |
+| 30 | 472 | 0.30 px | 1,724 | 0.65 px |
+| 45 | 556 | 0.42 px | 2,148 | 0.83 px |
+| 60 | 700 | 0.56 px | 2,702 | 1.14 px |
+
+Distances are in device pixels. No pixel outside the circle is covered at
+any zoom. A 512 pixel square view centered on the equator has the horizon
+outside it from about zoom 2.8, so the step is not in it.
