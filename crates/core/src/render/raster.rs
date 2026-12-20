@@ -262,8 +262,8 @@ pub fn blend_pixel(d: [u8; 4], c: Rgba) -> [u8; 4] {
             let inv = 1.0 - c[3].clamp(0.0, 1.0);
             let opaque = c[3] >= 1.0;
             for k in 0..4 {
-                let v = if opaque { c[k].clamp(0.0, 1.0) } else { c[k].clamp(0.0, 1.0) + d[k] as f32 / 255.0 * inv };
-                d[k] = round(v * 255.0).clamp(0.0, 255.0) as u8;
+                let v = if opaque { c[k].clamp(0.0, 1.0) * 255.0 } else { c[k].clamp(0.0, 1.0) * 255.0 + d[k] as f32 * inv };
+                d[k] = round(v).clamp(0.0, 255.0) as u8;
             }
             d
         }
@@ -761,7 +761,7 @@ pub(super) struct Setup {
 /// The intersection only supplies a guess, checked on both sides in case
 /// of rounding or cancellation near a pixel center.
 #[inline]
-fn edge_cut(mut lo: i64, mut hi: i64, x: f64, dy: f64, y_term: f64) -> i64 {
+pub(crate) fn edge_cut(mut lo: i64, mut hi: i64, x: f64, dy: f64, y_term: f64) -> i64 {
     let y_term = if dy < 0.0 { -y_term } else { y_term };
     let dy = dy.abs();
     let before = |i: i64| dy * (i as f64 + 0.5 - x) < y_term;

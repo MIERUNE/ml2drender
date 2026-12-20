@@ -1,6 +1,7 @@
 //! Mapbox Vector Tile (protobuf) decoding and encoding.
 
 use crate::expression::{Properties, TagTable, TagValue, Value, analysis::PropertyKeys};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,12 +87,51 @@ pub enum Geometry {
     Packed(PackedGeometry),
 }
 
-// Allocate one cache slot per packed feature. Inline points and clipped
-// geometries never need a slot, and clones share the same decoded paths.
+// Sentinel with `min_x > max_x`, impossible for any valid nonempty geometry.
+const BOUNDS_UNSET: u64 = ((i16::MAX as u16) as u64) | (((i16::MIN as u16) as u64) << 32);
+// Sentinel for empty/malformed geometry (also `min_x > max_x`, distinct from `BOUNDS_UNSET`).
+const BOUNDS_EMPTY: u64 = ((i16::MAX as u16) as u64) | ((((i16::MIN + 1) as u16) as u64) << 32);
+
+#[inline]
+fn pack_bounds(min: [i32; 2], max: [i32; 2]) -> Option<u64> {
+    if min[0] > max[0] || min[1] > max[1] {
+        return Some(BOUNDS_EMPTY);
+    }
+    let min_x = i16::try_from(min[0]).ok()?;
+    let min_y = i16::try_from(min[1]).ok()?;
+    let max_x = i16::try_from(max[0]).ok()?;
+    let max_y = i16::try_from(max[1]).ok()?;
+    Some(
+        (min_x as u16 as u64)
+            | ((min_y as u16 as u64) << 16)
+            | ((max_x as u16 as u64) << 32)
+            | ((max_y as u16 as u64) << 48),
+    )
+}
+
+#[inline]
+fn unpack_bounds(word: u64) -> Option<([i32; 2], [i32; 2])> {
+    if word == BOUNDS_UNSET {
+        return None;
+    }
+    if word == BOUNDS_EMPTY {
+        return Some(([i32::MAX; 2], [i32::MIN; 2]));
+    }
+    let min_x = (word as u16 as i16) as i32;
+    let min_y = ((word >> 16) as u16 as i16) as i32;
+    let max_x = ((word >> 32) as u16 as i16) as i32;
+    let max_y = ((word >> 48) as u16 as i16) as i32;
+    Some(([min_x, min_y], [max_x, max_y]))
+}
+
+// Allocate bounds and decoded-path cache tables lazily per layer so tiles that
+// only slice or only stream into buckets never pay for unused cache slots.
 #[derive(Debug)]
 struct LayerCommands {
     bytes: Box<[u8]>,
-    cache: Box<[OnceLock<DecodedPaths>]>,
+    slots: usize,
+    cache: OnceLock<Box<[OnceLock<DecodedPaths>]>>,
+    bounds: OnceLock<Box<[AtomicU64]>>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,11 +148,26 @@ impl PackedGeometry {
     }
 
     pub fn cached(&self) -> Option<&DecodedPaths> {
-        self.layer.cache[self.slot].get()
+        self.layer.cache.get().and_then(|cache| cache[self.slot].get())
+    }
+
+    fn cached_bounds(&self) -> Option<([i32; 2], [i32; 2])> {
+        self.cached().map(|decoded| (decoded.min, decoded.max)).or_else(|| {
+            self.layer.bounds.get().and_then(|bounds| unpack_bounds(bounds[self.slot].load(Ordering::Relaxed)))
+        })
+    }
+
+    fn store_bounds(&self, min: [i32; 2], max: [i32; 2]) {
+        if let Some(packed) = pack_bounds(min, max) {
+            let bounds =
+                self.layer.bounds.get_or_init(|| (0..self.layer.slots).map(|_| AtomicU64::new(BOUNDS_UNSET)).collect());
+            bounds[self.slot].store(packed, Ordering::Relaxed);
+        }
     }
 
     fn decoded(&self) -> &DecodedPaths {
-        self.layer.cache[self.slot].get_or_init(|| match self.raw().decode_compact() {
+        let cache = self.layer.cache.get_or_init(|| (0..self.layer.slots).map(|_| OnceLock::new()).collect());
+        cache[self.slot].get_or_init(|| match self.raw().decode_compact() {
             Ok(decoded) => DecodedPaths {
                 paths: FlatPaths { points: decoded.points, offsets: decoded.offsets },
                 min: decoded.min,
@@ -241,9 +296,9 @@ fn decode_layer(entry: tinymvt::codec::LayerEntry<'_>, keys: &PropertyKeys) -> R
         Ok((id, geometry.kind(), tags, storage))
     };
     let layer = if let PropertyKeys::Known(keep) = keys {
-        // Validate the entire dictionary before dropping unused values. Clip metrics
-        // are also read by the line renderer outside style expressions.
-        entry.decode_selected(
+        // Parse only values referenced by kept keys (matching GL JS lazy value decoding).
+        // Clip metrics are also read by the line renderer outside style expressions.
+        entry.decode_selected_lazy_values(
             &mut tags,
             |key| matches!(key, crate::geojson::CLIP_START | crate::geojson::CLIP_END) || keep.contains(key),
             row,
@@ -268,7 +323,9 @@ fn decode_layer(entry: tinymvt::codec::LayerEntry<'_>, keys: &PropertyKeys) -> R
     let table = Arc::new(TagTable::from_tags(keys, values, tags));
     let data = Arc::new(LayerCommands {
         bytes: commands.into_boxed_slice(),
-        cache: (0..packed_count).map(|_| OnceLock::new()).collect(),
+        slots: packed_count,
+        cache: OnceLock::new(),
+        bounds: OnceLock::new(),
     });
     let mut features = Vec::with_capacity(layer.features.len());
     for (id, kind, tags, storage) in layer.features {
@@ -342,12 +399,11 @@ fn inflate_gzip(data: &[u8]) -> Option<Vec<u8>> {
 
 /// A path can be rejected before allocating its transformed coordinates if all
 /// vertices are outside the same edge. Points on the clip boundary are included.
-fn may_intersect(path: &[[i32; 2]], scale: f64, ox: f64, oy: f64, lo: f64, hi: f64) -> bool {
+fn may_intersect(path: &[[i32; 2]], px_lo: i64, px_hi: i64, py_lo: i64, py_hi: i64) -> bool {
     let mut outside = 0b1111;
     for &[x, y] in path {
-        let x = x as f64 * scale - ox;
-        let y = y as f64 * scale - oy;
-        outside &= (x < lo) as u8 | ((x > hi) as u8) << 1 | ((y < lo) as u8) << 2 | ((y > hi) as u8) << 3;
+        let (x, y) = (i64::from(x), i64::from(y));
+        outside &= (x < px_lo) as u8 | ((x > px_hi) as u8) << 1 | ((y < py_lo) as u8) << 2 | ((y > py_hi) as u8) << 3;
         if outside == 0 {
             return true;
         }
@@ -364,72 +420,188 @@ fn may_intersect(path: &[[i32; 2]], scale: f64, ox: f64, oy: f64, lo: f64, hi: f
 pub fn slice_layer(layer: &Layer, parent: crate::tile::TileId, target: crate::tile::TileId, points: bool) -> Layer {
     const EXTENT: f64 = 8192.0;
     let extent = layer.extent as f64;
-    let scale = (1u64 << (target.z - parent.z)) as f64;
+    let dz = target.z - parent.z;
+    let scale_u = 1u64 << dz;
+    let scale = scale_u as f64;
     let ox = (target.x as f64 - parent.x as f64 * scale) * extent;
     let oy = (target.y as f64 - parent.y as f64 * scale) * extent;
     let buffer = 128f64.max((128.0 * extent / 4096.0).round());
-    let (lo, hi) = (-buffer, extent + buffer);
+    let (lo_geom, hi_geom) = (-buffer, extent + buffer);
+    let (lo_pt, hi_pt) = if points { (-extent, 2.0 * extent) } else { (lo_geom, hi_geom) };
     let to_extent = EXTENT / extent;
+    // Exact integer transform for power-of-two extents dividing EXTENT (e.g. 4096, 512).
+    let exact_int = dz <= 20 && layer.extent > 0 && (EXTENT as u32).is_multiple_of(layer.extent);
+    let int_mult = if exact_int { (scale_u as i64) * (EXTENT as i64 / i64::from(layer.extent)) } else { 0 };
+    let ox_i =
+        if exact_int { (i64::from(target.x) - i64::from(parent.x) * (scale_u as i64)) * (EXTENT as i64) } else { 0 };
+    let oy_i =
+        if exact_int { (i64::from(target.y) - i64::from(parent.y) * (scale_u as i64)) * (EXTENT as i64) } else { 0 };
+    // Exact parent-coordinate clip intervals `[p_lo, p_hi]` so integer bounds checks avoid f64.
+    let parent_box = |lo: f64, hi: f64| {
+        let bound = |v: f64, o: f64, ceil: bool| -> i64 {
+            let q = (v + o) / scale;
+            let r = if ceil { q.ceil() } else { q.floor() };
+            r.clamp((i64::from(i32::MIN) - 1) as f64, (i64::from(i32::MAX) + 1) as f64) as i64
+        };
+        [bound(lo, ox, true), bound(hi, ox, false), bound(lo, oy, true), bound(hi, oy, false)]
+    };
+    let pbox_geom = parent_box(lo_geom, hi_geom);
+    let pbox_pt = if points { parent_box(lo_pt, hi_pt) } else { pbox_geom };
     let mut features = Vec::new();
     let round = |v: f64| crate::expression::js::round(v * to_extent) as i32;
     let to_child = |p: &[i32; 2]| [p[0] as f64 * scale - ox, p[1] as f64 * scale - oy];
+    let to_child_i = |p: &[i32; 2]| -> [i32; 2] {
+        if exact_int {
+            [(i64::from(p[0]) * int_mult - ox_i) as i32, (i64::from(p[1]) * int_mult - oy_i) as i32]
+        } else {
+            let [x, y] = to_child(p);
+            [round(x), round(y)]
+        }
+    };
     // Scratch storage belongs to this slice, never to the cached child.
+    let mut scratch_pts: Vec<[i32; 2]> = Vec::new();
+    let mut scratch_offsets: Vec<u32> = Vec::new();
     let mut input = Vec::new();
     let mut horizontal = Vec::new();
     let mut vertical = Vec::new();
     let mut out = PathBuilder::default();
     for f in &layer.features {
-        let (lo, hi) = if points && f.ty == GeomType::Point { (-extent, 2.0 * extent) } else { (lo, hi) };
-        // Decoding already computes bounds. Use them on the first slice too,
-        // before iterating paths, and avoid a second bounds walk for a single path.
-        let paths = match &f.geometry {
+        if f.ty == GeomType::Unknown {
+            continue;
+        }
+        let (lo, hi, pbox) =
+            if f.ty == GeomType::Point { (lo_pt, hi_pt, pbox_pt) } else { (lo_geom, hi_geom, pbox_geom) };
+        let (px_lo, px_hi, py_lo, py_hi) = (pbox[0], pbox[1], pbox[2], pbox[3]);
+        // Fast path for inline points (avoiding any scratch or path setup).
+        if let Geometry::Point(p) = &f.geometry {
+            let (x, y) = (i64::from(p[0]), i64::from(p[1]));
+            if x >= px_lo && x <= px_hi && y >= py_lo && y <= py_hi {
+                features.push(Feature {
+                    id: f.id.clone(),
+                    ty: f.ty,
+                    properties: f.properties.clone(),
+                    geometry: Geometry::Point(to_child_i(p)),
+                });
+            }
+            continue;
+        }
+        // For packed geometries, reject outside features using cached bounds (or a single
+        // scratch-buffer decode on first slice) without allocating per-feature `DecodedPaths`.
+        let (src_pts, src_offsets, all_inside, is_packed): (&[[i32; 2]], &[u32], bool, bool) = match &f.geometry {
             Geometry::Packed(packed) => {
-                let decoded = packed.decoded();
-                let min = to_child(&decoded.min);
-                let max = to_child(&decoded.max);
-                if min[0] > hi || min[1] > hi || max[0] < lo || max[1] < lo {
-                    continue;
+                if let Some(decoded) = packed.cached() {
+                    let (min, max) = (decoded.min, decoded.max);
+                    if i64::from(max[0]) < px_lo
+                        || i64::from(min[0]) > px_hi
+                        || i64::from(max[1]) < py_lo
+                        || i64::from(min[1]) > py_hi
+                    {
+                        continue;
+                    }
+                    let all_in = i64::from(min[0]) >= px_lo
+                        && i64::from(max[0]) <= px_hi
+                        && i64::from(min[1]) >= py_lo
+                        && i64::from(max[1]) <= py_hi;
+                    (&decoded.paths.points, &decoded.paths.offsets, all_in, true)
+                } else if let Some((min, max)) = packed.cached_bounds() {
+                    if i64::from(max[0]) < px_lo
+                        || i64::from(min[0]) > px_hi
+                        || i64::from(max[1]) < py_lo
+                        || i64::from(min[1]) > py_hi
+                    {
+                        continue;
+                    }
+                    scratch_pts.clear();
+                    scratch_offsets.clear();
+                    if packed.raw().append_paths_with_offsets(&mut scratch_pts, &mut scratch_offsets).is_err() {
+                        continue;
+                    }
+                    let all_in = i64::from(min[0]) >= px_lo
+                        && i64::from(max[0]) <= px_hi
+                        && i64::from(min[1]) >= py_lo
+                        && i64::from(max[1]) <= py_hi;
+                    (&scratch_pts, &scratch_offsets, all_in, true)
+                } else {
+                    scratch_pts.clear();
+                    scratch_offsets.clear();
+                    let mut min = [i32::MAX; 2];
+                    let mut max = [i32::MIN; 2];
+                    let ok = packed
+                        .raw()
+                        .append_paths_with_transform(&mut scratch_pts, &mut scratch_offsets, |p| {
+                            min[0] = min[0].min(p[0]);
+                            min[1] = min[1].min(p[1]);
+                            max[0] = max[0].max(p[0]);
+                            max[1] = max[1].max(p[1]);
+                            p
+                        })
+                        .is_ok();
+                    let bounds = if ok { (min, max) } else { ([i32::MAX; 2], [i32::MIN; 2]) };
+                    packed.store_bounds(bounds.0, bounds.1);
+                    if !ok
+                        || i64::from(bounds.1[0]) < px_lo
+                        || i64::from(bounds.0[0]) > px_hi
+                        || i64::from(bounds.1[1]) < py_lo
+                        || i64::from(bounds.0[1]) > py_hi
+                    {
+                        continue;
+                    }
+                    let all_in = i64::from(bounds.0[0]) >= px_lo
+                        && i64::from(bounds.1[0]) <= px_hi
+                        && i64::from(bounds.0[1]) >= py_lo
+                        && i64::from(bounds.1[1]) <= py_hi;
+                    (&scratch_pts, &scratch_offsets, all_in, true)
                 }
-                decoded.paths.iter()
             }
-            Geometry::Ready(paths) => paths.iter(),
-            Geometry::Point(p) => {
-                let [x, y] = to_child(p);
-                if x >= lo && x <= hi && y >= lo && y <= hi {
-                    features.push(Feature {
-                        id: f.id.clone(),
-                        ty: f.ty,
-                        properties: f.properties.clone(),
-                        geometry: Geometry::Point([round(x), round(y)]),
-                    });
-                }
-                continue;
-            }
+            Geometry::Ready(paths) => (&paths.points, &paths.offsets, false, false),
+            Geometry::Point(_) => unreachable!(),
         };
-        let check_path = paths.len() != 1 || !matches!(f.geometry, Geometry::Packed(_));
+        // Fast path: packed geometry completely inside the clip box needs no clipping,
+        // no `f64` scratch buffer, and no intermediate `PathBuilder` copy.
+        if all_inside && is_packed && !src_pts.is_empty() {
+            let geometry = if f.ty == GeomType::Point && src_pts.len() == 1 {
+                Geometry::Point(to_child_i(&src_pts[0]))
+            } else {
+                let points: Box<[[i32; 2]]> = src_pts.iter().map(to_child_i).collect();
+                let offsets: Box<[u32]> = if src_offsets.len() <= 2 { Box::default() } else { src_offsets.into() };
+                Geometry::Ready(FlatPaths { points, offsets })
+            };
+            features.push(Feature { id: f.id.clone(), ty: f.ty, properties: f.properties.clone(), geometry });
+            continue;
+        }
+        let paths = FlatPaths::parts(src_pts, src_offsets);
+        let check_path = paths.len() != 1 || !is_packed;
         out.points.clear();
         out.offsets.clear();
-        let inside = |p: &[f64; 2]| p[0] >= lo && p[0] <= hi && p[1] >= lo && p[1] <= hi;
         let rounded = |p: &[f64; 2]| [round(p[0]), round(p[1])];
         for path in paths {
             if f.ty == GeomType::Point {
-                for p in path.iter().map(to_child).filter(inside) {
-                    out.push([rounded(&p)]);
+                for p in path {
+                    let (x, y) = (i64::from(p[0]), i64::from(p[1]));
+                    if x >= px_lo && x <= px_hi && y >= py_lo && y <= py_hi {
+                        out.push([to_child_i(p)]);
+                    }
                 }
                 continue;
             }
-            if f.ty == GeomType::Unknown || (check_path && !may_intersect(path, scale, ox, oy, lo, hi)) {
+            if check_path && !may_intersect(path, px_lo, px_hi, py_lo, py_hi) {
                 continue;
             }
-            input.clear();
-            input.extend(path.iter().map(to_child));
             let polygon = f.ty == GeomType::Polygon;
-            if input.iter().all(inside) {
-                if polygon && input.first() != input.last() {
-                    input.push(input[0]);
+            if path.iter().all(|&[x, y]| {
+                let (x, y) = (i64::from(x), i64::from(y));
+                x >= px_lo && x <= px_hi && y >= py_lo && y <= py_hi
+            }) {
+                let start = out.points.len();
+                out.points.reserve(path.len() + usize::from(polygon));
+                out.points.extend(path.iter().map(to_child_i));
+                if polygon && !path.is_empty() && path.first() != path.last() {
+                    out.points.push(to_child_i(&path[0]));
                 }
-                out.push(input.iter().map(rounded));
+                out.end_path(start);
             } else {
+                input.clear();
+                input.extend(path.iter().map(to_child));
                 // A line can exit and re-enter. Clip each fragment independently
                 // on the second axis and round only after both intersections.
                 clip_path(&input, polygon, lo, hi, 0, &mut horizontal, |part| {
@@ -709,7 +881,13 @@ mod tests {
                 let geom: Vec<Vec<[f64; 2]>> = f
                     .geometry
                     .iter()
-                    .filter(|path| may_intersect(path, scale, ox, oy, lo, hi))
+                    .filter(|path| {
+                        let px_lo = ((lo + ox) / scale).ceil() as i64;
+                        let px_hi = ((hi + ox) / scale).floor() as i64;
+                        let py_lo = ((lo + oy) / scale).ceil() as i64;
+                        let py_hi = ((hi + oy) / scale).floor() as i64;
+                        may_intersect(path, px_lo, px_hi, py_lo, py_hi)
+                    })
                     .map(|r| r.iter().map(|p| [p[0] as f64 * scale - ox, p[1] as f64 * scale - oy]).collect())
                     .collect();
                 let clipped = clip_axis(&clip_axis(&geom, f.ty, lo, hi, 0), f.ty, lo, hi, 1);
@@ -851,9 +1029,9 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(slice(&packed[0]), slice(&layer));
-            assert!(
-                packed[0].features.iter().all(|f| matches!(&f.geometry, Geometry::Packed(p) if p.cached().is_some()))
-            );
+            assert!(packed[0].features.iter().all(
+                |f| matches!(&f.geometry, Geometry::Packed(p) if p.cached_bounds().is_some() && p.cached().is_none())
+            ));
         }
     }
 
@@ -949,7 +1127,7 @@ mod tests {
         }
         let Geometry::Packed(first) = &output[0].geometry else { unreachable!() };
         let Geometry::Packed(last) = &output[2].geometry else { unreachable!() };
-        assert_eq!(first.layer.cache.len(), 2);
+        assert_eq!(first.layer.slots, 2);
         let copy = output[0].geometry.clone();
         assert_eq!(copy.to_vec(), layer.features[0].geometry.to_vec());
         assert!(first.cached().is_some());

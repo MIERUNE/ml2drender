@@ -49,7 +49,7 @@ pub(super) fn blend<S: Simd>(simd: S, dest: &mut [[u8; 4]; 4], color: [f32x4<S>;
         } else {
             let dst = ((dest4 >> shift) & u32x4::splat(simd, 255)).to_float::<f32x4<S>>();
             // In mixed groups the destination term is zero in opaque lanes.
-            (src + (dst / f255) * inv) * f255
+            src * f255 + dst * inv
         };
         let bytes = round_bytes(simd, value);
         out |= bytes << shift;
@@ -75,13 +75,13 @@ pub(super) fn blend_pixel<S: Simd>(simd: S, dest: [u8; 4], color: [f32; 4]) -> [
     let scale = f32x4::splat(simd, 255.0);
     let src = clamp01(simd, f32x4::from_slice(simd, &color));
     let result = if color[3] >= 1.0 {
-        src
+        src * scale
     } else {
         let inv = f32x4::splat(simd, 1.0 - color[3].clamp(0.0, 1.0));
         let dst = u32x4::from_slice(simd, &dest.map(u32::from)).to_float::<f32x4<S>>();
-        src + (dst / scale) * inv
+        src * scale + dst * inv
     };
-    round_bytes(simd, result * scale).to_array().map(|v| v as u8)
+    round_bytes(simd, result).to_array().map(|v| v as u8)
 }
 
 /// Write a constant color and depth to pixels that pass the opaque depth test.
