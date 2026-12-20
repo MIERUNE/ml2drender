@@ -5800,7 +5800,10 @@ mod tests {
         );
         let north = ortho.clone();
         ortho.bearing = b.bearing;
-        ortho.bbox = [-3e6, -3e6, 5e6, 5e6];
+        // Move the triangles from the polar disk to the horizon. Reusing
+        // geometry from the first projection changes coverage at the limb.
+        ortho.projjson = test_crs::projected("Orthographic", test_crs::WGS84, &[("Latitude of natural origin", 15.)]);
+        ortho.bbox = [-4e6, 0., 4e6, 8e6];
         check("Orthographic", &style.to_string(), &|r, at_b| {
             r.set_projected_view(if at_b { &ortho } else { &north }).unwrap();
         });
