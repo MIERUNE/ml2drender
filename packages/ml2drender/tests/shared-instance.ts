@@ -24,6 +24,11 @@ const memory = (r: MapRenderer) => (r as unknown as { backend: { wasm: { memory:
 
 const first = await MapRenderer.init(style, { wasm, cache: { ttlMs: 0 } });
 const expected = (await first.renderView(view)).data;
+// The first render can peak lower than the ones after it (8.1 vs 8.8 MiB here since deferred fill
+// triangulation), so take the size once a few renders have run, then require it to hold.
+for (let i = 0; i < 3; i++) {
+  await (await MapRenderer.init(style, { wasm, cache: { ttlMs: 0 } })).renderView(view);
+}
 const size = memory(first).buffer.byteLength;
 for (let i = 0; i < 20; i++) {
   const r = await MapRenderer.init(style, { wasm, cache: { ttlMs: 0 } });
@@ -31,7 +36,7 @@ for (let i = 0; i < 20; i++) {
   assert.deepEqual((await r.renderView(view)).data, expected);
 }
 assert.equal(memory(first).buffer.byteLength, size, 'repeated renders reuse the freed memory');
-console.log(`ok: 21 renders in ${(size / 2 ** 20).toFixed(1)} MiB of WASM memory`);
+console.log(`ok: 24 renders in ${(size / 2 ** 20).toFixed(1)} MiB of WASM memory`);
 
 
 // A new renderer can reuse the compiled GeoJSON index while starting with fresh resources.
