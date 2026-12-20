@@ -640,6 +640,8 @@ pub struct Ctx<'a> {
     filter_matches: RefCell<HashMap<(usize, RenderTile), ex::plan::Matches>>,
     /// `(tile_smoothness, tile_screen_quad)` by tile.
     smooth_tiles: RefCell<HashMap<RenderTile, (TileSmooth, Option<TileScreenQuad>)>>,
+    /// The renderer's `SmoothGrids` while it renders a projected (non-globe) view.
+    smooth_grids: Option<&'a RefCell<SmoothGrids>>,
     /// By layout group: whether drawing evaluates anything per feature (see [`feature_dependent_groups`]).
     feature_dependent: &'a [bool],
 }
@@ -649,6 +651,42 @@ enum TileSmooth {
     Rough,
     Smooth,
     Flat,
+}
+
+/// The part of a tile's smoothness check that depends only on the projection and the tile (see
+/// `Ctx::grid_smoothness`): its class and, where a screen quadratic may apply, its grid in CRS units.
+#[derive(Clone)]
+pub(crate) struct SmoothGrid {
+    smooth: TileSmooth,
+    grid: Option<Rc<[[f64; 2]]>>,
+}
+
+/// `SmoothGrid`s of one projected CRS kept across renders, so that panning and zooming project
+/// each tile's grid once. Each render keeps only the tiles the previous one used.
+#[derive(Default)]
+pub(crate) struct SmoothGrids {
+    projjson: String,
+    render: u64,
+    tiles: HashMap<(crate::tile::TileId, u8), (u64, SmoothGrid)>,
+}
+
+impl SmoothGrids {
+    /// Start a render of a view in the CRS `projjson`.
+    pub(crate) fn begin_render(&mut self, projjson: &str) {
+        if self.projjson != projjson {
+            self.tiles.clear();
+            projjson.clone_into(&mut self.projjson);
+        }
+        let last = self.render;
+        self.tiles.retain(|_, (used, _)| *used == last);
+        self.render += 1;
+    }
+
+    /// Kept tiles, and how many of them can take a screen quadratic.
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.tiles.len(), self.tiles.values().filter(|(_, g)| g.grid.is_some()).count())
+    }
 }
 
 /// Fill and line properties that drawing evaluates per feature, from the bucket's features.
@@ -1329,8 +1367,14 @@ impl<'a> Ctx<'a> {
             rotations: RefCell::default(),
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
+            smooth_grids: None,
             feature_dependent: &[],
         }
+    }
+
+    pub(crate) fn with_smooth_grids(mut self, grids: &'a RefCell<SmoothGrids>) -> Self {
+        self.smooth_grids = Some(grids);
+        self
     }
 
     pub(crate) fn with_feature_dependent_groups(mut self, groups: &'a [bool]) -> Self {
@@ -1388,7 +1432,22 @@ impl<'a> Ctx<'a> {
 
     fn tile_smooth_entry(&self, tile: &RenderTile) -> (TileSmooth, Option<TileScreenQuad>) {
         *self.smooth_tiles.borrow_mut().entry(*tile).or_insert_with(|| {
-            self.transform.warp().map_or((TileSmooth::Rough, None), |warp| Self::grid_smoothness(warp, tile))
+            let Some(warp) = self.transform.warp() else { return (TileSmooth::Rough, None) };
+            // A globe's CRS turns with the view, so its grids cannot be kept.
+            let Some(grids) = self.smooth_grids.filter(|_| !warp.is_globe()) else {
+                return Self::grid_smoothness(warp, tile);
+            };
+            let g = {
+                let mut grids = grids.borrow_mut();
+                let render = grids.render;
+                let entry = grids
+                    .tiles
+                    .entry((tile.canonical, tile.overscaled_z))
+                    .or_insert_with(|| (render, Self::smooth_grid(warp, tile)));
+                entry.0 = render;
+                entry.1.clone()
+            };
+            (g.smooth, g.grid.and_then(|grid| Self::screen_quad(warp, tile, &grid)))
         })
     }
 
@@ -1416,6 +1475,13 @@ impl<'a> Ctx<'a> {
     }
 
     fn grid_smoothness(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> (TileSmooth, Option<TileScreenQuad>) {
+        let g = Self::smooth_grid(warp, tile);
+        (g.smooth, g.grid.and_then(|grid| Self::screen_quad(warp, tile, &grid)))
+    }
+
+    /// `grid_smoothness` up to the screen quadratic: the class, from the projection and the tile only.
+    fn smooth_grid(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> SmoothGrid {
+        let rough = SmoothGrid { smooth: TileSmooth::Rough, grid: None };
         let project = Self::tile_projector(warp, tile);
         // The grid can miss a jump at a latitude band boundary, even for very short edges.
         let id = tile.canonical;
@@ -1423,7 +1489,7 @@ impl<'a> Ctx<'a> {
         let pad = SMOOTH_BUFFER / EXTENT;
         let y = id.y as f64;
         if warp.crosses_latitude_join((y - pad) / ntiles, (y + 1.0 + pad) / ntiles) {
-            return (TileSmooth::Rough, None);
+            return rough;
         }
         let n = SMOOTH_GRID;
         let step = (EXTENT + 2.0 * SMOOTH_BUFFER) / n as f64;
@@ -1431,7 +1497,7 @@ impl<'a> Ctx<'a> {
         let grid: Vec<[f64; 2]> =
             (0..=n).flat_map(|j| (0..=n).map(move |i| (i, j))).map(|(i, j)| project(at(i, j))).collect();
         if grid.iter().any(|p| !(p[0].is_finite() && p[1].is_finite())) {
-            return (TileSmooth::Rough, None);
+            return rough;
         }
         let straight = |(i0, j0): (usize, usize), (i1, j1): (usize, usize)| {
             let (a, b) = (grid[j0 * (n + 1) + i0], grid[j1 * (n + 1) + i1]);
@@ -1445,10 +1511,10 @@ impl<'a> Ctx<'a> {
         let is_smooth = (0..=n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j)) && straight((j, i), (j, i + 1))))
             && (0..n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j + 1))));
         if !is_smooth {
-            return (TileSmooth::Rough, None);
+            return rough;
         }
         if warp.is_globe() || id.z == 0 {
-            return (TileSmooth::Smooth, None);
+            return SmoothGrid { smooth: TileSmooth::Smooth, grid: None };
         }
         let tol = warp.css_pixel(tile.overscaled_z as f64) * BEND_PX;
         let flat_lim2 = (tol * 0.125).powi(2);
@@ -1483,8 +1549,16 @@ impl<'a> Ctx<'a> {
                 j += span;
             }
         }
+        SmoothGrid { smooth: if is_flat { TileSmooth::Flat } else { TileSmooth::Smooth }, grid: Some(grid.into()) }
+    }
+
+    /// The screen quadratic of `grid_smoothness` for this view, from the tile's `SmoothGrid` grid.
+    fn screen_quad(warp: &'a crate::reproject::Warp, tile: &RenderTile, grid: &[[f64; 2]]) -> Option<TileScreenQuad> {
+        let n = SMOOTH_GRID;
+        let id = tile.canonical;
+        let ntiles = (1u64 << id.z) as f64;
         let shift = warp.central_x().map_or(0.0, |c| (c - (id.x as f64 + 0.5) / ntiles).round());
-        let quad = if tile.wrap as f64 == shift {
+        if tile.wrap as f64 == shift {
             let half = n / 2;
             let s = |i: usize, j: usize| warp.crs_to_screen(grid[j * (n + 1) + i]);
             let (smm, s0m, spm) = (s(0, 0), s(half, 0), s(n, 0));
@@ -1516,8 +1590,7 @@ impl<'a> Ctx<'a> {
             ok.then_some(q)
         } else {
             None
-        };
-        (if is_flat { TileSmooth::Flat } else { TileSmooth::Smooth }, quad)
+        }
     }
 
     /// `Transform::local_frame`'s rotations over a tile (see `RotationGrid`), built once per render.

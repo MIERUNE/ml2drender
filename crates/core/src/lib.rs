@@ -302,6 +302,8 @@ pub struct Renderer {
     glyph_urls: std::cell::RefCell<HashMap<String, symbol::glyphs::RangeNeed>>,
     /// `render::feature_dependent_groups` of the style.
     feature_dependent: Vec<bool>,
+    /// Tile smoothness grids of the projected CRS, kept across renders (see `render::SmoothGrids`).
+    smooth_grids: std::cell::RefCell<render::SmoothGrids>,
     /// Prepared labels and code points by font stack. They depend on source data and camera, not
     /// on downloaded glyphs.
     glyph_plan: std::cell::RefCell<Option<symbol::layout::GlyphPlan>>,
@@ -726,6 +728,7 @@ impl Renderer {
             glyphs,
             glyph_urls: Default::default(),
             feature_dependent,
+            smooth_grids: Default::default(),
             fades: None,
             preview: false,
             glyph_preview: false,
@@ -1615,9 +1618,13 @@ impl Renderer {
     }
 
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
-        render::Ctx::new(transform, &self.sprites.images)
+        let ctx = render::Ctx::new(transform, &self.sprites.images)
             .with_state(self.global_state.as_ref(), Some(&self.feature_states))
-            .with_feature_dependent_groups(&self.feature_dependent)
+            .with_feature_dependent_groups(&self.feature_dependent);
+        match &self.projected {
+            Some(ActiveProjection::Projected(..)) => ctx.with_smooth_grids(&self.smooth_grids),
+            _ => ctx,
+        }
     }
 
     fn symbol_key(&self, layer: &style::Layer, tile: RenderTile) -> render::BucketKey {
@@ -1955,6 +1962,10 @@ impl Renderer {
         oldest: u64,
         animation: Option<(&mut symbol::fade::Fades, f64)>,
     ) -> Result<Vec<u8>, Error> {
+        match &self.projected {
+            Some(ActiveProjection::Projected(view, _)) => self.smooth_grids.get_mut().begin_render(&view.projjson),
+            _ => *self.smooth_grids.get_mut() = Default::default(),
+        }
         if let Some(w) = self.active_warp().filter(|w| w.is_empty()) {
             if let Some((fades, _)) = animation {
                 *fades = Default::default();
@@ -3806,6 +3817,82 @@ mod tests {
         let padded = render(13);
         assert!(zero.iter().any(|&b| b != 0));
         assert!(zero == padded);
+    }
+
+    #[test]
+    fn projected_smoothness_grids_kept_across_views_match_fresh_renders() {
+        // Fills and lines over central Europe, drawn through tile quadratics where certified.
+        let features: Vec<serde_json::Value> = (0..12)
+            .flat_map(|i| (0..8).map(move |j| (i, j)))
+            .map(|(i, j)| {
+                let (x, y) = (4.0 + i as f64 * 1.1, 47.0 + j as f64 * 0.7);
+                serde_json::json!({"type": "Feature", "properties": {"k": (i + j) % 3}, "geometry": {"type": "Polygon",
+                    "coordinates": [[[x, y], [x + 0.8, y + 0.1], [x + 0.6, y + 0.55], [x, y]]]}})
+            })
+            .chain((0..6).map(|i| {
+                let y = 47.3 + i as f64;
+                serde_json::json!({"type": "Feature", "properties": {}, "geometry": {"type": "LineString",
+                    "coordinates": [[3.0, y], [9.0, y + 0.4], [16.0, y - 0.3]]}})
+            }))
+            .collect();
+        let style = serde_json::json!({"version": 8,
+            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": features}}},
+            "layers": [
+                {"id": "f", "type": "fill", "source": "g", "filter": ["==", ["geometry-type"], "Polygon"],
+                    "paint": {"fill-color": ["match", ["get", "k"], 0, "#c33", 1, "#3a3", "#33c"], "fill-outline-color": "#000"}},
+                {"id": "l", "type": "line", "source": "g", "filter": ["==", ["geometry-type"], "LineString"],
+                    "paint": {"line-color": "#222", "line-width": 3}}
+            ]
+        })
+        .to_string();
+        let crs = test_crs::projected(
+            "Lambert Azimuthal Equal Area",
+            test_crs::GRS80,
+            &[
+                ("Latitude of natural origin", 52.0),
+                ("Longitude of natural origin", 10.0),
+                ("False easting", 4321000.0),
+                ("False northing", 3210000.0),
+            ],
+        );
+        let view = |cx: f64, cy: f64, half: f64, bearing: f64| reproject::ProjectedView {
+            projjson: crs.clone(),
+            bbox: [cx - half, cy - half, cx + half, cy + half],
+            bearing,
+            width: 256,
+            height: 256,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let fresh = |v: &reproject::ProjectedView| {
+            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
+            r.set_projected_view(v).unwrap();
+            assert!(r.needs().is_empty());
+            r.render().unwrap()
+        };
+        let mut kept = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
+        // Pan, zoom and turn: the grids of the tiles still in view are reused.
+        let views = [
+            view(4_050_000.0, 2_900_000.0, 160_000.0, 0.0),
+            view(4_090_000.0, 2_930_000.0, 160_000.0, 0.0),
+            view(4_090_000.0, 2_930_000.0, 110_000.0, 0.0),
+            view(4_070_000.0, 2_950_000.0, 110_000.0, 23.0),
+            view(4_050_000.0, 2_900_000.0, 160_000.0, 0.0),
+        ];
+        let (mut reused, mut quads) = (0, 0);
+        for v in &views {
+            kept.set_projected_view(v).unwrap();
+            assert!(kept.needs().is_empty());
+            let before = kept.smooth_grids.borrow().counts().0;
+            let rgba = kept.render().unwrap();
+            let (after, with_grid) = kept.smooth_grids.borrow().counts();
+            reused += before.min(after);
+            quads += with_grid;
+            assert!(rgba.iter().any(|&b| b != 0));
+            assert!(rgba == fresh(v));
+        }
+        assert!(reused > 0 && quads > 0, "reused {reused}, with quadratic grids {quads}");
     }
 
     #[test]
