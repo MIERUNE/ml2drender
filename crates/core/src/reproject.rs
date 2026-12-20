@@ -383,6 +383,20 @@ impl Warp {
         self.globe
     }
 
+    /// Hash of everything `project_screen` reads from this warp (projection, camera, size, margin, bearing).
+    pub(crate) fn screen_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        self.crs_key.hash(&mut h);
+        for v in self.bbox {
+            v.to_bits().hash(&mut h);
+        }
+        self.turn.map(|(s, c)| (s.to_bits(), c.to_bits())).hash(&mut h);
+        self.full_size.hash(&mut h);
+        self.offset.hash(&mut h);
+        h.finish()
+    }
+
     /// `globeness` in `(0, 1]` for a globe warp, or `0.0` for PROJJSON projected views.
     pub fn globeness(&self) -> f64 {
         self.globeness
