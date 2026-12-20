@@ -301,7 +301,7 @@ pub struct Warp {
 }
 
 /// The outline of MapLibre GL JS's tile mesh along a globe's horizon (`Projection::globe_limb_mesh`),
-/// in output device pixels.
+/// in device pixels of `full_size`, as `Warp::merc` takes them.
 #[derive(Debug)]
 struct Limb {
     center: [f64; 2],
@@ -314,15 +314,17 @@ struct Limb {
 
 impl Limb {
     fn new(warp: &Warp) -> Option<Limb> {
-        let center = warp.crs_to_screen([0.0, 0.0]);
+        let o = warp.offset as f64;
+        let to_pixel = |p: [f64; 2]| warp.crs_to_screen(p).map(|v| v + o);
+        let center = to_pixel([0.0, 0.0]);
         let radius = |r: f64| {
-            let p = warp.crs_to_screen([r, 0.0]);
+            let p = to_pixel([r, 0.0]);
             (p[0] - center[0]).hypot(p[1] - center[1])
         };
         // Nothing to cut when the mesh covers the output (and the nodes around it).
-        let far = [0.0, warp.size[0] as f64]
+        let far = [o, o + warp.size[0] as f64]
             .into_iter()
-            .flat_map(|x| [0.0, warp.size[1] as f64].map(|y| (x - center[0]).hypot(y - center[1])))
+            .flat_map(|x| [o, o + warp.size[1] as f64].map(|y| (x - center[0]).hypot(y - center[1])))
             .fold(0.0, f64::max)
             + 2.0 * GRID as f64;
         let (triangles, inner) = warp.proj.globe_limb_mesh(|inner| radius(inner) > far)?;
@@ -330,7 +332,7 @@ impl Limb {
         let mut limb =
             Limb { center, inner: radius(inner).powi(2), sectors: vec![Vec::new(); count], wide: Vec::new() };
         for t in triangles {
-            let t = t.map(|p| warp.crs_to_screen(p));
+            let t = t.map(to_pixel);
             if (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) == (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]) {
                 continue;
             }
