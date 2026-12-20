@@ -1,6 +1,6 @@
 //! Symbol layers: glyphs, shaping, layout, collision placement and drawing.
 
-mod anchors;
+pub(crate) mod anchors;
 mod arabic;
 mod bidi;
 mod crossfade;
