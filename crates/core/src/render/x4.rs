@@ -55,69 +55,119 @@ pub fn triangle<const N: usize>(
     shade: &mut impl FnMut(&[f32; N]) -> Option<Rgba>,
     shade4: &mut impl FnMut(&[v128; N], &K) -> Shaded,
 ) {
-    let w = t.w;
     let Some((setup, gx, gy)) = raster::triangle_setup(t.clip, p, v) else { return };
     let (p0x, p0y) = (p[0][0], p[0][1]);
     let k = K::new();
-    let p0x64 = f64x2_splat(p0x);
     setup.runs(|y, x0, x1| {
-        // Clip a contiguous mask once per scanline. Only masks with holes need per-lane checks.
-        let (x0, x1, mask) = match mask.and_then(|m| m.clip_run(y, x0, x1)) {
-            Some(r) if r.is_empty() => return,
-            Some(r) => (r.start, r.end, None),
-            None => (x0, x1, mask),
-        };
         let dy = y as f64 + 0.5 - p0y;
-        let row: [f64; N] = std::array::from_fn(|k| v[0][k] as f64 + gy[k] * dy);
-        let mut x = x0;
-        // Groups of four from x0; the last one's lanes past x1 are masked (but read and written
-        // back as they were), unless they would run past the image.
-        while x < x1 && y * w + x + 4 <= t.px.len() {
-            let i = y * w + x;
-            let n = (x1 - x).min(4) as u32;
-            let mut keep = u32x4_lt(k.lanes, u32x4_splat(n));
-            if t.cull {
-                let occ = &t.occ[i..i + 4];
-                // SAFETY: four u16 are 8 bytes; WASM loads need no alignment.
-                let occ = u32x4_extend_low_u16x8(unsafe { v128_load64_zero(occ.as_ptr() as *const u64) });
-                keep = v128_and(keep, u32x4_le(occ, u32x4_splat(t.layer as u32)));
-            }
-            if let Some(m) = mask {
-                let lane = |j: usize| if j < n as usize && m.get(x + j, y) { u32::MAX } else { 0 };
-                keep = v128_and(keep, u32x4(lane(0), lane(1), lane(2), lane(3)));
-            }
-            if v128_any_true(keep) {
-                // dx = x + 0.5 - p0x for each pixel, then v = (row + gx dx) as f32.
-                let left = f64x2_splat(x as f64);
-                let dx_lo = f64x2_sub(f64x2_add(left, f64x2(0.5, 1.5)), p0x64);
-                let dx_hi = f64x2_sub(f64x2_add(left, f64x2(2.5, 3.5)), p0x64);
-                let vary: [v128; N] = std::array::from_fn(|k| {
-                    let (r, g) = (f64x2_splat(row[k]), f64x2_splat(gx[k]));
-                    let lo = f32x4_demote_f64x2_zero(f64x2_add(r, f64x2_mul(g, dx_lo)));
-                    let hi = f32x4_demote_f64x2_zero(f64x2_add(r, f64x2_mul(g, dx_hi)));
-                    u32x4_shuffle::<0, 1, 4, 5>(lo, hi)
-                });
-                let s = shade4(&vary, &k);
-                let draw = v128_and(s.draw, keep);
-                match s.uniform {
-                    Some(px) if u32x4_all_true(draw) => t.px[i..i + 4].fill(px),
-                    _ if v128_any_true(draw) => blend(t, i, s.c, draw),
-                    _ => {}
-                }
-            }
-            x += 4;
-        }
-        for x in x..x1 {
-            if mask.is_some_and(|m| !m.get(x, y)) || !t.visible(y * w + x) {
-                continue;
-            }
-            let dx = x as f64 + 0.5 - p0x;
-            let vary: [f32; N] = std::array::from_fn(|k| (row[k] + gx[k] * dx) as f32);
-            if let Some(c) = shade(&vary) {
-                t.blend(y * w + x, c);
-            }
-        }
+        let plane = raster::RowPlane { row: std::array::from_fn(|k| v[0][k] as f64 + gy[k] * dy), gx, p0x };
+        row(t, mask, &k, y, x0, x1, x0, plane, plane, shade, shade4);
     });
+}
+
+/// `triangle` for two triangles `a` (with corner `q[0]`) and `b` (with `q[2]`) that share their
+/// edge `q[1]`–`q[3]` and make up the strictly convex quad `q` (`raster::QuadSetup`).
+pub fn quad<const N: usize>(
+    t: &mut Target,
+    mask: Option<&Mask>,
+    q: [[f64; 2]; 4],
+    a: ([[f64; 2]; 3], [[f32; N]; 3]),
+    b: ([[f64; 2]; 3], [[f32; N]; 3]),
+    shade: &mut impl FnMut(&[f32; N]) -> Option<Rgba>,
+    shade4: &mut impl FnMut(&[v128; N], &K) -> Shaded,
+) {
+    let Some(quad) = raster::QuadSetup::new(t.clip, q, a, b) else { return };
+    let k = K::new();
+    quad.setup.runs(|y, x0, x1| {
+        let (cut, l, r) = quad.row(y, x0, x1);
+        row(t, mask, &k, y, x0, x1, cut, l, r, shade, shade4);
+    });
+}
+
+/// Pixels `x0..x1` of row `y`, with the varyings of `l` before `cut` and of `r` from it on.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn row<const N: usize>(
+    t: &mut Target,
+    mask: Option<&Mask>,
+    k: &K,
+    y: usize,
+    x0: usize,
+    x1: usize,
+    cut: usize,
+    l: raster::RowPlane<N>,
+    r: raster::RowPlane<N>,
+    shade: &mut impl FnMut(&[f32; N]) -> Option<Rgba>,
+    shade4: &mut impl FnMut(&[v128; N], &K) -> Shaded,
+) {
+    let w = t.w;
+    // Clip a contiguous mask once per scanline. Only masks with holes need per-lane checks.
+    let (x0, x1, mask) = match mask.and_then(|m| m.clip_run(y, x0, x1)) {
+        Some(r) if r.is_empty() => return,
+        Some(r) => (r.start, r.end, None),
+        None => (x0, x1, mask),
+    };
+    let vary4 = |p: &raster::RowPlane<N>, x: usize| -> [v128; N] {
+        // dx = x + 0.5 - p0x for each pixel, then v = (row + gx dx) as f32.
+        let left = f64x2_splat(x as f64);
+        let p0x64 = f64x2_splat(p.p0x);
+        let dx_lo = f64x2_sub(f64x2_add(left, f64x2(0.5, 1.5)), p0x64);
+        let dx_hi = f64x2_sub(f64x2_add(left, f64x2(2.5, 3.5)), p0x64);
+        std::array::from_fn(|k| {
+            let (r, g) = (f64x2_splat(p.row[k]), f64x2_splat(p.gx[k]));
+            let lo = f32x4_demote_f64x2_zero(f64x2_add(r, f64x2_mul(g, dx_lo)));
+            let hi = f32x4_demote_f64x2_zero(f64x2_add(r, f64x2_mul(g, dx_hi)));
+            u32x4_shuffle::<0, 1, 4, 5>(lo, hi)
+        })
+    };
+    let mut x = x0;
+    // Groups of four from x0; the last one's lanes past x1 are masked (but read and written
+    // back as they were), unless they would run past the image.
+    while x < x1 && y * w + x + 4 <= t.px.len() {
+        let i = y * w + x;
+        let n = (x1 - x).min(4) as u32;
+        let mut keep = u32x4_lt(k.lanes, u32x4_splat(n));
+        if t.cull {
+            let occ = &t.occ[i..i + 4];
+            // SAFETY: four u16 are 8 bytes; WASM loads need no alignment.
+            let occ = u32x4_extend_low_u16x8(unsafe { v128_load64_zero(occ.as_ptr() as *const u64) });
+            keep = v128_and(keep, u32x4_le(occ, u32x4_splat(t.layer as u32)));
+        }
+        if let Some(m) = mask {
+            let lane = |j: usize| if j < n as usize && m.get(x + j, y) { u32::MAX } else { 0 };
+            keep = v128_and(keep, u32x4(lane(0), lane(1), lane(2), lane(3)));
+        }
+        if v128_any_true(keep) {
+            let vary = if x >= cut {
+                vary4(&r, x)
+            } else if x + 4 <= cut {
+                vary4(&l, x)
+            } else {
+                let left = u32x4_lt(k.lanes, u32x4_splat((cut - x) as u32));
+                let (a, b) = (vary4(&l, x), vary4(&r, x));
+                std::array::from_fn(|k| v128_bitselect(a[k], b[k], left))
+            };
+            let s = shade4(&vary, k);
+            let draw = v128_and(s.draw, keep);
+            match s.uniform {
+                Some(px) if u32x4_all_true(draw) => t.px[i..i + 4].fill(px),
+                _ if v128_any_true(draw) => blend(t, i, s.c, draw),
+                _ => {}
+            }
+        }
+        x += 4;
+    }
+    for x in x..x1 {
+        if mask.is_some_and(|m| !m.get(x, y)) || !t.visible(y * w + x) {
+            continue;
+        }
+        let p = if x < cut { &l } else { &r };
+        let dx = x as f64 + 0.5 - p.p0x;
+        let vary: [f32; N] = std::array::from_fn(|k| (p.row[k] + p.gx[k] * dx) as f32);
+        if let Some(c) = shade(&vary) {
+            t.blend(y * w + x, c);
+        }
+    }
 }
 
 /// `Target::blend` of the four pixels from `i` where `draw` is set (`raster::blend_pixel`'s

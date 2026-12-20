@@ -745,9 +745,9 @@ pub fn for_each_run(w: usize, h: usize, p: [[f64; 2]; 3], f: impl FnMut(usize, u
 /// An edge from its lexicographically smaller endpoint: (base, dx, dy, sign, include).
 type Edge = ([f64; 2], f64, f64, f64, bool);
 
-/// A positively oriented triangle's edge functions and pixel bounds.
-pub(super) struct Setup {
-    edges: [Edge; 3],
+/// A positively oriented triangle's (or, with `E = 4`, convex quad's) edge functions and pixel bounds.
+pub(super) struct Setup<const E: usize = 3> {
+    edges: [Edge; E],
     area: f64,
     flip: bool,
     x0: i64,
@@ -812,20 +812,62 @@ impl Setup {
         // Edge i is opposite vertex i: from p[(i+1)%3] to p[(i+2)%3]. Each edge is evaluated from
         // its lexicographically smaller endpoint so that a shared edge yields exactly negated
         // values in both triangles (no gaps or double hits from rounding).
-        let edge = |i: usize| {
-            let a = p[(i + 1) % 3];
-            let b = p[(i + 2) % 3];
-            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-            // GL's top-left rule applies in y-up window space; in our y-down buffer that
-            // includes left edges and *bottom* horizontal edges.
-            let include = dy < 0.0 || (dy == 0.0 && dx < 0.0);
-            let flip = (b[0], b[1]) < (a[0], a[1]);
-            let (base, ddx, ddy) = if flip { (b, -dx, -dy) } else { (a, dx, dy) };
-            (base, ddx, ddy, if flip { -1.0 } else { 1.0 }, include)
-        };
+        let edge = |i: usize| edge_of(p[(i + 1) % 3], p[(i + 2) % 3]);
         Some(Setup { edges: [edge(0), edge(1), edge(2)], area, flip, x0, x1, y0, y1 })
     }
+}
 
+/// The edge from `a` to `b` of a positively oriented polygon, as `Setup` tests it.
+#[inline(always)]
+pub(super) fn edge_of(a: [f64; 2], b: [f64; 2]) -> Edge {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    // GL's top-left rule applies in y-up window space; in our y-down buffer that
+    // includes left edges and *bottom* horizontal edges.
+    let include = dy < 0.0 || (dy == 0.0 && dx < 0.0);
+    let flip = (b[0], b[1]) < (a[0], a[1]);
+    let (base, ddx, ddy) = if flip { (b, -dx, -dy) } else { (a, dx, dy) };
+    (base, ddx, ddy, if flip { -1.0 } else { 1.0 }, include)
+}
+
+/// Where edge `e` (of a positively oriented triangle) splits row `y`'s pixels `lo..hi`: returns
+/// `(cut, inside_right)`, with the triangle's pixels at `cut..hi` if `inside_right`, else at
+/// `lo..cut`. The same test as `Setup::runs`, for finite coordinates.
+#[inline(always)]
+pub(super) fn edge_split(e: &Edge, y: usize, lo: usize, hi: usize) -> (usize, bool) {
+    let &(a, dx, dy, sign, include) = e;
+    let y_term = dx * (y as f64 + 0.5 - a[1]);
+    if dy == 0.0 {
+        let v = sign * y_term;
+        return (lo, !(v < 0.0 || (v == 0.0 && !include)));
+    }
+    (edge_cut(lo as i64, hi as i64, a[0], dy, y_term) as usize, include)
+}
+
+impl Setup<4> {
+    /// A strictly convex quad with corners `q` in order around it (either way).
+    pub(super) fn quad(clip: [usize; 4], q: [[f64; 2]; 4]) -> Option<Setup<4>> {
+        let twice = (0..4).map(|i| q[i][0] * q[(i + 1) % 4][1] - q[(i + 1) % 4][0] * q[i][1]).sum::<f64>();
+        if twice == 0.0 || !twice.is_finite() {
+            return None;
+        }
+        let q = if twice < 0.0 { [q[0], q[3], q[2], q[1]] } else { q };
+        let lo = |a: f64, b: f64| if b < a { b } else { a };
+        let hi = |a: f64, b: f64| if b > a { b } else { a };
+        let (min_x, max_x) = (q.iter().fold(q[0][0], |m, p| lo(m, p[0])), q.iter().fold(q[0][0], |m, p| hi(m, p[0])));
+        let (min_y, max_y) = (q.iter().fold(q[0][1], |m, p| lo(m, p[1])), q.iter().fold(q[0][1], |m, p| hi(m, p[1])));
+        let x0 = hi((min_x - 0.5).ceil(), clip[0] as f64) as i64;
+        let x1 = ((max_x - 0.5).floor() as i64).min(clip[2] as i64 - 1);
+        let y0 = hi((min_y - 0.5).ceil(), clip[1] as f64) as i64;
+        let y1 = ((max_y - 0.5).floor() as i64).min(clip[3] as i64 - 1);
+        if x0 > x1 || y0 > y1 {
+            return None;
+        }
+        let edge = |i: usize| edge_of(q[i], q[(i + 1) % 4]);
+        Some(Setup { edges: [edge(0), edge(1), edge(2), edge(3)], area: 0.0, flip: false, x0, x1, y0, y1 })
+    }
+}
+
+impl<const E: usize> Setup<E> {
     /// Calls `f(y, x0, x1)` for each run `x0..x1` of covered pixels in row `y`.
     pub(super) fn runs(&self, mut f: impl FnMut(usize, usize, usize)) {
         #[cfg(any(
@@ -1055,7 +1097,7 @@ mod narrow {
     /// Rows per `Setup::narrow_masks` call.
     pub(super) const ROWS: usize = 32;
 
-    impl Setup {
+    impl<const E: usize> Setup<E> {
         /// For a triangle up to 8 pixels wide (most line segments and many fill triangles), the
         /// pixels of rows `y..` inside all three edges: bit `k` of `masks[i]` for pixel `x0 + k` of row
         /// `y + i`. Returns the number of rows written (up to `ROWS`). Outside the closure of
@@ -1094,7 +1136,7 @@ mod narrow {
             });
             // `sign (row - term)` as `sign row - sign term`: negating is exact, so the edge values
             // are the same (up to the sign of a zero, which the tests below ignore).
-            let terms: [[f64x2<S>; P]; 3] = self.edges.map(|(a, _, dy, sign, _)| {
+            let terms: [[f64x2<S>; P]; E] = self.edges.map(|(a, _, dy, sign, _)| {
                 let (ax, dy, sign) = (f64x2::splat(simd, a[0]), f64x2::splat(simd, dy), f64x2::splat(simd, sign));
                 centers.map(|cx| sign * (dy * (cx - ax)))
             });
@@ -1166,6 +1208,12 @@ pub(super) fn triangle_setup<const N: usize>(
     v: [[f32; N]; 3],
 ) -> Option<(Setup, [f64; N], [f64; N])> {
     let setup = Setup::new(clip, p)?;
+    let (gx, gy) = gradients(p, v);
+    Some((setup, gx, gy))
+}
+
+#[inline(always)]
+fn gradients<const N: usize>(p: [[f64; 2]; 3], v: [[f32; N]; 3]) -> ([f64; N], [f64; N]) {
     let (e1, e2) = ([p[1][0] - p[0][0], p[1][1] - p[0][1]], [p[2][0] - p[0][0], p[2][1] - p[0][1]]);
     let det = e1[0] * e2[1] - e1[1] * e2[0];
     let mut gx = [0f64; N];
@@ -1175,7 +1223,74 @@ pub(super) fn triangle_setup<const N: usize>(
         gx[k] = (d1 * e2[1] - d2 * e1[1]) / det;
         gy[k] = (d2 * e1[0] - d1 * e2[0]) / det;
     }
-    Some((setup, gx, gy))
+    (gx, gy)
+}
+
+/// One triangle's varyings along a row: `row + gx (x + 0.5 - p0x)`, as in `triangle`.
+#[derive(Clone, Copy)]
+pub(super) struct RowPlane<const N: usize> {
+    pub row: [f64; N],
+    pub gx: [f64; N],
+    pub p0x: f64,
+}
+
+/// Two triangles that share an edge and make up a strictly convex quad, walked as one: each
+/// pixel is covered once, and takes the varyings of the triangle that would have drawn it.
+pub(super) struct QuadSetup<const N: usize> {
+    pub setup: Setup<4>,
+    /// Per triangle: first corner, its varyings, and the varyings' gradients.
+    planes: [([f64; 2], [f32; N], [f64; N], [f64; N]); 2],
+    /// The shared edge as the first triangle tests it.
+    diag: Edge,
+    /// The triangles' planes agree (a parallelogram, as most straight line segments are): the
+    /// first one's is used throughout.
+    one_plane: bool,
+}
+
+impl<const N: usize> QuadSetup<N> {
+    /// Triangles `a` (with corner `q[0]`) and `b` (with `q[2]`) sharing edge `q[1]`–`q[3]`.
+    #[inline]
+    pub(super) fn new(
+        clip: [usize; 4],
+        q: [[f64; 2]; 4],
+        a: ([[f64; 2]; 3], [[f32; N]; 3]),
+        b: ([[f64; 2]; 3], [[f32; N]; 3]),
+    ) -> Option<Self> {
+        let setup = Setup::quad(clip, q)?;
+        let plane = |(p, v): ([[f64; 2]; 3], [[f32; N]; 3])| {
+            let (gx, gy) = gradients(p, v);
+            (p[0], v[0], gx, gy)
+        };
+        let planes = [plane(a), plane(b)];
+        let at = |g: &([f64; 2], [f32; N], [f64; N], [f64; N]), k: usize| {
+            g.1[k] as f64 + g.2[k] * (q[1][0] - g.0[0]) + g.3[k] * (q[1][1] - g.0[1])
+        };
+        let [ga, gb] = &planes;
+        let one_plane = (0..N).all(|k| {
+            (ga.2[k] - gb.2[k]).abs() < 1e-9 && (ga.3[k] - gb.3[k]).abs() < 1e-9 && (at(ga, k) - at(gb, k)).abs() < 1e-7
+        });
+        // `a` is positively oriented with its shared edge from q[1] to q[3] if q[0] is to the left of it.
+        let cross = (q[3][0] - q[1][0]) * (q[0][1] - q[1][1]) - (q[3][1] - q[1][1]) * (q[0][0] - q[1][0]);
+        let diag = if cross > 0.0 { edge_of(q[1], q[3]) } else { edge_of(q[3], q[1]) };
+        Some(QuadSetup { setup, planes, diag, one_plane })
+    }
+
+    /// Row `y`'s covered pixels `x0..x1`: those before the returned cut take the first plane,
+    /// the rest the second.
+    #[inline(always)]
+    pub(super) fn row(&self, y: usize, x0: usize, x1: usize) -> (usize, RowPlane<N>, RowPlane<N>) {
+        let row = |i: usize| {
+            let (p0, v0, gx, gy) = &self.planes[i];
+            let dy = y as f64 + 0.5 - p0[1];
+            RowPlane { row: std::array::from_fn(|k| v0[k] as f64 + gy[k] * dy), gx: *gx, p0x: p0[0] }
+        };
+        if self.one_plane {
+            let a = row(0);
+            return (x0, a, a);
+        }
+        let (cut, a_right) = edge_split(&self.diag, y, x0, x1);
+        if a_right { (cut, row(1), row(0)) } else { (cut, row(0), row(1)) }
+    }
 }
 
 /// Aliased 1px GL line (`gl.LINES`); `shade` gets the distance of the fragment center from
