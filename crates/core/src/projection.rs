@@ -506,6 +506,27 @@ impl Projection {
         }
     }
 
+    /// Camera and world-grid subdivision parameters for pure-globe direct raster mesh sampling (`z < 3`).
+    pub(crate) fn globe_mesh_params(&self) -> Option<GlobeMeshParams> {
+        let Method::Globe(g) = &self.method else { return None };
+        if g.globeness < 0.9999 {
+            return None;
+        }
+        const Z3: f64 = 512.0 * 8.0 * (1.0 - 1e-9);
+        if g.world_size >= Z3 {
+            return None;
+        }
+        Some(GlobeMeshParams {
+            lon_0_rad: self.p.lon_0.to_radians(),
+            sinph0: g.sinph0,
+            cosph0: g.cosph0,
+            radius: g.radius,
+            dist: g.dist,
+            horizon_z: g.horizon_z,
+            grid_n: 128,
+        })
+    }
+
     /// For a `Globe` projection: rotate the surface unit vector at `(lng, lat)` along its local
     /// east/south tangent frame by angles `(ax, ay)` (radians, matching GL JS `globeRotateVector`)
     /// and return `([x_clip, y_clip, w_clip], clip_dist)` where `[x_clip / w_clip, y_clip / w_clip]`
@@ -1627,6 +1648,18 @@ impl Aeqd {
 /// MapLibre GL JS's vertical-perspective globe (`pitch = 0`) and its linear clip-space transition
 /// to Web Mercator (`globeness` in `(0, 1]`). Coordinates are CSS pixels centered on the camera's
 /// center (+x east, +y north).
+/// Camera and subdivision parameters for projecting a pure-globe tile mesh.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GlobeMeshParams {
+    pub(crate) lon_0_rad: f64,
+    pub(crate) sinph0: f64,
+    pub(crate) cosph0: f64,
+    pub(crate) radius: f64,
+    pub(crate) dist: f64,
+    pub(crate) horizon_z: f64,
+    pub(crate) grid_n: usize,
+}
+
 #[derive(Debug)]
 pub struct Globe {
     lat_0: f64,

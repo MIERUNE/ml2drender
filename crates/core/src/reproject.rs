@@ -233,6 +233,15 @@ impl ProjectedView {
     }
 }
 
+/// Pure-globe parameters plus the affine map from CRS CSS pixels to inner output device pixels.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GlobeScreenMesh {
+    pub(crate) globe: crate::projection::GlobeMeshParams,
+    pub(crate) origin: [f64; 2],
+    pub(crate) axis_x: [f64; 2],
+    pub(crate) axis_y: [f64; 2],
+}
+
 /// See [`Warp::pixel_grid`]: the grid position of output pixel (0, 0), and the (sin, cos) of a bearing.
 pub type PixelGrid = ([f64; 2], Option<(f64, f64)>);
 
@@ -501,6 +510,21 @@ impl Warp {
     /// Globe radius in CSS pixels (`0.0` for non-globe warps).
     pub fn globe_radius_px(&self) -> f64 {
         self.proj.globe_radius_px()
+    }
+
+    /// Pure-globe camera parameters and exact CRS-to-inner-pixel affine transform (`z < 3`).
+    pub(crate) fn globe_screen_mesh(&self) -> Option<GlobeScreenMesh> {
+        let globe = self.proj.globe_mesh_params()?;
+        let m = self.margin as f64;
+        let o = self.crs_to_screen([0.0, 0.0]);
+        let px = self.crs_to_screen([1.0, 0.0]);
+        let py = self.crs_to_screen([0.0, 1.0]);
+        Some(GlobeScreenMesh {
+            globe,
+            origin: [o[0] - m, o[1] - m],
+            axis_x: [px[0] - o[0], px[1] - o[1]],
+            axis_y: [py[0] - o[0], py[1] - o[1]],
+        })
     }
 
     /// Project a point rotated on the globe's surface tangent plane from Mercator `p` (world = 1)

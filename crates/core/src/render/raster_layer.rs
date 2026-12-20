@@ -274,6 +274,11 @@ pub fn draw_direct_tiled<'a>(
     }
     let globe = warp.is_globe();
     let neutral = params.neutral_color();
+    let single_zoom = (zooms.len() == 1).then_some(zooms[0]);
+    if let Some(mesh) = warp.globe_screen_mesh() {
+        draw_globe_mesh_tiled(dst, mesh, m, inner_w, inner_h, &zooms, single_zoom, &by_id, params, neutral);
+        return true;
+    }
     let mut prev: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut curr: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut next: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
@@ -290,7 +295,6 @@ pub fn draw_direct_tiled<'a>(
     let smaller = |a: [f64; 2], b: [f64; 2]| {
         if a[0] * a[0] + a[1] * a[1] <= b[0] * b[0] + b[1] * b[1] { a } else { b }
     };
-    let single_zoom = (zooms.len() == 1).then_some(zooms[0]);
     let mut last_tile: Option<(u8, u32, u32, &'a Texture)> = None;
     let resolve = |z: u8,
                    mx: f64,
@@ -851,6 +855,428 @@ pub fn draw_direct_image(
     drawn
 }
 
+/// Sample tiled raster textures on a pure-globe view (`z < 3`) by projecting GL JS's 128-cell
+/// world mesh, rasterizing in 32-row horizontal bands with exact linear span clipping, and
+/// streaming directly to the mipmap sampler without allocating a full-screen coordinate table.
+#[allow(clippy::too_many_arguments)]
+fn draw_globe_mesh_tiled<'a>(
+    dst: &mut Target,
+    mesh: crate::reproject::GlobeScreenMesh,
+    margin: usize,
+    inner_w: usize,
+    inner_h: usize,
+    zooms: &[u8],
+    single_zoom: Option<u8>,
+    by_id: &crate::hash::HashMap<(u8, u32, u32), &'a Texture>,
+    params: &RasterParams,
+    neutral: bool,
+) {
+    const BAND: usize = 32;
+    let grid_n = mesh.globe.grid_n;
+    let verts = project_globe_mesh_vertices(mesh);
+    let num_bands = inner_h.div_ceil(BAND);
+    let mut band_bins: Vec<Vec<u32>> = (0..num_bands).map(|_| Vec::with_capacity(1024)).collect();
+    bin_globe_triangles(&verts, grid_n, inner_w, inner_h, BAND, &mut band_bins);
+
+    let band_rows = (BAND + 2).min(inner_h);
+    let mut band = vec![[f64::NAN; 2]; band_rows * inner_w];
+    let mut last_tile: Option<(u8, u32, u32, &'a Texture)> = None;
+    let resolve = |z: u8,
+                   mx: f64,
+                   my: f64,
+                   last_tile: &mut Option<(u8, u32, u32, &'a Texture)>|
+     -> Option<(f64, f64, f64, u32, u32, &'a Texture)> {
+        let n = 1u32 << z;
+        let mask = n - 1;
+        let scale = n as f64;
+        let fx = mx * scale;
+        let fy = my * scale;
+        let tx = (fx as u32) & mask;
+        let ty = (fy as u32).min(mask);
+        let tex = match *last_tile {
+            Some((lz, lx, ly, t)) if lz == z && lx == tx && ly == ty => Some(t),
+            _ => by_id.get(&(z, tx, ty)).copied().inspect(|&t| *last_tile = Some((z, tx, ty, t))),
+        }?;
+        Some((scale, fx, fy, tx, ty, tex))
+    };
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let (s4, k_simd) = (simd::Shade::new(params, neutral), super::x4::K::new());
+
+    for (b_idx, bin) in band_bins.iter().enumerate() {
+        let band_y0 = b_idx * BAND;
+        let band_y1 = (band_y0 + BAND).min(inner_h);
+        let buf_y0 = band_y0.saturating_sub(1);
+        let buf_y1 = (band_y1 + 1).min(inner_h);
+        let active_len = (buf_y1 - buf_y0) * inner_w;
+        band[..active_len].fill([f64::NAN; 2]);
+        rasterize_globe_band(&verts, grid_n, bin, inner_w, buf_y0, buf_y1, &mut band[..active_len]);
+
+        for row in band_y0..band_y1 {
+            let local = row - buf_y0;
+            let curr_row = &band[local * inner_w..(local + 1) * inner_w];
+            let prev_row = if row > 0 { &band[(local - 1) * inner_w..local * inner_w] } else { &[] };
+            let next_row = if row + 1 < inner_h { &band[(local + 1) * inner_w..(local + 2) * inner_w] } else { &[] };
+            let has_next = row + 1 < inner_h;
+            let row_base = (margin + row) * dst.w + margin;
+
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                use core::arch::wasm32::*;
+                let mut run_start = 0usize;
+                let mut run_len = 0usize;
+                let mut run_lvl: Option<(&crate::image::Level, Filter)> = None;
+                let mut us = [0.0f32; 4];
+                let mut vs = [0.0f32; 4];
+                let flush = |dst: &mut Target,
+                             start: usize,
+                             len: usize,
+                             lvl: (&crate::image::Level, Filter),
+                             us: [f32; 4],
+                             vs: [f32; 4]| {
+                    if len == 4 {
+                        let c = s4.shade_uv(
+                            lvl,
+                            f32x4(us[0], us[1], us[2], us[3]),
+                            f32x4(vs[0], vs[1], vs[2], vs[3]),
+                            &k_simd,
+                        );
+                        super::x4::blend_row4(dst, row_base + start, c);
+                    } else {
+                        for j in 0..len {
+                            let texel = Texture::sample_level(lvl.0, lvl.1, us[j], vs[j]);
+                            dst.blend(row_base + start + j, params.shade(texel, neutral));
+                        }
+                    }
+                };
+                for (col, &p) in curr_row.iter().enumerate() {
+                    if !p[0].is_finite() {
+                        continue;
+                    }
+                    let mx = wrap_unit(p[0]);
+                    let my = p[1].clamp(0.0, 1.0 - 1e-12);
+                    let hit = if let Some(z) = single_zoom {
+                        resolve(z, mx, my, &mut last_tile)
+                    } else {
+                        zooms.iter().find_map(|&z| resolve(z, mx, my, &mut last_tile))
+                    };
+                    let Some((scale, fx, fy, tx, ty, tex)) = hit else {
+                        continue;
+                    };
+                    let rho2 =
+                        globe_pixel_rho2(row, col, inner_w, p, prev_row, curr_row, next_row, has_next, scale, tex);
+                    let lvl = tex.level_from_rho2(params.mag, Filter::Linear, rho2);
+                    let same_lvl = run_lvl.is_some_and(|cur| std::ptr::eq(cur.0, lvl.0) && cur.1 == lvl.1);
+                    if run_len > 0 && (!same_lvl || run_start + run_len != col || run_len == 4) {
+                        flush(dst, run_start, run_len, run_lvl.unwrap(), us, vs);
+                        run_len = 0;
+                    }
+                    if run_len == 0 {
+                        run_start = col;
+                        run_lvl = Some(lvl);
+                    }
+                    us[run_len] = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                    vs[run_len] = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                    run_len += 1;
+                }
+                if run_len > 0 {
+                    flush(dst, run_start, run_len, run_lvl.unwrap(), us, vs);
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                for (col, &p) in curr_row.iter().enumerate() {
+                    if !p[0].is_finite() {
+                        continue;
+                    }
+                    let mx = wrap_unit(p[0]);
+                    let my = p[1].clamp(0.0, 1.0 - 1e-12);
+                    let hit = if let Some(z) = single_zoom {
+                        resolve(z, mx, my, &mut last_tile)
+                    } else {
+                        zooms.iter().find_map(|&z| resolve(z, mx, my, &mut last_tile))
+                    };
+                    let Some((scale, fx, fy, tx, ty, tex)) = hit else {
+                        continue;
+                    };
+                    let rho2 =
+                        globe_pixel_rho2(row, col, inner_w, p, prev_row, curr_row, next_row, has_next, scale, tex);
+                    let (lvl, filter) = tex.level_from_rho2(params.mag, Filter::Linear, rho2);
+                    let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                    let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                    let texel = Texture::sample_level(lvl, filter, u, v);
+                    dst.blend(row_base + col, params.shade(texel, neutral));
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn diff_unit(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    let mut dx = b[0] - a[0];
+    if dx > 0.5 {
+        dx -= 1.0;
+    } else if dx < -0.5 {
+        dx += 1.0;
+    }
+    [dx, b[1] - a[1]]
+}
+
+#[inline(always)]
+fn diff_norm2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let [dx, dy] = diff_unit(a, b);
+    dx * dx + dy * dy
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn globe_pixel_rho2(
+    row: usize,
+    col: usize,
+    inner_w: usize,
+    p: [f64; 2],
+    prev: &[[f64; 2]],
+    curr: &[[f64; 2]],
+    next: &[[f64; 2]],
+    has_next: bool,
+    scale: f64,
+    tex: &Texture,
+) -> f64 {
+    if p[1] <= 1e-9 || p[1] >= 1.0 - 1e-8 {
+        return 0.0;
+    }
+    let (tw, th) = tex.size();
+    let has_left = col > 0 && curr[col - 1][0].is_finite();
+    let has_right = col + 1 < inner_w && curr[col + 1][0].is_finite();
+    let has_up = row > 0 && prev[col][0].is_finite();
+    let has_down = has_next && next[col][0].is_finite();
+    if tw == th {
+        let dx2 = match (has_left, has_right) {
+            (true, true) => diff_norm2(curr[col - 1], p).min(diff_norm2(p, curr[col + 1])),
+            (false, true) => diff_norm2(p, curr[col + 1]),
+            (true, false) => diff_norm2(curr[col - 1], p),
+            (false, false) => 0.0,
+        };
+        let dy2 = match (has_up, has_down) {
+            (true, true) => diff_norm2(prev[col], p).min(diff_norm2(p, next[col])),
+            (false, true) => diff_norm2(p, next[col]),
+            (true, false) => diff_norm2(prev[col], p),
+            (false, false) => 0.0,
+        };
+        let s = scale * tw as f64;
+        dx2.max(dy2) * (s * s)
+    } else {
+        let smaller = |a: [f64; 2], b: [f64; 2]| {
+            if a[0] * a[0] + a[1] * a[1] <= b[0] * b[0] + b[1] * b[1] { a } else { b }
+        };
+        let dm_dx = match (has_left, has_right) {
+            (true, true) => smaller(diff_unit(curr[col - 1], p), diff_unit(p, curr[col + 1])),
+            (false, true) => diff_unit(p, curr[col + 1]),
+            (true, false) => diff_unit(curr[col - 1], p),
+            (false, false) => [0.0, 0.0],
+        };
+        let dm_dy = match (has_up, has_down) {
+            (true, true) => smaller(diff_unit(prev[col], p), diff_unit(p, next[col])),
+            (false, true) => diff_unit(p, next[col]),
+            (true, false) => diff_unit(prev[col], p),
+            (false, false) => [0.0, 0.0],
+        };
+        let (sx, sy) = (scale * tw as f64, scale * th as f64);
+        let (dx_x, dx_y) = (dm_dx[0] * sx, dm_dx[1] * sy);
+        let (dy_x, dy_y) = (dm_dy[0] * sx, dm_dy[1] * sy);
+        (dx_x * dx_x + dx_y * dx_y).max(dy_x * dy_x + dy_y * dy_y)
+    }
+}
+
+fn project_globe_mesh_vertices(mesh: crate::reproject::GlobeScreenMesh) -> Vec<[f64; 4]> {
+    let g = mesh.globe;
+    let n = g.grid_n;
+    let inv_n = 1.0 / n as f64;
+    let longs: Vec<(f64, f64)> =
+        (0..=n).map(|i| ((i as f64 * inv_n - 0.5) * std::f64::consts::TAU - g.lon_0_rad).sin_cos()).collect();
+    let mut verts = Vec::with_capacity((n + 3) * (n + 1));
+    let [ox, oy] = mesh.origin;
+    let [ax, ay] = mesh.axis_x;
+    let [bx, by] = mesh.axis_y;
+    for j in -1..=(n as isize + 1) {
+        let (sinphi, cosphi) = if j == -1 {
+            (1.0, 0.0)
+        } else if j == n as isize + 1 {
+            (-1.0, 0.0)
+        } else {
+            let v = j as f64 * inv_n;
+            ((1.0 - 2.0 * v) * std::f64::consts::PI).sinh().atan().sin_cos()
+        };
+        for &(sinlam, coslam) in &longs {
+            let zp = sinphi * g.sinph0 + cosphi * g.cosph0 * coslam;
+            let q = g.dist / (g.dist + g.radius * (1.0 - zp));
+            let x_crs = g.radius * cosphi * sinlam * q;
+            let y_crs = g.radius * (sinphi * g.cosph0 - cosphi * g.sinph0 * coslam) * q;
+            let sx = ox + ax * x_crs + bx * y_crs;
+            let sy = oy + ay * x_crs + by * y_crs;
+            verts.push([sx, sy, q, (zp - g.horizon_z) * q]);
+        }
+    }
+    verts
+}
+
+fn bin_globe_triangles(
+    verts: &[[f64; 4]],
+    grid_n: usize,
+    inner_w: usize,
+    inner_h: usize,
+    band_h: usize,
+    bins: &mut [Vec<u32>],
+) {
+    let cols = grid_n + 1;
+    let rows = grid_n + 2;
+    let w_hi = inner_w as f64 - 0.5;
+    let h_hi = inner_h as f64 - 0.5;
+    let max_band = bins.len() - 1;
+    for j in 0..rows {
+        let top = &verts[j * cols..(j + 1) * cols];
+        let bot = &verts[(j + 1) * cols..(j + 2) * cols];
+        for i in 0..grid_n {
+            let (va, vb, vc, ve) = (top[i], top[i + 1], bot[i], bot[i + 1]);
+            for (half, (a, b, c)) in [(0u32, (va, vb, vc)), (1u32, (ve, vc, vb))] {
+                if a[3].max(b[3]).max(c[3]) < 0.0 {
+                    continue;
+                }
+                let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                if det <= 1e-12 {
+                    continue;
+                }
+                let min_x = a[0].min(b[0]).min(c[0]);
+                let max_x = a[0].max(b[0]).max(c[0]);
+                if max_x < 0.5 || min_x > w_hi {
+                    continue;
+                }
+                let min_y = a[1].min(b[1]).min(c[1]);
+                let max_y = a[1].max(b[1]).max(c[1]);
+                if max_y < 0.5 || min_y > h_hi {
+                    continue;
+                }
+                let y0 = (min_y - 0.5 - 1e-6).ceil().max(0.0) as usize;
+                let y1 = ((max_y - 0.5 + 1e-6).floor() as isize + 1).clamp(0, inner_h as isize) as usize;
+                if y0 >= y1 {
+                    continue;
+                }
+                let b_lo = y0.saturating_sub(1) / band_h;
+                let b_hi = (y1.min(inner_h - 1) / band_h).min(max_band);
+                let code = (j as u32) | ((i as u32) << 10) | (half << 20);
+                for bin in &mut bins[b_lo..=b_hi] {
+                    bin.push(code);
+                }
+            }
+        }
+    }
+}
+
+fn rasterize_globe_band(
+    verts: &[[f64; 4]],
+    grid_n: usize,
+    bin: &[u32],
+    inner_w: usize,
+    buf_y0: usize,
+    buf_y1: usize,
+    band: &mut [[f64; 2]],
+) {
+    let cols = grid_n + 1;
+    let inv_n = 1.0 / grid_n as f64;
+    let band_min = buf_y0 as f64;
+    let band_max = buf_y1 as f64;
+    let w_hi = inner_w as f64 - 0.5;
+    for &code in bin {
+        let j = (code & 0x3ff) as usize;
+        let i = ((code >> 10) & 0x3ff) as usize;
+        let half = code >> 20;
+        let top = j * cols + i;
+        let bot = (j + 1) * cols + i;
+        let u0 = i as f64 * inv_n;
+        let u1 = (i + 1) as f64 * inv_n;
+        let v0 = ((j as isize - 1) as f64 * inv_n).clamp(0.0, 1.0);
+        let v1 = (j as f64 * inv_n).clamp(0.0, 1.0);
+        let ((a, au, av), (b, bu, bv), (c, cu, cv)) = if half == 0 {
+            ((verts[top], u0, v0), (verts[top + 1], u1, v0), (verts[bot], u0, v1))
+        } else {
+            ((verts[bot + 1], u1, v1), (verts[bot], u0, v1), (verts[top + 1], u1, v0))
+        };
+        let y0 = ((a[1].min(b[1]).min(c[1]) - 0.5 - 1e-6).ceil().max(band_min)) as usize;
+        let y1 = (((a[1].max(b[1]).max(c[1]) - 0.5 + 1e-6).floor() + 1.0).min(band_max).max(0.0)) as usize;
+        if y0 >= y1 {
+            continue;
+        }
+        let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        let inv_det = 1.0 / det;
+        let dh_dx = (c[1] - a[1]) * inv_det;
+        let dh_dy = -(c[0] - a[0]) * inv_det;
+        let h0 = -a[0] * dh_dx - a[1] * dh_dy;
+        let dk_dx = -(b[1] - a[1]) * inv_det;
+        let dk_dy = (b[0] - a[0]) * inv_det;
+        let k0 = -a[0] * dk_dx - a[1] * dk_dy;
+
+        let plane = |fa: f64, fb: f64, fc: f64| -> (f64, f64, f64) {
+            let db = fb - fa;
+            let dc = fc - fa;
+            let dx = db * dh_dx + dc * dk_dx;
+            let dy = db * dh_dy + dc * dk_dy;
+            (fa - a[0] * dx - a[1] * dy, dx, dy)
+        };
+        let (q0, q_dx, q_dy) = plane(a[2], b[2], c[2]);
+        let (uq0, uq_dx, uq_dy) = plane(au * a[2], bu * b[2], cu * c[2]);
+        let (vq0, vq_dx, vq_dy) = plane(av * a[2], bv * b[2], cv * c[2]);
+        let (zq0, zq_dx, zq_dy) = plane(a[3], b[3], c[3]);
+
+        let w0 = 1.0 - h0 - k0;
+        let dw_dx = -(dh_dx + dk_dx);
+        let dw_dy = -(dh_dy + dk_dy);
+        let inv_dh_dx = if dh_dx.abs() > 1e-15 { 1.0 / dh_dx } else { 0.0 };
+        let inv_dk_dx = if dk_dx.abs() > 1e-15 { 1.0 / dk_dx } else { 0.0 };
+        let inv_dw_dx = if dw_dx.abs() > 1e-15 { 1.0 / dw_dx } else { 0.0 };
+        let inv_dz_dx = if zq_dx.abs() > 1e-15 { 1.0 / zq_dx } else { 0.0 };
+        let edges = [(h0, dh_dy, inv_dh_dx), (k0, dk_dy, inv_dk_dx), (w0, dw_dy, inv_dw_dx), (zq0, zq_dy, inv_dz_dx)];
+
+        for y in y0..y1 {
+            let yc = y as f64 + 0.5;
+            let mut x_lo = 0.5f64;
+            let mut x_hi = w_hi;
+            let mut empty = false;
+            for &(e0, ey, inv_ex) in &edges {
+                let val = e0 + ey * yc + 1e-10;
+                if inv_ex > 0.0 {
+                    x_lo = x_lo.max(-val * inv_ex);
+                } else if inv_ex < 0.0 {
+                    x_hi = x_hi.min(-val * inv_ex);
+                } else if val < 0.0 {
+                    empty = true;
+                    break;
+                }
+            }
+            if empty || x_lo > x_hi {
+                continue;
+            }
+            let x0 = (x_lo - 0.5).ceil() as usize;
+            let x1 = ((x_hi - 0.5).floor() as usize + 1).min(inner_w);
+            if x0 >= x1 {
+                continue;
+            }
+            let xc = x0 as f64 + 0.5;
+            let mut q = q0 + q_dy * yc + q_dx * xc;
+            let mut uq = uq0 + uq_dy * yc + uq_dx * xc;
+            let mut vq = vq0 + vq_dy * yc + vq_dx * xc;
+            let row_base = (y - buf_y0) * inner_w;
+            for slot in &mut band[row_base + x0..row_base + x1] {
+                let inv_q = 1.0 / q;
+                *slot = [uq * inv_q, vq * inv_q];
+                q += q_dx;
+                uq += uq_dx;
+                vq += vq_dx;
+            }
+        }
+    }
+}
+
 /// log2 of texels per screen pixel for an (affine) triangle.
 fn mip_lambda(p: [P; 3], v: [[f32; 3]; 3], tw: f64, th: f64) -> f32 {
     let t = v.map(|v| [v[0] as f64 / v[2] as f64 * tw, v[1] as f64 / v[2] as f64 * th]);
@@ -947,6 +1373,70 @@ mod tests {
             assert_eq!(dst.px[40 * 64 + 40], [255, 255, 255, 255], "BR white (blend={blend})");
             // Corners outside the globe remain transparent.
             assert_eq!(dst.px[0], [0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn globe_mesh_vertices_match_rotate_clip_across_bearings_margins_and_dpr() {
+        for (center, zoom, bearing, width, height, pixel_ratio, margin) in [
+            ([15.0, 0.0], 1.0, 0.0, 512, 512, 1.0, 0),
+            ([15.0, 80.0], -0.5, 37.0, 400, 300, 2.0, 16),
+            ([-179.0, -60.0], 2.0, 145.0, 256, 384, 1.5, 8),
+        ] {
+            let view = crate::View { center, zoom, bearing, width, height, pixel_ratio, margin, tiled: false };
+            let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.0);
+            let mesh = warp.globe_screen_mesh().expect("z < 3 pure globe should use mesh");
+            let verts = project_globe_mesh_vertices(mesh);
+            let n = mesh.globe.grid_n;
+            let m = warp.margin as f64;
+            for j in [0usize, 1, 32, 64, 96, n + 1, n + 2] {
+                let v = if j == 0 {
+                    -8.0
+                } else if j == n + 2 {
+                    9.0
+                } else {
+                    (j - 1) as f64 / n as f64
+                };
+                for i in [0usize, 17, 64, 111, n] {
+                    let u = i as f64 / n as f64;
+                    let (clip, z) = warp.globe_rotate_clip([u, v], 0.0, 0.0).unwrap();
+                    let ref_scr = warp.globe_clip_to_screen(clip);
+                    let ref_q = mesh.globe.dist / clip[2];
+                    let got = verts[j * (n + 1) + i];
+                    assert!(
+                        (got[0] - (ref_scr[0] - m)).abs() < 1e-9
+                            && (got[1] - (ref_scr[1] - m)).abs() < 1e-9
+                            && (got[2] - ref_q).abs() < 1e-11
+                            && (got[3] - z * ref_q).abs() < 1e-11,
+                        "mismatch at ({i},{j}) for {center:?} b={bearing} dpr={pixel_ratio} m={margin}: got={got:?} ref=({:?}, {ref_q}, {})",
+                        [ref_scr[0] - m, ref_scr[1] - m],
+                        z * ref_q,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn level_from_rho2_matches_level_from_lambda() {
+        let img = crate::image::Image { w: 256, h: 256, data: vec![128; 256 * 256 * 4] };
+        let tex = Texture::new(&img, true);
+        for mag in [Filter::Nearest, Filter::Linear] {
+            for rho2 in [
+                0.0f64, 0.25, 0.999999, 1.0, 1.000001, 1.5, 2.0, 2.0001, 7.999, 8.0, 8.001, 31.99, 32.0, 32.01, 127.9,
+                128.0, 128.1, 512.0, 2048.0, 8192.0, 32768.0, 1e9,
+            ] {
+                let lambda = if rho2 <= 1.0 {
+                    0.0
+                } else if rho2 <= 2.0 {
+                    0.25
+                } else {
+                    0.5 * rho2.log2() as f32
+                };
+                let (l1, f1) = tex.level(mag, Filter::Linear, lambda);
+                let (l2, f2) = tex.level_from_rho2(mag, Filter::Linear, rho2);
+                assert!(std::ptr::eq(l1, l2) && f1 == f2, "mismatch at rho2={rho2}");
+            }
         }
     }
 }
