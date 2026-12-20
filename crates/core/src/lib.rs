@@ -3643,6 +3643,39 @@ mod tests {
     }
 
     #[test]
+    fn line_cache_matches_fresh_after_dpr_round_trip() {
+        // At DPR 2 the 5 px line needs triangles. At DPR 1 it uses the segment painter.
+        // Cover both the shared painter and per-feature paint, and both bucket creation orders.
+        for width in [serde_json::json!(5), serde_json::json!(["get", "w"])] {
+            let style = serde_json::json!({
+                "version": 8,
+                "sources": {"g": {"type": "geojson", "tolerance": 0, "data": {
+                    "type": "Feature", "properties": {"w":5},
+                    "geometry": {"type": "LineString", "coordinates": [[-53,-24],[4,32],[-31,7],[47,-28]]}
+                }}},
+                "layers": [{"id":"l","source":"g","type":"line",
+                    "layout":{"line-join":"round","line-cap":"round"}, "paint":{"line-width":width}}]
+            })
+            .to_string();
+            let thin = View::tile(0, 0, 0, 512);
+            let thick = View { pixel_ratio: 2., ..thin };
+            let fresh = Renderer::new(&style, thin).unwrap().render().unwrap();
+            assert!(fresh.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+            for first in [thin, thick] {
+                let mut renderer = Renderer::new(&style, first).unwrap();
+                renderer.render().unwrap();
+                renderer.set_view(thick);
+                renderer.render().unwrap();
+                renderer.set_view(thin);
+                let again = renderer.render().unwrap();
+                let changed =
+                    again.as_chunks::<4>().0.iter().zip(fresh.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+                assert_eq!(changed, 0, "width={width}, initial DPR={}", first.pixel_ratio);
+            }
+        }
+    }
+
+    #[test]
     fn reused_renderer_matches_fresh_renders() {
         // Polygons and round-joined lines over the whole world, so that every tile has buckets.
         let mut features = Vec::new();
