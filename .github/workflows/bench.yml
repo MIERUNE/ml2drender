@@ -68,5 +68,5 @@ jobs:
       - name: Fail on regression
         if: steps.bench.outcome == 'failure'
         run: |
-          echo "::error::A benchmark case is more than 10% slower than the base, or the benchmark failed. See the job summary."
+          echo "::error::A benchmark case is more than 10% slower, peak WASM memory grew by more than 10%, or the benchmark failed. See the job summary."
           exit 1
