@@ -225,15 +225,10 @@ fn draw_pass(
                     continue;
                 }
                 let persp = if let Some(w) = globe_warp {
-                    let t_pt = [int16(sym.anchor[0]) + translation[0], int16(sym.anchor[1]) + translation[1]];
-                    let dr = globe_dist_ratio(t_pt);
-                    if pitch_with_map {
-                        let wp = to_world(t_pt);
-                        let corr = w.globe_pitched_correction([wp[0] / t.world_size, wp[1] / t.world_size]);
-                        (0.5 + 0.5 / dr.max(1e-6)).clamp(0.0, 4.0) * corr
-                    } else {
-                        (0.5 + 0.5 * dr).clamp(0.0, 4.0)
-                    }
+                    let wp = to_world([int16(sym.anchor[0]) + translation[0], int16(sym.anchor[1]) + translation[1]]);
+                    let (dr, _, corr) = w.globe_perspective_info([wp[0] / t.world_size, wp[1] / t.world_size]);
+                    let pr = (0.5 + 0.5 * dr).clamp(0.0, 4.0);
+                    if pitch_with_map { corr / pr } else { pr }
                 } else {
                     1.0
                 };
