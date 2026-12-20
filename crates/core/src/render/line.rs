@@ -24,6 +24,8 @@ struct Vertex {
     offset: [i8; 2],
     round: bool,
     up: bool,
+    /// One vertex per original point, excluding sharp-corner inserts and join fans.
+    source_point: bool,
     linesofar: f64,
     /// Gradient texture coordinates: progress within the clip, and its row (1-based). The
     /// shader reads the progress as f32.
@@ -131,6 +133,7 @@ impl Builder {
             offset: [quantize(ox), quantize(oy)],
             round,
             up,
+            source_point: false,
             linesofar,
             uv_x,
             split,
@@ -315,6 +318,7 @@ impl Builder {
                 self.update_distance(pv, cur);
             }
             let on = Some(offset_normal);
+            let first_vertex = self.vertices.len();
             match cj {
                 "miter" => {
                     join_normal = mult(join_normal, miter_length);
@@ -375,6 +379,11 @@ impl Builder {
                     }
                 }
                 _ => {}
+            }
+            // A cached strip must yield the same solid centerline as the raw path,
+            // even after a wider stroke has forced tessellation.
+            if let Some(v) = self.vertices.get_mut(first_vertex) {
+                v.source_point = true;
             }
             if is_sharp && i < len - 1 {
                 let nv = next_vertex.unwrap();
@@ -1100,10 +1109,8 @@ pub fn draw_line(
                             let start = start as usize;
                             let end = slice.line_starts.get(k + 1).map_or(slice.vertices.len(), |&s| s as usize);
                             seg_scratch.clear_pts();
-                            let mut last_pos = [f64::NAN; 2];
                             for v in &slice.vertices[start..end] {
-                                if v.pos != last_pos {
-                                    last_pos = v.pos;
+                                if v.source_point {
                                     let sp = affine.apply(v.pos);
                                     if sp[0].is_finite() && sp[1].is_finite() {
                                         seg_scratch.push_pt(sp);
@@ -1265,6 +1272,10 @@ pub fn draw_line(
                     seg_scratch.clear_pts();
                     let mut previous = None;
                     for v in &slice.vertices[start as usize..end] {
+                        // Dashes need the strip distances, including coincident restarts.
+                        if dash.is_none() && !v.source_point {
+                            continue;
+                        }
                         let key = (v.pos, dash.map(|_| v.linesofar));
                         if previous == Some(key) {
                             continue;
