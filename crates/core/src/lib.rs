@@ -5571,6 +5571,13 @@ mod tests {
         assert!((0..512 * 512).all(|i| disk[i] == turned[(511 - i % 512) * 512 + i / 512]));
         // Away from the horizon nothing changes.
         assert!(covered(View { zoom: 6.0, ..view }).iter().all(|&v| v));
+        // A margin is drawn and cropped away: the outline stays where it is.
+        for zoom in [1.0, 2.0, 2.9] {
+            let plain = covered(View { zoom, ..view });
+            let padded = covered(View { zoom, margin: 40, ..view });
+            assert_eq!(plain.len(), padded.len());
+            assert_eq!(plain.iter().zip(&padded).filter(|(a, b)| a != b).count(), 0, "zoom {zoom}");
+        }
     }
 
     #[test]
