@@ -402,6 +402,15 @@ pub fn shape_text(
             input.chars.extend(chars);
         }
     }
+    let start = input.chars.iter().position(|&c| !unicode::is_whitespace(c)).unwrap_or(input.chars.len());
+    let end = input.chars.iter().rposition(|&c| !unicode::is_whitespace(c)).map_or(start, |i| i + 1);
+    if start == end {
+        return None;
+    }
+    if start > 0 || end < input.chars.len() {
+        input.chars = input.chars[start..end].to_vec();
+        input.section = input.section[start..end].to_vec();
+    }
     if writing_mode == WritingMode::Vertical {
         // No font provides vertical glyph variants (PBF glyphs), so compatibility forms are used.
         input.chars = unicode::verticalize_punctuation(&input.chars);
@@ -888,5 +897,341 @@ mod tests {
             let center = |g: &PositionedGlyph| g.x + g.metrics.left + g.metrics.width / 2.0;
             assert_eq!(center(&marked[2]), center(&marked[1]), "{anchor}");
         }
+    }
+
+    fn latin_cjk_glyphs() -> Glyphs {
+        let mut glyphs = Glyphs::new(None);
+        for c in (0x20u8..=0x7eu8).map(char::from) {
+            glyphs.insert("f", c, Metrics { width: 8.0, height: 14.0, left: 1.0, top: 12.0, advance: 10.0 });
+        }
+        for c in "東京都渋谷区北海道札幌市中央区日本語テスト（）".chars() {
+            glyphs.insert("f", c, Metrics { width: 22.0, height: 22.0, left: 1.0, top: 18.0, advance: 24.0 });
+        }
+        glyphs
+    }
+
+    fn make_image(w: usize, h: usize, pixel_ratio: f64) -> Rc<StyleImage> {
+        StyleImage::solid_for_test(w, h, pixel_ratio)
+    }
+
+    fn text_sec(s: &str) -> crate::expression::value::FormattedSection {
+        Formatted::from(s.to_owned()).sections.pop().unwrap()
+    }
+
+    fn img_sec(name: &str, available: bool, valign: Option<&str>) -> crate::expression::value::FormattedSection {
+        let mut s = Formatted::from(String::new()).sections.pop().unwrap();
+        s.image = Some(std::sync::Arc::new(crate::expression::value::ResolvedImage { name: name.into(), available }));
+        s.vertical_align = valign.map(str::to_owned);
+        s
+    }
+
+    fn line_glyph_counts(s: &Shaping) -> Vec<usize> {
+        s.lines.iter().map(|l| l.glyphs.len()).collect()
+    }
+
+    #[test]
+    fn shape_text_returns_none_for_null_empty_whitespace_and_missing() {
+        let g = latin_cjk_glyphs();
+        let images = HashMap::default();
+        let run = |fmt: &Formatted| {
+            shape_text(
+                fmt,
+                &g,
+                &images,
+                "f",
+                240.0,
+                ONE_EM * 1.2,
+                "center",
+                "center",
+                0.0,
+                [0.0, 0.0],
+                WritingMode::Horizontal,
+                false,
+                24.0,
+                24.0,
+            )
+        };
+        assert!(run(&Formatted { sections: vec![] }).is_none());
+        assert!(run(&Formatted::from(String::new())).is_none());
+        assert!(run(&Formatted::from("   ".to_owned())).is_none());
+        assert!(run(&Formatted::from("\n\n\t ".to_owned())).is_none());
+        // Code points absent from the font stack yield no positioned glyphs.
+        assert!(run(&Formatted::from("\u{2603}\u{2604}".to_owned())).is_none());
+        // Empty or unresolved image section yields None.
+        assert!(run(&Formatted { sections: vec![img_sec("", false, None)] }).is_none());
+        assert!(run(&Formatted { sections: vec![img_sec("missing", false, None)] }).is_none());
+    }
+
+    #[test]
+    fn shape_text_breaks_before_opening_bracket() {
+        let g = latin_cjk_glyphs();
+        let images = HashMap::default();
+        // "Hello(World)" = 12 chars * 10 = 120 > max_width 80 -> breaks before '(' into "Hello" (5) and "(World)" (7).
+        let s = shape_text(
+            &Formatted::from("Hello(World)".to_owned()),
+            &g,
+            &images,
+            "f",
+            80.0,
+            ONE_EM * 1.2,
+            "center",
+            "center",
+            0.0,
+            [0.0, 0.0],
+            WritingMode::Horizontal,
+            false,
+            24.0,
+            24.0,
+        )
+        .unwrap();
+        assert_eq!(line_glyph_counts(&s), vec![5, 7]);
+
+        // Trailing '(' at the end of the string must not cause a break before it.
+        let trailing = shape_text(
+            &Formatted::from("Hello(".to_owned()),
+            &g,
+            &images,
+            "f",
+            40.0,
+            ONE_EM * 1.2,
+            "center",
+            "center",
+            0.0,
+            [0.0, 0.0],
+            WritingMode::Horizontal,
+            false,
+            24.0,
+            24.0,
+        )
+        .unwrap();
+        assert_eq!(line_glyph_counts(&trailing), vec![6]);
+
+        // Breaking at space is preferred over breaking inside "(abc)" due to bracket penalties.
+        let paren = shape_text(
+            &Formatted::from("(abc) defgh".to_owned()),
+            &g,
+            &images,
+            "f",
+            70.0,
+            ONE_EM * 1.2,
+            "center",
+            "center",
+            0.0,
+            [0.0, 0.0],
+            WritingMode::Horizontal,
+            false,
+            24.0,
+            24.0,
+        )
+        .unwrap();
+        assert_eq!(line_glyph_counts(&paren), vec![5, 5]);
+    }
+
+    #[test]
+    fn shape_text_prefers_zero_width_space_over_ideographic_breaks() {
+        let g = latin_cjk_glyphs();
+        let images = HashMap::default();
+        // 8 CJK chars (width 192), max_width 120:
+        // Without ZWSP -> balanced 4 + 4 split ("北海道札" / "幌市中央").
+        let plain = shape_text(
+            &Formatted::from("北海道札幌市中央".to_owned()),
+            &g,
+            &images,
+            "f",
+            120.0,
+            ONE_EM * 1.2,
+            "center",
+            "center",
+            0.0,
+            [0.0, 0.0],
+            WritingMode::Horizontal,
+            false,
+            24.0,
+            24.0,
+        )
+        .unwrap();
+        assert_eq!(line_glyph_counts(&plain), vec![4, 4]);
+
+        // With ZWSP after "北海道" -> ideographic break carries +150 penalty, so ZWSP wins: 3 + 5.
+        let zwsp = shape_text(
+            &Formatted::from("北海道\u{200b}札幌市中央".to_owned()),
+            &g,
+            &images,
+            "f",
+            120.0,
+            ONE_EM * 1.2,
+            "center",
+            "center",
+            0.0,
+            [0.0, 0.0],
+            WritingMode::Horizontal,
+            false,
+            24.0,
+            24.0,
+        )
+        .unwrap();
+        assert_eq!(line_glyph_counts(&zwsp), vec![3, 5]);
+
+        // Latin word with ZWSP breaks at ZWSP when exceeding max_width.
+        let latin = shape_text(
+            &Formatted::from("Super\u{200b}market".to_owned()),
+            &g,
+            &images,
+            "f",
+            70.0,
+            ONE_EM * 1.2,
+            "center",
+            "center",
+            0.0,
+            [0.0, 0.0],
+            WritingMode::Horizontal,
+            false,
+            24.0,
+            24.0,
+        )
+        .unwrap();
+        assert_eq!(line_glyph_counts(&latin), vec![5, 6]);
+    }
+
+    #[test]
+    fn shape_text_linebreak_and_newlines_in_middle() {
+        let g = latin_cjk_glyphs();
+        let images = HashMap::default();
+        let lh = ONE_EM * 1.2;
+        let run = |text: &str, max_width: f64, anchor: &str, justify: &str| {
+            shape_text(
+                &Formatted::from(text.to_owned()),
+                &g,
+                &images,
+                "f",
+                max_width,
+                lh,
+                anchor,
+                justify,
+                0.0,
+                [0.0, 0.0],
+                WritingMode::Horizontal,
+                false,
+                24.0,
+                24.0,
+            )
+            .unwrap()
+        };
+
+        // Explicit newline forces a break even with infinite max_width.
+        let forced = run("abc\ndef", f64::INFINITY, "center", "center");
+        assert_eq!(line_glyph_counts(&forced), vec![3, 3]);
+        assert!((forced.bottom - forced.top - 2.0 * lh).abs() < 1e-9);
+
+        // Double newline in the middle preserves an empty middle line (`newlines-in-middle`).
+        let middle = run("foo\n\nbar", f64::INFINITY, "center", "center");
+        assert_eq!(line_glyph_counts(&middle), vec![3, 0, 3]);
+        assert!((middle.bottom - middle.top - 3.0 * lh).abs() < 1e-9);
+        assert!((middle.lines[2].glyphs[0].y - middle.lines[0].glyphs[0].y - 2.0 * lh).abs() < 1e-9);
+
+        // Whitespace-only line between newlines also stays empty.
+        let middle_ws = run("foo\n  \nbar", f64::INFINITY, "center", "center");
+        assert_eq!(line_glyph_counts(&middle_ws), vec![3, 0, 3]);
+
+        // Leading/trailing newlines and spaces are trimmed before breaking (no spurious empty lines).
+        let outer = run("\n  foo  \n\n", 40.0, "top-left", "left");
+        assert_eq!(line_glyph_counts(&outer), vec![3]);
+        assert_eq!(outer.text, "foo");
+        assert!((outer.bottom - outer.top - lh).abs() < 1e-9);
+        assert!((outer.left - 0.0).abs() < 1e-9 && (outer.right - 30.0).abs() < 1e-9);
+
+        // Hyphen and slash break opportunities wrap cleanly.
+        let hyphen = run("north-south", 70.0, "center", "center");
+        assert_eq!(line_glyph_counts(&hyphen), vec![6, 5]);
+        let slash = run("alpha/beta", 70.0, "center", "center");
+        assert_eq!(line_glyph_counts(&slash), vec![6, 4]);
+    }
+
+    #[test]
+    fn shape_text_inline_images_horizontal_and_vertical() {
+        let g = latin_cjk_glyphs();
+        let mut images = HashMap::default();
+        // Display size: [20, 16] at 2x (40x32 px) and tall [16, 36] at 1x.
+        images.insert("wide".into(), make_image(40, 32, 2.0));
+        images.insert("tall".into(), make_image(16, 36, 1.0));
+
+        // Horizontal: text + tall image + text at text-size 24 (size_factor = 1.0).
+        // Tall image height 36 > ONE_EM (24) expands line_offset by 12 and total height to lh + 12.
+        let lh = ONE_EM * 1.2;
+        let horiz = shape_text(
+            &Formatted { sections: vec![text_sec("A"), img_sec("tall", true, Some("center")), text_sec("B")] },
+            &g,
+            &images,
+            "f",
+            240.0,
+            lh,
+            "center",
+            "left",
+            0.0,
+            [0.0, 0.0],
+            WritingMode::Horizontal,
+            false,
+            24.0,
+            24.0,
+        )
+        .unwrap();
+        assert!(horiz.icons_in_text);
+        assert_eq!(line_glyph_counts(&horiz), vec![3]);
+        assert!((horiz.lines[0].line_offset - 12.0).abs() < 1e-9);
+        assert!((horiz.bottom - horiz.top - (lh + 12.0)).abs() < 1e-9);
+        // Total advance = 10 ('A') + 16 (tall image) + 10 ('B') = 36.
+        assert!((horiz.right - horiz.left - 36.0).abs() < 1e-9);
+        // 'A' (valign=1.0, bottom) sits lower than center-aligned tall image (offset 0 vs 12).
+        assert!(horiz.lines[0].glyphs[0].y > horiz.lines[0].glyphs[1].y);
+
+        // Wrapping breaks after an inline image when exceeding max_width.
+        let wrapped = shape_text(
+            &Formatted {
+                sections: vec![img_sec("wide", true, None), img_sec("wide", true, None), img_sec("wide", true, None)],
+            },
+            &g,
+            &images,
+            "f",
+            45.0,
+            lh,
+            "center",
+            "center",
+            0.0,
+            [0.0, 0.0],
+            WritingMode::Horizontal,
+            false,
+            24.0,
+            24.0,
+        )
+        .unwrap();
+        assert_eq!(line_glyph_counts(&wrapped), vec![2, 1]);
+
+        // Vertical writing mode with CJK + non-square image ("wide": display size [20, 16]).
+        let vert = shape_text(
+            &Formatted { sections: vec![text_sec("東"), img_sec("wide", true, None), text_sec("京")] },
+            &g,
+            &images,
+            "f",
+            240.0,
+            lh,
+            "center",
+            "left",
+            0.0,
+            [0.0, 0.0],
+            WritingMode::Vertical,
+            true,
+            24.0,
+            24.0,
+        )
+        .unwrap();
+        assert!(vert.icons_in_text);
+        assert!(vert.verticalizable);
+        assert_eq!(line_glyph_counts(&vert), vec![3]);
+        let img_glyph = &vert.lines[0].glyphs[1];
+        assert!(img_glyph.vertical);
+        // Vertical advance uses display height (16), not display width (20).
+        assert!((img_glyph.metrics.advance - 16.0).abs() < 1e-9);
+        // Total advance along column = 24 ('東') + 16 (wide image height) + 24 ('京') = 64.
+        assert!((vert.right - vert.left - 64.0).abs() < 1e-9);
     }
 }

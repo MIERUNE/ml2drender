@@ -236,7 +236,9 @@ impl Projection {
                 slot.set((key, sinphi, cosphi));
                 (sinphi, cosphi)
             };
-            return g.forward_pure_row(self.p.lam(lng), sinphi, cosphi);
+            let dlon = lng - self.p.lon_0;
+            let dlon = if dlon.abs() <= 180.0 { dlon } else { (dlon + 540.0).rem_euclid(360.0) - 180.0 };
+            return g.forward_pure_row(dlon.to_radians(), sinphi, cosphi);
         }
         if let Method::Laea(l) = &self.method
             && l.pole == 0.0
