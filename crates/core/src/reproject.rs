@@ -825,24 +825,35 @@ impl Warp {
                 }
             }
         }
+        if !(x0 <= x1 && y0 <= y1) {
+            warp.nodes = Rc::from([]);
+            warp.all_valid = false;
+            return (warp, None);
+        }
         warp.all_valid = all_valid;
         let (w, h) = ((x1 - x0) * 512.0 * 2f64.powf(zoom), (y1 - y0) * 512.0 * 2f64.powf(zoom));
         // ponytail: one picture resolution for the whole view; far from the center (e.g. continental
         // or polar views) it is resampled up or down. Coarser instead of a lower zoom where it is
         // large, so the zoom (and the vector tiles) stay the grid level's.
         let max_area = MAX_PICTURE_AREA * css_size[0] * css_size[1];
-        let scale = if w * h > max_area { (max_area / (w * h)).sqrt() } else { 1.0 };
+        let area = w * h;
+        let scale = if area > max_area { (max_area / area).sqrt() } else { 1.0 };
+        if !(w.is_finite() && h.is_finite() && scale > 0.0 && scale.is_finite()) {
+            warp.nodes = Rc::from([]);
+            warp.all_valid = false;
+            return (warp, None);
+        }
         warp.picture_ratio = pixel_ratio * scale;
         // A pixel of padding on each side for bilinear sampling (at least one of the picture's).
-        let pad = 2 * (1.0 / scale).ceil() as u32;
+        let pad = ((1.0 / scale).ceil() as u32).saturating_mul(2);
         let (rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
         let (mx, my) = (rx * cos + ry * sin, ry * cos - rx * sin);
         let mercator = View {
             center: [mx * 360.0 - 180.0, tile::mercator_lat(my)],
             zoom,
             bearing,
-            width: w.ceil() as u32 + pad,
-            height: h.ceil() as u32 + pad,
+            width: (w.ceil() as u32).saturating_add(pad),
+            height: (h.ceil() as u32).saturating_add(pad),
             pixel_ratio,
             margin: 0,
             tiled: false,
@@ -2767,5 +2778,39 @@ mod tests {
                 bp.center_inside
             );
         }
+    }
+
+    #[test]
+    fn orthographic_limb_without_valid_pixel_centers_is_empty() {
+        let projjson = test_crs::projected(
+            "Orthographic",
+            test_crs::WGS84,
+            &[("Latitude of natural origin", 0.0), ("Longitude of natural origin", 0.0)],
+        );
+        let r = 6_378_137.0;
+        // 8x8 at 100 m/px starting 1 m inside the limb on y = 0: grid corner (0, 0) is inside the
+        // disk (x = R - 1, y = 0), while every pixel center has x >= R + 49 and falls outside.
+        let outside = ProjectedView {
+            projjson: projjson.clone(),
+            bbox: [r - 1.0, -800.0, r + 799.0, 0.0],
+            bearing: 0.0,
+            width: 8,
+            height: 8,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let (empty, merc) = Warp::new(&outside).unwrap();
+        assert!(empty.is_empty());
+        assert!(merc.is_none());
+
+        // Shifting 100 m inward brings the leftmost column of 8 pixel centers inside the limb.
+        let inside = ProjectedView { bbox: [r - 101.0, -800.0, r + 699.0, 0.0], ..outside };
+        let (warp, merc) = Warp::new(&inside).unwrap();
+        assert!(!warp.is_empty());
+        assert!(merc.is_some());
+        let valid: Vec<usize> =
+            warp.pixel_world().enumerate().filter_map(|(i, p)| p[0].is_finite().then_some(i)).collect();
+        assert_eq!(valid, (0..8).map(|y| y * 8).collect::<Vec<_>>());
     }
 }

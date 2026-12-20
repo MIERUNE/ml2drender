@@ -41,10 +41,13 @@ fn mag(a: P) -> f64 {
 }
 
 /// `transformToOffsetNormal`: `segment._unit()._perp()._mult(offset * direction)`.
-fn offset_normal(v: P, offset: f64, direction: f64) -> P {
+fn offset_normal(v: P, offset: f64, direction: f64) -> Option<P> {
     let m = mag(v);
+    if !(m > 0.0 && m.is_finite()) {
+        return None;
+    }
     let u = [v[0] / m, v[1] / m];
-    [-u[1] * offset * direction, u[0] * offset * direction]
+    Some([-u[1] * offset * direction, u[0] * offset * direction])
 }
 
 /// `findLineIntersection`.
@@ -54,11 +57,12 @@ fn line_intersection(a1: P, a2: P, b1: P, b2: P) -> Option<P> {
     let b_dx = b2[0] - b1[0];
     let b_dy = b2[1] - b1[1];
     let denom = b_dy * a_dx - b_dx * a_dy;
-    if denom == 0.0 {
+    if !denom.is_finite() || denom == 0.0 {
         return None;
     }
     let ua = (b_dx * (a1[1] - b1[1]) - b_dy * (a1[0] - b1[0])) / denom;
-    Some([a1[0] + ua * a_dx, a1[1] + ua * a_dy])
+    let p = [a1[0] + ua * a_dx, a1[1] + ua * a_dy];
+    (p[0].is_finite() && p[1].is_finite()).then_some(p)
 }
 
 impl<'a> LineProjector<'a> {
@@ -105,6 +109,30 @@ impl<'a> LineProjector<'a> {
         p
     }
 
+    /// Next vertex index in `[start, end)` moving in `direction` whose projected position differs from `from`.
+    fn next_distinct_vertex(
+        &self,
+        index: isize,
+        direction: isize,
+        start: isize,
+        end: isize,
+        from: P,
+        cache: &mut Cache,
+    ) -> Option<(usize, P)> {
+        let mut i = index + direction;
+        while i >= start && i < end {
+            let p = self.vertex(i as usize, cache);
+            if !(p[0].is_finite() && p[1].is_finite()) {
+                return None;
+            }
+            if mag(sub(p, from)) > 0.0 {
+                return Some((i as usize, p));
+            }
+            i += direction;
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn offset_intersection(
         &self,
@@ -122,17 +150,20 @@ impl<'a> LineProjector<'a> {
             return *p;
         }
         let offset_current = [current[0] + normal[0], current[1] + normal[1]];
-        let next_index = index as isize + direction;
-        if next_index < start as isize || next_index >= end as isize {
+        let Some((next_index, next)) =
+            self.next_distinct_vertex(index as isize, direction, start as isize, end as isize, current, cache)
+        else {
             cache.offsets.insert(index, offset_current);
             return offset_current;
-        }
-        let next = self.vertex(next_index as usize, cache);
-        let n = offset_normal(sub(next, current), line_offset_y, direction as f64);
+        };
+        let Some(n) = offset_normal(sub(next, current), line_offset_y, direction as f64) else {
+            cache.offsets.insert(index, offset_current);
+            return offset_current;
+        };
         // Where the line doubles back, the offset segments are parallel but for rounding error and
         // their intersection lands arbitrarily far (maybe behind the segment's start, laying the
         // glyphs out backwards): they are joined at the offset vertex instead (`isLineDoublingBack`).
-        let r = if self.doubles_back(index, direction, start, end) {
+        let r = if self.doubles_back(index, next_index, direction, start, end, current, cache) {
             offset_current
         } else {
             line_intersection(
@@ -150,13 +181,24 @@ impl<'a> LineProjector<'a> {
     /// Whether the line turns straight back on itself at vertex `index`, walked in `direction`
     /// (tile coordinates are integers, so the test is exact). A line end or a zero-length segment
     /// is no turn.
-    fn doubles_back(&self, index: usize, direction: isize, start: usize, end: usize) -> bool {
-        let (prev, next) = (index as isize - direction, index as isize + direction);
-        if prev.min(next) < start as isize || prev.max(next) >= end as isize {
+    #[allow(clippy::too_many_arguments)]
+    fn doubles_back(
+        &self,
+        index: usize,
+        next_index: usize,
+        direction: isize,
+        start: usize,
+        end: usize,
+        current: P,
+        cache: &mut Cache,
+    ) -> bool {
+        let Some((prev_index, _)) =
+            self.next_distinct_vertex(index as isize, -direction, start as isize, end as isize, current, cache)
+        else {
             return false;
-        }
-        let v = |i: isize| self.bucket.line_vertices[i as usize].0;
-        let (a, b, c) = (v(prev), v(index as isize), v(next));
+        };
+        let v = |i: usize| self.bucket.line_vertices[i].0;
+        let (a, b, c) = (v(prev_index), v(index), v(next_index));
         let (din, dout) = (sub(b, a), sub(c, b));
         din[0] * dout[1] - din[1] * dout[0] == 0.0 && din[0] * dout[0] + din[1] * dout[1] < 0.0
     }
@@ -187,33 +229,29 @@ impl<'a> LineProjector<'a> {
         }
         let mut index = if direction > 0 { start + segment } else { start + segment + 1 };
         let anchor = *cache.anchor.get_or_insert_with(|| self.project(sym_anchor(sym)));
+        let abs_offset = combined.abs();
+        if !(anchor[0].is_finite() && anchor[1].is_finite() && abs_offset.is_finite()) {
+            return None;
+        }
         let (mut current, mut previous) = (anchor, anchor);
         let mut offset_intersection: Option<P> = None;
         let mut offset_previous: Option<P> = None;
         let (mut distance, mut segment_distance) = (0.0, 0.0);
-        let abs_offset = combined.abs();
         let mut path = Vec::new();
         let mut segment_vec = [0.0, 0.0];
         while distance + segment_distance <= abs_offset {
-            index += direction;
-            if index < start || index >= end {
-                return None;
-            }
+            let (next_index, next) = self.next_distinct_vertex(index, direction, start, end, current, cache)?;
+            index = next_index as isize;
             distance += segment_distance;
             previous = current;
             offset_previous = offset_intersection;
-            current = self.vertex(index as usize, cache);
+            current = next;
             if line_offset_y == 0.0 {
                 path.push(previous);
                 segment_vec = sub(current, previous);
             } else {
                 let prev_to_current = sub(current, previous);
-                let normal = if mag(prev_to_current) == 0.0 {
-                    let next = self.vertex((index + direction) as usize, cache);
-                    offset_normal(sub(next, current), line_offset_y, direction as f64)
-                } else {
-                    offset_normal(prev_to_current, line_offset_y, direction as f64)
-                };
+                let normal = offset_normal(prev_to_current, line_offset_y, direction as f64)?;
                 let op = *offset_previous.get_or_insert([previous[0] + normal[0], previous[1] + normal[1]]);
                 let oi = self.offset_intersection(
                     index as usize,
@@ -231,6 +269,12 @@ impl<'a> LineProjector<'a> {
                 segment_vec = sub(oi, op);
             }
             segment_distance = mag(segment_vec);
+            if !segment_distance.is_finite() {
+                return None;
+            }
+        }
+        if !(segment_distance > 0.0) {
+            return None;
         }
         let t = (abs_offset - distance) / segment_distance;
         let base = offset_previous.unwrap_or(previous);
@@ -408,8 +452,9 @@ fn keep_longest_visible(path: &mut Vec<P>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::HashMap;
     use crate::symbol::glyphs::{Glyph, Metrics};
-    use crate::symbol::layout::{Quad, SizeData};
+    use crate::symbol::layout::{PlacedSymbol, Quad, SizeData, SymbolBucket};
     use crate::symbol::shaping::Tex;
     use crate::tile::{RenderTile, TileId, Transform};
     use std::rc::Rc;
@@ -535,5 +580,87 @@ mod tests {
         let right_end = LineProjector::new_with_pitch(&ctx, &bucket, [0., 0.], true)
             .screen_of(LineProjector::new_with_pitch(&ctx, &bucket, [0., 0.], true).project([7600., 4096.]));
         assert!(!right_end[0].is_finite(), "sanity check: right tail should lie behind horizon");
+    }
+
+    fn test_bucket(vertices: Vec<P>) -> SymbolBucket {
+        SymbolBucket {
+            glyph_layer: None,
+            tile: RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } },
+            features: Vec::new(),
+            instances: Vec::new(),
+            text: Vec::new(),
+            icon: Vec::new(),
+            line_vertices: vertices.into_iter().map(|p| (p, 0.0)).collect(),
+            text_size: SizeData::Constant(24.0),
+            icon_size: SizeData::Constant(1.0),
+            sdf_icons: false,
+            icons_need_linear: false,
+            has_cursive_text: false,
+            icons_in_text: false,
+            sort_key_ranges: Vec::new(),
+            tile_pixel_ratio: EXTENT / 512.0,
+            can_overlap: false,
+            sort_features_by_y: false,
+            allow_vertical_placement: false,
+            writing_modes: Vec::new(),
+        }
+    }
+
+    fn test_symbol(anchor: P, segment: usize, line_start: usize, line_length: usize) -> PlacedSymbol {
+        PlacedSymbol {
+            anchor,
+            segment: Some(segment),
+            line_start,
+            line_length,
+            feature: 0,
+            size: [0.0, 0.0],
+            line_offset: [0.0, 0.0],
+            writing_mode: WritingMode::HorizontalOnly,
+            quads: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn offset_walk_handles_duplicate_vertices_and_endpoints() {
+        // At z=0 on a 512x512 viewport centered at (0, 0), tile coordinates map to screen CSS px
+        // with scale = 512 / EXTENT = 1/16, so 16 tile units = 1 CSS px.
+        let s = EXTENT / 512.0;
+        let to_tile = |p: P| [p[0] * s, p[1] * s];
+        let transform = Transform::new([0.0, 0.0], 0.0, 0.0, 512.0, 512.0, 1.0);
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+
+        // Right-angle polyline with a duplicated corner vertex at (10, 5):
+        // (0, 5) -> (10, 5) -> (10, 5) -> (10, -5), offset by -2 px (shifted up/left to corner [8, 3]).
+        let bucket =
+            test_bucket(vec![to_tile([0.0, 5.0]), to_tile([10.0, 5.0]), to_tile([10.0, 5.0]), to_tile([10.0, -5.0])]);
+        let proj = LineProjector::new_with_pitch(&ctx, &bucket, [0.0, 0.0], false);
+        let sym = test_symbol(to_tile([5.0, 5.0]), 0, 0, 4);
+
+        let mut cache = Cache::default();
+        let at_corner = proj.place_glyph(&sym, 3.0, 0.0, -2.0, false, true, &mut cache).unwrap();
+        assert!(
+            (at_corner.point[0] - 8.0).abs() < 1e-6 && (at_corner.point[1] - 3.0).abs() < 1e-6,
+            "{:?}",
+            at_corner.point
+        );
+        let past_corner = proj.place_glyph(&sym, 4.0, 0.0, -2.0, false, true, &mut cache).unwrap();
+        assert!(
+            (past_corner.point[0] - 8.0).abs() < 1e-6 && (past_corner.point[1] - 2.0).abs() < 1e-6,
+            "{:?}",
+            past_corner.point
+        );
+
+        // Walking outward from either endpoint with a non-zero line offset must return None, not panic OOB.
+        let at_start = test_symbol(to_tile([0.0, 5.0]), 0, 0, 4);
+        assert!(proj.place_glyph(&at_start, 0.0, 0.0, -2.0, false, true, &mut Cache::default()).is_none());
+        let at_end = test_symbol(to_tile([10.0, -5.0]), 2, 0, 4);
+        assert!(proj.place_glyph(&at_end, 1.0, 0.0, -2.0, false, true, &mut Cache::default()).is_none());
+
+        // Degenerate zero-length line with duplicated vertices returns None (no NaN).
+        let degen = test_bucket(vec![to_tile([4.0, 4.0]); 3]);
+        let degen_proj = LineProjector::new_with_pitch(&ctx, &degen, [0.0, 0.0], false);
+        let degen_sym = test_symbol(to_tile([4.0, 4.0]), 0, 0, 3);
+        assert!(degen_proj.place_glyph(&degen_sym, 1.0, 0.0, -2.0, false, true, &mut Cache::default()).is_none());
     }
 }

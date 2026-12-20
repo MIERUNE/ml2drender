@@ -115,8 +115,8 @@ fn draw_pass(
     let rotate_with_map = rotation_alignment == "map";
     let pitch_with_map = if is_text { res.text_pitch_alignment == "map" } else { res.icon_pitch_alignment == "map" };
     let along_line = rotation_alignment != "viewport" && res.placement != "point";
-    let has_variable =
-        ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
+    let has_variable = !res.text_along_line()
+        && ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
     let lay_now = |n: &str| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
     let has_icon_text_fit = lay_now("icon-text-fit").as_str().is_some_and(|s| s != "none");

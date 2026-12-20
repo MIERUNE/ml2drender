@@ -399,15 +399,19 @@ fn tilejson_from(json: &J, overrides: &J) -> TileJson {
         sparse: get("sparse").and_then(J::as_bool).unwrap_or(false),
         uses_ratio: tiles.iter().any(|url| url.contains("{ratio}")),
         tiles,
-        minzoom: get("minzoom").and_then(J::as_f64).unwrap_or(0.0) as u8,
-        maxzoom: get("maxzoom").and_then(J::as_f64).unwrap_or(22.0) as u8,
+        minzoom: get("minzoom").and_then(J::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0) as u8,
+        maxzoom: get("maxzoom")
+            .and_then(J::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(22.0)
+            .clamp(0.0, tile::MAX_TILE_ZOOM as f64) as u8,
         tms: get("scheme").and_then(J::as_str) == Some("tms"),
         bounds: get("bounds")
             .and_then(J::as_array)
             .and_then(|b| Some([b.first()?.as_f64()?, b.get(1)?.as_f64()?, b.get(2)?.as_f64()?, b.get(3)?.as_f64()?])),
         // Like MapLibre's `loadTileJSON`, `tileSize` and `encoding` may come from the TileJSON
         // too (the style's source options win).
-        tile_size: get("tileSize").and_then(J::as_f64).unwrap_or(512.0),
+        tile_size: get("tileSize").and_then(J::as_f64).filter(|&v| v.is_finite() && v >= 1.0).unwrap_or(512.0),
         encoding: get("encoding").and_then(J::as_str).map(String::from),
     }
 }
@@ -459,7 +463,8 @@ fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
     let filtered = filter_geojson(data, &src["filter"]);
     let data = filtered.as_ref().unwrap_or(data);
     let scale = geojson::EXTENT / 512.0;
-    let maxzoom = src["maxzoom"].as_f64().unwrap_or(18.0);
+    let maxzoom =
+        src["maxzoom"].as_f64().filter(|v| v.is_finite()).unwrap_or(18.0).clamp(0.0, tile::MAX_TILE_ZOOM as f64);
     let cluster = src["cluster"].as_bool().unwrap_or(false).then(|| supercluster::Options {
         // `clusterMaxZoom` (0 counts as unset), else one below the source maxzoom.
         max_zoom: src["clusterMaxZoom"]
@@ -1380,7 +1385,8 @@ impl Renderer {
         // MapLibre's default `zoomLevelsToOverscale` (4) below the map maxZoom (22): vector
         // tiles up to that zoom are sliced out of the source's maxzoom tile.
         let maxzoom = if src.ty == "vector" {
-            maxzoom.max((self.max_zoom as i32 - ZOOM_LEVELS_TO_OVERSCALE as i32).max(0) as u8)
+            maxzoom
+                .max((self.max_zoom as i32 - ZOOM_LEVELS_TO_OVERSCALE as i32).clamp(0, tile::MAX_TILE_ZOOM as i32) as u8)
         } else {
             maxzoom
         };
@@ -6348,5 +6354,211 @@ mod tests {
         let vp_style = globe_style.replace("\"globe\"", "\"vertical-perspective\"");
         let vp = Renderer::new(&vp_style, view(13.0)).unwrap();
         assert_eq!(vp.style.globeness(13.0), 1.0);
+    }
+
+    /// Encode a synthetic solid SDF glyph PBF range containing `chars`, without external font fixtures.
+    fn synthetic_glyph_range(chars: &[char], width: u8, height: u8, top: i8, advance: u8) -> Vec<u8> {
+        let varint = |mut v: u64| {
+            let mut out = Vec::new();
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+            out
+        };
+        let bytes_field = |field: u8, data: &[u8]| {
+            let mut out = vec![(field << 3) | 2];
+            out.extend(varint(data.len() as u64));
+            out.extend_from_slice(data);
+            out
+        };
+        let zigzag = |v: i8| ((v as i16 as u16) << 1) ^ ((v as i16 >> 15) as u16);
+        let bw = width as usize + 6;
+        let bh = height as usize + 6;
+        let mut bitmap = vec![0u8; bw * bh];
+        for y in 3..3 + height as usize {
+            for x in 3..3 + width as usize {
+                bitmap[y * bw + x] = 255;
+            }
+        }
+        let mut stack_body = Vec::new();
+        for &c in chars {
+            let mut g = Vec::new();
+            g.push(1 << 3);
+            g.extend(varint(c as u64));
+            g.extend(bytes_field(2, &bitmap));
+            g.extend([3 << 3, width, 4 << 3, height, 5 << 3, 0, 6 << 3]);
+            g.extend(varint(zigzag(top) as u64));
+            g.extend([7 << 3, advance]);
+            stack_body.extend(bytes_field(3, &g));
+        }
+        bytes_field(1, &stack_body)
+    }
+
+    #[test]
+    fn coverage_limits_geojson_maxzoom_and_tile_size() {
+        // GeoJSON maxzoom >= 64 must not overflow shift arithmetic during index construction or rendering.
+        let geo_style = r#"{
+            "version": 8,
+            "sources": {
+                "g": {
+                    "type": "geojson",
+                    "maxzoom": 64,
+                    "data": {"type": "Point", "coordinates": [0, 0]}
+                }
+            },
+            "layers": [{"id": "c", "type": "circle", "source": "g"}]
+        }"#;
+        let mut r = Renderer::new(geo_style, View::tile(0, 0, 0, 64)).unwrap();
+        assert_eq!(r.render().unwrap().len(), 64 * 64 * 4);
+
+        // Sub-pixel tileSize falls back to 512 px; z=30 with 256 px tiles on the antimeridian stays
+        // clamped to MAX_TILE_ZOOM (30) and covers 4 tiles across both sides of the antimeridian.
+        let bad_size = tilejson_from(&serde_json::json!({"tiles": ["/{z}/{x}/{y}"], "tileSize": 0.5}), &J::Null);
+        assert_eq!(bad_size.tile_size, 512.0);
+        let zero_size = tilejson_from(&serde_json::json!({"tiles": ["/{z}/{x}/{y}"], "tileSize": 0}), &J::Null);
+        assert_eq!(zero_size.tile_size, 512.0);
+
+        let tiled_style = r#"{
+            "version": 8,
+            "sources": {"v": {"type": "vector", "tiles": ["/{z}/{x}/{y}"], "tileSize": 256, "maxzoom": 64}},
+            "layers": [{"id": "f", "type": "fill", "source": "v", "source-layer": "l"}]
+        }"#;
+        let view = View {
+            center: [180.0, 0.0],
+            zoom: 30.0,
+            bearing: 0.0,
+            width: 256,
+            height: 256,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let mut tr = Renderer::new(tiled_style, view).unwrap();
+        tr.set_max_zoom(30.0);
+        tr.set_view(view);
+        let tiles = tr.covering(&tr.sources["v"]);
+        assert_eq!(tiles.len(), 4);
+        assert!(tiles.iter().all(|t| t.canonical.z == tile::MAX_TILE_ZOOM));
+        assert_eq!(tiles.iter().filter(|t| t.wrap == 0).count(), 2);
+        assert_eq!(tiles.iter().filter(|t| t.wrap == 1).count(), 2);
+    }
+
+    #[test]
+    fn line_labels_ignore_variable_point_anchors() {
+        let range = synthetic_glyph_range(&['A'], 12, 12, -10, 14);
+        let render = |placement: &str, extra_layout: serde_json::Value| -> Vec<u8> {
+            let mut layout = serde_json::json!({
+                "symbol-placement": placement,
+                "text-field": "AAA",
+                "text-font": ["Test Font"],
+                "text-size": 24,
+                "text-allow-overlap": true
+            });
+            if let Some(obj) = extra_layout.as_object() {
+                for (k, v) in obj {
+                    layout[k] = v.clone();
+                }
+            }
+            let style = serde_json::json!({
+                "version": 8,
+                "glyphs": "/glyphs/{fontstack}/{range}",
+                "sources": {
+                    "line": {
+                        "type": "geojson",
+                        "data": {
+                            "type": "Feature",
+                            "properties": {},
+                            "geometry": {"type": "LineString", "coordinates": [[-90.0, 0.0], [90.0, 0.0]]}
+                        }
+                    }
+                },
+                "layers": [{
+                    "id": "labels",
+                    "type": "symbol",
+                    "source": "line",
+                    "layout": layout,
+                    "paint": {"text-color": "#ff0000"}
+                }]
+            });
+            let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 256)).unwrap();
+            assert_eq!(r.needs().into_iter().map(|n| n.url).collect::<Vec<_>>(), ["/glyphs/Test Font/0-255"]);
+            r.provide("/glyphs/Test Font/0-255", Some(&range));
+            assert!(r.needs().is_empty());
+            r.render().unwrap()
+        };
+
+        for placement in ["line", "line-center"] {
+            let baseline = render(placement, serde_json::json!({}));
+            let lit = baseline.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+            assert!(lit > 0, "{placement}: baseline line label drew no pixels");
+
+            let with_var_anchor =
+                render(placement, serde_json::json!({"text-variable-anchor": ["top", "bottom", "left", "right"]}));
+            assert_eq!(with_var_anchor, baseline, "{placement}: text-variable-anchor hid or altered line label");
+
+            let with_var_offset = render(
+                placement,
+                serde_json::json!({"text-variable-anchor-offset": ["top", [0, 1], "bottom", [0, -1]]}),
+            );
+            assert_eq!(with_var_offset, baseline, "{placement}: text-variable-anchor-offset hid or altered line label");
+        }
+    }
+
+    #[test]
+    fn forced_edge_label_picks_writing_mode_in_order() {
+        let range = synthetic_glyph_range(&['中'], 10, 10, -10, 12);
+        let render = |modes: &[&str]| -> Vec<u8> {
+            let style = serde_json::json!({
+                "version": 8,
+                "glyphs": "/glyphs/{fontstack}/{range}",
+                "sources": {
+                    "pt": {
+                        "type": "geojson",
+                        "data": {"type": "Point", "coordinates": [-150.0, 0.0]}
+                    }
+                },
+                "layers": [{
+                    "id": "labels",
+                    "type": "symbol",
+                    "source": "pt",
+                    "layout": {
+                        "text-field": "中中",
+                        "text-font": ["Test Font"],
+                        "text-size": 24,
+                        "text-padding": 64,
+                        "text-allow-overlap": true,
+                        "symbol-avoid-edges": true,
+                        "text-writing-mode": modes
+                    },
+                    "paint": {"text-color": "#000000"}
+                }]
+            });
+            let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+            let urls: Vec<String> = r.needs().into_iter().map(|n| n.url).collect();
+            assert_eq!(urls.len(), 1);
+            r.provide(&urls[0], Some(&range));
+            assert!(r.needs().is_empty());
+            r.render().unwrap()
+        };
+
+        let horiz_only = render(&["horizontal"]);
+        let vert_only = render(&["vertical"]);
+        let horiz_lit = horiz_only.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+        let vert_lit = vert_only.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+        assert!(horiz_lit > 0 && vert_lit > 0);
+        assert_ne!(horiz_only, vert_only);
+
+        // When neither orientation fits inside the tile edges under text-allow-overlap + symbol-avoid-edges,
+        // pick the first writing mode in text-writing-mode order rather than drawing both simultaneously.
+        assert_eq!(render(&["horizontal", "vertical"]), horiz_only);
+        assert_eq!(render(&["vertical", "horizontal"]), vert_only);
     }
 }

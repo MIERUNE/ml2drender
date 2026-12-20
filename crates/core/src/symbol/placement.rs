@@ -755,7 +755,7 @@ impl<'a> BucketPlacer<'a> {
             }
             let east = self.proj.project([x + 1.0, y]);
             let (tx, ty) = (east[0] - pt[0], east[1] - pt[1]);
-            let angle = (ty / tx).atan() + if tx < 0.0 { std::f64::consts::PI } else { 0.0 };
+            let angle = ty.atan2(tx);
             let (sin, cos) = angle.sin_cos();
             let (ex, ey, sx, sy) = (cos, sin, -sin, cos);
             let (mut bx, mut by) = (pt[0], pt[1]);
@@ -788,7 +788,7 @@ impl<'a> BucketPlacer<'a> {
         // `_projectCollisionBox` with the screen direction of the tile's x axis.
         let east = self.proj.project([x + 1.0, y]);
         let (tx, ty) = (east[0] - pt[0], east[1] - pt[1]);
-        let angle = (ty / tx).atan() + if tx < 0.0 { std::f64::consts::PI } else { 0.0 };
+        let angle = ty.atan2(tx);
         let (sin, cos) = angle.sin_cos();
         let (ex, ey, sx, sy) = (cos, sin, -sin, cos);
         let (mut bx, mut by) = (pt[0], pt[1]);
@@ -1006,6 +1006,12 @@ impl<'a> BucketPlacer<'a> {
         }
         out.text = (place_text || self.always_show_text) && !text_occluded;
         out.icon = (place_icon || self.always_show_icon) && !icon_occluded;
+        if out.text && out.orientation.is_none() && bucket.allow_vertical_placement {
+            out.orientation = bucket.writing_modes.iter().copied().find(|&m| match m {
+                WritingMode::Vertical => inst.vertical_text.is_some(),
+                WritingMode::Horizontal | WritingMode::HorizontalOnly => inst.text.iter().any(Option::is_some),
+            });
+        }
         out.text || out.icon
     }
 }
@@ -1088,7 +1094,8 @@ fn place_circles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::symbol::layout::SizeData;
+    use crate::style::Style;
+    use crate::symbol::layout::{CollisionBox, SizeData};
     use crate::tile::{RenderTile, TileId, Transform};
 
     #[test]
@@ -1186,5 +1193,58 @@ mod tests {
         let far = CollisionBox { anchor: [EXTENT - 200., y], x1: -50., y1: -50., x2: 50., y2: 50. };
         let (_, far_occluded, _) = placer.project_box_with_status(&far, &placer.text_params, None);
         assert!(far_occluded, "box entirely behind the horizon must remain occluded");
+    }
+
+    #[test]
+    fn rotate_with_map_box_does_not_flip_on_negative_zero_tx() {
+        let style = Style::parse(serde_json::json!({
+            "version": 8,
+            "sources": {},
+            "layers": [{"id": "s", "type": "symbol", "source": "s", "layout": {"text-rotation-alignment": "map"}}]
+        }));
+        let layer = &style.layers[0];
+        let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
+        let bucket = SymbolBucket {
+            glyph_layer: None,
+            tile,
+            features: Vec::new(),
+            instances: Vec::new(),
+            text: Vec::new(),
+            icon: Vec::new(),
+            line_vertices: Vec::new(),
+            text_size: SizeData::Constant(16.0),
+            icon_size: SizeData::Constant(1.0),
+            sdf_icons: false,
+            icons_need_linear: false,
+            has_cursive_text: false,
+            icons_in_text: false,
+            sort_key_ranges: Vec::new(),
+            tile_pixel_ratio: EXTENT / 512.0,
+            can_overlap: false,
+            sort_features_by_y: false,
+            allow_vertical_placement: false,
+            writing_modes: Vec::new(),
+        };
+        let owned = OwnedTiles::default();
+        let images = crate::hash::HashMap::default();
+        let cb = CollisionBox { anchor: [4096.0, 4096.0], x1: 0.0, y1: -100.0, x2: 400.0, y2: 100.0 };
+        let lb = LayerBuckets { layer, group: 0, buckets: &[] };
+
+        // At +90° bearing east points up (-y); at -90° bearing east points down (+y).
+        // Even if floating-point rounding produces tx = -0.0, atan2 must not flip by 180°.
+        for (bearing, expect_up) in [(90.0, true), (-90.0, false)] {
+            let transform = Transform::new([0.0, 0.0], 0.0, bearing, 512.0, 512.0, 1.0);
+            let ctx = Ctx::new(&transform, &images);
+            let res = Resolved::for_view(layer, &ctx, &tile);
+            let placer = BucketPlacer::new(&ctx, &lb, &res, &bucket, 100.0, &owned, false);
+            let pt = placer.proj.project(cb.anchor);
+            let (aabb, occluded, _) = placer.project_box_with_status(&cb, &placer.text_params, None);
+            assert!(!occluded);
+            if expect_up {
+                assert!(aabb[1] < pt[1] - 20.0 && (aabb[3] - pt[1]).abs() < 1e-6, "{aabb:?} vs {pt:?}");
+            } else {
+                assert!(aabb[3] > pt[1] + 20.0 && (aabb[1] - pt[1]).abs() < 1e-6, "{aabb:?} vs {pt:?}");
+            }
+        }
     }
 }
