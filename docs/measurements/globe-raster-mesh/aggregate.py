@@ -10,9 +10,9 @@ for series in ("time", "move"):
                 key = (scene, run, int(frame), int(mode))
                 assert key not in readings and int(micros) > 0
                 readings[key] = int(micros)
-    assert len(readings) == 384
+    assert len(readings) == 480
     for scene in ("raster-planet", "raster-pole"):
-        for mode in range(4):
+        for mode in range(5):
             samples = []
             ratios = []
             for run in ("", "2", "3"):

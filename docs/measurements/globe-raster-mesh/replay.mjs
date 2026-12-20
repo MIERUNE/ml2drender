@@ -14,8 +14,9 @@ globalThis.fetch = async (url) => {
 for (const id of ['raster-planet', 'raster-pole']) {
   const style = JSON.parse(readFileSync(fixtures + '/tests/projection/globe/' + id + '/style.json', 'utf8'));
   const frame = {width: 512, height: 512, center: style.center, zoom: style.zoom, bearing: 0, pixelRatio: 1};
+  const modes = 5;
   const renderers = [], memory = [], initial = [];
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < modes; i++) {
     globalThis.meshMode = i;
     const r = await MapRenderer.init(structuredClone(style), {wasm});
     renderers.push(r);
@@ -32,8 +33,8 @@ for (const id of ['raster-planet', 'raster-pole']) {
     if (series === 'move') frame.center = [style.center[0] + (round + 5) * 0.25, style.center[1]];
     if (sweep) frame.center = [(style.center[0] + round * 7.5 + 180) % 360 - 180, style.center[1]];
     const results = [];
-    for (let j = 0; j < 4; j++) {
-      const i = sweep ? j : (j + round + 4) % 4;
+    for (let j = 0; j < modes; j++) {
+      const i = sweep ? j : (j + round + modes) % modes;
       const start = process.threadCpuUsage();
       const image = await renderers[i].renderView(frame);
       const {user, system} = process.threadCpuUsage(start);
@@ -45,6 +46,7 @@ for (const id of ['raster-planet', 'raster-pole']) {
     if (!sweep) assert(!results[0].equals(initial[0]), 'camera did not move');
     let alpha = 0, changed = 0, peak = 0;
     assert(results[1].equals(results[2]), 'vertex optimization changed pixels');
+    assert(results[3].equals(results[4]), 'banded streaming changed pixels');
     for (let b = 0; b < results[0].length; b++) {
       if (b % 4 === 3 && results[0][b] !== results[3][b]) alpha++;
       const d = Math.abs(results[3][b] - results[1][b]);
