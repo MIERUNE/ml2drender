@@ -21,6 +21,7 @@
     "test:render": "cargo run --release -p ml2drender-cli -- render-tests",
     "test:libm4": "node scripts/check-libm4.ts",
     "bench": "node scripts/bench.ts",
+    "bench:continuous": "node scripts/bench-continuous.ts",
     "demo": "pnpm build:wasm && pnpm --filter demo-browser dev",
     "typecheck": "pnpm -r typecheck",
     "lint": "cargo fmt --check && cargo clippy --all-targets --locked --workspace -- -D warnings && cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked -- -D warnings && uv run --project crates/python --only-group dev ruff check crates/python && uv run --project crates/python --only-group dev ruff format --check crates/python"
