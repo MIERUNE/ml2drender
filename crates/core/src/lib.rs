@@ -796,7 +796,7 @@ impl Renderer {
 
     /// Moves the camera. Fetched resources and the layer buckets built from them are kept (up
     /// to `MAX_CACHED_TILES` per source), so one renderer can draw many views of its style.
-    /// Call `needs()` again afterwards. A new pixel ratio refetches the sprite.
+    /// Call `needs()` again afterwards. Crossing the 1x / 2x threshold refetches the sprite.
     pub fn set_view(&mut self, view: View) {
         let tiled = self.tiled();
         let prev_view = match &self.projected {
@@ -817,10 +817,10 @@ impl Renderer {
     }
 
     fn sync_pixel_ratio(&mut self, pixel_ratio: f64) {
-        if pixel_ratio != self.view.pixel_ratio && !self.style.json["sprite"].is_null() {
-            self.sprites = sprite::Sprites::new(&self.style.json["sprite"], pixel_ratio);
-        }
         if (pixel_ratio > 1.0) != (self.view.pixel_ratio > 1.0) {
+            if !self.style.json["sprite"].is_null() {
+                self.sprites = sprite::Sprites::new(&self.style.json["sprite"], pixel_ratio);
+            }
             for src in self.sources.values_mut() {
                 if matches!(&src.data, Data::Tiled(tj) if tj.uses_ratio) {
                     std::mem::swap(&mut src.tiles, &mut src.other_density);
@@ -2694,6 +2694,27 @@ mod tests {
         let mut r = Renderer::new(&style.replace("\"coordinates\"", "\"url\":\"/img\",\"coordinates\""), view).unwrap();
         r.provide("/img", Some(&encode_png(&[255; 16], 2, 2).unwrap()));
         assert!(r.render().unwrap().iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn sprite_requests_follow_density_not_exact_pixel_ratio() {
+        let style = r#"{"version":8,"sprite":"/sheet","sources":{},"layers":[{"id":"b","type":"background","paint":{"background-pattern":"red"}}]}"#;
+        let view = View::tile(0, 0, 0, 128);
+        let mut r = Renderer::new(style, View { pixel_ratio: 2., ..view }).unwrap();
+        assert_eq!(r.needs().len(), 2);
+        r.provide("/sheet@2x.json", Some(br#"{"red":{"x":0,"y":0,"width":4,"height":4,"pixelRatio":2}}"#));
+        r.set_view(View { pixel_ratio: 1.25, ..view });
+        assert_eq!(r.needs(), [Resource { url: "/sheet@2x.png".into() }]);
+        r.provide("/sheet@2x.png", Some(&encode_png(&[255, 0, 0, 255].repeat(16), 4, 4).unwrap()));
+        for pixel_ratio in [1.5, 2.] {
+            r.set_view(View { pixel_ratio, ..view });
+            assert!(r.needs().is_empty());
+            assert!(r.render().unwrap().as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+        }
+        r.set_view(view);
+        let mut urls: Vec<_> = r.needs().into_iter().map(|resource| resource.url).collect();
+        urls.sort();
+        assert_eq!(urls, ["/sheet.json", "/sheet.png"]);
     }
 
     #[test]
