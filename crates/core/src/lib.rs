@@ -5923,6 +5923,105 @@ mod tests {
     }
 
     #[test]
+    fn globe_fill_redraw_and_edge_cache_match_fresh_renders() {
+        // Exercises both on-map translucent globe fills (ring-outline scan) and horizon-crossing
+        // fills (`edge_cache` keyed by screen mapping, tile wrap, and fill-translate).
+        let style = r##"{
+            "version": 8,
+            "projection": {"type": "globe"},
+            "sources": {
+                "g": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {"type": "Feature", "properties": {"kind": "world"}, "geometry": {"type": "Polygon", "coordinates": [[[-180, -85], [180, -85], [180, 85], [-180, 85], [-180, -85]]]}},
+                            {"type": "Feature", "properties": {"kind": "box"}, "geometry": {"type": "Polygon", "coordinates": [[[-30, -20], [30, -20], [30, 30], [-30, 30], [-30, -20]]]}}
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#fff"}},
+                {"id": "world", "type": "fill", "source": "g", "filter": ["==", ["get", "kind"], "world"], "paint": {"fill-color": "#2266cc", "fill-opacity": 0.6}},
+                {"id": "world-shifted", "type": "fill", "source": "g", "filter": ["==", ["get", "kind"], "world"], "paint": {"fill-color": "#cc6622", "fill-opacity": 0.3, "fill-translate": [12, -8]}},
+                {"id": "box", "type": "fill", "source": "g", "filter": ["==", ["get", "kind"], "box"], "paint": {"fill-color": "#0000ff", "fill-layer-opacity": 0.5}}
+            ]
+        }"##;
+        let views = [
+            View {
+                center: [0.0, 0.0],
+                zoom: 1.0,
+                bearing: 0.0,
+                width: 256,
+                height: 256,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            },
+            // Same camera redraw (hits both ring-outline scan and edge_cache).
+            View {
+                center: [0.0, 0.0],
+                zoom: 1.0,
+                bearing: 0.0,
+                width: 256,
+                height: 256,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            },
+            // Bearing, margin, DPR, and polar camera shifts must invalidate edge_cache cleanly.
+            View {
+                center: [0.0, 0.0],
+                zoom: 1.0,
+                bearing: 35.0,
+                width: 256,
+                height: 256,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            },
+            View {
+                center: [0.0, 0.0],
+                zoom: 1.0,
+                bearing: 35.0,
+                width: 256,
+                height: 256,
+                pixel_ratio: 1.0,
+                margin: 24,
+                tiled: false,
+            },
+            View {
+                center: [0.0, 0.0],
+                zoom: 1.0,
+                bearing: 35.0,
+                width: 128,
+                height: 128,
+                pixel_ratio: 2.0,
+                margin: 0,
+                tiled: false,
+            },
+            View {
+                center: [0.0, 85.0],
+                zoom: 0.5,
+                bearing: 0.0,
+                width: 256,
+                height: 256,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            },
+        ];
+        let mut reused = Renderer::new(style, views[0]).unwrap();
+        for (i, &v) in views.iter().enumerate() {
+            reused.set_view(v);
+            let got = reused.render().unwrap();
+            let expected = Renderer::new(style, v).unwrap().render().unwrap();
+            assert_eq!(got, expected, "view {i} diverged from fresh render");
+        }
+    }
+
+    #[test]
     fn style_globe_projection_renders_disk_and_transitions_to_mercator() {
         let globe_style = r##"{
             "version": 8,

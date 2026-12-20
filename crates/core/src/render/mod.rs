@@ -350,7 +350,8 @@ fn subdivide(
     project: impl Fn([f64; 2]) -> [f64; 2],
     caps: Option<(bool, bool)>,
     crs: &mut Vec<[f64; 2]>,
-) -> Vec<usize> {
+    boundary: &[[u32; 2]],
+) -> (Vec<usize>, bool) {
     let mut mids: HashMap<(usize, usize), usize> = HashMap::default();
     let mut out = Vec::with_capacity(triangles.len());
     let mut todo: Vec<[usize; 3]> = triangles.as_chunks::<3>().0.iter().map(|t| [t[0], t[1], t[2]]).collect();
@@ -461,7 +462,9 @@ fn subdivide(
             }
         }
     }
-    out
+    let boundary_intact = !boundary.is_empty()
+        && boundary.iter().all(|&[i, j]| !mids.contains_key(&(i.min(j) as usize, i.max(j) as usize)));
+    (out, boundary_intact)
 }
 
 /// Reused across the sorted features of one line or fill bucket.
@@ -799,6 +802,21 @@ struct Rounding {
     output: Vec<[f64; 2]>,
 }
 
+/// Cap cached `edge_triangles` vertices + indices per fill bucket (~0.5 MiB worst case).
+const EDGE_CACHE_MAX_ELEMENTS: usize = 65_536;
+
+type EdgeCacheKey = (usize, i32, [u64; 2]);
+type EdgeMesh = (Vec<[f64; 2]>, Vec<usize>);
+
+/// Single-camera cache of `edge_triangles` meshes on a `FillBucket`.
+/// Cleared whenever `Warp::screen_key` changes so pan/zoom never grows memory.
+#[derive(Default)]
+struct EdgeCache {
+    screen_key: u64,
+    elements: usize,
+    entries: HashMap<EdgeCacheKey, EdgeMesh>,
+}
+
 /// A fill layer's polygons in one tile, triangulated (lazily on Mercator).
 struct FillBucket {
     features: Vec<BucketFeature>,
@@ -810,6 +828,8 @@ struct FillBucket {
     triangles: RefCell<Vec<usize>>,
     /// Directed outline of each polygon's triangles (see `triangle_outline`).
     outline: RefCell<Vec<[u32; 2]>>,
+    /// Screen-space `edge_triangles` meshes for the current camera.
+    edge_cache: RefCell<EdgeCache>,
 }
 
 /// Fast path for a simple strictly convex single ring with at least 4 distinct vertices and small
@@ -1066,11 +1086,14 @@ impl FillBucket {
         let mut checked = CheckedEdges::default();
         let mut triangles = Vec::new();
         let mut indices = Vec::new();
+        let mut outline_storage = Vec::new();
+        let mut outline_edges = Vec::new();
         let projection = ctx.tile_to_crs(&tf.tile, Granularity::Fill);
         // Every polygon in the bucket shares the same buffered tile.
         let smooth = projection.is_some() && !features.is_empty() && ctx.smooth_tile(&tf.tile);
         let flat = smooth && ctx.flat_tile(&tf.tile);
         let globe = ctx.transform.warp().filter(|w| w.is_globe());
+        let pure_globe = globe.is_some_and(|w| w.globeness() >= 0.9999);
         let tile = tf.tile.canonical;
         let north = tile.y == 0 && globe.and_then(|w| w.north_pole()).is_some();
         let south = tile.y == (1u32 << tile.z) - 1 && globe.and_then(|w| w.south_pole()).is_some();
@@ -1144,7 +1167,16 @@ impl FillBucket {
                 indices.clear();
                 earcut.get_or_insert_with(earcut::Earcut::new).earcut_slice(&points[start..], &holes, &mut indices);
                 let mut edge = false;
+                let pre_outline = std::cell::OnceCell::new();
                 if let Some((project, tol, split)) = &projection {
+                    let ring_end = points.len();
+                    let clip_z0 = pure_globe
+                        && tile.z == 0
+                        && points[start..ring_end].iter().any(|q| q[0] < 0.0 || q[0] > EXTENT);
+                    let ol_start = outline_storage.len();
+                    if pure_globe && !off_map && !clip_z0 && indices.len() > 3 {
+                        triangle_outline(&points[start..ring_end], &indices, &mut outline_storage, &mut outline_edges);
+                    }
                     // Subdivision appends vertices after the rings. Keep indices local.
                     // On a globe's grid a ring's segments stay whole (none is over a cell's
                     // diagonal), and the triangles inside need be no finer than elsewhere.
@@ -1166,6 +1198,7 @@ impl FillBucket {
                             };
                             short(a, b) && short(b, c) && short(c, a)
                         });
+                    let mut boundary_intact = !outline_storage[ol_start..].is_empty();
                     if !flat_polygon {
                         let step_world = step / (EXTENT * (1u64 << tile.z) as f64);
                         let safe_r2 = if tol.is_infinite() {
@@ -1173,7 +1206,7 @@ impl FillBucket {
                         } else {
                             0.0
                         };
-                        indices = subdivide(
+                        let (sub_indices, intact) = subdivide(
                             &mut points,
                             start,
                             &indices,
@@ -1183,7 +1216,10 @@ impl FillBucket {
                             project,
                             off_map.then_some((north, south)),
                             &mut crs,
+                            &outline_storage[ol_start..],
                         );
+                        indices = sub_indices;
+                        boundary_intact = intact;
                         let local = &points[start..];
                         // Only skip checks inside the area sampled by `Ctx::smooth_tile`.
                         if off_map {
@@ -1217,6 +1253,11 @@ impl FillBucket {
                                 });
                         }
                     }
+                    if !edge && boundary_intact {
+                        let _ = pre_outline.set(ol_start..outline_storage.len());
+                    } else {
+                        outline_storage.truncate(ol_start);
+                    }
                 }
                 let tri_start = triangles.len();
                 triangles.extend_from_slice(&indices);
@@ -1224,7 +1265,7 @@ impl FillBucket {
                 let _ = tri_cell.set(tri_start..triangles.len());
                 polygons.push(FillPolygon {
                     bounds: FillPolygon::bounds_of(&points[start..]),
-                    outline: Default::default(),
+                    outline: pre_outline,
                     points: start..points.len(),
                     ring_lens: ring_start..ring_lens.len(),
                     triangles: tri_cell,
@@ -1249,6 +1290,7 @@ impl FillBucket {
         points.shrink_to_fit();
         ring_lens.shrink_to_fit();
         triangles.shrink_to_fit();
+        outline_storage.shrink_to_fit();
         Self {
             features,
             groups,
@@ -1256,7 +1298,8 @@ impl FillBucket {
             points,
             ring_lens,
             triangles: RefCell::new(triangles),
-            outline: Default::default(),
+            outline: RefCell::new(outline_storage),
+            edge_cache: Default::default(),
         }
     }
 }
@@ -2074,8 +2117,26 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         let bucket = tf.bucket_keyed(key, || FillBucket::new(layer, ctx, tf, meters));
         let mut outline = bucket.outline.borrow_mut();
         let mut triangles_buf = bucket.triangles.borrow_mut();
+        let mut edge_cache = ctx.transform.is_projected().then(|| bucket.edge_cache.borrow_mut());
         let to_screen = screen_of(tf);
-        let mirrored = {
+        let (pure_globe_untranslated, tr_key) = if let Some(warp) = ctx.transform.warp() {
+            let tr = ctx.translate(layer, "fill", &tf.tile);
+            let tr_key = [(tr[0] / ctx.transform.world_size).to_bits(), (tr[1] / ctx.transform.world_size).to_bits()];
+            let sk = warp.screen_key();
+            if let Some(cache) = edge_cache.as_mut()
+                && cache.screen_key != sk
+            {
+                cache.entries.clear();
+                cache.elements = 0;
+                cache.screen_key = sk;
+            }
+            (tr == [0.0, 0.0] && warp.is_globe() && warp.globeness() >= 0.9999, tr_key)
+        } else {
+            (false, [0; 2])
+        };
+        let mirrored = if pure_globe_untranslated {
+            false
+        } else {
             let [o, x, y] = [[0.0, 0.0], [EXTENT, 0.0], [0.0, EXTENT]].map(&to_screen);
             (x[0] - o[0]) * (y[1] - o[1]) - (x[1] - o[1]) * (y[0] - o[0]) < 0.0
         };
@@ -2194,7 +2255,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             if opacity < 0.01 || pass == Pass::Translucent {
                 continue;
             }
-            for polygon in &bucket.polygons[polygons.clone()] {
+            for poly_idx in polygons.clone() {
+                let polygon = &bucket.polygons[poly_idx];
                 let is_smooth_poly = tile_smooth && !polygon.edge && !clip_z0_tile && poly_near(polygon);
                 let is_flat_poly = tile_flat && is_smooth_poly;
                 if !ctx.transform.is_projected() && polygon.off_screen(&to_screen, target.clip) {
@@ -2211,27 +2273,62 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 }
                 let points = &bucket.points[polygon.points.clone()];
                 let ring_lens = &bucket.ring_lens[polygon.ring_lens.clone()];
-                let mut owned_edge_tris: Option<Vec<usize>> = None;
-                if let Some(warp) = ctx.transform.warp().filter(|_| polygon.edge) {
-                    let (vertices, triangles) = edge_triangles(ctx, layer, tf, warp, points, ring_lens);
-                    screen = vertices;
-                    owned_edge_tris = Some(triangles);
+                let globe_outline = if pure_globe_untranslated && !polygon.edge && matches!(paint, FillPaint::Color(_))
+                {
+                    polygon.outline.get().filter(|r| !r.is_empty()).cloned()
                 } else {
-                    screen.clear();
-                    if let Some(q) = tile_quad
-                        && is_smooth_poly
-                    {
-                        screen.extend(points.iter().map(|&p| q.eval(p)));
-                    } else {
-                        screen.extend(points.iter().map(|p| to_screen(*p)));
-                    }
-                    if reuse && opacity >= 0.01 {
-                        // Subdivision appends interior vertices after the original rings.
-                        let n: usize = ring_lens.iter().sum();
-                        projected.extend_from_slice(&screen[..n]);
-                    }
-                }
-                if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(&screen, target.clip) {
+                    None
+                };
+                let mut ring_only = 0usize;
+                let mut owned_edge: Option<EdgeMesh> = None;
+                let (active_screen, edge_tris): (&[[f64; 2]], Option<&[usize]>) =
+                    match ctx.transform.warp().filter(|_| polygon.edge) {
+                        Some(warp) => {
+                            let edge_key = (poly_idx, tf.tile.wrap, tr_key);
+                            let cache = edge_cache.as_mut().unwrap();
+                            if !cache.entries.contains_key(&edge_key) {
+                                let mesh = edge_triangles(ctx, layer, tf, warp, points, ring_lens);
+                                let cost = mesh.0.len() + mesh.1.len();
+                                if cache.elements + cost <= EDGE_CACHE_MAX_ELEMENTS {
+                                    cache.elements += cost;
+                                    cache.entries.insert(edge_key, mesh);
+                                } else {
+                                    owned_edge = Some(mesh);
+                                }
+                            }
+                            if let Some((v, t)) = owned_edge.as_ref() {
+                                (v.as_slice(), Some(t.as_slice()))
+                            } else {
+                                let (v, t) = &cache.entries[&edge_key];
+                                (v.as_slice(), Some(t.as_slice()))
+                            }
+                        }
+                        None => {
+                            screen.clear();
+                            let pts = if globe_outline.is_some() {
+                                // Only ring vertices are needed for boundary scanning and antialias outlines.
+                                let ring_count: usize = ring_lens.iter().sum();
+                                ring_only = ring_count;
+                                &points[..ring_count]
+                            } else {
+                                points
+                            };
+                            if let Some(q) = tile_quad
+                                && is_smooth_poly
+                            {
+                                screen.extend(pts.iter().map(|&p| q.eval(p)));
+                            } else {
+                                screen.extend(pts.iter().map(|p| to_screen(*p)));
+                            }
+                            if reuse && opacity >= 0.01 {
+                                // Subdivision appends interior vertices after the original rings.
+                                let n = if ring_only > 0 { ring_only } else { ring_lens.iter().sum() };
+                                projected.extend_from_slice(&screen[..n]);
+                            }
+                            (screen.as_slice(), None)
+                        }
+                    };
+                if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(active_screen, target.clip) {
                     continue;
                 }
                 macro_rules! opaque_run {
@@ -2269,41 +2366,54 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     }};
                 }
                 // Row by row over the whole polygon instead of triangle by triangle.
-                if let FillPaint::Color(c) = paint
-                    && (!ctx.transform.is_projected() || is_smooth_poly)
-                    && let Some(boundary) = polygon.boundary_lazy(
-                        points,
-                        ring_lens,
-                        &mut outline,
-                        &mut triangles_buf,
-                        &mut earcut,
-                        &mut earcut_holes,
-                        &mut earcut_indices,
-                        &mut outline_edges,
-                    )
-                    && scan.runs(rect.unwrap_or(target.clip), &screen, boundary, mirrored, |y, x0, x1, count| {
-                        if let Some(px) = opaque {
-                            opaque_run!(px)(y, x0, x1);
-                        } else {
-                            target.blend_run(rect.is_none().then_some(tf.mask), y, x0..x1, c, count);
-                        }
+                let scanned = if let FillPaint::Color(c) = paint {
+                    let boundary = if let Some(range) = globe_outline {
+                        Some(&outline[range])
+                    } else if !ctx.transform.is_projected() || is_smooth_poly {
+                        polygon.boundary_lazy(
+                            points,
+                            ring_lens,
+                            &mut outline,
+                            &mut triangles_buf,
+                            &mut earcut,
+                            &mut earcut_holes,
+                            &mut earcut_indices,
+                            &mut outline_edges,
+                        )
+                    } else {
+                        None
+                    };
+                    boundary.is_some_and(|boundary| {
+                        scan.runs(rect.unwrap_or(target.clip), active_screen, boundary, mirrored, |y, x0, x1, count| {
+                            if let Some(px) = opaque {
+                                opaque_run!(px)(y, x0, x1);
+                            } else {
+                                target.blend_run(rect.is_none().then_some(tf.mask), y, x0..x1, c, count);
+                            }
+                        })
                     })
-                {
+                } else {
+                    false
+                };
+                if scanned && !ctx.transform.is_projected() {
                     continue;
                 }
-                let triangles: &[usize] = match owned_edge_tris.as_deref() {
-                    Some(t) => t,
-                    None => polygon.ensure_triangles(
-                        points,
-                        ring_lens,
-                        &mut triangles_buf,
-                        &mut earcut,
-                        &mut earcut_holes,
-                        &mut earcut_indices,
-                    ),
+                let active_screen = if !scanned && ring_only > 0 {
+                    screen.extend(points[ring_only..].iter().map(|p| to_screen(*p)));
+                    screen.as_slice()
+                } else {
+                    active_screen
                 };
                 // Patterns of a projected output take the screen position only.
-                vary_of(&mut vary, &tp, pattern_size, if polygon.edge { &screen } else { points }, &screen);
+                if !scanned {
+                    vary_of(
+                        &mut vary,
+                        &tp,
+                        pattern_size,
+                        if polygon.edge { active_screen } else { points },
+                        active_screen,
+                    );
+                }
                 let mut draw_tri = |p: [[f64; 2]; 3], v: [[f32; 2]; 3]| {
                     if let Some(px) = opaque {
                         let Some(setup) = raster::Setup::new(rect.unwrap_or(target.clip), p) else { return };
@@ -2324,45 +2434,62 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     let g = raster::varying_gradients(p, v);
                     raster::triangle(target, Some(tf.mask), p, v, &mut |v: &[f32; 2]| Some(paint.shade(*v, &g)));
                 };
-                let clip_z0 = clip_z0_tile && !polygon.edge;
-                let check_bent = ctx.transform.is_projected() && !polygon.edge && !is_smooth_poly;
-                if check_bent {
-                    checked.reset(triangles.len());
-                }
-                for t in triangles.as_chunks::<3>().0 {
-                    let p = [screen[t[0]], screen[t[1]], screen[t[2]]];
-                    let v = if pattern_size.is_some() { [vary[t[0]], vary[t[1]], vary[t[2]]] } else { [[0.; 2]; 3] };
-                    // Projections keep orientation and bend edges gently, except across a
-                    // singularity (e.g. near the antipode of an azimuthal projection, which spreads
-                    // a triangle's corners around the rim): its chord triangle would cover the map.
+                if !scanned {
+                    let triangles: &[usize] = match edge_tris {
+                        Some(t) => t,
+                        None => polygon.ensure_triangles(
+                            points,
+                            ring_lens,
+                            &mut triangles_buf,
+                            &mut earcut,
+                            &mut earcut_holes,
+                            &mut earcut_indices,
+                        ),
+                    };
+                    let clip_z0 = clip_z0_tile && !polygon.edge;
+                    let check_bent = ctx.transform.is_projected()
+                        && !polygon.edge
+                        && !is_smooth_poly
+                        && (!pure_globe_untranslated || clip_z0);
                     if check_bent {
-                        let tri = [points[t[0]], points[t[1]], points[t[2]]];
-                        if clip_z0 && tri.iter().any(|q| q[0] < 0.0 || q[0] > EXTENT) {
-                            let clipped = clip_tri_x(tri, v, 0.0, EXTENT);
-                            if clipped.len() >= 3 {
-                                let sc: Vec<[f64; 2]> = clipped.iter().map(|(q, _)| to_screen(*q)).collect();
-                                for k in 1..clipped.len() - 1 {
-                                    let cp = [sc[0], sc[k], sc[k + 1]];
-                                    let ct = [clipped[0].0, clipped[k].0, clipped[k + 1].0];
-                                    if (0..3).any(|i| {
-                                        bent(&to_screen, ct[i], ct[(i + 1) % 3], cp[i], cp[(i + 1) % 3], BENT_MIN)
-                                    }) {
-                                        continue;
-                                    }
-                                    draw_tri(cp, [clipped[0].1, clipped[k].1, clipped[k + 1].1]);
-                                }
-                            }
-                            continue;
-                        }
-                        if (0..3).any(|i| {
-                            checked.test(t[i], t[(i + 1) % 3], || {
-                                bent(&to_screen, tri[i], tri[(i + 1) % 3], p[i], p[(i + 1) % 3], BENT_MIN)
-                            })
-                        }) {
-                            continue;
-                        }
+                        checked.reset(triangles.len());
                     }
-                    draw_tri(p, v);
+                    for t in triangles.as_chunks::<3>().0 {
+                        let p = [active_screen[t[0]], active_screen[t[1]], active_screen[t[2]]];
+                        let v =
+                            if pattern_size.is_some() { [vary[t[0]], vary[t[1]], vary[t[2]]] } else { [[0.; 2]; 3] };
+                        // Projections keep orientation and bend edges gently, except across a
+                        // singularity (e.g. near the antipode of an azimuthal projection, which spreads
+                        // a triangle's corners around the rim): its chord triangle would cover the map.
+                        if check_bent {
+                            let tri = [points[t[0]], points[t[1]], points[t[2]]];
+                            if clip_z0 && tri.iter().any(|q| q[0] < 0.0 || q[0] > EXTENT) {
+                                let clipped = clip_tri_x(tri, v, 0.0, EXTENT);
+                                if clipped.len() >= 3 {
+                                    let sc: Vec<[f64; 2]> = clipped.iter().map(|(q, _)| to_screen(*q)).collect();
+                                    for k in 1..clipped.len() - 1 {
+                                        let cp = [sc[0], sc[k], sc[k + 1]];
+                                        let ct = [clipped[0].0, clipped[k].0, clipped[k + 1].0];
+                                        if (0..3).any(|i| {
+                                            bent(&to_screen, ct[i], ct[(i + 1) % 3], cp[i], cp[(i + 1) % 3], BENT_MIN)
+                                        }) {
+                                            continue;
+                                        }
+                                        draw_tri(cp, [clipped[0].1, clipped[k].1, clipped[k + 1].1]);
+                                    }
+                                }
+                                continue;
+                            }
+                            if (0..3).any(|i| {
+                                checked.test(t[i], t[(i + 1) % 3], || {
+                                    bent(&to_screen, tri[i], tri[(i + 1) % 3], p[i], p[(i + 1) % 3], BENT_MIN)
+                                })
+                            }) {
+                                continue;
+                            }
+                        }
+                        draw_tri(p, v);
+                    }
                 }
                 // On a globe, extend fill polygons bordering Mercator's north/south edge to the pole
                 // (mirroring MapLibre GL JS's `Subdivider::_fillPoles`).
@@ -2407,6 +2534,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             }
         }
         drop(triangles_buf);
+        drop(edge_cache);
         drop(outline);
         prepared.push((tf, bucket, outlines, projected));
     }
@@ -2480,13 +2608,17 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     continue;
                 }
                 vary_of(&mut vary, &tp, pattern_size, points, &screen);
+                let pure_globe_outline = !polygon.edge
+                    && !clip_z0
+                    && no_translate
+                    && tile_warp.is_some_and(|w| w.is_globe() && w.globeness() >= 0.9999);
                 let mut start = 0;
                 for &len in rings {
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
                     let open = len >= 2 && points[start] != points[start + len - 1];
-                    // The common solid Mercator (or smooth projected) outline has no varyings, seams or bent edges.
+                    // Solid Mercator, smooth projected, and on-map pure-globe outlines have no varyings, seams or bent edges.
                     if let FillPaint::Color(color) = paint
-                        && (!ctx.transform.is_projected() || is_smooth_poly)
+                        && (!ctx.transform.is_projected() || is_smooth_poly || pure_globe_outline)
                     {
                         let ring = &screen[start..start + len];
                         let mut segment = |a, b| {
@@ -3496,7 +3628,7 @@ mod tests {
         let square = [[0., 0.], [side, 0.], [side, side], [0., side]];
         let triangles = [0, 1, 2, 0, 2, 3];
         let mut flat = square.to_vec();
-        let straight = subdivide(&mut flat, 0, &triangles, EXTENT, BEND_PX, 0.0, |p| p, None, &mut Vec::new());
+        let straight = subdivide(&mut flat, 0, &triangles, EXTENT, BEND_PX, 0.0, |p| p, None, &mut Vec::new(), &[]).0;
         assert_eq!(flat.len(), 4);
         assert_eq!(straight.len(), 6);
         let mut bent = square.to_vec();
@@ -3510,7 +3642,9 @@ mod tests {
             |[x, y]| [x, y + 4. * (x / side).powi(2)],
             None,
             &mut Vec::new(),
-        );
+            &[],
+        )
+        .0;
         assert!(curved.len() > straight.len());
         let center = [side / 2.; 2];
         assert_eq!(bent.iter().filter(|p| **p == center).count(), 1);
@@ -3546,7 +3680,9 @@ mod tests {
                 |p| p,
                 Some((north, !north)),
                 &mut Vec::new(),
-            );
+                &[],
+            )
+            .0;
             assert!(tris.is_empty());
             assert_eq!(points.len(), 3);
         }
@@ -3567,7 +3703,9 @@ mod tests {
                 |p| p,
                 prune.then_some((north, south)),
                 &mut Vec::new(),
-            );
+                &[],
+            )
+            .0;
             let mut edges = Vec::new();
             for t in indices.as_chunks::<3>().0 {
                 for i in 0..3 {
@@ -3599,7 +3737,9 @@ mod tests {
                 |p| p,
                 Some((true, false)),
                 &mut Vec::new(),
+                &[],
             )
+            .0
             .is_empty()
         );
         // A triangle with one vertex strictly past the polar boundary can still produce a polar edge.
@@ -3615,7 +3755,9 @@ mod tests {
                 |p| p,
                 Some((true, false)),
                 &mut Vec::new(),
+                &[],
             )
+            .0
             .is_empty()
         );
     }
@@ -3624,7 +3766,7 @@ mod tests {
     fn subdivision_keeps_indices_relative_to_each_polygon() {
         let polygon = [[0., 0.], [4., 0.], [0., 4.]];
         let mut single = polygon.to_vec();
-        let expected = subdivide(&mut single, 0, &[0, 1, 2], 2., BEND_PX, 0.0, |p| p, None, &mut Vec::new());
+        let expected = subdivide(&mut single, 0, &[0, 1, 2], 2., BEND_PX, 0.0, |p| p, None, &mut Vec::new(), &[]).0;
         assert!(single.len() > polygon.len());
         // The outline pass projects only this prefix, even after triangulation is refined.
         assert_eq!(&single[..polygon.len()], &polygon);
@@ -3632,7 +3774,8 @@ mod tests {
         let prefix = [[11., 10.], [10., 10.], [11., 11.]];
         let mut shared = prefix.to_vec();
         shared.extend_from_slice(&polygon);
-        let actual = subdivide(&mut shared, prefix.len(), &[0, 1, 2], 2., BEND_PX, 0.0, |p| p, None, &mut Vec::new());
+        let actual =
+            subdivide(&mut shared, prefix.len(), &[0, 1, 2], 2., BEND_PX, 0.0, |p| p, None, &mut Vec::new(), &[]).0;
         assert_eq!(actual, expected);
         assert_eq!(&shared[..prefix.len()], &prefix);
         assert_eq!(&shared[prefix.len()..], &single);
