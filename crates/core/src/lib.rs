@@ -288,6 +288,7 @@ pub struct Renderer {
     fades: Option<Box<symbol::fade::Fades>>,
     // Only true inside render_inner while the current view is missing resources.
     preview: bool,
+    glyph_preview: bool,
     #[cfg(test)]
     probe: frame_bench::Probe,
     style: Rc<style::Style>,
@@ -723,6 +724,7 @@ impl Renderer {
             glyph_urls: Default::default(),
             fades: None,
             preview: false,
+            glyph_preview: false,
             glyph_plan: Default::default(),
             #[cfg(test)]
             probe: Default::default(),
@@ -1547,8 +1549,14 @@ impl Renderer {
     /// Resources still required before `render` can run. May grow after `provide`
     /// (tiles → glyph ranges → ...), so call it again after every round of `provide`.
     pub fn needs(&self) -> Vec<Resource> {
+        self.frame_needs().0
+    }
+
+    // The flag means only glyph ranges are outstanding. Check before
+    // merging URLs so a sprite/tile URL alias cannot hide a dependency.
+    fn frame_needs(&self) -> (Vec<Resource>, bool) {
         if self.active_warp().is_some_and(|w| w.is_empty()) {
-            return vec![];
+            return (vec![], false);
         }
         let mut out: BTreeSet<String> = match self.export {
             Some(_) => BTreeSet::new(),
@@ -1579,12 +1587,13 @@ impl Renderer {
             }
         }
         let glyphs = if self.export.is_some() { vec![] } else { self.glyph_needs() };
+        let glyph_only = out.is_empty() && !glyphs.is_empty();
         out.extend(glyphs.iter().map(|(url, _)| url.clone()));
         let mut glyph_urls = self.glyph_urls.borrow_mut();
         for (url, (key, cps)) in glyphs {
             glyph_urls.entry(url).or_insert_with(|| (key, BTreeSet::new())).1.extend(cps);
         }
-        out.into_iter().map(|url| Resource { url }).collect()
+        (out.into_iter().map(|url| Resource { url }).collect(), glyph_only)
     }
 
     fn eval_context(&self, zoom: f64) -> expression::EvalContext<'static> {
@@ -1770,8 +1779,11 @@ impl Renderer {
                     Rc::clone(src.buckets.borrow_mut().entry((data_id, rt.canonical, rt.overscaled_z)).or_default());
                 // Reuse finished buckets, but don't cache layouts built with
                 // incomplete glyph ranges, sprites or fallback geometries.
-                let buckets =
-                    if self.preview { Rc::new(std::cell::RefCell::new(buckets.borrow().clone())) } else { buckets };
+                let buckets = if self.preview && !self.glyph_preview {
+                    Rc::new(std::cell::RefCell::new(buckets.borrow().clone()))
+                } else {
+                    buckets
+                };
                 (rt, layers, buckets)
             })
             .collect()
@@ -1904,7 +1916,9 @@ impl Renderer {
         if self.tiled() {
             return self.render_retaining(oldest).map(|rgba| (rgba, false));
         }
-        self.preview = !self.needs().is_empty();
+        let (pending, glyph_only) = self.frame_needs();
+        self.preview = !pending.is_empty();
+        self.glyph_preview = glyph_only;
         if self.preview {
             self.invalidate_frame();
         }
@@ -1922,6 +1936,7 @@ impl Renderer {
         }
         if self.preview {
             self.preview = false;
+            self.glyph_preview = false;
             self.evict(oldest.min(self.clock));
         }
         if animated {
@@ -2334,15 +2349,18 @@ impl Renderer {
             for (rt, tl, tile_buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let l = self.source_layer(src, layer, tl.as_deref()).unwrap_or(&empty);
+                let key = self.symbol_key(layer, rt);
+                // Use completed symbols but never insert incomplete layouts
+                // into the cache shared by glyph-only previews.
+                let readable = !dynamic && (!self.glyph_preview || tile_buckets.borrow().contains_key(&key));
                 let tf = render::TileFeatures {
                     tile: rt,
                     mask: &no_mask,
                     layer: l,
-                    buckets: (!dynamic).then_some(tile_buckets),
+                    buckets: readable.then_some(tile_buckets),
                 };
                 // The layout is camera-independent except for the world copy (in its tile) and the
                 // pixel ratio (icon scaling and the sprite); placement is redone each render.
-                let key = self.symbol_key(layer, rt);
                 let prepared = labels.as_mut().and_then(|map| map.remove(&(index, rt)));
                 buckets.push(tf.bucket_keyed(key, || {
                     let glyph_layer = (prepared.is_some() && self.export.is_none()).then_some(index);
@@ -2810,6 +2828,51 @@ mod tests {
         renderer.provide("/glyphs/Test Font/12288-12543", None);
         assert!(renderer.needs().is_empty());
         assert!(renderer.render().is_ok());
+    }
+
+    #[test]
+    fn glyph_preview_reuses_geometry_but_does_not_cache_partial_labels() {
+        let style = serde_json::json!({
+            "version":8, "sprite":"/sheet", "glyphs":"/{fontstack}/{range}",
+            "sources":{"g":{"type":"geojson","data":{"type":"FeatureCollection","features":[
+                {"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[45,40]}},
+                {"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[44,39],[46,39],[46,41],[44,41],[44,39]]]}}
+            ]}}},
+            "layers":[
+                {"id":"area","source":"g","type":"fill"},
+                {"id":"labels","source":"g","type":"symbol","layout":{"text-field":"A","text-font":["Test Font"]}}
+            ]
+        });
+        let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        // While a sprite is missing, even non-symbol layers may depend on
+        // incomplete image lookups. Keep their preview buckets temporary.
+        r.render_frame(0, None).unwrap();
+        assert!(r.sources["g"].buckets.borrow().values().all(|b| b.borrow().is_empty()));
+        r.provide("/sheet.json", Some(b"{}"));
+        r.provide("/sheet.png", Some(&encode_png(&[255; 4], 1, 1).unwrap()));
+        let geometry = |r: &Renderer| {
+            let cache = r.sources["g"].buckets.borrow();
+            let buckets = cache.values().next().unwrap().borrow();
+            assert_eq!(buckets.len(), 1);
+            let (key, bucket) = buckets.iter().next().unwrap();
+            assert!(matches!(key, render::BucketKey::Geometry { .. }));
+            Rc::clone(bucket)
+        };
+        let (first, _) = r.render_frame(0, None).unwrap();
+        assert!(first.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        let before = geometry(&r);
+        r.set_view(View { center: [45.1, 40.], ..view });
+        r.render_frame(0, None).unwrap();
+        assert!(Rc::ptr_eq(&before, &geometry(&r)));
+        assert_eq!(r.needs(), [Resource { url: "/Test Font/0-255".into() }]);
+        r.provide("/Test Font/0-255", None);
+        assert!(r.needs().is_empty());
+        r.render_frame(0, None).unwrap();
+        let cache = r.sources["g"].buckets.borrow();
+        let buckets = cache.values().next().unwrap().borrow();
+        assert!(buckets.values().any(|b| Rc::ptr_eq(&before, b)));
+        assert!(buckets.keys().any(|k| matches!(k, render::BucketKey::Symbol { .. })));
     }
 
     #[test]
