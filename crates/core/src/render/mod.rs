@@ -1558,8 +1558,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let has_outline_color = layer.paint_properties().is_set("fill-outline-color");
     let has_pattern = layer.paint_properties().is_set("fill-pattern");
     let constant_opaque = !has_pattern
-        && layer.paint("fill-color").is_constant()
-        && layer.paint("fill-opacity").is_constant()
+        && layer.paint("fill-color").is_feature_constant()
+        && layer.paint("fill-opacity").is_feature_constant()
         && matches!(ctx.paint(layer, "fill-color", None, &tiles.first().map_or(dummy_tile(), |t| t.tile)), Value::Color(c) if c.premultiplied_rgba()[3] == 1.0)
         && tiles.first().is_some_and(|t| num(&ctx.paint(layer, "fill-opacity", None, &t.tile)) == 1.0);
     if pass == Pass::Opaque && !constant_opaque {
@@ -1699,7 +1699,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             } else {
                 FillPaint::Color(fill_color)
             };
-            // A zoom- or feature-dependent color can also be opaque. It
+            // A feature-dependent color can also be opaque. It
             // replaces visible pixels but must not write the opaque pass's depth.
             let opaque = match paint {
                 FillPaint::Color(c) => raster::opaque_pixel(c),
@@ -3377,5 +3377,108 @@ mod tests {
             assert!(previous.as_ref() != Some(&rgba));
             previous = Some(rgba);
         }
+    }
+
+    #[test]
+    fn zoom_dependent_opaque_fill_enters_opaque_pass_only_when_fully_opaque() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+        let doc = crate::style::Style::parse(json!({
+            "version": 8,
+            "sources": { "s": { "type": "vector" } },
+            "layers": [{
+                "id": "buildings",
+                "type": "fill",
+                "source": "s",
+                "source-layer": "b",
+                "paint": {
+                    "fill-color": ["interpolate", ["linear"], ["zoom"], 1, "#445566", 2, "#112233"],
+                    "fill-opacity": ["interpolate", ["linear"], ["zoom"], 1, 0.5, 2, 1.0]
+                }
+            }]
+        }));
+        let mvt_layer = crate::mvt::Layer {
+            name: "b".into(),
+            extent: 4096,
+            features: vec![crate::mvt::Feature {
+                id: None,
+                ty: GeomType::Polygon,
+                properties: crate::expression::Properties::Object(Default::default()),
+                geometry: crate::mvt::Geometry::from_paths(vec![vec![
+                    [512, 512],
+                    [3584, 512],
+                    [3584, 3584],
+                    [512, 3584],
+                    [512, 512],
+                ]]),
+            }],
+        };
+        let tile =
+            crate::tile::RenderTile { canonical: crate::tile::TileId { z: 0, x: 0, y: 0 }, overscaled_z: 0, wrap: 0 };
+        let images = crate::hash::HashMap::default();
+        let mask = raster::Mask::from_quad(128, 128, [[0.0, 0.0], [128.0, 0.0], [128.0, 128.0], [0.0, 128.0]]);
+        let tf = TileFeatures { tile, layer: &mvt_layer, mask: &mask, buckets: None };
+        for (zoom, expected) in [(1.5, false), (2.0, true)] {
+            let transform = crate::tile::Transform::new([0.0, 0.0], zoom, 0.0, 128.0, 128.0, 1.0);
+            let ctx = Ctx::new(&transform, &images);
+            let mut target = raster::Target::new(128, 128);
+            target.occ = vec![0; 128 * 128];
+            target.layer = 2;
+            assert_eq!(
+                draw_fill(&mut target, &doc.layers[0], &ctx, std::slice::from_ref(&tf), Pass::Opaque),
+                expected,
+                "zoom {zoom}"
+            );
+            assert_eq!(target.occ.contains(&2), expected, "zoom {zoom}");
+        }
+
+        // End-to-end: a zoom-dependent opaque fill above a translucent layer matches Pass::All order.
+        let make = |cutoff: bool| {
+            let mut layers = vec![
+                json!({ "id": "bg", "type": "background", "paint": { "background-color": "#ffffff" } }),
+                json!({ "id": "under", "type": "fill", "source": "g", "paint": { "fill-color": "#ff0000", "fill-opacity": 0.5 } }),
+                json!({
+                    "id": "over",
+                    "type": "fill",
+                    "source": "g",
+                    "paint": {
+                        "fill-color": ["interpolate", ["linear"], ["zoom"], 2, "#00aa00", 3, "#0044ff"],
+                        "fill-opacity": ["interpolate", ["linear"], ["zoom"], 2, 0.5, 3, 1.0],
+                        "fill-translate": [12, 8]
+                    }
+                }),
+            ];
+            if cutoff {
+                layers.insert(
+                    0,
+                    json!({
+                        "id": "cutoff",
+                        "type": "fill",
+                        "source": "g",
+                        "layout": { "visibility": "none" },
+                        "paint": { "fill-color": "#000", "fill-blend-mode": "multiply" }
+                    }),
+                );
+            }
+            json!({
+                "version": 8,
+                "sources": {
+                    "g": {
+                        "type": "geojson",
+                        "data": {
+                            "type": "Feature",
+                            "properties": {},
+                            "geometry": { "type": "Polygon", "coordinates": [[[-12,-12],[12,-12],[12,12],[-12,12],[-12,-12]]] }
+                        }
+                    }
+                },
+                "layers": layers
+            })
+            .to_string()
+        };
+        let view = View { center: [0.0, 0.0], zoom: 3.0, tiled: false, ..View::tile(0, 0, 0, 128) };
+        let with_opaque = Renderer::new(&make(false), view).unwrap().render().unwrap();
+        let without_opaque = Renderer::new(&make(true), view).unwrap().render().unwrap();
+        assert_eq!(with_opaque, without_opaque);
     }
 }
