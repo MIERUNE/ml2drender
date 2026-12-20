@@ -520,16 +520,74 @@ struct FillBucket {
     ring_lens: Vec<usize>,
     /// Indices are relative to each polygon's slice of points.
     triangles: Vec<usize>,
+    /// Directed outline of each polygon's triangles (see `triangle_outline`).
+    outline: RefCell<Vec<[u32; 2]>>,
+}
+
+/// The edges left when a polygon's triangles, all turned the same way, cancel the edges they
+/// share: the triangles cover what these edges wind around. Pushes nothing if a triangle has no
+/// area or the coordinates are not small integers (the signs here must be exact).
+fn triangle_outline(points: &[[f64; 2]], triangles: &[usize], out: &mut Vec<[u32; 2]>, edges: &mut Vec<u64>) {
+    const LIMIT: f64 = (1 << 24) as f64;
+    if points.len() > (1 << 31) || !points.iter().flatten().all(|v| v.fract() == 0.0 && v.abs() < LIMIT) {
+        return;
+    }
+    edges.clear();
+    for t in triangles.as_chunks::<3>().0 {
+        let [a, b, c] = t.map(|i| points[i]);
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if area == 0.0 {
+            return;
+        }
+        let t = if area < 0.0 { [t[0], t[2], t[1]] } else { *t };
+        for k in 0..3 {
+            let (i, j) = (t[k], t[(k + 1) % 3]);
+            // Sort by the unordered pair of vertex indices, keeping direction in the low bit.
+            // Coincident edges with distinct indices cancel later at the same scanline cut.
+            edges.push(((i.min(j) as u64) << 32) | ((i.max(j) as u64) << 1) | u64::from(i > j));
+        }
+    }
+    edges.sort_unstable();
+    for group in edges.chunk_by(|a, b| a >> 1 == b >> 1) {
+        let net: i32 = group.iter().map(|e| if e & 1 == 0 { 1 } else { -1 }).sum();
+        let (i, j) = ((group[0] >> 32) as u32, (group[0] as u32) >> 1);
+        for _ in 0..net.abs() {
+            out.push(if net > 0 { [i, j] } else { [j, i] });
+        }
+    }
 }
 
 struct FillPolygon {
     points: std::ops::Range<usize>,
     ring_lens: std::ops::Range<usize>,
     triangles: std::ops::Range<usize>,
+    outline: std::cell::OnceCell<std::ops::Range<usize>>,
     /// Whether a ring leaves the projected output's map (e.g. through an azimuthal projection's
     /// antipode, which spreads over its outline): triangles cannot follow the edge there, so the
     /// polygon is triangulated on screen instead, along the edge (`Warp::project_screen`).
     edge: bool,
+}
+
+impl FillPolygon {
+    // Build only on the first visible, opaque, non-projected draw. A lone
+    // triangle already draws one run per row and needs no outline.
+    fn boundary<'a>(
+        &self,
+        points: &[[f64; 2]],
+        triangles: &[usize],
+        storage: &'a mut Vec<[u32; 2]>,
+        edges: &mut Vec<u64>,
+    ) -> Option<&'a [[u32; 2]]> {
+        if triangles.len() <= 3 {
+            return None;
+        }
+        let range = self.outline.get_or_init(|| {
+            let start = storage.len();
+            triangle_outline(points, triangles, storage, edges);
+            start..storage.len()
+        });
+        (!range.is_empty()).then(|| &storage[range.clone()])
+    }
 }
 
 impl FillBucket {
@@ -596,6 +654,7 @@ impl FillBucket {
                 let tri_start = triangles.len();
                 triangles.extend_from_slice(&indices);
                 polygons.push(FillPolygon {
+                    outline: Default::default(),
                     points: start..points.len(),
                     ring_lens: ring_start..ring_lens.len(),
                     triangles: tri_start..triangles.len(),
@@ -606,7 +665,7 @@ impl FillBucket {
         }
         points.shrink_to_fit();
         triangles.shrink_to_fit();
-        Self { features, groups, polygons, points, ring_lens, triangles }
+        Self { features, groups, polygons, points, ring_lens, triangles, outline: Default::default() }
     }
 }
 
@@ -1245,6 +1304,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let lookup = |name: &str| ctx.images.contains_key(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut fill_scan = None;
+    let mut scan = raster::Scan::default();
+    let mut outline_edges = Vec::new();
     let mut screen = Vec::new();
     let mut vary = Vec::new();
     let vary_of = |vary: &mut Vec<[f32; 2]>,
@@ -1275,7 +1336,12 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             BucketKey::geometry(layer, ctx)
         };
         let bucket = tf.bucket_keyed(key, || FillBucket::new(layer, ctx, tf, meters));
+        let mut outline = bucket.outline.borrow_mut();
         let to_screen = screen_of(tf);
+        let mirrored = {
+            let [o, x, y] = [[0.0, 0.0], [EXTENT, 0.0], [0.0, EXTENT]].map(&to_screen);
+            (x[0] - o[0]) * (y[1] - o[1]) - (x[1] - o[1]) * (y[0] - o[0]) < 0.0
+        };
         let tp = pattern::TilePattern::new(ctx, &tf.tile);
         let mut outlines = Vec::new();
         // In the combined pass the outline visits the same rings in fill order.
@@ -1397,11 +1463,10 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 }
                 // Patterns of a projected output take the screen position only.
                 vary_of(&mut vary, &tp, pattern_size, if polygon.edge { &screen } else { points }, &screen);
-                let mut draw_tri = |p: [[f64; 2]; 3], v: [[f32; 2]; 3]| {
-                    if let Some(px) = opaque {
-                        let w = target.w;
-                        let Some(setup) = raster::Setup::new(rect.unwrap_or(target.clip), p) else { return };
-                        setup.runs(|y, x0, x1| {
+                macro_rules! opaque_run {
+                    ($px:expr) => {{
+                        |y, x0, x1| {
+                            let (px, w) = ($px, target.w);
                             let run = if rect.is_some() { Some(x0..x1) } else { tf.mask.clip_run(y, x0, x1) };
                             if let Some(run) = run {
                                 let range = y * w + run.start..y * w + run.end;
@@ -1429,7 +1494,21 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                                     target.px[i] = px;
                                 }
                             }
-                        });
+                        }
+                    }};
+                }
+                // Row by row over the whole polygon instead of triangle by triangle.
+                if let Some(px) = opaque
+                    && !ctx.transform.is_projected()
+                    && let Some(boundary) = polygon.boundary(points, &triangles, &mut outline, &mut outline_edges)
+                    && scan.runs(rect.unwrap_or(target.clip), &screen, boundary, mirrored, opaque_run!(px))
+                {
+                    continue;
+                }
+                let mut draw_tri = |p: [[f64; 2]; 3], v: [[f32; 2]; 3]| {
+                    if let Some(px) = opaque {
+                        let Some(setup) = raster::Setup::new(rect.unwrap_or(target.clip), p) else { return };
+                        setup.runs(opaque_run!(px));
                         return;
                     }
                     if let FillPaint::Color(c) = paint {
@@ -1521,6 +1600,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 }
             }
         }
+        drop(outline);
         prepared.push((tf, bucket, outlines, projected));
     }
     // Outlines are drawn after all fills (MapLibre's separate outline pass). Reading `occ`
@@ -1561,6 +1641,32 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 for &len in rings {
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
                     let open = len >= 2 && points[start] != points[start + len - 1];
+                    // The common solid Mercator outline has no varyings, seams or bent edges.
+                    if let FillPaint::Color(color) = paint
+                        && !ctx.transform.is_projected()
+                    {
+                        let ring = &screen[start..start + len];
+                        let mut segment = |a, b| {
+                            raster::line(
+                                target,
+                                &|x, y| tf.mask.get(x, y) && visible(y * w + x),
+                                a,
+                                b,
+                                &mut |dist, _| {
+                                    let alpha = 1.0 - raster::smoothstep(0.0, 1.0, dist as f32);
+                                    Some(color.map(|c| c * alpha))
+                                },
+                            );
+                        };
+                        for &[a, b] in ring.array_windows::<2>() {
+                            segment(a, b);
+                        }
+                        if open {
+                            segment(ring[len - 1], ring[0]);
+                        }
+                        start += len;
+                        continue;
+                    }
                     for i in 1..len + open as usize {
                         let (a, b) = (start + i - 1, start + i % len);
                         let (mut pa, mut pb) = (points[a], points[b]);
@@ -2080,6 +2186,125 @@ fn classify_paths<'a>(rings: impl ExactSizeIterator<Item = &'a [[f64; 2]]>, max_
 mod tests {
     use super::*;
     use crate::tile::TileId;
+
+    #[test]
+    fn polygon_scan_cancels_a_diagonal_with_duplicated_vertices() {
+        let points = [[0., 0.], [4., 0.], [4., 4.], [0., 4.], [0., 0.], [4., 4.]];
+        // The second triangle uses copies of the diagonal's endpoints and opposite winding.
+        let mut outline = Vec::new();
+        triangle_outline(&points, &[0, 1, 2, 4, 3, 5], &mut outline, &mut Vec::new());
+        let mut rows = Vec::new();
+        assert!(raster::Scan::default().runs([0, 0, 4, 4], &points, &outline, false, |y, x0, x1| {
+            rows.push((y, x0, x1));
+        }));
+        assert_eq!(rows, [(0, 0, 4), (1, 0, 4), (2, 0, 4), (3, 0, 4)]);
+    }
+
+    #[test]
+    fn fill_boundaries_share_storage_and_cache_failed_attempts() {
+        let polygon =
+            || FillPolygon { points: 0..4, ring_lens: 0..1, triangles: 0..6, outline: Default::default(), edge: false };
+        let points = [[0., 0.], [8., 0.], [8., 8.], [0., 8.]];
+        let mut storage = Vec::new();
+        let mut scratch = Vec::new();
+        let (first, second, invalid) = (polygon(), polygon(), polygon());
+        let triangles = [0, 1, 2, 2, 3, 0];
+        let expected = first.boundary(&points, &triangles, &mut storage, &mut scratch).unwrap().to_vec();
+        assert_eq!(expected.len(), 4);
+        assert!(invalid.boundary(&points, &[0, 1, 2, 2, 3, 3], &mut storage, &mut scratch).is_none());
+        assert!(invalid.outline.get().unwrap().is_empty());
+        second.boundary(&points, &triangles, &mut storage, &mut scratch).unwrap();
+        assert_eq!(first.boundary(&points, &triangles, &mut storage, &mut scratch).unwrap(), expected);
+        assert_eq!(storage.len(), 8);
+    }
+
+    #[test]
+    fn polygon_scan_matches_its_triangles() {
+        // xorshift: reproducible without a dependency.
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let (w, h) = (48usize, 40usize);
+        let mut earcut = earcut::Earcut::new();
+        let (mut scan, mut edges) = (raster::Scan::default(), Vec::new());
+        let (mut scanned, mut outlined, mut refused) = (0, 0, 0);
+        for case in 0..6000 {
+            // Rings of a few points on a coarse or fine grid: coarse grids give collinear,
+            // repeated and crossing edges; some rings are holes, some lie outside the first.
+            let grid = [4, 16, 256][case % 3] as u64;
+            let mut points: Vec<[f64; 2]> = Vec::new();
+            let mut holes = Vec::new();
+            for ring in 0..1 + next(3) {
+                if ring != 0 {
+                    holes.push(points.len());
+                }
+                for _ in 0..3 + next(6) {
+                    points.push([next(grid) as f64 * (256 / grid) as f64, next(grid) as f64 * (256 / grid) as f64]);
+                }
+            }
+            let mut indices: Vec<usize> = Vec::new();
+            earcut.earcut_slice(&points, &holes, &mut indices);
+            let mut outline = Vec::new();
+            triangle_outline(&points, &indices, &mut outline, &mut edges);
+            // Screen transforms that put corners on pixel centers and rows, and rotated ones.
+            let (scale, angle, shift) = match next(4) {
+                0 => (0.125, 0.0, 0.5),
+                1 => (0.25, std::f64::consts::FRAC_PI_2, 0.0),
+                2 => (0.03 + next(1000) as f64 / 2000.0, next(628) as f64 / 100.0, next(100) as f64 / 7.0),
+                _ => (1.0 + next(100) as f64, next(628) as f64 / 100.0, -(next(3000) as f64)),
+            };
+            let (sin, cos) = f64::sin_cos(angle);
+            let mirrored = next(4) == 0;
+            let side = if mirrored { -1.0 } else { 1.0 };
+            let screen: Vec<[f64; 2]> = points
+                .iter()
+                .map(|p| {
+                    let x = side * scale * (cos * p[0] - sin * p[1]) + shift + if mirrored { 40.0 } else { 4.0 };
+                    [x, scale * (sin * p[0] + cos * p[1]) + shift + 2.0]
+                })
+                .collect();
+            let clip = [next(6) as usize, next(6) as usize, w - next(6) as usize, h - next(6) as usize];
+            let mut expected = vec![false; w * h];
+            for t in indices.as_chunks::<3>().0 {
+                if let Some(setup) = raster::Setup::new(clip, t.map(|i| screen[i])) {
+                    setup.runs(|y, x0, x1| expected[y * w + x0..y * w + x1].fill(true));
+                }
+            }
+            if outline.is_empty() {
+                continue;
+            }
+            outlined += 1;
+            let mut actual = vec![false; w * h];
+            let mut rows = Vec::new();
+            let drawn = scan.runs(clip, &screen, &outline, mirrored, |y, x0, x1| {
+                assert!(x0 < x1 && clip[0] <= x0 && x1 <= clip[2] && clip[1] <= y && y < clip[3]);
+                // Runs of a row are disjoint and ascending.
+                assert!(rows.last().is_none_or(|&(py, px)| py < y || (py == y && px <= x0)), "case {case}");
+                rows.push((y, x1));
+                actual[y * w + x0..y * w + x1].fill(true);
+            });
+            if !drawn {
+                assert!(rows.is_empty());
+                refused += 1;
+                continue;
+            }
+            scanned += expected.iter().filter(|c| **c).count();
+            assert!(actual == expected, "case {case}: {points:?} {holes:?} scale {scale} angle {angle} shift {shift}");
+        }
+        assert!(outlined > 3000 && scanned > 100_000 && refused < outlined / 20, "{outlined} {scanned} {refused}");
+        // Too large for the row arithmetic: the caller draws triangles instead.
+        assert!(!scan.runs(
+            [0, 0, 8, 8],
+            &[[0.0, 0.0], [1e300, 0.0], [0.0, f64::NAN]],
+            &[[0, 1], [1, 2], [2, 0]],
+            false,
+            |_, _, _| panic!()
+        ));
+    }
 
     #[test]
     fn fill_clip_requires_a_common_outside_edge() {
