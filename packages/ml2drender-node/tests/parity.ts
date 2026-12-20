@@ -3,13 +3,120 @@
 // Run: node tests/parity.ts (after pnpm build:native and pnpm build:wasm)
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { deflateSync } from 'node:zlib';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { MapRenderer as WasmRenderer } from '../../ml2drender/src/index.ts';
 import { MapRenderer as NodeRenderer } from '../src/index.ts';
+import { rgbaDiff } from '../../../scripts/rgba-diff.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../../ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url)));
-const sprite = await (await (await NodeRenderer.init({ version: 8, sources: {}, layers: [{ id: 'b', type: 'background', paint: { 'background-color': '#36c' } }] }))
-  .renderView({ center: [0, 0], zoom: 0, width: 16, height: 16 })).toPng();
+
+/** Minimal uncompressed RGBA PNG encoder so parity tests need no external fixtures. */
+function encodeRgbaPng(width: number, height: number, pixels: (x: number, y: number) => [number, number, number, number]): Uint8Array<ArrayBuffer> {
+  const crcTable = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[i] = c >>> 0;
+  }
+  const crc32 = (buf: Uint8Array) => {
+    let c = 0xffffffff;
+    for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type: string, data: Uint8Array) => {
+    const out = new Uint8Array(12 + data.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, data.length);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(data, 8);
+    dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+    return out;
+  };
+  const ihdr = new Uint8Array(13);
+  const idv = new DataView(ihdr.buffer);
+  idv.setUint32(0, width);
+  idv.setUint32(4, height);
+  ihdr[8] = 8;
+  ihdr[9] = 6; // RGBA
+  const raw = new Uint8Array(height * (1 + width * 4));
+  for (let y = 0; y < height; y++) {
+    let o = y * (1 + width * 4);
+    raw[o++] = 0;
+    for (let x = 0; x < width; x++) {
+      const [r, g, b, a] = pixels(x, y);
+      raw[o++] = r; raw[o++] = g; raw[o++] = b; raw[o++] = a;
+    }
+  }
+  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const parts = [sig, chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw)), chunk('IEND', new Uint8Array(0))];
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) { out.set(p, offset); offset += p.length; }
+  return out;
+}
+
+/** Minimal MapLibre SDF glyph PBF (fontstack -> glyphs) with smooth circular SDF glyphs for ASCII letters. */
+function encodeGlyphPbf(codes: number[]): Uint8Array<ArrayBuffer> {
+  const varint = (n: number): number[] => {
+    const out: number[] = [];
+    let v = n >>> 0;
+    while (v >= 0x80) { out.push((v & 0x7f) | 0x80); v >>>= 7; }
+    out.push(v);
+    return out;
+  };
+  const fieldBytes = (field: number, data: Uint8Array | number[]) => [
+    ...varint((field << 3) | 2), ...varint(data.length), ...data,
+  ];
+  const glyphMsgs: number[] = [];
+  const w = 14, h = 16, bw = w + 6, bh = h + 6;
+  for (const code of codes) {
+    const bmp = new Uint8Array(bw * bh);
+    const cx = (bw - 1) / 2, cy = (bh - 1) / 2;
+    const rx = 5.5 + (code % 3) * 0.4, ry = 6.5;
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        const d = Math.hypot((x - cx) / rx, (y - cy) / ry) * 6 - 6;
+        bmp[y * bw + x] = Math.max(0, Math.min(255, Math.round(192 - d * 32)));
+      }
+    }
+    const g = [
+      8, ...varint(code),
+      ...fieldBytes(2, bmp),
+      24, w,
+      32, h,
+      40, 2, // zigzag(+1)
+      48, 28, // zigzag(+14)
+      56, 16, // advance
+    ];
+    glyphMsgs.push(...fieldBytes(3, g));
+  }
+  const stack = [...fieldBytes(1, new TextEncoder().encode('Test')), ...glyphMsgs];
+  return new Uint8Array(fieldBytes(1, stack));
+}
+
+const sprite = encodeRgbaPng(32, 16, (x, y) => x < 16
+  ? [((x * 15) & 255), ((y * 15) & 255), 200, 255]
+  : [220, ((x + y) * 9) & 255, 60, 220]);
+const rasterTile = encodeRgbaPng(32, 32, (x, y) => [
+  Math.round((x / 31) * 230) + 20,
+  Math.round((y / 31) * 210) + 30,
+  Math.round(((x ^ y) / 31) * 180) + 40,
+  255,
+]);
+// Synthetic Terrarium DEM tile: smooth hill peaking at tile center.
+const demTile = encodeRgbaPng(32, 32, (x, y) => {
+  const dx = (x - 15.5) / 10, dy = (y - 15.5) / 10;
+  const elev = 400 + 2800 * Math.exp(-(dx * dx + dy * dy)) + 250 * Math.sin(x * 0.4) * Math.cos(y * 0.3);
+  const v = elev + 32768;
+  const r = Math.floor(v / 256);
+  const g = Math.floor(v) & 255;
+  const b = Math.floor((v - Math.floor(v)) * 256) & 255;
+  return [r, g, b, 255];
+});
+const glyphsPbf = encodeGlyphPbf([...Array(95).keys()].map((i) => i + 32));
+
 const point = (id: number, lng: number, lat: number) => ({ type: 'Feature' as const, id, properties: { k: lng }, geometry: { type: 'Point' as const, coordinates: [lng, lat] } });
 const style: StyleSpecification = {
   version: 8,
@@ -27,9 +134,20 @@ const style: StyleSpecification = {
     { id: 'icon', type: 'symbol', source: 'g', layout: { 'icon-image': 'dot' } },
   ],
 };
-const loadResource = async (url: string) => url.endsWith('.json')
-  ? new TextEncoder().encode(JSON.stringify({ dot: { x: 0, y: 0, width: 16, height: 16, pixelRatio: 1 } }))
-  : url.endsWith('.png') ? sprite : null;
+const loadResource = async (url: string) => {
+  if (url.endsWith('.json')) {
+    return new TextEncoder().encode(JSON.stringify({
+      dot: { x: 0, y: 0, width: 16, height: 16, pixelRatio: 1 },
+      pat: { x: 16, y: 0, width: 16, height: 16, pixelRatio: 1 },
+    }));
+  }
+  if (url.endsWith('sprite.png')) return sprite;
+  if (url.endsWith('.pbf')) return glyphsPbf;
+  if (url.startsWith('test://raster/')) return rasterTile;
+  if (url.startsWith('test://dem/')) return demTile;
+  if (url === 'test://image.png') return rasterTile;
+  return null;
+};
 const renderers = [await WasmRenderer.init(style, { wasm, loadResource }), await NodeRenderer.init(style, { loadResource })];
 
 const longlat = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
@@ -103,4 +221,225 @@ for (const [name, call] of cases) {
   const [fromWasm, fromNode] = [await outcome(() => call(renderers[0])), await outcome(() => call(renderers[1]))];
   assert.deepEqual(fromNode, fromWasm, name);
 }
-console.log(`ok: @ml2drender/node and @ml2drender/wasm agree on ${cases.length} calls`);
+
+// Exercise WASM SIMD-specialized rendering paths (Globe, SDF text + halo, raster tiles,
+// projective image, DEM hillshade + color-relief, dashed/patterned lines, heatmap) against Native.
+const richGeoJson = {
+  type: 'FeatureCollection' as const,
+  features: [
+    { type: 'Feature' as const, id: 1, properties: { name: 'Alpha', weight: 1.0 }, geometry: { type: 'Point' as const, coordinates: [-15, 25] } },
+    { type: 'Feature' as const, id: 2, properties: { name: 'Beta', weight: 0.7 }, geometry: { type: 'Point' as const, coordinates: [20, 42] } },
+    { type: 'Feature' as const, id: 3, properties: { name: 'Gamma', weight: 0.9 }, geometry: { type: 'Point' as const, coordinates: [5, 58] } },
+    { type: 'Feature' as const, id: 4, properties: { name: 'Route 1' }, geometry: { type: 'LineString' as const, coordinates: [[-40, 15], [-10, 35], [25, 45], [55, 20]] } },
+    { type: 'Feature' as const, id: 5, properties: { name: 'Zone' }, geometry: { type: 'Polygon' as const, coordinates: [[[-35, 10], [15, 10], [20, 50], [-30, 48], [-35, 10]]] } },
+  ],
+};
+
+const simdSuites: {
+  name: string;
+  style: StyleSpecification;
+  maxPremul: number;
+  run: (r: R) => Promise<Awaited<ReturnType<R['renderView']>>>;
+}[] = [
+  {
+    name: 'mercator SDF text + halo + dashed/patterned lines + heatmap',
+    maxPremul: 1,
+    style: {
+      version: 8,
+      sprite: 'test://sprite',
+      glyphs: 'test://glyphs/{fontstack}/{range}.pbf',
+      sources: { v: { type: 'geojson', data: richGeoJson } },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#f4f6f8' } },
+        { id: 'fill-pat', type: 'fill', source: 'v', paint: { 'fill-pattern': 'pat', 'fill-opacity': 0.85 } },
+        { id: 'heat', type: 'heatmap', source: 'v', paint: { 'heatmap-radius': 18, 'heatmap-opacity': 0.65, 'heatmap-weight': ['coalesce', ['get', 'weight'], 0.5] } },
+        { id: 'dash', type: 'line', source: 'v', paint: { 'line-color': '#1d4ed8', 'line-width': 3.5, 'line-dasharray': [4, 2] } },
+        { id: 'thin', type: 'line', source: 'v', paint: { 'line-color': '#dc2626', 'line-width': 1.25 } },
+        {
+          id: 'txt-pt',
+          type: 'symbol',
+          source: 'v',
+          layout: { 'text-field': ['get', 'name'], 'text-font': ['Test'], 'text-size': 15, 'text-rotate': 12 },
+          paint: { 'text-color': '#111827', 'text-halo-color': '#ffffff', 'text-halo-width': 1.5, 'text-halo-blur': 0.5 },
+        },
+        {
+          id: 'txt-line',
+          type: 'symbol',
+          source: 'v',
+          layout: { 'symbol-placement': 'line-center', 'text-field': ['get', 'name'], 'text-font': ['Test'], 'text-size': 13 },
+          paint: { 'text-color': '#0f172a', 'text-halo-color': '#fef08a', 'text-halo-width': 1.0 },
+        },
+      ],
+    },
+    run: (r) => r.renderView({ center: [5, 34], zoom: 2.2, bearing: 17, width: 160, height: 160, pixelRatio: 1.5 }),
+  },
+  {
+    name: 'mercator raster tiles + DEM hillshade + color-relief',
+    maxPremul: 1,
+    style: {
+      version: 8,
+      sources: {
+        sat: { type: 'raster', tiles: ['test://raster/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 4 },
+        dem: { type: 'raster-dem', tiles: ['test://dem/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 4, encoding: 'terrarium' },
+      },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#102030' } },
+        {
+          id: 'sat',
+          type: 'raster',
+          source: 'sat',
+          paint: { 'raster-fade-duration': 0, 'raster-opacity': 0.85, 'raster-hue-rotate': 25, 'raster-saturation': 0.25, 'raster-contrast': 0.15 },
+        },
+        {
+          id: 'relief',
+          type: 'color-relief',
+          source: 'dem',
+          paint: {
+            'color-relief-opacity': 0.5,
+            'color-relief-color': ['interpolate', ['linear'], ['elevation'], 0, '#1e3a8a', 1500, '#22c55e', 3500, '#f8fafc'],
+          },
+        },
+        {
+          id: 'shade',
+          type: 'hillshade',
+          source: 'dem',
+          paint: { 'hillshade-exaggeration': 0.65, 'hillshade-illumination-anchor': 'map' },
+        },
+      ],
+    },
+    run: (r) => r.renderView({ center: [10, 35], zoom: 2.3, bearing: 22, width: 160, height: 160 }),
+  },
+  {
+    name: 'globe fills + lines + SDF point/line symbols + projective image',
+    maxPremul: 2,
+    style: {
+      version: 8,
+      projection: { type: 'globe' },
+      sprite: 'test://sprite',
+      glyphs: 'test://glyphs/{fontstack}/{range}.pbf',
+      sources: {
+        v: { type: 'geojson', data: richGeoJson },
+        img: { type: 'image', url: 'test://image.png', coordinates: [[-60, 55], [40, 48], [50, -25], [-70, -15]] },
+      },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#dbeafe' } },
+        { id: 'img', type: 'raster', source: 'img', paint: { 'raster-fade-duration': 0, 'raster-opacity': 0.8 } },
+        { id: 'fill', type: 'fill', source: 'v', paint: { 'fill-color': '#10b981', 'fill-opacity': 0.45 } },
+        { id: 'line', type: 'line', source: 'v', paint: { 'line-color': '#1e293b', 'line-width': 2.5 } },
+        {
+          id: 'txt-pt',
+          type: 'symbol',
+          source: 'v',
+          layout: {
+            'text-field': ['get', 'name'],
+            'text-font': ['Test'],
+            'text-size': 15,
+            'text-pitch-alignment': 'map',
+            'text-rotation-alignment': 'map',
+          },
+          paint: { 'text-color': '#111827', 'text-halo-color': '#ffffff', 'text-halo-width': 1.2 },
+        },
+        {
+          id: 'txt-line',
+          type: 'symbol',
+          source: 'v',
+          layout: {
+            'symbol-placement': 'line-center',
+            'text-field': ['get', 'name'],
+            'text-font': ['Test'],
+            'text-size': 14,
+            'text-pitch-alignment': 'map',
+          },
+          paint: { 'text-color': '#7f1d1d', 'text-halo-color': '#ffffff', 'text-halo-width': 1.0 },
+        },
+      ],
+    },
+    run: (r) => r.renderView({ center: [0, 35], zoom: 1.4, bearing: 25, width: 160, height: 160 }),
+  },
+  {
+    name: 'globe direct raster tiles + direct DEM hillshade + color-relief',
+    maxPremul: 2,
+    style: {
+      version: 8,
+      projection: { type: 'globe' },
+      sources: {
+        sat: { type: 'raster', tiles: ['test://raster/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 4 },
+        dem: { type: 'raster-dem', tiles: ['test://dem/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 4, encoding: 'terrarium' },
+      },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#0b132b' } },
+        { id: 'sat', type: 'raster', source: 'sat', paint: { 'raster-fade-duration': 0, 'raster-opacity': 0.9 } },
+        {
+          id: 'relief',
+          type: 'color-relief',
+          source: 'dem',
+          paint: {
+            'color-relief-opacity': 0.45,
+            'color-relief-color': ['interpolate', ['linear'], ['elevation'], 0, '#0284c7', 1600, '#84cc16', 3500, '#ffffff'],
+          },
+        },
+        { id: 'shade', type: 'hillshade', source: 'dem', paint: { 'hillshade-exaggeration': 0.6 } },
+      ],
+    },
+    run: (r) => r.renderView({ center: [15, 25], zoom: 1.2, bearing: -15, width: 160, height: 160 }),
+  },
+  {
+    name: 'projected LCC direct raster + DEM',
+    maxPremul: 2,
+    style: {
+      version: 8,
+      sources: {
+        sat: { type: 'raster', tiles: ['test://raster/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 4 },
+        dem: { type: 'raster-dem', tiles: ['test://dem/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 4, encoding: 'terrarium' },
+      },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#e2e8f0' } },
+        { id: 'sat', type: 'raster', source: 'sat', paint: { 'raster-fade-duration': 0, 'raster-opacity': 0.8 } },
+        { id: 'shade', type: 'hillshade', source: 'dem', paint: { 'hillshade-exaggeration': 0.5 } },
+      ],
+    },
+    run: (r) => r.projected({ projjson: lcc }).render({ bbox: [-3e6, -1e6, 3e6, 4e6], size: 160 }),
+  },
+  {
+    name: 'mercator layer-blend (multiply + screen) + SDF symbols',
+    maxPremul: 1,
+    style: {
+      version: 8,
+      sprite: 'test://sprite',
+      glyphs: 'test://glyphs/{fontstack}/{range}.pbf',
+      sources: {
+        v: { type: 'geojson', data: richGeoJson },
+        sat: { type: 'raster', tiles: ['test://raster/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 4 },
+      },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#cbd5e1' } },
+        { id: 'sat', type: 'raster', source: 'sat', paint: { 'raster-fade-duration': 0, 'raster-opacity': 0.9 } },
+        { id: 'fill-mul', type: 'fill', source: 'v', paint: { 'fill-color': '#f59e0b', 'fill-opacity': 0.75, 'fill-layer-blend': 'multiply' } as Record<string, unknown> },
+        { id: 'line-scr', type: 'line', source: 'v', paint: { 'line-color': '#38bdf8', 'line-width': 4, 'line-layer-blend': 'screen' } as Record<string, unknown> },
+      ],
+    },
+    run: (r) => r.renderView({ center: [5, 34], zoom: 2.2, bearing: 10, width: 160, height: 160 }),
+  },
+];
+
+for (const suite of simdSuites) {
+  const [wr, nr] = [
+    await WasmRenderer.init(suite.style, { wasm, loadResource }),
+    await NodeRenderer.init(suite.style, { loadResource }),
+  ];
+  const [wi, ni] = [await suite.run(wr), await suite.run(nr)];
+  assert.equal(ni.width, wi.width, `${suite.name}: width`);
+  assert.equal(ni.height, wi.height, `${suite.name}: height`);
+  const diff = rgbaDiff(Buffer.from(ni.data), Buffer.from(wi.data));
+  assert.ok(
+    diff.maxPremul <= suite.maxPremul,
+    `${suite.name}: WASM vs Node mismatch (changed=${diff.changed} px, maxPremul=${diff.maxPremul}, maxRgba=${diff.maxRgba})`,
+  );
+  // Also verify non-empty render so a broken fixture cannot pass trivially.
+  assert.ok(wi.data.some((v, i) => i % 4 !== 3 && v !== wi.data[i % 4]), `${suite.name}: rendered flat image`);
+  if (diff.changed > 0) {
+    console.log(`  ${suite.name}: ${diff.changed} px within tolerance (maxPremul=${diff.maxPremul}, maxRgba=${diff.maxRgba})`);
+  }
+}
+
+console.log(`ok: @ml2drender/node and @ml2drender/wasm agree on ${cases.length} exact calls and ${simdSuites.length} SIMD suites`);
