@@ -175,6 +175,15 @@ pub unsafe extern "C" fn ml2d_renderer_set_keep_buckets(r: *mut Renderer, keep: 
     unsafe { &mut *r }.set_keep_buckets(keep);
 }
 
+/// See `Renderer::trim_tiles`.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_trim_tiles(r: *mut Renderer, keep_parent: bool) {
+    unsafe { &mut *r }.trim_tiles(keep_parent);
+}
+
 /// For overlapping renders (see `Renderer::set_ticket`): tiles needed or provided from now on are
 /// kept for render `ticket`.
 ///

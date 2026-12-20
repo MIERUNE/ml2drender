@@ -12,7 +12,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import httpx
 
@@ -29,10 +29,12 @@ __all__ = [
     "SourceTile",
     "Tile",
     "TileMatrixSet",
+    "TileRetention",
     "View",
 ]
 
 Loader = Callable[[str], Awaitable[bytes | None]]
+TileRetention = Literal["lru", "parent", "none"]
 
 
 @dataclass(frozen=True)
@@ -408,6 +410,11 @@ class MapRenderer:
     drops each layer bucket once drawn, lowering peak memory), ``math.inf`` never expires. Fetched bytes are not
     cached.
 
+    ``cache_tiles`` is the tile retention when the last overlapping render finishes: ``"lru"`` (default) keeps the
+    tile cache, ``"parent"`` keeps at most one overzoom vector parent per source, ``"none"`` drops all tiles. The
+    last two release layer buckets and keep the style, TileJSON, sprites and glyphs until ``cache_ttl`` expires.
+    With ``cache_ttl=0`` everything is dropped, whatever ``cache_tiles`` is.
+
     Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list. Renders of one
     renderer overlap: while one waits for resources, others fetch theirs, and a resource several of them need is
     fetched once. Not thread-safe: use it from one thread. Requires asyncio. Decoding and drawing run
@@ -419,16 +426,20 @@ class MapRenderer:
         style: dict[str, Any],
         load_resource: Loader | None = None,
         cache_ttl: float = 300.0,
+        cache_tiles: TileRetention = "lru",
     ) -> None:
         if not isinstance(style, dict) or not isinstance(style.get("layers"), list):
             raise TypeError("style must be a dict with a layers list")
         if cache_ttl != math.inf:
             _nonnegative(cache_ttl, "cache_ttl")
+        if cache_tiles not in ("lru", "parent", "none"):
+            raise TypeError("cache_tiles must be 'lru', 'parent' or 'none'")
         self._style_json = json.dumps(style)
         # A snapshot, for `to_style`.
         self._style = copy.deepcopy(style)
         self._load = load_resource
         self._ttl = cache_ttl
+        self._tiles = cache_tiles
         # The core new renders use, until its TTL expires (with a TTL of 0: until no render uses it, or after
         # `_OVERLAP_RENDERS` renders).
         self._current: _Slot | None = None
@@ -605,8 +616,12 @@ class MapRenderer:
 
     def _release(self, slot: "_Slot") -> None:
         slot.active -= 1
-        if self._ttl == 0 and slot.active == 0 and self._current is slot:
+        if slot.active != 0 or self._current is not slot:
+            return
+        if self._ttl == 0:
             self._current = None
+        elif self._tiles != "lru":
+            slot.native.trim_tiles(self._tiles == "parent")
 
 
 # Zero-TTL renders sharing one core: it keeps what every one of them needs, so too many would raise peak memory.
