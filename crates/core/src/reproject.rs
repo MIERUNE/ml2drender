@@ -246,7 +246,53 @@ const GRID: usize = 8;
 /// Bound of the Mercator picture's area, in output areas.
 const MAX_PICTURE_AREA: f64 = 16.0;
 
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
+
+// Only cells where interpolation fails need exact pixel centers. Keep both the
+// index and payload bounded even when the projection covers a large output.
+const MAX_EXACT_CELLS: usize = 512;
+const MAX_EXACT_SLOTS: usize = 8192;
+const _: () = assert!(GRID * GRID <= u64::BITS as usize);
+
+#[derive(Debug, Default)]
+struct ExactPixels {
+    slots: OnceCell<Vec<OnceCell<Box<ExactCell>>>>,
+    count: Cell<usize>,
+}
+
+#[derive(Debug, Default)]
+struct ExactCell {
+    key: usize,
+    valid: Cell<u64>,
+    points: [[Cell<[f64; 2]>; GRID]; GRID],
+}
+
+impl ExactPixels {
+    fn get(&self, key: usize, nodes: usize, x: usize, y: usize, compute: impl FnOnce() -> [f64; 2]) -> [f64; 2] {
+        let slots = self.slots.get_or_init(|| (0..nodes.min(MAX_EXACT_SLOTS)).map(|_| OnceCell::new()).collect());
+        let Some(slot) = slots.get(key % MAX_EXACT_SLOTS) else {
+            return compute();
+        };
+        let cell = match slot.get() {
+            Some(cell) if cell.key == key => cell,
+            None if self.count.get() < MAX_EXACT_CELLS => slot.get_or_init(|| {
+                self.count.set(self.count.get() + 1);
+                Box::new(ExactCell { key, ..Default::default() })
+            }),
+            _ => return compute(),
+        };
+        // A NaN outside the projection is also a reusable answer.
+        let bit = 1 << ((y % GRID) * GRID + x % GRID);
+        let point = &cell.points[y % GRID][x % GRID];
+        let valid = cell.valid.get();
+        if valid & bit == 0 {
+            point.set(compute());
+            cell.valid.set(valid | bit);
+        }
+        point.get()
+    }
+}
 
 /// A projected view's mapping to and from the Web Mercator render.
 #[derive(Debug)]
@@ -271,6 +317,7 @@ pub struct Warp {
     /// Mercator coordinates (world = 1, unwrapped around the reference point) of the mesh nodes,
     /// row-major; NaN outside the projection's domain. Empty when the whole view is outside.
     nodes: Rc<[[f64; 2]]>,
+    exact: Rc<ExactPixels>,
     cols: usize,
     /// Longitudes are unwrapped to within 180° of this one.
     reference_lng: f64,
@@ -564,6 +611,7 @@ impl Warp {
             css_size,
             margin,
             nodes: Rc::from([]),
+            exact: Default::default(),
             cols,
             reference_lng: 0.0,
             central_x: None,
@@ -806,6 +854,7 @@ impl Warp {
             css_size: [size[0] as f64 / self.pixel_ratio, size[1] as f64 / self.pixel_ratio],
             margin: 0,
             nodes: Rc::clone(&self.nodes),
+            exact: Rc::clone(&self.exact),
             cols: self.cols,
             reference_lng: self.reference_lng,
             central_x: self.central_x,
@@ -1207,7 +1256,8 @@ impl Warp {
                 if m[0].is_finite() && linear_ok {
                     m
                 } else if any {
-                    self.merc(x as f64 + 0.5, y as f64 + 0.5)
+                    // Full-frame coordinates keep the same keys after without_margin.
+                    self.exact.get(k, self.nodes.len(), x, y, || self.merc(x as f64 + 0.5, y as f64 + 0.5))
                 } else {
                     [f64::NAN; 2]
                 }
@@ -2092,6 +2142,27 @@ mod tests {
     }
 
     #[test]
+    fn exact_pixels_reuse_invalid_results_and_bound_storage() {
+        let cache = ExactPixels::default();
+        let nodes = MAX_EXACT_SLOTS + 1;
+        let get = |key, x, y, value| cache.get(key, nodes, x, y, || [value, 0.0])[0];
+        assert!(get(0, 0, 0, f64::NAN).is_nan());
+        assert!(get(0, 0, 0, 1.).is_nan());
+        assert_eq!(get(0, GRID - 1, GRID - 1, 2.), 2.);
+        // A different cell mapping to the same slot cannot read or evict the first.
+        assert_eq!(get(MAX_EXACT_SLOTS, 0, 0, 3.), 3.);
+        assert!(get(0, 0, 0, 4.).is_nan());
+        for key in 1..MAX_EXACT_CELLS {
+            get(key, 0, 0, 5.);
+        }
+        assert_eq!(get(MAX_EXACT_CELLS, 0, 0, 6.), 6.);
+        assert_eq!(get(MAX_EXACT_CELLS, 0, 0, 7.), 7.);
+        assert_eq!(get(0, GRID - 1, GRID - 1, 8.), 2.);
+        assert_eq!(cache.count.get(), MAX_EXACT_CELLS);
+        assert_eq!(cache.slots.get().unwrap().len(), MAX_EXACT_SLOTS);
+    }
+
+    #[test]
     fn globe_background_runs_match_pixel_world_for_both_margin_views() {
         for (latitude, zoom, ratio) in [(0., 0., 1.), (78., -0.5, 1.5), (-25., 1., 2.)] {
             let view = View {
@@ -2140,6 +2211,7 @@ mod tests {
             }
             let compact = padded.without_margin();
             assert!(Rc::ptr_eq(&compact.limb, &padded.limb));
+            assert!(Rc::ptr_eq(&compact.exact, &padded.exact));
             let m = padded.margin;
             for y in 0..compact.size[1] {
                 let expected = padded.world_row(y + m, m, m + compact.size[0]);
