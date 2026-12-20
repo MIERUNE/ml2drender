@@ -2782,7 +2782,7 @@ mod tests {
     #[test]
     fn glyph_preview_reuses_geometry_but_does_not_cache_partial_labels() {
         let style = serde_json::json!({
-            "version":8, "glyphs":"/{fontstack}/{range}",
+            "version":8, "sprite":"/sheet", "glyphs":"/{fontstack}/{range}",
             "sources":{"g":{"type":"geojson","data":{"type":"FeatureCollection","features":[
                 {"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[45,40]}},
                 {"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[44,39],[46,39],[46,41],[44,41],[44,39]]]}}
@@ -2794,6 +2794,12 @@ mod tests {
         });
         let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
         let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        // While a sprite is missing, even non-symbol layers may depend on
+        // incomplete image lookups. Keep their preview buckets temporary.
+        r.render_frame(0, None).unwrap();
+        assert!(r.sources["g"].buckets.borrow().values().all(|b| b.borrow().is_empty()));
+        r.provide("/sheet.json", Some(b"{}"));
+        r.provide("/sheet.png", Some(&encode_png(&[255; 4], 1, 1).unwrap()));
         let geometry = |r: &Renderer| {
             let cache = r.sources["g"].buckets.borrow();
             let buckets = cache.values().next().unwrap().borrow();
@@ -2809,6 +2815,13 @@ mod tests {
         r.render_frame(0, None).unwrap();
         assert!(Rc::ptr_eq(&before, &geometry(&r)));
         assert_eq!(r.needs(), [Resource { url: "/Test Font/0-255".into() }]);
+        r.provide("/Test Font/0-255", None);
+        assert!(r.needs().is_empty());
+        r.render_frame(0, None).unwrap();
+        let cache = r.sources["g"].buckets.borrow();
+        let buckets = cache.values().next().unwrap().borrow();
+        assert!(buckets.values().any(|b| Rc::ptr_eq(&before, b)));
+        assert!(buckets.keys().any(|k| matches!(k, render::BucketKey::Symbol { .. })));
     }
 
     #[test]
