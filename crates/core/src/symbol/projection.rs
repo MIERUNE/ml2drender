@@ -19,7 +19,7 @@ pub struct LineProjector<'a> {
     origin: P,
     scale: f64,
     to_tile: f64,
-    transform: crate::tile::Transform,
+    transform: &'a crate::tile::Transform,
     translation: P,
     pitch_with_map_globe: bool,
 }
@@ -67,14 +67,14 @@ fn line_intersection(a1: P, a2: P, b1: P, b2: P) -> Option<P> {
 
 impl<'a> LineProjector<'a> {
     /// `translation` in tile units.
-    pub fn new_with_pitch(ctx: &Ctx, bucket: &'a SymbolBucket, translation: P, pitch_with_map: bool) -> Self {
+    pub fn new_with_pitch(ctx: &'a Ctx<'a>, bucket: &'a SymbolBucket, translation: P, pitch_with_map: bool) -> Self {
         let tile_px = ctx.tile_px(&bucket.tile);
         LineProjector {
             bucket,
             origin: ctx.tile_origin(&bucket.tile),
             scale: tile_px / EXTENT,
             to_tile: EXTENT / tile_px,
-            transform: ctx.transform.clone(),
+            transform: ctx.transform,
             translation,
             pitch_with_map_globe: pitch_with_map && ctx.transform.warp().is_some_and(|w| w.is_globe()),
         }
@@ -86,7 +86,14 @@ impl<'a> LineProjector<'a> {
         if self.pitch_with_map_globe {
             return [x / self.to_tile, y / self.to_tile];
         }
-        let s = self.transform.world_to_screen([self.origin[0] + x * self.scale, self.origin[1] + y * self.scale]);
+        self.tile_to_screen([x, y])
+    }
+
+    /// Tile units (already translated) → screen CSS px.
+    #[inline]
+    fn tile_to_screen(&self, p: P) -> P {
+        let s =
+            self.transform.world_to_screen([self.origin[0] + p[0] * self.scale, self.origin[1] + p[1] * self.scale]);
         [s[0] / self.transform.pixel_ratio, s[1] / self.transform.pixel_ratio]
     }
 
@@ -95,9 +102,7 @@ impl<'a> LineProjector<'a> {
         if !self.pitch_with_map_globe {
             return lp;
         }
-        let (x, y) = (lp[0] * self.to_tile, lp[1] * self.to_tile);
-        let s = self.transform.world_to_screen([self.origin[0] + x * self.scale, self.origin[1] + y * self.scale]);
-        [s[0] / self.transform.pixel_ratio, s[1] / self.transform.pixel_ratio]
+        self.tile_to_screen([lp[0] * self.to_tile, lp[1] * self.to_tile])
     }
 
     fn vertex(&self, i: usize, cache: &mut Cache) -> P {
@@ -422,10 +427,10 @@ pub fn label_path(
             let tile = point.map(|v| v * proj.to_tile);
             if let Some(start) = previous {
                 crate::render::grid_crossings(start, tile, cell, 1., |q| {
-                    screen.push(proj.screen_of(q.map(|v| v / proj.to_tile)));
+                    screen.push(proj.tile_to_screen(q));
                 });
             }
-            screen.push(proj.screen_of(point));
+            screen.push(proj.tile_to_screen(tile));
             previous = Some(tile);
         }
         path = screen;

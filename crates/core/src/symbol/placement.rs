@@ -289,10 +289,9 @@ impl TileProjection {
         let warp = self.transform.warp().filter(|w| w.is_globe())?;
         let w = self.world(p);
         let m = [w[0] / self.transform.world_size, w[1] / self.transform.world_size];
-        let dist_ratio = warp.globe_perspective_scale(m);
+        let (dist_ratio, occluded, corr) = warp.globe_perspective_info(m);
         let persp_ratio = (0.5 + 0.5 * dist_ratio).clamp(0.0, 4.0);
-        let occluded = self.transform.on_map(w).is_none();
-        Some((dist_ratio, persp_ratio, occluded, warp.globe_pitched_correction(m)))
+        Some((dist_ratio, persp_ratio, occluded, corr))
     }
 }
 
@@ -720,17 +719,21 @@ impl<'a> BucketPlacer<'a> {
                 let offsets = [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]];
                 let mut any_visible = false;
                 let mut aabb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                let pure_globe = self.proj.transform.warp().filter(|w| w.globeness() == 1.);
+                let inv_world = 1.0 / self.proj.transform.world_size;
+                let inv_dpr = 1.0 / self.proj.transform.pixel_ratio;
+                let pad = self.proj.padding;
                 for o in offsets {
                     let tp = [bx + ex * o[0] + sx * o[1], by + ey * o[0] + sy * o[1]];
                     // GL JS tests visibility separately from the bounds of all eight points.
-                    let visible = self.proj.in_domain(tp);
-                    any_visible |= visible;
-                    let sp = if visible {
-                        self.proj.project(tp)
-                    } else if let Some(warp) = self.proj.transform.warp().filter(|w| w.globeness() == 1.) {
-                        let world = self.proj.world(tp).map(|v| v / self.proj.transform.world_size);
-                        let Some((clip, _)) = warp.globe_rotate_clip(world, 0., 0.) else { continue };
-                        warp.globe_clip_to_screen(clip).map(|v| v / self.proj.transform.pixel_ratio + self.proj.padding)
+                    let sp = if let Some(warp) = pure_globe {
+                        let w = self.proj.world(tp);
+                        let (s, visible) = warp.globe_pure_project_screen([w[0] * inv_world, w[1] * inv_world]);
+                        any_visible |= visible;
+                        [s[0] * inv_dpr + pad, s[1] * inv_dpr + pad]
+                    } else if let Some(s) = self.proj.transform.on_map(self.proj.world(tp)) {
+                        any_visible = true;
+                        [s[0] * inv_dpr + pad, s[1] * inv_dpr + pad]
                     } else {
                         continue;
                     };
@@ -943,17 +946,18 @@ impl<'a> BucketPlacer<'a> {
         let mut circles: Option<(Vec<[f64; 3]>, bool)> = None;
         if let (Some(d), Some(sym)) = (inst.collision_circle_diameter, inst.text[1]) {
             let symbol = &bucket.text[sym];
-            let anchor_occluded = self
-                .proj
-                .globe_perspective([
-                    symbol.anchor[0] + self.text_params.translation[0],
-                    symbol.anchor[1] + self.text_params.translation[1],
-                ])
-                .is_some_and(|(_, pr, occ, _)| occ || pr < 0.6);
+            let tr = self.text_params.translation;
+            let anchor_persp = self.proj.globe_perspective([symbol.anchor[0] + tr[0], symbol.anchor[1] + tr[1]]);
+            let anchor_occluded = anchor_persp.is_some_and(|(_, pr, occ, _)| occ || pr < 0.6);
             if anchor_occluded {
                 place_text = false;
                 text_occluded = true;
             } else {
+                let circle_persp = if tr == [0.0, 0.0] {
+                    anchor_persp.map_or((1., 1.), |(_, pr, _, corr)| (pr, corr))
+                } else {
+                    self.proj.globe_perspective(symbol.anchor).map_or((1., 1.), |(_, pr, _, corr)| (pr, corr))
+                };
                 let c = place_circles(
                     self.ctx,
                     bucket,
@@ -963,10 +967,10 @@ impl<'a> BucketPlacer<'a> {
                     self.group,
                     d,
                     self.text_padding,
-                    self.text_params.translation,
+                    tr,
                     self.text_params.pitch_with_map,
                     self.avoid_edges,
-                    &self.proj,
+                    circle_persp,
                 );
                 place_text = text_mode == Overlap::Always || (!c.0.is_empty() && !c.1);
                 circles = Some(c);
@@ -1046,9 +1050,8 @@ fn place_circles(
     translation: P,
     pitch_with_map: bool,
     avoid_edges: Option<[f64; 4]>,
-    proj: &TileProjection,
+    (persp, correction): (f64, f64),
 ) -> (Vec<[f64; 3]>, bool) {
-    let (persp, correction) = proj.globe_perspective(symbol.anchor).map_or((1., 1.), |(_, pr, _, corr)| (pr, corr));
     let scale = if pitch_with_map { correction / persp } else { persp };
     let font_size = bucket.text_size.for_feature(ctx.transform.zoom, symbol.size) * scale;
     let Some(path) = super::projection::label_path(ctx, bucket, symbol, font_size, translation, pitch_with_map) else {

@@ -214,29 +214,31 @@ impl Projection {
         self.forward_continuous(lng, lat)
     }
 
+    fn globe_lat_sin_cos(y: f64, cache: &LatitudeCache) -> (f64, f64) {
+        let key = y.to_bits();
+        let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
+        let slot = &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
+        let (old, sinphi, cosphi) = slot.get();
+        if old == key && y.is_finite() {
+            return (sinphi, cosphi);
+        }
+        // Gudermannian: `sin(phi) = tanh(u)`, `cos(phi) = sech(u)` for `u = pi*(1 - 2y)`.
+        let u = PI * (1.0 - 2.0 * y);
+        let e = (-2.0 * u.abs()).exp();
+        let inv = 1.0 / (1.0 + e);
+        let sinphi = ((1.0 - e) * inv).copysign(u);
+        let cosphi = 2.0 * e.sqrt() * inv;
+        slot.set((key, sinphi, cosphi));
+        (sinphi, cosphi)
+    }
+
     /// Reuse the authalic latitude on repeated Mercator rows. The cache belongs
     /// to this view. A hash collision can only evict a row; coordinates are exact.
     pub(crate) fn project_world_row(&self, lng: f64, y: f64, cache: &LatitudeCache) -> [f64; 2] {
         if let Method::Globe(g) = &self.method
             && g.globeness >= 0.9999
         {
-            let key = y.to_bits();
-            let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
-            let slot =
-                &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
-            let (old, sinphi, cosphi) = slot.get();
-            let (sinphi, cosphi) = if old == key && y.is_finite() {
-                (sinphi, cosphi)
-            } else {
-                // Gudermannian: `sin(phi) = tanh(u)`, `cos(phi) = sech(u)` for `u = pi*(1 - 2y)`.
-                let u = PI * (1.0 - 2.0 * y);
-                let e = (-2.0 * u.abs()).exp();
-                let inv = 1.0 / (1.0 + e);
-                let sinphi = ((1.0 - e) * inv).copysign(u);
-                let cosphi = 2.0 * e.sqrt() * inv;
-                slot.set((key, sinphi, cosphi));
-                (sinphi, cosphi)
-            };
+            let (sinphi, cosphi) = Self::globe_lat_sin_cos(y, cache);
             let dlon = lng - self.p.lon_0;
             let dlon = if dlon.abs() <= 180.0 { dlon } else { (dlon + 540.0).rem_euclid(360.0) - 180.0 };
             return g.forward_pure_row(dlon.to_radians(), sinphi, cosphi);
@@ -435,6 +437,65 @@ impl Projection {
         let (_, gw, _) = g.forward_vp(lam, phi);
         let w = g.dist * (1.0 - g.globeness) + gw * g.globeness;
         if w > 1e-12 { g.dist / w } else { 1.0 }
+    }
+
+    /// For a `Globe` projection: `(dist_ratio, in_front_of_horizon, cos_lat)` at Mercator `(lng, y)`
+    /// in a single pass using `cache`.
+    pub(crate) fn globe_perspective_info(&self, lng: f64, y: f64, cache: &LatitudeCache) -> (f64, bool, f64) {
+        let Method::Globe(g) = &self.method else { return (1.0, true, 1.0) };
+        if !(lng.is_finite() && y.is_finite()) {
+            return (1.0, false, 1.0);
+        }
+        let (sinphi, cosphi) = Self::globe_lat_sin_cos(y, cache);
+        let lam = self.p.lam(lng);
+        let (gw, z) = if g.globeness >= 0.9999 {
+            let z = sinphi * g.sinph0 + cosphi * g.cosph0 * lam.cos();
+            let one_minus_z = if z > 0.9999 {
+                let s_dphi = (0.5 * (sinphi.asin() - g.phi_0)).sin();
+                let s_lam = (0.5 * lam).sin();
+                2.0 * (s_dphi * s_dphi + cosphi * g.cosph0 * s_lam * s_lam)
+            } else {
+                1.0 - z
+            };
+            (g.dist + g.radius * one_minus_z, z)
+        } else {
+            let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
+            let (_, gw, z) = g.forward_vp(lam, phi);
+            (gw, z)
+        };
+        let w = g.dist * (1.0 - g.globeness) + gw * g.globeness;
+        let dist_ratio = if w > 1e-12 { g.dist / w } else { 1.0 };
+        let in_front = if g.globeness >= 0.9999 {
+            z >= g.horizon_z - 1e-12
+        } else {
+            !(g.globeness > 0.2 && z < g.horizon_z - 1e-12) && w > 1e-12
+        };
+        (dist_ratio, in_front, cosphi)
+    }
+
+    /// For a pure `Globe` projection (`globeness >= 0.9999`): CRS coordinates (even if behind the
+    /// horizon, matching `globe_rotate_clip(lng, lat, 0, 0)`) and whether the point is in front of
+    /// the horizon, in a single cached pass.
+    pub(crate) fn globe_pure_project_world_row(&self, lng: f64, y: f64, cache: &LatitudeCache) -> ([f64; 2], bool) {
+        let Method::Globe(g) = &self.method else { return ([f64::NAN; 2], false) };
+        if !(lng.is_finite() && y.is_finite()) {
+            return ([f64::NAN; 2], false);
+        }
+        let (sinphi, cosphi) = Self::globe_lat_sin_cos(y, cache);
+        let lam = self.p.lam(lng);
+        let (sinlam, coslam) = lam.sin_cos();
+        let z = sinphi * g.sinph0 + cosphi * g.cosph0 * coslam;
+        let one_minus_z = if z > 0.9999 {
+            let s_dphi = (0.5 * (sinphi.asin() - g.phi_0)).sin();
+            let s_lam = (0.5 * lam).sin();
+            2.0 * (s_dphi * s_dphi + cosphi * g.cosph0 * s_lam * s_lam)
+        } else {
+            1.0 - z
+        };
+        let x = g.radius * cosphi * sinlam;
+        let py = g.radius * (sinphi * g.cosph0 - cosphi * g.sinph0 * coslam);
+        let s = g.dist / (g.dist + g.radius * one_minus_z);
+        ([x * s, py * s], z >= g.horizon_z - 1e-12)
     }
 
     /// For a `Globe` projection: globe radius in CSS pixels (`0.0` for non-globe projections).
