@@ -830,6 +830,8 @@ pub fn draw_line(
         let tile_smooth =
             ctx.transform.warp().is_some_and(|w| !w.is_globe() && w.bounded_aspect()) && ctx.smooth_tile(&tf.tile);
         let tile_quad = if tile_smooth { ctx.tile_screen_quad(&tf.tile) } else { None };
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let line_mask = solid_line_mask(tf.mask, target.clip);
         for &fl in &bucket.lines {
             let f = &bucket.features[fl.feature as usize];
             let values = if shared.is_some() {
@@ -858,6 +860,8 @@ pub fn draw_line(
                 layer,
                 ctx,
                 tf,
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                line_mask,
                 f,
                 values,
                 index.map(|i| &dashes[i].2),
@@ -873,6 +877,13 @@ pub fn draw_line(
             );
         }
     }
+}
+
+// Triangle setup already restricts every span to the target clip. Only a
+// rectangle covering that whole clip can skip the per-row tile mask test.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+fn solid_line_mask(mask: &raster::Mask, clip: [usize; 4]) -> Option<&raster::Mask> {
+    (mask.rectangle_clip(clip) != Some(clip)).then_some(mask)
 }
 
 const MAX_TEXTURE_SIZE: u64 = 16384;
@@ -894,6 +905,7 @@ fn draw_feature(
     layer: &Layer,
     ctx: &Ctx,
     tf: &TileFeatures,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] line_mask: Option<&raster::Mask>,
     f: &BucketFeature,
     paint: LinePaint,
     dash: Option<&Dash>,
@@ -1202,7 +1214,7 @@ fn draw_feature(
             // Only (round, up) are read: the other varyings are left out.
             let vary = vary.map(|v| [v[0], v[1]]);
             let mut shade = |v: &[f32; 2]| super::x4::Line::shade_scalar(c, outset_f, inset_f, blur2, v);
-            super::x4::triangle(target, Some(tf.mask), tri, vary, &mut shade, &mut |v, k| l4.shade(v, k));
+            super::x4::triangle(target, line_mask, tri, vary, &mut shade, &mut |v, k| l4.shade(v, k));
             continue;
         }
         raster::triangle(target, Some(tf.mask), tri, vary, &mut shade);
@@ -1316,6 +1328,19 @@ mod tests {
             assert_eq!(gradient.sample(f32::MAX, 1), [0.0, 0.0, 1.0, 1.0]);
             assert_eq!(gradient.sample(0.5, 1), if nearest { [0.0, 0.0, 1.0, 1.0] } else { [0.5, 0.0, 0.5, 1.0] });
         }
+    }
+
+    #[test]
+    fn solid_line_mask_requires_full_rectangular_coverage() {
+        let mut mask = raster::Mask::from_quad(8, 8, [[1., 1.], [7., 1.], [7., 7.], [1., 7.]]);
+        assert!(solid_line_mask(&mask, [1, 1, 7, 7]).is_none());
+        assert!(solid_line_mask(&mask, [2, 2, 6, 6]).is_none());
+        for clip in [[0, 1, 7, 7], [1, 0, 7, 7], [1, 1, 8, 7], [1, 1, 7, 8]] {
+            assert!(solid_line_mask(&mask, clip).is_some());
+        }
+        mask.subtract(&raster::Mask::from_quad(8, 8, [[3., 3.], [5., 3.], [5., 5.], [3., 5.]]));
+        assert!(!mask.get(4, 4));
+        assert!(solid_line_mask(&mask, [1, 1, 7, 7]).is_some());
     }
 
     #[test]
