@@ -300,6 +300,17 @@ pub struct Warp {
     limb: Rc<std::cell::OnceCell<Option<Limb>>>,
     // The padded and compact views share the projection but have different pixel indices.
     coverage: Rc<[std::cell::OnceCell<Vec<std::ops::Range<usize>>>; 2]>,
+    /// Boundary pixels (`0 < cov < 1`) along non-globe projection domain edges for subpixel AA.
+    boundary_aa: Rc<[std::cell::OnceCell<Vec<BoundaryPixel>>; 2]>,
+}
+
+/// One pixel straddling a non-globe projection's domain boundary (`1..=15` of 16 subpixel samples).
+#[derive(Clone, Copy, Debug)]
+struct BoundaryPixel {
+    idx: usize,
+    neighbor: Option<usize>,
+    cov16: u8,
+    center_inside: bool,
 }
 
 /// The outline of MapLibre GL JS's tile mesh along a globe's horizon (`Projection::globe_limb_mesh`),
@@ -578,6 +589,7 @@ impl Warp {
             north_pole: None,
             limb: Default::default(),
             coverage: Default::default(),
+            boundary_aa: Default::default(),
             south_pole: None,
         };
         let in_domain = |x: f64, y: f64| warp.lnglat(x, y);
@@ -814,6 +826,7 @@ impl Warp {
             inner: Default::default(),
             limb: Rc::clone(&self.limb),
             coverage: Rc::clone(&self.coverage),
+            boundary_aa: Rc::clone(&self.boundary_aa),
             pixel_ratio: self.pixel_ratio,
             picture_ratio: self.picture_ratio,
             globe: self.globe,
@@ -1606,6 +1619,159 @@ impl Warp {
             }
         }
         src.px.fill([0; 4]);
+    }
+
+    /// Cached subpixel boundary entries (`0 < cov < 1`) for non-globe bounded projections.
+    fn boundary_pixels(&self) -> &[BoundaryPixel] {
+        let slot = usize::from(self.offset != 0);
+        self.boundary_aa[slot].get_or_init(|| self.compute_boundary_aa()).as_slice()
+    }
+
+    fn compute_boundary_aa(&self) -> Vec<BoundaryPixel> {
+        if self.globe || self.all_valid || self.is_empty() {
+            return Vec::new();
+        }
+        let ([w, h], m, o) = (self.size, self.margin, self.offset);
+        let (x_min, x_max, y_min, y_max) = (m, w.saturating_sub(m), m, h.saturating_sub(m));
+        if x_min >= x_max || y_min >= y_max {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        // Track the projection's own domain boundary (horizon / outer meridians), not the
+        // interior ±85.05° Web Mercator polar cap cutoff.
+        let in_dom = |fx: f64, fy: f64| self.projected_lnglat(fx, fy).is_some();
+        let has_map = |fx: f64, fy: f64| self.lnglat(fx, fy).is_some();
+        let j_start = (y_min + o) / GRID;
+        let j_end = (y_max + o).div_ceil(GRID);
+        let i_start = (x_min + o) / GRID;
+        let i_end = (x_max + o).div_ceil(GRID);
+        let mut corners = [false; (GRID + 1) * (GRID + 1)];
+        for j in j_start..j_end {
+            let cy0 = j * GRID;
+            let py0 = cy0.saturating_sub(o).max(y_min);
+            let py1 = (cy0 + GRID).saturating_sub(o).min(y_max);
+            if py0 >= py1 {
+                continue;
+            }
+            for i in i_start..i_end {
+                let cx0 = i * GRID;
+                let px0 = cx0.saturating_sub(o).max(x_min);
+                let px1 = (cx0 + GRID).saturating_sub(o).min(x_max);
+                if px0 >= px1 {
+                    continue;
+                }
+                // Fast skip for strictly interior cells (4 corners, 4 edge midpoints, and center valid).
+                let k = j * self.cols + i;
+                let [a, b, c, d] =
+                    [self.nodes[k], self.nodes[k + 1], self.nodes[k + self.cols], self.nodes[k + self.cols + 1]];
+                if a[0].is_finite() && b[0].is_finite() && c[0].is_finite() && d[0].is_finite() {
+                    let x0f = cx0 as f64;
+                    let y0f = cy0 as f64;
+                    let xmf = x0f + GRID as f64 * 0.5;
+                    let ymf = y0f + GRID as f64 * 0.5;
+                    let x1f = x0f + GRID as f64;
+                    let y1f = y0f + GRID as f64;
+                    if in_dom(xmf, ymf) && in_dom(xmf, y0f) && in_dom(xmf, y1f) && in_dom(x0f, ymf) && in_dom(x1f, ymf)
+                    {
+                        continue;
+                    }
+                }
+                // Populate pixel-corner grid for this cell's inner sub-rectangle.
+                let cw = px1 - px0 + 1;
+                let ch = py1 - py0 + 1;
+                for dy in 0..ch {
+                    let fy = (py0 + dy + o) as f64;
+                    for dx in 0..cw {
+                        corners[dy * cw + dx] = in_dom((px0 + dx + o) as f64, fy);
+                    }
+                }
+                for y in py0..py1 {
+                    let dy = y - py0;
+                    let fy = (y + o) as f64;
+                    for x in px0..px1 {
+                        let dx = x - px0;
+                        let fx = (x + o) as f64;
+                        let c00 = corners[dy * cw + dx];
+                        let c10 = corners[dy * cw + dx + 1];
+                        let c01 = corners[(dy + 1) * cw + dx];
+                        let c11 = corners[(dy + 1) * cw + dx + 1];
+                        let center_inside = in_dom(fx + 0.5, fy + 0.5);
+                        if c00 == center_inside && c10 == center_inside && c01 == center_inside && c11 == center_inside
+                        {
+                            continue;
+                        }
+                        // 4×4 stratified subpixel coverage.
+                        let mut inside = 0u8;
+                        for sy in 0..4 {
+                            let py = fy + (sy as f64 + 0.5) * 0.25;
+                            for sx in 0..4 {
+                                if in_dom(fx + (sx as f64 + 0.5) * 0.25, py) {
+                                    inside += 1;
+                                }
+                            }
+                        }
+                        if (inside == 0 && !center_inside) || (inside == 16 && center_inside) {
+                            continue;
+                        }
+                        let neighbor = if !center_inside {
+                            const DIRS: [(isize, isize); 8] =
+                                [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)];
+                            DIRS.iter().find_map(|&(ox, oy)| {
+                                let nx = x as isize + ox;
+                                let ny = y as isize + oy;
+                                if nx < x_min as isize
+                                    || nx >= x_max as isize
+                                    || ny < y_min as isize
+                                    || ny >= y_max as isize
+                                {
+                                    return None;
+                                }
+                                let (nx, ny) = (nx as usize, ny as usize);
+                                has_map((nx + o) as f64 + 0.5, (ny + o) as f64 + 0.5).then_some(ny * w + nx)
+                            })
+                        } else {
+                            None
+                        };
+                        out.push(BoundaryPixel { idx: y * w + x, neighbor, cov16: inside, center_inside });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Conflation-free subpixel anti-aliasing along non-globe projection domain boundaries.
+    /// No-op for globe projections and full-coverage views (`all_valid == true`).
+    pub(crate) fn apply_boundary_aa(&self, target: &mut Target) {
+        let pixels = self.boundary_pixels();
+        if pixels.is_empty() {
+            return;
+        }
+        // Snapshot pre-scaled neighbor colors before mutating any `center_inside` boundary pixel.
+        let saved: Vec<[u8; 4]> = pixels.iter().map(|bp| bp.neighbor.map_or([0; 4], |ni| target.px[ni])).collect();
+        for (bp, bg_u8) in pixels.iter().zip(saved) {
+            let cov = bp.cov16 as f32 * (1.0 / 16.0);
+            if bp.center_inside {
+                let p = target.px[bp.idx];
+                if p[3] != 0 {
+                    target.px[bp.idx] = p.map(|c| (c as f32 * cov).round() as u8);
+                }
+            } else {
+                let fg_u8 = target.px[bp.idx];
+                let fg = fg_u8.map(|c| c as f32 * (1.0 / 255.0));
+                if fg[3] > cov {
+                    let s = cov / fg[3];
+                    target.px[bp.idx] = fg.map(|c| (c * s * 255.0).round().clamp(0.0, 255.0) as u8);
+                } else if bg_u8[3] != 0 {
+                    let bg = bg_u8.map(|c| c as f32 * (1.0 / 255.0));
+                    let s = (cov - fg[3]).min(cov * bg[3]) / bg[3];
+                    if s > 0.0 {
+                        target.px[bp.idx] =
+                            std::array::from_fn(|k| ((fg[k] + bg[k] * s) * 255.0).round().clamp(0.0, 255.0) as u8);
+                    }
+                }
+            }
+        }
     }
 }
 
