@@ -735,7 +735,7 @@ struct Rounding {
     output: Vec<[f64; 2]>,
 }
 
-/// A fill layer's polygons in one tile, triangulated.
+/// A fill layer's polygons in one tile, triangulated (lazily on Mercator).
 struct FillBucket {
     features: Vec<BucketFeature>,
     groups: Vec<(usize, std::ops::Range<usize>)>,
@@ -743,9 +743,73 @@ struct FillBucket {
     points: Vec<[f64; 2]>,
     ring_lens: Vec<usize>,
     /// Indices are relative to each polygon's slice of points.
-    triangles: Vec<usize>,
+    triangles: RefCell<Vec<usize>>,
     /// Directed outline of each polygon's triangles (see `triangle_outline`).
     outline: RefCell<Vec<[u32; 2]>>,
+}
+
+/// Fast path for a simple strictly convex single ring with at least 4 distinct vertices and small
+/// integer coordinates: emits its oriented boundary directly, matching `triangle_outline` of
+/// `earcut` without running `earcut` or sorting edges. Triangles (`m == 3`) skip scanning so
+/// `Setup::runs` draws them directly.
+fn convex_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) -> bool {
+    const LIMIT: f64 = (1 << 24) as f64;
+    let m = if points.len() >= 2 && points[0] == points[points.len() - 1] { points.len() - 1 } else { points.len() };
+    if !(4..=(1 << 31)).contains(&m) || !points[..m].iter().flatten().all(|v| v.fract() == 0.0 && v.abs() < LIMIT) {
+        return false;
+    }
+    let mut sign = 0.0f64;
+    let mut first_dx = 0i8;
+    let mut prev_dx = 0i8;
+    let mut dx_flips = 0u32;
+    for i in 0..m {
+        let a = points[i];
+        let b = points[(i + 1) % m];
+        let c = points[(i + 2) % m];
+        let cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+        if cross == 0.0 {
+            return false;
+        }
+        if sign == 0.0 {
+            sign = cross;
+        } else if (cross > 0.0) != (sign > 0.0) {
+            return false;
+        }
+        let dx = if b[0] > a[0] {
+            1
+        } else if b[0] < a[0] {
+            -1
+        } else {
+            0
+        };
+        if dx != 0 {
+            if first_dx == 0 {
+                first_dx = dx;
+            } else if dx != prev_dx {
+                dx_flips += 1;
+                if dx_flips > 2 {
+                    return false;
+                }
+            }
+            prev_dx = dx;
+        }
+    }
+    if first_dx != 0 && prev_dx != first_dx {
+        dx_flips += 1;
+    }
+    if dx_flips > 2 {
+        return false;
+    }
+    if sign > 0.0 {
+        for i in 0..m {
+            out.push([i as u32, ((i + 1) % m) as u32]);
+        }
+    } else {
+        for i in 0..m {
+            out.push([((i + 1) % m) as u32, i as u32]);
+        }
+    }
+    true
 }
 
 /// The edges left when a polygon's triangles, all turned the same way, cancel the edges they
@@ -784,7 +848,7 @@ fn triangle_outline(points: &[[f64; 2]], triangles: &[usize], out: &mut Vec<[u32
 struct FillPolygon {
     points: std::ops::Range<usize>,
     ring_lens: std::ops::Range<usize>,
-    triangles: std::ops::Range<usize>,
+    triangles: std::cell::OnceCell<std::ops::Range<usize>>,
     outline: std::cell::OnceCell<std::ops::Range<usize>>,
     /// Around the points, in tile units: [left, top, right, bottom].
     bounds: [f32; 4],
@@ -819,8 +883,90 @@ impl FillPolygon {
         outside_clip_padded(&[[l, t], [r, t], [r, b], [l, b]].map(to_screen), clip, pad)
     }
 
+    /// Ensure this polygon's triangulation is populated in `storage`.
+    fn ensure_triangles<'a>(
+        &self,
+        points: &[[f64; 2]],
+        ring_lens: &[usize],
+        storage: &'a mut Vec<usize>,
+        earcut: &mut Option<earcut::Earcut<f64>>,
+        holes: &mut Vec<usize>,
+        indices: &mut Vec<usize>,
+    ) -> &'a [usize] {
+        let range = self.triangles.get_or_init(|| {
+            let start = storage.len();
+            if ring_lens.len() == 1 {
+                let m = if points.len() >= 2 && points[0] == points[points.len() - 1] {
+                    points.len() - 1
+                } else {
+                    points.len()
+                };
+                if m < 3 {
+                    return start..start;
+                }
+                if m == 3 {
+                    storage.extend_from_slice(&[0, 1, 2]);
+                    return start..storage.len();
+                }
+            }
+            holes.clear();
+            let mut offset = 0;
+            for (k, &len) in ring_lens.iter().enumerate() {
+                if k != 0 {
+                    holes.push(offset);
+                }
+                offset += len;
+            }
+            indices.clear();
+            earcut.get_or_insert_with(earcut::Earcut::new).earcut_slice(points, holes, indices);
+            storage.extend_from_slice(indices);
+            start..storage.len()
+        });
+        &storage[range.clone()]
+    }
+
+    // Build only on the first visible, solid draw. Un-triangulated single strictly convex
+    // Mercator rings emit their oriented boundary directly without calling `earcut` or sorting edges.
+    #[allow(clippy::too_many_arguments)]
+    fn boundary_lazy<'a>(
+        &self,
+        points: &[[f64; 2]],
+        ring_lens: &[usize],
+        storage: &'a mut Vec<[u32; 2]>,
+        triangles_storage: &mut Vec<usize>,
+        earcut: &mut Option<earcut::Earcut<f64>>,
+        holes: &mut Vec<usize>,
+        indices: &mut Vec<usize>,
+        edges: &mut Vec<u64>,
+    ) -> Option<&'a [[u32; 2]]> {
+        let range = self.outline.get_or_init(|| {
+            let start = storage.len();
+            if self.triangles.get().is_none() && ring_lens.len() == 1 {
+                let m = if points.len() >= 2 && points[0] == points[points.len() - 1] {
+                    points.len() - 1
+                } else {
+                    points.len()
+                };
+                if m <= 3 {
+                    return start..start;
+                }
+                if convex_ring_outline(points, storage) {
+                    return start..storage.len();
+                }
+            }
+            let tris = self.ensure_triangles(points, ring_lens, triangles_storage, earcut, holes, indices);
+            if tris.len() <= 3 {
+                return start..start;
+            }
+            triangle_outline(points, tris, storage, edges);
+            start..storage.len()
+        });
+        (!range.is_empty()).then(|| &storage[range.clone()])
+    }
+
     // Build only on the first visible, solid, non-projected draw. A lone
     // triangle already draws one run per row and needs no outline.
+    #[cfg(test)]
     fn boundary<'a>(
         &self,
         points: &[[f64; 2]],
@@ -846,7 +992,7 @@ impl FillBucket {
             .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
         let features = ctx.filtered_features(layer, tf, Some("fill-sort-key"), false);
         let mut rings = BucketPaths::default();
-        let mut earcut = earcut::Earcut::new();
+        let mut earcut: Option<earcut::Earcut<f64>> = None;
         let mut holes = Vec::new();
         let mut groups = Vec::new();
         let mut polygons = Vec::new();
@@ -870,17 +1016,34 @@ impl FillBucket {
             }
             rings.load_with_rounding(ctx, tf, f, rounding.as_mut(), Granularity::Fill);
             let first = polygons.len();
-            for polygon in classify_paths(rings.iter(), 500) {
+            // Fast path: most features (e.g. buildings) are a single ring and need no hole classification.
+            let single = [0usize];
+            let classified = if rings.iter().len() == 1 { Vec::new() } else { classify_paths(rings.iter(), 500) };
+            let poly_count = if rings.iter().len() == 1 { 1 } else { classified.len() };
+            for pi in 0..poly_count {
+                let polygon: &[usize] = if rings.iter().len() == 1 { &single } else { &classified[pi] };
                 let start = points.len();
                 let ring_start = ring_lens.len();
                 holes.clear();
-                for (k, j) in polygon.into_iter().enumerate() {
+                for (k, &j) in polygon.iter().enumerate() {
                     if k != 0 {
                         holes.push(points.len() - start);
                     }
                     let ring = rings.path(j);
                     ring_lens.push(ring.len());
                     points.extend_from_slice(ring);
+                }
+                if projection.is_none() {
+                    // Defer Mercator triangulation until a polygon is actually drawn on screen.
+                    polygons.push(FillPolygon {
+                        bounds: FillPolygon::bounds_of(&points[start..]),
+                        outline: Default::default(),
+                        points: start..points.len(),
+                        ring_lens: ring_start..ring_lens.len(),
+                        triangles: Default::default(),
+                        edge: false,
+                    });
+                    continue;
                 }
                 // An off-map ring vertex already forces the slow tile check below to
                 // select edge_triangles. That path retriangulates the clipped rings in
@@ -902,18 +1065,20 @@ impl FillBucket {
                         && (points[start..].iter().filter(|p| p[1] >= EXTENT).count() >= 2
                             || points[start..].iter().any(|p| p[1] > EXTENT)))
                 {
+                    let tri_cell = std::cell::OnceCell::new();
+                    let _ = tri_cell.set(triangles.len()..triangles.len());
                     polygons.push(FillPolygon {
                         bounds: FillPolygon::bounds_of(&points[start..]),
                         outline: Default::default(),
                         points: start..points.len(),
                         ring_lens: ring_start..ring_lens.len(),
-                        triangles: triangles.len()..triangles.len(),
+                        triangles: tri_cell,
                         edge: true,
                     });
                     continue;
                 }
                 indices.clear();
-                earcut.earcut_slice(&points[start..], &holes, &mut indices);
+                earcut.get_or_insert_with(earcut::Earcut::new).earcut_slice(&points[start..], &holes, &mut indices);
                 let mut edge = false;
                 if let Some((project, tol, split)) = &projection {
                     // Subdivision appends vertices after the rings. Keep indices local.
@@ -991,12 +1156,14 @@ impl FillBucket {
                 }
                 let tri_start = triangles.len();
                 triangles.extend_from_slice(&indices);
+                let tri_cell = std::cell::OnceCell::new();
+                let _ = tri_cell.set(tri_start..triangles.len());
                 polygons.push(FillPolygon {
                     bounds: FillPolygon::bounds_of(&points[start..]),
                     outline: Default::default(),
                     points: start..points.len(),
                     ring_lens: ring_start..ring_lens.len(),
-                    triangles: tri_start..triangles.len(),
+                    triangles: tri_cell,
                     edge,
                 });
             }
@@ -1004,7 +1171,15 @@ impl FillBucket {
         }
         points.shrink_to_fit();
         triangles.shrink_to_fit();
-        Self { features, groups, polygons, points, ring_lens, triangles, outline: Default::default() }
+        Self {
+            features,
+            groups,
+            polygons,
+            points,
+            ring_lens,
+            triangles: RefCell::new(triangles),
+            outline: Default::default(),
+        }
     }
 }
 
@@ -1716,6 +1891,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let mut fill_scan = None;
     let mut scan = raster::Scan::default();
     let mut outline_edges = Vec::new();
+    let mut earcut: Option<earcut::Earcut<f64>> = None;
+    let mut earcut_holes = Vec::new();
+    let mut earcut_indices = Vec::new();
     let mut checked = CheckedEdges::default();
     let mut screen = Vec::new();
     let mut vary = Vec::new();
@@ -1748,6 +1926,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         };
         let bucket = tf.bucket_keyed(key, || FillBucket::new(layer, ctx, tf, meters));
         let mut outline = bucket.outline.borrow_mut();
+        let mut triangles_buf = bucket.triangles.borrow_mut();
         let to_screen = screen_of(tf);
         let mirrored = {
             let [o, x, y] = [[0.0, 0.0], [EXTENT, 0.0], [0.0, EXTENT]].map(&to_screen);
@@ -1877,29 +2056,24 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     continue;
                 }
                 let points = &bucket.points[polygon.points.clone()];
-                let triangles = match ctx.transform.warp().filter(|_| polygon.edge) {
-                    Some(warp) => {
-                        let (vertices, triangles) =
-                            edge_triangles(ctx, layer, tf, warp, points, &bucket.ring_lens[polygon.ring_lens.clone()]);
-                        screen = vertices;
-                        std::borrow::Cow::Owned(triangles)
+                let ring_lens = &bucket.ring_lens[polygon.ring_lens.clone()];
+                let mut owned_edge_tris: Option<Vec<usize>> = None;
+                if let Some(warp) = ctx.transform.warp().filter(|_| polygon.edge) {
+                    let (vertices, triangles) = edge_triangles(ctx, layer, tf, warp, points, ring_lens);
+                    screen = vertices;
+                    owned_edge_tris = Some(triangles);
+                } else {
+                    screen.clear();
+                    screen.extend(points.iter().map(|p| to_screen(*p)));
+                    if reuse && opacity >= 0.01 {
+                        // Subdivision appends interior vertices after the original rings.
+                        let n: usize = ring_lens.iter().sum();
+                        projected.extend_from_slice(&screen[..n]);
                     }
-                    None => {
-                        screen.clear();
-                        screen.extend(points.iter().map(|p| to_screen(*p)));
-                        if reuse && opacity >= 0.01 {
-                            // Subdivision appends interior vertices after the original rings.
-                            let n: usize = bucket.ring_lens[polygon.ring_lens.clone()].iter().sum();
-                            projected.extend_from_slice(&screen[..n]);
-                        }
-                        std::borrow::Cow::Borrowed(&bucket.triangles[polygon.triangles.clone()])
-                    }
-                };
+                }
                 if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(&screen, target.clip) {
                     continue;
                 }
-                // Patterns of a projected output take the screen position only.
-                vary_of(&mut vary, &tp, pattern_size, if polygon.edge { &screen } else { points }, &screen);
                 macro_rules! opaque_run {
                     ($px:expr) => {{
                         |y, x0, x1| {
@@ -1937,7 +2111,16 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 // Row by row over the whole polygon instead of triangle by triangle.
                 if let FillPaint::Color(c) = paint
                     && (!ctx.transform.is_projected() || is_smooth_poly)
-                    && let Some(boundary) = polygon.boundary(points, &triangles, &mut outline, &mut outline_edges)
+                    && let Some(boundary) = polygon.boundary_lazy(
+                        points,
+                        ring_lens,
+                        &mut outline,
+                        &mut triangles_buf,
+                        &mut earcut,
+                        &mut earcut_holes,
+                        &mut earcut_indices,
+                        &mut outline_edges,
+                    )
                     && scan.runs(rect.unwrap_or(target.clip), &screen, boundary, mirrored, |y, x0, x1, count| {
                         if let Some(px) = opaque {
                             opaque_run!(px)(y, x0, x1);
@@ -1948,6 +2131,19 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 {
                     continue;
                 }
+                let triangles: &[usize] = match owned_edge_tris.as_deref() {
+                    Some(t) => t,
+                    None => polygon.ensure_triangles(
+                        points,
+                        ring_lens,
+                        &mut triangles_buf,
+                        &mut earcut,
+                        &mut earcut_holes,
+                        &mut earcut_indices,
+                    ),
+                };
+                // Patterns of a projected output take the screen position only.
+                vary_of(&mut vary, &tp, pattern_size, if polygon.edge { &screen } else { points }, &screen);
                 let mut draw_tri = |p: [[f64; 2]; 3], v: [[f32; 2]; 3]| {
                     if let Some(px) = opaque {
                         let Some(setup) = raster::Setup::new(rect.unwrap_or(target.clip), p) else { return };
@@ -2015,7 +2211,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     let south =
                         (tf.tile.canonical.y == (1u32 << tf.tile.canonical.z) - 1).then(|| warp.south_pole()).flatten();
                     if north.is_some() || south.is_some() {
-                        let tile_tris = &bucket.triangles[polygon.triangles.clone()];
+                        let tile_tris = &triangles_buf[polygon.triangles.get().cloned().unwrap_or(0..0)];
                         let mut emit_pole = |a: [f64; 2], b: [f64; 2], pole: [f64; 2]| {
                             let (sa, sb) = (to_screen(a), to_screen(b));
                             if !(sa[0].is_finite() && sb[0].is_finite()) {
@@ -2050,6 +2246,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 }
             }
         }
+        drop(triangles_buf);
         drop(outline);
         prepared.push((tf, bucket, outlines, projected));
     }
@@ -2693,7 +2890,7 @@ mod tests {
         let polygon = || FillPolygon {
             points: 0..4,
             ring_lens: 0..1,
-            triangles: 0..6,
+            triangles: std::cell::OnceCell::from(0..6),
             outline: Default::default(),
             bounds: [0.0, 0.0, 4096.0, 4096.0],
             edge: false,
@@ -2710,6 +2907,52 @@ mod tests {
         second.boundary(&points, &triangles, &mut storage, &mut scratch).unwrap();
         assert_eq!(first.boundary(&points, &triangles, &mut storage, &mut scratch).unwrap(), expected);
         assert_eq!(storage.len(), 8);
+    }
+
+    #[test]
+    fn convex_ring_outline_matches_earcut_and_rejects_nonconvex_cases() {
+        let mut earcut = earcut::Earcut::new();
+        let mut tris = Vec::new();
+        let mut scratch = Vec::new();
+        let mut check_matches = |pts: &[[f64; 2]]| {
+            let mut fast = Vec::new();
+            assert!(convex_ring_outline(pts, &mut fast), "expected convex fast path for {pts:?}");
+            tris.clear();
+            earcut.earcut_slice(pts, &[], &mut tris);
+            let mut ref_out = Vec::new();
+            triangle_outline(pts, &tris, &mut ref_out, &mut scratch);
+            let coords = |edges: &[[u32; 2]]| {
+                let mut v: Vec<([u64; 2], [u64; 2])> = edges
+                    .iter()
+                    .map(|&[i, j]| (pts[i as usize].map(f64::to_bits), pts[j as usize].map(f64::to_bits)))
+                    .collect();
+                v.sort_unstable();
+                v
+            };
+            assert_eq!(coords(&fast), coords(&ref_out), "mismatch for {pts:?}");
+        };
+        // CW and CCW quads, closed and open, and convex octagons.
+        check_matches(&[[0., 0.], [10., 0.], [10., 10.], [0., 10.], [0., 0.]]);
+        check_matches(&[[0., 0.], [0., 10.], [10., 10.], [10., 0.], [0., 0.]]);
+        check_matches(&[[2., 0.], [6., 0.], [8., 2.], [8., 6.], [6., 8.], [2., 8.], [0., 6.], [0., 2.]]);
+
+        // Reject lone triangles (drawn directly by `Setup::runs`), concave L-shapes, collinear
+        // vertices, 5-point self-intersecting stars, non-integer coordinates, and large coordinates.
+        let mut out = Vec::new();
+        let rejected: &[&[[f64; 2]]] = &[
+            &[[1., 2.], [9., 3.], [5., 11.]],
+            &[[0., 0.], [10., 0.], [10., 4.], [4., 4.], [4., 10.], [0., 10.]],
+            &[[0., 0.], [5., 0.], [10., 0.], [10., 10.], [0., 10.]],
+            // Pentagram: all turns same sign, winds twice (dx_flips == 4).
+            &[[0., -100.], [59., 81.], [-95., -31.], [95., -31.], [-59., 81.]],
+            &[[0.5, 0.], [10., 0.], [10., 10.], [0., 10.]],
+            &[[0., 0.], [20_000_000., 0.], [20_000_000., 10.], [0., 10.]],
+        ];
+        for &pts in rejected {
+            out.clear();
+            assert!(!convex_ring_outline(pts, &mut out), "expected rejection for {pts:?}");
+            assert!(out.is_empty());
+        }
     }
 
     #[test]

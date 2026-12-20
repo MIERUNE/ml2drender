@@ -15,6 +15,10 @@ pub fn is_whitespace(c: char) -> bool {
 
 /// `codePointAllowsIdeographicBreaking`.
 pub fn allows_ideographic_breaking(c: char) -> bool {
+    let cp = c as u32;
+    if cp < 0x02EA {
+        return false;
+    }
     const R: &[(u32, u32)] = &[
         (0x02EA, 0x02EB),
         (0x2E80, 0x2FDF),
@@ -37,11 +41,15 @@ pub fn allows_ideographic_breaking(c: char) -> bool {
         (0x1F200, 0x1F2FF),
         (0x20000, 0x323AF),
     ];
-    in_ranges(c as u32, R)
+    in_ranges(cp, R)
 }
 
 /// `codePointHasUprightVerticalOrientation`.
 pub fn has_upright_vertical_orientation(c: char) -> bool {
+    let cp = c as u32;
+    if cp < 0x02EA {
+        return false;
+    }
     const R: &[(u32, u32)] = &[
         (0x02EA, 0x02EB),
         (0x1100, 0x11FF),
@@ -79,11 +87,15 @@ pub fn has_upright_vertical_orientation(c: char) -> bool {
         (0x1F000, 0x1FAFF),
         (0x20000, 0x3FFFD),
     ];
-    in_ranges(c as u32, R)
+    in_ranges(cp, R)
 }
 
 /// `codePointIsInCursiveScript` (letter spacing is not applied to such text).
 pub fn is_cursive(c: char) -> bool {
+    let cp = c as u32;
+    if cp < 0x0600 {
+        return false;
+    }
     const R: &[(u32, u32)] = &[
         (0x0600, 0x0604),
         (0x0606, 0x060B),
@@ -116,15 +128,15 @@ pub fn is_cursive(c: char) -> bool {
         (0xFE70, 0xFE74),
         (0xFE76, 0xFEFC),
     ];
-    in_ranges(c as u32, R)
+    in_ranges(cp, R)
 }
 
 pub fn allows_letter_spacing(text: &str) -> bool {
-    !text.chars().any(is_cursive)
+    text.is_ascii() || !text.chars().any(is_cursive)
 }
 
 pub fn allows_vertical_writing_mode(text: &str) -> bool {
-    text.chars().any(has_upright_vertical_orientation)
+    !text.is_ascii() && text.chars().any(has_upright_vertical_orientation)
 }
 
 /// `codePointHasNeutralVerticalOrientation`.
@@ -181,7 +193,9 @@ pub fn has_rotated_vertical_orientation(c: char) -> bool {
 
 /// `\p{sc=Arab}` (complex shaping for vertical placement).
 pub fn is_arabic(c: char) -> bool {
-    in_ranges(c as u32, &[(0x0600, 0x06FF), (0x0750, 0x077F), (0x0870, 0x08FF), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF)])
+    let cp = c as u32;
+    cp >= 0x0600
+        && in_ranges(cp, &[(0x0600, 0x06FF), (0x0750, 0x077F), (0x0870, 0x08FF), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF)])
 }
 
 /// `[\p{P}\p{S}]`, approximated as anything that is not a letter, number, mark, space or control.
@@ -248,9 +262,9 @@ pub fn verticalized(c: char) -> Option<char> {
         ('“', '﹁'),
         ('”', '﹂'),
         ('…', '︙'),
-        ('⋯', '︙'),
         ('‧', '・'),
         ('₩', '￦'),
+        ('⋯', '︙'),
         ('、', '︑'),
         ('。', '︒'),
         ('〈', '︿'),
@@ -290,7 +304,8 @@ pub fn verticalized(c: char) -> Option<char> {
         ('｢', '﹁'),
         ('｣', '﹂'),
     ];
-    MAP.iter().find(|m| m.0 == c).map(|m| m.1)
+    debug_assert!(MAP.windows(2).all(|w| w[0].0 < w[1].0));
+    MAP.binary_search_by_key(&c, |m| m.0).ok().map(|i| MAP[i].1)
 }
 
 /// `isStringInSupportedScript` (`script_detection.ts` / MapLibre Native `i18n.cpp`).
@@ -299,7 +314,7 @@ pub fn verticalized(c: char) -> Option<char> {
 /// Scripts requiring complex text shaping (Indic, Sinhala, Tibetan, Myanmar, Khmer)
 /// cannot be rendered legibly from codepoint-keyed PBF glyphs.
 pub fn is_supported_script(text: &str) -> bool {
-    text.chars().all(|c| !matches!(c as u32, 0x0900..=0x0DFF | 0x0F00..=0x109F | 0x1780..=0x17FF))
+    text.is_ascii() || text.chars().all(|c| !matches!(c as u32, 0x0900..=0x0DFF | 0x0F00..=0x109F | 0x1780..=0x17FF))
 }
 
 /// `verticalizePunctuation`: punctuation between upright characters takes its vertical form.
@@ -338,5 +353,14 @@ mod tests {
         ] {
             assert!(!is_supported_script(unsupported), "expected unsupported: {unsupported}");
         }
+    }
+
+    #[test]
+    fn verticalized_table_is_sorted_and_matches_known_entries() {
+        assert_eq!(super::verticalized('('), Some('︵'));
+        assert_eq!(super::verticalized('‧'), Some('・'));
+        assert_eq!(super::verticalized('⋯'), Some('︙'));
+        assert_eq!(super::verticalized('₩'), Some('￦'));
+        assert_eq!(super::verticalized('A'), None);
     }
 }

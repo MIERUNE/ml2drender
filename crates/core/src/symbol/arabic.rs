@@ -99,7 +99,7 @@ pub fn is_bare_mark(c: char) -> bool {
 
 /// `applyArabicShaping`: text with no Arabic in it is returned as it is.
 pub fn shape(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(unicode::is_arabic) {
+    if text.is_ascii() || !text.chars().any(unicode::is_arabic) {
         return Cow::Borrowed(text);
     }
     let mut chars: Vec<Shaped> = text.chars().map(|c| Shaped { c, t: joining_type(c), form: None }).collect();

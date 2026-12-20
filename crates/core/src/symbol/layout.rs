@@ -352,6 +352,8 @@ fn font_stack(font: &Value) -> String {
 #[derive(Default)]
 struct LabelStyle {
     has_text: bool,
+    /// `text-field`, if the same expression result for every feature (before token resolution).
+    text_field: Option<Formatted>,
     /// The font stack, if the same for every feature.
     font: Option<String>,
     /// `text-transform`, if the same for every feature.
@@ -361,12 +363,21 @@ struct LabelStyle {
     icon_tokens: bool,
 }
 
+fn value_to_formatted(v: Value) -> Formatted {
+    match v {
+        Value::Formatted(t) => std::sync::Arc::unwrap_or_clone(t),
+        Value::Null => Formatted { sections: vec![] },
+        v => Formatted::from(v.to_js_string()),
+    }
+}
+
 impl LabelStyle {
     fn new(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
         let icon_tokens = layer.layout_properties().resolves_tokens("icon-image");
-        // Keep dynamic fields even if a featureless evaluation would be empty.
-        if layer.layout("text-field").is_constant() {
-            let empty = match ctx.layout(layer, "text-field", None, tile) {
+        let text_prop = layer.layout("text-field");
+        let text_field = if text_prop.is_constant() {
+            let v = ctx.layout(layer, "text-field", None, tile);
+            let empty = match &v {
                 Value::String(s) => s.is_empty(),
                 Value::Formatted(t) => t.is_empty(),
                 Value::Null => true,
@@ -375,7 +386,12 @@ impl LabelStyle {
             if empty {
                 return Self { icon_tokens, ..Default::default() };
             }
-        }
+            Some(value_to_formatted(v))
+        } else if text_prop.is_feature_constant() {
+            Some(value_to_formatted(ctx.layout(layer, "text-field", None, tile)))
+        } else {
+            None
+        };
         let font_prop = layer.layout("text-font");
         let font = font_prop.is_feature_constant().then(|| ctx.layout(layer, "text-font", None, tile));
         if font_prop.is_constant() && matches!(&font, Some(Value::Array(a)) if a.is_empty()) {
@@ -387,6 +403,7 @@ impl LabelStyle {
             .then(|| ctx.layout(layer, "text-transform", None, tile));
         LabelStyle {
             has_text: true,
+            text_field,
             font: font.as_ref().map(font_stack),
             transform,
             text_tokens: layer.layout_properties().resolves_tokens("text-field"),
@@ -404,10 +421,9 @@ fn feature_text(layer: &Layer, ctx: &Ctx, tile: &RenderTile, style: &LabelStyle,
         Some(stack) => stack.clone(),
         None => font_stack(&ctx.layout(layer, "text-font", Some(f), tile)),
     };
-    let mut text = match ctx.layout(layer, "text-field", Some(f), tile) {
-        Value::Formatted(t) => std::sync::Arc::unwrap_or_clone(t),
-        Value::Null => Formatted { sections: vec![] },
-        v => Formatted::from(v.to_js_string()),
+    let mut text = match &style.text_field {
+        Some(template) => template.clone(),
+        None => value_to_formatted(ctx.layout(layer, "text-field", Some(f), tile)),
     };
     if style.text_tokens {
         for s in &mut text.sections {
@@ -479,40 +495,66 @@ pub fn glyph_dependencies(
     let allow_vertical = res.placement == "point"
         && matches!(ctx.layout(layer, "text-writing-mode", None, &tf.tile), Value::Array(a) if a.iter().any(|m| m.as_str() == Some("vertical")));
     let labels = prepare_labels(layer, ctx, tf, &style);
-    // Code points by font stack, deduplicated before they go into the sets: most of a tile's
-    // characters repeat, and a set insertion per character costs more than the sort.
-    let mut found: Vec<(&String, Vec<u32>)> = Vec::new();
+    // Code points by font stack: Latin-1 (0..256) in a 256-bit mask and higher code points
+    // deduplicated by sort before updating the BTreeSets.
+    let mut found: Vec<(&String, [u64; 4], Vec<u32>)> = Vec::new();
+    let check_vertical = (res.text_along_line() && keep_upright) || allow_vertical;
     for ft in &labels {
         let Some(text) = &ft.text else { continue };
         // Vertical labels may swap punctuation for its vertical form.
-        let vertical_forms = ((res.text_along_line() && keep_upright) || allow_vertical)
-            && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
+        let vertical_forms =
+            check_vertical && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
         for s in text.sections.iter().filter(|s| s.image.is_none()) {
             let stack = s.font_stack.as_ref().unwrap_or(&ft.font_stack);
-            let i = match found.iter().position(|(f, _)| *f == stack) {
+            let i = match found.iter().position(|(f, _, _)| *f == stack) {
                 Some(i) => i,
                 None => {
-                    found.push((stack, Vec::new()));
+                    found.push((stack, [0; 4], Vec::new()));
                     found.len() - 1
                 }
             };
-            let cps = &mut found[i].1;
-            for c in s.text.chars() {
-                cps.push(c as u32);
-                if let Some(v) = unicode::verticalized(c).filter(|_| vertical_forms) {
-                    cps.push(v as u32);
+            let (_, ascii, extra) = &mut found[i];
+            if !vertical_forms && s.text.is_ascii() {
+                for &b in s.text.as_bytes() {
+                    ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+            } else {
+                for c in s.text.chars() {
+                    let cp = c as u32;
+                    if cp < 256 {
+                        ascii[(cp >> 6) as usize] |= 1u64 << (cp & 63);
+                    } else {
+                        extra.push(cp);
+                    }
+                    if vertical_forms && let Some(v) = unicode::verticalized(c) {
+                        let vcp = v as u32;
+                        if vcp < 256 {
+                            ascii[(vcp >> 6) as usize] |= 1u64 << (vcp & 63);
+                        } else {
+                            extra.push(vcp);
+                        }
+                    }
                 }
             }
         }
     }
-    for (stack, mut cps) in found {
-        cps.sort_unstable();
-        cps.dedup();
-        match out.get_mut(stack) {
-            Some(set) => set.extend(cps),
-            None => {
-                out.insert(stack.clone(), cps.into_iter().collect());
+    for (stack, ascii, mut extra) in found {
+        let set = match out.get_mut(stack) {
+            Some(set) => set,
+            None => out.entry(stack.clone()).or_default(),
+        };
+        for (word_idx, mut bits) in ascii.into_iter().enumerate() {
+            let base = (word_idx as u32) << 6;
+            while bits != 0 {
+                let tz = bits.trailing_zeros();
+                set.insert(base + tz);
+                bits &= bits - 1;
             }
+        }
+        if !extra.is_empty() {
+            extra.sort_unstable();
+            extra.dedup();
+            set.extend(extra);
         }
     }
     Some(labels)
@@ -597,6 +639,39 @@ impl<'a> LayoutInputs<'a> {
     }
 }
 
+impl LayoutInputs<'_> {
+    fn can_cache_shaping(&self, layer: &Layer) -> bool {
+        let lp = layer.layout_properties();
+        layer.layout("text-font").is_feature_constant()
+            && !lp.is_set("text-variable-anchor")
+            && !lp.is_set("text-variable-anchor-offset")
+            && matches!(
+                (
+                    &self.text_size,
+                    &self.next_text,
+                    &self.text_line_height,
+                    &self.text_letter_spacing,
+                    &self.text_anchor,
+                    &self.text_radial_offset,
+                    &self.text_offset,
+                    &self.text_justify,
+                    &self.text_max_width,
+                ),
+                (
+                    LayoutInput::Shared(_),
+                    LayoutInput::Shared(_),
+                    LayoutInput::Shared(_),
+                    LayoutInput::Shared(_),
+                    LayoutInput::Shared(_),
+                    LayoutInput::Shared(_),
+                    LayoutInput::Shared(_),
+                    LayoutInput::Shared(_),
+                    LayoutInput::Shared(_),
+                )
+            )
+    }
+}
+
 pub struct Builder<'a> {
     pub layer: &'a Layer,
     pub ctx: &'a Ctx<'a>,
@@ -665,6 +740,8 @@ impl Builder<'_> {
             return bucket;
         }
         let inputs = LayoutInputs::new(layer, self.ctx, &tile);
+        let can_cache_shaping = inputs.can_cache_shaping(layer);
+        let mut shaping_cache: HashMap<String, Option<std::rc::Rc<Shaping>>> = HashMap::default();
         let mut compare_text: HashMap<String, Vec<P>> = HashMap::default();
         let mut sdf_icons: Option<bool> = None;
         for (fi, feature) in features.iter().enumerate() {
@@ -674,6 +751,7 @@ impl Builder<'_> {
                 fi,
                 &res,
                 &inputs,
+                can_cache_shaping.then_some(&mut shaping_cache),
                 &mut compare_text,
                 &mut sdf_icons,
                 overscaling,
@@ -728,7 +806,10 @@ impl Builder<'_> {
         });
         if res.placement == "line" {
             anchors::merge_lines(features.iter_mut().map(|s| {
-                let text = s.text.as_ref().map(|t| t.sections.iter().map(|s| s.text.as_str()).collect());
+                let text = s.text.as_ref().map(|t| match t.sections.as_slice() {
+                    [only] => Cow::Borrowed(only.text.as_str()),
+                    many => Cow::Owned(many.iter().map(|s| s.text.as_str()).collect::<String>()),
+                });
                 (text, &mut s.f.geometry)
             }));
             features.retain(|s| !s.f.geometry.is_empty());
@@ -747,12 +828,26 @@ impl Builder<'_> {
         fi: usize,
         res: &Resolved,
         inputs: &'a LayoutInputs,
+        shaping_cache: Option<&mut HashMap<String, Option<std::rc::Rc<Shaping>>>>,
         compare_text: &mut HashMap<String, Vec<P>>,
         sdf_icons: &mut Option<bool>,
         overscaling: f64,
     ) {
         let tile = bucket.tile;
         let f = &feature.f;
+        // For line placement without icons or inline images, clipping outside the tile leaves no
+        // anchors and has no bucket-wide side effects, so skip shaping entirely.
+        let mut preclipped: Option<Vec<Vec<P>>> = None;
+        if res.placement == "line"
+            && feature.icon.is_none()
+            && feature.text.as_ref().is_none_or(|t| t.sections.iter().all(|s| s.image.is_none()))
+        {
+            let clipped = anchors::clip_line(&f.geometry, 0.0, 0.0, EXTENT, EXTENT);
+            if clipped.is_empty() {
+                return;
+            }
+            preclipped = Some(clipped);
+        }
         let get = |input: &'a LayoutInput| input.get(self.ctx, &tile, f);
         let layout_text_size_this_zoom = num(&get(&inputs.text_size));
         let layout_text_size = num(&get(&inputs.next_text));
@@ -762,18 +857,19 @@ impl Builder<'_> {
         let fontstack = &feature.font_stack;
 
         // (justification, shaping) in insertion order.
-        let mut horizontal: Vec<(&'static str, Shaping)> = Vec::new();
+        let mut horizontal: Vec<(&'static str, std::rc::Rc<Shaping>)> = Vec::new();
         let mut vertical: Option<Shaping> = None;
         let keep_upright = inputs.keep_upright;
         let mut text_offset = [0.0, 0.0];
         let variable = self.variable_anchor_offset(f, &tile);
         if let Some(text) = &feature.text {
-            let spacing = num(&get(&inputs.text_letter_spacing)) * ONE_EM;
-            let spacing = if spacing == 0.0 || text.sections.iter().all(|s| unicode::allows_letter_spacing(&s.text)) {
-                spacing
-            } else {
-                0.0
-            };
+            let base_spacing = num(&get(&inputs.text_letter_spacing)) * ONE_EM;
+            let spacing =
+                if base_spacing == 0.0 || text.sections.iter().all(|s| unicode::allows_letter_spacing(&s.text)) {
+                    base_spacing
+                } else {
+                    0.0
+                };
             let anchor = get(&inputs.text_anchor);
             let text_anchor = anchor.as_str().unwrap_or("center");
             if variable.is_none() {
@@ -838,11 +934,11 @@ impl Builder<'_> {
                 let mut single_line = false;
                 for j in justifications {
                     if single_line {
-                        let first = horizontal[0].1.clone();
+                        let first = std::rc::Rc::clone(&horizontal[0].1);
                         horizontal.push((j, first));
                     } else if let Some(s) = shape("center", j) {
                         single_line = s.lines.len() == 1;
-                        horizontal.push((j, s));
+                        horizontal.push((j, std::rc::Rc::new(s)));
                     }
                 }
                 vertical = point_vertical();
@@ -850,7 +946,32 @@ impl Builder<'_> {
                 if justify == "auto" {
                     justify = shaping::anchor_justification(text_anchor);
                 }
-                if let Some(s) = shape(text_anchor, justify) {
+                let cached_key = shaping_cache.and_then(|cache| {
+                    if !can_vertical
+                        && spacing == base_spacing
+                        && let [s] = text.sections.as_slice()
+                        && s.image.is_none()
+                        && s.scale.is_none()
+                        && s.font_stack.is_none()
+                    {
+                        Some((cache, s.text.as_str()))
+                    } else {
+                        None
+                    }
+                });
+                let shaped = match cached_key {
+                    Some((cache, key)) => {
+                        if let Some(hit) = cache.get(key) {
+                            hit.clone()
+                        } else {
+                            let built = shape(text_anchor, justify).map(std::rc::Rc::new);
+                            cache.insert(key.to_string(), built.clone());
+                            built
+                        }
+                    }
+                    None => shape(text_anchor, justify).map(std::rc::Rc::new),
+                };
+                if let Some(s) = shaped {
                     horizontal.push((static_j(justify), s));
                 }
                 vertical = point_vertical();
@@ -881,7 +1002,7 @@ impl Builder<'_> {
                 bucket.icons_need_linear = true;
             }
         }
-        if let Some(s) = horizontal.first().map(|h| &h.1).or(vertical.as_ref()) {
+        if let Some(s) = horizontal.first().map(|h| h.1.as_ref()).or(vertical.as_ref()) {
             bucket.icons_in_text |= s.icons_in_text;
         }
         if horizontal.is_empty() && vertical.is_none() && shaped_icon.is_none() {
@@ -919,7 +1040,7 @@ impl Builder<'_> {
             if let Some((_, text)) = horizontal.first() {
                 shaped_icon = Some(shaping::fit_icon_to_text(
                     icon,
-                    text,
+                    text.as_ref(),
                     fit,
                     padding,
                     icon_offset,
@@ -928,7 +1049,7 @@ impl Builder<'_> {
                 ));
             }
         }
-        let default_shaping = horizontal.first().map(|h| &h.1);
+        let default_shaping = horizontal.first().map(|h| h.1.as_ref());
         // Anchors along lines measure the vertical shaping when there is one.
         let anchor_shaping = vertical.as_ref().or(default_shaping);
         let label_length = shaped_label_length(anchor_shaping, shaped_icon.as_ref());
@@ -964,7 +1085,8 @@ impl Builder<'_> {
         let ty = f.ty;
         match res.placement.as_str() {
             "line" => {
-                for line in anchors::clip_line(geometry, 0.0, 0.0, EXTENT, EXTENT) {
+                let clipped = preclipped.unwrap_or_else(|| anchors::clip_line(geometry, 0.0, 0.0, EXTENT, EXTENT));
+                for line in clipped {
                     let found = anchors::line_anchors(
                         &line,
                         symbol_min_distance,
@@ -978,15 +1100,19 @@ impl Builder<'_> {
                     for anchor in found {
                         let too_close = match default_shaping {
                             Some(s) => {
-                                let others = compare_text.entry(s.text.clone()).or_default();
-                                let close = others
-                                    .iter()
-                                    .rev()
-                                    .any(|o| anchors::dist(*o, [anchor.x, anchor.y]) < text_repeat_distance);
-                                if !close {
-                                    others.push([anchor.x, anchor.y]);
+                                if let Some(others) = compare_text.get_mut(&s.text) {
+                                    let close = others
+                                        .iter()
+                                        .rev()
+                                        .any(|o| anchors::dist(*o, [anchor.x, anchor.y]) < text_repeat_distance);
+                                    if !close {
+                                        others.push([anchor.x, anchor.y]);
+                                    }
+                                    close
+                                } else {
+                                    compare_text.insert(s.text.clone(), vec![[anchor.x, anchor.y]]);
+                                    false
                                 }
-                                close
                             }
                             None => false,
                         };
@@ -1159,6 +1285,7 @@ impl Builder<'_> {
         let horizontal_mode = if c.vertical.is_some() { WritingMode::Horizontal } else { WritingMode::HorizontalOnly };
         let mut text_circle = None;
         for (j, shaping) in c.horizontal {
+            let shaping = shaping.as_ref();
             if text_box.is_none() && text_circle.is_none() {
                 let mut d = None;
                 text_box = collision_box(
@@ -1254,7 +1381,7 @@ impl Builder<'_> {
 
 struct AddSymbol<'a> {
     fi: usize,
-    horizontal: &'a [(&'static str, Shaping)],
+    horizontal: &'a [(&'static str, std::rc::Rc<Shaping>)],
     vertical: Option<&'a Shaping>,
     shaped_icon: Option<&'a PositionedIcon>,
     vertical_icon: Option<&'a PositionedIcon>,
@@ -1735,5 +1862,66 @@ mod tests {
             assert!(stored.text_colors[0].is_some());
             assert_eq!(stored.text.as_ref(), if tiled { "Tokyo" } else { "" });
         }
+    }
+
+    #[test]
+    fn glyph_dependencies_collects_ascii_latin1_and_verticalized_cjk() {
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version": 8,
+            "sources": {"s": {"type": "vector"}},
+            "layers": [{
+                "id": "l",
+                "type": "symbol",
+                "source": "s",
+                "source-layer": "p",
+                "layout": {
+                    "symbol-placement": "line",
+                    "text-field": "{name}",
+                    "text-font": ["Noto Sans Regular"]
+                }
+            }]
+        }));
+        let mut props_latin = crate::expression::value::Object::default();
+        props_latin.insert("name".into(), Value::String("Straße-1".into()));
+        let mut props_cjk = crate::expression::value::Object::default();
+        props_cjk.insert("name".into(), Value::String("東京(駅)".into()));
+        let layer_mvt = crate::mvt::Layer {
+            name: "p".into(),
+            extent: 4096,
+            features: vec![
+                crate::mvt::Feature {
+                    id: None,
+                    ty: GeomType::LineString,
+                    properties: Properties::Object(props_latin.into()),
+                    geometry: crate::mvt::Geometry::from_paths(vec![vec![[0, 0], [100, 0]]]),
+                },
+                crate::mvt::Feature {
+                    id: None,
+                    ty: GeomType::LineString,
+                    properties: Properties::Object(props_cjk.into()),
+                    geometry: crate::mvt::Geometry::from_paths(vec![vec![[0, 10], [100, 10]]]),
+                },
+            ],
+        };
+        let tile = RenderTile { overscaled_z: 14, wrap: 0, canonical: TileId { z: 14, x: 0, y: 0 } };
+        let transform = Transform::new([0., 0.], 14.0, 0., 512., 512., 1.);
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let mask = crate::render::raster::Mask::empty();
+        let tf = TileFeatures { tile, mask: &mask, layer: &layer_mvt, buckets: None };
+        let mut deps = Default::default();
+        let labels = glyph_dependencies(&style.layers[0], &ctx, &tf, &mut deps).unwrap();
+        assert_eq!(labels.len(), 2);
+        let cps = &deps["Noto Sans Regular"];
+        // ASCII + Latin-1 ('ß') without verticalized '-' (no vertical chars in first label).
+        assert!(cps.contains(&('S' as u32)));
+        assert!(cps.contains(&('ß' as u32)));
+        assert!(cps.contains(&('-' as u32)));
+        assert!(!cps.contains(&('︲' as u32)));
+        // CJK with verticalized parentheses ('︵', '︶').
+        assert!(cps.contains(&('東' as u32)));
+        assert!(cps.contains(&('(' as u32)));
+        assert!(cps.contains(&('︵' as u32)));
+        assert!(cps.contains(&('︶' as u32)));
     }
 }
