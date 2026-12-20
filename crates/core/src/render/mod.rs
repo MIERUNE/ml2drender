@@ -105,10 +105,19 @@ pub enum Split {
     Grid { cell: f64, unit: f64 },
 }
 
+/// The most grid lines `grid_crossings` follows a segment across: both axes of GL JS's 16 bit
+/// coordinates on its finest grid (512 cells a tile).
+const GRID_CROSSINGS_MAX: f64 = 2.0 * 65536.0 / 16.0;
+
 /// The points of `a`–`b` on the lines of a grid of `cell`, in order, as GL JS's `subdivideVertexLine`.
 fn grid_crossings(a: [f64; 2], b: [f64; 2], cell: f64, unit: f64, mut push: impl FnMut([f64; 2])) {
     let dir = [b[0] - a[0], b[1] - a[1]];
     if !(cell > 0.0 && cell.is_finite()) || dir == [0.0; 2] {
+        return;
+    }
+    // GL JS clamps tile coordinates to 16 bits, which bounds the lines a segment can cross.
+    // One with more, or with an end that is no number, is left whole.
+    if !((dir[0].abs() + dir[1].abs()) / cell <= GRID_CROSSINGS_MAX) {
         return;
     }
     let (mut last, mut pushed) = (a, a);
@@ -2635,6 +2644,25 @@ mod tests {
         let cells = |g: Granularity| [0, 2, 5, 6, 9, 22].map(|z| g.cell(z));
         assert_eq!(cells(Granularity::Fill), [64., 256., 2048., 4096., 4096., 4096.]);
         assert_eq!(cells(Granularity::Line), [16., 64., 512., 1024., f64::INFINITY, f64::INFINITY]);
+    }
+
+    #[test]
+    fn grid_split_leaves_broken_segments_whole() {
+        let crossings = |a: [f64; 2], b: [f64; 2], cell: f64| {
+            let mut out = Vec::new();
+            grid_crossings(a, b, cell, 1.0, |p| out.push(p));
+            out
+        };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(crossings([0.0, 0.0], [bad, 5.0], 16.0).is_empty());
+            assert!(crossings([bad, 0.0], [5.0, 5.0], 16.0).is_empty());
+            assert!(crossings([0.0, bad], [5.0, bad], 16.0).is_empty());
+        }
+        // An `i32` coordinate of a tile with a small extent, scaled to 8192.
+        assert!(crossings([0.0, 0.0], [i32::MAX as f64 * 8192.0, 7.0], 16.0).is_empty());
+        assert!(crossings([-1e300, 3.0], [1e300, 4.0], 16.0).is_empty());
+        // The longest segment of GL JS's coordinates is still split.
+        assert_eq!(crossings([-32768.0, 0.0], [32767.0, 0.0], 16.0).len(), 4095);
     }
 
     #[test]
