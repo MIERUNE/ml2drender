@@ -1,0 +1,879 @@
+//! Segment-based rasterizer for thin solid Mercator lines.
+//!
+//! Avoids per-segment triangle setup, join fan tessellation, and wide SIMD setup
+//! overhead when rendering solid strokes without dashes, patterns, gradients,
+//! gap-width, or offset.
+//!
+//! Adjacent segments at a join are partitioned by the exact angle bisector
+//! (`u_prev + u_next`) with complementary half-plane tie-breaking, so no pixel
+//! (including AA fringes and translucent strokes) is blended twice or skipped.
+
+use super::raster::{self, Mask, Rgba, Target};
+
+/// Maximum outer radius (`halfwidth * dpr + 0.5`, in device pixels) handled by
+/// the segment rasterizer. Wider strokes use the 4-wide SIMD triangle pipeline.
+pub(super) const MAX_OUTSET_PX: f64 = 4.75;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cap {
+    Butt,
+    Round,
+    Square,
+}
+
+impl Cap {
+    pub(super) fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("round") => Self::Round,
+            Some("square") => Self::Square,
+            _ => Self::Butt,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Join {
+    Miter,
+    Round,
+    Bevel,
+}
+
+impl Join {
+    pub(super) fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("round") => Self::Round,
+            Some("bevel") => Self::Bevel,
+            _ => Self::Miter,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ThinLayout {
+    pub cap: Cap,
+    pub join: Join,
+    pub miter_limit: f64,
+    pub round_limit: f64,
+}
+
+impl ThinLayout {
+    /// Returns true if this layout can be rasterized without unbounded miter spikes.
+    pub(super) fn is_eligible(&self) -> bool {
+        self.join != Join::Miter || (self.miter_limit.is_finite() && self.miter_limit <= 4.0)
+    }
+}
+
+/// Affine tile-to-screen transform for non-warped Mercator views.
+/// Because `world_to_screen` is a similarity transform (rotation + uniform scale `dpr`),
+/// the tile Y basis vector is simply `[-ex[1], ex[0]]`.
+#[derive(Clone, Copy)]
+pub(super) struct TileAffine {
+    origin: [f64; 2],
+    ex: [f64; 2],
+}
+
+impl TileAffine {
+    pub(super) fn new(origin: [f64; 2], ex: [f64; 2]) -> Self {
+        Self { origin, ex }
+    }
+
+    #[inline(always)]
+    pub(super) fn apply(&self, p: [f64; 2]) -> [f64; 2] {
+        [self.origin[0] + p[0] * self.ex[0] - p[1] * self.ex[1], self.origin[1] + p[0] * self.ex[1] + p[1] * self.ex[0]]
+    }
+}
+
+/// Reusable scratch buffers shared across features of a tile.
+#[derive(Default)]
+pub(super) struct Scratch {
+    pts: Vec<[f64; 2]>,
+    dirs: Vec<[f64; 2]>,
+}
+
+impl Scratch {
+    #[inline]
+    pub(super) fn clear_pts(&mut self) {
+        self.pts.clear();
+    }
+
+    #[inline]
+    pub(super) fn push_pt(&mut self, sp: [f64; 2]) {
+        if self.pts.last() != Some(&sp) {
+            self.pts.push(sp);
+        }
+    }
+}
+
+/// Linear half-plane clip at a segment endpoint, with `inv_dx` precomputed once per endpoint.
+#[derive(Clone, Copy)]
+enum EndClip {
+    /// Keep `s < 0 || (s == 0 && include_zero)` for `is_end = true`, or
+    /// `s > 0 || (s == 0 && include_zero)` for `is_end = false`, where
+    /// `s(P) = dot(P - origin, dir)`.
+    HalfPlane { origin: [f64; 2], dir: [f64; 2], inv_dx: f64, include_zero: bool },
+    /// No linear clip (used for round caps).
+    None,
+}
+
+impl EndClip {
+    #[inline(always)]
+    fn half_plane(origin: [f64; 2], dir: [f64; 2], include_zero: bool) -> Self {
+        let inv_dx = if dir[0] != 0.0 { 1.0 / dir[0] } else { 0.0 };
+        Self::HalfPlane { origin, dir, inv_dx, include_zero }
+    }
+}
+
+/// Distance shaping past a segment endpoint (`along < 0` at start or `along > L` at end).
+#[derive(Clone, Copy)]
+enum EndShape {
+    /// Body perpendicular distance `|perp|` everywhere inside the half-plane clip (Butt, Square, Miter).
+    Flat,
+    /// Circular distance `sqrt(e^2 + perp^2)` (Round cap or Round join).
+    Round,
+    /// Linear bevel ramp `|perp| + e * slope` (`slope = tan(turn_angle / 2)`).
+    Bevel { slope: f32 },
+}
+
+#[derive(Clone, Copy)]
+struct Endpoint {
+    clip: EndClip,
+    shape: EndShape,
+    ext: f64,
+    round_pad: bool,
+}
+
+/// Per-feature premultiplied alpha blender with constants hoisted outside the pixel loop.
+struct Blender {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    c255: core::arch::wasm32::v128,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    bias: core::arch::wasm32::v128,
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    c255: [f32; 4],
+    ca: f32,
+}
+
+impl Blender {
+    #[inline]
+    fn new(c: Rgba) -> Self {
+        let c255 = c.map(|v| v * 255.0);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let bias = f32x4_splat(std::hint::black_box(0.5_f32.next_down()));
+            let c255 = f32x4(std::hint::black_box(c255[0]), c255[1], c255[2], c255[3]);
+            Self { c255, bias, ca: c[3] }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            Self { c255, ca: c[3] }
+        }
+    }
+
+    #[inline(always)]
+    fn blend(&self, dest: [u8; 4], alpha: f32) -> [u8; 4] {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let px = u32x4_splat(u32::from_ne_bytes(dest));
+            let dst = f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(px)));
+            let inv = 1.0 - self.ca * alpha;
+            let val = f32x4_add(f32x4_mul(self.c255, f32x4_splat(alpha)), f32x4_mul(dst, f32x4_splat(inv)));
+            let biased = f32x4_add(val, self.bias);
+            let i32s = i32x4_trunc_sat_f32x4(biased);
+            let u16s = u16x8_narrow_i32x4(i32s, i32s);
+            let u8s = u8x16_narrow_i16x8(u16s, u16s);
+            u32x4_extract_lane::<0>(u8s).to_ne_bytes()
+        }
+        #[cfg(all(
+            not(all(target_arch = "wasm32", target_feature = "simd128")),
+            any(
+                target_arch = "x86_64",
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+            )
+        ))]
+        {
+            use fearless_simd::prelude::*;
+            use fearless_simd::{Level, dispatch, f32x4, i32x4, u32x4};
+            dispatch!(Level::baseline(), simd => {
+                let dst = u32x4::from_slice(simd, &dest.map(u32::from)).to_float::<f32x4<_>>();
+                let c255 = f32x4::from_slice(simd, &self.c255);
+                let inv = f32x4::splat(simd, 1.0 - self.ca * alpha);
+                let val = c255 * f32x4::splat(simd, alpha) + dst * inv;
+                let biased = val + f32x4::splat(simd, 0.5_f32.next_down());
+                biased.to_int_precise::<i32x4<_>>().min(i32x4::splat(simd, 255)).to_array().map(|v| v as u8)
+            })
+        }
+        #[cfg(not(any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            target_arch = "x86_64",
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+        )))]
+        {
+            let inv = 1.0 - self.ca * alpha;
+            std::array::from_fn(|k| {
+                let v = self.c255[k] * alpha + dest[k] as f32 * inv;
+                raster::round(v).clamp(0.0, 255.0) as u8
+            })
+        }
+    }
+}
+
+/// Parameters shared by all segments of one feature.
+struct SegPaint {
+    outset: f64,
+    outset_f: f32,
+    outset_sq: f32,
+    inner_r: f32,
+    inv_blur: f32,
+    opaque_px: Option<[u8; 4]>,
+    blender: Blender,
+    clip: [usize; 4],
+}
+
+/// Rasterize one polyline (already projected into `scratch.pts`) directly by segments.
+pub(super) struct PathPainter {
+    paint: SegPaint,
+    layout: ThinLayout,
+    max_pad: f64,
+    clip_f: [f64; 4],
+}
+
+impl PathPainter {
+    pub(super) fn new(clip: [usize; 4], layout: ThinLayout, c: Rgba, outset_px: f64, blur_px: f64) -> Self {
+        let paint = SegPaint {
+            outset: outset_px,
+            outset_f: outset_px as f32,
+            outset_sq: (outset_px * outset_px) as f32,
+            inner_r: (outset_px - blur_px) as f32,
+            inv_blur: (1.0 / blur_px) as f32,
+            opaque_px: raster::opaque_pixel(c),
+            blender: Blender::new(c),
+            clip,
+        };
+        let max_pad = outset_px * if layout.join == Join::Miter { layout.miter_limit.max(1.0) } else { 1.5 };
+        let clip_f = [clip[0] as f64 + 0.5, clip[1] as f64 + 0.5, clip[2] as f64 - 0.5, clip[3] as f64 - 0.5];
+        Self { paint, layout, max_pad, clip_f }
+    }
+
+    pub(super) fn draw_raw_path(
+        &self,
+        target: &mut Target,
+        mask: Option<&Mask>,
+        affine: TileAffine,
+        pts: &[[f64; 2]],
+        is_polygon: bool,
+        scratch: &mut Scratch,
+    ) {
+        if self.paint.clip[0] >= self.paint.clip[2] || self.paint.clip[1] >= self.paint.clip[3] || pts.len() < 2 {
+            return;
+        }
+        scratch.pts.clear();
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &p in pts {
+            let sp = affine.apply(p);
+            if !sp[0].is_finite() || !sp[1].is_finite() {
+                continue;
+            }
+            if scratch.pts.last() != Some(&sp) {
+                if sp[0] < min_x {
+                    min_x = sp[0];
+                }
+                if sp[0] > max_x {
+                    max_x = sp[0];
+                }
+                if sp[1] < min_y {
+                    min_y = sp[1];
+                }
+                if sp[1] > max_y {
+                    max_y = sp[1];
+                }
+                scratch.pts.push(sp);
+            }
+        }
+        self.draw_projected_path(target, mask, is_polygon, [min_x, min_y, max_x, max_y], scratch);
+    }
+
+    pub(super) fn draw_path(&self, target: &mut Target, mask: Option<&Mask>, is_polygon: bool, scratch: &mut Scratch) {
+        if self.paint.clip[0] >= self.paint.clip[2] || self.paint.clip[1] >= self.paint.clip[3] || scratch.pts.len() < 2
+        {
+            return;
+        }
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &p in &scratch.pts {
+            if p[0] < min_x {
+                min_x = p[0];
+            }
+            if p[0] > max_x {
+                max_x = p[0];
+            }
+            if p[1] < min_y {
+                min_y = p[1];
+            }
+            if p[1] > max_y {
+                max_y = p[1];
+            }
+        }
+        self.draw_projected_path(target, mask, is_polygon, [min_x, min_y, max_x, max_y], scratch);
+    }
+
+    fn draw_projected_path(
+        &self,
+        target: &mut Target,
+        mask: Option<&Mask>,
+        is_polygon: bool,
+        [min_x, min_y, max_x, max_y]: [f64; 4],
+        scratch: &mut Scratch,
+    ) {
+        let n_pts = scratch.pts.len();
+        if n_pts < 2
+            || max_x + self.max_pad < self.clip_f[0]
+            || min_x - self.max_pad > self.clip_f[2]
+            || max_y + self.max_pad < self.clip_f[1]
+            || min_y - self.max_pad > self.clip_f[3]
+        {
+            return;
+        }
+
+        // Compute segment unit directions, filtering out any zero-length degenerate steps.
+        scratch.dirs.clear();
+        let mut valid_pts = 1usize;
+        for i in 1..n_pts {
+            let a = scratch.pts[valid_pts - 1];
+            let b = scratch.pts[i];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let len2 = dx * dx + dy * dy;
+            if len2 > 1e-18 && len2.is_finite() {
+                let inv_len = 1.0 / len2.sqrt();
+                scratch.pts[valid_pts] = b;
+                scratch.dirs.push([dx * inv_len, dy * inv_len]);
+                valid_pts += 1;
+            }
+        }
+        scratch.pts.truncate(valid_pts);
+        let seg_count = scratch.dirs.len();
+        if seg_count == 0 {
+            return;
+        }
+        let closed = is_polygon && seg_count >= 3 && scratch.pts[0] == scratch.pts[seg_count];
+
+        let r = self.paint.outset;
+        if target.cull {
+            self.draw_segments::<true>(target, mask, scratch, seg_count, closed, is_polygon, r);
+        } else {
+            self.draw_segments::<false>(target, mask, scratch, seg_count, closed, is_polygon, r);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_segments<const CULL: bool>(
+        &self,
+        target: &mut Target,
+        mask: Option<&Mask>,
+        scratch: &Scratch,
+        seg_count: usize,
+        closed: bool,
+        is_polygon: bool,
+        r: f64,
+    ) {
+        for k in 0..seg_count {
+            let a = scratch.pts[k];
+            let b = scratch.pts[k + 1];
+            let u = scratch.dirs[k];
+            let start = if k > 0 {
+                make_join(a, scratch.dirs[k - 1], u, false, self.layout, r)
+            } else if closed {
+                make_join(a, scratch.dirs[seg_count - 1], u, false, self.layout, r)
+            } else {
+                make_cap(a, u, false, if is_polygon { Cap::Butt } else { self.layout.cap }, r)
+            };
+            let end = if k + 1 < seg_count {
+                make_join(b, u, scratch.dirs[k + 1], true, self.layout, r)
+            } else if closed {
+                make_join(b, u, scratch.dirs[0], true, self.layout, r)
+            } else {
+                make_cap(b, u, true, if is_polygon { Cap::Butt } else { self.layout.cap }, r)
+            };
+            rasterize_segment::<CULL>(target, mask, &self.paint, a, b, u, start, end);
+        }
+    }
+}
+
+#[inline]
+fn make_cap(pt: [f64; 2], u: [f64; 2], is_end: bool, cap: Cap, r: f64) -> Endpoint {
+    // Match GL top-left rule for exact pixel-center axis-aligned caps.
+    let include_zero =
+        if is_end { u[0] < 0.0 || (u[0] == 0.0 && u[1] > 0.0) } else { u[0] > 0.0 || (u[0] == 0.0 && u[1] < 0.0) };
+    match cap {
+        Cap::Butt => Endpoint {
+            clip: EndClip::half_plane(pt, u, include_zero),
+            shape: EndShape::Flat,
+            ext: 0.0,
+            round_pad: false,
+        },
+        Cap::Square => {
+            let sign = if is_end { r } else { -r };
+            let origin = [pt[0] + u[0] * sign, pt[1] + u[1] * sign];
+            Endpoint {
+                clip: EndClip::half_plane(origin, u, include_zero),
+                shape: EndShape::Flat,
+                ext: r,
+                round_pad: false,
+            }
+        }
+        Cap::Round => Endpoint { clip: EndClip::None, shape: EndShape::Round, ext: r, round_pad: true },
+    }
+}
+
+#[inline]
+fn make_join(pt: [f64; 2], u_prev: [f64; 2], u_next: [f64; 2], is_end: bool, layout: ThinLayout, r: f64) -> Endpoint {
+    let bx = u_prev[0] + u_next[0];
+    let by = u_prev[1] + u_next[1];
+    let b_len2 = bx * bx + by * by;
+    // Exact or near-exact 180° foldback: bisector vanishes; cap cleanly.
+    if b_len2 < 1e-8 {
+        let u = if is_end { u_prev } else { u_next };
+        let cap = if layout.join == Join::Round { Cap::Round } else { Cap::Butt };
+        return make_cap(pt, u, is_end, cap, r);
+    }
+    let cos_half = (b_len2.sqrt() * 0.5).min(1.0);
+    let miter_length = 1.0 / cos_half;
+
+    // Sharp hairpin corners (`miter_length > 2.0`, turn angle > 120°): match MapLibre's
+    // `round` (two independent round caps) and `flipbevel` (flat cut perpendicular to the
+    // hairpin tip `u_prev - u_next` on both segments).
+    if miter_length > 2.0 {
+        if layout.join == Join::Round {
+            let u = if is_end { u_prev } else { u_next };
+            return make_cap(pt, u, is_end, Cap::Round, r);
+        }
+        if layout.join == Join::Bevel || miter_length > layout.miter_limit {
+            let tip = if is_end {
+                [u_prev[0] - u_next[0], u_prev[1] - u_next[1]]
+            } else {
+                [u_next[0] - u_prev[0], u_next[1] - u_prev[1]]
+            };
+            let include_zero = if is_end {
+                tip[0] < 0.0 || (tip[0] == 0.0 && tip[1] > 0.0)
+            } else {
+                tip[0] > 0.0 || (tip[0] == 0.0 && tip[1] < 0.0)
+            };
+            let sin_half = (1.0 - cos_half * cos_half).max(1e-6).sqrt();
+            return Endpoint {
+                clip: EndClip::half_plane(pt, tip, include_zero),
+                shape: EndShape::Flat,
+                ext: r * cos_half / sin_half,
+                round_pad: false,
+            };
+        }
+    }
+
+    // Exact complementary tie-break shared by both adjacent segments at `pt`.
+    let end_includes_zero = bx > 0.0 || (bx == 0.0 && by > 0.0);
+    let clip = EndClip::half_plane(pt, [bx, by], if is_end { end_includes_zero } else { !end_includes_zero });
+
+    // Follow MapLibre `Builder::add_line` join classification.
+    let (shape, ext, round_pad) = match layout.join {
+        Join::Round => {
+            if miter_length < layout.round_limit {
+                let tan_half = (miter_length * miter_length - 1.0).max(0.0).sqrt();
+                (EndShape::Flat, r * tan_half, false)
+            } else {
+                (EndShape::Round, r, true)
+            }
+        }
+        Join::Miter => {
+            let tan_half = (miter_length * miter_length - 1.0).max(0.0).sqrt();
+            if miter_length <= layout.miter_limit {
+                (EndShape::Flat, r * tan_half, false)
+            } else {
+                (EndShape::Bevel { slope: tan_half as f32 }, r, true)
+            }
+        }
+        Join::Bevel => {
+            // MapLibre sets miter_limit = 1.05 for bevel joins.
+            let tan_half = (miter_length * miter_length - 1.0).max(0.0).sqrt();
+            if miter_length < 1.05 {
+                (EndShape::Flat, r * tan_half, false)
+            } else {
+                (EndShape::Bevel { slope: tan_half as f32 }, r, true)
+            }
+        }
+    };
+    Endpoint { clip, shape, ext, round_pad }
+}
+
+/// Clip integer pixel interval `[rx0, rx1)` on row `cy` by a linear half-plane.
+/// Guaranteed bit-complementary for adjacent segments sharing `(origin, dir)` with
+/// opposite `is_end` and opposite `include_zero`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn clip_half_plane(
+    rx0: i64,
+    rx1: i64,
+    cy: f64,
+    origin: [f64; 2],
+    dir: [f64; 2],
+    inv_dx: f64,
+    is_end: bool,
+    include_zero: bool,
+) -> (i64, i64) {
+    let y_term = (cy - origin[1]) * dir[1];
+    let dx = dir[0];
+    if dx == 0.0 {
+        let keep = if is_end {
+            y_term < 0.0 || (y_term == 0.0 && include_zero)
+        } else {
+            y_term > 0.0 || (y_term == 0.0 && include_zero)
+        };
+        return if keep { (rx0, rx1) } else { (rx1, rx1) };
+    }
+    let ox = origin[0];
+    let x_cross = ox - y_term * inv_dx - 0.5;
+    let mut t = (x_cross.floor() as i64 + 1).clamp(rx0, rx1);
+    if dx > 0.0 {
+        let strict_gt = if is_end { include_zero } else { !include_zero };
+        let in_right = |x: i64| {
+            let s = (x as f64 + 0.5 - ox) * dx + y_term;
+            if strict_gt { s > 0.0 } else { s >= 0.0 }
+        };
+        while t > rx0 && in_right(t - 1) {
+            t -= 1;
+        }
+        while t < rx1 && !in_right(t) {
+            t += 1;
+        }
+        if is_end { (rx0, t) } else { (t, rx1) }
+    } else {
+        let strict_lt = if is_end { !include_zero } else { include_zero };
+        let in_right = |x: i64| {
+            let s = (x as f64 + 0.5 - ox) * dx + y_term;
+            if strict_lt { s < 0.0 } else { s <= 0.0 }
+        };
+        while t > rx0 && in_right(t - 1) {
+            t -= 1;
+        }
+        while t < rx1 && !in_right(t) {
+            t += 1;
+        }
+        if is_end { (t, rx1) } else { (rx0, t) }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn shade_body_span<const CULL: bool>(
+    row_px: &mut [[u8; 4]],
+    row_occ: &[u16],
+    layer: u16,
+    px_mask: Option<&Mask>,
+    rx0: usize,
+    yu: usize,
+    mut perp: f32,
+    p_step: f32,
+    paint: &SegPaint,
+) {
+    let outset_f = paint.outset_f;
+    let inner_r = paint.inner_r;
+    let inv_blur = paint.inv_blur;
+    let opaque_px = paint.opaque_px;
+    let blender = &paint.blender;
+
+    if let Some(m) = px_mask {
+        for (k, px) in row_px.iter_mut().enumerate() {
+            let dist = perp.abs();
+            perp += p_step;
+            if dist < outset_f && (!CULL || row_occ[k] <= layer) && m.get(rx0 + k, yu) {
+                if dist <= inner_r {
+                    *px = match opaque_px {
+                        Some(solid) => solid,
+                        None => blender.blend(*px, 1.0),
+                    };
+                } else {
+                    let alpha = ((outset_f - dist) * inv_blur).min(1.0);
+                    *px = blender.blend(*px, alpha);
+                }
+            }
+        }
+        return;
+    }
+
+    if let Some(solid) = opaque_px {
+        for (k, px) in row_px.iter_mut().enumerate() {
+            let dist = perp.abs();
+            perp += p_step;
+            if dist < outset_f && (!CULL || row_occ[k] <= layer) {
+                if dist <= inner_r {
+                    *px = solid;
+                } else {
+                    let alpha = ((outset_f - dist) * inv_blur).min(1.0);
+                    *px = blender.blend(*px, alpha);
+                }
+            }
+        }
+    } else {
+        for (k, px) in row_px.iter_mut().enumerate() {
+            let dist = perp.abs();
+            perp += p_step;
+            if dist < outset_f && (!CULL || row_occ[k] <= layer) {
+                let alpha = if dist <= inner_r { 1.0 } else { ((outset_f - dist) * inv_blur).min(1.0) };
+                *px = blender.blend(*px, alpha);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_segment<const CULL: bool>(
+    target: &mut Target,
+    mask: Option<&Mask>,
+    paint: &SegPaint,
+    a: [f64; 2],
+    b: [f64; 2],
+    u: [f64; 2],
+    start: Endpoint,
+    end: Endpoint,
+) {
+    let r = paint.outset;
+    let ux = u[0];
+    let uy = u[1];
+    let nx = -uy;
+    let ny = ux;
+    let aux = ux.abs();
+    let auy = uy.abs();
+
+    let (pad_ax, pad_ay) =
+        if start.round_pad { (r, r) } else { (start.ext * aux + r * auy, start.ext * auy + r * aux) };
+    let (pad_bx, pad_by) = if end.round_pad { (r, r) } else { (end.ext * aux + r * auy, end.ext * auy + r * aux) };
+
+    let min_x = (a[0] - pad_ax).min(b[0] - pad_bx);
+    let max_x = (a[0] + pad_ax).max(b[0] + pad_bx);
+    let min_y = (a[1] - pad_ay).min(b[1] - pad_by);
+    let max_y = (a[1] + pad_ay).max(b[1] + pad_by);
+
+    let clip = paint.clip;
+    let y0 = ((min_y - 0.5).ceil() as i64).max(clip[1] as i64);
+    let y1 = ((max_y - 0.5).floor() as i64).min(clip[3] as i64 - 1);
+    let bx0 = ((min_x - 0.5).ceil() as i64).max(clip[0] as i64);
+    let bx1 = ((max_x - 0.5).floor() as i64 + 1).min(clip[2] as i64);
+    if y0 > y1 || bx0 >= bx1 {
+        return;
+    }
+
+    let w = target.w;
+    let layer = target.layer;
+    let outset_f = paint.outset_f;
+    let outset_sq = paint.outset_sq;
+    let inner_r = paint.inner_r;
+    let inv_blur = paint.inv_blur;
+    let opaque_px = paint.opaque_px;
+    let blender = &paint.blender;
+
+    let steep = auy > 1e-6;
+    let slope_x = if steep { ux / uy } else { 0.0 };
+    let half_x = if steep { r / auy } else { 0.0 };
+    let mut cx_mid = if steep { a[0] + (y0 as f64 + 0.5 - a[1]) * slope_x } else { 0.0 };
+    let p_step = nx as f32;
+    let u_step = ux as f32;
+    let flat_both = matches!(start.shape, EndShape::Flat) && matches!(end.shape, EndShape::Flat);
+
+    for y in y0..=y1 {
+        let cy = y as f64 + 0.5;
+        let (mut rx0, mut rx1) = (bx0, bx1);
+
+        // Intersect with the parallel strip `|perp| < r`.
+        if steep {
+            let mid = cx_mid;
+            cx_mid += slope_x;
+            let sx0 = (mid - half_x - 0.5).ceil() as i64;
+            let sx1 = (mid + half_x - 0.5).floor() as i64 + 1;
+            if sx0 > rx0 {
+                rx0 = sx0;
+            }
+            if sx1 < rx1 {
+                rx1 = sx1;
+            }
+            if rx0 >= rx1 {
+                continue;
+            }
+        } else if ((cy - a[1]) * ny).abs() >= r {
+            continue;
+        }
+
+        // Clip against start and end half-planes (caps and join bisectors).
+        if let EndClip::HalfPlane { origin, dir, inv_dx, include_zero } = start.clip {
+            (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, inv_dx, false, include_zero);
+            if rx0 >= rx1 {
+                continue;
+            }
+        }
+        if let EndClip::HalfPlane { origin, dir, inv_dx, include_zero } = end.clip {
+            (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, inv_dx, true, include_zero);
+            if rx0 >= rx1 {
+                continue;
+            }
+        }
+
+        let yu = y as usize;
+        let (rx0, rx1, px_mask) = match mask {
+            None => (rx0 as usize, rx1 as usize, None),
+            Some(m) => match m.clip_run(yu, rx0 as usize, rx1 as usize) {
+                Some(run) if run.is_empty() => continue,
+                Some(run) => (run.start, run.end, None),
+                None => (rx0 as usize, rx1 as usize, Some(m)),
+            },
+        };
+
+        let row_base = yu * w;
+        let start_idx = row_base + rx0;
+        let end_idx = row_base + rx1;
+        let row_px = &mut target.px[start_idx..end_idx];
+        let row_occ: &[u16] = if CULL { &target.occ[start_idx..end_idx] } else { &[] };
+        let cx0 = rx0 as f64 + 0.5;
+        let perp0 = ((cx0 - a[0]) * nx + (cy - a[1]) * ny) as f32;
+
+        if flat_both {
+            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, yu, perp0, p_step, paint);
+            continue;
+        }
+
+        // Check whether this row actually reaches past a non-flat endpoint.
+        let aa0 = ((cx0 - a[0]) * ux + (cy - a[1]) * uy) as f32;
+        let ab0 = ((cx0 - b[0]) * ux + (cy - b[1]) * uy) as f32;
+        let span_dx = (rx1 - 1 - rx0) as f32 * u_step;
+        let need_start = !matches!(start.shape, EndShape::Flat) && (aa0 < 0.0 || aa0 + span_dx < 0.0);
+        let need_end = !matches!(end.shape, EndShape::Flat) && (ab0 > 0.0 || ab0 + span_dx > 0.0);
+
+        if !need_start && !need_end {
+            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, yu, perp0, p_step, paint);
+            continue;
+        }
+
+        let mut perp = perp0;
+        let mut along_a = aa0;
+        let mut along_b = ab0;
+        for (k, px) in row_px.iter_mut().enumerate() {
+            let p = perp;
+            let aa = along_a;
+            let ab = along_b;
+            perp += p_step;
+            along_a += u_step;
+            along_b += u_step;
+            let dist = if aa < 0.0 {
+                match start.shape {
+                    EndShape::Flat => p.abs(),
+                    EndShape::Round => {
+                        let d2 = aa * aa + p * p;
+                        if d2 >= outset_sq {
+                            continue;
+                        }
+                        d2.sqrt()
+                    }
+                    EndShape::Bevel { slope } => p.abs() - aa * slope,
+                }
+            } else if ab > 0.0 {
+                match end.shape {
+                    EndShape::Flat => p.abs(),
+                    EndShape::Round => {
+                        let d2 = ab * ab + p * p;
+                        if d2 >= outset_sq {
+                            continue;
+                        }
+                        d2.sqrt()
+                    }
+                    EndShape::Bevel { slope } => p.abs() + ab * slope,
+                }
+            } else {
+                p.abs()
+            };
+            if dist < outset_f && (!CULL || row_occ[k] <= layer) && px_mask.is_none_or(|m| m.get(rx0 + k, yu)) {
+                if dist <= inner_r {
+                    *px = match opaque_px {
+                        Some(solid) => solid,
+                        None => blender.blend(*px, 1.0),
+                    };
+                } else {
+                    let alpha = ((outset_f - dist) * inv_blur).min(1.0);
+                    *px = blender.blend(*px, alpha);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_plane_join_partitions_every_row_without_overlap_or_gap() {
+        let angles: &[(f64, f64)] = &[
+            (0.0, 1.0),
+            (0.0, 0.5),
+            (0.3, 1.9),
+            (1.2, -0.7),
+            (-2.1, 0.8),
+            (0.0, std::f64::consts::FRAC_PI_2),
+            (std::f64::consts::FRAC_PI_4, -std::f64::consts::FRAC_PI_4),
+            (0.0, 3.0),
+        ];
+        for &(a0, a1) in angles {
+            let u0 = [a0.cos(), a0.sin()];
+            let u1 = [a1.cos(), a1.sin()];
+            let origin = [10.5, 10.5];
+            let bx = u0[0] + u1[0];
+            let by = u0[1] + u1[1];
+            let inv_dx = if bx != 0.0 { 1.0 / bx } else { 0.0 };
+            let end_inc = bx > 0.0 || (bx == 0.0 && by > 0.0);
+            for y in 0..20 {
+                let cy = y as f64 + 0.5;
+                let (e0, e1) = clip_half_plane(0, 20, cy, origin, [bx, by], inv_dx, true, end_inc);
+                let (s0, s1) = clip_half_plane(0, 20, cy, origin, [bx, by], inv_dx, false, !end_inc);
+                for x in 0..20 {
+                    let in_end = x >= e0 && x < e1;
+                    let in_start = x >= s0 && x < s1;
+                    assert_ne!(in_end, in_start, "overlap or gap at ({x},{y}) for ({a0},{a1})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn translucent_join_has_no_double_blended_pixels() {
+        // A 90-degree polyline with 0.5 opacity should never exceed alpha ~128 anywhere.
+        let mut t = Target::new(32, 32);
+        let layout = ThinLayout { cap: Cap::Round, join: Join::Round, miter_limit: 2.0, round_limit: 1.05 };
+        let c = [0.5, 0.0, 0.0, 0.5];
+        let painter = PathPainter::new([0, 0, 32, 32], layout, c, 2.5, 1.0);
+        let mut scratch = Scratch::default();
+        scratch.pts.extend_from_slice(&[[6.0, 16.0], [16.0, 16.0], [16.0, 26.0]]);
+        painter.draw_path(&mut t, None, false, &mut scratch);
+        let max_a = t.px.iter().map(|p| p[3]).max().unwrap();
+        assert_eq!(max_a, 128, "translucent join double-blended: max alpha = {max_a}");
+    }
+
+    #[test]
+    fn blender_matches_raster_blend_pixel() {
+        let colors = [[0.2, 0.5, 0.8, 1.0], [0.4, 0.1, 0.3, 0.5], [0.0, 0.0, 0.0, 0.25]];
+        let dests = [[0, 0, 0, 0], [255, 255, 255, 255], [40, 120, 200, 180], [17, 99, 201, 255]];
+        for c in colors {
+            let b = Blender::new(c);
+            for d in dests {
+                for step in 1..=10 {
+                    let alpha = step as f32 / 10.0;
+                    let actual = b.blend(d, alpha);
+                    let expected = raster::blend_pixel(d, c.map(|k| k * alpha));
+                    for ch in 0..4 {
+                        assert!(
+                            actual[ch].abs_diff(expected[ch]) <= 1,
+                            "c={c:?} d={d:?} alpha={alpha} actual={actual:?} expected={expected:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

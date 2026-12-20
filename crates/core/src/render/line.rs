@@ -601,6 +601,8 @@ impl Gradient {
     }
 }
 
+const POLYGON_FLAG: u32 = 1 << 31;
+
 #[derive(Clone, Copy)]
 struct FeatureLines {
     feature: u32,
@@ -610,9 +612,48 @@ struct FeatureLines {
     lines_end: u32,
 }
 
-/// A line layer's tessellated features in one tile (`LineBucket`).
-struct LineBucket {
-    features: Vec<BucketFeature>,
+impl FeatureLines {
+    #[inline]
+    fn feature_index(self) -> usize {
+        (self.feature & !POLYGON_FLAG) as usize
+    }
+
+    #[inline]
+    fn is_polygon(self) -> bool {
+        (self.feature & POLYGON_FLAG) != 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FeatureRawLines {
+    feature: u32,
+    points_start: u32,
+    points_end: u32,
+    paths_start: u32,
+    paths_end: u32,
+}
+
+impl FeatureRawLines {
+    #[inline]
+    fn feature_index(self) -> usize {
+        (self.feature & !POLYGON_FLAG) as usize
+    }
+
+    #[inline]
+    fn is_polygon(self) -> bool {
+        (self.feature & POLYGON_FLAG) != 0
+    }
+}
+
+#[derive(Default)]
+struct RawLines {
+    points: Vec<[f64; 2]>,
+    /// Start index of each path relative to its feature's `points_start`.
+    path_starts: Vec<u32>,
+    lines: Vec<FeatureRawLines>,
+}
+
+struct TessellatedLines {
     /// Flattened vertices and per-line metadata for all features in this bucket.
     vertices: Vec<Vertex>,
     /// First vertex index of each line, relative to its feature's vertex slice.
@@ -625,7 +666,7 @@ struct LineBucket {
     max_line_length: f64,
 }
 
-impl LineBucket {
+impl TessellatedLines {
     fn slice(&self, fl: FeatureLines) -> LineSlice<'_> {
         LineSlice {
             vertices: &self.vertices[fl.vertices_start as usize..fl.vertices_end as usize],
@@ -633,19 +674,171 @@ impl LineBucket {
             line_scales: &self.line_scales[fl.lines_start as usize..fl.lines_end as usize],
         }
     }
+}
 
-    fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Self {
-        let features = ctx.filtered_features(layer, tf, Some("line-sort-key"), false);
+enum LineGeom {
+    /// Compact raw polylines for thin-line segment rasterization; promoted in-place
+    /// to `Tessellated` only if a draw needs triangles (thick, dashed, pattern, gradient,
+    /// offset, or warped projection).
+    Raw(RawLines),
+    Tessellated(TessellatedLines),
+}
+
+/// Trim leading/trailing duplicate vertices identically to `Builder::add_line` and
+/// return the valid sub-slice if it has enough vertices to form a line or polygon.
+fn trim_raw_path(vertices: &[P], is_polygon: bool) -> Option<&[P]> {
+    let mut len = vertices.len();
+    while len >= 2 && vertices[len - 1] == vertices[len - 2] {
+        len -= 1;
+    }
+    let mut first = 0;
+    while first < len.saturating_sub(1) && vertices[first] == vertices[first + 1] {
+        first += 1;
+    }
+    if len < first + if is_polygon { 3 } else { 2 } {
+        return None;
+    }
+    Some(&vertices[first..len])
+}
+
+/// A line layer's features in one tile (`LineBucket`).
+struct LineBucket {
+    features: Vec<BucketFeature>,
+    geom: std::cell::RefCell<LineGeom>,
+    overscaling: f64,
+}
+
+impl LineBucket {
+    fn is_empty(&self) -> bool {
+        match &*self.geom.borrow() {
+            LineGeom::Raw(raw) => raw.lines.is_empty(),
+            LineGeom::Tessellated(tess) => tess.lines.is_empty(),
+        }
+    }
+
+    fn ensure_tessellated(&self, layer: &Layer, ctx: &Ctx, tile: &crate::tile::RenderTile) {
+        let mut geom = self.geom.borrow_mut();
+        if matches!(&*geom, LineGeom::Tessellated(_)) {
+            return;
+        }
+        let LineGeom::Raw(raw) = std::mem::replace(&mut *geom, LineGeom::Raw(RawLines::default())) else {
+            unreachable!();
+        };
+        let l = |name| ctx.layout(layer, name, None, tile);
+        let join = l("line-join");
+        let cap = l("line-cap");
+        let miter = num(&l("line-miter-limit"));
+        let round = num(&l("line-round-limit"));
+        let join_str = join.as_str().unwrap_or("miter");
+        let cap_str = cap.as_str().unwrap_or("butt");
+        let mut b = Builder::default();
+        let mut lines = Vec::with_capacity(raw.lines.len());
+        for fl in &raw.lines {
+            let vertices_start = b.vertices.len();
+            let lines_start = b.line_starts.len();
+            b.vertex_base = vertices_start;
+            let f_pts = &raw.points[fl.points_start as usize..fl.points_end as usize];
+            let p_starts = &raw.path_starts[fl.paths_start as usize..fl.paths_end as usize];
+            let is_polygon = fl.is_polygon();
+            for (k, &s) in p_starts.iter().enumerate() {
+                let s = s as usize;
+                let e = p_starts.get(k + 1).map_or(f_pts.len(), |&next| next as usize);
+                b.add_line(&f_pts[s..e], is_polygon, join_str, cap_str, miter, round, self.overscaling);
+            }
+            if b.vertices.len() > vertices_start {
+                lines.push(FeatureLines {
+                    feature: fl.feature,
+                    vertices_start: u32::try_from(vertices_start).expect("too many line vertices"),
+                    vertices_end: u32::try_from(b.vertices.len()).expect("too many line vertices"),
+                    lines_start: u32::try_from(lines_start).expect("too many line paths"),
+                    lines_end: u32::try_from(b.line_starts.len()).expect("too many line paths"),
+                });
+            }
+        }
+        drop(raw);
+        b.vertices.shrink_to_fit();
+        b.line_starts.shrink_to_fit();
+        b.line_scales.shrink_to_fit();
+        b.clips.shrink_to_fit();
+        lines.shrink_to_fit();
+        *geom = LineGeom::Tessellated(TessellatedLines {
+            vertices: b.vertices,
+            line_starts: b.line_starts,
+            line_scales: b.line_scales,
+            lines,
+            clips: b.clips,
+            max_line_length: b.max_line_length,
+        });
+    }
+
+    fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, prefer_raw: bool) -> Self {
+        let mut features = ctx.filtered_features(layer, tf, Some("line-sort-key"), false);
         let mut paths = super::BucketPaths::default();
         let overscaling = 2f64.powi(tf.tile.overscaled_z as i32 - tf.tile.canonical.z as i32);
+        let shared_layout = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
+            .iter()
+            .all(|&name| layer.layout(name).is_feature_constant());
+
+        // Raw polylines avoid `Builder::add_line` and store ~10× less memory when no feature
+        // carries `lineMetrics` clips (which `line-gradient` needs during tessellation).
+        let can_raw = prefer_raw
+            && shared_layout
+            && !features
+                .iter()
+                .filter(|f| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
+                .any(|f| f.feature.properties.contains_key(crate::geojson::CLIP_START));
+
+        if can_raw {
+            let mut raw = RawLines::default();
+            for (i, f) in
+                features.iter().enumerate().filter(|(_, f)| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
+            {
+                let is_polygon = f.ty == GeomType::Polygon;
+                let points_start = raw.points.len();
+                let paths_start = raw.path_starts.len();
+                paths.load(ctx, tf, f);
+                for line in paths.iter() {
+                    if let Some(trimmed) = trim_raw_path(line, is_polygon) {
+                        raw.path_starts.push(
+                            u32::try_from(raw.points.len() - points_start).expect("too many line points in feature"),
+                        );
+                        raw.points.extend_from_slice(trimmed);
+                    }
+                }
+                if raw.points.len() > points_start {
+                    let idx = u32::try_from(i).expect("too many line features");
+                    assert!(idx & POLYGON_FLAG == 0, "too many line features");
+                    let feature = idx | if is_polygon { POLYGON_FLAG } else { 0 };
+                    raw.lines.push(FeatureRawLines {
+                        feature,
+                        points_start: u32::try_from(points_start).expect("too many line points"),
+                        points_end: u32::try_from(raw.points.len()).expect("too many line points"),
+                        paths_start: u32::try_from(paths_start).expect("too many line paths"),
+                        paths_end: u32::try_from(raw.path_starts.len()).expect("too many line paths"),
+                    });
+                }
+            }
+            if !ctx.keeps_bucket_features(layer)
+                && let Some(first) = raw.lines.first().map(|fl| fl.feature_index())
+            {
+                features.swap(0, first);
+                features.truncate(1);
+                for fl in &mut raw.lines {
+                    fl.feature &= POLYGON_FLAG;
+                }
+            }
+            features.shrink_to_fit();
+            raw.points.shrink_to_fit();
+            raw.path_starts.shrink_to_fit();
+            raw.lines.shrink_to_fit();
+            return Self { features, geom: std::cell::RefCell::new(LineGeom::Raw(raw)), overscaling };
+        }
+
         let layout = |f| {
             let l = |name| ctx.layout(layer, name, f, &tf.tile);
             (l("line-join"), l("line-cap"), num(&l("line-miter-limit")), num(&l("line-round-limit")))
         };
-        let shared = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
-            .iter()
-            .all(|&name| layer.layout(name).is_feature_constant())
-            .then(|| layout(None));
+        let shared = shared_layout.then(|| layout(None));
         let mut b = Builder::default();
         let mut lines = Vec::new();
         for (i, f) in
@@ -680,8 +873,11 @@ impl LineBucket {
                 );
             }
             if b.vertices.len() > vertices_start {
+                let idx = u32::try_from(i).expect("too many line features");
+                assert!(idx & POLYGON_FLAG == 0, "too many line features");
+                let feature = idx | if f.ty == GeomType::Polygon { POLYGON_FLAG } else { 0 };
                 lines.push(FeatureLines {
-                    feature: u32::try_from(i).expect("too many line features"),
+                    feature,
                     vertices_start: u32::try_from(vertices_start).expect("too many line vertices"),
                     vertices_end: u32::try_from(b.vertices.len()).expect("too many line vertices"),
                     lines_start: u32::try_from(lines_start).expect("too many line paths"),
@@ -690,16 +886,15 @@ impl LineBucket {
             }
         }
         // The bucket outlives this render; drop the growth slack once for the whole tile.
-        let mut features = features;
         // Drawing reads only constants from one feature when the layout group's paint is
         // feature-independent (see `feature_dependent_groups`).
         if !ctx.keeps_bucket_features(layer)
-            && let Some(first) = lines.first().map(|fl| fl.feature as usize)
+            && let Some(first) = lines.first().map(|fl| fl.feature_index())
         {
             features.swap(0, first);
             features.truncate(1);
             for fl in &mut lines {
-                fl.feature = 0;
+                fl.feature &= POLYGON_FLAG;
             }
         }
         features.shrink_to_fit();
@@ -710,12 +905,15 @@ impl LineBucket {
         lines.shrink_to_fit();
         Self {
             features,
-            vertices: b.vertices,
-            line_starts: b.line_starts,
-            line_scales: b.line_scales,
-            lines,
-            clips: b.clips,
-            max_line_length: b.max_line_length,
+            geom: std::cell::RefCell::new(LineGeom::Tessellated(TessellatedLines {
+                vertices: b.vertices,
+                line_starts: b.line_starts,
+                line_scales: b.line_scales,
+                lines,
+                clips: b.clips,
+                max_line_length: b.max_line_length,
+            })),
+            overscaling,
         }
     }
 }
@@ -743,6 +941,9 @@ pub fn draw_line(
         Paint::LineColor,
     ];
     let shared_paint = keys.iter().all(|&key| layer.paint(key).is_feature_constant());
+    let shared_layout = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
+        .iter()
+        .all(|&name| layer.layout(name).is_feature_constant());
     let env = ctx.eval_environment(ctx.transform.zoom);
     let layer_states = ctx.layer_feature_states(layer);
     let mut scan = None;
@@ -751,9 +952,18 @@ pub fn draw_line(
     let dash = layer.paint("line-dasharray");
     let shared_dash = dash.is_feature_constant();
     let floor_zoom = ctx.transform.zoom.floor();
+    let can_thin_layer = !has_gradient
+        && !has_pattern
+        && shared_layout
+        && ctx.transform.warp().is_none()
+        && dpr > 0.0
+        && dpr.is_finite();
     for tf in tiles {
-        let bucket = tf.bucket(layer, ctx, || LineBucket::new(layer, ctx, tf));
-        if bucket.lines.is_empty() {
+        let (tile_clip, tile_row_mask) = match tf.mask.rectangle_clip(target.clip) {
+            Some(clip) => (clip, None),
+            None => (target.clip, Some(tf.mask)),
+        };
+        if tile_clip[0] >= tile_clip[2] || tile_clip[1] >= tile_clip[3] {
             continue;
         }
         // Layout lives in the bucket. Paint can change at fractional zooms even when the bucket is reused.
@@ -798,24 +1008,113 @@ pub fn draw_line(
         };
         // Resolve the texture once for a feature-independent dash (including solid lines).
         let tile_dash = if has_pattern { Some(None) } else { shared_dash.then(|| dash_index(&mut dashes, None)) };
-        let tileratio = 512.0 * 2f64.powf(floor_zoom.max(0.0) - tf.tile.canonical.z as f64) / EXTENT;
+        let shared_thin_layout = can_thin_layer.then(|| {
+            let l = |name| ctx.layout(layer, name, None, &tf.tile);
+            super::line_segment::ThinLayout {
+                cap: super::line_segment::Cap::parse(l("line-cap").as_str()),
+                join: super::line_segment::Join::parse(l("line-join").as_str()),
+                miter_limit: num(&l("line-miter-limit")),
+                round_limit: num(&l("line-round-limit")),
+            }
+        });
+        let thin_painter_for = |values: LinePaint, layout: super::line_segment::ThinLayout| {
+            if values.gap != 0.0
+                || values.offset != 0.0
+                || !(values.width > 0.0 && values.width.is_finite())
+                || !(values.blur >= 0.0 && values.blur.is_finite())
+                || !layout.is_eligible()
+                || !values.c.iter().all(|v| (0.0..=1.0).contains(v))
+            {
+                return None;
+            }
+            let outset_px = values.width * 0.5 * dpr + 0.5;
+            let blur_px = values.blur * dpr + 1.0;
+            if outset_px <= super::line_segment::MAX_OUTSET_PX
+                && outset_px > 0.0
+                && blur_px > 0.0
+                && (blur_px as f32).is_normal()
+            {
+                Some(super::line_segment::PathPainter::new(tile_clip, layout, values.c, outset_px, blur_px))
+            } else {
+                None
+            }
+        };
+        let shared_thin_painter = if tile_dash == Some(None)
+            && let (Some(values), Some(layout)) = (shared, shared_thin_layout)
+        {
+            thin_painter_for(values, layout)
+        } else {
+            None
+        };
+        let prefer_raw = can_thin_layer
+            && tile_dash == Some(None)
+            && shared_thin_layout.is_some_and(|l| l.is_eligible())
+            && (shared.is_none() || shared_thin_painter.is_some());
+
+        let bucket = tf.bucket(layer, ctx, || LineBucket::new(layer, ctx, tf, prefer_raw));
+        if bucket.is_empty() {
+            continue;
+        }
         let to_world = ctx.tile_to_world(&tf.tile);
         let tr = ctx.translate(layer, "line", &tf.tile);
-        let gradient = has_gradient.then(|| {
-            let step = layer.paint("line-gradient").as_expression().is_some_and(|e| e.is_step());
-            let width = if step {
-                let overzoom = if tf.tile.canonical.z == source_maxzoom {
-                    (2f64.powf(map_max_zoom - tf.tile.canonical.z as f64)).ceil()
-                } else {
-                    1.0
-                };
-                let coverage = bucket.max_line_length / EXTENT * 1024.0 * overzoom;
-                (coverage.max(1.0) as u64).next_power_of_two().clamp(256, MAX_TEXTURE_SIZE) as usize
-            } else {
-                256
-            };
-            Gradient::new(layer, ctx, &bucket.clips, width)
+        let tile_affine = can_thin_layer.then(|| {
+            let w0 = to_world([0.0, 0.0]);
+            let w1 = to_world([EXTENT, 0.0]);
+            let s0 = ctx.transform.world_to_screen([w0[0] + tr[0], w0[1] + tr[1]]);
+            let s1 = ctx.transform.world_to_screen([w1[0] + tr[0], w1[1] + tr[1]]);
+            let ex = [(s1[0] - s0[0]) / EXTENT, (s1[1] - s0[1]) / EXTENT];
+            super::line_segment::TileAffine::new(s0, ex)
         });
+
+        // Fast path: every feature in this tile shares one thin solid painter.
+        if let (Some(painter), Some(affine)) = (shared_thin_painter.as_ref(), tile_affine) {
+            let mut seg_scratch = super::line_segment::Scratch::default();
+            match &*bucket.geom.borrow() {
+                LineGeom::Raw(raw) => {
+                    for &fl in &raw.lines {
+                        let is_polygon = fl.is_polygon();
+                        let f_pts = &raw.points[fl.points_start as usize..fl.points_end as usize];
+                        let p_starts = &raw.path_starts[fl.paths_start as usize..fl.paths_end as usize];
+                        for (k, &s) in p_starts.iter().enumerate() {
+                            let s = s as usize;
+                            let e = p_starts.get(k + 1).map_or(f_pts.len(), |&next| next as usize);
+                            painter.draw_raw_path(
+                                target,
+                                tile_row_mask,
+                                affine,
+                                &f_pts[s..e],
+                                is_polygon,
+                                &mut seg_scratch,
+                            );
+                        }
+                    }
+                }
+                LineGeom::Tessellated(tess) => {
+                    for &fl in &tess.lines {
+                        let slice = tess.slice(fl);
+                        let is_polygon = fl.is_polygon();
+                        for (k, &start) in slice.line_starts.iter().enumerate() {
+                            let start = start as usize;
+                            let end = slice.line_starts.get(k + 1).map_or(slice.vertices.len(), |&s| s as usize);
+                            seg_scratch.clear_pts();
+                            let mut last_pos = [f64::NAN; 2];
+                            for v in &slice.vertices[start..end] {
+                                if v.pos != last_pos {
+                                    last_pos = v.pos;
+                                    let sp = affine.apply(v.pos);
+                                    if sp[0].is_finite() && sp[1].is_finite() {
+                                        seg_scratch.push_pt(sp);
+                                    }
+                                }
+                            }
+                            painter.draw_path(target, tile_row_mask, is_polygon, &mut seg_scratch);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         // Start on the first drawable tile and reuse the scan at this paint zoom.
         if !shared_paint && scan.is_none() {
             scan = layer
@@ -827,11 +1126,96 @@ pub fn draw_line(
         if let Some(scan) = &mut scan {
             scan.set_tile(Ctx::canonical(&tf.tile));
         }
+
+        // Fast path for data-driven paint on a `Raw` bucket: stay raw if every feature is thin/zero.
+        let mut fallback_from = 0usize;
+        if let (Some(affine), Some(thin_layout)) = (tile_affine, shared_thin_layout)
+            && matches!(&*bucket.geom.borrow(), LineGeom::Raw(_))
+        {
+            let geom = bucket.geom.borrow();
+            let LineGeom::Raw(raw) = &*geom else { unreachable!() };
+            let mut seg_scratch = super::line_segment::Scratch::default();
+            let mut all_handled = true;
+            for (li, &fl) in raw.lines.iter().enumerate() {
+                let f = &bucket.features[fl.feature_index()];
+                let values = if shared.is_some() {
+                    shared
+                } else if let Some(scan) = scan.as_mut() {
+                    let state = layer_states
+                        .and_then(|states| f.id.as_ref().and_then(|id| states.get(id.state_key().as_ref())))
+                        .map(std::sync::Arc::as_ref);
+                    let row = scan.evaluate_with_state(&f.feature, state);
+                    let [opacity, width, gap, offset, blur] = [0, 1, 2, 3, 4].map(|i| num(&row[i]));
+                    let values = if opacity < MIN_OPACITY {
+                        None
+                    } else {
+                        Some(LinePaint { opacity, width, gap, offset, blur, c: color(&row[5], opacity) })
+                    };
+                    #[cfg(test)]
+                    assert_eq!(values, paint(Some(f)), "{}", layer.id());
+                    values
+                } else {
+                    paint(Some(f))
+                };
+                let Some(values) = values else { continue };
+                if values.width == 0.0 {
+                    continue;
+                }
+                let index = tile_dash.unwrap_or_else(|| dash_index(&mut dashes, Some(f)));
+                if index.is_none()
+                    && let Some(painter) = thin_painter_for(values, thin_layout)
+                {
+                    let is_polygon = fl.is_polygon();
+                    let f_pts = &raw.points[fl.points_start as usize..fl.points_end as usize];
+                    let p_starts = &raw.path_starts[fl.paths_start as usize..fl.paths_end as usize];
+                    for (k, &s) in p_starts.iter().enumerate() {
+                        let s = s as usize;
+                        let e = p_starts.get(k + 1).map_or(f_pts.len(), |&next| next as usize);
+                        painter.draw_raw_path(
+                            target,
+                            tile_row_mask,
+                            affine,
+                            &f_pts[s..e],
+                            is_polygon,
+                            &mut seg_scratch,
+                        );
+                    }
+                } else {
+                    fallback_from = li;
+                    all_handled = false;
+                    break;
+                }
+            }
+            if all_handled {
+                continue;
+            }
+        }
+
+        bucket.ensure_tessellated(layer, ctx, &tf.tile);
+        let geom = bucket.geom.borrow();
+        let LineGeom::Tessellated(tess) = &*geom else { unreachable!() };
+        let tileratio = 512.0 * 2f64.powf(floor_zoom.max(0.0) - tf.tile.canonical.z as f64) / EXTENT;
+        let gradient = has_gradient.then(|| {
+            let step = layer.paint("line-gradient").as_expression().is_some_and(|e| e.is_step());
+            let width = if step {
+                let overzoom = if tf.tile.canonical.z == source_maxzoom {
+                    (2f64.powf(map_max_zoom - tf.tile.canonical.z as f64)).ceil()
+                } else {
+                    1.0
+                };
+                let coverage = tess.max_line_length / EXTENT * 1024.0 * overzoom;
+                (coverage.max(1.0) as u64).next_power_of_two().clamp(256, MAX_TEXTURE_SIZE) as usize
+            } else {
+                256
+            };
+            Gradient::new(layer, ctx, &tess.clips, width)
+        });
         let tile_smooth =
             ctx.transform.warp().is_some_and(|w| !w.is_globe() && w.bounded_aspect()) && ctx.smooth_tile(&tf.tile);
         let tile_quad = if tile_smooth { ctx.tile_screen_quad(&tf.tile) } else { None };
-        for &fl in &bucket.lines {
-            let f = &bucket.features[fl.feature as usize];
+        let mut seg_scratch = super::line_segment::Scratch::default();
+        for &fl in &tess.lines[fallback_from..] {
+            let f = &bucket.features[fl.feature_index()];
             let values = if shared.is_some() {
                 shared
             } else if let Some(scan) = scan.as_mut() {
@@ -853,6 +1237,30 @@ pub fn draw_line(
             };
             let Some(values) = values else { continue };
             let index = tile_dash.unwrap_or_else(|| dash_index(&mut dashes, Some(f)));
+            if index.is_none()
+                && let (Some(affine), Some(thin_layout)) = (tile_affine, shared_thin_layout)
+                && let Some(painter) = thin_painter_for(values, thin_layout)
+            {
+                let slice = tess.slice(fl);
+                let is_polygon = fl.is_polygon();
+                for (k, &start) in slice.line_starts.iter().enumerate() {
+                    let start = start as usize;
+                    let end = slice.line_starts.get(k + 1).map_or(slice.vertices.len(), |&s| s as usize);
+                    seg_scratch.clear_pts();
+                    let mut last_pos = [f64::NAN; 2];
+                    for v in &slice.vertices[start..end] {
+                        if v.pos != last_pos {
+                            last_pos = v.pos;
+                            let sp = affine.apply(v.pos);
+                            if sp[0].is_finite() && sp[1].is_finite() {
+                                seg_scratch.push_pt(sp);
+                            }
+                        }
+                    }
+                    painter.draw_path(target, tile_row_mask, is_polygon, &mut seg_scratch);
+                }
+                continue;
+            }
             draw_feature(
                 target,
                 layer,
@@ -862,7 +1270,7 @@ pub fn draw_line(
                 values,
                 index.map(|i| &dashes[i].2),
                 tileratio,
-                bucket.slice(fl),
+                tess.slice(fl),
                 &to_world,
                 tr,
                 dpr,
@@ -1370,18 +1778,39 @@ mod tests {
         let images = crate::hash::HashMap::default();
         let ctx = Ctx::new(&transform, &images);
         let tf = TileFeatures { tile, layer: &mvt_layer, mask: &raster::Mask::empty(), buckets: None };
-        let bucket = LineBucket::new(&doc.layers[0], &ctx, &tf);
-        assert_eq!(bucket.lines.len(), 2);
-        assert_eq!(bucket.lines[0].feature, 0);
-        assert_eq!(bucket.lines[1].feature, 2);
-        let first = bucket.slice(bucket.lines[0]);
-        let second = bucket.slice(bucket.lines[1]);
+        let bucket = LineBucket::new(&doc.layers[0], &ctx, &tf, false);
+        let geom = bucket.geom.borrow();
+        let LineGeom::Tessellated(tess) = &*geom else { panic!("expected tessellated bucket") };
+        assert_eq!(tess.lines.len(), 2);
+        assert_eq!(tess.lines[0].feature, 0);
+        assert_eq!(tess.lines[1].feature, 2);
+        let first = tess.slice(tess.lines[0]);
+        let second = tess.slice(tess.lines[1]);
         assert_eq!(first.line_starts, &[0]);
         assert_eq!(second.line_starts.len(), 2);
         assert_eq!(second.line_starts[0], 0);
         assert!(second.line_starts[1] > 0 && (second.line_starts[1] as usize) < second.vertices.len());
-        assert_eq!(first.vertices.len() + second.vertices.len(), bucket.vertices.len());
+        assert_eq!(first.vertices.len() + second.vertices.len(), tess.vertices.len());
         assert_eq!(offset_distances(second, true).len(), second.vertices.len());
+
+        // Verify lazy promotion from `Raw` produces identical tessellated geometry.
+        let raw_bucket = LineBucket::new(&doc.layers[0], &ctx, &tf, true);
+        assert!(matches!(&*raw_bucket.geom.borrow(), LineGeom::Raw(_)));
+        raw_bucket.ensure_tessellated(&doc.layers[0], &ctx, &tf.tile);
+        let raw_geom = raw_bucket.geom.borrow();
+        let LineGeom::Tessellated(promoted) = &*raw_geom else { panic!("expected promoted tessellated bucket") };
+        assert_eq!(promoted.lines.len(), tess.lines.len());
+        assert_eq!(promoted.line_starts, tess.line_starts);
+        assert_eq!(promoted.line_scales, tess.line_scales);
+        assert_eq!(promoted.vertices.len(), tess.vertices.len());
+        for (a, b) in promoted.vertices.iter().zip(&tess.vertices) {
+            assert_eq!(a.pos, b.pos);
+            assert_eq!(a.extrude, b.extrude);
+            assert_eq!(a.offset, b.offset);
+            assert_eq!(a.round, b.round);
+            assert_eq!(a.up, b.up);
+            assert_eq!(a.linesofar, b.linesofar);
+        }
     }
 
     #[test]
