@@ -136,7 +136,11 @@ fn draw_pass(
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
     let lay_now = |n: &str| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
     let has_icon_text_fit = lay_now("icon-text-fit").as_str().is_some_and(|s| s != "none");
-    let keep_upright = lay_now(&format!("{prefix}-keep-upright")).is_truthy();
+    let keep_upright = {
+        use crate::expression::style::Layout as K;
+        let key = if is_text { K::TextKeepUpright } else { K::IconKeepUpright };
+        layer.layout(key).evaluate(&ctx.eval_context(t.zoom)).is_truthy()
+    };
     let has_sort_key = !layer.layout("symbol-sort-key").is_constant();
     let is_offset = layer.layout_properties().is_set("icon-offset");
     let globe_warp = t.warp().filter(|w| w.is_globe());
@@ -386,7 +390,7 @@ fn draw_pass(
     .then(|| IconFades::new(target.w, target.h));
     let lookup = |name: &str| ctx.images.contains_key(name);
     let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
-    let mut pass = PassPaint::new(layer, is_text, prefix, ctx, &buckets[0], &env);
+    let mut pass = PassPaint::new(layer, is_text, ctx, &buckets[0], &env);
     let halo_const = pass.fixed[3].as_ref().map(num);
     let letter_spacing = if is_text && layer.layout("text-letter-spacing").is_feature_constant() {
         num(&lay_now("text-letter-spacing"))
@@ -510,14 +514,29 @@ impl<'a: 'env, 'env> PassPaint<'a, 'env> {
     fn new(
         layer: &'a Layer,
         is_text: bool,
-        prefix: &str,
         ctx: &Ctx,
         bucket: &SymbolBucket,
         env: &crate::expression::Environment<'env>,
     ) -> Self {
         use crate::expression::style::Paint as PaintKey;
-        let props = ["color", "halo-color", "opacity", "halo-width", "halo-blur"]
-            .map(|name| layer.paint(&format!("{prefix}-{name}")));
+        let keys = if is_text {
+            [
+                PaintKey::TextColor,
+                PaintKey::TextHaloColor,
+                PaintKey::TextOpacity,
+                PaintKey::TextHaloWidth,
+                PaintKey::TextHaloBlur,
+            ]
+        } else {
+            [
+                PaintKey::IconColor,
+                PaintKey::IconHaloColor,
+                PaintKey::IconOpacity,
+                PaintKey::IconHaloWidth,
+                PaintKey::IconHaloBlur,
+            ]
+        };
+        let props = keys.map(|k| layer.paint(k));
         let fixed = props.map(|p| p.is_feature_constant().then(|| ctx.eval(p, None, &bucket.tile, ctx.transform.zoom)));
         let scan = if fixed.iter().all(Option::is_some) {
             None
