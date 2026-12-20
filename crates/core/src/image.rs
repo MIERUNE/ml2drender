@@ -179,11 +179,23 @@ impl Texture {
         (&self.levels[level], if lambda > 0.0 { min } else { mag })
     }
 
-    /// Sample at normalized `(u, v)`. `lambda` is log2 of texels per pixel: `> 0` minifies with
-    /// `min` (and picks the nearest mip level, `*_MIPMAP_NEAREST`), otherwise `mag` applies.
+    /// Select the mip level and filter directly from squared Jacobian norm `rho2` without `log2`.
     #[inline(always)]
-    pub fn sample(&self, u: f32, v: f32, mag: Filter, min: Filter, lambda: f32) -> [f32; 4] {
-        let (l, filter) = self.level(mag, min, lambda);
+    pub(crate) fn level_from_rho2(&self, mag: Filter, min: Filter, rho2: f64) -> (&Level, Filter) {
+        if rho2 <= 1.0 {
+            (&self.levels[0], mag)
+        } else if rho2 <= 2.0 || self.levels.len() == 1 {
+            (&self.levels[0], min)
+        } else {
+            let exp = (((rho2.to_bits() - 1) >> 52) as i32) - 1022;
+            let level = (exp >> 1).min(self.levels.len() as i32 - 1) as usize;
+            (&self.levels[level], min)
+        }
+    }
+
+    /// Sample a pre-selected mip `level` with `filter` at normalized `(u, v)`.
+    #[inline(always)]
+    pub(crate) fn sample_level(l: &Level, filter: Filter, u: f32, v: f32) -> [f32; 4] {
         #[inline(always)]
         fn texel(l: &Level, x: i64, y: i64) -> [f32; 4] {
             let p = l.px[(y.clamp(0, l.h as i64 - 1) as usize) * l.w + x.clamp(0, l.w as i64 - 1) as usize];
@@ -235,6 +247,14 @@ impl Texture {
                 })
             }
         }
+    }
+
+    /// Sample at normalized `(u, v)`. `lambda` is log2 of texels per pixel: `> 0` minifies with
+    /// `min` (and picks the nearest mip level, `*_MIPMAP_NEAREST`), otherwise `mag` applies.
+    #[inline(always)]
+    pub fn sample(&self, u: f32, v: f32, mag: Filter, min: Filter, lambda: f32) -> [f32; 4] {
+        let (l, filter) = self.level(mag, min, lambda);
+        Self::sample_level(l, filter, u, v)
     }
 }
 
