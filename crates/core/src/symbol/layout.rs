@@ -2,6 +2,9 @@
 //! evaluation, shaping, anchors, quads and collision boxes for one tile of one layer.
 
 use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
+
+use crate::hash::FxHasher;
 
 use super::anchors::{self, Anchor, P};
 use super::arabic;
@@ -188,11 +191,57 @@ pub struct SymbolFeature {
     pub sort_key: Option<f64>,
 }
 
+/// Per-feature metadata retained by a built [`SymbolBucket`] for placement, fade matching, and
+/// paint evaluation. Drops layout-only geometry, font stacks, icon names, and formatted sections.
+pub struct BucketSymbol {
+    pub f: BucketFeature,
+    /// Concatenated text for cross-tile border tie-breaking (`tiled` views only).
+    pub text: Box<str>,
+    /// Per-section `text-color` overrides; empty unless formatted text overrides color.
+    pub text_colors: Box<[Option<crate::expression::color::Color>]>,
+    /// Content hashes for stationary fade matching.
+    pub text_hash: Option<u64>,
+    pub icon_hash: Option<u64>,
+    pub sort_key: Option<f64>,
+}
+
+impl BucketSymbol {
+    fn from_feature(mut feature: SymbolFeature, tiled: bool) -> Self {
+        feature.f.geometry = Vec::new();
+        let (text, text_colors, text_hash) = match feature.text {
+            Some(t) => {
+                let mut hash = FxHasher::default();
+                for section in &t.sections {
+                    section.text.hash(&mut hash);
+                }
+                let text = if tiled {
+                    t.sections.iter().map(|s| s.text.as_str()).collect::<String>().into_boxed_str()
+                } else {
+                    Box::default()
+                };
+                let text_colors = if t.sections.iter().any(|s| s.text_color.is_some()) {
+                    t.sections.iter().map(|s| s.text_color).collect()
+                } else {
+                    Box::default()
+                };
+                (text, text_colors, Some(hash.finish()))
+            }
+            None => (Box::default(), Box::default(), None),
+        };
+        let icon_hash = feature.icon.map(|icon| {
+            let mut hash = FxHasher::default();
+            icon.hash(&mut hash);
+            hash.finish()
+        });
+        Self { f: feature.f, text, text_colors, text_hash, icon_hash, sort_key: feature.sort_key }
+    }
+}
+
 pub struct SymbolBucket {
     /// Layer whose prepared labels this bucket consumed after glyph discovery.
     pub(crate) glyph_layer: Option<usize>,
     pub tile: RenderTile,
-    pub features: Vec<SymbolFeature>,
+    pub features: Vec<BucketSymbol>,
     pub instances: Vec<SymbolInstance>,
     pub text: Vec<PlacedSymbol>,
     pub icon: Vec<PlacedSymbol>,
@@ -611,14 +660,13 @@ impl Builder<'_> {
             bucket.allow_vertical_placement = modes.contains(&WritingMode::Vertical);
             bucket.writing_modes = modes;
         }
-        self.populate(&mut bucket, tf, &res, prepared);
-        if bucket.features.is_empty() {
+        let features = self.populate(&mut bucket, tf, &res, prepared);
+        if features.is_empty() {
             return bucket;
         }
         let inputs = LayoutInputs::new(layer, self.ctx, &tile);
         let mut compare_text: HashMap<String, Vec<P>> = HashMap::default();
         let mut sdf_icons: Option<bool> = None;
-        let features = std::mem::take(&mut bucket.features);
         for (fi, feature) in features.iter().enumerate() {
             self.layout_feature(
                 &mut bucket,
@@ -631,7 +679,11 @@ impl Builder<'_> {
                 overscaling,
             );
         }
-        bucket.features = features;
+        bucket.features = features.into_iter().map(|s| BucketSymbol::from_feature(s, self.tiled)).collect();
+        bucket.instances.shrink_to_fit();
+        bucket.text.shrink_to_fit();
+        bucket.icon.shrink_to_fit();
+        bucket.line_vertices.shrink_to_fit();
         bucket.sdf_icons = sdf_icons.unwrap_or(false);
         bucket
     }
@@ -642,7 +694,7 @@ impl Builder<'_> {
         tf: &TileFeatures,
         res: &Resolved,
         prepared: Option<Vec<SymbolFeature>>,
-    ) {
+    ) -> Vec<SymbolFeature> {
         let tile = tf.tile;
         let has_icon = !self.layer.layout("icon-image").is_constant()
             || self.lay("icon-image", None, &tile).as_str().is_some_and(|s| !s.is_empty())
@@ -684,7 +736,7 @@ impl Builder<'_> {
         if res.sort_by_key {
             features.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
         }
-        bucket.features = features;
+        features
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1631,6 +1683,57 @@ mod tests {
         for angle in [10., 25.] {
             f.feature.id = Some(Value::Number(angle));
             assert_eq!(num(&inputs.text_rotate.get(&ctx, &tile, &f)), angle);
+        }
+    }
+
+    #[test]
+    fn built_symbol_bucket_drops_layout_only_geometry_and_unused_text() {
+        use serde_json::json;
+        let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
+        let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let points = crate::mvt::Layer {
+            name: "poi".into(),
+            extent: 4096,
+            features: vec![crate::mvt::Feature {
+                id: None,
+                ty: GeomType::Point,
+                properties: Properties::Object(std::sync::Arc::new(
+                    [("rank".into(), Value::Number(7.0))].into_iter().collect(),
+                )),
+                geometry: crate::mvt::Geometry::Point([2048, 2048]),
+            }],
+        };
+        let tf = TileFeatures { tile, layer: &points, mask: &crate::render::raster::Mask::empty(), buckets: None };
+        let doc = crate::style::Style::parse(json!({
+            "version": 8,
+            "sources": { "s": { "type": "vector" } },
+            "layers": [{
+                "id": "l",
+                "type": "symbol",
+                "source": "s",
+                "source-layer": "poi",
+                "layout": {
+                    "icon-image": "pin",
+                    "text-field": ["format", "Tokyo", { "text-color": "#ff0000" }],
+                    "symbol-sort-key": ["get", "rank"]
+                }
+            }]
+        }));
+        let glyphs = Glyphs::default();
+        for tiled in [false, true] {
+            let bucket = Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled }.build(&tf, None);
+            assert_eq!(bucket.features.len(), 1);
+            let stored = &bucket.features[0];
+            assert!(stored.f.geometry.is_empty());
+            assert_eq!(stored.f.geometry.capacity(), 0);
+            assert_eq!(stored.sort_key, Some(7.0));
+            assert!(stored.text_hash.is_some());
+            assert!(stored.icon_hash.is_some());
+            assert_eq!(stored.text_colors.len(), 1);
+            assert!(stored.text_colors[0].is_some());
+            assert_eq!(stored.text.as_ref(), if tiled { "Tokyo" } else { "" });
         }
     }
 }

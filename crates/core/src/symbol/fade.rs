@@ -39,14 +39,12 @@ fn key(bucket: &SymbolBucket, index: usize, scale: f64) -> (i64, i64, u64) {
     let y = (tile.y as f64 + inst.anchor[1] / EXTENT) * size;
     let mut hash = FxHasher::default();
     if let Some(sym) = inst.text.iter().flatten().next().or(inst.vertical_text.as_ref())
-        && let Some(text) = &bucket.features[bucket.text[*sym].feature].text
+        && let Some(text_hash) = bucket.features[bucket.text[*sym].feature].text_hash
     {
-        for section in &text.sections {
-            section.text.hash(&mut hash);
-        }
+        text_hash.hash(&mut hash);
     }
     if let Some(sym) = inst.icon.or(inst.vertical_icon) {
-        bucket.features[bucket.icon[sym].feature].icon.hash(&mut hash);
+        bucket.features[bucket.icon[sym].feature].icon_hash.hash(&mut hash);
     }
     (x.round() as i64, y.round() as i64, hash.finish())
 }
