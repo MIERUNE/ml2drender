@@ -9,8 +9,6 @@
     "projection/globe/background-pattern",
     "projection/globe/icon-text-translate-viewport",
     "projection/globe/image-non-parallelogram",
-    "projection/globe/raster-planet",
-    "projection/globe/raster-pole",
     "regressions/mapbox-gl-native#11729",
     "symbol-placement/point-polygon-high-zoom",
     "text-field/formatted-images",

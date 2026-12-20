@@ -1965,9 +1965,14 @@ impl Renderer {
         let t = inner_view.as_ref().unwrap_or(t);
         let (w, h) = ((t.width * t.pixel_ratio).round() as usize, (t.height * t.pixel_ratio).round() as usize);
         let margin = if compact { 0 } else { (self.view.margin as f64 * t.pixel_ratio).round() as usize };
+        let direct_raster = |l: &style::Layer| {
+            warp.is_some()
+                && l.layer_type() == &LayerType::Raster
+                && l.source().and_then(|s| self.sources.get(s)).is_some_and(|src| matches!(src.data, Data::Tiled(_)))
+        };
         let direct = |l: &style::Layer| {
             warp.is_some()
-                && matches!(
+                && (matches!(
                     l.layer_type(),
                     LayerType::Symbol
                         | LayerType::Fill
@@ -1975,7 +1980,7 @@ impl Renderer {
                         | LayerType::Circle
                         | LayerType::Background
                         | LayerType::Heatmap
-                )
+                ) || direct_raster(l))
         };
         // The Mercator picture, unless a projected view has no layer drawn in it.
         let mercator_drawn = warp.is_none() || self.style.layers.iter().zip(&visible).any(|(l, v)| *v && !direct(l));
@@ -2113,6 +2118,27 @@ impl Renderer {
             if let (Some(wp), Some(o), true) = (&draw_warp, &mut out, (direct || blended_raster) && warped_pending) {
                 wp.composite(&mut target, t, o);
                 warped_pending = false;
+            }
+            if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster)
+                && matches!(src.data, Data::Tiled(_))
+            {
+                let resolved = self.resolve(src).0;
+                let tiles: Vec<_> = resolved
+                    .iter()
+                    .filter_map(|(_, id)| match src.tiles.get(id) {
+                        Some(Some(TileData::Raster(tex))) => Some((*id, tex.as_ref())),
+                        _ => None,
+                    })
+                    .collect();
+                if *blend == render::raster::LayerBlend::Normal {
+                    render::raster_layer::draw_direct_tiled(o, wp, &tiles, params);
+                } else {
+                    let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
+                    if render::raster_layer::draw_direct_tiled(&mut off, wp, &tiles, params) {
+                        o.composite(&off, 1.0, *blend);
+                    }
+                }
+                continue;
             }
             if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster)
                 && blended_raster
