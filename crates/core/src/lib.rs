@@ -2143,7 +2143,32 @@ impl Renderer {
                 }
             }
         }
+        // Anti-alias non-globe projection domain boundaries once immediately after the last visible
+        // surface layer (non-`Circle` / non-`Symbol`), so interleaved surface layers above earlier
+        // markers are still covered while top markers/labels stay crisp and unclipped.
+        let boundary_aa_before =
+            draw_warp.as_ref().filter(|w| !w.is_globe() && !w.all_valid && !w.is_empty()).and_then(|_| {
+                self.style.layers.iter().enumerate().skip(start).rev().find_map(|(idx, l)| {
+                    (visible[idx] && !matches!(l.layer_type(), LayerType::Circle | LayerType::Symbol))
+                        .then_some(idx + 1)
+                })
+            });
+        let mut boundary_aa_done = false;
         for (i, layer) in self.style.layers.iter().enumerate().skip(start) {
+            if boundary_aa_before == Some(i)
+                && !boundary_aa_done
+                && let (Some(wp), Some(o)) = (&draw_warp, &mut out)
+            {
+                if warped_pending {
+                    wp.composite(&mut target, t, o);
+                    warped_pending = false;
+                }
+                if !heatmaps.is_empty() {
+                    render::heatmap::reapply(o, &heatmaps);
+                }
+                wp.apply_boundary_aa(o);
+                boundary_aa_done = true;
+            }
             // Preserve layer order, including any overlays above symbols.
             // A later opaque pass would require restoring the depth buffer too.
             if layer.layer_type() == &LayerType::Symbol
@@ -2331,6 +2356,9 @@ impl Renderer {
                     wp.composite(&mut target, t, o);
                 }
                 render::heatmap::reapply(o, &heatmaps);
+                if boundary_aa_before.is_some() && !boundary_aa_done {
+                    wp.apply_boundary_aa(o);
+                }
             }
             _ => render::heatmap::reapply(&mut target, &heatmaps),
         }
@@ -5682,6 +5710,58 @@ mod tests {
         assert_ne!(vp0, relief_only, "direct hillshade must shade over direct color-relief");
         assert_eq!(vp0, vp16, "direct DEM margin must not alter the cropped projected output");
         assert_ne!(vp0, map0, "viewport anchor must track local meridian convergence on polar views");
+    }
+
+    #[test]
+    fn projected_boundary_aa_smooths_horizon_and_preserves_margin_parity() {
+        let ortho = test_crs::projected(
+            "Orthographic",
+            test_crs::WGS84,
+            &[("Latitude of natural origin", 35.0), ("Longitude of natural origin", 135.0)],
+        );
+        let style = r##"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#ffffff"}}]}"##;
+        let render = |margin: u32| {
+            let e = 7_000_000.0;
+            let view = reproject::ProjectedView {
+                projjson: ortho.clone(),
+                bbox: [-e, -e, e, e],
+                bearing: 0.0,
+                width: 128,
+                height: 128,
+                pixel_ratio: 1.0,
+                margin,
+                tiled: false,
+            };
+            let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+            r.set_projected_view(&view).unwrap();
+            r.render().unwrap()
+        };
+        let img0 = render(0);
+        let img16 = render(16);
+        assert_eq!(img0, img16, "boundary AA must match identically with and without margin");
+        let alphas: std::collections::HashSet<u8> = img0.chunks(4).map(|p| p[3]).collect();
+        let intermediate = alphas.iter().filter(|&&a| a > 0 && a < 255).count();
+        assert!(alphas.contains(&0), "exterior pixels must remain transparent");
+        assert!(alphas.contains(&255), "interior pixels must remain opaque");
+        assert!(intermediate >= 4, "orthographic horizon must have multi-level subpixel AA, got {alphas:?}");
+
+        // An empty visible marker layer before a surface layer must not run boundary AA early
+        // or change the final silhouette.
+        let interleaved = r##"{"version":8,"sources":{"e":{"type":"geojson","data":{"type":"FeatureCollection","features":[]}}},"layers":[{"id":"c","type":"circle","source":"e","paint":{"circle-color":"#ff0000","circle-radius":3}},{"id":"bg","type":"background","paint":{"background-color":"#ffffff"}}]}"##;
+        let e = 7_000_000.0;
+        let view = reproject::ProjectedView {
+            projjson: ortho,
+            bbox: [-e, -e, e, e],
+            bearing: 0.0,
+            width: 128,
+            height: 128,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(interleaved, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&view).unwrap();
+        assert_eq!(r.render().unwrap(), img0, "empty circle before background must not alter boundary AA");
     }
 
     #[test]
