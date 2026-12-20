@@ -65,7 +65,7 @@ points and 472,100 triangles before, 2,064 and 892,978 after. Ring points
 on the grid give the triangulation more thin triangles, and each is split
 along its long edges. Keeping only the grid crossings that move the
 projected outline by over 0.06 pixels did not reduce the time and lost a
-test. WASM was not measured.
+test. This initial run covered native builds only.
 
 ## After the pruned fill subdivision
 
@@ -88,4 +88,36 @@ summed, against `2c256e0` itself:
 The groups are by test name here, not by layer type as above. The largest
 remaining costs are `fill-layer-opacity/globe` (9.8 to 15.7 ms),
 `fill-planet-pole-top` (14.3 to 21.5 ms) and `line-spiral` (6.1 to 8.5 ms).
-WASM was not measured.
+
+## WASM SIMD with the zoom 3 outline
+
+First render of the same 46 globe fixtures after extending the outline
+mesh through zoom 3. Each time is the median of nine sums. Each percentage
+is the median of the nine paired percentage changes.
+
+| Build | Thread CPU ms | Change from main |
+|---|---:|---:|
+| Main (`2c256e0`) | 665.48 | baseline |
+| Outline only (`b6d9184`) | 656.69 | −1.21% |
+| Outline and subdivision | 684.27 | +2.88% |
+
+Subdivision adds 4.09% relative to the outline alone. This measures first
+renders with local resources. It excludes module compilation, renderer
+initialization and browser compositing. The small difference between main
+and the outline alone may be noise.
+
+To reproduce with Rust 1.100 and Node 26.13, build each checkout with
+`cargo build --locked --profile wasm --target wasm32-unknown-unknown -p ml2drender-wasm`.
+Run `ML2D_VERIFY_REUSE=1 target/release/ml2drender render-tests globe`
+after building the release CLI. Use the 46 keys in
+`target/test-report/render/reuse.json` in file order. For each style, use
+the local fetch handler and standard view from `scripts/compare-wasm.ts`.
+Compile the modules once. For each fixture and round start with build
+`(fixture_index + round_index) % 3` in table order and cycle through all
+three. Initialize a fresh MapRenderer for each run with a cloned style.
+Sum user and system time from `process.threadCpuUsage()` around the first
+`await renderer.renderView(view)`. Discard the first of ten rounds.
+
+The native suite after the outline update still gains four tests over
+the outline alone with no new failures. All 1181 in-scope cases passed
+the reuse check. Core tests now pass 233 with two ignored.
