@@ -1355,21 +1355,17 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn eval_environment(&self, zoom: f64) -> ex::Environment<'a> {
-        let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
-        let mut env = ex::Environment::new(globals).with_supported_script(&crate::symbol::is_supported_script);
-        if let Some(state) = self.global_state {
-            env = env.with_global_state(state.clone());
+        let env = ex::Environment::at_zoom(zoom)
+            .with_bearing(self.transform.bearing_deg)
+            .with_supported_script(&crate::symbol::is_supported_script);
+        match self.global_state {
+            Some(state) => env.with_global_state(state.clone()),
+            None => env,
         }
-        env
     }
 
     pub(crate) fn eval_context(&self, zoom: f64) -> ex::EvalContext<'a> {
-        let globals = ex::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
-        let mut ctx = ex::EvalContext::with_globals(globals).with_supported_script(&crate::symbol::is_supported_script);
-        if let Some(state) = self.global_state {
-            ctx = ctx.with_global_state(state.clone());
-        }
-        ctx
+        self.eval_environment(zoom).context()
     }
 
     pub(crate) fn layer_feature_states(
@@ -1784,8 +1780,19 @@ impl<'a> Ctx<'a> {
 
     /// `translatePosition` as a world-space (CSS px) offset.
     pub fn translate(&self, layer: &Layer, prefix: &str, tile: &RenderTile) -> [f64; 2] {
-        let t = num2(&self.paint(layer, &format!("{prefix}-translate"), None, tile));
-        let anchor = self.paint(layer, &format!("{prefix}-translate-anchor"), None, tile);
+        use ex::style::Paint as K;
+        let (translate, anchor) = match prefix {
+            "fill" => (K::FillTranslate, K::FillTranslateAnchor),
+            "line" => (K::LineTranslate, K::LineTranslateAnchor),
+            "circle" => (K::CircleTranslate, K::CircleTranslateAnchor),
+            "icon" => (K::IconTranslate, K::IconTranslateAnchor),
+            "text" => (K::TextTranslate, K::TextTranslateAnchor),
+            "fill-extrusion" => (K::FillExtrusionTranslate, K::FillExtrusionTranslateAnchor),
+            _ => return [0.0, 0.0],
+        };
+        let zoom = self.transform.zoom;
+        let t = num2(&self.eval_paint(layer, layer.paint(translate), None, tile, zoom));
+        let anchor = self.eval_paint(layer, layer.paint(anchor), None, tile, zoom);
         if anchor.as_str() == Some("viewport") {
             // Screen-aligned: undo the map rotation.
             let a = -self.transform.bearing_rad;
