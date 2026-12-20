@@ -12,7 +12,7 @@
      let diff = |a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
          let mut dx = b[0] - a[0];
          if dx > 0.5 {
-@@ -354,6 +357,196 @@
+@@ -354,6 +357,200 @@
      };
      #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
      let (s4, k_simd) = (simd::Shade::new(params, neutral), super::x4::K::new());
@@ -74,16 +74,20 @@
 +                }
 +            };
 +
-+            const BAND: usize = 128;
-+            let (verts, row_bounds) = project_fast_vertices(warp);
++            const BAND: usize = 32;
++            const NUM_BANDS: usize = 512 / BAND;
++            let verts = project_fast_vertices(warp);
++            let mut band_bins: [Vec<u32>; NUM_BANDS] = std::array::from_fn(|_| Vec::with_capacity(1024));
++            bin_visible_triangles(&verts, BAND, &mut band_bins);
 +            let mut band = vec![[f64::NAN; 2]; (BAND + 2) * 512];
-+            for band_y0 in (0..512).step_by(BAND) {
++            for (b_idx, bin) in band_bins.iter().enumerate() {
++                let band_y0 = b_idx * BAND;
 +                let band_y1 = (band_y0 + BAND).min(512);
 +                let buf_y0 = band_y0.saturating_sub(1);
 +                let buf_y1 = (band_y1 + 1).min(512);
 +                let active_len = (buf_y1 - buf_y0) * 512;
 +                band[..active_len].fill([f64::NAN; 2]);
-+                rasterize_band(&verts, &row_bounds, buf_y0, buf_y1, &mut band[..active_len]);
++                rasterize_band_binned(&verts, bin, buf_y0, buf_y1, &mut band[..active_len]);
 +                for row in band_y0..band_y1 {
 +                    let local = row - buf_y0;
 +                    let curr_row = &band[local * 512..(local + 1) * 512];
@@ -103,8 +107,7 @@
 +                        let x = wrap_unit(p[0]) * 2.;
 +                        let y = p[1].clamp(0., 1. - 1e-12) * 2.;
 +                        let tile = x as u8 + 2 * (y as u8);
-+                        let l = pixel_lambda(row, col, p, prev_row, curr_row, next_row, row < 511, 2., tiles[0].1);
-+                        let level = ((l + 0.5).ceil() as u8).saturating_sub(1).min(8);
++                        let level = pixel_level_512(row, col, p, prev_row, curr_row, next_row, row < 511);
 +                        let k = tile + 4 * level;
 +                        if len > 0 && (key != k || start + len != idx || len == 4) {
 +                            flush(dst, start, key, len, us, vs);
@@ -124,6 +127,7 @@
 +                }
 +            }
 +            drop(band);
++            drop(band_bins);
 +            drop(verts);
 +            if record_cache {
 +                recorded.shrink_to_fit();
@@ -209,10 +213,12 @@
      for row in 0..inner_h {
          let y = m + row;
          let has_next = row + 1 < inner_h;
-@@ -664,3 +857,247 @@
+@@ -662,5 +859,352 @@
+         }
+         p.spin = [1.0, 0.01, 0.0];
          assert!(!p.neutral_color());
-     }
- }
++    }
++}
 +static MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 +#[unsafe(no_mangle)]
 +pub extern "C" fn mesh_mode(i: u32) {
@@ -345,11 +351,57 @@
 +            }
 +        }
 +        std::mem::swap(&mut last, &mut now);
-+    }
+     }
 +    out
+ }
++
++#[inline(always)]
++fn diff_norm2(a: [f64; 2], b: [f64; 2]) -> f64 {
++    let mut dx = b[0] - a[0];
++    if dx > 0.5 {
++        dx -= 1.0;
++    } else if dx < -0.5 {
++        dx += 1.0;
++    }
++    let dy = b[1] - a[1];
++    dx * dx + dy * dy
 +}
 +
-+fn project_fast_vertices(warp: &crate::reproject::Warp) -> (Vec<[f64; 6]>, [(f64, f64); 131]) {
++#[inline(always)]
++fn pixel_level_512(
++    row: usize,
++    col: usize,
++    p: [f64; 2],
++    prev: &[[f64; 2]],
++    curr: &[[f64; 2]],
++    next: &[[f64; 2]],
++    has_next: bool,
++) -> u8 {
++    if p[1] <= 1e-9 || p[1] >= 1.0 - 1e-8 {
++        return 0;
++    }
++    let dx2 = match (col > 0 && curr[col - 1][0].is_finite(), col + 1 < 512 && curr[col + 1][0].is_finite()) {
++        (true, true) => diff_norm2(curr[col - 1], p).min(diff_norm2(p, curr[col + 1])),
++        (false, true) => diff_norm2(p, curr[col + 1]),
++        (true, false) => diff_norm2(curr[col - 1], p),
++        (false, false) => 0.0,
++    };
++    let dy2 = match (row > 0 && prev[col][0].is_finite(), has_next && next[col][0].is_finite()) {
++        (true, true) => diff_norm2(prev[col], p).min(diff_norm2(p, next[col])),
++        (false, true) => diff_norm2(p, next[col]),
++        (true, false) => diff_norm2(prev[col], p),
++        (false, false) => 0.0,
++    };
++    let rho2 = dx2.max(dy2) * (512.0 * 512.0);
++    if rho2 <= 2.0 {
++        0
++    } else {
++        let exp = (((rho2.to_bits() - 1) >> 52) as i32) - 1022;
++        (exp >> 1).min(8) as u8
++    }
++}
++
++fn project_fast_vertices(warp: &crate::reproject::Warp) -> Vec<[f64; 4]> {
 +    let (pos, _) = warp.globe_rotate_clip([0.5, 0.5], 0., 0.).unwrap();
 +    let (north, _) = warp.globe_rotate_clip([0.5, -8.], 0., 0.).unwrap();
 +    let r = warp.globe_radius_px();
@@ -361,98 +413,155 @@
 +        std::array::from_fn(|i| (lon + (i as f64 / 128. - 0.5) * std::f64::consts::TAU).sin_cos());
 +    let horizon = r / (r + d);
 +    let mut verts = Vec::with_capacity(131 * 129);
-+    let mut bounds = [(f64::INFINITY, f64::NEG_INFINITY); 131];
 +    for j in -1..=129 {
-+        let row_idx = (j + 1) as usize;
 +        let v = (j as f64 / 128.).clamp(0., 1.);
 +        let (a, b) = match j {
 +            -1 => (1., 0.),
 +            129 => (-1., 0.),
 +            _ => ((1. - 2. * v) * std::f64::consts::PI).sinh().atan().sin_cos(),
 +        };
-+        let mut y_min = f64::INFINITY;
-+        let mut y_max = f64::NEG_INFINITY;
-+        for (i, &(s, c)) in longs.iter().enumerate() {
++        for &(s, c) in &longs {
 +            let depth = a * sl + b * cl * c;
 +            let q = d / (d + r * (1. - depth));
-+            let y = 256. - r * (a * cl - b * sl * c) * q;
-+            let zq = (depth - horizon) * q;
-+            if y < y_min {
-+                y_min = y;
-+            }
-+            if y > y_max {
-+                y_max = y;
-+            }
-+            verts.push([256. + r * b * s * q, y, q, (i as f64 / 128.) * q, v * q, zq]);
++            verts.push([256. + r * b * s * q, 256. - r * (a * cl - b * sl * c) * q, q, (depth - horizon) * q]);
 +        }
-+        bounds[row_idx] = (y_min, y_max);
 +    }
-+    (verts, bounds)
++    verts
 +}
 +
-+fn rasterize_band(
-+    verts: &[[f64; 6]],
-+    row_bounds: &[(f64, f64); 131],
-+    buf_y0: usize,
-+    buf_y1: usize,
-+    band: &mut [[f64; 2]],
-+) {
-+    let band_min = buf_y0 as f64;
-+    let band_max = buf_y1 as f64;
-+    for j in 0..130 {
-+        let (lo0, hi0) = row_bounds[j];
-+        let (lo1, hi1) = row_bounds[j + 1];
-+        if hi0.max(hi1) < band_min || lo0.min(lo1) >= band_max {
-+            continue;
-+        }
++fn bin_visible_triangles<const N: usize>(verts: &[[f64; 4]], band_h: usize, bins: &mut [Vec<u32>; N]) {
++    for j in 0..130usize {
 +        let top = &verts[j * 129..(j + 1) * 129];
 +        let bot = &verts[(j + 1) * 129..(j + 2) * 129];
-+        for i in 0..128 {
-+            let (a, b, c, e) = (top[i], top[i + 1], bot[i], bot[i + 1]);
-+            for (a, b, c) in [(a, b, c), (e, c, b)] {
-+                if a[5].max(b[5]).max(c[5]) < 0. {
++        for i in 0..128usize {
++            let (va, vb, vc, ve) = (top[i], top[i + 1], bot[i], bot[i + 1]);
++            for (half, (a, b, c)) in [(0u32, (va, vb, vc)), (1u32, (ve, vc, vb))] {
++                if a[3].max(b[3]).max(c[3]) < 0. {
 +                    continue;
 +                }
 +                let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
 +                if det <= 1e-12 {
 +                    continue;
 +                }
-+                let y0 = (a[1].min(b[1]).min(c[1]).floor().max(band_min)) as usize;
-+                let y1 = (a[1].max(b[1]).max(c[1]).ceil().min(band_max)) as usize;
++                let max_x = a[0].max(b[0]).max(c[0]);
++                let min_x = a[0].min(b[0]).min(c[0]);
++                if max_x < 0.5 || min_x > 511.5 {
++                    continue;
++                }
++                let min_y = a[1].min(b[1]).min(c[1]);
++                let max_y = a[1].max(b[1]).max(c[1]);
++                if max_y < 0.5 || min_y > 511.5 {
++                    continue;
++                }
++                let y0 = (min_y - 0.5 - 1e-6).ceil().max(0.0) as usize;
++                let y1 = ((max_y - 0.5 + 1e-6).floor() as isize + 1).clamp(0, 512) as usize;
 +                if y0 >= y1 {
 +                    continue;
 +                }
-+                let x0 = (a[0].min(b[0]).min(c[0]).floor().max(0.)) as usize;
-+                let x1 = (a[0].max(b[0]).max(c[0]).ceil().min(512.)) as usize;
-+                if x0 >= x1 {
-+                    continue;
++                let b_lo = y0.saturating_sub(1) / band_h;
++                let b_hi = ((y1).min(511)) / band_h;
++                let code = (j as u32) | ((i as u32) << 8) | (half << 16);
++                for bin in &mut bins[b_lo..=b_hi.min(N - 1)] {
++                    bin.push(code);
 +                }
-+                let inv_det = 1. / det;
-+                let hx = (c[1] - a[1]) * inv_det;
-+                let kx = (a[1] - b[1]) * inv_det;
-+                let hy = (a[0] - c[0]) * inv_det;
-+                let ky = (b[0] - a[0]) * inv_det;
-+                for y in y0..y1 {
-+                    let dy = y as f64 + 0.5 - a[1];
-+                    let dx = x0 as f64 + 0.5 - a[0];
-+                    let mut h = hx * dx + hy * dy;
-+                    let mut k = kx * dx + ky * dy;
-+                    let row_base = (y - buf_y0) * 512;
-+                    for x in x0..x1 {
-+                        let w = 1. - h - k;
-+                        if h >= -1e-10 && k >= -1e-10 && w >= -1e-10 {
-+                            if a[5] * w + b[5] * h + c[5] * k >= -1e-10 {
-+                                let q = 1. / (a[2] * w + b[2] * h + c[2] * k);
-+                                band[row_base + x] = [
-+                                    (a[3] * w + b[3] * h + c[3] * k) * q,
-+                                    (a[4] * w + b[4] * h + c[4] * k) * q,
-+                                ];
-+                            }
-+                        }
-+                        h += hx;
-+                        k += kx;
-+                    }
++            }
++        }
++    }
++}
++
++fn rasterize_band_binned(verts: &[[f64; 4]], bin: &[u32], buf_y0: usize, buf_y1: usize, band: &mut [[f64; 2]]) {
++    let band_min = buf_y0 as f64;
++    let band_max = buf_y1 as f64;
++    for &code in bin {
++        let j = (code & 0xff) as usize;
++        let i = ((code >> 8) & 0xff) as usize;
++        let half = code >> 16;
++        let top = j * 129 + i;
++        let bot = (j + 1) * 129 + i;
++        let u0 = i as f64 * (1.0 / 128.0);
++        let u1 = (i + 1) as f64 * (1.0 / 128.0);
++        let v0 = ((j as isize - 1) as f64 * (1.0 / 128.0)).clamp(0.0, 1.0);
++        let v1 = ((j as isize) as f64 * (1.0 / 128.0)).clamp(0.0, 1.0);
++        let ((a, au, av), (b, bu, bv), (c, cu, cv)) = if half == 0 {
++            ((verts[top], u0, v0), (verts[top + 1], u1, v0), (verts[bot], u0, v1))
++        } else {
++            ((verts[bot + 1], u1, v1), (verts[bot], u0, v1), (verts[top + 1], u1, v0))
++        };
++        let y0 = ((a[1].min(b[1]).min(c[1]) - 0.5 - 1e-6).ceil().max(band_min)) as usize;
++        let y1 = (((a[1].max(b[1]).max(c[1]) - 0.5 + 1e-6).floor() + 1.0).min(band_max).max(0.0)) as usize;
++        if y0 >= y1 {
++            continue;
++        }
++        let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
++        let inv_det = 1.0 / det;
++        let dh_dx = (c[1] - a[1]) * inv_det;
++        let dh_dy = -(c[0] - a[0]) * inv_det;
++        let h0 = -a[0] * dh_dx - a[1] * dh_dy;
++        let dk_dx = -(b[1] - a[1]) * inv_det;
++        let dk_dy = (b[0] - a[0]) * inv_det;
++        let k0 = -a[0] * dk_dx - a[1] * dk_dy;
++
++        let plane = |fa: f64, fb: f64, fc: f64| -> (f64, f64, f64) {
++            let db = fb - fa;
++            let dc = fc - fa;
++            let dx = db * dh_dx + dc * dk_dx;
++            let dy = db * dh_dy + dc * dk_dy;
++            (fa - a[0] * dx - a[1] * dy, dx, dy)
++        };
++        let (q0, q_dx, q_dy) = plane(a[2], b[2], c[2]);
++        let (uq0, uq_dx, uq_dy) = plane(au * a[2], bu * b[2], cu * c[2]);
++        let (vq0, vq_dx, vq_dy) = plane(av * a[2], bv * b[2], cv * c[2]);
++        let (zq0, zq_dx, zq_dy) = plane(a[3], b[3], c[3]);
++
++        let w0 = 1.0 - h0 - k0;
++        let dw_dx = -(dh_dx + dk_dx);
++        let dw_dy = -(dh_dy + dk_dy);
++        let inv_dh_dx = if dh_dx.abs() > 1e-15 { 1.0 / dh_dx } else { 0.0 };
++        let inv_dk_dx = if dk_dx.abs() > 1e-15 { 1.0 / dk_dx } else { 0.0 };
++        let inv_dw_dx = if dw_dx.abs() > 1e-15 { 1.0 / dw_dx } else { 0.0 };
++        let inv_dz_dx = if zq_dx.abs() > 1e-15 { 1.0 / zq_dx } else { 0.0 };
++        let edges = [
++            (h0, dh_dy, inv_dh_dx),
++            (k0, dk_dy, inv_dk_dx),
++            (w0, dw_dy, inv_dw_dx),
++            (zq0, zq_dy, inv_dz_dx),
++        ];
++
++        for y in y0..y1 {
++            let yc = y as f64 + 0.5;
++            let mut x_lo = 0.5f64;
++            let mut x_hi = 511.5f64;
++            let mut empty = false;
++            for &(e0, ey, inv_ex) in &edges {
++                let val = e0 + ey * yc + 1e-10;
++                if inv_ex > 0.0 {
++                    x_lo = x_lo.max(-val * inv_ex);
++                } else if inv_ex < 0.0 {
++                    x_hi = x_hi.min(-val * inv_ex);
++                } else if val < 0.0 {
++                    empty = true;
++                    break;
 +                }
++            }
++            if empty || x_lo > x_hi {
++                continue;
++            }
++            let x0 = (x_lo - 0.5).ceil() as usize;
++            let x1 = ((x_hi - 0.5).floor() as usize + 1).min(512);
++            if x0 >= x1 {
++                continue;
++            }
++            let xc = x0 as f64 + 0.5;
++            let mut q = q0 + q_dy * yc + q_dx * xc;
++            let mut uq = uq0 + uq_dy * yc + uq_dx * xc;
++            let mut vq = vq0 + vq_dy * yc + vq_dx * xc;
++            let row_base = (y - buf_y0) * 512;
++            for slot in &mut band[row_base + x0..row_base + x1] {
++                let inv_q = 1.0 / q;
++                *slot = [uq * inv_q, vq * inv_q];
++                q += q_dx;
++                uq += uq_dx;
++                vq += vq_dx;
 +            }
 +        }
 +    }

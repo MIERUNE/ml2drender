@@ -18,12 +18,16 @@ mode switch. The normal renderer does not load it.
 - **3 — Mesh derivatives.** Also use the interpolated coordinates for neighboring
   pixel differences when selecting the mip level. This skips the repeated inverse
   projection of scanlines. Warp construction and initialization of the first row remain.
-- **4 — Banded streaming and lazy compact cache.** Project the 131 × 129 shared
-  vertices once and rasterize in 128-row `[f64; 2]` bands (130 × 512 × 16 B ≈ 1.01 MiB
-  with 1-row overlap for mip derivatives), streaming 4-pixel SIMD runs directly on the
-  first draw of a Warp without allocating a 4 MiB coordinate table or eager 3.15 MiB
-  job cache. Only a repeated draw on the same Warp populates a compact 40-byte/job
-  cache (`shrink_to_fit`), and the unused initial row inverse projection is skipped.
+- **4 — Banded streaming, exact spans, exponent mip level and lazy compact cache.**
+  Project the 131 × 129 shared vertices once into a compact 4-value layout (`[x, y, q, zq]`,
+  528 KiB), bin visible triangles into 16 horizontal 32-row bands in a single pass, and
+  rasterize each band into a reusable 34 × 512 `[f64; 2]` buffer (278 KiB, 1-row overlap
+  for mip derivatives) using exact 4-edge linear horizontal span clipping instead of
+  bounding-box scanning. Compute the integer mip level directly from squared neighbor
+  differences and IEEE 754 exponent bits (no per-pixel `f64::log2`), stream 4-pixel SIMD
+  runs directly on the first draw of a Warp without allocating a 4 MiB table or eager
+  3.15 MiB job cache, populate a compact 40-byte/job cache (`shrink_to_fit`) only on a
+  repeated draw of the same Warp, and skip the unused initial row inverse projection.
 
 ## Timings
 
@@ -35,21 +39,20 @@ The moving camera advances 0.25° east per round. Fixed views redraw the same ca
 
 | Mode | Moving planet | Moving pole | Fixed planet | Fixed pole |
 | --- | ---: | ---: | ---: | ---: |
-| 0 | 7.37 | 21.28 | 3.43 | 10.12 |
-| 1 | 9.53 (+29.0%) | 26.68 (+25.5%) | 0.51 (−85.4%) | 1.30 (−87.2%) |
-| 2 | 7.98 (+8.5%) | 23.68 (+11.6%) | 0.49 (−85.6%) | 1.29 (−87.2%) |
-| 3 | 6.17 (−16.7%) | 16.85 (−20.8%) | 0.50 (−85.7%) | 1.29 (−87.3%) |
-| 4 | 6.30 (−14.6%) | 17.26 (−18.8%) | 0.49 (−85.6%) | 1.30 (−87.2%) |
+| 0 | 7.29 | 20.94 | 3.43 | 10.14 |
+| 1 | 9.46 (+29.7%) | 26.34 (+26.0%) | 0.51 (−85.1%) | 1.32 (−87.1%) |
+| 2 | 7.90 (+8.4%) | 23.37 (+11.5%) | 0.50 (−85.3%) | 1.29 (−87.2%) |
+| 3 | 6.08 (−16.6%) | 16.58 (−20.5%) | 0.52 (−84.9%) | 1.29 (−87.4%) |
+| 4 | 5.81 (−20.4%) | 15.59 (−25.3%) | 0.49 (−85.6%) | 1.28 (−87.4%) |
 
 Fixed views reuse cached sampling work. This experiment does not measure first
 paint or applications that skip unchanged frames. During movement, mode 3 still
 builds a 4 MiB coordinate table and stores sampling groups. At the end of the moving
 runs, Wasm linear memory grew from 101 to 244 pages for planet and 71 to 181 for
-pole (+8.94 and +6.88 MiB). Mode 4 cuts the moving-camera memory growth by 76% and
-73% — to 136 pages (+2.19 MiB) for planet and 101 pages (+1.88 MiB) for pole — while
-preserving fixed-camera redraw speed (−85.6% / −87.2%) and matching mode 3 byte for
-byte. (With `BAND = 32`, moving memory drops further to 115 / 89 pages, or +0.88 /
-+1.13 MiB, at −13.9% / −15.5% moving CPU time.) Page counts measure allocated capacity.
+pole (+8.94 and +6.88 MiB). Mode 4 cuts the moving-camera memory growth by 93% and
+91% — to 111 pages (+0.63 MiB) for planet and 81 pages (+0.63 MiB) for pole — while
+outperforming mode 3 in both moving (−20.4% / −25.3%) and fixed (−85.6% / −87.4%)
+views and matching mode 3 byte for byte. Page counts measure allocated capacity.
 
 ## Reference comparisons
 
