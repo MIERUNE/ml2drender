@@ -17,6 +17,22 @@ use std::rc::Rc;
 
 type P = [f64; 2];
 
+/// Per-quad label-plane placements: one anchor+angle for point labels, or per-quad for line labels.
+enum Positions {
+    Uniform(P, f64),
+    PerQuad(Vec<(P, f64)>),
+}
+
+impl Positions {
+    #[inline]
+    fn get(&self, qi: usize) -> Option<(P, f64)> {
+        match self {
+            Self::Uniform(p, a) => Some((*p, *a)),
+            Self::PerQuad(v) => v.get(qi).copied(),
+        }
+    }
+}
+
 /// One placed symbol to draw: bucket, symbol and where its quads go.
 struct Item {
     outgoing_icon: bool,
@@ -25,7 +41,7 @@ struct Item {
     symbol: usize,
     sort_key: f64,
     /// Per-quad label-plane point and angle (line labels); otherwise the anchor for all quads.
-    positions: Vec<(P, f64)>,
+    positions: Positions,
     /// Tile-space translation (for globe perspective ratio evaluation).
     translation: P,
     /// For globe `pitch-alignment: map`, the tile-space anchor (with translation & variable shift).
@@ -260,7 +276,7 @@ fn draw_pass(
             let mut symbol_rotation = if rotate_with_map && !along_line { map_angle } else { 0.0 };
             let positions = if along_line {
                 match line_positions[si].take() {
-                    Some(p) => p,
+                    Some(p) => Positions::PerQuad(p),
                     None => continue,
                 }
             } else {
@@ -335,7 +351,7 @@ fn draw_pass(
                         (base, vertical_angle(sym.writing_mode == WritingMode::Vertical))
                     }
                 };
-                vec![(point, glyph_angle); sym.quads.len()]
+                Positions::Uniform(point, glyph_angle)
             };
             let sort_key = bucket.features[sym.feature].sort_key.unwrap_or(0.0);
             if has_sort_key && bucket.can_overlap {
@@ -389,6 +405,8 @@ fn draw_pass(
 
     // For animated bitmap icons, find blocks touched by both directions
     // before shading. Most quads can still use the normal SIMD path.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let k = crate::render::x4::K::new();
     loop {
         let survey = fades.as_ref().is_some_and(|f| f.survey);
         // Each tile is drawn (halo pass, then fill pass) before the next; with sort keys the
@@ -442,6 +460,8 @@ fn draw_pass(
                         is_offset,
                         screen_scale,
                         &m,
+                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        &k,
                     );
                 }
             }
@@ -647,6 +667,544 @@ fn sample(tex: &Tex, tx: f32, ty: f32, filter: Filter) -> Rgba {
     }
 }
 
+const SDF_PLAIN: u8 = 1;
+const SDF_HALO: u8 = 2;
+const SDF_BOTH: u8 = 3;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+struct SdfSimd {
+    cutoff255: core::arch::wasm32::v128,
+    text_e0: core::arch::wasm32::v128,
+    text_inv_d: core::arch::wasm32::v128,
+    text_hi255: core::arch::wasm32::v128,
+    sh_e0: core::arch::wasm32::v128,
+    se_e0: core::arch::wasm32::v128,
+    halo_inv_d: core::arch::wasm32::v128,
+    two: core::arch::wasm32::v128,
+    three: core::arch::wasm32::v128,
+    fill: [core::arch::wasm32::v128; 4],
+    halo: [core::arch::wasm32::v128; 4],
+}
+
+/// Precomputed per-section SDF shader parameters in the 0..255 texel domain.
+struct SdfParams {
+    total_opacity: f32,
+    gamma: f32,
+    gamma_halo: f32,
+    inner: f32,
+    edge: f32,
+    cutoff: f32,
+    fast: bool,
+    cutoff255: f32,
+    text_e0_255: f32,
+    text_inv_d_255: f32,
+    sh_e0_255: f32,
+    se_e0_255: f32,
+    halo_inv_d_255: f32,
+    fill: Rgba,
+    halo: Rgba,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    opaque_fill: Option<[u8; 4]>,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    simd: Option<SdfSimd>,
+}
+
+impl SdfParams {
+    fn new(paint: &Paint, item_opacity: f32, gamma_base: f32, fs: f32, m: &Mode) -> Self {
+        let total_opacity = paint.opacity * item_opacity;
+        let gamma = gamma_base / fs;
+        let gamma_halo = (paint.halo_blur * 1.19 / 8.0 + gamma_base) / fs;
+        let inner = 0.75 + gamma_halo;
+        let edge = (6.0 - paint.halo_width / fs) / 8.0;
+        let fast = gamma > 0.0
+            && gamma.is_finite()
+            && (!m.halo || (gamma_halo > 0.0 && gamma_halo.is_finite() && edge.is_finite()));
+        let cutoff = if !fast {
+            f32::NEG_INFINITY
+        } else if m.halo {
+            (edge - gamma_halo).min(0.75 - gamma)
+        } else {
+            0.75 - gamma
+        };
+        let fill = paint.fill.map(|c| c * total_opacity);
+        let halo = paint.halo.map(|c| c * total_opacity);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let opaque_fill = m.plain.then(|| raster::opaque_pixel(fill)).flatten();
+        let cutoff255 = cutoff * 255.0;
+        let text_e0_255 = (0.75 - gamma) * 255.0;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let text_hi255 = (0.75 + gamma) * 255.0;
+        let text_inv_d_255 = if fast { 1.0 / (2.0 * gamma * 255.0) } else { 0.0 };
+        let sh_e0_255 = (inner - gamma_halo) * 255.0;
+        let se_e0_255 = (edge - gamma_halo) * 255.0;
+        let halo_inv_d_255 = if fast && m.halo { 1.0 / (2.0 * gamma_halo * 255.0) } else { 0.0 };
+        let fast = fast && text_inv_d_255.is_finite() && (!m.halo || halo_inv_d_255.is_finite());
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let simd = fast.then(|| {
+            use core::arch::wasm32::*;
+            let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+            SdfSimd {
+                cutoff255: f(cutoff255),
+                text_e0: f(text_e0_255),
+                text_inv_d: f(text_inv_d_255),
+                text_hi255: f(text_hi255),
+                sh_e0: f(sh_e0_255),
+                se_e0: f(se_e0_255),
+                halo_inv_d: f(halo_inv_d_255),
+                two: f(2.0),
+                three: f(3.0),
+                fill: fill.map(f),
+                halo: halo.map(f),
+            }
+        });
+        Self {
+            total_opacity,
+            gamma,
+            gamma_halo,
+            inner,
+            edge,
+            cutoff,
+            fast,
+            cutoff255,
+            text_e0_255,
+            text_inv_d_255,
+            sh_e0_255,
+            se_e0_255,
+            halo_inv_d_255,
+            fill,
+            halo,
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            opaque_fill,
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            simd,
+        }
+    }
+
+    #[inline(always)]
+    fn shade_scalar<const MODE: u8>(&self, dist255: f32) -> Option<Rgba> {
+        if dist255 < self.cutoff255 {
+            return None;
+        }
+        let ss = |e0: f32, inv_d: f32| {
+            let t = ((dist255 - e0) * inv_d).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        match MODE {
+            SDF_PLAIN => {
+                let alpha = ss(self.text_e0_255, self.text_inv_d_255);
+                Some(self.fill.map(|c| c * alpha))
+            }
+            SDF_HALO => {
+                let a = ss(self.se_e0_255, self.halo_inv_d_255).min(1.0 - ss(self.sh_e0_255, self.halo_inv_d_255));
+                Some(self.halo.map(|c| c * a))
+            }
+            _ => {
+                let alpha = ss(self.text_e0_255, self.text_inv_d_255);
+                let a_halo = ss(self.se_e0_255, self.halo_inv_d_255).min(1.0 - ss(self.sh_e0_255, self.halo_inv_d_255));
+                let hw = (1.0 - self.fill[3] * alpha) * a_halo;
+                Some(std::array::from_fn(|k| self.fill[k] * alpha + self.halo[k] * hw))
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn eval_ss4(
+    dist255: core::arch::wasm32::v128,
+    e0: core::arch::wasm32::v128,
+    inv_d: core::arch::wasm32::v128,
+    two: core::arch::wasm32::v128,
+    three: core::arch::wasm32::v128,
+    k: &crate::render::x4::K,
+) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    let t = crate::render::x4::clamp01(f32x4_mul(f32x4_sub(dist255, e0), inv_d), k);
+    f32x4_mul(f32x4_mul(t, t), f32x4_sub(three, f32x4_mul(two, t)))
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn shade_and_blend_sdf4<const MODE: u8>(
+    target: &mut Target,
+    i: usize,
+    dist255: core::arch::wasm32::v128,
+    keep: core::arch::wasm32::v128,
+    params: &SdfParams,
+    s: &SdfSimd,
+    k: &crate::render::x4::K,
+) {
+    use core::arch::wasm32::*;
+    let active = v128_not(f32x4_lt(dist255, s.cutoff255));
+    let draw = v128_and(keep, active);
+    if !v128_any_true(draw) {
+        return;
+    }
+    if MODE != SDF_HALO
+        && let Some(px) = params.opaque_fill
+        && u32x4_all_true(v128_and(keep, f32x4_ge(dist255, s.text_hi255)))
+    {
+        target.px[i..i + 4].fill(px);
+        return;
+    }
+    let c = match MODE {
+        SDF_PLAIN => {
+            let alpha = eval_ss4(dist255, s.text_e0, s.text_inv_d, s.two, s.three, k);
+            s.fill.map(|c| f32x4_mul(c, alpha))
+        }
+        SDF_HALO => {
+            let se = eval_ss4(dist255, s.se_e0, s.halo_inv_d, s.two, s.three, k);
+            let sh = eval_ss4(dist255, s.sh_e0, s.halo_inv_d, s.two, s.three, k);
+            let a = crate::render::x4::min(se, f32x4_sub(k.one, sh));
+            s.halo.map(|c| f32x4_mul(c, a))
+        }
+        _ => {
+            let alpha = eval_ss4(dist255, s.text_e0, s.text_inv_d, s.two, s.three, k);
+            let se = eval_ss4(dist255, s.se_e0, s.halo_inv_d, s.two, s.three, k);
+            let sh = eval_ss4(dist255, s.sh_e0, s.halo_inv_d, s.two, s.three, k);
+            let a_halo = crate::render::x4::min(se, f32x4_sub(k.one, sh));
+            let text_a = f32x4_mul(s.fill[3], alpha);
+            let hw = f32x4_mul(f32x4_sub(k.one, text_a), a_halo);
+            std::array::from_fn(|j| f32x4_add(f32x4_mul(s.fill[j], alpha), f32x4_mul(s.halo[j], hw)))
+        }
+    };
+    crate::render::x4::blend(target, i, c, draw);
+}
+
+#[inline(always)]
+fn sample_glyph_255_row(row0: &[u8], row1: &[u8], bw: usize, tx_m05: f32, fy: f32) -> f32 {
+    let x0 = tx_m05.floor();
+    let fx = tx_m05 - x0;
+    let ix = ((x0 as i32).clamp(-1, bw as i32 + 1) + 1) as usize;
+    let (a, b) = (row0[ix] as f32, row0[ix + 1] as f32);
+    let (c, d) = (row1[ix] as f32, row1[ix + 1] as f32);
+    let top = a + (b - a) * fx;
+    let bot = c + (d - c) * fx;
+    top + (bot - top) * fy
+}
+
+#[inline(always)]
+fn sample_glyph_255(g: &super::glyphs::Glyph, tx_m05: f32, ty_m05: f32) -> f32 {
+    let (x0, y0) = (tx_m05.floor(), ty_m05.floor());
+    let (fx, fy) = (tx_m05 - x0, ty_m05 - y0);
+    let stride = g.bw + 4;
+    let i = ((y0 as i32).clamp(-1, g.bh as i32 + 1) + 1) as usize * stride
+        + ((x0 as i32).clamp(-1, g.bw as i32 + 1) + 1) as usize;
+    let (a, b) = (g.bitmap[i] as f32, g.bitmap[i + 1] as f32);
+    let (c, d) = (g.bitmap[i + stride] as f32, g.bitmap[i + stride + 1] as f32);
+    let top = a + (b - a) * fx;
+    let bot = c + (d - c) * fx;
+    top + (bot - top) * fy
+}
+
+/// Direct axis-aligned SDF glyph quad rasterizer: no triangle split, constant `ty` per row,
+/// linear `tx` stepping, zero divisions in sampling or smoothstep.
+fn draw_sdf_glyph_aa<const MODE: u8>(
+    target: &mut Target,
+    g: &super::glyphs::Glyph,
+    pts: &[P; 4],
+    [rx, ry, rw, rh]: [f32; 4],
+    params: &SdfParams,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] k: &crate::render::x4::K,
+) {
+    let [left, top] = pts[0];
+    let [right, bottom] = pts[3];
+    let clip = target.clip;
+    let x0 = (left - 0.5).ceil().max(clip[0] as f64).min(clip[2] as f64) as usize;
+    let x1 = (right - 0.5).ceil().max(clip[0] as f64).min(clip[2] as f64) as usize;
+    let y0 = ((top - 0.5).floor() + 1.0).max(clip[1] as f64).min(clip[3] as f64) as usize;
+    let y1 = ((bottom - 0.5).floor() + 1.0).max(clip[1] as f64).min(clip[3] as f64) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let du = rw as f64 / (right - left);
+    let dv = rh as f64 / (bottom - top);
+    let stride = g.bw + 4;
+    let w = target.w;
+    let u_start = rx as f64 + (x0 as f64 + 0.5 - left) * du - 0.5;
+    let cutoff_positive = params.cutoff255 > 0.0;
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let s = params.simd.as_ref().unwrap();
+        let max_x = u32x4_splat(g.bw as u32 + 2);
+        let du4 = f32x4_splat((du * 4.0) as f32);
+        let u_init =
+            f32x4(u_start as f32, (u_start + du) as f32, (u_start + 2.0 * du) as f32, (u_start + 3.0 * du) as f32);
+        let all_ones = u32x4_splat(u32::MAX);
+        let layer_v = u32x4_splat(target.layer as u32);
+        for y in y0..y1 {
+            let ty = (ry as f64 + (y as f64 + 0.5 - top) * dv) as f32 - 0.5;
+            let ty0 = ty.floor();
+            let fy_s = ty - ty0;
+            let fy = f32x4_splat(fy_s);
+            let yi = ((ty0 as i32).clamp(-1, g.bh as i32 + 1) + 1) as usize;
+            let row0 = &g.bitmap[yi * stride..(yi + 1) * stride];
+            let row1 = &g.bitmap[(yi + 1) * stride..(yi + 2) * stride];
+            let row_base = y * w;
+            let mut u = u_init;
+            let mut x = x0;
+            while x < x1 && row_base + x + 4 <= target.px.len() {
+                let i = row_base + x;
+                let n = (x1 - x).min(4) as u32;
+                let mut keep = if n == 4 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
+                if target.cull {
+                    let occ = &target.occ[i..i + 4];
+                    // SAFETY: four u16 are 8 bytes; WASM loads need no alignment.
+                    let occ = u32x4_extend_low_u16x8(unsafe { v128_load64_zero(occ.as_ptr() as *const u64) });
+                    keep = v128_and(keep, u32x4_le(occ, layer_v));
+                }
+                if v128_any_true(keep) {
+                    let x0_f = f32x4_floor(u);
+                    let fx = f32x4_sub(u, x0_f);
+                    let xi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(x0_f, k.one)), max_x);
+                    let read = |ix: u32| {
+                        let ix = ix as usize;
+                        u32::from_le_bytes([row0[ix], row0[ix + 1], row1[ix], row1[ix + 1]])
+                    };
+                    let pixels = u32x4(
+                        read(u32x4_extract_lane::<0>(xi)),
+                        read(u32x4_extract_lane::<1>(xi)),
+                        read(u32x4_extract_lane::<2>(xi)),
+                        read(u32x4_extract_lane::<3>(xi)),
+                    );
+                    if !cutoff_positive || v128_any_true(pixels) {
+                        let b0 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[0]));
+                        let b1 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[1]));
+                        let b2 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[2]));
+                        let b3 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[3]));
+                        let top_v = f32x4_add(b0, f32x4_mul(f32x4_sub(b1, b0), fx));
+                        let bot_v = f32x4_add(b2, f32x4_mul(f32x4_sub(b3, b2), fx));
+                        let dist255 = f32x4_add(top_v, f32x4_mul(f32x4_sub(bot_v, top_v), fy));
+                        shade_and_blend_sdf4::<MODE>(target, i, dist255, keep, params, s, k);
+                    }
+                }
+                x += 4;
+                u = f32x4_add(u, du4);
+            }
+            for x in x..x1 {
+                let i = row_base + x;
+                if !target.visible(i) {
+                    continue;
+                }
+                let tx = (rx as f64 + (x as f64 + 0.5 - left) * du) as f32 - 0.5;
+                let dist255 = sample_glyph_255_row(row0, row1, g.bw, tx, fy_s);
+                if let Some(c) = params.shade_scalar::<MODE>(dist255) {
+                    target.blend(i, c);
+                }
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let _ = (u_start, cutoff_positive);
+        for y in y0..y1 {
+            let ty = (ry as f64 + (y as f64 + 0.5 - top) * dv) as f32 - 0.5;
+            let ty0 = ty.floor();
+            let fy = ty - ty0;
+            let yi = ((ty0 as i32).clamp(-1, g.bh as i32 + 1) + 1) as usize;
+            let row0 = &g.bitmap[yi * stride..(yi + 1) * stride];
+            let row1 = &g.bitmap[(yi + 1) * stride..(yi + 2) * stride];
+            let row_base = y * w;
+            let mut tx = u_start as f32;
+            let du_f = du as f32;
+            for x in x0..x1 {
+                let i = row_base + x;
+                if target.visible(i) {
+                    let dist255 = sample_glyph_255_row(row0, row1, g.bw, tx, fy);
+                    if let Some(c) = params.shade_scalar::<MODE>(dist255) {
+                        target.blend(i, c);
+                    }
+                }
+                tx += du_f;
+            }
+        }
+    }
+}
+
+/// Direct rotated parallelogram SDF glyph quad rasterizer: single contiguous scanline span per
+/// row (no diagonal triangle split) and affine `f32x4` UV stepping.
+fn draw_sdf_glyph_rot<const MODE: u8>(
+    target: &mut Target,
+    g: &super::glyphs::Glyph,
+    pts: &[P; 4],
+    [rx, ry, rw, rh]: [f32; 4],
+    params: &SdfParams,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] k: &crate::render::x4::K,
+) {
+    let [p0, p1, p2, p3] = *pts;
+    let e1 = [p1[0] - p0[0], p1[1] - p0[1]];
+    let e2 = [p2[0] - p0[0], p2[1] - p0[1]];
+    let det = e1[0] * e2[1] - e1[1] * e2[0];
+    if det == 0.0 || !det.is_finite() {
+        return;
+    }
+    let lo = |a: f64, b: f64| if b < a { b } else { a };
+    let hi = |a: f64, b: f64| if b > a { b } else { a };
+    let min_x = lo(lo(p0[0], p1[0]), lo(p2[0], p3[0]));
+    let max_x = hi(hi(p0[0], p1[0]), hi(p2[0], p3[0]));
+    let min_y = lo(lo(p0[1], p1[1]), lo(p2[1], p3[1]));
+    let max_y = hi(hi(p0[1], p1[1]), hi(p2[1], p3[1]));
+    let clip = target.clip;
+    let bx0 = hi((min_x - 0.5).ceil(), clip[0] as f64) as i64;
+    let bx1 = ((max_x - 0.5).floor() as i64).min(clip[2] as i64 - 1);
+    let by0 = hi((min_y - 0.5).ceil(), clip[1] as f64) as i64;
+    let by1 = ((max_y - 0.5).floor() as i64).min(clip[3] as i64 - 1);
+    if bx0 > bx1 || by0 > by1 {
+        return;
+    }
+    let perim = if det > 0.0 { [p0, p1, p3, p2] } else { [p0, p2, p3, p1] };
+    let edge = |i: usize| {
+        let a = perim[i];
+        let b = perim[(i + 1) % 4];
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let include = dy < 0.0 || (dy == 0.0 && dx < 0.0);
+        let flip = (b[0], b[1]) < (a[0], a[1]);
+        let (base, ddx, ddy) = if flip { (b, -dx, -dy) } else { (a, dx, dy) };
+        (base, ddx, ddy, if flip { -1.0 } else { 1.0 }, include)
+    };
+    let edges = [edge(0), edge(1), edge(2), edge(3)];
+    let gx_u = (rw as f64 * e2[1]) / det;
+    let gy_u = (-rw as f64 * e2[0]) / det;
+    let gx_v = (-rh as f64 * e1[1]) / det;
+    let gy_v = (rh as f64 * e1[0]) / det;
+    let stride = g.bw + 4;
+    let w = target.w;
+    let cutoff_positive = params.cutoff255 > 0.0;
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let (max_x_v, max_y_v, stride_v, du4, dv4, all_ones, layer_v) = {
+        use core::arch::wasm32::*;
+        (
+            u32x4_splat(g.bw as u32 + 2),
+            u32x4_splat(g.bh as u32 + 2),
+            i32x4_splat(stride as i32),
+            f32x4_splat((gx_u * 4.0) as f32),
+            f32x4_splat((gx_v * 4.0) as f32),
+            u32x4_splat(u32::MAX),
+            u32x4_splat(target.layer as u32),
+        )
+    };
+
+    'rows: for y in by0..=by1 {
+        let cy = y as f64 + 0.5;
+        let (mut row_x0, mut row_x1) = (bx0, bx1 + 1);
+        for &(a, dx, dy, sign, include) in &edges {
+            let y_term = dx * (cy - a[1]);
+            if dy == 0.0 {
+                let e = sign * y_term;
+                if e < 0.0 || (e == 0.0 && !include) {
+                    continue 'rows;
+                }
+                continue;
+            }
+            let cut = raster::edge_cut(row_x0, row_x1, a[0], dy, y_term);
+            if include {
+                row_x0 = cut;
+            } else {
+                row_x1 = cut;
+            }
+            if row_x0 >= row_x1 {
+                continue 'rows;
+            }
+        }
+        let (y, x0, x1) = (y as usize, row_x0 as usize, row_x1 as usize);
+        let dx0 = x0 as f64 + 0.5 - p0[0];
+        let dy0 = cy - p0[1];
+        let u0 = rx as f64 + gx_u * dx0 + gy_u * dy0 - 0.5;
+        let v0 = ry as f64 + gx_v * dx0 + gy_v * dy0 - 0.5;
+        let row_base = y * w;
+
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let s = params.simd.as_ref().unwrap();
+            let mut u = f32x4(u0 as f32, (u0 + gx_u) as f32, (u0 + 2.0 * gx_u) as f32, (u0 + 3.0 * gx_u) as f32);
+            let mut v = f32x4(v0 as f32, (v0 + gx_v) as f32, (v0 + 2.0 * gx_v) as f32, (v0 + 3.0 * gx_v) as f32);
+            let mut x = x0;
+            while x < x1 && row_base + x + 4 <= target.px.len() {
+                let i = row_base + x;
+                let n = (x1 - x).min(4) as u32;
+                let mut keep = if n == 4 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
+                if target.cull {
+                    let occ = &target.occ[i..i + 4];
+                    // SAFETY: four u16 are 8 bytes; WASM loads need no alignment.
+                    let occ = u32x4_extend_low_u16x8(unsafe { v128_load64_zero(occ.as_ptr() as *const u64) });
+                    keep = v128_and(keep, u32x4_le(occ, layer_v));
+                }
+                if v128_any_true(keep) {
+                    let x0_f = f32x4_floor(u);
+                    let y0_f = f32x4_floor(v);
+                    let fx = f32x4_sub(u, x0_f);
+                    let fy = f32x4_sub(v, y0_f);
+                    let xi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(x0_f, k.one)), max_x_v);
+                    let yi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(y0_f, k.one)), max_y_v);
+                    let indices = i32x4_add(xi, i32x4_mul(yi, stride_v));
+                    let read = |idx: u32| {
+                        let idx = idx as usize;
+                        u32::from_le_bytes([
+                            g.bitmap[idx],
+                            g.bitmap[idx + 1],
+                            g.bitmap[idx + stride],
+                            g.bitmap[idx + stride + 1],
+                        ])
+                    };
+                    let pixels = u32x4(
+                        read(u32x4_extract_lane::<0>(indices)),
+                        read(u32x4_extract_lane::<1>(indices)),
+                        read(u32x4_extract_lane::<2>(indices)),
+                        read(u32x4_extract_lane::<3>(indices)),
+                    );
+                    if !cutoff_positive || v128_any_true(pixels) {
+                        let b0 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[0]));
+                        let b1 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[1]));
+                        let b2 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[2]));
+                        let b3 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[3]));
+                        let top_v = f32x4_add(b0, f32x4_mul(f32x4_sub(b1, b0), fx));
+                        let bot_v = f32x4_add(b2, f32x4_mul(f32x4_sub(b3, b2), fx));
+                        let dist255 = f32x4_add(top_v, f32x4_mul(f32x4_sub(bot_v, top_v), fy));
+                        shade_and_blend_sdf4::<MODE>(target, i, dist255, keep, params, s, k);
+                    }
+                }
+                x += 4;
+                u = f32x4_add(u, du4);
+                v = f32x4_add(v, dv4);
+            }
+            for x in x..x1 {
+                let i = row_base + x;
+                if !target.visible(i) {
+                    continue;
+                }
+                let dx = x as f64 + 0.5 - p0[0];
+                let tx = (rx as f64 + gx_u * dx + gy_u * dy0) as f32 - 0.5;
+                let ty = (ry as f64 + gx_v * dx + gy_v * dy0) as f32 - 0.5;
+                let dist255 = sample_glyph_255(g, tx, ty);
+                if let Some(c) = params.shade_scalar::<MODE>(dist255) {
+                    target.blend(i, c);
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let _ = (stride, cutoff_positive);
+            let (mut tx, mut ty) = (u0 as f32, v0 as f32);
+            let (du_f, dv_f) = (gx_u as f32, gx_v as f32);
+            for x in x0..x1 {
+                let i = row_base + x;
+                if target.visible(i) {
+                    let dist255 = sample_glyph_255(g, tx, ty);
+                    if let Some(c) = params.shade_scalar::<MODE>(dist255) {
+                        target.blend(i, c);
+                    }
+                }
+                tx += du_f;
+                ty += dv_f;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_symbol(
     target: &mut Target,
@@ -662,6 +1220,7 @@ fn draw_symbol(
     is_offset: bool,
     screen_scale: P,
     m: &Mode,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] k: &crate::render::x4::K,
 ) {
     let t = ctx.transform;
     let dpr = t.pixel_ratio;
@@ -682,14 +1241,23 @@ fn draw_symbol(
         }
     }
     let font_scale = if m.is_text { size / 24.0 } else { size };
-    let mut paint_cache: Option<(usize, Paint)> = None;
+    let gamma_base = 0.105 * gamma_scale_factor / dpr as f32;
+    let fs = font_scale as f32;
+    let globe_pitched = globe_warp.filter(|_| pitch_with_map);
+    let uniform_sincos = match item.positions {
+        Positions::Uniform(_, ga) if globe_pitched.is_none() => Some((ga + item.symbol_rotation).sin_cos()),
+        _ => None,
+    };
+    let mut paint_cache: Option<(usize, Paint, SdfParams)> = None;
     for (qi, q) in sym.quads.iter().enumerate() {
-        let Some(&(pos, glyph_angle)) = item.positions.get(qi) else { continue };
+        let Some((pos, glyph_angle)) = item.positions.get(qi) else { continue };
         if paint_cache.as_ref().is_none_or(|c| c.0 != q.section) {
-            paint_cache = Some((q.section, paint_for(pass, ctx, bucket, sym, q.section, m.is_text)));
+            let paint = paint_for(pass, ctx, bucket, sym, q.section, m.is_text);
+            let sdf_params = SdfParams::new(&paint, item.opacity, gamma_base, fs, m);
+            paint_cache = Some((q.section, paint, sdf_params));
         }
-        let paint = &paint_cache.as_ref().unwrap().1;
-        let total_opacity = paint.opacity * item.opacity;
+        let (_, paint, params) = paint_cache.as_ref().unwrap();
+        let total_opacity = params.total_opacity;
         if total_opacity < 0.1 {
             continue;
         }
@@ -698,7 +1266,7 @@ fn draw_symbol(
         let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
         let y = q.glyph_offset[1];
         let (tl, br) = (q.pixel_offset_tl, q.pixel_offset_br);
-        let pts = if let Some(warp) = globe_warp.filter(|_| pitch_with_map) {
+        let pts = if let Some(warp) = globe_pitched {
             let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
             let (anchor_tile, angle) = match item.pitched_tile_anchor {
                 Some(a) => (a, glyph_angle + if rotate_with_map { 0.0 } else { -t.bearing_rad }),
@@ -721,8 +1289,7 @@ fn draw_symbol(
             }
             pts
         } else {
-            let angle = glyph_angle + item.symbol_rotation;
-            let (sin, cos) = angle.sin_cos();
+            let (sin, cos) = uniform_sincos.unwrap_or_else(|| (glyph_angle + item.symbol_rotation).sin_cos());
             let corner = |i: usize, px: P| {
                 let o = q.corners[i];
                 let off = [int16(js_round32(o[0] * 32.0)) / 32.0, int16(js_round32((y + o[1]) * 32.0)) / 32.0];
@@ -741,25 +1308,90 @@ fn draw_symbol(
         } else {
             false
         };
-        let [rx, ry, rw, rh] = q.rect.map(|v| v as f32);
-        let uv = [[rx, ry], [rx + rw, ry], [rx, ry + rh], [rx + rw, ry + rh]];
-        let gamma_base = 0.105 * gamma_scale_factor / dpr as f32;
-        let fs = font_scale as f32;
-        let sdf = q.is_sdf;
-        let gamma = gamma_base / fs;
-        let gamma_halo = (paint.halo_blur * 1.19 / 8.0 + gamma_base) / fs;
-        let inner = 0.75 + gamma_halo;
-        let edge = (6.0 - paint.halo_width / fs) / 8.0;
-        // Below both active smoothstep edges the premultiplied source is transparent.
-        let cutoff = if !(gamma > 0.0 && gamma.is_finite())
-            || (m.halo && !(gamma_halo > 0.0 && gamma_halo.is_finite() && edge.is_finite()))
+        let rect = q.rect.map(|v| v as f32);
+        // Fast direct quad path for non-globe-pitched SDF glyphs (no triangle split, 0..255 domain).
+        if q.is_sdf
+            && globe_pitched.is_none()
+            && params.fast
+            && let Tex::Glyph(g) = &q.tex
+            && pts.iter().all(|p| p[0].abs() < 1e9 && p[1].abs() < 1e9)
         {
-            f32::NEG_INFINITY
-        } else if m.halo {
-            (edge - gamma_halo).min(0.75 - gamma)
-        } else {
-            0.75 - gamma
-        };
+            if g.bitmap.len() < (g.bw + 4) * (g.bh + 4) {
+                if params.cutoff > 0.0 {
+                    continue;
+                }
+            } else {
+                let axis_aligned = pts[0][1] == pts[1][1]
+                    && pts[2][1] == pts[3][1]
+                    && pts[0][0] == pts[2][0]
+                    && pts[1][0] == pts[3][0]
+                    && pts[1][0] > pts[0][0]
+                    && pts[2][1] > pts[0][1];
+                match (axis_aligned, m.plain, m.halo) {
+                    (true, true, false) => draw_sdf_glyph_aa::<SDF_PLAIN>(
+                        target,
+                        g,
+                        &pts,
+                        rect,
+                        params,
+                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        k,
+                    ),
+                    (true, false, true) => draw_sdf_glyph_aa::<SDF_HALO>(
+                        target,
+                        g,
+                        &pts,
+                        rect,
+                        params,
+                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        k,
+                    ),
+                    (true, true, true) => draw_sdf_glyph_aa::<SDF_BOTH>(
+                        target,
+                        g,
+                        &pts,
+                        rect,
+                        params,
+                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        k,
+                    ),
+                    (false, true, false) => draw_sdf_glyph_rot::<SDF_PLAIN>(
+                        target,
+                        g,
+                        &pts,
+                        rect,
+                        params,
+                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        k,
+                    ),
+                    (false, false, true) => draw_sdf_glyph_rot::<SDF_HALO>(
+                        target,
+                        g,
+                        &pts,
+                        rect,
+                        params,
+                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        k,
+                    ),
+                    (false, true, true) => draw_sdf_glyph_rot::<SDF_BOTH>(
+                        target,
+                        g,
+                        &pts,
+                        rect,
+                        params,
+                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        k,
+                    ),
+                    _ => {}
+                }
+                continue;
+            }
+        }
+        let [rx, ry, rw, rh] = rect;
+        let uv = [[rx, ry], [rx + rw, ry], [rx, ry + rh], [rx + rw, ry + rh]];
+        let sdf = q.is_sdf;
+        let (gamma, gamma_halo, inner, edge, cutoff) =
+            (params.gamma, params.gamma_halo, params.inner, params.edge, params.cutoff);
         let mut shade = |v: &[f32; 2]| -> Option<Rgba> {
             let s = sample(&q.tex, v[0], v[1], m.filter);
             if !sdf {

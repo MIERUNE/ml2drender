@@ -17,12 +17,12 @@ pub struct Shaded {
 /// Vector constants, built once per triangle: V8 rematerializes `v128.const` at every use in a
 /// loop, which costs more than the arithmetic here (`black_box` keeps LLVM from folding them back).
 pub struct K {
-    zero: v128,
-    one: v128,
+    pub(crate) zero: v128,
+    pub(crate) one: v128,
     f255: v128,
     half: v128,
-    lanes: v128,
-    channel: [v128; 4],
+    pub(crate) lanes: v128,
+    pub(crate) channel: [v128; 4],
     one_i: v128,
 }
 
