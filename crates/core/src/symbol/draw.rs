@@ -1023,6 +1023,15 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
     }
 }
 
+// Independent 1/32 rounding of rotated glyph corners can break the affine UV map.
+// Allow floating-point noise from the final screen transform only.
+fn affine_glyph_quad([a, b, c, d]: &[P; 4]) -> bool {
+    (0..2).all(|i| {
+        let scale = a[i].abs() + b[i].abs() + c[i].abs() + d[i].abs();
+        ((a[i] + d[i]) - (b[i] + c[i])).abs() <= 8.0 * f64::EPSILON * scale.max(1.0)
+    })
+}
+
 /// Direct rotated parallelogram SDF glyph quad rasterizer: single contiguous scanline span per
 /// row (no diagonal triangle split) and affine `f32x4` UV stepping.
 fn draw_sdf_glyph_rot<const MODE: u8>(
@@ -1315,6 +1324,7 @@ fn draw_symbol(
             && params.fast
             && let Tex::Glyph(g) = &q.tex
             && pts.iter().all(|p| p[0].abs() < 1e9 && p[1].abs() < 1e9)
+            && affine_glyph_quad(&pts)
         {
             if g.bitmap.len() < (g.bw + 4) * (g.bh + 4) {
                 if params.cutoff > 0.0 {
@@ -1521,6 +1531,16 @@ fn js_round32(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quantized_rotation_can_require_two_uv_maps() {
+        let (s, c) = 17_f64.to_radians().sin_cos();
+        let pts = [[-10., -16.], [6., -16.], [-10., 14.], [6., 14.]].map(|[x, y]| [x * c - y * s, x * s + y * c]);
+        assert!(affine_glyph_quad(&pts));
+        let rounded = pts.map(|p| p.map(|v| js_round32(v * 32.) / 32.));
+        assert!(!affine_glyph_quad(&rounded));
+        assert!(!affine_glyph_quad(&rounded.map(|[x, y]| [y, x])));
+    }
 
     #[test]
     fn only_overlapping_text_splits_the_halo_pass() {
