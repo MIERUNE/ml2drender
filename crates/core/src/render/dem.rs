@@ -173,10 +173,23 @@ pub struct HillshadeParams {
     /// `NUM_ILLUMINATION_SOURCES`: the number of highlight colors.
     sources: usize,
     filter: Filter,
+    /// Rotate slopes into the local viewport frame per pixel (`anchor: "viewport"` on non-globe
+    /// projected views) instead of using a single global camera bearing.
+    local_viewport: bool,
+    /// Fallback `(cos(bearing), sin(bearing))` if a projected pixel has no finite neighbors.
+    fallback_turn: [f32; 2],
 }
 
 impl HillshadeParams {
     pub fn new(layer: &Layer, ctx: &Ctx) -> Option<HillshadeParams> {
+        Self::new_inner(layer, ctx, false)
+    }
+
+    pub fn new_projected(layer: &Layer, ctx: &Ctx, local_viewport: bool) -> Option<HillshadeParams> {
+        Self::new_inner(layer, ctx, local_viewport)
+    }
+
+    fn new_inner(layer: &Layer, ctx: &Ctx, allow_local_viewport: bool) -> Option<HillshadeParams> {
         let t = super::dummy_tile();
         let p = |n: &str| ctx.paint(layer, n, None, &t);
         let exaggeration = num(&p("hillshade-exaggeration")) as f32;
@@ -209,8 +222,11 @@ impl HillshadeParams {
         pad(&mut shadows, n, [0.0, 0.0, 0.0, 1.0]);
         let viewport = p("hillshade-illumination-anchor").as_str() != Some("map");
         let bearing = -ctx.transform.bearing_rad;
-        let azimuths: Vec<f32> =
-            direction.iter().map(|d| (d.to_radians() + if viewport { bearing } else { 0.0 }) as f32).collect();
+        let local_viewport = allow_local_viewport && viewport;
+        let azimuths: Vec<f32> = direction
+            .iter()
+            .map(|d| (d.to_radians() + if viewport && !local_viewport { bearing } else { 0.0 }) as f32)
+            .collect();
         let altitudes: Vec<f32> = altitude.iter().map(|a| a.to_radians() as f32).collect();
         let method = match p("hillshade-method").as_str() {
             Some("basic") => 4,
@@ -240,6 +256,8 @@ impl HillshadeParams {
             highlights,
             sources,
             filter: if p("resampling").as_str() == Some("nearest") { Filter::Nearest } else { Filter::Linear },
+            local_viewport,
+            fallback_turn: [bearing.cos() as f32, bearing.sin() as f32],
         })
     }
 
@@ -472,6 +490,35 @@ mod simd {
                 s
             };
             let d = [px[0], px[1]].map(|p| f32x4_div(f32x4_mul(f32x4_sub(p, self.mid), self.eight), scale_factor));
+            x4::Shaded { draw: u32x4_splat(u32::MAX), c: self.shade_deriv(d), uniform: None }
+        }
+
+        /// Direct projected sampling for four pixels in one tile: pre-scaled `tp0`/`tp1` texture
+        /// coordinates, `inv_scale = 8.0 / cos(lat)`, and optional local-viewport rotation `(cos, sin)`.
+        #[inline]
+        pub fn shade_direct(
+            &self,
+            tex: &Texture,
+            tp0: v128,
+            tp1: v128,
+            inv_scale: v128,
+            rot: Option<(v128, v128)>,
+            k: &x4::K,
+        ) -> [v128; 4] {
+            let px = x4::sample(tex.level(self.filter, self.filter, 0.0), tp0, tp1, k);
+            let mut d = [px[0], px[1]].map(|p| f32x4_mul(f32x4_sub(p, self.mid), inv_scale));
+            if let Some((cos_t, sin_t)) = rot {
+                let (gx, gy) = (d[0], d[1]);
+                d = [
+                    f32x4_add(f32x4_mul(gx, cos_t), f32x4_mul(gy, sin_t)),
+                    f32x4_sub(f32x4_mul(gy, cos_t), f32x4_mul(gx, sin_t)),
+                ];
+            }
+            self.shade_deriv(d)
+        }
+
+        #[inline]
+        fn shade_deriv(&self, d: [v128; 2]) -> [v128; 4] {
             // `shade`, standard method.
             let len = f32x4_sqrt(f32x4_add(f32x4_mul(d[0], d[0]), f32x4_mul(d[1], d[1])));
             let slope = self.l.atan(f32x4_mul(self.q, len));
@@ -504,8 +551,7 @@ mod simd {
             let sc: [v128; 4] =
                 std::array::from_fn(|c| f32x4_mul(f32x4_add(self.shadow[c], f32x4_mul(self.diff[c], shade)), ks));
             let inv = f32x4_sub(self.one, sc[3]);
-            let c = std::array::from_fn(|c| f32x4_add(f32x4_mul(f32x4_mul(self.accent[c], ka), inv), sc[c]));
-            x4::Shaded { draw: u32x4_splat(u32::MAX), c, uniform: None }
+            std::array::from_fn(|c| f32x4_add(f32x4_mul(f32x4_mul(self.accent[c], ka), inv), sc[c]))
         }
     }
 }
@@ -680,6 +726,644 @@ pub fn draw_color_relief_tile(
     draw_quad(target, ctx, tile, mask, &mut shade);
 }
 
+/// Symmetric 512-interval LUT for `cos(mercator_lat(my)) = sech(π(1 - 2·my))`
+/// (max error < 5e-6 across `[0, 1]`, avoiding per-pixel transcendental calls).
+fn mercator_cos_lat_lut() -> &'static [f32; 513] {
+    static LUT: std::sync::OnceLock<[f32; 513]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let y = i as f64 / 1024.0;
+            (1.0 / (std::f64::consts::PI * (1.0 - 2.0 * y)).cosh()).max(1e-4) as f32
+        })
+    })
+}
+
+#[inline(always)]
+fn mercator_cos_lat_with(lut: &[f32; 513], my: f64) -> f32 {
+    let y = if my <= 0.5 { my } else { 1.0 - my };
+    let f = (y * 1024.0).clamp(0.0, 512.0);
+    let i = (f as usize).min(511);
+    let t = (f - i as f64) as f32;
+    lut[i] + (lut[i + 1] - lut[i]) * t
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn mercator_cos_lat(my: f64) -> f32 {
+    mercator_cos_lat_with(mercator_cos_lat_lut(), my)
+}
+
+#[inline(always)]
+fn wrap_unit(x: f64) -> f64 {
+    if (0.0..1.0).contains(&x) { x } else { x - x.floor() }
+}
+
+/// Directly sample DEM tiles for `hillshade` at each output pixel of a projected or globe `warp`,
+/// bypassing the intermediate Mercator picture, using exact spherical `sech(π(1-2y))` metric slope
+/// scaling, and (for non-globe `anchor: "viewport"`) rotating slopes into the local viewport frame
+/// via the polar decomposition of the projection's Jacobian.
+pub fn draw_direct_hillshade<'a>(
+    dst: &mut Target,
+    warp: &crate::reproject::Warp,
+    tiles: &[(crate::tile::TileId, &'a DemTile)],
+    params: &HillshadeParams,
+) -> bool {
+    if tiles.is_empty() {
+        return false;
+    }
+    let mut zooms: Vec<u8> = tiles.iter().map(|(id, _)| id.z).collect();
+    zooms.sort_unstable_by(|a, b| b.cmp(a));
+    zooms.dedup();
+    let mut by_id: crate::hash::HashMap<(u8, u32, u32), &DemTile> = crate::hash::HashMap::default();
+    for &(id, dem) in tiles {
+        by_id.insert((id.z, id.x, id.y), dem);
+    }
+    let ([w, h], m) = (warp.size, warp.margin);
+    let inner_w = w.saturating_sub(2 * m);
+    let inner_h = h.saturating_sub(2 * m);
+    if inner_w == 0 || inner_h == 0 {
+        return false;
+    }
+    let globe = warp.is_globe();
+    let local_vp = params.local_viewport && !globe;
+    let single_zoom = (zooms.len() == 1).then_some(zooms[0]);
+    let mut prev: Vec<[f64; 2]> = Vec::new();
+    let mut curr: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
+    let mut next: Vec<[f64; 2]> = Vec::new();
+    if local_vp {
+        prev.reserve(inner_w);
+        next.reserve(inner_w);
+        warp.fill_inner_world_row(m, &mut curr);
+    }
+    let diff = |a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
+        let mut dx = b[0] - a[0];
+        if dx > 0.5 {
+            dx -= 1.0;
+        } else if dx < -0.5 {
+            dx += 1.0;
+        }
+        [dx, b[1] - a[1]]
+    };
+    let smaller = |a: [f64; 2], b: [f64; 2]| {
+        if a[0] * a[0] + a[1] * a[1] <= b[0] * b[0] + b[1] * b[1] { a } else { b }
+    };
+    let cos_lut = mercator_cos_lat_lut();
+    // Cache `(z, tx, ty, slopes_tex, scale_uv, offset_uv)` across consecutive pixels in one tile.
+    let mut last_tile: Option<(u8, u32, u32, &Texture, f32, f32)> = None;
+    let resolve = |z: u8,
+                   mx: f64,
+                   my: f64,
+                   last_tile: &mut Option<(u8, u32, u32, &'a Texture, f32, f32)>|
+     -> Option<(f64, f64, u32, u32, &'a Texture, f32, f32)> {
+        let n = 1u32 << z;
+        let mask = n - 1;
+        let scale = n as f64;
+        let fx = mx * scale;
+        let fy = my * scale;
+        let tx = (fx as u32) & mask;
+        let ty = (fy as u32).min(mask);
+        if let Some((lz, lx, ly, tex, a, b)) = *last_tile
+            && lz == z
+            && lx == tx
+            && ly == ty
+        {
+            return Some((fx, fy, tx, ty, tex, a, b));
+        }
+        let dem = by_id.get(&(z, tx, ty)).copied()?;
+        let tex = dem.slopes(z as f64);
+        let sw = (dem.dem.dim + 2) as f32;
+        let (a, b) = ((sw - 2.0) / sw, 1.0 / sw);
+        *last_tile = Some((z, tx, ty, tex, a, b));
+        Some((fx, fy, tx, ty, tex, a, b))
+    };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let simd_std = (params.method == 0).then(|| (simd::Standard::new(params, 0.0, 0.0, 1.0, 1.0), super::x4::K::new()));
+    let local_turn = |row: usize,
+                      col: usize,
+                      p: [f64; 2],
+                      prev: &[[f64; 2]],
+                      curr: &[[f64; 2]],
+                      next: &[[f64; 2]],
+                      has_next: bool|
+     -> (f32, f32) {
+        if col > 0 && col + 1 < inner_w && row > 0 && has_next {
+            let (l, r, u, d) = (curr[col - 1], curr[col + 1], prev[col], next[col]);
+            if l[0].is_finite() && r[0].is_finite() && u[0].is_finite() && d[0].is_finite() {
+                let dmx = r[0] - l[0];
+                let dmy_x = d[0] - u[0];
+                if dmx.abs() < 0.5 && dmy_x.abs() < 0.5 {
+                    let rx = dmx + (d[1] - u[1]);
+                    let ry = (r[1] - l[1]) - dmy_x;
+                    let len2 = rx * rx + ry * ry;
+                    if len2 > 1e-24 {
+                        let inv = 1.0 / len2.sqrt();
+                        return ((rx * inv) as f32, (ry * inv) as f32);
+                    }
+                }
+            }
+        }
+        let dm_dx = match (col > 0 && curr[col - 1][0].is_finite(), col + 1 < inner_w && curr[col + 1][0].is_finite()) {
+            (true, true) => smaller(diff(curr[col - 1], p), diff(p, curr[col + 1])),
+            (false, true) => diff(p, curr[col + 1]),
+            (true, false) => diff(curr[col - 1], p),
+            (false, false) => [0.0, 0.0],
+        };
+        let dm_dy = match (row > 0 && prev[col][0].is_finite(), has_next && next[col][0].is_finite()) {
+            (true, true) => smaller(diff(prev[col], p), diff(p, next[col])),
+            (false, true) => diff(p, next[col]),
+            (true, false) => diff(prev[col], p),
+            (false, false) => [0.0, 0.0],
+        };
+        let rx = dm_dx[0] + dm_dy[1];
+        let ry = dm_dx[1] - dm_dy[0];
+        let len2 = rx * rx + ry * ry;
+        if len2 > 1e-24 {
+            let inv = 1.0 / len2.sqrt();
+            ((rx * inv) as f32, (ry * inv) as f32)
+        } else {
+            (params.fallback_turn[0], params.fallback_turn[1])
+        }
+    };
+    for row in 0..inner_h {
+        let y = m + row;
+        let has_next = local_vp && row + 1 < inner_h;
+        if local_vp {
+            if has_next {
+                warp.fill_inner_world_row(y + 1, &mut next);
+            } else {
+                next.clear();
+            }
+        } else {
+            warp.fill_inner_world_row(y, &mut curr);
+        }
+        let row_base = y * dst.w + m;
+        let mut col = 0usize;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if let Some((ref s4, ref k)) = simd_std {
+            use core::arch::wasm32::*;
+            while col + 4 <= inner_w {
+                let mut ok = true;
+                let mut shared: Option<(u8, u32, u32, &'a Texture, f32, f32)> = None;
+                let mut tp0 = [0.0f32; 4];
+                let mut tp1 = [0.0f32; 4];
+                let mut inv = [0.0f32; 4];
+                for j in 0..4 {
+                    let p = curr[col + j];
+                    if !(p[0].is_finite() && p[1].is_finite()) {
+                        ok = false;
+                        break;
+                    }
+                    let my = if globe {
+                        p[1].clamp(0.0, 1.0 - 1e-12)
+                    } else if (0.0..1.0).contains(&p[1]) {
+                        p[1]
+                    } else {
+                        ok = false;
+                        break;
+                    };
+                    let mx = wrap_unit(p[0]);
+                    let hit = if let Some(z) = single_zoom {
+                        resolve(z, mx, my, &mut last_tile).map(|h| (z, h))
+                    } else {
+                        zooms.iter().find_map(|&z| resolve(z, mx, my, &mut last_tile).map(|h| (z, h)))
+                    };
+                    let Some((z, (fx, fy, tx, ty, tex, a, b))) = hit else {
+                        ok = false;
+                        break;
+                    };
+                    if let Some((sz, sx, sy, ..)) = shared {
+                        if sz != z || sx != tx || sy != ty {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        shared = Some((z, tx, ty, tex, a, b));
+                    }
+                    let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                    let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                    tp0[j] = u * a + b;
+                    tp1[j] = v * a + b;
+                    inv[j] = 8.0 / mercator_cos_lat_with(cos_lut, my);
+                }
+                if ok && let Some((_, _, _, tex, _, _)) = shared {
+                    let rot = local_vp.then(|| {
+                        let mut ct = [0.0f32; 4];
+                        let mut st = [0.0f32; 4];
+                        for j in 0..4 {
+                            let (c, s) = local_turn(row, col + j, curr[col + j], &prev, &curr, &next, has_next);
+                            ct[j] = c;
+                            st[j] = s;
+                        }
+                        (f32x4(ct[0], ct[1], ct[2], ct[3]), f32x4(st[0], st[1], st[2], st[3]))
+                    });
+                    let c = s4.shade_direct(
+                        tex,
+                        f32x4(tp0[0], tp0[1], tp0[2], tp0[3]),
+                        f32x4(tp1[0], tp1[1], tp1[2], tp1[3]),
+                        f32x4(inv[0], inv[1], inv[2], inv[3]),
+                        rot,
+                        k,
+                    );
+                    super::x4::blend_row4(dst, row_base + col, c);
+                    col += 4;
+                    continue;
+                }
+                // Boundary/seam quad: fall back to scalar for these 4 pixels.
+                for j in 0..4 {
+                    let c_idx = col + j;
+                    let p = curr[c_idx];
+                    if !(p[0].is_finite() && p[1].is_finite()) {
+                        continue;
+                    }
+                    let my = if globe {
+                        p[1].clamp(0.0, 1.0 - 1e-12)
+                    } else if (0.0..1.0).contains(&p[1]) {
+                        p[1]
+                    } else {
+                        continue;
+                    };
+                    let mx = wrap_unit(p[0]);
+                    let hit = if let Some(z) = single_zoom {
+                        resolve(z, mx, my, &mut last_tile)
+                    } else {
+                        zooms.iter().find_map(|&z| resolve(z, mx, my, &mut last_tile))
+                    };
+                    let Some((fx, fy, tx, ty, tex, a, b)) = hit else { continue };
+                    let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                    let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                    let px = tex.sample(u * a + b, v * a + b, params.filter, params.filter, 0.0);
+                    let inv_scale = 8.0 / mercator_cos_lat_with(cos_lut, my);
+                    let mut deriv = [(px[0] - 128.0 / 255.0) * inv_scale, (px[1] - 128.0 / 255.0) * inv_scale];
+                    if local_vp {
+                        let (cos_t, sin_t) = local_turn(row, c_idx, p, &prev, &curr, &next, has_next);
+                        deriv = [deriv[0] * cos_t + deriv[1] * sin_t, -deriv[0] * sin_t + deriv[1] * cos_t];
+                    }
+                    dst.blend(row_base + c_idx, params.shade(deriv));
+                }
+                col += 4;
+            }
+        }
+        while col < inner_w {
+            let p = curr[col];
+            if p[0].is_finite() && p[1].is_finite() {
+                let my_opt = if globe {
+                    Some(p[1].clamp(0.0, 1.0 - 1e-12))
+                } else if (0.0..1.0).contains(&p[1]) {
+                    Some(p[1])
+                } else {
+                    None
+                };
+                if let Some(my) = my_opt {
+                    let mx = wrap_unit(p[0]);
+                    let hit = if let Some(z) = single_zoom {
+                        resolve(z, mx, my, &mut last_tile)
+                    } else {
+                        zooms.iter().find_map(|&z| resolve(z, mx, my, &mut last_tile))
+                    };
+                    if let Some((fx, fy, tx, ty, tex, a, b)) = hit {
+                        let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                        let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                        let px = tex.sample(u * a + b, v * a + b, params.filter, params.filter, 0.0);
+                        let inv_scale = 8.0 / mercator_cos_lat_with(cos_lut, my);
+                        let mut deriv = [(px[0] - 128.0 / 255.0) * inv_scale, (px[1] - 128.0 / 255.0) * inv_scale];
+                        if local_vp {
+                            let (cos_t, sin_t) = local_turn(row, col, p, &prev, &curr, &next, has_next);
+                            deriv = [deriv[0] * cos_t + deriv[1] * sin_t, -deriv[0] * sin_t + deriv[1] * cos_t];
+                        }
+                        dst.blend(row_base + col, params.shade(deriv));
+                    }
+                }
+            }
+            col += 1;
+        }
+        if local_vp {
+            std::mem::swap(&mut prev, &mut curr);
+            std::mem::swap(&mut curr, &mut next);
+        }
+    }
+    true
+}
+
+/// Directly sample DEM tiles for `color-relief` at each output pixel of a projected or globe `warp`,
+/// bypassing the intermediate Mercator picture and double bilinear resampling.
+pub fn draw_direct_color_relief(
+    dst: &mut Target,
+    warp: &crate::reproject::Warp,
+    tiles: &[(crate::tile::TileId, &DemTile)],
+    ramp: &ColorRamp,
+) -> bool {
+    let stops: Vec<f32> = ramp.elevations.iter().map(|&v| v as f32).collect();
+    let n_stops = stops.len();
+    if tiles.is_empty() || n_stops < 2 || ramp.opacity == 0.0 {
+        return false;
+    }
+    let mut zooms: Vec<u8> = tiles.iter().map(|(id, _)| id.z).collect();
+    zooms.sort_unstable_by(|a, b| b.cmp(a));
+    zooms.dedup();
+    let mut by_id: crate::hash::HashMap<(u8, u32, u32), &Dem> = crate::hash::HashMap::default();
+    for &(id, dem) in tiles {
+        by_id.insert((id.z, id.x, id.y), &dem.dem);
+    }
+    let ([w, h], m) = (warp.size, warp.margin);
+    let inner_w = w.saturating_sub(2 * m);
+    let inner_h = h.saturating_sub(2 * m);
+    if inner_w == 0 || inner_h == 0 {
+        return false;
+    }
+    let globe = warp.is_globe();
+    let single_zoom = (zooms.len() == 1).then_some(zooms[0]);
+    let mut row_world: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
+    let mut last_tile: Option<(u8, u32, u32, &Dem)> = None;
+    let lookup = |el: f32| {
+        let (mut l, mut r) = (0usize, n_stops - 1);
+        let (mut el_l, mut el_r) = (stops[l], stops[r]);
+        while r - l > 1 {
+            let mid = (l + r) / 2;
+            if el < stops[mid] {
+                r = mid;
+                el_r = stops[mid];
+            } else {
+                l = mid;
+                el_l = stops[mid];
+            }
+        }
+        let x = (l as f32 + (el - el_l) / (el_r - el_l) + 0.5) / n_stops as f32;
+        let x = if x.is_nan() { 0.0 } else { x };
+        let t = x * n_stops as f32 - 0.5;
+        let i0 = t.floor();
+        let c = |i: i64| ramp.colors[i.clamp(0, n_stops as i64 - 1) as usize];
+        (c(i0 as i64), c(i0 as i64 + 1), t - i0)
+    };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let k_simd = super::x4::K::new();
+    for row in 0..inner_h {
+        let y = m + row;
+        warp.fill_inner_world_row(y, &mut row_world);
+        let row_base = y * dst.w + m;
+        let mut col = 0usize;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use super::x4;
+            use core::arch::wasm32::*;
+            let f = f32x4_splat;
+            while col + 4 <= inner_w {
+                let mut ok = true;
+                let mut shared: Option<(u8, u32, u32, &Dem)> = None;
+                let mut su = [0.0f32; 4];
+                let mut sv = [0.0f32; 4];
+                for j in 0..4 {
+                    let p = row_world[col + j];
+                    if !(p[0].is_finite() && p[1].is_finite()) {
+                        ok = false;
+                        break;
+                    }
+                    let my = if globe {
+                        p[1].clamp(0.0, 1.0 - 1e-12)
+                    } else if (0.0..1.0).contains(&p[1]) {
+                        p[1]
+                    } else {
+                        ok = false;
+                        break;
+                    };
+                    let mx = wrap_unit(p[0]);
+                    let hit = if let Some(z) = single_zoom {
+                        let n = 1u32 << z;
+                        let scale = n as f64;
+                        let fx = mx * scale;
+                        let fy = my * scale;
+                        let tx = (fx as u32) & (n - 1);
+                        let ty = (fy as u32).min(n - 1);
+                        let dem = match last_tile {
+                            Some((lz, lx, ly, d)) if lz == z && lx == tx && ly == ty => Some(d),
+                            _ => by_id.get(&(z, tx, ty)).copied().inspect(|&d| last_tile = Some((z, tx, ty, d))),
+                        };
+                        dem.map(|d| (z, fx, fy, tx, ty, d))
+                    } else {
+                        zooms.iter().find_map(|&z| {
+                            let n = 1u32 << z;
+                            let scale = n as f64;
+                            let fx = mx * scale;
+                            let fy = my * scale;
+                            let tx = (fx as u32) & (n - 1);
+                            let ty = (fy as u32).min(n - 1);
+                            let dem = match last_tile {
+                                Some((lz, lx, ly, d)) if lz == z && lx == tx && ly == ty => Some(d),
+                                _ => by_id.get(&(z, tx, ty)).copied().inspect(|&d| last_tile = Some((z, tx, ty, d))),
+                            }?;
+                            Some((z, fx, fy, tx, ty, dem))
+                        })
+                    };
+                    let Some((z, fx, fy, tx, ty, dem)) = hit else {
+                        ok = false;
+                        break;
+                    };
+                    if let Some((sz, sx, sy, _)) = shared {
+                        if sz != z || sx != tx || sy != ty {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        shared = Some((z, tx, ty, dem));
+                    }
+                    let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                    let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                    let inv_stride = 1.0 / dem.stride as f32;
+                    let dim = dem.dim as f32;
+                    su[j] = (u * dim + 2.0) * inv_stride;
+                    sv[j] = (v * dim + 2.0) * inv_stride;
+                }
+                if ok && let Some((_, _, _, dem)) = shared {
+                    let px = x4::sample_pixels(
+                        (&dem.data, dem.stride, dem.stride, ramp.filter),
+                        f32x4(su[0], su[1], su[2], su[3]),
+                        f32x4(sv[0], sv[1], sv[2], sv[3]),
+                        &k_simd,
+                    );
+                    let u = dem.unpack;
+                    let part = |i: usize| f32x4_mul(f32x4_mul(px[i], f(255.0)), f(u[i]));
+                    let el = f32x4_sub(f32x4_add(f32x4_add(part(0), part(1)), part(2)), f(u[3]));
+                    let texels = x4::lanes(el).map(&lookup);
+                    let channels = |pixels: [[u8; 4]; 4]| {
+                        let [a, b, c, d] = pixels.map(u32::from_ne_bytes);
+                        k_simd.channels(u32x4(a, b, c, d))
+                    };
+                    let a = channels(texels.map(|t| t.0));
+                    let b = channels(texels.map(|t| t.1));
+                    let [f0, f1, f2, f3] = texels.map(|t| t.2);
+                    let frac = f32x4(f0, f1, f2, f3);
+                    let g = f32x4_sub(f(1.0), frac);
+                    let c = std::array::from_fn(|i| {
+                        f32x4_mul(f32x4_add(f32x4_mul(a[i], g), f32x4_mul(b[i], frac)), f(ramp.opacity))
+                    });
+                    x4::blend_row4(dst, row_base + col, c);
+                    col += 4;
+                    continue;
+                }
+                for j in 0..4 {
+                    let c_idx = col + j;
+                    let p = row_world[c_idx];
+                    if !(p[0].is_finite() && p[1].is_finite()) {
+                        continue;
+                    }
+                    let my = if globe {
+                        p[1].clamp(0.0, 1.0 - 1e-12)
+                    } else if (0.0..1.0).contains(&p[1]) {
+                        p[1]
+                    } else {
+                        continue;
+                    };
+                    let mx = wrap_unit(p[0]);
+                    let hit = if let Some(z) = single_zoom {
+                        let n = 1u32 << z;
+                        let scale = n as f64;
+                        let fx = mx * scale;
+                        let fy = my * scale;
+                        let tx = (fx as u32) & (n - 1);
+                        let ty = (fy as u32).min(n - 1);
+                        let dem = match last_tile {
+                            Some((lz, lx, ly, d)) if lz == z && lx == tx && ly == ty => Some(d),
+                            _ => by_id.get(&(z, tx, ty)).copied().inspect(|&d| last_tile = Some((z, tx, ty, d))),
+                        };
+                        dem.map(|d| (fx, fy, tx, ty, d))
+                    } else {
+                        zooms.iter().find_map(|&z| {
+                            let n = 1u32 << z;
+                            let scale = n as f64;
+                            let fx = mx * scale;
+                            let fy = my * scale;
+                            let tx = (fx as u32) & (n - 1);
+                            let ty = (fy as u32).min(n - 1);
+                            let dem = match last_tile {
+                                Some((lz, lx, ly, d)) if lz == z && lx == tx && ly == ty => Some(d),
+                                _ => by_id.get(&(z, tx, ty)).copied().inspect(|&d| last_tile = Some((z, tx, ty, d))),
+                            }?;
+                            Some((fx, fy, tx, ty, dem))
+                        })
+                    };
+                    let Some((fx, fy, tx, ty, dem)) = hit else { continue };
+                    let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                    let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                    let dim = dem.dim as f32;
+                    let s = u * dim + 2.0;
+                    let t = v * dim + 2.0;
+                    let texel = |x: i64, y: i64| {
+                        let (x, y) =
+                            (x.clamp(0, dem.stride as i64 - 1) as usize, y.clamp(0, dem.stride as i64 - 1) as usize);
+                        let px = dem.data[y * dem.stride + x];
+                        [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0]
+                    };
+                    let rgb = if ramp.filter == Filter::Nearest {
+                        texel(s.floor() as i64, t.floor() as i64)
+                    } else {
+                        let (x, y) = (s - 0.5, t - 0.5);
+                        let (x0, y0) = (x.floor(), y.floor());
+                        let (fx, fy) = (x - x0, y - y0);
+                        let (a, b, c, d) = (
+                            texel(x0 as i64, y0 as i64),
+                            texel(x0 as i64 + 1, y0 as i64),
+                            texel(x0 as i64, y0 as i64 + 1),
+                            texel(x0 as i64 + 1, y0 as i64 + 1),
+                        );
+                        std::array::from_fn(|k| {
+                            (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy
+                        })
+                    };
+                    let up = dem.unpack;
+                    let el = rgb[0] * 255.0 * up[0] + rgb[1] * 255.0 * up[1] + rgb[2] * 255.0 * up[2] - up[3];
+                    let (a, b, frac) = lookup(el);
+                    let out: Rgba = std::array::from_fn(|i| {
+                        (a[i] as f32 / 255.0 * (1.0 - frac) + b[i] as f32 / 255.0 * frac) * ramp.opacity
+                    });
+                    dst.blend(row_base + c_idx, out);
+                }
+                col += 4;
+            }
+        }
+        while col < inner_w {
+            let p = row_world[col];
+            if p[0].is_finite() && p[1].is_finite() {
+                let my_opt = if globe {
+                    Some(p[1].clamp(0.0, 1.0 - 1e-12))
+                } else if (0.0..1.0).contains(&p[1]) {
+                    Some(p[1])
+                } else {
+                    None
+                };
+                if let Some(my) = my_opt {
+                    let mx = wrap_unit(p[0]);
+                    let hit = if let Some(z) = single_zoom {
+                        let n = 1u32 << z;
+                        let scale = n as f64;
+                        let fx = mx * scale;
+                        let fy = my * scale;
+                        let tx = (fx as u32) & (n - 1);
+                        let ty = (fy as u32).min(n - 1);
+                        let dem = match last_tile {
+                            Some((lz, lx, ly, d)) if lz == z && lx == tx && ly == ty => Some(d),
+                            _ => by_id.get(&(z, tx, ty)).copied().inspect(|&d| last_tile = Some((z, tx, ty, d))),
+                        };
+                        dem.map(|d| (fx, fy, tx, ty, d))
+                    } else {
+                        zooms.iter().find_map(|&z| {
+                            let n = 1u32 << z;
+                            let scale = n as f64;
+                            let fx = mx * scale;
+                            let fy = my * scale;
+                            let tx = (fx as u32) & (n - 1);
+                            let ty = (fy as u32).min(n - 1);
+                            let dem = match last_tile {
+                                Some((lz, lx, ly, d)) if lz == z && lx == tx && ly == ty => Some(d),
+                                _ => by_id.get(&(z, tx, ty)).copied().inspect(|&d| last_tile = Some((z, tx, ty, d))),
+                            }?;
+                            Some((fx, fy, tx, ty, dem))
+                        })
+                    };
+                    if let Some((fx, fy, tx, ty, dem)) = hit {
+                        let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                        let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                        let dim = dem.dim as f32;
+                        let s = u * dim + 2.0;
+                        let t = v * dim + 2.0;
+                        let texel = |x: i64, y: i64| {
+                            let (x, y) = (
+                                x.clamp(0, dem.stride as i64 - 1) as usize,
+                                y.clamp(0, dem.stride as i64 - 1) as usize,
+                            );
+                            let px = dem.data[y * dem.stride + x];
+                            [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0]
+                        };
+                        let rgb = if ramp.filter == Filter::Nearest {
+                            texel(s.floor() as i64, t.floor() as i64)
+                        } else {
+                            let (x, y) = (s - 0.5, t - 0.5);
+                            let (x0, y0) = (x.floor(), y.floor());
+                            let (fx, fy) = (x - x0, y - y0);
+                            let (a, b, c, d) = (
+                                texel(x0 as i64, y0 as i64),
+                                texel(x0 as i64 + 1, y0 as i64),
+                                texel(x0 as i64, y0 as i64 + 1),
+                                texel(x0 as i64 + 1, y0 as i64 + 1),
+                            );
+                            std::array::from_fn(|k| {
+                                (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy
+                            })
+                        };
+                        let up = dem.unpack;
+                        let el = rgb[0] * 255.0 * up[0] + rgb[1] * 255.0 * up[1] + rgb[2] * 255.0 * up[2] - up[3];
+                        let (a, b, frac) = lookup(el);
+                        let out: Rgba = std::array::from_fn(|i| {
+                            (a[i] as f32 / 255.0 * (1.0 - frac) + b[i] as f32 / 255.0 * frac) * ramp.opacity
+                        });
+                        dst.blend(row_base + col, out);
+                    }
+                }
+            }
+            col += 1;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,5 +1377,15 @@ mod tests {
         let p = tex.sample(0.5, 0.5, Filter::Nearest, Filter::Nearest, 0.0);
         assert_eq!((p[0] * 255.0).round(), 128.0);
         assert_eq!((p[1] * 255.0).round(), 128.0);
+    }
+
+    #[test]
+    fn mercator_cos_lat_matches_trig_identity() {
+        for i in 1..1000 {
+            let my = i as f64 / 1000.0;
+            let expected = crate::tile::mercator_lat(my).to_radians().cos() as f32;
+            let actual = mercator_cos_lat(my);
+            assert!((actual - expected).abs() < 6e-6, "my={my}: actual={actual} expected={expected}");
+        }
     }
 }

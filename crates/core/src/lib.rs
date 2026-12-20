@@ -1030,8 +1030,8 @@ impl Renderer {
     }
 
     /// Renders `view`, a box in a projected CRS, instead of a Mercator camera. Layers drawn from
-    /// vertices (background, fill, line, circle, heatmap, symbol) are drawn in the projected output
-    /// directly; rasters and DEMs are rendered in Mercator (like `set_view`) and the picture is
+    /// vertices (background, fill, line, circle, heatmap, symbol) and tiled rasters / DEMs are
+    /// rendered directly into the projected output; image sources are rendered in Mercator and
     /// warped. Call `needs()` again afterwards.
     pub fn set_projected_view(&mut self, view: &reproject::ProjectedView) -> Result<(), Error> {
         if matches!(&self.projected, Some(ActiveProjection::Projected(v, _)) if v == view) {
@@ -2004,6 +2004,8 @@ impl Renderer {
                         | LayerType::Circle
                         | LayerType::Background
                         | LayerType::Heatmap
+                        | LayerType::Hillshade
+                        | LayerType::ColorRelief
                 ) || direct_raster(l))
         };
         // The Mercator picture, unless a projected view has no layer drawn in it.
@@ -2207,8 +2209,12 @@ impl Renderer {
             }
             if layer.layer_type() == &LayerType::Hillshade || layer.layer_type() == &LayerType::ColorRelief {
                 if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
-                    let drawn = self.draw_dem_layer(main, layer, lctx, src, lw, lh);
-                    warped_pending |= warp.is_some() && drawn;
+                    if let Some(wp) = &draw_warp {
+                        self.draw_direct_dem_layer(main, wp, layer, lctx, src);
+                    } else {
+                        let drawn = self.draw_dem_layer(main, layer, lctx, src, lw, lh);
+                        warped_pending |= warp.is_some() && drawn;
+                    }
                 }
                 continue;
             }
@@ -2538,6 +2544,44 @@ impl Renderer {
                 Some(dem)
             })
             .collect()
+    }
+
+    fn draw_direct_dem_layer(
+        &self,
+        target: &mut render::raster::Target,
+        warp: &reproject::Warp,
+        layer: &style::Layer,
+        ctx: &render::Ctx,
+        src: &Source,
+    ) -> bool {
+        let hillshade = if layer.layer_type() == &LayerType::Hillshade {
+            let Some(params) = render::dem::HillshadeParams::new_projected(layer, ctx, !warp.is_globe()) else {
+                return false;
+            };
+            Some(params)
+        } else {
+            None
+        };
+        let ramp = (layer.layer_type() == &LayerType::ColorRelief).then(|| render::dem::ColorRamp::new(layer, ctx));
+        let resolved = self.resolve(src).0;
+        let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || {
+            self.backfilled_dems(src, &resolved).into_iter().map(|d| d.map(render::dem::DemTile::new)).collect()
+        });
+        let tiles: Vec<_> = resolved
+            .iter()
+            .zip(dems.iter())
+            .filter_map(|((_, data_id), dem)| dem.as_ref().map(|d| (*data_id, d)))
+            .collect();
+        if tiles.is_empty() {
+            return false;
+        }
+        if let Some(params) = &hillshade {
+            render::dem::draw_direct_hillshade(target, warp, &tiles, params)
+        } else if let Some(ramp) = &ramp {
+            render::dem::draw_direct_color_relief(target, warp, &tiles, ramp)
+        } else {
+            false
+        }
     }
 
     fn draw_dem_layer(
@@ -5506,6 +5550,69 @@ mod tests {
         // background.
         let red = rgba.chunks(4).filter(|c| c == &[255, 0, 0, 255]).count();
         assert_eq!(red, 0, "{red} of {} pixels without the raster", n * n);
+    }
+
+    #[test]
+    fn projected_dem_hillshade_and_color_relief_render_directly() {
+        let crs = test_crs::projected(
+            "Polar Stereographic (variant B)",
+            test_crs::WGS84,
+            &[("Latitude of standard parallel", 70.0), ("Longitude of origin", -45.0)],
+        );
+        // High-frequency terrain so z1 slopes stay well above 8-bit quantization across the polar disk.
+        let data: Vec<u8> = (0..64)
+            .flat_map(|y| {
+                (0..64).flat_map(move |x| {
+                    let elevation = ((x as f64 / 4.0 * std::f64::consts::PI).sin()
+                        + (y as f64 / 4.0 * std::f64::consts::PI).cos())
+                        * 40_000.0
+                        + 50_000.0;
+                    let packed = ((elevation + 10000.0) * 10.0).round() as u32;
+                    [(packed >> 16) as u8, (packed >> 8) as u8, packed as u8, 255]
+                })
+            })
+            .collect();
+        let png = encode_png(&data, 64, 64).unwrap();
+        let render = |anchor: &str, margin: u32, exaggeration: f64| {
+            let style = format!(
+                r##"{{"version":8,"sources":{{"dem":{{"type":"raster-dem","tiles":["/dem/{{z}}/{{x}}/{{y}}.png"],"tileSize":64,"maxzoom":1}}}},
+                "layers":[
+                    {{"id":"bg","type":"background","paint":{{"background-color":"#ffffff"}}}},
+                    {{"id":"relief","type":"color-relief","source":"dem","paint":{{
+                        "color-relief-color":["interpolate",["linear"],["elevation"],0,"#225522",50000,"#ccaa66",100000,"#ffffff"]
+                    }}}},
+                    {{"id":"shade","type":"hillshade","source":"dem","paint":{{
+                        "hillshade-exaggeration":{exaggeration},
+                        "hillshade-illumination-anchor":"{anchor}"
+                    }}}}
+                ]}}"##
+            );
+            let e = 9_000_000.0;
+            let view = reproject::ProjectedView {
+                projjson: crs.clone(),
+                bbox: [-e / 2.0, -e / 2.0, e / 2.0, e / 2.0],
+                bearing: 30.0,
+                width: 96,
+                height: 96,
+                pixel_ratio: 1.0,
+                margin,
+                tiled: false,
+            };
+            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
+            r.set_projected_view(&view).unwrap();
+            for need in r.needs() {
+                r.provide(&need.url, Some(&png));
+            }
+            assert!(r.needs().is_empty());
+            r.render().unwrap()
+        };
+        let relief_only = render("viewport", 0, 0.0);
+        let vp0 = render("viewport", 0, 0.8);
+        let vp16 = render("viewport", 16, 0.8);
+        let map0 = render("map", 0, 0.8);
+        assert_ne!(vp0, relief_only, "direct hillshade must shade over direct color-relief");
+        assert_eq!(vp0, vp16, "direct DEM margin must not alter the cropped projected output");
+        assert_ne!(vp0, map0, "viewport anchor must track local meridian convergence on polar views");
     }
 
     #[test]

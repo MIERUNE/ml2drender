@@ -122,13 +122,29 @@ pub fn triangle<const N: usize>(
 
 /// `Target::blend` of the four pixels from `i` where `draw` is set (`raster::blend_pixel`'s
 /// operations, with the lanes holding pixels instead of channels).
-fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
+pub(crate) fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
     use fearless_simd::{SimdInto, WasmSimd128};
 
     let simd = WasmSimd128::assume_supported();
     let pixels = (&mut t.px[i..i + 4]).try_into().unwrap();
     let color = c.map(|v| super::simd::clamp01(simd, v.simd_into(simd)));
     super::simd::blend(simd, pixels, color, draw.simd_into(simd));
+}
+
+/// Blend four contiguous pixels from `i` into `t`, respecting `t.cull` occlusion if active.
+#[inline]
+pub(crate) fn blend_row4(t: &mut Target, i: usize, c: [v128; 4]) {
+    let draw = if t.cull {
+        let occ = &t.occ[i..i + 4];
+        // SAFETY: four u16 are 8 bytes; WASM loads need no alignment.
+        let occ = u32x4_extend_low_u16x8(unsafe { v128_load64_zero(occ.as_ptr() as *const u64) });
+        u32x4_le(occ, u32x4_splat(t.layer as u32))
+    } else {
+        u32x4_splat(u32::MAX)
+    };
+    if v128_any_true(draw) {
+        blend(t, i, c, draw);
+    }
 }
 
 /// `f32::clamp(x, 0, 1)` per lane (NaN stays NaN, -0 stays -0).

@@ -1505,8 +1505,85 @@ impl Warp {
     /// Fill `out` with Mercator coordinates for output row `y` inside the margin (`m..w - m`).
     pub(crate) fn fill_inner_world_row(&self, y: usize, out: &mut Vec<[f64; 2]>) {
         let ([w, _], m, o) = (self.size, self.margin, self.offset);
+        let (ry, left, right) = (y + o, o + m, o + w - m);
         out.clear();
-        out.extend(self.world_row(y + o, o + m, o + w - m));
+        if left >= right {
+            return;
+        }
+        out.reserve(right - left);
+        if self.is_empty() {
+            out.resize(right - left, [f64::NAN; 2]);
+            return;
+        }
+        let inv_grid = 1.0 / GRID as f64;
+        let gy = (ry as f64 + 0.5) * inv_grid;
+        let (j, fy) = (gy as usize, gy.fract());
+        let fy1 = 1.0 - fy;
+        let row_base = j * self.cols;
+        let (cx, cy) = (self.full_size[0] as f64 * 0.5, self.full_size[1] as f64 * 0.5);
+        let r2 = if self.globe {
+            let r = self.proj.globe_disk_radius_px() * self.pixel_ratio + 1.0;
+            r * r
+        } else {
+            0.0
+        };
+        for i in left / GRID..right.div_ceil(GRID) {
+            let k = row_base + i;
+            let [a, b, c, d] =
+                [self.nodes[k], self.nodes[k + 1], self.nodes[k + self.cols], self.nodes[k + self.cols + 1]];
+            let base = i * GRID;
+            let x0 = base.max(left);
+            let x1 = (base + GRID).min(right);
+            let all_finite = a[0].is_finite() && b[0].is_finite() && c[0].is_finite() && d[0].is_finite();
+            if all_finite {
+                let x_min = a[0].min(b[0]).min(c[0]).min(d[0]);
+                let x_max = a[0].max(b[0]).max(c[0]).max(d[0]);
+                let span = x_max - x_min;
+                let linear_ok = if self.globe {
+                    let y_min = a[1].min(b[1]).min(c[1]).min(d[1]);
+                    let y_max = a[1].max(b[1]).max(c[1]).max(d[1]);
+                    y_min >= 0.02 && y_max <= 0.98 && span <= 0.015 && (y_max - y_min) <= 0.015
+                } else {
+                    span <= 0.5
+                };
+                if linear_ok {
+                    let lx = a[0] * fy1 + c[0] * fy;
+                    let ly = a[1] * fy1 + c[1] * fy;
+                    let rx = b[0] * fy1 + d[0] * fy;
+                    let ry_v = b[1] * fy1 + d[1] * fy;
+                    let dx = (rx - lx) * inv_grid;
+                    let dy = (ry_v - ly) * inv_grid;
+                    let start = (x0 - base) as f64 + 0.5;
+                    let mut px = lx + dx * start;
+                    let mut py = ly + dy * start;
+                    for _ in x0..x1 {
+                        out.push([px, py]);
+                        px += dx;
+                        py += dy;
+                    }
+                    continue;
+                }
+            }
+            let any = a[0].is_finite()
+                || b[0].is_finite()
+                || c[0].is_finite()
+                || d[0].is_finite()
+                || (self.globe && {
+                    let (gx0, gx1) = (base as f64, (base + GRID) as f64);
+                    let (gy0, gy1) = ((j * GRID) as f64, ((j + 1) * GRID) as f64);
+                    let dx = cx.clamp(gx0, gx1) - cx;
+                    let dy = cy.clamp(gy0, gy1) - cy;
+                    dx * dx + dy * dy <= r2
+                });
+            if any {
+                let y_mid = ry as f64 + 0.5;
+                for x in x0..x1 {
+                    out.push(self.merc(x as f64 + 0.5, y_mid));
+                }
+            } else {
+                out.resize(out.len() + (x1 - x0), [f64::NAN; 2]);
+            }
+        }
     }
 
     /// Draws the Mercator picture `src` (rendered with `t`) over `dst` inside the margin, which is
