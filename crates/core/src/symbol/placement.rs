@@ -240,6 +240,8 @@ pub struct VariableOffset {
 pub struct InstancePlacement {
     /// Animated opacity for text and icon, or None for static rendering.
     pub fade: Option<[f32; 2]>,
+    /// Distinguish fading out from fading in at the same opacity.
+    pub outgoing_icon: bool,
     pub text: bool,
     pub icon: bool,
     pub variable: Option<VariableOffset>,
