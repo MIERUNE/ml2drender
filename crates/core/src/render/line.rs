@@ -1263,7 +1263,7 @@ fn draw_feature(
             // Only (round, up) are read: the other varyings are left out.
             let vary = vary.map(|v| [v[0], v[1]]);
             if let Some((pt, ptri, pvary)) = pending
-                && let Some(q) = convex_quad(pt, t, &screen)
+                && let Some(q) = raster::convex_quad(pt, t, &screen)
             {
                 pending = None;
                 draw_quad(target, s, q, (ptri, pvary), (tri, vary));
@@ -1287,22 +1287,6 @@ fn draw_feature(
         all(target_arch = "wasm32", target_feature = "simd128")
     ))]
     flush(target, &mut pending);
-}
-
-/// The corners, in order around it, of the strictly convex quad that triangles `a` and `b` make
-/// if they share an edge: `a`'s other corner, a shared one, `b`'s other corner, the other shared one.
-pub(super) fn convex_quad(a: [usize; 3], b: [usize; 3], screen: &[[f64; 2]]) -> Option<[[f64; 2]; 4]> {
-    let o = *a.iter().find(|i| !b.contains(i))?;
-    let n = *b.iter().find(|i| !a.contains(i))?;
-    let mut shared = a.iter().filter(|i| b.contains(i));
-    let (s1, s2) = (*shared.next()?, *shared.next()?);
-    let q = [screen[o], screen[s1], screen[n], screen[s2]];
-    let cross = |p: [f64; 2], a: [f64; 2], b: [f64; 2]| (a[0] - p[0]) * (b[1] - p[1]) - (a[1] - p[1]) * (b[0] - p[0]);
-    // `o` and `n` strictly on either side of the shared edge, and its ends on either side of `o`–`n`.
-    let (c0, c2) = (cross(q[1], q[3], q[0]), cross(q[1], q[3], q[2]));
-    let (c1, c3) = (cross(q[0], q[2], q[1]), cross(q[0], q[2], q[3]));
-    let ok = |a: f64, b: f64| a.is_finite() && b.is_finite() && (a > 0.0 && b < 0.0 || a < 0.0 && b > 0.0);
-    (ok(c0, c2) && ok(c1, c3) && q.iter().all(|p| p[0].abs() < 1e9 && p[1].abs() < 1e9)).then_some(q)
 }
 
 /// `addOffsetDistances`: per vertex, how much longer the `line-offset` line is than the line up to

@@ -163,7 +163,7 @@ mod tests {
             let v = [[0.0, 1.0], [0.0, -1.0], [(case % 5 == 0) as u8 as f32, 1.0], [0.0, -1.0]];
             // The strip's triangles [1, 2, 0] and [1, 3, 2] (down, new, up as in `draw_line`).
             let (ta, tb) = ([1, 2, 0], [1, 3, 2]);
-            let Some(q) = super::super::line::convex_quad(ta, tb, &p) else { continue };
+            let Some(q) = raster::convex_quad(ta, tb, &p) else { continue };
             quads += 1;
             for cull in [false, true] {
                 let make = || {

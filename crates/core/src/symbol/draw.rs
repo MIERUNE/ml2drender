@@ -870,8 +870,16 @@ fn draw_symbol(
                 };
                 x4::Shaded { draw, c, uniform: None }
             };
-            x4::triangle(target, None, [pts[0], pts[2], pts[1]], [uv[0], uv[2], uv[1]], &mut shade, &mut shade4);
-            x4::triangle(target, None, [pts[1], pts[2], pts[3]], [uv[1], uv[2], uv[3]], &mut shade, &mut shade4);
+            let (a, b) = ([0, 2, 1], [1, 2, 3]);
+            let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv[i]));
+            if let Some(q) = raster::convex_quad(a, b, &pts) {
+                x4::quad(target, None, q, tri(a), tri(b), &mut shade, &mut shade4);
+            } else {
+                for t in [a, b] {
+                    let (p, v) = tri(t);
+                    x4::triangle(target, None, p, v, &mut shade, &mut shade4);
+                }
+            }
         }
         // Index order (0, 2, 1), (1, 2, 3).
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
