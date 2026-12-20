@@ -5026,6 +5026,22 @@ mod tests {
     }
 
     #[test]
+    fn dashed_line_ramping_from_zero_preserves_opaque_background() {
+        let style = r##"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"LineString","coordinates":[[-45,0],[45,0]]}}},
+            "layers":[{"id":"bg","type":"background","paint":{"background-color":"#fff"}},
+            {"id":"line","source":"g","type":"line","paint":{"line-color":"#000","line-dasharray":[0.2,8],
+            "line-width":["interpolate",["exponential",1.4],["zoom"],0.5,0,1,3]}}]}"##;
+        let mut view = View::tile(0, 0, 0, 512);
+        view.tiled = false;
+        view.zoom = 0.99;
+        let mut r = Renderer::new(style, view).unwrap();
+        let image = r.render().unwrap();
+        let pixels = image.as_chunks::<4>().0;
+        assert!(pixels.iter().all(|p| p[3] == 255));
+        assert!(pixels.iter().any(|p| p[0] < 240));
+    }
+
+    #[test]
     fn projected_dashes_restart_at_each_line_of_a_feature() {
         // Two lines meeting end to start: dashed as one MultiLineString or as two features, each
         // line's dashes count from its own start.
