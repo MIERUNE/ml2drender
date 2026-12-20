@@ -965,6 +965,10 @@ fn draw_feature(
     } else {
         num(&ctx.eval_paint(layer, layer.paint("line-width"), Some(f), &tf.tile, floor_zoom))
     };
+    // A line can start growing between integer zooms (Liberty rail
+    // hatching). A zero repeat width produces infinite texture coordinates
+    // and NaN dash alpha, punching holes even in an opaque background.
+    let floorwidth = if floorwidth > 0.0 { floorwidth } else { width };
     let (sdfgamma, scale_x) = match (&dash, pattern) {
         // The gradient variant of the shader omits the device pixel ratio.
         (Some(d), _) => {
