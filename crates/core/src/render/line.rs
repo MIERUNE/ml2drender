@@ -1357,7 +1357,7 @@ mod tests {
             let mut renderer = Renderer::new(&style.to_string(), view).unwrap();
             let pixels = renderer.render().unwrap();
             assert_eq!(pixels[(63 * 128 + 63) * 4 + 3], 128);
-            assert!(pixels.chunks_exact(4).all(|p| p[3] <= 128));
+            assert!(pixels.as_chunks::<4>().0.iter().all(|p| p[3] <= 128));
         }
     }
 
