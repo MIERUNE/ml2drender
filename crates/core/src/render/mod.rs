@@ -2117,20 +2117,23 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         let bucket = tf.bucket_keyed(key, || FillBucket::new(layer, ctx, tf, meters));
         let mut outline = bucket.outline.borrow_mut();
         let mut triangles_buf = bucket.triangles.borrow_mut();
-        let mut edge_cache = bucket.edge_cache.borrow_mut();
+        let mut edge_cache = ctx.transform.is_projected().then(|| bucket.edge_cache.borrow_mut());
         let to_screen = screen_of(tf);
-        let tr = ctx.translate(layer, "fill", &tf.tile);
-        let tr_key = [(tr[0] / ctx.transform.world_size).to_bits(), (tr[1] / ctx.transform.world_size).to_bits()];
-        let warp_screen_key = ctx.transform.warp().map(|w| w.screen_key());
-        if let Some(sk) = warp_screen_key
-            && edge_cache.screen_key != sk
-        {
-            edge_cache.entries.clear();
-            edge_cache.elements = 0;
-            edge_cache.screen_key = sk;
-        }
-        let pure_globe_untranslated =
-            tr == [0.0, 0.0] && ctx.transform.warp().is_some_and(|w| w.is_globe() && w.globeness() >= 0.9999);
+        let (pure_globe_untranslated, tr_key) = if let Some(warp) = ctx.transform.warp() {
+            let tr = ctx.translate(layer, "fill", &tf.tile);
+            let tr_key = [(tr[0] / ctx.transform.world_size).to_bits(), (tr[1] / ctx.transform.world_size).to_bits()];
+            let sk = warp.screen_key();
+            if let Some(cache) = edge_cache.as_mut()
+                && cache.screen_key != sk
+            {
+                cache.entries.clear();
+                cache.elements = 0;
+                cache.screen_key = sk;
+            }
+            (tr == [0.0, 0.0] && warp.is_globe() && warp.globeness() >= 0.9999, tr_key)
+        } else {
+            (false, [0; 2])
+        };
         let mirrored = if pure_globe_untranslated {
             false
         } else {
@@ -2270,25 +2273,25 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 }
                 let points = &bucket.points[polygon.points.clone()];
                 let ring_lens = &bucket.ring_lens[polygon.ring_lens.clone()];
-                let ring_count: usize = if ctx.transform.is_projected() { ring_lens.iter().sum() } else { 0 };
                 let globe_outline = if pure_globe_untranslated && !polygon.edge && matches!(paint, FillPaint::Color(_))
                 {
                     polygon.outline.get().filter(|r| !r.is_empty()).cloned()
                 } else {
                     None
                 };
-                let mut ring_only = false;
+                let mut ring_only = 0usize;
                 let mut owned_edge: Option<EdgeMesh> = None;
-                let edge_key = (poly_idx, tf.tile.wrap, tr_key);
                 let (active_screen, edge_tris): (&[[f64; 2]], Option<&[usize]>) =
                     match ctx.transform.warp().filter(|_| polygon.edge) {
                         Some(warp) => {
-                            if !edge_cache.entries.contains_key(&edge_key) {
+                            let edge_key = (poly_idx, tf.tile.wrap, tr_key);
+                            let cache = edge_cache.as_mut().unwrap();
+                            if !cache.entries.contains_key(&edge_key) {
                                 let mesh = edge_triangles(ctx, layer, tf, warp, points, ring_lens);
                                 let cost = mesh.0.len() + mesh.1.len();
-                                if edge_cache.elements + cost <= EDGE_CACHE_MAX_ELEMENTS {
-                                    edge_cache.elements += cost;
-                                    edge_cache.entries.insert(edge_key, mesh);
+                                if cache.elements + cost <= EDGE_CACHE_MAX_ELEMENTS {
+                                    cache.elements += cost;
+                                    cache.entries.insert(edge_key, mesh);
                                 } else {
                                     owned_edge = Some(mesh);
                                 }
@@ -2296,7 +2299,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                             if let Some((v, t)) = owned_edge.as_ref() {
                                 (v.as_slice(), Some(t.as_slice()))
                             } else {
-                                let (v, t) = &edge_cache.entries[&edge_key];
+                                let (v, t) = &cache.entries[&edge_key];
                                 (v.as_slice(), Some(t.as_slice()))
                             }
                         }
@@ -2304,7 +2307,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                             screen.clear();
                             let pts = if globe_outline.is_some() {
                                 // Only ring vertices are needed for boundary scanning and antialias outlines.
-                                ring_only = true;
+                                let ring_count: usize = ring_lens.iter().sum();
+                                ring_only = ring_count;
                                 &points[..ring_count]
                             } else {
                                 points
@@ -2318,7 +2322,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                             }
                             if reuse && opacity >= 0.01 {
                                 // Subdivision appends interior vertices after the original rings.
-                                projected.extend_from_slice(&screen[..ring_count]);
+                                let n = if ring_only > 0 { ring_only } else { ring_lens.iter().sum() };
+                                projected.extend_from_slice(&screen[..n]);
                             }
                             (screen.as_slice(), None)
                         }
@@ -2393,8 +2398,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 if scanned && !ctx.transform.is_projected() {
                     continue;
                 }
-                let active_screen = if !scanned && ring_only {
-                    screen.extend(points[ring_count..].iter().map(|p| to_screen(*p)));
+                let active_screen = if !scanned && ring_only > 0 {
+                    screen.extend(points[ring_only..].iter().map(|p| to_screen(*p)));
                     screen.as_slice()
                 } else {
                     active_screen
