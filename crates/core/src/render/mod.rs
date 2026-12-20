@@ -637,6 +637,8 @@ pub struct Ctx<'a> {
     filter_matches: RefCell<HashMap<(usize, RenderTile), ex::plan::Matches>>,
     /// `tile_smoothness` by tile.
     smooth_tiles: RefCell<HashMap<RenderTile, TileSmooth>>,
+    /// By layout group: whether drawing evaluates anything per feature (see [`feature_dependent_groups`]).
+    feature_dependent: &'a [bool],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -644,6 +646,42 @@ enum TileSmooth {
     Rough,
     Smooth,
     Flat,
+}
+
+/// Fill and line properties that drawing evaluates per feature, from the bucket's features.
+const FILL_DRAW_PROPERTIES: [&str; 4] = ["fill-color", "fill-opacity", "fill-outline-color", "fill-pattern"];
+const LINE_DRAW_PROPERTIES: [&str; 8] = [
+    "line-opacity",
+    "line-width",
+    "line-gap-width",
+    "line-offset",
+    "line-blur",
+    "line-color",
+    "line-dasharray",
+    "line-pattern",
+];
+
+/// By layout group index: whether a fill or line layer of the group evaluates paint (or the
+/// dash's `line-cap`) per feature. Buckets of other groups keep only one feature to evaluate
+/// constants with, since they are shared by every layer of the group.
+pub(crate) fn feature_dependent_groups(layers: &[Layer]) -> Vec<bool> {
+    let mut groups = vec![false; layers.len()];
+    for layer in layers {
+        let dependent = match layer.layer_type() {
+            crate::expression::style::LayerType::Fill => {
+                FILL_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant())
+            }
+            crate::expression::style::LayerType::Line => {
+                LINE_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant())
+                    || !layer.layout("line-cap").is_feature_constant()
+            }
+            _ => false,
+        };
+        if let Some(g) = groups.get_mut(layer.layout_group_index()) {
+            *g |= dependent;
+        }
+    }
+    groups
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1169,7 +1207,21 @@ impl FillBucket {
             }
             groups.push((i, first..polygons.len()));
         }
+        // Buckets outlive the build, often for many renders. Drop the growth slack, and the
+        // features themselves when drawing reads only constants from the first one.
+        let (mut features, mut groups, mut polygons) = (features, groups, polygons);
+        if !ctx.keeps_bucket_features(layer)
+            && let Some(&(first, _)) = groups.first()
+        {
+            features.swap(0, first);
+            features.truncate(1);
+            groups = vec![(0, 0..polygons.len())];
+        }
+        features.shrink_to_fit();
+        groups.shrink_to_fit();
+        polygons.shrink_to_fit();
         points.shrink_to_fit();
+        ring_lens.shrink_to_fit();
         triangles.shrink_to_fit();
         Self {
             features,
@@ -1208,7 +1260,19 @@ impl<'a> Ctx<'a> {
             rotations: RefCell::default(),
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
+            feature_dependent: &[],
         }
+    }
+
+    pub(crate) fn with_feature_dependent_groups(mut self, groups: &'a [bool]) -> Self {
+        self.feature_dependent = groups;
+        self
+    }
+
+    /// Whether buckets of the layer's layout group need every feature at draw time.
+    /// Without the table (tests and one-off contexts), keep them all.
+    pub(crate) fn keeps_bucket_features(&self, layer: &Layer) -> bool {
+        self.feature_dependent.get(layer.layout_group_index()).copied().unwrap_or(true)
     }
 
     pub(crate) fn with_state(

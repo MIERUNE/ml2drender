@@ -690,6 +690,19 @@ impl LineBucket {
             }
         }
         // The bucket outlives this render; drop the growth slack once for the whole tile.
+        let mut features = features;
+        // Drawing reads only constants from one feature when the layout group's paint is
+        // feature-independent (see `feature_dependent_groups`).
+        if !ctx.keeps_bucket_features(layer)
+            && let Some(first) = lines.first().map(|fl| fl.feature as usize)
+        {
+            features.swap(0, first);
+            features.truncate(1);
+            for fl in &mut lines {
+                fl.feature = 0;
+            }
+        }
+        features.shrink_to_fit();
         b.vertices.shrink_to_fit();
         b.line_starts.shrink_to_fit();
         b.line_scales.shrink_to_fit();

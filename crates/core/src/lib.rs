@@ -300,6 +300,8 @@ pub struct Renderer {
     /// Glyph range URLs returned by `needs()`, with the code points to keep from each, so
     /// `provide()` need not re-evaluate text.
     glyph_urls: std::cell::RefCell<HashMap<String, symbol::glyphs::RangeNeed>>,
+    /// `render::feature_dependent_groups` of the style.
+    feature_dependent: Vec<bool>,
     /// Prepared labels and code points by font stack. They depend on source data and camera, not
     /// on downloaded glyphs.
     glyph_plan: std::cell::RefCell<Option<symbol::layout::GlyphPlan>>,
@@ -715,6 +717,7 @@ impl Renderer {
                 )
             })
             .collect();
+        let feature_dependent = render::feature_dependent_groups(&style.layers);
         let mut r = Self {
             style,
             transform: Transform::new([0.0; 2], 0.0, 0.0, 1.0, 1.0, 1.0),
@@ -722,6 +725,7 @@ impl Renderer {
             sprites,
             glyphs,
             glyph_urls: Default::default(),
+            feature_dependent,
             fades: None,
             preview: false,
             glyph_preview: false,
@@ -1613,6 +1617,7 @@ impl Renderer {
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
         render::Ctx::new(transform, &self.sprites.images)
             .with_state(self.global_state.as_ref(), Some(&self.feature_states))
+            .with_feature_dependent_groups(&self.feature_dependent)
     }
 
     fn symbol_key(&self, layer: &style::Layer, tile: RenderTile) -> render::BucketKey {
