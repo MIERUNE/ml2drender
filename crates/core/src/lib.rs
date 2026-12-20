@@ -330,6 +330,31 @@ fn global_state_eq(a: &expression::GlobalState, b: &expression::GlobalState) -> 
     a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| value_same(v, w)))
 }
 
+fn object_same(a: &expression::Object, b: &expression::Object) -> bool {
+    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| value_same(v, w)))
+}
+
+fn layer_feature_states_eq(
+    a: &HashMap<String, std::sync::Arc<expression::Object>>,
+    b: &HashMap<String, std::sync::Arc<expression::Object>>,
+) -> bool {
+    a.len() == b.len() && a.iter().all(|(id, obj)| b.get(id).is_some_and(|other| object_same(obj, other)))
+}
+
+fn feature_states_eq(a: &render::FeatureStates, b: &render::FeatureStates) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(src, sa)| {
+            b.get(src).is_some_and(|sb| {
+                layer_feature_states_eq(&sa.geojson, &sb.geojson)
+                    && sa.layers.len() == sb.layers.len()
+                    && sa
+                        .layers
+                        .iter()
+                        .all(|(l, ma)| sb.layers.get(l).is_some_and(|mb| layer_feature_states_eq(ma, mb)))
+            })
+        })
+}
+
 fn value_same(a: &expression::Value, b: &expression::Value) -> bool {
     use expression::Value as V;
     match (a, b) {
@@ -818,6 +843,7 @@ impl Renderer {
         if same {
             return;
         }
+        self.invalidate_frame();
         self.global_state = state;
         *self.glyph_plan.get_mut() = None;
         for src in self.sources.values_mut() {
@@ -847,6 +873,9 @@ impl Renderer {
         id: &str,
         state: &expression::Object,
     ) {
+        if state.is_empty() {
+            return;
+        }
         let entry = self
             .feature_states
             .entry(source.to_owned())
@@ -854,10 +883,14 @@ impl Renderer {
             .map_for_mut(source_layer)
             .entry(id.to_owned())
             .or_insert_with(|| std::sync::Arc::new(expression::Object::new()));
+        if !state.iter().any(|(k, v)| !entry.get(k).is_some_and(|prev| value_same(prev, v))) {
+            return;
+        }
         let obj = std::sync::Arc::make_mut(entry);
         for (k, v) in state.iter() {
             obj.insert(k.to_owned(), v.clone());
         }
+        self.invalidate_frame();
     }
 
     /// Remove `feature-state` entries matching `(source, source_layer, id, key)`, mirroring
@@ -872,20 +905,22 @@ impl Renderer {
         let Some(src) = self.feature_states.get_mut(source) else {
             return;
         };
+        let mut removed = false;
         match (source_layer, id, key) {
             (None, None, _) => {
                 self.feature_states.remove(source);
+                self.invalidate_frame();
                 return;
             }
             (Some(layer), None, _) => {
-                src.layers.remove(layer);
+                removed = src.layers.remove(layer).is_some();
             }
             (layer, Some(id), None) => {
                 if let Some(map) = match layer {
                     None => Some(&mut src.geojson),
                     Some(l) => src.layers.get_mut(l),
                 } {
-                    map.remove(id);
+                    removed = map.remove(id).is_some();
                 }
             }
             (layer, Some(id), Some(key)) => {
@@ -893,9 +928,11 @@ impl Renderer {
                     None => Some(&mut src.geojson),
                     Some(l) => src.layers.get_mut(l),
                 } && let Some(obj) = map.get_mut(id)
+                    && obj.contains_key(key)
                 {
                     let o = std::sync::Arc::make_mut(obj);
                     o.remove(key);
+                    removed = true;
                     if o.is_empty() {
                         map.remove(id);
                     }
@@ -906,11 +943,17 @@ impl Renderer {
         if src.is_empty() {
             self.feature_states.remove(source);
         }
+        if removed {
+            self.invalidate_frame();
+        }
     }
 
     /// Clear all `feature-state` overrides.
     pub fn clear_feature_states(&mut self) {
-        self.feature_states.clear();
+        if !self.feature_states.is_empty() {
+            self.feature_states.clear();
+            self.invalidate_frame();
+        }
     }
 
     /// Replace all `feature-state` overrides from a JSON array of
@@ -918,7 +961,7 @@ impl Renderer {
     /// entries. `None` or empty string clears all feature states.
     pub fn set_feature_states_json(&mut self, json: Option<&str>) -> Result<(), Error> {
         let Some(json) = json.filter(|s| !s.is_empty()) else {
-            self.feature_states.clear();
+            self.clear_feature_states();
             return Ok(());
         };
         let parsed: J = serde_json::from_str(json).map_err(|e| Error::Style(format!("feature state: {e}")))?;
@@ -952,7 +995,10 @@ impl Renderer {
                 obj.insert(k.clone(), v.clone());
             }
         }
-        self.feature_states = next;
+        if !feature_states_eq(&self.feature_states, &next) {
+            self.feature_states = next;
+            self.invalidate_frame();
+        }
         Ok(())
     }
 
@@ -3738,6 +3784,100 @@ mod tests {
         assert!(expected != render(json!("viewport")));
         // Only a fractional camera zoom can select the map-aligned interval.
         assert!(expected == render(json!(["step", ["zoom"], "viewport", 0.5, "map", 1, "viewport"])));
+    }
+
+    #[test]
+    fn stationary_fades_track_state_changes() {
+        let style = r#"{"version":8,"state":{"bg":{"default":"red"}},"sprite":"/sheet",
+            "sources":{"s":{"type":"geojson","data":{"type":"Feature","id":1,"properties":{},"geometry":{"type":"Point","coordinates":[0,0]}}}},
+            "layers":[
+                {"id":"bg","type":"background","paint":{"background-color":["global-state","bg"]}},
+                {"id":"dot","type":"circle","source":"s","paint":{"circle-radius":24,"circle-color":["coalesce",["feature-state","color"],"red"]}},
+                {"id":"i","type":"symbol","source":"s","minzoom":4,"layout":{"icon-image":"dot"}},
+                {"id":"overlay","type":"circle","source":"s","paint":{"circle-color":"green","circle-opacity":0.3}}
+            ]}"#;
+        let view = View { width: 128, height: 128, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let make = || {
+            let mut r = Renderer::new(style, view).unwrap();
+            r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+            r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+            r
+        };
+        let prime_fade = |r: &mut Renderer| {
+            for (step, zoom) in [3., 4., 4.].into_iter().enumerate() {
+                r.set_view(View { zoom, ..view });
+                r.render_frame(0, Some(step as f64 / 5.)).unwrap();
+            }
+            assert!(r.fades.as_ref().unwrap().background.is_some());
+            assert!(r.fades.as_ref().unwrap().placed.is_some());
+        };
+        // Updating global-state or feature-state during a stationary fade redraws immediately while
+        // preserving fade animation history.
+        for global in [false, true] {
+            let mut r = make();
+            prime_fade(&mut r);
+            // Repeating empty state setters (as JS/WASM/Node/Python wrappers do on every draw)
+            // must not drop the cached background or placements.
+            r.set_global_state_json(None).unwrap();
+            r.set_feature_states_json(None).unwrap();
+            r.remove_feature_state("s", None, Some("1"), Some("color"));
+            assert!(r.fades.as_ref().unwrap().background.is_some());
+            assert!(r.fades.as_ref().unwrap().placed.is_some());
+
+            let x = if global {
+                r.set_global_state_json(Some(r#"{"bg":"blue"}"#)).unwrap();
+                10
+            } else {
+                r.set_feature_states_json(Some(r#"[{"source":"s","id":"1","state":{"color":"blue"}}]"#)).unwrap();
+                80
+            };
+            let (pixels, pending) = r.render_frame(0, Some(0.6)).unwrap();
+            assert!(pending);
+            let offset = (64 * 128 + x) * 4;
+            assert_eq!(&pixels[offset..offset + 4], &[0, 0, 255, 255], "global={global}");
+
+            // A subsequent stationary frame repopulates the snapshot, and repeating the same
+            // non-empty state keeps the refreshed stationary fade cache intact.
+            let (pixels, pending) = r.render_frame(0, Some(0.65)).unwrap();
+            assert!(pending);
+            assert_eq!(&pixels[offset..offset + 4], &[0, 0, 255, 255], "global={global}");
+            assert!(r.fades.as_ref().unwrap().background.is_some(), "global={global}");
+            assert!(r.fades.as_ref().unwrap().placed.is_some(), "global={global}");
+            if global {
+                r.set_global_state_json(Some(r#"{"bg":"blue"}"#)).unwrap();
+            } else {
+                r.set_feature_states_json(Some(r#"[{"source":"s","id":"1","state":{"color":"blue"}}]"#)).unwrap();
+            }
+            assert!(r.fades.as_ref().unwrap().background.is_some(), "global={global}");
+            assert!(r.fades.as_ref().unwrap().placed.is_some(), "global={global}");
+        }
+
+        // Direct set/remove/clear feature-state APIs also invalidate on real changes and stay warm on no-ops.
+        let mut r = make();
+        prime_fade(&mut r);
+        let mut obj = expression::Object::new();
+        obj.insert("color".into(), expression::Value::String("blue".into()));
+        r.set_feature_state("s", None, "1", &obj);
+        let (pixels, pending) = r.render_frame(0, Some(0.6)).unwrap();
+        assert!(pending);
+        let offset = (64 * 128 + 80) * 4;
+        assert_eq!(&pixels[offset..offset + 4], &[0, 0, 255, 255]);
+        let (_, pending) = r.render_frame(0, Some(0.65)).unwrap();
+        assert!(pending);
+        assert!(r.fades.as_ref().unwrap().background.is_some());
+        r.set_feature_state("s", None, "1", &obj);
+        assert!(r.fades.as_ref().unwrap().background.is_some());
+
+        r.remove_feature_state("s", None, Some("1"), Some("color"));
+        let (pixels, pending) = r.render_frame(0, Some(0.8)).unwrap();
+        assert!(pending);
+        assert_eq!(&pixels[offset..offset + 4], &[255, 0, 0, 255]);
+
+        r.set_feature_state("s", None, "1", &obj);
+        r.render_frame(0, Some(0.9)).unwrap();
+        r.clear_feature_states();
+        let (pixels, _) = r.render_frame(0, Some(1.0)).unwrap();
+        assert_eq!(&pixels[offset..offset + 4], &[255, 0, 0, 255]);
     }
 
     #[test]
