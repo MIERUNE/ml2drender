@@ -840,6 +840,8 @@ pub struct Scan {
     edges: Vec<(i64, i64, [f64; 2], f64, f64, i32)>,
     active: Vec<usize>,
     cuts: Vec<(i64, i32)>,
+    /// Whether the last `runs` found pixels under more than one triangle.
+    pub overlapped: bool,
 }
 
 impl Scan {
@@ -875,6 +877,7 @@ impl Scan {
             }
         }
         self.edges.clear();
+        self.overlapped = false;
         let (lo, hi) = (clip[0] as i64, clip[2] as i64);
         let (top, bottom) = (clip[1] as i64, clip[3] as i64 - 1);
         for &[i, j] in outline {
@@ -947,6 +950,7 @@ impl Scan {
             let (mut inside, mut previous) = (0, lo);
             let mut run: Option<(i64, i64)> = None;
             for &(x, w) in &self.cuts {
+                self.overlapped |= inside > 1 && x > previous;
                 if inside > 0 && x > previous {
                     match &mut run {
                         Some((_, end)) if *end == previous => *end = x,

@@ -484,6 +484,8 @@ struct FillPolygon {
     ring_lens: std::ops::Range<usize>,
     triangles: std::ops::Range<usize>,
     outline: std::cell::OnceCell<std::ops::Range<usize>>,
+    /// Around the points, in tile units: [left, top, right, bottom].
+    bounds: [f32; 4],
     /// Whether a ring leaves the projected output's map (e.g. through an azimuthal projection's
     /// antipode, which spreads over its outline): triangles cannot follow the edge there, so the
     /// polygon is triangulated on screen instead, along the edge (`Warp::project_screen`).
@@ -491,7 +493,26 @@ struct FillPolygon {
 }
 
 impl FillPolygon {
-    // Build only on the first visible, opaque, non-projected draw. A lone
+    fn bounds_of(points: &[[f64; 2]]) -> [f32; 4] {
+        let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for &[x, y] in points {
+            bounds[0] = bounds[0].min(x);
+            bounds[1] = bounds[1].min(y);
+            bounds[2] = bounds[2].max(x);
+            bounds[3] = bounds[3].max(y);
+        }
+        // Round outwards even when a tile coordinate is beyond exact f32 integers.
+        let [l, t, r, b] = bounds.map(|v| v as f32);
+        [l.next_down(), t.next_down(), r.next_up(), b.next_up()]
+    }
+
+    /// Whether an affine `to_screen` puts every point off one side of `clip` (`outside_clip`).
+    fn off_screen(&self, to_screen: &impl Fn([f64; 2]) -> [f64; 2], clip: [usize; 4]) -> bool {
+        let [l, t, r, b] = self.bounds.map(f64::from);
+        outside_clip(&[[l, t], [r, t], [r, b], [l, b]].map(to_screen), clip)
+    }
+
+    // Build only on the first visible, solid, non-projected draw. A lone
     // triangle already draws one run per row and needs no outline.
     fn boundary<'a>(
         &self,
@@ -570,6 +591,7 @@ impl FillBucket {
                 let tri_start = triangles.len();
                 triangles.extend_from_slice(&indices);
                 polygons.push(FillPolygon {
+                    bounds: FillPolygon::bounds_of(&points[start..]),
                     outline: Default::default(),
                     points: start..points.len(),
                     ring_lens: ring_start..ring_lens.len(),
@@ -1208,6 +1230,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let mut fill_scan = None;
     let mut scan = raster::Scan::default();
     let mut outline_edges = Vec::new();
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
     let mut screen = Vec::new();
     let mut vary = Vec::new();
     let vary_of = |vary: &mut Vec<[f32; 2]>,
@@ -1341,6 +1364,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 continue;
             }
             for polygon in &bucket.polygons[polygons.clone()] {
+                if !ctx.transform.is_projected() && polygon.off_screen(&to_screen, target.clip) {
+                    continue;
+                }
                 let points = &bucket.points[polygon.points.clone()];
                 let triangles = match ctx.transform.warp().filter(|_| polygon.edge) {
                     Some(warp) => {
@@ -1406,6 +1432,34 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     && scan.runs(rect.unwrap_or(target.clip), &screen, boundary, mirrored, opaque_run!(px))
                 {
                     continue;
+                }
+                // The same for a translucent color, unless triangles overlap: those blend twice.
+                if opaque.is_none()
+                    && let FillPaint::Color(c) = paint
+                    && !ctx.transform.is_projected()
+                    && let Some(boundary) = polygon.boundary(points, &triangles, &mut outline, &mut outline_edges)
+                {
+                    // Defer writes until overlap is known. Bound temporary storage even for
+                    // highly fragmented polygons and fall back without blending any pixels.
+                    const MAX_SPANS: usize = 4096;
+                    spans.clear();
+                    if scan.runs(rect.unwrap_or(target.clip), &screen, boundary, mirrored, |y, x0, x1| {
+                        if spans.len() < MAX_SPANS {
+                            spans.push((y, x0, x1));
+                        }
+                    }) && spans.len() < MAX_SPANS
+                        && !scan.overlapped
+                    {
+                        let w = target.w;
+                        for &(y, x0, x1) in &spans {
+                            for x in x0..x1 {
+                                if (rect.is_some() || tf.mask.get(x, y)) && target.visible(y * w + x) {
+                                    target.blend(y * w + x, c);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                 }
                 let mut draw_tri = |p: [[f64; 2]; 3], v: [[f32; 2]; 3]| {
                     if let Some(px) = opaque {
@@ -1522,6 +1576,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         let tp = pattern::TilePattern::new(ctx, &tf.tile);
         for (range, paint, pattern_size) in outlines {
             for polygon in &bucket.polygons[range] {
+                if !ctx.transform.is_projected() && polygon.off_screen(&to_screen, target.clip) {
+                    continue;
+                }
                 let points = &bucket.points[polygon.points.clone()];
                 let rings = &bucket.ring_lens[polygon.ring_lens.clone()];
                 // Subdivision appends vertices used only by interior triangles.
@@ -2098,9 +2155,23 @@ mod tests {
     }
 
     #[test]
+    fn fill_bounds_enclose_fractional_and_large_coordinates() {
+        for x in [0.1, 8192.0001, 33554433.5] {
+            let [l, t, r, b] = FillPolygon::bounds_of(&[[-x, -x], [x, x]]).map(f64::from);
+            assert!(l <= -x && t <= -x && r >= x && b >= x);
+        }
+    }
+
+    #[test]
     fn fill_boundaries_share_storage_and_cache_failed_attempts() {
-        let polygon =
-            || FillPolygon { points: 0..4, ring_lens: 0..1, triangles: 0..6, outline: Default::default(), edge: false };
+        let polygon = || FillPolygon {
+            points: 0..4,
+            ring_lens: 0..1,
+            triangles: 0..6,
+            outline: Default::default(),
+            bounds: [0.0, 0.0, 4096.0, 4096.0],
+            edge: false,
+        };
         let points = [[0., 0.], [8., 0.], [8., 8.], [0., 8.]];
         let mut storage = Vec::new();
         let mut scratch = Vec::new();
@@ -2128,7 +2199,7 @@ mod tests {
         let (w, h) = (48usize, 40usize);
         let mut earcut = earcut::Earcut::new();
         let (mut scan, mut edges) = (raster::Scan::default(), Vec::new());
-        let (mut scanned, mut outlined, mut refused) = (0, 0, 0);
+        let (mut scanned, mut outlined, mut refused, mut overlapped, mut single) = (0, 0, 0, 0, 0);
         for case in 0..6000 {
             // Rings of a few points on a coarse or fine grid: coarse grids give collinear,
             // repeated and crossing edges; some rings are holes, some lie outside the first.
@@ -2166,9 +2237,13 @@ mod tests {
                 .collect();
             let clip = [next(6) as usize, next(6) as usize, w - next(6) as usize, h - next(6) as usize];
             let mut expected = vec![false; w * h];
+            let mut twice = false;
             for t in indices.as_chunks::<3>().0 {
                 if let Some(setup) = raster::Setup::new(clip, t.map(|i| screen[i])) {
-                    setup.runs(|y, x0, x1| expected[y * w + x0..y * w + x1].fill(true));
+                    setup.runs(|y, x0, x1| {
+                        twice |= expected[y * w + x0..y * w + x1].contains(&true);
+                        expected[y * w + x0..y * w + x1].fill(true);
+                    });
                 }
             }
             if outline.is_empty() {
@@ -2190,9 +2265,14 @@ mod tests {
                 continue;
             }
             scanned += expected.iter().filter(|c| **c).count();
+            // A translucent fill blends each run once: only right if no pixel is under two triangles.
+            assert!(scan.overlapped || !twice, "case {case}");
+            overlapped += scan.overlapped as usize;
+            single += !scan.overlapped as usize;
             assert!(actual == expected, "case {case}: {points:?} {holes:?} scale {scale} angle {angle} shift {shift}");
         }
         assert!(outlined > 3000 && scanned > 100_000 && refused < outlined / 20, "{outlined} {scanned} {refused}");
+        assert!(overlapped > 100 && single > 1000, "{overlapped} {single}");
         // Too large for the row arithmetic: the caller draws triangles instead.
         assert!(!scan.runs(
             [0, 0, 8, 8],
