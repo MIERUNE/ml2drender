@@ -205,9 +205,10 @@ impl Transform {
     }
 
     /// World pixel (CSS) → screen device pixel.
+    #[inline]
     pub fn world_to_screen(&self, p: [f64; 2]) -> [f64; 2] {
         if let Some(w) = &self.warp {
-            return w.world_to_screen([p[0] / self.world_size, p[1] / self.world_size]);
+            return self.warped_to_screen(w, p);
         }
         let dx = p[0] - self.center[0];
         let dy = p[1] - self.center[1];
@@ -216,6 +217,13 @@ impl Transform {
             (dx * c - dy * s + self.width / 2.0) * self.pixel_ratio,
             (dx * s + dy * c + self.height / 2.0) * self.pixel_ratio,
         ]
+    }
+
+    /// The warped branch of `world_to_screen`, kept out of line so that the Mercator
+    /// branch stays small enough to inline into per-vertex loops.
+    #[inline(never)]
+    fn warped_to_screen(&self, w: &crate::reproject::Warp, p: [f64; 2]) -> [f64; 2] {
+        w.world_to_screen([p[0] / self.world_size, p[1] / self.world_size])
     }
 
     /// World-space shift of MapLibre's pixel-aligned projection (`_alignedProjMatrix`), used
