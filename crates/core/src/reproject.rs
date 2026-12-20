@@ -1010,6 +1010,17 @@ impl Warp {
         self.proj.units_per_turn() / (512.0 * 2f64.powf(zoom))
     }
 
+    /// `world_to_screen` of each point, in place (two at a time on a globe with wasm32 SIMD).
+    pub fn world_to_screen_batch(&self, points: &mut [[f64; 2]]) {
+        for p in points.iter_mut() {
+            p[0] = p[0] * 360.0 - 180.0;
+        }
+        self.proj.project_world_rows(points, &self.rows);
+        for p in points.iter_mut() {
+            *p = self.crs_to_screen(*p);
+        }
+    }
+
     /// Mercator (world = 1) → CRS coordinates, unfolded like `world_to_screen`.
     pub fn world_to_crs(&self, p: [f64; 2]) -> [f64; 2] {
         self.proj.project_world_row(p[0] * 360.0 - 180.0, p[1], &self.rows)
