@@ -1610,7 +1610,9 @@ impl Renderer {
         render::BucketKey::Symbol {
             layout: layer.layout_group_index(),
             wrap: tile.wrap,
-            pixel_ratio: self.transform.pixel_ratio.to_bits(),
+            // Symbols use the output DPR even when the intermediate Mercator
+            // picture is downscaled to bound raster memory.
+            pixel_ratio: self.view.pixel_ratio.to_bits(),
             tiled: self.tiled(),
         }
     }
@@ -3133,6 +3135,38 @@ mod tests {
         source["cluster"] = J::Bool(false);
         let unclustered = geojson_index(&data, &source).tile(0, 0, 0);
         assert_eq!(unclustered.features.len(), 2);
+    }
+
+    #[test]
+    fn projected_symbol_cache_tracks_output_density_when_the_picture_is_downscaled() {
+        let style = r#"{"version":8,"sprite":"/sheet","sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[0,84]}}},"layers":[{"id":"marker","source":"g","type":"symbol","layout":{"icon-image":"red"}}]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 64)).unwrap();
+        let view = reproject::ProjectedView {
+            projjson: test_crs::projected("Orthographic", test_crs::WGS84, &[("Latitude of natural origin", 90.)]),
+            bbox: [-900000., -900000., 900000., 900000.],
+            bearing: 0.,
+            width: 96,
+            height: 96,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        };
+        r.set_projected_view(&view).unwrap();
+        assert!(r.transform.pixel_ratio < view.pixel_ratio);
+        r.provide("/sheet.json", Some(br#"{"red":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+        r.provide("/sheet.png", Some(&encode_png(&[255, 0, 0, 255].repeat(64), 8, 8).unwrap()));
+        let img = r.render_frame(0, None).unwrap().0;
+        assert!(img.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+        let mut found = false;
+        for buckets in r.sources["g"].buckets.borrow().values() {
+            for key in buckets.borrow().keys() {
+                if let render::BucketKey::Symbol { pixel_ratio, .. } = key {
+                    found = true;
+                    assert_eq!(f64::from_bits(*pixel_ratio), view.pixel_ratio);
+                }
+            }
+        }
+        assert!(found);
     }
 
     #[test]
