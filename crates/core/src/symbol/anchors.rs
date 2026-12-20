@@ -556,4 +556,25 @@ mod tests {
         assert!(loop_b.is_empty());
         assert!(loop_c.is_empty());
     }
+
+    #[test]
+    fn merge_only_lines_with_the_same_nonempty_text() {
+        let mut a = vec![segment(0, 1)];
+        let mut b = vec![segment(1, 2)];
+        let mut empty = vec![segment(2, 3)];
+        let mut also_empty = vec![segment(3, 4)];
+        let mut other = vec![segment(2, 3)];
+        merge_lines([
+            (Some("Main St".into()), &mut a),
+            (Some("Main St".into()), &mut b),
+            (Some("".into()), &mut empty),
+            (Some("".into()), &mut also_empty),
+            (Some("Main".into()), &mut other),
+        ]);
+        assert_eq!(a, [vec![[0., 0.], [1., 0.], [2., 0.]]]);
+        assert!(b.is_empty());
+        assert_eq!(empty, [segment(2, 3)]);
+        assert_eq!(also_empty, [segment(3, 4)]);
+        assert_eq!(other, [segment(2, 3)]);
+    }
 }
