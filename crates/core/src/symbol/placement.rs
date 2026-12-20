@@ -3,7 +3,7 @@
 //! where the settled state is "visible iff placed").
 
 use super::anchors::{self, P};
-use super::layout::{CollisionBox, Resolved, SymbolBucket, SymbolFeature, overlap_mode};
+use super::layout::{BucketSymbol, CollisionBox, Resolved, SymbolBucket, overlap_mode};
 use super::shaping::{self, WritingMode};
 use crate::render::{Ctx, EXTENT, num};
 use crate::style::Layer;
@@ -491,7 +491,7 @@ pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tiled: bool) -> Vec<Vec<Vec<Ins
         }
         // The label text (Native compares hashes of it), only for the labels crossing a border.
         // Features by source index, per bucket with such labels.
-        let mut features: crate::hash::HashMap<(usize, usize), crate::hash::HashMap<usize, &SymbolFeature>> =
+        let mut features: crate::hash::HashMap<(usize, usize), crate::hash::HashMap<usize, &BucketSymbol>> =
             Default::default();
         let mut keyed: Vec<_> = intersections
             .into_iter()
@@ -501,11 +501,7 @@ pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tiled: bool) -> Vec<Vec<Vec<Ins
                 let by_index =
                     features.entry((li, bi)).or_insert_with(|| b.features.iter().map(|f| (f.f.index, f)).collect());
                 let inst = &b.instances[i];
-                let text: String = by_index
-                    .get(&inst.feature_index)
-                    .and_then(|f| f.text.as_ref())
-                    .map(|t| t.sections.iter().map(|s| s.text.as_str()).collect())
-                    .unwrap_or_default();
+                let text: &str = by_index.get(&inst.feature_index).map(|f| f.text.as_ref()).unwrap_or("");
                 // In world px: the anchors of tiles drawn together compare as in one tile.
                 (x, placers[&(li, bi)].proj.world(inst.anchor), text)
             })

@@ -517,11 +517,7 @@ fn paint_for(
     is_text: bool,
 ) -> Paint {
     let feature = &bucket.features[sym.feature];
-    let override_color = if is_text {
-        feature.text.as_ref().and_then(|t| t.sections.get(section)).and_then(|s| s.text_color)
-    } else {
-        None
-    };
+    let override_color = if is_text { feature.text_colors.get(section).copied().flatten() } else { None };
     if let Some(scan) = pass.scan.as_mut() {
         let row = scan.evaluate_with_state(&feature.f.feature, ctx.feature_state(pass.layer, &feature.f));
         let fill = match override_color {
