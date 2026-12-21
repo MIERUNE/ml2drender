@@ -201,6 +201,13 @@ impl QuadArena {
     const INITIAL_CHUNK_CAP: usize = 32;
     const MAX_CHUNK_CAP: usize = 1024;
 
+    #[cfg(test)]
+    pub(crate) fn cache_bytes(&self) -> usize {
+        use crate::cache_profile::bytes;
+        // Symbols share chunks. Include the arena's directory and each allocation once.
+        bytes(&self.chunks) + self.chunks.iter().map(bytes).sum::<usize>()
+    }
+
     /// Reserve a contiguous slot for `count` quads and populate it via `fill`.
     pub fn push_from(&mut self, count: usize, fill: impl FnOnce(&mut Vec<Quad>)) -> QuadSlice {
         if count == 0 {
@@ -2128,6 +2135,7 @@ mod tests {
         let empty = arena.push_from(0, |_| {});
         assert!(arena.slice(empty).is_empty());
         assert!(arena.chunks.is_empty());
+        assert_eq!(arena.cache_bytes(), 0);
 
         let mut slices = Vec::new();
         let mut next = 0u32;
@@ -2142,6 +2150,11 @@ mod tests {
         }
         // Chunks stay bounded by MAX_CHUNK_CAP unless a single symbol exceeds it.
         assert!(arena.chunks.len() >= 3);
+        let capacity = arena.chunks.iter().map(Vec::capacity).sum::<usize>();
+        assert_eq!(
+            arena.cache_bytes(),
+            arena.chunks.capacity() * size_of::<Vec<Quad>>() + capacity * size_of::<Quad>()
+        );
         for c in &arena.chunks[..arena.chunks.len() - 1] {
             assert!(c.capacity() <= QuadArena::MAX_CHUNK_CAP);
         }
