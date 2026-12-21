@@ -198,6 +198,13 @@ pub struct QuadArena {
 }
 
 impl QuadArena {
+    /// Heap bytes held by the chunks, for cache accounting in tests.
+    #[cfg(test)]
+    pub(crate) fn cache_bytes(&self) -> usize {
+        use crate::cache_profile::bytes;
+        bytes(&self.chunks) + self.chunks.iter().map(bytes).sum::<usize>()
+    }
+
     const INITIAL_CHUNK_CAP: usize = 32;
     const MAX_CHUNK_CAP: usize = 1024;
 
