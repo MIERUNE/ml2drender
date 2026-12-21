@@ -540,6 +540,7 @@ proptest! {
                 layer_promote_id: None,
                 line_metrics: false,
                 cluster: None,
+                identity: false,
             },
         );
         let n = 1u32 << z;

@@ -104,7 +104,7 @@ impl Dem {
     }
 
     /// The `hillshadePrepare` pass: slopes as `(dx, dy)` unorm8, `(dim+2)²` texels.
-    pub fn prepare(&self, zoom: f64) -> Texture {
+    pub fn prepare(&self, zoom: f64, identity: bool) -> Texture {
         let size = self.dim + 2;
         let u = self.unpack;
         let elevations: Vec<f32> =
@@ -119,8 +119,9 @@ impl Dem {
             0.3
         };
         let exaggeration = if zoom < 15.0 { (zoom - 15.0) * factor } else { 0.0 };
-        // log2 of the mercator world width in meters.
-        let scale = self.dim as f32 / (exaggeration + (3.0 + 25.2562 - zoom)).exp2();
+        // log2 of the world width in CRS units (40075016.69 m for Mercator, 180 for identity).
+        let world_log2 = if identity { 180.0_f32.log2() } else { 25.2562 };
+        let scale = self.dim as f32 / (exaggeration + (3.0 + world_log2 - zoom)).exp2();
         let unorm = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let mut data = Vec::with_capacity(size * size * 4);
         for py in 0..size {
@@ -151,8 +152,8 @@ impl DemTile {
         DemTile { dem, slopes: OnceCell::new() }
     }
 
-    pub fn slopes(&self, zoom: f64) -> &Texture {
-        self.slopes.get_or_init(|| self.dem.prepare(zoom))
+    pub fn slopes(&self, zoom: f64, identity: bool) -> &Texture {
+        self.slopes.get_or_init(|| self.dem.prepare(zoom, identity))
     }
 }
 
@@ -366,9 +367,14 @@ pub fn draw_hillshade_tile(
     mask: Option<&Mask>,
 ) {
     // `u_latrange`: latitudes of the tile's top and bottom edges.
-    let n = (1u64 << tile.canonical.z) as f64;
-    let lat = |y: f64| crate::tile::mercator_lat(y / n);
-    let (lat0, lat1) = (lat(tile.canonical.y as f64) as f32, lat(tile.canonical.y as f64 + 1.0) as f32);
+    let identity = ctx.transform.identity;
+    let (lat0, lat1) = if identity {
+        (0.0, 0.0)
+    } else {
+        let n = (1u64 << tile.canonical.z) as f64;
+        let lat = |y: f64| crate::tile::mercator_lat(y / n);
+        (lat(tile.canonical.y as f64) as f32, lat(tile.canonical.y as f64 + 1.0) as f32)
+    };
     // The slopes texture is `dim + 2` texels square.
     let (sw, sh) = ((dem.dem.dim + 2) as f32, (dem.dem.dim + 2) as f32);
     // Raster sources are not reparsed when overzoomed: their tiles keep `overscaledZ` = the
@@ -376,7 +382,7 @@ pub fn draw_hillshade_tile(
     let zoom = tile.canonical.z as f64;
     let mut shade = |v: &[f32; 2]| {
         let tp = [(v[0] * (sw - 2.0) + 1.0) / sw, (v[1] * (sh - 2.0) + 1.0) / sh];
-        let px = dem.slopes(zoom).sample(tp[0], tp[1], params.filter, params.filter, 0.0);
+        let px = dem.slopes(zoom, identity).sample(tp[0], tp[1], params.filter, params.filter, 0.0);
         let scale_factor = ((lat0 - lat1) * (1.0 - v[1]) + lat1).to_radians().cos();
         let deriv = [(px[0] - 128.0 / 255.0) * 8.0 / scale_factor, (px[1] - 128.0 / 255.0) * 8.0 / scale_factor];
         Some(params.shade(deriv))
@@ -384,7 +390,8 @@ pub fn draw_hillshade_tile(
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if params.method == 0 {
         let s4 = simd::Standard::new(params, lat0, lat1, sw, sh);
-        let mut shade4 = |v: &[core::arch::wasm32::v128; 2], k: &super::x4::K| s4.shade(dem.slopes(zoom), v, k);
+        let mut shade4 =
+            |v: &[core::arch::wasm32::v128; 2], k: &super::x4::K| s4.shade(dem.slopes(zoom, identity), v, k);
         for (p, v) in quad_triangles(ctx, tile) {
             super::x4::triangle(target, mask, p, v, &mut shade, &mut shade4);
         }
@@ -840,7 +847,7 @@ pub fn draw_direct_hillshade<'a>(
             return Some((fx, fy, tx, ty, tex, a, b));
         }
         let dem = by_id.get(&(z, tx, ty)).copied()?;
-        let tex = dem.slopes(z as f64);
+        let tex = dem.slopes(z as f64, false);
         let sw = (dem.dem.dim + 2) as f32;
         let (a, b) = ((sw - 2.0) / sw, 1.0 / sw);
         *last_tile = Some((z, tx, ty, tex, a, b));
@@ -1384,7 +1391,7 @@ mod tests {
         // mapbox encoding of 0 m: 10000 / 0.1 = 100000 = (1, 134, 160).
         let img = Image { w: 4, h: 4, data: [1u8, 134, 160, 255].repeat(16) };
         let dem = Dem::new(&img, "mapbox", [0.0; 4]).unwrap();
-        let tex = dem.prepare(10.0);
+        let tex = dem.prepare(10.0, false);
         let p = tex.sample(0.5, 0.5, Filter::Nearest, Filter::Nearest, 0.0);
         assert_eq!((p[0] * 255.0).round(), 128.0);
         assert_eq!((p[1] * 255.0).round(), 128.0);

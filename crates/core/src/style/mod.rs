@@ -185,6 +185,15 @@ impl Style {
         (layers, symbols)
     }
 
+    pub fn is_identity_with_state(&self, zoom: f64, global_state: Option<&ex::GlobalState>) -> bool {
+        let Some(root) = &self.projection else { return false };
+        let mut env = ex::Environment::at_zoom(zoom).with_supported_script(self.script_check());
+        if let Some(state) = global_state {
+            env = env.with_global_state(state.clone());
+        }
+        root.evaluate(ex::style::Projection::Type, &env).as_ref().and_then(ex::Value::as_str) == Some("identity")
+    }
+
     /// MapLibre GL JS's `globeness` (0 = flat Web Mercator, 1 = vertical-perspective globe,
     /// 0..1 = transition between them) for the style's `projection.type` at `zoom`.
     #[cfg(test)]
