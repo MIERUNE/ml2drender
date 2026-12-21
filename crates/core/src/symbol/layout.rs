@@ -912,6 +912,12 @@ impl Builder<'_> {
         let mut shaping_cache: HashMap<String, Option<std::rc::Rc<Shaping>>> = HashMap::default();
         let mut compare_text: HashMap<String, Vec<P>> = HashMap::default();
         let mut sdf_icons: Option<bool> = None;
+        // Most features place one instance with one text symbol. Reserve that much up front; the
+        // vectors are shrunk after layout.
+        bucket.instances.reserve(features.len());
+        if features.iter().any(|f| f.text.is_some()) {
+            bucket.text.reserve(features.len());
+        }
         for (fi, feature) in features.iter().enumerate() {
             self.layout_feature(
                 &mut bucket,

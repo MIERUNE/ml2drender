@@ -1107,7 +1107,7 @@ impl Warp {
         self.proj.units_per_turn() / (512.0 * 2f64.powf(zoom))
     }
 
-    /// `world_to_screen` of each point, in place (two at a time on a globe with wasm32 SIMD).
+    /// `world_to_screen` of each point, in place. Supported projections process pairs on Wasm SIMD.
     pub fn world_to_screen_batch(&self, points: &mut [[f64; 2]]) {
         #[cfg(test)]
         crate::cache_profile::record(|c| c.projected_points += points.len());

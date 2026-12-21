@@ -1,5 +1,6 @@
 //! Layer drawing: background, fill, line, circle, emulating MapLibre's buckets and shaders.
 
+pub(crate) mod atmosphere;
 pub mod dem;
 pub mod heatmap;
 #[cfg(any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64"))]
@@ -768,7 +769,7 @@ pub struct TileFeatures<'a> {
     pub tile: RenderTile,
     pub mask: &'a Mask,
     pub layer: &'a mvt::Layer,
-    /// Where `bucket` keeps its results; `None` builds them afresh.
+    /// Where `bucket_keyed` keeps its results; `None` builds them afresh.
     pub buckets: Option<&'a TileBuckets>,
 }
 
@@ -782,29 +783,28 @@ impl TileFeatures<'_> {
             .collect()
     }
 
-    /// `build`'s result for `layer` in this tile, shared by its layout group. It must depend
-    /// only on the tile, the layer's source data and layout, and the CRS `ctx` projects to, if any
-    /// (geometry is split for it then), not on paint or the camera: it is reused across layers and renders.
-    pub fn bucket<T: 'static>(&self, layer: &Layer, ctx: &Ctx, build: impl FnOnce() -> T) -> Rc<T> {
-        self.bucket_keyed(BucketKey::geometry(layer, ctx), build)
+    /// Share the result across layers and renders. Only use inputs captured by
+    /// the tile and key, including the layout group and any CRS dependency.
+    pub fn bucket_keyed<T: 'static>(&self, key: BucketKey, build: impl FnOnce() -> T) -> Rc<T> {
+        self.cached_bucket(key).unwrap_or_else(|| self.store_bucket(key, build()))
     }
 
-    /// `bucket` under an explicit key, for buckets that also depend on more than the tile's data
-    /// region and layout (e.g. the world copy or the pixel ratio).
-    pub fn bucket_keyed<T: 'static>(&self, key: BucketKey, build: impl FnOnce() -> T) -> Rc<T> {
+    fn cached_bucket<T: 'static>(&self, key: BucketKey) -> Option<Rc<T>> {
+        let bucket = self.buckets?.borrow().get(&key)?.clone().downcast::<T>().ok()?;
+        #[cfg(test)]
+        crate::cache_profile::record(|c| c.hits += 1);
+        Some(bucket)
+    }
+
+    fn store_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
+        let b = Rc::new(value);
         let Some(cache) = self.buckets else {
             #[cfg(test)]
             crate::cache_profile::record(|c| c.uncached += 1);
-            return Rc::new(build());
-        };
-        if let Some(Ok(b)) = cache.borrow().get(&key).map(|b| Rc::clone(b).downcast::<T>()) {
-            #[cfg(test)]
-            crate::cache_profile::record(|c| c.hits += 1);
             return b;
-        }
+        };
         #[cfg(test)]
         crate::cache_profile::record(|c| c.builds += 1);
-        let b = Rc::new(build());
         cache.borrow_mut().insert(key, b.clone());
         b
     }

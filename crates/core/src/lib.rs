@@ -624,6 +624,8 @@ pub struct Renderer {
     /// Prepared labels and code points by font stack. They depend on source data and camera, not
     /// on downloaded glyphs.
     glyph_plan: std::cell::RefCell<Option<symbol::layout::GlyphPlan>>,
+    /// The collision grid of the last placement, cleared and reused by the next.
+    collision: std::cell::RefCell<Option<symbol::placement::CollisionIndex>>,
     /// Tile URLs returned by `needs()` and not yet provided, with their source, tile and density.
     /// `provide` matches against these, so a view change in between does not lose them.
     requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId, bool)>>>,
@@ -1025,6 +1027,7 @@ impl Renderer {
             preview: false,
             glyph_preview: false,
             glyph_plan: Default::default(),
+            collision: Default::default(),
             #[cfg(test)]
             probe: Default::default(),
             requested: Default::default(),
@@ -2924,6 +2927,15 @@ impl Renderer {
                 if boundary_aa_before.is_some() && !boundary_aa_done {
                     wp.apply_boundary_aa(o);
                 }
+                if let (Some(atmosphere), Some(ActiveProjection::Globe { view, .. })) =
+                    (&self.style.atmosphere, &self.projected)
+                {
+                    let mut env = expression::Environment::at_zoom(t.zoom);
+                    if let Some(state) = &self.global_state {
+                        env = env.with_global_state(state.clone());
+                    }
+                    atmosphere.draw(o, view, wp, &env);
+                }
             }
             _ => render::heatmap::reapply(&mut target, &heatmaps),
         }
@@ -3020,7 +3032,8 @@ impl Renderer {
                 symbol::placement::LayerBuckets { layer, buckets, group, debug: self.collision_debug }
             })
             .collect();
-        let (placements, debug) = symbol::placement::place(ctx, &placement_input, self.tiled());
+        let (placements, debug) =
+            symbol::placement::place(ctx, &placement_input, self.tiled(), &mut self.collision.borrow_mut());
         symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug }
     }
 
