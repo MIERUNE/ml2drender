@@ -17,7 +17,6 @@ pub struct Layer {
     pub text_paint_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
     pub icon_paint_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
     pub text_field_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
-    pub global_state_keys: Option<ex::analysis::LayerGlobalStateKeys>,
     pub spec: ex::style::Layer,
     pub filter_batch: Option<ex::plan::FilterGroup>,
 }
@@ -49,10 +48,14 @@ pub struct Style {
     pub sprites: Vec<crate::sprite::SpriteSpec>,
     pub glyphs: Option<String>,
     pub layers: Vec<Layer>,
+    // Only layers that read global state or could not be fully compiled.
+    pub state_readers: Box<[(usize, Option<ex::analysis::LayerGlobalStateKeys>)]>,
     // (layer index, placement group), in drawing order.
     pub symbols: Vec<(usize, usize)>,
     /// Compiled root `projection` section, if declared in the style.
     pub projection: Option<ex::style::RootProperties<ex::style::Projection>>,
+    /// Global state keys read by `projection.type`.
+    pub projection_state_keys: std::collections::BTreeSet<String>,
 }
 
 pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
@@ -70,6 +73,7 @@ impl Style {
         let mut layers: Vec<Layer> = Vec::with_capacity(compiled.len());
         let filter_groups = compiled.filter_groups();
         let mut symbols = Vec::new();
+        let mut state_readers = Vec::new();
         for (spec, filter_batch) in compiled.into_iter().zip(filter_groups) {
             if spec.layer_type() == &ex::style::LayerType::Symbol {
                 symbols.push((layers.len(), spec.layout_zoom_group_index()));
@@ -84,6 +88,10 @@ impl Style {
                         )
                     },
                 );
+            let keys = spec.global_state_keys();
+            if keys.as_ref().is_none_or(|k| !k.is_empty()) {
+                state_readers.push((layers.len(), keys));
+            }
             layers.push(Layer {
                 blend,
                 promote_id: None,
@@ -93,7 +101,6 @@ impl Style {
                 text_paint_plan: Default::default(),
                 icon_paint_plan: Default::default(),
                 text_field_plan: Default::default(),
-                global_state_keys: spec.global_state_keys(),
                 filter_batch,
                 spec,
             });
@@ -101,13 +108,34 @@ impl Style {
         let sprites = crate::sprite::SpriteSpec::parse(&json["sprite"]);
         let glyphs = json["glyphs"].as_str().map(str::to_owned);
         let projection = ex::style::RootProperties::from_style(&json);
-        Style { sprites, glyphs, layers, symbols, projection }
+        let projection_state_keys = projection
+            .as_ref()
+            .and_then(|root| root.get(ex::style::Projection::Type))
+            .map(PropValue::global_state_keys)
+            .unwrap_or_default();
+        Style {
+            sprites,
+            glyphs,
+            layers,
+            state_readers: state_readers.into_boxed_slice(),
+            symbols,
+            projection,
+            projection_state_keys,
+        }
     }
 
     /// MapLibre GL JS's `globeness` (0 = flat Web Mercator, 1 = vertical-perspective globe,
     /// 0..1 = transition between them) for the style's `projection.type` at `zoom`.
+    #[cfg(test)]
     pub fn globeness(&self, zoom: f64) -> f64 {
-        let env = ex::Environment::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script);
+        self.globeness_with_state(zoom, None)
+    }
+
+    pub fn globeness_with_state(&self, zoom: f64, state: Option<&ex::GlobalState>) -> f64 {
+        let mut env = ex::Environment::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script);
+        if let Some(state) = state {
+            env = env.with_global_state(state.clone());
+        }
         let Some(val) = self.projection.as_ref().and_then(|p| p.evaluate(ex::style::Projection::Type, &env)) else {
             return 0.0;
         };
