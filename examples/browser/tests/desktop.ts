@@ -37,3 +37,25 @@ test('desktop workers prefer siblings on ties and overlap at most two projected 
   a.finish(3);
   assert.deepEqual((await Promise.all(rest)).map(r => r.renderMs), [2, 3, 4, 5, 6]);
 });
+
+test('continuous mode initializes only worker zero and clears idle workers until tiled mode resumes', async () => {
+  workers.length = 0;
+  const pool = new TileWorker();
+  const [a, b] = workers;
+  const style = { version: 8 as const, sources: {}, layers: [] };
+
+  const continuousInit = pool.init(style, true);
+  assert.equal(a.posted.length, 1);
+  assert.equal(a.posted[0].kind, 'init');
+  assert.equal(a.posted[0].continuous, true);
+  assert.deepEqual(b.posted, [{ kind: 'clear', generation: 1 }]);
+  a.onmessage({ data: { kind: 'ready', generation: 1 } });
+  await continuousInit;
+
+  const tiledInit = pool.init(style, false);
+  assert.equal(a.posted[1].kind, 'init');
+  assert.equal(b.posted[1].kind, 'init');
+  a.onmessage({ data: { kind: 'ready', generation: 2 } });
+  b.onmessage({ data: { kind: 'ready', generation: 2 } });
+  await tiledInit;
+});
