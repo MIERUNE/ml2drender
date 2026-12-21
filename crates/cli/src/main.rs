@@ -4,10 +4,24 @@ mod render_tests;
 
 use std::path::{Path, PathBuf};
 
+#[cfg(all(target_os = "wasi", not(target_feature = "simd128")))]
+compile_error!("The WASM render tests must exercise SIMD. Build from the workspace root.");
+
+fn workspace() -> &'static Path {
+    if cfg!(target_os = "wasi") {
+        Path::new("/")
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap()
+    }
+}
+
+fn test_data() -> PathBuf {
+    workspace().join("crates/cli/tests")
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let root = root.as_path();
+    let root = workspace();
     if args.first().is_some_and(|a| a == "render-tests") && !root.join("fixtures/render/tests").is_dir() {
         eprintln!("Render fixtures missing: run scripts/fetch-fixtures.sh");
         std::process::exit(2);

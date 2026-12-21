@@ -365,6 +365,18 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_shared_style_reselects_fonts_only_for_the_edited_renderer() {
+        let compiled = crate::CompiledStyle::compile(&style().to_string()).unwrap();
+        let view = View::tile(0, 0, 0, 128);
+        let mut edited = Renderer::from_style(&compiled, view);
+        let other = Renderer::from_style(&compiled, view);
+        assert_eq!(urls(&edited), ["/first"]);
+        edited.set_layout_property("label", "text-font", json!(["Unused"])).unwrap();
+        assert_eq!(urls(&edited), ["/unused"]);
+        assert_eq!(urls(&other), ["/first"]);
+    }
+
+    #[test]
     fn files_are_demand_loaded_without_a_glyph_template() {
         let mut r = Renderer::new(&style().to_string(), View::tile(0, 0, 0, 128)).unwrap();
         assert_eq!(urls(&r), ["/first"]);

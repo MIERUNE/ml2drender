@@ -99,6 +99,26 @@ export function stats(pairs: Pair[], phase?: string) {
   return {baseNs: times('base'), headNs: times('head'), delta, q25, q75, slower};
 }
 
+// The head is checked against its own diagnostic trace during compare(). Older
+// revisions can legitimately change when a fade ends. Keep those samples for
+// inspection, but do not present a speedup for different amounts of work.
+export function fadeDifferences(pairs: Pair[]) {
+  return pairs[0].head.flatMap(([phase, , pending], frame) => {
+    const count = pairs.filter(p => p.base[frame][2] !== p.head[frame][2]).length;
+    return count ? [{frame, phase, headPending: pending, count}] : [];
+  });
+}
+
+export function changeLabel(row: ReturnType<typeof stats>, fades: ReturnType<typeof fadeDifferences>, phase?: string) {
+  const changed = fades.filter(f => phase === undefined || f.phase === phase);
+  if (changed.length) {
+    const frames = changed.map(f => f.frame + ' (' + f.count + ' pairs)');
+    return 'Fade differs at frame ' + frames.join(', ');
+  }
+  return row.delta.toFixed(2) + '% [' + row.q25.toFixed(2) + '%, ' + row.q75.toFixed(2) + '%] (' +
+    row.slower + '/20 slower)';
+}
+
 if (import.meta.main) {
   if (process.argv.length !== 4) throw Error('Usage: node scripts/bench-cache.ts <base> <output.json>');
   const base = resolve(process.argv[2]);
@@ -130,19 +150,20 @@ if (import.meta.main) {
     // Keep A/A from warming just the candidate before the comparison.
     const pairs = compare(before, after, trace, wasm);
     const controls = compare(runner(binaries[1],wasm), runner(binaries[1],wasm), trace, wasm);
+    const fades = fadeDifferences(pairs);
+    const controlFades = fadeDifferences(controls);
+    if (controlFades.length) throw Error(mode + ' A/A fade mismatch at frame ' + controlFades[0].frame);
     const sizes = binaries.map(path => {
       const bytes = readFileSync(path);
       return {bytes: bytes.length, gzip: gzipSync(bytes).length};
     });
-    lanes.push({mode, sizes, pairs, controls});
+    lanes.push({mode, sizes, pairs, controls, fadeDifferences: fades});
     for (const phase of [undefined, ...new Set(trace.map(t => t.phase))]) {
       const row = stats(pairs,phase);
       const aa = stats(controls,phase);
-      const change = (s: ReturnType<typeof stats>) =>
-        s.delta.toFixed(2) + '% [' + s.q25.toFixed(2) + '%, ' + s.q75.toFixed(2) + '%]';
       const us = (v: number[]) => v.map(ns => (ns/1000).toFixed(1)).join(' / ');
       summary.push('| ' + [mode + ' / ' + (phase ?? 'all'), us(row.baseNs), us(row.headNs),
-        change(row) + ' (' + row.slower + '/20 slower)', change(aa)].join(' | ') + ' |');
+        changeLabel(row, fades, phase), changeLabel(aa, controlFades, phase)].join(' | ') + ' |');
     }
   }
   const evicted = trace.reduce((sum,t) => sum + t.bucketEvictions, 0);

@@ -306,14 +306,36 @@ pub unsafe extern "C" fn renderer_render(r: *mut Renderer, oldest: f64) -> u32 {
     }
 }
 
-/// Like renderer_render, returning 2 when another animation frame is needed.
+/// Render with symbol time measured in fade durations. A non-finite time disables fades.
 ///
 /// # Safety
 /// `r` must be a live renderer handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_render_frame(r: *mut Renderer, oldest: f64, time: f64) -> u32 {
     clear_out();
-    match unsafe { &mut *r }.render_frame(oldest as u64, time.is_finite().then_some(time)) {
+    frame_output(unsafe { &mut *r }.render_frame(oldest as u64, time.is_finite().then_some(time)))
+}
+
+/// Like renderer_render, returning 2 when another animation frame is needed.
+/// `now_ms` is a monotonic timestamp in milliseconds (non-finite disables all fades);
+/// `symbol_fade_duration` is in milliseconds (`<= 0` or non-finite disables symbol fades
+/// while still allowing raster fades via `raster-fade-duration`).
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_render_frame_ms(
+    r: *mut Renderer,
+    oldest: f64,
+    now_ms: f64,
+    symbol_fade_duration: f64,
+) -> u32 {
+    clear_out();
+    frame_output(unsafe { &mut *r }.render_frame_ms(oldest as u64, Some(now_ms), symbol_fade_duration))
+}
+
+fn frame_output(result: Result<(Vec<u8>, bool), ml2drender::Error>) -> u32 {
+    match result {
         Ok((rgba, pending)) => {
             set_out(rgba);
             1 + u32::from(pending)

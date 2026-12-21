@@ -3,7 +3,7 @@
 use crate::{Tally, find_files, pixelmatch, quality, read_json};
 use ml2drender::expression;
 use ml2drender::reproject::ProjectedView;
-use ml2drender::{Projection, Renderer, View};
+use ml2drender::{LayerEdit, Projection, Renderer, View};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -15,6 +15,7 @@ use std::time::Instant;
 const NOOP_OPERATIONS: &[&str] = &["wait", "idle", "sleep", "redraw"];
 /// Operations replayed on one renderer in fixture order.
 const CAMERA_OPERATIONS: &[&str] = &["setCenter", "setZoom", "setBearing"];
+const LAYER_OPERATIONS: &[&str] = &["setLayoutProperty", "setFilter", "setLayerZoomRange"];
 const STATE_OPERATIONS: &[&str] = &["setFeatureState", "removeFeatureState", "setGlobalStateProperty"];
 
 enum Outcome {
@@ -207,7 +208,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
         reports: root.join("target/test-report/render"),
         reuse: (std::env::var("ML2D_VERIFY_REUSE").as_deref() == Ok("1")).then(Mutex::default),
     };
-    let exclusions = read_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/exclusions.json"));
+    let exclusions = read_json(&crate::test_data().join("exclusions.json"));
     #[cfg(feature = "font-faces")]
     let exclusions = {
         let mut rules = exclusions;
@@ -446,10 +447,12 @@ fn write_report(out_dir: &Path, w: usize, h: usize, actual: &[u8], expected: &[u
 
 /// SipHash with fixed keys: stable across runs and builds of the same toolchain.
 fn hash_rgba(rgba: &[u8]) -> String {
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
     #[allow(deprecated)]
     let mut h = std::hash::SipHasher::new();
-    rgba.hash(&mut h);
+    // Match the slice length prefix of existing 64-bit reports on wasm32, too.
+    h.write(&(rgba.len() as u64).to_le_bytes());
+    h.write(rgba);
     format!("{:016x}", h.finish())
 }
 
@@ -458,7 +461,7 @@ fn hash_rgba(rgba: &[u8]) -> String {
 /// (made by this renderer, so they catch changes, not errors). `UPDATE_SNAPSHOTS=1` rewrites those
 /// that differ at all.
 fn run_projected(filter: Option<&str>, suite: &Suite, out_dir: &Path, results: &mut Vec<Value>) -> Tally {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projected");
+    let dir = crate::test_data().join("projected");
     let style = read_json(&dir.join("style.json"));
     let update = std::env::var_os("UPDATE_SNAPSHOTS").is_some();
     let mut tally = Tally::default();
@@ -545,6 +548,9 @@ fn render(
     suite: &Suite,
     out_dir: &Path,
 ) -> Result<Vec<u8>, String> {
+    let edits = style["metadata"]["test"]["operations"]
+        .as_array()
+        .is_some_and(|ops| ops.iter().any(|op| op[0].as_str().is_some_and(|name| LAYER_OPERATIONS.contains(&name))));
     let mut r = Renderer::new(&style.to_string(), view).map_err(|e| e.to_string())?;
     if let Some(p) = projected {
         r.set_projected_view(p).map_err(|e| e.to_string())?;
@@ -558,6 +564,11 @@ fn render(
     }
     if let Some(image) = image {
         image.provide(&mut r, &suite.assets, view.pixel_ratio)?;
+    }
+    if edits {
+        // GL JS waits for load before replay. Populate caches even without a leading wait.
+        load_resources(&mut r, suite)?;
+        r.render().map_err(|e| e.to_string())?;
     }
     apply_operations(&mut r, style, view, suite)?;
     load_resources(&mut r, suite)?;
@@ -639,10 +650,52 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
         return Ok(());
     };
     let mut global_state = serde_json::Map::new();
-    let has_camera = ops.iter().any(|op| op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name)));
+    let settle = ops.iter().any(|op| {
+        op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name) || LAYER_OPERATIONS.contains(&name))
+    });
+    let mut zoom_ranges: BTreeMap<&str, (Option<f64>, Option<f64>)> = BTreeMap::new();
+    if let Some(layers) = style["layers"].as_array() {
+        for layer in layers {
+            if let Some(id) = layer["id"].as_str() {
+                let parent = layer["ref"]
+                    .as_str()
+                    .and_then(|r| layers.iter().find(|p| p["id"].as_str() == Some(r) && p.get("ref").is_none()));
+                let zoom = |k: &str| parent.and_then(|p| p[k].as_f64()).or_else(|| layer[k].as_f64());
+                zoom_ranges.insert(id, (zoom("minzoom"), zoom("maxzoom")));
+            }
+        }
+    }
+    let mut edits = Vec::new();
     for (index, op) in ops.iter().enumerate() {
         let Some(name) = op.get(0).and_then(Value::as_str) else { continue };
         match name {
+            name if LAYER_OPERATIONS.contains(&name) => {
+                let id = op[1].as_str().ok_or("expected a layer ID")?;
+                let bound =
+                    |v: &Value| if v.is_null() { Ok(None) } else { v.as_f64().map(Some).ok_or("invalid zoom bound") };
+                edits.push(match name {
+                    "setLayoutProperty" => LayerEdit::Layout {
+                        id,
+                        property: op[2].as_str().ok_or("expected a layout property")?,
+                        value: op[3].clone(),
+                    },
+                    "setFilter" => LayerEdit::Filter { id, filter: op[2].clone() },
+                    "setLayerZoomRange" => {
+                        // GL JS keeps the existing bound when null/undefined is passed.
+                        let cur = zoom_ranges.get(id).copied().unwrap_or((None, None));
+                        let min = bound(&op[2])?.or(cur.0);
+                        let max = bound(&op[3])?.or(cur.1);
+                        zoom_ranges.insert(id, (min, max));
+                        LayerEdit::ZoomRange { id, min, max }
+                    }
+                    _ => unreachable!(),
+                });
+                // Commit adjacent edits before a wait, camera move or state change.
+                let next = ops.get(index + 1).and_then(|op| op[0].as_str());
+                if !next.is_some_and(|name| LAYER_OPERATIONS.contains(&name)) {
+                    r.apply_layer_edits(edits.drain(..)).map_err(|e| e.to_string())?;
+                }
+            }
             "setGlobalStateProperty" => {
                 let Some(key) = op.get(1).and_then(Value::as_str) else { continue };
                 let value = op.get(2).cloned().unwrap_or(Value::Null);
@@ -654,7 +707,7 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
                 let json = serde_json::to_string(&global_state).map_err(|e| e.to_string())?;
                 r.set_global_state_json(Some(&json)).map_err(|e| e.to_string())?;
             }
-            "wait" if has_camera && index + 1 < ops.len() => {
+            "wait" if settle && index + 1 < ops.len() => {
                 // Settle intermediate frames before the next state or camera change.
                 // The caller renders and measures the final frame.
                 load_resources(r, suite)?;
@@ -766,19 +819,26 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
     let t = &style["metadata"]["test"];
     let ops = t["operations"].as_array().into_iter().flatten();
     // Static views only: no transitions, animation delays or event options.
-    let static_camera = t.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.0))
+    let static_replay = t.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.0))
         && ops.clone().all(|op| match op[0].as_str() {
             Some("wait") => op.get(1).is_none(),
             Some(name) if CAMERA_OPERATIONS.contains(&name) => {
                 op.get(2).is_none_or(Value::is_null) && op.get(3).is_none()
             }
+            Some("setLayoutProperty") => {
+                op.get(3).is_some()
+                    && op.get(4).is_none()
+                    && op[2].as_str().is_some_and(|k| rule("layout_properties", k).is_none())
+            }
+            Some("setLayerZoomRange") => op.get(3).is_some() && op.get(4).is_none(),
+            Some("setFilter") => op.get(2).is_some() && op.get(3).is_none(),
             Some(name) => STATE_OPERATIONS.contains(&name),
             None => false,
         });
     if let Some(op) = ops.filter_map(|o| o[0].as_str()).find(|op| {
         !NOOP_OPERATIONS.contains(op)
             && !STATE_OPERATIONS.contains(op)
-            && !(static_camera && CAMERA_OPERATIONS.contains(op))
+            && !(static_replay && (CAMERA_OPERATIONS.contains(op) || LAYER_OPERATIONS.contains(op)))
     }) {
         return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
     }
@@ -853,6 +913,17 @@ fn write_png(path: &Path, w: usize, h: usize, color: png::ColorType, data: &[u8]
 mod tests {
     use super::*;
 
+    #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+    #[test]
+    fn rgba_hash_keeps_native_report_ids() {
+        use std::hash::{Hash, Hasher};
+        let pixels = [8_u8, 10, 25, 255];
+        #[allow(deprecated)]
+        let mut old = std::hash::SipHasher::new();
+        pixels.as_slice().hash(&mut old);
+        assert_eq!(hash_rgba(&pixels), format!("{:016x}", old.finish()));
+    }
+
     #[test]
     fn standalone_compare_rejects_equal_area_with_different_shapes() {
         let pixels = vec![255; 24];
@@ -872,6 +943,55 @@ mod tests {
             assert_eq!(crop, expected.iter().flat_map(|&v| [v; 4]).collect::<Vec<_>>());
         }
         assert_eq!(report_crop(rgba.clone(), 4, 3, 4, 3), rgba);
+    }
+
+    fn empty_suite() -> Suite {
+        Suite {
+            policy: quality::Policy::load(),
+            quality: Mutex::default(),
+            assets: PathBuf::new(),
+            reports: PathBuf::new(),
+            reuse: None,
+        }
+    }
+
+    #[test]
+    fn adjacent_edits_are_atomic_until_a_frame_or_state_change() {
+        let suite = empty_suite();
+        let view = View::tile(0, 0, 0, 16);
+        let style = json!({"version":8,"sources":{},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":"red"}}
+        ]});
+        for boundary in [
+            None,
+            Some(json!(["wait"])),
+            Some(json!(["setBearing", 0])),
+            Some(json!(["setGlobalStateProperty", "x", 1])),
+        ] {
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            let initial = r.render().unwrap();
+            let mut ops = vec![json!(["setLayerZoomRange", "bg", 1, 4])];
+            let committed = boundary.is_some();
+            ops.extend(boundary);
+            ops.push(json!(["setLayoutProperty", "missing", "visibility", "none"]));
+            let input = json!({"metadata":{"test":{"operations":ops}}});
+            assert!(apply_operations(&mut r, &input, view, &suite).is_err());
+            assert_eq!(r.render().unwrap() != initial, committed);
+        }
+    }
+
+    #[test]
+    fn set_layer_zoom_range_null_keeps_existing_bound() {
+        let suite = empty_suite();
+        let view = View::tile(0, 0, 0, 16);
+        let style = json!({"version":8,"sources":{},"layers":[
+            {"id":"bg","type":"background","minzoom":1,"paint":{"background-color":"red"}}
+        ],"metadata":{"test":{"operations":[["setLayerZoomRange","bg",null,4]]}}});
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        let hidden = r.render().unwrap();
+        apply_operations(&mut r, &style, view, &suite).unwrap();
+        // minzoom=1 must stay intact at z0, matching GL JS setLayerZoomRange(id, null, 4).
+        assert!(r.render().unwrap() == hidden);
     }
 
     #[test]
@@ -951,6 +1071,24 @@ mod tests {
             let mut other = wrapper.clone();
             *other.pointer_mut(path).unwrap() = value;
             assert_eq!(initial_style(other.clone(), |_| panic!("unexpected load")), other);
+        }
+    }
+
+    #[test]
+    fn layer_replay_keeps_timed_and_unsupported_operations_excluded() {
+        let rules = json!({"layout_properties":{"symbol-height-offset":"3D"}});
+        let mut style = json!({"metadata":{"test":{"operations":[["setZoom", 2], ["wait"],
+            ["setFilter","a",null],["setLayoutProperty","a","visibility","none"],
+            ["setLayerZoomRange","a",1,4],["wait"]]}}});
+        assert_eq!(exclusion(&rules, &style), None);
+        for op in [
+            json!(["wait", 100]),
+            json!(["setPaintProperty", "a", "fill-opacity", 0]),
+            json!(["setFilter", "a", null, {}]),
+            json!(["setLayoutProperty", "a", "symbol-height-offset", 5]),
+        ] {
+            style["metadata"]["test"]["operations"][5] = op;
+            assert!(exclusion(&rules, &style).is_some());
         }
     }
 

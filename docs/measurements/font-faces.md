@@ -3,7 +3,7 @@
 Measured on macOS arm64 with Rust 1.100.1, Node 26 and GL JS fixtures
 `e99b5baab`. The initial baseline was `a25cba8` with the SIMD occlusion
 fix from `b3912f8`. Review checks used `75797ec` after the fix and the
-updated render quality runner landed in #214. The final comparison uses
+updated render quality runner landed in #214. The size comparison uses
 `28c8c53`, including the collision debug fixtures added by #217.
 
 ## Behavior
@@ -42,6 +42,14 @@ skipped. With the feature enabled, 1,222 passed, 14 had known failures and
 rendered in both builds had identical RGBA hashes. Repeating each render
 on the same renderer reproduced the original RGBA in all 1,243 default
 cases and all 1,247 cases with the feature enabled.
+
+After merging the layer edits on `7774d8d` (#213), both native builds
+rendered 56 additional GL JS cases. Repeating the release runs below gave
+1,274 passes and 578 skips by default, and 1,278 passes and 574 skips with
+`font-faces`. The same 14 known failures stayed within their limits.
+Including 11 projected snapshots, all 1,299 shared cases had identical
+statuses and RGBA hashes across builds. The four cases below account for
+all additions. Reuse checks passed for all 1,299 and 1,303 cases respectively.
 
 The following counts use the GL JS pixelmatch threshold against
 `expected-ubuntu.png`. Both native and SIMD Wasm passed all four upstream

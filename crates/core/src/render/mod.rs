@@ -672,6 +672,11 @@ const LINE_DRAW_PROPERTIES: [&str; 8] = [
 /// constants with, since they are shared by every layer of the group.
 pub(crate) fn feature_dependent_groups(layers: &[Layer]) -> Vec<bool> {
     let mut groups = vec![false; layers.len()];
+    mark_feature_dependent_groups(&mut groups, layers);
+    groups
+}
+
+pub(crate) fn mark_feature_dependent_groups<'a>(groups: &mut [bool], layers: impl IntoIterator<Item = &'a Layer>) {
     for layer in layers {
         let dependent = match layer.layer_type() {
             crate::expression::style::LayerType::Fill => {
@@ -687,7 +692,6 @@ pub(crate) fn feature_dependent_groups(layers: &[Layer]) -> Vec<bool> {
             *g |= dependent;
         }
     }
-    groups
 }
 
 /// Certified 2D quadratic approximation of `to_screen` over `[-SMOOTH_BUFFER, EXTENT + SMOOTH_BUFFER]`,

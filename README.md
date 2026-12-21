@@ -236,6 +236,35 @@ The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts
 - **Swift (iOS / macOS, experimental):** the [Swift package](#installation) (`Package.swift` at the root, with the XCFramework attached to the release), from [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (a C ABI over the core).
 - **Rust:** the `ml2drender` crate in [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
 
+### Editing layers in Rust
+
+Both `Renderer::new` and `Renderer::from_style` support layer edits. A batch affects only that
+renderer, even when other renderers share the same `CompiledStyle`. The renderer keeps its
+camera, feature state and unrelated buckets.
+
+```rust
+use ml2drender::LayerEdit;
+use serde_json::json;
+
+renderer.apply_layer_edits([
+    LayerEdit::Layout { id: "roads", property: "visibility", value: json!("visible") },
+    LayerEdit::Filter { id: "roads", filter: json!(["==", ["get", "class"], "primary"]) },
+    LayerEdit::ZoomRange { id: "labels", min: Some(6.0), max: None },
+])?;
+```
+
+Operations run in order. The last assignment to a field wins. Each changed layer compiles
+once from its final declaration. If the batch returns an error, no edits take effect.
+For one change, use `set_layout_property`, `set_filter` or `set_layer_zoom_range`.
+
+Use JSON null to clear a filter or restore a layout default. Zoom bounds are inclusive at the
+lower end and exclusive at the upper end. Pass `None` to remove a bound (unlike MapLibre GL JS
+`setLayerZoomRange`, where `null` leaves the bound unchanged). After editing,
+check `needs()` and supply missing resources before rendering. Changing `text-field` can require
+additional glyphs. Vector tiles initially keep only attributes the style uses. If an edit needs
+a discarded attribute, the renderer requests that source's tiles again. The host can serve these
+requests from a byte cache. Edits take effect immediately without transitions.
+
 ## Style fonts
 
 The optional Cargo feature `font-faces` renders TTF, OTF and WOFF2 files declared
@@ -274,17 +303,17 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1232 applicable) | 1218 pass / 14 fail (98.9%) |
-| GL JS render tests with `font-faces` (1236 applicable) | 1222 pass / 14 fail (98.9%) |
+| GL JS render tests, default build (1288 applicable) | 1274 pass / 14 fail (98.9%) |
+| GL JS render tests with `font-faces` (1292 applicable) | 1278 pass / 14 fail (98.9%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 
 If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` adds the Noto subsets used by the font tests.
 
-The runner replays untimed center, zoom, bearing and state updates on one renderer. It also resolves local styles loaded into an empty map before the first frame. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
+The runner replays untimed camera, state, layout, filter and layer zoom range updates on one renderer. For layer edits it draws the initial view before applying operations. It also resolves local styles loaded into an empty map before the first frame. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
 
-The 630 cases skipped with `font-faces` include 3D views, timed camera transitions, debug overlays other than collision boxes and runtime style edits. Other known gaps include the following.
+With `font-faces`, the 574 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
@@ -321,6 +350,8 @@ pnpm typecheck         # TypeScript type checks, including the API type tests
 pnpm lint              # rustfmt, clippy and Ruff
 pnpm fixtures          # fetches the upstream test data (first time only, about 160 MB)
 pnpm test:render       # render tests → target/test-report/render/
+rustup target add wasm32-wasip1  # once, for the WASM render suite
+pnpm test:render:wasm  # SIMD render tests → target/test-report/wasm/render/
 pnpm build:native      # Node-API addon → packages/ml2drender-node/native/
 pnpm test:node         # Node-API addon tests
 pnpm test:python       # Python binding tests (uses uv)
@@ -333,6 +364,12 @@ CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
 the same view twice on one renderer. A change in any RGBA byte fails the run,
 including for cases with a known difference from GL JS. Add a case substring
 to reproduce a failure, for example `ML2D_VERIFY_REUSE=1 pnpm test:render filter/bearing`.
+
+The `wasm-render` job runs the same Rust CLI and quality checks with SIMD
+under Node's WASI runtime. It always checks renderer reuse. Run
+`pnpm test:render:wasm filter/bearing` for one case. The `wasm-render-report`
+artifact contains the reports and diagnostic images. The separate
+`pnpm test:parity` exercises the published JavaScript API.
 
 The `test-summary` artifact includes the per-case verdicts and hashes in
 `results.json` and the two render times in `reuse.json`. The times are wall
