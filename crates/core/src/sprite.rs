@@ -11,6 +11,7 @@ pub struct StyleImage {
     /// Size in sheet pixels.
     pub w: usize,
     pub h: usize,
+    runtime: bool,
     // The sprite sheet and the image's origin in it.
     sheet: Rc<Image>,
     origin: [usize; 2],
@@ -45,13 +46,18 @@ impl StyleImage {
 
     #[cfg(test)]
     pub(crate) fn solid_for_test(w: usize, h: usize, pixel_ratio: f64) -> Rc<StyleImage> {
+        Self::standalone(Image { w, h, data: vec![255u8; w * h * 4] }, pixel_ratio, false)
+    }
+
+    fn standalone(image: Image, pixel_ratio: f64, sdf: bool) -> Rc<StyleImage> {
         Rc::new(StyleImage {
-            w,
-            h,
-            sheet: Rc::new(Image { w, h, data: vec![255u8; w * h * 4] }),
+            w: image.w,
+            h: image.h,
+            runtime: true,
+            sheet: Rc::new(image),
             origin: [0, 0],
             pixel_ratio,
-            sdf: false,
+            sdf,
             pattern: OnceCell::new(),
             icon: OnceCell::new(),
             stretch_x: None,
@@ -124,6 +130,11 @@ impl Sprites {
         }
     }
 
+    pub(crate) fn reload(&mut self, specs: &[SpriteSpec], pixel_ratio: f64) {
+        self.sources = Self::new(specs, pixel_ratio).sources;
+        self.images.retain(|_, image| image.runtime);
+    }
+
     pub fn needs(&self) -> Vec<String> {
         let mut out = Vec::new();
         for s in &self.sources {
@@ -181,6 +192,7 @@ impl Sprites {
                         sdf: e["sdf"].as_bool().unwrap_or(false),
                         w,
                         h,
+                        runtime: false,
                         sheet: Rc::clone(sheet),
                         origin,
                         pattern: OnceCell::new(),
@@ -201,9 +213,82 @@ impl Sprites {
     }
 }
 
+impl crate::Renderer {
+    /// Register an encoded PNG, JPEG or WebP for icons, patterns and image expressions.
+    /// The image survives density changes and style updates with the same sprite sources.
+    /// A registered name must be unused. Call \`needs()\` again after changing images.
+    pub fn add_image(&mut self, name: &str, bytes: &[u8], pixel_ratio: f64, sdf: bool) -> Result<(), crate::Error> {
+        if name.is_empty() || !pixel_ratio.is_finite() || pixel_ratio <= 0.0 {
+            return Err(crate::Error::Style("expected an image name and a positive pixel ratio".into()));
+        }
+        if self.sprites.images.contains_key(name) {
+            return Err(crate::Error::Style(format!("image {name:?} already exists")));
+        }
+        let image = Image::decode(bytes)
+            .filter(|image| image.w > 0 && image.h > 0)
+            .ok_or_else(|| crate::Error::Style(format!("cannot decode image {name:?}")))?;
+        self.sprites.images.insert(name.into(), StyleImage::standalone(image, pixel_ratio, sdf));
+        self.images_changed();
+        Ok(())
+    }
+
+    /// Remove an image previously registered with [\`Self::add_image\`].
+    /// Images loaded from a sprite sheet belong to the style.
+    pub fn remove_image(&mut self, name: &str) -> Result<(), crate::Error> {
+        if !self.sprites.images.get(name).is_some_and(|im| im.runtime) {
+            return Err(crate::Error::Style(format!("no registered image {name:?}")));
+        }
+        self.sprites.images.remove(name);
+        self.images_changed();
+        Ok(())
+    }
+
+    fn images_changed(&mut self) {
+        // Buckets can retain both resolved icons and features selected by image expressions.
+        // Keep decoded source tiles. Rebuild derived data before the next frame.
+        for src in self.sources.values_mut() {
+            src.buckets.get_mut().clear();
+        }
+        *self.glyph_plan.get_mut() = None;
+        self.fades = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_images_handle_removal_replacement_and_density_changes() {
+        use crate::{Renderer, View, encode_png};
+        let style = r#"{"version":8,"sprite":"/s","sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-pattern":"p"}}]}"#;
+        let mut view = View::tile(0, 0, 0, 32);
+        let mut r = Renderer::new(style, view).unwrap();
+        let png = |rgba: [u8; 4]| encode_png(&rgba.repeat(16), 4, 4).unwrap();
+        let red = png([255, 0, 0, 255]);
+        let blue = png([0, 0, 255, 255]);
+        r.provide("/s.json", Some(br#"{"sheet":{"x":0,"y":0,"width":4,"height":4}}"#));
+        r.provide("/s.png", Some(&red));
+        assert!(r.remove_image("sheet").is_err());
+        assert!(r.add_image("sheet", &blue, 1., false).is_err());
+        assert!(r.add_image("p", &[], 1., false).is_err());
+        assert!(r.add_image("p", &red, f64::NAN, false).is_err());
+        let empty = r.render().unwrap();
+        r.add_image("p", &red, 1., false).unwrap();
+        assert!(r.add_image("p", &blue, 1., false).is_err());
+        assert_eq!(&r.render().unwrap()[..4], &[255, 0, 0, 255]);
+        r.remove_image("p").unwrap();
+        assert!(r.remove_image("p").is_err());
+        assert!(r.render().unwrap() == empty);
+        r.add_image("p", &blue, 1., false).unwrap();
+        r.set_style(style).unwrap();
+        assert_eq!(&r.render().unwrap()[..4], &[0, 0, 255, 255]);
+        view.pixel_ratio = 2.;
+        r.set_view(view);
+        r.provide("/s@2x.json", None);
+        r.provide("/s@2x.png", None);
+        assert_eq!(&r.render().unwrap()[..4], &[0, 0, 255, 255]);
+    }
 
     #[test]
     fn urls() {
