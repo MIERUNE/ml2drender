@@ -381,8 +381,124 @@ impl ActiveProjection {
     }
 }
 
+struct ActiveRasterFade {
+    parent_id: TileId,
+    parent_tex: Rc<image::Texture>,
+    started_ms: f64,
+    end_ms: f64,
+}
+
+#[derive(Default)]
+struct RasterFades {
+    /// Tiles that have already been rendered in each raster layer (`layer_index -> tiles`).
+    rendered: HashMap<usize, hash::HashSet<TileId>>,
+    /// Active child-over-parent crossfades (`(layer_index, child_tile) -> fade`).
+    active: HashMap<(usize, TileId), ActiveRasterFade>,
+    /// Whether any raster tile drawn in the current frame is still fading (`t < 1.0`).
+    pending: bool,
+}
+
+impl RasterFades {
+    fn resolve_fades(
+        &mut self,
+        layer: usize,
+        resolved: &[(RenderTile, TileId)],
+        src: &Source,
+        duration_ms: f64,
+        now_ms: f64,
+    ) -> HashMap<TileId, (TileId, Rc<image::Texture>, f32)> {
+        let min_z = match &src.data {
+            Data::Tiled(tj) => tj.minzoom,
+            _ => 0,
+        };
+        let duration_ok = duration_ms.is_finite() && duration_ms > 0.0;
+        let mut out: HashMap<TileId, (TileId, Rc<image::Texture>, f32)> = HashMap::default();
+        let mut drawn_ids: Vec<TileId> = Vec::with_capacity(resolved.len());
+        let rendered_prev = self.rendered.get(&layer);
+
+        for &(_, data_id) in resolved {
+            if !matches!(src.tiles.get(&data_id), Some(Some(TileData::Raster(_)))) {
+                continue;
+            }
+            drawn_ids.push(data_id);
+            if out.contains_key(&data_id) {
+                continue;
+            }
+            let key = (layer, data_id);
+            if !duration_ok {
+                self.active.remove(&key);
+                continue;
+            }
+            if let Some(fade) = self.active.get_mut(&key) {
+                let t = ((now_ms - fade.started_ms) / duration_ms).clamp(0.0, 1.0);
+                if t < 1.0 {
+                    fade.end_ms = fade.started_ms + duration_ms;
+                    self.pending = true;
+                    out.insert(data_id, (fade.parent_id, Rc::clone(&fade.parent_tex), t as f32));
+                } else {
+                    self.active.remove(&key);
+                }
+                continue;
+            }
+            let already_rendered = rendered_prev.is_some_and(|set| set.contains(&data_id));
+            if already_rendered {
+                continue;
+            }
+            if let Some(prev_set) = rendered_prev
+                && let Some((parent_id, parent_tex)) = (min_z..data_id.z).rev().find_map(|z| {
+                    let p = data_id.parent_at(z);
+                    if !prev_set.contains(&p) {
+                        return None;
+                    }
+                    match src.tiles.get(&p) {
+                        Some(Some(TileData::Raster(tex))) => Some((p, Rc::clone(tex))),
+                        _ => None,
+                    }
+                })
+            {
+                self.active.insert(
+                    key,
+                    ActiveRasterFade {
+                        parent_id,
+                        parent_tex: Rc::clone(&parent_tex),
+                        started_ms: now_ms,
+                        end_ms: now_ms + duration_ms,
+                    },
+                );
+                self.pending = true;
+                out.insert(data_id, (parent_id, parent_tex, 0.0));
+            }
+        }
+
+        if !drawn_ids.is_empty() {
+            self.rendered.entry(layer).or_default().extend(drawn_ids);
+        }
+        out
+    }
+
+    fn prune(&mut self, now_ms: f64, style: &style::Style, sources: &HashMap<String, Source>) {
+        self.active.retain(|&(layer, id), fade| {
+            now_ms < fade.end_ms
+                && style
+                    .layers
+                    .get(layer)
+                    .and_then(|l| l.source())
+                    .and_then(|s| sources.get(s))
+                    .is_some_and(|src| src.tiles.contains_key(&id))
+        });
+        self.rendered.retain(|&layer, ids| {
+            let Some(src) = style.layers.get(layer).and_then(|l| l.source()).and_then(|s| sources.get(s)) else {
+                return false;
+            };
+            ids.retain(|id| src.tiles.contains_key(id));
+            !ids.is_empty()
+        });
+    }
+}
+
 pub struct Renderer {
     fades: Option<Box<symbol::fade::Fades>>,
+    raster_fades: Option<Box<RasterFades>>,
     // Only true inside render_inner while the current view is missing resources.
     preview: bool,
     glyph_preview: bool,
@@ -806,6 +922,7 @@ impl Renderer {
             glyph_urls: Default::default(),
             feature_dependent,
             fades: None,
+            raster_fades: None,
             preview: false,
             glyph_preview: false,
             glyph_plan: Default::default(),
@@ -907,13 +1024,20 @@ impl Renderer {
             if !self.style.sprites.is_empty() {
                 self.sprites = sprite::Sprites::new(&self.style.sprites, pixel_ratio);
             }
+            let mut swapped_raster = false;
             for src in self.sources.values_mut() {
                 if matches!(&src.data, Data::Tiled(tj) if tj.uses_ratio) {
+                    if src.ty == "raster" {
+                        swapped_raster = true;
+                    }
                     std::mem::swap(&mut src.tiles, &mut src.other_density);
                     src.vector_layers.get_mut().clear();
                     src.buckets.get_mut().clear();
                     src.slice_last_used.get_mut().clear();
                 }
+            }
+            if swapped_raster {
+                self.raster_fades = None;
             }
         }
     }
@@ -1269,7 +1393,7 @@ impl Renderer {
                 let mut picture = render::raster::Target::new(mw, mh);
                 let ctx = self.ctx();
                 if let Some(params) = render::raster_layer::RasterParams::new(&layer, &ctx) {
-                    self.draw_raster(&mut picture, &params, &ctx, src);
+                    self.draw_raster(&mut picture, &params, &ctx, src, 0, None);
                 }
                 let mut out = render::raster::Target::new(warp.size[0], warp.size[1]);
                 warp.composite(&mut picture, t, &mut out);
@@ -1429,6 +1553,7 @@ impl Renderer {
     /// This discards outstanding tile requests, so do not call it between fetch rounds.
     pub fn trim_tiles(&mut self, keep_parent: bool) {
         self.invalidate_frame();
+        self.raster_fades = None;
         self.requested.get_mut().clear();
         self.glyph_urls.get_mut().clear();
         *self.glyph_plan.get_mut() = None;
@@ -2095,11 +2220,21 @@ impl Renderer {
             return Err(Error::NotReady);
         }
         self.fades = None;
-        self.render_inner(oldest, None)
+        self.raster_fades = None;
+        self.render_inner(oldest, None, None)
     }
 
-    /// Render successive camera views with symbol fades. Supply a monotonic
-    /// timestamp in units of one fade duration. Pass None to disable fades.
+    /// Render successive camera views with symbol fades. Supply a monotonic timestamp
+    /// in units of one symbol fade duration. Pass `None` to disable fades.
+    /// For independent raster and symbol fades, use [Self::render_frame_ms].
+    pub fn render_frame(&mut self, oldest: u64, time: Option<f64>) -> Result<(Vec<u8>, bool), Error> {
+        self.render_frame_with_clocks(oldest, time.filter(|t| t.is_finite()), None)
+    }
+
+    /// Render successive camera views with symbol and raster fades. Supply a monotonic
+    /// timestamp `now_ms` in milliseconds (pass `None` to disable all fades) and
+    /// `symbol_fade_duration` in milliseconds (`<= 0` disables symbol fades while raster
+    /// layers still crossfade according to `raster-fade-duration`).
     /// Unlike render(), this draws available data while needs() is nonempty.
     /// Provide outstanding resources and draw again as they arrive. Tiles
     /// still require complete resources. The first frame is settled.
@@ -2107,7 +2242,26 @@ impl Renderer {
     /// A static render resets the sequence. Use one renderer per animated view.
     /// During a stationary fade the renderer can retain collision placements
     /// and up to 16 MiB of background pixels until the fade ends or inputs change.
-    pub fn render_frame(&mut self, oldest: u64, time: Option<f64>) -> Result<(Vec<u8>, bool), Error> {
+    pub fn render_frame_ms(
+        &mut self,
+        oldest: u64,
+        now_ms: Option<f64>,
+        symbol_fade_duration: f64,
+    ) -> Result<(Vec<u8>, bool), Error> {
+        let now_ms = now_ms.filter(|t| t.is_finite());
+        let symbol_time = now_ms
+            .filter(|_| symbol_fade_duration.is_finite() && symbol_fade_duration > 0.0)
+            .map(|t| t / symbol_fade_duration)
+            .filter(|t| t.is_finite());
+        self.render_frame_with_clocks(oldest, symbol_time, now_ms)
+    }
+
+    fn render_frame_with_clocks(
+        &mut self,
+        oldest: u64,
+        symbol_time: Option<f64>,
+        now_ms: Option<f64>,
+    ) -> Result<(Vec<u8>, bool), Error> {
         if self.tiled() {
             return self.render_retaining(oldest).map(|rgba| (rgba, false));
         }
@@ -2118,12 +2272,13 @@ impl Renderer {
             self.invalidate_frame();
         }
         let mut fades = self.fades.take();
-        let animation =
-            time.filter(|t| t.is_finite()).map(|t| (fades.get_or_insert_with(Default::default).as_mut(), t));
-        let animated = animation.is_some();
-        let result = self.render_inner(oldest, animation);
+        let animation = symbol_time.map(|t| (fades.get_or_insert_with(Default::default).as_mut(), t));
+        let mut raster_fades = self.raster_fades.take();
+        let raster_animation = now_ms.map(|t| (raster_fades.get_or_insert_with(Default::default).as_mut(), t));
+        let result = self.render_inner(oldest, animation, raster_animation);
+        let raster_pending = now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| rf.pending);
         if let Some(f) = &mut fades {
-            if f.pending && !self.preview && result.is_ok() {
+            if f.pending && !self.preview && !raster_pending && result.is_ok() {
                 f.stationary = true;
             } else {
                 f.invalidate_frame();
@@ -2134,17 +2289,27 @@ impl Renderer {
             self.glyph_preview = false;
             self.evict(oldest.min(self.clock));
         }
-        if animated {
+        if let (Some(rf), Some(ms)) = (&mut raster_fades, now_ms) {
+            rf.prune(ms, &self.style, &self.sources);
+        }
+        if symbol_time.is_some() {
             self.fades = fades;
         }
-        result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending)))
+        if now_ms.is_some() {
+            self.raster_fades = raster_fades;
+        }
+        result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending) || raster_pending))
     }
 
     fn render_inner(
         &mut self,
         oldest: u64,
         animation: Option<(&mut symbol::fade::Fades, f64)>,
+        mut raster_animation: Option<(&mut RasterFades, f64)>,
     ) -> Result<Vec<u8>, Error> {
+        if let Some((rf, _)) = &mut raster_animation {
+            rf.pending = false;
+        }
         if let Some(w) = self.active_warp().filter(|w| w.is_empty()) {
             if let Some((fades, _)) = animation {
                 *fades = Default::default();
@@ -2376,6 +2541,16 @@ impl Renderer {
                 && matches!(src.data, Data::Tiled(_))
             {
                 let resolved = self.resolve(src).0;
+                let fades = match &mut raster_animation {
+                    Some((rf, now_ms)) => rf.resolve_fades(i, &resolved, src, params.fade_duration, *now_ms),
+                    None => HashMap::default(),
+                };
+                let fade_refs: HashMap<TileId, render::raster_layer::ParentFade<'_>> = fades
+                    .iter()
+                    .map(|(&id, (parent_id, tex, t))| {
+                        (id, render::raster_layer::ParentFade { tex: tex.as_ref(), parent_id: *parent_id, t: *t })
+                    })
+                    .collect();
                 let tiles: Vec<_> = resolved
                     .iter()
                     .filter_map(|(_, id)| match src.tiles.get(id) {
@@ -2384,10 +2559,10 @@ impl Renderer {
                     })
                     .collect();
                 if *blend == render::raster::LayerBlend::Normal {
-                    render::raster_layer::draw_direct_tiled(o, wp, &tiles, params);
+                    render::raster_layer::draw_direct_tiled(o, wp, &tiles, params, &fade_refs);
                 } else {
                     let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
-                    if render::raster_layer::draw_direct_tiled(&mut off, wp, &tiles, params) {
+                    if render::raster_layer::draw_direct_tiled(&mut off, wp, &tiles, params, &fade_refs) {
                         o.composite(&off, 1.0, *blend);
                     }
                 }
@@ -2412,7 +2587,8 @@ impl Renderer {
                 && blended_raster
             {
                 // Draw alone into the Mercator picture, warp, then blend into the map.
-                if self.draw_raster(&mut target, params, &ctx, src) {
+                let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
+                if self.draw_raster(&mut target, params, &ctx, src, i, ra) {
                     let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
                     wp.composite(&mut target, t, &mut off);
                     o.composite(&off, 1.0, *blend);
@@ -2464,12 +2640,13 @@ impl Renderer {
                 continue;
             }
             if let Some((src, params, blend)) = raster {
+                let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
                 if blend == render::raster::LayerBlend::Normal {
-                    let drawn = self.draw_raster(main, &params, lctx, src);
+                    let drawn = self.draw_raster(main, &params, lctx, src, i, ra);
                     warped_pending |= warp.is_some() && drawn;
                 } else {
                     let mut off = render::raster::Target { clip: main.clip, ..render::raster::Target::new(lw, lh) };
-                    if self.draw_raster(&mut off, &params, lctx, src) {
+                    if self.draw_raster(&mut off, &params, lctx, src, i, ra) {
                         main.composite(&off, 1.0, blend);
                     }
                 }
@@ -2731,8 +2908,10 @@ impl Renderer {
         params: &render::raster_layer::RasterParams,
         ctx: &render::Ctx,
         src: &Source,
+        layer_index: usize,
+        raster_animation: Option<(&mut RasterFades, f64)>,
     ) -> bool {
-        use render::raster_layer::{Quad, draw_quad};
+        use render::raster_layer::{ParentFade, Quad, draw_quad};
         let (w, h) = (target.w, target.h);
         if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
             let Some((id, corners)) = image_tile(coordinates) else { return false };
@@ -2750,11 +2929,15 @@ impl Renderer {
             for wrap in (x0 / ws).floor() as i32 - 1..=(x1 / ws).floor() as i32 + 1 {
                 let tile = RenderTile { overscaled_z: id.z, wrap, canonical: id };
                 let q = Quad { tile, corners, warp, subdivided: warp[2] > 0.0 && !parallelogram };
-                draw_quad(target, ctx, &q, tex, params, None);
+                draw_quad(target, ctx, &q, tex, params, None, None);
             }
             return true;
         }
         let resolved = self.resolve(src).0;
+        let fades = match raster_animation {
+            Some((rf, now_ms)) => rf.resolve_fades(layer_index, &resolved, src, params.fade_duration, now_ms),
+            None => HashMap::default(),
+        };
         let tiles: Vec<RenderTile> = resolved.iter().map(|r| r.0).collect();
         // Same-zoom tiles abut and are drawn without stencil; mixed zooms (fallback parents) are
         // clipped so that the higher zoom wins.
@@ -2764,7 +2947,12 @@ impl Renderer {
         for (i, (rt, data_id)) in resolved.iter().enumerate() {
             if let Some(Some(TileData::Raster(tex))) = src.tiles.get(data_id) {
                 drawn = true;
-                draw_quad(target, ctx, &Quad::tile(*rt), tex, params, masks.as_ref().map(|m| &m[i]));
+                let fade = fades.get(data_id).map(|(parent_id, parent_tex, t)| ParentFade {
+                    tex: parent_tex,
+                    parent_id: *parent_id,
+                    t: *t,
+                });
+                draw_quad(target, ctx, &Quad::tile(*rt), tex, params, masks.as_ref().map(|m| &m[i]), fade);
             }
         }
         drawn
@@ -7504,5 +7692,267 @@ mod tests {
         // pick the first writing mode in text-writing-mode order rather than drawing both simultaneously.
         assert_eq!(render(&["horizontal", "vertical"]), horiz_only);
         assert_eq!(render(&["vertical", "horizontal"]), vert_only);
+    }
+
+    fn raster_fade_fixture(duration: Option<f64>) -> (String, Vec<u8>, Vec<u8>, View) {
+        let mut paint = serde_json::Map::new();
+        if let Some(d) = duration {
+            paint.insert("raster-fade-duration".into(), serde_json::json!(d));
+        }
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {
+                "r": { "type": "raster", "tiles": ["/tile/{z}/{x}/{y}"], "tileSize": 512, "maxzoom": 1 }
+            },
+            "layers": [{ "id": "r", "type": "raster", "source": "r", "paint": paint }]
+        })
+        .to_string();
+        let red = encode_png(&[255, 0, 0, 255].repeat(16), 4, 4).unwrap();
+        let blue = encode_png(&[0, 0, 255, 255].repeat(16), 4, 4).unwrap();
+        let view = View {
+            center: [-90.0, 60.0],
+            zoom: 0.0,
+            bearing: 0.0,
+            width: 128,
+            height: 128,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        (style, red, blue, view)
+    }
+
+    #[test]
+    fn raster_crossfade_matches_gl_js_curve_and_cleans_up() {
+        for (duration, symbol_fade_duration) in [(Some(300.0), 180.0), (None, 180.0), (Some(300.0), 0.0)] {
+            let (style, red, blue, view) = raster_fade_fixture(duration);
+            let mut r = Renderer::new(&style, view).unwrap();
+            let center = |rgba: &[u8]| rgba.as_chunks::<4>().0[64 * 128 + 64];
+
+            // Load and display parent tile (0/0/0) at zoom 0.
+            assert_eq!(r.needs(), [Resource { url: "/tile/0/0/0".into() }]);
+            r.provide("/tile/0/0/0", Some(&red));
+            let (parent, animated) = r.render_frame_ms(0, Some(0.0), symbol_fade_duration).unwrap();
+            assert_eq!(center(&parent), [255, 0, 0, 255]);
+            assert!(!animated);
+
+            // Zoom to 1 while child tile (1/0/0) is still pending: parent red shows as fallback.
+            r.set_view(View { zoom: 1.0, ..view });
+            assert_eq!(r.needs(), [Resource { url: "/tile/1/0/0".into() }]);
+            let (pending, animated) = r.render_frame_ms(0, Some(500.0), symbol_fade_duration).unwrap();
+            assert_eq!(center(&pending), [255, 0, 0, 255]);
+            assert!(!animated);
+
+            // Child arrives at t = 500 ms: crossfade over 300 ms independently of symbolFadeDuration.
+            r.provide("/tile/1/0/0", Some(&blue));
+            assert!(r.needs().is_empty());
+
+            let expected = [
+                (0.0, [255u8, 0, 0, 255], true),
+                (75.0, [191, 0, 64, 255], true),
+                (150.0, [128, 0, 128, 255], true),
+                (225.0, [64, 0, 191, 255], true),
+                (301.0, [0, 0, 255, 255], false),
+            ];
+            for (dt, want, want_animated) in expected {
+                let (frame, animated) = r.render_frame_ms(0, Some(500.0 + dt), symbol_fade_duration).unwrap();
+                let got = center(&frame);
+                assert_eq!(animated, want_animated, "duration={duration:?} symbol_fade={symbol_fade_duration} dt={dt}");
+                for ch in 0..4 {
+                    assert!(
+                        got[ch].abs_diff(want[ch]) <= 1,
+                        "duration={duration:?} symbol_fade={symbol_fade_duration} dt={dt}: got={got:?} want={want:?}"
+                    );
+                }
+            }
+            // Completed fade entries are cleaned up; symbol fades remain unallocated when duration == 0.
+            assert!(r.raster_fades.as_ref().unwrap().active.is_empty());
+            if symbol_fade_duration == 0.0 {
+                assert!(r.fades.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn raster_crossfade_zero_duration_switches_immediately() {
+        let (style, red, blue, view) = raster_fade_fixture(Some(0.0));
+        let mut r = Renderer::new(&style, view).unwrap();
+        let center = |rgba: &[u8]| rgba.as_chunks::<4>().0[64 * 128 + 64];
+
+        r.needs();
+        r.provide("/tile/0/0/0", Some(&red));
+        let (parent, animated) = r.render_frame_ms(0, Some(0.0), 180.0).unwrap();
+        assert_eq!(center(&parent), [255, 0, 0, 255]);
+        assert!(!animated);
+
+        r.set_view(View { zoom: 1.0, ..view });
+        r.needs();
+        let (pending, animated) = r.render_frame_ms(0, Some(500.0), 180.0).unwrap();
+        assert_eq!(center(&pending), [255, 0, 0, 255]);
+        assert!(!animated);
+
+        r.provide("/tile/1/0/0", Some(&blue));
+        let (arrived, animated) = r.render_frame_ms(0, Some(500.0), 180.0).unwrap();
+        assert_eq!(center(&arrived), [0, 0, 255, 255]);
+        assert!(!animated);
+        assert!(r.raster_fades.as_ref().unwrap().active.is_empty());
+    }
+
+    #[test]
+    fn legacy_frame_clock_clears_an_active_raster_fade() {
+        let (style, red, blue, view) = raster_fade_fixture(Some(300.0));
+        let mut r = Renderer::new(&style, view).unwrap();
+        r.needs();
+        r.provide("/tile/0/0/0", Some(&red));
+        r.render_frame_ms(0, Some(0.0), 0.0).unwrap();
+        r.set_view(View { zoom: 1.0, ..view });
+        r.needs();
+        r.render_frame_ms(0, Some(500.0), 0.0).unwrap();
+        r.provide("/tile/1/0/0", Some(&blue));
+        assert!(r.render_frame_ms(0, Some(500.0), 0.0).unwrap().1);
+
+        let (settled, pending) = r.render_frame(0, Some(1.0)).unwrap();
+        assert!(!pending);
+        assert_eq!(settled.as_chunks::<4>().0[64 * 128 + 64], [0, 0, 255, 255]);
+        assert!(r.raster_fades.is_none());
+    }
+
+    #[test]
+    fn static_and_tiled_renders_never_fade_rasters() {
+        let (style, red, blue, view) = raster_fade_fixture(Some(300.0));
+        let center = |rgba: &[u8]| rgba.as_chunks::<4>().0[64 * 128 + 64];
+
+        // Static render() never fades even after rendering the parent tile.
+        let mut r = Renderer::new(&style, view).unwrap();
+        r.needs();
+        r.provide("/tile/0/0/0", Some(&red));
+        assert_eq!(center(&r.render().unwrap()), [255, 0, 0, 255]);
+        r.set_view(View { zoom: 1.0, ..view });
+        r.needs();
+        r.provide("/tile/1/0/0", Some(&blue));
+        assert_eq!(center(&r.render().unwrap()), [0, 0, 255, 255]);
+        assert!(r.raster_fades.is_none());
+
+        // Static render() also resets an active render_frame fade sequence.
+        let mut r = Renderer::new(&style, view).unwrap();
+        r.needs();
+        r.provide("/tile/0/0/0", Some(&red));
+        r.render_frame_ms(0, Some(0.0), 0.0).unwrap();
+        r.set_view(View { zoom: 1.0, ..view });
+        r.needs();
+        r.render_frame_ms(0, Some(500.0), 0.0).unwrap();
+        r.provide("/tile/1/0/0", Some(&blue));
+        assert_eq!(center(&r.render().unwrap()), [0, 0, 255, 255]);
+        assert!(r.raster_fades.is_none());
+
+        // Tiled views never fade even when drawn through render_frame().
+        let tiled = View { tiled: true, ..view };
+        let mut r = Renderer::new(&style, tiled).unwrap();
+        r.needs();
+        r.provide("/tile/0/0/0", Some(&red));
+        let (parent, animated) = r.render_frame_ms(0, Some(0.0), 0.0).unwrap();
+        assert_eq!(center(&parent), [255, 0, 0, 255]);
+        assert!(!animated);
+        r.set_view(View { zoom: 1.0, ..tiled });
+        r.needs();
+        r.provide("/tile/1/0/0", Some(&blue));
+        let (child, animated) = r.render_frame_ms(0, Some(500.0), 0.0).unwrap();
+        assert_eq!(center(&child), [0, 0, 255, 255]);
+        assert!(!animated);
+        assert!(r.raster_fades.is_none());
+    }
+
+    #[test]
+    fn raster_crossfade_works_in_globe_direct_path_and_alongside_symbol_fade() {
+        let style = serde_json::json!({
+            "version": 8,
+            "projection": { "type": "globe" },
+            "sources": {
+                "r": { "type": "raster", "tiles": ["/tile/{z}/{x}/{y}"], "tileSize": 512, "maxzoom": 1 }
+            },
+            "layers": [{ "id": "r", "type": "raster", "source": "r", "paint": { "raster-fade-duration": 300 } }]
+        })
+        .to_string();
+        let red = encode_png(&[255, 0, 0, 255].repeat(16), 4, 4).unwrap();
+        let blue = encode_png(&[0, 0, 255, 255].repeat(16), 4, 4).unwrap();
+        let view = View {
+            center: [-90.0, 45.0],
+            zoom: 0.0,
+            bearing: 0.0,
+            width: 128,
+            height: 128,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(&style, view).unwrap();
+        let center = |rgba: &[u8]| rgba.as_chunks::<4>().0[64 * 128 + 64];
+
+        r.needs();
+        r.provide("/tile/0/0/0", Some(&red));
+        let (parent, animated) = r.render_frame_ms(0, Some(0.0), 0.0).unwrap();
+        assert_eq!(center(&parent), [255, 0, 0, 255]);
+        assert!(!animated);
+
+        r.set_view(View { zoom: 1.0, ..view });
+        for res in r.needs() {
+            if res.url == "/tile/1/0/0" {
+                continue;
+            }
+            r.provide(&res.url, Some(&red));
+        }
+        let (pending, animated) = r.render_frame_ms(0, Some(500.0), 0.0).unwrap();
+        assert_eq!(center(&pending), [255, 0, 0, 255]);
+        assert!(!animated);
+
+        r.provide("/tile/1/0/0", Some(&blue));
+        for (dt, want, want_animated) in
+            [(0.0, [255u8, 0, 0, 255], true), (150.0, [128, 0, 128, 255], true), (301.0, [0, 0, 255, 255], false)]
+        {
+            let (frame, animated) = r.render_frame_ms(0, Some(500.0 + dt), 0.0).unwrap();
+            let got = center(&frame);
+            assert_eq!(animated, want_animated, "globe dt={dt}");
+            for ch in 0..4 {
+                assert!(got[ch].abs_diff(want[ch]) <= 1, "globe dt={dt}: got={got:?} want={want:?}");
+            }
+        }
+        assert!(r.raster_fades.as_ref().unwrap().active.is_empty());
+
+        // A stationary symbol fade must not freeze an animating raster layer beneath it.
+        let mixed_style = serde_json::json!({
+            "version": 8,
+            "sprite": "/sheet",
+            "sources": {
+                "r": { "type": "raster", "tiles": ["/tile/{z}/{x}/{y}"], "tileSize": 512, "maxzoom": 1 },
+                "s": { "type": "geojson", "data": { "type": "Point", "coordinates": [-90.0, 60.0] } }
+            },
+            "layers": [
+                { "id": "r", "type": "raster", "source": "r", "paint": { "raster-fade-duration": 300 } },
+                { "id": "i", "type": "symbol", "source": "s", "minzoom": 1, "layout": { "icon-image": "dot" } }
+            ]
+        })
+        .to_string();
+        let merc_view = View { center: [-90.0, 60.0], zoom: 0.0, ..view };
+        let mut r = Renderer::new(&mixed_style, merc_view).unwrap();
+        r.needs();
+        r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":4,"height":4,"pixelRatio":1}}"#));
+        r.provide("/sheet.png", Some(&encode_png(&[255; 64], 4, 4).unwrap()));
+        r.provide("/tile/0/0/0", Some(&red));
+        r.render_frame_ms(0, Some(0.0), 200.0).unwrap();
+        r.set_view(View { zoom: 1.0, ..merc_view });
+        r.needs();
+        r.render_frame_ms(0, Some(500.0), 200.0).unwrap();
+        r.provide("/tile/1/0/0", Some(&blue));
+        let corner = |rgba: &[u8]| rgba.as_chunks::<4>().0[4 * 128 + 4];
+        let (f0, a0) = r.render_frame_ms(0, Some(500.0), 200.0).unwrap();
+        assert!(a0);
+        assert_eq!(corner(&f0), [255, 0, 0, 255]);
+        let (f1, a1) = r.render_frame_ms(0, Some(650.0), 200.0).unwrap();
+        assert!(a1);
+        let got = corner(&f1);
+        assert!(got[0].abs_diff(128) <= 1 && got[2].abs_diff(128) <= 1, "{got:?}");
+        let (f2, a2) = r.render_frame_ms(0, Some(801.0), 200.0).unwrap();
+        assert!(!a2);
+        assert_eq!(corner(&f2), [0, 0, 255, 255]);
     }
 }
