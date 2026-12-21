@@ -59,9 +59,11 @@ impl Renderer {
             let spec = &editor.layers()[i];
             dirty.extend([layer.layout_group_index(), spec.layout_group_index()]);
             if changes.edited.binary_search(&i).is_ok() {
-                // An edited filter must no longer use the old shared selection.
+                // Paint edits keep the filter and layout. A changed filter must leave the old selection.
+                let filter_batch =
+                    if changes.paint_only.binary_search(&i).is_ok() { layer.filter_batch.take() } else { None };
                 let promote_id = layer.promote_id.take();
-                *layer = style::Layer::prepare(spec.clone(), None);
+                *layer = style::Layer::prepare(spec.clone(), filter_batch);
                 layer.promote_id = promote_id;
             } else {
                 // Peers keep their compiled plans. Only the group indices changed.
@@ -114,6 +116,12 @@ impl Renderer {
         Ok(())
     }
 
+    /// Set paint for subsequent draws. JSON null restores the default.
+    /// This applies immediately, without an animated paint transition.
+    pub fn set_paint_property(&mut self, id: &str, name: &str, value: J) -> Result<(), Error> {
+        self.apply_layer_edits([LayerEdit::Paint { id, property: name, value }])
+    }
+
     /// Set a layout property. JSON null restores the default.
     pub fn set_layout_property(&mut self, id: &str, name: &str, value: J) -> Result<(), Error> {
         self.apply_layer_edits([LayerEdit::Layout { id, property: name, value }])
@@ -147,6 +155,38 @@ mod tests {
             {"id":"b","ref":"a","paint":{"fill-color":"blue"}},
             {"id":"border","type":"line","source":"s","paint":{"line-width":2}}
         ]})
+    }
+
+    #[test]
+    fn paint_edits_refresh_warm_plans_and_state_readers_atomically() {
+        let mut doc = example();
+        doc["state"] = json!({"visible":{"default":true}});
+        let view = View::tile(0, 0, 0, 128);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let initial = r.render().unwrap();
+        let opacity = json!(["case", ["global-state", "visible"], 0.5, 0]);
+        let edit = LayerEdit::Paint { id: "b", property: "fill-opacity", value: opacity.clone() };
+        assert!(
+            r.apply_layer_edits([
+                edit.clone(),
+                LayerEdit::Paint { id: "border", property: "line-width", value: json!(-1) }
+            ])
+            .is_err()
+        );
+        assert!(initial == r.render().unwrap());
+        r.apply_layer_edits([edit]).unwrap();
+        doc["layers"][1]["paint"]["fill-opacity"] = opacity;
+        let mut fresh = Renderer::new(&doc.to_string(), view).unwrap();
+        let warm = r.render().unwrap();
+        assert!(warm != initial && warm == fresh.render().unwrap());
+        for renderer in [&mut r, &mut fresh] {
+            renderer.set_global_state_json(Some(r#"{"visible":false}"#)).unwrap();
+        }
+        let hidden = r.render().unwrap();
+        assert!(hidden != warm && hidden == fresh.render().unwrap());
+        r.set_paint_property("b", "fill-opacity", J::Null).unwrap();
+        assert!(initial == r.render().unwrap());
+        assert!(!r.style.state_readers.iter().any(|(i, _)| *i == 1));
     }
 
     #[test]
