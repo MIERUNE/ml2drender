@@ -443,18 +443,11 @@ impl Resolved {
 /// `getOverlapMode`.
 pub fn overlap_mode(layer: &Layer, ctx: &Ctx, tile: &RenderTile, kind: &str) -> &'static str {
     use crate::expression::style::Layout as K;
-    let (overlap, allow) =
-        if kind == "text" { (K::TextOverlap, K::TextAllowOverlap) } else { (K::IconOverlap, K::IconAllowOverlap) };
-    let zoom = tile.overscaled_z as f64;
-    if layer.layout_properties().is_set(overlap) {
-        match ctx.eval(layer.layout(overlap), None, tile, zoom).as_str() {
-            Some("always") => return "always",
-            Some("cooperative") => return "cooperative",
-            Some("never") => return "never",
-            _ => {}
-        }
-    }
-    if ctx.eval(layer.layout(allow), None, tile, zoom).is_truthy() { "always" } else { "never" }
+    let key = if kind == "text" { K::TextOverlap } else { K::IconOverlap };
+    let lookup = |name: &str| ctx.images.contains_key(name);
+    let eval_ctx =
+        ctx.eval_context(tile.overscaled_z as f64).with_canonical(Ctx::canonical(tile)).with_image_lookup(&lookup);
+    layer.layout_properties().overlap_mode(key, &eval_ctx).unwrap_or("never")
 }
 
 pub struct FeatureText {

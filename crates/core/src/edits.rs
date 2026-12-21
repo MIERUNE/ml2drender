@@ -54,18 +54,38 @@ impl Renderer {
         }
 
         let mut dirty = HashSet::default();
+        let mut filter_dirty = Vec::new();
         for &i in &changes.affected {
             let layer = &mut style.layers[i];
             let spec = &editor.layers()[i];
-            dirty.extend([layer.layout_group_index(), spec.layout_group_index()]);
-            if changes.edited.binary_search(&i).is_ok() {
-                // An edited filter must no longer use the old shared selection.
+            let is_edited = changes.edited.binary_search(&i).is_ok();
+            let paint_only = is_edited && changes.is_paint_only(i);
+            if !paint_only {
+                dirty.extend([layer.layout_group_index(), spec.layout_group_index()]);
+            } else if *spec.layer_type() == LayerType::Fill
+                && (layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance)
+                    || spec.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance))
+            {
+                dirty.insert(spec.layout_group_index());
+            }
+            if is_edited {
                 let promote_id = layer.promote_id.take();
-                *layer = style::Layer::prepare(spec.clone(), None);
+                let filter_batch = if paint_only {
+                    layer.filter_batch.clone()
+                } else {
+                    filter_dirty.push(i);
+                    None
+                };
+                *layer = style::Layer::prepare(spec.clone(), filter_batch);
                 layer.promote_id = promote_id;
             } else {
                 // Peers keep their compiled plans. Only the group indices changed.
                 layer.spec = spec.clone();
+            }
+        }
+        if !filter_dirty.is_empty() {
+            for (i, group) in editor.layers().filter_groups_for_layers(&filter_dirty) {
+                style.layers[i].filter_batch = group.map(Rc::new);
             }
         }
         for &i in &changes.edited {
@@ -81,13 +101,18 @@ impl Renderer {
 
         let mut sources = HashSet::default();
         let mut reset_symbols = false;
-        for i in changes.edited {
+        for &i in &changes.edited {
             let layer = &style.layers[i];
-            reset_symbols |= *layer.layer_type() == LayerType::Symbol;
+            let paint_only = changes.is_paint_only(i);
+            if !paint_only {
+                reset_symbols |= *layer.layer_type() == LayerType::Symbol;
+            }
             if let Some(id) = layer.source()
                 && let Some(source) = self.sources.get_mut(id)
             {
-                sources.insert(id);
+                if !dirty.is_empty() {
+                    sources.insert(id);
+                }
                 reset_symbols |= source.include_layer_inputs(layer);
             }
         }
@@ -344,6 +369,10 @@ mod tests {
             json["layers"][i]["filter"] = value;
             let mut fresh = Renderer::new(&json.to_string(), view).unwrap();
             assert_eq!(groups(&r), groups(&fresh));
+            assert_eq!(
+                r.style.layers.iter().map(|l| l.filter_batch.is_some()).collect::<Vec<_>>(),
+                fresh.style.layers.iter().map(|l| l.filter_batch.is_some()).collect::<Vec<_>>(),
+            );
             assert!(r.render().unwrap() == fresh.render().unwrap());
         }
     }
