@@ -644,8 +644,8 @@ pub struct Ctx<'a> {
     filter_matches: RefCell<HashMap<(usize, RenderTile), ex::plan::Matches>>,
     /// `(tile_smoothness, tile_screen_quad)` by tile.
     smooth_tiles: RefCell<HashMap<RenderTile, (TileSmooth, Option<TileScreenQuad>)>>,
-    /// By layout group: whether drawing evaluates anything per feature (see [`feature_dependent_groups`]).
-    feature_dependent: &'a [bool],
+    /// Inputs required by all layers sharing each layout group's buckets.
+    bucket_inputs: &'a [BucketInputs],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -668,31 +668,51 @@ const LINE_DRAW_PROPERTIES: [&str; 8] = [
     "line-pattern",
 ];
 
-/// By layout group index: whether a fill or line layer of the group evaluates paint (or the
-/// dash's `line-cap`) per feature. Buckets of other groups keep only one feature to evaluate
-/// constants with, since they are shared by every layer of the group.
-pub(crate) fn feature_dependent_groups(layers: &[Layer]) -> Vec<bool> {
-    let mut groups = vec![false; layers.len()];
-    mark_feature_dependent_groups(&mut groups, layers);
-    groups
+/// Any peer can populate a shared bucket first. A fill or line can discard
+/// all but its first feature only if every peer evaluates constant paint.
+/// Spatial expressions also need coordinates attached to the VM feature.
+/// Count readers so editing one layer need not visit its unchanged peers.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BucketInputs {
+    feature_readers: usize,
+    geometry_readers: usize,
 }
 
-pub(crate) fn mark_feature_dependent_groups<'a>(groups: &mut [bool], layers: impl IntoIterator<Item = &'a Layer>) {
-    for layer in layers {
-        let dependent = match layer.layer_type() {
-            crate::expression::style::LayerType::Fill => {
-                FILL_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant())
-            }
-            crate::expression::style::LayerType::Line => {
+impl BucketInputs {
+    fn reads_features(layer: &ex::style::Layer) -> bool {
+        match layer.layer_type() {
+            ex::style::LayerType::Fill => FILL_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant()),
+            ex::style::LayerType::Line => {
                 LINE_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant())
                     || !layer.layout(crate::expression::style::Layout::LineCap).is_feature_constant()
             }
             _ => false,
-        };
-        if let Some(g) = groups.get_mut(layer.layout_group_index()) {
-            *g |= dependent;
         }
     }
+
+    pub(crate) fn add(&mut self, layer: &ex::style::Layer) {
+        self.feature_readers += usize::from(Self::reads_features(layer));
+        self.geometry_readers += usize::from(layer.needs_geometry());
+    }
+
+    pub(crate) fn remove(&mut self, layer: &ex::style::Layer) {
+        self.feature_readers -= usize::from(Self::reads_features(layer));
+        self.geometry_readers -= usize::from(layer.needs_geometry());
+    }
+
+    pub(crate) fn per_feature(&self) -> bool {
+        self.feature_readers != 0
+    }
+}
+
+pub(crate) fn bucket_inputs(layers: &[Layer]) -> Vec<BucketInputs> {
+    let mut groups = vec![BucketInputs::default(); layers.len()];
+    for layer in layers {
+        if let Some(group) = groups.get_mut(layer.layout_group_index()) {
+            group.add(layer);
+        }
+    }
+    groups
 }
 
 /// Certified 2D quadratic approximation of `to_screen` over `[-SMOOTH_BUFFER, EXTENT + SMOOTH_BUFFER]`,
@@ -1375,19 +1395,19 @@ impl<'a> Ctx<'a> {
             rotations: RefCell::default(),
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
-            feature_dependent: &[],
+            bucket_inputs: &[],
         }
     }
 
-    pub(crate) fn with_feature_dependent_groups(mut self, groups: &'a [bool]) -> Self {
-        self.feature_dependent = groups;
+    pub(crate) fn with_bucket_inputs(mut self, groups: &'a [BucketInputs]) -> Self {
+        self.bucket_inputs = groups;
         self
     }
 
     /// Whether buckets of the layer's layout group need every feature at draw time.
     /// Without the table (tests and one-off contexts), keep them all.
     pub(crate) fn keeps_bucket_features(&self, layer: &Layer) -> bool {
-        self.feature_dependent.get(layer.layout_group_index()).copied().unwrap_or(true)
+        self.bucket_inputs.get(layer.layout_group_index()).is_none_or(BucketInputs::per_feature)
     }
 
     pub(crate) fn with_state(
@@ -1733,12 +1753,16 @@ impl<'a> Ctx<'a> {
             mvt::GeomType::LineString => ex::GeometryType::LineString,
             mvt::GeomType::Polygon => ex::GeometryType::Polygon,
         };
+        let needs_geometry = self
+            .bucket_inputs
+            .get(layer.layout_group_index())
+            .map_or_else(|| layer.needs_geometry(), |g| g.geometry_readers != 0);
         let mut prepare = |index: usize, accepted: bool| {
             let f = &tf.layer.features[index];
             let scale_geometry = || tf.scaled_geometry(index);
             // Most filters only inspect properties. Avoid allocating and transforming
             // geometry for rejected features; geometry expressions still see EXTENT units.
-            let geometry = layer.needs_geometry().then(scale_geometry);
+            let geometry = needs_geometry.then(scale_geometry);
             let mut id = f.id.clone();
             let mut feature = ex::Feature::new(f.properties.clone());
             feature.id = id.as_ref().map(mvt::FeatureId::to_value);

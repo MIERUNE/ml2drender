@@ -1,5 +1,7 @@
 //! Runs maplibre-gl-js render tests (fixtures/render) and reports pass rates.
 
+mod structure;
+
 use crate::{Tally, find_files, pixelmatch, quality, read_json};
 use ml2drender::expression;
 use ml2drender::reproject::ProjectedView;
@@ -15,7 +17,7 @@ use std::time::Instant;
 const NOOP_OPERATIONS: &[&str] = &["wait", "idle", "sleep", "redraw"];
 /// Operations replayed on one renderer in fixture order.
 const CAMERA_OPERATIONS: &[&str] = &["setCenter", "setZoom", "setBearing"];
-const LAYER_OPERATIONS: &[&str] = &["setLayoutProperty", "setFilter", "setLayerZoomRange"];
+const LAYER_OPERATIONS: &[&str] = &["setLayoutProperty", "setPaintProperty", "setFilter", "setLayerZoomRange"];
 const STATE_OPERATIONS: &[&str] = &["setFeatureState", "removeFeatureState", "setGlobalStateProperty"];
 
 enum Outcome {
@@ -128,6 +130,61 @@ fn initial_style(mut wrapper: Value, load_style: impl FnOnce(&str) -> Value) -> 
     style
 }
 
+// The GL JS Mercator view matrix applies -roll, pitch and -bearing in
+// that order. At zero pitch the two rotations share an axis. Combining
+// them would change the value of the bearing expression.
+fn reads_bearing(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => a.first().is_some_and(|op| op == "bearing") || a.iter().any(reads_bearing),
+        Value::Object(o) => o.values().any(reads_bearing),
+        _ => false,
+    }
+}
+
+fn static_fixture(style: &mut Value) {
+    let test = &style["metadata"]["test"];
+    if test.get("operations").is_some() || test.get("fadeDuration").is_some_and(|d| d.as_f64() != Some(0.)) {
+        return;
+    }
+    if let Some(roll) = style["roll"].as_f64().filter(|&r| r != 0.)
+        && style.get("pitch").is_none_or(|p| p.as_f64() == Some(0.))
+        && style.get("projection").is_none_or(|p| p["type"] == "mercator")
+        && !reads_bearing(&style["layers"])
+    {
+        style["bearing"] = json!(style["bearing"].as_f64().unwrap_or(0.) + roll);
+        style.as_object_mut().unwrap().remove("roll");
+    }
+    // The harness draws this PNG at its natural size into a canvas. For
+    // a static frame both sources use the same image quad and raster paint.
+    let canvas = &style["metadata"]["test"]["addFakeCanvas"];
+    let (Some(id), Some(path)) = (canvas["id"].as_str(), canvas["image"].as_str()) else { return };
+    let path = path.strip_prefix("./").unwrap_or(path);
+    if id.is_empty()
+        || !path.ends_with(".png")
+        || !path.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_./".contains(&c))
+        || !path.split('/').all(|s| !matches!(s, "" | "." | ".."))
+    {
+        return;
+    }
+    let url = format!("local://{path}");
+    let id = id.to_owned();
+    let Some(sources) = style.get_mut("sources").and_then(Value::as_object_mut) else { return };
+    let mut used = false;
+    for source in sources.values_mut() {
+        if source["type"] == "canvas" && source["canvas"] == id && source.get("url").is_none() {
+            let source = source.as_object_mut().unwrap();
+            source.remove("canvas");
+            source.remove("animate");
+            source.insert("type".into(), json!("image"));
+            source.insert("url".into(), json!(url));
+            used = true;
+        }
+    }
+    if used {
+        style["metadata"]["test"].as_object_mut().unwrap().remove("addFakeCanvas");
+    }
+}
+
 // A single local image installed before the first drawable frame can use
 // the normal sprite path. Never collapse image replacement or layer edits.
 struct InitialImage {
@@ -160,11 +217,7 @@ fn initial_image(style: &mut Value) -> Option<InitialImage> {
     if image[0] != "addImage" || image.get(4).is_some() {
         return None;
     }
-    let path = image[2].as_str()?;
-    let file = Path::new(path.strip_prefix("./").unwrap_or(path));
-    if !file.components().all(|c| matches!(c, std::path::Component::Normal(_))) || !path.ends_with(".png") {
-        return None;
-    }
+    let file = structure::local_png(image[2].as_str()?)?;
     if let Some(options) = image.get(3) {
         for (key, value) in options.as_object()? {
             match key.as_str() {
@@ -254,6 +307,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
         .collect();
     let outcomes = run_cases(&cases, |(id, path)| {
         let mut style = initial_style(read_json(path), |file| read_json(&suite.assets.join("styles").join(file)));
+        static_fixture(&mut style);
         let image = initial_image(&mut style);
         let mut layer_types: BTreeSet<String> = style["layers"]
             .as_array()
@@ -262,6 +316,11 @@ pub fn run(root: &Path, filter: Option<&str>) {
             .filter_map(|l| l["type"].as_str().map(str::to_owned))
             .collect();
         for op in style["metadata"]["test"]["operations"].as_array().into_iter().flatten() {
+            if op[0] == "addLayer"
+                && let Some(ty) = op[1]["type"].as_str()
+            {
+                layer_types.insert(ty.into());
+            }
             if op[0] == "setStyle" {
                 for l in op[1]["layers"].as_array().into_iter().flatten() {
                     if let Some(t) = l["type"].as_str() {
@@ -568,18 +627,13 @@ fn projected_one(
     Ok((hash, Some(format!("{n} pixels differ from the snapshot (UPDATE_SNAPSHOTS=1 to accept)"))))
 }
 
-/// The host loop: answer `needs()` from the local assets until it is empty, then render.
-fn render(
+fn new_renderer(
     style: &Value,
     view: View,
     projected: Option<&ProjectedView>,
     image: Option<&InitialImage>,
     suite: &Suite,
-    out_dir: &Path,
-) -> Result<Vec<u8>, String> {
-    let edits = style["metadata"]["test"]["operations"].as_array().is_some_and(|ops| {
-        ops.iter().any(|op| op[0].as_str().is_some_and(|name| LAYER_OPERATIONS.contains(&name) || name == "setStyle"))
-    });
+) -> Result<Renderer, String> {
     let mut r = Renderer::new(&style.to_string(), view).map_err(|e| e.to_string())?;
     if let Some(p) = projected {
         r.set_projected_view(p).map_err(|e| e.to_string())?;
@@ -594,6 +648,59 @@ fn render(
     if let Some(image) = image {
         image.provide(&mut r, &suite.assets, view.pixel_ratio)?;
     }
+    Ok(r)
+}
+
+// A second draw can repeat the same stale cache. Rebuild the final document
+// from the initial style (or a leading inline replacement) and paint writes.
+fn final_paint_style(style: &Value) -> Option<Value> {
+    let ops = style["metadata"]["test"]["operations"].as_array()?;
+    let (base, ops) = match ops.as_slice() {
+        [first, rest @ ..] if first[0] == "setStyle" => (&first[1], rest),
+        ops => (style, ops),
+    };
+    if !ops.iter().any(|op| op[0] == "setPaintProperty")
+        || !ops.iter().all(|op| op[0] == "setPaintProperty" || op[0] == "wait")
+    {
+        return None;
+    }
+    let mut result = base.clone();
+    let layers = result["layers"].as_array_mut()?;
+    for op in ops.iter().filter(|op| op[0] == "setPaintProperty") {
+        let layer = layers.iter_mut().find(|l| l["id"] == op[1])?;
+        let key = op[2].as_str()?;
+        if op[3].is_null() {
+            if let Some(paint) = layer.get_mut("paint").and_then(Value::as_object_mut) {
+                paint.remove(key);
+            }
+        } else {
+            layer["paint"][key] = op[3].clone();
+        }
+    }
+    // View and renderer options belong to the test even after setStyle.
+    let mut test = style["metadata"]["test"].clone();
+    test.as_object_mut()?.remove("operations");
+    result["metadata"]["test"] = test;
+    Some(result)
+}
+
+/// The host loop: answer `needs()` from the local assets until it is empty, then render.
+fn render(
+    style: &Value,
+    view: View,
+    projected: Option<&ProjectedView>,
+    image: Option<&InitialImage>,
+    suite: &Suite,
+    out_dir: &Path,
+) -> Result<Vec<u8>, String> {
+    let edits = style["metadata"]["test"]["operations"].as_array().is_some_and(|ops| {
+        ops.iter().any(|op| {
+            op[0].as_str().is_some_and(|name| {
+                LAYER_OPERATIONS.contains(&name) || name == "setStyle" || structure::is_operation(name)
+            })
+        })
+    });
+    let mut r = new_renderer(style, view, projected, image, suite)?;
     if edits {
         // GL JS waits for load before replay. Populate caches even without a leading wait.
         load_resources(&mut r, suite)?;
@@ -611,16 +718,22 @@ fn render(
     let start = Instant::now();
     let again = r.render();
     let warm = start.elapsed();
-    let error = match again {
+    let mut error = match again {
         Err(e) => Some(e.to_string()),
         Ok(pixels) => compare_reuse(&rgba, &pixels),
     };
-    reuse.lock().unwrap().insert(
-        id,
-        json!({
-            "first_us": first.as_micros(), "reuse_us": warm.as_micros(), "error": error
-        }),
-    );
+    let mut sample = json!({"first_us": first.as_micros(), "reuse_us": warm.as_micros()});
+    if error.is_none()
+        && let Some(final_style) = final_paint_style(style)
+    {
+        let mut fresh = new_renderer(&final_style, view, projected, image, suite)?;
+        load_resources(&mut fresh, suite)?;
+        let pixels = fresh.render().map_err(|e| e.to_string())?;
+        error = compare_reuse(&rgba, &pixels).map(|e| format!("paint replay vs fresh style: {e}"));
+        sample["fresh_paint"] = json!(true);
+    }
+    sample["error"] = json!(error);
+    reuse.lock().unwrap().insert(id, sample);
     Ok(rgba)
 }
 
@@ -694,10 +807,16 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
     let Some(ops) = style["metadata"]["test"]["operations"].as_array() else {
         return Ok(());
     };
+    // Keep a mutable document only for source/layer changes. Do not reapply a
+    // stale document after a layout or paint edit in a mixed sequence.
+    let mut document = structure::document(style);
     let mut global_state = serde_json::Map::new();
     let settle = ops.iter().any(|op| {
         op[0].as_str().is_some_and(|name| {
-            CAMERA_OPERATIONS.contains(&name) || LAYER_OPERATIONS.contains(&name) || name == "setStyle"
+            CAMERA_OPERATIONS.contains(&name)
+                || LAYER_OPERATIONS.contains(&name)
+                || name == "setStyle"
+                || structure::is_operation(name)
         })
     });
     let mut zoom_ranges = layer_zoom_ranges(style);
@@ -705,6 +824,20 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
     for (index, op) in ops.iter().enumerate() {
         let Some(name) = op.get(0).and_then(Value::as_str) else { continue };
         match name {
+            "addImage" => {
+                let file = structure::image_path(op).ok_or("invalid image name or path")?;
+                let bytes = fs::read(suite.assets.join(file)).map_err(|e| e.to_string())?;
+                r.add_image(op[1].as_str().ok_or("invalid image name")?, &bytes, 1., false)
+                    .map_err(|e| e.to_string())?;
+            }
+            "removeImage" => {
+                r.remove_image(op[1].as_str().ok_or("invalid image name")?).map_err(|e| e.to_string())?;
+            }
+            "addLayer" | "removeLayer" | "addSource" | "removeSource" => {
+                let next = document.as_mut().ok_or("missing style for structural edit")?;
+                structure::apply(next, op)?;
+                r.set_style(&next.to_string()).map_err(|e| e.to_string())?;
+            }
             "setStyle" => {
                 let next = op.get(1).filter(|v| v.is_object()).ok_or_else(|| format!("invalid setStyle: {op}"))?;
                 r.set_style(&next.to_string()).map_err(|e| e.to_string())?;
@@ -718,6 +851,11 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
                     "setLayoutProperty" => LayerEdit::Layout {
                         id,
                         property: op[2].as_str().ok_or("expected a layout property")?,
+                        value: op[3].clone(),
+                    },
+                    "setPaintProperty" => LayerEdit::Paint {
+                        id,
+                        property: op[2].as_str().ok_or("expected a paint property")?,
                         value: op[3].clone(),
                     },
                     "setFilter" => LayerEdit::Filter { id, filter: op[2].clone() },
@@ -883,6 +1021,23 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
     }
     let t = &style["metadata"]["test"];
     let ops = t["operations"].as_array().into_iter().flatten();
+    if let Some(mut document) = structure::document(style) {
+        for op in ops.clone() {
+            match op[0].as_str() {
+                Some("addImage" | "removeImage" | "wait") => (),
+                Some(name) if CAMERA_OPERATIONS.contains(&name) => (),
+                Some(name) if structure::is_operation(name) => {
+                    if let Err(reason) = structure::apply(&mut document, op) {
+                        return Some(reason);
+                    }
+                    if let Some(reason) = style_exclusion(ex, &document) {
+                        return Some(reason);
+                    }
+                }
+                _ => return Some("mixed structural and property/state updates".into()),
+            }
+        }
+    }
     // Synchronous resource loading settles an idle wait before the next draw.
     // Keep timers and other event waits out of static replay.
     let static_replay = t.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.0))
@@ -896,8 +1051,16 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
                     && op.get(4).is_none()
                     && op[2].as_str().is_some_and(|k| rule("layout_properties", k).is_none())
             }
+            Some("setPaintProperty") => {
+                op.get(3).is_some()
+                    && op.get(4).is_none()
+                    && op[2].as_str().is_some_and(|key| !key.ends_with("-transition"))
+            }
             Some("setLayerZoomRange") => op.get(3).is_some() && op.get(4).is_none(),
             Some("setFilter") => op.get(2).is_some() && op.get(3).is_none(),
+            Some("addImage") => structure::image_path(op).is_some(),
+            Some("removeImage") => op[1].as_str().is_some_and(|id| !id.is_empty()) && op.get(2).is_none(),
+            Some(name) if structure::is_operation(name) => true,
             Some("setStyle") => op.get(1).is_some_and(Value::is_object) && op.get(2).is_none(),
             Some(name) => STATE_OPERATIONS.contains(&name),
             None => false,
@@ -906,7 +1069,10 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
         !NOOP_OPERATIONS.contains(op)
             && !STATE_OPERATIONS.contains(op)
             && !(static_replay
-                && (CAMERA_OPERATIONS.contains(op) || LAYER_OPERATIONS.contains(op) || *op == "setStyle"))
+                && (CAMERA_OPERATIONS.contains(op)
+                    || LAYER_OPERATIONS.contains(op)
+                    || *op == "setStyle"
+                    || structure::is_operation(op)))
     }) {
         return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
     }
@@ -1055,6 +1221,45 @@ mod tests {
     }
 
     #[test]
+    fn paint_replay_draws_each_wait_and_matches_the_final_document() {
+        let style = json!({"version":8,"sources":{},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":"red","background-opacity":0.5}}
+        ], "metadata":{"test":{"operations":[
+            ["setPaintProperty","bg","background-color","green"], ["wait"],
+            ["setPaintProperty","bg","background-opacity",null],
+            ["setPaintProperty","bg","background-color","blue"], ["wait"]
+        ]}}});
+        let final_style = final_paint_style(&style).unwrap();
+        assert_eq!(final_style["layers"][0]["paint"], json!({"background-color":"blue"}));
+        let view = View::tile(0, 0, 0, 16);
+        let suite = Suite { reuse: Some(Mutex::default()), ..empty_suite() };
+        let actual = render(&style, view, None, None, &suite, Path::new("paint")).unwrap();
+        assert_eq!(actual[..4], [0, 0, 255, 255]);
+        let sample = &suite.reuse.unwrap().into_inner().unwrap()["paint"];
+        assert_eq!(sample["fresh_paint"], true);
+        assert_eq!(sample["error"], Value::Null);
+    }
+
+    #[test]
+    fn paint_after_inline_style_matches_a_fresh_draw() {
+        let next = json!({"version":8,"sources":{},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":"red"}}
+        ]});
+        let style = json!({"version":8,"sources":{},"layers":[],"metadata":{"test":{
+            "maxZoom":12,"operations":[["setStyle",next],["wait"],["setPaintProperty","bg","background-color","blue"],["wait"]]
+        }}});
+        let final_style = final_paint_style(&style).unwrap();
+        assert_eq!(final_style["metadata"]["test"], json!({"maxZoom":12}));
+        assert_eq!(final_style["layers"][0]["paint"]["background-color"], "blue");
+        let suite = Suite { reuse: Some(Mutex::default()), ..empty_suite() };
+        let pixels = render(&style, View::tile(0, 0, 0, 16), None, None, &suite, Path::new("replacement")).unwrap();
+        assert_eq!(pixels[..4], [0, 0, 255, 255]);
+        let sample = &suite.reuse.unwrap().into_inner().unwrap()["replacement"];
+        assert_eq!(sample["fresh_paint"], true);
+        assert_eq!(sample["error"], Value::Null);
+    }
+
+    #[test]
     fn set_layer_zoom_range_null_keeps_existing_bound() {
         let suite = empty_suite();
         let view = View::tile(0, 0, 0, 16);
@@ -1088,6 +1293,62 @@ mod tests {
     }
 
     #[test]
+    fn flat_roll_adds_to_bearing_only_when_unobservable() {
+        let style = json!({"roll":45,"bearing":30,"layers":[{"type":"symbol"}]});
+        let mut flat = style.clone();
+        static_fixture(&mut flat);
+        assert_eq!(flat["bearing"], 75.);
+        assert!(flat.get("roll").is_none());
+        for other in [
+            json!({"pitch":1}),
+            json!({"projection":{"type":"globe"}}),
+            json!({"projection":{"type":["global-state","projection"]}}),
+            json!({"layers":[{"filter":[">",["bearing"],40]}]}),
+            json!({"metadata":{"test":{"operations":[["setBearing",25]]}}}),
+        ] {
+            let mut unsupported = style.clone();
+            unsupported.as_object_mut().unwrap().extend(other.as_object().unwrap().clone());
+            let original = unsupported.clone();
+            static_fixture(&mut unsupported);
+            assert_eq!(unsupported, original);
+            assert!(exclusion(&json!({}), &unsupported).is_some());
+        }
+    }
+
+    #[test]
+    fn fake_canvas_requires_a_matching_static_local_png() {
+        let style = json!({
+            "sources":{"photo":{"type":"canvas","animate":false,"canvas":"frame","coordinates":[[1,1],[2,1],[2,0],[1,0]]}},
+            "metadata":{"test":{"addFakeCanvas":{"id":"frame","image":"./image/0.png"}}}
+        });
+        let mut converted = style.clone();
+        static_fixture(&mut converted);
+        let source = &converted["sources"]["photo"];
+        assert_eq!(source["type"], "image");
+        assert_eq!(source["url"], "local://image/0.png");
+        assert_eq!(source["coordinates"], style["sources"]["photo"]["coordinates"]);
+        assert!(source.get("canvas").is_none() && source.get("animate").is_none());
+        assert!(converted["metadata"]["test"].get("addFakeCanvas").is_none());
+        for file in ["/x.png", "../x.png", "image/%2E%2E/x.png", "image/../x.png", "https://example.com/x.png", "x.jpg"]
+        {
+            let mut invalid = style.clone();
+            invalid["metadata"]["test"]["addFakeCanvas"]["image"] = json!(file);
+            let original = invalid.clone();
+            static_fixture(&mut invalid);
+            assert_eq!(invalid, original);
+        }
+        let mut wrong_id = style.clone();
+        wrong_id["metadata"]["test"]["addFakeCanvas"]["id"] = json!("other");
+        let mut update = style.clone();
+        update["metadata"]["test"]["operations"] = json!([["wait"], ["updateFakeCanvas", "photo", "a.png", "b.png"]]);
+        for mut unsupported in [wrong_id, update] {
+            let original = unsupported.clone();
+            static_fixture(&mut unsupported);
+            assert_eq!(unsupported, original);
+        }
+    }
+
+    #[test]
     fn initial_image_preserves_density_and_checks_added_layers() {
         let mut style = json!({"version":8, "sources":{}, "layers":[], "metadata":{"test":{"operations":[
             ["wait"], ["addImage","pin","./image/pin.png",{"pixelRatio":1.5,"sdf":true}], ["wait"],
@@ -1104,10 +1365,23 @@ mod tests {
     }
 
     #[test]
+    fn image_replacement_runs_on_the_live_renderer() {
+        let add = json!(["addImage", "pin", "image/pin.png"]);
+        let mut style = json!({"version":8,"sources":{},"layers":[],"metadata":{"test":{
+            "operations":[add, ["wait"], ["removeImage", "pin"], add, ["wait"]]
+        }}});
+        let original = style.clone();
+        assert!(initial_image(&mut style).is_none());
+        assert_eq!(style, original);
+        assert_eq!(exclusion(&json!({}), &style), None);
+    }
+
+    #[test]
     fn unsupported_image_sequences_are_left_intact() {
         let add = json!(["addImage", "pin", "image/pin.png"]);
         for ops in [
-            json!([add, ["wait"], ["removeImage", "pin"], add, ["wait"]]),
+            json!([add, ["wait"], ["removeImage", "pin", {}], add, ["wait"]]),
+            json!([add, ["wait"], ["removeImage", ""]]),
             json!([add,["wait",50],["addLayer",{"id":"x"}],["wait"]]),
             json!([["addImage", "pin", "../pin.png"], ["wait"]]),
             json!([["addImage","pin","image/pin.png",{"pixelRatio":0}],["wait"]]),
@@ -1203,7 +1477,7 @@ mod tests {
         let rules = json!({"layout_properties":{"symbol-height-offset":"3D"}});
         let mut style = json!({"metadata":{"test":{"operations":[["setZoom", 2], ["wait"],
             ["setFilter","a",null],["setLayoutProperty","a","visibility","none"],
-            ["setLayerZoomRange","a",1,4],["wait"]]}}});
+            ["setLayerZoomRange","a",1,4],["wait"],["setPaintProperty","a","fill-color",null]]}}});
         assert_eq!(exclusion(&rules, &style), None);
         style["metadata"]["test"]["operations"][5] = json!(["wait", "idle"]);
         assert_eq!(exclusion(&rules, &style), None);
@@ -1211,7 +1485,8 @@ mod tests {
             json!(["wait", 100]),
             json!(["wait", "render"]),
             json!(["wait", "idle", 100]),
-            json!(["setPaintProperty", "a", "fill-opacity", 0]),
+            json!(["setPaintProperty", "a", "fill-opacity", 0, {}]),
+            json!(["setPaintProperty", "a", "fill-opacity-transition", {"duration":100}]),
             json!(["setFilter", "a", null, {}]),
             json!(["setLayoutProperty", "a", "symbol-height-offset", 5]),
         ] {

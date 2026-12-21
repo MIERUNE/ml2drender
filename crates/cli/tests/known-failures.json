@@ -4,6 +4,11 @@
     "max_hyab_rmse": 0.005
   },
   "overrides": {
+    "fill-rounded-corner-distance/set-at-runtime": {"max_diff_pixels": 8, "reason": "Paint replay matches a fresh render of the final style."},
+    "regressions/mapbox-gl-js#2534": {"max_diff_pixels": 17, "max_hyab_rmse": 0.009356, "reason": "Paint replay matches a fresh render of the final style."},
+    "regressions/mapbox-gl-js#5953": {"max_hyab_rmse": 0.023175, "reason": "Paint replay matches a fresh render of the final style."},
+    "runtime-styling/hillshade-array-property-mismatch": {"max_hyab_rmse": 0.013455, "reason": "Paint replay matches a fresh render of the final style."},
+
     "background-color/colorSpace-hcl": {
       "max_hyab_rmse": 0.07471,
       "reason": "Uniform HCL color differs from GL JS reference despite zero pixel mismatches."
@@ -12,6 +17,11 @@
     "basic-v9/z0-narrow-y": {"max_diff_pixels": 22},
     "basic-v9/z0-wide-x": {"max_diff_pixels": 22},
     "bright-v9/z0": {"max_diff_pixels": 64, "max_hyab_rmse": 0.005774},
+    "canvas/default": {
+      "max_diff_pixels": 3,
+      "max_hyab_rmse": 0.03139,
+      "reason": "The PNG-backed canvas has the same reference and output as image/default. Use the same bounds."
+    },
     "circle-radius/antimeridian": {"max_diff_pixels": 2, "max_hyab_rmse": 0.010578},
     "color-relief/hillshade": {"max_hyab_rmse": 0.006732},
     "combinations/background-opaque--heatmap-translucent": {"max_hyab_rmse": 0.014505},
@@ -231,6 +241,10 @@
     "resampling/hillshade/default": {"max_hyab_rmse": 0.005129},
     "resampling/hillshade/function": {"max_hyab_rmse": 0.007284},
     "resampling/hillshade/literal": {"max_hyab_rmse": 0.007284},
+    "runtime-styling/layer-add-fill": {
+      "max_hyab_rmse": 0.023175,
+      "reason": "Same reference and rendered pixels as fill-opacity/default and runtime-styling/set-style-layer-add-fill."
+    },
     "runtime-styling/set-style-layer-add-fill": {"max_hyab_rmse": 0.023175},
     "sky/atmosphere-blend/default": {"max_diff_pixels": 7},
     "sky/atmosphere-blend/function": {"max_diff_pixels": 9, "max_hyab_rmse": 0.00509},

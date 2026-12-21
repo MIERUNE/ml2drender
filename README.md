@@ -11,7 +11,7 @@
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> ml2drender draws 2D layers on flat maps and zero-pitch globes. A globe style can opt into [atmospheric scattering](docs/measurements/globe-atmosphere.md) with `sky.atmosphere-blend`. Terrain, camera pitch, fog and fill extrusions remain out of scope. Convert fill extrusions to fills to draw their footprints.
+> ml2drender draws 2D layers on flat maps and zero-pitch globes. A globe style can opt into [atmospheric scattering](docs/measurements/globe-atmosphere.md) with `sky.atmosphere-blend`. Terrain, camera pitch, fog and fill extrusions remain out of scope. Convert fill extrusions to fills to draw their footprints. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 
@@ -248,6 +248,7 @@ use serde_json::json;
 
 renderer.apply_layer_edits([
     LayerEdit::Layout { id: "roads", property: "visibility", value: json!("visible") },
+    LayerEdit::Paint { id: "roads", property: "line-color", value: json!("#3274ab") },
     LayerEdit::Filter { id: "roads", filter: json!(["==", ["get", "class"], "primary"]) },
     LayerEdit::ZoomRange { id: "labels", min: Some(6.0), max: None },
 ])?;
@@ -255,15 +256,26 @@ renderer.apply_layer_edits([
 
 Operations run in order. The last assignment to a field wins. Each changed layer compiles
 once from its final declaration. If the batch returns an error, no edits take effect.
-For one change, use `set_layout_property`, `set_filter` or `set_layer_zoom_range`.
+For one change, use `set_layout_property`, `set_paint_property`, `set_filter` or `set_layer_zoom_range`.
 
-Use JSON null to clear a filter or restore a layout default. Zoom bounds are inclusive at the
+Use JSON null to clear a filter or restore a layout or paint default. Zoom bounds are inclusive at the
 lower end and exclusive at the upper end. Pass `None` to remove a bound (unlike MapLibre GL JS
 `setLayerZoomRange`, where `null` leaves the bound unchanged). After editing,
 check `needs()` and supply missing resources before rendering. Changing `text-field` can require
 additional glyphs. Vector tiles initially keep only attributes the style uses. If an edit needs
 a discarded attribute, the renderer requests that source's tiles again. The host can serve these
 requests from a byte cache. Edits take effect immediately without transitions.
+
+### Changing images in Rust
+
+Use `renderer.add_image(name, bytes, pixel_ratio, sdf)?` to register a PNG, JPEG
+or WebP for patterns, icons and image expressions. Supply a new name and a finite,
+positive pixel ratio. To replace a registered image, call `renderer.remove_image(name)?`
+and register the new image. Removal is limited to images added by the caller.
+
+The renderer retains registered images when the pixel ratio changes or a replacement
+style uses the same sprite sources. Changing those sources clears the registrations.
+Check `needs()` again before drawing.
 
 ### Replacing a style in Rust
 
@@ -315,17 +327,26 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1385 applicable) | 1371 pass / 14 fail (99.0%) |
-| GL JS render tests with `font-faces` (1389 applicable) | 1375 pass / 14 fail (99.0%) |
+| GL JS render tests, default build (1459 applicable) | 1445 pass / 14 fail (99.0%) |
+| GL JS render tests with `font-faces` (1463 applicable) | 1449 pass / 14 fail (99.0%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 
 If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` adds the Noto subsets used by the font tests.
 
-The runner replays untimed camera, state, inline style, layout, filter and layer zoom range updates on one renderer. For layer edits it draws the initial view before applying operations. Before the first frame an empty map may load a local style or add a source and its matching layer. The runner handles an idle wait after a layer edit by finishing pending resource loads. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
+The runner replays untimed camera, state, inline style, paint, layout, filter and
+layer zoom range updates on one renderer. It can also replay changes to
+layers, sources and local PNG images. The runner draws the initial view
+before live edits. An idle wait settles pending resource loads. Before the
+first frame, an empty map can load a local style or add a source and its
+matching layer. A single PNG can also be supplied with density and SDF options.
+See [runtime edit coverage](docs/measurements/live-layer-edits.md) for
+accepted sequences and remaining exclusions.
 
-With `font-faces`, the 477 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
+The [static fixture runner](docs/measurements/static-fixtures.md) covers unpitched Mercator roll and PNG-backed canvases under the conditions described there.
+
+With `font-faces`, the 403 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
@@ -374,7 +395,9 @@ pnpm bench base=<dir> head=.   # compares WASM performance between two checkouts
 
 CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
 the same view twice on one renderer. A change in any RGBA byte fails the run,
-including for cases with a known difference from GL JS. Add a case substring
+including for cases with a known difference from GL JS. For [paint
+replays](docs/measurements/layer-edits.md#live-paint-updates), it also compares the
+entire framebuffer with a fresh render of the final style. Add a case substring
 to reproduce a failure, for example `ML2D_VERIFY_REUSE=1 pnpm test:render filter/bearing`.
 
 The `wasm-render` job runs the same Rust CLI and quality checks with SIMD
