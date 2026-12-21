@@ -202,7 +202,7 @@ impl HillshadeParams {
             _ => vec![],
         };
         let colors = |v: Value| match v {
-            Value::ColorArray(a) => a.iter().map(|c| color(&Value::Color(*c), 1.0)).collect(),
+            Value::ColorArray(a) => a.iter().map(|c| super::rgba(*c, 1.0)).collect(),
             Value::Color(_) => vec![color(&v, 1.0)],
             _ => vec![],
         };
@@ -586,10 +586,7 @@ impl ColorRamp {
         {
             for &l in labels {
                 let g = ctx.eval_context(ctx.transform.zoom).with_elevation(l);
-                let c = match prop.evaluate(&g) {
-                    Value::Color(c) => c,
-                    _ => crate::expression::color::Color::TRANSPARENT,
-                };
+                let c = prop.evaluate_color(&g).unwrap_or(crate::expression::color::Color::TRANSPARENT);
                 elevations.push(l);
                 colors.push(ramp_texel(&c));
             }

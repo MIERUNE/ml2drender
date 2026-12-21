@@ -9,7 +9,7 @@ use super::shaping::{self, ONE_EM, Tex, WritingMode};
 use crate::expression::Value;
 use crate::image::Filter;
 use crate::render::raster::{self, Rgba, Target};
-use crate::render::{Ctx, EXTENT, color, num};
+use crate::render::{Ctx, EXTENT, color, num, rgba};
 use crate::style::{Layer, PropValue};
 use crate::tile::{RenderTile, Transform};
 use std::borrow::Cow;
@@ -583,7 +583,7 @@ fn paint_for(
     if let Some(scan) = pass.scan.as_mut() {
         let row = scan.evaluate_with_state(&feature.f.feature, ctx.feature_state(pass.layer, &feature.f));
         let fill = match override_color {
-            Some(c) => color(&Value::Color(c), 1.0),
+            Some(c) => rgba(c, 1.0),
             None => color(&row[0], 1.0),
         };
         return Paint {
@@ -600,12 +600,12 @@ fn paint_for(
             Cow::Owned(ctx.eval_paint(pass.layer, pass.props[i], Some(&feature.f), &bucket.tile, ctx.transform.zoom))
         }
     };
-    let mut fill = p(0);
-    if let Some(c) = override_color {
-        fill = Cow::Owned(Value::Color(c));
-    }
+    let fill = match override_color {
+        Some(c) => rgba(c, 1.0),
+        None => color(&p(0), 1.0),
+    };
     Paint {
-        fill: color(&fill, 1.0),
+        fill,
         halo: color(&p(1), 1.0),
         opacity: num(&p(2)) as f32,
         halo_width: num(&p(3)) as f32,

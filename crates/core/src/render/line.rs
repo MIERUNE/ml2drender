@@ -575,12 +575,9 @@ impl Gradient {
                 (0..width)
                     .map(|i| {
                         let t = i as f64 / (width - 1) as f64;
-                        let c = match prop
-                            .evaluate(&ctx.eval_context(f64::NAN).with_line_progress(start * (1.0 - t) + end * t))
-                        {
-                            Value::Color(c) => c,
-                            _ => crate::expression::color::Color::TRANSPARENT,
-                        };
+                        let c = prop
+                            .evaluate_color(&ctx.eval_context(f64::NAN).with_line_progress(start * (1.0 - t) + end * t))
+                            .unwrap_or(crate::expression::color::Color::TRANSPARENT);
                         let [red, green, blue, alpha] = c.premultiplied_rgba();
                         let a = (alpha * 255.0).round();
                         let un = |v: f64| {

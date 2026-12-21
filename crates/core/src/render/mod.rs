@@ -725,6 +725,12 @@ impl BucketKey {
     pub(crate) fn geometry(layer: &Layer, ctx: &Ctx) -> Self {
         Self::Geometry { layout: layer.layout_group_index(), crs: ctx.transform.crs_key() }
     }
+
+    pub(crate) fn layout_group(&self) -> usize {
+        match *self {
+            Self::Geometry { layout, .. } | Self::RoundedFill { layout, .. } | Self::Symbol { layout, .. } => layout,
+        }
+    }
 }
 
 /// Camera-independent bucket data of one tile, by layout group. It lives as long as the tile's
@@ -1817,9 +1823,14 @@ pub fn num2(v: &Value) -> [f64; 2] {
 }
 
 /// Premultiplied color times opacity.
+pub fn rgba(c: crate::expression::color::Color, opacity: f64) -> Rgba {
+    c.premultiplied_rgba().map(|v| (v * opacity) as f32)
+}
+
+/// Premultiplied color times opacity.
 pub fn color(v: &Value, opacity: f64) -> Rgba {
     match v {
-        Value::Color(c) => c.premultiplied_rgba().map(|v| (v * opacity) as f32),
+        Value::Color(c) => rgba(**c, opacity),
         _ => [0.0; 4],
     }
 }

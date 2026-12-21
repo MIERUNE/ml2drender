@@ -331,9 +331,28 @@ pub struct Renderer {
     feature_states: render::FeatureStates,
 }
 
-fn global_state_eq(a: &expression::GlobalState, b: &expression::GlobalState) -> bool {
-    let (a, b) = (a.values(), b.values());
-    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| value_same(v, w)))
+fn changed_global_state_keys<'a>(
+    prev: Option<&'a expression::GlobalState>,
+    next: Option<&'a expression::GlobalState>,
+) -> hash::HashSet<&'a str> {
+    let mut changed = hash::HashSet::default();
+    let prev = prev.map(|s| s.values());
+    let next = next.map(|s| s.values());
+    if let Some(prev) = prev {
+        for (k, v) in prev.iter() {
+            if !next.and_then(|m| m.get(k)).is_some_and(|w| value_same(v, w)) {
+                changed.insert(k.as_ref());
+            }
+        }
+    }
+    if let Some(next) = next {
+        for (k, v) in next.iter() {
+            if !prev.and_then(|m| m.get(k)).is_some_and(|w| value_same(v, w)) {
+                changed.insert(k.as_ref());
+            }
+        }
+    }
+    changed
 }
 
 fn object_same(a: &expression::Object, b: &expression::Object) -> bool {
@@ -848,23 +867,74 @@ impl Renderer {
 
     /// Override `["global-state", ...]` values for subsequent renders. Keys absent from `state`
     /// still fall back to the style's declared `state` defaults; `None` restores all defaults.
-    /// Changing global state clears cached layer buckets and label plans while keeping decoded
-    /// tiles, sprites and glyphs.
+    /// Clears cached layer buckets only for layout groups whose filter or layout reads a changed
+    /// key (and label plans when a symbol layer's filter, layout, or visibility reads a changed
+    /// key), keeping paint-only updates bucket-warm along with decoded tiles, sprites and glyphs.
     pub fn set_global_state(&mut self, state: Option<expression::GlobalState>) {
         let state = state.filter(|s| !s.values().is_empty());
-        let same = match (&self.global_state, &state) {
-            (None, None) => true,
-            (Some(a), Some(b)) => global_state_eq(a, b),
-            _ => false,
-        };
-        if same {
+        let changed = changed_global_state_keys(self.global_state.as_ref(), state.as_ref());
+        if changed.is_empty() {
             return;
         }
+        let intersects = |keys: &BTreeSet<String>| !keys.is_empty() && changed.iter().any(|&k| keys.contains(k));
+        let mut invalidated_layouts: HashMap<&str, hash::HashSet<usize>> = HashMap::default();
+        let mut invalidated_rounded: HashMap<&str, hash::HashSet<usize>> = HashMap::default();
+        let mut clear_glyph_plan = false;
+        for layer in &self.style.layers {
+            let (bucket_dirty, visibility_dirty, paint_dirty) = match &layer.global_state_keys {
+                Some(keys) => (
+                    intersects(&keys.filter) || intersects(&keys.layout),
+                    intersects(&keys.visibility),
+                    intersects(&keys.paint),
+                ),
+                None => (true, true, true),
+            };
+            let is_symbol = *layer.layer_type() == LayerType::Symbol;
+            if bucket_dirty {
+                if let Some(source) = layer.source() {
+                    invalidated_layouts.entry(source).or_default().insert(layer.layout_group_index());
+                }
+                if is_symbol {
+                    clear_glyph_plan = true;
+                }
+            } else if paint_dirty
+                && *layer.layer_type() == LayerType::Fill
+                && layer.paint_properties().is_set("fill-rounded-corner-distance")
+                && intersects(&layer.paint("fill-rounded-corner-distance").global_state_keys())
+                && let Some(source) = layer.source()
+            {
+                invalidated_rounded.entry(source).or_default().insert(layer.layout_group_index());
+            }
+            if visibility_dirty && is_symbol {
+                clear_glyph_plan = true;
+            }
+        }
+        let invalidated_layouts: Vec<(String, hash::HashSet<usize>)> =
+            invalidated_layouts.into_iter().map(|(s, ls)| (s.to_owned(), ls)).collect();
+        let invalidated_rounded: Vec<(String, hash::HashSet<usize>)> =
+            invalidated_rounded.into_iter().map(|(s, ls)| (s.to_owned(), ls)).collect();
         self.invalidate_frame();
         self.global_state = state;
-        *self.glyph_plan.get_mut() = None;
-        for src in self.sources.values_mut() {
-            src.buckets.get_mut().clear();
+        if clear_glyph_plan {
+            *self.glyph_plan.get_mut() = None;
+        }
+        for (source, layouts) in invalidated_layouts {
+            if let Some(src) = self.sources.get_mut(&source) {
+                for tile_buckets in src.buckets.get_mut().values() {
+                    tile_buckets.borrow_mut().retain(|k, _| !layouts.contains(&k.layout_group()));
+                }
+                src.buckets.get_mut().retain(|_, tile_buckets| !tile_buckets.borrow().is_empty());
+            }
+        }
+        for (source, layouts) in invalidated_rounded {
+            if let Some(src) = self.sources.get_mut(&source) {
+                for tile_buckets in src.buckets.get_mut().values() {
+                    tile_buckets.borrow_mut().retain(
+                        |k, _| !matches!(k, render::BucketKey::RoundedFill { layout, .. } if layouts.contains(layout)),
+                    );
+                }
+                src.buckets.get_mut().retain(|_, tile_buckets| !tile_buckets.borrow().is_empty());
+            }
         }
     }
 
@@ -4294,7 +4364,7 @@ mod tests {
         {
             let mut r = make();
             let mut state = expression::Object::new();
-            let blue = expression::Value::Color(expression::color::Color::new(0., 0., 1., 1.));
+            let blue = expression::Value::Color(expression::color::Color::new(0., 0., 1., 1.).into());
             state.insert("color".into(), expression::Value::from_json(&blue.to_json()));
             r.set_feature_state("s", None, "1", &state);
             prime_fade(&mut r);
@@ -5977,6 +6047,446 @@ mod tests {
         r.set_global_state_json(None).unwrap();
         let restored_img = r.render().unwrap();
         assert_eq!(restored_img, default_img);
+    }
+
+    #[test]
+    fn global_state_paint_only_keeps_buckets_and_glyph_plan() {
+        let style = serde_json::json!({
+            "version": 8,
+            "glyphs": "/glyphs/{fontstack}/{range}",
+            "state": {
+                "fill": { "default": "#ff0000" },
+                "line": { "default": "#00ff00" },
+                "text": { "default": "#0000ff" }
+            },
+            "sources": {
+                "g": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "type": "Feature",
+                                "geometry": {
+                                    "type": "Polygon",
+                                    "coordinates": [[[-20, -20], [20, -20], [20, 20], [-20, 20], [-20, -20]]]
+                                },
+                                "properties": {}
+                            },
+                            {
+                                "type": "Feature",
+                                "geometry": {
+                                    "type": "LineString",
+                                    "coordinates": [[-20, 0], [20, 0]]
+                                },
+                                "properties": {}
+                            },
+                            {
+                                "type": "Feature",
+                                "geometry": { "type": "Point", "coordinates": [0, 0] },
+                                "properties": { "label": "A" }
+                            }
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {
+                    "id": "poly",
+                    "type": "fill",
+                    "source": "g",
+                    "paint": { "fill-color": ["global-state", "fill"] }
+                },
+                {
+                    "id": "road",
+                    "type": "line",
+                    "source": "g",
+                    "paint": { "line-color": ["global-state", "line"], "line-width": 8 }
+                },
+                {
+                    "id": "lbl",
+                    "type": "symbol",
+                    "source": "g",
+                    "layout": {
+                        "text-field": ["get", "label"],
+                        "text-font": ["Test Font"],
+                        "text-allow-overlap": true
+                    },
+                    "paint": { "text-color": ["global-state", "text"] }
+                }
+            ]
+        })
+        .to_string();
+        let view = View {
+            center: [0.0, 0.0],
+            zoom: 1.0,
+            bearing: 0.0,
+            width: 64,
+            height: 64,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let glyph_a = synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+        let provide_glyphs = |r: &mut Renderer| {
+            for res in r.needs() {
+                assert_eq!(res.url, "/glyphs/Test Font/0-255");
+                r.provide(&res.url, Some(&glyph_a));
+            }
+            assert!(r.needs().is_empty());
+        };
+        let bucket_for = |r: &Renderer, layer_idx: usize| -> Rc<dyn std::any::Any> {
+            let layout = r.style.layers[layer_idx].layout_group_index();
+            let cache = r.sources["g"].buckets.borrow();
+            let tile = cache.values().next().unwrap().borrow();
+            tile.iter()
+                .find_map(|(k, v)| (k.layout_group() == layout).then(|| Rc::clone(v)))
+                .expect("bucket should exist")
+        };
+
+        let mut r = Renderer::new(&style, view).unwrap();
+        provide_glyphs(&mut r);
+        let default_img = r.render().unwrap();
+        assert!(r.glyph_plan.borrow().is_some());
+        let fill_b = bucket_for(&r, 0);
+        let line_b = bucket_for(&r, 1);
+        let sym_b = bucket_for(&r, 2);
+
+        // Paint-only global-state change updates pixels while retaining every bucket and glyph_plan.
+        let override_json = r##"{"fill":"#112233","line":"#445566","text":"#ffffff"}"##;
+        r.set_global_state_json(Some(override_json)).unwrap();
+        assert!(r.glyph_plan.borrow().is_some());
+        assert!(r.needs().is_empty());
+        let updated_img = r.render().unwrap();
+        assert_ne!(updated_img, default_img);
+        assert!(Rc::ptr_eq(&fill_b, &bucket_for(&r, 0)));
+        assert!(Rc::ptr_eq(&line_b, &bucket_for(&r, 1)));
+        assert!(Rc::ptr_eq(&sym_b, &bucket_for(&r, 2)));
+
+        let mut fresh = Renderer::new(&style, view).unwrap();
+        fresh.set_global_state_json(Some(override_json)).unwrap();
+        provide_glyphs(&mut fresh);
+        assert_eq!(updated_img, fresh.render().unwrap());
+
+        // Reverting paint-only overrides restores default pixels and still retains every bucket.
+        r.set_global_state(None);
+        assert!(r.glyph_plan.borrow().is_some());
+        assert_eq!(r.render().unwrap(), default_img);
+        assert!(Rc::ptr_eq(&fill_b, &bucket_for(&r, 0)));
+        assert!(Rc::ptr_eq(&line_b, &bucket_for(&r, 1)));
+        assert!(Rc::ptr_eq(&sym_b, &bucket_for(&r, 2)));
+    }
+
+    #[test]
+    fn global_state_layout_and_filter_invalidate_only_affected_buckets() {
+        let style = serde_json::json!({
+            "version": 8,
+            "glyphs": "/glyphs/{fontstack}/{range}",
+            "state": {
+                "tag": { "default": "keep" },
+                "cap": { "default": "butt" },
+                "lang": { "default": "en" }
+            },
+            "sources": {
+                "a": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "type": "Feature",
+                                "geometry": {
+                                    "type": "Polygon",
+                                    "coordinates": [[[-25, -25], [-5, -25], [-5, -5], [-25, -5], [-25, -25]]]
+                                },
+                                "properties": { "tag": "keep" }
+                            },
+                            {
+                                "type": "Feature",
+                                "geometry": {
+                                    "type": "LineString",
+                                    "coordinates": [[-10, 10], [10, 10]]
+                                },
+                                "properties": {}
+                            },
+                            {
+                                "type": "Feature",
+                                "geometry": { "type": "Point", "coordinates": [0, 0] },
+                                "properties": { "name_en": "A", "name_ja": "あ" }
+                            }
+                        ]
+                    }
+                },
+                "b": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [[[5, -25], [25, -25], [25, -5], [5, -5], [5, -25]]]
+                        },
+                        "properties": {}
+                    }
+                }
+            },
+            "layers": [
+                {
+                    "id": "a-fill",
+                    "type": "fill",
+                    "source": "a",
+                    "filter": ["==", ["get", "tag"], ["global-state", "tag"]],
+                    "paint": { "fill-color": "#ff0000" }
+                },
+                {
+                    "id": "a-line",
+                    "type": "line",
+                    "source": "a",
+                    "layout": { "line-cap": ["global-state", "cap"] },
+                    "paint": { "line-color": "#00ff00", "line-width": 12 }
+                },
+                {
+                    "id": "a-sym",
+                    "type": "symbol",
+                    "source": "a",
+                    "layout": {
+                        "text-field": ["case", ["==", ["global-state", "lang"], "ja"], ["get", "name_ja"], ["get", "name_en"]],
+                        "text-font": ["Test Font"],
+                        "text-allow-overlap": true
+                    },
+                    "paint": { "text-color": "#0000ff" }
+                },
+                {
+                    "id": "b-fill",
+                    "type": "fill",
+                    "source": "b",
+                    "paint": { "fill-color": "#ffff00" }
+                }
+            ]
+        })
+        .to_string();
+        let view = View {
+            center: [0.0, 0.0],
+            zoom: 1.0,
+            bearing: 0.0,
+            width: 64,
+            height: 64,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let glyph_en = synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+        let glyph_ja = synthetic_glyph_range(&['あ'], 12, 12, 14, 16);
+        let provide = |r: &mut Renderer| -> Vec<String> {
+            let needs = r.needs();
+            let urls: Vec<String> = needs.iter().map(|n| n.url.clone()).collect();
+            for url in &urls {
+                let data = match url.as_str() {
+                    "/glyphs/Test Font/0-255" => &glyph_en,
+                    "/glyphs/Test Font/12288-12543" => &glyph_ja,
+                    other => panic!("unexpected resource {other}"),
+                };
+                r.provide(url, Some(data));
+            }
+            assert!(r.needs().is_empty());
+            urls
+        };
+        let bucket_for = |r: &Renderer, src: &str, layer_idx: usize| -> Rc<dyn std::any::Any> {
+            let layout = r.style.layers[layer_idx].layout_group_index();
+            let cache = r.sources[src].buckets.borrow();
+            let tile = cache.values().next().unwrap().borrow();
+            tile.iter()
+                .find_map(|(k, v)| (k.layout_group() == layout).then(|| Rc::clone(v)))
+                .expect("bucket should exist")
+        };
+        let fresh_render = |state: Option<&str>| {
+            let mut f = Renderer::new(&style, view).unwrap();
+            f.set_global_state_json(state).unwrap();
+            provide(&mut f);
+            f.render().unwrap()
+        };
+
+        let mut r = Renderer::new(&style, view).unwrap();
+        assert_eq!(provide(&mut r), ["/glyphs/Test Font/0-255"]);
+        let default_img = r.render().unwrap();
+        assert!(r.style.layers[2].text_field_plan.get().is_some());
+        let a_fill_0 = bucket_for(&r, "a", 0);
+        let a_line_0 = bucket_for(&r, "a", 1);
+        let a_sym_0 = bucket_for(&r, "a", 2);
+        let b_fill_0 = bucket_for(&r, "b", 3);
+
+        // Changing `cap` (a-line layout) invalidates only a-line, preserving a-fill, a-sym, and b-fill.
+        let s1 = r#"{"cap":"round"}"#;
+        r.set_global_state_json(Some(s1)).unwrap();
+        assert!(r.glyph_plan.borrow().is_some());
+        assert!(r.needs().is_empty());
+        let img1 = r.render().unwrap();
+        assert_ne!(img1, default_img);
+        assert_eq!(img1, fresh_render(Some(s1)));
+        assert!(Rc::ptr_eq(&a_fill_0, &bucket_for(&r, "a", 0)));
+        let a_line_1 = bucket_for(&r, "a", 1);
+        assert!(!Rc::ptr_eq(&a_line_0, &a_line_1));
+        assert!(Rc::ptr_eq(&a_sym_0, &bucket_for(&r, "a", 2)));
+        assert!(Rc::ptr_eq(&b_fill_0, &bucket_for(&r, "b", 3)));
+
+        // Changing `tag` (a-fill filter) invalidates only a-fill, preserving a-line, a-sym, and b-fill.
+        let s2 = r#"{"cap":"round","tag":"other"}"#;
+        r.set_global_state_json(Some(s2)).unwrap();
+        assert!(r.glyph_plan.borrow().is_some());
+        let img2 = r.render().unwrap();
+        assert_ne!(img2, img1);
+        assert_eq!(img2, fresh_render(Some(s2)));
+        let a_fill_1 = bucket_for(&r, "a", 0);
+        assert!(!Rc::ptr_eq(&a_fill_0, &a_fill_1));
+        assert!(Rc::ptr_eq(&a_line_1, &bucket_for(&r, "a", 1)));
+        assert!(Rc::ptr_eq(&a_sym_0, &bucket_for(&r, "a", 2)));
+        assert!(Rc::ptr_eq(&b_fill_0, &bucket_for(&r, "b", 3)));
+
+        // Changing `lang` (a-sym text-field layout) invalidates a-sym and glyph_plan, keeping all other buckets.
+        let s3 = r#"{"cap":"round","tag":"other","lang":"ja"}"#;
+        r.set_global_state_json(Some(s3)).unwrap();
+        assert!(r.glyph_plan.borrow().is_none());
+        assert_eq!(provide(&mut r), ["/glyphs/Test Font/12288-12543"]);
+        let img3 = r.render().unwrap();
+        assert_ne!(img3, img2);
+        assert_eq!(img3, fresh_render(Some(s3)));
+        assert!(Rc::ptr_eq(&a_fill_1, &bucket_for(&r, "a", 0)));
+        assert!(Rc::ptr_eq(&a_line_1, &bucket_for(&r, "a", 1)));
+        let a_sym_1 = bucket_for(&r, "a", 2);
+        assert!(!Rc::ptr_eq(&a_sym_0, &a_sym_1));
+        assert!(Rc::ptr_eq(&b_fill_0, &bucket_for(&r, "b", 3)));
+
+        // Reverting to defaults invalidates the three affected buckets on `a`, leaves `b` intact,
+        // and matches the initial default render byte-for-byte.
+        r.set_global_state(None);
+        assert!(r.glyph_plan.borrow().is_none());
+        assert!(r.needs().is_empty()); // 0-255 glyphs remain cached.
+        assert_eq!(r.render().unwrap(), default_img);
+        assert!(!Rc::ptr_eq(&a_fill_1, &bucket_for(&r, "a", 0)));
+        assert!(!Rc::ptr_eq(&a_line_1, &bucket_for(&r, "a", 1)));
+        assert!(!Rc::ptr_eq(&a_sym_1, &bucket_for(&r, "a", 2)));
+        assert!(Rc::ptr_eq(&b_fill_0, &bucket_for(&r, "b", 3)));
+    }
+
+    #[test]
+    fn global_state_visibility_updates_layers_and_symbol_glyph_plan() {
+        let style = serde_json::json!({
+            "version": 8,
+            "glyphs": "/glyphs/{fontstack}/{range}",
+            "state": {
+                "fill_vis": { "default": "visible" },
+                "sym_vis": { "default": "none" }
+            },
+            "sources": {
+                "a": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [[[-20, -20], [20, -20], [20, 20], [-20, 20], [-20, -20]]]
+                        },
+                        "properties": {}
+                    }
+                },
+                "b": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "Feature",
+                        "geometry": { "type": "Point", "coordinates": [0, 0] },
+                        "properties": {}
+                    }
+                }
+            },
+            "layers": [
+                {
+                    "id": "poly",
+                    "type": "fill",
+                    "source": "a",
+                    "layout": { "visibility": ["global-state", "fill_vis"] },
+                    "paint": { "fill-color": "#ff0000" }
+                },
+                {
+                    "id": "lbl",
+                    "type": "symbol",
+                    "source": "b",
+                    "layout": {
+                        "visibility": ["global-state", "sym_vis"],
+                        "text-field": "A",
+                        "text-font": ["Test Font"],
+                        "text-allow-overlap": true
+                    },
+                    "paint": { "text-color": "#0000ff" }
+                }
+            ]
+        })
+        .to_string();
+        let view = View {
+            center: [0.0, 0.0],
+            zoom: 1.0,
+            bearing: 0.0,
+            width: 64,
+            height: 64,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let glyph_a = synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+        let provide = |r: &mut Renderer| -> Vec<String> {
+            let needs = r.needs();
+            let urls: Vec<String> = needs.iter().map(|n| n.url.clone()).collect();
+            for url in &urls {
+                assert_eq!(url, "/glyphs/Test Font/0-255");
+                r.provide(url, Some(&glyph_a));
+            }
+            assert!(r.needs().is_empty());
+            urls
+        };
+        let fresh_render = |state: Option<&str>| {
+            let mut f = Renderer::new(&style, view).unwrap();
+            f.set_global_state_json(state).unwrap();
+            provide(&mut f);
+            f.render().unwrap()
+        };
+        let bucket_for = |r: &Renderer, src: &str, layer_idx: usize| -> Rc<dyn std::any::Any> {
+            let layout = r.style.layers[layer_idx].layout_group_index();
+            let cache = r.sources[src].buckets.borrow();
+            let tile = cache.values().next().unwrap().borrow();
+            tile.iter()
+                .find_map(|(k, v)| (k.layout_group() == layout).then(|| Rc::clone(v)))
+                .expect("bucket should exist")
+        };
+
+        let mut r = Renderer::new(&style, view).unwrap();
+        assert!(r.needs().is_empty());
+        let default_img = r.render().unwrap();
+        let fill_b = bucket_for(&r, "a", 0);
+
+        // Showing the hidden symbol layer clears glyph_plan so needs() discovers its glyphs,
+        // without invalidating the unrelated fill bucket.
+        let s1 = r#"{"sym_vis":"visible"}"#;
+        r.set_global_state_json(Some(s1)).unwrap();
+        assert!(r.glyph_plan.borrow().is_none());
+        assert_eq!(provide(&mut r), ["/glyphs/Test Font/0-255"]);
+        let both_img = r.render().unwrap();
+        assert_ne!(both_img, default_img);
+        assert_eq!(both_img, fresh_render(Some(s1)));
+        assert!(Rc::ptr_eq(&fill_b, &bucket_for(&r, "a", 0)));
+        let sym_b = bucket_for(&r, "b", 1);
+
+        // Hiding the fill layer updates visibility cleanly while keeping both cached buckets.
+        let s2 = r#"{"fill_vis":"none","sym_vis":"visible"}"#;
+        r.set_global_state_json(Some(s2)).unwrap();
+        let sym_only_img = r.render().unwrap();
+        assert_ne!(sym_only_img, both_img);
+        assert_eq!(sym_only_img, fresh_render(Some(s2)));
+        assert!(Rc::ptr_eq(&fill_b, &bucket_for(&r, "a", 0)));
+        assert!(Rc::ptr_eq(&sym_b, &bucket_for(&r, "b", 1)));
+
+        // Restoring defaults hides the symbol layer and shows the fill layer again.
+        r.set_global_state(None);
+        assert_eq!(r.render().unwrap(), default_img);
+        assert!(Rc::ptr_eq(&fill_b, &bucket_for(&r, "a", 0)));
+        assert!(Rc::ptr_eq(&sym_b, &bucket_for(&r, "b", 1)));
     }
 
     #[test]
