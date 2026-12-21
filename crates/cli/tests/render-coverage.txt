@@ -382,6 +382,7 @@ hillshade-method/basic
 hillshade-method/combined
 hillshade-method/igor
 hillshade-method/multidirectional
+hillshade-reload/adjacent-tiles
 hillshade-shadow-color/default
 hillshade-shadow-color/literal
 hillshade-shadow-color/zoom-function
@@ -916,6 +917,12 @@ runtime-styling/image-add-coalesce
 runtime-styling/image-add-nonsdf
 runtime-styling/image-add-pattern
 runtime-styling/image-add-sdf
+runtime-styling/source-add-geojson-inline
+runtime-styling/source-add-geojson-url
+runtime-styling/source-add-raster-inline
+runtime-styling/source-add-raster-url
+runtime-styling/source-add-vector-inline
+runtime-styling/source-add-vector-url
 sparse-tileset/overdraw
 sparse-tileset/overdraw204
 sparse-tileset/rasterbase

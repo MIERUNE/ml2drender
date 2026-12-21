@@ -13,17 +13,39 @@ The 56 newly enabled cases met the default quality limits. Each had a
 reference with zero pixelmatch differences and HyAB RMSE at most 0.001085.
 All 1,299 second renders matched the first render.
 
+## Initial sources and hillshade
+
+Compared with `7774d8d`, the native and WASM SIMD runners each went from
+1,274 to 1,281 GL JS passes. Known failures stayed at 14 and skips fell
+from 578 to 571. The 11 projected snapshots passed. On each target all
+1,299 existing image hashes were unchanged and all 1,306 second renders
+matched the first. Each new case had a reference with zero pixelmatch
+differences and HyAB RMSE below 0.003645.
+
+Six `runtime-styling/source-add-*` cases start with an empty map. The runner
+applies the source and its layer before the first draw. Removing the operations
+from copies of these fixtures made all six fail. These cases cover initial
+resource loading and drawing. Live source replacement remains untested.
+
+`hillshade-reload/adjacent-tiles` updates the zoom range on the same renderer
+and waits for idle. The image checks the seam between DEM tiles. At zoom 14
+the layer stays visible with either range, so the reference alone cannot
+detect a missing update.
+
 ## Reproduction
 
 Use separate checkouts with the same fixtures. In each, run
 
 ```sh
 ML2D_VERIFY_REUSE=1 cargo run --locked --release -p ml2drender-cli -- render-tests
+cargo build --locked -p ml2drender-cli --profile wasm --target wasm32-wasip1
+node scripts/render-wasm.ts
 ```
 
-Compare `target/test-report/render/results.json` by ID, including the hash,
-and check the reuse summary. For IDs that changed from skip to pass, look
-up each case in `target/test-report/render/hyab.json`. Among references
+Use `target/test-report/render` for native and `target/test-report/wasm/render`
+for WASM SIMD. Within each target, compare `results.json` by ID, including
+the hash, and check the reuse summary. For IDs that changed from skip to
+pass, look up each case in `hyab.json`. Among references
 with `diff == 0`, take the smallest square root of `squares / (width * height)`
 using the case's reported size. Take the maximum across the new cases.
 
