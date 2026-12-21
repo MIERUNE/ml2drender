@@ -639,10 +639,12 @@ pub fn shape_text(
         }
     }
     #[cfg(feature = "font-faces")]
-    let (text, words) = local.unwrap_or_else(|| (input.chars.iter().collect(), Vec::new()));
+    let (original, words) = local.unzip();
     #[cfg(not(feature = "font-faces"))]
-    let (text, words) = (input.chars.iter().collect(), []);
-    let breaks = ctx.line_breaks(&input, spacing, max_width, layout_text_size, &words);
+    let (original, words) = (None, None::<Vec<usize>>);
+    // Keep the PBF string allocation out of the line breaker's temporary storage.
+    let breaks = ctx.line_breaks(&input, spacing, max_width, layout_text_size, words.as_deref().unwrap_or_default());
+    let text = original.unwrap_or_else(|| input.chars.iter().collect());
     let mut lines = Vec::with_capacity(breaks.len());
     if bidi::contains_rtl(&input.chars) {
         // Lines are broken in logical order, then each is put in the order it is drawn.

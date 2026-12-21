@@ -356,6 +356,20 @@ mod tests {
     }
 
     #[test]
+    fn inline_geojson_filters_can_use_declared_fonts() {
+        let mut spec = style();
+        let mut point = spec["sources"]["a"]["data"].take();
+        point["properties"]["name"] = json!("देव");
+        spec["sources"]["a"]["data"] = json!({"type":"FeatureCollection","features":[point]});
+        spec["sources"]["a"]["filter"] = json!(["is-supported-script", ["get", "name"]]);
+        spec["font-faces"] = json!({"Primary":[{"url":"/indic","unicode-range":["U+09??"]}]});
+        let render = |spec: &Value| Renderer::new(&spec.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        assert_eq!(urls(&render(&spec)), ["/indic"]);
+        spec["sources"]["a"]["filter"] = json!(["!", ["is-supported-script", ["get", "name"]]]);
+        assert!(urls(&render(&spec)).is_empty());
+    }
+
+    #[test]
     fn only_text_with_declared_characters_uses_faces() {
         let faces = Faces::new(&FontFaces::parse(&style()["font-faces"]).unwrap());
         assert!(faces.declares("Primary,Backup", "xyzA"));

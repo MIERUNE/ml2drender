@@ -189,6 +189,25 @@ this check and 16.8 ms after it. Each figure is the best of five renders
 after the glyph and font requests failed. The outputs of all 1,866 render
 cases were unchanged.
 
+### Default Wasm build and repeated draws
+
+The Bright view at z16.5 and 17° bearing reached 167 Wasm pages (10.4 MiB)
+on `7774d8d` and 232 pages (14.5 MiB) on `5263911`. The extra 65 pages
+appeared on the third draw. The 1024 × 1024 RGBA output used a different
+buffer address on that draw. Memory then stayed flat.
+
+The default build now processes sources before compiling layers and creates
+the PBF text string after line breaking. Together these restored the 167-page
+peak. Restoring just one of the two allocation orders still reached 232 pages.
+All five builds produced identical pixels. Timing differences were inconclusive.
+
+To reproduce, build each checkout with
+`cargo build --locked -p ml2drender-wasm --profile wasm --target wasm32-unknown-unknown`.
+With the fixtures and TypeScript installed in the current checkout, run
+`node scripts/bench.ts base=../base head=. --filter 'bright z16[.]5' --paired --thread-cpu --samples 15`.
+For the two intermediate builds, apply only the change in `crates/core/src/lib.rs`
+or only the one in `crates/core/src/symbol/shaping.rs` to `5263911`.
+
 ## Reproduction
 
 In a fresh checkout, `sh scripts/fetch-fixtures.sh` populates the fixtures.

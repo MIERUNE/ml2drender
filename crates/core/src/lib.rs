@@ -755,7 +755,14 @@ impl CompiledStyle {
             Some(J::Object(o)) => o,
             _ => Default::default(),
         };
+        // Inline GeoJSON filters can consult the style's font declarations.
+        // Otherwise release the source JSON before allocating the layer plans.
+        #[cfg(feature = "font-faces")]
         let mut style = style::Style::parse(json);
+        #[cfg(feature = "font-faces")]
+        let script_check = style.script_check();
+        #[cfg(not(feature = "font-faces"))]
+        let script_check = &crate::symbol::is_supported_script;
         for (id, mut src) in sources_json {
             let inline = src.as_object_mut().and_then(|o| o.shift_remove("data")).unwrap_or(J::Null);
             let ty = src["type"].as_str().unwrap_or("").to_string();
@@ -787,7 +794,7 @@ impl CompiledStyle {
                     let config = GeoJsonConfig::from_json(&src);
                     match inline {
                         J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
-                        data => Data::GeoJson(Rc::new(config.build(data, style.script_check()))),
+                        data => Data::GeoJson(Rc::new(config.build(data, script_check))),
                     }
                 }
                 "image" => {
@@ -806,6 +813,8 @@ impl CompiledStyle {
             };
             sources.insert(id, CompiledSource { ty, dem_factors, data, requirements: Default::default() });
         }
+        #[cfg(not(feature = "font-faces"))]
+        let mut style = style::Style::parse(json);
         let mut consumers = HashMap::default();
         for layer in &mut style.layers {
             let spec = &layer.spec;
