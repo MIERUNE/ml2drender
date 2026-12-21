@@ -549,6 +549,7 @@ fn render(
     } else {
         let t = &style["metadata"]["test"];
         r.set_cross_source_collisions(t["crossSourceCollisions"].as_bool().unwrap_or(true));
+        r.set_collision_debug(t["collisionDebug"].as_bool().unwrap_or(false));
         if let Some(z) = t["maxZoom"].as_f64() {
             r.set_max_zoom(z);
         }

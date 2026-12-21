@@ -262,7 +262,7 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests (1260 applicable) | 1249 pass / 11 fail (99.1%) |
+| GL JS render tests (1288 applicable) | 1274 pass / 14 fail (98.9%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
@@ -271,7 +271,7 @@ If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` ad
 
 The runner replays untimed camera, state, layout, filter and layer zoom range updates on one renderer. For layer edits it draws the initial view before applying operations. It also resolves local styles loaded into an empty map before the first frame. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
 
-The 606 skipped cases include 3D views, timed camera transitions, debug overlays and other runtime style edits. Main known gaps:
+The 578 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.

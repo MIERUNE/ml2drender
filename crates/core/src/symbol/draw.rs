@@ -1540,9 +1540,126 @@ fn js_round32(v: f64) -> f64 {
     crate::expression::js::round(v)
 }
 
+/// GL JS's collision debug overlay (`drawCollisionDebug`) for one symbol layer: text boxes, then
+/// line label circles, then icon boxes. Boxes are 1 px `gl.LINES`; circles are smoothstep rings.
+pub fn draw_collision_debug(target: &mut Target, ctx: &Ctx, placements: &[Vec<super::placement::InstancePlacement>]) {
+    let t = ctx.transform;
+    let scale = [target.w as f64 / t.width, target.h as f64 / t.height];
+    let all = || placements.iter().flatten().filter_map(|p| Some((p, p.debug.as_deref()?)));
+    // `collision_box.fragment.glsl`: red, or half-transparent blue when placed, at half alpha.
+    let box_color = |placed: bool, unused: bool| -> Rgba {
+        let c = if placed { [0.0, 0.0, 0.5, 0.25] } else { [0.5, 0.0, 0.0, 0.5] };
+        if unused { c.map(|v| v * 0.1) } else { c }
+    };
+    for (p, d) in all() {
+        if let Some((b, unused)) = d.text {
+            debug_box(target, b, scale, box_color(p.text, unused));
+        }
+    }
+    for (_, d) in all() {
+        for c in &d.circles {
+            debug_circle(target, *c, scale, d.collided);
+        }
+    }
+    for (p, d) in all() {
+        if let Some((b, unused)) = d.icon {
+            debug_box(target, b, scale, box_color(p.icon, unused));
+        }
+    }
+}
+
+/// The outline of `b` as four `gl.LINES` with the diamond-exit rule: vertices sit at `b + 0.5`
+/// CSS px, and every pixel of the closed loop is drawn once.
+fn debug_box(target: &mut Target, b: [f64; 4], scale: [f64; 2], c: Rgba) {
+    if !b.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    // A vertex on a pixel border belongs to the pixel before it (the diamond's left/bottom corner).
+    // `a_box_real` is an Int16 attribute: the box is truncated to whole CSS px.
+    let px = |v: f64, s: f64| ((v.trunc() + 0.5) * s).ceil() as i64 - 1;
+    let (x0, y0, x1, y1) = (px(b[0], scale[0]), px(b[1], scale[1]), px(b[2], scale[0]), px(b[3], scale[1]));
+    let (w, h) = (target.w as i64, target.h as i64);
+    let mut plot = |x: i64, y: i64| {
+        if (0..w).contains(&x) && (0..h).contains(&y) {
+            target.blend((y * w + x) as usize, c);
+        }
+    };
+    if x0 == x1 && y0 == y1 {
+        return;
+    }
+    for x in x0..x1 {
+        plot(x, y0);
+    }
+    for y in y0..y1 {
+        plot(x1, y);
+    }
+    for x in (x0 + 1..=x1).rev() {
+        plot(x, y1);
+    }
+    for y in (y0 + 1..=y1).rev() {
+        plot(x0, y);
+    }
+}
+
+/// `collision_circle.*.glsl`: a ring of 0.9 CSS px smoothstep falloff on a quad 1.2 radii wide.
+fn debug_circle(target: &mut Target, c: [f64; 3], scale: [f64; 2], collided: bool) {
+    let [cx, cy, r] = c;
+    if !(r > 0.0) || !cx.is_finite() || !cy.is_finite() {
+        return;
+    }
+    let ext = r * 1.2;
+    let (w, h) = (target.w as i64, target.h as i64);
+    let xs = (((cx - ext) * scale[0]).floor() as i64).max(0)..(((cx + ext) * scale[0]).ceil() as i64).min(w);
+    let ys = (((cy - ext) * scale[1]).floor() as i64).max(0)..(((cy + ext) * scale[1]).ceil() as i64).min(h);
+    let base: [f32; 4] = if collided { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 0.5] };
+    for y in ys {
+        let dy = (y as f64 + 0.5) / scale[1] - cy;
+        if dy.abs() >= ext {
+            continue;
+        }
+        for x in xs.clone() {
+            let dx = (x as f64 + 0.5) / scale[0] - cx;
+            if dx.abs() >= ext {
+                continue;
+            }
+            let edge = ((dx * dx + dy * dy).sqrt() - r).abs() as f32;
+            let s = ((0.9 - edge) / 0.9).clamp(0.0, 1.0);
+            let opacity = s * s * (3.0 - 2.0 * s);
+            if opacity <= 0.0 {
+                continue;
+            }
+            target.blend((y * w + x) as usize, base.map(|v| v * 0.5 * opacity));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collision_debug_box_truncates_and_draws_each_outline_pixel_once() {
+        let mut t = Target::new(8, 8);
+        // Int16 truncation: 1.9 -> 1 and 5.99 -> 5, so the loop spans pixels 1..=5 and 2..=4.
+        debug_box(&mut t, [1.9, 2.2, 5.99, 4.7], [1.0, 1.0], [0.0, 0.0, 0.5, 0.25]);
+        let once = raster::blend_pixel([0; 4], [0.0, 0.0, 0.5, 0.25]);
+        for y in 0..8 {
+            for x in 0..8 {
+                let edge = (1..=5).contains(&x) && (2..=4).contains(&y) && (x == 1 || x == 5 || y == 2 || y == 4);
+                assert_eq!(t.px[y * 8 + x], if edge { once } else { [0; 4] }, "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn collision_debug_circle_is_a_ring() {
+        let mut t = Target::new(32, 32);
+        debug_circle(&mut t, [16.0, 16.0, 10.0], [1.0, 1.0], true);
+        let at = |x: usize, y: usize| t.px[y * 32 + x];
+        assert_eq!(at(16, 16), [0; 4]);
+        assert!(at(26, 16)[0] > 0 && at(26, 16)[2] == 0);
+        assert_eq!(at(31, 16), [0; 4]);
+    }
 
     #[test]
     fn quantized_rotation_can_require_two_uv_maps() {

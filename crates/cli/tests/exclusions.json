@@ -19,7 +19,6 @@
     "font-faces": "TTF font-faces; only PBF glyphs in scope"
   },
   "test_options": {
-    "collisionDebug": "debug overlay",
     "debug": "debug overlay",
     "showOverdrawInspector": "debug overlay",
     "showPadding": "debug overlay",

@@ -427,6 +427,8 @@ pub struct Renderer {
     max_zoom: f64,
     /// MapLibre map option `crossSourceCollisions` (default true).
     cross_source_collisions: bool,
+    /// Draw collision boxes and circles over symbol layers (`showCollisionBoxes`).
+    collision_debug: bool,
     /// Set by `set_projected_view` or by a style declaring `projection: { type: "globe" | ... }`:
     /// `view` is then the Mercator render of its rasters and DEMs, warped into it.
     projected: Option<ActiveProjection>,
@@ -847,6 +849,7 @@ impl Renderer {
             view,
             max_zoom: 22.0,
             cross_source_collisions: true,
+            collision_debug: false,
             projected: None,
             keep_buckets: true,
             export: None,
@@ -1524,6 +1527,13 @@ impl Renderer {
     pub fn set_cross_source_collisions(&mut self, enabled: bool) {
         self.invalidate_frame();
         self.cross_source_collisions = enabled;
+    }
+
+    /// MapLibre's `showCollisionBoxes`: draw the collision boxes and circles of symbol layers,
+    /// blue for placed and red for hidden symbols.
+    pub fn set_collision_debug(&mut self, enabled: bool) {
+        self.invalidate_frame();
+        self.collision_debug = enabled;
     }
 
     /// Sources referenced by layers visible at the current zoom.
@@ -2469,6 +2479,9 @@ impl Renderer {
                         &placed.layers[i].1,
                         &placed.placements[i],
                     );
+                    if self.collision_debug {
+                        symbol::draw::draw_collision_debug(main, lctx, &placed.placements[i]);
+                    }
                 }
                 continue;
             }
@@ -2667,7 +2680,7 @@ impl Renderer {
                     }) as u32
                         + 1;
                 }
-                symbol::placement::LayerBuckets { layer, buckets, group }
+                symbol::placement::LayerBuckets { layer, buckets, group, debug: self.collision_debug }
             })
             .collect();
         let placements = symbol::placement::place(ctx, &placement_input, self.tiled());
