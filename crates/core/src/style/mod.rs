@@ -6,6 +6,7 @@ use crate::expression as ex;
 use crate::render::raster::LayerBlend;
 pub use ex::PropValue;
 use serde_json::Value as J;
+use std::rc::Rc;
 
 pub struct Layer {
     pub blend: Option<LayerBlend>,
@@ -19,10 +20,74 @@ pub struct Layer {
     pub text_field_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
     pub global_state_keys: Option<ex::analysis::LayerGlobalStateKeys>,
     pub spec: ex::style::Layer,
-    pub filter_batch: Option<ex::plan::FilterGroup>,
+    pub filter_batch: Option<Rc<ex::plan::FilterGroup>>,
+    // A partial compilation numbers groups in its own slice. Bucket IDs always
+    // use indices in the full style, including after a split or merge.
+    pub(crate) layout_group: usize,
+    pub(crate) zoom_group: usize,
+}
+
+impl Clone for Layer {
+    // Detach a renderer from a shared CompiledStyle on the first successful edit.
+    // Compiled expressions and filter batches are shared, plans are filled lazily.
+    fn clone(&self) -> Self {
+        let mut layer = Self::with_metadata(
+            self.spec.clone(),
+            self.filter_batch.clone(),
+            self.blend,
+            self.global_state_keys.clone(),
+        );
+        layer.promote_id = self.promote_id.clone();
+        layer.layout_group = self.layout_group;
+        layer.zoom_group = self.zoom_group;
+        layer
+    }
 }
 
 impl Layer {
+    pub(crate) fn layout_group_index(&self) -> usize {
+        self.layout_group
+    }
+    pub(crate) fn layout_zoom_group_index(&self) -> usize {
+        self.zoom_group
+    }
+
+    pub(crate) fn prepare(spec: ex::style::Layer, filter_batch: Option<Rc<ex::plan::FilterGroup>>) -> Self {
+        // The opaque pass checks even hidden layers for a shader blend.
+        let blend =
+            spec.layer_type().layer_blend_key().is_none_or(|key| spec.paint(key).is_input_independent()).then(|| {
+                blend_at(
+                    &spec,
+                    &ex::EvalContext::at_zoom(0.0).with_supported_script(&crate::symbol::is_supported_script),
+                )
+            });
+        let global_state_keys = spec.global_state_keys();
+        Self::with_metadata(spec, filter_batch, blend, global_state_keys)
+    }
+
+    fn with_metadata(
+        spec: ex::style::Layer,
+        filter_batch: Option<Rc<ex::plan::FilterGroup>>,
+        blend: Option<LayerBlend>,
+        global_state_keys: Option<ex::analysis::LayerGlobalStateKeys>,
+    ) -> Self {
+        Self {
+            blend,
+            promote_id: None,
+            line_plan: Default::default(),
+            fill_plan: Default::default(),
+            circle_plan: Default::default(),
+            text_paint_plan: Default::default(),
+            icon_paint_plan: Default::default(),
+            text_field_plan: Default::default(),
+            global_state_keys,
+            filter_batch,
+            layout_group: spec.layout_group_index(),
+            zoom_group: spec.layout_zoom_group_index(),
+            spec,
+        }
+    }
+
     /// GL JS builds a bucket with the promoted ID after filtering and sorting
     /// against the original MVT feature. Keep the wire ID intact for export.
     pub fn promote_bucket_id(&self, feature: &mut ex::Feature) {
@@ -45,14 +110,17 @@ impl std::ops::Deref for Layer {
     }
 }
 
+#[derive(Clone)]
 pub struct Style {
+    pub(crate) declarations: Vec<crate::edits::Declaration>,
+    pub(crate) state: Rc<J>,
     pub sprites: Vec<crate::sprite::SpriteSpec>,
     pub glyphs: Option<String>,
     pub layers: Vec<Layer>,
     // (layer index, placement group), in drawing order.
     pub symbols: Vec<(usize, usize)>,
     /// Compiled root `projection` section, if declared in the style.
-    pub projection: Option<ex::style::RootProperties<ex::style::Projection>>,
+    pub projection: Option<Rc<ex::style::RootProperties<ex::style::Projection>>>,
 }
 
 pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
@@ -64,9 +132,22 @@ pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
 }
 
 impl Style {
-    pub fn parse(json: J) -> Self {
+    pub fn parse(mut json: J) -> Self {
         // Compile layers with the style's state defaults (overridable per render via global_state).
         let (compiled, _) = ex::style::CompiledLayers::compile(&json);
+        let (layers, symbols) = Self::prepare_layers(compiled);
+        let sprites = crate::sprite::SpriteSpec::parse(&json["sprite"]);
+        let glyphs = json["glyphs"].as_str().map(str::to_owned);
+        let projection = ex::style::RootProperties::from_style(&json).map(Rc::new);
+        let state = Rc::new(json.get_mut("state").map(J::take).unwrap_or_default());
+        let declarations = match json.get_mut("layers").map(J::take) {
+            Some(J::Array(defs)) => crate::edits::Declaration::collect(&defs),
+            _ => Vec::new(),
+        };
+        Style { sprites, glyphs, layers, symbols, projection, declarations, state }
+    }
+
+    pub(crate) fn prepare_layers(compiled: ex::style::CompiledLayers) -> (Vec<Layer>, Vec<(usize, usize)>) {
         let mut layers: Vec<Layer> = Vec::with_capacity(compiled.len());
         let filter_groups = compiled.filter_groups();
         let mut symbols = Vec::new();
@@ -74,34 +155,9 @@ impl Style {
             if spec.layer_type() == &ex::style::LayerType::Symbol {
                 symbols.push((layers.len(), spec.layout_zoom_group_index()));
             }
-            // The opaque pass checks even hidden layers for a shader blend.
-            let blend =
-                spec.layer_type().layer_blend_key().is_none_or(|key| spec.paint(key).is_input_independent()).then(
-                    || {
-                        blend_at(
-                            &spec,
-                            &ex::EvalContext::at_zoom(0.0).with_supported_script(&crate::symbol::is_supported_script),
-                        )
-                    },
-                );
-            layers.push(Layer {
-                blend,
-                promote_id: None,
-                line_plan: Default::default(),
-                fill_plan: Default::default(),
-                circle_plan: Default::default(),
-                text_paint_plan: Default::default(),
-                icon_paint_plan: Default::default(),
-                text_field_plan: Default::default(),
-                global_state_keys: spec.global_state_keys(),
-                filter_batch,
-                spec,
-            });
+            layers.push(Layer::prepare(spec, filter_batch.map(Rc::new)));
         }
-        let sprites = crate::sprite::SpriteSpec::parse(&json["sprite"]);
-        let glyphs = json["glyphs"].as_str().map(str::to_owned);
-        let projection = ex::style::RootProperties::from_style(&json);
-        Style { sprites, glyphs, layers, symbols, projection }
+        (layers, symbols)
     }
 
     /// MapLibre GL JS's `globeness` (0 = flat Web Mercator, 1 = vertical-perspective globe,

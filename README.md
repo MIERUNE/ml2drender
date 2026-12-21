@@ -236,22 +236,42 @@ The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts
 - **Swift (iOS / macOS, experimental):** the [Swift package](#installation) (`Package.swift` at the root, with the XCFramework attached to the release), from [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (a C ABI over the core).
 - **Rust:** the `ml2drender` crate in [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
 
+### Editing layers in Rust
+
+Both `Renderer::new` and `Renderer::from_style` support layer edits. An edit affects only that
+renderer, even when other renderers share the same `CompiledStyle`. Each compiled style keeps
+compact layer declarations and state defaults. The first edit creates a compiler cache for the
+affected layout groups. The renderer keeps its camera, feature state and unrelated buckets.
+
+```rust
+renderer.set_layout_property("roads", "visibility", serde_json::json!("visible"))?;
+renderer.set_filter("roads", serde_json::json!(["==", ["get", "class"], "primary"]))?;
+renderer.set_layer_zoom_range("roads", Some(6.0), None)?;
+```
+
+Use JSON null to clear a filter or restore a layout default. Zoom bounds are inclusive at the
+lower end and exclusive at the upper end. Pass `None` to remove a bound. After editing,
+check `needs()` and supply missing resources before rendering. Changing `text-field` can require
+additional glyphs. Vector tiles initially keep only attributes the style uses. If an edit needs
+a discarded attribute, the renderer requests that source's tiles again. The host can serve these
+requests from a byte cache. Edits take effect immediately without transitions.
+
 ## Conformance
 
 The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tree/main/test/integration/render) are run with GL JS's own comparison: pixelmatch, with each test's tolerances.
 
 | Suite | Result |
 |---|---|
-| GL JS render tests (1204 applicable) | 1191 pass / 13 fail (98.9%) |
+| GL JS render tests (1260 applicable) | 1249 pass / 11 fail (99.1%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 
 If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets.
 
-The runner replays untimed center, zoom, bearing and state updates on one renderer. It also resolves local styles loaded into an empty map before the first frame. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
+The runner replays untimed camera, state, layout, filter and layer zoom range updates on one renderer. For layer edits it draws the initial view before applying operations. It also resolves local styles loaded into an empty map before the first frame. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
 
-The 662 skipped cases include 3D views, timed camera transitions, debug overlays and runtime style edits. Main known gaps:
+The 606 skipped cases include 3D views, timed camera transitions, debug overlays and other runtime style edits. Main known gaps:
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
