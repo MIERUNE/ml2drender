@@ -286,6 +286,7 @@ pub struct SymbolInstance {
     pub anchor_offsets: Vec<(String, P)>,
 }
 
+#[derive(Clone)]
 pub struct SymbolFeature {
     pub f: BucketFeature,
     pub text: Option<Arc<Formatted>>,
@@ -607,9 +608,11 @@ fn feature_icon(layer: &Layer, ctx: &Ctx, tile: &RenderTile, style: &LabelStyle,
     (!name.is_empty()).then_some(name)
 }
 
-/// The first layout consumes the labels. Later resource queries only need the code points.
+/// Glyph-only previews may still need the same filtered labels on the next
+/// delivery. The completed layout consumes them, leaving just the code points.
 #[derive(Default)]
 pub struct GlyphPlan {
+    pub previewed: bool,
     pub dependencies: super::glyphs::Dependencies,
     pub labels: HashMap<(usize, RenderTile), Vec<SymbolFeature>>,
 }
@@ -851,6 +854,11 @@ impl Builder<'_> {
         tile: &RenderTile,
     ) -> Value {
         self.ctx.layout(self.layer, name, f, tile)
+    }
+
+    pub fn prepare_labels(&self, tf: &TileFeatures) -> Vec<SymbolFeature> {
+        let style = LabelStyle::new(self.layer, self.ctx, &tf.tile);
+        prepare_labels(self.layer, self.ctx, tf, &style)
     }
 
     pub fn build(&self, tf: &TileFeatures, prepared: Option<Vec<SymbolFeature>>) -> SymbolBucket {
