@@ -11,7 +11,7 @@
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> ml2drender draws flat 2D maps. It skips unsupported layers such as fill-extrusion. To draw them as flat polygons, convert them to fill layers before rendering. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
+> ml2drender draws 2D layers on flat maps and zero-pitch globes. A globe style can opt into [atmospheric scattering](docs/measurements/globe-atmosphere.md) with `sky.atmosphere-blend`. Terrain, camera pitch, fog and fill extrusions remain out of scope. Convert fill extrusions to fills to draw their footprints. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 
@@ -327,8 +327,8 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1448 applicable) | 1434 pass / 14 fail (99.0%) |
-| GL JS render tests with `font-faces` (1452 applicable) | 1438 pass / 14 fail (99.0%) |
+| GL JS render tests, default build (1465 applicable) | 1450 pass / 15 fail (99.0%) |
+| GL JS render tests with `font-faces` (1469 applicable) | 1454 pass / 15 fail (99.0%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
@@ -346,7 +346,7 @@ accepted sequences and remaining exclusions.
 
 The [static fixture runner](docs/measurements/static-fixtures.md) covers unpitched Mercator roll and PNG-backed canvases under the conditions described there.
 
-With `font-faces`, the 414 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
+With `font-faces`, the 397 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
