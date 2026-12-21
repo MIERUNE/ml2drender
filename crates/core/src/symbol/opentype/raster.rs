@@ -1,0 +1,167 @@
+use super::super::glyphs::{Glyph, Metrics};
+use super::{EM, MAX_SIDE, light, sdf};
+use harfrust::{Buffer, Feature, Font, ShapeOptions, ShaperFont, shape};
+use std::sync::Arc;
+use swash::{
+    scale::{ScaleContext, image::Image},
+    zeno::Vector,
+};
+
+// Each source mask must be tightly packed alpha. Validate before accumulating
+// its bounds or using its row stride to index the combined mask.
+fn valid_mask(image: &Image) -> bool {
+    let p = image.placement;
+    p.width <= MAX_SIDE as u32
+        && p.height <= MAX_SIDE as u32
+        && p.left.unsigned_abs() <= 1025
+        && p.top.unsigned_abs() <= 1025
+        && image.data.len() == p.width as usize * p.height as usize
+}
+
+/// Both libraries borrow the same sfnt. The hinting state belongs to this face.
+pub(super) struct Face {
+    bytes: Arc<Vec<u8>>,
+    font: Font,
+    key: swash::CacheKey,
+    light: Option<light::Light>,
+}
+
+impl Face {
+    pub fn new(bytes: Vec<u8>) -> Option<Self> {
+        let bytes = Arc::new(bytes);
+        let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = bytes.clone();
+        let font = Font::new(shared, 0)?;
+        if !(16..=16384).contains(&font.units_per_em()) {
+            return None;
+        }
+        let key = swash::FontRef::from_index(&bytes, 0)?.key;
+        // CFF, or TrueType the autohinter rejects, uses the swash outline path.
+        let light = if bytes.starts_with(b"OTTO") { None } else { light::Light::new(&bytes) };
+        Some(Self { bytes, font, key, light })
+    }
+
+    pub fn covers(&self, cp: u32) -> bool {
+        ShaperFont::new(&self.font).nominal_glyph(cp).is_some_and(|id| id.to_u32() != 0)
+    }
+
+    pub fn draw(&self, ctx: &mut ScaleContext, text: &str, vertical: bool) -> Option<Glyph> {
+        let shaper = ShaperFont::new(&self.font);
+        let mut buffer = Buffer::new();
+        let c = text.chars().next()?;
+        if matches!(c as u32, 0xfb50..=0xfeff) && !self.covers(c as u32) {
+            super::arabic::contextual_input(text, &mut buffer)?;
+        } else {
+            buffer.push_str(text);
+        }
+        // No language is supplied by the style. Use the font's default language system.
+        buffer.guess_segment_properties();
+        let vert: [Feature; 1] = ["vert=1".parse().ok()?];
+        let opts = if vertical { ShapeOptions::new().features(&vert) } else { ShapeOptions::new() };
+        shape(&shaper, &mut buffer, opts).ok()?;
+        if buffer.glyph_infos().len() > 64 {
+            return None;
+        }
+        let scale = EM as f64 / f64::from(self.font.units_per_em());
+        let mut layers = Vec::new();
+        let (mut x, mut y) = (0., 0.);
+        let mut left = i64::MAX;
+        let mut right = i64::MIN;
+        let mut top = i64::MIN;
+        let mut bottom = i64::MAX;
+        for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
+            let id = u16::try_from(info.glyph_id).ok()?;
+            if id == 0 {
+                return None;
+            }
+            // Snap only the raster origin. Retain the fractional advances of the shaped run.
+            let dx = ((x + f64::from(pos.x_offset) * scale) * 4.).round() / 4.;
+            let dy = (y + f64::from(pos.y_offset) * scale).round();
+            x += f64::from(pos.x_advance) * scale;
+            y += f64::from(pos.y_advance) * scale;
+            if dx.abs() > 1024. || dy.abs() > 1024. || x.abs() > 1024. || y.abs() > 1024. {
+                return None;
+            }
+            let offset = Vector::new(dx.fract() as f32, 0.);
+            let image = if let Some(light) = &self.light {
+                light.raster(&self.bytes, id, offset)?
+            } else {
+                let font = swash::FontRef { data: &self.bytes, offset: 0, key: self.key };
+                let outline = ctx.builder(font).size(EM).hint(true).build().scale_outline(id)?;
+                if outline.is_empty() {
+                    continue;
+                }
+                light::swash_mask(&outline, offset)?
+            };
+            if !valid_mask(&image) {
+                return None;
+            }
+            let p = image.placement;
+            if p.width == 0 || p.height == 0 {
+                continue;
+            }
+            let u = dx.trunc() as i64 + i64::from(p.left);
+            let v = dy as i64 + i64::from(p.top);
+            left = left.min(u);
+            right = right.max(u + i64::from(p.width));
+            top = top.max(v);
+            bottom = bottom.min(v - i64::from(p.height));
+            if right - left > i64::from(MAX_SIDE) || top - bottom > i64::from(MAX_SIDE) {
+                return None;
+            }
+            layers.push((u, v, image));
+        }
+        // Blank glyphs, including spaces, still advance the pen.
+        if layers.is_empty() {
+            left = 0;
+            right = 0;
+            top = 0;
+            bottom = 0;
+        }
+        let (w, h) = ((right - left) as usize, (top - bottom) as usize);
+        let mut alpha = vec![0u8; w * h];
+        for (u, v, img) in layers {
+            let offset = (top - v) as usize * w + (u - left) as usize;
+            let stride = img.placement.width as usize;
+            for (i, &a) in img.data.iter().enumerate() {
+                let pixel = &mut alpha[offset + i / stride * w + i % stride];
+                *pixel = a + ((u16::from(*pixel) * (255 - u16::from(a)) + 127) / 255) as u8;
+            }
+        }
+        // Local glyphs have twice the resolution of the 24 px PBF atlas.
+        let metrics = Metrics {
+            width: w as f64 / 2.,
+            height: h as f64 / 2.,
+            left: left as f64 / 2. + 0.5,
+            top: top as f64 / 2. - 27.5,
+            advance: x / 2.,
+        };
+        Glyph::local(&sdf::encode(&alpha, w, h), metrics)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_bounded_tightly_packed_masks_reach_the_compositor() {
+        let mut image = Image::default();
+        image.placement.width = 2;
+        image.placement.height = 3;
+        image.data = vec![0; 6];
+        assert!(valid_mask(&image));
+        image.placement.left = i32::MAX;
+        assert!(!valid_mask(&image));
+        image.placement.left = 0;
+        image.placement.top = i32::MIN;
+        assert!(!valid_mask(&image));
+        image.placement.top = 0;
+        image.data.pop();
+        assert!(!valid_mask(&image));
+        image.data.extend([0, 0]);
+        assert!(!valid_mask(&image));
+        image.placement.width = u32::MAX;
+        image.placement.height = u32::MAX;
+        assert!(!valid_mask(&image));
+    }
+}

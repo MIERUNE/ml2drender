@@ -625,6 +625,8 @@ pub(crate) type FeatureStates = HashMap<String, SourceFeatureStates>;
 
 pub struct Ctx<'a> {
     pub transform: &'a Transform,
+    #[cfg(feature = "font-faces")]
+    pub script_check: &'a dyn Fn(&str) -> bool,
     pub images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>,
     global_state: Option<&'a ex::GlobalState>,
     feature_states: Option<&'a FeatureStates>,
@@ -1362,6 +1364,8 @@ impl<'a> Ctx<'a> {
         Self {
             transform,
             images,
+            #[cfg(feature = "font-faces")]
+            script_check: &crate::symbol::is_supported_script,
             global_state: None,
             feature_states: None,
             masks: RefCell::new(HashMap::default()),
@@ -1396,9 +1400,11 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn eval_environment(&self, zoom: f64) -> ex::Environment<'a> {
-        let env = ex::Environment::at_zoom(zoom)
-            .with_bearing(self.transform.bearing_deg)
-            .with_supported_script(&crate::symbol::is_supported_script);
+        #[cfg(feature = "font-faces")]
+        let check = self.script_check;
+        #[cfg(not(feature = "font-faces"))]
+        let check = &crate::symbol::is_supported_script;
+        let env = ex::Environment::at_zoom(zoom).with_bearing(self.transform.bearing_deg).with_supported_script(check);
         match self.global_state {
             Some(state) => env.with_global_state(state.clone()),
             None => env,
