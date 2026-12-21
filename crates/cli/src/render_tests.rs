@@ -15,6 +15,7 @@ use std::time::Instant;
 const NOOP_OPERATIONS: &[&str] = &["wait", "idle", "sleep", "redraw"];
 /// Operations replayed on one renderer in fixture order.
 const CAMERA_OPERATIONS: &[&str] = &["setCenter", "setZoom", "setBearing"];
+const LAYER_OPERATIONS: &[&str] = &["setLayoutProperty", "setFilter", "setLayerZoomRange"];
 const STATE_OPERATIONS: &[&str] = &["setFeatureState", "removeFeatureState", "setGlobalStateProperty"];
 
 enum Outcome {
@@ -539,6 +540,9 @@ fn render(
     suite: &Suite,
     out_dir: &Path,
 ) -> Result<Vec<u8>, String> {
+    let edits = style["metadata"]["test"]["operations"]
+        .as_array()
+        .is_some_and(|ops| ops.iter().any(|op| op[0].as_str().is_some_and(|name| LAYER_OPERATIONS.contains(&name))));
     let mut r = Renderer::new(&style.to_string(), view).map_err(|e| e.to_string())?;
     if let Some(p) = projected {
         r.set_projected_view(p).map_err(|e| e.to_string())?;
@@ -552,6 +556,11 @@ fn render(
     }
     if let Some(image) = image {
         image.provide(&mut r, &suite.assets, view.pixel_ratio)?;
+    }
+    if edits {
+        // GL JS waits for load before replay. Populate caches even without a leading wait.
+        load_resources(&mut r, suite)?;
+        r.render().map_err(|e| e.to_string())?;
     }
     apply_operations(&mut r, style, view, suite)?;
     load_resources(&mut r, suite)?;
@@ -633,10 +642,26 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
         return Ok(());
     };
     let mut global_state = serde_json::Map::new();
-    let has_camera = ops.iter().any(|op| op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name)));
+    let settle = ops.iter().any(|op| {
+        op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name) || LAYER_OPERATIONS.contains(&name))
+    });
     for (index, op) in ops.iter().enumerate() {
         let Some(name) = op.get(0).and_then(Value::as_str) else { continue };
         match name {
+            name if LAYER_OPERATIONS.contains(&name) => {
+                let id = op[1].as_str().ok_or("expected a layer ID")?;
+                let bound =
+                    |v: &Value| if v.is_null() { Ok(None) } else { v.as_f64().map(Some).ok_or("invalid zoom bound") };
+                match name {
+                    "setLayoutProperty" => {
+                        r.set_layout_property(id, op[2].as_str().ok_or("expected a layout property")?, op[3].clone())
+                    }
+                    "setFilter" => r.set_filter(id, op[2].clone()),
+                    "setLayerZoomRange" => r.set_layer_zoom_range(id, bound(&op[2])?, bound(&op[3])?),
+                    _ => unreachable!(),
+                }
+                .map_err(|e| e.to_string())?;
+            }
             "setGlobalStateProperty" => {
                 let Some(key) = op.get(1).and_then(Value::as_str) else { continue };
                 let value = op.get(2).cloned().unwrap_or(Value::Null);
@@ -648,7 +673,7 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
                 let json = serde_json::to_string(&global_state).map_err(|e| e.to_string())?;
                 r.set_global_state_json(Some(&json)).map_err(|e| e.to_string())?;
             }
-            "wait" if has_camera && index + 1 < ops.len() => {
+            "wait" if settle && index + 1 < ops.len() => {
                 // Settle intermediate frames before the next state or camera change.
                 // The caller renders and measures the final frame.
                 load_resources(r, suite)?;
@@ -760,19 +785,26 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
     let t = &style["metadata"]["test"];
     let ops = t["operations"].as_array().into_iter().flatten();
     // Static views only: no transitions, animation delays or event options.
-    let static_camera = t.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.0))
+    let static_replay = t.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.0))
         && ops.clone().all(|op| match op[0].as_str() {
             Some("wait") => op.get(1).is_none(),
             Some(name) if CAMERA_OPERATIONS.contains(&name) => {
                 op.get(2).is_none_or(Value::is_null) && op.get(3).is_none()
             }
+            Some("setLayoutProperty") => {
+                op.get(3).is_some()
+                    && op.get(4).is_none()
+                    && op[2].as_str().is_some_and(|k| rule("layout_properties", k).is_none())
+            }
+            Some("setLayerZoomRange") => op.get(3).is_some() && op.get(4).is_none(),
+            Some("setFilter") => op.get(2).is_some() && op.get(3).is_none(),
             Some(name) => STATE_OPERATIONS.contains(&name),
             None => false,
         });
     if let Some(op) = ops.filter_map(|o| o[0].as_str()).find(|op| {
         !NOOP_OPERATIONS.contains(op)
             && !STATE_OPERATIONS.contains(op)
-            && !(static_camera && CAMERA_OPERATIONS.contains(op))
+            && !(static_replay && (CAMERA_OPERATIONS.contains(op) || LAYER_OPERATIONS.contains(op)))
     }) {
         return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
     }
@@ -945,6 +977,24 @@ mod tests {
             let mut other = wrapper.clone();
             *other.pointer_mut(path).unwrap() = value;
             assert_eq!(initial_style(other.clone(), |_| panic!("unexpected load")), other);
+        }
+    }
+
+    #[test]
+    fn layer_replay_keeps_timed_and_unsupported_operations_excluded() {
+        let rules = json!({"layout_properties":{"symbol-height-offset":"3D"}});
+        let mut style = json!({"metadata":{"test":{"operations":[["setZoom", 2], ["wait"],
+            ["setFilter","a",null],["setLayoutProperty","a","visibility","none"],
+            ["setLayerZoomRange","a",1,4],["wait"]]}}});
+        assert_eq!(exclusion(&rules, &style), None);
+        for op in [
+            json!(["wait", 100]),
+            json!(["setPaintProperty", "a", "fill-opacity", 0]),
+            json!(["setFilter", "a", null, {}]),
+            json!(["setLayoutProperty", "a", "symbol-height-offset", 5]),
+        ] {
+            style["metadata"]["test"]["operations"][5] = op;
+            assert!(exclusion(&rules, &style).is_some());
         }
     }
 
