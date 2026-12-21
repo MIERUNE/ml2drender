@@ -47,3 +47,5 @@ libc = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+# Re-encodes fixture fonts with untransformed WOFF2 tables in tests.
+brotli = { version = "7", default-features = false, features = ["std"] }

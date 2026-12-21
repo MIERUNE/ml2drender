@@ -181,6 +181,89 @@ mod tests {
         assert_eq!(checksum(&ours), 0xB1B0AFBA);
     }
 
+    /// The tables of an sfnt, by tag, without the whole-font checksum adjustment.
+    fn tables(font: &[u8]) -> std::collections::BTreeMap<[u8; 4], (u32, Vec<u8>)> {
+        let count = u16::from_be_bytes([font[4], font[5]]) as usize;
+        (0..count)
+            .map(|i| {
+                let record = &font[12 + 16 * i..28 + 16 * i];
+                let (offset, len) = (u32be(record, 8).unwrap(), u32be(record, 12).unwrap());
+                let mut data = font[offset..offset + len].to_vec();
+                if &record[..4] == b"head" {
+                    data[8..12].fill(0);
+                }
+                (record[..4].try_into().unwrap(), (u32be(record, 4).unwrap() as u32, data))
+            })
+            .collect()
+    }
+
+    /// A minimal WOFF2 encoder that stores every table without a transform.
+    fn untransformed_woff2(font: &[u8]) -> Vec<u8> {
+        fn base128(out: &mut Vec<u8>, n: usize) {
+            let digits = (0..5).rev().map(|i| (n >> (7 * i)) as u8 & 0x7f).skip_while(|&d| d == 0).collect::<Vec<_>>();
+            let digits = if digits.is_empty() { vec![0] } else { digits };
+            let last = digits.len() - 1;
+            out.extend(digits.iter().enumerate().map(|(i, &d)| if i < last { d | 0x80 } else { d }));
+        }
+        let mut directory = Vec::new();
+        let mut stream = Vec::new();
+        let mut size = 12;
+        for (tag, (_, data)) in tables(font) {
+            let null = if matches!(&tag, b"glyf" | b"loca") { 0xc0 } else { 0 };
+            match KNOWN_TAGS.iter().position(|known| **known == tag) {
+                Some(i) => directory.push(i as u8 | null),
+                None => {
+                    directory.push(63 | null);
+                    directory.extend_from_slice(&tag);
+                }
+            }
+            base128(&mut directory, data.len());
+            stream.extend_from_slice(&data);
+            size += 16 + data.len().next_multiple_of(4);
+        }
+        let mut compressed = Vec::new();
+        let params = brotli::enc::BrotliEncoderParams { quality: 1, ..Default::default() };
+        brotli::BrotliCompress(&mut &stream[..], &mut compressed, &params).unwrap();
+        let mut out = vec![0; 48];
+        out[..4].copy_from_slice(b"wOF2");
+        out[4..8].copy_from_slice(&font[..4]);
+        out[12..14].copy_from_slice(&u16::from_be_bytes([font[4], font[5]]).to_be_bytes());
+        out[16..20].copy_from_slice(&(size as u32).to_be_bytes());
+        out[20..24].copy_from_slice(&(compressed.len() as u32).to_be_bytes());
+        out.extend(directory);
+        out.extend(compressed);
+        let len = out.len() as u32;
+        out[8..12].copy_from_slice(&len.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn untransformed_fixture_fonts_keep_every_table() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/render/assets");
+        let mut stack = vec![root];
+        let mut fonts = 0;
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                stack.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "woff2") {
+                continue;
+            }
+            let original = std::fs::read(&path).unwrap();
+            let reference = woff2_patched::convert_woff2_to_ttf(&mut &original[..]).unwrap();
+            // Transformed TrueType still goes through the reference decoder.
+            assert!(sfnt(&original, super::super::MAX_FONT_BYTES).unwrap() == reference, "{}", path.display());
+            // Stored tables follow the stream order. The reference decoder moves
+            // loca after glyf, so compare tables instead of bytes.
+            let ours = sfnt(&untransformed_woff2(&reference), super::super::MAX_FONT_BYTES).unwrap();
+            assert!(tables(&ours) == tables(&reference), "{}", path.display());
+            assert_eq!(checksum(&ours), 0xB1B0AFBA);
+            fonts += 1;
+        }
+        assert!(fonts >= 7, "{fonts}");
+    }
+
     #[test]
     fn untransformed_tables_require_exact_stream_and_valid_directory() {
         let entries = [(*b"head", 12), (*b"CFF ", 3)];

@@ -626,6 +626,7 @@ dependencies = [
 name = "ml2drender"
 version = "0.0.0"
 dependencies = [
+ "brotli",
  "brotli-decompressor",
  "earcut",
  "fearless_simd",

@@ -124,6 +124,23 @@ All seven WOFF2 fixtures produced byte-identical sfnt data with the old
 implementation, the new path and the reference decoder. The CJK result
 contains 24,573,840 bytes.
 
+The fixtures contain no TrueType file with untransformed `glyf` and `loca`.
+A unit test re-encodes each fixture's reference sfnt with every table
+untransformed and checks that the single pass keeps every table and checksum.
+It lays tables out in stream order. The reference decoder moves `loca` after
+`glyf`, so these outputs are equivalent but not byte-identical.
+
+fontTools 4.60.2 also encoded twelve system fonts (ten TrueType from macOS
+`Supplemental`, two Noto CFF) three ways: its defaults, no table transforms,
+and with `hmtx` transformed. All defaults and untransformed files decoded,
+and their faces loaded. None was rejected for its `totalSfntSize`, though
+transformed TrueType output differs from that field by up to 19,020 bytes.
+Both decoders reject transformed `hmtx`, which `woff2-patched` does not
+support. These files are not committed. To repeat this, run
+`fontTools.ttLib.woff2.compress(src, dst, transform_tables=...)` with the
+default set, `set()` and `{"glyf", "loca", "hmtx"}`, then pass each file to
+`decode::sfnt` and `woff2_patched::convert_woff2_to_ttf`.
+
 A native `rustc -O` harness called `decode::sfnt` from the two revisions
 before and after the single-pass change with the same input slice and
 32 MiB limit. After checking the output once, it timed eight pairs with
