@@ -1,0 +1,107 @@
+// Exercise the public host loop and the optional SIMD build on the same GL JS
+// styles as the native runner. Use its pixelmatch implementation and limits.
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {mkdtempSync, readFileSync, realpathSync, writeFileSync} from 'node:fs';
+import {join, sep} from 'node:path';
+import {MapRenderer} from '../packages/ml2drender/src/index.ts';
+
+const root = join(import.meta.dirname, '..');
+const fixtures = join(root, 'fixtures/render');
+const assets = realpathSync(join(fixtures, 'assets'));
+const cases = JSON.parse(readFileSync(join(root, 'crates/cli/tests/font-faces.json'), 'utf8'));
+const cli = join(root, 'target/release/ml2drender');
+const wasm = await WebAssembly.compile(readFileSync(join(root, 'target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm')));
+const out = mkdtempSync(join(root, 'target/font-faces-'));
+assert.ok(Object.keys(cases).length);
+for (const id of Object.keys(cases)) {
+  const dir = join(fixtures, 'tests', id);
+  const style = JSON.parse(readFileSync(join(dir, 'style.json'), 'utf8'));
+  const {width, height} = style.metadata.test;
+  const view = {center: style.center, zoom: style.zoom, width, height};
+  const urls = new Set<string>();
+  const renderer = await MapRenderer.init(style, {
+    wasm,
+    cache: {ttlMs: Infinity},
+    async loadResource(url) {
+      assert.ok(url.startsWith('local://') && !urls.has(url), url);
+      urls.add(url);
+      const path = realpathSync(join(assets, decodeURIComponent(url.slice('local://'.length))));
+      assert.ok(path.startsWith(assets + sep));
+      return new Uint8Array(readFileSync(path));
+    },
+  });
+  const start = performance.now();
+  const first = await renderer.renderView(view);
+  const elapsed = performance.now() - start;
+  // As in bench.ts, sample the linear memory before encoding any PNG.
+  type Instance = {backend?: {wasm?: {memory: WebAssembly.Memory}}};
+  const bytes = (renderer as unknown as Instance).backend?.wasm?.memory.buffer.byteLength;
+  const peak = bytes ? (bytes / 2 ** 20).toFixed(2) + ' MiB' : 'unknown';
+  assert.ok([...urls].some(url => url.endsWith('.woff2')), `${id} did not request a font`);
+  const png = join(out, id.replaceAll('/', '-') + '.png');
+  writeFileSync(png, await first.toPng());
+  const snapshot = Buffer.from(first.data);
+  const second = await renderer.renderView(view);
+  assert.ok(snapshot.equals(Buffer.from(second.data)), `${id} changed on redraw`);
+  const diff = Number(execFileSync(cli, ['compare', png, join(dir, 'expected-ubuntu.png')], {encoding: 'utf8'}).trim());
+  assert.ok(diff <= cases[id].max_diff_pixels, `${id} differs by ${diff} pixels`);
+  console.log(`${id} differs by ${diff} pixels, redraw matches, first view ${elapsed.toFixed(1)} ms, Wasm ${peak}`);
+}
+
+// A Latin-only font can draw the base but lacks a Devanagari combining mark.
+// If shaping the entire cluster fails we should still see the same letter.
+const latin = readFileSync(join(assets, 'fonts/noto-sans-hebrew/files/noto-sans-hebrew-latin-400-normal.woff2'));
+async function letter(text: string) {
+  const renderer = await MapRenderer.init({
+    version: 8,
+    'font-faces': {Latin: 'local://latin.woff2'},
+    sources: {p: {type: 'geojson', data: {type: 'Point', coordinates: [0, 0]}}},
+    layers: [{
+      id: 'text', type: 'symbol', source: 'p',
+      layout: {'text-font': ['Latin'], 'text-field': text, 'text-size': 40},
+    }],
+  }, {wasm, loadResource: async () => new Uint8Array(latin)});
+  const image = await renderer.renderView({center: [0, 0], zoom: 0, width: 128, height: 128});
+  return Buffer.from(image.data);
+}
+const base = await letter('A');
+assert.ok(base.some(value => value !== 0));
+assert.ok(base.equals(await letter('A\u093c')), 'a missing mark hid its base');
+
+// Optional local check with an Arabic font that has equivalent Unicode
+// presentation forms and contextual GSUB glyphs. Keep the subset in memory.
+if (process.argv[2]) {
+  const path = realpathSync(process.argv[2]);
+  const full = readFileSync(path);
+  const subset = execFileSync('hb-subset', [path, '--unicodes=0600-06FF', '--output-file=-']);
+  async function arabic(text: string, bytes: Uint8Array, restricted: boolean) {
+    const url = 'local://arabic.ttf';
+    let requests = 0;
+    const renderer = await MapRenderer.init({
+      version: 8,
+      'font-faces': {Arabic: restricted ? [{url, 'unicode-range': ['U+0600-06FF']}] : url},
+      sources: {p: {type: 'geojson', data: {type: 'Point', coordinates: [0, 0]}}},
+      layers: [{
+        id: 'text', type: 'symbol', source: 'p',
+        layout: {'text-font': ['Arabic'], 'text-field': text, 'text-size': 48},
+      }],
+    }, {wasm, cache: {ttlMs: Infinity}, loadResource: async key => {
+      assert.equal(key, url);
+      requests++;
+      return new Uint8Array(bytes);
+    }});
+    const view = {center: [0, 0] as [number, number], zoom: 0, width: 256, height: 128};
+    const image = Buffer.from((await renderer.renderView(view)).data);
+    assert.ok(image.some(value => value !== 0), text);
+    assert.ok(image.equals(Buffer.from((await renderer.renderView(view)).data)), text);
+    assert.equal(requests, 1);
+    return image;
+  }
+  for (const text of ['بب', 'بيت', 'بلا', 'لا', 'سلام']) {
+    const reference = await arabic(text, full, false);
+    assert.ok(reference.equals(await arabic(text, full, true)), text);
+    assert.ok(reference.equals(await arabic(text, subset, true)), text);
+    console.log(`${text} matches with base-range selection and with the GSUB subset`);
+  }
+}

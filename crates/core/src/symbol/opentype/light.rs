@@ -1,0 +1,151 @@
+//! Light autohinting for TrueType, with a bounded mask for both outline formats.
+use skrifa::{
+    FontRef, GlyphId, MetadataProvider,
+    instance::{LocationRef, Size},
+    outline::{DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, SmoothMode},
+};
+use swash::{
+    scale::{image::Image, outline::Outline},
+    zeno::{Command, Format, Mask, Origin, Vector},
+};
+
+const MAX_COMMANDS: usize = 32768;
+const MAX_COORD: f32 = 1024.;
+
+fn valid_point(p: Vector) -> bool {
+    p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD
+}
+
+fn valid_outline(commands: usize, points: &[Vector]) -> bool {
+    commands <= MAX_COMMANDS && points.len() <= 3 * commands && points.iter().copied().all(valid_point)
+}
+
+pub(super) fn swash_mask(outline: &Outline, offset: Vector) -> Option<Image> {
+    if !valid_outline(outline.verbs().len(), outline.points()) {
+        return None;
+    }
+    raster(&mut Mask::new(outline.path()), offset)
+}
+
+#[derive(Default)]
+struct Path {
+    commands: Vec<Command>,
+    last: Vector,
+    invalid: bool,
+}
+impl Path {
+    fn add(&mut self, cmd: Command, end: Vector) {
+        if self.invalid || self.commands.len() >= MAX_COMMANDS || !valid_point(end) {
+            self.invalid = true;
+            return;
+        }
+        self.last = end;
+        self.commands.push(cmd);
+    }
+}
+impl OutlinePen for Path {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.add(Command::MoveTo((x, y).into()), (x, y).into());
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.add(Command::LineTo((x, y).into()), (x, y).into());
+    }
+    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
+        let start = self.last;
+        let control = Vector::new(a, b);
+        let end = Vector::new(x, y);
+        if !valid_point(control) || !valid_point(end) {
+            self.invalid = true;
+            return;
+        }
+        // For n equal steps the per-axis error is bounded by |P0 - 2P1 + P2| / (4n²).
+        // Use a sixth of a texel at 48 px, before the SDF is generated.
+        let chord = start + end - control * 2.;
+        let n = ((chord.x.abs().max(chord.y.abs()) * 1.5).sqrt().ceil() as usize).max(1);
+        if self.invalid || n > MAX_COMMANDS - self.commands.len() {
+            self.invalid = true;
+            return;
+        }
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let u = 1. - t;
+            let p = start * (u * u) + control * (2. * t * u) + end * (t * t);
+            self.add(Command::LineTo(p), p);
+        }
+    }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+        if !valid_point((a, b).into()) || !valid_point((c, d).into()) {
+            self.invalid = true;
+            return;
+        }
+        self.add(Command::CurveTo((a, b).into(), (c, d).into(), (x, y).into()), (x, y).into());
+    }
+    fn close(&mut self) {
+        self.add(Command::Close, self.last);
+    }
+}
+
+pub(super) struct Light(HintingInstance);
+impl Light {
+    pub fn new(data: &[u8]) -> Option<Self> {
+        let outlines = FontRef::from_index(data, 0).ok()?.outline_glyphs();
+        let options = HintingOptions { engine: Engine::Auto(None), target: SmoothMode::Light.into() };
+        HintingInstance::new(&outlines, Size::new(super::EM), LocationRef::default(), options).ok().map(Self)
+    }
+
+    pub fn raster(&self, data: &[u8], id: u16, offset: Vector) -> Option<Image> {
+        let glyph = FontRef::from_index(data, 0).ok()?.outline_glyphs().get(GlyphId::new(id as u32))?;
+        let mut path = Path::default();
+        glyph.draw(DrawSettings::hinted(&self.0, false), &mut path).ok()?;
+        if path.invalid {
+            return None;
+        }
+        if path.commands.is_empty() {
+            return Some(Image::default());
+        }
+        raster(&mut Mask::new(path.commands.as_slice()), offset)
+    }
+}
+
+fn raster<D: swash::zeno::PathData>(mask: &mut Mask<'_, '_, D>, offset: Vector) -> Option<Image> {
+    let mut data = Vec::new();
+    let mut valid = false;
+    mask.format(Format::Alpha).origin(Origin::BottomLeft).offset(offset).render_offset(offset).inspect(|fmt, w, h| {
+        if w <= super::MAX_SIDE as u32 && h <= super::MAX_SIDE as u32 {
+            valid = true;
+            data.resize(fmt.buffer_size(w, h), 0);
+        }
+    });
+    if !valid {
+        return None;
+    }
+    if data.is_empty() {
+        return Some(Image::default());
+    }
+    let placement = mask.render_into(&mut data, None);
+    Some(Image { data, placement, ..Image::default() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_outline_paths_bound_commands_and_control_points() {
+        let edge = Vector::new(-MAX_COORD, MAX_COORD);
+        assert!(valid_outline(MAX_COMMANDS, &[edge]));
+        assert!(!valid_outline(MAX_COMMANDS + 1, &[edge]));
+        for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, MAX_COORD + 1., -MAX_COORD - 1.] {
+            assert!(!valid_outline(2, &[edge, Vector::new(x, 0.), edge]));
+            let mut path = Path::default();
+            path.quad_to(x, 0., 1., 1.);
+            assert!(path.invalid);
+            let mut path = Path::default();
+            path.curve_to(0., x, 1., 1., 1., 1.);
+            assert!(path.invalid);
+            let mut path = Path::default();
+            path.curve_to(0., 0., x, 1., 1., 1.);
+            assert!(path.invalid);
+        }
+    }
+}

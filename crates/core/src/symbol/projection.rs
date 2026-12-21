@@ -491,6 +491,8 @@ mod tests {
             bitmap: vec![],
             bw: 0,
             bh: 0,
+            #[cfg(feature = "font-faces")]
+            double: false,
             metrics: Metrics { width: 0., height: 0., left: 0., top: 0., advance: 0. },
         });
         Quad {

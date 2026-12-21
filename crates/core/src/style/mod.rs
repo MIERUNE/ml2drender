@@ -98,6 +98,8 @@ pub struct Style {
     pub(crate) editor: Option<ex::style::LayerEditor>,
     pub sprites: Vec<crate::sprite::SpriteSpec>,
     pub glyphs: Option<String>,
+    #[cfg(feature = "font-faces")]
+    pub font_faces: Option<Rc<crate::symbol::opentype::FontFaces>>,
     pub layers: Vec<Layer>,
     // Only layers that read global state or could not be fully compiled.
     pub state_readers: Vec<StateReader>,
@@ -118,6 +120,14 @@ pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
 }
 
 impl Style {
+    pub fn script_check(&self) -> &dyn Fn(&str) -> bool {
+        #[cfg(feature = "font-faces")]
+        if let Some(faces) = &self.font_faces {
+            return &*faces.supported_script;
+        }
+        &crate::symbol::is_supported_script
+    }
+
     pub fn parse(json: J) -> Self {
         // Keep lenient rendering of malformed styles without exposing ambiguous edits.
         let editor = ex::style::LayerEditor::new(&json).ok();
@@ -134,7 +144,18 @@ impl Style {
             .and_then(|root| root.get(ex::style::Projection::Type))
             .map(PropValue::global_state_keys)
             .unwrap_or_default();
-        Style { sprites, glyphs, layers, state_readers, symbols, projection, projection_state_keys, editor }
+        Style {
+            sprites,
+            glyphs,
+            #[cfg(feature = "font-faces")]
+            font_faces: crate::symbol::opentype::FontFaces::parse(&json["font-faces"]).map(Rc::new),
+            layers,
+            state_readers,
+            symbols,
+            projection,
+            projection_state_keys,
+            editor,
+        }
     }
 
     // Only the edited layer can change its inputs. Peers keep their indices
@@ -172,7 +193,7 @@ impl Style {
     }
 
     pub fn globeness_with_state(&self, zoom: f64, state: Option<&ex::GlobalState>) -> f64 {
-        let mut env = ex::Environment::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script);
+        let mut env = ex::Environment::at_zoom(zoom).with_supported_script(self.script_check());
         if let Some(state) = state {
             env = env.with_global_state(state.clone());
         }

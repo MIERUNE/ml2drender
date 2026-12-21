@@ -9,6 +9,7 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [features]
+font-faces = ["ml2drender/font-faces"]
 default = ["extra-encoders"]
 extra-encoders = []
 

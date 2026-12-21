@@ -9,6 +9,9 @@ license.workspace = true
 name = "ml2drender"
 path = "src/main.rs"
 
+[features]
+font-faces = ["ml2drender/font-faces"]
+
 [dependencies]
 ml2drender = { path = "../core" }
 serde_json.workspace = true

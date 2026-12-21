@@ -1,0 +1,547 @@
+//! Optional local SDF generation from style-declared font files. The host
+//! supplies bytes through the same URL protocol used for glyph ranges.
+mod decode;
+mod light;
+mod raster;
+mod sdf;
+
+use super::arabic;
+use super::glyphs::{Dependencies, Glyph};
+use crate::hash::{HashMap, IndexMap};
+use raster::Face;
+use serde_json::Value;
+use std::{cell::RefCell, collections::BTreeSet, ops::RangeInclusive, rc::Rc};
+use swash::scale::ScaleContext;
+
+const EM: f32 = 48.;
+const MAX_SIDE: i32 = 250;
+const MAX_FONT_BYTES: usize = 32 << 20;
+const TOTAL_FONT_BYTES: usize = 96 << 20;
+const CACHE_BYTES: usize = 4 << 20;
+
+struct Declaration {
+    file: usize,
+    ranges: Vec<RangeInclusive<u32>>,
+}
+
+impl Declaration {
+    fn includes(&self, cp: u32) -> bool {
+        self.ranges.is_empty() || self.ranges.iter().any(|r| r.contains(&cp))
+    }
+}
+
+#[derive(Default)]
+struct Declarations {
+    families: HashMap<String, Vec<Declaration>>,
+    urls: IndexMap<String, ()>,
+}
+
+fn parse_range(s: &str) -> Option<RangeInclusive<u32>> {
+    fn hex(s: &str) -> Option<u32> {
+        if !(1..=6).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(s, 16).ok()
+    }
+    let s = s.strip_prefix("U+").or_else(|| s.strip_prefix("u+"))?;
+    let (start, end) = if let Some((a, b)) = s.split_once('-') {
+        (hex(a)?, hex(b)?)
+    } else if s.ends_with('?') && s.len() <= 6 {
+        let prefix = s.trim_end_matches('?');
+        let bits = 4 * (s.len() - prefix.len());
+        let start = if prefix.is_empty() { 0 } else { hex(prefix)? << bits };
+        (start, start + (1 << bits) - 1)
+    } else {
+        let cp = hex(s)?;
+        (cp, cp)
+    };
+    let end = end.min(0x10ffff);
+    (start <= end).then_some(start..=end)
+}
+
+pub(crate) struct FontFaces {
+    declarations: Rc<Declarations>,
+    pub supported_script: Box<dyn Fn(&str) -> bool>,
+}
+
+impl FontFaces {
+    pub fn parse(value: &Value) -> Option<Self> {
+        let mut result = Declarations::default();
+        for (name, faces) in value.as_object()? {
+            let entries = faces.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(faces));
+            for entry in entries {
+                let Some(url) = entry.as_str().or_else(|| entry["url"].as_str()).filter(|u| !u.is_empty()) else {
+                    continue;
+                };
+                let ranges = match entry.get("unicode-range") {
+                    None => Vec::new(),
+                    Some(Value::Array(items)) if items.is_empty() => Vec::new(),
+                    Some(Value::Array(items)) => {
+                        let valid: Vec<_> = items.iter().filter_map(|s| parse_range(s.as_str()?)).collect();
+                        if valid.is_empty() {
+                            continue;
+                        }
+                        valid
+                    }
+                    _ => continue,
+                };
+                let (file, _) = result.urls.insert_full(url.to_owned(), ());
+                result.families.entry(name.clone()).or_default().push(Declaration { file, ranges });
+            }
+        }
+        if result.urls.is_empty() {
+            return None;
+        }
+        // Evaluate this before fetching. A filter can be the only reason to
+        // discover the font in the first place. The expression has no font stack.
+        let declarations = Rc::new(result);
+        let available = declarations.clone();
+        let supported_script = Box::new(move |text: &str| {
+            text.is_ascii()
+                || text.chars().all(|c| {
+                    super::unicode::pbf_supports(c)
+                        || available.families.values().flatten().any(|decl| decl.includes(c as u32))
+                })
+        });
+        Some(Self { declarations, supported_script })
+    }
+}
+
+enum File {
+    Pending,
+    Failed,
+    Ready(Box<Face>),
+}
+
+type CacheKey = (usize, String, bool);
+
+struct CachedGlyph {
+    glyph: Option<Rc<Glyph>>,
+    referenced: bool,
+}
+
+impl CachedGlyph {
+    fn bytes(&self) -> usize {
+        self.glyph.as_ref().map_or(0, |g| g.bitmap.capacity())
+    }
+}
+
+#[derive(Default)]
+struct Cache {
+    scale: ScaleContext,
+    // A bucket owns its glyphs by Rc. Eviction only drops the lookup table's reference.
+    entries: IndexMap<CacheKey, CachedGlyph>,
+    hand: usize,
+    bytes: usize,
+}
+
+#[derive(Hash)]
+struct Lookup<'a>(usize, &'a str, bool);
+impl indexmap::Equivalent<CacheKey> for Lookup<'_> {
+    fn equivalent(&self, k: &CacheKey) -> bool {
+        self.0 == k.0 && self.1 == k.1 && self.2 == k.2
+    }
+}
+
+impl Cache {
+    // Second chance: each hit can delay eviction by one sweep. Swap removal
+    // avoids shifting the entire map on each miss once the budget is full.
+    fn evict(&mut self) {
+        loop {
+            if self.hand >= self.entries.len() {
+                self.hand = 0;
+            }
+            let (_, entry) = self.entries.get_index_mut(self.hand).unwrap();
+            let index = self.hand;
+            self.hand += 1;
+            if !std::mem::take(&mut entry.referenced) {
+                let (_, old) = self.entries.swap_remove_index(index).unwrap();
+                self.bytes -= old.bytes();
+                return;
+            }
+        }
+    }
+
+    fn glyph(&mut self, face: &Face, id: usize, text: &str, normal: Option<&Glyph>) -> Option<Rc<Glyph>> {
+        let vertical = normal.is_some();
+        if let Some(entry) = self.entries.get_mut(&Lookup(id, text, vertical)) {
+            entry.referenced = true;
+            return entry.glyph.clone();
+        }
+        // Compare to the exact glyph selected for this cluster, even when
+        // the caller retains the only remaining reference to it.
+        let glyph = face
+            .draw(&mut self.scale, text, vertical)
+            .filter(|g| normal.is_none_or(|n| g.metrics != n.metrics || g.bitmap != n.bitmap))
+            .map(Rc::new);
+        let entry = CachedGlyph { glyph: glyph.clone(), referenced: false };
+        let size = entry.bytes();
+        if size <= CACHE_BYTES {
+            while self.bytes + size > CACHE_BYTES || self.entries.len() >= 8192 {
+                self.evict();
+            }
+            self.entries.insert((id, text.to_owned(), vertical), entry);
+            self.bytes += size;
+        }
+        glyph
+    }
+}
+
+pub(crate) struct Variants {
+    pub normal: Rc<Glyph>,
+    pub alternate: Option<Rc<Glyph>>,
+}
+
+// Layout already substituted Arabic presentation forms for PBF lookup.
+// A declaration can instead cover the original Arabic letters, including
+// both components of a lam-alef ligature.
+fn covers_form(cp: u32, covers: impl Fn(u32) -> bool) -> bool {
+    covers(cp)
+        || char::from_u32(cp)
+            .and_then(arabic::unshaped)
+            .is_some_and(|(a, b)| covers(a as u32) && b.is_none_or(|b| covers(b as u32)))
+}
+
+pub(crate) struct Faces {
+    declarations: Rc<Declarations>,
+    files: Vec<File>,
+    remaining: usize,
+    cache: RefCell<Cache>,
+}
+
+impl Faces {
+    pub fn new(style: &FontFaces) -> Self {
+        let declarations = &style.declarations;
+        Self {
+            files: (0..declarations.urls.len()).map(|_| File::Pending).collect(),
+            declarations: declarations.clone(),
+            remaining: TOTAL_FONT_BYTES,
+            cache: RefCell::default(),
+        }
+    }
+
+    fn stack<'a>(&'a self, stack: &'a str) -> impl Iterator<Item = &'a Declaration> {
+        stack.split(',').filter_map(|name| self.declarations.families.get(name.trim())).flatten()
+    }
+
+    fn candidates<'a>(&'a self, stack: &'a str, cp: u32) -> impl Iterator<Item = usize> + 'a {
+        self.stack(stack).filter_map(move |decl| {
+            if !covers_form(cp, |cp| decl.includes(cp)) {
+                return None;
+            }
+            match &self.files[decl.file] {
+                File::Failed => None,
+                File::Ready(font) if !covers_form(cp, |cp| font.covers(cp)) => None,
+                _ => Some(decl.file),
+            }
+        })
+    }
+
+    pub fn covers(&self, stack: &str, c: char) -> bool {
+        self.candidates(stack, c as u32).any(|id| matches!(self.files[id], File::Ready(_)))
+    }
+
+    /// Whether a face of the stack is declared for any character of the text.
+    pub fn declares(&self, stack: &str, text: &str) -> bool {
+        self.stack(stack).any(|decl| text.chars().any(|c| covers_form(c as u32, |cp| decl.includes(cp))))
+    }
+
+    /// Include each selected file once and only ask PBF for uncovered text.
+    pub fn requests(&self, deps: &Dependencies, out: &mut BTreeSet<String>) -> Dependencies {
+        let mut remaining = Dependencies::new();
+        for (stack, cps) in deps {
+            for &cp in cps {
+                if let Some(id) = self.candidates(stack, cp).next() {
+                    if matches!(self.files[id], File::Pending) {
+                        let url = &self.declarations.urls.get_index(id).unwrap().0;
+                        if !out.contains(url.as_str()) {
+                            out.insert(url.to_string());
+                        }
+                    }
+                } else {
+                    remaining.entry(stack.clone()).or_default().insert(cp);
+                }
+            }
+        }
+        remaining
+    }
+
+    pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
+        let Some(id) = self.declarations.urls.get_index_of(url) else { return };
+        if !matches!(self.files[id], File::Pending) {
+            return;
+        }
+        self.files[id] = File::Failed;
+        let Some(data) = bytes.and_then(|data| decode::sfnt(data, self.remaining.min(MAX_FONT_BYTES))) else { return };
+        let len = data.len();
+        if let Some(font) = Face::new(data) {
+            self.remaining -= len;
+            self.files[id] = File::Ready(Box::new(font));
+        }
+    }
+
+    pub fn glyph(&self, stack: &str, text: &str, vertical: bool) -> Option<Variants> {
+        if text.len() > 256 {
+            return None;
+        }
+        let cp = text.chars().next()?;
+        if cp.is_control() {
+            return None;
+        }
+        let mut cache = self.cache.borrow_mut();
+        // A cmap hit for the base does not guarantee that this face can shape
+        // every mark. Try other loaded faces before splitting the cluster.
+        for id in self.candidates(stack, cp as u32) {
+            let File::Ready(face) = &self.files[id] else { continue };
+            let Some(normal) = cache.glyph(face, id, text, None) else { continue };
+            let alternate =
+                if vertical && text.len() == cp.len_utf8() { cache.glyph(face, id, text, Some(&normal)) } else { None };
+            return Some(Variants { normal, alternate });
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Renderer, View};
+    use serde_json::json;
+
+    #[test]
+    fn unicode_ranges_cover_scalars_intervals_and_trailing_wildcards() {
+        assert_eq!(parse_range("U+0301"), Some(0x301..=0x301));
+        assert_eq!(parse_range("u+0041-5a"), Some(65..=90));
+        assert_eq!(parse_range("U+1F6??"), Some(0x1f600..=0x1f6ff));
+        assert_eq!(parse_range("U+??????"), Some(0..=0x10ffff));
+        for bad in ["", "41", "U+", "U+00?0", "U+41-3F", "U+110000", "U+1234567", "U+1-"] {
+            assert!(parse_range(bad).is_none(), "{bad}");
+        }
+    }
+
+    fn style() -> Value {
+        json!({
+            "version":8,
+            "font-faces":{
+                "Primary":[
+                    {"url":"/ignore", "unicode-range":["malformed"]},
+                    {"url":"/first","unicode-range":["U+0041-005A"]},
+                    {"url":"/second","unicode-range":["U+004?"]}
+                ],
+                "Backup":[{"url":"/first", "unicode-range":["U+41"]}],
+                "Unused":"/unused"
+            },
+            "sources":{"a":{"type":"geojson","data":{
+                "type":"Feature","properties":{"name":"ABC"},
+                "geometry":{"type":"Point","coordinates":[0,0]}
+            }}},
+            "layers":[{"id":"label","type":"symbol","source":"a",
+                "layout":{"text-font":["Primary","Backup"],"text-field":["get","name"]}}]
+        })
+    }
+
+    fn urls(r: &Renderer) -> Vec<String> {
+        r.needs().into_iter().map(|n| n.url).collect()
+    }
+
+    #[test]
+    fn script_filter_can_discover_a_declared_font_before_it_loads() {
+        let mut spec = style();
+        spec["sources"]["a"]["data"]["properties"]["name"] = json!("देव");
+        spec["layers"][0]["filter"] = json!(["is-supported-script", ["get", "name"]]);
+        let render = |spec: &Value| Renderer::new(&spec.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        assert!(urls(&render(&spec)).is_empty());
+        spec["font-faces"]["Primary"] = json!([{"url":"/indic","unicode-range":["U+09??"]}]);
+        assert_eq!(urls(&render(&spec)), ["/indic"]);
+    }
+
+    #[test]
+    fn inline_geojson_filters_can_use_declared_fonts() {
+        let mut spec = style();
+        let mut point = spec["sources"]["a"]["data"].take();
+        point["properties"]["name"] = json!("देव");
+        spec["sources"]["a"]["data"] = json!({"type":"FeatureCollection","features":[point]});
+        spec["sources"]["a"]["filter"] = json!(["is-supported-script", ["get", "name"]]);
+        spec["font-faces"] = json!({"Primary":[{"url":"/indic","unicode-range":["U+09??"]}]});
+        let render = |spec: &Value| Renderer::new(&spec.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        assert_eq!(urls(&render(&spec)), ["/indic"]);
+        spec["sources"]["a"]["filter"] = json!(["!", ["is-supported-script", ["get", "name"]]]);
+        assert!(urls(&render(&spec)).is_empty());
+    }
+
+    #[test]
+    fn only_text_with_declared_characters_uses_faces() {
+        let faces = Faces::new(&FontFaces::parse(&style()["font-faces"]).unwrap());
+        assert!(faces.declares("Primary,Backup", "xyzA"));
+        assert!(faces.declares("Unused", "あ"));
+        assert!(!faces.declares("Primary", "xyz"));
+        assert!(!faces.declares("Other", "ABC"));
+    }
+
+    #[test]
+    fn editing_a_shared_style_reselects_fonts_only_for_the_edited_renderer() {
+        let compiled = crate::CompiledStyle::compile(&style().to_string()).unwrap();
+        let view = View::tile(0, 0, 0, 128);
+        let mut edited = Renderer::from_style(&compiled, view);
+        let other = Renderer::from_style(&compiled, view);
+        assert_eq!(urls(&edited), ["/first"]);
+        edited.set_layout_property("label", "text-font", json!(["Unused"])).unwrap();
+        assert_eq!(urls(&edited), ["/unused"]);
+        assert_eq!(urls(&other), ["/first"]);
+    }
+
+    #[test]
+    fn files_are_demand_loaded_without_a_glyph_template() {
+        let mut r = Renderer::new(&style().to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        assert_eq!(urls(&r), ["/first"]);
+        assert_eq!(urls(&r), ["/first"]);
+        r.provide("/first", None);
+        assert_eq!(urls(&r), ["/second"]);
+        r.provide("/second", Some(b"wOF2"));
+        assert!(urls(&r).is_empty());
+        assert!(r.render().is_ok());
+    }
+
+    #[test]
+    fn fallback_shapes_the_whole_cluster_in_one_face() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/render/assets/fonts");
+        let primary =
+            std::fs::read(assets.join("noto-sans-khmer/files/noto-sans-khmer-khmer-400-normal.woff2")).unwrap();
+        let backup =
+            std::fs::read(assets.join("noto-sans-hebrew/files/noto-sans-hebrew-latin-400-normal.woff2")).unwrap();
+        let draw = |name: &str, stack: &[&str]| {
+            let mut spec = style();
+            spec["font-faces"] = json!({"First":"/khmer", "Second":"/latin"});
+            spec["sources"]["a"]["data"]["properties"]["name"] = json!(name);
+            spec["layers"][0]["layout"]["text-font"] = json!(stack);
+            let mut r = Renderer::new(&spec.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+            for _ in 0..2 {
+                for url in urls(&r) {
+                    r.provide(
+                        &url,
+                        Some(match url.as_str() {
+                            "/khmer" => &primary,
+                            "/latin" => &backup,
+                            _ => unreachable!(),
+                        }),
+                    );
+                }
+            }
+            assert!(urls(&r).is_empty());
+            r.render().unwrap()
+        };
+        // Khmer covers A but lacks the combining acute. The second font has both.
+        let combined = draw("A\u{301}", &["Second"]);
+        assert!(combined.as_chunks::<4>().0.iter().any(|px| px[3] != 0));
+        assert!(combined != draw("A", &["First"]));
+        assert!(combined == draw("A\u{301}", &["First", "Second"]));
+    }
+
+    #[test]
+    fn alternate_comparison_survives_eviction_of_the_normal_bitmap() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/render/assets/fonts/noto-sans-hebrew/files/noto-sans-hebrew-latin-400-normal.woff2");
+        let bytes = std::fs::read(path).unwrap();
+        let face = Face::new(decode::sfnt(&bytes, MAX_FONT_BYTES).unwrap()).unwrap();
+        let mut cache = Cache::default();
+        let normal = cache.glyph(&face, 0, "A", None).unwrap();
+        let _other = cache.glyph(&face, 0, "B", None).unwrap();
+        assert!(Rc::ptr_eq(&normal, &cache.glyph(&face, 0, "A", None).unwrap()));
+        // The repeated A gets a second chance, then even it is evicted.
+        cache.evict();
+        assert!(cache.entries.contains_key(&Lookup(0, "A", false)));
+        assert_eq!(cache.bytes, normal.bitmap.capacity());
+        cache.evict();
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.glyph(&face, 0, "A", Some(&normal)).is_none());
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn arabic_base_range_is_considered_for_contextual_forms() {
+        let mut spec = style();
+        spec["font-faces"] = json!({"Primary":[{"url":"/arabic","unicode-range":["U+0600-06FF"]}]});
+        spec["sources"]["a"]["data"]["properties"]["name"] = json!("بلا");
+        spec["glyphs"] = json!("/pbf/{range}");
+        let mut r = Renderer::new(&spec.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        assert_eq!(urls(&r), ["/arabic"]);
+        r.provide("/arabic", None);
+        // A failed face still allows the original PBF presentation form lookup.
+        assert_eq!(urls(&r), ["/pbf/65024-65279"]);
+    }
+
+    #[test]
+    fn uncovered_characters_and_failed_files_fall_back_to_pbf() {
+        let mut spec = style();
+        spec["glyphs"] = json!("/pbf/{fontstack}/{range}");
+        spec["sources"]["a"]["data"]["properties"]["name"] = json!("ABCあ");
+        let mut r = Renderer::new(&spec.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        let japanese = "/pbf/Primary,Backup/12288-12543";
+        assert_eq!(urls(&r), ["/first", japanese]);
+        r.provide(japanese, None);
+        r.provide("/first", Some(b"OTTO"));
+        assert_eq!(urls(&r), ["/second"]);
+        r.provide("/second", None);
+        let latin = "/pbf/Primary,Backup/0-255";
+        assert_eq!(urls(&r), [latin]);
+        r.provide(latin, None);
+        assert!(urls(&r).is_empty());
+        assert!(r.render().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod hostile_input {
+    use crate::{Renderer, View};
+    use serde_json::json;
+
+    fn font() -> Vec<u8> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/render/assets/fonts");
+        std::fs::read(root.join("noto-sans-devanagari/files/noto-sans-devanagari-devanagari-400-normal.woff2")).unwrap()
+    }
+
+    fn render(text: &str, mode: &str, bytes: &[u8]) -> Vec<u8> {
+        let spec = json!({"version":8,"font-faces":{"F":"/f"},
+            "sources":{"a":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[{"id":"t","type":"symbol","source":"a","layout":{"text-font":["F"],"text-field":text,
+              "text-writing-mode":[mode],"text-size":30}}]});
+        let mut r = Renderer::new(&spec.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        for n in r.needs() {
+            r.provide(&n.url, Some(bytes));
+        }
+        r.render().unwrap()
+    }
+
+    #[test]
+    fn damaged_fonts_fall_back_without_panicking() {
+        let good = font();
+        assert!(render("कि", "horizontal", &good).chunks(4).any(|p| p[3] != 0));
+        let mut seed = 1u64;
+        for i in 0..400 {
+            let mut bad = good.clone();
+            for _ in 0..1 + i % 4 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                // Half of the cases damage the header and table directory.
+                let at = (seed >> 33) as usize % if i % 2 == 0 { 200 } else { bad.len() };
+                bad[at] ^= (seed >> 8) as u8 | 1;
+            }
+            render("कि नमस्ते", "horizontal", &bad);
+        }
+        for len in [0, 4, 47, 48, 60, 100, good.len() / 2, good.len() - 1] {
+            render("कि", "horizontal", &good[..len]);
+        }
+    }
+
+    #[test]
+    fn oversized_and_orphaned_clusters_render() {
+        let good = font();
+        let marks: String = std::iter::once('क').chain(std::iter::repeat_n('\u{094D}', 2000)).collect();
+        let chain = "क्".repeat(3000);
+        for text in [marks.as_str(), &chain, "\u{094D}\u{093F}", "（क）", "क\u{200D}", "\u{0903}"] {
+            for mode in ["horizontal", "vertical"] {
+                render(text, mode, &good);
+            }
+        }
+    }
+}

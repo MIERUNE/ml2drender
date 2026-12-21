@@ -16,7 +16,7 @@
   "style_properties": {
     "terrain": "terrain",
     "sky": "sky",
-    "font-faces": "TTF font-faces; only PBF glyphs in scope"
+    "font-faces": "requires the font-faces feature"
   },
   "test_options": {
     "debug": "debug overlay",
