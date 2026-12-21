@@ -230,7 +230,7 @@ impl Glyphs {
         }
     }
 
-    pub(super) fn has_faces(&self) -> bool {
+    pub(crate) fn has_faces(&self) -> bool {
         #[cfg(feature = "font-faces")]
         {
             self.faces.is_some()

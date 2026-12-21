@@ -60,6 +60,9 @@ pub struct Fades {
     // Arm after a complete frame. Only copy pixels if the next frame still
     // needs animation and the camera and resources have stayed unchanged.
     pub stationary: bool,
+    // Consecutive previews with only PBFs outstanding can share pixels
+    // below the first symbol layer. Placement still changes on every delivery.
+    pub waiting_for_glyphs: bool,
     pub placed: Option<Placed>,
     pub background: Option<(usize, Vec<[u8; 4]>)>,
 }
@@ -81,6 +84,7 @@ pub struct Placed {
 impl Fades {
     pub fn invalidate_frame(&mut self) {
         self.stationary = false;
+        self.waiting_for_glyphs = false;
         self.background = None;
         self.placed = None;
     }
