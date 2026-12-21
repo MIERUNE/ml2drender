@@ -267,7 +267,7 @@
     "combinations/symbol-translucent--fill-translucent": {
       "max_diff_pixels": 4,
       "max_hyab_rmse": 0.020341,
-      "reason": "Small residual at translucent symbols over a fill. Check compositing order."
+      "reason": "The fill outline lies 0.025 px from a pixel border. This reference draws it in the column left of the border; fill-translucent--symbol-translucent, with the same geometry, draws it to the right. The references disagree."
     },
     "icon-text-fit/image-in-text": {
       "max_diff_pixels": 1534,
@@ -312,12 +312,12 @@
     "symbol-placement/line-overscaled-debug": {
       "max_diff_pixels": 86,
       "max_hyab_rmse": 0.008783,
-      "reason": "Collision debug on an overscaled line label. Not yet analyzed."
+      "reason": "This reference draws debug box edges over [low, high) in GL window coordinates, so the top-right corner is missing and the bottom-left drawn twice. debug/collision and debug/collision-overscaled use the diamond-exit rule (start pixel in, end pixel out). One rule cannot match both."
     },
     "symbol-placement/point-polygon-high-zoom": {
       "max_diff_pixels": 67,
       "max_hyab_rmse": 0.017658,
-      "reason": "Residual at glyph positions on high-zoom polygon labels."
+      "reason": "The style has no glyphs URL; GL JS draws the labels with a browser-side local font (see text-local-glyphs/no-glyphs, out of scope)."
     },
     "text-field/formatted-images": {
       "max_diff_pixels": 7,
