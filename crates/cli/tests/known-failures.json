@@ -219,6 +219,7 @@
     "resampling/hillshade/default": {"max_hyab_rmse": 0.005129},
     "resampling/hillshade/function": {"max_hyab_rmse": 0.007284},
     "resampling/hillshade/literal": {"max_hyab_rmse": 0.007284},
+    "runtime-styling/set-style-layer-add-fill": {"max_hyab_rmse": 0.023175},
     "sparse-tileset/vectorbase": {"max_diff_pixels": 8, "max_hyab_rmse": 0.014374},
     "symbol-placement/line-center": {"max_diff_pixels": 1},
     "symbol-placement/line-center-upperright": {"max_diff_pixels": 1},

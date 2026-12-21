@@ -265,6 +265,18 @@ additional glyphs. Vector tiles initially keep only attributes the style uses. I
 a discarded attribute, the renderer requests that source's tiles again. The host can serve these
 requests from a byte cache. Edits take effect immediately without transitions.
 
+### Replacing a style in Rust
+
+Use `renderer.set_style(json)?` for a JSON string or `renderer.set_compiled_style(&compiled)`
+for a shared `CompiledStyle`. Both keep the camera, map options and runtime global state.
+Feature state survives for sources with the same ID and type. A failed parse leaves the
+renderer unchanged.
+
+Call `needs()` again after replacement. The renderer can reuse tiles with enough decoded
+attributes, resolved TileJSON, image textures, sprites and fonts. It rebuilds layer buckets
+and clears fades so that the first frame uses the replacement style. See the
+[inline style replacement tests](docs/measurements/set-style.md) for coverage.
+
 ## Style fonts
 
 The optional Cargo feature `font-faces` renders TTF, OTF and WOFF2 files declared

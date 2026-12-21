@@ -217,6 +217,19 @@ impl Glyphs {
         }
     }
 
+    pub(crate) fn update_style(&mut self, style: &crate::style::Style) {
+        if self.url != style.glyphs {
+            self.url.clone_from(&style.glyphs);
+            self.stacks.clear();
+        }
+        #[cfg(feature = "font-faces")]
+        match &style.font_faces {
+            None => self.faces = None,
+            Some(decl) if self.faces.as_ref().is_some_and(|faces| faces.matches(decl)) => {}
+            Some(decl) => self.faces = Some(Box::new(super::opentype::Faces::new(decl))),
+        }
+    }
+
     pub(super) fn has_faces(&self) -> bool {
         #[cfg(feature = "font-faces")]
         {

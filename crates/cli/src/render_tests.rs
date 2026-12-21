@@ -235,12 +235,21 @@ pub fn run(root: &Path, filter: Option<&str>) {
     let outcomes = run_cases(&cases, |(id, path)| {
         let mut style = initial_style(read_json(path), |file| read_json(&suite.assets.join("styles").join(file)));
         let image = initial_image(&mut style);
-        let layer_types: BTreeSet<String> = style["layers"]
+        let mut layer_types: BTreeSet<String> = style["layers"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|l| l["type"].as_str().map(str::to_owned))
             .collect();
+        for op in style["metadata"]["test"]["operations"].as_array().into_iter().flatten() {
+            if op[0] == "setStyle" {
+                for l in op[1]["layers"].as_array().into_iter().flatten() {
+                    if let Some(t) = l["type"].as_str() {
+                        layer_types.insert(t.to_owned());
+                    }
+                }
+            }
+        }
         let (outcome, hash) = match exclusion(&exclusions, &style) {
             Some(reason) => (Outcome::Skip(reason), None),
             None => run_one(path.parent().unwrap(), &style, image.as_ref(), &suite, &out_dir.join(id)),
@@ -548,9 +557,9 @@ fn render(
     suite: &Suite,
     out_dir: &Path,
 ) -> Result<Vec<u8>, String> {
-    let edits = style["metadata"]["test"]["operations"]
-        .as_array()
-        .is_some_and(|ops| ops.iter().any(|op| op[0].as_str().is_some_and(|name| LAYER_OPERATIONS.contains(&name))));
+    let edits = style["metadata"]["test"]["operations"].as_array().is_some_and(|ops| {
+        ops.iter().any(|op| op[0].as_str().is_some_and(|name| LAYER_OPERATIONS.contains(&name) || name == "setStyle"))
+    });
     let mut r = Renderer::new(&style.to_string(), view).map_err(|e| e.to_string())?;
     if let Some(p) = projected {
         r.set_projected_view(p).map_err(|e| e.to_string())?;
@@ -645,14 +654,7 @@ fn load_resources(r: &mut Renderer, suite: &Suite) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Suite) -> Result<(), String> {
-    let Some(ops) = style["metadata"]["test"]["operations"].as_array() else {
-        return Ok(());
-    };
-    let mut global_state = serde_json::Map::new();
-    let settle = ops.iter().any(|op| {
-        op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name) || LAYER_OPERATIONS.contains(&name))
-    });
+fn layer_zoom_ranges(style: &Value) -> BTreeMap<&str, (Option<f64>, Option<f64>)> {
     let mut zoom_ranges: BTreeMap<&str, (Option<f64>, Option<f64>)> = BTreeMap::new();
     if let Some(layers) = style["layers"].as_array() {
         for layer in layers {
@@ -665,10 +667,29 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
             }
         }
     }
+    zoom_ranges
+}
+
+fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Suite) -> Result<(), String> {
+    let Some(ops) = style["metadata"]["test"]["operations"].as_array() else {
+        return Ok(());
+    };
+    let mut global_state = serde_json::Map::new();
+    let settle = ops.iter().any(|op| {
+        op[0].as_str().is_some_and(|name| {
+            CAMERA_OPERATIONS.contains(&name) || LAYER_OPERATIONS.contains(&name) || name == "setStyle"
+        })
+    });
+    let mut zoom_ranges = layer_zoom_ranges(style);
     let mut edits = Vec::new();
     for (index, op) in ops.iter().enumerate() {
         let Some(name) = op.get(0).and_then(Value::as_str) else { continue };
         match name {
+            "setStyle" => {
+                let next = op.get(1).filter(|v| v.is_object()).ok_or_else(|| format!("invalid setStyle: {op}"))?;
+                r.set_style(&next.to_string()).map_err(|e| e.to_string())?;
+                zoom_ranges = layer_zoom_ranges(next);
+            }
             name if LAYER_OPERATIONS.contains(&name) => {
                 let id = op[1].as_str().ok_or("expected a layer ID")?;
                 let bound =
@@ -796,7 +817,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn exclusion(ex: &Value, style: &Value) -> Option<String> {
+fn style_exclusion(ex: &Value, style: &Value) -> Option<String> {
     let rule = |table: &str, key: &str| ex[table][key].as_str().map(|r| format!("{table}.{key}: {r}"));
     let nonzero = |v: &Value| v.as_f64().is_some_and(|x| x != 0.0);
     if nonzero(&style["pitch"]) {
@@ -816,6 +837,27 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
         .get("sky")
         .and_then(Value::as_object)
         .is_some_and(|sky| sky.len() == 1 && sky.get("atmosphere-blend").and_then(Value::as_f64) == Some(0.0));
+    let layers = style["layers"].as_array().into_iter().flatten();
+    let sources = style["sources"].as_object().into_iter().flat_map(|o| o.values());
+    let checks = [
+        layers.clone().find_map(|l| rule("layer_types", l["type"].as_str()?)),
+        layers.clone().find_map(|l| l["layout"].as_object()?.keys().find_map(|k| rule("layout_properties", k))),
+        sources.clone().find_map(|s| rule("source_types", s["type"].as_str()?)),
+        sources.clone().find_map(|s| rule("source_encodings", s["encoding"].as_str()?)),
+        style
+            .as_object()?
+            .keys()
+            .filter(|k| !(sky_disabled && k.as_str() == "sky"))
+            .find_map(|k| rule("style_properties", k)),
+    ];
+    checks.into_iter().flatten().next()
+}
+
+fn exclusion(ex: &Value, style: &Value) -> Option<String> {
+    let rule = |table: &str, key: &str| ex[table][key].as_str().map(|r| format!("{table}.{key}: {r}"));
+    if let Some(reason) = style_exclusion(ex, style) {
+        return Some(reason);
+    }
     let t = &style["metadata"]["test"];
     let ops = t["operations"].as_array().into_iter().flatten();
     // Static views only: no transitions, animation delays or event options.
@@ -832,31 +874,22 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
             }
             Some("setLayerZoomRange") => op.get(3).is_some() && op.get(4).is_none(),
             Some("setFilter") => op.get(2).is_some() && op.get(3).is_none(),
+            Some("setStyle") => op.get(1).is_some_and(Value::is_object) && op.get(2).is_none(),
             Some(name) => STATE_OPERATIONS.contains(&name),
             None => false,
         });
-    if let Some(op) = ops.filter_map(|o| o[0].as_str()).find(|op| {
+    if let Some(op) = ops.clone().filter_map(|o| o[0].as_str()).find(|op| {
         !NOOP_OPERATIONS.contains(op)
             && !STATE_OPERATIONS.contains(op)
-            && !(static_replay && (CAMERA_OPERATIONS.contains(op) || LAYER_OPERATIONS.contains(op)))
+            && !(static_replay
+                && (CAMERA_OPERATIONS.contains(op) || LAYER_OPERATIONS.contains(op) || *op == "setStyle"))
     }) {
         return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
     }
-    let layers = style["layers"].as_array().into_iter().flatten();
-    let sources = style["sources"].as_object().into_iter().flat_map(|o| o.values());
-    let checks = [
-        layers.clone().find_map(|l| rule("layer_types", l["type"].as_str()?)),
-        layers.clone().find_map(|l| l["layout"].as_object()?.keys().find_map(|k| rule("layout_properties", k))),
-        sources.clone().find_map(|s| rule("source_types", s["type"].as_str()?)),
-        sources.clone().find_map(|s| rule("source_encodings", s["encoding"].as_str()?)),
-        style
-            .as_object()?
-            .keys()
-            .filter(|k| !(sky_disabled && k.as_str() == "sky"))
-            .find_map(|k| rule("style_properties", k)),
-        t.as_object().into_iter().flat_map(|o| o.keys()).find_map(|k| rule("test_options", k)),
-    ];
-    checks.into_iter().flatten().next()
+    if let Some(reason) = ops.filter(|o| o[0] == "setStyle").find_map(|o| style_exclusion(ex, &o[1])) {
+        return Some(reason);
+    }
+    t.as_object().into_iter().flat_map(|o| o.keys()).find_map(|k| rule("test_options", k))
 }
 
 /// Mismatched pixel count between two same-sized PNGs.
@@ -992,6 +1025,25 @@ mod tests {
         apply_operations(&mut r, &style, view, &suite).unwrap();
         // minzoom=1 must stay intact at z0, matching GL JS setLayerZoomRange(id, null, 4).
         assert!(r.render().unwrap() == hidden);
+    }
+
+    #[test]
+    fn set_style_replaces_zoom_bounds_between_edit_batches() {
+        let suite = empty_suite();
+        let view = View::tile(0, 0, 0, 16);
+        let next = json!({"version":8,"sources":{},"layers":[
+            {"id":"bg","type":"background","minzoom":0,"paint":{"background-color":"blue"}}
+        ]});
+        let style = json!({"version":8,"sources":{},"layers":[
+            {"id":"bg","type":"background","minzoom":1,"paint":{"background-color":"red"}}
+        ],"metadata":{"test":{"operations":[
+            ["setLayerZoomRange","bg",2,4], ["setStyle",next], ["setLayerZoomRange","bg",null,4]
+        ]}}});
+        assert_eq!(exclusion(&json!({}), &style), None);
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        apply_operations(&mut r, &style, view, &suite).unwrap();
+        let mut fresh = Renderer::new(&next.to_string(), view).unwrap();
+        assert_eq!(r.render().unwrap(), fresh.render().unwrap());
     }
 
     #[test]
@@ -1141,5 +1193,28 @@ mod tests {
         assert_eq!(run_cases(&cases, |n| *n), cases);
         assert!(run_cases(&[] as &[usize], |n| *n).is_empty());
         assert_eq!(run_cases(&[42], |n| *n), [42]);
+    }
+
+    #[test]
+    fn set_style_exclusion_checks_target_style_and_options() {
+        let rules = json!({"layer_types": {"fill-extrusion": "3D layer"}});
+        let base = json!({
+            "version": 8,
+            "sources": {},
+            "layers": [],
+            "metadata": {"test": {"operations": [
+                ["setStyle", {"version": 8, "sources": {}, "layers": [{"id": "bg", "type": "background"}]}],
+                ["wait"]
+            ]}}
+        });
+        assert_eq!(exclusion(&rules, &base), None);
+
+        let mut with_3d = base.clone();
+        with_3d["metadata"]["test"]["operations"][0][1]["layers"][0]["type"] = json!("fill-extrusion");
+        assert!(exclusion(&rules, &with_3d).unwrap().contains("3D layer"));
+
+        let mut with_opts = base.clone();
+        with_opts["metadata"]["test"]["operations"][0] = json!(["setStyle", {"version": 8}, {"diff": false}]);
+        assert!(exclusion(&rules, &with_opts).unwrap().contains("setStyle"));
     }
 }
