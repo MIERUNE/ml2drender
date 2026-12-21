@@ -147,11 +147,11 @@ cargo test --locked -p ml2drender --lib edits::tests::paint_edits_keep_geometry_
 
 ## Borrowed VM inputs and batched edits
 
-Compared renderer `e6cf009` with the integration of #241 (`969450f`) and
-ml-style-vm `13ff0a9` (#106 and #110 through `8ae8791`). The integration
-used a sibling checkout of the VM at `../vm` relative to the renderer root.
-Both checkouts used GL JS fixtures `e99b5ba`, demotiles `601ae60` and the
-same real-world fixtures. The
+Compared renderer `60833b1` with the integration of #241 (`969450f`) and
+[ml-style-vm #114](https://github.com/MIERUNE/ml-style-vm/pull/114).
+Cargo fetched the pinned VM commit `13ff0a9` for the integration build.
+Both checkouts used GL JS fixtures `e99b5ba`, demotiles `601ae60` and
+the same real-world fixtures. The
 [reproduction commands](#reproduction) enable renderer reuse on both targets.
 
 | Target | GL JS passes | Known failures | Skips | Projected passes | Unchanged hashes | Fresh paint matches |
