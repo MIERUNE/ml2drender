@@ -275,9 +275,10 @@
   },
   "known_failures": {
     "combinations/symbol-translucent--fill-translucent": {
+      "allow_metal": true,
       "max_diff_pixels": 4,
       "max_hyab_rmse": 0.020341,
-      "reason": "Small residual at translucent symbols over a fill. Check compositing order."
+      "reason": "Metal and SwiftShader differ at the antialiased fill outline even with symbols removed."
     },
     "icon-text-fit/image-in-text": {
       "max_diff_pixels": 1534,
@@ -325,9 +326,10 @@
       "reason": "Line labels with Khmer text. Check shaping and fallback."
     },
     "symbol-placement/line-overscaled-debug": {
+      "allow_metal": true,
       "max_diff_pixels": 86,
       "max_hyab_rmse": 0.008783,
-      "reason": "Collision debug on an overscaled line label. Not yet analyzed."
+      "reason": "Metal and SwiftShader differ on the collision box edges. The difference disappears with debug boxes off."
     },
     "symbol-placement/point-polygon-high-zoom": {
       "max_diff_pixels": 67,
@@ -335,6 +337,7 @@
       "reason": "Residual at glyph positions on high-zoom polygon labels."
     },
     "text-field/formatted-images": {
+      "allow_metal": true,
       "max_diff_pixels": 7,
       "max_hyab_rmse": 0.024376,
       "reason": "Inline images sample adjacent texels at nearest boundaries."
@@ -345,6 +348,7 @@
       "reason": "Local Devanagari glyphs and shaping unavailable."
     },
     "visibility/symbol/visible": {
+      "allow_metal": true,
       "max_diff_pixels": 352,
       "max_hyab_rmse": 0.029767,
       "reason": "Metal and SwiftShader disagree at nearest icon sampling boundaries."

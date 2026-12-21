@@ -1,7 +1,7 @@
 //! An independent regression check on the upstream runner's existing measurements.
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 #[derive(Deserialize)]
@@ -25,6 +25,8 @@ struct Exception {
     max_diff_pixels: Option<u64>,
     max_hyab_rmse: Option<f64>,
     reason: Option<String>,
+    #[serde(default)]
+    allow_metal: bool,
 }
 
 impl Policy {
@@ -37,7 +39,7 @@ impl Policy {
             let limits: BTreeMap<String, Exception> =
                 serde_json::from_str(include_str!("../tests/font-faces.json")).unwrap();
             for (id, limit) in limits {
-                assert!(!policy.known_failures.contains_key(&id));
+                assert!(!limit.allow_metal && !policy.known_failures.contains_key(&id));
                 assert!(limit.max_diff_pixels.is_some() && limit.max_hyab_rmse.is_some_and(|n| n >= 0.));
                 assert!(limit.reason.as_ref().is_some_and(|s| !s.trim().is_empty()));
                 assert!(policy.overrides.insert(id, limit).is_none());
@@ -51,11 +53,21 @@ impl Policy {
         accepts(case, self.limits(id))
     }
 
+    // A matching GPU result may explain extra color distance at an edge.
+    // Keep the upstream pixel ceiling, including for a one-pixel regression.
+    pub fn accepts_metal(&self, id: &str, upstream_px: usize, metal_px: usize, metal_rmse: f64) -> bool {
+        self.known_failures.get(id).is_some_and(|entry| entry.allow_metal)
+            && upstream_px as u64 <= self.limits(id).max_diff_pixels
+            && metal_px == 0
+            && metal_rmse <= self.defaults.max_hyab_rmse
+    }
+
     fn parse(json: &str) -> Self {
         let policy: Self = serde_json::from_str(json).expect("invalid tests/known-failures.json");
         assert!(policy.defaults.max_hyab_rmse >= 0.);
         for (id, entry) in policy.overrides.iter().chain(&policy.known_failures) {
             assert!(!id.trim().is_empty(), "missing ID");
+            assert!(!entry.allow_metal || policy.known_failures.contains_key(id), "Metal on override: {id}");
             if let Some(reason) = &entry.reason {
                 assert!(!reason.trim().is_empty(), "blank reason: {id}");
             } else {
@@ -121,6 +133,7 @@ pub fn report(
     policy: &Policy,
     results: &[Value],
     cases: &BTreeMap<String, Value>,
+    metal_matches: &BTreeSet<String>,
     filter: Option<&str>,
     md: &mut String,
 ) -> bool {
@@ -130,6 +143,7 @@ pub fn report(
         coverage(include_str!("../tests/render-coverage.txt"), results, &mut failures, md);
     }
     let (mut strict, mut relaxed, mut known) = (0, 0, 0);
+    let mut matched = Vec::new();
     for id in policy.overrides.keys().chain(policy.known_failures.keys()) {
         if filter.is_none_or(|f| id.contains(f)) && !cases.contains_key(id) {
             writeln!(failures, "- `{id}` missing pixel comparison").unwrap();
@@ -142,6 +156,10 @@ pub fn report(
             writeln!(failures, "- `{id}` new upstream failure").unwrap();
         }
         let Some(case) = cases.get(id) else { continue };
+        if unresolved && row["status"] == "fail" && metal_matches.contains(id) {
+            matched.push(format!("`{id}`"));
+            continue;
+        }
         let limits = policy.limits(id);
         let meets_defaults = accepts(case, policy.defaults);
         if !policy.accepts(id, case) {
@@ -180,6 +198,10 @@ pub fn report(
         md,
         "\n### Render quality\n\n{strict} within defaults, {relaxed} within overrides, {known} known failures within baseline."
     ).unwrap();
+    if !matched.is_empty() {
+        writeln!(md, "\nAccepted locally against GL JS Metal ({})\n\n- {}", matched.len(), matched.join("\n- "))
+            .unwrap();
+    }
     if !failures.is_empty() {
         write!(md, "\n#### Regressions\n\n{failures}").unwrap();
     }
@@ -214,7 +236,7 @@ mod tests {
         if !refs.is_null() {
             cases.insert(id.to_owned(), json!({"size":[10,10],"refs":refs}));
         }
-        let ok = report(&Policy::parse(POLICY), &results, &cases, Some(id), &mut summary);
+        let ok = report(&Policy::parse(POLICY), &results, &cases, &BTreeSet::new(), Some(id), &mut summary);
         (ok, summary)
     }
 
@@ -288,8 +310,40 @@ mod tests {
         assert!(!check_one("edge", "skip", Value::Null).0);
         assert!(check_one("unrelated", "skip", Value::Null).0);
         let mut md = String::new();
-        assert!(!report(&Policy::parse(POLICY), &[], &BTreeMap::new(), None, &mut md));
+        assert!(!report(&Policy::parse(POLICY), &[], &BTreeMap::new(), &BTreeSet::new(), None, &mut md));
         assert!(md.contains("missing pixel comparison"));
+    }
+
+    #[test]
+    fn a_metal_match_only_relaxes_the_reviewed_color_limit() {
+        let mut policy = Policy::parse(POLICY);
+        assert!(!policy.accepts_metal("font", 7, 0, 0.));
+        policy.known_failures.get_mut("font").unwrap().allow_metal = true;
+        let check = |upstream_px, metal_px, rmse| {
+            let mut matched = BTreeSet::new();
+            if policy.accepts_metal("font", upstream_px, metal_px, rmse) {
+                matched.insert("font".to_owned());
+            }
+            let cases = BTreeMap::from([(
+                "font".to_owned(),
+                json!({"size":[10,10],"refs":{"a":sample(upstream_px as u32,0.02)}}),
+            )]);
+            let result = [json!({"id":"font","status":"fail"})];
+            let mut md = String::new();
+            let ok = report(&policy, &result, &cases, &matched, Some("font"), &mut md);
+            assert_eq!(ok, md.contains("Accepted locally against GL JS Metal (1)"));
+            ok
+        };
+        assert!(check(7, 0, 0.005));
+        assert!(!check(8, 0, 0.));
+        assert!(!check(7, 1, 0.));
+        assert!(!check(7, 0, 0.005001));
+    }
+
+    #[test]
+    #[should_panic(expected = "Metal on override: edge")]
+    fn overrides_cannot_opt_in_to_metal() {
+        Policy::parse(&POLICY.replace(r#""edge":{"#, r#""edge":{"allow_metal":true,"#));
     }
 
     #[test]

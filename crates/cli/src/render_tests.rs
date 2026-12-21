@@ -410,7 +410,8 @@ pub fn run(root: &Path, filter: Option<&str>) {
     }
     let quality = suite.quality.lock().unwrap();
     fs::write(out_dir.join("hyab.json"), json!({"levels": pixelmatch::LEVELS,"cases": *quality}).to_string()).unwrap();
-    invalid |= !quality::report(&suite.policy, &results, &quality, filter, &mut md);
+    let metal_matches = suite.metal.as_ref().map(|m| m.matches(&suite.policy)).unwrap_or_default();
+    invalid |= !quality::report(&suite.policy, &results, &quality, &metal_matches, filter, &mut md);
     metal::report(suite.metal, out_dir, &mut md);
     print!("{md}");
     fs::write(out_dir.join("summary.md"), &md).unwrap();

@@ -1,6 +1,6 @@
-//! Independent GL JS Metal diagnostics. These images never enter the upstream
-//! candidate set, the quality policy, or the pass/fail tally.
-use super::{decode_png, pixelmatch, write_report};
+//! Metal never enters the upstream candidate set. Only bundled captures
+//! for reviewed cases can qualify for the separate local quality check.
+use super::{decode_png, pixelmatch, quality, write_report};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +23,7 @@ struct Manifest {
 
 pub(super) struct Metal {
     dir: PathBuf,
+    bundled: bool,
     reports: PathBuf,
     manifest: Manifest,
     rows: Mutex<BTreeMap<String, Row>>,
@@ -51,10 +52,9 @@ impl Row {
 
 impl Metal {
     pub(super) fn load(root: &Path, reports: &Path, filter: Option<&str>) -> Result<Self, String> {
-        let dir = std::env::var_os("ML2D_METAL_DIR")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| crate::test_data().join("gl-js-metal"));
+        let custom = std::env::var_os("ML2D_METAL_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+        let bundled = custom.is_none();
+        let dir = custom.unwrap_or_else(|| crate::test_data().join("gl-js-metal"));
         let bytes = fs::read(dir.join("manifest.json")).map_err(|e| format!("Cannot read Metal manifest ({e})"))?;
         let mut manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Metal manifest ({e})"))?;
@@ -62,7 +62,21 @@ impl Metal {
             fs::read_to_string(root.join("fixtures/VERSION")).map_err(|e| format!("Missing fixture version ({e})"))?;
         manifest.validate(&versions)?;
         manifest.cases.retain(|id| filter.is_none_or(|f| id.contains(f)));
-        Ok(Self { dir, reports: reports.join("metal"), manifest, rows: Mutex::default() })
+        Ok(Self { dir, bundled, reports: reports.join("metal"), manifest, rows: Mutex::default() })
+    }
+
+    pub(super) fn matches(&self, policy: &quality::Policy) -> BTreeSet<String> {
+        let mut matches = BTreeSet::new();
+        if self.bundled {
+            for (id, row) in self.rows.lock().unwrap().iter() {
+                if let Row::Measured { upstream_px, metal_px, metal_rmse, .. } = row
+                    && policy.accepts_metal(id, *upstream_px, *metal_px, *metal_rmse)
+                {
+                    matches.insert(id.clone());
+                }
+            }
+        }
+        matches
     }
 
     pub(super) fn compare(
@@ -92,8 +106,11 @@ impl Metal {
         if !self.manifest.cases.is_empty() {
             write!(
                 md,
-                "\n### GL JS / Metal · diagnostic only\n\nGL JS {} · {} · {}\n\n",
-                self.manifest.version, self.manifest.chrome, self.manifest.renderer
+                "\n### GL JS / Metal · {}\n\nGL JS {} · {} · {}\n\n",
+                if self.bundled { "bundled references" } else { "diagnostic only" },
+                self.manifest.version,
+                self.manifest.chrome,
+                self.manifest.renderer
             )
             .unwrap();
             md.push_str("Pixelmatch uses the fixture threshold. Both upstream columns use the same official image selected by the runner. RGBA counts every changed pixel, including antialiasing.\n\n");
@@ -170,6 +187,32 @@ mod tests {
         assert_eq!(row["metal_vs_upstream_px"], 1);
         assert_eq!(row["rgba_px"], 0);
         assert_eq!(row["metal_rmse"], 0.0);
+    }
+
+    #[test]
+    fn only_bundled_measured_and_reviewed_cases_qualify() {
+        let mut metal = Metal {
+            dir: PathBuf::new(),
+            bundled: true,
+            reports: PathBuf::new(),
+            manifest: reference(),
+            rows: Mutex::default(),
+        };
+        let policy = quality::Policy::load();
+        let reviewed = "text-field/formatted-images".to_owned();
+        for id in [&reviewed[..], "icon-text-fit/image-in-text"] {
+            metal
+                .rows
+                .get_mut()
+                .unwrap()
+                .insert(id.into(), Row::measure([1, 1], &[0; 4], &[0; 4], (1, &[255; 4]), 0.1285));
+        }
+        assert_eq!(metal.matches(&policy), BTreeSet::from([reviewed.clone()]));
+        metal.bundled = false;
+        assert!(metal.matches(&policy).is_empty());
+        metal.bundled = true;
+        metal.rows.get_mut().unwrap().insert(reviewed, Row::Unavailable { error: "missing" });
+        assert!(metal.matches(&policy).is_empty());
     }
 
     #[test]

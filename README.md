@@ -408,8 +408,10 @@ artifact contains the reports and diagnostic images. The separate
 
 The native and WASI reports also [compare selected fixtures with GL JS on
 Metal](docs/measurements/gl-js-metal.md). Run `pnpm test:render visibility/symbol/visible`
-to see both comparisons. The Metal captures are diagnostic only. Upstream
-verdicts and quality limits still use the official images.
+to see both comparisons. The upstream verdict always uses the official
+images. For four reviewed fixtures the local quality check also accepts
+a match against the bundled Metal capture, subject to the existing
+upstream pixel limit.
 
 The `test-summary` artifact includes the per-case verdicts and hashes in
 `results.json` and the two render times in `reuse.json`. The times are wall

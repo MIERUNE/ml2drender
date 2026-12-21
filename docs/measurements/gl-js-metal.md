@@ -27,10 +27,31 @@ capture as `expected.png`, the red/yellow Pixelmatch `diff.png`, and the
 grayscale `hyab.png`. The CI artifacts are `test-summary` and `wasm-render-report`.
 
 The supplemental images never compete with the upstream `expected*.png`
-files. The pass rate, per-case quality checks, `results.json`, `hyab.json`,
-and exit status all keep their original meaning. A missing or incompatible
-capture is reported as unavailable. The runner does not substitute an
-official image in that case.
+files. The upstream pass rate, `results.json` and `hyab.json` stay unchanged.
+
+## Local acceptance of backend differences
+
+The [local policy](../../crates/cli/tests/known-failures.json) marks four
+known upstream failures with `allow_metal`. Each has a measured difference
+between GL JS on Metal and SwiftShader.
+
+| Fixture | Upstream pixel ceiling | Source of the difference |
+|---|---:|---|
+| `visibility/symbol/visible` | 352 | Nearest icon sampling |
+| `text-field/formatted-images` | 7 | Nearest inline image sampling |
+| `combinations/symbol-translucent--fill-translucent` | 4 | Antialiased fill outline |
+| `symbol-placement/line-overscaled-debug` | 86 | Collision box edges |
+
+The renderer must stay within the upstream pixel ceiling. For these four
+cases the local check can accept a higher upstream HyAB RMSE when the
+bundled Metal comparison has zero Pixelmatch mismatches **and** HyAB
+RMSE at or below the default 0.005. The summary lists these matches
+separately. A single pixel over the upstream ceiling still fails the run.
+
+When Metal misses either limit, is unavailable or is supplied through
+`ML2D_METAL_DIR`, the original per-case limits apply. The font fallback
+case `icon-text-fit/image-in-text` remains diagnostic only. Missing
+fixtures, failed renders and renderer reuse errors retain their checks.
 
 ## Making independent captures
 
