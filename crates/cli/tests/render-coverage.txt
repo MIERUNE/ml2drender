@@ -187,6 +187,17 @@ combinations/symbol-translucent--hillshade-translucent
 combinations/symbol-translucent--line-translucent
 combinations/symbol-translucent--raster-translucent
 combinations/symbol-translucent--symbol-translucent
+debug/collision
+debug/collision-icon-text-line-translate
+debug/collision-icon-text-point-translate
+debug/collision-lines
+debug/collision-lines-large-font
+debug/collision-lines-notocjk
+debug/collision-lines-overscaled
+debug/collision-lines-simple-words
+debug/collision-overscaled
+debug/collision-variable-anchor/base
+debug/collision-variable-anchor/rotated
 distance/paint-text
 empty/empty
 extent/1024-circle
@@ -428,10 +439,13 @@ icon-overlap/always
 icon-overlap/cooperative
 icon-overlap/default
 icon-overlap/never
+icon-padding/databind
+icon-padding/default
 icon-pitch-alignment/auto-rotation-alignment-viewport
 icon-pixelratio-mismatch/default
 icon-rotate/literal
 icon-rotate/property-function
+icon-rotate/with-offset
 icon-rotation-alignment/auto-symbol-placement-line
 icon-rotation-alignment/auto-symbol-placement-point
 icon-rotation-alignment/map-symbol-placement-line
@@ -712,6 +726,12 @@ projection/globe/background-opacity
 projection/globe/background-pattern
 projection/globe/circle-pitch-alignment/zoom-transition
 projection/globe/circle-planet
+projection/globe/collision-icon-text-translate-map
+projection/globe/collision-text-line-equator
+projection/globe/collision-text-line-pole-to-pole
+projection/globe/collision-text-point-pole-to-pole
+projection/globe/collision-text-variable-anchor/base
+projection/globe/collision-text-variable-anchor/rotated
 projection/globe/fill-planet-pole
 projection/globe/fill-planet-pole-top
 projection/globe/fill-planet-solid
@@ -821,6 +841,7 @@ regressions/mapbox-gl-js#4573
 regressions/mapbox-gl-js#4579
 regressions/mapbox-gl-js#4605
 regressions/mapbox-gl-js#4617
+regressions/mapbox-gl-js#4647
 regressions/mapbox-gl-js#4651
 regressions/mapbox-gl-js#4928
 regressions/mapbox-gl-js#5171
@@ -841,6 +862,7 @@ regressions/mapbox-gl-js#6649
 regressions/mapbox-gl-js#6655
 regressions/mapbox-gl-js#6660
 regressions/mapbox-gl-js#6806
+regressions/mapbox-gl-js#6919
 regressions/mapbox-gl-js#7032
 regressions/mapbox-gl-js#7066
 regressions/mapbox-gl-js#7271
@@ -919,10 +941,12 @@ symbol-geometry/multipolygon
 symbol-geometry/point
 symbol-geometry/polygon
 symbol-placement/line
+symbol-placement/line-center
 symbol-placement/line-center-buffer
 symbol-placement/line-center-upperright
 symbol-placement/line-overlap
 symbol-placement/line-overscaled
+symbol-placement/line-overscaled-debug
 symbol-placement/line-overscaled-many-glyphs
 symbol-placement/line-promote-id
 symbol-placement/point
@@ -1043,6 +1067,7 @@ text-max-width/zero-width-line-placement
 text-max-width/zero-width-point-placement
 text-max-width/zoom-and-property-function
 text-no-cross-source-collision/default
+text-offset/line-collision
 text-offset/line-concave
 text-offset/line-convex
 text-offset/line-doubling-back
@@ -1087,6 +1112,7 @@ text-rotate/anchor-top
 text-rotate/function
 text-rotate/literal
 text-rotate/property-function
+text-rotate/with-offset
 text-rotation-alignment/auto-symbol-placement-line
 text-rotation-alignment/auto-symbol-placement-point
 text-rotation-alignment/map-symbol-placement-line
@@ -1124,6 +1150,7 @@ text-variable-anchor-offset/databind-interpolate
 text-variable-anchor-offset/icon-image
 text-variable-anchor-offset/icon-image-all-anchors
 text-variable-anchor-offset/icon-image-offset
+text-variable-anchor-offset/icon-text-fit-collision-box
 text-variable-anchor-offset/rotated
 text-variable-anchor-offset/rotated-offset
 text-variable-anchor-offset/rotated-with-map
@@ -1142,6 +1169,7 @@ text-variable-anchor/all-anchors-two-dimentional-offset-negative
 text-variable-anchor/all-anchors-two-dimentional-offset-zero
 text-variable-anchor/icon-image
 text-variable-anchor/icon-image-all-anchors
+text-variable-anchor/icon-text-fit-collision-box
 text-variable-anchor/rotated
 text-variable-anchor/rotated-offset
 text-variable-anchor/rotated-with-map

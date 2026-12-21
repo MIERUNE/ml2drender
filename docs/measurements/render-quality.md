@@ -1,7 +1,7 @@
 # Render quality limits
 
 Full runs also check [render-coverage.txt](../../crates/cli/tests/render-coverage.txt).
-The initial list covers 1,204 upstream comparisons at GL JS `e99b5ba` and 11
+The initial list covers 1,232 upstream comparisons at GL JS `e99b5ba` and 11
 projected snapshots. Removing a fixture, skipping it or losing its rendered
 image fails the check even if another case starts passing. A filtered run
 still checks quality limits for the selected tests.

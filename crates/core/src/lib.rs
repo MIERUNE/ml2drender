@@ -169,47 +169,35 @@ impl TileJsonOverrides {
 
 #[derive(Clone)]
 struct GeoJsonConfig {
-    filter: Option<Rc<expression::Expression>>,
+    filter: Option<std::sync::Arc<expression::Expression>>,
     options: geojson::Options,
 }
 
 impl GeoJsonConfig {
+    /// Source options and expressions come from the style VM, which follows GL JS. Only the
+    /// conversion to tile units and the layer-keyed `promoteId` are handled here.
     fn from_json(src: &J) -> Self {
-        let filter = {
-            let f = &src["filter"];
-            if f.is_boolean() || f.as_array().is_some_and(|a| !a.is_empty()) {
-                expression::compile_expression(f, &serde_json::json!({"type": "boolean"}), None).ok().map(Rc::new)
-            } else {
-                None
-            }
-        };
+        let o = expression::source::GeoJsonOptions::from_json(src);
         let scale = geojson::EXTENT / 512.0;
-        let maxzoom =
-            src["maxzoom"].as_f64().filter(|v| v.is_finite()).unwrap_or(18.0).clamp(0.0, tile::MAX_TILE_ZOOM as f64);
-        let cluster = src["cluster"].as_bool().unwrap_or(false).then(|| supercluster::Options {
-            // `clusterMaxZoom` (0 counts as unset), else one below the source maxzoom.
-            max_zoom: src["clusterMaxZoom"]
-                .as_f64()
-                .filter(|&z| z != 0.0)
-                .map_or(maxzoom - 1.0, expression::js::round)
-                .clamp(0.0, 30.0) as u8,
-            min_points: src["clusterMinPoints"].as_f64().filter(|&v| v != 0.0).unwrap_or(2.0).max(2.0) as u32,
-            radius: src["clusterRadius"].as_f64().filter(|&v| v != 0.0).unwrap_or(50.0) * scale,
+        let cluster = o.cluster.map(|c| supercluster::Options {
+            max_zoom: c.max_zoom,
+            min_points: c.min_points,
+            radius: c.radius * scale,
             extent: geojson::EXTENT,
-            generate_id: src["generateId"].as_bool().unwrap_or(false),
-            properties: cluster_properties(&src["clusterProperties"]),
+            generate_id: o.generate_id,
+            properties: c.properties,
         });
         Self {
-            filter,
+            filter: o.filter,
             options: geojson::Options {
                 cluster,
-                maxzoom: maxzoom as u8,
-                buffer: src["buffer"].as_f64().unwrap_or(128.0) * scale,
-                tolerance: src["tolerance"].as_f64().unwrap_or(0.375) * scale,
-                generate_id: src["generateId"].as_bool().unwrap_or(false),
-                promote_id: src["promoteId"].as_str().map(String::from),
+                maxzoom: o.max_zoom.clamp(0.0, tile::MAX_TILE_ZOOM as f64) as u8,
+                buffer: o.buffer * scale,
+                tolerance: o.tolerance * scale,
+                generate_id: o.generate_id,
+                promote_id: o.promote_id,
                 layer_promote_id: src["promoteId"]["_geojsonTileLayer"].as_str().map(String::from),
-                line_metrics: src["lineMetrics"].as_bool().unwrap_or(false),
+                line_metrics: o.line_metrics,
             },
         }
     }
@@ -424,6 +412,8 @@ pub struct Renderer {
     max_zoom: f64,
     /// MapLibre map option `crossSourceCollisions` (default true).
     cross_source_collisions: bool,
+    /// Draw collision boxes and circles over symbol layers (`showCollisionBoxes`).
+    collision_debug: bool,
     /// Set by `set_projected_view` or by a style declaring `projection: { type: "globe" | ... }`:
     /// `view` is then the Mercator render of its rasters and DEMs, warped into it.
     projected: Option<ActiveProjection>,
@@ -511,23 +501,6 @@ fn tilejson_from(json: &J, overrides: &TileJsonOverrides) -> TileJson {
             .clone()
             .unwrap_or_else(|| json.get("encoding").and_then(J::as_str).map(String::from)),
     }
-}
-
-/// `clusterProperties`: `{name: [reduce operator or expression, map expression]}`.
-fn cluster_properties(props: &J) -> supercluster::ClusterProperties {
-    let mut out = Vec::new();
-    for (key, v) in props.as_object().into_iter().flatten() {
-        let (Some(op), Some(map)) = (v.get(0), v.get(1)) else { continue };
-        let reduce = match op {
-            J::String(op) => serde_json::json!([op, ["accumulated"], ["get", key]]),
-            e => e.clone(),
-        };
-        let parse = |e: &J| expression::compile_expression(e, &J::Null, None).ok();
-        if let (Some(m), Some(r)) = (parse(map), parse(&reduce)) {
-            out.push((key.as_str().into(), m, r));
-        }
-    }
-    Rc::from(out)
 }
 
 /// The source `filter`: features of a FeatureCollection are kept where it evaluates to true
@@ -843,6 +816,7 @@ impl Renderer {
             view,
             max_zoom: 22.0,
             cross_source_collisions: true,
+            collision_debug: false,
             projected: None,
             keep_buckets: true,
             export: None,
@@ -1520,6 +1494,13 @@ impl Renderer {
     pub fn set_cross_source_collisions(&mut self, enabled: bool) {
         self.invalidate_frame();
         self.cross_source_collisions = enabled;
+    }
+
+    /// MapLibre's `showCollisionBoxes`: draw the collision boxes and circles of symbol layers,
+    /// blue for placed and red for hidden symbols.
+    pub fn set_collision_debug(&mut self, enabled: bool) {
+        self.invalidate_frame();
+        self.collision_debug = enabled;
     }
 
     /// Sources referenced by layers visible at the current zoom.
@@ -2465,6 +2446,9 @@ impl Renderer {
                         &placed.layers[i].1,
                         &placed.placements[i],
                     );
+                    if self.collision_debug {
+                        symbol::draw::draw_collision_debug(main, lctx, &placed.placements[i]);
+                    }
                 }
                 continue;
             }
@@ -2663,7 +2647,7 @@ impl Renderer {
                     }) as u32
                         + 1;
                 }
-                symbol::placement::LayerBuckets { layer, buckets, group }
+                symbol::placement::LayerBuckets { layer, buckets, group, debug: self.collision_debug }
             })
             .collect();
         let placements = symbol::placement::place(ctx, &placement_input, self.tiled());

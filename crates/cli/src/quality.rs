@@ -99,8 +99,7 @@ fn coverage(expected: &str, results: &[Value], failures: &mut String, md: &mut S
     }
     let additions = rows.values().filter(|row| row["hash"].is_string()).count();
     if additions > 0 {
-        writeln!(md, "\n{additions} new comparisons. Review additions to crates/cli/tests/render-coverage.txt.")
-            .unwrap();
+        writeln!(md, "\nReview new comparisons ({additions}) for crates/cli/tests/render-coverage.txt.").unwrap();
     }
 }
 
@@ -230,7 +229,7 @@ mod tests {
         assert!(failures.contains("`old` now skipped") && failures.contains("debug overlay"));
         assert!(failures.contains("`unrendered` missing rendered image"));
         assert_eq!(failures.lines().count(), 3);
-        assert!(md.contains("1 new comparison"));
+        assert!(md.contains("new comparisons (1)"));
     }
 
     #[test]
