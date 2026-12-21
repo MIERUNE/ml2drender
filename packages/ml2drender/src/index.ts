@@ -41,7 +41,7 @@ interface WasmExports {
   renderer_set_keep_buckets(handle: number, keep: number): void;
   renderer_needs(handle: number): number;
   renderer_provide(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, found: number): void;
-  renderer_render_frame(handle: number, oldest: number, time: number): number;
+  renderer_render_frame(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
   renderer_render(handle: number, oldest: number): number;
   renderer_set_export_source(handle: number, ptr: number, len: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
@@ -248,7 +248,7 @@ class WasmBackend implements Backend {
   render(view: CoreView | CoreBox, state?: CoreState): Promise<Uint8Array<ArrayBuffer>> {
     return this.run(view, new Uint8Array(), state ?? { globalState: null, featureState: null }, (handle, oldest) => {
       const result = (this.onInvalidate || this.fadeDuration) && !view.tiled
-        ? this.wasm.renderer_render_frame(handle, oldest, this.fadeDuration ? performance.now() / this.fadeDuration : NaN)
+        ? this.wasm.renderer_render_frame(handle, oldest, performance.now(), this.fadeDuration)
         : this.wasm.renderer_render(handle, oldest);
       this.isFading = result === 2;
       return result;
@@ -513,7 +513,7 @@ export class MapRenderer extends BaseMapRenderer {
     this.backend = backend;
   }
 
-  /** Whether the last completed view needs another render to advance symbol fades. */
+  /** Whether the last completed view needs another render to advance symbol or raster fades. */
   get isFading(): boolean { return this.backend.isFading; }
 
   /** Whether the last rendered view was missing resources. */

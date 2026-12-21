@@ -1,14 +1,23 @@
 //! Raster layers (raster tiles and image sources): MapLibre's `raster` shaders.
 
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 use super::raster;
 use super::raster::{Mask, Target};
 use super::{Ctx, EXTENT, num};
 use crate::image::{Filter, Texture};
 use crate::style::Layer;
-use crate::tile::RenderTile;
+use crate::tile::{RenderTile, TileId};
 
 type P = [f64; 2];
+
+/// Parent fallback texture blended underneath a newly loaded child tile during `raster-fade-duration`.
+#[derive(Clone, Copy)]
+pub struct ParentFade<'a> {
+    pub tex: &'a Texture,
+    /// Ancestor tile ID (`parent_id.z < child.z`).
+    pub parent_id: TileId,
+    /// Crossfade progress in `[0.0, 1.0)`: `0.0` shows parent, `1.0` shows child.
+    pub t: f32,
+}
 
 /// Raster paint uniforms (`rasterUniformValues`).
 pub struct RasterParams {
@@ -19,6 +28,7 @@ pub struct RasterParams {
     contrast: f32,
     spin: [f32; 3],
     mag: Filter,
+    pub fade_duration: f64,
 }
 
 impl RasterParams {
@@ -46,6 +56,7 @@ impl RasterParams {
                 ((3f64.sqrt() * s - c + 1.0) / 3.0) as f32,
             ],
             mag: if nearest { Filter::Nearest } else { Filter::Linear },
+            fade_duration: num(&p("raster-fade-duration")).max(0.0),
         })
     }
 
@@ -111,7 +122,15 @@ impl Quad {
     }
 }
 
-pub fn draw_quad(target: &mut Target, ctx: &Ctx, q: &Quad, tex: &Texture, params: &RasterParams, mask: Option<&Mask>) {
+pub fn draw_quad(
+    target: &mut Target,
+    ctx: &Ctx,
+    q: &Quad,
+    tex: &Texture,
+    params: &RasterParams,
+    mask: Option<&Mask>,
+    fade: Option<ParentFade<'_>>,
+) {
     let to_world = ctx.tile_to_world(&q.tile);
     let off = ctx.transform.aligned_offset();
     let [tl, tr, br, bl] = q.corners;
@@ -136,6 +155,15 @@ pub fn draw_quad(target: &mut Target, ctx: &Ctx, q: &Quad, tex: &Texture, params
         (0..=g).flat_map(|y| (0..=g).map(move |x| [x as f64 / g as f64, y as f64 / g as f64])).map(vertex).collect();
     let (tw, th) = tex.size();
     let neutral = params.neutral_color();
+    let fade_uv = fade.and_then(|f| {
+        let child = q.tile.canonical;
+        let dz = child.z.checked_sub(f.parent_id.z).filter(|&d| d > 0)?;
+        let scale = 1.0 / (1u64 << dz) as f64;
+        let ox = (child.x as u64 - ((f.parent_id.x as u64) << dz)) as f64 * scale;
+        let oy = (child.y as u64 - ((f.parent_id.y as u64) << dz)) as f64 * scale;
+        let (pw, ph) = f.tex.size();
+        Some((f, scale, ox, oy, pw as f64 * scale, ph as f64 * scale))
+    });
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let shade4 = simd::Shade::new(params, neutral);
     for y in 0..g {
@@ -146,6 +174,28 @@ pub fn draw_quad(target: &mut Target, ctx: &Ctx, q: &Quad, tex: &Texture, params
                 let p = tri.map(|i| verts[i].0);
                 let v = tri.map(|i| verts[i].1);
                 let lambda = mip_lambda(p, v, tw as f64, th as f64);
+                if let Some((f, scale, ox, oy, ptw, pth)) = fade_uv {
+                    let parent_lambda = mip_lambda(p, v, ptw, pth);
+                    let k = f.t;
+                    let inv = 1.0 - k;
+                    let mut shade = |t: &[f32; 3]| {
+                        let u = t[0] / t[2];
+                        let vv = t[1] / t[2];
+                        let child_texel = tex.sample(u, vv, params.mag, Filter::Linear, lambda);
+                        let pu = (ox + u as f64 * scale) as f32;
+                        let pv = (oy + vv as f64 * scale) as f32;
+                        let parent_texel = f.tex.sample(pu, pv, params.mag, Filter::Linear, parent_lambda);
+                        let mixed = [
+                            parent_texel[0] * inv + child_texel[0] * k,
+                            parent_texel[1] * inv + child_texel[1] * k,
+                            parent_texel[2] * inv + child_texel[2] * k,
+                            parent_texel[3] * inv + child_texel[3] * k,
+                        ];
+                        Some(params.shade(mixed, neutral))
+                    };
+                    raster::triangle(target, mask, p, v, &mut shade);
+                    continue;
+                }
                 let mut shade = |t: &[f32; 3]| {
                     let texel = tex.sample(t[0] / t[2], t[1] / t[2], params.mag, Filter::Linear, lambda);
                     Some(params.shade(texel, neutral))
@@ -253,8 +303,9 @@ fn wrap_unit(x: f64) -> f64 {
 pub fn draw_direct_tiled<'a>(
     dst: &mut Target,
     warp: &crate::reproject::Warp,
-    tiles: &[(crate::tile::TileId, &'a Texture)],
+    tiles: &[(TileId, &'a Texture)],
     params: &RasterParams,
+    fades: &crate::hash::HashMap<TileId, ParentFade<'a>>,
 ) -> bool {
     if tiles.is_empty() {
         return false;
@@ -275,7 +326,9 @@ pub fn draw_direct_tiled<'a>(
     let globe = warp.is_globe();
     let neutral = params.neutral_color();
     let single_zoom = (zooms.len() == 1).then_some(zooms[0]);
-    if let Some(mesh) = warp.globe_screen_mesh() {
+    if fades.is_empty()
+        && let Some(mesh) = warp.globe_screen_mesh()
+    {
         draw_globe_mesh_tiled(dst, mesh, m, inner_w, inner_h, &zooms, single_zoom, &by_id, params, neutral);
         return true;
     }
@@ -369,7 +422,7 @@ pub fn draw_direct_tiled<'a>(
         let row_base = y * dst.w + m;
         let mut col = 0usize;
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
+        if fades.is_empty() {
             use core::arch::wasm32::*;
             let interior_row = row > 0 && has_next;
             while col + 4 <= inner_w {
@@ -602,11 +655,26 @@ pub fn draw_direct_tiled<'a>(
                     } else {
                         zooms.iter().find_map(|&z| resolve(z, mx, my, &mut last_tile))
                     };
-                    if let Some((_, scale, fx, fy, tx, ty, tex)) = hit {
+                    if let Some((z, scale, fx, fy, tx, ty, tex)) = hit {
                         let lambda = pixel_lambda(row, col, p, &prev, &curr, &next, has_next, scale, tex);
                         let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
                         let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
-                        let texel = tex.sample(u, v, params.mag, Filter::Linear, lambda);
+                        let mut texel = tex.sample(u, v, params.mag, Filter::Linear, lambda);
+                        if let Some(fade) = fades.get(&TileId { z, x: tx, y: ty }) {
+                            let p_scale = (1u32 << fade.parent_id.z) as f64;
+                            let pu = (mx * p_scale - fade.parent_id.x as f64).clamp(0.0, 1.0) as f32;
+                            let pv = (my * p_scale - fade.parent_id.y as f64).clamp(0.0, 1.0) as f32;
+                            let p_lambda = pixel_lambda(row, col, p, &prev, &curr, &next, has_next, p_scale, fade.tex);
+                            let parent_texel = fade.tex.sample(pu, pv, params.mag, Filter::Linear, p_lambda);
+                            let k = fade.t;
+                            let inv = 1.0 - k;
+                            texel = [
+                                parent_texel[0] * inv + texel[0] * k,
+                                parent_texel[1] * inv + texel[1] * k,
+                                parent_texel[2] * inv + texel[2] * k,
+                                parent_texel[3] * inv + texel[3] * k,
+                            ];
+                        }
                         dst.blend(row_base + col, params.shade(texel, neutral));
                     }
                 }
@@ -1307,6 +1375,7 @@ mod tests {
             contrast: 1.0,
             spin: [1.0, 0.0, 0.0],
             mag: Filter::Linear,
+            fade_duration: 0.0,
         };
         assert!(p.neutral_color());
         for opacity in [0.0, 0.37, 1.0] {
@@ -1346,6 +1415,7 @@ mod tests {
             contrast: 1.0,
             spin: [1.0, 0.0, 0.0],
             mag: Filter::Nearest,
+            fade_duration: 0.0,
         };
         let view = crate::View {
             center: [0.0, 0.0],

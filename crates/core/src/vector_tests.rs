@@ -156,7 +156,7 @@ fn zoom_out_preview_keeps_vector_data_while_intermediate_requests_are_pending() 
         r.set_view(view(z));
         let url = format!("/{z}/{0}/{0}", 1 << (z - 1));
         assert_eq!(request(&r), url);
-        let pixels = r.render_frame(0, None).unwrap().0;
+        let pixels = r.render_frame(0, None, 0.0).unwrap().0;
         let center = 256 >> (5 - z);
         let pixel = pixels.as_chunks::<4>().0[center * 512 + center];
         assert_eq!(pixel, if z >= 2 { [0, 255, 0, 255] } else { [0; 4] }, "z{z}");

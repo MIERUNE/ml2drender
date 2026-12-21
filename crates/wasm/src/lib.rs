@@ -279,12 +279,20 @@ pub unsafe extern "C" fn renderer_render(r: *mut Renderer, oldest: f64) -> u32 {
 }
 
 /// Like renderer_render, returning 2 when another animation frame is needed.
+/// `now_ms` is a monotonic timestamp in milliseconds (non-finite disables all fades);
+/// `symbol_fade_duration` is in milliseconds (`<= 0` or non-finite disables symbol fades
+/// while still allowing raster fades via `raster-fade-duration`).
 ///
 /// # Safety
 /// `r` must be a live renderer handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn renderer_render_frame(r: *mut Renderer, oldest: f64, time: f64) -> u32 {
-    match unsafe { &mut *r }.render_frame(oldest as u64, time.is_finite().then_some(time)) {
+pub unsafe extern "C" fn renderer_render_frame(
+    r: *mut Renderer,
+    oldest: f64,
+    now_ms: f64,
+    symbol_fade_duration: f64,
+) -> u32 {
+    match unsafe { &mut *r }.render_frame(oldest as u64, now_ms.is_finite().then_some(now_ms), symbol_fade_duration) {
         Ok((rgba, pending)) => {
             set_out(rgba);
             1 + u32::from(pending)

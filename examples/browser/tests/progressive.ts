@@ -59,3 +59,73 @@ test('failed background loads reject the next view and allow retry', async () =>
   await r.renderView(view);
   assert.equal(attempts, 2);
 });
+
+test('child raster tiles crossfade over cached parents independently of symbolFadeDuration', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const solidPng = async (color: string) => {
+    const r = await MapRenderer.init({ version: 8, sources: {}, layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': color } },
+    ] }, { wasm });
+    return (await r.renderView({ ...view, width: 16, height: 16 })).toPng();
+  };
+  const red = await solidPng('red');
+  const blue = await solidPng('blue');
+
+  for (const [duration, symbolFadeDuration] of [[300, 0], [300, 180], [0, 180]] as const) {
+    let gate = Promise.withResolvers<void>();
+    let wake = Promise.withResolvers<void>();
+    const fadeStyle: StyleSpecification = {
+      version: 8,
+      sources: { r: { type: 'raster', tileSize: 512, maxzoom: 1, tiles: ['local://{z}/{x}/{y}'] } },
+      layers: [{ id: 'r', type: 'raster', source: 'r', paint: { 'raster-fade-duration': duration } }],
+    };
+    const r = await MapRenderer.init(fadeStyle, {
+      wasm,
+      symbolFadeDuration,
+      onInvalidate: () => wake.resolve(),
+      loadResource: async (url) => {
+        if (url.endsWith('/0/0/0')) return red;
+        await gate.promise;
+        return blue;
+      },
+    });
+    const pixel = async (zoom: number) => {
+      const { data } = await r.renderView({ ...view, zoom });
+      const i = (64 * 128 + 64) * 4;
+      return [data[i], data[i + 1], data[i + 2], data[i + 3]];
+    };
+
+    now = 0;
+    await pixel(0);
+    await wake.promise;
+    wake = Promise.withResolvers<void>();
+    assert.deepEqual(await pixel(0), [255, 0, 0, 255]);
+    assert.equal(r.isFading, false);
+
+    now = 500;
+    assert.deepEqual(await pixel(1), [255, 0, 0, 255]);
+    assert.equal(r.isLoading, true);
+    assert.equal(r.isFading, false);
+
+    gate.resolve();
+    await wake.promise;
+    const expected: [number, number[], boolean][] = duration === 0
+      ? [[0, [0, 0, 255, 255], false]]
+      : [
+          [0, [255, 0, 0, 255], true],
+          [75, [191, 0, 64, 255], true],
+          [150, [128, 0, 128, 255], true],
+          [225, [64, 0, 191, 255], true],
+          [301, [0, 0, 255, 255], false],
+        ];
+    for (const [dt, want, wantFading] of expected) {
+      now = 500 + dt;
+      const got = await pixel(1);
+      assert.equal(r.isFading, wantFading, `duration=${duration} symbolFade=${symbolFadeDuration} dt=${dt}`);
+      for (let ch = 0; ch < 4; ch++) {
+        assert.ok(Math.abs(got[ch] - want[ch]) <= 1, `duration=${duration} symbolFade=${symbolFadeDuration} dt=${dt}: got=${got} want=${want}`);
+      }
+    }
+  }
+});
