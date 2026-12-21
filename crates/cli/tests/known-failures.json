@@ -278,7 +278,7 @@
       "allow_metal": true,
       "max_diff_pixels": 4,
       "max_hyab_rmse": 0.020341,
-      "reason": "Metal and SwiftShader differ at the antialiased fill outline even with symbols removed."
+      "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: the fill outline 0.025 px from a pixel border lands in the column to its left."
     },
     "icon-text-fit/image-in-text": {
       "max_diff_pixels": 1534,
@@ -329,18 +329,18 @@
       "allow_metal": true,
       "max_diff_pixels": 86,
       "max_hyab_rmse": 0.008783,
-      "reason": "Metal and SwiftShader differ on the collision box edges. The difference disappears with debug boxes off."
+      "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: debug box corners (top-right missing, bottom-left drawn twice). debug/collision and debug/collision-overscaled expect our corners."
     },
     "symbol-placement/point-polygon-high-zoom": {
       "max_diff_pixels": 67,
       "max_hyab_rmse": 0.017658,
-      "reason": "Residual at glyph positions on high-zoom polygon labels."
+      "reason": "The style has no glyphs URL; GL JS draws the labels with a browser-side local font (see text-local-glyphs/no-glyphs, out of scope)."
     },
     "text-field/formatted-images": {
       "allow_metal": true,
       "max_diff_pixels": 7,
       "max_hyab_rmse": 0.024376,
-      "reason": "Inline images sample adjacent texels at nearest boundaries."
+      "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: NEAREST texel choice for scaled inline images, set by vertex snapping and texel ties."
     },
     "text-local-glyphs/complex-script": {
       "max_diff_pixels": 7510,
@@ -351,7 +351,7 @@
       "allow_metal": true,
       "max_diff_pixels": 352,
       "max_hyab_rmse": 0.029767,
-      "reason": "Metal and SwiftShader disagree at nearest icon sampling boundaries."
+      "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: NEAREST icon sampling boundaries. The five upstream images also disagree with each other."
     }
   }
 }
