@@ -178,7 +178,7 @@ struct GeoJsonConfig {
 impl GeoJsonConfig {
     /// Source options and expressions come from the style VM, which follows GL JS. Only the
     /// conversion to tile units and the layer-keyed `promoteId` are handled here.
-    fn from_json(src: &J) -> Self {
+    fn from_json(src: &J, identity: bool) -> Self {
         let o = expression::source::GeoJsonOptions::from_json(src);
         let scale = geojson::EXTENT / 512.0;
         let cluster = o.cluster.map(|c| supercluster::Options {
@@ -200,6 +200,7 @@ impl GeoJsonConfig {
                 promote_id: o.promote_id,
                 layer_promote_id: src["promoteId"]["_geojsonTileLayer"].as_str().map(String::from),
                 line_metrics: o.line_metrics,
+                identity,
             },
         }
     }
@@ -750,7 +751,7 @@ fn filter_geojson(data: &mut J, e: &expression::Expression, check: &dyn Fn(&str)
 
 #[cfg(test)]
 fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
-    GeoJsonConfig::from_json(src).build(data.clone(), &crate::symbol::is_supported_script)
+    GeoJsonConfig::from_json(src, false).build(data.clone(), &crate::symbol::is_supported_script)
 }
 
 fn dem_factors_from(src: &J) -> [f64; 4] {
@@ -760,8 +761,14 @@ fn dem_factors_from(src: &J) -> [f64; 4] {
 
 /// `getCoordinatesCenterTileID`: the tile an image source is drawn in, and its corners in
 /// that tile's units (rounded, like MapLibre).
-fn image_tile(coordinates: &[[f64; 2]; 4]) -> Option<(TileId, [[f64; 2]; 4])> {
-    let m = coordinates.map(|c| [tile::mercator_x(c[0]), tile::mercator_y(c[1])]);
+fn image_tile(coordinates: &[[f64; 2]; 4], identity: bool) -> Option<(TileId, [[f64; 2]; 4])> {
+    let m = coordinates.map(|c| {
+        if identity {
+            [tile::identity_x(c[0]), tile::identity_y(c[1])]
+        } else {
+            [tile::mercator_x(c[0]), tile::mercator_y(c[1])]
+        }
+    });
     let (min_x, max_x) = (
         m.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
         m.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
@@ -858,6 +865,7 @@ impl CompiledStyle {
             Some(J::Object(o)) => o,
             _ => Default::default(),
         };
+        let identity_proj = json.get("projection").and_then(|p| p.get("type")).and_then(J::as_str) == Some("identity");
         // Inline GeoJSON filters can consult the style's font declarations.
         // Otherwise release the source JSON before allocating the layer plans.
         #[cfg(feature = "font-faces")]
@@ -894,7 +902,7 @@ impl CompiledStyle {
                     _ => Data::Tiled(tilejson_from(&src, &TileJsonOverrides::default())),
                 },
                 "geojson" => {
-                    let config = GeoJsonConfig::from_json(&src);
+                    let config = GeoJsonConfig::from_json(&src, identity_proj);
                     match inline {
                         J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
                         data => Data::GeoJson(Rc::new(config.build(data, script_check))),
@@ -1146,6 +1154,9 @@ impl Renderer {
         self.transform = match self.active_warp() {
             // The Mercator picture's resolution; vertices are drawn at the output's (`reprojected`).
             Some(warp) => Transform::unconstrained(v.center, zoom, v.bearing, w, h, warp.picture_ratio),
+            None if self.style.is_identity_with_state(zoom, self.global_state.as_ref()) => {
+                Transform::new_identity(v.center, zoom, v.bearing, w, h, v.pixel_ratio)
+            }
             None => Transform::new(v.center, zoom, v.bearing, w, h, v.pixel_ratio),
         };
         self.transform.set_margin(v.margin);
@@ -1244,8 +1255,10 @@ impl Renderer {
                 }
             } else if paint_dirty
                 && *layer.layer_type() == LayerType::Fill
-                && layer.paint_properties().is_set("fill-rounded-corner-distance")
-                && intersects(&layer.paint("fill-rounded-corner-distance").global_state_keys())
+                && layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance)
+                && intersects(
+                    &layer.paint(crate::expression::style::Paint::FillRoundedCornerDistance).global_state_keys(),
+                )
                 && let Some(source) = layer.source()
             {
                 invalidated_rounded.entry(source).or_default().insert(layer.layout_group_index());
@@ -1872,9 +1885,16 @@ impl Renderer {
                 let n = (1u64 << canonical.z) as f64;
                 let (x0, x1) = (canonical.x as f64 / n, (canonical.x + 1) as f64 / n);
                 let (y0, y1) = (canonical.y as f64 / n, (canonical.y + 1) as f64 / n);
-                let (bx0, bx1) = (tile::mercator_x(b[0]), tile::mercator_x(b[2]));
-                let (by0, by1) =
-                    (tile::mercator_y(b[3].min(tile::MAX_LAT)), tile::mercator_y(b[1].max(-tile::MAX_LAT)));
+                let (bx0, bx1, by0, by1) = if self.transform.identity {
+                    (tile::identity_x(b[0]), tile::identity_x(b[2]), tile::identity_y(b[3]), tile::identity_y(b[1]))
+                } else {
+                    (
+                        tile::mercator_x(b[0]),
+                        tile::mercator_x(b[2]),
+                        tile::mercator_y(b[3].min(tile::MAX_LAT)),
+                        tile::mercator_y(b[1].max(-tile::MAX_LAT)),
+                    )
+                };
                 if x1 <= bx0 || x0 >= bx1 || y1 <= by0 || y0 >= by1 {
                     continue;
                 }
@@ -2645,7 +2665,7 @@ impl Renderer {
                     let entry = last_bucket_use.entry((src, layer.layout_group_index())).or_default();
                     entry.0 = i;
                     entry.1 |= *layer.layer_type() == LayerType::Fill
-                        && layer.paint_properties().is_set("fill-rounded-corner-distance");
+                        && layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance);
                 }
             }
         }
@@ -2858,8 +2878,8 @@ impl Renderer {
                         Data::GeoJson(g) => g.maxzoom(),
                         _ => 22,
                     };
-                    let has_gradient = layer.paint_properties().is_set("line-gradient");
-                    let has_pattern = layer.paint_properties().is_set("line-pattern");
+                    let has_gradient = layer.paint_properties().is_set(crate::expression::style::Paint::LineGradient);
+                    let has_pattern = layer.paint_properties().is_set(crate::expression::style::Paint::LinePattern);
                     render::draw_line(
                         dest,
                         layer,
@@ -3088,7 +3108,7 @@ impl Renderer {
         use render::raster_layer::{ParentFade, Quad, draw_quad};
         let (w, h) = (target.w, target.h);
         if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
-            let Some((id, corners)) = image_tile(coordinates) else { return false };
+            let Some((id, corners)) = image_tile(coordinates, ctx.transform.identity) else { return false };
             let warp = image_warp(&corners);
             let parallelogram = warp == [0.0, 0.0, 1.0] && {
                 let [tl, tr, br, bl] = corners;
