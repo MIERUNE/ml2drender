@@ -46,7 +46,8 @@ impl std::ops::Deref for Layer {
 }
 
 pub struct Style {
-    pub json: J,
+    pub sprites: Vec<crate::sprite::SpriteSpec>,
+    pub glyphs: Option<String>,
     pub layers: Vec<Layer>,
     // (layer index, placement group), in drawing order.
     pub symbols: Vec<(usize, usize)>,
@@ -97,8 +98,10 @@ impl Style {
                 spec,
             });
         }
+        let sprites = crate::sprite::SpriteSpec::parse(&json["sprite"]);
+        let glyphs = json["glyphs"].as_str().map(str::to_owned);
         let projection = ex::style::RootProperties::from_style(&json);
-        Style { json, layers, symbols, projection }
+        Style { sprites, glyphs, layers, symbols, projection }
     }
 
     /// MapLibre GL JS's `globeness` (0 = flat Web Mercator, 1 = vertical-perspective globe,
