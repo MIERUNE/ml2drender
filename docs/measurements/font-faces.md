@@ -79,10 +79,12 @@ in declaration order before splitting a failed cluster into scalars.
 
 For Arabic, the PBF path has already selected contextual presentation forms
 when it requests glyphs. A declaration covering the original Arabic letters
-can now satisfy the same request. A loaded face can use the presentation
-form directly. If the font only maps the base characters, harfrust receives
-the letters with joining context on the relevant side, including the two
-letters of a lam-alef ligature. No English language override is applied.
+can now satisfy the same request. A loaded face always receives the
+logical text instead: the letters with joining context on the relevant side,
+the two letters of a lam-alef ligature with the lam's marks between them,
+and base marks instead of mark presentation forms. Fonts often lack those
+forms, and Noto Naskh Arabic draws them on a tatweel. No English language
+override is applied.
 This remains per-cluster shaping. Joining context does not implement all
 substitutions and positioning across an entire run.
 

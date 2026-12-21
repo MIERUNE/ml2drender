@@ -48,7 +48,7 @@ impl Face {
         let shaper = ShaperFont::new(&self.font);
         let mut buffer = Buffer::new();
         let c = text.chars().next()?;
-        if matches!(c as u32, 0xfb50..=0xfeff) && !self.covers(c as u32) {
+        if super::arabic::unshaped(c).is_some() {
             super::arabic::contextual_input(text, &mut buffer)?;
         } else {
             buffer.push_str(text);
