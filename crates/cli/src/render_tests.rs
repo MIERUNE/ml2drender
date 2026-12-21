@@ -1,5 +1,6 @@
 //! Runs maplibre-gl-js render tests (fixtures/render) and reports pass rates.
 
+mod metal;
 mod structure;
 
 use crate::{Tally, find_files, pixelmatch, quality, read_json};
@@ -53,6 +54,7 @@ fn run_cases<T: Sync, R: Send>(cases: &[T], run: impl Fn(&T) -> R + Sync) -> Vec
 struct Suite {
     policy: quality::Policy,
     quality: Mutex<BTreeMap<String, Value>>,
+    metal: Result<metal::Metal, String>,
     assets: PathBuf,
     reports: PathBuf,
     reuse: Option<Mutex<BTreeMap<String, Value>>>,
@@ -274,11 +276,13 @@ impl InitialImage {
 
 pub fn run(root: &Path, filter: Option<&str>) {
     let tests_dir = root.join("fixtures/render/tests");
+    let reports = root.join("target/test-report/render");
     let suite = Suite {
         policy: quality::Policy::load(),
         quality: Mutex::default(),
         assets: root.join("fixtures/render/assets"),
-        reports: root.join("target/test-report/render"),
+        metal: metal::Metal::load(root, &reports, filter),
+        reports,
         reuse: (std::env::var("ML2D_VERIFY_REUSE").as_deref() == Ok("1")).then(Mutex::default),
     };
     let exclusions = read_json(&crate::test_data().join("exclusions.json"));
@@ -407,6 +411,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
     let quality = suite.quality.lock().unwrap();
     fs::write(out_dir.join("hyab.json"), json!({"levels": pixelmatch::LEVELS,"cases": *quality}).to_string()).unwrap();
     invalid |= !quality::report(&suite.policy, &results, &quality, filter, &mut md);
+    metal::report(suite.metal, out_dir, &mut md);
     print!("{md}");
     fs::write(out_dir.join("summary.md"), &md).unwrap();
     fs::write(out_dir.join("results.json"), serde_json::to_string_pretty(&results).unwrap()).unwrap();
@@ -501,6 +506,9 @@ fn compare_one(
     let diff = count as f64 / (w * h) as f64;
     let id = out_dir.strip_prefix(&suite.reports).unwrap().to_string_lossy().replace('\\', "/");
     let case = json!({"size":[w,h],"refs":references});
+    if let Ok(metal) = &suite.metal {
+        metal.compare(&id, [w, h], &rgba, (count, &expected), threshold);
+    }
     if diff > allowed || !suite.policy.accepts(&id, &case) {
         write_report(out_dir, w, h, &rgba, &expected, threshold);
     }
@@ -1227,6 +1235,7 @@ mod tests {
         Suite {
             policy: quality::Policy::load(),
             quality: Mutex::default(),
+            metal: Err("No Metal references in unit tests".into()),
             assets: PathBuf::new(),
             reports: PathBuf::new(),
             reuse: None,

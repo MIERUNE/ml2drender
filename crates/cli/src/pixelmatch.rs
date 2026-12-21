@@ -14,6 +14,10 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    pub fn rmse(&self, pixels: usize) -> f64 {
+        (self.squares / pixels as f64).sqrt()
+    }
+
     pub fn sample(&self, pixels: usize) -> serde_json::Value {
         serde_json::json!({
             "sum":self.sum, "squares":self.squares, "above":self.above,
