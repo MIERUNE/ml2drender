@@ -20,10 +20,6 @@ pub struct Layer {
     pub text_field_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
     pub spec: ex::style::Layer,
     pub filter_batch: Option<Rc<ex::plan::FilterGroup>>,
-    // A partial compilation numbers groups in its own slice. Bucket IDs always
-    // use indices in the full style, including after a split or merge.
-    pub(crate) layout_group: usize,
-    pub(crate) zoom_group: usize,
 }
 
 impl Clone for Layer {
@@ -32,20 +28,11 @@ impl Clone for Layer {
     fn clone(&self) -> Self {
         let mut layer = Self::with_metadata(self.spec.clone(), self.filter_batch.clone(), self.blend);
         layer.promote_id = self.promote_id.clone();
-        layer.layout_group = self.layout_group;
-        layer.zoom_group = self.zoom_group;
         layer
     }
 }
 
 impl Layer {
-    pub(crate) fn layout_group_index(&self) -> usize {
-        self.layout_group
-    }
-    pub(crate) fn layout_zoom_group_index(&self) -> usize {
-        self.zoom_group
-    }
-
     pub(crate) fn prepare(spec: ex::style::Layer, filter_batch: Option<Rc<ex::plan::FilterGroup>>) -> Self {
         // The opaque pass checks even hidden layers for a shader blend.
         let blend =
@@ -73,8 +60,6 @@ impl Layer {
             icon_paint_plan: Default::default(),
             text_field_plan: Default::default(),
             filter_batch,
-            layout_group: spec.layout_group_index(),
-            zoom_group: spec.layout_zoom_group_index(),
             spec,
         }
     }
@@ -110,8 +95,7 @@ fn state_reader(index: usize, layer: &Layer) -> Option<StateReader> {
 
 #[derive(Clone)]
 pub struct Style {
-    pub(crate) declarations: Vec<crate::edits::Declaration>,
-    pub(crate) state: Rc<J>,
+    pub(crate) editor: Option<ex::style::LayerEditor>,
     pub sprites: Vec<crate::sprite::SpriteSpec>,
     pub glyphs: Option<String>,
     pub layers: Vec<Layer>,
@@ -134,10 +118,13 @@ pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
 }
 
 impl Style {
-    pub fn parse(mut json: J) -> Self {
-        // Compile layers with the style's state defaults (overridable per render via global_state).
-        let (compiled, _) = ex::style::CompiledLayers::compile(&json);
-        let (layers, symbols) = Self::prepare_layers(compiled);
+    pub fn parse(json: J) -> Self {
+        // Keep lenient rendering of malformed styles without exposing ambiguous edits.
+        let editor = ex::style::LayerEditor::new(&json).ok();
+        let (layers, symbols) = match &editor {
+            Some(editor) => Self::prepare_layers(editor.layers()),
+            None => Self::prepare_layers(&ex::style::CompiledLayers::compile(&json).0),
+        };
         let state_readers = layers.iter().enumerate().filter_map(|(i, layer)| state_reader(i, layer)).collect();
         let sprites = crate::sprite::SpriteSpec::parse(&json["sprite"]);
         let glyphs = json["glyphs"].as_str().map(str::to_owned);
@@ -147,22 +134,7 @@ impl Style {
             .and_then(|root| root.get(ex::style::Projection::Type))
             .map(PropValue::global_state_keys)
             .unwrap_or_default();
-        let state = Rc::new(json.get_mut("state").map(J::take).unwrap_or_default());
-        let declarations = match json.get_mut("layers").map(J::take) {
-            Some(J::Array(defs)) => crate::edits::Declaration::collect(&defs),
-            _ => Vec::new(),
-        };
-        Style {
-            sprites,
-            glyphs,
-            layers,
-            state_readers,
-            symbols,
-            projection,
-            projection_state_keys,
-            declarations,
-            state,
-        }
+        Style { sprites, glyphs, layers, state_readers, symbols, projection, projection_state_keys, editor }
     }
 
     // Only the edited layer can change its inputs. Peers keep their indices
@@ -179,11 +151,11 @@ impl Style {
         }
     }
 
-    pub(crate) fn prepare_layers(compiled: ex::style::CompiledLayers) -> (Vec<Layer>, Vec<(usize, usize)>) {
+    fn prepare_layers(compiled: &ex::style::CompiledLayers) -> (Vec<Layer>, Vec<(usize, usize)>) {
         let mut layers: Vec<Layer> = Vec::with_capacity(compiled.len());
         let filter_groups = compiled.filter_groups();
         let mut symbols = Vec::new();
-        for (spec, filter_batch) in compiled.into_iter().zip(filter_groups) {
+        for (spec, filter_batch) in compiled.iter().cloned().zip(filter_groups) {
             if spec.layer_type() == &ex::style::LayerType::Symbol {
                 symbols.push((layers.len(), spec.layout_zoom_group_index()));
             }

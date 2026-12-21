@@ -1,7 +1,6 @@
 //! Layer edits use the same renderer and resource loop as the initial draw.
-use super::{Error, J, PropertyKeys, Renderer, Source, expression, hash::HashSet, render, style};
-use expression::style::{LayerType, Severity};
-use serde_json::json;
+use super::LayerType;
+use super::{Error, J, LayerEdit, PropertyKeys, Renderer, Source, hash::HashSet, render, style};
 use std::rc::Rc;
 
 impl Source {
@@ -40,212 +39,96 @@ impl Source {
     }
 }
 
-// Keep declarations compact between edits. The fingerprint is only a
-// prefilter. The VM still decides group membership even for hash collisions.
-#[derive(Clone)]
-pub(crate) struct Declaration {
-    json: Rc<[u8]>,
-    layout: u64,
-}
-
-impl Declaration {
-    fn fingerprint(layer: &J) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = super::hash::FxHasher::default();
-        for key in ["type", "source", "source-layer", "filter", "layout"] {
-            layer.get(key).hash(&mut h);
-        }
-        h.finish()
-    }
-
-    fn new(raw: &J) -> Self {
-        Self { json: serde_json::to_vec(raw).expect("serializing a JSON value").into(), layout: Self::fingerprint(raw) }
-    }
-
-    fn decode(&self) -> Result<J, Error> {
-        serde_json::from_slice(&self.json).map_err(|e| Error::Style(e.to_string()))
-    }
-
-    pub(crate) fn collect(layers: &[J]) -> Vec<Self> {
-        // Freeze legacy inheritance before a parent or child is edited.
-        let mut out = Vec::with_capacity(layers.len());
-        for layer in layers {
-            if let Some(reference) = layer.get("ref") {
-                let Some(parent) = layers.iter().find(|l| l.get("id") == Some(reference) && l.get("ref").is_none())
-                else {
-                    // Initial parsing is lenient. Disallow edits to ambiguous documents.
-                    return Vec::new();
-                };
-                let mut raw = layer.clone();
-                for key in ["type", "source", "source-layer", "filter", "layout", "minzoom", "maxzoom"] {
-                    if let Some(value) = parent.get(key) {
-                        raw[key] = value.clone();
-                    }
-                }
-                raw.as_object_mut().unwrap().remove("ref");
-                out.push(Self::new(&raw));
-            } else {
-                out.push(Self::new(layer));
-            }
-        }
-        out
-    }
-}
-
-fn set(obj: &mut J, name: &str, value: J) {
-    if value.is_null() {
-        if let Some(map) = obj.as_object_mut() {
-            map.remove(name);
-        }
-    } else {
-        obj[name] = value;
-    }
-}
-
 impl Renderer {
-    /// Set a layout property. Editing a renderer created with [Self::from_style]
-    /// leaves the shared style and other renderers unchanged.
-    /// JSON null restores the default. Check [Self::needs] after each edit.
-    pub fn set_layout_property(&mut self, id: &str, name: &str, value: J) -> Result<(), Error> {
-        self.edit_layer(id, |layer, raw| {
-            if layer.layout_properties().get(name).is_none() {
-                return Err(Error::Style(format!("unknown layout property {name} on {id}")));
-            }
-            if !raw["layout"].is_null() && !raw["layout"].is_object() {
-                return Err(Error::Style(format!("invalid layout on {id}")));
-            }
-            if !value.is_null() || raw.get("layout").is_some() {
-                set(&mut raw["layout"], name, value);
-            }
-            Ok(())
-        })
-    }
-
-    /// Replace a layer's filter.
-    /// JSON null removes the filter. Check [Self::needs] before drawing.
-    pub fn set_filter(&mut self, id: &str, filter: J) -> Result<(), Error> {
-        self.edit_layer(id, |_, raw| {
-            set(raw, "filter", filter);
-            Ok(())
-        })
-    }
-
-    /// Set the inclusive minimum and exclusive maximum zoom. None removes a bound.
-    /// Check [Self::needs] before drawing.
-    pub fn set_layer_zoom_range(&mut self, id: &str, min: Option<f64>, max: Option<f64>) -> Result<(), Error> {
-        if [min, max].into_iter().flatten().any(|z| !(0.0..=24.0).contains(&z)) {
-            return Err(Error::Style("expected zoom bounds in 0..=24".into()));
-        }
-        self.edit_layer(id, |_, raw| {
-            set(raw, "minzoom", json!(min));
-            set(raw, "maxzoom", json!(max));
-            Ok(())
-        })
-    }
-
-    fn edit_layer(
-        &mut self,
-        id: &str,
-        edit: impl FnOnce(&style::Layer, &mut J) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let style = &self.style;
-        let mut matching = style.layers.iter().enumerate().filter(|(_, l)| l.id() == id);
-        let (index, current) = matching.next().ok_or_else(|| Error::Style(format!("unknown layer {id}")))?;
-        if matching.next().is_some() || style.layers.len() != style.declarations.len() {
-            return Err(Error::Style(format!("ambiguous or incomplete layer declarations for {id}")));
-        }
-        let mut next = style.declarations[index].decode()?;
-        edit(current, &mut next)?;
-
-        // Only the old group can split. Only declarations with matching
-        // layout inputs can join. Let the VM decide exact equality (including
-        // nested object order and signed zeros) and zoom subgroups.
-        let mut indices = Vec::new();
-        let mut defs = Vec::new();
-        let signature = Declaration::fingerprint(&next);
-        for (i, declaration) in style.declarations.iter().enumerate() {
-            if i == index {
-                indices.push(i);
-                defs.push(J::Null);
-            } else if style.layers[i].layout_group == current.layout_group || declaration.layout == signature {
-                indices.push(i);
-                let mut peer = declaration.decode()?;
-                if let Some(map) = peer.as_object_mut() {
-                    map.remove("paint");
-                }
-                defs.push(peer);
-            }
-        }
-        let local = indices.iter().position(|i| *i == index).unwrap();
-        defs[local] = next;
-        let mut doc = json!({"version": 8, "state": &*style.state});
-        doc["layers"] = J::Array(defs);
-        let revision = self.edit_compiler.get_or_insert_default().compile(&doc);
-        // Sources and unrelated properties are intentionally absent.
-        let path = format!("layers[{local}].");
-        if let Some(d) = revision.diagnostics().iter().find(|d| {
-            d.severity == Severity::Error
-                && d.path
-                    .strip_prefix(&path)
-                    .is_some_and(|p| ["layout", "filter", "minzoom", "maxzoom"].iter().any(|k| p.starts_with(k)))
-        }) {
-            return Err(Error::Style(format!("layers[{index}].{}: {}", &d.path[path.len()..], d.message)));
-        }
-        let compiled = revision.into_parts().0.into_parts().layers;
-        if compiled.len() != indices.len() {
-            return Err(Error::Style(format!("incomplete layout group for {id}")));
+    /// Apply a batch atomically and in order. Each edited layer compiles once.
+    /// Other renderers sharing a CompiledStyle are unaffected. Check needs()
+    /// after the batch for any newly required attributes or glyphs.
+    pub fn apply_layer_edits<'a>(&mut self, edits: impl IntoIterator<Item = LayerEdit<'a>>) -> Result<(), Error> {
+        // A failed or empty batch must leave the shared style attached.
+        let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
+        let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
+        let editor = style.editor.as_mut().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
+        let changes = editor.apply_edits(edits).map_err(|e| Error::Style(e.to_string()))?;
+        if changes.edited.is_empty() {
+            return Ok(());
         }
 
-        // Commit only after validation. A single-layer filter must not share
-        // the old filter group's selection or its tile cache key.
-        let style = Rc::make_mut(&mut self.style);
-        style.declarations[index] = Declaration::new(&doc["layers"][local]);
         let mut dirty = HashSet::default();
-        for (i, spec) in indices.iter().copied().zip(compiled) {
+        for &i in &changes.affected {
             let layer = &mut style.layers[i];
-            let layout = indices[spec.layout_group_index()];
-            let zoom = indices[spec.layout_zoom_group_index()];
-            if i == index || layer.layout_group != layout {
-                dirty.extend([layer.layout_group, layout]);
-            }
-            if i == index {
+            let spec = &editor.layers()[i];
+            dirty.extend([layer.layout_group_index(), spec.layout_group_index()]);
+            if changes.edited.binary_search(&i).is_ok() {
+                // An edited filter must no longer use the old shared selection.
                 let promote_id = layer.promote_id.take();
-                *layer = style::Layer::prepare(spec, None);
+                *layer = style::Layer::prepare(spec.clone(), None);
                 layer.promote_id = promote_id;
+            } else {
+                // Peers keep their compiled plans. Only the group indices changed.
+                layer.spec = spec.clone();
             }
-            layer.layout_group = layout;
-            layer.zoom_group = zoom;
         }
-        style.update_state_reader(index);
-        let symbol = *style.layers[index].layer_type() == LayerType::Symbol;
-        if symbol {
-            for (i, group) in &mut style.symbols {
-                *group = style.layers[*i].zoom_group;
-            }
+        for &i in &changes.edited {
+            style.update_state_reader(i);
         }
         for &i in &dirty {
             self.feature_dependent[i] = false;
         }
-        render::mark_feature_dependent_groups(&mut self.feature_dependent, indices.iter().map(|&i| &style.layers[i]));
-        let layer = &style.layers[index];
-        // Layout groups never span sources. A symbol edit can also change placement
-        // leaders, so previous fade history and glyph discovery are no longer valid.
-        let mut reloaded = false;
-        if let Some(source) = layer.source().and_then(|id| self.sources.get_mut(id)) {
-            reloaded = source.include_layer_inputs(layer);
-            source.buckets.get_mut().retain(|_, tile| {
+        render::mark_feature_dependent_groups(
+            &mut self.feature_dependent,
+            changes.affected.iter().map(|&i| &style.layers[i]),
+        );
+
+        let mut sources = HashSet::default();
+        let mut reset_symbols = false;
+        for i in changes.edited {
+            let layer = &style.layers[i];
+            reset_symbols |= *layer.layer_type() == LayerType::Symbol;
+            if let Some(id) = layer.source()
+                && let Some(source) = self.sources.get_mut(id)
+            {
+                sources.insert(id);
+                reset_symbols |= source.include_layer_inputs(layer);
+            }
+        }
+        // All final requirements are known. Visit each source's bucket cache once.
+        for id in sources {
+            self.sources.get_mut(id).unwrap().buckets.get_mut().retain(|_, tile| {
                 let mut buckets = tile.borrow_mut();
                 buckets.retain(|k, _| !dirty.contains(&k.layout_group()));
                 !buckets.is_empty()
             });
         }
-        if reloaded || symbol {
+        if reset_symbols {
+            for (i, group) in &mut style.symbols {
+                *group = style.layers[*i].layout_zoom_group_index();
+            }
             self.fades = None;
             *self.glyph_plan.get_mut() = None;
         } else {
             self.invalidate_frame();
         }
+        if let Some(style) = detached {
+            self.style = Rc::new(style);
+        }
         Ok(())
+    }
+
+    /// Set a layout property. JSON null restores the default.
+    pub fn set_layout_property(&mut self, id: &str, name: &str, value: J) -> Result<(), Error> {
+        self.apply_layer_edits([LayerEdit::Layout { id, property: name, value }])
+    }
+
+    /// Replace the filter. JSON null removes it.
+    pub fn set_filter(&mut self, id: &str, filter: J) -> Result<(), Error> {
+        self.apply_layer_edits([LayerEdit::Filter { id, filter }])
+    }
+
+    /// Set the inclusive minimum and exclusive maximum zoom.
+    /// Unlike MapLibre GL JS `setLayerZoomRange`, `None` removes that bound
+    /// instead of preserving its previous value.
+    pub fn set_layer_zoom_range(&mut self, id: &str, min: Option<f64>, max: Option<f64>) -> Result<(), Error> {
+        self.apply_layer_edits([LayerEdit::ZoomRange { id, min, max }])
     }
 }
 
@@ -253,6 +136,7 @@ impl Renderer {
 mod tests {
     use super::*;
     use crate::{CompiledStyle, View};
+    use serde_json::json;
 
     fn example() -> J {
         json!({"version":8,"sources":{"s":{"type":"geojson","data":{
@@ -293,6 +177,7 @@ mod tests {
         r.set_layout_property("b", "visibility", json!("none")).unwrap();
         assert_eq!(center(&r.render().unwrap()), [255, 0, 0, 255]);
         r.set_layout_property("b", "visibility", J::Null).unwrap();
+        assert_eq!(group(&r, 0), group(&r, 1));
         r.set_layer_zoom_range("b", Some(1.), Some(3.)).unwrap();
         assert_eq!(center(&r.render().unwrap()), [255, 0, 0, 255]);
         r.set_layer_zoom_range("b", None, None).unwrap();
@@ -332,6 +217,48 @@ mod tests {
         assert_eq!(readers(&r), [2]);
         r.set_global_state(None);
         assert!(r.render().unwrap() == original);
+
+        // Move the dependency to another layer in the same revision.
+        r.apply_layer_edits([
+            LayerEdit::Filter { id: "border", filter: J::Null },
+            LayerEdit::Filter { id: "b", filter: json!(["global-state", "show"]) },
+        ])
+        .unwrap();
+        assert_eq!(readers(&r), [1]);
+        assert!(r.render().unwrap() == original);
+        r.set_global_state_json(Some(r#"{"show":false}"#)).unwrap();
+        assert!(r.render().unwrap() != original);
+    }
+
+    #[test]
+    fn batch_commits_final_groups_once_and_detaches_only_on_success() {
+        let view = View::tile(0, 0, 0, 64);
+        let compiled = CompiledStyle::compile(&example().to_string()).unwrap();
+        let mut r = Renderer::from_style(&compiled, view);
+        let initial = r.render().unwrap();
+        r.apply_layer_edits([]).unwrap();
+        let failed = r.apply_layer_edits([
+            LayerEdit::Filter { id: "b", filter: json!(false) },
+            LayerEdit::Layout { id: "border", property: "visibility", value: json!("invalid") },
+        ]);
+        assert!(failed.is_err());
+        assert!(Rc::ptr_eq(&r.style, &compiled.style));
+        assert!(initial == r.render().unwrap());
+        let mut other = Renderer::from_style(&compiled, view);
+        r.apply_layer_edits([
+            LayerEdit::Filter { id: "b", filter: json!(false) },
+            LayerEdit::ZoomRange { id: "a", min: Some(0.), max: None },
+            LayerEdit::Layout { id: "border", property: "visibility", value: json!("none") },
+            LayerEdit::Filter { id: "b", filter: json!(true) },
+        ])
+        .unwrap();
+        other.set_filter("b", json!(true)).unwrap();
+        other.set_layer_zoom_range("a", Some(0.), None).unwrap();
+        other.set_layout_property("border", "visibility", json!("none")).unwrap();
+        let updated = r.render().unwrap();
+        assert!(updated != initial);
+        assert!(updated == other.render().unwrap());
+        assert!(initial == Renderer::from_style(&compiled, view).render().unwrap());
     }
 
     #[test]

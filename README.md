@@ -238,19 +238,28 @@ The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts
 
 ### Editing layers in Rust
 
-Both `Renderer::new` and `Renderer::from_style` support layer edits. An edit affects only that
-renderer, even when other renderers share the same `CompiledStyle`. Each compiled style keeps
-compact layer declarations and state defaults. The first edit creates a compiler cache for the
-affected layout groups. The renderer keeps its camera, feature state and unrelated buckets.
+Both `Renderer::new` and `Renderer::from_style` support layer edits. A batch affects only that
+renderer, even when other renderers share the same `CompiledStyle`. The renderer keeps its
+camera, feature state and unrelated buckets.
 
 ```rust
-renderer.set_layout_property("roads", "visibility", serde_json::json!("visible"))?;
-renderer.set_filter("roads", serde_json::json!(["==", ["get", "class"], "primary"]))?;
-renderer.set_layer_zoom_range("roads", Some(6.0), None)?;
+use ml2drender::LayerEdit;
+use serde_json::json;
+
+renderer.apply_layer_edits([
+    LayerEdit::Layout { id: "roads", property: "visibility", value: json!("visible") },
+    LayerEdit::Filter { id: "roads", filter: json!(["==", ["get", "class"], "primary"]) },
+    LayerEdit::ZoomRange { id: "labels", min: Some(6.0), max: None },
+])?;
 ```
 
+Operations run in order. The last assignment to a field wins. Each changed layer compiles
+once from its final declaration. If the batch returns an error, no edits take effect.
+For one change, use `set_layout_property`, `set_filter` or `set_layer_zoom_range`.
+
 Use JSON null to clear a filter or restore a layout default. Zoom bounds are inclusive at the
-lower end and exclusive at the upper end. Pass `None` to remove a bound. After editing,
+lower end and exclusive at the upper end. Pass `None` to remove a bound (unlike MapLibre GL JS
+`setLayerZoomRange`, where `null` leaves the bound unchanged). After editing,
 check `needs()` and supply missing resources before rendering. Changing `text-field` can require
 additional glyphs. Vector tiles initially keep only attributes the style uses. If an edit needs
 a discarded attribute, the renderer requests that source's tiles again. The host can serve these

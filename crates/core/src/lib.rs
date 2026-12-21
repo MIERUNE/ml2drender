@@ -4,6 +4,7 @@
 //! Minimal use: `Renderer::new(style, View::tile(z, x, y, 512))` → one XYZ tile image.
 
 use expression::analysis::PropertyKeys;
+pub use expression::style::LayerEdit;
 use expression::style::LayerType;
 /// MapLibre style expressions, compilation and evaluation.
 pub use ml2drender_style as expression;
@@ -383,8 +384,6 @@ impl ActiveProjection {
 }
 
 pub struct Renderer {
-    // Only the most recent edit's layout groups are cached.
-    edit_compiler: Option<Box<expression::style::StyleCompiler>>,
     fades: Option<Box<symbol::fade::Fades>>,
     // Only true inside render_inner while the current view is missing resources.
     preview: bool,
@@ -801,7 +800,6 @@ impl Renderer {
             .collect();
         let feature_dependent = render::feature_dependent_groups(&style.layers);
         let mut r = Self {
-            edit_compiler: None,
             style,
             transform: Transform::new([0.0; 2], 0.0, 0.0, 1.0, 1.0, 1.0),
             sources,

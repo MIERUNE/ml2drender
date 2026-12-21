@@ -3,7 +3,7 @@
 use crate::{Tally, find_files, pixelmatch, quality, read_json};
 use ml2drender::expression;
 use ml2drender::reproject::ProjectedView;
-use ml2drender::{Projection, Renderer, View};
+use ml2drender::{LayerEdit, Projection, Renderer, View};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -645,6 +645,19 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
     let settle = ops.iter().any(|op| {
         op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name) || LAYER_OPERATIONS.contains(&name))
     });
+    let mut zoom_ranges: BTreeMap<&str, (Option<f64>, Option<f64>)> = BTreeMap::new();
+    if let Some(layers) = style["layers"].as_array() {
+        for layer in layers {
+            if let Some(id) = layer["id"].as_str() {
+                let parent = layer["ref"]
+                    .as_str()
+                    .and_then(|r| layers.iter().find(|p| p["id"].as_str() == Some(r) && p.get("ref").is_none()));
+                let zoom = |k: &str| parent.and_then(|p| p[k].as_f64()).or_else(|| layer[k].as_f64());
+                zoom_ranges.insert(id, (zoom("minzoom"), zoom("maxzoom")));
+            }
+        }
+    }
+    let mut edits = Vec::new();
     for (index, op) in ops.iter().enumerate() {
         let Some(name) = op.get(0).and_then(Value::as_str) else { continue };
         match name {
@@ -652,15 +665,28 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
                 let id = op[1].as_str().ok_or("expected a layer ID")?;
                 let bound =
                     |v: &Value| if v.is_null() { Ok(None) } else { v.as_f64().map(Some).ok_or("invalid zoom bound") };
-                match name {
-                    "setLayoutProperty" => {
-                        r.set_layout_property(id, op[2].as_str().ok_or("expected a layout property")?, op[3].clone())
+                edits.push(match name {
+                    "setLayoutProperty" => LayerEdit::Layout {
+                        id,
+                        property: op[2].as_str().ok_or("expected a layout property")?,
+                        value: op[3].clone(),
+                    },
+                    "setFilter" => LayerEdit::Filter { id, filter: op[2].clone() },
+                    "setLayerZoomRange" => {
+                        // GL JS keeps the existing bound when null/undefined is passed.
+                        let cur = zoom_ranges.get(id).copied().unwrap_or((None, None));
+                        let min = bound(&op[2])?.or(cur.0);
+                        let max = bound(&op[3])?.or(cur.1);
+                        zoom_ranges.insert(id, (min, max));
+                        LayerEdit::ZoomRange { id, min, max }
                     }
-                    "setFilter" => r.set_filter(id, op[2].clone()),
-                    "setLayerZoomRange" => r.set_layer_zoom_range(id, bound(&op[2])?, bound(&op[3])?),
                     _ => unreachable!(),
+                });
+                // Commit adjacent edits before a wait, camera move or state change.
+                let next = ops.get(index + 1).and_then(|op| op[0].as_str());
+                if !next.is_some_and(|name| LAYER_OPERATIONS.contains(&name)) {
+                    r.apply_layer_edits(edits.drain(..)).map_err(|e| e.to_string())?;
                 }
-                .map_err(|e| e.to_string())?;
             }
             "setGlobalStateProperty" => {
                 let Some(key) = op.get(1).and_then(Value::as_str) else { continue };
@@ -898,6 +924,55 @@ mod tests {
             assert_eq!(crop, expected.iter().flat_map(|&v| [v; 4]).collect::<Vec<_>>());
         }
         assert_eq!(report_crop(rgba.clone(), 4, 3, 4, 3), rgba);
+    }
+
+    fn empty_suite() -> Suite {
+        Suite {
+            policy: quality::Policy::load(),
+            quality: Mutex::default(),
+            assets: PathBuf::new(),
+            reports: PathBuf::new(),
+            reuse: None,
+        }
+    }
+
+    #[test]
+    fn adjacent_edits_are_atomic_until_a_frame_or_state_change() {
+        let suite = empty_suite();
+        let view = View::tile(0, 0, 0, 16);
+        let style = json!({"version":8,"sources":{},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":"red"}}
+        ]});
+        for boundary in [
+            None,
+            Some(json!(["wait"])),
+            Some(json!(["setBearing", 0])),
+            Some(json!(["setGlobalStateProperty", "x", 1])),
+        ] {
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            let initial = r.render().unwrap();
+            let mut ops = vec![json!(["setLayerZoomRange", "bg", 1, 4])];
+            let committed = boundary.is_some();
+            ops.extend(boundary);
+            ops.push(json!(["setLayoutProperty", "missing", "visibility", "none"]));
+            let input = json!({"metadata":{"test":{"operations":ops}}});
+            assert!(apply_operations(&mut r, &input, view, &suite).is_err());
+            assert_eq!(r.render().unwrap() != initial, committed);
+        }
+    }
+
+    #[test]
+    fn set_layer_zoom_range_null_keeps_existing_bound() {
+        let suite = empty_suite();
+        let view = View::tile(0, 0, 0, 16);
+        let style = json!({"version":8,"sources":{},"layers":[
+            {"id":"bg","type":"background","minzoom":1,"paint":{"background-color":"red"}}
+        ],"metadata":{"test":{"operations":[["setLayerZoomRange","bg",null,4]]}}});
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        let hidden = r.render().unwrap();
+        apply_operations(&mut r, &style, view, &suite).unwrap();
+        // minzoom=1 must stay intact at z0, matching GL JS setLayerZoomRange(id, null, 4).
+        assert!(r.render().unwrap() == hidden);
     }
 
     #[test]
