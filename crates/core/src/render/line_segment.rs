@@ -275,6 +275,63 @@ impl PathPainter {
         Self { paint, layout, max_pad, clip_f }
     }
 
+    /// Project a raw polyline through a certified `TileScreenQuad` and rasterize it directly.
+    /// Returns `false` (drawing nothing) if any vertex lies outside the certified buffer.
+    pub(super) fn draw_quad_raw_path(
+        &self,
+        target: &mut Target,
+        mask: Option<&Mask>,
+        quad: super::TileScreenQuad,
+        pts: &[[f64; 2]],
+        is_polygon: bool,
+        scratch: &mut Scratch,
+    ) -> bool {
+        if self.paint.clip[0] >= self.paint.clip[2] || self.paint.clip[1] >= self.paint.clip[3] || pts.len() < 2 {
+            return true;
+        }
+        const LO: f64 = -super::SMOOTH_BUFFER;
+        const HI: f64 = super::EXTENT + super::SMOOTH_BUFFER;
+        scratch.pts.clear();
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &p in pts {
+            if !(LO..=HI).contains(&p[0]) || !(LO..=HI).contains(&p[1]) {
+                return false;
+            }
+            let sp = quad.eval(p);
+            if !sp[0].is_finite() || !sp[1].is_finite() {
+                return false;
+            }
+            if scratch.pts.last() != Some(&sp) {
+                if sp[0] < min_x {
+                    min_x = sp[0];
+                }
+                if sp[0] > max_x {
+                    max_x = sp[0];
+                }
+                if sp[1] < min_y {
+                    min_y = sp[1];
+                }
+                if sp[1] > max_y {
+                    max_y = sp[1];
+                }
+                scratch.pts.push(sp);
+            }
+        }
+        if scratch.pts.len() < 2 {
+            return true;
+        }
+        if max_x + self.max_pad < self.clip_f[0]
+            || min_x - self.max_pad > self.clip_f[2]
+            || max_y + self.max_pad < self.clip_f[1]
+            || min_y - self.max_pad > self.clip_f[3]
+        {
+            return true;
+        }
+        self.draw_path(target, mask, is_polygon, scratch, None);
+        true
+    }
+
     pub(super) fn draw_raw_path(
         &self,
         target: &mut Target,

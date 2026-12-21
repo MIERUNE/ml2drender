@@ -964,8 +964,10 @@ pub fn draw_line(
     let dash = layer.paint("line-dasharray");
     let shared_dash = dash.is_feature_constant();
     let floor_zoom = ctx.transform.zoom.floor();
-    let can_thin_layer =
-        !has_gradient && !has_pattern && ctx.transform.warp().is_none() && dpr > 0.0 && dpr.is_finite();
+    let is_mercator = ctx.transform.warp().is_none();
+    let is_non_globe_projected = ctx.transform.warp().is_some_and(|w| !w.is_globe() && w.bounded_aspect());
+    let can_thin_base = !has_gradient && !has_pattern && dpr > 0.0 && dpr.is_finite();
+    let can_thin_layer = can_thin_base && is_mercator;
     for tf in tiles {
         let (tile_clip, tile_row_mask) = match tf.mask.rectangle_clip(target.clip) {
             Some(clip) => (clip, None),
@@ -974,6 +976,10 @@ pub fn draw_line(
         if tile_clip[0] >= tile_clip[2] || tile_clip[1] >= tile_clip[3] {
             continue;
         }
+        let tile_smooth = is_non_globe_projected && ctx.smooth_tile(&tf.tile);
+        let tile_quad = if tile_smooth { ctx.tile_screen_quad(&tf.tile) } else { None };
+        let tr = ctx.translate(layer, "line", &tf.tile);
+        let can_thin_tile = can_thin_layer || (can_thin_base && tile_quad.is_some() && tr == [0.0, 0.0]);
         // Layout lives in the bucket. Paint can change at fractional zooms even when the bucket is reused.
         let paint = |f| {
             let p = |name| ctx.paint(layer, name, f, &tf.tile);
@@ -1025,7 +1031,7 @@ pub fn draw_line(
                 round_limit: num(&l("line-round-limit")),
             }
         };
-        let shared_thin_layout = (can_thin_layer && shared_layout).then(|| thin_layout_for(None));
+        let shared_thin_layout = (can_thin_tile && shared_layout).then(|| thin_layout_for(None));
         let thin_painter_for = |values: LinePaint, layout: super::line_segment::ThinLayout| {
             if values.gap != 0.0
                 || values.offset != 0.0
@@ -1055,7 +1061,7 @@ pub fn draw_line(
         } else {
             None
         };
-        let prefer_raw = can_thin_layer
+        let prefer_raw = can_thin_tile
             && tile_dash == Some(None)
             && shared_thin_layout.is_some_and(|l| l.is_eligible())
             && (shared.is_none() || shared_thin_painter.is_some());
@@ -1065,7 +1071,6 @@ pub fn draw_line(
             continue;
         }
         let to_world = ctx.tile_to_world(&tf.tile);
-        let tr = ctx.translate(layer, "line", &tf.tile);
         let tile_affine = can_thin_layer.then(|| {
             let w0 = to_world([0.0, 0.0]);
             let w1 = to_world([EXTENT, 0.0]);
@@ -1074,6 +1079,7 @@ pub fn draw_line(
             let ex = [(s1[0] - s0[0]) / EXTENT, (s1[1] - s0[1]) / EXTENT];
             super::line_segment::TileAffine::new(s0, ex)
         });
+        let quad_thin = (!can_thin_layer && can_thin_tile).then_some(tile_quad).flatten();
 
         // Fast path: every feature in this tile shares one thin solid painter.
         if let (Some(painter), Some(affine)) = (shared_thin_painter.as_ref(), tile_affine) {
@@ -1121,6 +1127,52 @@ pub fn draw_line(
             }
             continue;
         }
+        // Fast path for smooth non-globe projected tiles: project raw polylines via TileScreenQuad.
+        let mut fallback_from = 0usize;
+        if let (Some(painter), Some(q)) = (shared_thin_painter.as_ref(), quad_thin) {
+            let mut seg_scratch = super::line_segment::Scratch::default();
+            let mut all_handled = true;
+            if let LineGeom::Raw(raw) = &*bucket.geom.borrow() {
+                for (li, &fl) in raw.lines.iter().enumerate() {
+                    let is_polygon = fl.is_polygon();
+                    let f_pts = &raw.points[fl.points_start as usize..fl.points_end as usize];
+                    let p_starts = &raw.path_starts[fl.paths_start as usize..fl.paths_end as usize];
+                    let all_near = f_pts.iter().all(|p| {
+                        (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[0])
+                            && (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[1])
+                    });
+                    if !all_near {
+                        fallback_from = li;
+                        all_handled = false;
+                        break;
+                    }
+                    for (k, &s) in p_starts.iter().enumerate() {
+                        let s = s as usize;
+                        let e = p_starts.get(k + 1).map_or(f_pts.len(), |&next| next as usize);
+                        if !painter.draw_quad_raw_path(
+                            target,
+                            tile_row_mask,
+                            q,
+                            &f_pts[s..e],
+                            is_polygon,
+                            &mut seg_scratch,
+                        ) {
+                            fallback_from = li;
+                            all_handled = false;
+                            break;
+                        }
+                    }
+                    if !all_handled {
+                        break;
+                    }
+                }
+            } else {
+                all_handled = false;
+            }
+            if all_handled {
+                continue;
+            }
+        }
 
         // Start on the first drawable tile and reuse the scan at this paint zoom.
         if !shared_paint && scan.is_none() {
@@ -1135,7 +1187,6 @@ pub fn draw_line(
         }
 
         // Fast path for data-driven paint on a `Raw` bucket: stay raw if every feature is thin/zero.
-        let mut fallback_from = 0usize;
         if let (Some(affine), Some(thin_layout)) = (tile_affine, shared_thin_layout)
             && matches!(&*bucket.geom.borrow(), LineGeom::Raw(_))
         {
@@ -1217,9 +1268,6 @@ pub fn draw_line(
             };
             Gradient::new(layer, ctx, &tess.clips, width)
         });
-        let tile_smooth =
-            ctx.transform.warp().is_some_and(|w| !w.is_globe() && w.bounded_aspect()) && ctx.smooth_tile(&tf.tile);
-        let tile_quad = if tile_smooth { ctx.tile_screen_quad(&tf.tile) } else { None };
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         let line_mask = solid_line_mask(tf.mask, target.clip);
         let mut seg_scratch = super::line_segment::Scratch::default();
@@ -1552,13 +1600,13 @@ fn draw_feature(
         if clip_antimeridian {
             extruded_x.reserve(b.vertices.len());
         }
+        let cos_lut = super::dem::mercator_cos_lat_lut();
         b.vertices
             .iter()
             .map(|v| {
                 let (w, ox, oy) = extrude(v);
                 let my = (w[1] / ws).clamp(0.0, 1.0);
-                let t_exp = (std::f64::consts::PI * (1.0 - 2.0 * my)).exp();
-                let cos_lat = (2.0 * t_exp) / (t_exp * t_exp + 1.0);
+                let cos_lat = super::dem::mercator_cos_lat_with(cos_lut, my) as f64;
                 let adj = (1.0 - g) + g * (planet_scale / cos_lat.max(1e-6));
                 let dx = ox * adj + tr[0];
                 let dy = oy * adj + tr[1];

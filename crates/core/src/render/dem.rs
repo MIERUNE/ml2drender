@@ -725,7 +725,7 @@ pub fn draw_color_relief_tile(
 
 /// Symmetric 512-interval LUT for `cos(mercator_lat(my)) = sech(π(1 - 2·my))`
 /// (max error < 5e-6 across `[0, 1]`, avoiding per-pixel transcendental calls).
-fn mercator_cos_lat_lut() -> &'static [f32; 513] {
+pub(super) fn mercator_cos_lat_lut() -> &'static [f32; 513] {
     static LUT: std::sync::OnceLock<[f32; 513]> = std::sync::OnceLock::new();
     LUT.get_or_init(|| {
         std::array::from_fn(|i| {
@@ -736,7 +736,7 @@ fn mercator_cos_lat_lut() -> &'static [f32; 513] {
 }
 
 #[inline(always)]
-fn mercator_cos_lat_with(lut: &[f32; 513], my: f64) -> f32 {
+pub(super) fn mercator_cos_lat_with(lut: &[f32; 513], my: f64) -> f32 {
     let y = if my <= 0.5 { my } else { 1.0 - my };
     let f = (y * 1024.0).clamp(0.0, 512.0);
     let i = (f as usize).min(511);
