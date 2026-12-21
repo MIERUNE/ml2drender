@@ -208,6 +208,12 @@ pub fn run(root: &Path, filter: Option<&str>) {
         reuse: (std::env::var("ML2D_VERIFY_REUSE").as_deref() == Ok("1")).then(Mutex::default),
     };
     let exclusions = read_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/exclusions.json"));
+    #[cfg(feature = "font-faces")]
+    let exclusions = {
+        let mut rules = exclusions;
+        rules["style_properties"].as_object_mut().unwrap().remove("font-faces");
+        rules
+    };
     let out_dir = suite.reports.as_path();
     let _ = fs::remove_dir_all(out_dir);
     fs::create_dir_all(out_dir).unwrap();

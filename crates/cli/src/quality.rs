@@ -30,7 +30,21 @@ struct Exception {
 impl Policy {
     pub fn load() -> Self {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/known-failures.json");
-        Self::parse(&std::fs::read_to_string(path).unwrap())
+        let policy = Self::parse(&std::fs::read_to_string(path).unwrap());
+        #[cfg(feature = "font-faces")]
+        let policy = {
+            let mut policy = policy;
+            let limits: BTreeMap<String, Exception> =
+                serde_json::from_str(include_str!("../tests/font-faces.json")).unwrap();
+            for (id, limit) in limits {
+                assert!(!policy.known_failures.contains_key(&id));
+                assert!(limit.max_diff_pixels.is_some() && limit.max_hyab_rmse.is_some_and(|n| n >= 0.));
+                assert!(limit.reason.as_ref().is_some_and(|s| !s.trim().is_empty()));
+                assert!(policy.overrides.insert(id, limit).is_none());
+            }
+            policy
+        };
+        policy
     }
 
     pub fn accepts(&self, id: &str, case: &Value) -> bool {

@@ -47,6 +47,8 @@ impl std::ops::Deref for Layer {
 pub struct Style {
     pub sprites: Vec<crate::sprite::SpriteSpec>,
     pub glyphs: Option<String>,
+    #[cfg(feature = "font-faces")]
+    pub font_faces: Option<crate::symbol::opentype::FontFaces>,
     pub layers: Vec<Layer>,
     // Only layers that read global state or could not be fully compiled.
     pub state_readers: Box<[(usize, Option<ex::analysis::LayerGlobalStateKeys>)]>,
@@ -67,6 +69,14 @@ pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
 }
 
 impl Style {
+    pub fn script_check(&self) -> &dyn Fn(&str) -> bool {
+        #[cfg(feature = "font-faces")]
+        if let Some(faces) = &self.font_faces {
+            return &*faces.supported_script;
+        }
+        &crate::symbol::is_supported_script
+    }
+
     pub fn parse(json: J) -> Self {
         // Compile layers with the style's state defaults (overridable per render via global_state).
         let (compiled, _) = ex::style::CompiledLayers::compile(&json);
@@ -116,6 +126,8 @@ impl Style {
         Style {
             sprites,
             glyphs,
+            #[cfg(feature = "font-faces")]
+            font_faces: crate::symbol::opentype::FontFaces::parse(&json["font-faces"]),
             layers,
             state_readers: state_readers.into_boxed_slice(),
             symbols,
@@ -132,7 +144,7 @@ impl Style {
     }
 
     pub fn globeness_with_state(&self, zoom: f64, state: Option<&ex::GlobalState>) -> f64 {
-        let mut env = ex::Environment::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script);
+        let mut env = ex::Environment::at_zoom(zoom).with_supported_script(self.script_check());
         if let Some(state) = state {
             env = env.with_global_state(state.clone());
         }

@@ -1,6 +1,6 @@
 //! Text and icon shaping (`shaping.ts`, `tagged_string.ts`): line breaking, justification and
-//! anchor alignment from PBF glyph metrics. Grapheme clusters are taken one code point at a time,
-//! which is what MapLibre does for clusters no glyph file covers.
+//! anchor alignment. PBF glyphs use scalar values. A declared OpenType face can
+//! supply a complete grapheme, including marks across format-section boundaries.
 
 use super::arabic;
 use super::bidi;
@@ -34,6 +34,18 @@ struct Section<'a> {
     /// `verticalAlign` factor: top 0, center 0.5, bottom 1.
     valign: f64,
     kind: SectionKind<'a>,
+    #[cfg(feature = "font-faces")]
+    stack: &'a str,
+    #[cfg(feature = "font-faces")]
+    local: Option<LocalGlyph>,
+}
+
+#[cfg(feature = "font-faces")]
+struct LocalGlyph {
+    section: usize,
+    normal: Rc<Glyph>,
+    alternate: Option<Rc<Glyph>>,
+    punctuation: Option<(char, Rc<Glyph>)>,
 }
 
 #[derive(Clone)]
@@ -129,12 +141,45 @@ impl Section<'_> {
         }
     }
 
-    /// `getGlyphAdvance`.
+    fn has_alternate(&self) -> bool {
+        #[cfg(feature = "font-faces")]
+        if let Some(g) = &self.local {
+            return g.alternate.is_some();
+        }
+        false
+    }
+
+    fn paint_index(&self, index: usize) -> usize {
+        #[cfg(feature = "font-faces")]
+        if let Some(g) = &self.local {
+            return g.section;
+        }
+        index
+    }
+
+    fn glyph(&self, c: char, _vertical: bool) -> Option<&Rc<Glyph>> {
+        #[cfg(feature = "font-faces")]
+        if let Some(g) = &self.local {
+            if _vertical && let Some(alt) = &g.alternate {
+                return Some(alt);
+            }
+            if let Some((v, form)) = &g.punctuation
+                && *v == c
+            {
+                return Some(form);
+            }
+            return Some(&g.normal);
+        }
+        match self.kind {
+            SectionKind::Text { font: Some(font) } => font.get(c),
+            _ => None,
+        }
+    }
+
+    /// Glyph advance.
     fn advance(&self, c: char, spacing: f64, layout_text_size: f64) -> f64 {
         match self.kind {
-            SectionKind::Text { font } => {
-                font.and_then(|f| f.get(c)).map_or(0.0, |g| g.metrics.advance * self.scale + spacing)
-            }
+            SectionKind::Text { .. } => self.glyph(c, false).map_or(0.0, |g| g.metrics.advance * self.scale + spacing),
             SectionKind::Image { image } => {
                 image.map_or(0.0, |img| display_size(img)[0] * self.scale * ONE_EM / layout_text_size + spacing)
             }
@@ -143,12 +188,133 @@ impl Section<'_> {
 }
 
 impl Ctx<'_> {
+    #[cfg(feature = "font-faces")]
+    fn local_section(
+        &mut self,
+        faces: &super::opentype::Faces,
+        index: usize,
+        text: &str,
+        vertical: bool,
+    ) -> Option<usize> {
+        let sec = &self.sections[index];
+        let SectionKind::Text { .. } = sec.kind else { return None };
+        let c = text.chars().next()?;
+        let super::opentype::Variants { normal, alternate } = faces.glyph(sec.stack, text, vertical)?;
+        let punctuation = if vertical && alternate.is_none() {
+            unicode::verticalized(c)
+                .and_then(|v| faces.glyph(sec.stack, v.encode_utf8(&mut [0; 4]), false).map(|g| (v, g.normal)))
+        } else {
+            None
+        };
+        let id = self.sections.len();
+        self.sections.push(Section {
+            scale: sec.scale,
+            valign: sec.valign,
+            kind: SectionKind::Text { font: None },
+            stack: sec.stack,
+            local: Some(LocalGlyph { section: index, normal, alternate, punctuation }),
+        });
+        Some(id)
+    }
+
+    #[cfg(feature = "font-faces")]
+    fn local_glyphs(
+        &mut self,
+        input: &mut Tagged,
+        text: &str,
+        faces: &super::opentype::Faces,
+        vertical: bool,
+    ) -> Vec<usize> {
+        // Keep the first scalar for bidi. A group can cross format sections, so
+        // carry the original section for paint instead of using private-use tokens.
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut groups: Vec<&str> = Vec::new();
+        let mut start = 0;
+        for (i, part) in text.grapheme_indices(true) {
+            use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+            let spacing_mark = part.chars().next().unwrap().general_category() == GeneralCategory::SpacingMark;
+            if groups.last().is_some_and(|prev| {
+                spacing_mark
+                    || prev.ends_with([
+                        '\u{1039}',
+                        '\u{17d2}',
+                        '\u{1a60}',
+                        '\u{1bab}',
+                        '\u{200d}',
+                        '\u{aaf6}',
+                        '\u{10a3f}',
+                        '\u{11133}',
+                        '\u{113d0}',
+                        '\u{1193e}',
+                        '\u{11a47}',
+                        '\u{11a99}',
+                        '\u{11d45}',
+                        '\u{11d97}',
+                        '\u{11f42}',
+                    ])
+            }) {
+                *groups.last_mut().unwrap() = &text[start..i + part.len()];
+            } else {
+                start = i;
+                groups.push(part);
+            }
+        }
+        let starts: Vec<usize> = if input.chars.iter().copied().any(unspaced) {
+            icu_segmenter::WordSegmenter::new_dictionary(Default::default()).segment_str(text).collect()
+        } else {
+            Vec::new()
+        };
+        let (mut i, mut offset, mut len) = (0, 0, 0);
+        let mut words = Vec::new();
+        for group in groups {
+            let end = i + group.chars().count();
+            let c = input.chars[i];
+            if len > 0 && unspaced(c) && unspaced(input.chars[len - 1]) && starts.binary_search(&offset).is_ok() {
+                words.push(len);
+            }
+            let single = end == i + 1;
+            let contains_image = !single
+                && input.section[i..end].iter().any(|&n| matches!(self.sections[n].kind, SectionKind::Image { .. }));
+            if !contains_image && let Some(section) = self.local_section(faces, input.section[i], group, vertical) {
+                input.chars[len] = c;
+                input.section[len] = section;
+                len += 1;
+            } else {
+                // Missing marks or an oversized cluster must not hide its base.
+                // Keep each scalar's original PBF/image section if no face can draw it.
+                for j in i..end {
+                    let c = input.chars[j];
+                    let section = input.section[j];
+                    input.chars[len] = c;
+                    input.section[len] = if single {
+                        section
+                    } else {
+                        self.local_section(faces, section, c.encode_utf8(&mut [0; 4]), vertical).unwrap_or(section)
+                    };
+                    len += 1;
+                }
+            }
+            i = end;
+            offset += group.len();
+        }
+        input.chars.truncate(len);
+        input.section.truncate(len);
+        words
+    }
+
     fn total_width(&self, t: &Tagged, spacing: f64, layout_text_size: f64) -> f64 {
         t.chars.iter().zip(&t.section).map(|(&c, &s)| self.sections[s].advance(c, spacing, layout_text_size)).sum()
     }
 
     /// `determineLineBreaks`: indices to break at, chosen by least badness.
-    fn line_breaks(&self, t: &Tagged, spacing: f64, max_width: f64, layout_text_size: f64) -> Vec<usize> {
+    fn line_breaks(
+        &self,
+        t: &Tagged,
+        spacing: f64,
+        max_width: f64,
+        layout_text_size: f64,
+        words: &[usize],
+    ) -> Vec<usize> {
         let total = self.total_width(t, spacing, layout_text_size);
         if spacing >= 0.0 && total > 0.0 && total <= max_width && !t.chars.iter().any(|&c| c == '\n' || c == '\r') {
             return vec![t.chars.len()];
@@ -205,9 +371,12 @@ impl Ctx<'_> {
                         | 0x2027
                 );
                 let image_before = matches!(self.sections[t.section[i - 1]].kind, SectionKind::Image { .. });
-                // ponytail: no word segmenter, so scripts written without spaces (Thai, ...) only
-                // break at the characters above.
-                if breakable || ideographic || image_before || (i + 1 < t.chars.len() && c == '(') {
+                if words.binary_search(&i).is_ok()
+                    || breakable
+                    || ideographic
+                    || image_before
+                    || (i + 1 < t.chars.len() && c == '(')
+                {
                     let mut penalty = 0.0;
                     if prev == '\n' || prev == '\r' {
                         penalty -= 10000.0;
@@ -305,6 +474,26 @@ fn single_line(text: &str, font: &FontStack, spacing: f64, max_width: f64) -> Op
     Some((PositionedLine { glyphs, line_offset: 0.0 }, (width - spacing).max(0.0)))
 }
 
+/// Scripts written without spaces. Declared faces add dictionary word breaks for them.
+#[cfg(feature = "font-faces")]
+fn unspaced(c: char) -> bool {
+    matches!(c as u32, 0xe00..=0xeff | 0x1000..=0x109f | 0x1780..=0x17ff)
+}
+
+/// The declared faces, if they can affect this text. Other labels keep the PBF fast path.
+#[cfg(feature = "font-faces")]
+fn faces_for<'a>(text: &Formatted, glyphs: &'a Glyphs, default_font_stack: &str) -> Option<&'a super::opentype::Faces> {
+    let faces = glyphs.faces.as_deref()?;
+    text.sections
+        .iter()
+        .filter(|s| s.image.is_none())
+        .any(|s| {
+            s.text.chars().any(unspaced)
+                || faces.declares(s.font_stack.as_deref().unwrap_or(default_font_stack), &s.text)
+        })
+        .then_some(faces)
+}
+
 /// `shapeText`. `None` when nothing could be placed (no glyphs available).
 #[allow(clippy::too_many_arguments)]
 pub fn shape_text(
@@ -328,7 +517,12 @@ pub fn shape_text(
     }
     // Reuse glyph lookups for a single unstyled LTR line.
     // The full path below handles wrapping, trimming, bidi, images and marks.
+    #[cfg(feature = "font-faces")]
+    let faces = faces_for(text, glyphs, default_font_stack);
+    #[cfg(not(feature = "font-faces"))]
+    let faces: Option<()> = None;
     if writing_mode == WritingMode::Horizontal
+        && faces.is_none()
         && spacing >= 0.0
         && let [s] = text.sections.as_slice()
         && s.image.is_none()
@@ -369,7 +563,8 @@ pub fn shape_text(
             }
             Some(_) => continue,
             None => {
-                let font = glyphs.stack(s.font_stack.as_deref().unwrap_or(default_font_stack));
+                let stack = s.font_stack.as_deref().unwrap_or(default_font_stack);
+                let font = glyphs.stack(stack);
                 let mut chars = Vec::with_capacity(s.text.len());
                 // The alef of a lam-alef ligature the font lacks, held back until the marks of the lam
                 // (the bare ones after the ligature) are out.
@@ -380,7 +575,13 @@ pub fn shape_text(
                     }
                     // A font without this presentation form (Cairo has no mark forms, Lateef none at all)
                     // gets the unjoined letter, where GL JS draws nothing.
-                    match arabic::unshaped(c).filter(|_| font.and_then(|f| f.get(c)).is_none()) {
+                    match arabic::unshaped(c).filter(|_| {
+                        #[cfg(feature = "font-faces")]
+                        if faces.is_some_and(|f| f.covers(stack, c)) {
+                            return false;
+                        }
+                        font.and_then(|f| f.get(c)).is_none()
+                    }) {
                         Some((a, b)) => {
                             chars.push(a);
                             alef = b;
@@ -394,7 +595,15 @@ pub fn shape_text(
         };
         let scale =
             if matches!(kind, SectionKind::Image { .. }) { 1.0 } else { s.scale.filter(|&v| v != 0.0).unwrap_or(1.0) };
-        ctx.sections.push(Section { scale, valign, kind });
+        ctx.sections.push(Section {
+            scale,
+            valign,
+            kind,
+            #[cfg(feature = "font-faces")]
+            stack: s.font_stack.as_deref().unwrap_or(default_font_stack),
+            #[cfg(feature = "font-faces")]
+            local: None,
+        });
         input.section.extend(std::iter::repeat_n(ctx.sections.len() - 1, chars.len()));
         if input.chars.is_empty() {
             input.chars = chars;
@@ -411,12 +620,29 @@ pub fn shape_text(
         input.chars = input.chars[start..end].to_vec();
         input.section = input.section[start..end].to_vec();
     }
+    #[cfg(feature = "font-faces")]
+    let local = faces.map(|faces| {
+        let original = input.chars.iter().collect::<String>();
+        let words = ctx.local_glyphs(&mut input, &original, faces, writing_mode == WritingMode::Vertical);
+        (original, words)
+    });
     if writing_mode == WritingMode::Vertical {
-        // No font provides vertical glyph variants (PBF glyphs), so compatibility forms are used.
-        input.chars = unicode::verticalize_punctuation(&input.chars);
+        let replacements = unicode::verticalize_punctuation(&input.chars);
+        if glyphs.has_faces() {
+            for (i, c) in input.chars.iter_mut().enumerate() {
+                if !ctx.sections[input.section[i]].has_alternate() {
+                    *c = replacements[i];
+                }
+            }
+        } else {
+            input.chars = replacements;
+        }
     }
-    let breaks = ctx.line_breaks(&input, spacing, max_width, layout_text_size);
-    let text = input.chars.iter().collect();
+    #[cfg(feature = "font-faces")]
+    let (text, words) = local.unwrap_or_else(|| (input.chars.iter().collect(), Vec::new()));
+    #[cfg(not(feature = "font-faces"))]
+    let (text, words) = (input.chars.iter().collect(), []);
+    let breaks = ctx.line_breaks(&input, spacing, max_width, layout_text_size, &words);
     let mut lines = Vec::with_capacity(breaks.len());
     if bidi::contains_rtl(&input.chars) {
         // Lines are broken in logical order, then each is put in the order it is drawn.
@@ -523,8 +749,8 @@ fn shape_lines(
             }
             let section = &ctx.sections[si];
             let (tex, metrics, baseline_offset) = match section.kind {
-                SectionKind::Text { font } => {
-                    let Some(g) = font.and_then(|f| f.get(c)) else { continue };
+                SectionKind::Text { .. } => {
+                    let Some(g) = section.glyph(c, vertical) else { continue };
                     let offset = if vertical {
                         content_width - section.scale * ONE_EM
                     } else {
@@ -564,7 +790,7 @@ fn shape_lines(
                     y: y + SHAPING_DEFAULT_OFFSET + baseline_offset,
                     vertical,
                     scale: section.scale,
-                    section: si,
+                    section: section.paint_index(si),
                     metrics,
                     tex,
                 });
@@ -576,7 +802,7 @@ fn shape_lines(
                 y: y + SHAPING_DEFAULT_OFFSET + baseline_offset,
                 vertical,
                 scale: section.scale,
-                section: si,
+                section: section.paint_index(si),
                 metrics,
                 tex,
             });
@@ -665,9 +891,14 @@ fn line_verticals(line: &mut Tagged, sections: &[Section]) -> Vec<bool> {
         while end + 1 < cps.len() && run_char(&verticals, end + 1) {
             end += 1;
         }
-        let upright = run_is_upright(&cps[start..=end]);
+        let run = &cps[start..=end];
+        let upright = run_is_upright(run);
+        let punctuation = run.iter().copied().all(unicode::is_symbol_or_punctuation);
+        let sideways = !upright && run.iter().copied().any(unicode::has_rotated_vertical_orientation);
         for i in start..=end {
-            verticals[i] = upright && upright_in_run(cps[i]);
+            verticals[i] = (upright && upright_in_run(cps[i]))
+                || (sections[line.section[i]].has_alternate()
+                    && (punctuation || (!sideways && !unicode::has_rotated_vertical_orientation(cps[i]))));
         }
         start = end + 1;
     }
@@ -679,7 +910,9 @@ fn line_verticals(line: &mut Tagged, sections: &[Section]) -> Vec<bool> {
         let Some(v) = unicode::verticalized(line.chars[i]) else { continue };
         if (i == 0 || verticals[i - 1]) && (i == cps.len() - 1 || verticals[i + 1]) {
             verticals[i] = true;
-            line.chars[i] = v;
+            if !sections[line.section[i]].has_alternate() {
+                line.chars[i] = v;
+            }
         }
     }
     verticals

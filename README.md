@@ -236,22 +236,55 @@ The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts
 - **Swift (iOS / macOS, experimental):** the [Swift package](#installation) (`Package.swift` at the root, with the XCFramework attached to the release), from [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (a C ABI over the core).
 - **Rust:** the `ml2drender` crate in [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
 
+## Style fonts
+
+The optional Cargo feature `font-faces` renders TTF, OTF and WOFF2 files declared
+in a style. Native and WebAssembly builds use the supplied files without requiring
+installed fonts or a canvas. For example, a style can declare a Latin font and a Hebrew subset.
+
+```json
+{
+  "font-faces": {
+    "Labels": [
+      {"url": "https://example.com/hebrew.woff2", "unicode-range": ["U+0590-05FF"]},
+      {"url": "https://example.com/latin.ttf", "unicode-range": ["U+0000-024F"]}
+    ]
+  }
+}
+```
+
+Use `"text-font": ["Labels"]` in the symbol layout. The usual `needs()` and
+`provide()` loop loads files on demand. The renderer tries the next declared file
+if a file fails or lacks a character, then the style's `glyphs` PBF endpoint if set.
+The default build uses PBF glyphs only. To opt in, build from source.
+
+```sh
+cargo build --release --locked -p ml2drender-cli --features font-faces
+cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm --features font-faces
+```
+
+For the JS package pass the compiled module to `MapRenderer.init(style, {wasm})`.
+Shaping runs per grapheme cluster. Full-run shaping, system font lookup and
+`localIdeographFontFamily` are outside this feature. See the
+[render results and resource limits](docs/measurements/font-faces.md).
+
 ## Conformance
 
 The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tree/main/test/integration/render) are run with GL JS's own comparison: pixelmatch, with each test's tolerances.
 
 | Suite | Result |
 |---|---|
-| GL JS render tests (1204 applicable) | 1191 pass / 13 fail (98.9%) |
+| GL JS render tests, default build (1232 applicable) | 1218 pass / 14 fail (98.9%) |
+| GL JS render tests with `font-faces` (1236 applicable) | 1222 pass / 14 fail (98.9%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 
-If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets.
+If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` adds the Noto subsets used by the font tests.
 
 The runner replays untimed center, zoom, bearing and state updates on one renderer. It also resolves local styles loaded into an empty map before the first frame. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
 
-The 634 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and runtime style edits. Main known gaps:
+The 630 cases skipped with `font-faces` include 3D views, timed camera transitions, debug overlays other than collision boxes and runtime style edits. Other known gaps include the following.
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
