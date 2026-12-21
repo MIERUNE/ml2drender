@@ -606,8 +606,8 @@ class MapRenderer:
             slot = self._current = None
         if slot is None:
             native = _native.Renderer(self._style_json)
-            if self._ttl == 0:
-                # A core that is not reused drops buckets as soon as they are drawn.
+            if self._ttl == 0 or self._tiles != "lru":
+                # A core that discards buckets after each render drops them as soon as they are drawn.
                 native.set_keep_buckets(False)
             slot = self._current = _Slot(native, now)
         slot.active += 1
