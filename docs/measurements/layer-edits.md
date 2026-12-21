@@ -66,20 +66,23 @@ next frame without recompiling the entire style.
 
 ## Live paint updates
 
-The paint replay uses [ml-style-vm #98](https://github.com/MIERUNE/ml-style-vm/pull/98)
-at `f204f6b`. The runner renders the initial style, applies the operations to
+The paint replay uses [ml-style-vm #100](https://github.com/MIERUNE/ml-style-vm/pull/100)
+at `7f79e42`. The runner renders the initial style, applies the operations to
 the same renderer, then settles any new requests. The coverage list adds
 38 cases relative to `a1509f5`. Thirty-one set a property then wait, six also
 wait before changing it, and one hillshade test changes three properties
 with a wait between edits.
 
-To compare against a fresh renderer, take the IDs added to
-`crates/cli/tests/render-coverage.txt` and make a separate copy of their
-fixtures. In each copy apply the `setPaintProperty` operations in order to
-the layer with the matching ID. Delete the property for JSON null. Leave
-the expected images intact, remove the operations array and rerun the same
-target. Compare `results.json` hashes by ID within each target. The live run
-also checks the second draw with `ML2D_VERIFY_REUSE=1`.
+With `ML2D_VERIFY_REUSE=1` the runner builds a second, independent style for
+sequences containing only `setPaintProperty` and waits. It applies the writes
+directly to a copy of the input JSON, removes properties on null, and strips
+the operations before constructing a fresh renderer. Both the cold draw and
+the second draw on the live renderer must match the first live draw byte for
+byte before cropping. A stale bucket could give two identical live draws.
+
+To reproduce the comparison, run the native and WASM commands above.
+In each `reuse.json` the 38 cases with `fresh_paint` set to true must have
+a null `error`. Image tolerances only apply to the comparison with GL JS.
 
 Run `cargo test --locked -p ml2drender --lib paint_edits` to check mesh
 reuse, changes to per-feature evaluation, global state, atomic rollback
@@ -105,6 +108,36 @@ below. RMSE limits are rounded up to six decimal places.
 | `regressions/mapbox-gl-js#5953` | 0 | 0.023175 |
 | `runtime-styling/hillshade-array-property-mismatch` | 0 | 0.013455 |
 
-For the fresh-style check, run the entire suite or pass each fixture ID
-as the CLI filter when working with a subset. An empty substring matches
-all quality rules, including those for fixtures absent from a subset.
+The automated fresh checks and shared geometry fix leave all entries in
+`results.json` and `hyab.json` unchanged relative to `a28f320` on each target.
+Of the 38 paint cases, only the text color change in
+`runtime-styling/paint-property-overriden-default-to-literal` has a different
+output hash across targets. Both images have zero pixelmatch differences
+against the same reference. HyAB RMSE is 0.00052063 on native and 0.00051827
+on WASM.
+
+### Shared geometry for spatial paint
+
+A constant fill can populate a shared bucket before a peer needs the
+coordinates for a `distance` expression. The regression test first renders
+two fills and then changes the second fill to select lime for features
+within 1,000 meters of the origin. At `a28f320` the center pixel was black
+because the first fill omitted the coordinates from the VM feature.
+With group-wide input tracking, the center is lime, the whole frame matches
+a fresh render and restoring the original color restores the first frame.
+
+```sh
+cargo test --locked -p ml2drender --lib edits::tests::a_peer_populating_the_bucket_first_keeps_geometry_for_spatial_paint -- --exact
+```
+
+With VM `7f79e42`, a paint-only edit can omit untouched peers from
+`LayerChanges::affected`. At `98f83b8` with only the VM pin updated, changing
+the first fill from red to yellow turned the second fill's center pixel
+from lime to black. Counting feature and geometry readers per layout
+group keeps the unedited layer's coordinates. The test compares the full
+frame with a fresh render, then splits the group, merges two readers and
+removes one reader.
+
+```sh
+cargo test --locked -p ml2drender --lib edits::tests::paint_edits_keep_geometry_for_an_unedited_peer -- --exact
+```

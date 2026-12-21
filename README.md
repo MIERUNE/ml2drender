@@ -363,7 +363,9 @@ pnpm bench base=<dir> head=.   # compares WASM performance between two checkouts
 
 CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
 the same view twice on one renderer. A change in any RGBA byte fails the run,
-including for cases with a known difference from GL JS. Add a case substring
+including for cases with a known difference from GL JS. For [paint-only
+replays](docs/measurements/layer-edits.md#live-paint-updates), it also compares the
+entire framebuffer with a fresh render of the final style. Add a case substring
 to reproduce a failure, for example `ML2D_VERIFY_REUSE=1 pnpm test:render filter/bearing`.
 
 The `wasm-render` job runs the same Rust CLI and quality checks with SIMD

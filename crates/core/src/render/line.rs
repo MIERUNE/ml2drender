@@ -918,7 +918,7 @@ impl LineBucket {
         }
         // The bucket outlives this render; drop the growth slack once for the whole tile.
         // Drawing reads only constants from one feature when the layout group's paint is
-        // feature-independent (see `feature_dependent_groups`).
+        // feature-independent (see `BucketInputs`).
         if !ctx.keeps_bucket_features(layer)
             && let Some(first) = lines.first().map(|fl| fl.feature_index())
         {

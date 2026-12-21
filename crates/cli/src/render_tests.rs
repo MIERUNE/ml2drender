@@ -559,18 +559,13 @@ fn projected_one(
     Ok((hash, Some(format!("{n} pixels differ from the snapshot (UPDATE_SNAPSHOTS=1 to accept)"))))
 }
 
-/// The host loop: answer `needs()` from the local assets until it is empty, then render.
-fn render(
+fn new_renderer(
     style: &Value,
     view: View,
     projected: Option<&ProjectedView>,
     image: Option<&InitialImage>,
     suite: &Suite,
-    out_dir: &Path,
-) -> Result<Vec<u8>, String> {
-    let edits = style["metadata"]["test"]["operations"]
-        .as_array()
-        .is_some_and(|ops| ops.iter().any(|op| op[0].as_str().is_some_and(|name| LAYER_OPERATIONS.contains(&name))));
+) -> Result<Renderer, String> {
     let mut r = Renderer::new(&style.to_string(), view).map_err(|e| e.to_string())?;
     if let Some(p) = projected {
         r.set_projected_view(p).map_err(|e| e.to_string())?;
@@ -585,6 +580,48 @@ fn render(
     if let Some(image) = image {
         image.provide(&mut r, &suite.assets, view.pixel_ratio)?;
     }
+    Ok(r)
+}
+
+// A second draw can repeat the same stale cache. For paint-only replays,
+// construct the final document independently and compare a cold draw too.
+fn final_paint_style(style: &Value) -> Option<Value> {
+    let ops = style["metadata"]["test"]["operations"].as_array()?;
+    if !ops.iter().any(|op| op[0] == "setPaintProperty")
+        || !ops.iter().all(|op| op[0] == "setPaintProperty" || op[0] == "wait")
+    {
+        return None;
+    }
+    let mut result = style.clone();
+    let layers = result["layers"].as_array_mut()?;
+    for op in ops.iter().filter(|op| op[0] == "setPaintProperty") {
+        let layer = layers.iter_mut().find(|l| l["id"] == op[1])?;
+        let key = op[2].as_str()?;
+        if op[3].is_null() {
+            if let Some(paint) = layer.get_mut("paint").and_then(Value::as_object_mut) {
+                paint.remove(key);
+            }
+        } else {
+            layer["paint"][key] = op[3].clone();
+        }
+    }
+    result["metadata"]["test"].as_object_mut()?.remove("operations");
+    Some(result)
+}
+
+/// The host loop: answer `needs()` from the local assets until it is empty, then render.
+fn render(
+    style: &Value,
+    view: View,
+    projected: Option<&ProjectedView>,
+    image: Option<&InitialImage>,
+    suite: &Suite,
+    out_dir: &Path,
+) -> Result<Vec<u8>, String> {
+    let edits = style["metadata"]["test"]["operations"]
+        .as_array()
+        .is_some_and(|ops| ops.iter().any(|op| op[0].as_str().is_some_and(|name| LAYER_OPERATIONS.contains(&name))));
+    let mut r = new_renderer(style, view, projected, image, suite)?;
     if edits {
         // GL JS waits for load before replay. Populate caches even without a leading wait.
         load_resources(&mut r, suite)?;
@@ -602,16 +639,22 @@ fn render(
     let start = Instant::now();
     let again = r.render();
     let warm = start.elapsed();
-    let error = match again {
+    let mut error = match again {
         Err(e) => Some(e.to_string()),
         Ok(pixels) => compare_reuse(&rgba, &pixels),
     };
-    reuse.lock().unwrap().insert(
-        id,
-        json!({
-            "first_us": first.as_micros(), "reuse_us": warm.as_micros(), "error": error
-        }),
-    );
+    let mut sample = json!({"first_us": first.as_micros(), "reuse_us": warm.as_micros()});
+    if error.is_none()
+        && let Some(final_style) = final_paint_style(style)
+    {
+        let mut fresh = new_renderer(&final_style, view, projected, image, suite)?;
+        load_resources(&mut fresh, suite)?;
+        let pixels = fresh.render().map_err(|e| e.to_string())?;
+        error = compare_reuse(&rgba, &pixels).map(|e| format!("paint replay vs fresh style: {e}"));
+        sample["fresh_paint"] = json!(true);
+    }
+    sample["error"] = json!(error);
+    reuse.lock().unwrap().insert(id, sample);
     Ok(rgba)
 }
 
@@ -1009,6 +1052,26 @@ mod tests {
             assert!(apply_operations(&mut r, &input, view, &suite).is_err());
             assert_eq!(r.render().unwrap() != initial, committed);
         }
+    }
+
+    #[test]
+    fn paint_replay_draws_each_wait_and_matches_the_final_document() {
+        let style = json!({"version":8,"sources":{},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":"red","background-opacity":0.5}}
+        ], "metadata":{"test":{"operations":[
+            ["setPaintProperty","bg","background-color","green"], ["wait"],
+            ["setPaintProperty","bg","background-opacity",null],
+            ["setPaintProperty","bg","background-color","blue"], ["wait"]
+        ]}}});
+        let final_style = final_paint_style(&style).unwrap();
+        assert_eq!(final_style["layers"][0]["paint"], json!({"background-color":"blue"}));
+        let view = View::tile(0, 0, 0, 16);
+        let suite = Suite { reuse: Some(Mutex::default()), ..empty_suite() };
+        let actual = render(&style, view, None, None, &suite, Path::new("paint")).unwrap();
+        assert_eq!(actual[..4], [0, 0, 255, 255]);
+        let sample = &suite.reuse.unwrap().into_inner().unwrap()["paint"];
+        assert_eq!(sample["fresh_paint"], true);
+        assert_eq!(sample["error"], Value::Null);
     }
 
     #[test]
