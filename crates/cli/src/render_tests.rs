@@ -570,17 +570,21 @@ fn render(
         load_resources(&mut r, suite)?;
         r.render().map_err(|e| e.to_string())?;
     }
-    apply_operations(&mut r, style, view, suite)?;
+    let final_clock = apply_operations(&mut r, style, view, suite)?;
     load_resources(&mut r, suite)?;
+    let render_final = |r: &mut Renderer| match final_clock {
+        Some((now_ms, fade_ms)) => r.render_frame_ms(0, Some(now_ms), fade_ms).map(|(rgba, _)| rgba),
+        None => r.render(),
+    };
     let Some(reuse) = &suite.reuse else {
-        return r.render().map_err(|e| e.to_string());
+        return render_final(&mut r).map_err(|e| e.to_string());
     };
     let start = Instant::now();
-    let rgba = r.render().map_err(|e| e.to_string())?;
+    let rgba = render_final(&mut r).map_err(|e| e.to_string())?;
     let first = start.elapsed();
     let id = out_dir.strip_prefix(&suite.reports).unwrap().to_string_lossy().replace('\\', "/");
     let start = Instant::now();
-    let again = r.render();
+    let again = render_final(&mut r);
     let warm = start.elapsed();
     let error = match again {
         Err(e) => Some(e.to_string()),
@@ -645,14 +649,25 @@ fn load_resources(r: &mut Renderer, suite: &Suite) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Suite) -> Result<(), String> {
-    let Some(ops) = style["metadata"]["test"]["operations"].as_array() else {
-        return Ok(());
+fn apply_operations(
+    r: &mut Renderer,
+    style: &Value,
+    mut view: View,
+    suite: &Suite,
+) -> Result<Option<(f64, f64)>, String> {
+    let t = &style["metadata"]["test"];
+    let fade_ms = t.get("fadeDuration").and_then(Value::as_f64).unwrap_or(0.0);
+    let Some(ops) = t["operations"].as_array() else {
+        return Ok(None);
     };
+    let has_timed_wait = ops.iter().any(|op| op[0] == "wait" && op.get(1).is_some());
+    let timed_fade = fade_ms > 0.0 || has_timed_wait;
+    let mut now_ms = 0.0;
     let mut global_state = serde_json::Map::new();
-    let settle = ops.iter().any(|op| {
-        op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name) || LAYER_OPERATIONS.contains(&name))
-    });
+    let settle = timed_fade
+        || ops.iter().any(|op| {
+            op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name) || LAYER_OPERATIONS.contains(&name))
+        });
     let mut zoom_ranges: BTreeMap<&str, (Option<f64>, Option<f64>)> = BTreeMap::new();
     if let Some(layers) = style["layers"].as_array() {
         for layer in layers {
@@ -707,11 +722,18 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
                 let json = serde_json::to_string(&global_state).map_err(|e| e.to_string())?;
                 r.set_global_state_json(Some(&json)).map_err(|e| e.to_string())?;
             }
-            "wait" if settle && index + 1 < ops.len() => {
-                // Settle intermediate frames before the next state or camera change.
+            "wait" | "idle" if settle && (index + 1 < ops.len() || op.get(1).is_some()) => {
+                // Settle intermediate frames before the next state, fade step, or camera change.
                 // The caller renders and measures the final frame.
+                if let Some(ms) = op.get(1).and_then(Value::as_f64) {
+                    now_ms += ms;
+                }
                 load_resources(r, suite)?;
-                r.render().map_err(|e| e.to_string())?;
+                if timed_fade {
+                    r.render_frame_ms(0, Some(now_ms), fade_ms).map_err(|e| e.to_string())?;
+                } else {
+                    r.render().map_err(|e| e.to_string())?;
+                }
             }
             name if CAMERA_OPERATIONS.contains(&name) => {
                 update_camera(&mut view, op)?;
@@ -738,7 +760,7 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
             _ => {}
         }
     }
-    Ok(())
+    Ok(timed_fade.then_some((now_ms, fade_ms)))
 }
 
 fn json_id_key(id: Option<&Value>) -> Option<String> {
@@ -818,10 +840,14 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
         .is_some_and(|sky| sky.len() == 1 && sky.get("atmosphere-blend").and_then(Value::as_f64) == Some(0.0));
     let t = &style["metadata"]["test"];
     let ops = t["operations"].as_array().into_iter().flatten();
-    // Static views only: no transitions, animation delays or event options.
-    let static_replay = t.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.0))
+    // Static views and deterministic symbol-fade timelines (`fadeDuration` + timed `wait`).
+    let static_replay = t.get("fadeDuration").is_none_or(|d| d.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0))
         && ops.clone().all(|op| match op[0].as_str() {
-            Some("wait") => op.get(1).is_none(),
+            Some("idle") => op.get(1).is_none(),
+            Some("wait") => {
+                op.get(1).is_none_or(|v| v.as_f64().is_some_and(|ms| ms.is_finite() && ms >= 0.0))
+                    && op.get(2).is_none()
+            }
             Some(name) if CAMERA_OPERATIONS.contains(&name) => {
                 op.get(2).is_none_or(Value::is_null) && op.get(3).is_none()
             }
@@ -1075,14 +1101,15 @@ mod tests {
     }
 
     #[test]
-    fn layer_replay_keeps_timed_and_unsupported_operations_excluded() {
+    fn layer_replay_keeps_unsupported_operations_excluded() {
         let rules = json!({"layout_properties":{"symbol-height-offset":"3D"}});
         let mut style = json!({"metadata":{"test":{"operations":[["setZoom", 2], ["wait"],
             ["setFilter","a",null],["setLayoutProperty","a","visibility","none"],
             ["setLayerZoomRange","a",1,4],["wait"]]}}});
         assert_eq!(exclusion(&rules, &style), None);
         for op in [
-            json!(["wait", 100]),
+            json!(["wait", -1]),
+            json!(["wait", 100, {}]),
             json!(["setPaintProperty", "a", "fill-opacity", 0]),
             json!(["setFilter", "a", null, {}]),
             json!(["setLayoutProperty", "a", "symbol-height-offset", 5]),
@@ -1093,10 +1120,10 @@ mod tests {
     }
 
     #[test]
-    fn static_camera_replay_requires_untimed_views() {
+    fn static_camera_and_fade_replay_rules() {
         let pan = json!(["setCenter", [175, -2.5]]);
         let mut style = json!({"projection":{"type":"globe"}, "metadata":{"test":{
-            "operations":[["wait"], pan, ["wait"]]
+            "operations":[["idle"], pan, ["wait", 100]]
         }}});
         let rules = json!({});
         assert_eq!(exclusion(&rules, &style), None);
@@ -1114,12 +1141,14 @@ mod tests {
         assert!(update_camera(&mut view, &json!(["setBearing"])).is_err());
         style["metadata"]["test"]["operations"][0] = json!(["setFeatureState", {}, {}]);
         assert_eq!(exclusion(&rules, &style), None);
-        for op in [json!(["setZoom", 2, {}]), json!(["setPitch", 45]), json!(["wait", 100])] {
+        for op in [json!(["setZoom", 2, {}]), json!(["setPitch", 45]), json!(["wait", "100"]), json!(["idle", 50])] {
             style["metadata"]["test"]["operations"][0] = op;
             assert!(exclusion(&rules, &style).is_some());
         }
         style["metadata"]["test"]["operations"][0] = json!(["wait"]);
         style["metadata"]["test"]["fadeDuration"] = json!(100);
+        assert_eq!(exclusion(&rules, &style), None);
+        style["metadata"]["test"]["fadeDuration"] = json!(-1);
         assert!(exclusion(&rules, &style).is_some());
     }
 
