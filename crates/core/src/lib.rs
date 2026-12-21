@@ -198,7 +198,7 @@ impl GeoJsonConfig {
                 tolerance: o.tolerance * scale,
                 generate_id: o.generate_id,
                 promote_id: o.promote_id,
-                layer_promote_id: src["promoteId"]["_geojsonTileLayer"].as_str().map(String::from),
+                layer_promote_id: o.layer_promote_id,
                 line_metrics: o.line_metrics,
                 identity,
             },
@@ -649,15 +649,11 @@ pub struct Renderer {
     feature_states: render::FeatureStates,
 }
 
-fn object_same(a: &expression::Object, b: &expression::Object) -> bool {
-    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| v.cache_eq(w)))
-}
-
 fn layer_feature_states_eq(
     a: &HashMap<String, std::sync::Arc<expression::Object>>,
     b: &HashMap<String, std::sync::Arc<expression::Object>>,
 ) -> bool {
-    a.len() == b.len() && a.iter().all(|(id, obj)| b.get(id).is_some_and(|other| object_same(obj, other)))
+    a.len() == b.len() && a.iter().all(|(id, obj)| b.get(id).is_some_and(|other| obj.cache_eq(other)))
 }
 
 fn feature_states_eq(a: &render::FeatureStates, b: &render::FeatureStates) -> bool {
@@ -731,17 +727,20 @@ fn filter_geojson(data: &mut J, e: &expression::Expression, check: &dyn Fn(&str)
     if data["type"] != "FeatureCollection" {
         return;
     }
+    let mut scan = e.scan();
     let keep = |f: &J| {
         let properties = match expression::Value::from_json(&f["properties"]) {
-            expression::Value::Object(o) => o,
+            expression::Value::Object(o) => expression::Properties::Object(o),
             _ => Default::default(),
         };
-        let mut feature = expression::Feature::new(expression::Properties::Object(properties));
-        feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
-        matches!(
-            e.evaluate(&expression::EvalContext::new(&feature).with_supported_script(check)),
-            expression::Value::Bool(true)
-        )
+        let id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
+        let parts = expression::FeatureParts {
+            properties: &properties,
+            geometry_type: None,
+            id: id.as_ref().map(expression::PropertyRef::from),
+        };
+        let ctx = expression::EvalContext::default().with_feature_parts(parts).with_supported_script(check);
+        matches!(scan.evaluate(&ctx), expression::Value::Bool(true))
     };
     // Preserve source order. Indexing assigns generateId from the filtered positions.
     if let Some(features) = data.get_mut("features").and_then(J::as_array_mut) {

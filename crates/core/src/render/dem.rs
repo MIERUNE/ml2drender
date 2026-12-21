@@ -605,8 +605,8 @@ impl ColorRamp {
         let prop = layer.paint(crate::expression::style::Paint::ColorReliefColor);
         let mut elevations = Vec::new();
         let mut colors = Vec::new();
-        if let Some(e) = prop.as_expression()
-            && let (true, Some(labels)) = (e.is_zoom_constant(), e.interpolate_labels())
+        if prop.is_zoom_constant()
+            && let Some(labels) = prop.interpolate_labels()
         {
             for &l in labels {
                 let g = ctx.eval_context(ctx.transform.zoom).with_elevation(l);
