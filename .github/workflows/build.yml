@@ -27,6 +27,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked --workspace -- -D warnings
       - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked -- -D warnings
+      # Also lint the code behind the optional font-faces feature.
+      - run: cargo clippy --all-targets --locked -p ml2drender -p ml2drender-cli --features font-faces -- -D warnings
+      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features font-faces -- -D warnings
       - run: uv run --project crates/python --only-group dev ruff check crates/python
       - run: uv run --project crates/python --only-group dev ruff format --check crates/python
 
