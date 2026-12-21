@@ -155,14 +155,31 @@ pub(crate) mod x2 {
         f64x2_splat(v)
     }
 
-    /// `fast_sin_cos` of both lanes, for |x| < `MEDIUM` (callers check).
+    /// Match scalar argument reduction even at quadrant boundaries and for
+    /// unfolded longitudes outside the Cody–Waite range.
+    #[inline]
+    pub(crate) fn pair(a: f64, b: f64) -> [(f64, f64); 2] {
+        let x = f64x2(a, b);
+        let ax = f64x2_abs(x);
+        let (s, c) = if i64x2_all_true(f64x2_le(ax, sp(std::f64::consts::FRAC_PI_4))) {
+            kernels(x)
+        } else {
+            let scaled = f64x2_mul(x, sp(std::f64::consts::FRAC_2_PI));
+            // nearest rounds ties to even, while the scalar path uses round().
+            let ties = f64x2_eq(f64x2_abs(f64x2_sub(scaled, f64x2_nearest(scaled))), sp(0.5));
+            if !i64x2_all_true(f64x2_lt(ax, sp(MEDIUM))) || v128_any_true(ties) {
+                return [a.fast_sin_cos(), b.fast_sin_cos()];
+            }
+            sin_cos(x)
+        };
+        [
+            (f64x2_extract_lane::<0>(s), f64x2_extract_lane::<0>(c)),
+            (f64x2_extract_lane::<1>(s), f64x2_extract_lane::<1>(c)),
+        ]
+    }
+
     #[inline(always)]
-    pub(crate) fn sin_cos(x: v128) -> (v128, v128) {
-        let k = f64x2_nearest(f64x2_mul(x, sp(std::f64::consts::FRAC_2_PI)));
-        let r = f64x2_sub(
-            f64x2_sub(f64x2_sub(x, f64x2_mul(k, sp(PIO2_1))), f64x2_mul(k, sp(PIO2_2))),
-            f64x2_mul(k, sp(PIO2_3)),
-        );
+    fn kernels(r: v128) -> (v128, v128) {
         let z = f64x2_mul(r, r);
         let w = f64x2_mul(z, z);
         let rs = f64x2_add(
@@ -177,6 +194,18 @@ pub(crate) mod x2 {
         let hz = f64x2_mul(sp(0.5), z);
         let om = f64x2_sub(sp(1.0), hz);
         let c = f64x2_add(om, f64x2_add(f64x2_sub(f64x2_sub(sp(1.0), om), hz), f64x2_mul(z, rc)));
+        (s, c)
+    }
+
+    /// `fast_sin_cos` of both lanes, for |x| < `MEDIUM` (callers check).
+    #[inline(always)]
+    pub(crate) fn sin_cos(x: v128) -> (v128, v128) {
+        let k = f64x2_nearest(f64x2_mul(x, sp(std::f64::consts::FRAC_2_PI)));
+        let r = f64x2_sub(
+            f64x2_sub(f64x2_sub(x, f64x2_mul(k, sp(PIO2_1))), f64x2_mul(k, sp(PIO2_2))),
+            f64x2_mul(k, sp(PIO2_3)),
+        );
+        let (s, c) = kernels(r);
         // Quadrant `k mod 4`: odd ones swap sin and cos; 2 and 3 negate sin, 1 and 2 negate cos.
         let q = f64x2_sub(k, f64x2_mul(sp(4.0), f64x2_floor(f64x2_mul(k, sp(0.25)))));
         let odd = f64x2_eq(f64x2_sub(q, f64x2_mul(sp(2.0), f64x2_floor(f64x2_mul(q, sp(0.5))))), sp(1.0));
