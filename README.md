@@ -248,6 +248,7 @@ use serde_json::json;
 
 renderer.apply_layer_edits([
     LayerEdit::Layout { id: "roads", property: "visibility", value: json!("visible") },
+    LayerEdit::Paint { id: "roads", property: "line-color", value: json!("#3274ab") },
     LayerEdit::Filter { id: "roads", filter: json!(["==", ["get", "class"], "primary"]) },
     LayerEdit::ZoomRange { id: "labels", min: Some(6.0), max: None },
 ])?;
@@ -255,9 +256,9 @@ renderer.apply_layer_edits([
 
 Operations run in order. The last assignment to a field wins. Each changed layer compiles
 once from its final declaration. If the batch returns an error, no edits take effect.
-For one change, use `set_layout_property`, `set_filter` or `set_layer_zoom_range`.
+For one change, use `set_layout_property`, `set_paint_property`, `set_filter` or `set_layer_zoom_range`.
 
-Use JSON null to clear a filter or restore a layout default. Zoom bounds are inclusive at the
+Use JSON null to clear a filter or restore a layout or paint default. Zoom bounds are inclusive at the
 lower end and exclusive at the upper end. Pass `None` to remove a bound (unlike MapLibre GL JS
 `setLayerZoomRange`, where `null` leaves the bound unchanged). After editing,
 check `needs()` and supply missing resources before rendering. Changing `text-field` can require
@@ -326,15 +327,15 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1409 applicable) | 1395 pass / 14 fail (99.0%) |
-| GL JS render tests with `font-faces` (1413 applicable) | 1399 pass / 14 fail (99.0%) |
+| GL JS render tests, default build (1448 applicable) | 1434 pass / 14 fail (99.0%) |
+| GL JS render tests with `font-faces` (1452 applicable) | 1438 pass / 14 fail (99.0%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 
 If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` adds the Noto subsets used by the font tests.
 
-The runner replays untimed camera, state, inline style, layout, filter and
+The runner replays untimed camera, state, inline style, paint, layout, filter and
 layer zoom range updates on one renderer. It can also replay changes to
 layers, sources and local PNG images. The runner draws the initial view
 before live edits. An idle wait settles pending resource loads. Before the
@@ -345,7 +346,7 @@ accepted sequences and remaining exclusions.
 
 The [static fixture runner](docs/measurements/static-fixtures.md) covers unpitched Mercator roll and PNG-backed canvases under the conditions described there.
 
-With `font-faces`, the 453 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
+With `font-faces`, the 414 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
@@ -394,7 +395,9 @@ pnpm bench base=<dir> head=.   # compares WASM performance between two checkouts
 
 CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
 the same view twice on one renderer. A change in any RGBA byte fails the run,
-including for cases with a known difference from GL JS. Add a case substring
+including for cases with a known difference from GL JS. For [paint
+replays](docs/measurements/layer-edits.md#live-paint-updates), it also compares the
+entire framebuffer with a fresh render of the final style. Add a case substring
 to reproduce a failure, for example `ML2D_VERIFY_REUSE=1 pnpm test:render filter/bearing`.
 
 The `wasm-render` job runs the same Rust CLI and quality checks with SIMD
