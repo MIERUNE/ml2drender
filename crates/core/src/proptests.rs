@@ -563,7 +563,7 @@ proptest! {
                 radius: 40.0,
                 extent: 512.0,
                 generate_id: false,
-                properties: std::rc::Rc::from([]),
+                properties: std::sync::Arc::from([]),
             },
         );
         let _ = clusters.tile(z, 0, 0);

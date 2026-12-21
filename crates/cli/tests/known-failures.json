@@ -50,6 +50,8 @@
     "combinations/raster-translucent--hillshade-translucent": {"max_hyab_rmse": 0.012243},
     "combinations/symbol-translucent--heatmap-translucent": {"max_hyab_rmse": 0.017595},
     "combinations/symbol-translucent--hillshade-translucent": {"max_hyab_rmse": 0.011279},
+    "debug/collision-icon-text-point-translate": {"max_diff_pixels": 4},
+    "debug/collision-overscaled": {"max_diff_pixels": 29},
     "extent/1024-line": {"max_diff_pixels": 1},
     "fill-layer-blend/color-burn": {"max_diff_pixels": 3},
     "fill-layer-blend/color-dodge": {"max_diff_pixels": 2},
@@ -178,6 +180,8 @@
     "projection/globe/background": {"max_diff_pixels": 8},
     "projection/globe/background-opacity": {"max_diff_pixels": 5, "max_hyab_rmse": 0.005458},
     "projection/globe/circle-planet": {"max_diff_pixels": 5, "max_hyab_rmse": 0.009508},
+    "projection/globe/collision-text-line-pole-to-pole": {"max_diff_pixels": 8, "max_hyab_rmse": 0.005104},
+    "projection/globe/collision-text-variable-anchor/rotated": {"max_diff_pixels": 2},
     "projection/globe/fill-planet-pole": {"max_diff_pixels": 23, "max_hyab_rmse": 0.015036},
     "projection/globe/fill-planet-pole-top": {"max_diff_pixels": 20, "max_hyab_rmse": 0.014737},
     "projection/globe/fill-planet-tiles": {"max_diff_pixels": 3, "max_hyab_rmse": 0.010853},
@@ -217,10 +221,12 @@
     "resampling/hillshade/literal": {"max_hyab_rmse": 0.007284},
     "runtime-styling/set-style-layer-add-fill": {"max_hyab_rmse": 0.023175},
     "sparse-tileset/vectorbase": {"max_diff_pixels": 8, "max_hyab_rmse": 0.014374},
+    "symbol-placement/line-center": {"max_diff_pixels": 1},
     "symbol-placement/line-center-upperright": {"max_diff_pixels": 1},
     "text-field/formatted-line": {"max_diff_pixels": 2, "max_hyab_rmse": 0.010291},
     "text-halo-color/property-function": {"max_hyab_rmse": 0.005324},
     "text-variable-anchor/all-anchors-icon-text-fit": {"max_diff_pixels": 4},
+    "text-variable-anchor/icon-text-fit-collision-box": {"max_diff_pixels": 13, "max_hyab_rmse": 0.007182},
     "tilejson-bounds/default": {"max_hyab_rmse": 0.005481},
     "tilejson-bounds/overwrite-bounds": {"max_hyab_rmse": 0.005481},
     "tms/tms": {"max_diff_pixels": 1},
@@ -264,6 +270,16 @@
       "max_hyab_rmse": 0.010773,
       "reason": "Metal and SwiftShader disagree on low-zoom globe pattern mesh projection."
     },
+    "projection/globe/collision-icon-text-translate-map": {
+      "max_diff_pixels": 21,
+      "max_hyab_rmse": 0.005771,
+      "reason": "Collision debug boxes at viewport-translated icon edges."
+    },
+    "projection/globe/collision-text-point-pole-to-pole": {
+      "max_diff_pixels": 181,
+      "max_hyab_rmse": 0.021776,
+      "reason": "Collision debug shows red boxes for two labels hidden near the poles; GL JS shows none."
+    },
     "projection/globe/icon-text-translate-viewport": {
       "max_diff_pixels": 22,
       "max_hyab_rmse": 0.008385,
@@ -273,6 +289,11 @@
       "max_diff_pixels": 606,
       "max_hyab_rmse": 0.064277,
       "reason": "Line labels with Khmer text. Check shaping and fallback."
+    },
+    "symbol-placement/line-overscaled-debug": {
+      "max_diff_pixels": 86,
+      "max_hyab_rmse": 0.008783,
+      "reason": "Collision debug on an overscaled line label. Not yet analyzed."
     },
     "symbol-placement/point-polygon-high-zoom": {
       "max_diff_pixels": 67,

@@ -1,5 +1,21 @@
 # Render quality limits
 
+Full runs also check [render-coverage.txt](../../crates/cli/tests/render-coverage.txt).
+The initial list covers 1,232 upstream comparisons at GL JS `e99b5ba` and 11
+projected snapshots. Removing a fixture, skipping it or losing its rendered
+image fails the check even if another case starts passing. A filtered run
+still checks quality limits for the selected tests.
+
+After adding support or updating fixtures, compare the sorted IDs from a full
+run with this list. Review each removal against the upstream change. Check in
+new IDs with their tests to protect them on subsequent runs. New comparisons
+are reported without blocking unrelated additions.
+
+```sh
+python3 -c 'import json; print(*sorted(r["id"] for r in json.load(open("target/test-report/render/results.json")) if r.get("hash")), sep="\n")' |
+  diff -u crates/cli/tests/render-coverage.txt -
+```
+
 The CLI checks the upstream GL JS result and a local regression policy in the
 same run. Both checks apply to a filtered run as well as full CI. The policy
 lives in [known-failures.json](../../crates/cli/tests/known-failures.json).
@@ -24,6 +40,24 @@ Review the measurements against each reference
 in the CI summary before raising any limit. The summary flags exceptions that
 meet the defaults again and known failures that now pass upstream. Remove obsolete
 entries or move them to overrides if only the upstream criterion is met.
+
+## Run the same checks on WASM
+
+After fetching the fixtures, run `rustup target add wasm32-wasip1` once and
+`pnpm test:render:wasm` with Node 26. The Rust fixture runner uses WASI for
+file access. Both targets replay the same camera, style, image and state
+operations. This includes cases outside the static styles compared by
+`scripts/compare-wasm.ts`. The WASM run also draws each final view twice.
+
+Compare `target/test-report/wasm/render/` with `target/test-report/render/`.
+The same image gets the same hash on wasm32 and 64-bit native builds.
+Look at the per-reference pixel counts and HyAB errors if hashes differ.
+Each target must meet the same quality limits. Only repeated draws on the
+same renderer require identical pixels.
+
+This tests the core with SIMD and the CLI's map options. Use the package
+tests and `pnpm test:parity` to check the JavaScript bindings and the
+`wasm32-unknown-unknown` build.
 
 ## Inspect a regression
 

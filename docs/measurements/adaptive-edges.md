@@ -46,3 +46,19 @@ the base renderer. Neither case has a GL JS reference.
 
 These scenes measure performance away from the horizon. They do not measure
 the cost of many hidden edges or changes in appearance at the limb.
+
+## Projected thin lines
+
+Run `cargo test --locked -p ml2drender --lib render::line::tests::projected_`.
+The LAEA case uses tile 9/270/169 and a single edge spanning the tile.
+The projected midpoint differs vertically from the chord by about 0.30
+device pixels. The raw bucket already contains the midpoint after
+`BucketPaths::load` on `0a6222b`. Keeping the quadratic fast path for
+smooth tiles preserves that subdivision.
+
+The multipath test injects a quadratic that overflows only on the second
+path. This exercises a defensive fallback. No real projection producing
+such a certified quadratic was identified. With 50% opacity, the first
+path's center alpha was 191 before the fix and 127 with a single
+tessellated draw. Compare the entire first frame with a second draw
+using the promoted bucket.

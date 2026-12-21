@@ -1,5 +1,5 @@
 {
-  "_doc": "Render tests out of scope (CLAUDE.md §2). A test is skipped if any rule matches; the first matching reason is reported. Also hard-coded in the runner: pitch != 0, roll != 0, unsupported projections and runtime operations. The runner accepts static waits and supported state operations. With setCenter, setZoom, setBearing or inline setStyle without options, only untimed waits and zero fades are supported. Empty maps can load a local style before the first frame. A single addImage before drawing can use a one-image sprite. Image replacement and removal remain excluded.",
+  "_doc": "Render tests out of scope (CLAUDE.md §2). A test is skipped if any rule matches; the first matching reason is reported. Also hard-coded in the runner: pitch != 0, roll != 0, unsupported projections and runtime operations. The runner accepts static waits and supported state operations. Camera, inline setStyle, layout, filter and layer zoom range edits require untimed waits and zero fades. Empty maps can load a local style before the first frame. A single addImage before drawing can use a one-image sprite. Image replacement and removal remain excluded.",
   "layer_types": {
     "fill-extrusion": "3D layer"
   },
@@ -16,10 +16,9 @@
   "style_properties": {
     "terrain": "terrain",
     "sky": "sky",
-    "font-faces": "TTF font-faces; only PBF glyphs in scope"
+    "font-faces": "requires the font-faces feature"
   },
   "test_options": {
-    "collisionDebug": "debug overlay",
     "debug": "debug overlay",
     "showOverdrawInspector": "debug overlay",
     "showPadding": "debug overlay",

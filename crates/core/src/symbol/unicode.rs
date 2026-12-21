@@ -314,7 +314,11 @@ pub fn verticalized(c: char) -> Option<char> {
 /// Scripts requiring complex text shaping (Indic, Sinhala, Tibetan, Myanmar, Khmer)
 /// cannot be rendered legibly from codepoint-keyed PBF glyphs.
 pub fn is_supported_script(text: &str) -> bool {
-    text.is_ascii() || text.chars().all(|c| !matches!(c as u32, 0x0900..=0x0DFF | 0x0F00..=0x109F | 0x1780..=0x17FF))
+    text.is_ascii() || text.chars().all(pbf_supports)
+}
+
+pub(super) fn pbf_supports(c: char) -> bool {
+    !matches!(c as u32, 0x0900..=0x0DFF | 0x0F00..=0x109F | 0x1780..=0x17FF)
 }
 
 /// `verticalizePunctuation`: punctuation between upright characters takes its vertical form.

@@ -1,0 +1,22 @@
+{
+  "font-faces/complex-scripts": {
+    "max_diff_pixels": 30,
+    "max_hyab_rmse": 0.008811,
+    "reason": "Light-hinted cluster masks differ at the outline from the Ubuntu canvas reference."
+  },
+  "font-faces/vertical-alternates": {
+    "max_diff_pixels": 9,
+    "max_hyab_rmse": 0.009803,
+    "reason": "CFF vertical alternate outlines differ from the Ubuntu canvas reference."
+  },
+  "font-faces/vertical-forms": {
+    "max_diff_pixels": 26,
+    "max_hyab_rmse": 0.006309,
+    "reason": "CFF vertical glyph outlines differ from the Ubuntu canvas reference."
+  },
+  "text-field/formatted-grapheme-sections": {
+    "max_diff_pixels": 14,
+    "max_hyab_rmse": 0.010816,
+    "reason": "The enlarged Latin outlines differ from the Ubuntu canvas reference."
+  }
+}

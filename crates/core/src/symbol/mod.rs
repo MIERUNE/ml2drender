@@ -8,6 +8,8 @@ pub mod draw;
 pub mod fade;
 pub mod glyphs;
 pub mod layout;
+#[cfg(feature = "font-faces")]
+pub(crate) mod opentype;
 pub mod placement;
 mod projection;
 mod rtl_data;

@@ -29,8 +29,22 @@ struct Exception {
 
 impl Policy {
     pub fn load() -> Self {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/known-failures.json");
-        Self::parse(&std::fs::read_to_string(path).unwrap())
+        let path = crate::test_data().join("known-failures.json");
+        let policy = Self::parse(&std::fs::read_to_string(path).unwrap());
+        #[cfg(feature = "font-faces")]
+        let policy = {
+            let mut policy = policy;
+            let limits: BTreeMap<String, Exception> =
+                serde_json::from_str(include_str!("../tests/font-faces.json")).unwrap();
+            for (id, limit) in limits {
+                assert!(!policy.known_failures.contains_key(&id));
+                assert!(limit.max_diff_pixels.is_some() && limit.max_hyab_rmse.is_some_and(|n| n >= 0.));
+                assert!(limit.reason.as_ref().is_some_and(|s| !s.trim().is_empty()));
+                assert!(policy.overrides.insert(id, limit).is_none());
+            }
+            policy
+        };
+        policy
     }
 
     pub fn accepts(&self, id: &str, case: &Value) -> bool {
@@ -77,6 +91,32 @@ fn accepts(case: &Value, limits: Limits) -> bool {
     })
 }
 
+// Compare IDs, not totals: discovering a new fixture must not hide a lost one.
+// Include snapshots, which have a hash but no upstream pixelmatch metrics.
+fn coverage(expected: &str, results: &[Value], failures: &mut String, md: &mut String) {
+    let mut rows = BTreeMap::new();
+    for row in results {
+        let id = row["id"].as_str().unwrap();
+        if rows.insert(id, row).is_some() {
+            writeln!(failures, "- `{id}` duplicate result").unwrap();
+        }
+    }
+    for id in expected.lines() {
+        match rows.remove(id) {
+            None => writeln!(failures, "- `{id}` missing fixture").unwrap(),
+            Some(row) if row["status"] == "skip" => {
+                writeln!(failures, "- `{id}` now skipped ({})", row["detail"]).unwrap();
+            }
+            Some(row) if !row["hash"].is_string() => writeln!(failures, "- `{id}` missing rendered image").unwrap(),
+            _ => {}
+        }
+    }
+    let additions = rows.values().filter(|row| row["hash"].is_string()).count();
+    if additions > 0 {
+        writeln!(md, "\nReview new comparisons ({additions}) for crates/cli/tests/render-coverage.txt.").unwrap();
+    }
+}
+
 pub fn report(
     policy: &Policy,
     results: &[Value],
@@ -86,6 +126,9 @@ pub fn report(
 ) -> bool {
     let mut failures = String::new();
     let mut improved = String::new();
+    if filter.is_none() {
+        coverage(include_str!("../tests/render-coverage.txt"), results, &mut failures, md);
+    }
     let (mut strict, mut relaxed, mut known) = (0, 0, 0);
     for id in policy.overrides.keys().chain(policy.known_failures.keys()) {
         if filter.is_none_or(|f| id.contains(f)) && !cases.contains_key(id) {
@@ -173,6 +216,42 @@ mod tests {
         }
         let ok = report(&Policy::parse(POLICY), &results, &cases, Some(id), &mut summary);
         (ok, summary)
+    }
+
+    #[test]
+    fn expected_comparisons_are_sorted_unique_ids() {
+        let mut last = "";
+        for id in include_str!("../tests/render-coverage.txt").lines() {
+            assert!(id > last && id.trim() == id, "{id}");
+            last = id;
+        }
+        assert!(!last.is_empty());
+    }
+
+    #[test]
+    fn new_cases_cannot_mask_missing_skipped_or_unrendered_cases() {
+        let rows = [
+            json!({"id":"new","status":"pass","hash":"a"}),
+            json!({"id":"old","status":"skip","detail":"debug overlay"}),
+            json!({"id":"known","status":"fail","hash":"b"}),
+            json!({"id":"unrendered","status":"fail","hash":null}),
+            json!({"id":"projected/snapshot","status":"pass","hash":"c"}),
+        ];
+        let (mut failures, mut md) = (String::new(), String::new());
+        coverage("gone\nknown\nold\nprojected/snapshot\nunrendered\n", &rows, &mut failures, &mut md);
+        assert!(failures.contains("`gone` missing fixture"));
+        assert!(failures.contains("`old` now skipped") && failures.contains("debug overlay"));
+        assert!(failures.contains("`unrendered` missing rendered image"));
+        assert_eq!(failures.lines().count(), 3);
+        assert!(md.contains("new comparisons (1)"));
+    }
+
+    #[test]
+    fn coverage_rejects_duplicate_ids() {
+        let row = json!({"id":"test","status":"pass","hash":"a"});
+        let mut failures = String::new();
+        coverage("test\n", &[row.clone(), row], &mut failures, &mut String::new());
+        assert!(failures.contains("duplicate result"));
     }
 
     #[test]
