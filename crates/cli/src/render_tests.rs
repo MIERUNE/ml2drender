@@ -228,12 +228,21 @@ pub fn run(root: &Path, filter: Option<&str>) {
     let outcomes = run_cases(&cases, |(id, path)| {
         let mut style = initial_style(read_json(path), |file| read_json(&suite.assets.join("styles").join(file)));
         let image = initial_image(&mut style);
-        let layer_types: BTreeSet<String> = style["layers"]
+        let mut layer_types: BTreeSet<String> = style["layers"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|l| l["type"].as_str().map(str::to_owned))
             .collect();
+        for op in style["metadata"]["test"]["operations"].as_array().into_iter().flatten() {
+            if op[0] == "setStyle" {
+                for l in op[1]["layers"].as_array().into_iter().flatten() {
+                    if let Some(t) = l["type"].as_str() {
+                        layer_types.insert(t.to_owned());
+                    }
+                }
+            }
+        }
         let (outcome, hash) = match exclusion(&exclusions, &style) {
             Some(reason) => (Outcome::Skip(reason), None),
             None => run_one(path.parent().unwrap(), &style, image.as_ref(), &suite, &out_dir.join(id)),
@@ -632,10 +641,22 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
         return Ok(());
     };
     let mut global_state = serde_json::Map::new();
-    let has_camera = ops.iter().any(|op| op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name)));
+    let settles_frames =
+        ops.iter().any(|op| op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name) || name == "setStyle"));
+    let mut settled = false;
     for (index, op) in ops.iter().enumerate() {
         let Some(name) = op.get(0).and_then(Value::as_str) else { continue };
         match name {
+            "setStyle" => {
+                // GL JS waits for the initial style to load before running operations.
+                if !settled && style["layers"].as_array().is_some_and(|ls| !ls.is_empty()) {
+                    load_resources(r, suite)?;
+                    r.render().map_err(|e| e.to_string())?;
+                    settled = true;
+                }
+                let next = op.get(1).filter(|v| v.is_object()).ok_or_else(|| format!("invalid setStyle: {op}"))?;
+                r.set_style(&next.to_string()).map_err(|e| e.to_string())?;
+            }
             "setGlobalStateProperty" => {
                 let Some(key) = op.get(1).and_then(Value::as_str) else { continue };
                 let value = op.get(2).cloned().unwrap_or(Value::Null);
@@ -647,11 +668,12 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
                 let json = serde_json::to_string(&global_state).map_err(|e| e.to_string())?;
                 r.set_global_state_json(Some(&json)).map_err(|e| e.to_string())?;
             }
-            "wait" if has_camera && index + 1 < ops.len() => {
-                // Settle intermediate frames before the next state or camera change.
+            "wait" if settles_frames && index + 1 < ops.len() => {
+                // Settle intermediate frames before the next state, style, or camera change.
                 // The caller renders and measures the final frame.
                 load_resources(r, suite)?;
                 r.render().map_err(|e| e.to_string())?;
+                settled = true;
             }
             name if CAMERA_OPERATIONS.contains(&name) => {
                 update_camera(&mut view, op)?;
@@ -736,7 +758,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn exclusion(ex: &Value, style: &Value) -> Option<String> {
+fn style_exclusion(ex: &Value, style: &Value) -> Option<String> {
     let rule = |table: &str, key: &str| ex[table][key].as_str().map(|r| format!("{table}.{key}: {r}"));
     let nonzero = |v: &Value| v.as_f64().is_some_and(|x| x != 0.0);
     if nonzero(&style["pitch"]) {
@@ -756,25 +778,6 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
         .get("sky")
         .and_then(Value::as_object)
         .is_some_and(|sky| sky.len() == 1 && sky.get("atmosphere-blend").and_then(Value::as_f64) == Some(0.0));
-    let t = &style["metadata"]["test"];
-    let ops = t["operations"].as_array().into_iter().flatten();
-    // Static views only: no transitions, animation delays or event options.
-    let static_camera = t.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.0))
-        && ops.clone().all(|op| match op[0].as_str() {
-            Some("wait") => op.get(1).is_none(),
-            Some(name) if CAMERA_OPERATIONS.contains(&name) => {
-                op.get(2).is_none_or(Value::is_null) && op.get(3).is_none()
-            }
-            Some(name) => STATE_OPERATIONS.contains(&name),
-            None => false,
-        });
-    if let Some(op) = ops.filter_map(|o| o[0].as_str()).find(|op| {
-        !NOOP_OPERATIONS.contains(op)
-            && !STATE_OPERATIONS.contains(op)
-            && !(static_camera && CAMERA_OPERATIONS.contains(op))
-    }) {
-        return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
-    }
     let layers = style["layers"].as_array().into_iter().flatten();
     let sources = style["sources"].as_object().into_iter().flat_map(|o| o.values());
     let checks = [
@@ -787,9 +790,39 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
             .keys()
             .filter(|k| !(sky_disabled && k.as_str() == "sky"))
             .find_map(|k| rule("style_properties", k)),
-        t.as_object().into_iter().flat_map(|o| o.keys()).find_map(|k| rule("test_options", k)),
     ];
     checks.into_iter().flatten().next()
+}
+
+fn exclusion(ex: &Value, style: &Value) -> Option<String> {
+    let rule = |table: &str, key: &str| ex[table][key].as_str().map(|r| format!("{table}.{key}: {r}"));
+    if let Some(reason) = style_exclusion(ex, style) {
+        return Some(reason);
+    }
+    let t = &style["metadata"]["test"];
+    let ops = t["operations"].as_array().into_iter().flatten();
+    // Static views only: no transitions, animation delays or event options.
+    let static_ops = t.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.0))
+        && ops.clone().all(|op| match op[0].as_str() {
+            Some("wait") => op.get(1).is_none(),
+            Some("setStyle") => op.get(1).is_some_and(Value::is_object) && op.get(2).is_none(),
+            Some(name) if CAMERA_OPERATIONS.contains(&name) => {
+                op.get(2).is_none_or(Value::is_null) && op.get(3).is_none()
+            }
+            Some(name) => STATE_OPERATIONS.contains(&name),
+            None => false,
+        });
+    if let Some(op) = ops.clone().filter_map(|o| o[0].as_str()).find(|op| {
+        !NOOP_OPERATIONS.contains(op)
+            && !STATE_OPERATIONS.contains(op)
+            && !(static_ops && (CAMERA_OPERATIONS.contains(op) || *op == "setStyle"))
+    }) {
+        return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
+    }
+    if let Some(reason) = ops.filter(|o| o[0] == "setStyle").find_map(|o| style_exclusion(ex, &o[1])) {
+        return Some(reason);
+    }
+    t.as_object().into_iter().flat_map(|o| o.keys()).find_map(|k| rule("test_options", k))
 }
 
 /// Mismatched pixel count between two same-sized PNGs.
@@ -996,5 +1029,28 @@ mod tests {
         assert_eq!(run_cases(&cases, |n| *n), cases);
         assert!(run_cases(&[] as &[usize], |n| *n).is_empty());
         assert_eq!(run_cases(&[42], |n| *n), [42]);
+    }
+
+    #[test]
+    fn set_style_exclusion_checks_target_style_and_options() {
+        let rules = json!({"layer_types": {"fill-extrusion": "3D layer"}});
+        let base = json!({
+            "version": 8,
+            "sources": {},
+            "layers": [],
+            "metadata": {"test": {"operations": [
+                ["setStyle", {"version": 8, "sources": {}, "layers": [{"id": "bg", "type": "background"}]}],
+                ["wait"]
+            ]}}
+        });
+        assert_eq!(exclusion(&rules, &base), None);
+
+        let mut with_3d = base.clone();
+        with_3d["metadata"]["test"]["operations"][0][1]["layers"][0]["type"] = json!("fill-extrusion");
+        assert!(exclusion(&rules, &with_3d).unwrap().contains("3D layer"));
+
+        let mut with_opts = base.clone();
+        with_opts["metadata"]["test"]["operations"][0] = json!(["setStyle", {"version": 8}, {"diff": false}]);
+        assert!(exclusion(&rules, &with_opts).unwrap().contains("setStyle"));
     }
 }

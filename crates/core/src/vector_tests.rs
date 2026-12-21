@@ -163,3 +163,145 @@ fn zoom_out_preview_keeps_vector_data_while_intermediate_requests_are_pending() 
         assert_eq!(request(&r), url);
     }
 }
+
+#[test]
+fn set_style_reuses_compatible_vector_tiles_and_refetches_expanded_keys() {
+    let style_a = json!({
+        "version": 8,
+        "sources": {"s": {"type": "vector", "url": "/tj.json"}},
+        "layers": [{
+            "id": "dots", "type": "circle", "source": "s", "source-layer": "p",
+            "paint": {
+                "circle-radius": 10,
+                "circle-color": ["case", ["==", ["get", "a"], 1], "#ff0000", "#000000"]
+            }
+        }]
+    })
+    .to_string();
+    let style_same_keys = json!({
+        "version": 8,
+        "sources": {"s": {"type": "vector", "url": "/tj.json"}},
+        "layers": [{
+            "id": "dots", "type": "circle", "source": "s", "source-layer": "p",
+            "paint": {
+                "circle-radius": 10,
+                "circle-color": ["case", ["==", ["get", "a"], 1], "#00ff00", "#000000"]
+            }
+        }]
+    })
+    .to_string();
+    let style_new_key = json!({
+        "version": 8,
+        "sources": {"s": {"type": "vector", "url": "/tj.json"}},
+        "layers": [{
+            "id": "dots", "type": "circle", "source": "s", "source-layer": "p",
+            "paint": {
+                "circle-radius": 10,
+                "circle-color": ["case", ["==", ["get", "b"], 2], "#0000ff", "#000000"]
+            }
+        }]
+    })
+    .to_string();
+
+    let view = View::tile(0, 0, 0, 128);
+    let tilejson = br#"{"tiles":["/{z}/{x}/{y}"],"minzoom":0,"maxzoom":0}"#;
+    let mvt = tile(mvt::GeomType::Point, vec![[2048, 2048]], &[("a", Value::Number(1.)), ("b", Value::Number(2.))]);
+
+    let mut r = Renderer::new(&style_a, view).unwrap();
+    assert_eq!(request(&r), "/tj.json");
+    r.provide("/tj.json", Some(tilejson));
+    assert_eq!(request(&r), "/0/0/0");
+    r.provide("/0/0/0", Some(&mvt));
+    assert!(r.needs().is_empty());
+    let px_a = r.render().unwrap();
+    let center = (64 * 128 + 64) * 4;
+    assert_eq!(&px_a[center..center + 4], &[255, 0, 0, 255]);
+
+    // Switching to a style with the same remote TileJSON and covered property keys reuses
+    // both the resolved TileJSON and the decoded vector tile without refetching.
+    r.set_style(&style_same_keys).unwrap();
+    assert!(r.needs().is_empty());
+    let px_same = r.render().unwrap();
+    assert_eq!(&px_same[center..center + 4], &[0, 255, 0, 255]);
+
+    // Adding a previously omitted property key keeps the resolved TileJSON but refetches the tile.
+    r.set_style(&style_new_key).unwrap();
+    assert_eq!(request(&r), "/0/0/0");
+    r.provide("/0/0/0", Some(&mvt));
+    assert!(r.needs().is_empty());
+    let px_new = r.render().unwrap();
+    assert_eq!(&px_new[center..center + 4], &[0, 0, 255, 255]);
+
+    // Matches a fresh renderer bit for bit.
+    let mut fresh = Renderer::new(&style_new_key, view).unwrap();
+    assert_eq!(request(&fresh), "/tj.json");
+    fresh.provide("/tj.json", Some(tilejson));
+    assert_eq!(request(&fresh), "/0/0/0");
+    fresh.provide("/0/0/0", Some(&mvt));
+    assert_eq!(px_new, fresh.render().unwrap());
+}
+
+#[test]
+fn set_style_reuses_sprites_switches_projection_and_is_atomic_on_error() {
+    let view = View {
+        center: [0., 0.],
+        zoom: 0.,
+        bearing: 0.,
+        width: 128,
+        height: 128,
+        pixel_ratio: 1.,
+        margin: 0,
+        tiled: false,
+    };
+    let mercator = json!({
+        "version": 8,
+        "sprite": "/sheet",
+        "sources": {"g": {"type": "geojson", "data": {"type": "Point", "coordinates": [0, 0]}}},
+        "layers": [
+            {"id": "bg", "type": "background", "paint": {"background-color": "#008000"}},
+            {"id": "ic", "type": "symbol", "source": "g", "layout": {"icon-image": "dot"}}
+        ]
+    })
+    .to_string();
+    let globe_same_sprite = json!({
+        "version": 8,
+        "sprite": "/sheet",
+        "projection": {"type": "globe"},
+        "sources": {"g": {"type": "geojson", "data": {"type": "Point", "coordinates": [0, 0]}}},
+        "layers": [
+            {"id": "bg", "type": "background", "paint": {"background-color": "#008000"}},
+            {"id": "ic", "type": "symbol", "source": "g", "layout": {"icon-image": "dot"}}
+        ]
+    })
+    .to_string();
+
+    let sprite_json = br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#;
+    let sprite_png = encode_png(&[255, 0, 0, 255].repeat(64), 8, 8).unwrap();
+
+    let mut r = Renderer::new(&mercator, view).unwrap();
+    r.provide("/sheet.json", Some(sprite_json));
+    r.provide("/sheet.png", Some(&sprite_png));
+    assert!(r.needs().is_empty());
+    let before = r.render().unwrap();
+
+    // Invalid JSON leaves the active style and cached resources intact.
+    assert!(r.set_style("{not json").is_err());
+    assert!(r.needs().is_empty());
+    assert_eq!(r.render().unwrap(), before);
+
+    // Switching to globe with the same sprite keeps the fetched sprite and updates projection.
+    r.set_style(&globe_same_sprite).unwrap();
+    assert!(r.needs().is_empty());
+    let actual_globe = r.render().unwrap();
+    let mut fresh_globe = Renderer::new(&globe_same_sprite, view).unwrap();
+    fresh_globe.provide("/sheet.json", Some(sprite_json));
+    fresh_globe.provide("/sheet.png", Some(&sprite_png));
+    let expected_globe = fresh_globe.render().unwrap();
+    assert_ne!(before[..4], expected_globe[..4]);
+    assert_eq!(actual_globe, expected_globe);
+
+    // Switching back to mercator restores the initial output bit for bit.
+    r.set_style(&mercator).unwrap();
+    assert!(r.needs().is_empty());
+    assert_eq!(r.render().unwrap(), before);
+}
