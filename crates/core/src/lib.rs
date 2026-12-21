@@ -19,6 +19,8 @@ mod projection;
 mod proptests;
 mod render;
 mod sprite;
+#[cfg(test)]
+mod state_replay;
 mod style;
 mod supercluster;
 mod symbol;
@@ -438,14 +440,14 @@ fn changed_global_state_keys<'a>(
     let next = next.map(|s| s.values());
     if let Some(prev) = prev {
         for (k, v) in prev.iter() {
-            if !next.and_then(|m| m.get(k)).is_some_and(|w| v.structural_eq(w)) {
+            if !next.and_then(|m| m.get(k)).is_some_and(|w| v.cache_eq(w)) {
                 changed.insert(k.as_ref());
             }
         }
     }
     if let Some(next) = next {
         for (k, v) in next.iter() {
-            if !prev.and_then(|m| m.get(k)).is_some_and(|w| v.structural_eq(w)) {
+            if !prev.and_then(|m| m.get(k)).is_some_and(|w| v.cache_eq(w)) {
                 changed.insert(k.as_ref());
             }
         }
@@ -454,7 +456,7 @@ fn changed_global_state_keys<'a>(
 }
 
 fn object_same(a: &expression::Object, b: &expression::Object) -> bool {
-    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| v.structural_eq(w)))
+    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| v.cache_eq(w)))
 }
 
 fn layer_feature_states_eq(
@@ -874,7 +876,7 @@ impl Renderer {
 
     fn apply_style_projection(&mut self, view: View) {
         let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
-        let globeness = self.style.globeness(zoom);
+        let globeness = self.style.globeness(zoom, self.global_state.as_ref());
         if globeness > 0.0 && view.width > 0 && view.height > 0 {
             let clamped = View { zoom, ..view };
             let (warp, mercator) = reproject::Warp::new_globe(&clamped, globeness);
@@ -971,6 +973,7 @@ impl Renderer {
             return;
         }
         let intersects = |keys: &BTreeSet<String>| !keys.is_empty() && changed.iter().any(|&k| keys.contains(k));
+        let update_projection = intersects(&self.style.projection_state_keys);
         let mut invalidated_layouts: HashMap<&str, hash::HashSet<usize>> = HashMap::default();
         let mut invalidated_rounded: HashMap<&str, hash::HashSet<usize>> = HashMap::default();
         let mut clear_glyph_plan = false;
@@ -1009,6 +1012,14 @@ impl Renderer {
             invalidated_rounded.into_iter().map(|(s, ls)| (s.to_owned(), ls)).collect();
         self.invalidate_frame();
         self.global_state = state;
+        // An explicit CRS takes precedence until the caller restores a style camera.
+        if update_projection {
+            match &self.projected {
+                Some(ActiveProjection::Projected(..)) => {}
+                Some(ActiveProjection::Globe { view, .. }) => self.apply_style_projection(*view),
+                None => self.apply_style_projection(self.view),
+            }
+        }
         if clear_glyph_plan {
             *self.glyph_plan.get_mut() = None;
         }
@@ -1064,7 +1075,7 @@ impl Renderer {
             .map_for_mut(source_layer)
             .entry(id.to_owned())
             .or_insert_with(|| std::sync::Arc::new(expression::Object::new()));
-        if !state.iter().any(|(k, v)| !entry.get(k).is_some_and(|prev| prev.structural_eq(v))) {
+        if !state.iter().any(|(k, v)| !entry.get(k).is_some_and(|prev| prev.cache_eq(v))) {
             return;
         }
         let obj = std::sync::Arc::make_mut(entry);
@@ -7063,9 +7074,9 @@ mod tests {
             tiled: false,
         };
         let mut r = Renderer::new(globe_style, view(0.0)).unwrap();
-        assert_eq!(r.style.globeness(0.0), 1.0);
-        assert!((r.style.globeness(11.5) - 0.5).abs() < 1e-9);
-        assert_eq!(r.style.globeness(12.0), 0.0);
+        assert_eq!(r.style.globeness(0.0, None), 1.0);
+        assert!((r.style.globeness(11.5, None) - 0.5).abs() < 1e-9);
+        assert_eq!(r.style.globeness(12.0, None), 0.0);
 
         // At zoom 0, globe renders a circular disk inside 128x128: center is green, corner is transparent.
         let img = r.render().unwrap();
@@ -7096,7 +7107,7 @@ mod tests {
         // `"vertical-perspective"` stays spherical at every zoom.
         let vp_style = globe_style.replace("\"globe\"", "\"vertical-perspective\"");
         let vp = Renderer::new(&vp_style, view(13.0)).unwrap();
-        assert_eq!(vp.style.globeness(13.0), 1.0);
+        assert_eq!(vp.style.globeness(13.0, None), 1.0);
     }
 
     /// Encode a synthetic solid SDF glyph PBF range containing `chars`, without external font fixtures.

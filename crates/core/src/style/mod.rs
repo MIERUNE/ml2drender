@@ -52,7 +52,8 @@ pub struct Style {
     // (layer index, placement group), in drawing order.
     pub symbols: Vec<(usize, usize)>,
     /// Compiled root `projection` section, if declared in the style.
-    pub projection: Option<ex::style::RootProperties<ex::style::Projection>>,
+    projection: Option<ex::style::RootProperties<ex::style::Projection>>,
+    pub projection_state_keys: std::collections::BTreeSet<String>,
 }
 
 pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
@@ -101,13 +102,21 @@ impl Style {
         let sprites = crate::sprite::SpriteSpec::parse(&json["sprite"]);
         let glyphs = json["glyphs"].as_str().map(str::to_owned);
         let projection = ex::style::RootProperties::from_style(&json);
-        Style { sprites, glyphs, layers, symbols, projection }
+        let projection_state_keys = projection
+            .as_ref()
+            .and_then(|root| root.get(ex::style::Projection::Type))
+            .map(PropValue::global_state_keys)
+            .unwrap_or_default();
+        Style { sprites, glyphs, layers, symbols, projection, projection_state_keys }
     }
 
     /// MapLibre GL JS's `globeness` (0 = flat Web Mercator, 1 = vertical-perspective globe,
     /// 0..1 = transition between them) for the style's `projection.type` at `zoom`.
-    pub fn globeness(&self, zoom: f64) -> f64 {
-        let env = ex::Environment::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script);
+    pub fn globeness(&self, zoom: f64, state: Option<&ex::GlobalState>) -> f64 {
+        let mut env = ex::Environment::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script);
+        if let Some(state) = state {
+            env = env.with_global_state(state.clone());
+        }
         let Some(val) = self.projection.as_ref().and_then(|p| p.evaluate(ex::style::Projection::Type, &env)) else {
             return 0.0;
         };
