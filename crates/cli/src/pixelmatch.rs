@@ -3,50 +3,116 @@
 
 use std::sync::LazyLock;
 
-/// Returns the number of mismatched pixels; writes a visual diff into `output`.
-pub fn pixelmatch(img1: &[u8], img2: &[u8], output: &mut [u8], width: usize, height: usize, threshold: f64) -> usize {
-    let len = width * height;
-    assert!(img1.len() == len * 4 && img2.len() == len * 4 && output.len() == len * 4);
-    let a32: Vec<u32> = img1.as_chunks::<4>().0.iter().map(|p| u32::from_le_bytes(*p)).collect();
-    let b32: Vec<u32> = img2.as_chunks::<4>().0.iter().map(|p| u32::from_le_bytes(*p)).collect();
+pub const LEVELS: [f64; 8] = [0., 0.005, 0.01, 0.02, 0.05, 0.08, 0.1, 0.1285];
 
-    let mut diff = 0;
-    for i in 0..len {
-        let pos = i * 4;
-        let delta = if a32[i] == b32[i] { 0 } else { color_delta(img1, img2, pos, threshold) };
-        if delta != 0 {
-            let (x, y) = (i % width, i / width);
-            if antialiased(img1, x, y, width, height, &a32, &b32) || antialiased(img2, x, y, width, height, &b32, &a32)
-            {
-                draw(output, pos, 255, 255, 0);
-            } else {
-                draw(output, pos, 255, 0, 0);
-                diff += 1;
-            }
-        } else {
-            let v = 255.0
-                + (img1[pos] as f64 * 0.29889531
-                    + img1[pos + 1] as f64 * 0.58662247
-                    + img1[pos + 2] as f64 * 0.11448223
-                    - 255.0)
-                    * 0.1
-                    * img1[pos + 3] as f64
-                    / 255.0;
-            let v = v as u8;
-            draw(output, pos, v, v, v);
-        }
+#[derive(Default)]
+pub struct Metrics {
+    pub mismatches: usize,
+    pub sum: f64,
+    squares: f64,
+    above: [u64; LEVELS.len()],
+}
+
+impl Metrics {
+    pub fn sample(&self, pixels: usize) -> serde_json::Value {
+        serde_json::json!({
+            "sum":self.sum, "squares":self.squares, "above":self.above,
+            "diff":self.mismatches as f64 / pixels as f64
+        })
     }
-    diff
 }
 
-fn draw(out: &mut [u8], pos: usize, r: u8, g: u8, b: u8) {
-    out[pos..pos + 4].copy_from_slice(&[r, g, b, 255]);
+enum Mark {
+    Similar,
+    Antialiased,
+    Mismatch,
 }
 
-fn antialiased(img: &[u8], x1: usize, y1: usize, width: usize, height: usize, a32: &[u32], b32: &[u32]) -> bool {
+/// Visit changed RGBA pixels in image order. HyAB includes AA and subthreshold
+/// changes. Pixelmatch excludes both, using the squared test from version 8.
+fn scan(
+    a: &[u8],
+    b: &[u8],
+    width: usize,
+    height: usize,
+    threshold: f64,
+    mut visit: impl FnMut(usize, f64, Mark),
+) -> usize {
+    assert_eq!(a.len(), b.len());
+    assert_eq!(width.checked_mul(height).and_then(|n| n.checked_mul(4)), Some(a.len()));
+    if a == b {
+        return 0;
+    }
+    let (a, b) = (a.as_chunks::<4>().0, b.as_chunks::<4>().0);
+    let mut mismatches = 0;
+    for (i, (p, q)) in a.iter().zip(b).enumerate() {
+        if p == q {
+            continue;
+        }
+        let (l, u, v) = components(*p, *q, i);
+        let chroma2 = u * u + v * v;
+        let rest = threshold - l.abs();
+        let mark = if rest >= 0.0 && chroma2 <= rest * rest {
+            Mark::Similar
+        } else {
+            let (x, y) = (i % width, i / width);
+            if antialiased(a, b, x, y, width, height) || antialiased(b, a, x, y, width, height) {
+                Mark::Antialiased
+            } else {
+                mismatches += 1;
+                Mark::Mismatch
+            }
+        };
+        visit(i, l.abs() + chroma2.sqrt(), mark);
+    }
+    mismatches
+}
+
+pub fn count(a: &[u8], b: &[u8], width: usize, height: usize, threshold: f64) -> usize {
+    scan(a, b, width, height, threshold, |_, _, _| {})
+}
+
+pub fn measure(a: &[u8], b: &[u8], width: usize, height: usize, threshold: f64) -> Metrics {
+    let mut m = Metrics::default();
+    m.mismatches = scan(a, b, width, height, threshold, |_, d, _| {
+        m.sum += d;
+        m.squares += d * d;
+        for (count, level) in m.above.iter_mut().zip(LEVELS) {
+            if d <= level {
+                break;
+            }
+            *count += 1;
+        }
+    });
+    m
+}
+
+/// Only failed comparisons need images. Preserve pixelmatch's red/yellow
+/// diagnostic and show even the differences it ignores in a separate map.
+pub fn diff_images(a: &[u8], b: &[u8], width: usize, height: usize, threshold: f64) -> (Vec<u8>, Vec<u8>) {
+    let mut diff = vec![0; a.len()];
+    let pixels = diff.as_chunks_mut::<4>().0;
+    for (pixel, &[r, g, b, alpha]) in pixels.iter_mut().zip(a.as_chunks::<4>().0) {
+        let luma = r as f64 * 0.29889531 + g as f64 * 0.58662247 + b as f64 * 0.11448223;
+        let v = (255.0 + (luma - 255.0) * 0.1 * alpha as f64 / 255.0) as u8;
+        *pixel = [v, v, v, 255];
+    }
+    let mut hyab = vec![0; pixels.len()];
+    scan(a, b, width, height, threshold, |i, d, mark| {
+        hyab[i] = (255.0 * d.sqrt()).round() as u8;
+        match mark {
+            Mark::Mismatch => pixels[i] = [255, 0, 0, 255],
+            Mark::Antialiased => pixels[i] = [255, 255, 0, 255],
+            Mark::Similar => {}
+        }
+    });
+    (diff, hyab)
+}
+
+fn antialiased(a: &[[u8; 4]], b: &[[u8; 4]], x1: usize, y1: usize, width: usize, height: usize) -> bool {
     let (x0, y0) = (x1.saturating_sub(1), y1.saturating_sub(1));
     let (x2, y2) = ((x1 + 1).min(width - 1), (y1 + 1).min(height - 1));
-    let c = &img[(y1 * width + x1) * 4..][..4];
+    let c = a[y1 * width + x1];
     let mut zeroes = (x1 == x0 || x1 == x2 || y1 == y0 || y1 == y2) as u32;
     let (mut min, mut max) = (0.0, 0.0);
     let (mut min_xy, mut max_xy) = ((0, 0), (0, 0));
@@ -55,7 +121,7 @@ fn antialiased(img: &[u8], x1: usize, y1: usize, width: usize, height: usize, a3
             if x == x1 && y == y1 {
                 continue;
             }
-            let delta = brightness_delta(&img[(y * width + x) * 4..][..4], c);
+            let delta = brightness_delta(a[y * width + x], c);
             if delta == 0.0 {
                 zeroes += 1;
                 if zeroes > 2 {
@@ -73,11 +139,11 @@ fn antialiased(img: &[u8], x1: usize, y1: usize, width: usize, height: usize, a3
     if min == 0.0 || max == 0.0 {
         return false;
     }
-    let many = |(x, y)| has_many_siblings(a32, x, y, width, height) && has_many_siblings(b32, x, y, width, height);
+    let many = |(x, y)| has_many_siblings(a, x, y, width, height) && has_many_siblings(b, x, y, width, height);
     many(min_xy) || many(max_xy)
 }
 
-fn has_many_siblings(img: &[u32], x1: usize, y1: usize, width: usize, height: usize) -> bool {
+fn has_many_siblings(img: &[[u8; 4]], x1: usize, y1: usize, width: usize, height: usize) -> bool {
     let (x0, y0) = (x1.saturating_sub(1), y1.saturating_sub(1));
     let (x2, y2) = ((x1 + 1).min(width - 1), (y1 + 1).min(height - 1));
     let val = img[y1 * width + x1];
@@ -97,9 +163,9 @@ fn has_many_siblings(img: &[u32], x1: usize, y1: usize, width: usize, height: us
 }
 
 /// Gamma-space Rec.601 luma delta (center `c` minus neighbor `n`), alpha composited over white.
-fn brightness_delta(n: &[u8], c: &[u8]) -> f64 {
-    let [r1, g1, b1, a1] = [c[0], c[1], c[2], c[3]].map(f64::from);
-    let [r2, g2, b2, a2] = [n[0], n[1], n[2], n[3]].map(f64::from);
+fn brightness_delta(n: [u8; 4], c: [u8; 4]) -> f64 {
+    let [r1, g1, b1, a1] = c.map(f64::from);
+    let [r2, g2, b2, a2] = n.map(f64::from);
     let (mut dr, mut dg, mut db, da) = (r1 - r2, g1 - g2, b1 - b2, a1 - a2);
     if dr == 0.0 && dg == 0.0 && db == 0.0 && da == 0.0 {
         return 0.0;
@@ -152,26 +218,16 @@ fn lms(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
     )
 }
 
-/// 0 if within threshold, else ±1 (negative if img2 is darker). OKLab HyAB distance.
-fn color_delta(img1: &[u8], img2: &[u8], k: usize, max_delta: f64) -> i32 {
-    let (d_lr, da, db) = components(img1, img2, k);
-    let rest = max_delta - d_lr.abs();
-    if rest >= 0.0 && da * da + db * db <= rest * rest {
-        return 0;
-    }
-    if d_lr > 0.0 { -1 } else { 1 }
-}
-
-fn components(img1: &[u8], img2: &[u8], k: usize) -> (f64, f64, f64) {
-    let [r1, g1, b1, a1] = [img1[k], img1[k + 1], img1[k + 2], img1[k + 3]].map(f64::from);
-    let [r2, g2, b2, a2] = [img2[k], img2[k + 1], img2[k + 2], img2[k + 3]].map(f64::from);
+fn components(p: [u8; 4], q: [u8; 4], index: usize) -> (f64, f64, f64) {
+    let [r1, g1, b1, a1] = p.map(f64::from);
+    let [r2, g2, b2, a2] = q.map(f64::from);
     let (p1, p2) = if a1 == 255.0 && a2 == 255.0 {
         // Exact table lookups, same as upstream's opaque fast path.
         let lin = |v: f64| LIN[v as usize];
         (lms(lin(r1), lin(g1), lin(b1)), lms(lin(r2), lin(g2), lin(b2)))
     } else {
         // Blend over a per-pixel pseudo-random checkerboard (Fibonacci hash of the pixel index).
-        let h = ((k >> 2) as u32).wrapping_mul(0x9e3779b1);
+        let h = (index as u32).wrapping_mul(0x9e3779b1);
         let rb = 48.0 + 159.0 * (h >> 31) as f64;
         let gb = 48.0 + 159.0 * ((h >> 30) & 1) as f64;
         let bb = 48.0 + 159.0 * ((h >> 29) & 1) as f64;
@@ -185,52 +241,6 @@ fn components(img1: &[u8], img2: &[u8], k: usize) -> (f64, f64, f64) {
     let da = 1.9779984951 * dl - 2.4285922050 * dm + 0.4505937099 * ds;
     let db = 0.0259040371 * dl + 0.7827717662 * dm - 0.8086757660 * ds;
     (d_lr, da, db)
-}
-
-// Same coordinates and alpha background as pixelmatch, including every AA pixel.
-pub fn distances(a: &[u8], b: &[u8]) -> serde_json::Value {
-    assert_eq!(a.len(), b.len());
-    let mut sum = 0.0;
-    let mut squares = 0.0;
-    let mut above = [0u64; LEVELS.len()];
-    for k in (0..a.len()).step_by(4) {
-        if a[k..k + 4] == b[k..k + 4] {
-            continue;
-        }
-        let (l, x, y) = components(a, b, k);
-        let d = l.abs() + (x * x + y * y).sqrt();
-        sum += d;
-        squares += d * d;
-        for (count, level) in above.iter_mut().zip(LEVELS) {
-            if d <= level {
-                break;
-            }
-            *count += 1;
-        }
-    }
-    serde_json::json!({"sum":sum,"squares":squares,"above":above})
-}
-
-pub const LEVELS: [f64; 8] = [0., 0.005, 0.01, 0.02, 0.05, 0.08, 0.1, 0.1285];
-
-#[test]
-fn one_pixel_shift_includes_aa_edges() {
-    let stroke = |offset: usize| {
-        let mut image = vec![255u8; 7 * 5 * 4];
-        for row in image.as_chunks_mut::<28>().0 {
-            for (x, v) in [160, 0, 160].into_iter().enumerate() {
-                row[(offset + x) * 4..(offset + x) * 4 + 3].fill(v);
-            }
-        }
-        image
-    };
-    let a = stroke(1);
-    let b = stroke(2);
-    assert_eq!(distances(&a, &a)["sum"], 0.0);
-    let shifted = distances(&a, &b);
-    assert_eq!(shifted["above"][7], 20);
-    assert!(shifted["squares"].as_f64().unwrap() > 0.0);
-    assert_eq!(distances(&[0, 0, 0, 0], &[255, 255, 255, 0])["sum"], 0.0);
 }
 
 /// Toe-corrected OKLab lightness from cube-rooted LMS.
@@ -247,21 +257,91 @@ fn lightness(l: f64, m: f64, s: f64) -> f64 {
 mod tests {
     use super::*;
 
+    // These masks are from pixelmatch 8.0.0 with its default AA and checkerboard.
+    // A matching count alone would miss exchanging two pixels or shifting a crop.
+    fn check_mask(a: &[u8], b: &[u8], w: usize, threshold: f64, expected: &str) {
+        let h = a.len() / (w * 4);
+        let (diff, _) = diff_images(a, b, w, h, threshold);
+        let mask: String = diff
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| match pixel {
+                [255, 0, 0, 255] => 'r',
+                [255, 255, 0, 255] => 'y',
+                [r, g, b, 255] if r == g && g == b => '.',
+                other => panic!("unexpected diff pixel {other:?}"),
+            })
+            .collect();
+        assert_eq!(mask, expected);
+        let n = expected.matches('r').count();
+        assert_eq!(count(a, b, w, h, threshold), n);
+        assert_eq!(measure(a, b, w, h, threshold).mismatches, n);
+    }
+
+    #[test]
+    fn checkerboard_uses_pixel_position_even_in_one_column() {
+        let a = [0; 16 * 4];
+        let b = [0, 0, 0, 128].repeat(16);
+        check_mask(&a, &b, 1, 0.1285, ".rrrr.rrrrrrr.rr");
+        let c = [255, 255, 255, 0].repeat(16);
+        let d = [255, 255, 255, 128].repeat(16);
+        check_mask(&c, &d, 16, 0.1285, "rrrrrrrr.rrrrrrr");
+        check_mask(&c, &d, 16, 0.25, "rrr..rr..rr..rr.");
+        check_mask(&a, &c, 16, 0.0, "................");
+        assert_eq!(diff_images(&a, &c, 16, 1, 0.).1, [0; 16]);
+    }
+
+    #[test]
+    fn edge_siblings_and_subthreshold_color_remain_visible_in_hyab() {
+        let ramp = |v| [0, 0, v, 255, 255].map(|y| [y, y, y, 255]).as_flattened().to_vec();
+        let (a, b) = (ramp(77), ramp(210));
+        check_mask(&a, &b, 5, 0.1285, "..r..");
+        let (a, b) = (a.repeat(2), b.repeat(2));
+        check_mask(&a, &b, 5, 0.1285, "..y....y..");
+        let m = measure(&a, &b, 5, 2, 0.1285);
+        assert_eq!(m.above, [2; LEVELS.len()]);
+        assert!(diff_images(&a, &b, 5, 2, 0.1285).1[2] > 0);
+        let (white, tint) = ([255; 4], [250, 250, 250, 255]);
+        check_mask(&white, &tint, 1, 0.1285, ".");
+        assert!(measure(&white, &tint, 1, 1, 0.1285).squares > 0.);
+        assert!(diff_images(&white, &tint, 1, 1, 0.1285).1[0] > 0);
+    }
+
+    #[test]
+    fn one_pixel_shift_includes_aa_edges() {
+        let stroke = |offset: usize| {
+            let mut image = vec![255u8; 7 * 5 * 4];
+            for row in image.as_chunks_mut::<28>().0 {
+                for (x, v) in [160, 0, 160].into_iter().enumerate() {
+                    row[(offset + x) * 4..(offset + x) * 4 + 3].fill(v);
+                }
+            }
+            image
+        };
+        let a = stroke(1);
+        let b = stroke(2);
+        check_mask(&a, &b, 7, 0.1285, ".rrry...rrry...yrry...yrry...yrry..");
+        assert_eq!(measure(&a, &a, 7, 5, 0.1285).sum, 0.0);
+        let shifted = measure(&a, &b, 7, 5, 0.1285);
+        assert_eq!(shifted.above[7], 20);
+        assert!(shifted.squares > 0.0);
+    }
+
     #[test]
     fn identical_and_different() {
         let (w, h) = (4, 4);
         let a = vec![255u8; w * h * 4];
-        let mut out = vec![0u8; w * h * 4];
-        assert_eq!(pixelmatch(&a, &a, &mut out, w, h, 0.1), 0);
+        assert_eq!(count(&a, &a, w, h, 0.1), 0);
         let mut b = a.clone();
         // A solid black block (not AA: neighbors have many equal siblings) differs.
         for i in [5, 6, 9, 10] {
             b[i * 4..i * 4 + 3].fill(0);
         }
-        assert_eq!(pixelmatch(&a, &b, &mut out, w, h, 0.1), 4);
+        assert_eq!(count(&a, &b, w, h, 0.1), 4);
         // Tiny change stays under threshold.
         let mut c = a.clone();
         c[0] = 250;
-        assert_eq!(pixelmatch(&a, &c, &mut out, w, h, 0.1), 0);
+        assert_eq!(count(&a, &c, w, h, 0.1), 0);
     }
 }

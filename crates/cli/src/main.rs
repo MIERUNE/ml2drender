@@ -15,10 +15,14 @@ fn main() {
     let filter = args.get(1).map(String::as_str);
     match args.first().map(String::as_str) {
         Some("render-tests") => render_tests::run(root, filter),
-        Some("compare") if args.len() >= 3 => {
-            let threshold = args.get(3).map_or(0.1285, |t| t.parse().unwrap());
-            let diff = render_tests::compare(Path::new(&args[1]), Path::new(&args[2]), threshold);
-            println!("{diff}");
+        Some("compare") if (3..=4).contains(&args.len()) => {
+            match render_tests::compare(Path::new(&args[1]), Path::new(&args[2]), args.get(3).map(String::as_str)) {
+                Ok(diff) => println!("{diff}"),
+                Err(e) => {
+                    eprintln!("compare: {e}");
+                    std::process::exit(2);
+                }
+            }
         }
         _ => {
             eprintln!(
