@@ -248,6 +248,7 @@ use serde_json::json;
 
 renderer.apply_layer_edits([
     LayerEdit::Layout { id: "roads", property: "visibility", value: json!("visible") },
+    LayerEdit::Paint { id: "roads", property: "line-width", value: json!(3.0) },
     LayerEdit::Filter { id: "roads", filter: json!(["==", ["get", "class"], "primary"]) },
     LayerEdit::ZoomRange { id: "labels", min: Some(6.0), max: None },
 ])?;
@@ -255,9 +256,9 @@ renderer.apply_layer_edits([
 
 Operations run in order. The last assignment to a field wins. Each changed layer compiles
 once from its final declaration. If the batch returns an error, no edits take effect.
-For one change, use `set_layout_property`, `set_filter` or `set_layer_zoom_range`.
+For one change, use `set_layout_property`, `set_paint_property`, `set_filter` or `set_layer_zoom_range`.
 
-Use JSON null to clear a filter or restore a layout default. Zoom bounds are inclusive at the
+Use JSON null to clear a filter or restore a layout or paint default. Zoom bounds are inclusive at the
 lower end and exclusive at the upper end. Pass `None` to remove a bound (unlike MapLibre GL JS
 `setLayerZoomRange`, where `null` leaves the bound unchanged). After editing,
 check `needs()` and supply missing resources before rendering. Changing `text-field` can require

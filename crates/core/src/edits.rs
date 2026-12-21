@@ -76,7 +76,7 @@ impl Renderer {
         }
         render::mark_feature_dependent_groups(
             &mut self.feature_dependent,
-            changes.affected.iter().map(|&i| &style.layers[i]),
+            style.layers.iter().filter(|l| dirty.contains(&l.layout_group_index())),
         );
 
         let mut sources = HashSet::default();
@@ -117,6 +117,11 @@ impl Renderer {
     /// Set a layout property. JSON null restores the default.
     pub fn set_layout_property(&mut self, id: &str, name: &str, value: J) -> Result<(), Error> {
         self.apply_layer_edits([LayerEdit::Layout { id, property: name, value }])
+    }
+
+    /// Set a paint property. JSON null restores the default.
+    pub fn set_paint_property(&mut self, id: &str, name: &str, value: J) -> Result<(), Error> {
+        self.apply_layer_edits([LayerEdit::Paint { id, property: name, value }])
     }
 
     /// Replace the filter. JSON null removes it.
@@ -356,11 +361,38 @@ mod tests {
         let first = r.render().unwrap();
         assert!(r.set_layout_property("b", "visibility", json!("bad")).is_err());
         assert!(r.set_layout_property("a", "icon-image", json!("star")).is_err());
+        assert!(r.set_paint_property("b", "line-width", json!(2)).is_err());
+        assert!(r.set_paint_property("b", "fill-opacity", json!("bad")).is_err());
         assert!(r.set_filter("b", json!(["=="])).is_err());
         assert!(r.set_filter("missing", json!(false)).is_err());
         assert!(r.set_layer_zoom_range("a", Some(f64::NAN), None).is_err());
         assert!(first == r.render().unwrap());
         r.set_filter("a", json!(false)).unwrap();
         assert!(first == r.render().unwrap());
+    }
+
+    #[test]
+    fn set_paint_property_updates_render_and_preserves_peer_feature_dependence() {
+        let mut doc = example();
+        doc["sources"]["s"]["data"]["properties"] = json!({"c": "#00ff00"});
+        doc["layers"][1] = json!({"id":"b","type":"fill","source":"s","paint":{"fill-color":["get","c"]}});
+        let view = View::tile(0, 0, 0, 64);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let center = |pixels: &[u8]| pixels.as_chunks::<4>().0[32 * 64 + 32];
+        assert_eq!(center(&r.render().unwrap()), [0, 255, 0, 255]);
+        let group = r.style.layers[0].layout_group_index();
+        assert_eq!(group, r.style.layers[1].layout_group_index());
+        assert!(r.feature_dependent[group]);
+
+        // Editing peer `a`'s paint must keep group `feature_dependent` true for `b`.
+        r.set_paint_property("a", "fill-color", json!("#ff00ff")).unwrap();
+        assert!(r.feature_dependent[group]);
+        assert_eq!(center(&r.render().unwrap()), [0, 255, 0, 255]);
+
+        // Editing `b`'s paint updates the rendered color; null restores default black.
+        r.set_paint_property("b", "fill-color", json!("#0000ff")).unwrap();
+        assert_eq!(center(&r.render().unwrap()), [0, 0, 255, 255]);
+        r.set_paint_property("b", "fill-color", J::Null).unwrap();
+        assert_eq!(center(&r.render().unwrap()), [0, 0, 0, 255]);
     }
 }

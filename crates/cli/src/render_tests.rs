@@ -15,7 +15,7 @@ use std::time::Instant;
 const NOOP_OPERATIONS: &[&str] = &["wait", "idle", "sleep", "redraw"];
 /// Operations replayed on one renderer in fixture order.
 const CAMERA_OPERATIONS: &[&str] = &["setCenter", "setZoom", "setBearing"];
-const LAYER_OPERATIONS: &[&str] = &["setLayoutProperty", "setFilter", "setLayerZoomRange"];
+const LAYER_OPERATIONS: &[&str] = &["setLayoutProperty", "setPaintProperty", "setFilter", "setLayerZoomRange"];
 const STATE_OPERATIONS: &[&str] = &["setFeatureState", "removeFeatureState", "setGlobalStateProperty"];
 
 enum Outcome {
@@ -720,6 +720,11 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
                         property: op[2].as_str().ok_or("expected a layout property")?,
                         value: op[3].clone(),
                     },
+                    "setPaintProperty" => LayerEdit::Paint {
+                        id,
+                        property: op[2].as_str().ok_or("expected a paint property")?,
+                        value: op[3].clone(),
+                    },
                     "setFilter" => LayerEdit::Filter { id, filter: op[2].clone() },
                     "setLayerZoomRange" => {
                         // GL JS keeps the existing bound when null/undefined is passed.
@@ -893,6 +898,7 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
                     && op.get(4).is_none()
                     && op[2].as_str().is_some_and(|k| rule("layout_properties", k).is_none())
             }
+            Some("setPaintProperty") => op.get(3).is_some() && op.get(4).is_none() && op[2].is_string(),
             Some("setLayerZoomRange") => op.get(3).is_some() && op.get(4).is_none(),
             Some("setFilter") => op.get(2).is_some() && op.get(3).is_none(),
             Some("setStyle") => op.get(1).is_some_and(Value::is_object) && op.get(2).is_none(),
@@ -1183,19 +1189,21 @@ mod tests {
         let rules = json!({"layout_properties":{"symbol-height-offset":"3D"}});
         let mut style = json!({"metadata":{"test":{"operations":[["setZoom", 2], ["wait"],
             ["setFilter","a",null],["setLayoutProperty","a","visibility","none"],
+            ["setPaintProperty","a","fill-opacity",0],
             ["setLayerZoomRange","a",1,4],["wait"]]}}});
         assert_eq!(exclusion(&rules, &style), None);
-        style["metadata"]["test"]["operations"][5] = json!(["wait", "idle"]);
+        style["metadata"]["test"]["operations"][6] = json!(["wait", "idle"]);
         assert_eq!(exclusion(&rules, &style), None);
         for op in [
             json!(["wait", 100]),
             json!(["wait", "render"]),
             json!(["wait", "idle", 100]),
-            json!(["setPaintProperty", "a", "fill-opacity", 0]),
+            json!(["addLayer", {"id": "b", "type": "background"}]),
+            json!(["setPaintProperty", "a", "fill-opacity", 0, {}]),
             json!(["setFilter", "a", null, {}]),
             json!(["setLayoutProperty", "a", "symbol-height-offset", 5]),
         ] {
-            style["metadata"]["test"]["operations"][5] = op;
+            style["metadata"]["test"]["operations"][6] = op;
             assert!(exclusion(&rules, &style).is_some());
         }
     }
