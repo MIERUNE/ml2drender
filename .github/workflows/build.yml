@@ -27,6 +27,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked --workspace -- -D warnings
       - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked -- -D warnings
+      # Also lint the code behind the optional font-faces feature.
+      - run: cargo clippy --all-targets --locked -p ml2drender -p ml2drender-cli --features font-faces -- -D warnings
+      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features font-faces -- -D warnings
       - run: uv run --project crates/python --only-group dev ruff check crates/python
       - run: uv run --project crates/python --only-group dev ruff format --check crates/python
 
@@ -39,21 +42,26 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fixtures
-          key: fixtures-${{ hashFiles('scripts/fetch-fixtures.sh') }}
+          key: fixtures-${{ hashFiles('scripts/fetch-fixtures.sh', 'scripts/fetch-font-faces.py') }}
       - run: test -d fixtures/render || sh scripts/fetch-fixtures.sh
       - run: cargo test --release --locked
+      - run: cargo test --release --locked -p ml2drender -p ml2drender-cli --features font-faces
       - run: python3 scripts/test_hyab.py
       - name: Restore exact PR base distances
         if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: target/hyab-base.json
-          key: hyab-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-fixtures.sh') }}-${{ github.event.pull_request.base.sha }}
+          key: hyab-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-fixtures.sh', 'scripts/fetch-font-faces.py') }}-${{ github.event.pull_request.base.sha }}
+      # Keep checking the PBF-only build that ships by default, including repeated draws.
+      - run: cargo run --release --locked -p ml2drender-cli -- render-tests
+        env:
+          ML2D_VERIFY_REUSE: "1"
       # Check upstream failures and per-fixture quality limits in crates/cli/tests/known-failures.json.
       - id: render
         env:
           ML2D_VERIFY_REUSE: "1"
-        run: cargo run --release --locked -p ml2drender-cli -- render-tests
+        run: cargo run --release --locked -p ml2drender-cli --features font-faces -- render-tests
       - name: Report pixel distances
         if: ${{ !cancelled() && steps.render.conclusion != 'skipped' && hashFiles('target/test-report/render/hyab.json') != '' }}
         run: |
@@ -65,7 +73,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: target/hyab-base.json
-          key: hyab-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-fixtures.sh') }}-${{ github.sha }}
+          key: hyab-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-fixtures.sh', 'scripts/fetch-font-faces.py') }}-${{ github.sha }}
       # Publish the render summary even when a regression fails the step.
       - if: ${{ !cancelled() && steps.render.conclusion != 'skipped' }}
         run: cat target/test-report/render/summary.md >> "$GITHUB_STEP_SUMMARY" || true

@@ -1,6 +1,6 @@
 //! SDF glyph ranges (`glyphs` URL, PBF): parsing and the per-fontstack store.
 //!
-//! Like MapLibre's `GlyphManager` with a glyphs URL and no `font-faces`/local fonts: each
+//! The optional `font-faces` renderer handles declared characters first. Each remaining
 //! codepoint comes from the 256-codepoint range file of its font stack. A range that fails to
 //! load leaves its glyphs missing (MapLibre would draw them with the browser's fonts instead).
 //!
@@ -16,7 +16,7 @@ use std::rc::Rc;
 /// SDF border around each glyph bitmap (`GLYPH_PBF_BORDER`).
 pub const BORDER: i32 = 3;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Metrics {
     pub width: f64,
     pub height: f64,
@@ -32,6 +32,8 @@ pub struct Glyph {
     pub bw: usize,
     pub bh: usize,
     pub metrics: Metrics,
+    #[cfg(feature = "font-faces")]
+    pub double: bool,
 }
 
 fn zigzag(v: u64) -> i64 {
@@ -94,6 +96,10 @@ fn make_glyph(bytes: &[u8], m: Metrics) -> Option<Glyph> {
     }
     let (bw, bh) =
         ((m.width as usize).checked_add(2 * BORDER as usize)?, (m.height as usize).checked_add(2 * BORDER as usize)?);
+    padded_glyph(bytes, m, bw, bh)
+}
+
+fn padded_glyph(bytes: &[u8], metrics: Metrics, bw: usize, bh: usize) -> Option<Glyph> {
     // Even an empty glyph (a space) gets a zero-filled bitmap and so an atlas rect and a quad.
     // Clamp the origin of a 2x2 sample once. Outside the logical rect both taps see zeros.
     let stride = bw.checked_add(4)?;
@@ -101,7 +107,26 @@ fn make_glyph(bytes: &[u8], m: Metrics) -> Option<Glyph> {
     for (src, row) in bytes.chunks(bw).zip(bitmap.chunks_exact_mut(stride).skip(2).take(bh)) {
         row[2..2 + src.len()].copy_from_slice(src);
     }
-    Some(Glyph { bitmap, bw, bh, metrics: m })
+    Some(Glyph {
+        bitmap,
+        bw,
+        bh,
+        metrics,
+        #[cfg(feature = "font-faces")]
+        double: false,
+    })
+}
+
+#[cfg(feature = "font-faces")]
+impl Glyph {
+    pub(super) fn local(sdf: &[u8], metrics: Metrics) -> Option<Self> {
+        // Bitmap dimensions include a double-resolution border on both sides.
+        let bw = (2. * metrics.width) as usize + 4 * BORDER as usize;
+        let bh = (2. * metrics.height) as usize + 4 * BORDER as usize;
+        let mut glyph = padded_glyph(sdf, metrics, bw, bh)?;
+        glyph.double = true;
+        Some(glyph)
+    }
 }
 
 /// `parseGlyphPbf`: glyphs → stacks (field 1) → glyph (field 3), for the code points in `wanted`.
@@ -159,6 +184,8 @@ impl FontStack {
 pub struct Glyphs {
     pub url: Option<String>,
     stacks: HashMap<String, FontStack>,
+    #[cfg(feature = "font-faces")]
+    pub(super) faces: Option<Box<super::opentype::Faces>>,
 }
 
 /// The code points of text by font stack.
@@ -176,8 +203,49 @@ impl Glyphs {
             .fold((0, 0), |(count, size), g| (count + 1, size + g.bitmap.capacity()))
     }
 
+    #[cfg(test)]
     pub fn new(url: Option<&str>) -> Glyphs {
-        Glyphs { url: url.map(String::from), stacks: HashMap::default() }
+        Glyphs { url: url.map(String::from), ..Self::default() }
+    }
+
+    pub fn from_style(style: &crate::style::Style) -> Self {
+        Self {
+            url: style.glyphs.clone(),
+            #[cfg(feature = "font-faces")]
+            faces: style.font_faces.as_ref().map(|decl| Box::new(super::opentype::Faces::new(decl))),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn has_faces(&self) -> bool {
+        #[cfg(feature = "font-faces")]
+        {
+            self.faces.is_some()
+        }
+        #[cfg(not(feature = "font-faces"))]
+        {
+            false
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.url.is_some() || self.has_faces()
+    }
+
+    pub fn requests(&self, deps: &Dependencies, _urls: &mut BTreeSet<String>) -> Vec<(String, RangeNeed)> {
+        #[cfg(feature = "font-faces")]
+        if let Some(faces) = &self.faces {
+            let remaining = faces.requests(deps, _urls);
+            return if self.url.is_some() { self.needs(&remaining) } else { Vec::new() };
+        }
+        self.needs(deps)
+    }
+
+    #[cfg(feature = "font-faces")]
+    pub fn provide_font(&mut self, url: &str, bytes: Option<&[u8]>) {
+        if let Some(faces) = self.faces.as_mut() {
+            faces.provide(url, bytes);
+        }
     }
 
     pub fn range_url(&self, stack: &str, range: u32) -> Option<String> {
@@ -266,7 +334,14 @@ impl Glyphs {
     #[cfg(test)]
     pub fn insert(&mut self, stack: &str, c: char, metrics: Metrics) {
         let cp = c as u32;
-        let glyph = Glyph { bitmap: Vec::new(), bw: 0, bh: 0, metrics };
+        let glyph = Glyph {
+            bitmap: Vec::new(),
+            bw: 0,
+            bh: 0,
+            #[cfg(feature = "font-faces")]
+            double: false,
+            metrics,
+        };
         self.stacks.entry(stack.to_string()).or_default().glyphs.insert(cp, Rc::new(glyph));
     }
 }
@@ -310,7 +385,17 @@ mod tests {
         let font = glyphs.stacks.entry("f".to_string()).or_default();
         let range = font.ranges.entry(0xFE).or_default();
         range.looked_up.extend([0xFE8F, 0xFE76]);
-        font.glyphs.insert(0xFE8F, Rc::new(Glyph { bitmap: vec![], bw: 0, bh: 0, metrics: Metrics::default() }));
+        font.glyphs.insert(
+            0xFE8F,
+            Rc::new(Glyph {
+                bitmap: vec![],
+                bw: 0,
+                bh: 0,
+                #[cfg(feature = "font-faces")]
+                double: false,
+                metrics: Metrics::default(),
+            }),
+        );
         let needs = glyphs.needs(&deps);
         assert_eq!(needs.len(), 1);
         assert_eq!(needs[0].0, "f/1536-1791.pbf");

@@ -5,7 +5,21 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+font-faces = [
+    "dep:harfrust", "dep:skrifa", "dep:swash", "dep:woff2-patched", "dep:brotli-decompressor",
+    "dep:unicode-segmentation", "dep:unicode-properties", "dep:icu_segmenter",
+]
+
 [dependencies]
+harfrust = { version = "0.16.2", optional = true }
+skrifa = { version = "0.50", optional = true }
+swash = { version = "0.2.11", default-features = false, features = ["std", "render"], optional = true }
+brotli-decompressor = { version = "4", optional = true }
+woff2-patched = { version = "0.4", optional = true }
+unicode-segmentation = { version = "1.13", optional = true }
+unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"], optional = true }
+icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
 ml2drender-style = { package = "ml-style-vm", git = "https://github.com/MIERUNE/ml-style-vm.git", rev = "51da3e46fc326ae8bf474bd0ca85b3b307143527" }
 serde_json.workspace = true
 indexmap = "2"
@@ -33,3 +47,5 @@ libc = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+# Re-encodes fixture fonts with untransformed WOFF2 tables in tests.
+brotli = { version = "7", default-features = false, features = ["std"] }

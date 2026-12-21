@@ -82,12 +82,39 @@ fn presentation_form(s: &Shaped) -> char {
 /// The characters a presentation form stands for: the letter or mark of a contextual form, or lam
 /// and alef for a lam-alef ligature. `None` for any other character.
 pub fn unshaped(c: char) -> Option<(char, Option<char>)> {
+    let (base, alef, _) = original(c)?;
+    Some((base, alef))
+}
+
+/// The form slot also records whether a letter connects before or after
+/// this cluster. The two lam-alef slots correspond to isolated and final.
+fn original(c: char) -> Option<(char, Option<char>, usize)> {
     let cp = u16::try_from(c as u32).ok().filter(|cp| (0xFB50..=0xFEFF).contains(cp))?;
-    if let Some(&(alef, _)) = LAM_ALEF.iter().find(|e| e.1.contains(&cp)) {
-        return Some((LAM, char::from_u32(alef.into())));
+    if let Some(&(alef, forms)) = LAM_ALEF.iter().find(|e| e.1.contains(&cp)) {
+        return Some((LAM, char::from_u32(alef.into()), forms.iter().position(|&f| f == cp)?));
     }
-    let &(base, _) = PRESENTATION_FORMS.iter().find(|e| e.1.contains(&cp))?;
-    char::from_u32(base.into()).map(|b| (b, None))
+    let &(base, forms) = PRESENTATION_FORMS.iter().find(|e| e.1.contains(&cp))?;
+    Some((char::from_u32(base.into())?, None, forms.iter().position(|&f| f == cp)?))
+}
+
+#[cfg(feature = "font-faces")]
+pub fn contextual_input(text: &str, buffer: &mut harfrust::Buffer) -> Option<()> {
+    let mut chars = text.chars();
+    let (base, alef, form) = original(chars.next()?)?;
+    buffer.push_str(base.encode_utf8(&mut [0; 4]));
+    if let Some(alef) = alef {
+        buffer.push_str(alef.encode_utf8(&mut [0; 4]));
+    }
+    buffer.push_str(chars.as_str());
+    // A joiner in the surrounding context influences GSUB form selection
+    // without adding advance or a visible glyph to the cluster itself.
+    if form == Form::Final as usize || form == Form::Medial as usize {
+        buffer.set_pre_context("\u{200d}");
+    }
+    if form == Form::Initial as usize || form == Form::Medial as usize {
+        buffer.set_post_context("\u{200d}");
+    }
+    Some(())
 }
 
 /// A mark that has presentation forms. Shaping leaves one bare only between lam and alef, so one
@@ -174,6 +201,26 @@ mod tests {
         assert_eq!(shape("ب"), "\u{FE8F}");
         // Waw does not join forward, so the beh after it starts again.
         assert_eq!(shape("وب"), "\u{FEED}\u{FE8F}");
+    }
+
+    #[test]
+    #[cfg(feature = "font-faces")]
+    fn contextual_input_recovers_joining_and_lam_alef_without_visible_joiners() {
+        for (form, letters, before, after) in [
+            ("\u{FE8F}", "ب", false, false),
+            ("\u{FE91}", "ب", false, true),
+            ("\u{FEF4}", "ي", true, true),
+            ("\u{FE96}", "ت", true, false),
+            ("\u{FEFB}", "لا", false, false),
+            ("\u{FEFC}\u{064E}", "لا\u{064E}", true, false),
+        ] {
+            let mut buffer = harfrust::Buffer::new();
+            super::contextual_input(form, &mut buffer).unwrap();
+            assert!(buffer.glyph_infos().iter().map(|g| g.glyph_id).eq(letters.chars().map(u32::from)));
+            let joiner = &[0x200d][..];
+            assert_eq!(buffer.pre_context_codepoints(), if before { joiner } else { &[] });
+            assert_eq!(buffer.post_context_codepoints(), if after { joiner } else { &[] });
+        }
     }
 
     #[test]

@@ -204,9 +204,9 @@ impl GeoJsonConfig {
         }
     }
 
-    fn build(&self, mut data: J) -> geojson::GeoJsonIndex {
+    fn build(&self, mut data: J, check: &dyn Fn(&str) -> bool) -> geojson::GeoJsonIndex {
         if let Some(filter) = self.filter.as_deref() {
-            filter_geojson(&mut data, filter);
+            filter_geojson(&mut data, filter, check);
         }
         geojson::GeoJsonIndex::new(&data, self.options.clone())
     }
@@ -623,7 +623,7 @@ fn tilejson_from(json: &J, overrides: &TileJsonOverrides) -> TileJson {
 
 /// The source `filter`: features of a FeatureCollection are kept where it evaluates to true
 /// (at zoom 0, against the GeoJSON properties and id).
-fn filter_geojson(data: &mut J, e: &expression::Expression) {
+fn filter_geojson(data: &mut J, e: &expression::Expression, check: &dyn Fn(&str) -> bool) {
     if data["type"] != "FeatureCollection" {
         return;
     }
@@ -635,9 +635,7 @@ fn filter_geojson(data: &mut J, e: &expression::Expression) {
         let mut feature = expression::Feature::new(expression::Properties::Object(properties));
         feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
         matches!(
-            e.evaluate(
-                &expression::EvalContext::new(&feature).with_supported_script(&crate::symbol::is_supported_script)
-            ),
+            e.evaluate(&expression::EvalContext::new(&feature).with_supported_script(check)),
             expression::Value::Bool(true)
         )
     };
@@ -649,7 +647,7 @@ fn filter_geojson(data: &mut J, e: &expression::Expression) {
 
 #[cfg(test)]
 fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
-    GeoJsonConfig::from_json(src).build(data.clone())
+    GeoJsonConfig::from_json(src).build(data.clone(), &crate::symbol::is_supported_script)
 }
 
 fn dem_factors_from(src: &J) -> [f64; 4] {
@@ -757,6 +755,14 @@ impl CompiledStyle {
             Some(J::Object(o)) => o,
             _ => Default::default(),
         };
+        // Inline GeoJSON filters can consult the style's font declarations.
+        // Otherwise release the source JSON before allocating the layer plans.
+        #[cfg(feature = "font-faces")]
+        let mut style = style::Style::parse(json);
+        #[cfg(feature = "font-faces")]
+        let script_check = style.script_check();
+        #[cfg(not(feature = "font-faces"))]
+        let script_check = &crate::symbol::is_supported_script;
         for (id, mut src) in sources_json {
             let inline = src.as_object_mut().and_then(|o| o.shift_remove("data")).unwrap_or(J::Null);
             let ty = src["type"].as_str().unwrap_or("").to_string();
@@ -788,7 +794,7 @@ impl CompiledStyle {
                     let config = GeoJsonConfig::from_json(&src);
                     match inline {
                         J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
-                        data => Data::GeoJson(Rc::new(config.build(data))),
+                        data => Data::GeoJson(Rc::new(config.build(data, script_check))),
                     }
                 }
                 "image" => {
@@ -807,6 +813,7 @@ impl CompiledStyle {
             };
             sources.insert(id, CompiledSource { ty, dem_factors, data, requirements: Default::default() });
         }
+        #[cfg(not(feature = "font-faces"))]
         let mut style = style::Style::parse(json);
         let mut consumers = HashMap::default();
         for layer in &mut style.layers {
@@ -892,7 +899,7 @@ impl Renderer {
 
     fn build(style: Rc<style::Style>, definitions: HashMap<String, CompiledSource>, view: View) -> Self {
         let sprites = sprite::Sprites::new(&style.sprites, view.pixel_ratio);
-        let glyphs = symbol::glyphs::Glyphs::new(style.glyphs.as_deref());
+        let glyphs = symbol::glyphs::Glyphs::from_style(&style);
         let sources = definitions
             .into_iter()
             .map(|(id, def)| {
@@ -1901,8 +1908,9 @@ impl Renderer {
                 _ => {}
             }
         }
-        let glyphs = if self.export.is_some() { vec![] } else { self.glyph_needs() };
-        let glyph_only = out.is_empty() && !glyphs.is_empty();
+        let only_fonts = out.is_empty();
+        let glyphs = if self.export.is_some() { vec![] } else { self.glyph_needs(&mut out) };
+        let glyph_only = only_fonts && (!out.is_empty() || !glyphs.is_empty());
         out.extend(glyphs.iter().map(|(url, _)| url.clone()));
         let mut glyph_urls = self.glyph_urls.borrow_mut();
         for (url, (key, cps)) in glyphs {
@@ -1911,10 +1919,9 @@ impl Renderer {
         (out.into_iter().map(|url| Resource { url }).collect(), glyph_only)
     }
 
-    fn eval_context(&self, zoom: f64) -> expression::EvalContext<'static> {
+    fn eval_context(&self, zoom: f64) -> expression::EvalContext<'_> {
         let globals = expression::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
-        let mut ctx =
-            expression::EvalContext::with_globals(globals).with_supported_script(&crate::symbol::is_supported_script);
+        let mut ctx = expression::EvalContext::with_globals(globals).with_supported_script(self.style.script_check());
         if let Some(state) = &self.global_state {
             ctx = ctx.with_global_state(state.clone());
         }
@@ -1926,8 +1933,14 @@ impl Renderer {
     }
 
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
-        render::Ctx::new(transform, &self.sprites.images)
-            .with_state(self.global_state.as_ref(), Some(&self.feature_states))
+        let ctx = render::Ctx::new(transform, &self.sprites.images);
+        #[cfg(feature = "font-faces")]
+        let ctx = {
+            let mut ctx = ctx;
+            ctx.script_check = self.style.script_check();
+            ctx
+        };
+        ctx.with_state(self.global_state.as_ref(), Some(&self.feature_states))
             .with_feature_dependent_groups(&self.feature_dependent)
     }
 
@@ -1944,12 +1957,12 @@ impl Renderer {
 
     /// Glyph ranges still to fetch for the text of the loaded tiles. Text is only known once
     /// its tiles are decoded, so this grows as tiles arrive.
-    fn glyph_needs(&self) -> Vec<(String, symbol::glyphs::RangeNeed)> {
-        if self.glyphs.url.is_none() {
+    fn glyph_needs(&self, urls: &mut BTreeSet<String>) -> Vec<(String, symbol::glyphs::RangeNeed)> {
+        if !self.glyphs.enabled() {
             return vec![];
         }
         if let Some(plan) = self.glyph_plan.borrow().as_ref() {
-            return self.glyphs.needs(&plan.dependencies);
+            return self.glyphs.requests(&plan.dependencies, urls);
         }
         let ctx = self.ctx();
         let mut plan = symbol::layout::GlyphPlan::default();
@@ -1990,7 +2003,7 @@ impl Renderer {
                 }
             }
         }
-        let needs = self.glyphs.needs(&plan.dependencies);
+        let needs = self.glyphs.requests(&plan.dependencies, urls);
         *self.glyph_plan.borrow_mut() = Some(plan);
         needs
     }
@@ -2128,6 +2141,8 @@ impl Renderer {
         self.sprites.provide(url, bytes);
         let mut changed = self.sprites.images.len() != image_count;
         // Glyph ranges are recognized from the last `needs()` (evaluating text is costly).
+        #[cfg(feature = "font-faces")]
+        self.glyphs.provide_font(url, bytes);
         let glyph_key = self.glyph_urls.get_mut().remove(url);
         if let Some((key, wanted)) = glyph_key {
             self.glyphs.provide(key, &wanted, bytes);
@@ -2139,7 +2154,9 @@ impl Renderer {
                     changed = true;
                     let doc = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok());
                     src.data = match (doc, config) {
-                        (Some(doc), PendingConfig::GeoJson(cfg)) => Data::GeoJson(Rc::new(cfg.build(doc))),
+                        (Some(doc), PendingConfig::GeoJson(cfg)) => {
+                            Data::GeoJson(Rc::new(cfg.build(doc, self.style.script_check())))
+                        }
                         (Some(doc), PendingConfig::TileJson(overrides)) => Data::Tiled(tilejson_from(&doc, overrides)),
                         (None, _) => Data::Failed,
                     };
