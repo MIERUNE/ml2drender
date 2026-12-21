@@ -848,7 +848,7 @@ fn style_exclusion(ex: &Value, style: &Value) -> Option<String> {
     }
     if style.get("projection").is_some_and(|p| match p.get("type") {
         None | Some(Value::Array(_)) => false,
-        Some(Value::String(s)) => !matches!(s.as_str(), "mercator" | "globe" | "vertical-perspective"),
+        Some(Value::String(s)) => !matches!(s.as_str(), "mercator" | "globe" | "vertical-perspective" | "identity"),
         _ => true,
     }) {
         return Some("non-mercator projection".into());
