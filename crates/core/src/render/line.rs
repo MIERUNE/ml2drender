@@ -578,7 +578,7 @@ impl Gradient {
                         let c = match prop
                             .evaluate(&ctx.eval_context(f64::NAN).with_line_progress(start * (1.0 - t) + end * t))
                         {
-                            Value::Color(c) => c,
+                            Value::Color(c) => *c,
                             _ => crate::expression::color::Color::TRANSPARENT,
                         };
                         let [red, green, blue, alpha] = c.premultiplied_rgba();

@@ -1817,9 +1817,14 @@ pub fn num2(v: &Value) -> [f64; 2] {
 }
 
 /// Premultiplied color times opacity.
+pub fn rgba_from_color(c: &crate::expression::color::Color, opacity: f64) -> Rgba {
+    c.premultiplied_rgba().map(|v| (v * opacity) as f32)
+}
+
+/// Premultiplied color times opacity.
 pub fn color(v: &Value, opacity: f64) -> Rgba {
     match v {
-        Value::Color(c) => c.premultiplied_rgba().map(|v| (v * opacity) as f32),
+        Value::Color(c) => rgba_from_color(c, opacity),
         _ => [0.0; 4],
     }
 }
