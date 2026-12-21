@@ -1255,8 +1255,10 @@ impl Renderer {
                 }
             } else if paint_dirty
                 && *layer.layer_type() == LayerType::Fill
-                && layer.paint_properties().is_set("fill-rounded-corner-distance")
-                && intersects(&layer.paint("fill-rounded-corner-distance").global_state_keys())
+                && layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance)
+                && intersects(
+                    &layer.paint(crate::expression::style::Paint::FillRoundedCornerDistance).global_state_keys(),
+                )
                 && let Some(source) = layer.source()
             {
                 invalidated_rounded.entry(source).or_default().insert(layer.layout_group_index());
@@ -2663,7 +2665,7 @@ impl Renderer {
                     let entry = last_bucket_use.entry((src, layer.layout_group_index())).or_default();
                     entry.0 = i;
                     entry.1 |= *layer.layer_type() == LayerType::Fill
-                        && layer.paint_properties().is_set("fill-rounded-corner-distance");
+                        && layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance);
                 }
             }
         }
@@ -2876,8 +2878,8 @@ impl Renderer {
                         Data::GeoJson(g) => g.maxzoom(),
                         _ => 22,
                     };
-                    let has_gradient = layer.paint_properties().is_set("line-gradient");
-                    let has_pattern = layer.paint_properties().is_set("line-pattern");
+                    let has_gradient = layer.paint_properties().is_set(crate::expression::style::Paint::LineGradient);
+                    let has_pattern = layer.paint_properties().is_set(crate::expression::style::Paint::LinePattern);
                     render::draw_line(
                         dest,
                         layer,
