@@ -1001,6 +1001,13 @@ pub fn draw_line(
         if tile_clip[0] >= tile_clip[2] || tile_clip[1] >= tile_clip[3] {
             continue;
         }
+        // An empty layout stays empty until its bucket is invalidated. Skip
+        // translation, paint, dash textures and thin-line setup on that tile.
+        let key = super::BucketKey::geometry(layer, ctx);
+        let cached = tf.cached_bucket::<LineBucket>(key);
+        if cached.as_deref().is_some_and(LineBucket::is_empty) {
+            continue;
+        }
         let tile_smooth = is_non_globe_projected && ctx.smooth_tile(&tf.tile);
         let tile_quad = if tile_smooth { ctx.tile_screen_quad(&tf.tile) } else { None };
         let tr = ctx.translate(layer, "line", &tf.tile);
@@ -1091,10 +1098,16 @@ pub fn draw_line(
             && shared_thin_layout.is_some_and(|l| l.is_eligible())
             && (shared.is_none() || shared_thin_painter.is_some());
 
-        let bucket = tf.bucket(layer, ctx, || LineBucket::new(layer, ctx, tf, prefer_raw));
-        if bucket.is_empty() {
-            continue;
-        }
+        let bucket = match cached {
+            Some(bucket) => bucket,
+            None => {
+                let bucket = tf.store_bucket(key, LineBucket::new(layer, ctx, tf, prefer_raw));
+                if bucket.is_empty() {
+                    continue;
+                }
+                bucket
+            }
+        };
         let to_world = ctx.tile_to_world(&tf.tile);
         let tile_affine = can_thin_layer.then(|| {
             let w0 = to_world([0.0, 0.0]);
@@ -2438,7 +2451,8 @@ mod tests {
         let tf = TileFeatures { tile, layer: &roads, mask: &mask, buckets: Some(&buckets) };
         let mut target = Target::new(512, 512);
         draw_line(&mut target, &style.layers[0], &ctx, std::slice::from_ref(&tf), 9, 22., false, false);
-        let bucket = tf.bucket::<LineBucket>(&style.layers[0], &ctx, || panic!());
+        let key = crate::render::BucketKey::geometry(&style.layers[0], &ctx);
+        let bucket = tf.cached_bucket::<LineBucket>(key).unwrap();
         let geom = bucket.geom.borrow();
         let LineGeom::Raw(raw) = &*geom else { panic!("expected fast path") };
         let [a, m, b] = [0., 4096., 8192.].map(|x| q.eval([x, 4096.]));
