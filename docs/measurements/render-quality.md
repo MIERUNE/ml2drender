@@ -18,8 +18,9 @@ The original fixture options, pass counts, results.json and hyab.json are unchan
   For example, a perfect pixelmatch against one image and low RMSE against another
   do not suffice. Projected snapshots and renderer reuse retain their own checks.
 
-Every exception needs a reason. For new entries, record the observed cause or
-the investigation still needed. Review the measurements against each reference
+Each known failure requires a nonblank `reason`. For overrides, include a
+`reason` only when it adds context beyond the limits themselves.
+Review the measurements against each reference
 in the CI summary before raising any limit. The summary flags exceptions that
 meet the defaults again and known failures that now pass upstream. Remove obsolete
 entries or move them to overrides if only the upstream criterion is met.
@@ -32,7 +33,6 @@ and 229 needed overrides. The 11 known failures were measured separately.
 The 11 projected snapshots are outside these counts.
 
 The initial overrides preserve the measured 629f45d behavior pending review.
-Their reasons identify the observed metric, without claiming a root cause.
 The default caught four changes between f6155b0 and 629f45d that still passed
 upstream. Three had zero mismatched pixels on both commits.
 

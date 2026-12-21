@@ -24,7 +24,7 @@ struct Limits {
 struct Exception {
     max_diff_pixels: Option<u64>,
     max_hyab_rmse: Option<f64>,
-    reason: String,
+    reason: Option<String>,
 }
 
 impl Policy {
@@ -32,7 +32,12 @@ impl Policy {
         let policy: Self = serde_json::from_str(json).expect("invalid tests/known-failures.json");
         assert!(policy.defaults.max_hyab_rmse >= 0.);
         for (id, entry) in policy.overrides.iter().chain(&policy.known_failures) {
-            assert!(!id.trim().is_empty() && !entry.reason.trim().is_empty(), "missing ID or reason: {id}");
+            assert!(!id.trim().is_empty(), "missing ID");
+            if let Some(reason) = &entry.reason {
+                assert!(!reason.trim().is_empty(), "blank reason: {id}");
+            } else {
+                assert!(!policy.known_failures.contains_key(id), "missing reason: {id}");
+            }
             assert!(
                 !(policy.overrides.contains_key(id) && policy.known_failures.contains_key(id)),
                 "duplicate category: {id}"
@@ -146,7 +151,7 @@ mod tests {
     const POLICY: &str = r#"{
         "defaults":{"max_diff_pixels":0,"max_hyab_rmse":0.005},
         "overrides":{
-            "edge":{"max_diff_pixels":4,"reason":"subpixel edge"},
+            "edge":{"max_diff_pixels":4},
             "color":{"max_hyab_rmse":0.01,"reason":"uniform tint"}
         },
         "known_failures":{"font":{"max_diff_pixels":7,"max_hyab_rmse":0.01,"reason":"glyph fallback"}}
@@ -214,7 +219,19 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "missing ID or reason")]
+    #[should_panic(expected = "missing reason: font")]
+    fn reject_missing_known_failure_reason() {
+        Policy::parse(&POLICY.replace(r#","reason":"glyph fallback""#, ""));
+    }
+
+    #[test]
+    #[should_panic(expected = "blank reason: font")]
+    fn reject_blank_known_failure_reason() {
+        Policy::parse(&POLICY.replace("glyph fallback", " "));
+    }
+
+    #[test]
+    #[should_panic(expected = "blank reason: color")]
     fn reject_blank_reason() {
         Policy::parse(&POLICY.replace("uniform tint", " "));
     }

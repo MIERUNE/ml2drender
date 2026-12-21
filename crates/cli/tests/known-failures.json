@@ -8,989 +8,234 @@
       "max_hyab_rmse": 0.07471,
       "reason": "Uniform HCL color differs from GL JS reference despite zero pixel mismatches."
     },
-    "basic-v9/z0": {
-      "max_diff_pixels": 26,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "basic-v9/z0-narrow-y": {
-      "max_diff_pixels": 22,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "basic-v9/z0-wide-x": {
-      "max_diff_pixels": 22,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "bright-v9/z0": {
-      "max_diff_pixels": 64,
-      "max_hyab_rmse": 0.005774,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "circle-radius/antimeridian": {
-      "max_diff_pixels": 2,
-      "max_hyab_rmse": 0.010578,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "color-relief/hillshade": {
-      "max_hyab_rmse": 0.006732,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/background-opaque--heatmap-translucent": {
-      "max_hyab_rmse": 0.014505,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/background-opaque--hillshade-translucent": {
-      "max_hyab_rmse": 0.011884,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/background-translucent--heatmap-translucent": {
-      "max_hyab_rmse": 0.017505,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/background-translucent--hillshade-translucent": {
-      "max_hyab_rmse": 0.010534,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/circle-translucent--heatmap-translucent": {
-      "max_hyab_rmse": 0.01759,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/circle-translucent--hillshade-translucent": {
-      "max_hyab_rmse": 0.011253,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/color-relief--hillshade--color-relief--hillshade": {
-      "max_hyab_rmse": 0.012057,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/color-relief--hillshade--vector-fill--color-relief--hillshade": {
-      "max_diff_pixels": 20,
-      "max_hyab_rmse": 0.014022,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "combinations/color-relief-translucent--hillshade-translucent-low-zoom": {
-      "max_diff_pixels": 2,
-      "max_hyab_rmse": 0.01166,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "combinations/fill-opaque--heatmap-translucent": {
-      "max_hyab_rmse": 0.017665,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/fill-opaque--hillshade-translucent": {
-      "max_hyab_rmse": 0.011416,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/fill-opaque--line-translucent": {
-      "max_hyab_rmse": 0.014978,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/fill-translucent--heatmap-translucent": {
-      "max_hyab_rmse": 0.017647,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/fill-translucent--hillshade-translucent": {
-      "max_hyab_rmse": 0.011092,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/heatmap-translucent--background-opaque": {
-      "max_hyab_rmse": 0.008316,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/heatmap-translucent--background-translucent": {
-      "max_hyab_rmse": 0.006377,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/heatmap-translucent--circle-translucent": {
-      "max_hyab_rmse": 0.017546,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/heatmap-translucent--fill-opaque": {
-      "max_hyab_rmse": 0.017632,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/heatmap-translucent--fill-translucent": {
-      "max_hyab_rmse": 0.017485,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/heatmap-translucent--hillshade-translucent": {
-      "max_hyab_rmse": 0.01396,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/heatmap-translucent--line-translucent": {
-      "max_hyab_rmse": 0.017572,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/heatmap-translucent--symbol-translucent": {
-      "max_hyab_rmse": 0.017573,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/hillshade-translucent--background-translucent": {
-      "max_hyab_rmse": 0.006013,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/hillshade-translucent--circle-translucent": {
-      "max_hyab_rmse": 0.010898,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/hillshade-translucent--fill-opaque": {
-      "max_hyab_rmse": 0.009894,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/hillshade-translucent--fill-translucent": {
-      "max_hyab_rmse": 0.010281,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/hillshade-translucent--heatmap-translucent": {
-      "max_hyab_rmse": 0.018772,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/hillshade-translucent--hillshade-translucent": {
-      "max_hyab_rmse": 0.014668,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/hillshade-translucent--line-translucent": {
-      "max_hyab_rmse": 0.011108,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/hillshade-translucent--symbol-translucent": {
-      "max_hyab_rmse": 0.010998,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/line-translucent--heatmap-translucent": {
-      "max_hyab_rmse": 0.017594,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/line-translucent--hillshade-translucent": {
-      "max_hyab_rmse": 0.011265,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/raster-translucent--heatmap-translucent": {
-      "max_hyab_rmse": 0.019248,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/raster-translucent--hillshade-translucent": {
-      "max_hyab_rmse": 0.012243,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/symbol-translucent--heatmap-translucent": {
-      "max_hyab_rmse": 0.017595,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "combinations/symbol-translucent--hillshade-translucent": {
-      "max_hyab_rmse": 0.011279,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "extent/1024-line": {
-      "max_diff_pixels": 1,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-layer-blend/color-burn": {
-      "max_diff_pixels": 3,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-layer-blend/color-dodge": {
-      "max_diff_pixels": 2,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-layer-blend/difference": {
-      "max_diff_pixels": 6,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-layer-blend/exclusion": {
-      "max_diff_pixels": 5,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-layer-blend/hard-light": {
-      "max_diff_pixels": 4,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-layer-blend/lighten": {
-      "max_diff_pixels": 2,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-layer-blend/luminosity": {
-      "max_diff_pixels": 2,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-layer-blend/multiply": {
-      "max_diff_pixels": 2,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-layer-blend/overlay": {
-      "max_diff_pixels": 4,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-layer-blend/plus-lighter": {
-      "max_diff_pixels": 2,
-      "max_hyab_rmse": 0.00526,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "fill-layer-blend/screen": {
-      "max_diff_pixels": 4,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-layer-opacity/globe": {
-      "max_diff_pixels": 4,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-opacity/default": {
-      "max_hyab_rmse": 0.023175,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "fill-opacity/function": {
-      "max_hyab_rmse": 0.011063,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "fill-opacity/literal": {
-      "max_hyab_rmse": 0.006612,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "fill-opacity/opaque-fill-over-symbol-layer": {
-      "max_hyab_rmse": 0.014102,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "fill-opacity/overlapping": {
-      "max_hyab_rmse": 0.010108,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "fill-outline-color/fill": {
-      "max_diff_pixels": 1,
-      "max_hyab_rmse": 0.012866,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "fill-outline-color/function": {
-      "max_diff_pixels": 2,
-      "max_hyab_rmse": 0.024354,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "fill-outline-color/literal": {
-      "max_diff_pixels": 2,
-      "max_hyab_rmse": 0.031377,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "fill-outline-color/opacity": {
-      "max_diff_pixels": 2,
-      "max_hyab_rmse": 0.010422,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "fill-outline-color/property-function": {
-      "max_hyab_rmse": 0.013009,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "fill-outline-color/zoom-and-property-function": {
-      "max_diff_pixels": 2,
-      "max_hyab_rmse": 0.018635,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "fill-pattern-sdf/literal": {
-      "max_hyab_rmse": 0.04379,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "fill-pattern/uneven-pattern": {
-      "max_diff_pixels": 1,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-pattern/wrapping-with-interpolation": {
-      "max_diff_pixels": 4,
-      "max_hyab_rmse": 0.009605,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "fill-rounded-corner-distance/basic": {
-      "max_diff_pixels": 8,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "fill-rounded-corner-distance/outline-color": {
-      "max_diff_pixels": 17,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "filter/in": {
-      "max_hyab_rmse": 0.057131,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "geojson/inline-linestring-fill": {
-      "max_hyab_rmse": 0.025363,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "geojson/inline-polygon-fill": {
-      "max_hyab_rmse": 0.023175,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "heatmap-color/default": {
-      "max_hyab_rmse": 0.030533,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "heatmap-color/expression": {
-      "max_hyab_rmse": 0.030533,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "heatmap-intensity/default": {
-      "max_hyab_rmse": 0.031097,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "heatmap-intensity/literal": {
-      "max_hyab_rmse": 0.044774,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "heatmap-opacity/default": {
-      "max_hyab_rmse": 0.006994,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "heatmap-opacity/function": {
-      "max_hyab_rmse": 0.00528,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "heatmap-opacity/literal": {
-      "max_hyab_rmse": 0.005062,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "heatmap-radius/default": {
-      "max_hyab_rmse": 0.031097,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "heatmap-radius/function": {
-      "max_hyab_rmse": 0.006055,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "heatmap-radius/literal": {
-      "max_hyab_rmse": 0.005171,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "heatmap-weight/default": {
-      "max_hyab_rmse": 0.031097,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "heatmap-weight/identity-property-function": {
-      "max_hyab_rmse": 0.05094,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "heatmap-weight/literal": {
-      "max_hyab_rmse": 0.044774,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-accent-color/default": {
-      "max_hyab_rmse": 0.008074,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-accent-color/literal": {
-      "max_hyab_rmse": 0.008843,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-accent-color/terrarium": {
-      "max_hyab_rmse": 0.005828,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-accent-color/zoom-function": {
-      "max_diff_pixels": 3,
-      "max_hyab_rmse": 0.008842,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "hillshade-highlight-color/default": {
-      "max_hyab_rmse": 0.008074,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-highlight-color/literal": {
-      "max_hyab_rmse": 0.007796,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-highlight-color/zoom-function": {
-      "max_hyab_rmse": 0.008634,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-illumination-altitude/basic-0": {
-      "max_hyab_rmse": 0.010059,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-illumination-altitude/basic-90": {
-      "max_hyab_rmse": 0.005657,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-low-zoom/combined": {
-      "max_hyab_rmse": 0.006716,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-low-zoom/default": {
-      "max_hyab_rmse": 0.006023,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-low-zoom/igor": {
-      "max_hyab_rmse": 0.005803,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-low-zoom/multidirectional": {
-      "max_hyab_rmse": 0.010221,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-low-zoom/standard": {
-      "max_hyab_rmse": 0.006023,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-maxzoom/default": {
-      "max_hyab_rmse": 0.007152,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-maxzoom/overzoom": {
-      "max_diff_pixels": 2,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "hillshade-method/basic": {
-      "max_hyab_rmse": 0.010949,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-method/multidirectional": {
-      "max_hyab_rmse": 0.008683,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-shadow-color/default": {
-      "max_hyab_rmse": 0.008074,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-shadow-color/literal": {
-      "max_hyab_rmse": 0.006631,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "hillshade-shadow-color/zoom-function": {
-      "max_hyab_rmse": 0.005477,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "icon-halo-color/multiply": {
-      "max_hyab_rmse": 0.010283,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "icon-text-fit/both-collision": {
-      "max_hyab_rmse": 0.010447,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "icon-text-fit/both-collision-variable-anchor": {
-      "max_hyab_rmse": 0.006651,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "icon-text-fit/both-collision-variable-anchor-text-fit": {
-      "max_diff_pixels": 1,
-      "max_hyab_rmse": 0.013828,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "icon-text-fit/enlargen-both-padding": {
-      "max_diff_pixels": 44,
-      "max_hyab_rmse": 0.030485,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "icon-text-fit/enlargen-width": {
-      "max_diff_pixels": 15,
-      "max_hyab_rmse": 0.025045,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "icon-text-fit/text-variable-anchor-overlap": {
-      "max_diff_pixels": 55,
-      "max_hyab_rmse": 0.01207,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "icon-text-fit/textFit-collision": {
-      "max_hyab_rmse": 0.036049,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "image/default": {
-      "max_diff_pixels": 3,
-      "max_hyab_rmse": 0.03139,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "image/dragged-corner": {
-      "max_diff_pixels": 1,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "image/near-triangle": {
-      "max_diff_pixels": 11,
-      "max_hyab_rmse": 0.005277,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "image/projective": {
-      "max_diff_pixels": 8,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "image/raster-brightness": {
-      "max_diff_pixels": 3,
-      "max_hyab_rmse": 0.019156,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "image/raster-contrast": {
-      "max_diff_pixels": 3,
-      "max_hyab_rmse": 0.039206,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "image/raster-hue-rotate": {
-      "max_diff_pixels": 3,
-      "max_hyab_rmse": 0.030742,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "image/raster-opacity": {
-      "max_diff_pixels": 2,
-      "max_hyab_rmse": 0.015595,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "image/raster-resampling": {
-      "max_hyab_rmse": 0.037004,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "image/raster-saturation": {
-      "max_diff_pixels": 3,
-      "max_hyab_rmse": 0.031851,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "image/raster-visibility": {
-      "max_diff_pixels": 3,
-      "max_hyab_rmse": 0.03139,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "line-blur/literal": {
-      "max_diff_pixels": 2,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "line-blur/property-function": {
-      "max_diff_pixels": 2,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "line-cap/butt": {
-      "max_diff_pixels": 30,
-      "max_hyab_rmse": 0.017435,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "line-cap/default": {
-      "max_diff_pixels": 30,
-      "max_hyab_rmse": 0.017435,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "line-cap/global-state": {
-      "max_hyab_rmse": 0.006173,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "line-cap/round": {
-      "max_hyab_rmse": 0.006173,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "line-cap/square": {
-      "max_diff_pixels": 6,
-      "max_hyab_rmse": 0.011184,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "line-color/property-function": {
-      "max_diff_pixels": 1,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "line-dasharray/function/line-width-constant": {
-      "max_hyab_rmse": 0.005933,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "line-dasharray/function/line-width-property-function": {
-      "max_hyab_rmse": 0.01771,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "line-dasharray/literal/line-width-property-function": {
-      "max_diff_pixels": 1,
-      "max_hyab_rmse": 0.014089,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "line-dasharray/long-segment": {
-      "max_hyab_rmse": 0.007762,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "line-dasharray/overscaled": {
-      "max_diff_pixels": 23,
-      "max_hyab_rmse": 0.00894,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "line-gradient-dasharray/gradient-shared-source": {
-      "max_hyab_rmse": 0.007151,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "line-gradient-dasharray/gradient-with-dash": {
-      "max_hyab_rmse": 0.005342,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "line-gradient-dasharray/step-gradient": {
-      "max_hyab_rmse": 0.007908,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "line-gradient/color-interpolation-transparent": {
-      "max_diff_pixels": 35,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "line-layer-opacity/globe": {
-      "max_diff_pixels": 4,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "line-layer-opacity/line-triangulation/default": {
-      "max_diff_pixels": 1,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "line-miter-limit/global-state": {
-      "max_diff_pixels": 1,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "line-offset/function": {
-      "max_diff_pixels": 12,
-      "max_hyab_rmse": 0.010171,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "line-offset/literal": {
-      "max_diff_pixels": 11,
-      "max_hyab_rmse": 0.009114,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "line-offset/literal-negative": {
-      "max_diff_pixels": 9,
-      "max_hyab_rmse": 0.009445,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "line-offset/property-function": {
-      "max_diff_pixels": 2,
-      "max_hyab_rmse": 0.005035,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "line-offset/sharp-corners-miter-limit": {
-      "max_diff_pixels": 2,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "line-opacity/property-function": {
-      "max_diff_pixels": 3,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "line-width/literal": {
-      "max_diff_pixels": 4,
-      "max_hyab_rmse": 0.007179,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "overscale": {
-      "max_diff_pixels": 3,
-      "max_hyab_rmse": 0.007159,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/global-state": {
-      "max_diff_pixels": 9,
-      "max_hyab_rmse": 0.012608,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/antimeridian-overdraw/geojson-crossing-z0": {
-      "max_diff_pixels": 65,
-      "max_hyab_rmse": 0.007333,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/antimeridian-overdraw/geojson-crossing-z3": {
-      "max_diff_pixels": 48,
-      "max_hyab_rmse": 0.005796,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/antimeridian-overdraw/geojson-z0": {
-      "max_diff_pixels": 31,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "projection/globe/antimeridian-overdraw/line-dasharray": {
-      "max_diff_pixels": 47,
-      "max_hyab_rmse": 0.00863,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/antimeridian-overdraw/line-gradient": {
-      "max_diff_pixels": 47,
-      "max_hyab_rmse": 0.008606,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/antimeridian-overdraw/line-gradient-dasharray": {
-      "max_diff_pixels": 47,
-      "max_hyab_rmse": 0.008613,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/antimeridian-overdraw/line-pattern": {
-      "max_diff_pixels": 47,
-      "max_hyab_rmse": 0.00857,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/antimeridian-overdraw/vector-tiles-z0": {
-      "max_diff_pixels": 53,
-      "max_hyab_rmse": 0.007984,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/antimeridian-overdraw/wide-band-closeup": {
-      "max_diff_pixels": 39,
-      "max_hyab_rmse": 0.008659,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/antimeridian-overdraw/wide-band-pole-view": {
-      "max_diff_pixels": 50,
-      "max_hyab_rmse": 0.014958,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/antimeridian-overdraw/wide-band-zoomed-out": {
-      "max_diff_pixels": 20,
-      "max_hyab_rmse": 0.006715,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/background": {
-      "max_diff_pixels": 8,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "projection/globe/background-opacity": {
-      "max_diff_pixels": 5,
-      "max_hyab_rmse": 0.005458,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/circle-planet": {
-      "max_diff_pixels": 5,
-      "max_hyab_rmse": 0.009508,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/fill-planet-pole": {
-      "max_diff_pixels": 23,
-      "max_hyab_rmse": 0.015036,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/fill-planet-pole-top": {
-      "max_diff_pixels": 20,
-      "max_hyab_rmse": 0.014737,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/fill-planet-tiles": {
-      "max_diff_pixels": 3,
-      "max_hyab_rmse": 0.010853,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/fill-seams/checkerboard": {
-      "max_diff_pixels": 6,
-      "max_hyab_rmse": 0.111789,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/heatmap": {
-      "max_diff_pixels": 8,
-      "max_hyab_rmse": 0.011627,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/hillshade": {
-      "max_diff_pixels": 851,
-      "max_hyab_rmse": 0.044993,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/icon-text-translate-map": {
-      "max_diff_pixels": 8,
-      "max_hyab_rmse": 0.006014,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/image": {
-      "max_diff_pixels": 2,
-      "max_hyab_rmse": 0.038127,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/image-non-parallelogram": {
-      "max_diff_pixels": 65,
-      "max_hyab_rmse": 0.015513,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/line-dasharray": {
-      "max_diff_pixels": 24,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "projection/globe/line-gradient-dasharray": {
-      "max_diff_pixels": 25,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "projection/globe/line-pattern": {
-      "max_diff_pixels": 25,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "projection/globe/raster-planet": {
-      "max_diff_pixels": 15,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "projection/globe/raster-pole": {
-      "max_diff_pixels": 50,
-      "max_hyab_rmse": 0.005521,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/raster-warped": {
-      "max_diff_pixels": 2,
-      "max_hyab_rmse": 0.007405,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/text-always-overlap-occluded/line": {
-      "max_diff_pixels": 6,
-      "max_hyab_rmse": 0.006805,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/text-always-overlap-occluded/point": {
-      "max_diff_pixels": 6,
-      "max_hyab_rmse": 0.006107,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/text-always-overlap-occluded/point-icon": {
-      "max_diff_pixels": 3,
-      "max_hyab_rmse": 0.011487,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/text-always-overlap-occluded/point-variable-anchor": {
-      "max_diff_pixels": 4,
-      "max_hyab_rmse": 0.00526,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/text-point-pole-to-pole": {
-      "max_diff_pixels": 15,
-      "max_hyab_rmse": 0.0092,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "projection/globe/text-variable-anchor/rotated": {
-      "max_diff_pixels": 2,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "raster-layer-blend/image-beyond-tile": {
-      "max_hyab_rmse": 0.016622,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "real-world/bangkok": {
-      "max_diff_pixels": 7,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "real-world/chicago": {
-      "max_diff_pixels": 1,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "real-world/norway": {
-      "max_diff_pixels": 8,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "real-world/uruguay": {
-      "max_diff_pixels": 14,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "regressions/mapbox-gl-js#2305": {
-      "max_diff_pixels": 2,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "regressions/mapbox-gl-js#3010": {
-      "max_diff_pixels": 1,
-      "max_hyab_rmse": 0.020272,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "regressions/mapbox-gl-js#5631": {
-      "max_hyab_rmse": 0.008845,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "regressions/mapbox-gl-js#5642": {
-      "max_diff_pixels": 2,
-      "max_hyab_rmse": 0.006215,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "regressions/mapbox-gl-js#6806": {
-      "max_hyab_rmse": 0.005666,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "regressions/mapbox-gl-js#7066": {
-      "max_diff_pixels": 8,
-      "max_hyab_rmse": 0.005678,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "regressions/mapbox-gl-native#15139": {
-      "max_hyab_rmse": 0.008625,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "regressions/mapbox-gl-native#5648": {
-      "max_diff_pixels": 4,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "resampling/hillshade/default": {
-      "max_hyab_rmse": 0.005129,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "resampling/hillshade/function": {
-      "max_hyab_rmse": 0.007284,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "resampling/hillshade/literal": {
-      "max_hyab_rmse": 0.007284,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "sparse-tileset/vectorbase": {
-      "max_diff_pixels": 8,
-      "max_hyab_rmse": 0.014374,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "symbol-placement/line-center-upperright": {
-      "max_diff_pixels": 1,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "text-field/formatted-line": {
-      "max_diff_pixels": 2,
-      "max_hyab_rmse": 0.010291,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "text-halo-color/property-function": {
-      "max_hyab_rmse": 0.005324,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "text-variable-anchor/all-anchors-icon-text-fit": {
-      "max_diff_pixels": 4,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "tilejson-bounds/default": {
-      "max_hyab_rmse": 0.005481,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "tilejson-bounds/overwrite-bounds": {
-      "max_hyab_rmse": 0.005481,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "tms/tms": {
-      "max_diff_pixels": 1,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "visibility/fill/visible": {
-      "max_hyab_rmse": 0.005316,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "visibility/hillshade/visible": {
-      "max_hyab_rmse": 0.007151,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "within/filter-with-inlined-geojson": {
-      "max_hyab_rmse": 0.010427,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "within/layout-text": {
-      "max_hyab_rmse": 0.024919,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "within/paint-circle": {
-      "max_hyab_rmse": 0.024062,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "within/paint-icon": {
-      "max_hyab_rmse": 0.024062,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "within/paint-line-with-simple-polygon": {
-      "max_diff_pixels": 4,
-      "reason": "629f45d passed upstream with residual pixel differences."
-    },
-    "within/paint-text": {
-      "max_hyab_rmse": 0.024064,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "within/within-feature-collection-geojson": {
-      "max_hyab_rmse": 0.006892,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "within/within-feature-geojson": {
-      "max_hyab_rmse": 0.030408,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "within/within-in-complex-filter": {
-      "max_hyab_rmse": 0.010427,
-      "reason": "629f45d passed pixelmatch with zero mismatches but exceeded the RMSE limit."
-    },
-    "zoomed-fill/default": {
-      "max_diff_pixels": 1,
-      "max_hyab_rmse": 0.010294,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    },
-    "zoomed-fill/negative-zoom": {
-      "max_diff_pixels": 9,
-      "max_hyab_rmse": 0.020696,
-      "reason": "629f45d passed upstream with pixel and RMSE differences above defaults."
-    }
+    "basic-v9/z0": {"max_diff_pixels": 26},
+    "basic-v9/z0-narrow-y": {"max_diff_pixels": 22},
+    "basic-v9/z0-wide-x": {"max_diff_pixels": 22},
+    "bright-v9/z0": {"max_diff_pixels": 64, "max_hyab_rmse": 0.005774},
+    "circle-radius/antimeridian": {"max_diff_pixels": 2, "max_hyab_rmse": 0.010578},
+    "color-relief/hillshade": {"max_hyab_rmse": 0.006732},
+    "combinations/background-opaque--heatmap-translucent": {"max_hyab_rmse": 0.014505},
+    "combinations/background-opaque--hillshade-translucent": {"max_hyab_rmse": 0.011884},
+    "combinations/background-translucent--heatmap-translucent": {"max_hyab_rmse": 0.017505},
+    "combinations/background-translucent--hillshade-translucent": {"max_hyab_rmse": 0.010534},
+    "combinations/circle-translucent--heatmap-translucent": {"max_hyab_rmse": 0.01759},
+    "combinations/circle-translucent--hillshade-translucent": {"max_hyab_rmse": 0.011253},
+    "combinations/color-relief--hillshade--color-relief--hillshade": {"max_hyab_rmse": 0.012057},
+    "combinations/color-relief--hillshade--vector-fill--color-relief--hillshade": {"max_diff_pixels": 20, "max_hyab_rmse": 0.014022},
+    "combinations/color-relief-translucent--hillshade-translucent-low-zoom": {"max_diff_pixels": 2, "max_hyab_rmse": 0.01166},
+    "combinations/fill-opaque--heatmap-translucent": {"max_hyab_rmse": 0.017665},
+    "combinations/fill-opaque--hillshade-translucent": {"max_hyab_rmse": 0.011416},
+    "combinations/fill-opaque--line-translucent": {"max_hyab_rmse": 0.014978},
+    "combinations/fill-translucent--heatmap-translucent": {"max_hyab_rmse": 0.017647},
+    "combinations/fill-translucent--hillshade-translucent": {"max_hyab_rmse": 0.011092},
+    "combinations/heatmap-translucent--background-opaque": {"max_hyab_rmse": 0.008316},
+    "combinations/heatmap-translucent--background-translucent": {"max_hyab_rmse": 0.006377},
+    "combinations/heatmap-translucent--circle-translucent": {"max_hyab_rmse": 0.017546},
+    "combinations/heatmap-translucent--fill-opaque": {"max_hyab_rmse": 0.017632},
+    "combinations/heatmap-translucent--fill-translucent": {"max_hyab_rmse": 0.017485},
+    "combinations/heatmap-translucent--hillshade-translucent": {"max_hyab_rmse": 0.01396},
+    "combinations/heatmap-translucent--line-translucent": {"max_hyab_rmse": 0.017572},
+    "combinations/heatmap-translucent--symbol-translucent": {"max_hyab_rmse": 0.017573},
+    "combinations/hillshade-translucent--background-translucent": {"max_hyab_rmse": 0.006013},
+    "combinations/hillshade-translucent--circle-translucent": {"max_hyab_rmse": 0.010898},
+    "combinations/hillshade-translucent--fill-opaque": {"max_hyab_rmse": 0.009894},
+    "combinations/hillshade-translucent--fill-translucent": {"max_hyab_rmse": 0.010281},
+    "combinations/hillshade-translucent--heatmap-translucent": {"max_hyab_rmse": 0.018772},
+    "combinations/hillshade-translucent--hillshade-translucent": {"max_hyab_rmse": 0.014668},
+    "combinations/hillshade-translucent--line-translucent": {"max_hyab_rmse": 0.011108},
+    "combinations/hillshade-translucent--symbol-translucent": {"max_hyab_rmse": 0.010998},
+    "combinations/line-translucent--heatmap-translucent": {"max_hyab_rmse": 0.017594},
+    "combinations/line-translucent--hillshade-translucent": {"max_hyab_rmse": 0.011265},
+    "combinations/raster-translucent--heatmap-translucent": {"max_hyab_rmse": 0.019248},
+    "combinations/raster-translucent--hillshade-translucent": {"max_hyab_rmse": 0.012243},
+    "combinations/symbol-translucent--heatmap-translucent": {"max_hyab_rmse": 0.017595},
+    "combinations/symbol-translucent--hillshade-translucent": {"max_hyab_rmse": 0.011279},
+    "extent/1024-line": {"max_diff_pixels": 1},
+    "fill-layer-blend/color-burn": {"max_diff_pixels": 3},
+    "fill-layer-blend/color-dodge": {"max_diff_pixels": 2},
+    "fill-layer-blend/difference": {"max_diff_pixels": 6},
+    "fill-layer-blend/exclusion": {"max_diff_pixels": 5},
+    "fill-layer-blend/hard-light": {"max_diff_pixels": 4},
+    "fill-layer-blend/lighten": {"max_diff_pixels": 2},
+    "fill-layer-blend/luminosity": {"max_diff_pixels": 2},
+    "fill-layer-blend/multiply": {"max_diff_pixels": 2},
+    "fill-layer-blend/overlay": {"max_diff_pixels": 4},
+    "fill-layer-blend/plus-lighter": {"max_diff_pixels": 2, "max_hyab_rmse": 0.00526},
+    "fill-layer-blend/screen": {"max_diff_pixels": 4},
+    "fill-layer-opacity/globe": {"max_diff_pixels": 4},
+    "fill-opacity/default": {"max_hyab_rmse": 0.023175},
+    "fill-opacity/function": {"max_hyab_rmse": 0.011063},
+    "fill-opacity/literal": {"max_hyab_rmse": 0.006612},
+    "fill-opacity/opaque-fill-over-symbol-layer": {"max_hyab_rmse": 0.014102},
+    "fill-opacity/overlapping": {"max_hyab_rmse": 0.010108},
+    "fill-outline-color/fill": {"max_diff_pixels": 1, "max_hyab_rmse": 0.012866},
+    "fill-outline-color/function": {"max_diff_pixels": 2, "max_hyab_rmse": 0.024354},
+    "fill-outline-color/literal": {"max_diff_pixels": 2, "max_hyab_rmse": 0.031377},
+    "fill-outline-color/opacity": {"max_diff_pixels": 2, "max_hyab_rmse": 0.010422},
+    "fill-outline-color/property-function": {"max_hyab_rmse": 0.013009},
+    "fill-outline-color/zoom-and-property-function": {"max_diff_pixels": 2, "max_hyab_rmse": 0.018635},
+    "fill-pattern-sdf/literal": {"max_hyab_rmse": 0.04379},
+    "fill-pattern/uneven-pattern": {"max_diff_pixels": 1},
+    "fill-pattern/wrapping-with-interpolation": {"max_diff_pixels": 4, "max_hyab_rmse": 0.009605},
+    "fill-rounded-corner-distance/basic": {"max_diff_pixels": 8},
+    "fill-rounded-corner-distance/outline-color": {"max_diff_pixels": 17},
+    "filter/in": {"max_hyab_rmse": 0.057131},
+    "geojson/inline-linestring-fill": {"max_hyab_rmse": 0.025363},
+    "geojson/inline-polygon-fill": {"max_hyab_rmse": 0.023175},
+    "heatmap-color/default": {"max_hyab_rmse": 0.030533},
+    "heatmap-color/expression": {"max_hyab_rmse": 0.030533},
+    "heatmap-intensity/default": {"max_hyab_rmse": 0.031097},
+    "heatmap-intensity/literal": {"max_hyab_rmse": 0.044774},
+    "heatmap-opacity/default": {"max_hyab_rmse": 0.006994},
+    "heatmap-opacity/function": {"max_hyab_rmse": 0.00528},
+    "heatmap-opacity/literal": {"max_hyab_rmse": 0.005062},
+    "heatmap-radius/default": {"max_hyab_rmse": 0.031097},
+    "heatmap-radius/function": {"max_hyab_rmse": 0.006055},
+    "heatmap-radius/literal": {"max_hyab_rmse": 0.005171},
+    "heatmap-weight/default": {"max_hyab_rmse": 0.031097},
+    "heatmap-weight/identity-property-function": {"max_hyab_rmse": 0.05094},
+    "heatmap-weight/literal": {"max_hyab_rmse": 0.044774},
+    "hillshade-accent-color/default": {"max_hyab_rmse": 0.008074},
+    "hillshade-accent-color/literal": {"max_hyab_rmse": 0.008843},
+    "hillshade-accent-color/terrarium": {"max_hyab_rmse": 0.005828},
+    "hillshade-accent-color/zoom-function": {"max_diff_pixels": 3, "max_hyab_rmse": 0.008842},
+    "hillshade-highlight-color/default": {"max_hyab_rmse": 0.008074},
+    "hillshade-highlight-color/literal": {"max_hyab_rmse": 0.007796},
+    "hillshade-highlight-color/zoom-function": {"max_hyab_rmse": 0.008634},
+    "hillshade-illumination-altitude/basic-0": {"max_hyab_rmse": 0.010059},
+    "hillshade-illumination-altitude/basic-90": {"max_hyab_rmse": 0.005657},
+    "hillshade-low-zoom/combined": {"max_hyab_rmse": 0.006716},
+    "hillshade-low-zoom/default": {"max_hyab_rmse": 0.006023},
+    "hillshade-low-zoom/igor": {"max_hyab_rmse": 0.005803},
+    "hillshade-low-zoom/multidirectional": {"max_hyab_rmse": 0.010221},
+    "hillshade-low-zoom/standard": {"max_hyab_rmse": 0.006023},
+    "hillshade-maxzoom/default": {"max_hyab_rmse": 0.007152},
+    "hillshade-maxzoom/overzoom": {"max_diff_pixels": 2},
+    "hillshade-method/basic": {"max_hyab_rmse": 0.010949},
+    "hillshade-method/multidirectional": {"max_hyab_rmse": 0.008683},
+    "hillshade-shadow-color/default": {"max_hyab_rmse": 0.008074},
+    "hillshade-shadow-color/literal": {"max_hyab_rmse": 0.006631},
+    "hillshade-shadow-color/zoom-function": {"max_hyab_rmse": 0.005477},
+    "icon-halo-color/multiply": {"max_hyab_rmse": 0.010283},
+    "icon-text-fit/both-collision": {"max_hyab_rmse": 0.010447},
+    "icon-text-fit/both-collision-variable-anchor": {"max_hyab_rmse": 0.006651},
+    "icon-text-fit/both-collision-variable-anchor-text-fit": {"max_diff_pixels": 1, "max_hyab_rmse": 0.013828},
+    "icon-text-fit/enlargen-both-padding": {"max_diff_pixels": 44, "max_hyab_rmse": 0.030485},
+    "icon-text-fit/enlargen-width": {"max_diff_pixels": 15, "max_hyab_rmse": 0.025045},
+    "icon-text-fit/text-variable-anchor-overlap": {"max_diff_pixels": 55, "max_hyab_rmse": 0.01207},
+    "icon-text-fit/textFit-collision": {"max_hyab_rmse": 0.036049},
+    "image/default": {"max_diff_pixels": 3, "max_hyab_rmse": 0.03139},
+    "image/dragged-corner": {"max_diff_pixels": 1},
+    "image/near-triangle": {"max_diff_pixels": 11, "max_hyab_rmse": 0.005277},
+    "image/projective": {"max_diff_pixels": 8},
+    "image/raster-brightness": {"max_diff_pixels": 3, "max_hyab_rmse": 0.019156},
+    "image/raster-contrast": {"max_diff_pixels": 3, "max_hyab_rmse": 0.039206},
+    "image/raster-hue-rotate": {"max_diff_pixels": 3, "max_hyab_rmse": 0.030742},
+    "image/raster-opacity": {"max_diff_pixels": 2, "max_hyab_rmse": 0.015595},
+    "image/raster-resampling": {"max_hyab_rmse": 0.037004},
+    "image/raster-saturation": {"max_diff_pixels": 3, "max_hyab_rmse": 0.031851},
+    "image/raster-visibility": {"max_diff_pixels": 3, "max_hyab_rmse": 0.03139},
+    "line-blur/literal": {"max_diff_pixels": 2},
+    "line-blur/property-function": {"max_diff_pixels": 2},
+    "line-cap/butt": {"max_diff_pixels": 30, "max_hyab_rmse": 0.017435},
+    "line-cap/default": {"max_diff_pixels": 30, "max_hyab_rmse": 0.017435},
+    "line-cap/global-state": {"max_hyab_rmse": 0.006173},
+    "line-cap/round": {"max_hyab_rmse": 0.006173},
+    "line-cap/square": {"max_diff_pixels": 6, "max_hyab_rmse": 0.011184},
+    "line-color/property-function": {"max_diff_pixels": 1},
+    "line-dasharray/function/line-width-constant": {"max_hyab_rmse": 0.005933},
+    "line-dasharray/function/line-width-property-function": {"max_hyab_rmse": 0.01771},
+    "line-dasharray/literal/line-width-property-function": {"max_diff_pixels": 1, "max_hyab_rmse": 0.014089},
+    "line-dasharray/long-segment": {"max_hyab_rmse": 0.007762},
+    "line-dasharray/overscaled": {"max_diff_pixels": 23, "max_hyab_rmse": 0.00894},
+    "line-gradient-dasharray/gradient-shared-source": {"max_hyab_rmse": 0.007151},
+    "line-gradient-dasharray/gradient-with-dash": {"max_hyab_rmse": 0.005342},
+    "line-gradient-dasharray/step-gradient": {"max_hyab_rmse": 0.007908},
+    "line-gradient/color-interpolation-transparent": {"max_diff_pixels": 35},
+    "line-layer-opacity/globe": {"max_diff_pixels": 4},
+    "line-layer-opacity/line-triangulation/default": {"max_diff_pixels": 1},
+    "line-miter-limit/global-state": {"max_diff_pixels": 1},
+    "line-offset/function": {"max_diff_pixels": 12, "max_hyab_rmse": 0.010171},
+    "line-offset/literal": {"max_diff_pixels": 11, "max_hyab_rmse": 0.009114},
+    "line-offset/literal-negative": {"max_diff_pixels": 9, "max_hyab_rmse": 0.009445},
+    "line-offset/property-function": {"max_diff_pixels": 2, "max_hyab_rmse": 0.005035},
+    "line-offset/sharp-corners-miter-limit": {"max_diff_pixels": 2},
+    "line-opacity/property-function": {"max_diff_pixels": 3},
+    "line-width/literal": {"max_diff_pixels": 4, "max_hyab_rmse": 0.007179},
+    "overscale": {"max_diff_pixels": 3, "max_hyab_rmse": 0.007159},
+    "projection/global-state": {"max_diff_pixels": 9, "max_hyab_rmse": 0.012608},
+    "projection/globe/antimeridian-overdraw/geojson-crossing-z0": {"max_diff_pixels": 65, "max_hyab_rmse": 0.007333},
+    "projection/globe/antimeridian-overdraw/geojson-crossing-z3": {"max_diff_pixels": 48, "max_hyab_rmse": 0.005796},
+    "projection/globe/antimeridian-overdraw/geojson-z0": {"max_diff_pixels": 31},
+    "projection/globe/antimeridian-overdraw/line-dasharray": {"max_diff_pixels": 47, "max_hyab_rmse": 0.00863},
+    "projection/globe/antimeridian-overdraw/line-gradient": {"max_diff_pixels": 47, "max_hyab_rmse": 0.008606},
+    "projection/globe/antimeridian-overdraw/line-gradient-dasharray": {"max_diff_pixels": 47, "max_hyab_rmse": 0.008613},
+    "projection/globe/antimeridian-overdraw/line-pattern": {"max_diff_pixels": 47, "max_hyab_rmse": 0.00857},
+    "projection/globe/antimeridian-overdraw/vector-tiles-z0": {"max_diff_pixels": 53, "max_hyab_rmse": 0.007984},
+    "projection/globe/antimeridian-overdraw/wide-band-closeup": {"max_diff_pixels": 39, "max_hyab_rmse": 0.008659},
+    "projection/globe/antimeridian-overdraw/wide-band-pole-view": {"max_diff_pixels": 50, "max_hyab_rmse": 0.014958},
+    "projection/globe/antimeridian-overdraw/wide-band-zoomed-out": {"max_diff_pixels": 20, "max_hyab_rmse": 0.006715},
+    "projection/globe/background": {"max_diff_pixels": 8},
+    "projection/globe/background-opacity": {"max_diff_pixels": 5, "max_hyab_rmse": 0.005458},
+    "projection/globe/circle-planet": {"max_diff_pixels": 5, "max_hyab_rmse": 0.009508},
+    "projection/globe/fill-planet-pole": {"max_diff_pixels": 23, "max_hyab_rmse": 0.015036},
+    "projection/globe/fill-planet-pole-top": {"max_diff_pixels": 20, "max_hyab_rmse": 0.014737},
+    "projection/globe/fill-planet-tiles": {"max_diff_pixels": 3, "max_hyab_rmse": 0.010853},
+    "projection/globe/fill-seams/checkerboard": {"max_diff_pixels": 6, "max_hyab_rmse": 0.111789},
+    "projection/globe/heatmap": {"max_diff_pixels": 8, "max_hyab_rmse": 0.011627},
+    "projection/globe/hillshade": {"max_diff_pixels": 851, "max_hyab_rmse": 0.044993},
+    "projection/globe/icon-text-translate-map": {"max_diff_pixels": 8, "max_hyab_rmse": 0.006014},
+    "projection/globe/image": {"max_diff_pixels": 2, "max_hyab_rmse": 0.038127},
+    "projection/globe/image-non-parallelogram": {"max_diff_pixels": 65, "max_hyab_rmse": 0.015513},
+    "projection/globe/line-dasharray": {"max_diff_pixels": 24},
+    "projection/globe/line-gradient-dasharray": {"max_diff_pixels": 25},
+    "projection/globe/line-pattern": {"max_diff_pixels": 25},
+    "projection/globe/raster-planet": {"max_diff_pixels": 15},
+    "projection/globe/raster-pole": {"max_diff_pixels": 50, "max_hyab_rmse": 0.005521},
+    "projection/globe/raster-warped": {"max_diff_pixels": 2, "max_hyab_rmse": 0.007405},
+    "projection/globe/text-always-overlap-occluded/line": {"max_diff_pixels": 6, "max_hyab_rmse": 0.006805},
+    "projection/globe/text-always-overlap-occluded/point": {"max_diff_pixels": 6, "max_hyab_rmse": 0.006107},
+    "projection/globe/text-always-overlap-occluded/point-icon": {"max_diff_pixels": 3, "max_hyab_rmse": 0.011487},
+    "projection/globe/text-always-overlap-occluded/point-variable-anchor": {"max_diff_pixels": 4, "max_hyab_rmse": 0.00526},
+    "projection/globe/text-point-pole-to-pole": {"max_diff_pixels": 15, "max_hyab_rmse": 0.0092},
+    "projection/globe/text-variable-anchor/rotated": {"max_diff_pixels": 2},
+    "raster-layer-blend/image-beyond-tile": {"max_hyab_rmse": 0.016622},
+    "real-world/bangkok": {"max_diff_pixels": 7},
+    "real-world/chicago": {"max_diff_pixels": 1},
+    "real-world/norway": {"max_diff_pixels": 8},
+    "real-world/uruguay": {"max_diff_pixels": 14},
+    "regressions/mapbox-gl-js#2305": {"max_diff_pixels": 2},
+    "regressions/mapbox-gl-js#3010": {"max_diff_pixels": 1, "max_hyab_rmse": 0.020272},
+    "regressions/mapbox-gl-js#5631": {"max_hyab_rmse": 0.008845},
+    "regressions/mapbox-gl-js#5642": {"max_diff_pixels": 2, "max_hyab_rmse": 0.006215},
+    "regressions/mapbox-gl-js#6806": {"max_hyab_rmse": 0.005666},
+    "regressions/mapbox-gl-js#7066": {"max_diff_pixels": 8, "max_hyab_rmse": 0.005678},
+    "regressions/mapbox-gl-native#15139": {"max_hyab_rmse": 0.008625},
+    "regressions/mapbox-gl-native#5648": {"max_diff_pixels": 4},
+    "resampling/hillshade/default": {"max_hyab_rmse": 0.005129},
+    "resampling/hillshade/function": {"max_hyab_rmse": 0.007284},
+    "resampling/hillshade/literal": {"max_hyab_rmse": 0.007284},
+    "sparse-tileset/vectorbase": {"max_diff_pixels": 8, "max_hyab_rmse": 0.014374},
+    "symbol-placement/line-center-upperright": {"max_diff_pixels": 1},
+    "text-field/formatted-line": {"max_diff_pixels": 2, "max_hyab_rmse": 0.010291},
+    "text-halo-color/property-function": {"max_hyab_rmse": 0.005324},
+    "text-variable-anchor/all-anchors-icon-text-fit": {"max_diff_pixels": 4},
+    "tilejson-bounds/default": {"max_hyab_rmse": 0.005481},
+    "tilejson-bounds/overwrite-bounds": {"max_hyab_rmse": 0.005481},
+    "tms/tms": {"max_diff_pixels": 1},
+    "visibility/fill/visible": {"max_hyab_rmse": 0.005316},
+    "visibility/hillshade/visible": {"max_hyab_rmse": 0.007151},
+    "within/filter-with-inlined-geojson": {"max_hyab_rmse": 0.010427},
+    "within/layout-text": {"max_hyab_rmse": 0.024919},
+    "within/paint-circle": {"max_hyab_rmse": 0.024062},
+    "within/paint-icon": {"max_hyab_rmse": 0.024062},
+    "within/paint-line-with-simple-polygon": {"max_diff_pixels": 4},
+    "within/paint-text": {"max_hyab_rmse": 0.024064},
+    "within/within-feature-collection-geojson": {"max_hyab_rmse": 0.006892},
+    "within/within-feature-geojson": {"max_hyab_rmse": 0.030408},
+    "within/within-in-complex-filter": {"max_hyab_rmse": 0.010427},
+    "zoomed-fill/default": {"max_diff_pixels": 1, "max_hyab_rmse": 0.010294},
+    "zoomed-fill/negative-zoom": {"max_diff_pixels": 9, "max_hyab_rmse": 0.020696}
   },
   "known_failures": {
     "combinations/symbol-translucent--fill-translucent": {
