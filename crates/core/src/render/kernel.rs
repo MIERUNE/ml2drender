@@ -171,7 +171,7 @@ mod tests {
                     t.cull = cull;
                     t.layer = 2;
                     if cull {
-                        t.occ = (0..t.px.len()).map(|i| (i % 5) as u16).collect();
+                        t.occ = (0..t.px.len()).map(|i| (i % 5) as u8).collect();
                     }
                     t.px.fill([12, 72, 128, 235]);
                     t
@@ -200,7 +200,7 @@ mod tests {
                         t.cull = cull;
                         t.layer = 2;
                         if cull {
-                            t.occ = (0..t.px.len()).map(|i| (i % 4) as u16).collect();
+                            t.occ = (0..t.px.len()).map(|i| (i % 4) as u8).collect();
                         }
                         t.px.fill([12, 72, 128, 235]);
                         t

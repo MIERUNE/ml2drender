@@ -2157,6 +2157,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let mut checked = CheckedEdges::default();
     let mut screen = Vec::new();
     let mut pole_screen: Vec<Option<[f64; 2]>> = Vec::new();
+    let mut pole_edges: Vec<(usize, usize, bool)> = Vec::new();
     let mut vary = Vec::new();
     let vary_of = |vary: &mut Vec<[f32; 2]>,
                    tp: &pattern::TilePattern,
@@ -2587,23 +2588,38 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                             };
                             draw_tri(p, v);
                         };
+                        // Only edges on the outline of the part beyond the tile edge: an inner edge is shared
+                        // by two triangles, and the triangles to the pole from both cover the same pixels
+                        // that the outline's cover (GL JS clips to the tile and extends only its edge).
+                        pole_edges.clear();
                         for t in tile_tris.as_chunks::<3>().0 {
                             for i in 0..3 {
                                 let (ia, ib) = (t[i], t[(i + 1) % 3]);
                                 let (a, b) = (points[ia], points[ib]);
-                                if let Some(pole) = north
-                                    && a[1] <= 0.0
-                                    && b[1] <= 0.0
-                                {
-                                    emit_pole(ia, ib, pole);
+                                if north.is_some() && a[1] <= 0.0 && b[1] <= 0.0 {
+                                    pole_edges.push((ia, ib, true));
                                 }
-                                if let Some(pole) = south
-                                    && a[1] >= EXTENT
-                                    && b[1] >= EXTENT
-                                {
+                                if south.is_some() && a[1] >= EXTENT && b[1] >= EXTENT {
+                                    pole_edges.push((ia, ib, false));
+                                }
+                            }
+                        }
+                        let key = |&(a, b, n): &(usize, usize, bool)| (a.min(b), a.max(b), n);
+                        pole_edges.sort_unstable_by_key(key);
+                        let mut i = 0;
+                        while i < pole_edges.len() {
+                            let k = key(&pole_edges[i]);
+                            let mut j = i + 1;
+                            while j < pole_edges.len() && key(&pole_edges[j]) == k {
+                                j += 1;
+                            }
+                            if j - i == 1 {
+                                let (ia, ib, is_north) = pole_edges[i];
+                                if let Some(pole) = if is_north { north } else { south } {
                                     emit_pole(ia, ib, pole);
                                 }
                             }
+                            i = j;
                         }
                     }
                 }
@@ -2626,6 +2642,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         _ => true,
     };
     for (tf, bucket, outlines, projected) in prepared {
+        let rect = tf.mask.rectangle_clip(target.clip);
+        let clip_rect = rect.unwrap_or(target.clip);
+        let outline_mask = rect.is_none().then_some(tf.mask);
         let mut cache = projected.as_slice();
         let to_world = world_of(tf);
         let to_screen = |p: [f64; 2]| ctx.transform.world_to_screen(to_world(p));
@@ -2650,6 +2669,10 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 && f64::from(polygon.bounds[3]) <= EXTENT + SMOOTH_BUFFER
         };
         for (range, paint, pattern_size) in outlines {
+            let solid_blender = match paint {
+                FillPaint::Color(color) => Some(line_segment::Blender::new(color)),
+                FillPaint::Pattern { .. } => None,
+            };
             for polygon in &bucket.polygons[range] {
                 let is_smooth_poly = tile_smooth && !polygon.edge && !clip_z0 && poly_near(polygon);
                 let is_flat_poly = tile_flat && is_smooth_poly;
@@ -2694,27 +2717,23 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
                     let open = len >= 2 && points[start] != points[start + len - 1];
                     // Solid Mercator, smooth projected, and on-map pure-globe outlines have no varyings, seams or bent edges.
-                    if let FillPaint::Color(color) = paint
+                    if let Some(blender) = &solid_blender
                         && (!ctx.transform.is_projected() || is_smooth_poly || pure_globe_outline)
                     {
                         let ring = &screen[start..start + len];
-                        let mut segment = |a, b| {
-                            raster::line(
-                                target,
-                                &|x, y| tf.mask.get(x, y) && visible(y * w + x),
-                                a,
-                                b,
-                                &mut |dist, _| {
-                                    let alpha = 1.0 - raster::smoothstep(0.0, 1.0, dist as f32);
-                                    Some(color.map(|c| c * alpha))
-                                },
-                            );
-                        };
                         for &[a, b] in ring.array_windows::<2>() {
-                            segment(a, b);
+                            raster::line_solid(target, clip_rect, outline_mask, &visible, a, b, blender);
                         }
                         if open {
-                            segment(ring[len - 1], ring[0]);
+                            raster::line_solid(
+                                target,
+                                clip_rect,
+                                outline_mask,
+                                &visible,
+                                ring[len - 1],
+                                ring[0],
+                                blender,
+                            );
                         }
                         start += len;
                         continue;
