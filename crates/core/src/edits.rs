@@ -48,17 +48,45 @@ impl Renderer {
         let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
         let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
         let editor = style.editor.as_mut().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
-        let changes = editor.apply_edits(edits).map_err(|e| Error::Style(e.to_string()))?;
+        let mut non_paint_ids = HashSet::default();
+        let mut touched_rounding_ids = HashSet::default();
+        let mut unknown_edit = false;
+        let changes = editor
+            .apply_edits(edits.into_iter().inspect(|edit| match edit {
+                LayerEdit::Paint { id, property, .. } => {
+                    if *property == "fill-rounded-corner-distance" {
+                        touched_rounding_ids.insert((*id).to_owned());
+                    }
+                }
+                LayerEdit::Layout { id, .. } | LayerEdit::Filter { id, .. } | LayerEdit::ZoomRange { id, .. } => {
+                    non_paint_ids.insert((*id).to_owned());
+                }
+                _ => unknown_edit = true,
+            }))
+            .map_err(|e| Error::Style(e.to_string()))?;
         if changes.edited.is_empty() {
             return Ok(());
         }
 
-        let mut dirty = HashSet::default();
+        let mut touched_groups = HashSet::default();
+        let mut invalidate_buckets = HashSet::default();
         for &i in &changes.affected {
             let layer = &mut style.layers[i];
             let spec = &editor.layers()[i];
-            dirty.extend([layer.layout_group_index(), spec.layout_group_index()]);
+            let old_group = layer.layout_group_index();
+            let new_group = spec.layout_group_index();
+            touched_groups.extend([old_group, new_group]);
+            if old_group != new_group {
+                invalidate_buckets.extend([old_group, new_group]);
+            }
             if changes.edited.binary_search(&i).is_ok() {
+                if unknown_edit
+                    || !matches!(spec.layer_type(), LayerType::Fill | LayerType::Line)
+                    || non_paint_ids.contains(spec.id())
+                    || touched_rounding_ids.contains(spec.id())
+                {
+                    invalidate_buckets.extend([old_group, new_group]);
+                }
                 // An edited filter must no longer use the old shared selection.
                 let promote_id = layer.promote_id.take();
                 *layer = style::Layer::prepare(spec.clone(), None);
@@ -71,13 +99,21 @@ impl Renderer {
         for &i in &changes.edited {
             style.update_state_reader(i);
         }
-        for &i in &dirty {
-            self.feature_dependent[i] = false;
+        let old_dependent: Vec<(usize, bool)> =
+            touched_groups.iter().map(|&g| (g, self.feature_dependent[g])).collect();
+        for &g in &touched_groups {
+            self.feature_dependent[g] = false;
         }
         render::mark_feature_dependent_groups(
             &mut self.feature_dependent,
-            style.layers.iter().filter(|l| dirty.contains(&l.layout_group_index())),
+            style.layers.iter().filter(|l| touched_groups.contains(&l.layout_group_index())),
         );
+        // Reuse fill and line meshes when the group stays feature-independent and rounding is unchanged.
+        for (g, was_dependent) in old_dependent {
+            if was_dependent || self.feature_dependent[g] {
+                invalidate_buckets.insert(g);
+            }
+        }
 
         let mut sources = HashSet::default();
         let mut reset_symbols = false;
@@ -92,12 +128,14 @@ impl Renderer {
             }
         }
         // All final requirements are known. Visit each source's bucket cache once.
-        for id in sources {
-            self.sources.get_mut(id).unwrap().buckets.get_mut().retain(|_, tile| {
-                let mut buckets = tile.borrow_mut();
-                buckets.retain(|k, _| !dirty.contains(&k.layout_group()));
-                !buckets.is_empty()
-            });
+        if !invalidate_buckets.is_empty() {
+            for id in sources {
+                self.sources.get_mut(id).unwrap().buckets.get_mut().retain(|_, tile| {
+                    let mut buckets = tile.borrow_mut();
+                    buckets.retain(|k, _| !invalidate_buckets.contains(&k.layout_group()));
+                    !buckets.is_empty()
+                });
+            }
         }
         if reset_symbols {
             for (i, group) in &mut style.symbols {
@@ -394,5 +432,39 @@ mod tests {
         assert_eq!(center(&r.render().unwrap()), [0, 0, 255, 255]);
         r.set_paint_property("b", "fill-color", J::Null).unwrap();
         assert_eq!(center(&r.render().unwrap()), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn feature_independent_paint_edit_reuses_fill_and_line_buckets() {
+        let view = View::tile(0, 0, 0, 64);
+        let mut r = Renderer::new(&example().to_string(), view).unwrap();
+        r.render().unwrap();
+        let bucket = |r: &Renderer, group: usize| {
+            let cache = r.sources["s"].buckets.borrow();
+            cache
+                .values()
+                .find_map(|b| b.borrow().iter().find_map(|(k, v)| (k.layout_group() == group).then(|| Rc::clone(v))))
+                .unwrap()
+        };
+        let fill_group = r.style.layers[0].layout_group_index();
+        let line_group = r.style.layers[2].layout_group_index();
+        let fill_before = bucket(&r, fill_group);
+        let line_before = bucket(&r, line_group);
+
+        // Constant paint edits keep both feature-independent fill and line buckets warm.
+        r.apply_layer_edits([
+            LayerEdit::Paint { id: "b", property: "fill-color", value: json!("#00ff00") },
+            LayerEdit::Paint { id: "border", property: "line-color", value: json!("#ff00ff") },
+        ])
+        .unwrap();
+        let pixels = r.render().unwrap();
+        assert_eq!(pixels.as_chunks::<4>().0[32 * 64 + 32], [0, 255, 0, 255]);
+        assert!(Rc::ptr_eq(&fill_before, &bucket(&r, fill_group)));
+        assert!(Rc::ptr_eq(&line_before, &bucket(&r, line_group)));
+
+        // Switching to a feature-dependent paint expression invalidates the fill bucket.
+        r.set_paint_property("b", "fill-color", json!(["coalesce", ["get", "missing"], "#112233"])).unwrap();
+        r.render().unwrap();
+        assert!(!Rc::ptr_eq(&fill_before, &bucket(&r, fill_group)));
     }
 }
