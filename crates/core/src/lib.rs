@@ -2796,8 +2796,8 @@ impl Renderer {
                         &placed.layers[i].1,
                         &placed.placements[i],
                     );
-                    if self.collision_debug {
-                        symbol::draw::draw_collision_debug(main, lctx, &placed.placements[i]);
+                    if let Some(debug) = placed.debug.get(i) {
+                        symbol::draw::draw_collision_debug(main, lctx, debug);
                     }
                 }
                 continue;
@@ -3001,8 +3001,8 @@ impl Renderer {
                 symbol::placement::LayerBuckets { layer, buckets, group, debug: self.collision_debug }
             })
             .collect();
-        let placements = symbol::placement::place(ctx, &placement_input, self.tiled());
-        symbol::fade::Placed { layers: symbol_layers, leaders, placements }
+        let (placements, debug) = symbol::placement::place(ctx, &placement_input, self.tiled());
+        symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug }
     }
 
     /// The opaque pass of a Mercator render, top-down (see `render::Pass`): records the pixels
@@ -7997,8 +7997,7 @@ mod tests {
         assert!(r.raster_fades.as_ref().unwrap().active.is_empty());
     }
 
-    #[test]
-    fn legacy_frame_clock_clears_an_active_raster_fade() {
+    fn active_raster_fade() -> (Renderer, String) {
         let (style, red, blue, view) = raster_fade_fixture(Some(300.0));
         let mut r = Renderer::new(&style, view).unwrap();
         r.needs();
@@ -8010,6 +8009,23 @@ mod tests {
         r.provide("/tile/1/0/0", Some(&blue));
         assert!(r.render_frame_ms(0, Some(500.0), 0.0).unwrap().1);
 
+        (r, style)
+    }
+
+    #[test]
+    fn set_style_resets_an_active_raster_fade_but_keeps_the_tiles() {
+        let (mut r, style) = active_raster_fade();
+        r.set_style(&style).unwrap();
+        assert!(r.raster_fades.is_none());
+        assert!(r.needs().is_empty());
+        let (settled, pending) = r.render_frame_ms(0, Some(501.0), 0.0).unwrap();
+        assert!(!pending);
+        assert_eq!(settled.as_chunks::<4>().0[64 * 128 + 64], [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn legacy_frame_clock_clears_an_active_raster_fade() {
+        let (mut r, _) = active_raster_fade();
         let (settled, pending) = r.render_frame(0, Some(1.0)).unwrap();
         assert!(!pending);
         assert_eq!(settled.as_chunks::<4>().0[64 * 128 + 64], [0, 0, 255, 255]);

@@ -242,6 +242,35 @@ fn set_style_reuses_compatible_vector_tiles_and_refetches_expanded_keys() {
 }
 
 #[test]
+fn set_compiled_style_keeps_runtime_state_only_for_compatible_sources() {
+    let style = json!({
+        "version":8, "state":{"bg":{"default":"red"}},
+        "sources":{"s":{"type":"geojson","data":{"type":"Feature","id":1,"properties":{},
+            "geometry":{"type":"Point","coordinates":[0,0]}}}},
+        "layers":[
+            {"id":"bg","type":"background","paint":{"background-color":["global-state","bg"]}},
+            {"id":"dot","type":"circle","source":"s","paint":{
+                "circle-color":["coalesce",["feature-state","color"],"red"],"circle-radius":10}}
+        ]
+    });
+    let compiled = CompiledStyle::compile(&style.to_string()).unwrap();
+    let mut r = Renderer::from_style(&compiled, View::tile(0, 0, 0, 128));
+    r.set_global_state_json(Some(r#"{"bg":"blue"}"#)).unwrap();
+    r.set_feature_states_json(Some(r#"[{"source":"s","id":"1","state":{"color":"lime"}}]"#)).unwrap();
+    r.set_compiled_style(&compiled);
+    let pixels = r.render().unwrap();
+    assert_eq!(&pixels[..4], &[0, 0, 255, 255]);
+    assert_eq!(pixels.as_chunks::<4>().0[64 * 128 + 64], [0, 255, 0, 255]);
+
+    // Reusing an ID for another source type must not resurrect the old feature state.
+    r.set_style(r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},"layers":[]}"#).unwrap();
+    r.set_compiled_style(&compiled);
+    let pixels = r.render().unwrap();
+    assert_eq!(&pixels[..4], &[0, 0, 255, 255]);
+    assert_eq!(pixels.as_chunks::<4>().0[64 * 128 + 64], [255, 0, 0, 255]);
+}
+
+#[test]
 fn set_style_reuses_sprites_switches_projection_and_is_atomic_on_error() {
     let view = View {
         center: [0., 0.],

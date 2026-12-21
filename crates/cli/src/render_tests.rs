@@ -1028,6 +1028,25 @@ mod tests {
     }
 
     #[test]
+    fn set_style_replaces_zoom_bounds_between_edit_batches() {
+        let suite = empty_suite();
+        let view = View::tile(0, 0, 0, 16);
+        let next = json!({"version":8,"sources":{},"layers":[
+            {"id":"bg","type":"background","minzoom":0,"paint":{"background-color":"blue"}}
+        ]});
+        let style = json!({"version":8,"sources":{},"layers":[
+            {"id":"bg","type":"background","minzoom":1,"paint":{"background-color":"red"}}
+        ],"metadata":{"test":{"operations":[
+            ["setLayerZoomRange","bg",2,4], ["setStyle",next], ["setLayerZoomRange","bg",null,4]
+        ]}}});
+        assert_eq!(exclusion(&json!({}), &style), None);
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        apply_operations(&mut r, &style, view, &suite).unwrap();
+        let mut fresh = Renderer::new(&next.to_string(), view).unwrap();
+        assert_eq!(r.render().unwrap(), fresh.render().unwrap());
+    }
+
+    #[test]
     fn initial_image_preserves_density_and_checks_added_layers() {
         let mut style = json!({"version":8, "sources":{}, "layers":[], "metadata":{"test":{"operations":[
             ["wait"], ["addImage","pin","./image/pin.png",{"pixelRatio":1.5,"sdf":true}], ["wait"],
