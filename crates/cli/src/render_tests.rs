@@ -861,10 +861,9 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
     let t = &style["metadata"]["test"];
     let ops = t["operations"].as_array().into_iter().flatten();
     // Static views only: no transitions, animation delays or event options.
-    let static_ops = t.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.0))
+    let static_replay = t.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.0))
         && ops.clone().all(|op| match op[0].as_str() {
             Some("wait") => op.get(1).is_none(),
-            Some("setStyle") => op.get(1).is_some_and(Value::is_object) && op.get(2).is_none(),
             Some(name) if CAMERA_OPERATIONS.contains(&name) => {
                 op.get(2).is_none_or(Value::is_null) && op.get(3).is_none()
             }
@@ -875,13 +874,15 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
             }
             Some("setLayerZoomRange") => op.get(3).is_some() && op.get(4).is_none(),
             Some("setFilter") => op.get(2).is_some() && op.get(3).is_none(),
+            Some("setStyle") => op.get(1).is_some_and(Value::is_object) && op.get(2).is_none(),
             Some(name) => STATE_OPERATIONS.contains(&name),
             None => false,
         });
     if let Some(op) = ops.clone().filter_map(|o| o[0].as_str()).find(|op| {
         !NOOP_OPERATIONS.contains(op)
             && !STATE_OPERATIONS.contains(op)
-            && !(static_ops && (CAMERA_OPERATIONS.contains(op) || LAYER_OPERATIONS.contains(op) || *op == "setStyle"))
+            && !(static_replay
+                && (CAMERA_OPERATIONS.contains(op) || LAYER_OPERATIONS.contains(op) || *op == "setStyle"))
     }) {
         return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
     }
