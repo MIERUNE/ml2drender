@@ -248,6 +248,7 @@ use serde_json::json;
 
 renderer.apply_layer_edits([
     LayerEdit::Layout { id: "roads", property: "visibility", value: json!("visible") },
+    LayerEdit::Paint { id: "roads", property: "line-color", value: json!("#3274ab") },
     LayerEdit::Filter { id: "roads", filter: json!(["==", ["get", "class"], "primary"]) },
     LayerEdit::ZoomRange { id: "labels", min: Some(6.0), max: None },
 ])?;
@@ -255,9 +256,9 @@ renderer.apply_layer_edits([
 
 Operations run in order. The last assignment to a field wins. Each changed layer compiles
 once from its final declaration. If the batch returns an error, no edits take effect.
-For one change, use `set_layout_property`, `set_filter` or `set_layer_zoom_range`.
+For one change, use `set_layout_property`, `set_paint_property`, `set_filter` or `set_layer_zoom_range`.
 
-Use JSON null to clear a filter or restore a layout default. Zoom bounds are inclusive at the
+Use JSON null to clear a filter or restore a layout or paint default. Zoom bounds are inclusive at the
 lower end and exclusive at the upper end. Pass `None` to remove a bound (unlike MapLibre GL JS
 `setLayerZoomRange`, where `null` leaves the bound unchanged). After editing,
 check `needs()` and supply missing resources before rendering. Changing `text-field` can require
@@ -311,7 +312,7 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` adds the Noto subsets used by the font tests.
 
-The runner replays untimed camera, state, layout, filter and layer zoom range updates on one renderer. For layer edits it draws the initial view before applying operations. Before the first frame an empty map may load a local style or add a source and its matching layer. The runner handles an idle wait after a layer edit by finishing pending resource loads. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
+The runner replays untimed camera, state, paint, layout, filter and layer zoom range updates on one renderer. For layer edits it draws the initial view before applying operations. Before the first frame an empty map may load a local style or add a source and its matching layer. The runner handles an idle wait after a layer edit by finishing pending resource loads. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
 
 With `font-faces`, the 567 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 

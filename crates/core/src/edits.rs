@@ -1,6 +1,10 @@
 //! Layer edits use the same renderer and resource loop as the initial draw.
 use super::LayerType;
-use super::{Error, J, LayerEdit, PropertyKeys, Renderer, Source, hash::HashSet, render, style};
+use super::{
+    Error, J, LayerEdit, PropertyKeys, Renderer, Source,
+    hash::{HashMap, HashSet},
+    render, style,
+};
 use std::rc::Rc;
 
 impl Source {
@@ -48,20 +52,29 @@ impl Renderer {
         let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
         let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
         let editor = style.editor.as_mut().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
+        // Rounding changes the mesh even if the new distance is constant.
+        let mut draw_only = true;
+        let edits = edits.into_iter().inspect(|edit| {
+            draw_only &=
+                matches!(edit, LayerEdit::Paint { property, .. } if *property != "fill-rounded-corner-distance");
+        });
         let changes = editor.apply_edits(edits).map_err(|e| Error::Style(e.to_string()))?;
         if changes.edited.is_empty() {
             return Ok(());
         }
 
-        let mut dirty = HashSet::default();
+        let mut dirty = HashMap::default();
         for &i in &changes.affected {
             let layer = &mut style.layers[i];
             let spec = &editor.layers()[i];
-            dirty.extend([layer.layout_group_index(), spec.layout_group_index()]);
+            for group in [layer.layout_group_index(), spec.layout_group_index()] {
+                dirty.insert(group, self.feature_dependent[group]);
+            }
             if changes.edited.binary_search(&i).is_ok() {
                 // An edited filter must no longer use the old shared selection.
                 let promote_id = layer.promote_id.take();
-                *layer = style::Layer::prepare(spec.clone(), None);
+                let filter_batch = if draw_only { layer.filter_batch.take() } else { None };
+                *layer = style::Layer::prepare(spec.clone(), filter_batch);
                 layer.promote_id = promote_id;
             } else {
                 // Peers keep their compiled plans. Only the group indices changed.
@@ -71,13 +84,23 @@ impl Renderer {
         for &i in &changes.edited {
             style.update_state_reader(i);
         }
-        for &i in &dirty {
+        for &i in dirty.keys() {
             self.feature_dependent[i] = false;
         }
         render::mark_feature_dependent_groups(
             &mut self.feature_dependent,
             changes.affected.iter().map(|&i| &style.layers[i]),
         );
+
+        if draw_only {
+            // Reuse fill/line meshes only if every peer still draws constants.
+            // Per-feature draws can need different attributes or geometry.
+            dirty.retain(|&group, before| {
+                *before
+                    || self.feature_dependent[group]
+                    || !matches!(style.layers[group].layer_type(), LayerType::Fill | LayerType::Line)
+            });
+        }
 
         let mut sources = HashSet::default();
         let mut reset_symbols = false;
@@ -87,7 +110,9 @@ impl Renderer {
             if let Some(id) = layer.source()
                 && let Some(source) = self.sources.get_mut(id)
             {
-                sources.insert(id);
+                if !dirty.is_empty() {
+                    sources.insert(id);
+                }
                 reset_symbols |= source.include_layer_inputs(layer);
             }
         }
@@ -95,7 +120,7 @@ impl Renderer {
         for id in sources {
             self.sources.get_mut(id).unwrap().buckets.get_mut().retain(|_, tile| {
                 let mut buckets = tile.borrow_mut();
-                buckets.retain(|k, _| !dirty.contains(&k.layout_group()));
+                buckets.retain(|k, _| !dirty.contains_key(&k.layout_group()));
                 !buckets.is_empty()
             });
         }
@@ -117,6 +142,12 @@ impl Renderer {
     /// Set a layout property. JSON null restores the default.
     pub fn set_layout_property(&mut self, id: &str, name: &str, value: J) -> Result<(), Error> {
         self.apply_layer_edits([LayerEdit::Layout { id, property: name, value }])
+    }
+
+    /// Set a paint property immediately. JSON null restores the default.
+    /// Check `needs()` afterwards if the property reads new tile attributes.
+    pub fn set_paint_property(&mut self, id: &str, name: &str, value: J) -> Result<(), Error> {
+        self.apply_layer_edits([LayerEdit::Paint { id, property: name, value }])
     }
 
     /// Replace the filter. JSON null removes it.
@@ -183,6 +214,63 @@ mod tests {
         r.set_layer_zoom_range("b", None, None).unwrap();
         assert!(r.render().unwrap() == first);
         assert!(Rc::ptr_eq(&retained, &line(&r)));
+    }
+
+    #[test]
+    fn paint_edits_reuse_constant_meshes_and_rebuild_for_a_data_driven_peer() {
+        let mut doc = example();
+        doc["sources"]["s"]["data"]["properties"]["tone"] = json!("yellow");
+        let view = View::tile(0, 0, 0, 128);
+        let compiled = CompiledStyle::compile(&doc.to_string()).unwrap();
+        let mut r = Renderer::from_style(&compiled, view);
+        let original = r.render().unwrap();
+        let mesh = |r: &Renderer, i: usize| {
+            let group = r.style.layers[i].layout_group_index();
+            let cache = r.sources["s"].buckets.borrow();
+            cache
+                .values()
+                .find_map(|b| b.borrow().iter().find_map(|(k, v)| (k.layout_group() == group).then(|| Rc::clone(v))))
+                .unwrap()
+        };
+        let (fill, line) = (mesh(&r, 0), mesh(&r, 2));
+        for (color, same) in [(json!("lime"), true), (json!(["get", "tone"]), false), (J::Null, false)] {
+            r.set_paint_property("b", "fill-color", color.clone()).unwrap();
+            if color.is_null() {
+                doc["layers"][1].as_object_mut().unwrap().remove("paint");
+            } else {
+                doc["layers"][1]["paint"]["fill-color"] = color;
+            }
+            let pixels = r.render().unwrap();
+            assert!(pixels != original);
+            assert!(pixels == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+            assert_eq!(Rc::ptr_eq(&fill, &mesh(&r, 1)), same);
+            assert!(Rc::ptr_eq(&line, &mesh(&r, 2)));
+        }
+        assert!(Renderer::from_style(&compiled, view).render().unwrap() == original);
+    }
+
+    #[test]
+    fn paint_edits_track_state_and_roll_back_an_invalid_mixed_batch() {
+        let mut doc = example();
+        doc["state"] = json!({"color":{"default":"blue"}});
+        let view = View::tile(0, 0, 0, 64);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let original = r.render().unwrap();
+        r.set_paint_property("b", "fill-color", json!(["global-state", "color"])).unwrap();
+        assert!(r.render().unwrap() == original);
+        r.set_global_state_json(Some(r#"{"color":"lime"}"#)).unwrap();
+        let green = r.render().unwrap();
+        assert_eq!(green.as_chunks::<4>().0[32 * 64 + 32], [0, 255, 0, 255]);
+        assert!(
+            r.apply_layer_edits([
+                LayerEdit::Layout { id: "b", property: "visibility", value: json!("none") },
+                LayerEdit::Paint { id: "a", property: "fill-opacity", value: json!(-1) }
+            ])
+            .is_err()
+        );
+        assert!(r.render().unwrap() == green);
+        r.set_global_state(None);
+        assert!(r.render().unwrap() == original);
     }
 
     #[test]
