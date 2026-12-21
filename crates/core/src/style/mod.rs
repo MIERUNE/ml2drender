@@ -132,9 +132,15 @@ impl Style {
     pub fn parse(json: J) -> Self {
         #[cfg(feature = "font-faces")]
         let font_faces = crate::symbol::opentype::FontFaces::parse(&json["font-faces"]).map(Rc::new);
+        // The compiled sky also contains defaults. Only an explicit blend opts in.
+        let has_atmosphere = json.pointer("/sky/atmosphere-blend").is_some();
         // Keep lenient rendering of malformed styles without exposing ambiguous edits.
         let (parsed, editor) = ex::style::Style::parse_lenient_with_editor(json);
         let parts = parsed.into_parts();
+        let atmosphere = parts
+            .sky
+            .filter(|_| has_atmosphere)
+            .map(|sky| Rc::new(crate::render::atmosphere::Atmosphere::new(sky, parts.light)));
         let (layers, symbols) = Self::prepare_layers(&parts.layers);
         let state_readers = layers.iter().enumerate().filter_map(|(i, layer)| state_reader(i, layer)).collect();
         let sprites = parts
@@ -160,7 +166,7 @@ impl Style {
             symbols,
             projection,
             projection_state_keys,
-            atmosphere: crate::render::atmosphere::Atmosphere::compile(&json).map(Rc::new),
+            atmosphere,
             editor,
         }
     }

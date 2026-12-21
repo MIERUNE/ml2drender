@@ -147,25 +147,34 @@ cargo test --locked -p ml2drender --lib edits::tests::paint_edits_keep_geometry_
 
 ## Borrowed VM inputs and batched edits
 
-Compared renderer `12c4507` with the integration of #241 (`969450f`) and
-ml-style-vm `90e7a58`. Both checkouts used GL JS fixtures `e99b5ba`,
-demotiles `601ae60` and the same real-world fixtures. The
+Compared renderer `e6cf009` with the integration of #241 (`969450f`) and
+ml-style-vm `13ff0a9` (#106 and #110 through `8ae8791`). The integration
+used a sibling checkout of the VM at `../vm` relative to the renderer root.
+Both checkouts used GL JS fixtures `e99b5ba`, demotiles `601ae60` and the
+same real-world fixtures. The
 [reproduction commands](#reproduction) enable renderer reuse on both targets.
 
 | Target | GL JS passes | Known failures | Skips | Projected passes | Unchanged hashes | Fresh paint matches |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Native | 1,439 | 15 | 412 | 11 | 1,465 | 39 |
-| WASM SIMD | 1,439 | 15 | 412 | 11 | 1,465 | 39 |
+| Native | 1,450 | 15 | 401 | 11 | 1,476 | 39 |
+| WASM SIMD | 1,450 | 15 | 401 | 11 | 1,476 | 39 |
 
 Within each target, `results.json` and `hyab.json` were byte-identical
-between revisions. In each `reuse.json`, all 1,465 second renders matched
+between revisions. In each `reuse.json`, all 1,476 second renders matched
 and the 39 cases with `fresh_paint` also matched a fresh renderer.
 The same 15 GL JS comparisons exceeded the pixel difference threshold on
 both revisions. The table counts those images among the unchanged hashes.
 
-Run the edit tests to also check filter invalidation in mixed batches,
-constant meshes in unrelated groups, and adding or removing fill rounding.
+The earlier comparison at `12c4507` with VM `90e7a58` had 1,465 unchanged
+images per target. #238 added 11 atmosphere cases. The renderer records
+whether the input declares `sky.atmosphere-blend` before passing ownership
+of the style to the VM. It then reuses the compiled sky and light sections.
+
+Run the focused tests to check filter invalidation in mixed batches,
+constant meshes in unrelated groups, adding or removing fill rounding
+and atmosphere opt-in.
 
 ```sh
 cargo test --locked -p ml2drender --lib edits::tests
+cargo test --locked -p ml2drender --lib render::atmosphere::tests
 ```
