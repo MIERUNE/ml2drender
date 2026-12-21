@@ -327,8 +327,8 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1435 applicable) | 1421 pass / 14 fail (99.0%) |
-| GL JS render tests with `font-faces` (1439 applicable) | 1425 pass / 14 fail (99.0%) |
+| GL JS render tests, default build (1448 applicable) | 1434 pass / 14 fail (99.0%) |
+| GL JS render tests with `font-faces` (1452 applicable) | 1438 pass / 14 fail (99.0%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
@@ -344,7 +344,9 @@ matching layer. A single PNG can also be supplied with density and SDF options.
 See [runtime edit coverage](docs/measurements/live-layer-edits.md) for
 accepted sequences and remaining exclusions.
 
-With `font-faces`, the 427 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
+The [static fixture runner](docs/measurements/static-fixtures.md) covers unpitched Mercator roll and PNG-backed canvases under the conditions described there.
+
+With `font-faces`, the 414 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.

@@ -20,6 +20,8 @@ basic-v9/z0
 basic-v9/z0-narrow-y
 basic-v9/z0-wide-x
 bright-v9/z0
+canvas/default
+canvas/power-of-two
 circle-blur/blending
 circle-blur/default
 circle-blur/function
@@ -445,6 +447,7 @@ icon-padding/databind
 icon-padding/default
 icon-pitch-alignment/auto-rotation-alignment-viewport
 icon-pixelratio-mismatch/default
+icon-roll-alignment/auto-rotation-alignment-viewport
 icon-rotate/literal
 icon-rotate/property-function
 icon-rotate/with-offset
@@ -877,6 +880,7 @@ regressions/mapbox-gl-js#6919
 regressions/mapbox-gl-js#7032
 regressions/mapbox-gl-js#7066
 regressions/mapbox-gl-js#7271
+regressions/mapbox-gl-js#7302
 regressions/mapbox-gl-js#8026
 regressions/mapbox-gl-js#8273
 regressions/mapbox-gl-js#9009
@@ -1157,6 +1161,7 @@ text-justify/right
 text-keep-upright/line-placement-false
 text-keep-upright/line-placement-true
 text-keep-upright/line-placement-true-offset
+text-keep-upright/line-placement-true-rolled
 text-keep-upright/line-placement-true-rotated
 text-keep-upright/line-placement-true-text-anchor
 text-keep-upright/point-placement-align-map-false
@@ -1223,6 +1228,14 @@ text-overlap/cooperative
 text-overlap/default
 text-overlap/never
 text-radial-offset/basic
+text-roll-alignment/auto-symbol-placement-line
+text-roll-alignment/auto-symbol-placement-point
+text-roll-alignment/map-symbol-placement-line
+text-roll-alignment/map-symbol-placement-point
+text-roll-alignment/viewport-glyph-symbol-placement-line
+text-roll-alignment/viewport-glyph-symbol-placement-point
+text-roll-alignment/viewport-symbol-placement-line
+text-roll-alignment/viewport-symbol-placement-point
 text-rotate/anchor-bottom
 text-rotate/anchor-left
 text-rotate/anchor-right
