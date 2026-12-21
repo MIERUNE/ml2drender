@@ -1186,7 +1186,7 @@ impl Renderer {
     fn sync_pixel_ratio(&mut self, pixel_ratio: f64) {
         if (pixel_ratio > 1.0) != (self.view.pixel_ratio > 1.0) {
             if !self.style.sprites.is_empty() {
-                self.sprites = sprite::Sprites::new(&self.style.sprites, pixel_ratio);
+                self.sprites.reload(&self.style.sprites, pixel_ratio);
             }
             let mut swapped_raster = false;
             for src in self.sources.values_mut() {
