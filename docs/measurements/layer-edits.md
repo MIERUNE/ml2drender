@@ -66,8 +66,8 @@ next frame without recompiling the entire style.
 
 ## Live paint updates
 
-The paint replay uses [ml-style-vm #98](https://github.com/MIERUNE/ml-style-vm/pull/98)
-at `f204f6b`. The runner renders the initial style, applies the operations to
+The paint replay uses [ml-style-vm #100](https://github.com/MIERUNE/ml-style-vm/pull/100)
+at `7f79e42`. The runner renders the initial style, applies the operations to
 the same renderer, then settles any new requests. The coverage list adds
 38 cases relative to `a1509f5`. Thirty-one set a property then wait, six also
 wait before changing it, and one hillshade test changes three properties
@@ -128,4 +128,16 @@ a fresh render and restoring the original color restores the first frame.
 
 ```sh
 cargo test --locked -p ml2drender --lib edits::tests::a_peer_populating_the_bucket_first_keeps_geometry_for_spatial_paint -- --exact
+```
+
+With VM `7f79e42`, a paint-only edit can omit untouched peers from
+`LayerChanges::affected`. At `98f83b8` with only the VM pin updated, changing
+the first fill from red to yellow turned the second fill's center pixel
+from lime to black. Counting feature and geometry readers per layout
+group keeps the unedited layer's coordinates. The test compares the full
+frame with a fresh render, then splits the group, merges two readers and
+removes one reader.
+
+```sh
+cargo test --locked -p ml2drender --lib edits::tests::paint_edits_keep_geometry_for_an_unedited_peer -- --exact
 ```

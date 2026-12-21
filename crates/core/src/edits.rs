@@ -3,7 +3,7 @@ use super::LayerType;
 use super::{
     Error, J, LayerEdit, PropertyKeys, Renderer, Source,
     hash::{HashMap, HashSet},
-    render, style,
+    style,
 };
 use std::rc::Rc;
 
@@ -67,9 +67,15 @@ impl Renderer {
         for &i in &changes.affected {
             let layer = &mut style.layers[i];
             let spec = &editor.layers()[i];
-            for group in [layer.layout_group_index(), spec.layout_group_index()] {
-                dirty.insert(group, self.bucket_inputs[group]);
+            let old = layer.layout_group_index();
+            let new = spec.layout_group_index();
+            for group in [old, new] {
+                dirty.entry(group).or_insert(self.bucket_inputs[group]);
             }
+            // Paint edits can omit unchanged peers from `affected`. Update only
+            // this layer's contribution, including when it changes groups.
+            self.bucket_inputs[old].remove(layer);
+            self.bucket_inputs[new].add(spec);
             if changes.edited.binary_search(&i).is_ok() {
                 // An edited filter must no longer use the old shared selection.
                 let promote_id = layer.promote_id.take();
@@ -84,16 +90,12 @@ impl Renderer {
         for &i in &changes.edited {
             style.update_state_reader(i);
         }
-        for &i in dirty.keys() {
-            self.bucket_inputs[i] = render::BucketInputs::default();
-        }
-        render::mark_bucket_inputs(&mut self.bucket_inputs, changes.affected.iter().map(|&i| &style.layers[i]));
 
         if draw_only {
             // Reuse a constant fill/line mesh only while the whole group
             // still needs the same feature data and coordinates.
             dirty.retain(|&group, before| {
-                before.per_feature
+                before.per_feature()
                     || *before != self.bucket_inputs[group]
                     || !matches!(style.layers[group].layer_type(), LayerType::Fill | LayerType::Line)
             });
@@ -285,6 +287,40 @@ mod tests {
         assert!(actual == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
         r.set_paint_property("b", "fill-color", json!("blue")).unwrap();
         assert!(r.render().unwrap() == first);
+    }
+
+    #[test]
+    fn paint_edits_keep_geometry_for_an_unedited_peer() {
+        let mut doc = example();
+        doc["layers"][1]["paint"]["fill-color"] =
+            json!(["case",["<",["distance",{"type":"Point","coordinates":[0,0]}],1000],"lime","black"]);
+        let view = View::tile(0, 0, 0, 128);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let center = |pixels: &[u8]| pixels.as_chunks::<4>().0[64 * 128 + 64];
+        assert_eq!(center(&r.render().unwrap()), [0, 255, 0, 255]);
+
+        // Only the first fill changes. The second still reads the shared coordinates.
+        r.set_paint_property("a", "fill-color", json!("yellow")).unwrap();
+        doc["layers"][0]["paint"]["fill-color"] = json!("yellow");
+        let actual = r.render().unwrap();
+        assert_eq!(center(&actual), [0, 255, 0, 255]);
+        assert!(actual == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+
+        // Move the reader to its own group, then merge two readers and drop one.
+        r.set_filter("b", json!(true)).unwrap();
+        assert!(r.bucket_inputs == crate::render::bucket_inputs(&r.style.layers));
+        r.apply_layer_edits([
+            LayerEdit::Filter { id: "b", filter: J::Null },
+            LayerEdit::Paint {
+                id: "a",
+                property: "fill-color",
+                value: doc["layers"][1]["paint"]["fill-color"].clone(),
+            },
+        ])
+        .unwrap();
+        assert!(r.bucket_inputs == crate::render::bucket_inputs(&r.style.layers));
+        r.set_paint_property("a", "fill-color", json!("yellow")).unwrap();
+        assert!(r.render().unwrap() == actual);
     }
 
     #[test]

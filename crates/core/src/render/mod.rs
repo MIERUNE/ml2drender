@@ -670,40 +670,48 @@ const LINE_DRAW_PROPERTIES: [&str; 8] = [
 /// Any peer can populate a shared bucket first. A fill or line can discard
 /// all but its first feature only if every peer evaluates constant paint.
 /// Spatial expressions also need coordinates attached to the VM feature.
+/// Count readers so editing one layer need not visit its unchanged peers.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct BucketInputs {
-    pub(crate) per_feature: bool,
-    geometry: bool,
+    feature_readers: usize,
+    geometry_readers: usize,
 }
 
 impl BucketInputs {
-    fn for_layer(layer: &ex::style::Layer) -> Self {
-        let per_feature = match layer.layer_type() {
+    fn reads_features(layer: &ex::style::Layer) -> bool {
+        match layer.layer_type() {
             ex::style::LayerType::Fill => FILL_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant()),
             ex::style::LayerType::Line => {
                 LINE_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant())
                     || !layer.layout("line-cap").is_feature_constant()
             }
             _ => false,
-        };
-        Self { per_feature, geometry: layer.needs_geometry() }
+        }
+    }
+
+    pub(crate) fn add(&mut self, layer: &ex::style::Layer) {
+        self.feature_readers += usize::from(Self::reads_features(layer));
+        self.geometry_readers += usize::from(layer.needs_geometry());
+    }
+
+    pub(crate) fn remove(&mut self, layer: &ex::style::Layer) {
+        self.feature_readers -= usize::from(Self::reads_features(layer));
+        self.geometry_readers -= usize::from(layer.needs_geometry());
+    }
+
+    pub(crate) fn per_feature(&self) -> bool {
+        self.feature_readers != 0
     }
 }
 
 pub(crate) fn bucket_inputs(layers: &[Layer]) -> Vec<BucketInputs> {
     let mut groups = vec![BucketInputs::default(); layers.len()];
-    mark_bucket_inputs(&mut groups, layers);
-    groups
-}
-
-pub(crate) fn mark_bucket_inputs<'a>(groups: &mut [BucketInputs], layers: impl IntoIterator<Item = &'a Layer>) {
     for layer in layers {
         if let Some(group) = groups.get_mut(layer.layout_group_index()) {
-            let inputs = BucketInputs::for_layer(layer);
-            group.per_feature |= inputs.per_feature;
-            group.geometry |= inputs.geometry;
+            group.add(layer);
         }
     }
+    groups
 }
 
 /// Certified 2D quadratic approximation of `to_screen` over `[-SMOOTH_BUFFER, EXTENT + SMOOTH_BUFFER]`,
@@ -1398,7 +1406,7 @@ impl<'a> Ctx<'a> {
     /// Whether buckets of the layer's layout group need every feature at draw time.
     /// Without the table (tests and one-off contexts), keep them all.
     pub(crate) fn keeps_bucket_features(&self, layer: &Layer) -> bool {
-        self.bucket_inputs.get(layer.layout_group_index()).is_none_or(|g| g.per_feature)
+        self.bucket_inputs.get(layer.layout_group_index()).is_none_or(BucketInputs::per_feature)
     }
 
     pub(crate) fn with_state(
@@ -1744,8 +1752,10 @@ impl<'a> Ctx<'a> {
             mvt::GeomType::LineString => ex::GeometryType::LineString,
             mvt::GeomType::Polygon => ex::GeometryType::Polygon,
         };
-        let needs_geometry =
-            self.bucket_inputs.get(layer.layout_group_index()).map_or_else(|| layer.needs_geometry(), |g| g.geometry);
+        let needs_geometry = self
+            .bucket_inputs
+            .get(layer.layout_group_index())
+            .map_or_else(|| layer.needs_geometry(), |g| g.geometry_readers != 0);
         let mut prepare = |index: usize, accepted: bool| {
             let f = &tf.layer.features[index];
             let scale_geometry = || tf.scaled_geometry(index);
