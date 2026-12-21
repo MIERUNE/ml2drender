@@ -4,6 +4,7 @@
 //! Minimal use: `Renderer::new(style, View::tile(z, x, y, 512))` → one XYZ tile image.
 
 use expression::analysis::PropertyKeys;
+pub use expression::style::LayerEdit;
 use expression::style::LayerType;
 /// MapLibre style expressions, compilation and evaluation.
 pub use ml2drender_style as expression;
@@ -12,6 +13,7 @@ mod cache_profile;
 #[cfg(test)]
 #[path = "../examples/support/camera.rs"]
 mod camera;
+mod edits;
 #[cfg(test)]
 mod frame_bench;
 pub(crate) mod geojson;
@@ -3473,6 +3475,31 @@ mod tests {
         r.render().unwrap();
         r.set_export_source(None).unwrap();
         assert_eq!(r.needs(), [Resource { url: "/glyphs/Test Font/0-255".into() }]);
+    }
+
+    #[test]
+    fn editing_a_label_discovers_new_glyphs_and_reuses_previous_ranges() {
+        use serde_json::json;
+        let style = json!({"version":8,"glyphs":"/glyphs/{fontstack}/{range}",
+            "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[{"id":"label","type":"symbol","source":"s","layout":{"text-field":"A","text-font":["Test Font"]}}]
+        });
+        let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 256)).unwrap();
+        let draw = |r: &mut Renderer, c, size, range| {
+            let needs = r.needs();
+            assert_eq!(needs.len(), 1);
+            assert_eq!(needs[0].url, format!("/glyphs/Test Font/{range}"));
+            r.provide(&needs[0].url, Some(&synthetic_glyph_range(&[c], size, size, 16, 18)));
+            r.render().unwrap()
+        };
+        let latin = draw(&mut r, 'A', 16, "0-255");
+        assert!(latin.iter().any(|&c| c != 0));
+        r.set_layout_property("label", "text-field", json!("あ")).unwrap();
+        let kana = draw(&mut r, 'あ', 12, "12288-12543");
+        assert!(kana.iter().any(|&c| c != 0) && kana != latin);
+        r.set_layout_property("label", "text-field", json!("A")).unwrap();
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap() == latin);
     }
 
     #[test]

@@ -163,3 +163,62 @@ fn zoom_out_preview_keeps_vector_data_while_intermediate_requests_are_pending() 
         assert_eq!(request(&r), url);
     }
 }
+
+#[test]
+fn raising_layer_maxzoom_refreshes_overzoom_slices_without_reloading_data() {
+    let style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":0}},
+    "layers":[
+        {"id":"dots","type":"circle","source":"s","source-layer":"p","maxzoom":1,
+         "paint":{"circle-color":"red","circle-radius":5}},
+        {"id":"other","type":"circle","source":"s","source-layer":"q"}
+    ]});
+    let view = View::tile(2, 1, 1, 512);
+    let data = tile(mvt::GeomType::Point, vec![[1536, 1536]], &[]);
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.provide(&request(&r), Some(&data));
+    let initial = r.render().unwrap();
+    assert!(initial.iter().all(|b| *b == 0));
+    assert!(!r.sources["s"].vector_layers.borrow().is_empty());
+    assert!(!r.sources["s"].slice_last_used.borrow().is_empty());
+    r.set_layer_zoom_range("dots", None, None).unwrap();
+    assert!(r.sources["s"].slice_last_used.borrow().is_empty());
+    assert!(r.needs().is_empty());
+    assert_eq!(r.render().unwrap().as_chunks::<4>().0[256 * 512 + 256], [255, 0, 0, 255]);
+    r.set_layer_zoom_range("dots", None, Some(1.)).unwrap();
+    assert!(r.render().unwrap() == initial);
+}
+
+#[test]
+fn editing_widens_mvt_key_selection_only_when_needed() {
+    let style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"],"promoteId":"fid"}},
+        "layers":[{"id":"dots","type":"circle","source":"s","source-layer":"p",
+        "paint":{"circle-color":["case",["==",["id"],42],"#00ff00","#ff0000"]}}]});
+    let view = View::tile(0, 0, 0, 64);
+    let compiled = CompiledStyle::compile(&style.to_string()).unwrap();
+    let mut r = Renderer::from_style(&compiled, view);
+    let data =
+        tile(mvt::GeomType::Point, vec![[2048, 2048]], &[("fid", Value::Number(42.)), ("rank", Value::Number(5.))]);
+    r.provide(&request(&r), Some(&data));
+    let initial = r.render().unwrap();
+    assert_eq!(initial.as_chunks::<4>().0[32 * 64 + 32], [0, 255, 0, 255]);
+    r.set_filter("dots", json!(["has", "fid"])).unwrap();
+    assert!(r.needs().is_empty());
+    assert!(r.render().unwrap() == initial);
+    for rank in [3, 5] {
+        let filter = json!(["==", ["get", "rank"], rank]);
+        r.set_filter("dots", filter.clone()).unwrap();
+        if rank == 3 {
+            assert!(!compiled.sources["s"].requirements["p"].keys.contains("rank"));
+            assert!(r.sources["s"].requirements["p"].keys.contains("rank"));
+            r.provide(&request(&r), Some(&data));
+        }
+        assert!(r.needs().is_empty());
+        let mut next = style.clone();
+        next["layers"][0]["filter"] = filter;
+        let mut fresh = Renderer::new(&next.to_string(), view).unwrap();
+        fresh.provide(&request(&fresh), Some(&data));
+        let actual = r.render().unwrap();
+        assert!(actual == fresh.render().unwrap());
+        assert_eq!(actual == initial, rank == 5);
+    }
+}
