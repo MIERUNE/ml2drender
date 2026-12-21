@@ -26,3 +26,18 @@ and check the reuse summary. For IDs that changed from skip to pass, look
 up each case in `target/test-report/render/hyab.json`. Among references
 with `diff == 0`, take the smallest square root of `squares / (width * height)`
 using the case's reported size. Take the maximum across the new cases.
+
+## Global state after a batch
+
+Run the focused test in this checkout.
+
+```sh
+cargo test --locked --release -p ml2drender --lib edits::tests::edited_filters_follow_global_state_changes -- --exact
+```
+
+The test compares a reused renderer with freshly compiled styles when a
+filter changes which global state key it reads. It then removes the
+border's state-dependent filter and adds one to the fill in a single
+batch. Only the fill should remain in the reader list. With the default
+state the image stays unchanged. Setting `show` to false must change the
+next frame without recompiling the entire style.
