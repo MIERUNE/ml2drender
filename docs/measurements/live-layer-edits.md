@@ -1,0 +1,68 @@
+# Live layer, source and image render tests
+
+The runner draws an initial view before replaying edits. It applies each
+layer or source change with `Renderer::set_style` and each image change
+with `Renderer::add_image` or `Renderer::remove_image`. An intermediate
+wait loads the required resources and draws on the same renderer.
+
+Structural replay accepts layer appends and removals, source additions
+and removals, and local PNG additions and removals. It checks for unsupported
+layers and sources at every step, even when a later operation removes them.
+Tests with named insertion points, live image options, timed waits, fades
+or mixed structural and property/state changes remain excluded.
+
+## Coverage
+
+Measured on macOS arm64 with GL JS fixtures `e99b5baab` and demotiles
+`601ae60`. The base for the live edits is [#224](https://github.com/MIERUNE/ml2drender/pull/224)
+at `f3a180d`.
+
+| Native release | GL JS passes | Known failures | Skips | Projected passes |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline `a2ed69a` | 1,274 | 14 | 578 | 11 |
+| [Inline style replacement](set-style.md) | 1,348 | 14 | 504 | 11 |
+| Live layer, source and image edits | 1,375 | 14 | 477 | 11 |
+| With `font-faces` | 1,379 | 14 | 473 | 11 |
+
+The increase over inline style replacement is 27 cases. Six also run in
+[#225](https://github.com/MIERUNE/ml2drender/pull/225) as empty-map source
+setup. The remaining 21 are required by the
+[coverage manifest](../../crates/cli/tests/render-coverage.txt).
+
+| Group | Additional cases |
+| --- | ---: |
+| Layer changes | 15 |
+| Source changes | 2 |
+| Runtime images | 4 |
+
+All 21 match at least one reference with zero pixelmatch differences and
+HyAB RMSE below 0.001408. No comparison limits changed. The previously
+skipped `runtime-styling/layer-add-fill` matched pixelmatch in a probe
+but its HyAB RMSE of 0.02317434 exceeds the default 0.005. The
+[exclusions file](../../crates/cli/tests/exclusions.json) lists this case
+under `pending_quality` so its skip reason is visible.
+
+Native and WASI SIMD each preserved the status and hash of all 1,299
+baseline renders on the same target. All 1,400 repeat renders matched on
+each target. The 21 additional cases also had identical hashes across
+targets. The native `font-faces` build preserved all 1,400 default hashes
+and all 1,404 repeat renders matched.
+
+## Reproduction
+
+Use the same fixtures in each checkout. Save the default native report
+before running the optional font build.
+
+```sh
+ML2D_VERIFY_REUSE=1 cargo run --release --locked -p ml2drender-cli -- render-tests
+cargo build --locked -p ml2drender-cli --profile wasm --target wasm32-wasip1
+node scripts/render-wasm.ts
+ML2D_VERIFY_REUSE=1 cargo run --release --locked -p ml2drender-cli --features font-faces -- render-tests
+```
+
+Use `target/test-report/render` for native results and
+`target/test-report/wasm/render` for WASI. Compare status and hash by
+fixture ID in `results.json` on the same target. Check `reuse.json` for
+errors. In `hyab.json`, use the same reference for the mismatched pixel
+count (`round(diff * width * height)`) and RMSE
+(`sqrt(squares / (width * height))`).
