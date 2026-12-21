@@ -3633,7 +3633,7 @@ mod tests {
             field(3, &[&[1 << 3, b'A'][..], &field(2, &[255; 49]), &[3 << 3, 1, 4 << 3, 1, 7 << 3, 2]].concat());
         r.provide(url, Some(&field(1, &glyph)));
         let (complete, _) = r.render_frame(0, None).unwrap();
-        assert!(complete.chunks_exact(4).any(|p| p[3] != 0));
+        assert!(complete.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
         for lon in [46., 45.] {
             r.set_view(View { center: [lon, 40.], ..view });
             assert!(r.needs().is_empty());
