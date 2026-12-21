@@ -310,14 +310,11 @@ pub fn run(root: &Path, filter: Option<&str>) {
     let quality = suite.quality.lock().unwrap();
     fs::write(out_dir.join("hyab.json"), json!({"levels": crate::pixelmatch::LEVELS,"cases": *quality}).to_string())
         .unwrap();
+    invalid |= !crate::quality::check(&results, &quality, filter, &mut md);
     print!("{md}");
     fs::write(out_dir.join("summary.md"), &md).unwrap();
     fs::write(out_dir.join("results.json"), serde_json::to_string_pretty(&results).unwrap()).unwrap();
     eprintln!("report: {}", out_dir.display());
-    let ids = |status: &str| -> Vec<String> {
-        results.iter().filter(|r| r["status"] == status).map(|r| r["id"].as_str().unwrap().to_string()).collect()
-    };
-    crate::check_known_failures(&ids("fail"), &ids("pass"), &out_dir.join("summary.md"));
     if invalid {
         std::process::exit(1);
     }
