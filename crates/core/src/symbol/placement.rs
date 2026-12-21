@@ -759,6 +759,9 @@ impl<'a> BucketPlacer<'a> {
         let x = b.anchor[0] + p.translation[0];
         let y = b.anchor[1] + p.translation[1];
         if let Some((dist_ratio, persp_ratio, anchor_occluded, pitched_corr)) = self.proj.globe_perspective([x, y]) {
+            if anchor_occluded {
+                return ([f64::NAN; 4], true, persp_ratio);
+            }
             if p.pitch_with_map {
                 let zoom_fraction = self.ctx.transform.zoom - self.bucket.tile.overscaled_z as f64;
                 let mut dist_mult = 2f64.powf(-zoom_fraction) * pitched_corr;
@@ -808,9 +811,6 @@ impl<'a> BucketPlacer<'a> {
                     }
                 }
                 return (aabb, !any_visible, persp_ratio);
-            }
-            if anchor_occluded {
-                return ([f64::NAN; 4], true, persp_ratio);
             }
             let pt = self.proj.project([x, y]);
             let m = p.text_pixel_ratio * persp_ratio;
@@ -1094,13 +1094,13 @@ impl<'a> BucketPlacer<'a> {
             let pad = index.padding;
             let screen = |b: [f64; 4]| [b[0] - pad, b[1] - pad, b[2] - pad, b[3] - pad];
             let mut d = CollisionDebug { text_placed: out.text, icon_placed: out.icon, ..Default::default() };
-            if let Some(text_box) = &inst.text_box {
+            if !text_occluded && let Some(text_box) = &inst.text_box {
                 // With no box tried, GL JS shows the unshifted box (`placedFakeGlyphBox`).
                 let b = placed_text.map_or_else(|| self.project_box(text_box, &self.text_params, None), |p| p.0);
                 let unused = self.has_variable_anchors && !inst.anchor_offsets.is_empty() && out.variable.is_none();
                 d.text = Some((screen(b), unused));
             }
-            if let Some((b, _, _)) = placed_icon {
+            if !icon_occluded && let Some((b, _, _)) = placed_icon {
                 d.icon = Some((screen(b), false));
             }
             if let Some((cs, collided)) = circles {
@@ -1240,7 +1240,7 @@ mod tests {
                 }
             }]
         }));
-        let bucket = Rc::new(SymbolBucket {
+        let mut bucket = Rc::new(SymbolBucket {
             glyph_layer: None,
             tile,
             features: vec![],
@@ -1312,6 +1312,39 @@ mod tests {
         let far = CollisionBox { anchor: [EXTENT - 200., y], x1: -50., y1: -50., x2: 50., y2: 50. };
         let (_, far_occluded, _) = placer.project_box_with_status(&far, &placer.text_params, None);
         assert!(far_occluded, "box entirely behind the horizon must remain occluded");
+
+        // An anchor behind the horizon stays occluded even if its shifted/wide box pokes onto
+        // the front hemisphere, and placement emits no collision debug box for it.
+        let occluded_anchor_wide = CollisionBox { anchor: [EXTENT - 200., y], x1: -3000., y1: -50., x2: 50., y2: 50. };
+        let (_, wide_occluded, _) = placer.project_box_with_status(&occluded_anchor_wide, &placer.text_params, None);
+        assert!(wide_occluded, "occluded anchor must stay occluded even when box corners cross the horizon");
+
+        drop(placer);
+        drop(buckets);
+        Rc::get_mut(&mut bucket).unwrap().instances.push(crate::symbol::layout::SymbolInstance {
+            anchor: occluded_anchor_wide.anchor,
+            feature_index: 0,
+            text: [None, None, None],
+            vertical_text: None,
+            icon: None,
+            vertical_icon: None,
+            text_box: Some(occluded_anchor_wide),
+            vertical_text_box: None,
+            icon_box: Some(occluded_anchor_wide),
+            vertical_icon_box: None,
+            collision_circle_diameter: None,
+            num_glyph_vertices: 4,
+            num_vertical_glyph_vertices: 0,
+            num_icon_vertices: 4,
+            anchor_offsets: Vec::new(),
+            text_box_scale: 1.0,
+        });
+        let debug_buckets = [bucket];
+        let debug_lb = LayerBuckets { layer: &style.layers[0], buckets: &debug_buckets, group: 0, debug: true };
+        let (placements, debug_out) = place(&ctx, &[debug_lb], false, &mut None);
+        assert!(!placements[0][0][0].text && !placements[0][0][0].icon);
+        let debug = debug_out[0][0][0].as_ref().expect("debug entry recorded");
+        assert!(debug.text.is_none() && debug.icon.is_none(), "occluded globe symbol must not emit debug boxes");
     }
 
     #[test]

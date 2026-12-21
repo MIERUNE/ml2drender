@@ -305,9 +305,9 @@
       "reason": "Collision debug boxes at viewport-translated icon edges."
     },
     "projection/globe/collision-text-point-pole-to-pole": {
-      "max_diff_pixels": 181,
-      "max_hyab_rmse": 0.021776,
-      "reason": "Collision debug shows red boxes for two labels hidden near the poles; GL JS shows none."
+      "max_diff_pixels": 27,
+      "max_hyab_rmse": 0.007185,
+      "reason": "GL debug box corner-rule differences (14 px), globe horizon edge pixels (4 px), and minor polar glyph subpixel differences (9 px)."
     },
     "projection/globe/icon-text-translate-viewport": {
       "max_diff_pixels": 22,
