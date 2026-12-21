@@ -49,6 +49,18 @@ pub struct GridIndex {
 }
 
 impl GridIndex {
+    /// Empty the index for a new placement, keeping the cell allocations when the size matches.
+    fn reset(&mut self, width: f64, height: f64, cell: f64) {
+        // Every caller uses the same cell size, so equal sizes mean equal cell counts.
+        if self.width != width || self.height != height {
+            *self = GridIndex::new(width, height, cell);
+            return;
+        }
+        self.box_cells.iter_mut().chain(&mut self.circle_cells).for_each(Vec::clear);
+        self.boxes.clear();
+        self.circles.clear();
+    }
+
     pub fn new(width: f64, height: f64, cell: f64) -> GridIndex {
         let (x_cells, y_cells) = ((width / cell).ceil() as usize, (height / cell).ceil() as usize);
         GridIndex {
@@ -209,6 +221,18 @@ impl CollisionIndex {
             grid_right: w,
             grid_bottom: h,
         }
+    }
+
+    /// Reuse `index` for a placement on a `width` x `height` screen, or create one.
+    pub fn reuse(index: Option<CollisionIndex>, width: f64, height: f64, padding: f64) -> CollisionIndex {
+        let Some(mut index) = index else { return CollisionIndex::new(width, height, padding) };
+        let (w, h) = (width + 2.0 * padding, height + 2.0 * padding);
+        index.grid.reset(w, h, 25.0);
+        index.ignored.reset(w, h, 25.0);
+        index.padding = padding;
+        (index.screen_right, index.screen_bottom, index.grid_right, index.grid_bottom) =
+            (width + padding, height + padding, w, h);
+        index
     }
 
     fn inside_grid(&self, b: [f64; 4]) -> bool {
@@ -421,10 +445,12 @@ pub fn place(
     ctx: &Ctx,
     layers: &[LayerBuckets],
     tiled: bool,
+    scratch: &mut Option<CollisionIndex>,
 ) -> (Vec<Vec<Vec<InstancePlacement>>>, Vec<Vec<Vec<Option<CollisionDebug>>>>) {
     let t = ctx.transform;
     let padding = if tiled { TILE_VIEWPORT_PADDING } else { VIEWPORT_PADDING };
-    let mut index = CollisionIndex::new(t.width, t.height, padding);
+    // The grid cells keep their capacity from the previous placement on this renderer.
+    let mut index = CollisionIndex::reuse(scratch.take(), t.width, t.height, padding);
     let mut out: Vec<Vec<Vec<InstancePlacement>>> = layers
         .iter()
         .map(|l| l.buckets.iter().map(|b| vec![InstancePlacement::default(); b.instances.len()]).collect())
@@ -576,6 +602,7 @@ pub fn place(
             }
         }
     }
+    *scratch = Some(index);
     (out, debug_out)
 }
 
@@ -1173,6 +1200,21 @@ mod tests {
     use crate::style::Style;
     use crate::symbol::layout::{CollisionBox, SizeData};
     use crate::tile::{RenderTile, TileId, Transform};
+
+    #[test]
+    fn reused_collision_index_is_empty_and_resized() {
+        let mut index = CollisionIndex::new(100., 100., 10.);
+        index.grid.insert(Overlap::Never, 0, [20., 20., 40., 40.]);
+        index.ignored.insert_circle(Overlap::Never, 0, 30., 30., 5.);
+        assert!(index.grid.hit_test([25., 25., 30., 30.], Overlap::Never, 0));
+        let index = CollisionIndex::reuse(Some(index), 100., 100., 10.);
+        assert!(!index.grid.hit_test([25., 25., 30., 30.], Overlap::Never, 0));
+        assert!(!index.ignored.hit_test_circle(30., 30., 5., Overlap::Never, 0));
+        let mut index = CollisionIndex::reuse(Some(index), 300., 200., 10.);
+        assert_eq!((index.grid_right, index.grid_bottom, index.screen_right), (320., 220., 310.));
+        index.grid.insert(Overlap::Never, 0, [300., 200., 310., 210.]);
+        assert!(index.grid.hit_test([305., 205., 306., 206.], Overlap::Never, 0));
+    }
 
     #[test]
     fn globe_pitched_box_straddling_horizon_projects_occluded_corners() {
