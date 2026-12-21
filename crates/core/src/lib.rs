@@ -24,6 +24,8 @@ mod projection;
 mod proptests;
 mod render;
 mod sprite;
+#[cfg(test)]
+mod state_replay;
 mod style;
 mod supercluster;
 mod symbol;
@@ -435,32 +437,8 @@ pub struct Renderer {
     feature_states: render::FeatureStates,
 }
 
-fn changed_global_state_keys<'a>(
-    prev: Option<&'a expression::GlobalState>,
-    next: Option<&'a expression::GlobalState>,
-) -> hash::HashSet<&'a str> {
-    let mut changed = hash::HashSet::default();
-    let prev = prev.map(|s| s.values());
-    let next = next.map(|s| s.values());
-    if let Some(prev) = prev {
-        for (k, v) in prev.iter() {
-            if !next.and_then(|m| m.get(k)).is_some_and(|w| value_same(v, w)) {
-                changed.insert(k.as_ref());
-            }
-        }
-    }
-    if let Some(next) = next {
-        for (k, v) in next.iter() {
-            if !prev.and_then(|m| m.get(k)).is_some_and(|w| value_same(v, w)) {
-                changed.insert(k.as_ref());
-            }
-        }
-    }
-    changed
-}
-
 fn object_same(a: &expression::Object, b: &expression::Object) -> bool {
-    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| value_same(v, w)))
+    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| v.cache_eq(w)))
 }
 
 fn layer_feature_states_eq(
@@ -482,24 +460,6 @@ fn feature_states_eq(a: &render::FeatureStates, b: &render::FeatureStates) -> bo
                         .all(|(l, ma)| sb.layers.get(l).is_some_and(|mb| layer_feature_states_eq(ma, mb)))
             })
         })
-}
-
-fn value_same(a: &expression::Value, b: &expression::Value) -> bool {
-    use expression::Value as V;
-    match (a, b) {
-        (V::Null, V::Null) => true,
-        (V::Bool(x), V::Bool(y)) => x == y,
-        (V::Number(x), V::Number(y)) => x.to_bits() == y.to_bits(),
-        (V::String(x), V::String(y)) => x == y,
-        (V::Array(x), V::Array(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(u, v)| value_same(u, v)),
-        (V::Object(x), V::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| value_same(v, w)))
-        }
-        (V::Color(x), V::Color(y)) => x == y,
-        // JSON erases type information. Treat other values as changed unless we
-        // can prove equality without losing data used during evaluation.
-        _ => false,
-    }
 }
 
 fn json_feature_id_key(id: Option<&J>) -> Option<String> {
@@ -899,7 +859,7 @@ impl Renderer {
 
     fn apply_style_projection(&mut self, view: View) {
         let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
-        let globeness = self.style.globeness(zoom);
+        let globeness = self.style.globeness_with_state(zoom, self.global_state.as_ref());
         if globeness > 0.0 && view.width > 0 && view.height > 0 {
             let clamped = View { zoom, ..view };
             let (warp, mercator) = reproject::Warp::new_globe(&clamped, globeness);
@@ -991,17 +951,20 @@ impl Renderer {
     /// key (and label plans when a symbol layer's filter, layout, or visibility reads a changed
     /// key), keeping paint-only updates bucket-warm along with decoded tiles, sprites and glyphs.
     pub fn set_global_state(&mut self, state: Option<expression::GlobalState>) {
-        let state = state.filter(|s| !s.values().is_empty());
-        let changed = changed_global_state_keys(self.global_state.as_ref(), state.as_ref());
+        let state = state.filter(|s| s.values().iter().any(|(_, v)| !v.is_null()));
+        let changed: Vec<&str> =
+            expression::GlobalState::changed_keys(self.global_state.as_ref(), state.as_ref()).collect();
         if changed.is_empty() {
             return;
         }
         let intersects = |keys: &BTreeSet<String>| !keys.is_empty() && changed.iter().any(|&k| keys.contains(k));
+        let update_projection = intersects(&self.style.projection_state_keys);
         let mut invalidated_layouts: HashMap<&str, hash::HashSet<usize>> = HashMap::default();
         let mut invalidated_rounded: HashMap<&str, hash::HashSet<usize>> = HashMap::default();
         let mut clear_glyph_plan = false;
-        for layer in &self.style.layers {
-            let (bucket_dirty, visibility_dirty, paint_dirty) = match &layer.global_state_keys {
+        for (index, state_keys) in &self.style.state_readers {
+            let layer = &self.style.layers[*index];
+            let (bucket_dirty, visibility_dirty, paint_dirty) = match state_keys {
                 Some(keys) => (
                     intersects(&keys.filter) || intersects(&keys.layout),
                     intersects(&keys.visibility),
@@ -1035,6 +998,13 @@ impl Renderer {
             invalidated_rounded.into_iter().map(|(s, ls)| (s.to_owned(), ls)).collect();
         self.invalidate_frame();
         self.global_state = state;
+        if update_projection {
+            match &self.projected {
+                Some(ActiveProjection::Projected(..)) => {}
+                Some(ActiveProjection::Globe { view, .. }) => self.apply_style_projection(*view),
+                None => self.apply_style_projection(self.view),
+            }
+        }
         if clear_glyph_plan {
             *self.glyph_plan.get_mut() = None;
         }
@@ -1090,7 +1060,7 @@ impl Renderer {
             .map_for_mut(source_layer)
             .entry(id.to_owned())
             .or_insert_with(|| std::sync::Arc::new(expression::Object::new()));
-        if !state.iter().any(|(k, v)| !entry.get(k).is_some_and(|prev| value_same(prev, v))) {
+        if !state.iter().any(|(k, v)| !entry.get(k).is_some_and(|prev| prev.cache_eq(v))) {
             return;
         }
         let obj = std::sync::Arc::make_mut(entry);
@@ -4587,7 +4557,7 @@ mod tests {
         {
             let mut r = make();
             let mut state = expression::Object::new();
-            let blue = expression::Value::Color(expression::color::Color::new(0., 0., 1., 1.).into());
+            let blue = expression::Value::from(expression::color::Color::new(0., 0., 1., 1.));
             state.insert("color".into(), expression::Value::from_json(&blue.to_json()));
             r.set_feature_state("s", None, "1", &state);
             prime_fade(&mut r);
@@ -6788,6 +6758,176 @@ mod tests {
         // Clearing feature states matches the original render bit for bit.
         r.set_feature_states_json(None).unwrap();
         assert_eq!(r.render().unwrap(), base);
+    }
+
+    #[test]
+    fn property_plan_dependencies_gate_feature_state_lookups() {
+        use expression::analysis::Dependencies;
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {
+                "g": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "type": "Feature",
+                                "id": 1,
+                                "properties": {"c": "red", "w": 6, "r": 12},
+                                "geometry": {"type": "Polygon", "coordinates": [[[-10, -10], [10, -10], [10, 10], [-10, 10], [-10, -10]]]}
+                            },
+                            {
+                                "type": "Feature",
+                                "id": 2,
+                                "properties": {"c": "green", "w": 4, "r": 8},
+                                "geometry": {"type": "LineString", "coordinates": [[-10, 0], [10, 0]]}
+                            },
+                            {
+                                "type": "Feature",
+                                "id": 3,
+                                "properties": {"c": "blue", "w": 4, "r": 10},
+                                "geometry": {"type": "Point", "coordinates": [0, 0]}
+                            }
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "fill-plain", "type": "fill", "source": "g", "paint": {"fill-color": ["get", "c"]}},
+                {"id": "fill-state", "type": "fill", "source": "g", "paint": {"fill-color": ["coalesce", ["feature-state", "color"], ["get", "c"]]}},
+                {"id": "line-plain", "type": "line", "source": "g", "paint": {"line-color": ["get", "c"], "line-width": ["get", "w"]}},
+                {"id": "line-state", "type": "line", "source": "g", "paint": {"line-color": ["coalesce", ["feature-state", "color"], ["get", "c"]], "line-width": ["get", "w"]}},
+                {"id": "circle-plain", "type": "circle", "source": "g", "paint": {"circle-color": ["get", "c"], "circle-radius": ["get", "r"]}},
+                {"id": "circle-state", "type": "circle", "source": "g", "paint": {"circle-color": ["coalesce", ["feature-state", "color"], ["get", "c"]], "circle-radius": ["get", "r"]}}
+            ]
+        })
+        .to_string();
+        let view = View { center: [0.0, 0.0], zoom: 2.0, tiled: false, ..View::tile(0, 0, 0, 128) };
+        let mut r = Renderer::new(&style, view).unwrap();
+        let base = r.render().unwrap();
+        assert!(!r.style.layers[0].fill_plan.get().unwrap().dependencies().contains(Dependencies::FEATURE_STATE));
+        assert!(r.style.layers[1].fill_plan.get().unwrap().dependencies().contains(Dependencies::FEATURE_STATE));
+        assert!(!r.style.layers[2].line_plan.get().unwrap().dependencies().contains(Dependencies::FEATURE_STATE));
+        assert!(r.style.layers[3].line_plan.get().unwrap().dependencies().contains(Dependencies::FEATURE_STATE));
+        assert!(!r.style.layers[4].circle_plan.get().unwrap().dependencies().contains(Dependencies::FEATURE_STATE));
+        assert!(r.style.layers[5].circle_plan.get().unwrap().dependencies().contains(Dependencies::FEATURE_STATE));
+
+        r.set_feature_states_json(Some(
+            r#"[{"source":"g","id":1,"state":{"color":"yellow"}},{"source":"g","id":2,"state":{"color":"cyan"}},{"source":"g","id":3,"state":{"color":"magenta"}}]"#,
+        ))
+        .unwrap();
+        let hovered = r.render().unwrap();
+        assert_ne!(hovered, base);
+        let center = (64 * 128 + 64) * 4;
+        assert_eq!(&hovered[center..center + 4], &[255, 0, 255, 255]);
+    }
+
+    #[test]
+    fn state_updates_preserve_reference_identity_key_order_and_projection() {
+        use expression::{GlobalState, Object, Value};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let view = View {
+            center: [0., 0.],
+            zoom: 0.,
+            bearing: 0.,
+            width: 128,
+            height: 128,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        };
+        let states = |shared: bool| -> Object {
+            let x = Value::from_json(&json!([1]));
+            let y = if shared { x.clone() } else { Value::from_json(&json!([1])) };
+            [("x".into(), x), ("y".into(), y)].into_iter().collect()
+        };
+        let snapshot = |shared: bool| GlobalState::from(Arc::new(states(shared)));
+
+        // 1. global-state array reference identity observed by `==`
+        {
+            let doc = json!({"version":8,"sources":{},"state":{"x":{"default":0},"y":{"default":0}},"layers":[
+                {"id":"bg","type":"background","paint":{"background-color":
+                    ["case",["==",["global-state","x"],["global-state","y"]],"red","blue"]}}]});
+            let make = || Renderer::new(&doc.to_string(), view).unwrap();
+            let mut reused = make();
+            assert_eq!(reused.style.state_readers.len(), 1);
+            reused.set_global_state(Some(snapshot(true)));
+            let initial = reused.render().unwrap();
+            let mut fresh = make();
+            fresh.set_global_state(Some(snapshot(false)));
+            let reference = fresh.render().unwrap();
+            assert_eq!(&initial[..4], &[255, 0, 0, 255]);
+            assert_eq!(&reference[..4], &[0, 0, 255, 255]);
+            reused.set_global_state(Some(snapshot(false)));
+            assert_eq!(reused.render().unwrap(), reference);
+        }
+
+        // 2. feature-state array reference identity observed by `==`
+        {
+            let doc = json!({"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Feature","id":1,
+                "geometry":{"type":"Point","coordinates":[0,0]},"properties":{}}}},"layers":[
+                {"id":"pt","type":"circle","source":"g","paint":{"circle-radius":10,"circle-color":
+                    ["case",["==",["feature-state","x"],["feature-state","y"]],"red","blue"]}}]});
+            let make = || Renderer::new(&doc.to_string(), view).unwrap();
+            let mut reused = make();
+            assert!(reused.style.state_readers.is_empty());
+            reused.set_feature_state("g", None, "1", &states(true));
+            let initial = reused.render().unwrap();
+            let mut fresh = make();
+            fresh.set_feature_state("g", None, "1", &states(false));
+            let reference = fresh.render().unwrap();
+            let center = (64 * 128 + 64) * 4;
+            assert_eq!(&initial[center..center + 4], &[255, 0, 0, 255]);
+            assert_eq!(&reference[center..center + 4], &[0, 0, 255, 255]);
+            reused.set_feature_state("g", None, "1", &states(false));
+            assert_eq!(reused.render().unwrap(), reference);
+        }
+
+        // 3. JSON object key order change observed by `to-string`
+        {
+            let doc = json!({"version":8,"sources":{},"state":{"v":{"default":""}},"layers":[
+                {"id":"bg","type":"background","paint":{"background-color":
+                    ["case",["==",["to-string",["global-state","v"]],r#"{"a":1,"b":2}"#],"red","blue"]}}]});
+            let make = || Renderer::new(&doc.to_string(), view).unwrap();
+            let next = r#"{"v":{"b":2,"a":1}}"#;
+            let mut reused = make();
+            reused.set_global_state_json(Some(r#"{"v":{"a":1,"b":2}}"#)).unwrap();
+            let initial = reused.render().unwrap();
+            let mut fresh = make();
+            fresh.set_global_state_json(Some(next)).unwrap();
+            let reference = fresh.render().unwrap();
+            assert_eq!(&initial[..4], &[255, 0, 0, 255]);
+            assert_eq!(&reference[..4], &[0, 0, 255, 255]);
+            reused.set_global_state_json(Some(next)).unwrap();
+            assert_eq!(reused.render().unwrap(), reference);
+        }
+
+        // 4. `projection.type` reading `global-state`
+        {
+            let make = |name: &str| {
+                Renderer::new(
+                    &json!({"version":8,"sources":{},"state":{"p":{"default":name}},
+                        "projection":{"type":["global-state","p"]},
+                        "layers":[{"id":"bg","type":"background","paint":{"background-color":"green"}}]
+                    })
+                    .to_string(),
+                    view,
+                )
+                .unwrap()
+            };
+            let mut reused = make("mercator");
+            assert!(reused.style.projection_state_keys.contains("p"));
+            let initial = reused.render().unwrap();
+            let globe = make("globe").render().unwrap();
+            assert_ne!(initial[..4], globe[..4]);
+            reused.set_global_state_json(Some(r#"{"p":"globe"}"#)).unwrap();
+            assert_eq!(reused.render().unwrap(), globe);
+            reused.set_global_state(None);
+            assert_eq!(reused.render().unwrap(), initial);
+        }
     }
 
     #[test]

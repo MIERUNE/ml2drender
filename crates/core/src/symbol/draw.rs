@@ -10,9 +10,8 @@ use crate::expression::Value;
 use crate::image::Filter;
 use crate::render::raster::{self, Rgba, Target};
 use crate::render::{Ctx, EXTENT, color, num};
-use crate::style::{Layer, PropValue};
+use crate::style::Layer;
 use crate::tile::{RenderTile, Transform};
-use std::borrow::Cow;
 use std::rc::Rc;
 
 type P = [f64; 2];
@@ -385,7 +384,7 @@ fn draw_pass(
     let lookup = |name: &str| ctx.images.contains_key(name);
     let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
     let mut pass = PassPaint::new(layer, is_text, ctx, &buckets[0], &env);
-    let halo_const = pass.fixed[3].as_ref().map(num);
+    let halo_const = pass.halo_const;
     let letter_spacing = if is_text && layer.layout("text-letter-spacing").is_feature_constant() {
         num(&lay_now("text-letter-spacing"))
     } else {
@@ -497,11 +496,15 @@ fn rotate(v: P, a: f64) -> P {
 /// Color, halo color, opacity, halo width and halo blur for one icon or text pass.
 /// All buckets use the same display zoom. Keep feature-dependent values local
 /// to each symbol and apply formatted text overrides per section.
+#[allow(clippy::large_enum_variant)]
+enum PassPaintKind<'a, 'env> {
+    Fixed([Value; 5]),
+    Scan { layer: &'a Layer, scan: crate::expression::plan::PropertyScan<'env>, needs_state: bool },
+}
+
 struct PassPaint<'a, 'env> {
-    layer: &'a Layer,
-    props: [&'a PropValue; 5],
-    fixed: [Option<Value>; 5],
-    scan: Option<crate::expression::plan::PropertyScan<'env>>,
+    halo_const: Option<f64>,
+    kind: PassPaintKind<'a, 'env>,
 }
 
 impl<'a: 'env, 'env> PassPaint<'a, 'env> {
@@ -512,59 +515,54 @@ impl<'a: 'env, 'env> PassPaint<'a, 'env> {
         bucket: &SymbolBucket,
         env: &crate::expression::Environment<'env>,
     ) -> Self {
+        use crate::expression::analysis::Dependencies;
         use crate::expression::style::Paint as PaintKey;
-        let keys = if is_text {
-            [
-                PaintKey::TextColor,
-                PaintKey::TextHaloColor,
-                PaintKey::TextOpacity,
-                PaintKey::TextHaloWidth,
-                PaintKey::TextHaloBlur,
-            ]
+        let (slot, keys) = if is_text {
+            (
+                &layer.text_paint_plan,
+                [
+                    PaintKey::TextColor,
+                    PaintKey::TextHaloColor,
+                    PaintKey::TextOpacity,
+                    PaintKey::TextHaloWidth,
+                    PaintKey::TextHaloBlur,
+                ],
+            )
         } else {
-            [
-                PaintKey::IconColor,
-                PaintKey::IconHaloColor,
-                PaintKey::IconOpacity,
-                PaintKey::IconHaloWidth,
-                PaintKey::IconHaloBlur,
-            ]
+            (
+                &layer.icon_paint_plan,
+                [
+                    PaintKey::IconColor,
+                    PaintKey::IconHaloColor,
+                    PaintKey::IconOpacity,
+                    PaintKey::IconHaloWidth,
+                    PaintKey::IconHaloBlur,
+                ],
+            )
         };
         let props = keys.map(|k| layer.paint(k));
-        let fixed = props.map(|p| p.is_feature_constant().then(|| ctx.eval(p, None, &bucket.tile, ctx.transform.zoom)));
-        let scan = if fixed.iter().all(Option::is_some) {
-            None
+        if props.iter().all(|p| p.is_feature_constant()) {
+            let fixed = props.map(|p| ctx.eval(p, None, &bucket.tile, ctx.transform.zoom));
+            let halo_const = Some(num(&fixed[3]));
+            Self { halo_const, kind: PassPaintKind::Fixed(fixed) }
         } else {
-            let (slot, keys) = if is_text {
-                (
-                    &layer.text_paint_plan,
-                    [
-                        PaintKey::TextColor,
-                        PaintKey::TextHaloColor,
-                        PaintKey::TextOpacity,
-                        PaintKey::TextHaloWidth,
-                        PaintKey::TextHaloBlur,
-                    ],
-                )
-            } else {
-                (
-                    &layer.icon_paint_plan,
-                    [
-                        PaintKey::IconColor,
-                        PaintKey::IconHaloColor,
-                        PaintKey::IconOpacity,
-                        PaintKey::IconHaloWidth,
-                        PaintKey::IconHaloBlur,
-                    ],
-                )
-            };
-            slot.get_or_init(|| layer.prepare_properties(keys).map(Box::new)).as_ref().map(|plan| plan.scan(env))
-        };
-        Self { layer, props, fixed, scan }
+            let halo_const = props[3]
+                .is_feature_constant()
+                .then(|| num(&ctx.eval(props[3], None, &bucket.tile, ctx.transform.zoom)));
+            let plan = slot.get_or_init(|| Box::new(layer.property_plan(keys)));
+            Self {
+                halo_const,
+                kind: PassPaintKind::Scan {
+                    layer,
+                    scan: plan.scan(env),
+                    needs_state: plan.dependencies().contains(Dependencies::FEATURE_STATE),
+                },
+            }
+        }
     }
 
     fn set_tile(&mut self, tile: crate::expression::CanonicalTileId) {
-        if let Some(scan) = &mut self.scan {
+        if let PassPaintKind::Scan { scan, .. } = &mut self.kind {
             scan.set_tile(tile);
         }
     }
@@ -580,36 +578,23 @@ fn paint_for(
 ) -> Paint {
     let feature = &bucket.features[sym.feature];
     let override_color = if is_text { feature.text_colors.get(section).copied().flatten() } else { None };
-    if let Some(scan) = pass.scan.as_mut() {
-        let row = scan.evaluate_with_state(&feature.f.feature, ctx.feature_state(pass.layer, &feature.f));
-        let fill = match override_color {
-            Some(c) => crate::render::rgba_from_color(&c, 1.0),
-            None => color(&row[0], 1.0),
-        };
-        return Paint {
-            fill,
-            halo: color(&row[1], 1.0),
-            opacity: num(&row[2]) as f32,
-            halo_width: num(&row[3]) as f32,
-            halo_blur: num(&row[4]) as f32,
-        };
-    }
-    let p = |i: usize| match &pass.fixed[i] {
-        Some(v) => Cow::Borrowed(v),
-        None => {
-            Cow::Owned(ctx.eval_paint(pass.layer, pass.props[i], Some(&feature.f), &bucket.tile, ctx.transform.zoom))
+    let row: &[Value] = match &mut pass.kind {
+        PassPaintKind::Fixed(fixed) => fixed,
+        PassPaintKind::Scan { layer, scan, needs_state } => {
+            let state = needs_state.then(|| ctx.feature_state(layer, &feature.f)).flatten();
+            scan.evaluate_with_state(&feature.f.feature, state)
         }
     };
     let fill = match override_color {
         Some(c) => crate::render::rgba_from_color(&c, 1.0),
-        None => color(&p(0), 1.0),
+        None => color(&row[0], 1.0),
     };
     Paint {
         fill,
-        halo: color(&p(1), 1.0),
-        opacity: num(&p(2)) as f32,
-        halo_width: num(&p(3)) as f32,
-        halo_blur: num(&p(4)) as f32,
+        halo: color(&row[1], 1.0),
+        opacity: num(&row[2]) as f32,
+        halo_width: num(&row[3]) as f32,
+        halo_blur: num(&row[4]) as f32,
     }
 }
 
