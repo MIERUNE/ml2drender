@@ -438,14 +438,14 @@ fn changed_global_state_keys<'a>(
     let next = next.map(|s| s.values());
     if let Some(prev) = prev {
         for (k, v) in prev.iter() {
-            if !next.and_then(|m| m.get(k)).is_some_and(|w| value_same(v, w)) {
+            if !next.and_then(|m| m.get(k)).is_some_and(|w| v.structural_eq(w)) {
                 changed.insert(k.as_ref());
             }
         }
     }
     if let Some(next) = next {
         for (k, v) in next.iter() {
-            if !prev.and_then(|m| m.get(k)).is_some_and(|w| value_same(v, w)) {
+            if !prev.and_then(|m| m.get(k)).is_some_and(|w| v.structural_eq(w)) {
                 changed.insert(k.as_ref());
             }
         }
@@ -454,7 +454,7 @@ fn changed_global_state_keys<'a>(
 }
 
 fn object_same(a: &expression::Object, b: &expression::Object) -> bool {
-    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| value_same(v, w)))
+    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| v.structural_eq(w)))
 }
 
 fn layer_feature_states_eq(
@@ -476,24 +476,6 @@ fn feature_states_eq(a: &render::FeatureStates, b: &render::FeatureStates) -> bo
                         .all(|(l, ma)| sb.layers.get(l).is_some_and(|mb| layer_feature_states_eq(ma, mb)))
             })
         })
-}
-
-fn value_same(a: &expression::Value, b: &expression::Value) -> bool {
-    use expression::Value as V;
-    match (a, b) {
-        (V::Null, V::Null) => true,
-        (V::Bool(x), V::Bool(y)) => x == y,
-        (V::Number(x), V::Number(y)) => x.to_bits() == y.to_bits(),
-        (V::String(x), V::String(y)) => x == y,
-        (V::Array(x), V::Array(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(u, v)| value_same(u, v)),
-        (V::Object(x), V::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| value_same(v, w)))
-        }
-        (V::Color(x), V::Color(y)) => x == y,
-        // JSON erases type information. Treat other values as changed unless we
-        // can prove equality without losing data used during evaluation.
-        _ => false,
-    }
 }
 
 fn json_feature_id_key(id: Option<&J>) -> Option<String> {
@@ -1082,7 +1064,7 @@ impl Renderer {
             .map_for_mut(source_layer)
             .entry(id.to_owned())
             .or_insert_with(|| std::sync::Arc::new(expression::Object::new()));
-        if !state.iter().any(|(k, v)| !entry.get(k).is_some_and(|prev| value_same(prev, v))) {
+        if !state.iter().any(|(k, v)| !entry.get(k).is_some_and(|prev| prev.structural_eq(v))) {
             return;
         }
         let obj = std::sync::Arc::make_mut(entry);
@@ -4490,7 +4472,7 @@ mod tests {
         {
             let mut r = make();
             let mut state = expression::Object::new();
-            let blue = expression::Value::Color(expression::color::Color::new(0., 0., 1., 1.).into());
+            let blue = expression::Value::from(expression::color::Color::new(0., 0., 1., 1.));
             state.insert("color".into(), expression::Value::from_json(&blue.to_json()));
             r.set_feature_state("s", None, "1", &state);
             prime_fade(&mut r);
@@ -6691,6 +6673,69 @@ mod tests {
         // Clearing feature states matches the original render bit for bit.
         r.set_feature_states_json(None).unwrap();
         assert_eq!(r.render().unwrap(), base);
+    }
+
+    #[test]
+    fn property_plan_dependencies_gate_feature_state_lookups() {
+        use expression::analysis::Dependencies;
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {
+                "g": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "type": "Feature",
+                                "id": 1,
+                                "properties": {"c": "red", "w": 6, "r": 12},
+                                "geometry": {"type": "Polygon", "coordinates": [[[-10, -10], [10, -10], [10, 10], [-10, 10], [-10, -10]]]}
+                            },
+                            {
+                                "type": "Feature",
+                                "id": 2,
+                                "properties": {"c": "green", "w": 4, "r": 8},
+                                "geometry": {"type": "LineString", "coordinates": [[-10, 0], [10, 0]]}
+                            },
+                            {
+                                "type": "Feature",
+                                "id": 3,
+                                "properties": {"c": "blue", "w": 4, "r": 10},
+                                "geometry": {"type": "Point", "coordinates": [0, 0]}
+                            }
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "fill-plain", "type": "fill", "source": "g", "paint": {"fill-color": ["get", "c"]}},
+                {"id": "fill-state", "type": "fill", "source": "g", "paint": {"fill-color": ["coalesce", ["feature-state", "color"], ["get", "c"]]}},
+                {"id": "line-plain", "type": "line", "source": "g", "paint": {"line-color": ["get", "c"], "line-width": ["get", "w"]}},
+                {"id": "line-state", "type": "line", "source": "g", "paint": {"line-color": ["coalesce", ["feature-state", "color"], ["get", "c"]], "line-width": ["get", "w"]}},
+                {"id": "circle-plain", "type": "circle", "source": "g", "paint": {"circle-color": ["get", "c"], "circle-radius": ["get", "r"]}},
+                {"id": "circle-state", "type": "circle", "source": "g", "paint": {"circle-color": ["coalesce", ["feature-state", "color"], ["get", "c"]], "circle-radius": ["get", "r"]}}
+            ]
+        })
+        .to_string();
+        let view = View { center: [0.0, 0.0], zoom: 2.0, tiled: false, ..View::tile(0, 0, 0, 128) };
+        let mut r = Renderer::new(&style, view).unwrap();
+        let base = r.render().unwrap();
+        assert!(!r.style.layers[0].fill_plan.get().unwrap().dependencies().contains(Dependencies::FEATURE_STATE));
+        assert!(r.style.layers[1].fill_plan.get().unwrap().dependencies().contains(Dependencies::FEATURE_STATE));
+        assert!(!r.style.layers[2].line_plan.get().unwrap().dependencies().contains(Dependencies::FEATURE_STATE));
+        assert!(r.style.layers[3].line_plan.get().unwrap().dependencies().contains(Dependencies::FEATURE_STATE));
+        assert!(!r.style.layers[4].circle_plan.get().unwrap().dependencies().contains(Dependencies::FEATURE_STATE));
+        assert!(r.style.layers[5].circle_plan.get().unwrap().dependencies().contains(Dependencies::FEATURE_STATE));
+
+        r.set_feature_states_json(Some(
+            r#"[{"source":"g","id":1,"state":{"color":"yellow"}},{"source":"g","id":2,"state":{"color":"cyan"}},{"source":"g","id":3,"state":{"color":"magenta"}}]"#,
+        ))
+        .unwrap();
+        let hovered = r.render().unwrap();
+        assert_ne!(hovered, base);
+        let center = (64 * 128 + 64) * 4;
+        assert_eq!(&hovered[center..center + 4], &[255, 0, 255, 255]);
     }
 
     #[test]

@@ -1685,6 +1685,7 @@ impl<'a> Ctx<'a> {
         let canonical = Self::canonical(&tf.tile);
         let mut out = Vec::new();
         let filter = layer.filter().map(AsRef::as_ref);
+        let sort_prop = sort_key_prop.map(|p| layer.layout(p)).filter(|p| !p.is_constant());
         let geometry_type = |ty| match ty {
             mvt::GeomType::Unknown => ex::GeometryType::Unknown,
             mvt::GeomType::Point => ex::GeometryType::Point,
@@ -1711,11 +1712,9 @@ impl<'a> Ctx<'a> {
                 }
             }
             let geometry = if with_geometry { geometry.unwrap_or_else(scale_geometry) } else { Vec::new() };
-            let sort_key = match sort_key_prop.map(|p| layer.layout(p)) {
-                Some(p) if !p.is_constant() => {
-                    num(&p.evaluate(&self.eval_context(zoom).with_feature(&feature).with_canonical(canonical)))
-                }
-                _ => 0.0,
+            let sort_key = match sort_prop {
+                Some(p) => num(&p.evaluate(&self.eval_context(zoom).with_feature(&feature).with_canonical(canonical))),
+                None => 0.0,
             };
             // Symbols also resolve text, icons and their sort key with the wire ID.
             if layer.layer_type() != &ex::style::LayerType::Symbol {
@@ -1744,7 +1743,7 @@ impl<'a> Ctx<'a> {
                 prepare(index, false);
             }
         }
-        if sort_key_prop.is_some_and(|p| !layer.layout(p).is_constant()) {
+        if sort_prop.is_some() {
             out.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
         }
         out
@@ -1767,7 +1766,9 @@ impl<'a> Ctx<'a> {
         let mut input = self.eval_context(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
         if let Some(f) = f {
             input.set_feature(Some(&f.feature));
-            if let Some(state) = self.feature_state(layer, f) {
+            if p.dependencies().contains(ex::analysis::Dependencies::FEATURE_STATE)
+                && let Some(state) = self.feature_state(layer, f)
+            {
                 input.set_feature_state(state);
             }
         }
@@ -1829,10 +1830,7 @@ pub fn rgba_from_color(c: &crate::expression::color::Color, opacity: f64) -> Rgb
 
 /// Premultiplied color times opacity.
 pub fn color(v: &Value, opacity: f64) -> Rgba {
-    match v {
-        Value::Color(c) => rgba_from_color(c, opacity),
-        _ => [0.0; 4],
-    }
+    v.as_color().map_or([0.0; 4], |c| rgba_from_color(c, opacity))
 }
 
 /// Which part of a layer to draw. MapLibre draws opaque backgrounds and fill interiors in a
@@ -2120,6 +2118,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let lookup = |name: &str| ctx.images.contains_key(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut fill_scan = None;
+    let mut fill_needs_state = false;
     let mut scan = raster::Scan::default();
     let mut outline_edges = Vec::new();
     let mut earcut: Option<earcut::Earcut<f64>> = None;
@@ -2199,11 +2198,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             } else {
                 &[Paint::FillOpacity, Paint::FillColor]
             };
-            fill_scan = layer
-                .fill_plan
-                .get_or_init(|| layer.prepare_properties(keys.iter().copied()).map(Box::new))
-                .as_ref()
-                .map(|plan| plan.scan(&env));
+            let plan = layer.fill_plan.get_or_init(|| Box::new(layer.property_plan(keys.iter().copied())));
+            fill_needs_state = plan.dependencies().contains(ex::analysis::Dependencies::FEATURE_STATE);
+            fill_scan = Some(plan.scan(&env));
         }
         if let Some(scan) = &mut fill_scan {
             scan.set_tile(Ctx::canonical(&tf.tile));
@@ -2230,7 +2227,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         for (i, polygons) in groups {
             let f = &bucket.features[*i];
             let (opacity, fill_color, tint_color, outline_color) = if let Some(scan) = fill_scan.as_mut() {
-                let row = scan.evaluate_with_state(&f.feature, ctx.feature_state(layer, f));
+                let state = fill_needs_state.then(|| ctx.feature_state(layer, f)).flatten();
+                let row = scan.evaluate_with_state(&f.feature, state);
                 let opacity = num(&row[0]);
                 let fill_color = color(&row[1], opacity);
                 let tint_color = has_pattern.then(|| color(&row[1], 1.0));
@@ -2845,6 +2843,7 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
     let lookup = |name: &str| ctx.images.contains_key(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut scan = None;
+    let mut needs_state = false;
     let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
     let pitch_with_map =
         globe_warp.is_some() && ctx.paint(layer, "circle-pitch-alignment", None, &dummy_tile()).as_str() == Some("map");
@@ -2978,11 +2977,9 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         let to_world = ctx.tile_to_world(&tf.tile);
         let tr = ctx.translate(layer, "circle", &tf.tile);
         if shared.is_none() && scan.is_none() {
-            scan = layer
-                .circle_plan
-                .get_or_init(|| layer.prepare_properties(KEYS).map(Box::new))
-                .as_ref()
-                .map(|plan| plan.scan(&env));
+            let plan = layer.circle_plan.get_or_init(|| Box::new(layer.property_plan(KEYS)));
+            needs_state = plan.dependencies().contains(ex::analysis::Dependencies::FEATURE_STATE);
+            scan = Some(plan.scan(&env));
         }
         if let Some(scan) = &mut scan {
             scan.set_tile(Ctx::canonical(&tf.tile));
@@ -2990,11 +2987,10 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         let eval_paint = |scan: &mut Option<ex::plan::PropertyScan<'_>>, f: &BucketFeature| {
             if let Some(p) = shared {
                 p
-            } else if let Some(scan) = scan.as_mut() {
-                paint_from(scan.evaluate_with_state(&f.feature, ctx.feature_state(layer, f)))
             } else {
-                let row = KEYS.map(|k| ctx.eval_paint(layer, layer.paint(k), Some(f), &tf.tile, ctx.transform.zoom));
-                paint_from(&row)
+                let scan = scan.as_mut().expect("circle scan initialized");
+                let state = needs_state.then(|| ctx.feature_state(layer, f)).flatten();
+                paint_from(scan.evaluate_with_state(&f.feature, state))
             }
         };
         if sort_tiles {

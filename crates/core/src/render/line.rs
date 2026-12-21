@@ -959,6 +959,7 @@ pub fn draw_line(
     let env = ctx.eval_environment(ctx.transform.zoom);
     let layer_states = ctx.layer_feature_states(layer);
     let mut scan = None;
+    let mut needs_state = false;
     // Dash textures by dasharray and cap (MapLibre's LineAtlas).
     let mut dashes = Vec::new();
     let dash = layer.paint("line-dasharray");
@@ -1124,15 +1125,14 @@ pub fn draw_line(
 
         // Start on the first drawable tile and reuse the scan at this paint zoom.
         if !shared_paint && scan.is_none() {
-            scan = layer
-                .line_plan
-                .get_or_init(|| layer.prepare_properties(keys).map(Box::new))
-                .as_ref()
-                .map(|plan| plan.scan(&env));
+            let plan = layer.line_plan.get_or_init(|| Box::new(layer.property_plan(keys)));
+            needs_state = plan.dependencies().contains(crate::expression::analysis::Dependencies::FEATURE_STATE);
+            scan = Some(plan.scan(&env));
         }
         if let Some(scan) = &mut scan {
             scan.set_tile(Ctx::canonical(&tf.tile));
         }
+        let scan_states = needs_state.then_some(layer_states).flatten();
 
         // Fast path for data-driven paint on a `Raw` bucket: stay raw if every feature is thin/zero.
         let mut fallback_from = 0usize;
@@ -1147,8 +1147,9 @@ pub fn draw_line(
                 let f = &bucket.features[fl.feature_index()];
                 let values = if shared.is_some() {
                     shared
-                } else if let Some(scan) = scan.as_mut() {
-                    let state = layer_states
+                } else {
+                    let scan = scan.as_mut().expect("line scan initialized");
+                    let state = scan_states
                         .and_then(|states| f.id.as_ref().and_then(|id| states.get(id.state_key().as_ref())))
                         .map(std::sync::Arc::as_ref);
                     let row = scan.evaluate_with_state(&f.feature, state);
@@ -1161,8 +1162,6 @@ pub fn draw_line(
                     #[cfg(test)]
                     assert_eq!(values, paint(Some(f)), "{}", layer.id());
                     values
-                } else {
-                    paint(Some(f))
                 };
                 let Some(values) = values else { continue };
                 if values.width == 0.0 {
@@ -1227,8 +1226,9 @@ pub fn draw_line(
             let f = &bucket.features[fl.feature_index()];
             let values = if shared.is_some() {
                 shared
-            } else if let Some(scan) = scan.as_mut() {
-                let state = layer_states
+            } else {
+                let scan = scan.as_mut().expect("line scan initialized");
+                let state = scan_states
                     .and_then(|states| f.id.as_ref().and_then(|id| states.get(id.state_key().as_ref())))
                     .map(std::sync::Arc::as_ref);
                 let row = scan.evaluate_with_state(&f.feature, state);
@@ -1241,8 +1241,6 @@ pub fn draw_line(
                 #[cfg(test)]
                 assert_eq!(values, paint(Some(f)), "{}", layer.id());
                 values
-            } else {
-                paint(Some(f))
             };
             let Some(values) = values else { continue };
             let index = tile_dash.unwrap_or_else(|| dash_index(&mut dashes, Some(f)));
@@ -2494,18 +2492,19 @@ mod tests {
         .to_string();
         let view = |zoom| View { center: [12., 8.], zoom, tiled: false, ..View::tile(0, 0, 0, 256) };
         let mut optimized = Renderer::new(&style, view(2.)).unwrap();
-        let mut scalar = Renderer::new(&style, view(2.)).unwrap();
-        for layer in &scalar.style.layers {
-            layer.line_plan.set(None).unwrap();
-        }
+        let mut at_z2 = None;
         for z in [2., 2.75, 2.25, 2.] {
             optimized.set_view(view(z));
-            scalar.set_view(view(z));
             let actual = optimized.render().unwrap();
             assert!(actual.iter().any(|&v| v != 0));
-            assert!(actual == scalar.render().unwrap(), "zoom {z}");
-            let plan = |i: usize| optimized.style.layers[i].line_plan.get().unwrap().as_deref();
-            assert!((0..3).all(|i| plan(i).is_some()));
+            if z == 2. {
+                if let Some(prev) = &at_z2 {
+                    assert_eq!(&actual, prev);
+                } else {
+                    at_z2 = Some(actual);
+                }
+            }
+            assert!((0..3).all(|i| optimized.style.layers[i].line_plan.get().is_some()));
         }
     }
 

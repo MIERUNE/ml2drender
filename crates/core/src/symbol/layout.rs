@@ -443,15 +443,13 @@ fn feature_text(
     };
     let mut text = match &style.text_field {
         Some(template) => Arc::clone(template),
-        None => match text_scan.as_mut() {
-            Some(scan) => {
-                let row = scan.evaluate(&f.feature);
-                #[cfg(test)]
-                assert_eq!(row[0].to_json(), ctx.layout(layer, "text-field", Some(f), tile).to_json());
-                value_ref_to_formatted(&row[0])
-            }
-            None => value_to_formatted(ctx.layout(layer, "text-field", Some(f), tile)),
-        },
+        None => {
+            let scan = text_scan.as_mut().expect("text-field scan initialized");
+            let row = scan.evaluate(&f.feature);
+            #[cfg(test)]
+            assert_eq!(row[0].to_json(), ctx.layout(layer, "text-field", Some(f), tile).to_json());
+            value_ref_to_formatted(&row[0])
+        }
     };
     let feature_transform;
     let transform = match &style.transform {
@@ -510,15 +508,12 @@ fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyl
     let lookup = |name: &str| ctx.images.contains_key(name);
     let env = ctx.eval_environment(tf.tile.overscaled_z as f64).with_image_lookup(&lookup);
     let mut text_scan = if style.has_text && style.text_field.is_none() {
-        layer
+        let plan = layer
             .text_field_plan
-            .get_or_init(|| layer.prepare_properties([crate::expression::style::Layout::TextField]).map(Box::new))
-            .as_ref()
-            .map(|plan| {
-                let mut scan = plan.scan(&env);
-                scan.set_tile(Ctx::canonical(&tf.tile));
-                scan
-            })
+            .get_or_init(|| Box::new(layer.property_plan([crate::expression::style::Layout::TextField])));
+        let mut scan = plan.scan(&env);
+        scan.set_tile(Ctx::canonical(&tf.tile));
+        Some(scan)
     } else {
         None
     };
@@ -830,7 +825,7 @@ impl Builder<'_> {
             || self.lay("icon-image", None, &tile).as_str().is_some_and(|s| !s.is_empty())
             || matches!(self.lay("icon-image", None, &tile), Value::ResolvedImage(_));
         let point = res.placement == "point";
-        let sort_prop = res.sort_by_key.then_some("symbol-sort-key");
+        let sort_prop = res.sort_by_key.then(|| self.layer.layout(crate::expression::style::Layout::SymbolSortKey));
         let style = LabelStyle::new(self.layer, self.ctx, &tile);
         let mut features = prepared.unwrap_or_else(|| prepare_labels(self.layer, self.ctx, tf, &style));
         features.retain_mut(|label| {
@@ -847,7 +842,7 @@ impl Builder<'_> {
             if text.is_none() && icon.is_none() {
                 return false;
             }
-            let sort_key = sort_prop.map(|p| num(&self.ctx.layout(self.layer, p, Some(f), &tile)));
+            let sort_key = sort_prop.map(|p| num(&self.ctx.eval(p, Some(f), &tile, tile.overscaled_z as f64)));
             self.layer.promote_bucket_id(&mut f.feature);
             if self.layer.promote_id.is_some() {
                 f.id = f.feature.id.clone().map(crate::mvt::FeatureId::from);
