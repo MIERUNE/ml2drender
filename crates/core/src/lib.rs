@@ -4294,7 +4294,7 @@ mod tests {
         {
             let mut r = make();
             let mut state = expression::Object::new();
-            let blue = expression::Value::Color(expression::color::Color::new(0., 0., 1., 1.));
+            let blue = expression::Value::Color(expression::color::Color::new(0., 0., 1., 1.).into());
             state.insert("color".into(), expression::Value::from_json(&blue.to_json()));
             r.set_feature_state("s", None, "1", &state);
             prime_fade(&mut r);
