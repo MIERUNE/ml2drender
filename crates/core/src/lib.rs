@@ -8,6 +8,11 @@ use expression::style::LayerType;
 /// MapLibre style expressions, compilation and evaluation.
 pub use ml2drender_style as expression;
 #[cfg(test)]
+mod cache_profile;
+#[cfg(test)]
+#[path = "../examples/support/camera.rs"]
+mod camera;
+#[cfg(test)]
 mod frame_bench;
 pub(crate) mod geojson;
 mod hash;
@@ -1519,12 +1524,21 @@ impl Renderer {
             // A child can own a full set of geometry buckets even when
             // every child uses the same cached parent tile.
             let expired = evict_old(slices, keep_since);
+            #[cfg(test)]
+            cache_profile::record(|c| c.tile_evictions += evicted.len());
             if evicted.is_empty() && expired.is_empty() {
                 continue;
             }
             let keep = |data, tile| !evicted.contains(&data) && !expired.contains(&(data, tile));
             src.vector_layers.get_mut().retain(|&(data, tile, _), _| keep(data, tile));
-            src.buckets.get_mut().retain(|&(data, tile, _), _| keep(data, tile));
+            src.buckets.get_mut().retain(|&(data, tile, _), _buckets| {
+                let retain = keep(data, tile);
+                #[cfg(test)]
+                if !retain {
+                    cache_profile::record(|c| c.bucket_evictions += _buckets.borrow().len());
+                }
+                retain
+            });
         }
     }
 
@@ -7055,50 +7069,7 @@ mod tests {
     }
 
     /// Encode a synthetic solid SDF glyph PBF range containing `chars`, without external font fixtures.
-    fn synthetic_glyph_range(chars: &[char], width: u8, height: u8, top: i8, advance: u8) -> Vec<u8> {
-        let varint = |mut v: u64| {
-            let mut out = Vec::new();
-            loop {
-                let mut b = (v & 0x7f) as u8;
-                v >>= 7;
-                if v != 0 {
-                    b |= 0x80;
-                }
-                out.push(b);
-                if v == 0 {
-                    break;
-                }
-            }
-            out
-        };
-        let bytes_field = |field: u8, data: &[u8]| {
-            let mut out = vec![(field << 3) | 2];
-            out.extend(varint(data.len() as u64));
-            out.extend_from_slice(data);
-            out
-        };
-        let zigzag = |v: i8| ((v as i16 as u16) << 1) ^ ((v as i16 >> 15) as u16);
-        let bw = width as usize + 6;
-        let bh = height as usize + 6;
-        let mut bitmap = vec![0u8; bw * bh];
-        for y in 3..3 + height as usize {
-            for x in 3..3 + width as usize {
-                bitmap[y * bw + x] = 255;
-            }
-        }
-        let mut stack_body = Vec::new();
-        for &c in chars {
-            let mut g = Vec::new();
-            g.push(1 << 3);
-            g.extend(varint(c as u64));
-            g.extend(bytes_field(2, &bitmap));
-            g.extend([3 << 3, width, 4 << 3, height, 5 << 3, 0, 6 << 3]);
-            g.extend(varint(zigzag(top) as u64));
-            g.extend([7 << 3, advance]);
-            stack_body.extend(bytes_field(3, &g));
-        }
-        bytes_field(1, &stack_body)
-    }
+    use crate::camera::synthetic_glyph_range;
 
     #[test]
     fn coverage_limits_geojson_maxzoom_and_tile_size() {
