@@ -266,6 +266,18 @@ additional glyphs. Vector tiles initially keep only attributes the style uses. I
 a discarded attribute, the renderer requests that source's tiles again. The host can serve these
 requests from a byte cache. Edits take effect immediately without transitions.
 
+### Replacing a style in Rust
+
+Use `renderer.set_style(json)?` for a JSON string or `renderer.set_compiled_style(&compiled)`
+for a shared `CompiledStyle`. Both keep the camera, map options and runtime global state.
+Feature state survives for sources with the same ID and type. A failed parse leaves the
+renderer unchanged.
+
+Call `needs()` again after replacement. The renderer can reuse tiles with enough decoded
+attributes, resolved TileJSON, image textures, sprites and fonts. It rebuilds layer buckets
+and clears fades so that the first frame uses the replacement style. See the
+[inline style replacement tests](docs/measurements/set-style.md) for coverage.
+
 ## Style fonts
 
 The optional Cargo feature `font-faces` renders TTF, OTF and WOFF2 files declared
@@ -304,17 +316,17 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1295 applicable) | 1281 pass / 14 fail (98.9%) |
-| GL JS render tests with `font-faces` (1299 applicable) | 1285 pass / 14 fail (98.9%) |
+| GL JS render tests, default build (1413 applicable) | 1399 pass / 14 fail (99.0%) |
+| GL JS render tests with `font-faces` (1417 applicable) | 1403 pass / 14 fail (99.0%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 
 If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` adds the Noto subsets used by the font tests.
 
-The runner replays untimed camera, state, paint, layout, filter and layer zoom range updates on one renderer. For layer edits it draws the initial view before applying operations. Before the first frame an empty map may load a local style or add a source and its matching layer. The runner handles an idle wait after a layer edit by finishing pending resource loads. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
+The runner replays untimed camera, state, inline style, paint, layout, filter and layer zoom range updates on one renderer. For layer edits it draws the initial view before applying operations. Before the first frame an empty map may load a local style or add a source and its matching layer. The runner handles an idle wait after a layer edit by finishing pending resource loads. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
 
-With `font-faces`, the 567 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
+With `font-faces`, the 449 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
@@ -363,7 +375,7 @@ pnpm bench base=<dir> head=.   # compares WASM performance between two checkouts
 
 CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
 the same view twice on one renderer. A change in any RGBA byte fails the run,
-including for cases with a known difference from GL JS. For [paint-only
+including for cases with a known difference from GL JS. For [paint
 replays](docs/measurements/layer-edits.md#live-paint-updates), it also compares the
 entire framebuffer with a fresh render of the final style. Add a case substring
 to reproduce a failure, for example `ML2D_VERIFY_REUSE=1 pnpm test:render filter/bearing`.

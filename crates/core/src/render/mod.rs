@@ -683,7 +683,7 @@ impl BucketInputs {
             ex::style::LayerType::Fill => FILL_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant()),
             ex::style::LayerType::Line => {
                 LINE_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant())
-                    || !layer.layout("line-cap").is_feature_constant()
+                    || !layer.layout(crate::expression::style::Layout::LineCap).is_feature_constant()
             }
             _ => false,
         }
@@ -1814,7 +1814,13 @@ impl<'a> Ctx<'a> {
     }
 
     /// Evaluate a paint property for a feature at the current zoom.
-    pub fn paint(&self, layer: &Layer, name: &str, f: Option<&BucketFeature>, tile: &RenderTile) -> Value {
+    pub fn paint<'n>(
+        &self,
+        layer: &Layer,
+        name: impl ex::style::PropertyName<'n, ex::style::Paint>,
+        f: Option<&BucketFeature>,
+        tile: &RenderTile,
+    ) -> Value {
         self.eval_paint(layer, layer.paint(name), f, tile, self.transform.zoom)
     }
 
@@ -1839,7 +1845,13 @@ impl<'a> Ctx<'a> {
         p.evaluate(&input)
     }
 
-    pub fn layout(&self, layer: &Layer, name: &str, f: Option<&BucketFeature>, tile: &RenderTile) -> Value {
+    pub fn layout<'n>(
+        &self,
+        layer: &Layer,
+        name: impl ex::style::PropertyName<'n, ex::style::Layout>,
+        f: Option<&BucketFeature>,
+        tile: &RenderTile,
+    ) -> Value {
         self.eval(layer.layout(name), f, tile, tile.overscaled_z as f64)
     }
 
@@ -1927,26 +1939,29 @@ pub fn background_clear(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<
         Some(world) => world.all_valid,
         None => covers_view(ctx.transform, w, h),
     };
-    if layer.paint_properties().is_set("background-pattern") || !covered {
+    if layer.paint_properties().is_set(crate::expression::style::Paint::BackgroundPattern) || !covered {
         return None;
     }
     let tile = dummy_tile();
-    let opacity = num(&ctx.paint(layer, "background-opacity", None, &tile));
-    raster::opaque_pixel(color(&ctx.paint(layer, "background-color", None, &tile), opacity))
+    let opacity = num(&ctx.paint(layer, crate::expression::style::Paint::BackgroundOpacity, None, &tile));
+    raster::opaque_pixel(color(
+        &ctx.paint(layer, crate::expression::style::Paint::BackgroundColor, None, &tile),
+        opacity,
+    ))
 }
 
 /// Returns whether anything was drawn in `Pass::Opaque`.
 pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass) -> bool {
     let tile = dummy_tile();
-    let opacity = num(&ctx.paint(layer, "background-opacity", None, &tile));
+    let opacity = num(&ctx.paint(layer, crate::expression::style::Paint::BackgroundOpacity, None, &tile));
     if opacity == 0.0 {
         return false;
     }
     let t = ctx.transform;
     // A set pattern is cross-faded (evaluated at the integer zoom); with no resolvable image
     // MapLibre skips the layer.
-    let image = if layer.paint_properties().is_set("background-pattern") {
-        let v = ctx.eval(layer.paint("background-pattern"), None, &tile, t.zoom.floor());
+    let image = if layer.paint_properties().is_set(crate::expression::style::Paint::BackgroundPattern) {
+        let v = ctx.eval(layer.paint(crate::expression::style::Paint::BackgroundPattern), None, &tile, t.zoom.floor());
         match pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) {
             Some(img) => Some(img),
             None => return false,
@@ -1955,7 +1970,7 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
         None
     };
     let Some(img) = image else {
-        let c = color(&ctx.paint(layer, "background-color", None, &tile), opacity);
+        let c = color(&ctx.paint(layer, crate::expression::style::Paint::BackgroundColor, None, &tile), opacity);
         if pass == Pass::Opaque && c[3] != 1.0 {
             return false;
         }
@@ -2143,29 +2158,33 @@ fn extend_screen(
 }
 
 pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], pass: Pass) -> bool {
-    let has_outline_color = layer.paint_properties().is_set("fill-outline-color");
-    let has_pattern = layer.paint_properties().is_set("fill-pattern");
+    let has_outline_color = layer.paint_properties().is_set(crate::expression::style::Paint::FillOutlineColor);
+    let has_pattern = layer.paint_properties().is_set(crate::expression::style::Paint::FillPattern);
     let constant_opaque = !has_pattern
-        && layer.paint("fill-color").is_constant()
-        && layer.paint("fill-opacity").is_constant()
-        && matches!(ctx.paint(layer, "fill-color", None, &tiles.first().map_or(dummy_tile(), |t| t.tile)), Value::Color(c) if c.premultiplied_rgba()[3] == 1.0)
-        && tiles.first().is_some_and(|t| num(&ctx.paint(layer, "fill-opacity", None, &t.tile)) == 1.0);
+        && layer.paint(crate::expression::style::Paint::FillColor).is_constant()
+        && layer.paint(crate::expression::style::Paint::FillOpacity).is_constant()
+        && matches!(ctx.paint(layer, crate::expression::style::Paint::FillColor, None, &tiles.first().map_or(dummy_tile(), |t| t.tile)), Value::Color(c) if c.premultiplied_rgba()[3] == 1.0)
+        && tiles.first().is_some_and(|t| {
+            num(&ctx.paint(layer, crate::expression::style::Paint::FillOpacity, None, &t.tile)) == 1.0
+        });
     if pass == Pass::Opaque && !constant_opaque {
         return false;
     }
     let antialias = pass != Pass::Opaque
-        && tiles.first().is_some_and(|t| ctx.paint(layer, "fill-antialias", None, &t.tile).is_truthy());
+        && tiles.first().is_some_and(|t| {
+            ctx.paint(layer, crate::expression::style::Paint::FillAntialias, None, &t.tile).is_truthy()
+        });
     // The layer's opaque interior hides its own outline (the depth test). In `Pass::All`,
     // `covered` records the interior (tile masks are disjoint, so one buffer serves all tiles);
     // in `Pass::Translucent`, the opaque pass recorded it in `Target::occ` as this layer.
     let outline_hidden = constant_opaque && antialias && !has_outline_color;
     let mut covered = raster::BitSet::zeroed(if outline_hidden && pass == Pass::All { target.w * target.h } else { 0 });
-    let pattern_prop = layer.paint("fill-pattern");
+    let pattern_prop = layer.paint(crate::expression::style::Paint::FillPattern);
     // Shared layouts can have different paint, so combine groups only at draw time.
     let shared_paint = !has_pattern
-        && layer.paint("fill-color").is_feature_constant()
-        && layer.paint("fill-opacity").is_feature_constant()
-        && (!has_outline_color || layer.paint("fill-outline-color").is_feature_constant());
+        && layer.paint(crate::expression::style::Paint::FillColor).is_feature_constant()
+        && layer.paint(crate::expression::style::Paint::FillOpacity).is_feature_constant()
+        && (!has_outline_color || layer.paint(crate::expression::style::Paint::FillOutlineColor).is_feature_constant());
     // Per tile: its bucket and the features to outline (polygon range, outline paint,
     // and the fill pattern's size if any). The edges are computed again in the outline pass:
     // holding them meanwhile took more memory than the buckets.
@@ -2205,8 +2224,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     };
     let rounding = layer
         .paint_properties()
-        .is_set("fill-rounded-corner-distance")
-        .then(|| layer.paint("fill-rounded-corner-distance"));
+        .is_set(crate::expression::style::Paint::FillRoundedCornerDistance)
+        .then(|| layer.paint(crate::expression::style::Paint::FillRoundedCornerDistance));
     for tf in tiles {
         let rect = tf.mask.rectangle_clip(target.clip);
         // Unlike other fill paint, rounding changes the shared mesh.
@@ -2300,24 +2319,38 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 let outline_color = has_outline_color.then(|| color(&row[2], opacity));
                 #[cfg(test)]
                 {
-                    let expected_opacity = num(&ctx.paint(layer, "fill-opacity", Some(f), &tf.tile));
+                    let expected_opacity =
+                        num(&ctx.paint(layer, crate::expression::style::Paint::FillOpacity, Some(f), &tf.tile));
                     assert_eq!(opacity, expected_opacity, "{}", layer.id());
-                    assert_eq!(fill_color, color(&ctx.paint(layer, "fill-color", Some(f), &tf.tile), expected_opacity));
+                    assert_eq!(
+                        fill_color,
+                        color(
+                            &ctx.paint(layer, crate::expression::style::Paint::FillColor, Some(f), &tf.tile),
+                            expected_opacity
+                        )
+                    );
                     if has_outline_color {
                         assert_eq!(
                             outline_color,
-                            Some(color(&ctx.paint(layer, "fill-outline-color", Some(f), &tf.tile), expected_opacity))
+                            Some(color(
+                                &ctx.paint(layer, crate::expression::style::Paint::FillOutlineColor, Some(f), &tf.tile),
+                                expected_opacity
+                            ))
                         );
                     }
                 }
                 (opacity, fill_color, tint_color, outline_color)
             } else {
-                let opacity = num(&ctx.paint(layer, "fill-opacity", Some(f), &tf.tile));
-                let color_value = ctx.paint(layer, "fill-color", Some(f), &tf.tile);
+                let opacity = num(&ctx.paint(layer, crate::expression::style::Paint::FillOpacity, Some(f), &tf.tile));
+                let color_value = ctx.paint(layer, crate::expression::style::Paint::FillColor, Some(f), &tf.tile);
                 let fill_color = color(&color_value, opacity);
                 let tint_color = has_pattern.then(|| color(&color_value, 1.0));
-                let outline_color = has_outline_color
-                    .then(|| color(&ctx.paint(layer, "fill-outline-color", Some(f), &tf.tile), opacity));
+                let outline_color = has_outline_color.then(|| {
+                    color(
+                        &ctx.paint(layer, crate::expression::style::Paint::FillOutlineColor, Some(f), &tf.tile),
+                        opacity,
+                    )
+                });
                 (opacity, fill_color, tint_color, outline_color)
             };
             let paint = if has_pattern {
@@ -2916,7 +2949,8 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         stroke: color(&row[5], num(&row[6])),
     };
     let dpr = ctx.transform.pixel_ratio;
-    let sort_tiles = tiles.len() > 1 && !layer.layout("circle-sort-key").is_feature_constant();
+    let sort_tiles =
+        tiles.len() > 1 && !layer.layout(crate::expression::style::Layout::CircleSortKey).is_feature_constant();
     let shared_paint = KEYS.iter().all(|&k| layer.paint(k).is_feature_constant());
     let shared = shared_paint.then(|| {
         let dummy = dummy_tile();
@@ -2928,10 +2962,12 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
     let mut scan = None;
     let mut needs_state = false;
     let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
-    let pitch_with_map =
-        globe_warp.is_some() && ctx.paint(layer, "circle-pitch-alignment", None, &dummy_tile()).as_str() == Some("map");
+    let pitch_with_map = globe_warp.is_some()
+        && ctx.paint(layer, crate::expression::style::Paint::CirclePitchAlignment, None, &dummy_tile()).as_str()
+            == Some("map");
     let scale_with_map = globe_warp.is_some()
-        && ctx.paint(layer, "circle-pitch-scale", None, &dummy_tile()).as_str() != Some("viewport");
+        && ctx.paint(layer, crate::expression::style::Paint::CirclePitchScale, None, &dummy_tile()).as_str()
+            != Some("viewport");
     let draw_feature = |target: &mut Target,
                         to_world: &dyn Fn([f64; 2]) -> [f64; 2],
                         tr: [f64; 2],
@@ -4233,7 +4269,11 @@ mod tests {
         paint["circle-stroke-width"][4] = serde_json::json!(["case", ["has", "r"], 1, 0]);
         for z in [2., 2.75, 2.25, 2.] {
             let mut reference = Renderer::new(&style.to_string(), view(z)).unwrap();
-            assert!(!reference.style.layers[0].paint("circle-stroke-width").is_feature_constant());
+            assert!(
+                !reference.style.layers[0]
+                    .paint(crate::expression::style::Paint::CircleStrokeWidth)
+                    .is_feature_constant()
+            );
             shared.set_view(view(z));
             let actual = shared.render().unwrap();
             assert!(actual.iter().any(|&v| v != 0));
@@ -4259,13 +4299,15 @@ mod tests {
         });
         let view = |zoom| View { center: [0.0, 0.0], zoom, bearing: 17.0, tiled: false, ..View::tile(0, 0, 0, 256) };
         let mut shared = Renderer::new(&style.to_string(), view(2.0)).unwrap();
-        assert!(shared.style.layers[0].paint("fill-opacity").is_feature_constant());
+        assert!(shared.style.layers[0].paint(crate::expression::style::Paint::FillOpacity).is_feature_constant());
         style["layers"][0]["paint"]["fill-opacity"][4] = serde_json::json!(["number", ["get", "alpha"]]);
         let dynamic = style.to_string();
         let mut previous = None;
         for zoom in [2.0, 2.75, 2.25, 2.0] {
             let mut reference = Renderer::new(&dynamic, view(zoom)).unwrap();
-            assert!(!reference.style.layers[0].paint("fill-opacity").is_feature_constant());
+            assert!(
+                !reference.style.layers[0].paint(crate::expression::style::Paint::FillOpacity).is_feature_constant()
+            );
             shared.set_view(view(zoom));
             let rgba = shared.render().unwrap();
             assert!(rgba.iter().any(|&v| v != 0));

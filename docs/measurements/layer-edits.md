@@ -69,19 +69,21 @@ next frame without recompiling the entire style.
 The paint replay uses [ml-style-vm #100](https://github.com/MIERUNE/ml-style-vm/pull/100)
 at `7f79e42`. The runner renders the initial style, applies the operations to
 the same renderer, then settles any new requests. The coverage list adds
-38 cases relative to `a1509f5`. Thirty-one set a property then wait, six also
+39 cases relative to `d137b3d`. Thirty-one set a property then wait, six also
 wait before changing it, and one hillshade test changes three properties
-with a wait between edits.
+with a wait between edits. The last case, `satellite-v9/z0`, replaces the
+inline style before changing the satellite layer's raster fade duration.
 
 With `ML2D_VERIFY_REUSE=1` the runner builds a second, independent style for
-sequences containing only `setPaintProperty` and waits. It applies the writes
-directly to a copy of the input JSON, removes properties on null, and strips
-the operations before constructing a fresh renderer. Both the cold draw and
+sequences containing paint updates and waits, optionally following an inline
+`setStyle`. It applies the writes directly to a copy of the initial or
+replacement JSON, removes properties on null, and preserves the view options
+while stripping operations. Both the cold draw and
 the second draw on the live renderer must match the first live draw byte for
 byte before cropping. A stale bucket could give two identical live draws.
 
 To reproduce the comparison, run the native and WASM commands above.
-In each `reuse.json` the 38 cases with `fresh_paint` set to true must have
+In each `reuse.json` the 39 cases with `fresh_paint` set to true must have
 a null `error`. Image tolerances only apply to the comparison with GL JS.
 
 Run `cargo test --locked -p ml2drender --lib paint_edits` to check mesh
@@ -90,14 +92,14 @@ and re-requesting discarded MVT attributes.
 
 ### Results on the pinned GL JS suite
 
-Native and WASM SIMD each passed 1,319 of the 1,333 in-scope GL JS cases
+Native and WASM SIMD each passed 1,399 of the 1,413 in-scope GL JS cases
 and all 11 projection snapshots. The 14 known failures stayed within their
-bounds. There were 533 skips. All 1,344 second draws matched the first, and
-the coverage list contains exactly those 1,344 IDs. On native the 1,306
-pre-existing hashes were unchanged relative to `a1509f5`.
+bounds. There were 453 skips. All 1,424 second draws matched the first.
+On each target the 1,385 pre-existing hashes and all their GL JS quality
+measurements stayed unchanged relative to `d137b3d`.
 
-All 38 added images matched a fresh render of the final style on each
-target. Thirty-four met the default limits. The other four had the same
+All 39 added images matched a fresh render of the final style on each
+target. Thirty-five met the default limits. The other four had the same
 errors against GL JS on both targets. Only those new cases use the limits
 below. RMSE limits are rounded up to six decimal places.
 
@@ -108,9 +110,7 @@ below. RMSE limits are rounded up to six decimal places.
 | `regressions/mapbox-gl-js#5953` | 0 | 0.023175 |
 | `runtime-styling/hillshade-array-property-mismatch` | 0 | 0.013455 |
 
-The automated fresh checks and shared geometry fix leave all entries in
-`results.json` and `hyab.json` unchanged relative to `a28f320` on each target.
-Of the 38 paint cases, only the text color change in
+Of the 39 paint cases, only the text color change in
 `runtime-styling/paint-property-overriden-default-to-literal` has a different
 output hash across targets. Both images have zero pixelmatch differences
 against the same reference. HyAB RMSE is 0.00052063 on native and 0.00051827

@@ -1011,6 +1011,7 @@ runtime-styling/visibility-none-to-default
 runtime-styling/visibility-none-to-visible
 runtime-styling/visibility-visible-to-default
 runtime-styling/visibility-visible-to-none
+satellite-v9/z0
 sparse-tileset/overdraw
 sparse-tileset/overdraw204
 sparse-tileset/rasterbase

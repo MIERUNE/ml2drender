@@ -494,6 +494,8 @@ mod tests {
         let first = r.render().unwrap();
         assert!(r.set_layout_property("b", "visibility", json!("bad")).is_err());
         assert!(r.set_layout_property("a", "icon-image", json!("star")).is_err());
+        assert!(r.set_paint_property("b", "line-width", json!(2)).is_err());
+        assert!(r.set_paint_property("b", "fill-opacity", json!("bad")).is_err());
         assert!(r.set_filter("b", json!(["=="])).is_err());
         assert!(r.set_filter("missing", json!(false)).is_err());
         assert!(r.set_layer_zoom_range("a", Some(f64::NAN), None).is_err());

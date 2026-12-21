@@ -170,13 +170,11 @@ class NativeBackend implements Backend {
     const now = performance.now();
     if (this.#core && now - this.#core.createdAt < this.#ttlMs) return this.#core.native;
     const native = new binding.Renderer(this.#style);
-    if (this.#ttlMs === 0) {
-      // A core that is not reused drops buckets as soon as they are drawn.
+    if (this.#ttlMs === 0 || this.#tiles !== 'lru') {
+      // A core that discards buckets after each render drops them as soon as they are drawn.
       native.setKeepBuckets(false);
-      this.#core = undefined;
-    } else {
-      this.#core = { native, createdAt: now };
     }
+    this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now };
     return native;
   }
 }

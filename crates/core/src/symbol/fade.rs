@@ -1,6 +1,9 @@
 //! Optional animation between successive placements of a single camera.
 //! Placement still decides collisions independently of fading symbols.
-use super::{layout::SymbolBucket, placement::InstancePlacement};
+use super::{
+    layout::SymbolBucket,
+    placement::{CollisionDebug, InstancePlacement},
+};
 use crate::{
     hash::{FxHasher, HashMap},
     render::EXTENT,
@@ -63,6 +66,7 @@ pub struct Fades {
 
 type Buckets = Vec<Rc<SymbolBucket>>;
 type Placements = Vec<Vec<InstancePlacement>>;
+type DebugPlacements = Vec<Vec<Option<CollisionDebug>>>;
 
 // One row per layout group, before fade processing appends outgoing labels.
 // Indices refer to the immutable compiled style, not a particular frame.
@@ -71,6 +75,7 @@ pub struct Placed {
     pub layers: Vec<(usize, Buckets)>,
     pub leaders: Vec<Option<usize>>,
     pub placements: Vec<Placements>,
+    pub debug: Vec<DebugPlacements>,
 }
 
 impl Fades {
@@ -81,7 +86,7 @@ impl Fades {
     }
 
     pub fn update(&mut self, time: f64, zoom: f64, style: &crate::style::Style, placed: &mut Placed) {
-        let Placed { layers, leaders, placements } = placed;
+        let Placed { layers, leaders, placements, debug } = placed;
         let previous = self.last.replace(time);
         let elapsed = (time - previous.unwrap_or(time)).clamp(0., 1.) as f32;
         let scale = 512. * zoom.floor().exp2();
@@ -92,6 +97,9 @@ impl Fades {
                 leaders[group] = Some(layers.len());
                 layers.push((index, Vec::new()));
                 placements.push(Vec::new());
+                if !debug.is_empty() {
+                    debug.push(Vec::new());
+                }
             }
         }
         for ((layer, buckets), rows) in layers.iter_mut().zip(placements) {
