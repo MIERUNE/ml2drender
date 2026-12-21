@@ -6,6 +6,12 @@ revision (`47d1f65`) to expose changes that accumulate over several PRs.
 Both builds use the head fixture with each revision's code and lockfile. When
 the API changes, measure an overlapping revision before moving the anchor.
 
+The benchmark checks the head against its diagnostic fade state. When the
+base and head disagree about a pending fade, the summary gives the zero-based
+frame numbers and affected pair counts in place of the phase and overall
+deltas. The artifact retains both timings and lists the differences under
+`lanes[].fadeDifferences`. A mismatch within the same-binary control fails the run.
+
 ## Reproduce
 
 Use Node 26 and Rust with the wasm32-unknown-unknown target. Set BASE to a
