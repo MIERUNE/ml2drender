@@ -14,39 +14,39 @@ or mixed structural and property/state changes remain excluded.
 ## Coverage
 
 Measured on macOS arm64 with GL JS fixtures `e99b5baab` and demotiles
-`601ae60`. The base for the live edits is [#224](https://github.com/MIERUNE/ml2drender/pull/224)
-at `f3a180d`.
+`601ae60`. The current baseline is `5b59216` after #224 and #232.
 
 | Native release | GL JS passes | Known failures | Skips | Projected passes |
 | --- | ---: | ---: | ---: | ---: |
 | Baseline `a2ed69a` | 1,274 | 14 | 578 | 11 |
-| [Inline style replacement](set-style.md) | 1,348 | 14 | 504 | 11 |
-| Live layer, source and image edits | 1,375 | 14 | 477 | 11 |
-| With `font-faces` | 1,379 | 14 | 473 | 11 |
+| [Inline style replacement](set-style.md), verified at `5b59216` | 1,348 | 14 | 504 | 11 |
+| Live layer, source and image edits | 1,376 | 14 | 476 | 11 |
+| With `font-faces` | 1,380 | 14 | 472 | 11 |
 
-The increase over inline style replacement is 27 cases. Six also run in
+The increase over inline style replacement is 28 cases. Six also run in
 [#225](https://github.com/MIERUNE/ml2drender/pull/225) as empty-map source
-setup. The remaining 21 are required by the
+setup. The remaining 22 are required by the
 [coverage manifest](../../crates/cli/tests/render-coverage.txt).
 
 | Group | Additional cases |
 | --- | ---: |
-| Layer changes | 15 |
+| Layer changes | 16 |
 | Source changes | 2 |
 | Runtime images | 4 |
 
-All 21 match at least one reference with zero pixelmatch differences and
-HyAB RMSE below 0.001408. No comparison limits changed. The previously
-skipped `runtime-styling/layer-add-fill` matched pixelmatch in a probe
-but its HyAB RMSE of 0.02317434 exceeds the default 0.005. The
-[exclusions file](../../crates/cli/tests/exclusions.json) lists this case
-under `pending_quality` so its skip reason is visible.
+All 28 cases match at least one reference with zero pixelmatch differences.
+Of these, 27 meet the default quality check. The reference PNG and rendered
+output for `runtime-styling/layer-add-fill` are identical to those for
+`runtime-styling/set-style-layer-add-fill` and `fill-opacity/default` on
+both targets. The three cases share reference hash `95f1211afc802fa6`,
+output hash `3256701de152b434` and HyAB RMSE 0.02317434. The new case uses
+the existing 0.023175 bound. No test-specific exclusion is needed.
 
-Native and WASI SIMD each preserved the status and hash of all 1,299
-baseline renders on the same target. All 1,400 repeat renders matched on
-each target. The 21 additional cases also had identical hashes across
-targets. The native `font-faces` build preserved all 1,400 default hashes
-and all 1,404 repeat renders matched.
+Native and WASI SIMD each preserved the status and hash of all 1,373
+baseline renders on the same target. All 1,401 repeat renders matched on
+each target. The 28 additional cases also had identical hashes across
+targets. The native `font-faces` build preserved all 1,401 default hashes
+and all 1,405 repeat renders matched.
 
 ## Reproduction
 

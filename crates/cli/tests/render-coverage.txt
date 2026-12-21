@@ -927,6 +927,7 @@ runtime-styling/image-add-sdf
 runtime-styling/image-remove
 runtime-styling/layer-add-background
 runtime-styling/layer-add-circle
+runtime-styling/layer-add-fill
 runtime-styling/layer-add-line
 runtime-styling/layer-add-raster
 runtime-styling/layer-add-symbol

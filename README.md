@@ -326,8 +326,8 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1389 applicable) | 1375 pass / 14 fail (99.0%) |
-| GL JS render tests with `font-faces` (1393 applicable) | 1379 pass / 14 fail (99.0%) |
+| GL JS render tests, default build (1390 applicable) | 1376 pass / 14 fail (99.0%) |
+| GL JS render tests with `font-faces` (1394 applicable) | 1380 pass / 14 fail (99.0%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
@@ -342,7 +342,7 @@ PNG with density and SDF options can be supplied before the first frame.
 See [runtime edit coverage](docs/measurements/live-layer-edits.md) for
 accepted sequences and remaining exclusions.
 
-With `font-faces`, the 473 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
+With `font-faces`, the 472 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.

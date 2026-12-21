@@ -253,9 +253,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
                 }
             }
         }
-        let reason =
-            exclusion(&exclusions, &style).or_else(|| exclusions["pending_quality"][id].as_str().map(str::to_owned));
-        let (outcome, hash) = match reason {
+        let (outcome, hash) = match exclusion(&exclusions, &style) {
             Some(reason) => (Outcome::Skip(reason), None),
             None => run_one(path.parent().unwrap(), &style, image.as_ref(), &suite, &out_dir.join(id)),
         };
