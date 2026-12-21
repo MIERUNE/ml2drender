@@ -341,7 +341,7 @@ impl BucketSymbol {
 }
 
 pub struct SymbolBucket {
-    /// Layer whose prepared labels this bucket consumed after glyph discovery.
+    /// Layer whose glyphs were resolved before this bucket was built.
     pub(crate) glyph_layer: Option<usize>,
     pub tile: RenderTile,
     pub features: Vec<BucketSymbol>,
