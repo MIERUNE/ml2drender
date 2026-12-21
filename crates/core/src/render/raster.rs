@@ -544,6 +544,21 @@ impl Target {
         if opacity == 0.0 {
             return;
         }
+        if mode == LayerBlend::Normal && (0.0..=1.0).contains(&opacity) {
+            cfg_select! {
+                any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    target_arch = "x86_64",
+                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                ) => {
+                    let occ = self.cull.then_some((self.occ.as_slice(), self.layer));
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                        super::simd::composite_normal(simd, &mut self.px, &layer.px, occ, opacity));
+                    return;
+                }
+                _ => {}
+            }
+        }
         for (i, p) in layer.px.iter().enumerate() {
             if p[3] == 0 || !self.visible(i) {
                 continue;
