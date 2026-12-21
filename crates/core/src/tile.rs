@@ -37,6 +37,16 @@ pub fn mercator_lat(y: f64) -> f64 {
     (PI * (1.0 - 2.0 * y)).sinh().atan().to_degrees()
 }
 
+/// Linear X coordinate in unit world space for the built-in `identity` projection (`-90..90` → `0..1`).
+pub fn identity_x(lng: f64) -> f64 {
+    (lng + 90.0) / 180.0
+}
+
+/// Linear Y coordinate in unit world space for the built-in `identity` projection (`90..-90` → `0..1`).
+pub fn identity_y(lat: f64) -> f64 {
+    (90.0 - lat) / 180.0
+}
+
 pub const MAX_LAT: f64 = 85.051129;
 /// MapLibre's minimum zoom: views are clamped to it.
 pub const MIN_ZOOM: f64 = -2.0;
@@ -64,6 +74,8 @@ pub struct Transform {
     /// Set on the transform symbols are placed and drawn with in a projected view: world
     /// positions then map to the projected output instead (see `crate::reproject`).
     warp: Option<std::rc::Rc<crate::reproject::Warp>>,
+    /// True for the built-in `identity` projection (`[-90..90]×[-90..90]` square, no wrapping).
+    pub identity: bool,
 }
 
 impl Transform {
@@ -79,6 +91,34 @@ impl Transform {
             c[1] = world_size / 2.0;
         }
         t
+    }
+
+    pub fn new_identity(
+        center: [f64; 2],
+        zoom: f64,
+        bearing_deg: f64,
+        width: f64,
+        height: f64,
+        pixel_ratio: f64,
+    ) -> Transform {
+        let world_size = 512.0 * 2f64.powf(zoom);
+        let c = [identity_x(center[0]) * world_size, identity_y(center[1]) * world_size];
+        let bearing_rad = -bearing_deg.to_radians();
+        let rot = [bearing_rad.sin_cos(), (-bearing_rad).sin_cos()];
+        Transform {
+            zoom,
+            world_size,
+            center: c,
+            bearing_deg,
+            bearing_rad,
+            width,
+            height,
+            pixel_ratio,
+            viewport_size: [width, height],
+            rot,
+            warp: None,
+            identity: true,
+        }
     }
 
     /// `new` centered where asked, for the Mercator picture of a projected view: it covers the
@@ -108,6 +148,7 @@ impl Transform {
             viewport_size: [width, height],
             rot,
             warp: None,
+            identity: false,
         }
     }
 
@@ -286,12 +327,17 @@ impl Transform {
         let n = 1i64 << z;
         let ty0 = (y0.floor() as i64).max(0);
         let ty1 = (y1.ceil() as i64).saturating_sub(1).min(n - 1);
-        let tx0 = x0.floor() as i64;
-        let tx1 = (x1.ceil() as i64).saturating_sub(1);
+        let (tx0, tx1) = if self.identity {
+            ((x0.floor() as i64).max(0), (x1.ceil() as i64).saturating_sub(1).min(n - 1))
+        } else {
+            (x0.floor() as i64, (x1.ceil() as i64).saturating_sub(1))
+        };
         let mut out = Vec::new();
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
-                if let Ok(wrap) = i32::try_from(tx.div_euclid(n)) {
+                if self.identity {
+                    out.push((tx as i32, ty as i32, 0));
+                } else if let Ok(wrap) = i32::try_from(tx.div_euclid(n)) {
                     out.push((tx.rem_euclid(n) as i32, ty as i32, wrap));
                 }
             }

@@ -23,15 +23,15 @@ sampling because unpremultiplication can magnify small errors there.
 
 ## GL JS fixtures
 
-Compared with `5b59216`, GL JS `e99b5baa`, demotiles `601ae60`. Native
-and SIMD WASI agree on the following counts. All 1,373 previously compared
-cases retained their status and hash on each target. All 1,384 repeat
+Compared with `d137b3d`, GL JS `e99b5baa`, demotiles `601ae60`. Native
+and SIMD WASI agree on the following counts. All 1,385 previously compared
+cases retained their status and hash on each target. All 1,396 repeat
 renders matched, including the 11 additional projected snapshots.
 
 | GL JS suite | Pass | Known failure | Skip |
 | --- | ---: | ---: | ---: |
-| Base | 1,348 | 14 | 504 |
-| With globe atmosphere | 1,359 | 14 | 493 |
+| Base | 1,360 | 14 | 492 |
+| With globe atmosphere | 1,371 | 14 | 481 |
 
 Only three of the eleven new cases passed upstream with the scattering
 pass disabled. All eleven pass with it enabled on both targets. The
@@ -64,7 +64,7 @@ reported color difference.
 
 ## Sampling cost
 
-Apple Silicon, Rust 1.100.1, Node 26.13.0. Each value is the median of eight
+Measured on the original `5b59216` base. Apple Silicon, Rust 1.100.1, Node 26.13.0. Each value is the median of eight
 sums of per-case render times for the eleven cases. The order of the two
 implementations alternates each round. The native runner can work on four
 cases concurrently, so these sums do not measure wall time. Both versions
@@ -85,7 +85,7 @@ and zero in alpha.
 
 ## Browser module
 
-The default `ml2drender-wasm` build grew from 4,078,171 to 4,094,124 bytes.
+On the original `5b59216` base the default `ml2drender-wasm` build grew from 4,078,171 to 4,094,124 bytes.
 With `gzip -6 -n` it grew from 1,467,716 to 1,473,105 bytes (+5,389, 0.37%).
 
 ```sh
