@@ -665,6 +665,17 @@ struct RawLines {
     lines: Vec<FeatureRawLines>,
 }
 
+impl RawLines {
+    fn paths(&self, fl: FeatureRawLines) -> impl Iterator<Item = &[P]> + Clone {
+        let points = &self.points[fl.points_start as usize..fl.points_end as usize];
+        let starts = &self.path_starts[fl.paths_start as usize..fl.paths_end as usize];
+        starts.iter().enumerate().map(move |(i, &start)| {
+            let end = starts.get(i + 1).map_or(points.len(), |&next| next as usize);
+            &points[start as usize..end]
+        })
+    }
+}
+
 struct TessellatedLines {
     /// Flattened vertices and per-line metadata for all features in this bucket.
     vertices: Vec<Vertex>,
@@ -762,13 +773,8 @@ impl LineBucket {
             let vertices_start = b.vertices.len();
             let lines_start = b.line_starts.len();
             b.vertex_base = vertices_start;
-            let f_pts = &raw.points[fl.points_start as usize..fl.points_end as usize];
-            let p_starts = &raw.path_starts[fl.paths_start as usize..fl.paths_end as usize];
-            let is_polygon = fl.is_polygon();
-            for (k, &s) in p_starts.iter().enumerate() {
-                let s = s as usize;
-                let e = p_starts.get(k + 1).map_or(f_pts.len(), |&next| next as usize);
-                b.add_line(&f_pts[s..e], is_polygon, join_str, cap_str, miter, round, self.overscaling);
+            for path in raw.paths(*fl) {
+                b.add_line(path, fl.is_polygon(), join_str, cap_str, miter, round, self.overscaling);
             }
             if b.vertices.len() > vertices_start {
                 lines.push(FeatureLines {
@@ -1101,18 +1107,13 @@ pub fn draw_line(
             match &*bucket.geom.borrow() {
                 LineGeom::Raw(raw) => {
                     for &fl in &raw.lines {
-                        let is_polygon = fl.is_polygon();
-                        let f_pts = &raw.points[fl.points_start as usize..fl.points_end as usize];
-                        let p_starts = &raw.path_starts[fl.paths_start as usize..fl.paths_end as usize];
-                        for (k, &s) in p_starts.iter().enumerate() {
-                            let s = s as usize;
-                            let e = p_starts.get(k + 1).map_or(f_pts.len(), |&next| next as usize);
+                        for path in raw.paths(fl) {
                             painter.draw_raw_path(
                                 target,
                                 tile_row_mask,
                                 affine,
-                                &f_pts[s..e],
-                                is_polygon,
+                                path,
+                                fl.is_polygon(),
                                 &mut seg_scratch,
                             );
                         }
@@ -1141,49 +1142,26 @@ pub fn draw_line(
             }
             continue;
         }
-        // Fast path for smooth non-globe projected tiles: project raw polylines via TileScreenQuad.
+        // Raw means untessellated. BucketPaths::load has already refined curved edges.
         let mut fallback_from = 0usize;
-        if let (Some(painter), Some(q)) = (shared_thin_painter.as_ref(), quad_thin) {
+        if let (Some(painter), Some(q)) = (shared_thin_painter.as_ref(), quad_thin)
+            && let LineGeom::Raw(raw) = &*bucket.geom.borrow()
+        {
             let mut seg_scratch = super::line_segment::Scratch::default();
-            let mut all_handled = true;
-            if let LineGeom::Raw(raw) = &*bucket.geom.borrow() {
-                for (li, &fl) in raw.lines.iter().enumerate() {
-                    let is_polygon = fl.is_polygon();
-                    let f_pts = &raw.points[fl.points_start as usize..fl.points_end as usize];
-                    let p_starts = &raw.path_starts[fl.paths_start as usize..fl.paths_end as usize];
-                    let all_near = f_pts.iter().all(|p| {
-                        (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[0])
-                            && (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[1])
-                    });
-                    if !all_near {
-                        fallback_from = li;
-                        all_handled = false;
-                        break;
-                    }
-                    for (k, &s) in p_starts.iter().enumerate() {
-                        let s = s as usize;
-                        let e = p_starts.get(k + 1).map_or(f_pts.len(), |&next| next as usize);
-                        if !painter.draw_quad_raw_path(
-                            target,
-                            tile_row_mask,
-                            q,
-                            &f_pts[s..e],
-                            is_polygon,
-                            &mut seg_scratch,
-                        ) {
-                            fallback_from = li;
-                            all_handled = false;
-                            break;
-                        }
-                    }
-                    if !all_handled {
-                        break;
-                    }
+            for &fl in &raw.lines {
+                if !painter.draw_quad_raw_feature(
+                    target,
+                    tile_row_mask,
+                    q,
+                    raw.paths(fl),
+                    fl.is_polygon(),
+                    &mut seg_scratch,
+                ) {
+                    break;
                 }
-            } else {
-                all_handled = false;
+                fallback_from += 1;
             }
-            if all_handled {
+            if fallback_from == raw.lines.len() {
                 continue;
             }
         }
@@ -1235,20 +1213,8 @@ pub fn draw_line(
                 if index.is_none()
                     && let Some(painter) = thin_painter_for(values, thin_layout)
                 {
-                    let is_polygon = fl.is_polygon();
-                    let f_pts = &raw.points[fl.points_start as usize..fl.points_end as usize];
-                    let p_starts = &raw.path_starts[fl.paths_start as usize..fl.paths_end as usize];
-                    for (k, &s) in p_starts.iter().enumerate() {
-                        let s = s as usize;
-                        let e = p_starts.get(k + 1).map_or(f_pts.len(), |&next| next as usize);
-                        painter.draw_raw_path(
-                            target,
-                            tile_row_mask,
-                            affine,
-                            &f_pts[s..e],
-                            is_polygon,
-                            &mut seg_scratch,
-                        );
+                    for path in raw.paths(fl) {
+                        painter.draw_raw_path(target, tile_row_mask, affine, path, fl.is_polygon(), &mut seg_scratch);
                     }
                 } else {
                     fallback_from = li;
@@ -2412,6 +2378,91 @@ mod tests {
             }
         }
         assert_eq!(b.as_slice().triangles().collect::<Vec<_>>(), [[0, 2, 1], [0, 3, 2], [0, 4, 3], [6, 7, 5]]);
+    }
+
+    fn projected_line_fixture(
+        paths: Vec<Vec<[i32; 2]>>,
+    ) -> (crate::style::Style, crate::mvt::Layer, crate::tile::Transform, crate::tile::RenderTile) {
+        use crate::projection::test_crs::{WGS84, projected};
+        use crate::reproject::{ProjectedView, Warp};
+        use crate::tile::{RenderTile, TileId, Transform};
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version":8, "sources":{"s":{"type":"vector"}},
+            "layers":[{"id":"l","type":"line","source":"s","source-layer":"roads",
+                "paint":{"line-width":2,"line-opacity":0.5}}]
+        }));
+        let roads = crate::mvt::Layer {
+            name: "roads".into(),
+            extent: 8192,
+            features: vec![crate::mvt::Feature {
+                id: None,
+                ty: GeomType::LineString,
+                properties: crate::expression::Properties::Object(Default::default()),
+                geometry: crate::mvt::Geometry::from_paths(paths),
+            }],
+        };
+        let laea = projected(
+            "Lambert Azimuthal Equal Area",
+            WGS84,
+            &[("Latitude of natural origin", 52.), ("Longitude of natural origin", 10.)],
+        );
+        let view = ProjectedView::fit(&laea, [-50_000., -50_000., 50_000., 50_000.], 512, 1., 0);
+        let (warp, _) = Warp::new(&view).unwrap();
+        let transform = Transform::new([10., 52.], 9., 0., 512., 512., 1.).reprojected(std::rc::Rc::new(warp));
+        let tile = RenderTile { canonical: TileId { z: 9, x: 270, y: 169 }, overscaled_z: 9, wrap: 0 };
+        (style, roads, transform, tile)
+    }
+
+    #[test]
+    fn projected_raw_line_preserves_curvature() {
+        let (style, roads, transform, tile) = projected_line_fixture(vec![vec![[0, 4096], [8192, 4096]]]);
+        let images = crate::hash::HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        assert!(ctx.smooth_tile(&tile) && !ctx.flat_tile(&tile));
+        let q = ctx.tile_screen_quad(&tile).expect("certified quadratic");
+        let buckets = Default::default();
+        let mask = raster::Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
+        let tf = TileFeatures { tile, layer: &roads, mask: &mask, buckets: Some(&buckets) };
+        let mut target = Target::new(512, 512);
+        draw_line(&mut target, &style.layers[0], &ctx, std::slice::from_ref(&tf), 9, 22., false, false);
+        let bucket = tf.bucket::<LineBucket>(&style.layers[0], &ctx, || panic!());
+        let geom = bucket.geom.borrow();
+        let LineGeom::Raw(raw) = &*geom else { panic!("expected fast path") };
+        let [a, m, b] = [0., 4096., 8192.].map(|x| q.eval([x, 4096.]));
+        assert!(target.px[m[1] as usize * 512 + m[0] as usize][3] > 0);
+        assert!(((a[1] + b[1]) * 0.5 - m[1]).abs() > super::super::BEND_PX);
+        assert!(raw.points.contains(&[4096., 4096.]));
+    }
+
+    #[test]
+    fn projected_multipath_fallback_blends_only_once() {
+        let (style, roads, transform, tile) =
+            projected_line_fixture(vec![vec![[0, 4096], [8192, 4096]], vec![[0, 8192], [8192, 8192]]]);
+        let images = crate::hash::HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        // Inject a quadratic whose second path overflows inside the buffer.
+        let q = super::super::TileScreenQuad {
+            c0: [16., 16.],
+            cu: [18., 0.],
+            cv: [0., f64::MAX],
+            cvv: [0., f64::MAX],
+            cuu: [0.; 2],
+            cuv: [0.; 2],
+        };
+        ctx.smooth_tiles.borrow_mut().insert(tile, (super::super::TileSmooth::Smooth, Some(q)));
+        let mask = raster::Mask::from_quad(32, 32, [[0., 0.], [32., 0.], [32., 32.], [0., 32.]]);
+        let buckets = Default::default();
+        let tiles = [TileFeatures { tile, layer: &roads, mask: &mask, buckets: Some(&buckets) }];
+        let draw = || {
+            let mut target = Target::new(32, 32);
+            draw_line(&mut target, &style.layers[0], &ctx, &tiles, 9, 22., false, false);
+            target.px
+        };
+        let first = draw();
+        // The next draw uses the promoted bucket from the start.
+        let tessellated = draw();
+        assert!((127..=128).contains(&tessellated[16 * 32 + 16][3]));
+        assert!(first == tessellated);
     }
 
     #[test]
