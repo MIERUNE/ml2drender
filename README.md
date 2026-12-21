@@ -323,7 +323,7 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` adds the Noto subsets used by the font tests.
 
-The runner replays untimed camera, state, layout, filter and layer zoom range updates on one renderer. For layer edits it draws the initial view before applying operations. Before the first frame an empty map may load a local style or add a source and its matching layer. The runner handles an idle wait after a layer edit by finishing pending resource loads. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
+The runner replays untimed camera, state, inline style, layout, filter and layer zoom range updates on one renderer. For layer edits it draws the initial view before applying operations. Before the first frame an empty map may load a local style or add a source and its matching layer. The runner handles an idle wait after a layer edit by finishing pending resource loads. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
 
 The [static fixture runner](docs/measurements/static-fixtures.md) covers unpitched Mercator roll and PNG-backed canvases under the conditions described there.
 

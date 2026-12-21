@@ -1,6 +1,6 @@
 # Flat camera roll and PNG-backed Canvas fixtures
 
-The reference is ml2drender `5b59216` with GL JS `e99b5baa` and demotiles
+The reference is ml2drender `d137b3d` with GL JS `e99b5baa` and demotiles
 `601ae60`. These are two reductions in the fixture runner. Production
 camera and source APIs are unchanged.
 
@@ -14,12 +14,12 @@ camera and source APIs are unchanged.
 
 | GL JS suite | Pass | Known failure | Skip |
 | --- | ---: | ---: | ---: |
-| Base, native and Wasm SIMD | 1,348 | 14 | 504 |
-| Static fixtures, native and Wasm SIMD | 1,361 | 14 | 491 |
-| Static fixtures with `font-faces`, native | 1,365 | 14 | 487 |
+| Base, native and Wasm SIMD | 1,360 | 14 | 492 |
+| Static fixtures, native and Wasm SIMD | 1,373 | 14 | 479 |
+| Static fixtures with `font-faces`, native | 1,377 | 14 | 475 |
 
-All 11 additional projection snapshots passed. On each target all 1,373
-previous comparisons kept their status and image hash. All 1,386 repeat
+All 11 additional projection snapshots passed. On each target all 1,385
+previous comparisons kept their status and image hash. All 1,398 repeat
 renders matched. The native font build preserved those hashes and passed four further cases.
 
 The ten roll cases and two Canvas cases produced zero
