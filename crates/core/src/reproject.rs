@@ -507,6 +507,10 @@ impl Warp {
         (self.crs_to_screen(crs), in_meridian && in_front && crs[0].is_finite())
     }
 
+    pub(crate) fn pattern_grid(&self) -> Option<crate::projection::PatternGrid<'_>> {
+        self.proj.pattern_grid()
+    }
+
     /// Globe radius in CSS pixels (`0.0` for non-globe warps).
     pub fn globe_radius_px(&self) -> f64 {
         self.proj.globe_radius_px()
