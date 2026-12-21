@@ -181,6 +181,14 @@ const cases: [string, (r: R) => Promise<unknown>][] = [
   ['projected render', (r) => r.projected({ projjson: lcc }).render({ bbox: [-3e6, -1e6, 3e6, 4e6], size: 256 })],
   ['projected renderTile', (r) => r.projected({ projjson: lcc, tileMatrixSet: grid }).renderTile({ z: 1, x: 1, y: 0 })],
   ['projected renderView', (r) => r.projected({ projjson: lcc, tileMatrixSet: grid }).renderView({ center: [0, 40], zoom: 1, bearing: -20, width: 200, height: 150 })],
+  ['projected project/unproject round-trip', async (r) => {
+    const p = r.projected({ projjson: lcc });
+    const xy = p.project([10, 40]);
+    const ll = xy ? p.unproject(xy) : null;
+    const far = r.projected({ projjson: ortho }).project([180, 0]);
+    const out = r.projected({ projjson: ortho }).unproject([1e9, 1e9]);
+    return { xy: xy?.map((v) => Math.round(v * 1e4) / 1e4), ll: ll?.map((v) => Math.round(v * 1e6) / 1e6), far, out };
+  }],
   ['longlat render', (r) => r.projected({ projjson: longlat }).render({ bbox: [-40, 10, 40, 65], size: 200, pixelRatio: 2 })],
   ['getTile', (r) => r.projected({ projjson: lcc, tileMatrixSet: grid }).getTile({ source: 'g', z: 1, x: 1, y: 0 })],
   ['toStyle', async (r) => r.projected({ name: 'lcc', projjson: lcc, tileMatrixSet: grid }).toStyle({ tiles: (s) => `https://example.com/${s}/{z}/{x}/{y}` })],
@@ -200,6 +208,11 @@ const cases: [string, (r: R) => Promise<unknown>][] = [
   ['quality NaN', async (r) => (await r.renderTile({ z: 0, x: 0, y: 0 })).toJpeg(NaN)],
   ['invalid globalState', (r) => r.renderView({ center: [0, 0], zoom: 0, width: 8, height: 8 }, { globalState: [] as unknown as Record<string, unknown> })],
   ['invalid featureState id', (r) => r.renderView({ center: [0, 0], zoom: 0, width: 8, height: 8 }, { featureState: [{ source: 'g', id: NaN, state: {} }] })],
+  ['aborted signal', (r) => {
+    const c = new AbortController();
+    c.abort(new Error('cancelled'));
+    return r.renderView({ center: [0, 0], zoom: 0, width: 8, height: 8 }, { signal: c.signal });
+  }],
 ];
 
 /** What a call gives, comparable across the packages: an image with its encodings, bytes, a value or an error. */
@@ -220,6 +233,41 @@ async function outcome(call: () => Promise<unknown>) {
 for (const [name, call] of cases) {
   const [fromWasm, fromNode] = [await outcome(() => call(renderers[0])), await outcome(() => call(renderers[1]))];
   assert.deepEqual(fromNode, fromWasm, name);
+}
+
+// Parity of runtime style edits (`editLayers`, `setPaintProperty`, `setFilter`, `setStyle`) and `dispose()`.
+{
+  const editPair = [
+    await WasmRenderer.init(style, { wasm, loadResource }),
+    await NodeRenderer.init(style, { loadResource }),
+  ];
+  const editView = { center: [0, 40] as [number, number], zoom: 2.5, width: 128, height: 128 };
+  const step = async (label: string, fn: (r: R) => Promise<unknown>) => {
+    const [fromWasm, fromNode] = [await outcome(() => fn(editPair[0])), await outcome(() => fn(editPair[1]))];
+    assert.deepEqual(fromNode, fromWasm, label);
+  };
+  await step('editLayers batch', async (r) => {
+    await r.editLayers([
+      { type: 'paint', id: 'fill', property: 'fill-color', value: '#22aa44' },
+      { type: 'layout', id: 'icon', property: 'visibility', value: 'none' },
+      { type: 'zoom-range', id: 'line', min: 0, max: 10 },
+    ]);
+    return r.renderView(editView);
+  });
+  await step('editLayers invalid rollback', (r) => r.editLayers([{ type: 'paint', id: 'fill', property: 'fill-opacity', value: -1 }]));
+  await step('render after invalid edit', (r) => r.renderView(editView));
+  await step('setFilter + render', async (r) => {
+    await r.setFilter('circle', ['==', ['id'], 2]);
+    return r.renderView(editView);
+  });
+  await step('setStyle + render', async (r) => {
+    await r.setStyle({ ...style, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#335577' } }] });
+    return r.renderView(editView);
+  });
+  await step('dispose rejects renderView', async (r) => {
+    r.dispose();
+    return r.renderView(editView);
+  });
 }
 
 // Exercise WASM SIMD-specialized rendering paths (Globe, SDF text + halo, raster tiles,

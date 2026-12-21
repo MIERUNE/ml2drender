@@ -1,14 +1,15 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
-  cloneStyleForProjection, fetchResource, type InitOptions as CommonInitOptions, styleJson, type TileRetention,
+  abortReason, type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
+  cloneStyleForProjection, fetchResource, type InitOptions as CommonInitOptions, type RenderResult, styleJson,
+  throwIfAborted, type TileRetention,
 } from './api.ts';
 
 export { projectedStyle } from './api.ts';
 
 export type {
-  Crs, FeatureState, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet, RenderedImage,
-  RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
+  Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
+  RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from './api.ts';
 
 /** Options of `MapRenderer.init`. */
@@ -22,6 +23,9 @@ export interface InitOptions extends CommonInitOptions {
    * loaded resources or receive a background error. Requires retained tiles
    * and a positive TTL. Use one renderer per camera and draw sequentially. */
   onInvalidate?: () => void;
+  /** Receive background resource-fetch failures triggered in `onInvalidate` mode immediately,
+   * instead of surfacing them on the next `renderView()` call. */
+  onError?: (error: unknown) => void;
 }
 
 interface WasmExports {
@@ -48,6 +52,8 @@ interface WasmExports {
   renderer_set_export_source(handle: number, ptr: number, len: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
   renderer_set_feature_states(handle: number, ptr: number, len: number): number;
+  renderer_set_style(handle: number, ptr: number, len: number): number;
+  renderer_apply_layer_edits(handle: number, ptr: number, len: number): number;
   renderer_export_tile(handle: number, oldest: number): number;
   encode_png(ptr: number, len: number, width: number, height: number): number;
   encode_webp(ptr: number, len: number, width: number, height: number): number;
@@ -55,6 +61,7 @@ interface WasmExports {
   renderer_free(handle: number): void;
   projection_new(ptr: number, len: number): number;
   projection_forward(handle: number, lng: number, lat: number): number;
+  projection_inverse(handle: number, x: number, y: number): number;
   projection_free(handle: number): void;
   tile_matrix(projjsonPtr: number, projjsonLen: number, gridPtr: number, gridLen: number, z: number, x: number, y: number): number;
   xy_ptr(): number;
@@ -74,7 +81,14 @@ interface Core {
   pending: Requests;
 }
 
-type Requests = Map<string, { request: Promise<void>; waiters: Map<Core, number> }>;
+interface PendingRequest {
+  request: Promise<void>;
+  controller: AbortController;
+  waiters: Map<Core, number>;
+  liveWaiters: number;
+}
+
+type Requests = Map<string, PendingRequest>;
 // Bound the lifetime of a zero-TTL core even under continuous traffic.
 const OVERLAP_RENDERS = 16;
 
@@ -208,6 +222,8 @@ class WasmBackend implements Backend {
   private core?: Core;
   /** A trap (Rust panic or out of memory) left the WASM instance in an unknown state. */
   private broken?: unknown;
+  /** Whether `dispose()` has been called. */
+  private disposed = false;
   /** Downloads shared across overlapping zero-TTL batches. */
   private readonly pending: Requests = new Map();
   /** Tickets of the renders in progress: WASM keeps the tiles they need (`renderer_set_ticket`). */
@@ -216,12 +232,16 @@ class WasmBackend implements Backend {
   isFading = false;
   isLoading = false;
   private readonly onInvalidate?: () => void;
+  private readonly onError?: (error: unknown) => void;
 
   private readonly module: WebAssembly.Module | undefined;
   private readonly instance: Promise<WasmExports>;
   private readonly wasm: WasmExports;
   /** JSON text with `reuseStyle` (compiled once per instance), else its bytes. */
-  private readonly style: string | Uint8Array;
+  private style: string | Uint8Array;
+  private readonly reuseStyle: boolean;
+  /** Validated layer edit JSON batches replayed if a new core is instantiated later. */
+  private edits: string[] = [];
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
   private readonly ttlMs: number;
   private readonly tiles: TileRetention;
@@ -232,36 +252,54 @@ class WasmBackend implements Backend {
     instance: Promise<WasmExports>,
     wasm: WasmExports,
     style: string | Uint8Array,
+    reuseStyle: boolean,
     loadResource: NonNullable<InitOptions['loadResource']>,
     ttlMs: number,
     tiles: TileRetention,
     fadeDuration: number,
     onInvalidate?: () => void,
+    onError?: (error: unknown) => void,
   ) {
     this.module = module;
     this.instance = instance;
     this.wasm = wasm;
     this.style = style;
+    this.reuseStyle = reuseStyle;
     this.loadResource = loadResource;
     this.ttlMs = ttlMs;
     this.tiles = tiles;
     this.fadeDuration = fadeDuration;
     this.onInvalidate = onInvalidate;
+    this.onError = onError;
   }
 
-  render(view: CoreView | CoreBox, state?: CoreState): Promise<Uint8Array<ArrayBuffer>> {
-    return this.run(view, new Uint8Array(), state ?? { globalState: null, featureState: null }, (handle, oldest) => {
-      const result = (this.onInvalidate || this.fadeDuration) && !view.tiled
-        ? this.wasm.renderer_render_frame_ms?.(handle, oldest, performance.now(), this.fadeDuration)
-          ?? this.wasm.renderer_render_frame(handle, oldest, this.fadeDuration ? performance.now() / this.fadeDuration : NaN)
-        : this.wasm.renderer_render(handle, oldest);
-      this.isFading = result === 2;
-      return result;
-    });
+  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal): Promise<RenderResult> {
+    let fading = false;
+    let loading = false;
+    const bytes = await this.run(
+      view,
+      new Uint8Array(),
+      state ?? { globalState: null, featureState: null },
+      signal,
+      (isLoading) => {
+        loading = isLoading;
+        this.isLoading = isLoading;
+      },
+      (handle, oldest) => {
+        const result = (this.onInvalidate || this.fadeDuration) && !view.tiled
+          ? this.wasm.renderer_render_frame_ms?.(handle, oldest, performance.now(), this.fadeDuration)
+            ?? this.wasm.renderer_render_frame(handle, oldest, this.fadeDuration ? performance.now() / this.fadeDuration : NaN)
+          : this.wasm.renderer_render(handle, oldest);
+        fading = result === 2;
+        this.isFading = fading;
+        return result;
+      },
+    );
+    return { bytes, isLoading: loading, isFading: fading };
   }
 
-  exportTile(box: CoreBox, source: string): Promise<Uint8Array<ArrayBuffer>> {
-    return this.run(box, encoder.encode(source), undefined, this.wasm.renderer_export_tile);
+  exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+    return this.run(box, encoder.encode(source), undefined, signal, undefined, this.wasm.renderer_export_tile);
   }
 
   async encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>> {
@@ -301,6 +339,102 @@ class WasmBackend implements Backend {
     });
   }
 
+  inverse(projjson: string, x: number, y: number): [lng: number, lat: number] | null {
+    return this.guardWasm(() => {
+      const w = this.wasm;
+      const handle = this.withBytes(encoder.encode(projjson), (ptr, len) => w.projection_new(ptr, len));
+      if (!handle) throw new Error(decoder.decode(this.output()));
+      try {
+        if (!w.projection_inverse(handle, x, y)) return null;
+        const [lng, lat] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
+        return [lng, lat] as [lng: number, lat: number];
+      } finally {
+        if (!brokenInstances.has(w)) w.projection_free(handle);
+      }
+    });
+  }
+
+  async setStyle(json: string): Promise<void> {
+    this.guardWasm(() => {
+      const w = this.wasm;
+      const bytes = encoder.encode(json);
+      const now = performance.now();
+      const live = this.core && !this.core.retired && this.core.active === 0
+        && (this.ttlMs === 0 ? this.core.uses < OVERLAP_RENDERS : now - this.core.createdAt < this.ttlMs)
+        ? this.core : undefined;
+      if (live) {
+        if (!this.withBytes(bytes, (ptr, len) => w.renderer_set_style(live.handle, ptr, len))) {
+          throw new Error(decoder.decode(this.output()));
+        }
+      } else {
+        // Validate atomically before replacing the snapshot or retiring a busy core.
+        const handle = this.withBytes(bytes, (ptr, len) => w.style_compile(ptr, len));
+        if (!handle) throw new Error(decoder.decode(this.output()));
+        w.style_free(handle);
+        if (this.core) {
+          this.core.retired = true;
+          if (this.core.active === 0) w.renderer_free(this.core.handle);
+          this.core = undefined;
+        }
+      }
+      this.style = this.reuseStyle ? json : bytes;
+      this.edits = [];
+    });
+  }
+
+  async editLayers(json: string): Promise<void> {
+    this.guardWasm(() => {
+      const w = this.wasm;
+      const bytes = encoder.encode(json);
+      const now = performance.now();
+      const live = this.core && !this.core.retired && this.core.active === 0
+        && (this.ttlMs === 0 ? this.core.uses < OVERLAP_RENDERS : now - this.core.createdAt < this.ttlMs)
+        ? this.core : undefined;
+      if (live) {
+        if (!this.withBytes(bytes, (ptr, len) => w.renderer_apply_layer_edits(live.handle, ptr, len))) {
+          throw new Error(decoder.decode(this.output()));
+        }
+      } else {
+        // Validate on a fresh core (with prior edits replayed) so invalid edits fail atomically.
+        const handle = this.instantiateHandle([0, 0, 0, 0, 256, 256, 1, 0, 0]);
+        let keep = false;
+        try {
+          if (!this.withBytes(bytes, (ptr, len) => w.renderer_apply_layer_edits(handle, ptr, len))) {
+            throw new Error(decoder.decode(this.output()));
+          }
+          if (this.ttlMs > 0 && !this.core) {
+            this.core = { handle, createdAt: now, active: 0, retired: false, uses: 0, pending: new Map() };
+            keep = true;
+          } else if (this.core) {
+            this.core.retired = true;
+            if (this.core.active === 0) w.renderer_free(this.core.handle);
+            this.core = undefined;
+          }
+        } finally {
+          if (!keep && !brokenInstances.has(w)) w.renderer_free(handle);
+        }
+      }
+      this.edits.push(json);
+    });
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    const abort = new DOMException('Renderer has been disposed.', 'AbortError');
+    if (this.core) {
+      for (const entry of this.core.pending.values()) entry.controller.abort(abort);
+      this.core.pending.clear();
+      this.core.retired = true;
+      if (this.core.active === 0 && !brokenInstances.has(this.wasm)) {
+        this.wasm.renderer_free(this.core.handle);
+      }
+      this.core = undefined;
+    }
+    for (const entry of this.pending.values()) entry.controller.abort(abort);
+    this.pending.clear();
+  }
+
   private guardWasm<T>(fn: () => T): T {
     this.assertUsable();
     try {
@@ -315,6 +449,9 @@ class WasmBackend implements Backend {
   }
 
   private assertUsable() {
+    if (this.disposed) {
+      throw new Error('Renderer has been disposed');
+    }
     if (this.broken || brokenInstances.has(this.wasm)) {
       throw new Error('The renderer crashed earlier; create a new one', { cause: this.broken });
     }
@@ -345,10 +482,12 @@ class WasmBackend implements Backend {
     view: CoreView | CoreBox,
     source: Uint8Array,
     state: CoreState | undefined,
+    signal: AbortSignal | undefined,
+    onLoading: ((loading: boolean) => void) | undefined,
     finish: (handle: number, oldest: number) => number,
   ): Promise<Uint8Array<ArrayBuffer>> {
     try {
-      return await this.runOnce(view, source, state, finish);
+      return await this.runOnce(view, source, state, signal, onLoading, finish);
     } catch (error) {
       if (error instanceof WebAssembly.RuntimeError) {
         this.broken = error;
@@ -362,8 +501,11 @@ class WasmBackend implements Backend {
     view: CoreView | CoreBox,
     source: Uint8Array,
     state: CoreState | undefined,
+    signal: AbortSignal | undefined,
+    onLoading: ((loading: boolean) => void) | undefined,
     finish: (handle: number, oldest: number) => number,
   ): Promise<Uint8Array<ArrayBuffer>> {
+    throwIfAborted(signal);
     const w = this.wasm;
     const core = this.acquire(viewArgs(view));
     const ticket = ++this.lastTicket;
@@ -377,6 +519,7 @@ class WasmBackend implements Backend {
       }
       // Other renders may move the camera while this one awaits resources.
       for (let round = 0; ; round++) {
+        throwIfAborted(signal);
         this.assertUsable();
         this.setView(core.handle, view);
         if (state !== undefined) this.setState(core.handle, state);
@@ -385,7 +528,7 @@ class WasmBackend implements Backend {
         }
         w.renderer_set_ticket(core.handle, ticket);
         const count = w.renderer_needs(core.handle);
-        if (!source.length) this.isLoading = !!notify && count > 0;
+        if (!source.length) onLoading?.(!!notify && count > 0);
         if (count === 0) break;
         if (round >= 32) throw new Error('Resource requests did not settle');
         const urls = decoder.decode(this.output()).split('\n');
@@ -396,13 +539,17 @@ class WasmBackend implements Backend {
             // Update the ticket on every frame, but subscribe only once.
             if (fresh) void request.catch(error => {
               if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
-              core.backgroundError ??= { error };
-            }).then(() => { if (!core.retired) notify(); });
+              if (this.disposed) return;
+              if (this.onError) this.onError(error);
+              else core.backgroundError ??= { error };
+            }).then(() => { if (!core.retired && !this.disposed) notify(); });
           }
           break;
         }
-        await Promise.all(urls.map((url) => this.fetch(core, url, ticket)));
+        await Promise.all(urls.map((url) => this.fetch(core, url, ticket, signal)));
       }
+      throwIfAborted(signal);
+      this.assertUsable();
       // Tickets increase, so the first in the set is the oldest in progress.
       const oldest = this.tickets.values().next().value!;
       if (!finish(core.handle, oldest)) throw new Error(decoder.decode(this.output()));
@@ -420,31 +567,83 @@ class WasmBackend implements Backend {
 
   // Share the download, but deliver it once per core with that core's newest ticket.
   // Overlapping renders have separate cores only across a TTL or `OVERLAP_RENDERS` boundary.
-  private fetch(core: Core, url: string, ticket: number): Promise<void> {
-    const shared = core.pending.get(url);
-    if (shared) {
-      shared.waiters.set(core, Math.max(shared.waiters.get(core) ?? 0, ticket));
-      return shared.request;
+  private fetch(core: Core, url: string, ticket: number, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
+    let entry = core.pending.get(url);
+    if (entry) {
+      entry.waiters.set(core, Math.max(entry.waiters.get(core) ?? 0, ticket));
+      entry.liveWaiters++;
+    } else {
+      const w = this.wasm;
+      const controller = new AbortController();
+      const waiters = new Map([[core, ticket]]);
+      const created: PendingRequest = { waiters, controller, liveWaiters: 1, request: Promise.resolve() };
+      created.request = this.loadResource(url, controller.signal).then((bytes) => {
+        if (brokenInstances.has(w) || this.disposed) return;
+        withBytes(w, encoder.encode(url), (urlPtr, urlLen) =>
+          withBytes(w, bytes ?? new Uint8Array(), (dataPtr, dataLen) => {
+            for (const [target, latest] of waiters) {
+              // A sibling request may have failed and released this core.
+              if (target.active === 0 && target.retired) continue;
+              w.renderer_set_ticket(target.handle, latest);
+              w.renderer_provide(target.handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1);
+            }
+          }));
+      }).finally(() => {
+        if (core.pending.get(url) === created) core.pending.delete(url);
+      });
+      // Prevent unhandled rejections if all waiters detach via AbortSignal before settlement.
+      created.request.catch(() => {});
+      core.pending.set(url, created);
+      entry = created;
     }
-    const w = this.wasm;
-    const waiters = new Map([[core, ticket]]);
-    const entry = { waiters, request: Promise.resolve() };
-    entry.request = this.loadResource(url).then((bytes) => {
-      if (brokenInstances.has(w)) return;
-      withBytes(w, encoder.encode(url), (urlPtr, urlLen) =>
-        withBytes(w, bytes ?? new Uint8Array(), (dataPtr, dataLen) => {
-          for (const [target, latest] of waiters) {
-            // A sibling request may have failed and released this core.
-            if (target.active === 0 && target.retired) continue;
-            w.renderer_set_ticket(target.handle, latest);
-            w.renderer_provide(target.handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1);
-          }
-        }));
-    }).finally(() => {
-      if (core.pending.get(url) === entry) core.pending.delete(url);
+    if (!signal) return entry.request;
+    const activeEntry = entry;
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        activeEntry.liveWaiters--;
+        if (activeEntry.liveWaiters <= 0) activeEntry.controller.abort(abortReason(signal));
+        reject(abortReason(signal));
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+      activeEntry.request.then(
+        () => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      );
     });
-    core.pending.set(url, entry);
-    return entry.request;
+  }
+
+  private instantiateHandle(args: ViewArgs): number {
+    const handle = typeof this.style === 'string'
+      ? this.wasm.renderer_from_style(cachedStyle(this.wasm, this.style), ...args)
+      : this.withBytes(this.style, (ptr, len) => this.wasm.renderer_new(ptr, len, ...args));
+    if (!handle) throw new Error(decoder.decode(this.output()));
+    if (this.ttlMs === 0 || this.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
+    for (const editsJson of this.edits) {
+      if (!this.withBytes(encoder.encode(editsJson), (ptr, len) => this.wasm.renderer_apply_layer_edits(handle, ptr, len))) {
+        const message = decoder.decode(this.output());
+        if (!brokenInstances.has(this.wasm)) this.wasm.renderer_free(handle);
+        throw new Error(message);
+      }
+    }
+    return handle;
   }
 
   /**
@@ -462,12 +661,7 @@ class WasmBackend implements Backend {
     }
     let core = this.core;
     if (!core) {
-      const handle = typeof this.style === 'string'
-        ? this.wasm.renderer_from_style(cachedStyle(this.wasm, this.style), ...args)
-        : this.withBytes(this.style, (ptr, len) => this.wasm.renderer_new(ptr, len, ...args));
-      if (!handle) throw new Error(decoder.decode(this.output()));
-      // A core that discards buckets after each render drops them as soon as they are drawn.
-      if (this.ttlMs === 0 || this.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
+      const handle = this.instantiateHandle(args);
       // Expiring a positive TTL starts a new generation of requests. Zero-TTL
       // batches may still share downloads with an earlier, active batch.
       core = { handle, createdAt: now, active: 0, retired: false, uses: 0, pending: zero ? this.pending : new Map() };
@@ -536,9 +730,13 @@ export class MapRenderer extends BaseMapRenderer {
     if (duration && !ttlMs) throw new RangeError('symbolFadeDuration requires a positive cache.ttlMs');
     const loadResource = options.loadResource ?? fetchResource;
     const prepared = styleJson(style);
-    const input = options.cache?.reuseStyle ? prepared : encoder.encode(prepared);
+    const reuseStyle = !!options.cache?.reuseStyle;
+    const input = reuseStyle ? prepared : encoder.encode(prepared);
     const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
-    const backend = new WasmBackend(options.wasm, instance, await instance, input, loadResource, ttlMs, tiles, duration, options.onInvalidate);
+    const backend = new WasmBackend(
+      options.wasm, instance, await instance, input, reuseStyle, loadResource, ttlMs, tiles, duration,
+      options.onInvalidate, options.onError,
+    );
     return new MapRenderer(backend, cloneStyleForProjection(style));
   }
 }

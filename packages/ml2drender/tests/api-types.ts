@@ -1,11 +1,14 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { MapRenderer, type InitOptions } from '../src/index';
+import { MapRenderer, type InitOptions, type LayerEdit } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
 
 async function pngResponse() {
   const style: StyleSpecification = await (await fetch('https://example.com/style.json')).json();
   const renderer = await MapRenderer.init(style, { wasm });
-  const png: Uint8Array<ArrayBuffer> = await (await renderer.renderView({ center: [0, 0], zoom: 0, width: 256, height: 256 })).toPng();
+  const image = await renderer.renderView({ center: [0, 0], zoom: 0, width: 256, height: 256 });
+  const status: [boolean, boolean] = [image.isLoading, image.isFading];
+  void status;
+  const png: Uint8Array<ArrayBuffer> = await image.toPng();
   return new Response(png, { headers: { 'Content-Type': 'image/png' } });
 }
 
@@ -60,9 +63,40 @@ async function webpBytes(renderer: MapRenderer): Promise<Uint8Array<ArrayBuffer>
 }
 
 const customResourceLoader: InitOptions = {
-  loadResource: async (url) => new Uint8Array(await (await fetch(url)).arrayBuffer()),
+  loadResource: async (url, signal) => new Uint8Array(await (await fetch(url, { signal })).arrayBuffer()),
 };
 const missingResourceLoader: InitOptions = { loadResource: async () => null };
+const progressiveOptions: InitOptions = {
+  wasm,
+  cache: { ttlMs: Infinity, tiles: 'lru' },
+  symbolFadeDuration: 300,
+  onInvalidate: () => {},
+  onError: (err) => { void err; },
+};
+void [customResourceLoader, missingResourceLoader, progressiveOptions];
+
+async function ergonomicsApi(renderer: MapRenderer, signal: AbortSignal) {
+  const edits: LayerEdit[] = [
+    { type: 'paint', id: 'bg', property: 'background-color', value: '#000' },
+    { type: 'layout', id: 'bg', property: 'visibility', value: 'visible' },
+    { type: 'filter', id: 'fill', filter: null },
+    { type: 'zoom-range', id: 'fill', min: 0, max: 14 },
+  ];
+  await renderer.editLayers(edits);
+  await renderer.setPaintProperty('bg', 'background-color', '#fff');
+  await renderer.setLayoutProperty('bg', 'visibility', 'none');
+  await renderer.setFilter('fill', ['==', ['get', 'k'], 1]);
+  await renderer.setLayerZoomRange('fill', 2, null);
+  await renderer.setStyle({ version: 8, sources: {}, layers: [] });
+  const proj = renderer.projected(crs);
+  const xy: [number, number] | null = proj.project([139.76, 35.68]);
+  const ll: [number, number] | null = xy ? proj.unproject(xy) : null;
+  void ll;
+  await proj.getTile({ source: 'openmaptiles', z: 3, x: 4, y: 2 }, { signal });
+  await renderer.renderView({ center: [0, 0], zoom: 0, width: 16, height: 16 }, { signal });
+  renderer.dispose();
+}
+void ergonomicsApi;
 
 MapRenderer.init({ version: 8, sources: {}, layers: [] }, { wasm });
 // @ts-expect-error The style must be an object; fetch a style URL first.

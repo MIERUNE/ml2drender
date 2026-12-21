@@ -160,6 +160,57 @@ impl Renderer {
     pub fn set_layer_zoom_range(&mut self, id: &str, min: Option<f64>, max: Option<f64>) -> Result<(), Error> {
         self.apply_layer_edits([LayerEdit::ZoomRange { id, min, max }])
     }
+
+    /// Parse a JSON array of layer edits and apply them atomically.
+    ///
+    /// Each entry is an object with `"type"` set to `"paint"`, `"layout"`, `"filter"`,
+    /// or `"zoom-range"`.
+    pub fn apply_layer_edits_json(&mut self, json: &str) -> Result<(), Error> {
+        let root: J = serde_json::from_str(json).map_err(|e| Error::Style(format!("invalid layer edits JSON: {e}")))?;
+        let items = root.as_array().ok_or_else(|| Error::Style("layer edits must be a JSON array".into()))?;
+        let mut edits = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let obj =
+                item.as_object().ok_or_else(|| Error::Style(format!("layer edit[{index}] must be a JSON object")))?;
+            let kind = obj
+                .get("type")
+                .and_then(J::as_str)
+                .ok_or_else(|| Error::Style(format!("layer edit[{index}] missing string 'type'")))?;
+            let id = obj
+                .get("id")
+                .and_then(J::as_str)
+                .ok_or_else(|| Error::Style(format!("layer edit[{index}] missing string 'id'")))?;
+            let edit = match kind {
+                "paint" | "layout" => {
+                    let property = obj
+                        .get("property")
+                        .and_then(J::as_str)
+                        .ok_or_else(|| Error::Style(format!("layer edit[{index}] missing string 'property'")))?;
+                    let value = obj.get("value").cloned().unwrap_or(J::Null);
+                    if kind == "paint" {
+                        LayerEdit::Paint { id, property, value }
+                    } else {
+                        LayerEdit::Layout { id, property, value }
+                    }
+                }
+                "filter" => LayerEdit::Filter { id, filter: obj.get("filter").cloned().unwrap_or(J::Null) },
+                "zoom-range" => {
+                    let bound = |key: &str| -> Result<Option<f64>, Error> {
+                        match obj.get(key) {
+                            None | Some(J::Null) => Ok(None),
+                            Some(v) => v.as_f64().map(Some).ok_or_else(|| {
+                                Error::Style(format!("layer edit[{index}] '{key}' must be a number or null"))
+                            }),
+                        }
+                    };
+                    LayerEdit::ZoomRange { id, min: bound("min")?, max: bound("max")? }
+                }
+                other => return Err(Error::Style(format!("layer edit[{index}] unknown type '{other}'"))),
+            };
+            edits.push(edit);
+        }
+        self.apply_layer_edits(edits)
+    }
 }
 
 #[cfg(test)]
@@ -502,5 +553,52 @@ mod tests {
         assert!(first == r.render().unwrap());
         r.set_filter("a", json!(false)).unwrap();
         assert!(first == r.render().unwrap());
+    }
+
+    #[test]
+    fn json_layer_edits_apply_atomically_and_reject_invalid_payloads() {
+        let view = View {
+            center: [0.0, 0.0],
+            zoom: 1.0,
+            bearing: 0.0,
+            width: 64,
+            height: 64,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(&example().to_string(), view).unwrap();
+        let center = |pixels: &[u8]| pixels.as_chunks::<4>().0[32 * 64 + 32];
+        assert_eq!(center(&r.render().unwrap()), [0, 0, 255, 255]);
+
+        r.apply_layer_edits_json(
+            &json!([
+                {"type": "paint", "id": "b", "property": "fill-color", "value": "lime"},
+                {"type": "layout", "id": "border", "property": "visibility", "value": "none"},
+                {"type": "zoom-range", "id": "a", "min": 0, "max": null}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let green = r.render().unwrap();
+        assert_eq!(center(&green), [0, 255, 0, 255]);
+
+        assert!(r.apply_layer_edits_json("not json").is_err());
+        assert!(r.apply_layer_edits_json(r#"[{"type":"unknown","id":"b"}]"#).is_err());
+        // Atomic rollback on invalid edit in a batch.
+        assert!(
+            r.apply_layer_edits_json(
+                &json!([
+                    {"type": "filter", "id": "b", "filter": false},
+                    {"type": "paint", "id": "a", "property": "fill-opacity", "value": -1}
+                ])
+                .to_string()
+            )
+            .is_err()
+        );
+        assert!(r.render().unwrap() == green);
+
+        r.apply_layer_edits_json(&json!([{"type": "filter", "id": "b", "filter": false}]).to_string()).unwrap();
+        assert_eq!(center(&r.render().unwrap()), [255, 0, 0, 255]);
     }
 }

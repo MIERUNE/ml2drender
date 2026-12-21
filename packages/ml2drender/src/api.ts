@@ -180,13 +180,22 @@ export interface FeatureState {
   state: Record<string, unknown>;
 }
 
-/** Per-render state overrides (`["global-state", ...]` and `["feature-state", ...]`). */
+/** Per-render state overrides (`["global-state", ...]` and `["feature-state", ...]`) and cancellation. */
 export interface RenderOptions {
   /** Values for `["global-state", key]`; omitted keys fall back to the style's `state` defaults. */
   globalState?: Record<string, unknown>;
   /** Values for `["feature-state", key]` on matching features. */
   featureState?: FeatureState[];
+  /** Abort in-flight resource fetches and skip rendering if aborted before drawing starts. */
+  signal?: AbortSignal;
 }
+
+/** One atomic layer mutation passed to `MapRenderer.editLayers`. */
+export type LayerEdit =
+  | { type: 'paint'; id: string; property: string; value: unknown }
+  | { type: 'layout'; id: string; property: string; value: unknown }
+  | { type: 'filter'; id: string; filter: unknown }
+  | { type: 'zoom-range'; id: string; min?: number | null; max?: number | null };
 
 /** A `MapRenderer` drawing in a CRS (see `MapRenderer.projected`). */
 export interface ProjectedRenderer {
@@ -207,6 +216,15 @@ export interface ProjectedRenderer {
    */
   renderView(view: View, options?: RenderOptions): Promise<RenderedImage>;
   /**
+   * Project `[lng, lat]` (degrees) into CRS units (`[x, y]`), or `null` where the CRS has no point
+   * (e.g. the far side of an orthographic or geostationary view).
+   */
+  project(lngLat: [lng: number, lat: number]): [x: number, y: number] | null;
+  /**
+   * Unproject CRS units `[x, y]` into `[lng, lat]` (degrees), or `null` where the inverse has no point.
+   */
+  unproject(xy: [x: number, y: number]): [lng: number, lat: number] | null;
+  /**
    * Fetch the data of `tile.source` and return it in tile `z/x/y` of the CRS's grid, for MapLibre GL JS to draw the
    * style in the CRS from (see `toStyle`), not a picture of the map:
    * - vector / GeoJSON: a vector tile (MVT, extent 4096). Layers, features and properties are kept as they are (a
@@ -216,7 +234,7 @@ export interface ProjectedRenderer {
    *
    * Source data is fetched at the zoom of the tile drawn at 512 CSS pixels.
    */
-  getTile(tile: SourceTile): Promise<Uint8Array<ArrayBuffer>>;
+  getTile(tile: SourceTile, options?: { signal?: AbortSignal }): Promise<Uint8Array<ArrayBuffer>>;
   /**
    * The style for MapLibre GL JS to draw in the CRS (registered with `addProjection` as `crs.name`) from tiles of
    * `getTile`, whose URL templates (`{z}/{x}/{y}` of the CRS's grid) `tiles` gives for each source: vector and
@@ -239,6 +257,10 @@ export interface RenderedImage {
   height: number;
   /** Row-major, 8-bit RGBA pixels. */
   data: Uint8ClampedArray<ArrayBuffer>;
+  /** Whether this frame was drawn with missing resources (progressive mode with `onInvalidate`). */
+  readonly isLoading: boolean;
+  /** Whether this frame needs another render to advance symbol or raster fades. */
+  readonly isFading: boolean;
   /** Encode `data` as an owned, lossless RGBA8 PNG. */
   toPng(): Promise<Uint8Array<ArrayBuffer>>;
   /** Encode `data` as an owned, lossless WebP. */
@@ -255,7 +277,7 @@ export type TileRetention = 'lru' | 'parent' | 'none';
 /** Options of `MapRenderer.init`. */
 export interface InitOptions {
   /** Load complete resource bytes, or null for a missing resource (HTTP 404). Other failures must reject. */
-  loadResource?: (url: string) => Promise<Uint8Array<ArrayBuffer> | null>;
+  loadResource?: (url: string, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer> | null>;
   /**
    * Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept inside the
    * renderer and reused by later renders; the first render ttlMs or more after they started
@@ -318,12 +340,19 @@ export interface CoreState {
   featureState: string | null;
 }
 
+/** Result of one backend render, with its own per-frame progressive/fade status. */
+export interface RenderResult {
+  bytes: Uint8Array<ArrayBuffer>;
+  isLoading: boolean;
+  isFading: boolean;
+}
+
 /** What a package runs the core on. Its errors reach the caller as they are. */
 export interface Backend {
   /** The view's RGBA pixels, after loading the resources it needs. */
-  render(view: CoreView | CoreBox, state?: CoreState): Promise<Uint8Array<ArrayBuffer>>;
+  render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal): Promise<RenderResult>;
   /** `source`'s data in the box (see `ProjectedRenderer.getTile`), after loading the resources it needs. */
-  exportTile(box: CoreBox, source: string): Promise<Uint8Array<ArrayBuffer>>;
+  exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>>;
   /** PNG, WebP, or JPEG of `quality` (an integer in 1..=100) of RGBA pixels. */
   encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>>;
   /**
@@ -334,6 +363,14 @@ export interface Backend {
   tileMatrix(projjson: string, grid: string, z: number, x: number, y: number): { bbox: ProjectedBox['bbox']; aspect: number; unit: number };
   /** `[lng, lat]` in the CRS `projjson` (PROJJSON text); NaN where the CRS has no point. Throws for an unsupported CRS. */
   forward(projjson: string, lng: number, lat: number): [x: number, y: number];
+  /** CRS `[x, y]` to `[lng, lat]` (degrees) in `projjson`; `null` where the inverse has no point. Throws for an unsupported CRS. */
+  inverse(projjson: string, x: number, y: number): [lng: number, lat: number] | null;
+  /** Replace the style while retaining compatible decoded resources. */
+  setStyle(styleJson: string): Promise<void>;
+  /** Apply a serialized JSON array of layer edits atomically. */
+  editLayers(editsJson: string): Promise<void>;
+  /** Release the underlying core immediately (or once active renders settle). Idempotent. */
+  dispose(): void;
 }
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
@@ -354,8 +391,18 @@ export function cacheTtl(options: InitOptions): number {
   return ttlMs;
 }
 
-export async function fetchResource(url: string): Promise<Uint8Array<ArrayBuffer> | null> {
-  const response = await fetch(url);
+/** Return the signal's abort reason, or a standard `AbortError` DOMException. */
+export function abortReason(signal: AbortSignal): unknown {
+  return signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError');
+}
+
+/** Throw immediately if `signal` has already been aborted. */
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortReason(signal);
+}
+
+export async function fetchResource(url: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer> | null> {
+  const response = await fetch(url, signal ? { signal } : undefined);
   if (!response.ok) {
     await response.body?.cancel();
     if (response.status === 404) return null;
@@ -493,6 +540,57 @@ function nonnegative(value: number, name: string): number {
   return value;
 }
 
+function serializeLayerEdits(edits: readonly LayerEdit[]): string {
+  if (!Array.isArray(edits)) throw new TypeError('edits must be an array');
+  const normalized = edits.map((edit) => {
+    if (!edit || typeof edit !== 'object' || Array.isArray(edit)) {
+      throw new TypeError('each layer edit must be an object');
+    }
+    if (typeof edit.id !== 'string' || !edit.id) {
+      throw new TypeError('layer edit id must be a non-empty string');
+    }
+    if (edit.type === 'paint' || edit.type === 'layout') {
+      if (typeof edit.property !== 'string' || !edit.property) {
+        throw new TypeError(`${edit.type} edit property must be a non-empty string`);
+      }
+      return { type: edit.type, id: edit.id, property: edit.property, value: edit.value === undefined ? null : edit.value };
+    }
+    if (edit.type === 'filter') {
+      return { type: 'filter' as const, id: edit.id, filter: edit.filter === undefined ? null : edit.filter };
+    }
+    if (edit.type === 'zoom-range') {
+      for (const [name, bound] of [['min', edit.min], ['max', edit.max]] as const) {
+        if (bound !== undefined && bound !== null && (typeof bound !== 'number' || !Number.isFinite(bound))) {
+          throw new RangeError(`zoom-range ${name} must be a finite number or null`);
+        }
+      }
+      return { type: 'zoom-range' as const, id: edit.id, min: edit.min ?? null, max: edit.max ?? null };
+    }
+    throw new TypeError(`unknown layer edit type: ${String((edit as { type?: unknown }).type)}`);
+  });
+  return JSON.stringify(normalized);
+}
+
+function applyEditsToStyleSnapshot(style: StyleSpecification, edits: readonly LayerEdit[]): void {
+  for (const edit of edits) {
+    const layer = style.layers.find((entry) => entry.id === edit.id) as Record<string, unknown> | undefined;
+    if (!layer) continue;
+    if (edit.type === 'paint' || edit.type === 'layout') {
+      const bucket = (layer[edit.type] && typeof layer[edit.type] === 'object' ? layer[edit.type] : (layer[edit.type] = {})) as Record<string, unknown>;
+      if (edit.value === null || edit.value === undefined) delete bucket[edit.property];
+      else bucket[edit.property] = structuredClone(edit.value);
+    } else if (edit.type === 'filter') {
+      if (edit.filter === null || edit.filter === undefined) delete layer.filter;
+      else layer.filter = structuredClone(edit.filter);
+    } else if (edit.type === 'zoom-range') {
+      if (edit.min === null || edit.min === undefined) delete layer.minzoom;
+      else layer.minzoom = edit.min;
+      if (edit.max === null || edit.max === undefined) delete layer.maxzoom;
+      else layer.maxzoom = edit.max;
+    }
+  }
+}
+
 /**
  * Render a MapLibre Style as a static 2D RGBA image: what `MapRenderer` of `@ml2drender/wasm` and of
  * `@ml2drender/node` do, on their own backends.
@@ -500,7 +598,7 @@ function nonnegative(value: number, name: string): number {
 export abstract class BaseMapRenderer {
   readonly #backend: Backend;
   /** The style as given, for `toStyle`. */
-  readonly #style: StyleSpecification;
+  #style: StyleSpecification;
 
   /** `style` is a snapshot, which the renderer keeps for `toStyle`. */
   protected constructor(backend: Backend, style: StyleSpecification) {
@@ -508,9 +606,58 @@ export abstract class BaseMapRenderer {
     this.#style = style;
   }
 
+  /**
+   * Release the underlying renderer and its cached resources immediately (or as soon as any
+   * in-flight render finishes). Safe to call more than once.
+   */
+  dispose(): void {
+    this.#backend.dispose();
+  }
+
+  /**
+   * Replace the style while keeping compatible cached tiles, sprites and glyphs.
+   * Throws without altering the current style if the new style is invalid.
+   */
+  async setStyle(style: StyleSpecification): Promise<void> {
+    const json = styleJson(style);
+    const snapshot = cloneStyleForProjection(style);
+    await this.#backend.setStyle(json);
+    this.#style = snapshot;
+  }
+
+  /**
+   * Apply a batch of layer edits atomically, reusing cached tiles and unaffected layer buckets.
+   * Throws without altering the current style if any edit is invalid.
+   */
+  async editLayers(edits: readonly LayerEdit[]): Promise<void> {
+    const json = serializeLayerEdits(edits);
+    await this.#backend.editLayers(json);
+    applyEditsToStyleSnapshot(this.#style, edits);
+  }
+
+  /** Set a layer paint property (`null` restores the default). */
+  async setPaintProperty(id: string, property: string, value: unknown): Promise<void> {
+    await this.editLayers([{ type: 'paint', id, property, value }]);
+  }
+
+  /** Set a layer layout property (`null` restores the default). */
+  async setLayoutProperty(id: string, property: string, value: unknown): Promise<void> {
+    await this.editLayers([{ type: 'layout', id, property, value }]);
+  }
+
+  /** Replace a layer filter (`null` removes it). */
+  async setFilter(id: string, filter: unknown): Promise<void> {
+    await this.editLayers([{ type: 'filter', id, filter }]);
+  }
+
+  /** Set inclusive `min` and exclusive `max` zoom bounds on a layer (`null` removes that bound). */
+  async setLayerZoomRange(id: string, min: number | null, max: number | null): Promise<void> {
+    await this.editLayers([{ type: 'zoom-range', id, min, max }]);
+  }
+
   /** Fetch required resources and return a new RGBA image of a Web Mercator camera. */
   async renderView(view: View, options?: RenderOptions): Promise<RenderedImage> {
-    return this.#draw(coreView(view, false), coreState(options));
+    return this.#draw(coreView(view, false), coreState(options), options?.signal);
   }
 
   /**
@@ -524,7 +671,7 @@ export abstract class BaseMapRenderer {
    * alone, as GL JS does.
    */
   async renderTile(tile: Tile, options?: RenderOptions): Promise<RenderedImage> {
-    return this.#draw(coreView(tileView(tile), true), coreState(options));
+    return this.#draw(coreView(tileView(tile), true), coreState(options), options?.signal);
   }
 
   /** `renderView` of a longitude/latitude box, `box.size` CSS pixels on the long side. */
@@ -544,7 +691,7 @@ export abstract class BaseMapRenderer {
       if (![z, x, y].every((v) => Number.isInteger(v) && v >= 0 && v < 2 ** 32)) throw new RangeError('z, x and y must be non-negative integers');
       return backend.tileMatrix(projjson, grid, z, x, y);
     };
-    const render = async (view: SizedBox, options?: RenderOptions) => this.#draw(coreBox(projjson, view), coreState(options));
+    const render = async (view: SizedBox, options?: RenderOptions) => this.#draw(coreBox(projjson, view), coreState(options), options?.signal);
     return {
       crs,
       render: async ({ bbox, size, pixelRatio, margin }, options) => {
@@ -567,23 +714,32 @@ export abstract class BaseMapRenderer {
         // The box at bearing 0, which the core turns around its center.
         return render({ bbox: [x - w, y - h, x + w, y + h], bearing, width, height, pixelRatio, margin }, options);
       },
-      getTile: async (sourceTile) => {
+      project: ([lng, lat]) => {
+        if (!Number.isFinite(lng) || !Number.isFinite(lat)) throw new RangeError('lng and lat must be finite');
+        const [x, y] = backend.forward(projjson, lng, lat);
+        return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
+      },
+      unproject: ([x, y]) => {
+        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('x and y must be finite');
+        return backend.inverse(projjson, x, y);
+      },
+      getTile: async (sourceTile, options) => {
         if (typeof sourceTile.source !== 'string' || !sourceTile.source) throw new TypeError('source must be a source id');
         const box = coreBox(projjson, { bbox: tile(sourceTile).bbox, width: 512, height: 512 });
-        return backend.exportTile(box, sourceTile.source);
+        return backend.exportTile(box, sourceTile.source, options?.signal);
       },
       toStyle: ({ tiles }) => projectedStyle(this.#style, crs.name ?? '', tiles),
     };
   }
 
-  async #draw(view: CoreView | CoreBox, state: CoreState): Promise<RenderedImage> {
+  async #draw(view: CoreView | CoreBox, state: CoreState, signal?: AbortSignal): Promise<RenderedImage> {
     const backend = this.#backend;
-    const bytes = await backend.render(view, state);
+    const { bytes, isLoading, isFading } = await backend.render(view, state, signal);
     const width = Math.round(view.width * view.pixelRatio);
     const height = Math.round(view.height * view.pixelRatio);
     const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     return {
-      width, height, data,
+      width, height, data, isLoading, isFading,
       toPng: async () => backend.encode(bytes, width, height, 'png'),
       toWebp: async () => backend.encode(bytes, width, height, 'webp'),
       toJpeg: async (quality) => {
