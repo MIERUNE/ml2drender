@@ -8,6 +8,11 @@ use expression::style::LayerType;
 /// MapLibre style expressions, compilation and evaluation.
 pub use ml2drender_style as expression;
 #[cfg(test)]
+mod cache_profile;
+#[cfg(test)]
+#[path = "../examples/support/camera.rs"]
+mod camera;
+#[cfg(test)]
 mod frame_bench;
 pub(crate) mod geojson;
 mod hash;
@@ -209,10 +214,11 @@ impl GeoJsonConfig {
         }
     }
 
-    fn build(&self, data: &J) -> geojson::GeoJsonIndex {
-        let filtered = filter_geojson(data, self.filter.as_deref());
-        let data = filtered.as_ref().unwrap_or(data);
-        geojson::GeoJsonIndex::new(data, self.options.clone())
+    fn build(&self, mut data: J) -> geojson::GeoJsonIndex {
+        if let Some(filter) = self.filter.as_deref() {
+            filter_geojson(&mut data, filter);
+        }
+        geojson::GeoJsonIndex::new(&data, self.options.clone())
     }
 }
 
@@ -526,10 +532,9 @@ fn cluster_properties(props: &J) -> supercluster::ClusterProperties {
 
 /// The source `filter`: features of a FeatureCollection are kept where it evaluates to true
 /// (at zoom 0, against the GeoJSON properties and id).
-fn filter_geojson(data: &J, filter: Option<&expression::Expression>) -> Option<J> {
-    let e = filter?;
+fn filter_geojson(data: &mut J, e: &expression::Expression) {
     if data["type"] != "FeatureCollection" {
-        return None;
+        return;
     }
     let keep = |f: &J| {
         let properties = match expression::Value::from_json(&f["properties"]) {
@@ -545,13 +550,15 @@ fn filter_geojson(data: &J, filter: Option<&expression::Expression>) -> Option<J
             expression::Value::Bool(true)
         )
     };
-    let features: Vec<J> = data["features"].as_array().into_iter().flatten().filter(|f| keep(f)).cloned().collect();
-    Some(serde_json::json!({"type": "FeatureCollection", "features": features}))
+    // Preserve source order. Indexing assigns generateId from the filtered positions.
+    if let Some(features) = data.get_mut("features").and_then(J::as_array_mut) {
+        features.retain(keep);
+    }
 }
 
 #[cfg(test)]
 fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
-    GeoJsonConfig::from_json(src).build(data)
+    GeoJsonConfig::from_json(src).build(data.clone())
 }
 
 fn dem_factors_from(src: &J) -> [f64; 4] {
@@ -690,7 +697,7 @@ impl CompiledStyle {
                     let config = GeoJsonConfig::from_json(&src);
                     match inline {
                         J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
-                        data => Data::GeoJson(Rc::new(config.build(&data))),
+                        data => Data::GeoJson(Rc::new(config.build(data))),
                     }
                 }
                 "image" => {
@@ -1489,12 +1496,21 @@ impl Renderer {
             // A child can own a full set of geometry buckets even when
             // every child uses the same cached parent tile.
             let expired = evict_old(slices, keep_since);
+            #[cfg(test)]
+            cache_profile::record(|c| c.tile_evictions += evicted.len());
             if evicted.is_empty() && expired.is_empty() {
                 continue;
             }
             let keep = |data, tile| !evicted.contains(&data) && !expired.contains(&(data, tile));
             src.vector_layers.get_mut().retain(|&(data, tile, _), _| keep(data, tile));
-            src.buckets.get_mut().retain(|&(data, tile, _), _| keep(data, tile));
+            src.buckets.get_mut().retain(|&(data, tile, _), _buckets| {
+                let retain = keep(data, tile);
+                #[cfg(test)]
+                if !retain {
+                    cache_profile::record(|c| c.bucket_evictions += _buckets.borrow().len());
+                }
+                retain
+            });
         }
     }
 
@@ -2014,7 +2030,7 @@ impl Renderer {
                     changed = true;
                     let doc = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok());
                     src.data = match (doc, config) {
-                        (Some(doc), PendingConfig::GeoJson(cfg)) => Data::GeoJson(Rc::new(cfg.build(&doc))),
+                        (Some(doc), PendingConfig::GeoJson(cfg)) => Data::GeoJson(Rc::new(cfg.build(doc))),
                         (Some(doc), PendingConfig::TileJson(overrides)) => Data::Tiled(tilejson_from(&doc, overrides)),
                         (None, _) => Data::Failed,
                     };
@@ -3489,6 +3505,35 @@ mod tests {
         assert_eq!(decoder.dimensions(), Some((16, 1)));
         assert!(rgb[..3].iter().all(|&v| v > 240) && rgb[rgb.len() - 3..].iter().all(|&v| v < 15));
         assert!(matches!(encode_jpeg(&rgba, 4, 3, 90), Err(Error::ImageEncoding(_))));
+    }
+
+    #[test]
+    fn geojson_source_filter_keeps_order_and_assigns_ids_after_filtering() {
+        use serde_json::json;
+        let point = |id| {
+            json!({"type":"Feature", "id":id, "properties":{"original":id},
+            "geometry":{"type":"Point","coordinates":[id,0]}})
+        };
+        let data = json!({"type":"FeatureCollection","features":[point(1),point(7),point(2),point(4)]});
+        let url = "local.geojson";
+        for remote in [false, true] {
+            let source_data = if remote { json!(url) } else { data.clone() };
+            let style = json!({"version":8,"sources":{"g":{"type":"geojson","data":source_data,
+                "filter":[">",["id"],2],"generateId":true}},
+                "layers":[{"id":"points","type":"circle","source":"g"}]});
+            let mut renderer = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+            if remote {
+                renderer.provide(url, Some(data.to_string().as_bytes()));
+            }
+            let Data::GeoJson(index) = &renderer.sources["g"].data else { panic!() };
+            let tile = index.tile(0, 0, 0);
+            assert_eq!(tile.features.len(), 2);
+            for (i, original) in [7., 4.].into_iter().enumerate() {
+                let feature = &tile.features[i];
+                assert_eq!(feature.id.as_ref().unwrap().wire_id(), Some(i as u64));
+                assert_eq!(feature.properties.get("original").unwrap().as_f64(), Some(original));
+            }
+        }
     }
 
     #[test]
@@ -7195,50 +7240,7 @@ mod tests {
     }
 
     /// Encode a synthetic solid SDF glyph PBF range containing `chars`, without external font fixtures.
-    fn synthetic_glyph_range(chars: &[char], width: u8, height: u8, top: i8, advance: u8) -> Vec<u8> {
-        let varint = |mut v: u64| {
-            let mut out = Vec::new();
-            loop {
-                let mut b = (v & 0x7f) as u8;
-                v >>= 7;
-                if v != 0 {
-                    b |= 0x80;
-                }
-                out.push(b);
-                if v == 0 {
-                    break;
-                }
-            }
-            out
-        };
-        let bytes_field = |field: u8, data: &[u8]| {
-            let mut out = vec![(field << 3) | 2];
-            out.extend(varint(data.len() as u64));
-            out.extend_from_slice(data);
-            out
-        };
-        let zigzag = |v: i8| ((v as i16 as u16) << 1) ^ ((v as i16 >> 15) as u16);
-        let bw = width as usize + 6;
-        let bh = height as usize + 6;
-        let mut bitmap = vec![0u8; bw * bh];
-        for y in 3..3 + height as usize {
-            for x in 3..3 + width as usize {
-                bitmap[y * bw + x] = 255;
-            }
-        }
-        let mut stack_body = Vec::new();
-        for &c in chars {
-            let mut g = Vec::new();
-            g.push(1 << 3);
-            g.extend(varint(c as u64));
-            g.extend(bytes_field(2, &bitmap));
-            g.extend([3 << 3, width, 4 << 3, height, 5 << 3, 0, 6 << 3]);
-            g.extend(varint(zigzag(top) as u64));
-            g.extend([7 << 3, advance]);
-            stack_body.extend(bytes_field(3, &g));
-        }
-        bytes_field(1, &stack_body)
-    }
+    use crate::camera::synthetic_glyph_range;
 
     #[test]
     fn coverage_limits_geojson_maxzoom_and_tile_size() {

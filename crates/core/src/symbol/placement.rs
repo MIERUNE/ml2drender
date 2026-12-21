@@ -858,6 +858,8 @@ impl<'a> BucketPlacer<'a> {
         out: &mut InstancePlacement,
         ts: Option<&TileState>,
     ) -> bool {
+        #[cfg(test)]
+        crate::cache_profile::record(|c| c.placement_attempts += 1);
         *out = InstancePlacement::default();
         let bucket = self.bucket;
         let inst = &bucket.instances[i];
