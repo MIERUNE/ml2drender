@@ -179,7 +179,9 @@ fn raising_layer_maxzoom_refreshes_overzoom_slices_without_reloading_data() {
     let initial = r.render().unwrap();
     assert!(initial.iter().all(|b| *b == 0));
     assert!(!r.sources["s"].vector_layers.borrow().is_empty());
+    assert!(!r.sources["s"].slice_last_used.borrow().is_empty());
     r.set_layer_zoom_range("dots", None, None).unwrap();
+    assert!(r.sources["s"].slice_last_used.borrow().is_empty());
     assert!(r.needs().is_empty());
     assert_eq!(r.render().unwrap().as_chunks::<4>().0[256 * 512 + 256], [255, 0, 0, 255]);
     r.set_layer_zoom_range("dots", None, Some(1.)).unwrap();

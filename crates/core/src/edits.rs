@@ -262,6 +262,42 @@ mod tests {
     }
 
     #[test]
+    fn batch_updates_state_readers_only_on_success() {
+        let mut doc = example();
+        doc["state"] = json!({"red":{"default":true},"blue":{"default":true}});
+        doc["layers"][1] = json!({"id":"b","type":"fill","source":"s","paint":{"fill-color":"blue"}});
+        doc["layers"][2]["filter"] = json!(["global-state", "red"]);
+        let view = View::tile(0, 0, 0, 64);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let original = r.render().unwrap();
+        let edits = |filter| {
+            [
+                LayerEdit::Filter { id: "border", filter: J::Null },
+                LayerEdit::Filter { id: "b", filter: json!(["global-state", "blue"]) },
+                LayerEdit::Filter { id: "a", filter },
+            ]
+        };
+        let readers = |r: &Renderer| r.style.state_readers.iter().map(|(i, _)| *i).collect::<Vec<_>>();
+        assert!(r.apply_layer_edits(edits(json!(["=="]))).is_err());
+        assert_eq!(readers(&r), [2]);
+        assert!(r.render().unwrap() == original);
+
+        let red = json!(["global-state", "red"]);
+        r.apply_layer_edits(edits(red.clone())).unwrap();
+        assert_eq!(readers(&r), [0, 1]);
+        doc["layers"][0]["filter"] = red;
+        doc["layers"][1]["filter"] = json!(["global-state", "blue"]);
+        doc["layers"][2].as_object_mut().unwrap().remove("filter");
+        for state in [json!({}), json!({"blue": false}), json!({"blue": false, "red": false})] {
+            let mut fresh = Renderer::new(&doc.to_string(), view).unwrap();
+            let state = state.to_string();
+            r.set_global_state_json(Some(&state)).unwrap();
+            fresh.set_global_state_json(Some(&state)).unwrap();
+            assert!(r.render().unwrap() == fresh.render().unwrap());
+        }
+    }
+
+    #[test]
     fn first_successful_edit_detaches_only_its_renderer() {
         let view = View::tile(0, 0, 0, 64);
         let compiled = CompiledStyle::compile(&example().to_string()).unwrap();
