@@ -40,8 +40,10 @@ tile server. It cannot predict the frame rate of a production map.
   a fresh renderer. Each target (native release and Wasm SIMD128) uses 20
   alternating pairs plus 20 control pairs on the same head binary. Eager Wasm
   optimization keeps tiering out of the comparison.
-- The table gives frame p50, p95 and p99. Percentage changes are medians of
-  the paired total times for that phase. Use frame indices to correlate raw
+- The table gives frame p50, p95 and p99. For each phase, compare the total
+  frame time in each pair and report the median percentage change and the
+  25th and 75th percentiles of those changes. These percentiles describe the
+  spread of samples. They are not confidence bounds. Use frame indices to link raw
   timings with the separate work trace. Check the A/A control and sample order
   before interpreting small shifts. The workflow retains raw JSON for 90 days.
   Timing deltas are informational. Only test or measurement errors fail the run.

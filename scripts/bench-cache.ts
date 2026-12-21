@@ -93,7 +93,10 @@ export function stats(pairs: Pair[], phase?: string) {
   const deltas = pairs.map(p => 100 * (sum(select(p.head)) / sum(select(p.base)) - 1)).sort((a,b) => a-b);
   const delta = (deltas[Math.floor((deltas.length - 1) / 2)] + deltas[Math.floor(deltas.length / 2)]) / 2;
   const slower = deltas.filter(d => d > 0).length;
-  return {baseNs: times('base'), headNs: times('head'), delta, slower};
+  // The middle half of the paired deltas exposes noisy runs even when the median is near zero.
+  const q25 = deltas[Math.ceil(deltas.length * 0.25) - 1];
+  const q75 = deltas[Math.ceil(deltas.length * 0.75) - 1];
+  return {baseNs: times('base'), headNs: times('head'), delta, q25, q75, slower};
 }
 
 if (import.meta.main) {
@@ -114,7 +117,8 @@ if (import.meta.main) {
   using temp = mkdtempDisposableSync(join(tmpdir(), 'ml2d-replay-'));
   const dirs = [prepare(base, join(temp.path, 'base')), prepare(root, join(temp.path, 'head'))];
   const summary = ['# Cache replay (informational)', '', baseSha + ' → ' + headSha,
-    '', '20 alternating pairs. Frame percentiles in µs. Changes use paired total times per phase.', '',
+    '', '20 alternating pairs. Frame percentiles in µs. Changes use paired total times per phase.',
+    'Each change shows the median and [p25, p75]. Check the same-binary spread before interpreting differences.', '',
     '| Target / phase | Base p50 / p95 / p99 | Head p50 / p95 / p99 | Change | Same binary A/A |',
     '|---|---:|---:|---:|---:|'];
   const lanes = [];
@@ -133,10 +137,12 @@ if (import.meta.main) {
     lanes.push({mode, sizes, pairs, controls});
     for (const phase of [undefined, ...new Set(trace.map(t => t.phase))]) {
       const row = stats(pairs,phase);
-      const aa = stats(controls,phase).delta;
+      const aa = stats(controls,phase);
+      const change = (s: ReturnType<typeof stats>) =>
+        s.delta.toFixed(2) + '% [' + s.q25.toFixed(2) + '%, ' + s.q75.toFixed(2) + '%]';
       const us = (v: number[]) => v.map(ns => (ns/1000).toFixed(1)).join(' / ');
       summary.push('| ' + [mode + ' / ' + (phase ?? 'all'), us(row.baseNs), us(row.headNs),
-        row.delta.toFixed(2) + '% (' + row.slower + '/20 slower)', aa.toFixed(2) + '%'].join(' | ') + ' |');
+        change(row) + ' (' + row.slower + '/20 slower)', change(aa)].join(' | ') + ' |');
     }
   }
   const evicted = trace.reduce((sum,t) => sum + t.bucketEvictions, 0);

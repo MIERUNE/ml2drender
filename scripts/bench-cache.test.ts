@@ -22,6 +22,16 @@ test('control and candidate alternate and warmups are discarded', () => {
   assert.equal(Math.round(stats(pairs).delta),5);
 });
 
+test('a zero median can hide a wide spread across pairs', () => {
+  const frames = (n: number): Frame[] => [['pan', n, false, null]];
+  const pairs = Array.from({length: 20}, (_, i) => ({
+    base: frames(100), head: frames(i % 2 ? 140 : 60)
+  }));
+  const {delta, q25, q75} = stats(pairs);
+  assert.ok(Math.abs(delta) < 1e-10);
+  assert.deepEqual([Math.round(q25), Math.round(q75)], [-40, 40]);
+});
+
 test('invalid, incomplete or misaligned frames fail the comparison', () => {
   const valid = (): Frame[] => [['pan', 123, false, 64]];
   assert.throws(() => compare(valid,valid,[],true));
