@@ -251,7 +251,7 @@ If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` ad
 
 The runner replays untimed center, zoom, bearing and state updates on one renderer. It also resolves local styles loaded into an empty map before the first frame. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
 
-The 662 skipped cases include 3D views, timed camera transitions, debug overlays and runtime style edits. Main known gaps:
+The 634 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and runtime style edits. Main known gaps:
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
