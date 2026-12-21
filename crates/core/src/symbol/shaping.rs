@@ -521,13 +521,21 @@ pub fn shape_text(
     let faces = faces_for(text, glyphs, default_font_stack);
     #[cfg(not(feature = "font-faces"))]
     let faces: Option<()> = None;
-    if writing_mode == WritingMode::Horizontal
-        && faces.is_none()
-        && spacing >= 0.0
+    // A single text section without an OpenType face or a loaded PBF
+    // stack cannot produce a glyph, even after wrapping or bidi reordering.
+    let plain = if faces.is_none()
         && let [s] = text.sections.as_slice()
         && s.image.is_none()
+    {
+        let font = glyphs.stack(s.font_stack.as_deref().unwrap_or(default_font_stack))?;
+        Some((s, font))
+    } else {
+        None
+    };
+    if writing_mode == WritingMode::Horizontal
+        && spacing >= 0.0
+        && let Some((s, font)) = plain
         && s.scale.is_none_or(|v| v == 1.0)
-        && let Some(font) = glyphs.stack(s.font_stack.as_deref().unwrap_or(default_font_stack))
         && let Some((mut line, width)) = single_line(&s.text, font, spacing, max_width)
     {
         let justify = justification(text_justify);
