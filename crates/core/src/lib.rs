@@ -461,7 +461,10 @@ fn layer_feature_states_eq(
     a: &HashMap<String, std::sync::Arc<expression::Object>>,
     b: &HashMap<String, std::sync::Arc<expression::Object>>,
 ) -> bool {
-    a.len() == b.len() && a.iter().all(|(id, obj)| b.get(id).is_some_and(|other| object_same(obj, other)))
+    a.len() == b.len()
+        && a.iter().all(|(id, obj)| {
+            b.get(id).is_some_and(|other| std::sync::Arc::ptr_eq(obj, other) || object_same(obj, other))
+        })
 }
 
 fn feature_states_eq(a: &render::FeatureStates, b: &render::FeatureStates) -> bool {
@@ -480,15 +483,16 @@ fn feature_states_eq(a: &render::FeatureStates, b: &render::FeatureStates) -> bo
 
 fn value_same(a: &expression::Value, b: &expression::Value) -> bool {
     use expression::Value as V;
+    use std::sync::Arc;
     match (a, b) {
         (V::Null, V::Null) => true,
         (V::Bool(x), V::Bool(y)) => x == y,
         (V::Number(x), V::Number(y)) => x.to_bits() == y.to_bits(),
         (V::String(x), V::String(y)) => x == y,
-        (V::Array(x), V::Array(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(u, v)| value_same(u, v)),
-        (V::Object(x), V::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| value_same(v, w)))
-        }
+        // Arrays and objects must share storage because expression equality (`==`)
+        // observes their reference identity and `to-string` observes object key order.
+        (V::Array(x), V::Array(y)) => Arc::ptr_eq(x, y),
+        (V::Object(x), V::Object(y)) => Arc::ptr_eq(x, y),
         (V::Color(x), V::Color(y)) => x == y,
         // JSON erases type information. Treat other values as changed unless we
         // can prove equality without losing data used during evaluation.
@@ -892,7 +896,7 @@ impl Renderer {
 
     fn apply_style_projection(&mut self, view: View) {
         let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
-        let globeness = self.style.globeness(zoom);
+        let globeness = self.style.globeness_with_state(zoom, self.global_state.as_ref());
         if globeness > 0.0 && view.width > 0 && view.height > 0 {
             let clamped = View { zoom, ..view };
             let (warp, mercator) = reproject::Warp::new_globe(&clamped, globeness);
@@ -989,11 +993,13 @@ impl Renderer {
             return;
         }
         let intersects = |keys: &BTreeSet<String>| !keys.is_empty() && changed.iter().any(|&k| keys.contains(k));
+        let update_projection = self.style.projection_state_keys.iter().any(|k| changed.contains(k.as_str()));
         let mut invalidated_layouts: HashMap<&str, hash::HashSet<usize>> = HashMap::default();
         let mut invalidated_rounded: HashMap<&str, hash::HashSet<usize>> = HashMap::default();
         let mut clear_glyph_plan = false;
-        for layer in &self.style.layers {
-            let (bucket_dirty, visibility_dirty, paint_dirty) = match &layer.global_state_keys {
+        for (index, state_keys) in &self.style.state_readers {
+            let layer = &self.style.layers[*index];
+            let (bucket_dirty, visibility_dirty, paint_dirty) = match state_keys {
                 Some(keys) => (
                     intersects(&keys.filter) || intersects(&keys.layout),
                     intersects(&keys.visibility),
@@ -1027,6 +1033,13 @@ impl Renderer {
             invalidated_rounded.into_iter().map(|(s, ls)| (s.to_owned(), ls)).collect();
         self.invalidate_frame();
         self.global_state = state;
+        if update_projection {
+            match &self.projected {
+                Some(ActiveProjection::Projected(..)) => {}
+                Some(ActiveProjection::Globe { view, .. }) => self.apply_style_projection(*view),
+                None => self.apply_style_projection(self.view),
+            }
+        }
         if clear_glyph_plan {
             *self.glyph_plan.get_mut() = None;
         }
@@ -6691,6 +6704,116 @@ mod tests {
         // Clearing feature states matches the original render bit for bit.
         r.set_feature_states_json(None).unwrap();
         assert_eq!(r.render().unwrap(), base);
+    }
+
+    #[test]
+    fn state_updates_invalidate_on_reference_identity_key_order_and_projection() {
+        use expression::{GlobalState, Object, Value};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let view = View {
+            center: [0., 0.],
+            zoom: 0.,
+            bearing: 0.,
+            width: 128,
+            height: 128,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        };
+        let states = |shared: bool| -> Object {
+            let x = Value::from_json(&json!([1]));
+            let y = if shared { x.clone() } else { Value::from_json(&json!([1])) };
+            [("x".into(), x), ("y".into(), y)].into_iter().collect()
+        };
+
+        // 1. Global-state array reference identity (`==` observes Arc identity).
+        let global_doc = json!({"version":8,"sources":{},"state":{"x":{"default":0},"y":{"default":0}},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":
+                ["case",["==",["global-state","x"],["global-state","y"]],"red","blue"]}}]});
+        let mut reused = Renderer::new(&global_doc.to_string(), view).unwrap();
+        reused.set_global_state(Some(GlobalState::from(Arc::new(states(true)))));
+        let initial = reused.render().unwrap();
+        let mut fresh = Renderer::new(&global_doc.to_string(), view).unwrap();
+        fresh.set_global_state(Some(GlobalState::from(Arc::new(states(false)))));
+        let reference = fresh.render().unwrap();
+        assert_eq!(&initial[..4], &[255, 0, 0, 255]);
+        assert_eq!(&reference[..4], &[0, 0, 255, 255]);
+        reused.set_global_state(Some(GlobalState::from(Arc::new(states(false)))));
+        assert_eq!(reused.render().unwrap(), reference);
+
+        // 2. Feature-state array reference identity.
+        let feature_doc = json!({"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Feature","id":1,
+            "geometry":{"type":"Point","coordinates":[0,0]},"properties":{}}}},"layers":[
+            {"id":"pt","type":"circle","source":"g","paint":{"circle-radius":10,"circle-color":
+                ["case",["==",["feature-state","x"],["feature-state","y"]],"red","blue"]}}]});
+        let mut reused = Renderer::new(&feature_doc.to_string(), view).unwrap();
+        reused.set_feature_state("g", None, "1", &states(true));
+        let initial = reused.render().unwrap();
+        let mut fresh = Renderer::new(&feature_doc.to_string(), view).unwrap();
+        fresh.set_feature_state("g", None, "1", &states(false));
+        let reference = fresh.render().unwrap();
+        let center = (64 * 128 + 64) * 4;
+        assert_eq!(&initial[center..center + 4], &[255, 0, 0, 255]);
+        assert_eq!(&reference[center..center + 4], &[0, 0, 255, 255]);
+        reused.set_feature_state("g", None, "1", &states(false));
+        assert_eq!(reused.render().unwrap(), reference);
+
+        // 3. Global-state JSON object key order (`to-string` observes insertion order).
+        let order_doc = json!({"version":8,"sources":{},"state":{"v":{"default":""}},"layers":[
+            {"id":"bg","type":"background","paint":{"background-color":
+                ["case",["==",["to-string",["global-state","v"]],r#"{"a":1,"b":2}"#],"red","blue"]}}]});
+        let mut reused = Renderer::new(&order_doc.to_string(), view).unwrap();
+        reused.set_global_state_json(Some(r#"{"v":{"a":1,"b":2}}"#)).unwrap();
+        let initial = reused.render().unwrap();
+        let mut fresh = Renderer::new(&order_doc.to_string(), view).unwrap();
+        fresh.set_global_state_json(Some(r#"{"v":{"b":2,"a":1}}"#)).unwrap();
+        let reference = fresh.render().unwrap();
+        assert_eq!(&initial[..4], &[255, 0, 0, 255]);
+        assert_eq!(&reference[..4], &[0, 0, 255, 255]);
+        reused.set_global_state_json(Some(r#"{"v":{"b":2,"a":1}}"#)).unwrap();
+        assert_eq!(reused.render().unwrap(), reference);
+
+        // 4. `projection.type` reading `global-state` (mercator <-> globe + default restore).
+        let make_proj = |name: &str| {
+            Renderer::new(
+                &json!({"version":8,"sources":{},"state":{"p":{"default":name}},
+                    "projection":{"type":["global-state","p"]},
+                    "layers":[{"id":"bg","type":"background","paint":{"background-color":"green"}}]
+                })
+                .to_string(),
+                view,
+            )
+            .unwrap()
+        };
+        let mut reused = make_proj("mercator");
+        // No layers read global state; only projection does.
+        assert!(reused.style.state_readers.is_empty());
+        assert_eq!(reused.style.projection_state_keys.as_ref(), ["p"]);
+        let initial = reused.render().unwrap();
+        let globe = make_proj("globe").render().unwrap();
+        assert_ne!(initial[..4], globe[..4]);
+        reused.set_global_state_json(Some(r#"{"p":"globe"}"#)).unwrap();
+        assert_eq!(reused.render().unwrap(), globe);
+        reused.set_global_state(None);
+        assert_eq!(reused.render().unwrap(), initial);
+
+        // Explicit PROJJSON projection must not be clobbered by global-state changes.
+        let ortho = reproject::ProjectedView::fit(
+            &crate::projection::test_crs::projected(
+                "Orthographic",
+                crate::projection::test_crs::WGS84,
+                &[("Latitude of natural origin", 0.)],
+            ),
+            [-4e6, -4e6, 4e6, 4e6],
+            128,
+            1.,
+            0,
+        );
+        reused.set_projected_view(&ortho).unwrap();
+        reused.set_global_state_json(Some(r#"{"p":"globe"}"#)).unwrap();
+        assert!(matches!(reused.projected, Some(ActiveProjection::Projected(..))));
     }
 
     #[test]
