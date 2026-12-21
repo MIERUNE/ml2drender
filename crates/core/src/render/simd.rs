@@ -140,7 +140,7 @@ pub(super) fn composite_normal<S: Simd>(
     simd: S,
     dest: &mut [[u8; 4]],
     src: &[[u8; 4]],
-    occ: Option<(&[u16], u16)>,
+    occ: Option<(&[u8], u8)>,
     opacity: f32,
 ) {
     let zero = u32x4::splat(simd, 0);
@@ -293,12 +293,12 @@ mod tests {
         let base_dst: Vec<[u8; 4]> = (0..len)
             .map(|i| [(i * 19 % 256) as u8, (i * 43 % 256) as u8, (i * 71 % 256) as u8, ((i * 37) % 256) as u8])
             .collect();
-        let occ: Vec<u16> = (0..len).map(|i| (i % 5) as u16).collect();
+        let occ: Vec<u8> = (0..len).map(|i| (i % 5) as u8).collect();
         for opacity in [1.0f32, 0.5, 0.25, 1e-38] {
             for use_occ in [false, true] {
                 let mut actual = base_dst.clone();
                 let mut expected = base_dst.clone();
-                let layer = 2u16;
+                let layer = 2u8;
                 for (i, p) in src.iter().enumerate() {
                     if p[3] == 0 || (use_occ && occ[i] > layer) {
                         continue;

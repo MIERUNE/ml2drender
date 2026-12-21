@@ -863,7 +863,7 @@ pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
             + bytes(&b.text)
             + bytes(&b.icon)
             + bytes(&b.line_vertices)
-            + b.text.iter().chain(&b.icon).map(|s| bytes(&s.quads)).sum::<usize>()
+            + b.quads.cache_bytes()
     } else {
         line::cache_bytes(bucket)
     }
