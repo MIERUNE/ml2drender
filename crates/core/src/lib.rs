@@ -619,8 +619,8 @@ pub struct Renderer {
     /// Glyph range URLs returned by `needs()`, with the code points to keep from each, so
     /// `provide()` need not re-evaluate text.
     glyph_urls: std::cell::RefCell<HashMap<String, symbol::glyphs::RangeNeed>>,
-    /// `render::feature_dependent_groups` of the style.
-    feature_dependent: Vec<bool>,
+    /// `render::bucket_inputs` of the style.
+    bucket_inputs: Vec<render::BucketInputs>,
     /// Prepared labels and code points by font stack. They depend on source data and camera, not
     /// on downloaded glyphs.
     glyph_plan: std::cell::RefCell<Option<symbol::layout::GlyphPlan>>,
@@ -1012,7 +1012,7 @@ impl Renderer {
         let sprites = sprite::Sprites::new(&style.sprites, view.pixel_ratio);
         let glyphs = symbol::glyphs::Glyphs::from_style(&style);
         let sources = definitions.into_iter().map(|(id, def)| (id, Source::from_compiled(def))).collect();
-        let feature_dependent = render::feature_dependent_groups(&style.layers);
+        let bucket_inputs = render::bucket_inputs(&style.layers);
         let mut r = Self {
             style,
             transform: Transform::new([0.0; 2], 0.0, 0.0, 1.0, 1.0, 1.0),
@@ -1020,7 +1020,7 @@ impl Renderer {
             sprites,
             glyphs,
             glyph_urls: Default::default(),
-            feature_dependent,
+            bucket_inputs,
             fades: None,
             raster_fades: None,
             preview: false,
@@ -1108,7 +1108,7 @@ impl Renderer {
         self.fades = None;
         self.raster_fades = None;
         self.style = compiled.style.clone();
-        self.feature_dependent = render::feature_dependent_groups(&self.style.layers);
+        self.bucket_inputs = render::bucket_inputs(&self.style.layers);
         match &self.projected {
             Some(ActiveProjection::Projected(..)) => self.rebuild_transform(),
             Some(ActiveProjection::Globe { view, .. }) => self.apply_style_projection(*view),
@@ -2115,8 +2115,7 @@ impl Renderer {
             ctx.script_check = self.style.script_check();
             ctx
         };
-        ctx.with_state(self.global_state.as_ref(), Some(&self.feature_states))
-            .with_feature_dependent_groups(&self.feature_dependent)
+        ctx.with_state(self.global_state.as_ref(), Some(&self.feature_states)).with_bucket_inputs(&self.bucket_inputs)
     }
 
     fn symbol_key(&self, layer: &style::Layer, tile: RenderTile) -> render::BucketKey {
