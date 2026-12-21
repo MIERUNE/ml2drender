@@ -6181,6 +6181,33 @@ mod tests {
     }
 
     #[test]
+    fn patterned_globe_covers_the_disk_once() {
+        let style = r##"{"version":8,"sprite":"/sheet","projection":{"type":"globe"},"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-pattern":"white","background-opacity":0.5}}]}"##;
+        let solid = style.replace("background-pattern", "background-color").replace(r#""sprite":"/sheet","#, "");
+        for (center, bearing, zoom) in
+            [([0., 0.], 0., 2.), ([177., 3.], 23., 1.5), ([50., 65.], 0., 2.), ([0., 0.], 0., 3.)]
+        {
+            let view =
+                View { center, zoom, bearing, width: 512, height: 512, pixel_ratio: 1., margin: 8, tiled: false };
+            let mut r = Renderer::new(style, view).unwrap();
+            r.provide("/sheet.json", Some(br#"{"white":{"x":0,"y":0,"width":4,"height":4,"pixelRatio":1}}"#));
+            r.provide("/sheet.png", Some(&encode_png(&[255; 64], 4, 4).unwrap()));
+            let expected = Renderer::new(&solid, view).unwrap().render().unwrap();
+            let actual = r.render().unwrap();
+            // The four transparent padding corners can reduce alpha by up to
+            // one quarter under bilinear sampling. Two draws would exceed 128.
+            let errors = actual
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(expected.as_chunks::<4>().0)
+                .filter(|(a, b)| if b[3] == 0 { a[3] != 0 } else { !(96..=128).contains(&a[3]) })
+                .count();
+            assert_eq!(errors, 0, "{view:?}");
+        }
+    }
+
+    #[test]
     fn globe_background_ends_at_the_outline_of_the_tile_mesh() {
         // MapLibre GL JS draws the globe as flat triangles between points on the sphere, cut at
         // the horizon plane: their outline is a polygon just inside the horizon's circle. Its

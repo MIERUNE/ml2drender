@@ -259,9 +259,9 @@
       "reason": "Complex-script layout and local glyph availability."
     },
     "projection/globe/background-pattern": {
-      "max_diff_pixels": 1934,
-      "max_hyab_rmse": 0.030055,
-      "reason": "Globe texture coordinates diverge near the horizon."
+      "max_diff_pixels": 80,
+      "max_hyab_rmse": 0.010773,
+      "reason": "Metal and SwiftShader disagree on low-zoom globe pattern mesh projection."
     },
     "projection/globe/icon-text-translate-viewport": {
       "max_diff_pixels": 22,

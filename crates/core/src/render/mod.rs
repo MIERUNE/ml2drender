@@ -1961,6 +1961,9 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
     if let Some(world) = t.warp().filter(|p| p.size == [target.w, target.h]) {
         if world.is_globe() {
             let world_px = 512.0 * 2f64.powf(t.zoom.floor().max(0.0));
+            if pattern::globe_background(target, world, img, world_px, opacity as f32) {
+                return true;
+            }
             for (i, m) in world.pixel_world().enumerate() {
                 if m[0].is_finite() && target.visible(i) {
                     let v = [(m[0] * world_px) as f32 / size[0], (m[1] * world_px) as f32 / size[1]];

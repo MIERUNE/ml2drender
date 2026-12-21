@@ -59,6 +59,44 @@ enum Method {
     Globe(Globe),
 }
 
+pub(crate) struct PatternGrid<'a> {
+    g: &'a Globe,
+    lon: Vec<(f64, f64)>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PatternVertex {
+    pub clip: [f64; 3],
+    pub d: f64,
+    pub uv: [f64; 2],
+}
+
+impl PatternGrid<'_> {
+    pub fn cells(&self) -> usize {
+        self.lon.len() - 1
+    }
+
+    pub fn row(&self, j: usize, buf: &mut Vec<PatternVertex>) {
+        let g = self.g;
+        let n = self.cells();
+        let v = j as f64 / n as f64;
+        let (s, c) = crate::tile::mercator_lat(v).to_radians().fast_sin_cos();
+        buf.clear();
+        for (i, &(sl, cl)) in self.lon.iter().enumerate() {
+            let x = c * sl;
+            let y = s * g.cosph0 - c * cl * g.sinph0;
+            let z = s * g.sinph0 + c * cl * g.cosph0;
+            let w = g.dist + g.radius * (1. - z);
+            // GL JS multiplies globeComputeClippingZ by clip.w before clipping.
+            buf.push(PatternVertex {
+                clip: [g.dist * g.radius * x, g.dist * g.radius * y, w],
+                d: (z - g.horizon_z) * w,
+                uv: [i as f64 / n as f64, v],
+            });
+        }
+    }
+}
+
 impl Projection {
     /// PROJJSON of a geographic or projected CRS (or of a bound or compound CRS of one, its datum
     /// shift and vertical part ignored).
@@ -504,6 +542,18 @@ impl Projection {
             Method::Globe(g) => g.radius,
             _ => 0.0,
         }
+    }
+
+    /// Low zoom raster mesh, excluding views that need GL JS's polar fans.
+    /// Cache the longitudes once and evaluate latitude once per row.
+    pub(crate) fn pattern_grid(&self) -> Option<PatternGrid<'_>> {
+        let Method::Globe(g) = &self.method else { return None };
+        let n = Globe::limb_cells(g.world_size)?;
+        if n != 128 || g.globeness != 1. || g.phi_0.abs() + g.horizon_z.acos() >= crate::tile::MAX_LAT.to_radians() {
+            return None;
+        }
+        let lon: Vec<_> = (0..=n).map(|i| self.p.lam(i as f64 * 360. / n as f64 - 180.).fast_sin_cos()).collect();
+        Some(PatternGrid { g, lon })
     }
 
     /// Camera and world-grid subdivision parameters for pure-globe direct raster mesh sampling (`z < 3`).
