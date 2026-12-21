@@ -173,6 +173,23 @@ pub unsafe extern "C" fn renderer_new(
     }
 }
 
+/// Replaces the style of a live renderer, keeping its camera and compatible resources (see
+/// `Renderer::set_style`). Returns 1, or 0 with an error message in the output buffer.
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`; `ptr`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_set_style(r: *mut Renderer, ptr: *const u8, len: usize) -> u32 {
+    let json = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
+    match unsafe { &mut *r }.set_style(&json) {
+        Ok(()) => 1,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            0
+        }
+    }
+}
+
 /// Moves the camera of a live renderer, keeping its fetched and decoded resources. `tiled != 0`:
 /// the view is a tile of a grid (`View::tiled`).
 ///
