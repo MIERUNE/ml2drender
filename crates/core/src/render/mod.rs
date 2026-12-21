@@ -1368,6 +1368,7 @@ impl FillBucket {
 }
 
 /// A feature ready for bucket building: geometry in EXTENT (8192) units.
+#[derive(Clone)]
 pub struct BucketFeature {
     pub feature: ex::Feature,
     /// Original feature ID (preserving 64-bit MVT integers and exact promoted strings) for `feature-state`.

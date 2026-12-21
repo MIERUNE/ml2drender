@@ -2312,14 +2312,23 @@ impl Renderer {
     /// not fetch it (e.g. 404). Raster and sparse vector sources try an ancestor.
     /// Other vector tiles are empty. Missing glyph ranges leave their glyphs unavailable.
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
-        self.invalidate_frame();
+        // A range can change metrics and collision outcomes. Drop the
+        // placement before decoding, but keep an eligible preview background.
+        let glyph_key = self.glyph_urls.get_mut().remove(url);
+        if glyph_key.is_some()
+            && let Some(fades) = &mut self.fades
+            && fades.waiting_for_glyphs
+        {
+            fades.placed = None;
+        } else {
+            self.invalidate_frame();
+        }
         let image_count = self.sprites.images.len();
         self.sprites.provide(url, bytes);
         let mut changed = self.sprites.images.len() != image_count;
         // Glyph ranges are recognized from the last `needs()` (evaluating text is costly).
         #[cfg(feature = "font-faces")]
         self.glyphs.provide_font(url, bytes);
-        let glyph_key = self.glyph_urls.get_mut().remove(url);
         if let Some((key, wanted)) = glyph_key {
             self.glyphs.provide(key, &wanted, bytes);
         }
@@ -2398,7 +2407,10 @@ impl Renderer {
                 _ => {}
             }
         }
+        // A URL can also satisfy a tile or sprite request. In that case
+        // the background must be dropped even if it was a glyph URL.
         if changed {
+            self.invalidate_frame();
             *self.glyph_plan.get_mut() = None;
         }
     }
@@ -2437,6 +2449,8 @@ impl Renderer {
     /// A static render resets the sequence. Use one renderer per animated view.
     /// During a stationary fade the renderer can retain collision placements
     /// and up to 16 MiB of background pixels until the fade ends or inputs change.
+    /// Repeated previews waiting only for glyphs can reuse the same background
+    /// buffer while placing symbols again as new ranges arrive.
     pub fn render_frame_ms(
         &mut self,
         oldest: u64,
@@ -2463,7 +2477,14 @@ impl Renderer {
         let (pending, glyph_only) = self.frame_needs();
         self.preview = !pending.is_empty();
         self.glyph_preview = glyph_only;
-        if self.preview {
+        let glyph_wait =
+            glyph_only
+                && self.keep_buckets
+                && !self.glyphs.has_faces()
+                && !self.style.layers.iter().any(|l| {
+                    l.layer_type() == &LayerType::Raster && !l.is_hidden(&self.eval_context(self.transform.zoom))
+                });
+        if self.preview && !(glyph_wait && self.fades.as_ref().is_some_and(|f| f.waiting_for_glyphs)) {
             self.invalidate_frame();
         }
         let mut fades = self.fades.take();
@@ -2473,7 +2494,11 @@ impl Renderer {
         let result = self.render_inner(oldest, animation, raster_animation);
         let raster_pending = now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| rf.pending);
         if let Some(f) = &mut fades {
-            if f.pending && !self.preview && !raster_pending && result.is_ok() {
+            if glyph_wait && !raster_pending && result.is_ok() {
+                // Wait for a second preview at this camera before copying pixels.
+                f.waiting_for_glyphs = true;
+            } else if f.pending && !self.preview && !raster_pending && result.is_ok() {
+                f.waiting_for_glyphs = false;
                 f.stationary = true;
             } else {
                 f.invalidate_frame();
@@ -2613,14 +2638,15 @@ impl Renderer {
             .unwrap_or_else(|| self.place_symbols(placement_ctx.as_ref().unwrap_or(out_ctx), &mut frame));
         let mut save = None;
         if let Some((fades, time)) = animation {
-            if fades.stationary && fades.placed.is_none() {
+            // Keep the unfaded placement until a resource or the camera
+            // changes. Fades::update still runs every frame.
+            if (fades.stationary || (self.glyph_preview && fades.waiting_for_glyphs)) && fades.placed.is_none() {
                 fades.placed = Some(placed.clone());
             }
             fades.update(time, out_ctx.transform.zoom, &self.style, &mut placed);
             // Limit the extra premultiplied buffer to 16 MiB. Heatmaps
             // need additional compositing state and warps use two targets.
-            if fades.stationary
-                && fades.pending
+            if ((fades.stationary && fades.pending) || (self.glyph_preview && fades.waiting_for_glyphs))
                 && start == 0
                 && warp.is_none()
                 && target.px.len() <= 4 * 1024 * 1024
@@ -2970,9 +2996,15 @@ impl Renderer {
         let mut symbol_layers = Vec::new();
         // The VM indexes resolved layout groups in the full compiled layer list.
         let mut leaders = vec![None; self.style.layers.len()];
-        let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| std::mem::take(&mut plan.labels));
-        // A preview can consume the prepared labels before the glyphs arrive.
-        // The plan still confirms glyph lookup once the frame is complete.
+        // The first preview consumes the pending labels without copying. Only
+        // a second preview at this camera justifies keeping them across PBF deliveries.
+        let mut retain_labels = false;
+        let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| {
+            if self.glyph_preview && self.keep_buckets && self.export.is_none() && !self.glyphs.has_faces() {
+                retain_labels = std::mem::replace(&mut plan.previewed, true);
+            }
+            std::mem::take(&mut plan.labels)
+        });
         let glyphs_resolved = labels.is_some() && !self.preview && self.export.is_none();
         for &(index, group) in &self.style.symbols {
             let layer = &self.style.layers[index];
@@ -3006,8 +3038,17 @@ impl Renderer {
                 };
                 // The layout is camera-independent except for the world copy (in its tile) and the
                 // pixel ratio (icon scaling and the sprite); placement is redone each render.
-                let prepared = labels.as_mut().and_then(|map| map.remove(&(index, rt)));
                 buckets.push(tf.bucket_keyed(key, || {
+                    let prepared = labels.as_mut().and_then(|map| {
+                        // Prepared features have no scaled geometry. Avoid cloning
+                        // the VM geometry of spatial filters or mutable export data.
+                        if retain_labels && !dynamic && !src.all_layers && !layer.needs_geometry() {
+                            let cached = map.entry((index, rt)).or_insert_with(|| builder.prepare_labels(&tf));
+                            Some(cached.clone())
+                        } else {
+                            map.remove(&(index, rt))
+                        }
+                    });
                     let mut bucket = builder.build(&tf, prepared);
                     bucket.glyph_layer = glyphs_resolved.then_some(index);
                     bucket
@@ -3015,6 +3056,12 @@ impl Renderer {
             }
 
             symbol_layers.push((index, buckets));
+        }
+        if retain_labels
+            && let Some(labels) = labels
+            && let Some(plan) = self.glyph_plan.borrow_mut().as_mut()
+        {
+            plan.labels = labels;
         }
         let mut groups: Vec<&str> = Vec::new();
         let placement_input: Vec<symbol::placement::LayerBuckets> = symbol_layers
@@ -3621,6 +3668,140 @@ mod tests {
         let buckets = cache.values().next().unwrap().borrow();
         assert!(buckets.values().any(|b| Rc::ptr_eq(&before, b)));
         assert!(buckets.keys().any(|k| matches!(k, render::BucketKey::Symbol { .. })));
+    }
+
+    #[test]
+    fn glyph_previews_reuse_labels_but_reposition_on_delivery() {
+        let style = serde_json::json!({
+            "version":8, "state":{"bg":{"default":"red"}}, "glyphs":"/{fontstack}/{range}",
+            "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[45,40]}}},
+            "layers":[
+                {"id":"bg","type":"background","paint":{"background-color":["global-state","bg"]}},
+                {"id":"label","type":"symbol","source":"g",
+                 "layout":{"text-field":"AĀȀ","text-font":["Test Font"],"text-allow-overlap":true}}
+            ]
+        });
+        let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        assert_eq!(r.needs().len(), 3);
+        let snapshot = |r: &Renderer| r.fades.as_ref().unwrap().background.as_ref().map(|(_, px)| px.as_ptr());
+        let draw = |r: &mut Renderer, t| r.render_frame(0, Some(t)).unwrap().0;
+        let empty = draw(&mut r, 0.);
+        assert!(snapshot(&r).is_none());
+        assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+        r.provide("/Test Font/256-511", None);
+        assert!(draw(&mut r, 0.1) == empty);
+        let saved = snapshot(&r).unwrap();
+        assert!(r.fades.as_ref().unwrap().placed.is_some());
+        let label_ptr = |r: &Renderer| {
+            r.glyph_plan.borrow().as_ref().unwrap().labels.values().find(|v| !v.is_empty()).unwrap().as_ptr()
+        };
+        let labels = label_ptr(&r);
+
+        // The new letter must appear even though the background stays unchanged.
+        let url = "/Test Font/0-255";
+        // A single opaque 1x1 glyph with a 3 px border.
+        let field = |n: u8, bytes: &[u8]| [&[n << 3 | 2, bytes.len() as u8][..], bytes].concat();
+        let glyph =
+            field(3, &[&[1 << 3, b'A'][..], &field(2, &[255; 49]), &[3 << 3, 1, 4 << 3, 1, 7 << 3, 2]].concat());
+        r.provide(url, Some(&field(1, &glyph)));
+        assert!(r.fades.as_ref().unwrap().placed.is_none());
+        assert_eq!(snapshot(&r).unwrap(), saved);
+        assert_eq!(r.needs().len(), 1);
+        draw(&mut r, 0.2);
+        let placement = |r: &Renderer| Rc::clone(&r.fades.as_ref().unwrap().placed.as_ref().unwrap().layers[0].1[0]);
+        assert_eq!(label_ptr(&r), labels);
+        let placed = placement(&r);
+        assert!(draw(&mut r, 1.3) != empty);
+        assert!(Rc::ptr_eq(&placement(&r), &placed));
+        assert_eq!(snapshot(&r).unwrap(), saved);
+
+        r.set_global_state_json(Some(r#"{"bg":"blue"}"#)).unwrap();
+        assert!(snapshot(&r).is_none());
+        assert_eq!(&draw(&mut r, 1.4)[..4], &[0, 0, 255, 255]);
+        draw(&mut r, 1.5);
+        assert!(snapshot(&r).is_some());
+        r.set_view(View { center: [46., 40.], ..view });
+        assert!(snapshot(&r).is_none());
+        draw(&mut r, 1.6);
+        draw(&mut r, 1.7);
+        assert!(snapshot(&r).is_some());
+        r.provide("/Test Font/512-767", None);
+        assert!(r.needs().is_empty());
+        draw(&mut r, 3.);
+        draw(&mut r, 5.);
+        assert!(snapshot(&r).is_none());
+        assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    }
+
+    #[test]
+    fn live_edits_invalidate_glyph_previews() {
+        let style = serde_json::json!({
+            "version":8, "glyphs":"/{fontstack}/{range}",
+            "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[45,40]}}},
+            "layers":[
+                {"id":"bg","type":"background","paint":{"background-color":"red"}},
+                {"id":"label","type":"symbol","source":"g",
+                 "layout":{"text-field":"A","text-font":["Test Font"]}}
+            ]
+        });
+        let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        let draw = |r: &mut Renderer, ms| r.render_frame_ms(0, Some(ms), 180.).unwrap().0;
+        let cached = |r: &Renderer| r.fades.as_ref().is_some_and(|f| f.background.is_some() && f.placed.is_some());
+        assert_eq!(r.needs(), [Resource { url: "/Test Font/0-255".into() }]);
+        draw(&mut r, 0.);
+        assert_eq!(&draw(&mut r, 16.)[..4], &[255, 0, 0, 255]);
+        assert!(cached(&r));
+
+        // A live paint edit must be visible even before any glyphs arrive.
+        r.set_paint_property("bg", "background-color", serde_json::json!("blue")).unwrap();
+        assert!(!cached(&r));
+        assert_eq!(&draw(&mut r, 32.)[..4], &[0, 0, 255, 255]);
+        draw(&mut r, 48.);
+        assert!(cached(&r));
+
+        // Changing the text replaces the pending ranges and the prepared labels.
+        r.set_layout_property("label", "text-field", serde_json::json!("Ȁ")).unwrap();
+        assert!(!cached(&r));
+        assert_eq!(r.needs(), [Resource { url: "/Test Font/512-767".into() }]);
+        draw(&mut r, 64.);
+        r.provide("/Test Font/512-767", None);
+        assert!(r.needs().is_empty());
+        assert_eq!(&draw(&mut r, 80.)[..4], &[0, 0, 255, 255]);
+        assert!(!cached(&r));
+    }
+
+    #[test]
+    fn glyph_previews_follow_raster_crossfades() {
+        let (style, red, blue, view) = raster_fade_fixture(Some(300.));
+        let mut style: serde_json::Value = serde_json::from_str(&style).unwrap();
+        style["glyphs"] = serde_json::json!("/{fontstack}/{range}");
+        style["sources"]["g"] = serde_json::json!({"type":"geojson","data":{"type":"Point","coordinates":view.center}});
+        style["layers"].as_array_mut().unwrap().push(serde_json::json!({
+            "id":"label","type":"symbol","source":"g","layout":{"text-field":"A","text-font":["Test Font"]}
+        }));
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        let draw = |r: &mut Renderer, ms| {
+            let (rgba, _) = r.render_frame_ms(0, Some(ms), 180.).unwrap();
+            rgba.as_chunks::<4>().0[64 * 128 + 64]
+        };
+        r.needs();
+        r.provide("/tile/0/0/0", Some(&red));
+        assert_eq!(draw(&mut r, 0.), [255, 0, 0, 255]);
+        r.set_view(View { zoom: 1., ..view });
+        assert_eq!(draw(&mut r, 500.), [255, 0, 0, 255]);
+        r.provide("/tile/1/0/0", Some(&blue));
+        assert_eq!(r.needs(), [Resource { url: "/Test Font/0-255".into() }]);
+
+        // The camera stays still and the only outstanding resource is a PBF.
+        // The tiles below the label nevertheless keep blending over time.
+        assert_eq!(draw(&mut r, 500.), [255, 0, 0, 255]);
+        let mid = draw(&mut r, 650.);
+        assert!(mid[0].abs_diff(128) <= 1 && mid[2].abs_diff(128) <= 1);
+        assert_eq!(draw(&mut r, 801.), [0, 0, 255, 255]);
+        assert_eq!(draw(&mut r, 817.), [0, 0, 255, 255]);
+        assert!(r.fades.as_ref().unwrap().background.is_none());
     }
 
     #[test]
