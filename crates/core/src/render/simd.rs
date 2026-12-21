@@ -130,6 +130,92 @@ pub(super) fn unpremultiply<S: Simd>(simd: S, pixels: &mut [[u8; 4]]) {
     super::raster::unpremultiply(tail);
 }
 
+#[cfg(any(
+    test,
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
+))]
+/// SIMD fast path for `Target::composite` with `LayerBlend::Normal` and `opacity` in `0.0..=1.0`.
+pub(super) fn composite_normal<S: Simd>(
+    simd: S,
+    dest: &mut [[u8; 4]],
+    src: &[[u8; 4]],
+    occ: Option<(&[u16], u16)>,
+    opacity: f32,
+) {
+    let zero = u32x4::splat(simd, 0);
+    let zero_f = f32x4::splat(simd, 0.0);
+    let mask255 = u32x4::splat(simd, 255);
+    let f255 = f32x4::splat(simd, 255.0);
+    let op = f32x4::splat(simd, opacity);
+    let full_opacity = opacity == 1.0;
+    let layer_v = occ.map(|(_, layer)| u32x4::splat(simd, u32::from(layer)));
+
+    let (dst_g, dst_rem) = dest.as_chunks_mut::<4>();
+    let (src_g, src_rem) = src.as_chunks::<4>();
+    let (occ_g, occ_rem) = match occ {
+        Some((o, _)) => {
+            let (g, r) = o.as_chunks::<4>();
+            (Some(g), Some(r))
+        }
+        None => (None, None),
+    };
+    let mut memo_src = u32x4::splat(simd, 0);
+    let mut memo_dst = u32x4::splat(simd, 0);
+    let mut memo_out = [[0u8; 4]; 4];
+    let mut memo_valid = false;
+    for (gi, (dg, sg)) in dst_g.iter_mut().zip(src_g).enumerate() {
+        let src4 = u32x4::from_slice(simd, &sg.map(u32::from_le_bytes));
+        let alpha_u32 = src4 >> 24;
+        let mut keep = alpha_u32.simd_ne(zero);
+        if !keep.any_true() {
+            continue;
+        }
+        if let (Some(og), Some(lv)) = (occ_g, layer_v) {
+            let occ4 = u32x4::from_slice(simd, &og[gi].map(u32::from));
+            keep &= occ4.simd_le(lv);
+            if !keep.any_true() {
+                continue;
+            }
+        }
+        if full_opacity && (alpha_u32.simd_eq(mask255) & keep).all_true() {
+            *dg = *sg;
+            continue;
+        }
+        let all_keep = keep.all_true();
+        let dst4 = u32x4::from_slice(simd, &dg.map(u32::from_le_bytes));
+        if all_keep && memo_valid && src4.simd_eq(memo_src).all_true() && dst4.simd_eq(memo_dst).all_true() {
+            *dg = memo_out;
+            continue;
+        }
+        let color = [0, 1, 2, 3].map(|ch| {
+            let shift = (ch * 8) as u32;
+            ((src4 >> shift) & mask255).to_float::<f32x4<S>>() / f255 * op
+        });
+        keep &= color[3].simd_gt(zero_f);
+        if !keep.any_true() {
+            continue;
+        }
+        blend(simd, dg, color, keep);
+        if all_keep {
+            memo_src = src4;
+            memo_dst = dst4;
+            memo_out = *dg;
+            memo_valid = true;
+        }
+    }
+    for (i, (dp, sp)) in dst_rem.iter_mut().zip(src_rem).enumerate() {
+        if sp[3] == 0 || occ_rem.is_some_and(|o| o[i] > occ.unwrap().1) {
+            continue;
+        }
+        let s = sp.map(|c| c as f32 / 255.0 * opacity);
+        if s[3] == 0.0 {
+            continue;
+        }
+        *dp = blend_pixel(simd, *dp, s);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +275,45 @@ mod tests {
             blend(simd, &mut dest, channels, mask);
         });
         assert_eq!(dest, expected);
+    }
+
+    #[test]
+    fn composite_normal_matches_scalar_across_opacity_occlusion_and_tails() {
+        let len = 37;
+        let src: Vec<[u8; 4]> = (0..len)
+            .map(|i| match i % 6 {
+                0 => [0, 0, 0, 0],
+                1 => [255, 128, 64, 255],
+                2 => [120, 60, 30, 128],
+                3 => [1, 1, 1, 1],
+                4 => [200, 180, 100, 220],
+                _ => [0, 255, 0, 255],
+            })
+            .collect();
+        let base_dst: Vec<[u8; 4]> = (0..len)
+            .map(|i| [(i * 19 % 256) as u8, (i * 43 % 256) as u8, (i * 71 % 256) as u8, ((i * 37) % 256) as u8])
+            .collect();
+        let occ: Vec<u16> = (0..len).map(|i| (i % 5) as u16).collect();
+        for opacity in [1.0f32, 0.5, 0.25, 1e-38] {
+            for use_occ in [false, true] {
+                let mut actual = base_dst.clone();
+                let mut expected = base_dst.clone();
+                let layer = 2u16;
+                for (i, p) in src.iter().enumerate() {
+                    if p[3] == 0 || (use_occ && occ[i] > layer) {
+                        continue;
+                    }
+                    let s = p.map(|c| c as f32 / 255.0 * opacity);
+                    if s[3] == 0.0 {
+                        continue;
+                    }
+                    expected[i] = super::super::raster::blend_pixel(expected[i], s);
+                }
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    composite_normal(simd, &mut actual, &src, use_occ.then_some((occ.as_slice(), layer)), opacity);
+                });
+                assert_eq!(actual, expected, "opacity={opacity} use_occ={use_occ}");
+            }
+        }
     }
 }
