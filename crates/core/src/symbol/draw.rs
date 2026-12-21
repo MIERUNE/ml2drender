@@ -1271,12 +1271,13 @@ fn draw_symbol(
         _ => None,
     };
     let mut paint_cache: Option<(usize, Paint, SdfParams)> = None;
-    for (qi, q) in sym.quads.iter().enumerate() {
+    for (qi, q) in bucket.quads(sym).iter().enumerate() {
         let Some((pos, glyph_angle)) = item.positions.get(qi) else { continue };
-        if paint_cache.as_ref().is_none_or(|c| c.0 != q.section) {
-            let paint = paint_for(pass, ctx, bucket, sym, q.section, m.is_text);
+        let section = q.section as usize;
+        if paint_cache.as_ref().is_none_or(|c| c.0 != section) {
+            let paint = paint_for(pass, ctx, bucket, sym, section, m.is_text);
             let sdf_params = SdfParams::new(&paint, item.opacity, gamma_base, fs, m);
-            paint_cache = Some((q.section, paint, sdf_params));
+            paint_cache = Some((section, paint, sdf_params));
         }
         let (_, paint, params) = paint_cache.as_ref().unwrap();
         let total_opacity = params.total_opacity;
@@ -1285,10 +1286,8 @@ fn draw_symbol(
         if paint.opacity < 0.1 || item.opacity == 0. {
             continue;
         }
-        let pxo = |v: f64| int16(v * 16.0) / 16.0;
-        let mfs = [int16(q.min_font_scale[0] * 256.0) / 256.0, int16(q.min_font_scale[1] * 256.0) / 256.0];
+        let mfs = [q.min_font_scale[0] as f64 * (1.0 / 256.0), q.min_font_scale[1] as f64 * (1.0 / 256.0)];
         let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
-        let y = q.glyph_offset[1];
         let (tl, br) = (q.pixel_offset_tl, q.pixel_offset_br);
         let pts = if let Some(warp) = globe_pitched {
             let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
@@ -1300,10 +1299,11 @@ fn draw_symbol(
             let am = [aw[0] / t.world_size, aw[1] / t.world_size];
             let proj_scale = warp.globe_pitched_correction(am) * to_tile;
             let (sin, cos) = angle.sin_cos();
-            let corner = |i: usize, px: P| {
+            let corner = |i: usize, px: [i16; 2]| {
                 let o = q.corners[i];
-                let off = [int16(js_round32(o[0] * 32.0)) / 32.0, int16(js_round32((y + o[1]) * 32.0)) / 32.0];
-                let v = [off[0] * scale[0] + pxo(px[0]), off[1] * scale[1] + pxo(px[1])];
+                let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
+                let v =
+                    [off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0), off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0)];
                 let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
                 t.world_to_screen(to_world([anchor_tile[0] + r[0] * proj_scale, anchor_tile[1] + r[1] * proj_scale]))
             };
@@ -1314,10 +1314,11 @@ fn draw_symbol(
             pts
         } else {
             let (sin, cos) = uniform_sincos.unwrap_or_else(|| (glyph_angle + item.symbol_rotation).sin_cos());
-            let corner = |i: usize, px: P| {
+            let corner = |i: usize, px: [i16; 2]| {
                 let o = q.corners[i];
-                let off = [int16(js_round32(o[0] * 32.0)) / 32.0, int16(js_round32((y + o[1]) * 32.0)) / 32.0];
-                let v = [off[0] * scale[0] + pxo(px[0]), off[1] * scale[1] + pxo(px[1])];
+                let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
+                let v =
+                    [off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0), off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0)];
                 let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
                 [(pos[0] + r[0]) * screen_scale[0], (pos[1] + r[1]) * screen_scale[1]]
             };
@@ -1332,7 +1333,7 @@ fn draw_symbol(
         } else {
             false
         };
-        let rect = q.rect.map(|v| v as f32);
+        let rect = q.rect;
         // Fast direct quad path for non-globe-pitched SDF glyphs (no triangle split, 0..255 domain).
         // Quads overlapping a counter-fading symbol fall through to the layered crossfade path below.
         if !crossfade
@@ -1553,6 +1554,7 @@ fn draw_symbol(
     }
 }
 
+#[cfg(test)]
 fn js_round32(v: f64) -> f64 {
     crate::expression::js::round(v)
 }
