@@ -2353,7 +2353,11 @@ impl Renderer {
                 })
             });
         let mut boundary_aa_done = false;
+        // Only layers drawn in the opaque pass need distinct depths. A cleared
+        // background, if present, is removed from this count at index zero.
+        let mut opaque_above = opaque_drawn.iter().filter(|&&drawn| drawn).count();
         for (i, layer) in self.style.layers.iter().enumerate().skip(start) {
+            opaque_above -= usize::from(opaque_drawn[i]);
             // Once past the highest opaque layer (including its own translucent outline pass),
             // nothing can read `target.occ` again; release it before later layers allocate.
             if i > top_opaque && !target.occ.is_empty() {
@@ -2452,7 +2456,7 @@ impl Renderer {
                 _ => (&mut target, &ctx),
             };
             let (lw, lh) = (main.w, main.h);
-            main.layer = i as u16 + 1;
+            main.layer = u8::MAX - opaque_above as u8;
             main.cull = i < top_opaque && !main.occ.is_empty();
             if !heatmaps.is_empty() {
                 render::heatmap::reapply(main, &heatmaps);
@@ -2702,21 +2706,27 @@ impl Renderer {
         // backdrop must not hold the layers above it.
         let cutoff =
             self.style.layers.iter().position(|l| self.layer_blend(l).in_shader()).unwrap_or(self.style.layers.len());
-        let occlusion = self.style.layers.len() < u16::MAX as usize
-            && !self.style.layers.iter().zip(visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap)
-            && self.style.layers[..cutoff].iter().zip(visible).enumerate().any(|(i, (l, v))| {
-                *v && Some(i) > lowest && matches!(l.layer_type(), LayerType::Background | LayerType::Fill)
-            });
+        let occlusion =
+            !self.style.layers.iter().zip(visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap)
+                && self.style.layers[..cutoff].iter().zip(visible).enumerate().any(|(i, (l, v))| {
+                    *v && Some(i) > lowest && matches!(l.layer_type(), LayerType::Background | LayerType::Fill)
+                });
         if occlusion {
             target.occ = vec![0; target.w * target.h];
             // The first opaque layer can overwrite whole runs, including
             // pixels previously covered at the same depth.
             target.cull = false;
+            // Assign depths 255..1 from the top. Draw any lower layers in
+            // painter's order at depth zero, still testing against the top 255.
+            let mut depth = u8::MAX;
             for (i, layer) in self.style.layers[..cutoff].iter().enumerate().rev() {
+                if depth == 0 {
+                    break;
+                }
                 if !visible[i] || opaque_drawn[i] {
                     continue;
                 }
-                target.layer = i as u16 + 1;
+                target.layer = depth;
                 opaque_drawn[i] = match layer.layer_type() {
                     LayerType::Background => render::draw_background(target, layer, ctx, render::Pass::Opaque),
                     LayerType::Fill
@@ -2734,6 +2744,7 @@ impl Renderer {
                     _ => false,
                 };
                 target.cull |= opaque_drawn[i];
+                depth -= u8::from(opaque_drawn[i]);
             }
             if !target.cull {
                 target.occ = Vec::new();
@@ -4213,6 +4224,61 @@ mod tests {
         assert!(padded.needs().iter().any(|r| r.url == "/2/2/0"));
         padded.set_max_zoom(20.0);
         assert_eq!(plain.transform.center, padded.transform.center);
+    }
+
+    #[test]
+    fn opaque_depth_budget_preserves_painter_order() {
+        use serde_json::json;
+        // A clear at layer zero takes no depth. The hidden second layer can
+        // disable the entire opaque pass for the reference renderer.
+        for count in [1, 254, 255, 256, 300] {
+            let mut layers = vec![
+                json!({"id":"base","type":"background","paint":{"background-color":"white"}}),
+                json!({"id":"stop","type":"fill","source":"g","layout":{"visibility":"none"}}),
+            ];
+            for i in 0..count {
+                // Lower layers still show on the left when the depth budget runs out.
+                let x = if i == 0 {
+                    -14
+                } else if i == 1 {
+                    -7
+                } else {
+                    6
+                };
+                let color = if i == 0 {
+                    "red"
+                } else if i == 1 {
+                    "blue"
+                } else {
+                    "green"
+                };
+                layers.push(json!({
+                    "id":format!("solid{i}"),"type":"fill","source":"g",
+                    "paint":{"fill-color":color,"fill-translate":[x,0]}
+                }));
+                if i % 3 == 0 {
+                    layers.push(json!({
+                        "id":format!("wash{i}"),"type":"fill","source":"g",
+                        "paint":{"fill-color":"purple","fill-opacity":0.1}
+                    }));
+                }
+            }
+            let mut style = json!({
+                "version":8, "layers":layers,
+                "sources":{"g":{"type":"geojson","data":{"type":"Polygon",
+                    "coordinates":[[[-60,-55],[65,-35],[60,55],[-60,55],[-60,-55]]]}}}
+            });
+            let mut render = |blend| {
+                style["layers"][1]["paint"] = json!({"fill-layer-blend":blend});
+                let mut renderer = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 64)).unwrap();
+                assert_eq!(renderer.layer_blend(&renderer.style.layers[1]).in_shader(), blend == "multiply");
+                renderer.render().unwrap()
+            };
+            let pixels = render("normal");
+            assert!(pixels.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+            let reference = render("multiply");
+            assert!(pixels == reference, "opaque layers: {count}");
+        }
     }
 
     #[test]

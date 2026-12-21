@@ -5,6 +5,12 @@
 use super::raster::{self, Mask, Rgba, Target};
 use core::arch::wasm32::*;
 
+#[inline]
+pub(crate) fn occlusion4(t: &Target, i: usize) -> v128 {
+    let packed = u32::from_le_bytes(t.occ[i..i + 4].try_into().unwrap());
+    u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(u32x4_splat(packed)))
+}
+
 /// A shader's result for four pixels: which lanes draw (all bits set), and their premultiplied
 /// colors, one vector per channel. `uniform`: every lane's color is the opaque color of this
 /// pixel (`raster::opaque_pixel`), which blending stores as is.
@@ -128,9 +134,7 @@ fn row<const N: usize>(
         let n = (x1 - x).min(4) as u32;
         let mut keep = u32x4_lt(k.lanes, u32x4_splat(n));
         if t.cull {
-            let occ = &t.occ[i..i + 4];
-            // SAFETY: four u16 are 8 bytes; WASM loads need no alignment.
-            let occ = u32x4_extend_low_u16x8(unsafe { v128_load64_zero(occ.as_ptr() as *const u64) });
+            let occ = occlusion4(t, i);
             keep = v128_and(keep, u32x4_le(occ, u32x4_splat(t.layer as u32)));
         }
         if let Some(m) = mask {
@@ -185,9 +189,7 @@ pub(crate) fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
 #[inline]
 pub(crate) fn blend_row4(t: &mut Target, i: usize, c: [v128; 4]) {
     let draw = if t.cull {
-        let occ = &t.occ[i..i + 4];
-        // SAFETY: four u16 are 8 bytes; WASM loads need no alignment.
-        let occ = u32x4_extend_low_u16x8(unsafe { v128_load64_zero(occ.as_ptr() as *const u64) });
+        let occ = occlusion4(t, i);
         u32x4_le(occ, u32x4_splat(t.layer as u32))
     } else {
         u32x4_splat(u32::MAX)

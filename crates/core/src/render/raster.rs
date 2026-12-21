@@ -119,9 +119,9 @@ pub struct Target {
     pub opaque: BitSet,
     /// When non-empty, the topmost opaque-pass layer (`layer` value, 0 = none) of each pixel,
     /// standing in for the depth buffer: layers below it skip the pixel, which it overwrites.
-    pub occ: Vec<u16>,
-    /// The layer being drawn: its style index + 1.
-    pub layer: u16,
+    pub occ: Vec<u8>,
+    /// Depth of this layer, shared by layers with the same opaque occluders.
+    pub layer: u8,
     /// Whether `occ` can hide anything from the layers being drawn.
     pub cull: bool,
     /// Triangles only cover pixels in `x0..x1`, `y0..y1` (`[x0, y0, x1, y1]`): the part of the
@@ -249,7 +249,7 @@ impl Target {
                 target_arch = "x86_64",
                 all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
             ) => {
-                if pixels.len() >= 8 && self.opaque.is_empty() {
+                if pixels.len() >= 16 && self.opaque.is_empty() {
                     fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                         super::simd::cover_run(simd, pixels, depth, layer, px));
                     return;
