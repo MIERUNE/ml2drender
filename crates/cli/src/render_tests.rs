@@ -54,7 +54,7 @@ fn run_cases<T: Sync, R: Send>(cases: &[T], run: impl Fn(&T) -> R + Sync) -> Vec
 struct Suite {
     policy: quality::Policy,
     quality: Mutex<BTreeMap<String, Value>>,
-    metal: Result<metal::Metal, String>,
+    metal: Option<Result<metal::Metal, String>>,
     assets: PathBuf,
     reports: PathBuf,
     reuse: Option<Mutex<BTreeMap<String, Value>>>,
@@ -410,9 +410,10 @@ pub fn run(root: &Path, filter: Option<&str>) {
     }
     let quality = suite.quality.lock().unwrap();
     fs::write(out_dir.join("hyab.json"), json!({"levels": pixelmatch::LEVELS,"cases": *quality}).to_string()).unwrap();
-    let metal_matches = suite.metal.as_ref().map(|m| m.matches(&suite.policy)).unwrap_or_default();
-    invalid |= !quality::report(&suite.policy, &results, &quality, &metal_matches, filter, &mut md);
-    metal::report(suite.metal, out_dir, &mut md);
+    invalid |= !quality::report(&suite.policy, &results, &quality, filter, &mut md);
+    if let Some(metal) = suite.metal {
+        metal::report(metal, out_dir, &mut md);
+    }
     print!("{md}");
     fs::write(out_dir.join("summary.md"), &md).unwrap();
     fs::write(out_dir.join("results.json"), serde_json::to_string_pretty(&results).unwrap()).unwrap();
@@ -507,7 +508,7 @@ fn compare_one(
     let diff = count as f64 / (w * h) as f64;
     let id = out_dir.strip_prefix(&suite.reports).unwrap().to_string_lossy().replace('\\', "/");
     let case = json!({"size":[w,h],"refs":references});
-    if let Ok(metal) = &suite.metal {
+    if let Some(Ok(metal)) = &suite.metal {
         metal.compare(&id, [w, h], &rgba, (count, &expected), threshold);
     }
     if diff > allowed || !suite.policy.accepts(&id, &case) {
@@ -1236,7 +1237,7 @@ mod tests {
         Suite {
             policy: quality::Policy::load(),
             quality: Mutex::default(),
-            metal: Err("No Metal references in unit tests".into()),
+            metal: None,
             assets: PathBuf::new(),
             reports: PathBuf::new(),
             reuse: None,

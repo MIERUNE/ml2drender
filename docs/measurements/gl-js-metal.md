@@ -1,74 +1,49 @@
 # Comparing the renderer with MapLibre GL JS on Metal
 
-The upstream test images vary with the WebGL backend. Native and WASI
-render tests compare five fixtures with independent captures from Chrome on a
-Mac. The captures live in [crates/cli/tests/gl-js-metal](../../crates/cli/tests/gl-js-metal)
-and work offline on Linux as well. Only making new captures requires a Mac.
+The upstream reference images come from SwiftShader, a software WebGL backend.
+Some known failures are differences between SwiftShader and real GPUs. To tell
+those apart from renderer bugs, capture the same fixtures with GL JS in Chrome on
+a Mac (ANGLE Metal) and compare the renderer with them.
 
-## Reading a comparison
+The captures are not checked in. The pixel limits in
+[known-failures.json](../../crates/cli/tests/known-failures.json) already pin
+each of these cases to its exact upstream difference, so any change in the
+output shows up there. The Metal comparison only explains such a difference. It
+never changes a verdict.
 
-Run `pnpm test:render` or `pnpm test:render:wasm` with the usual fixtures
-installed. Both commands accept a fixture substring. For example, use
-`pnpm test:render visibility/symbol/visible` to isolate the icon case.
+## Result (2026-12-22)
 
-Open `summary.md` in `target/test-report/render` (native) or
-`target/test-report/wasm/render` (WASI). The **GL JS / Metal** section
-uses the same frame the runner compared with the official images. Each row
-gives the Pixelmatch count against the selected upstream image, the count
-against Metal, the full-frame HyAB RMSE against Metal, and the number of
-pixels with any RGBA byte changed. The last column compares GL JS on Metal
-with the very same upstream image. All three Pixelmatch counts use the
-fixture's threshold. A count of zero can still hide small color changes or
-antialiased edges. The RGBA count and HyAB include both.
+GL JS 6.22.0 (`e99b5ba`), Style Spec 27.6.0, Chrome 159.0.8154.108, ANGLE Metal
+on an Apple M4 Pro. The renderer is main at `a183e15`, native. Pixelmatch uses the
+fixture threshold. "RGBA" counts pixels with any changed byte.
 
-`metal.json` contains the capture metadata and per-case numbers.
-`metal/<fixture ID>/` contains the renderer's `actual.png`, the GL JS Metal
-capture as `expected.png`, the red/yellow Pixelmatch `diff.png`, and the
-grayscale `hyab.png`. The CI artifacts are `test-summary` and `wasm-render-report`.
+| Fixture | Renderer vs upstream (px) | Renderer vs Metal (px) | RGBA vs Metal (px) | Metal vs upstream (px) |
+|---|---:|---:|---:|---:|
+| `combinations/symbol-translucent--fill-translucent` | 4 | 0 | 15 | 4 |
+| `symbol-placement/line-overscaled-debug` | 86 | 0 | 1,733 | 86 |
+| `text-field/formatted-images` | 7 | 0 | 68 | 7 |
+| `visibility/symbol/visible` | 352 | 0 | 0 | 352 |
+| `icon-text-fit/image-in-text` | 1,534 | 1,523 | 2,049 | 107 |
 
-The supplemental images never compete with the upstream `expected*.png`
-files. The upstream pass rate, `results.json` and `hyab.json` stay unchanged.
+For the first four, GL JS itself misses the upstream image by the same amount on
+Metal. Their causes are recorded in `known-failures.json`. In
+`icon-text-fit/image-in-text`, GL JS falls back to a local font because the
+requested glyph range is absent from the upstream assets. The renderer has no
+such fallback, so that case is not a backend difference.
 
-## Local acceptance of backend differences
+Matching a SwiftShader-specific reference can move the output away from real
+GPUs. Snapping inline image quads made `text-field/formatted-images` match
+upstream exactly, but it moved the output 7 px away from Metal, so that change
+was not adopted.
 
-The [local policy](../../crates/cli/tests/known-failures.json) marks four
-known upstream failures with `allow_metal`. Each has a measured difference
-between GL JS on Metal and SwiftShader.
-
-| Fixture | Upstream pixel ceiling | Source of the difference |
-|---|---:|---|
-| `visibility/symbol/visible` | 352 | Nearest icon sampling |
-| `text-field/formatted-images` | 7 | Nearest inline image sampling |
-| `combinations/symbol-translucent--fill-translucent` | 4 | Antialiased fill outline |
-| `symbol-placement/line-overscaled-debug` | 86 | Collision box edges |
-
-The renderer must stay within the upstream pixel ceiling. For these four
-cases the local check can accept a higher upstream HyAB RMSE when the
-bundled Metal comparison has zero Pixelmatch mismatches **and** HyAB
-RMSE at or below the default 0.005. The summary lists these matches
-separately. A single pixel over the upstream ceiling still fails the run.
-
-When Metal misses either limit, is unavailable or is supplied through
-`ML2D_METAL_DIR`, the original per-case limits apply. The font fallback
-case `icon-text-fit/image-in-text` remains diagnostic only. Missing
-fixtures, failed renders and renderer reuse errors retain their checks.
-
-## Making independent captures
-
-The [manifest](../../crates/cli/tests/gl-js-metal/manifest.json) records the
-GL JS commit, Chrome version, renderer, Style Spec version, fixture IDs and
-missing glyph ranges. The initial set uses the [GL JS 6.22.0 render
-fixtures](https://github.com/maplibre/maplibre-gl-js/tree/e99b5baab06c25354812490f9565ebd97b0dd8cf/test/integration/render/tests)
-on an Apple M4 Pro. GL JS falls back to a local font for
-`icon-text-fit/image-in-text` because the requested range is absent from the
-upstream assets. Different system fonts can change that result.
+## Making captures
 
 Use a clean local GL JS checkout at the commit listed in `fixtures/VERSION`,
 with its development dependencies installed and generated TypeScript sources
 available. The script loads Puppeteer, Rolldown and pngjs from that checkout.
 It uses the installed Google Chrome by default. Set `CHROME_PATH` to choose a
 different executable. To use a local Style Spec source tree, set `STYLE_SPEC`
-to the absolute path of its `src/index.ts`. The initial capture used 27.6.0.
+to the absolute path of its `src/index.ts`.
 
 ```sh
 # From the ml2drender workspace on macOS
@@ -76,20 +51,29 @@ GLJS=/absolute/path/to/maplibre-gl-js
 captures=$(node scripts/capture-metal.mjs "$GLJS") &&
   ML2D_METAL_DIR="$captures" pnpm test:render
 
-# Capture and compare one additional static case
+# Capture and compare other static cases
 captures=$(node scripts/capture-metal.mjs "$GLJS" background-color/default) &&
   ML2D_METAL_DIR="$captures" pnpm test:render:wasm background-color/default
 ```
 
-The script uses a fresh browser page for each case, blocks network requests,
-waits for the map to go idle and checks the actual WebGL renderer. A fallback
-to SwiftShader produces an error. It uses the local test styles and assets
-and never reads renderer output. It handles static fixtures with simple
-size, pixel ratio, threshold and collision debug options. It rejects
-operations, unsupported resources and other test options. Supply multiple
-exact IDs to capture them in one run.
+Without fixture IDs, the script captures the five cases above. It uses a fresh
+browser page for each case, blocks network requests, waits for the map to go
+idle and checks the actual WebGL renderer. A fallback to SwiftShader produces an
+error. It handles static fixtures with simple size, pixel ratio, threshold and
+collision debug options and rejects other test options. Each run writes a new
+`target/gl-js-metal-*` directory with `manifest.json` (GL JS commit, Chrome
+version, renderer, Style Spec version, cases and missing glyph ranges) and one
+`metal.png` per case. The script prints the directory only after all captures
+succeed.
 
-Each invocation creates a fresh folder under `target/`. The script prints
-its path only after all captures succeed. `ML2D_METAL_DIR` selects this set
-for a run. Review the manifest and images together before updating the
-checked-in set. Keep all captures outside `fixtures/render/tests`.
+## Reading a comparison
+
+With `ML2D_METAL_DIR` set, `summary.md` in `target/test-report/render` (native)
+or `target/test-report/wasm/render` (WASI) gains a **GL JS / Metal** section.
+Each row shows the Pixelmatch count against the selected upstream image, the
+count against Metal, the full-frame HyAB RMSE against Metal, the RGBA count, and
+GL JS on Metal against the same upstream image. A count of zero can still hide
+small color changes or antialiased edges, which the RGBA count and HyAB include.
+`metal.json` holds the capture metadata and numbers. `metal/<fixture ID>/` holds
+`actual.png`, the capture as `expected.png`, `diff.png` and `hyab.png`. The
+runner refuses captures made with another renderer or for other fixtures.

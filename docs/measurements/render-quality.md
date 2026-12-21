@@ -30,12 +30,6 @@ The original fixture options, pass counts, results.json and hyab.json are unchan
 - An entry in `known_failures` records the current regression limits for an
   unresolved upstream failure. The test remains in the upstream failure count.
   A missing fixture, skip or rendering error cannot satisfy an exception.
-- For an upstream failure with `allow_metal` set, the original upstream
-  pixel ceiling still applies. The [bundled GL JS Metal capture](gl-js-metal.md)
-  can satisfy the local color check if it has zero Pixelmatch mismatches
-  and meets the default full-frame HyAB RMSE limit. These cases appear
-  separately in the summary. Otherwise both original upstream limits apply.
-  Custom captures are diagnostic only.
 - Both limits are inclusive. At least one reference must satisfy both together.
   For example, a perfect pixelmatch against one image and low RMSE against another
   do not suffice. Projected snapshots and renderer reuse retain their own checks.

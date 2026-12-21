@@ -17,8 +17,15 @@ assert.equal(readFileSync(join(fixtures, 'VERSION'), 'utf8').split('\n')[0], 'ma
   'GL JS checkout and fixtures must have the same revision');
 git('diff', '--quiet', 'HEAD', '--', 'src', 'package.json');
 
-const cases = ids.length ? ids : JSON.parse(readFileSync(
-  join(root, 'crates/cli/tests/gl-js-metal/manifest.json'), 'utf8')).cases;
+// Known failures whose difference from the upstream images was traced to the WebGL backend.
+const reviewed = [
+  'combinations/symbol-translucent--fill-translucent',
+  'icon-text-fit/image-in-text',
+  'symbol-placement/line-overscaled-debug',
+  'text-field/formatted-images',
+  'visibility/symbol/visible',
+];
+const cases = ids.length ? ids : reviewed;
 const styles = new Map();
 const origin = 'http://fixtures.invalid';
 for (const id of cases) {

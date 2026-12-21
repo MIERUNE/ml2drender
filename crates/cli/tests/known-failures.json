@@ -275,7 +275,6 @@
   },
   "known_failures": {
     "combinations/symbol-translucent--fill-translucent": {
-      "allow_metal": true,
       "max_diff_pixels": 4,
       "max_hyab_rmse": 0.020341,
       "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: the fill outline 0.025 px from a pixel border lands in the column to its left."
@@ -326,7 +325,6 @@
       "reason": "Line labels with Khmer text. Check shaping and fallback."
     },
     "symbol-placement/line-overscaled-debug": {
-      "allow_metal": true,
       "max_diff_pixels": 86,
       "max_hyab_rmse": 0.008783,
       "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: debug box corners (top-right missing, bottom-left drawn twice). debug/collision and debug/collision-overscaled expect our corners."
@@ -337,7 +335,6 @@
       "reason": "The style has no glyphs URL; GL JS draws the labels with a browser-side local font (see text-local-glyphs/no-glyphs, out of scope)."
     },
     "text-field/formatted-images": {
-      "allow_metal": true,
       "max_diff_pixels": 7,
       "max_hyab_rmse": 0.024376,
       "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: NEAREST texel choice for scaled inline images, set by vertex snapping and texel ties."
@@ -348,7 +345,6 @@
       "reason": "Local Devanagari glyphs and shaping unavailable."
     },
     "visibility/symbol/visible": {
-      "allow_metal": true,
       "max_diff_pixels": 352,
       "max_hyab_rmse": 0.029767,
       "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: NEAREST icon sampling boundaries. The five upstream images also disagree with each other."
