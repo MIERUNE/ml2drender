@@ -948,9 +948,7 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
                 let n = (x1 - x).min(4) as u32;
                 let mut keep = if n == 4 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
                 if target.cull {
-                    let occ = &target.occ[i..i + 4];
-                    // SAFETY: four u16 are 8 bytes; WASM loads need no alignment.
-                    let occ = u32x4_extend_low_u16x8(unsafe { v128_load64_zero(occ.as_ptr() as *const u64) });
+                    let occ = crate::render::x4::occlusion4(target, i);
                     keep = v128_and(keep, u32x4_le(occ, layer_v));
                 }
                 if v128_any_true(keep) {
@@ -1135,9 +1133,7 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
                 let n = (x1 - x).min(4) as u32;
                 let mut keep = if n == 4 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
                 if target.cull {
-                    let occ = &target.occ[i..i + 4];
-                    // SAFETY: four u16 are 8 bytes; WASM loads need no alignment.
-                    let occ = u32x4_extend_low_u16x8(unsafe { v128_load64_zero(occ.as_ptr() as *const u64) });
+                    let occ = crate::render::x4::occlusion4(target, i);
                     keep = v128_and(keep, u32x4_le(occ, layer_v));
                 }
                 if v128_any_true(keep) {

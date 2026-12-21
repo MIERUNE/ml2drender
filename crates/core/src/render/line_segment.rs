@@ -653,8 +653,8 @@ fn clip_half_plane(
 #[inline(always)]
 fn shade_body_span<const CULL: bool>(
     row_px: &mut [[u8; 4]],
-    row_occ: &[u16],
-    layer: u16,
+    row_occ: &[u8],
+    layer: u8,
     px_mask: Option<&Mask>,
     rx0: usize,
     yu: usize,
@@ -818,7 +818,7 @@ fn rasterize_segment<const CULL: bool>(
         let start_idx = row_base + rx0;
         let end_idx = row_base + rx1;
         let row_px = &mut target.px[start_idx..end_idx];
-        let row_occ: &[u16] = if CULL { &target.occ[start_idx..end_idx] } else { &[] };
+        let row_occ: &[u8] = if CULL { &target.occ[start_idx..end_idx] } else { &[] };
         let cx0 = rx0 as f64 + 0.5;
         let perp0 = ((cx0 - a[0]) * nx + (cy - a[1]) * ny) as f32;
 

@@ -159,7 +159,7 @@ fn visible_lanes<S: Simd>(
 ) -> mask32x4<S> {
     let mut keep = lanes.simd_lt(u32x4::splat(simd, remaining.min(4) as u32));
     if target.cull {
-        let occ: [u16; 4] = target.occ[index..index + 4].try_into().unwrap();
+        let occ: [u8; 4] = target.occ[index..index + 4].try_into().unwrap();
         keep &= u32x4::from_slice(simd, &occ.map(u32::from)).simd_le(layer);
     }
     keep

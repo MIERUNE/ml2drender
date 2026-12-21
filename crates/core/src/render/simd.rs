@@ -1,7 +1,7 @@
 //! Portable four-lane drawing operations.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{f32x4, i32x4, u16x8, u32x4};
+use fearless_simd::{f32x4, i32x4, u8x16, u32x4};
 
 #[cfg(any(
     test,
@@ -85,15 +85,15 @@ pub(super) fn blend_pixel<S: Simd>(simd: S, dest: [u8; 4], color: [f32; 4]) -> [
 }
 
 /// Write a constant color and depth to pixels that pass the opaque depth test.
-pub(super) fn cover_run<S: Simd>(simd: S, pixels: &mut [[u8; 4]], depth: &mut [u16], layer: u16, color: [u8; 4]) {
-    let threshold = u16x8::splat(simd, layer);
-    let (pixel_blocks, tail) = pixels.as_chunks_mut::<8>();
-    let (depth_blocks, depth_tail) = depth.as_chunks_mut::<8>();
+pub(super) fn cover_run<S: Simd>(simd: S, pixels: &mut [[u8; 4]], depth: &mut [u8], layer: u8, color: [u8; 4]) {
+    let threshold = u8x16::splat(simd, layer);
+    let (pixel_blocks, tail) = pixels.as_chunks_mut::<16>();
+    let (depth_blocks, depth_tail) = depth.as_chunks_mut::<16>();
     for (pixels, depth) in pixel_blocks.iter_mut().zip(depth_blocks) {
-        let visible = u16x8::from_slice(simd, depth).simd_le(threshold);
+        let visible = u8x16::from_slice(simd, depth).simd_le(threshold);
         if visible.all_true() {
-            *pixels = [color; 8];
-            *depth = [layer; 8];
+            *pixels = [color; 16];
+            *depth = [layer; 16];
         } else if visible.any_true() {
             for (pixel, depth) in pixels.iter_mut().zip(depth) {
                 if *depth <= layer {
