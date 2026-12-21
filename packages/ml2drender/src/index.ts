@@ -30,6 +30,7 @@ interface WasmExports {
   dealloc(ptr: number, len: number): void;
   out_ptr(): number;
   out_len(): number;
+  clear_out?(): void;
   style_compile(ptr: number, len: number): number;
   style_free(handle: number): void;
   renderer_from_style(style: number, ...view: ViewArgs): number;
@@ -110,7 +111,9 @@ async function loadWasm(module: WebAssembly.Module | undefined): Promise<WasmExp
 
 /** Copied output buffer of the last call. */
 function output(w: WasmExports): Uint8Array<ArrayBuffer> {
-  return new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice();
+  const bytes = new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice();
+  w.clear_out?.();
+  return bytes;
 }
 
 function withBytes<T>(w: WasmExports, bytes: Uint8Array, call: (ptr: number, len: number) => T): T {

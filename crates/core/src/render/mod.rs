@@ -2083,7 +2083,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     // `covered` records the interior (tile masks are disjoint, so one buffer serves all tiles);
     // in `Pass::Translucent`, the opaque pass recorded it in `Target::occ` as this layer.
     let outline_hidden = constant_opaque && antialias && !has_outline_color;
-    let mut covered = vec![false; if outline_hidden && pass == Pass::All { target.w * target.h } else { 0 }];
+    let mut covered = raster::BitSet::zeroed(if outline_hidden && pass == Pass::All { target.w * target.h } else { 0 });
     let pattern_prop = layer.paint("fill-pattern");
     // Shared layouts can have different paint, so combine groups only at draw time.
     let shared_paint = !has_pattern
@@ -2369,7 +2369,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                                 let range = y * w + run.start..y * w + run.end;
                                 if constant_opaque {
                                     if !covered.is_empty() {
-                                        covered[range.clone()].fill(true);
+                                        covered.set_range(range.clone());
                                     }
                                     target.cover_run(range, px);
                                 } else {
@@ -2383,8 +2383,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                                 }
                                 let i = y * w + x;
                                 if constant_opaque {
-                                    if let Some(c) = covered.get_mut(i) {
-                                        *c = true;
+                                    if !covered.is_empty() {
+                                        covered.set(i);
                                     }
                                     target.cover_pixel(i, px);
                                 } else if target.visible(i) {
@@ -2579,7 +2579,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let cull = target.cull;
     target.cull = cull && occ.is_empty();
     let visible = |i: usize| match (outline_hidden, pass) {
-        (true, Pass::All) => !covered[i],
+        (true, Pass::All) => !covered.get(i),
         (true, _) => occ[i] < layer_index || !cull && occ[i] != layer_index,
         _ => true,
     };

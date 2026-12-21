@@ -40,6 +40,7 @@ struct GFeature {
     max_y: f64,
 }
 
+#[derive(Clone)]
 pub struct Options {
     pub maxzoom: u8,
     /// In tile units (extent 8192).
