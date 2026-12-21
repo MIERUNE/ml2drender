@@ -360,6 +360,32 @@ fn raising_layer_maxzoom_refreshes_overzoom_slices_without_reloading_data() {
 }
 
 #[test]
+fn paint_edits_request_discarded_mvt_attributes_once() {
+    let mut style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+        "layers":[{"id":"dots","type":"circle","source":"s","source-layer":"p",
+        "paint":{"circle-color":"red"}}]});
+    let view = View::tile(0, 0, 0, 64);
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    let data = tile(mvt::GeomType::Point, vec![[2048, 2048]], &[("rank", Value::Number(5.))]);
+    r.provide(&request(&r), Some(&data));
+    let original = r.render().unwrap();
+    for rank in [5, 3] {
+        let color = json!(["case", ["==", ["get", "rank"], rank], "blue", "red"]);
+        r.set_paint_property("dots", "circle-color", color.clone()).unwrap();
+        if rank == 5 {
+            r.provide(&request(&r), Some(&data));
+        }
+        assert!(r.needs().is_empty());
+        style["layers"][0]["paint"]["circle-color"] = color;
+        let mut fresh = Renderer::new(&style.to_string(), view).unwrap();
+        fresh.provide(&request(&fresh), Some(&data));
+        let actual = r.render().unwrap();
+        assert!(actual == fresh.render().unwrap());
+        assert_eq!(actual == original, rank == 3);
+    }
+}
+
+#[test]
 fn editing_widens_mvt_key_selection_only_when_needed() {
     let style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"],"promoteId":"fid"}},
         "layers":[{"id":"dots","type":"circle","source":"s","source-layer":"p",
