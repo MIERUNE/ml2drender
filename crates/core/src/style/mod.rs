@@ -107,6 +107,7 @@ pub struct Style {
     pub symbols: Vec<(usize, usize)>,
     /// Compiled root `projection` section, if declared in the style.
     pub projection: Option<Rc<ex::style::RootProperties<ex::style::Projection>>>,
+    pub(crate) atmosphere: Option<Rc<crate::render::atmosphere::Atmosphere>>,
     /// Global state keys read by `projection.type`.
     pub projection_state_keys: std::collections::BTreeSet<String>,
 }
@@ -154,6 +155,7 @@ impl Style {
             symbols,
             projection,
             projection_state_keys,
+            atmosphere: crate::render::atmosphere::Atmosphere::compile(&json).map(Rc::new),
             editor,
         }
     }

@@ -833,10 +833,13 @@ fn style_exclusion(ex: &Value, style: &Value) -> Option<String> {
     }) {
         return Some("non-mercator projection".into());
     }
-    let sky_disabled = style
-        .get("sky")
-        .and_then(Value::as_object)
-        .is_some_and(|sky| sky.len() == 1 && sky.get("atmosphere-blend").and_then(Value::as_f64) == Some(0.0));
+    let globe = matches!(style["projection"]["type"].as_str(), Some("globe" | "vertical-perspective"));
+    let atmosphere_only = style.get("sky").and_then(Value::as_object).is_some_and(|sky| {
+        sky.len() == 1
+            && sky.get("atmosphere-blend").is_some_and(|v| {
+                v.as_f64() == Some(0.0) || globe && (v.is_number() || v.is_array() || v.get("stops").is_some())
+            })
+    });
     let layers = style["layers"].as_array().into_iter().flatten();
     let sources = style["sources"].as_object().into_iter().flat_map(|o| o.values());
     let checks = [
@@ -847,7 +850,7 @@ fn style_exclusion(ex: &Value, style: &Value) -> Option<String> {
         style
             .as_object()?
             .keys()
-            .filter(|k| !(sky_disabled && k.as_str() == "sky"))
+            .filter(|k| !(atmosphere_only && k.as_str() == "sky"))
             .find_map(|k| rule("style_properties", k)),
     ];
     checks.into_iter().flatten().next()
@@ -955,6 +958,23 @@ mod tests {
         let mut old = std::hash::SipHasher::new();
         pixels.as_slice().hash(&mut old);
         assert_eq!(hash_rgba(&pixels), format!("{:016x}", old.finish()));
+    }
+
+    #[test]
+    fn atmosphere_requires_an_unpitched_globe_without_other_sky_effects() {
+        let rules = json!({"style_properties":{"sky":"sky","terrain":"terrain"}});
+        let sky = json!({"projection":{"type":"globe"},"sky":{"atmosphere-blend":0.5}});
+        assert_eq!(exclusion(&rules, &sky), None);
+        for change in [
+            json!({"pitch":1}),
+            json!({"terrain":{"source":"dem"}}),
+            json!({"projection":{"type":"mercator"}}),
+            json!({"sky":{"atmosphere-blend":0.5,"fog-color":"red"}}),
+        ] {
+            let mut style = sky.clone();
+            style.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert!(exclusion(&rules, &style).is_some());
+        }
     }
 
     #[test]

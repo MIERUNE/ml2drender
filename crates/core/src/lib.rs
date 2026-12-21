@@ -2907,6 +2907,15 @@ impl Renderer {
                 if boundary_aa_before.is_some() && !boundary_aa_done {
                     wp.apply_boundary_aa(o);
                 }
+                if let (Some(atmosphere), Some(ActiveProjection::Globe { view, .. })) =
+                    (&self.style.atmosphere, &self.projected)
+                {
+                    let mut env = expression::Environment::at_zoom(t.zoom);
+                    if let Some(state) = &self.global_state {
+                        env = env.with_global_state(state.clone());
+                    }
+                    atmosphere.draw(o, view, wp, &env);
+                }
             }
             _ => render::heatmap::reapply(&mut target, &heatmaps),
         }

@@ -721,6 +721,14 @@ projection/globe/antimeridian-overdraw/vector-tiles-z0
 projection/globe/antimeridian-overdraw/wide-band-closeup
 projection/globe/antimeridian-overdraw/wide-band-pole-view
 projection/globe/antimeridian-overdraw/wide-band-zoomed-out
+projection/globe/atmosphere/atmosphere-blend/base
+projection/globe/atmosphere/atmosphere-blend/interpolate-to-0
+projection/globe/atmosphere/atmosphere-blend/interpolate-to-0.5
+projection/globe/atmosphere/atmosphere-blend/interpolate-to-1
+projection/globe/atmosphere/base
+projection/globe/atmosphere/light-position-map
+projection/globe/atmosphere/ligth-position-viewport
+projection/globe/atmosphere/zoom
 projection/globe/background
 projection/globe/background-opacity
 projection/globe/background-pattern
@@ -916,6 +924,9 @@ runtime-styling/image-add-coalesce
 runtime-styling/image-add-nonsdf
 runtime-styling/image-add-pattern
 runtime-styling/image-add-sdf
+sky/atmosphere-blend/default
+sky/atmosphere-blend/function
+sky/atmosphere-blend/global-state
 sparse-tileset/overdraw
 sparse-tileset/overdraw204
 sparse-tileset/rasterbase
