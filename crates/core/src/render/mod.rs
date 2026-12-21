@@ -767,11 +767,17 @@ impl TileFeatures<'_> {
     /// region and layout (e.g. the world copy or the pixel ratio).
     pub fn bucket_keyed<T: 'static>(&self, key: BucketKey, build: impl FnOnce() -> T) -> Rc<T> {
         let Some(cache) = self.buckets else {
+            #[cfg(test)]
+            crate::cache_profile::record(|c| c.uncached += 1);
             return Rc::new(build());
         };
         if let Some(Ok(b)) = cache.borrow().get(&key).map(|b| Rc::clone(b).downcast::<T>()) {
+            #[cfg(test)]
+            crate::cache_profile::record(|c| c.hits += 1);
             return b;
         }
+        #[cfg(test)]
+        crate::cache_profile::record(|c| c.builds += 1);
         let b = Rc::new(build());
         cache.borrow_mut().insert(key, b.clone());
         b
@@ -837,6 +843,30 @@ struct FillBucket {
     outline: RefCell<Vec<[u32; 2]>>,
     /// Screen-space `edge_triangles` meshes for the current camera.
     edge_cache: RefCell<EdgeCache>,
+}
+
+#[cfg(test)]
+pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
+    use crate::cache_profile::bytes;
+    if let Some(b) = bucket.downcast_ref::<FillBucket>() {
+        bytes(&b.features)
+            + bytes(&b.groups)
+            + bytes(&b.polygons)
+            + bytes(&b.points)
+            + bytes(&b.ring_lens)
+            + bytes(&b.triangles.borrow())
+            + bytes(&b.outline.borrow())
+            + b.edge_cache.borrow().entries.values().map(|(p, i)| bytes(p) + bytes(i)).sum::<usize>()
+    } else if let Some(b) = bucket.downcast_ref::<crate::symbol::layout::SymbolBucket>() {
+        bytes(&b.features)
+            + bytes(&b.instances)
+            + bytes(&b.text)
+            + bytes(&b.icon)
+            + bytes(&b.line_vertices)
+            + b.text.iter().chain(&b.icon).map(|s| bytes(&s.quads)).sum::<usize>()
+    } else {
+        line::cache_bytes(bucket)
+    }
 }
 
 /// Fast path for a simple strictly convex single ring with at least 4 distinct vertices and small

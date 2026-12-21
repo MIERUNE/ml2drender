@@ -1109,6 +1109,8 @@ impl Warp {
 
     /// `world_to_screen` of each point, in place (two at a time on a globe with wasm32 SIMD).
     pub fn world_to_screen_batch(&self, points: &mut [[f64; 2]]) {
+        #[cfg(test)]
+        crate::cache_profile::record(|c| c.projected_points += points.len());
         for p in points.iter_mut() {
             p[0] = p[0] * 360.0 - 180.0;
         }
@@ -1120,6 +1122,8 @@ impl Warp {
 
     /// Mercator (world = 1) → CRS coordinates, unfolded like `world_to_screen`.
     pub fn world_to_crs(&self, p: [f64; 2]) -> [f64; 2] {
+        #[cfg(test)]
+        crate::cache_profile::record(|c| c.projected_points += 1);
         self.proj.project_world_row(p[0] * 360.0 - 180.0, p[1], &self.rows)
     }
 

@@ -720,6 +720,19 @@ struct LineBucket {
     overscaling: f64,
 }
 
+#[cfg(test)]
+pub(super) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
+    use crate::cache_profile::bytes;
+    let b = bucket.downcast_ref::<LineBucket>().expect("unsupported replay bucket");
+    bytes(&b.features)
+        + match &*b.geom.borrow() {
+            LineGeom::Raw(g) => bytes(&g.points) + bytes(&g.path_starts) + bytes(&g.lines),
+            LineGeom::Tessellated(g) => {
+                bytes(&g.vertices) + bytes(&g.line_starts) + bytes(&g.line_scales) + bytes(&g.lines) + bytes(&g.clips)
+            }
+        }
+}
+
 impl LineBucket {
     fn is_empty(&self) -> bool {
         match &*self.geom.borrow() {
