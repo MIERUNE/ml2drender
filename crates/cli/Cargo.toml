@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 ml2drender = { path = "../core" }
 serde_json.workspace = true
+serde = { version = "1", features = ["derive"] }
 png = "0.18"
 
 [lints]
