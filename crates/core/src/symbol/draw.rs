@@ -670,6 +670,9 @@ fn sample(tex: &Tex, tx: f32, ty: f32, filter: Filter) -> Rgba {
     }
 }
 
+/// Texels subtracted from inline image texture coordinates so exact ties sample the lower texel.
+const TEXEL_TIE_BIAS: f32 = 1.0 / 1024.0;
+
 const SDF_PLAIN: u8 = 1;
 const SDF_HALO: u8 = 2;
 const SDF_BOTH: u8 = 3;
@@ -1275,6 +1278,10 @@ fn draw_symbol(
         let mfs = [q.min_font_scale[0] as f64 * (1.0 / 256.0), q.min_font_scale[1] as f64 * (1.0 / 256.0)];
         let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
         let (tl, br) = (q.pixel_offset_tl, q.pixel_offset_br);
+        // Images inside text are scaled by `text-size` / 24 and usually sampled NEAREST, so which
+        // texels show depends on the GPU snapping vertices to 1/16 px (4 subpixel bits) and on how
+        // it breaks exact texel ties. Snap their corners the same way; ties go to the lower texel.
+        let inline_image = m.is_text && matches!(q.tex, Tex::Image(_));
         let pts = if let Some(warp) = globe_pitched {
             let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
             let (anchor_tile, angle) = match item.pitched_tile_anchor {
@@ -1306,7 +1313,8 @@ fn draw_symbol(
                 let v =
                     [off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0), off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0)];
                 let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
-                [(pos[0] + r[0]) * screen_scale[0], (pos[1] + r[1]) * screen_scale[1]]
+                let p = [(pos[0] + r[0]) * screen_scale[0], (pos[1] + r[1]) * screen_scale[1]];
+                if inline_image { p.map(|v| (v * 16.0).round() / 16.0) } else { p }
             };
             [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)]
         };
@@ -1401,7 +1409,10 @@ fn draw_symbol(
                 continue;
             }
         }
-        let [rx, ry, rw, rh] = rect;
+        let [mut rx, mut ry, rw, rh] = rect;
+        if inline_image && matches!(m.filter, Filter::Nearest) {
+            (rx, ry) = (rx - TEXEL_TIE_BIAS, ry - TEXEL_TIE_BIAS);
+        }
         let uv = [[rx, ry], [rx + rw, ry], [rx, ry + rh], [rx + rw, ry + rh]];
         let sdf = q.is_sdf;
         let (gamma, gamma_halo, inner, edge, cutoff) =

@@ -319,11 +319,6 @@
       "max_hyab_rmse": 0.017658,
       "reason": "Residual at glyph positions on high-zoom polygon labels."
     },
-    "text-field/formatted-images": {
-      "max_diff_pixels": 7,
-      "max_hyab_rmse": 0.024376,
-      "reason": "Inline images sample adjacent texels at nearest boundaries."
-    },
     "text-local-glyphs/complex-script": {
       "max_diff_pixels": 7510,
       "max_hyab_rmse": 0.12767,
