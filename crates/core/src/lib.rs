@@ -19,6 +19,8 @@ mod projection;
 mod proptests;
 mod render;
 mod sprite;
+#[cfg(test)]
+mod state_replay;
 mod style;
 mod supercluster;
 mod symbol;
