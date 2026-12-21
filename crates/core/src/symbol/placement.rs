@@ -247,8 +247,6 @@ pub struct InstancePlacement {
     pub variable: Option<VariableOffset>,
     /// Writing mode the text was placed in.
     pub orientation: Option<WritingMode>,
-    /// `showCollisionBoxes`: the boxes and circles tested, in screen CSS px.
-    pub debug: Option<Box<CollisionDebug>>,
 }
 
 /// What GL JS's collision debug overlay draws for one symbol instance (`storeCollisionData`).
@@ -257,6 +255,8 @@ pub struct CollisionDebug {
     /// Text box (`[x1, y1, x2, y2]`) and whether it isn't the one in use.
     pub text: Option<([f64; 4], bool)>,
     pub icon: Option<([f64; 4], bool)>,
+    pub text_placed: bool,
+    pub icon_placed: bool,
     /// Circles (x, y, r) along a line label's path, and whether one collided.
     pub circles: Vec<[f64; 3]>,
     pub collided: bool,
@@ -414,8 +414,14 @@ impl TileState {
 type OwnedTiles = crate::hash::HashSet<(u8, i32, u32, u32)>;
 
 /// Place all symbol layers (top-most first). Returns, per layer and bucket, the placement of
-/// each instance. `tiled`: the view is a tile (see `View::tiled`).
-pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tiled: bool) -> Vec<Vec<Vec<InstancePlacement>>> {
+/// each instance and (when any layer enables `debug`) its collision debug geometry.
+/// `tiled`: the view is a tile (see `View::tiled`).
+#[allow(clippy::type_complexity)]
+pub fn place(
+    ctx: &Ctx,
+    layers: &[LayerBuckets],
+    tiled: bool,
+) -> (Vec<Vec<Vec<InstancePlacement>>>, Vec<Vec<Vec<Option<CollisionDebug>>>>) {
     let t = ctx.transform;
     let padding = if tiled { TILE_VIEWPORT_PADDING } else { VIEWPORT_PADDING };
     let mut index = CollisionIndex::new(t.width, t.height, padding);
@@ -423,6 +429,17 @@ pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tiled: bool) -> Vec<Vec<Vec<Ins
         .iter()
         .map(|l| l.buckets.iter().map(|b| vec![InstancePlacement::default(); b.instances.len()]).collect())
         .collect();
+    let mut debug_out: Vec<Vec<Vec<Option<CollisionDebug>>>> =
+        if layers.iter().any(|l| l.debug) {
+            layers
+                .iter()
+                .map(|l| {
+                    if l.debug { l.buckets.iter().map(|b| vec![None; b.instances.len()]).collect() } else { Vec::new() }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
     let plans: Vec<Option<(Resolved, Vec<(f64, usize, usize, usize)>)>> = layers
         .iter()
         .map(|lb| {
@@ -537,7 +554,8 @@ pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tiled: bool) -> Vec<Vec<Vec<Ins
                 continue;
             }
             let p = &placers[&(li, bi)];
-            let placed = p.place_symbol(i, &mut index, &mut out[li][bi][i], Some(ts));
+            let debug_slot = debug_out.get_mut(li).and_then(|l| l.get_mut(bi)).map(|b| &mut b[i]);
+            let placed = p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, Some(ts));
             // Labels with variable anchors try their other anchors in the second pass.
             if !placed && p.has_variable_anchors {
                 continue;
@@ -552,12 +570,13 @@ pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tiled: bool) -> Vec<Vec<Vec<Ins
             let p = placers.entry((li, bi)).or_insert_with(|| placer(li, bi));
             for i in p.order(start, end) {
                 if !seen.contains(&(li, bi, i)) {
-                    p.place_symbol(i, &mut index, &mut out[li][bi][i], tile.as_ref());
+                    let debug_slot = debug_out.get_mut(li).and_then(|l| l.get_mut(bi)).map(|b| &mut b[i]);
+                    p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, tile.as_ref());
                 }
             }
         }
     }
-    out
+    (out, debug_out)
 }
 
 /// A bucket's placement settings (`PlacementContext`).
@@ -873,11 +892,16 @@ impl<'a> BucketPlacer<'a> {
         i: usize,
         index: &mut CollisionIndex,
         out: &mut InstancePlacement,
+        debug_out: Option<&mut Option<CollisionDebug>>,
         ts: Option<&TileState>,
     ) -> bool {
         #[cfg(test)]
         crate::cache_profile::record(|c| c.placement_attempts += 1);
         *out = InstancePlacement::default();
+        let mut debug_out = debug_out;
+        if let Some(slot) = debug_out.as_deref_mut() {
+            *slot = None;
+        }
         let bucket = self.bucket;
         let inst = &bucket.instances[i];
         let is_globe = self.ctx.transform.warp().is_some_and(|w| w.is_globe());
@@ -1037,10 +1061,12 @@ impl<'a> BucketPlacer<'a> {
             });
         }
         // A globe has no world copies in GL JS, so it shows none of their boxes.
-        if self.debug && !(is_globe && bucket.tile.wrap != 0) {
+        if let Some(slot) = debug_out
+            && !(is_globe && bucket.tile.wrap != 0)
+        {
             let pad = index.padding;
             let screen = |b: [f64; 4]| [b[0] - pad, b[1] - pad, b[2] - pad, b[3] - pad];
-            let mut d = CollisionDebug::default();
+            let mut d = CollisionDebug { text_placed: out.text, icon_placed: out.icon, ..Default::default() };
             if let Some(text_box) = &inst.text_box {
                 // With no box tried, GL JS shows the unshifted box (`placedFakeGlyphBox`).
                 let b = placed_text.map_or_else(|| self.project_box(text_box, &self.text_params, None), |p| p.0);
@@ -1054,7 +1080,7 @@ impl<'a> BucketPlacer<'a> {
                 d.circles = cs.iter().map(|c| [c[0] - pad, c[1] - pad, c[2]]).collect();
                 d.collided = collided;
             }
-            out.debug = Some(Box::new(d));
+            *slot = Some(d);
         }
         out.text || out.icon
     }

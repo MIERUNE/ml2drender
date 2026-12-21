@@ -2641,8 +2641,8 @@ impl Renderer {
                         &placed.layers[i].1,
                         &placed.placements[i],
                     );
-                    if self.collision_debug {
-                        symbol::draw::draw_collision_debug(main, lctx, &placed.placements[i]);
+                    if let Some(debug) = placed.debug.get(i) {
+                        symbol::draw::draw_collision_debug(main, lctx, debug);
                     }
                 }
                 continue;
@@ -2846,8 +2846,8 @@ impl Renderer {
                 symbol::placement::LayerBuckets { layer, buckets, group, debug: self.collision_debug }
             })
             .collect();
-        let placements = symbol::placement::place(ctx, &placement_input, self.tiled());
-        symbol::fade::Placed { layers: symbol_layers, leaders, placements }
+        let (placements, debug) = symbol::placement::place(ctx, &placement_input, self.tiled());
+        symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug }
     }
 
     /// The opaque pass of a Mercator render, top-down (see `render::Pass`): records the pixels
