@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Policy {
+pub struct Policy {
     defaults: Limits,
     overrides: BTreeMap<String, Exception>,
     known_failures: BTreeMap<String, Exception>,
@@ -28,6 +28,15 @@ struct Exception {
 }
 
 impl Policy {
+    pub fn load() -> Self {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/known-failures.json");
+        Self::parse(&std::fs::read_to_string(path).unwrap())
+    }
+
+    pub fn accepts(&self, id: &str, case: &Value) -> bool {
+        accepts(case, self.limits(id))
+    }
+
     fn parse(json: &str) -> Self {
         let policy: Self = serde_json::from_str(json).expect("invalid tests/known-failures.json");
         assert!(policy.defaults.max_hyab_rmse >= 0.);
@@ -68,13 +77,7 @@ fn accepts(case: &Value, limits: Limits) -> bool {
     })
 }
 
-pub fn check(results: &[Value], cases: &BTreeMap<String, Value>, filter: Option<&str>, md: &mut String) -> bool {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/known-failures.json");
-    let policy = Policy::parse(&std::fs::read_to_string(path).unwrap());
-    report(&policy, results, cases, filter, md)
-}
-
-fn report(
+pub fn report(
     policy: &Policy,
     results: &[Value],
     cases: &BTreeMap<String, Value>,
@@ -98,7 +101,7 @@ fn report(
         let Some(case) = cases.get(id) else { continue };
         let limits = policy.limits(id);
         let meets_defaults = accepts(case, policy.defaults);
-        if !accepts(case, limits) {
+        if !policy.accepts(id, case) {
             writeln!(
                 failures,
                 "- `{id}` no reference meets {} px and HyAB RMSE ≤ {:.6}",
