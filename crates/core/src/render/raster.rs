@@ -1454,6 +1454,63 @@ impl<const N: usize> QuadSetup<N> {
     }
 }
 
+/// Fast solid-color 1px AA GL line (`gl.LINES`) for fill outlines: pre-clips to `clip_rect`,
+/// steps `minor` incrementally without per-pixel division, skips `mask` lookups when `mask` is
+/// `None` (rectangle clip), and uses the hoisted SIMD single-pixel blender.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn line_solid(
+    t: &mut Target,
+    clip_rect: [usize; 4],
+    mask: Option<&Mask>,
+    visible: &impl Fn(usize) -> bool,
+    a: [f64; 2],
+    b: [f64; 2],
+    blender: &super::line_segment::Blender,
+) {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    if (dx == 0.0 && dy == 0.0) || !(dx.is_finite() && dy.is_finite()) {
+        return;
+    }
+    let x_major = dx.abs() >= dy.abs();
+    let (major_a, major_b, minor_a, minor_d) = if x_major { (a[0], b[0], a[1], dy) } else { (a[1], b[1], a[0], dx) };
+    let (lo, hi) = if major_a <= major_b { (major_a, major_b) } else { (major_b, major_a) };
+    let (maj_lo, maj_hi, min_lo, min_hi) = if x_major {
+        (clip_rect[0] as i64, clip_rect[2] as i64, clip_rect[1] as i64, clip_rect[3] as i64)
+    } else {
+        (clip_rect[1] as i64, clip_rect[3] as i64, clip_rect[0] as i64, clip_rect[2] as i64)
+    };
+    let start = ((lo - 0.5).ceil() as i64).max(maj_lo);
+    let end = ((hi - 0.5).ceil() as i64).min(maj_hi);
+    if start >= end {
+        return;
+    }
+    let minor_b = minor_a + minor_d;
+    let (min_m, max_m) = if minor_a <= minor_b { (minor_a, minor_b) } else { (minor_b, minor_a) };
+    if min_m > min_hi as f64 || max_m <= min_lo as f64 {
+        return;
+    }
+    let inv_dm = 1.0 / (major_b - major_a);
+    let w = t.w;
+    let cull = t.cull;
+    let layer = t.layer;
+    for i in start..end {
+        let cur = minor_a + minor_d * ((i as f64 + 0.5 - major_a) * inv_dm);
+        let j = cur.ceil() as i64 - 1;
+        if j < min_lo || j >= min_hi {
+            continue;
+        }
+        let (x, y) = if x_major { (i as usize, j as usize) } else { (j as usize, i as usize) };
+        let index = y * w + x;
+        if (cull && t.occ[index] > layer) || !visible(index) || mask.is_some_and(|m| !m.get(x, y)) {
+            continue;
+        }
+        let d = (j as f64 + 0.5 - cur).abs() as f32;
+        let alpha = 1.0 - d * d * (3.0 - 2.0 * d);
+        t.px[index] = blender.blend(t.px[index], alpha);
+    }
+}
+
 /// Aliased 1px GL line (`gl.LINES`); `shade` gets the distance of the fragment center from
 /// the line and the position along it (0 at `a`, 1 at `b`) for interpolating varyings.
 pub fn line(
