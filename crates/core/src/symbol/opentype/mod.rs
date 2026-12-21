@@ -19,6 +19,7 @@ const MAX_FONT_BYTES: usize = 32 << 20;
 const TOTAL_FONT_BYTES: usize = 96 << 20;
 const CACHE_BYTES: usize = 4 << 20;
 
+#[derive(PartialEq)]
 struct Declaration {
     file: usize,
     ranges: Vec<RangeInclusive<u32>>,
@@ -210,6 +211,13 @@ pub(crate) struct Faces {
 }
 
 impl Faces {
+    pub(super) fn matches(&self, style: &FontFaces) -> bool {
+        let next = &style.declarations;
+        // Each declaration refers to a file by its position in the URL table.
+        Rc::ptr_eq(&self.declarations, next)
+            || (self.declarations.urls.keys().eq(next.urls.keys()) && self.declarations.families == next.families)
+    }
+
     pub fn new(style: &FontFaces) -> Self {
         let declarations = &style.declarations;
         Self {
@@ -376,6 +384,24 @@ mod tests {
         assert!(faces.declares("Unused", "あ"));
         assert!(!faces.declares("Primary", "xyz"));
         assert!(!faces.declares("Other", "ABC"));
+    }
+
+    #[test]
+    fn style_replacement_checks_font_files_even_with_the_same_glyph_template() {
+        let mut spec = style();
+        let mut r = Renderer::new(&spec.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        assert_eq!(urls(&r), ["/first"]);
+        r.provide("/first", None);
+        let after_failure = urls(&r);
+        assert!(!after_failure.contains(&"/first".to_owned()));
+        r.set_style(&spec.to_string()).unwrap();
+        assert_eq!(urls(&r), after_failure);
+        spec["font-faces"]["Primary"] = json!("/replacement");
+        r.set_style(&spec.to_string()).unwrap();
+        assert_eq!(urls(&r), ["/replacement"]);
+        spec.as_object_mut().unwrap().remove("font-faces");
+        r.set_style(&spec.to_string()).unwrap();
+        assert!(urls(&r).is_empty());
     }
 
     #[test]

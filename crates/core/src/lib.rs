@@ -117,7 +117,7 @@ impl View {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct TileJson {
     tiles: Vec<String>,
     uses_ratio: bool,
@@ -131,7 +131,7 @@ struct TileJson {
     encoding: Option<String>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct TileJsonOverrides {
     tiles: Option<Vec<String>>,
     sparse: Option<bool>,
@@ -252,6 +252,9 @@ struct Source {
     ty: String,
     dem_factors: [f64; 4],
     data: Data,
+    /// Original `(url, overrides)` when the source started as a remote TileJSON document,
+    /// retained after resolution so `set_style` can recognize unchanged remote TileJSON sources.
+    tilejson_origin: Option<(String, Box<TileJsonOverrides>)>,
     /// Decoded tiles; `None` when the host could not fetch (or decode) it.
     tiles: HashMap<TileId, Option<TileData>>,
     /// Other density of a {ratio} source. Both variants age with the same tile ID.
@@ -271,6 +274,106 @@ struct Source {
     all_layers: bool,
     /// Zoom bounds and property reads by MVT layer.
     requirements: Rc<HashMap<String, LayerRequirements>>,
+}
+
+fn property_keys_cover(old: &PropertyKeys, new: &PropertyKeys) -> bool {
+    match (old, new) {
+        (PropertyKeys::All, _) => true,
+        (PropertyKeys::Known(_), PropertyKeys::All) => false,
+        (PropertyKeys::Known(a), PropertyKeys::Known(b)) => b.is_subset(a),
+    }
+}
+
+fn requirements_cover(old: &HashMap<String, LayerRequirements>, new: &HashMap<String, LayerRequirements>) -> bool {
+    new.iter().all(|(layer, req)| old.get(layer).is_some_and(|prev| property_keys_cover(&prev.keys, &req.keys)))
+}
+
+impl Source {
+    fn from_compiled(def: CompiledSource) -> Self {
+        let tilejson_origin = match &def.data {
+            Data::Pending(url, PendingConfig::TileJson(ov)) => Some((url.clone(), ov.clone())),
+            _ => None,
+        };
+        Self {
+            ty: def.ty,
+            dem_factors: def.dem_factors,
+            data: def.data,
+            tilejson_origin,
+            requirements: def.requirements,
+            tiles: HashMap::default(),
+            other_density: HashMap::default(),
+            vector_layers: Default::default(),
+            buckets: Default::default(),
+            last_used: Default::default(),
+            slice_last_used: Default::default(),
+            all_layers: false,
+        }
+    }
+
+    /// Build the new style's source, carrying over fetched TileJSON, decoded tiles, or image
+    /// textures when the source definition is compatible and (for vector tiles) already decoded
+    /// every property key required by the new style.
+    fn reuse_from(old: Self, def: CompiledSource) -> Self {
+        let same_kind = old.ty == def.ty && old.dem_factors.map(f64::to_bits) == def.dem_factors.map(f64::to_bits);
+        if !same_kind {
+            return Self::from_compiled(def);
+        }
+        let can_reuse_tiles =
+            def.ty != "vector" || old.all_layers || requirements_cover(&old.requirements, &def.requirements);
+        match (old.data, def.data) {
+            (Data::Tiled(old_tj), Data::Tiled(new_tj)) if old.tilejson_origin.is_none() && old_tj == new_tj => Self {
+                ty: def.ty,
+                dem_factors: def.dem_factors,
+                data: Data::Tiled(new_tj),
+                tilejson_origin: None,
+                tiles: if can_reuse_tiles { old.tiles } else { HashMap::default() },
+                other_density: if can_reuse_tiles { old.other_density } else { HashMap::default() },
+                vector_layers: Default::default(),
+                buckets: Default::default(),
+                last_used: if can_reuse_tiles { old.last_used } else { Default::default() },
+                slice_last_used: Default::default(),
+                all_layers: can_reuse_tiles && old.all_layers,
+                requirements: def.requirements,
+            },
+            (old_data @ Data::Tiled(_), Data::Pending(new_url, PendingConfig::TileJson(new_ov)))
+                if old.tilejson_origin.as_ref().is_some_and(|(u, ov)| *u == new_url && *ov == new_ov) =>
+            {
+                Self {
+                    ty: def.ty,
+                    dem_factors: def.dem_factors,
+                    data: old_data,
+                    tilejson_origin: old.tilejson_origin,
+                    tiles: if can_reuse_tiles { old.tiles } else { HashMap::default() },
+                    other_density: if can_reuse_tiles { old.other_density } else { HashMap::default() },
+                    vector_layers: Default::default(),
+                    buckets: Default::default(),
+                    last_used: if can_reuse_tiles { old.last_used } else { Default::default() },
+                    slice_last_used: Default::default(),
+                    all_layers: can_reuse_tiles && old.all_layers,
+                    requirements: def.requirements,
+                }
+            }
+            (Data::Image { url: old_url, texture: Some(tex), .. }, Data::Image { url: new_url, coordinates, .. })
+                if old_url == new_url =>
+            {
+                Self {
+                    ty: def.ty,
+                    dem_factors: def.dem_factors,
+                    data: Data::Image { url: new_url, coordinates, texture: Some(tex) },
+                    tilejson_origin: None,
+                    tiles: HashMap::default(),
+                    other_density: HashMap::default(),
+                    vector_layers: Default::default(),
+                    buckets: Default::default(),
+                    last_used: Default::default(),
+                    slice_last_used: Default::default(),
+                    all_layers: false,
+                    requirements: def.requirements,
+                }
+            }
+            (_, new_data) => Self::from_compiled(CompiledSource { data: new_data, ..def }),
+        }
+    }
 }
 
 /// Records that `id` is needed at `clock`: the latest clock wins, whatever the call order.
@@ -900,27 +1003,7 @@ impl Renderer {
     fn build(style: Rc<style::Style>, definitions: HashMap<String, CompiledSource>, view: View) -> Self {
         let sprites = sprite::Sprites::new(&style.sprites, view.pixel_ratio);
         let glyphs = symbol::glyphs::Glyphs::from_style(&style);
-        let sources = definitions
-            .into_iter()
-            .map(|(id, def)| {
-                (
-                    id,
-                    Source {
-                        ty: def.ty,
-                        dem_factors: def.dem_factors,
-                        data: def.data,
-                        requirements: def.requirements,
-                        tiles: HashMap::default(),
-                        other_density: HashMap::default(),
-                        vector_layers: Default::default(),
-                        buckets: Default::default(),
-                        last_used: Default::default(),
-                        slice_last_used: Default::default(),
-                        all_layers: false,
-                    },
-                )
-            })
-            .collect();
+        let sources = definitions.into_iter().map(|(id, def)| (id, Source::from_compiled(def))).collect();
         let feature_dependent = render::feature_dependent_groups(&style.layers);
         let mut r = Self {
             style,
@@ -951,6 +1034,78 @@ impl Renderer {
         };
         r.apply_style_projection(view);
         r
+    }
+
+    /// Replace the style while keeping the current view, map options, runtime `global-state`
+    /// overrides, and compatible cached resources (unchanged sprites, glyphs, image textures,
+    /// resolved TileJSON documents, and tiles whose decoded attributes cover the new style).
+    /// Call [`Self::needs`] again afterwards to fetch any newly required resources.
+    /// If parsing `style_json` fails, the renderer is left unchanged.
+    pub fn set_style(&mut self, style_json: &str) -> Result<(), Error> {
+        let compiled = CompiledStyle::compile(style_json)?;
+        self.set_compiled_style(&compiled);
+        Ok(())
+    }
+
+    /// Replace the style from a precompiled handle, reusing compatible cached resources.
+    pub fn set_compiled_style(&mut self, compiled: &CompiledStyle) {
+        let pixel_ratio = match &self.projected {
+            Some(ActiveProjection::Globe { view, .. }) => view.pixel_ratio,
+            Some(ActiveProjection::Projected(v, _)) => v.pixel_ratio,
+            None => self.view.pixel_ratio,
+        };
+        if self.style.sprites != compiled.style.sprites {
+            self.sprites = sprite::Sprites::new(&compiled.style.sprites, pixel_ratio);
+        }
+        self.glyphs.update_style(&compiled.style);
+        let mut old_sources = std::mem::take(&mut self.sources);
+        let mut retained_types: HashMap<String, String> = HashMap::default();
+        self.sources = compiled
+            .sources
+            .iter()
+            .map(|(id, def)| {
+                let source = match old_sources.remove(id) {
+                    Some(old) => {
+                        if old.ty == def.ty {
+                            retained_types.insert(id.clone(), old.ty.clone());
+                        }
+                        Source::reuse_from(old, def.clone())
+                    }
+                    None => Source::from_compiled(def.clone()),
+                };
+                (id.clone(), source)
+            })
+            .collect();
+        // Drop feature-state belonging to removed or type-changed sources.
+        self.feature_states.retain(|id, _| retained_types.contains_key(id));
+        if let Some(id) = self.export.as_deref() {
+            match self
+                .sources
+                .get_mut(id)
+                .filter(|s| matches!(s.ty.as_str(), "vector" | "geojson" | "raster" | "raster-dem" | "image"))
+            {
+                Some(src) if src.ty == "vector" && !src.all_layers => {
+                    src.all_layers = true;
+                    src.tiles.clear();
+                    src.other_density.clear();
+                    src.vector_layers.get_mut().clear();
+                }
+                Some(_) => {}
+                None => self.export = None,
+            }
+        }
+        self.glyph_urls.get_mut().clear();
+        *self.glyph_plan.get_mut() = None;
+        self.requested.get_mut().clear();
+        self.fades = None;
+        self.raster_fades = None;
+        self.style = compiled.style.clone();
+        self.feature_dependent = render::feature_dependent_groups(&self.style.layers);
+        match &self.projected {
+            Some(ActiveProjection::Projected(..)) => self.rebuild_transform(),
+            Some(ActiveProjection::Globe { view, .. }) => self.apply_style_projection(*view),
+            None => self.apply_style_projection(self.view),
+        }
     }
 
     fn active_warp(&self) -> Option<&Rc<reproject::Warp>> {
@@ -7842,8 +7997,7 @@ mod tests {
         assert!(r.raster_fades.as_ref().unwrap().active.is_empty());
     }
 
-    #[test]
-    fn legacy_frame_clock_clears_an_active_raster_fade() {
+    fn active_raster_fade() -> (Renderer, String) {
         let (style, red, blue, view) = raster_fade_fixture(Some(300.0));
         let mut r = Renderer::new(&style, view).unwrap();
         r.needs();
@@ -7855,6 +8009,23 @@ mod tests {
         r.provide("/tile/1/0/0", Some(&blue));
         assert!(r.render_frame_ms(0, Some(500.0), 0.0).unwrap().1);
 
+        (r, style)
+    }
+
+    #[test]
+    fn set_style_resets_an_active_raster_fade_but_keeps_the_tiles() {
+        let (mut r, style) = active_raster_fade();
+        r.set_style(&style).unwrap();
+        assert!(r.raster_fades.is_none());
+        assert!(r.needs().is_empty());
+        let (settled, pending) = r.render_frame_ms(0, Some(501.0), 0.0).unwrap();
+        assert!(!pending);
+        assert_eq!(settled.as_chunks::<4>().0[64 * 128 + 64], [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn legacy_frame_clock_clears_an_active_raster_fade() {
+        let (mut r, _) = active_raster_fade();
         let (settled, pending) = r.render_frame(0, Some(1.0)).unwrap();
         assert!(!pending);
         assert_eq!(settled.as_chunks::<4>().0[64 * 128 + 64], [0, 0, 255, 255]);
