@@ -11,7 +11,7 @@
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> ml2drender draws flat 2D maps. 3D features (fill-extrusion, terrain, globe, pitch) are out of scope; layers of types it does not draw (fill-extrusion) are skipped, so rewrite them in the style beforehand if you want them drawn (for example as fills). Styles are fixed when a renderer is created: there is no API for changing a style at runtime.
+> ml2drender draws flat 2D maps. It skips unsupported layers such as fill-extrusion. To draw them as flat polygons, convert them to fill layers before rendering. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 
@@ -265,6 +265,17 @@ additional glyphs. Vector tiles initially keep only attributes the style uses. I
 a discarded attribute, the renderer requests that source's tiles again. The host can serve these
 requests from a byte cache. Edits take effect immediately without transitions.
 
+### Changing images in Rust
+
+Use `renderer.add_image(name, bytes, pixel_ratio, sdf)?` to register a PNG, JPEG
+or WebP for patterns, icons and image expressions. Supply a new name and a finite,
+positive pixel ratio. To replace a registered image, call `renderer.remove_image(name)?`
+and register the new image. Removal is limited to images added by the caller.
+
+The renderer retains registered images when the pixel ratio changes or a replacement
+style uses the same sprite sources. Changing those sources clears the registrations.
+Check `needs()` again before drawing.
+
 ### Replacing a style in Rust
 
 Use `renderer.set_style(json)?` for a JSON string or `renderer.set_compiled_style(&compiled)`
@@ -315,19 +326,26 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1387 applicable) | 1373 pass / 14 fail (99.0%) |
-| GL JS render tests with `font-faces` (1391 applicable) | 1377 pass / 14 fail (99.0%) |
+| GL JS render tests, default build (1409 applicable) | 1395 pass / 14 fail (99.0%) |
+| GL JS render tests with `font-faces` (1413 applicable) | 1399 pass / 14 fail (99.0%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 
 If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` adds the Noto subsets used by the font tests.
 
-The runner replays untimed camera, state, inline style, layout, filter and layer zoom range updates on one renderer. For layer edits it draws the initial view before applying operations. Before the first frame an empty map may load a local style or add a source and its matching layer. The runner handles an idle wait after a layer edit by finishing pending resource loads. A single PNG registered before the first drawable frame is supplied as a one-image sprite with the requested density and SDF flag. This tests the rendered result. Runtime image removal and replacement remain out of scope.
+The runner replays untimed camera, state, inline style, layout, filter and
+layer zoom range updates on one renderer. It can also replay changes to
+layers, sources and local PNG images. The runner draws the initial view
+before live edits. An idle wait settles pending resource loads. Before the
+first frame, an empty map can load a local style or add a source and its
+matching layer. A single PNG can also be supplied with density and SDF options.
+See [runtime edit coverage](docs/measurements/live-layer-edits.md) for
+accepted sequences and remaining exclusions.
 
 The [static fixture runner](docs/measurements/static-fixtures.md) covers unpitched Mercator roll and PNG-backed canvases under the conditions described there.
 
-With `font-faces`, the 475 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
+With `font-faces`, the 453 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
