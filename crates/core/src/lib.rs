@@ -207,10 +207,11 @@ impl GeoJsonConfig {
         }
     }
 
-    fn build(&self, data: &J) -> geojson::GeoJsonIndex {
-        let filtered = filter_geojson(data, self.filter.as_deref());
-        let data = filtered.as_ref().unwrap_or(data);
-        geojson::GeoJsonIndex::new(data, self.options.clone())
+    fn build(&self, mut data: J) -> geojson::GeoJsonIndex {
+        if let Some(filter) = self.filter.as_deref() {
+            filter_geojson(&mut data, filter);
+        }
+        geojson::GeoJsonIndex::new(&data, self.options.clone())
     }
 }
 
@@ -566,10 +567,9 @@ fn cluster_properties(props: &J) -> supercluster::ClusterProperties {
 
 /// The source `filter`: features of a FeatureCollection are kept where it evaluates to true
 /// (at zoom 0, against the GeoJSON properties and id).
-fn filter_geojson(data: &J, filter: Option<&expression::Expression>) -> Option<J> {
-    let e = filter?;
+fn filter_geojson(data: &mut J, e: &expression::Expression) {
     if data["type"] != "FeatureCollection" {
-        return None;
+        return;
     }
     let keep = |f: &J| {
         let properties = match expression::Value::from_json(&f["properties"]) {
@@ -585,13 +585,15 @@ fn filter_geojson(data: &J, filter: Option<&expression::Expression>) -> Option<J
             expression::Value::Bool(true)
         )
     };
-    let features: Vec<J> = data["features"].as_array().into_iter().flatten().filter(|f| keep(f)).cloned().collect();
-    Some(serde_json::json!({"type": "FeatureCollection", "features": features}))
+    // Preserve source order. Indexing assigns generateId from the filtered positions.
+    if let Some(features) = data.get_mut("features").and_then(J::as_array_mut) {
+        features.retain(keep);
+    }
 }
 
 #[cfg(test)]
 fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
-    GeoJsonConfig::from_json(src).build(data)
+    GeoJsonConfig::from_json(src).build(data.clone())
 }
 
 fn dem_factors_from(src: &J) -> [f64; 4] {
@@ -730,7 +732,7 @@ impl CompiledStyle {
                     let config = GeoJsonConfig::from_json(&src);
                     match inline {
                         J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
-                        data => Data::GeoJson(Rc::new(config.build(&data))),
+                        data => Data::GeoJson(Rc::new(config.build(data))),
                     }
                 }
                 "image" => {
@@ -2044,7 +2046,7 @@ impl Renderer {
                     changed = true;
                     let doc = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok());
                     src.data = match (doc, config) {
-                        (Some(doc), PendingConfig::GeoJson(cfg)) => Data::GeoJson(Rc::new(cfg.build(&doc))),
+                        (Some(doc), PendingConfig::GeoJson(cfg)) => Data::GeoJson(Rc::new(cfg.build(doc))),
                         (Some(doc), PendingConfig::TileJson(overrides)) => Data::Tiled(tilejson_from(&doc, overrides)),
                         (None, _) => Data::Failed,
                     };
@@ -3519,6 +3521,35 @@ mod tests {
         assert_eq!(decoder.dimensions(), Some((16, 1)));
         assert!(rgb[..3].iter().all(|&v| v > 240) && rgb[rgb.len() - 3..].iter().all(|&v| v < 15));
         assert!(matches!(encode_jpeg(&rgba, 4, 3, 90), Err(Error::ImageEncoding(_))));
+    }
+
+    #[test]
+    fn geojson_source_filter_keeps_order_and_assigns_ids_after_filtering() {
+        use serde_json::json;
+        let point = |id| {
+            json!({"type":"Feature", "id":id, "properties":{"original":id},
+            "geometry":{"type":"Point","coordinates":[id,0]}})
+        };
+        let data = json!({"type":"FeatureCollection","features":[point(1),point(7),point(2),point(4)]});
+        let url = "local.geojson";
+        for remote in [false, true] {
+            let source_data = if remote { json!(url) } else { data.clone() };
+            let style = json!({"version":8,"sources":{"g":{"type":"geojson","data":source_data,
+                "filter":[">",["id"],2],"generateId":true}},
+                "layers":[{"id":"points","type":"circle","source":"g"}]});
+            let mut renderer = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+            if remote {
+                renderer.provide(url, Some(data.to_string().as_bytes()));
+            }
+            let Data::GeoJson(index) = &renderer.sources["g"].data else { panic!() };
+            let tile = index.tile(0, 0, 0);
+            assert_eq!(tile.features.len(), 2);
+            for (i, original) in [7., 4.].into_iter().enumerate() {
+                let feature = &tile.features[i];
+                assert_eq!(feature.id.as_ref().unwrap().wire_id(), Some(i as u64));
+                assert_eq!(feature.properties.get("original").unwrap().as_f64(), Some(original));
+            }
+        }
     }
 
     #[test]
