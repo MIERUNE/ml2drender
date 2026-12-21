@@ -119,9 +119,9 @@ pub struct Target {
     pub opaque: BitSet,
     /// When non-empty, the topmost opaque-pass layer (`layer` value, 0 = none) of each pixel,
     /// standing in for the depth buffer: layers below it skip the pixel, which it overwrites.
-    pub occ: Vec<u16>,
-    /// The layer being drawn: its style index + 1.
-    pub layer: u16,
+    pub occ: Vec<u8>,
+    /// Depth of this layer, shared by layers with the same opaque occluders.
+    pub layer: u8,
     /// Whether `occ` can hide anything from the layers being drawn.
     pub cull: bool,
     /// Triangles only cover pixels in `x0..x1`, `y0..y1` (`[x0, y0, x1, y1]`): the part of the
@@ -249,7 +249,7 @@ impl Target {
                 target_arch = "x86_64",
                 all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
             ) => {
-                if pixels.len() >= 8 && self.opaque.is_empty() {
+                if pixels.len() >= 16 && self.opaque.is_empty() {
                     fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                         super::simd::cover_run(simd, pixels, depth, layer, px));
                     return;
@@ -543,6 +543,21 @@ impl Target {
     pub fn composite(&mut self, layer: &Target, opacity: f32, mode: LayerBlend) {
         if opacity == 0.0 {
             return;
+        }
+        if mode == LayerBlend::Normal && (0.0..=1.0).contains(&opacity) {
+            cfg_select! {
+                any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    target_arch = "x86_64",
+                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                ) => {
+                    let occ = self.cull.then_some((self.occ.as_slice(), self.layer));
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                        super::simd::composite_normal(simd, &mut self.px, &layer.px, occ, opacity));
+                    return;
+                }
+                _ => {}
+            }
         }
         for (i, p) in layer.px.iter().enumerate() {
             if p[3] == 0 || !self.visible(i) {
@@ -1451,6 +1466,63 @@ impl<const N: usize> QuadSetup<N> {
         }
         let (cut, a_right) = edge_split(&self.diag, y, x0, x1);
         if a_right { (cut, row(1), row(0)) } else { (cut, row(0), row(1)) }
+    }
+}
+
+/// Fast solid-color 1px AA GL line (`gl.LINES`) for fill outlines: pre-clips to `clip_rect`,
+/// steps `minor` incrementally without per-pixel division, skips `mask` lookups when `mask` is
+/// `None` (rectangle clip), and uses the hoisted SIMD single-pixel blender.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn line_solid(
+    t: &mut Target,
+    clip_rect: [usize; 4],
+    mask: Option<&Mask>,
+    visible: &impl Fn(usize) -> bool,
+    a: [f64; 2],
+    b: [f64; 2],
+    blender: &super::line_segment::Blender,
+) {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    if (dx == 0.0 && dy == 0.0) || !(dx.is_finite() && dy.is_finite()) {
+        return;
+    }
+    let x_major = dx.abs() >= dy.abs();
+    let (major_a, major_b, minor_a, minor_d) = if x_major { (a[0], b[0], a[1], dy) } else { (a[1], b[1], a[0], dx) };
+    let (lo, hi) = if major_a <= major_b { (major_a, major_b) } else { (major_b, major_a) };
+    let (maj_lo, maj_hi, min_lo, min_hi) = if x_major {
+        (clip_rect[0] as i64, clip_rect[2] as i64, clip_rect[1] as i64, clip_rect[3] as i64)
+    } else {
+        (clip_rect[1] as i64, clip_rect[3] as i64, clip_rect[0] as i64, clip_rect[2] as i64)
+    };
+    let start = ((lo - 0.5).ceil() as i64).max(maj_lo);
+    let end = ((hi - 0.5).ceil() as i64).min(maj_hi);
+    if start >= end {
+        return;
+    }
+    let minor_b = minor_a + minor_d;
+    let (min_m, max_m) = if minor_a <= minor_b { (minor_a, minor_b) } else { (minor_b, minor_a) };
+    if min_m > min_hi as f64 || max_m <= min_lo as f64 {
+        return;
+    }
+    let inv_dm = 1.0 / (major_b - major_a);
+    let w = t.w;
+    let cull = t.cull;
+    let layer = t.layer;
+    for i in start..end {
+        let cur = minor_a + minor_d * ((i as f64 + 0.5 - major_a) * inv_dm);
+        let j = cur.ceil() as i64 - 1;
+        if j < min_lo || j >= min_hi {
+            continue;
+        }
+        let (x, y) = if x_major { (i as usize, j as usize) } else { (j as usize, i as usize) };
+        let index = y * w + x;
+        if (cull && t.occ[index] > layer) || !visible(index) || mask.is_some_and(|m| !m.get(x, y)) {
+            continue;
+        }
+        let d = (j as f64 + 0.5 - cur).abs() as f32;
+        let alpha = 1.0 - d * d * (3.0 - 2.0 * d);
+        t.px[index] = blender.blend(t.px[index], alpha);
     }
 }
 

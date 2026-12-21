@@ -323,8 +323,8 @@ impl<'a> LineProjector<'a> {
     ) -> Result<Vec<(P, f64)>, Change> {
         let font_scale = font_size / 24.0;
         let (lox, loy) = (sym.line_offset[0] * font_scale, sym.line_offset[1] * font_scale);
-        let offsets: Vec<f64> = sym.quads.iter().map(|q| q.glyph_offset[0] as f32 as f64).collect();
-        let n = offsets.len();
+        let quads = self.bucket.quads(sym);
+        let n = quads.len();
         // `requiresOrientationChange` (screen y grows downwards).
         let orientation_change = |a: P, b: P| -> Option<Change> {
             if sym.writing_mode == WritingMode::Horizontal && (b[1] - a[1]).abs() > (b[0] - a[0]).abs() {
@@ -335,10 +335,19 @@ impl<'a> LineProjector<'a> {
         };
         let no_room = Change::NoRoom;
         if n > 1 {
-            let first =
-                self.place_glyph(sym, font_scale * offsets[0], lox, loy, flip, rotate_to_line, cache).ok_or(no_room)?;
+            let first = self
+                .place_glyph(sym, font_scale * quads[0].glyph_offset_x as f64, lox, loy, flip, rotate_to_line, cache)
+                .ok_or(no_room)?;
             let last = self
-                .place_glyph(sym, font_scale * offsets[n - 1], lox, loy, flip, rotate_to_line, cache)
+                .place_glyph(
+                    sym,
+                    font_scale * quads[n - 1].glyph_offset_x as f64,
+                    lox,
+                    loy,
+                    flip,
+                    rotate_to_line,
+                    cache,
+                )
                 .ok_or(Change::NoRoom)?;
             if keep_upright
                 && !flip
@@ -346,10 +355,11 @@ impl<'a> LineProjector<'a> {
             {
                 return Err(c);
             }
-            let mut out = vec![(first.point, first.angle)];
-            for &o in &offsets[1..n - 1] {
+            let mut out = Vec::with_capacity(n);
+            out.push((first.point, first.angle));
+            for q in &quads[1..n - 1] {
                 let g = self
-                    .place_glyph(sym, font_scale * o, lox, loy, flip, rotate_to_line, cache)
+                    .place_glyph(sym, font_scale * q.glyph_offset_x as f64, lox, loy, flip, rotate_to_line, cache)
                     .ok_or(Change::NoRoom)?;
                 out.push((g.point, g.angle));
             }
@@ -367,7 +377,7 @@ impl<'a> LineProjector<'a> {
             let g = self
                 .place_glyph(
                     sym,
-                    font_scale * offsets.first().copied().unwrap_or(0.0),
+                    font_scale * quads.first().map_or(0.0, |q| q.glyph_offset_x as f64),
                     lox,
                     loy,
                     flip,
@@ -410,8 +420,9 @@ pub fn label_path(
     let proj = LineProjector::new_with_pitch(ctx, bucket, translation, pitch_with_map);
     let font_scale = font_size / 24.0;
     let (lox, loy) = (sym.line_offset[0] * font_scale, sym.line_offset[1] * font_scale);
-    let first_off = sym.quads.first()?.glyph_offset[0] as f32 as f64;
-    let last_off = sym.quads.last()?.glyph_offset[0] as f32 as f64;
+    let quads = bucket.quads(sym);
+    let first_off = quads.first()?.glyph_offset_x as f64;
+    let last_off = quads.last()?.glyph_offset_x as f64;
     let mut cache = Cache::default();
     let first = proj.place_glyph(sym, font_scale * first_off, lox, loy, false, false, &mut cache)?;
     let last = proj.place_glyph(sym, font_scale * last_off, lox, loy, false, false, &mut cache)?;
@@ -459,7 +470,7 @@ mod tests {
     use super::*;
     use crate::hash::HashMap;
     use crate::symbol::glyphs::{Glyph, Metrics};
-    use crate::symbol::layout::{PlacedSymbol, Quad, SizeData, SymbolBucket};
+    use crate::symbol::layout::{PlacedSymbol, Quad, QuadArena, QuadSlice, SizeData, SymbolBucket};
     use crate::symbol::shaping::Tex;
     use crate::tile::{RenderTile, TileId, Transform};
     use std::rc::Rc;
@@ -483,13 +494,13 @@ mod tests {
             metrics: Metrics { width: 0., height: 0., left: 0., top: 0., advance: 0. },
         });
         Quad {
-            corners: [[0.; 2]; 4],
+            corners: [[0; 2]; 4],
             tex: Tex::Glyph(glyph),
             rect: [0.; 4],
-            pixel_offset_tl: [0.; 2],
-            pixel_offset_br: [0.; 2],
-            min_font_scale: [0.; 2],
-            glyph_offset: [offset_x, 0.],
+            pixel_offset_tl: [0; 2],
+            pixel_offset_br: [0; 2],
+            min_font_scale: [0; 2],
+            glyph_offset_x: offset_x as f32,
             section: 0,
             is_sdf: true,
         }
@@ -503,6 +514,7 @@ mod tests {
             instances: vec![],
             text: vec![],
             icon: vec![],
+            quads: QuadArena::default(),
             line_vertices: line.iter().map(|&p| (p, 0.)).collect(),
             text_size: SizeData::Constant(24.),
             icon_size: SizeData::Constant(1.),
@@ -528,10 +540,14 @@ mod tests {
         let images = HashMap::default();
         let ctx = Ctx::new(&transform, &images);
         let tile = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 0, y: 0 } };
-        let bucket = line_bucket(tile, &[[1000., 4096.], [7000., 4096.]]);
+        let mut bucket = line_bucket(tile, &[[1000., 4096.], [7000., 4096.]]);
+        let quads = bucket.quads.push_from(2, |q| {
+            q.push(dummy_quad(-60.));
+            q.push(dummy_quad(60.));
+        });
         let sym = PlacedSymbol {
             anchor: [4096., 4096.],
-            quads: vec![dummy_quad(-60.), dummy_quad(60.)],
+            quads,
             size: [0., 0.],
             line_offset: [0., 0.],
             line_start: 0,
@@ -565,11 +581,15 @@ mod tests {
         let images = HashMap::default();
         let ctx = Ctx::new(&transform, &images);
         let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
-        let bucket = line_bucket(tile, &[[4096., 4096.], [8192., 4096.]]);
+        let mut bucket = line_bucket(tile, &[[4096., 4096.], [8192., 4096.]]);
         // Anchor near the eastern limb: left end stays visible while right end crosses behind the horizon.
+        let quads = bucket.quads.push_from(2, |q| {
+            q.push(dummy_quad(-60.));
+            q.push(dummy_quad(60.));
+        });
         let sym = PlacedSymbol {
             anchor: [5500., 4096.],
-            quads: vec![dummy_quad(-60.), dummy_quad(60.)],
+            quads,
             size: [0., 0.],
             line_offset: [0., 0.],
             line_start: 0,
@@ -595,6 +615,7 @@ mod tests {
             instances: Vec::new(),
             text: Vec::new(),
             icon: Vec::new(),
+            quads: QuadArena::default(),
             line_vertices: vertices.into_iter().map(|p| (p, 0.0)).collect(),
             text_size: SizeData::Constant(24.0),
             icon_size: SizeData::Constant(1.0),
@@ -621,7 +642,7 @@ mod tests {
             size: [0.0, 0.0],
             line_offset: [0.0, 0.0],
             writing_mode: WritingMode::HorizontalOnly,
-            quads: Vec::new(),
+            quads: QuadSlice::default(),
         }
     }
 

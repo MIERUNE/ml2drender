@@ -34,6 +34,7 @@ impl Source {
         // A cached overzoom slice can omit entire layers beyond their old maximum.
         req.max_zoom = req.max_zoom.max(layer.max_zoom());
         self.vector_layers.get_mut().clear();
+        self.slice_last_used.get_mut().clear();
         self.buckets.get_mut().clear();
         true
     }
@@ -215,6 +216,7 @@ impl Renderer {
             layer.layout_group = layout;
             layer.zoom_group = zoom;
         }
+        style.update_state_reader(index);
         let symbol = *style.layers[index].layer_type() == LayerType::Symbol;
         if symbol {
             for (i, group) in &mut style.symbols {
@@ -296,6 +298,40 @@ mod tests {
         r.set_layer_zoom_range("b", None, None).unwrap();
         assert!(r.render().unwrap() == first);
         assert!(Rc::ptr_eq(&retained, &line(&r)));
+    }
+
+    #[test]
+    fn edited_filters_follow_global_state_changes() {
+        let mut doc = example();
+        doc["state"] = json!({"show":{"default":true},"other":{"default":true}});
+        doc["layers"][2]["filter"] = json!(["global-state", "other"]);
+        let view = View::tile(0, 0, 0, 64);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let original = r.render().unwrap();
+        let readers = |r: &Renderer| r.style.state_readers.iter().map(|(i, _)| *i).collect::<Vec<_>>();
+        assert_eq!(readers(&r), [2]);
+        // Compare with an independently compiled, non-ref layer after each key change.
+        doc["layers"][1] = json!({"id":"b","type":"fill","source":"s","paint":{"fill-color":"blue"}});
+        for key in ["show", "other"] {
+            r.set_global_state(None);
+            let filter = json!(["global-state", key]);
+            r.set_filter("b", filter.clone()).unwrap();
+            assert_eq!(readers(&r), [1, 2]);
+            assert!(r.render().unwrap() == original);
+            assert!(r.set_filter("b", json!(["=="])).is_err());
+            doc["layers"][1]["filter"] = filter;
+            let mut fresh = Renderer::new(&doc.to_string(), view).unwrap();
+            let state = json!({(key): false}).to_string();
+            r.set_global_state_json(Some(&state)).unwrap();
+            fresh.set_global_state_json(Some(&state)).unwrap();
+            let expected = fresh.render().unwrap();
+            assert!(expected != original);
+            assert!(r.render().unwrap() == expected);
+        }
+        r.set_filter("b", J::Null).unwrap();
+        assert_eq!(readers(&r), [2]);
+        r.set_global_state(None);
+        assert!(r.render().unwrap() == original);
     }
 
     #[test]

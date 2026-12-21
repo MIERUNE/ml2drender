@@ -12,13 +12,12 @@ pub struct Layer {
     pub blend: Option<LayerBlend>,
     pub promote_id: Option<String>,
     // Compile after filtering finds drawable features. Layers sharing layout can have different paint.
-    pub line_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
-    pub fill_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
-    pub circle_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
-    pub text_paint_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
-    pub icon_paint_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
-    pub text_field_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
-    pub global_state_keys: Option<ex::analysis::LayerGlobalStateKeys>,
+    pub line_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
+    pub fill_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
+    pub circle_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
+    pub text_paint_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
+    pub icon_paint_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
+    pub text_field_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
     pub spec: ex::style::Layer,
     pub filter_batch: Option<Rc<ex::plan::FilterGroup>>,
     // A partial compilation numbers groups in its own slice. Bucket IDs always
@@ -31,12 +30,7 @@ impl Clone for Layer {
     // Detach a renderer from a shared CompiledStyle on the first successful edit.
     // Compiled expressions and filter batches are shared, plans are filled lazily.
     fn clone(&self) -> Self {
-        let mut layer = Self::with_metadata(
-            self.spec.clone(),
-            self.filter_batch.clone(),
-            self.blend,
-            self.global_state_keys.clone(),
-        );
+        let mut layer = Self::with_metadata(self.spec.clone(), self.filter_batch.clone(), self.blend);
         layer.promote_id = self.promote_id.clone();
         layer.layout_group = self.layout_group;
         layer.zoom_group = self.zoom_group;
@@ -61,15 +55,13 @@ impl Layer {
                     &ex::EvalContext::at_zoom(0.0).with_supported_script(&crate::symbol::is_supported_script),
                 )
             });
-        let global_state_keys = spec.global_state_keys();
-        Self::with_metadata(spec, filter_batch, blend, global_state_keys)
+        Self::with_metadata(spec, filter_batch, blend)
     }
 
     fn with_metadata(
         spec: ex::style::Layer,
         filter_batch: Option<Rc<ex::plan::FilterGroup>>,
         blend: Option<LayerBlend>,
-        global_state_keys: Option<ex::analysis::LayerGlobalStateKeys>,
     ) -> Self {
         Self {
             blend,
@@ -80,7 +72,6 @@ impl Layer {
             text_paint_plan: Default::default(),
             icon_paint_plan: Default::default(),
             text_field_plan: Default::default(),
-            global_state_keys,
             filter_batch,
             layout_group: spec.layout_group_index(),
             zoom_group: spec.layout_zoom_group_index(),
@@ -110,6 +101,13 @@ impl std::ops::Deref for Layer {
     }
 }
 
+type StateReader = (usize, Option<ex::analysis::LayerGlobalStateKeys>);
+
+fn state_reader(index: usize, layer: &Layer) -> Option<StateReader> {
+    let keys = layer.global_state_keys();
+    keys.as_ref().is_none_or(|k| !k.is_empty()).then_some((index, keys))
+}
+
 #[derive(Clone)]
 pub struct Style {
     pub(crate) declarations: Vec<crate::edits::Declaration>,
@@ -117,10 +115,14 @@ pub struct Style {
     pub sprites: Vec<crate::sprite::SpriteSpec>,
     pub glyphs: Option<String>,
     pub layers: Vec<Layer>,
+    // Only layers that read global state or could not be fully compiled.
+    pub state_readers: Vec<StateReader>,
     // (layer index, placement group), in drawing order.
     pub symbols: Vec<(usize, usize)>,
     /// Compiled root `projection` section, if declared in the style.
     pub projection: Option<Rc<ex::style::RootProperties<ex::style::Projection>>>,
+    /// Global state keys read by `projection.type`.
+    pub projection_state_keys: std::collections::BTreeSet<String>,
 }
 
 pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
@@ -136,15 +138,45 @@ impl Style {
         // Compile layers with the style's state defaults (overridable per render via global_state).
         let (compiled, _) = ex::style::CompiledLayers::compile(&json);
         let (layers, symbols) = Self::prepare_layers(compiled);
+        let state_readers = layers.iter().enumerate().filter_map(|(i, layer)| state_reader(i, layer)).collect();
         let sprites = crate::sprite::SpriteSpec::parse(&json["sprite"]);
         let glyphs = json["glyphs"].as_str().map(str::to_owned);
         let projection = ex::style::RootProperties::from_style(&json).map(Rc::new);
+        let projection_state_keys = projection
+            .as_ref()
+            .and_then(|root| root.get(ex::style::Projection::Type))
+            .map(PropValue::global_state_keys)
+            .unwrap_or_default();
         let state = Rc::new(json.get_mut("state").map(J::take).unwrap_or_default());
         let declarations = match json.get_mut("layers").map(J::take) {
             Some(J::Array(defs)) => crate::edits::Declaration::collect(&defs),
             _ => Vec::new(),
         };
-        Style { sprites, glyphs, layers, symbols, projection, declarations, state }
+        Style {
+            sprites,
+            glyphs,
+            layers,
+            state_readers,
+            symbols,
+            projection,
+            projection_state_keys,
+            declarations,
+            state,
+        }
+    }
+
+    // Only the edited layer can change its inputs. Peers keep their indices
+    // even if the edit splits or joins a layout group.
+    pub(crate) fn update_state_reader(&mut self, index: usize) {
+        let at = self.state_readers.binary_search_by_key(&index, |(i, _)| *i);
+        match (at, state_reader(index, &self.layers[index])) {
+            (Ok(i), Some(entry)) => self.state_readers[i] = entry,
+            (Ok(i), None) => {
+                self.state_readers.remove(i);
+            }
+            (Err(i), Some(entry)) => self.state_readers.insert(i, entry),
+            (Err(_), None) => {}
+        }
     }
 
     pub(crate) fn prepare_layers(compiled: ex::style::CompiledLayers) -> (Vec<Layer>, Vec<(usize, usize)>) {
@@ -162,8 +194,16 @@ impl Style {
 
     /// MapLibre GL JS's `globeness` (0 = flat Web Mercator, 1 = vertical-perspective globe,
     /// 0..1 = transition between them) for the style's `projection.type` at `zoom`.
+    #[cfg(test)]
     pub fn globeness(&self, zoom: f64) -> f64 {
-        let env = ex::Environment::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script);
+        self.globeness_with_state(zoom, None)
+    }
+
+    pub fn globeness_with_state(&self, zoom: f64, state: Option<&ex::GlobalState>) -> f64 {
+        let mut env = ex::Environment::at_zoom(zoom).with_supported_script(&crate::symbol::is_supported_script);
+        if let Some(state) = state {
+            env = env.with_global_state(state.clone());
+        }
         let Some(val) = self.projection.as_ref().and_then(|p| p.evaluate(ex::style::Projection::Type, &env)) else {
             return 0.0;
         };

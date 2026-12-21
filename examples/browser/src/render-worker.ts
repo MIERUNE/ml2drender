@@ -7,6 +7,7 @@ export type WorkerModule = { kind: 'module'; wasm: WebAssembly.Module };
 
 export type WorkerRequest =
   | { kind: 'init'; continuous?: boolean; symbolFadeDuration?: number; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']> }
+  | { kind: 'clear'; generation: number }
   /** A tile of the Web Mercator grid, or with `crs` of that CRS's grid. */
   | { kind: 'render'; generation: number; id: number; tile: Tile; crs?: Crs }
   | { kind: 'view'; generation: number; id: number; view: View; crs?: Crs }
@@ -35,6 +36,12 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
   const request = event.data;
   if (request.kind === 'module') {
     wasm = request.wasm;
+    return;
+  }
+  if (request.kind === 'clear') {
+    generation = request.generation;
+    renderer = undefined;
+    projected = undefined;
     return;
   }
   if (request.kind === 'init') {

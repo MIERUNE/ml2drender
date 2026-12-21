@@ -15,7 +15,7 @@ const CACHE = TOUCH ? { ttlMs: 0, reuseStyle: true } : { ttlMs: Infinity };
 const WORKER_COUNT = Math.min(MAX_WORKERS, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
 
 interface Job {
-  request: Exclude<WorkerRequest, { kind: 'init' }>;
+  request: Exclude<WorkerRequest, { kind: 'init' | 'clear' }>;
   signal: AbortSignal;
   resolve: (tile: TileImage | SourceData) => void;
   reject: (error: unknown) => void;
@@ -101,17 +101,22 @@ export class TileWorker {
     const replaced = new Error('Style changed');
 
     const generation = ++this.generation;
-    await Promise.all(this.slots.map((slot, index) => {
-      this.rejectAll(slot, replaced);
-      return new Promise<void>((resolve, reject) => {
-        slot.initializing = { resolve, reject };
-        // One persistent renderer owns the placement history for this camera.
-        const progressive = continuous && index === 0;
-        const animate = progressive && !matchMedia('(prefers-reduced-motion: reduce)').matches;
-        const cache = progressive ? { ttlMs: Infinity } : CACHE;
-        slot.worker.postMessage({ kind: 'init', generation, style, cache, continuous: progressive, symbolFadeDuration: animate ? 180 : 0 } satisfies WorkerRequest);
-      });
-    }));
+    const initSlots = continuous ? this.slots.slice(0, 1) : this.slots;
+    for (const slot of this.slots) this.rejectAll(slot, replaced);
+    if (continuous) {
+      // Continuous and globe views only render on worker zero; release prior state on idle workers.
+      for (const slot of this.slots.slice(1)) {
+        slot.worker.postMessage({ kind: 'clear', generation } satisfies WorkerRequest);
+      }
+    }
+    await Promise.all(initSlots.map((slot, index) => new Promise<void>((resolve, reject) => {
+      slot.initializing = { resolve, reject };
+      // One persistent renderer owns the placement history for this camera.
+      const progressive = continuous && index === 0;
+      const animate = progressive && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const cache = progressive ? { ttlMs: Infinity } : CACHE;
+      slot.worker.postMessage({ kind: 'init', generation, style, cache, continuous: progressive, symbolFadeDuration: animate ? 180 : 0 } satisfies WorkerRequest);
+    })));
   }
 
   /** A tile of the Web Mercator grid, or with `crs` of that CRS's grid. */

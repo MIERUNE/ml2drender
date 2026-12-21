@@ -162,7 +162,7 @@ struct Endpoint {
 }
 
 /// Per-feature premultiplied alpha blender with constants hoisted outside the pixel loop.
-struct Blender {
+pub(super) struct Blender {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     c255: core::arch::wasm32::v128,
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -174,7 +174,7 @@ struct Blender {
 
 impl Blender {
     #[inline]
-    fn new(c: Rgba) -> Self {
+    pub(super) fn new(c: Rgba) -> Self {
         let c255 = c.map(|v| v * 255.0);
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
@@ -190,7 +190,7 @@ impl Blender {
     }
 
     #[inline(always)]
-    fn blend(&self, dest: [u8; 4], alpha: f32) -> [u8; 4] {
+    pub(super) fn blend(&self, dest: [u8; 4], alpha: f32) -> [u8; 4] {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use core::arch::wasm32::*;
@@ -273,6 +273,63 @@ impl PathPainter {
         let max_pad = outset_px * if layout.join == Join::Miter { layout.miter_limit.max(1.0) } else { 1.5 };
         let clip_f = [clip[0] as f64 + 0.5, clip[1] as f64 + 0.5, clip[2] as f64 - 0.5, clip[3] as f64 - 0.5];
         Self { paint, layout, max_pad, clip_f }
+    }
+
+    /// Project a raw polyline through a certified `TileScreenQuad` and rasterize it directly.
+    /// Returns `false` (drawing nothing) if any vertex lies outside the certified buffer.
+    pub(super) fn draw_quad_raw_path(
+        &self,
+        target: &mut Target,
+        mask: Option<&Mask>,
+        quad: super::TileScreenQuad,
+        pts: &[[f64; 2]],
+        is_polygon: bool,
+        scratch: &mut Scratch,
+    ) -> bool {
+        if self.paint.clip[0] >= self.paint.clip[2] || self.paint.clip[1] >= self.paint.clip[3] || pts.len() < 2 {
+            return true;
+        }
+        const LO: f64 = -super::SMOOTH_BUFFER;
+        const HI: f64 = super::EXTENT + super::SMOOTH_BUFFER;
+        scratch.pts.clear();
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &p in pts {
+            if !(LO..=HI).contains(&p[0]) || !(LO..=HI).contains(&p[1]) {
+                return false;
+            }
+            let sp = quad.eval(p);
+            if !sp[0].is_finite() || !sp[1].is_finite() {
+                return false;
+            }
+            if scratch.pts.last() != Some(&sp) {
+                if sp[0] < min_x {
+                    min_x = sp[0];
+                }
+                if sp[0] > max_x {
+                    max_x = sp[0];
+                }
+                if sp[1] < min_y {
+                    min_y = sp[1];
+                }
+                if sp[1] > max_y {
+                    max_y = sp[1];
+                }
+                scratch.pts.push(sp);
+            }
+        }
+        if scratch.pts.len() < 2 {
+            return true;
+        }
+        if max_x + self.max_pad < self.clip_f[0]
+            || min_x - self.max_pad > self.clip_f[2]
+            || max_y + self.max_pad < self.clip_f[1]
+            || min_y - self.max_pad > self.clip_f[3]
+        {
+            return true;
+        }
+        self.draw_path(target, mask, is_polygon, scratch, None);
+        true
     }
 
     pub(super) fn draw_raw_path(
@@ -596,8 +653,8 @@ fn clip_half_plane(
 #[inline(always)]
 fn shade_body_span<const CULL: bool>(
     row_px: &mut [[u8; 4]],
-    row_occ: &[u16],
-    layer: u16,
+    row_occ: &[u8],
+    layer: u8,
     px_mask: Option<&Mask>,
     rx0: usize,
     yu: usize,
@@ -761,7 +818,7 @@ fn rasterize_segment<const CULL: bool>(
         let start_idx = row_base + rx0;
         let end_idx = row_base + rx1;
         let row_px = &mut target.px[start_idx..end_idx];
-        let row_occ: &[u16] = if CULL { &target.occ[start_idx..end_idx] } else { &[] };
+        let row_occ: &[u8] = if CULL { &target.occ[start_idx..end_idx] } else { &[] };
         let cx0 = rx0 as f64 + 0.5;
         let perp0 = ((cx0 - a[0]) * nx + (cy - a[1]) * ny) as f32;
 
