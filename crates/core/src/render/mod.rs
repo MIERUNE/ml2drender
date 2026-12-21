@@ -2157,6 +2157,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let mut checked = CheckedEdges::default();
     let mut screen = Vec::new();
     let mut pole_screen: Vec<Option<[f64; 2]>> = Vec::new();
+    let mut pole_edges: Vec<(usize, usize, bool)> = Vec::new();
     let mut vary = Vec::new();
     let vary_of = |vary: &mut Vec<[f32; 2]>,
                    tp: &pattern::TilePattern,
@@ -2587,23 +2588,38 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                             };
                             draw_tri(p, v);
                         };
+                        // Only edges on the outline of the part beyond the tile edge: an inner edge is shared
+                        // by two triangles, and the triangles to the pole from both cover the same pixels
+                        // that the outline's cover (GL JS clips to the tile and extends only its edge).
+                        pole_edges.clear();
                         for t in tile_tris.as_chunks::<3>().0 {
                             for i in 0..3 {
                                 let (ia, ib) = (t[i], t[(i + 1) % 3]);
                                 let (a, b) = (points[ia], points[ib]);
-                                if let Some(pole) = north
-                                    && a[1] <= 0.0
-                                    && b[1] <= 0.0
-                                {
-                                    emit_pole(ia, ib, pole);
+                                if north.is_some() && a[1] <= 0.0 && b[1] <= 0.0 {
+                                    pole_edges.push((ia, ib, true));
                                 }
-                                if let Some(pole) = south
-                                    && a[1] >= EXTENT
-                                    && b[1] >= EXTENT
-                                {
+                                if south.is_some() && a[1] >= EXTENT && b[1] >= EXTENT {
+                                    pole_edges.push((ia, ib, false));
+                                }
+                            }
+                        }
+                        let key = |&(a, b, n): &(usize, usize, bool)| (a.min(b), a.max(b), n);
+                        pole_edges.sort_unstable_by_key(key);
+                        let mut i = 0;
+                        while i < pole_edges.len() {
+                            let k = key(&pole_edges[i]);
+                            let mut j = i + 1;
+                            while j < pole_edges.len() && key(&pole_edges[j]) == k {
+                                j += 1;
+                            }
+                            if j - i == 1 {
+                                let (ia, ib, is_north) = pole_edges[i];
+                                if let Some(pole) = if is_north { north } else { south } {
                                     emit_pole(ia, ib, pole);
                                 }
                             }
+                            i = j;
                         }
                     }
                 }
