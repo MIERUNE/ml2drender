@@ -275,60 +275,37 @@ impl PathPainter {
         Self { paint, layout, max_pad, clip_f }
     }
 
-    /// Project a raw polyline through a certified `TileScreenQuad` and rasterize it directly.
-    /// Returns `false` (drawing nothing) if any vertex lies outside the certified buffer.
-    pub(super) fn draw_quad_raw_path(
+    /// Return false without touching the target if any path needs tessellation.
+    pub(super) fn draw_quad_raw_feature<'a>(
         &self,
         target: &mut Target,
         mask: Option<&Mask>,
         quad: super::TileScreenQuad,
-        pts: &[[f64; 2]],
+        paths: impl Iterator<Item = &'a [[f64; 2]]> + Clone,
         is_polygon: bool,
         scratch: &mut Scratch,
     ) -> bool {
-        if self.paint.clip[0] >= self.paint.clip[2] || self.paint.clip[1] >= self.paint.clip[3] || pts.len() < 2 {
-            return true;
-        }
-        const LO: f64 = -super::SMOOTH_BUFFER;
-        const HI: f64 = super::EXTENT + super::SMOOTH_BUFFER;
-        scratch.pts.clear();
-        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-        for &p in pts {
-            if !(LO..=HI).contains(&p[0]) || !(LO..=HI).contains(&p[1]) {
-                return false;
+        let project = |&p: &[f64; 2]| {
+            let range = -super::SMOOTH_BUFFER..=super::EXTENT + super::SMOOTH_BUFFER;
+            if !range.contains(&p[0]) || !range.contains(&p[1]) {
+                return None;
             }
             let sp = quad.eval(p);
-            if !sp[0].is_finite() || !sp[1].is_finite() {
-                return false;
+            (sp[0].is_finite() && sp[1].is_finite()).then_some(sp)
+        };
+        // Fallback restarts the entire feature. The first path is checked while
+        // filling scratch, so a single-path feature needs just one projection pass.
+        if paths.clone().skip(1).flatten().any(|p| project(p).is_none()) {
+            return false;
+        }
+        for path in paths {
+            scratch.clear_pts();
+            for p in path {
+                let Some(sp) = project(p) else { return false };
+                scratch.push_pt(sp);
             }
-            if scratch.pts.last() != Some(&sp) {
-                if sp[0] < min_x {
-                    min_x = sp[0];
-                }
-                if sp[0] > max_x {
-                    max_x = sp[0];
-                }
-                if sp[1] < min_y {
-                    min_y = sp[1];
-                }
-                if sp[1] > max_y {
-                    max_y = sp[1];
-                }
-                scratch.pts.push(sp);
-            }
+            self.draw_path(target, mask, is_polygon, scratch, None);
         }
-        if scratch.pts.len() < 2 {
-            return true;
-        }
-        if max_x + self.max_pad < self.clip_f[0]
-            || min_x - self.max_pad > self.clip_f[2]
-            || max_y + self.max_pad < self.clip_f[1]
-            || min_y - self.max_pad > self.clip_f[3]
-        {
-            return true;
-        }
-        self.draw_path(target, mask, is_polygon, scratch, None);
         true
     }
 
