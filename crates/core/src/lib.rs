@@ -2152,10 +2152,9 @@ impl Renderer {
             for (rt, tl, buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let Some(l) = self.source_layer(src, layer, tl.as_deref()) else { continue };
-                // Layout reads the tile zoom and immutable style/feature inputs. Once a
-                // render consumed these labels their glyphs have been looked up (or failed)
-                // for the lifetime of this renderer. Export can build a bucket without
-                // requesting glyphs, so a bucket hit alone is insufficient.
+                // Layout reads the tile zoom and immutable style/feature inputs. A complete
+                // frame records which layer finished glyph lookup (including failed ranges).
+                // Export can build a bucket without requesting glyphs, so a hit alone is insufficient.
                 let key = self.symbol_key(layer, rt);
                 // Vector export may reload tile data under the same tile ID.
                 let reuse = !src.all_layers;
@@ -2961,6 +2960,9 @@ impl Renderer {
         // The VM indexes resolved layout groups in the full compiled layer list.
         let mut leaders = vec![None; self.style.layers.len()];
         let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| std::mem::take(&mut plan.labels));
+        // A preview can consume the prepared labels before the glyphs arrive.
+        // The plan still confirms glyph lookup once the frame is complete.
+        let glyphs_resolved = labels.is_some() && !self.preview && self.export.is_none();
         for &(index, group) in &self.style.symbols {
             let layer = &self.style.layers[index];
             if layer.is_hidden(&self.eval_context(t.zoom)) {
@@ -2995,9 +2997,8 @@ impl Renderer {
                 // pixel ratio (icon scaling and the sprite); placement is redone each render.
                 let prepared = labels.as_mut().and_then(|map| map.remove(&(index, rt)));
                 buckets.push(tf.bucket_keyed(key, || {
-                    let glyph_layer = (prepared.is_some() && self.export.is_none()).then_some(index);
                     let mut bucket = builder.build(&tf, prepared);
-                    bucket.glyph_layer = glyph_layer;
+                    bucket.glyph_layer = glyphs_resolved.then_some(index);
                     bucket
                 }));
             }
@@ -3608,6 +3609,41 @@ mod tests {
         let buckets = cache.values().next().unwrap().borrow();
         assert!(buckets.values().any(|b| Rc::ptr_eq(&before, b)));
         assert!(buckets.keys().any(|k| matches!(k, render::BucketKey::Symbol { .. })));
+    }
+
+    #[test]
+    fn glyph_preview_does_not_force_label_discovery_on_subsequent_pans() {
+        let style = serde_json::json!({
+            "version":8, "glyphs":"/{fontstack}/{range}",
+            "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[45,40]}}},
+            "layers":[{"id":"label","type":"symbol","source":"g",
+                "layout":{"text-field":"A","text-font":["Test Font"],"text-allow-overlap":true}}]
+        });
+        let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        let url = "/Test Font/0-255";
+        let pending = [Resource { url: url.into() }];
+        assert_eq!(r.needs(), pending);
+        let (preview, _) = r.render_frame(0, None).unwrap();
+        assert!(preview.iter().all(|&x| x == 0));
+        assert_eq!(r.needs(), pending);
+        // A single opaque 1x1 glyph with a 3 px border.
+        let field = |n: u8, bytes: &[u8]| [&[n << 3 | 2, bytes.len() as u8][..], bytes].concat();
+        let glyph =
+            field(3, &[&[1 << 3, b'A'][..], &field(2, &[255; 49]), &[3 << 3, 1, 4 << 3, 1, 7 << 3, 2]].concat());
+        r.provide(url, Some(&field(1, &glyph)));
+        let (complete, _) = r.render_frame(0, None).unwrap();
+        assert!(complete.chunks_exact(4).any(|p| p[3] != 0));
+        for lon in [46., 45.] {
+            r.set_view(View { center: [lon, 40.], ..view });
+            assert!(r.needs().is_empty());
+            assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+            let (pixels, _) = r.render_frame(0, None).unwrap();
+            assert_eq!(pixels == complete, lon == 45.);
+        }
+        r.trim_tiles(false);
+        assert!(r.needs().is_empty());
+        assert_eq!(r.glyph_plan.borrow().as_ref().unwrap().labels.len(), 1);
     }
 
     #[test]
