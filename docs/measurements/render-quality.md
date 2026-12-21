@@ -1,5 +1,21 @@
 # Render quality limits
 
+Full runs also check [render-coverage.txt](../../crates/cli/tests/render-coverage.txt).
+The initial list covers 1,232 upstream comparisons at GL JS `e99b5ba` and 11
+projected snapshots. Removing a fixture, skipping it or losing its rendered
+image fails the check even if another case starts passing. A filtered run
+still checks quality limits for the selected tests.
+
+After adding support or updating fixtures, compare the sorted IDs from a full
+run with this list. Review each removal against the upstream change. Check in
+new IDs with their tests to protect them on subsequent runs. New comparisons
+are reported without blocking unrelated additions.
+
+```sh
+python3 -c 'import json; print(*sorted(r["id"] for r in json.load(open("target/test-report/render/results.json")) if r.get("hash")), sep="\n")' |
+  diff -u crates/cli/tests/render-coverage.txt -
+```
+
 The CLI checks the upstream GL JS result and a local regression policy in the
 same run. Both checks apply to a filtered run as well as full CI. The policy
 lives in [known-failures.json](../../crates/cli/tests/known-failures.json).
