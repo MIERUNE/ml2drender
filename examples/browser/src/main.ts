@@ -8,6 +8,7 @@ import { type Crs as RendererCrs, projectedStyle } from '@ml2drender/wasm';
 import { stylePresets } from './styles';
 import { tileMargin } from './tile-options.ts';
 import { continuousView } from './continuous';
+import { crsLabel, isContinuousMode, mapProjectionForMode, type RenderMode, workerStyleForMode } from './mode.ts';
 import { TileWorker } from './worker-client';
 
 // Match GL JS's 512px world at zoom zero. Bound per-tile memory on touch devices.
@@ -75,7 +76,7 @@ let tileRevision = 0;
 let ready = false;
 /** The applied inputs: the renderer follows these. */
 let appliedStyle: string | undefined;
-let continuousStyle = false;
+let appliedMode: RenderMode = 'raster';
 /** The applied style on the main thread, for the style GL JS draws from reprojected sources (`toStyle`). */
 let styleSnapshot: StyleSpecification | undefined;
 let margin = 0;
@@ -87,9 +88,15 @@ const emptyCollection: GeoJSONSourceSpecification['data'] = { type: 'FeatureColl
 let workerGeojson: string | undefined;
 let checkData: GeoJSONSourceSpecification["data"] = emptyCollection;
 /** `checkData` cut to where the applied projection places it. */
-const overlay = () => projection && projectionTools ? projectionTools.clipToCrs(checkData, projection) : checkData;
+const overlay = () => appliedMode !== 'globe' && projection && projectionTools ? projectionTools.clipToCrs(checkData, projection) : checkData;
 /** The applied projection; undefined renders Web Mercator without reprojection. */
 let projection: Crs | undefined;
+
+const currentMode = (): RenderMode => modeSelect.value as RenderMode;
+const updateCrsLabel = () => {
+  const customName = projection ? String((projection.definition as { name?: string }).name ?? 'PROJJSON') : undefined;
+  crsNameEl.textContent = crsLabel(appliedMode, styleSnapshot, customName);
+};
 
 // Bound the sample window so long pan/zoom sessions do not grow memory indefinitely.
 const samples: { renderMs: number; roundTripMs: number }[] = [];
@@ -242,16 +249,19 @@ function redraw() {
   hideHover();
   stopView?.();
   stopView = undefined;
-  const continuous = continuousStyle;
+  const continuous = isContinuousMode(appliedMode);
+  const globe = appliedMode === 'globe';
   resetStats();
   metric('stat-unit', continuous ? 'Frames' : 'Tiles');
   status(continuous ? 'Rendering view…' : 'Rendering tiles…');
+  updateCrsLabel();
   // A new URL revision bypasses GL JS's tile cache on explicit redraw.
-  const revision = `revision=${++tileRevision}${projection ? `&crs=${encodeURIComponent(projection.name)}` : ''}`;
+  const revision = `revision=${++tileRevision}${!globe && projection ? `&crs=${encodeURIComponent(projection.name)}` : ''}`;
+  const mapProjection = mapProjectionForMode(appliedMode, styleSnapshot, projection?.name);
   const crs = projection?.name ?? 'mercator';
   const tiles: StyleSpecification = continuous
-    ? { ...emptyStyle(), projection: { type: crs } }
-    : modeSelect.value === 'gl'
+    ? { ...emptyStyle(), projection: mapProjection }
+    : appliedMode === 'gl'
     ? projectedStyle(styleSnapshot!, crs, (source) => `ml2drender-source://${styleGeneration}/{z}/{x}/{y}?source=${encodeURIComponent(source)}&${revision}`)
     : {
       version: 8,
@@ -263,14 +273,19 @@ function redraw() {
   // Continuous frames already include the overlay. Keep transparent GL layers for hit testing.
   map.setStyle(withOverlay(tiles, overlay(), continuous), { diff: false });
   if (continuous) {
-    stopView = continuousView(map, tileWorker, rendererCrs(), PIXEL_RATIO, recordRender, status, fail);
+    stopView = continuousView(map, tileWorker, globe ? undefined : rendererCrs(), PIXEL_RATIO, recordRender, status, fail);
   }
 }
 
 /** Loads the style input into the render workers, if it changed. */
 async function applyStyle(text = styleInput.value): Promise<boolean> {
-  const continuous = modeSelect.value === 'continuous';
-  if (ready && text === appliedStyle && continuous === continuousStyle && (!continuous || (workerGeojson === appliedGeojson && projInput.value.trim() === appliedProjJson))) return true;
+  const mode = currentMode();
+  const continuous = isContinuousMode(mode);
+  const sameStyleMode = mode === appliedMode || (mode !== 'globe' && appliedMode !== 'globe' && continuous === isContinuousMode(appliedMode));
+  if (ready && text === appliedStyle && sameStyleMode && (!continuous || (workerGeojson === appliedGeojson && (mode === 'globe' || projInput.value.trim() === appliedProjJson)))) {
+    appliedMode = mode;
+    return true;
+  }
   const style: StyleSpecification = JSON.parse(text);
   if (!style || style.version !== 8 || !style.sources || typeof style.sources !== 'object' || Array.isArray(style.sources) || !Array.isArray(style.layers)) {
     throw new Error('Style JSON needs version: 8, a sources object and a layers array.');
@@ -285,9 +300,10 @@ async function applyStyle(text = styleInput.value): Promise<boolean> {
   const started = performance.now();
   await rendererModule();
   // One bitmap per camera, so even a slow worker cannot separate points from their basemap.
-  await tileWorker.init(continuous && checkData !== emptyCollection ? withOverlay(style, checkData) : style, continuous);
+  const baseStyle = workerStyleForMode(style, mode);
+  await tileWorker.init(continuous && checkData !== emptyCollection ? withOverlay(baseStyle, checkData) : baseStyle, continuous);
   workerGeojson = appliedGeojson;
-  continuousStyle = continuous;
+  appliedMode = mode;
   if (generation !== styleGeneration) return false;
   initMs = performance.now() - started;
   updateStats();
@@ -314,22 +330,25 @@ async function applyProjection() {
   const { registerProjJson, zoomOffset } = projectionTools;
   const next = text ? registerProjJson(text) : undefined;
   let center = map.getCenter();
-  const zoom = map.getZoom() - (projection ? zoomOffset(projection, center) : 0);
+  const prevWasProjected = appliedMode !== 'globe' && Boolean(projection);
+  const zoom = map.getZoom() - (prevWasProjected && projection ? zoomOffset(projection, center) : 0);
   // GL JS cannot migrate its camera to a CRS without a point for the center (e.g. the far side of a
   // geostationary view): it throws midway through loading the style. Move to the grid's center first.
-  if (next && !next.converter.forward(center.toArray()).every(Number.isFinite)) {
+  if (appliedMode !== 'globe' && next && !next.converter.forward(center.toArray()).every(Number.isFinite)) {
     const mid = next.converter.inverse([next.origin[0] + next.extent / 2, next.origin[1] - next.extent / 2]);
     if (mid.every(Number.isFinite)) {
       center = new LngLat(mid[0], mid[1]);
       map.jumpTo({ center });
     }
   }
-  const nextZoom = zoom + (next ? zoomOffset(next, center) : 0);
+  const nextZoom = zoom + (appliedMode !== 'globe' && next ? zoomOffset(next, center) : 0);
   projection = next;
   appliedProjJson = text;
-  crsNameEl.textContent = projection ? String((projection.definition as { name?: string }).name ?? 'PROJJSON') : 'Web Mercator';
+  updateCrsLabel();
   // The projection takes effect with the style; then the same place, at about the same scale.
-  map.once('style.load', () => map.jumpTo({ center, zoom: Number.isFinite(nextZoom) ? nextZoom : map.getZoom() }));
+  if (appliedMode !== 'globe') {
+    map.once('style.load', () => map.jumpTo({ center, zoom: Number.isFinite(nextZoom) ? nextZoom : map.getZoom() }));
+  }
 }
 
 /** Puts the GeoJSON input (empty: nothing) on the overlay, if it changed. */
@@ -338,7 +357,7 @@ function applyGeojson() {
   if (text === appliedGeojson) return;
   checkData = text ? JSON.parse(text) : emptyCollection;
   appliedGeojson = text;
-  if (continuousStyle) return;
+  if (isContinuousMode(appliedMode)) return;
   const setData = () => (map.getSource('check') as GeoJSONSource | undefined)?.setData(overlay());
   // A style still loading has no sources yet.
   if (!setData()) map.once('style.load', setData);
@@ -354,8 +373,9 @@ async function apply() {
     fail(error);
   }
   try {
+    const mode = currentMode();
     const changed = styleInput.value !== appliedStyle || projInput.value.trim() !== appliedProjJson ||
-      (continuousStyle && workerGeojson !== appliedGeojson);
+      mode !== appliedMode || (isContinuousMode(mode) && workerGeojson !== appliedGeojson);
     if (!await applyStyle()) return;
     await applyProjection();
     if (changed) redraw();
@@ -392,7 +412,25 @@ map.on('idle', () => {
 // Mode changes: queued behind any apply, which may be loading a style.
 modeSelect.onchange = () => {
   applying = applying.then(async () => {
-    if (appliedStyle !== undefined && await applyStyle(appliedStyle)) redraw();
+    const prevMode = appliedMode;
+    const prevCenter = map.getCenter();
+    const prevZoom = map.getZoom();
+    if (appliedStyle !== undefined && await applyStyle(appliedStyle)) {
+      if (projection && projectionTools && (prevMode === 'globe') !== (appliedMode === 'globe')) {
+        let center = prevCenter;
+        if (appliedMode !== 'globe' && !projection.converter.forward(center.toArray()).every(Number.isFinite)) {
+          const mid = projection.converter.inverse([projection.origin[0] + projection.extent / 2, projection.origin[1] - projection.extent / 2]);
+          if (mid.every(Number.isFinite)) {
+            center = new LngLat(mid[0], mid[1]);
+            map.jumpTo({ center });
+          }
+        }
+        const delta = projectionTools.zoomOffset(projection, center);
+        const nextZoom = appliedMode === 'globe' ? prevZoom - delta : prevZoom + delta;
+        map.once('style.load', () => map.jumpTo({ center, zoom: Number.isFinite(nextZoom) ? nextZoom : map.getZoom() }));
+      }
+      redraw();
+    }
   }).catch(fail);
 };
 
