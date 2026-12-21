@@ -90,7 +90,10 @@ Run `cargo test --locked -p ml2drender --lib paint_edits` to check mesh
 reuse, changes to per-feature evaluation, global state, atomic rollback
 and re-requesting discarded MVT attributes.
 
-### Results on the pinned GL JS suite
+### Results on the pinned GL JS suite at `795a154`
+
+These counts predate the 22 additional [live layer, source and image
+comparisons](live-layer-edits.md). The two groups of new tests have distinct IDs.
 
 Native and WASM SIMD each passed 1,399 of the 1,413 in-scope GL JS cases
 and all 11 projection snapshots. The 14 known failures stayed within their
