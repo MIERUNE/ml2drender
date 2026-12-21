@@ -22,6 +22,26 @@ fn unsupported(m: impl Into<String>) -> Error {
 const LATITUDE_ROWS: usize = 512;
 pub(crate) type LatitudeCache = std::cell::OnceCell<Vec<std::cell::Cell<(u64, f64, f64)>>>;
 
+/// One direct-mapped cache per view. A hash collision only evicts a row.
+#[inline]
+fn cached_row(y: f64, cache: &LatitudeCache, compute: impl FnOnce() -> (f64, f64)) -> (f64, f64) {
+    let key = y.to_bits();
+    let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
+    let slot = &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
+    let (old, a, b) = slot.get();
+    if old == key && y.is_finite() {
+        return (a, b);
+    }
+    let (a, b) = compute();
+    slot.set((key, a, b));
+    (a, b)
+}
+
+#[inline]
+fn row_latitude(y: f64) -> f64 {
+    crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians()
+}
+
 /// A CRS's projection from and to longitude/latitude, as [`crate::reproject::ProjectedView`] uses it.
 #[derive(Debug)]
 pub struct Projection {
@@ -253,146 +273,69 @@ impl Projection {
     }
 
     fn globe_lat_sin_cos(y: f64, cache: &LatitudeCache) -> (f64, f64) {
-        let key = y.to_bits();
-        let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
-        let slot = &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
-        let (old, sinphi, cosphi) = slot.get();
-        if old == key && y.is_finite() {
-            return (sinphi, cosphi);
-        }
-        // Gudermannian: `sin(phi) = tanh(u)`, `cos(phi) = sech(u)` for `u = pi*(1 - 2y)`.
-        let u = PI * (1.0 - 2.0 * y);
-        let e = (-2.0 * u.abs()).exp();
-        let inv = 1.0 / (1.0 + e);
-        let sinphi = ((1.0 - e) * inv).copysign(u);
-        let cosphi = 2.0 * e.sqrt() * inv;
-        slot.set((key, sinphi, cosphi));
-        (sinphi, cosphi)
+        cached_row(y, cache, || {
+            // Gudermannian: sin(phi) = tanh(u), cos(phi) = sech(u) for u = pi*(1 - 2y).
+            let u = PI * (1.0 - 2.0 * y);
+            let e = (-2.0 * u.abs()).exp();
+            let inv = 1.0 / (1.0 + e);
+            (((1.0 - e) * inv).copysign(u), 2.0 * e.sqrt() * inv)
+        })
     }
 
-    /// Reuse the authalic latitude on repeated Mercator rows. The cache belongs
-    /// to this view. A hash collision can only evict a row; coordinates are exact.
     pub(crate) fn project_world_row(&self, lng: f64, y: f64, cache: &LatitudeCache) -> [f64; 2] {
-        if let Method::Globe(g) = &self.method
-            && g.globeness >= 0.9999
-        {
-            let (sinphi, cosphi) = Self::globe_lat_sin_cos(y, cache);
-            return g.forward_pure_row(self.p.globe_lam(lng), sinphi, cosphi);
-        }
-        if let Method::Laea(l) = &self.method
-            && l.pole == 0.0
-        {
-            let key = y.to_bits();
-            let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
-            let slot =
-                &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
-            let (old, sb, cb) = slot.get();
-            let (sb, cb) = if old == key && y.is_finite() {
-                (sb, cb)
-            } else {
-                let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
-                let (sb, cb) = l.authalic_sin_cos(l.el.q(phi));
-                slot.set((key, sb, cb));
-                (sb, cb)
-            };
-            return self.p.out(l.forward_row(self.p.lam(lng), sb, cb));
-        }
-        match &self.method {
-            Method::Aea(a) => {
-                let key = y.to_bits();
-                let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
-                let slot =
-                    &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
-                let (old, rho, _) = slot.get();
-                let rho = if old == key && y.is_finite() {
-                    rho
-                } else {
-                    let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
-                    let rho = a.rho(phi);
-                    slot.set((key, rho, 0.0));
-                    rho
-                };
-                return self.p.out(a.forward_row(self.p.lam(lng), rho));
+        let lam = self.p.lam(lng);
+        self.p.out(match &self.method {
+            Method::Globe(g) if g.globeness >= 0.9999 => {
+                let (sinphi, cosphi) = Self::globe_lat_sin_cos(y, cache);
+                return g.forward_pure_row(self.p.globe_lam(lng), sinphi, cosphi);
             }
-            Method::Lcc(l) => {
-                let key = y.to_bits();
-                let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
-                let slot =
-                    &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
-                let (old, rho, _) = slot.get();
-                let rho = if old == key && y.is_finite() {
-                    rho
-                } else {
-                    let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
-                    let rho = l.af * l.el.t(phi).powf(l.n);
-                    slot.set((key, rho, 0.0));
-                    rho
-                };
-                return self.p.out(l.forward_row(self.p.lam(lng), rho));
-            }
-            Method::Stere(s) => {
-                let key = y.to_bits();
-                let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
-                let slot =
-                    &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
-                let (old, rho, _) = slot.get();
-                let rho = if old == key && y.is_finite() {
-                    rho
-                } else {
-                    let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
-                    let rho = s.k * s.el.t(s.s * phi);
-                    slot.set((key, rho, 0.0));
-                    rho
-                };
-                return self.p.out(s.forward_row(self.p.lam(lng), rho));
-            }
+            Method::Laea(l) if l.pole == 0.0 => l.world_row(lam.fast_sin_cos(), y, cache),
+            Method::Aea(a) => a.world_row((a.n * lam).fast_sin_cos(), y, cache),
+            Method::Lcc(l) => l.world_row((l.n * lam).fast_sin_cos(), y, cache),
+            Method::Stere(s) => s.world_row(lam.fast_sin_cos(), y, cache),
             Method::Tmerc(t) => {
-                let key = y.to_bits();
-                let cells = cache.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
-                let slot =
-                    &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
-                let (old, taup, _) = slot.get();
-                let taup = if old == key && y.is_finite() {
-                    taup
-                } else {
-                    let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
-                    let taup = t.el.taup(phi.clamp(-FRAC_PI_2 + 1e-11, FRAC_PI_2 - 1e-11).tan());
-                    slot.set((key, taup, 0.0));
-                    taup
-                };
-                return self.p.out(t.forward_row(self.p.lam(lng), taup));
+                let (taup, _) = cached_row(y, cache, || {
+                    let phi = row_latitude(y).clamp(-FRAC_PI_2 + 1e-11, FRAC_PI_2 - 1e-11);
+                    (t.el.taup(phi.tan()), 0.0)
+                });
+                t.forward_row(lam, taup)
             }
-            _ => {}
-        }
-        self.forward_continuous(lng, crate::tile::mercator_lat(y))
+            _ => return self.forward_continuous(lng, crate::tile::mercator_lat(y)),
+        })
     }
 
-    /// `project_world_row` of each point, in place: `[lng, y]` (degrees, Mercator y with world = 1)
-    /// becomes CRS coordinates. A full globe on wasm32 SIMD projects two points at a time, within
-    /// about 1 ulp of `project_world_row`.
+    /// Convert `[longitude in degrees, Mercator y]` to CRS coordinates in place.
+    /// Keep each view's latitude cache even when evaluating two longitudes at once.
     pub(crate) fn project_world_rows(&self, points: &mut [[f64; 2]], cache: &LatitudeCache) {
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if let Method::Globe(g) = &self.method
-            && g.globeness >= 0.9999
-        {
-            let (pairs, rest) = points.as_chunks_mut::<2>();
-            for [a, b] in pairs {
-                match g.forward_pure_rows2(self.p.globe_lam(a[0]), self.p.globe_lam(b[0]), a[1], b[1]) {
-                    Some([pa, pb]) => (*a, *b) = (pa, pb),
-                    None => {
-                        (*a, *b) =
-                            (self.project_world_row(a[0], a[1], cache), self.project_world_row(b[0], b[1], cache))
-                    }
-                }
-            }
-            for p in rest {
+        let scalar = |points: &mut [[f64; 2]]| {
+            for p in points {
                 *p = self.project_world_row(p[0], p[1], cache);
             }
-            return;
-        }
-        for p in points {
-            *p = self.project_world_row(p[0], p[1], cache);
-        }
+        };
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let points = {
+            let (pairs, rest) = points.as_chunks_mut::<2>();
+            match &self.method {
+                Method::Globe(g) if g.globeness >= 0.9999 => {
+                    for [a, b] in pairs {
+                        match g.forward_pure_rows2(self.p.globe_lam(a[0]), self.p.globe_lam(b[0]), a[1], b[1]) {
+                            Some([pa, pb]) => (*a, *b) = (pa, pb),
+                            None => {
+                                *a = self.project_world_row(a[0], a[1], cache);
+                                *b = self.project_world_row(b[0], b[1], cache);
+                            }
+                        }
+                    }
+                }
+                Method::Laea(l) if l.pole == 0.0 => self.p.pairs(pairs, 1.0, |sc, y| l.world_row(sc, y, cache)),
+                Method::Aea(a) => self.p.pairs(pairs, a.n, |sc, y| a.world_row(sc, y, cache)),
+                Method::Lcc(l) => self.p.pairs(pairs, l.n, |sc, y| l.world_row(sc, y, cache)),
+                Method::Stere(s) => self.p.pairs(pairs, 1.0, |sc, y| s.world_row(sc, y, cache)),
+                _ => return scalar(points),
+            }
+            rest
+        };
+        scalar(points);
     }
 
     /// `forward` without folding the longitude into `lon_0` ± 180°: past the projection's
@@ -820,6 +763,16 @@ struct Origin {
 }
 
 impl Origin {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline]
+    fn pairs(&self, pairs: &mut [[[f64; 2]; 2]], scale: f64, project: impl Fn((f64, f64), f64) -> [f64; 2]) {
+        for [a, b] in pairs {
+            let [sa, sb] = crate::trig::x2::pair(scale * self.lam(a[0]), scale * self.lam(b[0]));
+            *a = self.out(project(sa, a[1]));
+            *b = self.out(project(sb, b[1]));
+        }
+    }
+
     /// Longitude difference from the central meridian, in radians.
     fn lam(&self, lng: f64) -> f64 {
         (lng - self.lon_0).to_radians()
@@ -1141,12 +1094,20 @@ impl Lcc {
         Lcc { el, n, inv_n: 1.0 / n, af, inv_af: 1.0 / af, rho0: af * el.t(phi0).powf(n) }
     }
     #[inline]
-    fn forward_row(&self, lam: f64, rho: f64) -> [f64; 2] {
-        let (st, ct) = (self.n * lam).fast_sin_cos();
+    fn rho(&self, phi: f64) -> f64 {
+        self.af * self.el.t(phi).powf(self.n)
+    }
+    #[inline]
+    fn world_row(&self, sc: (f64, f64), y: f64, cache: &LatitudeCache) -> [f64; 2] {
+        let (rho, _) = cached_row(y, cache, || (self.rho(row_latitude(y)), 0.0));
+        self.forward_row(sc, rho)
+    }
+    #[inline]
+    fn forward_row(&self, (st, ct): (f64, f64), rho: f64) -> [f64; 2] {
         [rho * st, self.rho0 - rho * ct]
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        self.forward_row(lam, self.af * self.el.t(phi).powf(self.n))
+        self.forward_row((self.n * lam).fast_sin_cos(), self.rho(phi))
     }
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let s = self.n.signum();
@@ -1184,12 +1145,20 @@ impl Stere {
         Stere { el, s, k, inv_k: 1.0 / k }
     }
     #[inline]
-    fn forward_row(&self, lam: f64, rho: f64) -> [f64; 2] {
-        let (sl, cl) = lam.fast_sin_cos();
+    fn rho(&self, phi: f64) -> f64 {
+        self.k * self.el.t(self.s * phi)
+    }
+    #[inline]
+    fn world_row(&self, sc: (f64, f64), y: f64, cache: &LatitudeCache) -> [f64; 2] {
+        let (rho, _) = cached_row(y, cache, || (self.rho(row_latitude(y)), 0.0));
+        self.forward_row(sc, rho)
+    }
+    #[inline]
+    fn forward_row(&self, (sl, cl): (f64, f64), rho: f64) -> [f64; 2] {
         [rho * sl, -self.s * rho * cl]
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        self.forward_row(lam, self.k * self.el.t(self.s * phi))
+        self.forward_row(lam.fast_sin_cos(), self.rho(phi))
     }
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let rho = hypot_fast(x, y);
@@ -1234,7 +1203,7 @@ impl Laea {
             return [rho * sl, -self.pole * rho * cl];
         }
         let (sb, cb) = self.authalic_sin_cos(q);
-        self.forward_row(lam, sb, cb)
+        self.forward_row(lam.fast_sin_cos(), sb, cb)
     }
     #[inline]
     fn authalic_sin_cos(&self, q: f64) -> (f64, f64) {
@@ -1242,8 +1211,12 @@ impl Laea {
         (sb, (1.0 - sb * sb).max(0.0).sqrt())
     }
     #[inline]
-    fn forward_row(&self, lam: f64, sb: f64, cb: f64) -> [f64; 2] {
-        let (sl, cl) = lam.fast_sin_cos();
+    fn world_row(&self, sc: (f64, f64), y: f64, cache: &LatitudeCache) -> [f64; 2] {
+        let (sb, cb) = cached_row(y, cache, || self.authalic_sin_cos(self.el.q(row_latitude(y))));
+        self.forward_row(sc, sb, cb)
+    }
+    #[inline]
+    fn forward_row(&self, (sl, cl): (f64, f64), sb: f64, cb: f64) -> [f64; 2] {
         let b = self.rq * (2.0 / (1.0 + self.sb1 * sb + self.cb1 * cb * cl)).sqrt();
         [b * self.d * cb * sl, b * self.inv_d * (self.cb1 * sb - self.sb1 * cb * cl)]
     }
@@ -1416,12 +1389,16 @@ impl Aea {
         self.a_over_n * (self.c - self.n * self.el.q(phi)).sqrt()
     }
     #[inline]
-    fn forward_row(&self, lam: f64, rho: f64) -> [f64; 2] {
-        let (st, ct) = (self.n * lam).fast_sin_cos();
+    fn world_row(&self, sc: (f64, f64), y: f64, cache: &LatitudeCache) -> [f64; 2] {
+        let (rho, _) = cached_row(y, cache, || (self.rho(row_latitude(y)), 0.0));
+        self.forward_row(sc, rho)
+    }
+    #[inline]
+    fn forward_row(&self, (st, ct): (f64, f64), rho: f64) -> [f64; 2] {
         [rho * st, self.rho0 - rho * ct]
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        self.forward_row(lam, self.rho(phi))
+        self.forward_row((self.n * lam).fast_sin_cos(), self.rho(phi))
     }
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let s = self.n.signum();
@@ -2891,15 +2868,24 @@ mod tests {
             "+proj=laea +lat_0=52 +lon_0=10 +a=6378137 +rf=298.257222101",
             "+proj=laea +lat_0=0 +R=6371000",
             "+proj=laea +lat_0=90 +a=6378137 +rf=298.257223563",
+            "+proj=aea +lat_1=29.5 +lat_2=45.5 +lon_0=-96 +x_0=400 +y_0=300 +a=6378137 +rf=298.257223563",
+            "+proj=lcc +lat_1=-30 +lat_2=-60 +lon_0=15 +R=6371000",
+            "+proj=stere +lat_0=90 +lat_ts=70 +lon_0=-45 +a=6378137 +rf=298.257223563",
+            "+proj=stere +lat_0=-90 +lat_ts=-71 +R=6371000",
+            "+proj=tmerc +lon_0=10 +k_0=0.9996 +a=6378137 +rf=298.257223563",
         ] {
             let projection = Projection::from_proj_string(spec).unwrap();
             let cache = super::LatitudeCache::default();
             for i in -8..=1032 {
                 let y = i as f64 / 1024.0;
-                for lng in [-181.0, 0.0, 10.0, 183.0] {
-                    let direct = projection.forward_continuous(lng, crate::tile::mercator_lat(y));
-                    let cached = projection.project_world_row(lng, y, &cache);
-                    assert_eq!(direct.map(f64::to_bits), cached.map(f64::to_bits));
+                let inputs = [[-181.0, y], [0.0, y], [225.0, 1.0 - y], [10.0, y], [183.0, y]];
+                let mut batch = inputs;
+                projection.project_world_rows(&mut batch, &cache);
+                for ([lng, row], actual) in inputs.into_iter().zip(batch) {
+                    let direct = projection.forward_continuous(lng, crate::tile::mercator_lat(row));
+                    let cached = projection.project_world_row(lng, row, &cache);
+                    assert_eq!(direct.map(f64::to_bits), cached.map(f64::to_bits), "{spec} {lng} {row}");
+                    assert_eq!(actual.map(f64::to_bits), cached.map(f64::to_bits), "{spec} {lng} {row}");
                 }
             }
         }
