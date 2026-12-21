@@ -563,7 +563,7 @@ proptest! {
                 radius: 40.0,
                 extent: 512.0,
                 generate_id: false,
-                properties: Vec::new(),
+                properties: std::rc::Rc::from([]),
             },
         );
         let _ = clusters.tile(z, 0, 0);

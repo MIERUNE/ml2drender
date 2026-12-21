@@ -1,6 +1,6 @@
 //! Runs maplibre-gl-js render tests (fixtures/render) and reports pass rates.
 
-use crate::{Tally, find_files, read_json};
+use crate::{Tally, find_files, pixelmatch, quality, read_json};
 use ml2drender::expression;
 use ml2drender::reproject::ProjectedView;
 use ml2drender::{Projection, Renderer, View};
@@ -48,6 +48,7 @@ fn run_cases<T: Sync, R: Send>(cases: &[T], run: impl Fn(&T) -> R + Sync) -> Vec
 }
 
 struct Suite {
+    policy: quality::Policy,
     quality: Mutex<BTreeMap<String, Value>>,
     assets: PathBuf,
     reports: PathBuf,
@@ -200,6 +201,7 @@ impl InitialImage {
 pub fn run(root: &Path, filter: Option<&str>) {
     let tests_dir = root.join("fixtures/render/tests");
     let suite = Suite {
+        policy: quality::Policy::load(),
         quality: Mutex::default(),
         assets: root.join("fixtures/render/assets"),
         reports: root.join("target/test-report/render"),
@@ -308,9 +310,8 @@ pub fn run(root: &Path, filter: Option<&str>) {
         fs::write(out_dir.join("reuse.json"), serde_json::to_string_pretty(&samples).unwrap()).unwrap();
     }
     let quality = suite.quality.lock().unwrap();
-    fs::write(out_dir.join("hyab.json"), json!({"levels": crate::pixelmatch::LEVELS,"cases": *quality}).to_string())
-        .unwrap();
-    invalid |= !crate::quality::check(&results, &quality, filter, &mut md);
+    fs::write(out_dir.join("hyab.json"), json!({"levels": pixelmatch::LEVELS,"cases": *quality}).to_string()).unwrap();
+    invalid |= !quality::report(&suite.policy, &results, &quality, filter, &mut md);
     print!("{md}");
     fs::write(out_dir.join("summary.md"), &md).unwrap();
     fs::write(out_dir.join("results.json"), serde_json::to_string_pretty(&results).unwrap()).unwrap();
@@ -370,14 +371,17 @@ fn compare_one(
     if rgba.len() != cw * ch * 4 {
         return Outcome::Fail(format!("renderer returned {} bytes, expected {cw}x{ch} RGBA", rgba.len()));
     }
-    // `readPixels(0, 0, w, h)` reads the bottom-left corner (GL's origin).
     let w = t["reportWidth"].as_u64().map_or(cw, |v| v as usize).min(cw);
     let h = t["reportHeight"].as_u64().map_or(ch, |v| v as usize).min(ch);
-    let rgba: Vec<u8> = (ch - h..ch).flat_map(|y| rgba[(y * cw) * 4..(y * cw + w) * 4].to_vec()).collect();
+    if w == 0 || h == 0 {
+        return Outcome::Fail("empty comparison area".into());
+    }
+    let rgba = report_crop(rgba, cw, ch, w, h);
     *hash = Some(hash_rgba(&rgba));
 
-    // Like upstream: compare against every expected*.png, keep the closest.
-    let mut best: Option<(f64, Vec<u8>, Vec<u8>)> = None;
+    // The fewest mismatches decide the GL JS result. Break ties for diagnostics
+    // like scripts/hyab.py, independently of directory iteration order.
+    let mut best: Option<((usize, f64, String), Vec<u8>)> = None;
     let mut references = BTreeMap::new();
     for entry in fs::read_dir(dir).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -388,34 +392,50 @@ fn compare_one(
         if (ew, eh) != (w, h) {
             continue;
         }
-        let mut diff_img = vec![0; w * h * 4];
-        let diff =
-            crate::pixelmatch::pixelmatch(&rgba, &expected, &mut diff_img, w, h, threshold) as f64 / (w * h) as f64;
+        let metrics = pixelmatch::measure(&rgba, &expected, w, h, threshold);
         // Record every valid candidate so PRs can use the base reference even if the winner changes.
-        let mut sample = crate::pixelmatch::distances(&rgba, &expected);
-        sample["diff"] = json!(diff);
-        references.insert(hash_rgba(&expected), sample);
-        if best.as_ref().is_none_or(|b| diff < b.0) {
-            best = Some((diff, diff_img, expected));
+        let key = (metrics.mismatches, metrics.sum, hash_rgba(&expected));
+        references.insert(key.2.clone(), metrics.sample(w * h));
+        if best.as_ref().is_none_or(|(prev, _)| &key < prev) {
+            best = Some((key, expected));
         }
     }
-    let Some((diff, diff_img, expected)) = best else {
+    let Some(((count, _, _), expected)) = best else {
         return Outcome::Fail(format!("no expected*.png of size {w}x{h}"));
     };
+    let diff = count as f64 / (w * h) as f64;
     let id = out_dir.strip_prefix(&suite.reports).unwrap().to_string_lossy().replace('\\', "/");
-    suite.quality.lock().unwrap().insert(id, json!({"size":[w,h],"refs":references}));
+    let case = json!({"size":[w,h],"refs":references});
+    if diff > allowed || !suite.policy.accepts(&id, &case) {
+        write_report(out_dir, w, h, &rgba, &expected, threshold);
+    }
+    suite.quality.lock().unwrap().insert(id, case);
     if diff <= allowed {
         return Outcome::Pass(diff);
     }
-    write_report(out_dir, w, h, &rgba, &expected, &diff_img);
     Outcome::Fail(format!("diff {diff:.5} > allowed {allowed}"))
 }
 
-fn write_report(out_dir: &Path, w: usize, h: usize, actual: &[u8], expected: &[u8], diff: &[u8]) {
+// GL's readPixels takes the bottom-left corner. Pack a smaller crop forward
+// in the existing framebuffer so pixel indices restart at the crop origin.
+fn report_crop(mut rgba: Vec<u8>, cw: usize, ch: usize, w: usize, h: usize) -> Vec<u8> {
+    if (w, h) != (cw, ch) {
+        for row in 0..h {
+            let start = (ch - h + row) * cw * 4;
+            rgba.copy_within(start..start + w * 4, row * w * 4);
+        }
+        rgba.truncate(w * h * 4);
+    }
+    rgba
+}
+
+fn write_report(out_dir: &Path, w: usize, h: usize, actual: &[u8], expected: &[u8], threshold: f64) {
     fs::create_dir_all(out_dir).unwrap();
-    for (name, img) in [("actual.png", actual), ("expected.png", expected), ("diff.png", diff)] {
+    let (diff, hyab) = pixelmatch::diff_images(actual, expected, w, h, threshold);
+    for (name, img) in [("actual.png", actual), ("expected.png", expected), ("diff.png", &diff)] {
         encode_png(&out_dir.join(name), w, h, img);
     }
+    write_png(&out_dir.join("hyab.png"), w, h, png::ColorType::Grayscale, &hyab);
 }
 
 /// SipHash with fixed keys: stable across runs and builds of the same toolchain.
@@ -502,12 +522,11 @@ fn projected_one(
     // The render tests' defaults: libm differs across systems (e.g. glibc versions) in the last bits,
     // which can move an edge pixel's coverage by a few levels.
     let (threshold, allowed) = (0.1285, 0.00025);
-    let mut diff = vec![0; w * h * 4];
-    let n = crate::pixelmatch::pixelmatch(&rgba, &expected, &mut diff, w, h, threshold);
+    let n = pixelmatch::count(&rgba, &expected, w, h, threshold);
     if n as f64 / (w * h) as f64 <= allowed {
         return Ok((hash, None));
     }
-    write_report(out_dir, w, h, &rgba, &expected, &diff);
+    write_report(out_dir, w, h, &rgba, &expected, threshold);
     Ok((hash, Some(format!("{n} pixels differ from the snapshot (UPDATE_SNAPSHOTS=1 to accept)"))))
 }
 
@@ -774,13 +793,27 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
 }
 
 /// Mismatched pixel count between two same-sized PNGs.
-pub fn compare(a: &Path, b: &Path, threshold: f64) -> usize {
-    let (w, h, a) = decode_png(a).expect("decode a");
-    let (_, _, b) = decode_png(b).expect("decode b");
-    crate::pixelmatch::pixelmatch(&a, &b, &mut vec![0; w * h * 4], w, h, threshold)
+pub fn compare(a: &Path, b: &Path, threshold: Option<&str>) -> Result<usize, String> {
+    let threshold = threshold
+        .unwrap_or("0.1285")
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (0.0..=1.0).contains(v))
+        .ok_or("expected a threshold between 0 and 1")?;
+    let read = |path: &Path| decode_png(path).ok_or_else(|| format!("cannot decode {}", path.display()));
+    compare_decoded(read(a)?, read(b)?, threshold)
 }
 
-fn decode_png(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+type DecodedPng = (usize, usize, Vec<u8>);
+
+fn compare_decoded((w, h, a): DecodedPng, (bw, bh, b): DecodedPng, threshold: f64) -> Result<usize, String> {
+    if (w, h) != (bw, bh) {
+        return Err(format!("image dimensions differ: {w}x{h} vs {bw}x{bh}"));
+    }
+    Ok(pixelmatch::count(&a, &b, w, h, threshold))
+}
+
+fn decode_png(path: &Path) -> Option<DecodedPng> {
     let mut dec = png::Decoder::new(std::io::BufReader::new(fs::File::open(path).ok()?));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().ok()?;
@@ -800,14 +833,39 @@ fn decode_png(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
 }
 
 fn encode_png(path: &Path, w: usize, h: usize, rgba: &[u8]) {
+    write_png(path, w, h, png::ColorType::Rgba, rgba);
+}
+
+fn write_png(path: &Path, w: usize, h: usize, color: png::ColorType, data: &[u8]) {
     let mut enc = png::Encoder::new(std::io::BufWriter::new(fs::File::create(path).unwrap()), w as u32, h as u32);
-    enc.set_color(png::ColorType::Rgba);
-    enc.write_header().unwrap().write_image_data(rgba).unwrap();
+    enc.set_color(color);
+    enc.write_header().unwrap().write_image_data(data).unwrap();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_compare_rejects_equal_area_with_different_shapes() {
+        let pixels = vec![255; 24];
+        let image = (3, 2, pixels.clone());
+        assert_eq!(compare_decoded(image.clone(), image.clone(), 0.0), Ok(0));
+        let error = compare_decoded(image, (2, 3, pixels), 0.0).unwrap_err();
+        assert!(error.contains("3x2 vs 2x3"));
+    }
+
+    #[test]
+    fn comparison_crop_is_bottom_left_including_overlapping_rows() {
+        let rgba: Vec<u8> = (0..12).flat_map(|i| [i; 4]).collect();
+        for (w, h, expected) in
+            [(3, 2, &[4, 5, 6, 8, 9, 10][..]), (3, 3, &[0, 1, 2, 4, 5, 6, 8, 9, 10]), (4, 1, &[8, 9, 10, 11])]
+        {
+            let crop = report_crop(rgba.clone(), 4, 3, w, h);
+            assert_eq!(crop, expected.iter().flat_map(|&v| [v; 4]).collect::<Vec<_>>());
+        }
+        assert_eq!(report_crop(rgba.clone(), 4, 3, 4, 3), rgba);
+    }
 
     #[test]
     fn initial_image_preserves_density_and_checks_added_layers() {

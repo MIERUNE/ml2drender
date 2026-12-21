@@ -3,9 +3,8 @@
 //! through the `heatmap-color` ramp.
 
 use super::dem::ramp_texel;
-use super::raster::{self, Rgba, Target};
+use super::raster::{self, BitSet, Rgba, Target};
 use super::{Ctx, EXTENT, TileFeatures, num};
-use crate::expression::Value;
 use crate::style::Layer;
 
 const GAUSS_COEF: f32 = 0.398_942_3;
@@ -27,9 +26,9 @@ fn color_ramp(layer: &Layer, ctx: &Ctx) -> Vec<[u8; 4]> {
     (0..256)
         .map(|i| {
             let g = ctx.eval_context(ctx.transform.zoom).with_heatmap_density(i as f64 / 255.0);
-            match prop.evaluate(&g) {
-                Value::Color(c) => ramp_texel(&c),
-                _ => [0; 4],
+            match prop.evaluate_color(&g) {
+                Some(c) => ramp_texel(&c),
+                None => [0; 4],
             }
         })
         .collect()
@@ -220,10 +219,29 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
 }
 
 /// Blend a heatmap's colors, at all pixels or only where `only` is set.
-pub fn blend(target: &mut Target, colors: &[Rgba], only: Option<&[bool]>) {
-    for (i, c) in colors.iter().enumerate() {
-        if only.is_none_or(|o| o[i]) && c.iter().any(|&v| v != 0.0) {
-            target.blend(i, *c);
+pub fn blend(target: &mut Target, colors: &[Rgba], only: Option<&BitSet>) {
+    match only {
+        None => {
+            for (i, c) in colors.iter().enumerate() {
+                if c.iter().any(|&v| v != 0.0) {
+                    target.blend(i, *c);
+                }
+            }
+        }
+        Some(only) => {
+            for (word_idx, &word) in only.words().iter().enumerate() {
+                let mut w = word;
+                let base = word_idx << 6;
+                while w != 0 {
+                    let i = base + w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    if let Some(c) = colors.get(i)
+                        && c.iter().any(|&v| v != 0.0)
+                    {
+                        target.blend(i, *c);
+                    }
+                }
+            }
         }
     }
 }
@@ -231,7 +249,7 @@ pub fn blend(target: &mut Target, colors: &[Rgba], only: Option<&[bool]>) {
 /// Blend the heatmaps again over the pixels the last layer wrote in the opaque pass.
 pub fn reapply(target: &mut Target, heatmaps: &[Vec<Rgba>]) {
     let only = std::mem::take(&mut target.opaque);
-    if only.iter().any(|&o| o) {
+    if only.any() {
         for colors in heatmaps {
             blend(target, colors, Some(&only));
         }

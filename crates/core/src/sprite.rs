@@ -85,24 +85,37 @@ fn sprite_url(url: &str, format: &str, ext: &str) -> String {
     format!("{path}{slash}{format}{ext}{suffix}")
 }
 
-impl Sprites {
-    pub fn new(sprite: &J, pixel_ratio: f64) -> Sprites {
-        let format = if pixel_ratio > 1.0 { "@2x" } else { "" };
-        let list: Vec<(String, String)> = match sprite {
-            J::String(url) => vec![("default".into(), url.clone())],
-            J::Array(a) => {
-                a.iter().filter_map(|s| Some((s["id"].as_str()?.to_string(), s["url"].as_str()?.to_string()))).collect()
-            }
-            _ => vec![],
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpriteSpec {
+    pub id: String,
+    pub url: String,
+}
+
+impl SpriteSpec {
+    pub fn parse(sprite: &J) -> Vec<Self> {
+        let list = match sprite {
+            J::String(url) => vec![Self { id: "default".into(), url: url.clone() }],
+            J::Array(a) => a
+                .iter()
+                .filter_map(|s| Some(Self { id: s["id"].as_str()?.to_string(), url: s["url"].as_str()?.to_string() }))
+                .collect(),
+            _ => Vec::new(),
         };
+        list.into_iter().filter(|s| !s.url.is_empty()).collect()
+    }
+}
+
+impl Sprites {
+    pub fn new(specs: &[SpriteSpec], pixel_ratio: f64) -> Sprites {
+        let format = if pixel_ratio > 1.0 { "@2x" } else { "" };
         Sprites {
-            sources: list
-                .into_iter()
-                .filter(|(_, url)| !url.is_empty())
-                .map(|(id, url)| Source {
-                    id,
-                    json_url: sprite_url(&url, format, ".json"),
-                    png_url: sprite_url(&url, format, ".png"),
+            sources: specs
+                .iter()
+                .filter(|s| !s.url.is_empty())
+                .map(|s| Source {
+                    id: s.id.clone(),
+                    json_url: sprite_url(&s.url, format, ".json"),
+                    png_url: sprite_url(&s.url, format, ".png"),
                     json: None,
                     png: None,
                 })
@@ -139,7 +152,7 @@ impl Sprites {
         if !changed {
             return;
         }
-        for s in &self.sources {
+        for s in &mut self.sources {
             let (Some(Some(json)), Some(Some(sheet))) = (&s.json, &s.png) else { continue };
             for (name, e) in json.as_object().into_iter().flatten() {
                 let key = if s.id == "default" { name.clone() } else { format!("{}:{name}", s.id) };
@@ -180,6 +193,10 @@ impl Sprites {
                     }),
                 );
             }
+            // Drop the parsed index JSON and extra sheet handle once unpacked; `Some(None)` keeps
+            // `needs()` and `provide()` from requesting or unpacking this source again.
+            s.json = Some(None);
+            s.png = Some(None);
         }
     }
 }

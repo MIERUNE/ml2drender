@@ -1,7 +1,7 @@
 //! Plain C-ABI exports for wasm32-unknown-unknown (no wasm-bindgen).
 //!
 //! Byte results (needs list, RGBA, PNG, error messages) go to a shared output buffer read via
-//! `out_ptr`/`out_len`; it stays valid until the next call. Inputs are copied in via `alloc`.
+//! `out_ptr`/`out_len`; it stays valid until `clear_out` or the next call that writes to it. Inputs are copied in via `alloc`.
 
 use ml2drender::{
     CompiledStyle, Projection, Renderer, View,
@@ -49,6 +49,29 @@ fn set_out(bytes: Vec<u8>) {
     OUT.with(|o| *o.borrow_mut() = bytes);
 }
 
+/// Release `OUT` before allocating new work, unless the caller passed a slice inside `OUT` itself.
+fn clear_out_unless_aliased(ptr: *const u8, len: usize) {
+    OUT.with(|o| {
+        let mut out = o.borrow_mut();
+        if len == 0 || out.is_empty() {
+            *out = Vec::new();
+            return;
+        }
+        let range = out.as_ptr_range();
+        let start = ptr as usize;
+        let end = start.saturating_add(len);
+        if end <= range.start as usize || start >= range.end as usize {
+            *out = Vec::new();
+        }
+    });
+}
+
+/// Release the shared output buffer once the host has copied its bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn clear_out() {
+    set_out(Vec::new());
+}
+
 unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } }
 }
@@ -84,6 +107,7 @@ pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
 /// `ptr` and `len` must describe readable memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn style_compile(ptr: *const u8, len: usize) -> u32 {
+    clear_out_unless_aliased(ptr, len);
     let json = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
     match CompiledStyle::compile(&json) {
         Ok(style) => STYLES.with_borrow_mut(|styles| styles.insert(style)),
@@ -108,6 +132,7 @@ pub extern "C" fn renderer_from_style(
     margin: u32,
     tiled: u32,
 ) -> *mut Renderer {
+    clear_out();
     let view = View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio, margin, tiled: tiled != 0 };
     STYLES.with_borrow(|styles| match styles.entries.iter().find(|(id, _)| *id == handle) {
         Some((_, style)) => Box::into_raw(Box::new(Renderer::from_style(style, view))),
@@ -137,6 +162,7 @@ pub unsafe extern "C" fn renderer_new(
     tiled: u32,
 ) -> *mut Renderer {
     let style = String::from_utf8_lossy(unsafe { bytes(style_ptr, style_len) });
+    clear_out_unless_aliased(style_ptr, style_len);
     let view = View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio, margin, tiled: tiled != 0 };
     match Renderer::new(&style, view) {
         Ok(r) => Box::into_raw(Box::new(r)),
@@ -236,6 +262,7 @@ pub unsafe extern "C" fn renderer_set_ticket(r: *mut Renderer, ticket: f64) {
 /// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_needs(r: *mut Renderer) -> usize {
+    clear_out();
     let needs = unsafe { &*r }.needs();
     set_out(needs.iter().map(|n| n.url.as_str()).collect::<Vec<_>>().join("\n").into_bytes());
     needs.len()
@@ -266,6 +293,7 @@ pub unsafe extern "C" fn renderer_provide(
 /// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_render(r: *mut Renderer, oldest: f64) -> u32 {
+    clear_out();
     match unsafe { &mut *r }.render_retaining(oldest as u64) {
         Ok(rgba) => {
             set_out(rgba);
@@ -278,6 +306,16 @@ pub unsafe extern "C" fn renderer_render(r: *mut Renderer, oldest: f64) -> u32 {
     }
 }
 
+/// Render with symbol time measured in fade durations. A non-finite time disables fades.
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_render_frame(r: *mut Renderer, oldest: f64, time: f64) -> u32 {
+    clear_out();
+    frame_output(unsafe { &mut *r }.render_frame(oldest as u64, time.is_finite().then_some(time)))
+}
+
 /// Like renderer_render, returning 2 when another animation frame is needed.
 /// `now_ms` is a monotonic timestamp in milliseconds (non-finite disables all fades);
 /// `symbol_fade_duration` is in milliseconds (`<= 0` or non-finite disables symbol fades
@@ -286,13 +324,18 @@ pub unsafe extern "C" fn renderer_render(r: *mut Renderer, oldest: f64) -> u32 {
 /// # Safety
 /// `r` must be a live renderer handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn renderer_render_frame(
+pub unsafe extern "C" fn renderer_render_frame_ms(
     r: *mut Renderer,
     oldest: f64,
     now_ms: f64,
     symbol_fade_duration: f64,
 ) -> u32 {
-    match unsafe { &mut *r }.render_frame(oldest as u64, now_ms.is_finite().then_some(now_ms), symbol_fade_duration) {
+    clear_out();
+    frame_output(unsafe { &mut *r }.render_frame_ms(oldest as u64, Some(now_ms), symbol_fade_duration))
+}
+
+fn frame_output(result: Result<(Vec<u8>, bool), ml2drender::Error>) -> u32 {
+    match result {
         Ok((rgba, pending)) => {
             set_out(rgba);
             1 + u32::from(pending)
@@ -362,6 +405,7 @@ pub unsafe extern "C" fn renderer_set_feature_states(r: *mut Renderer, ptr: *con
 /// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_export_tile(r: *mut Renderer, oldest: f64) -> u32 {
+    clear_out();
     match unsafe { &mut *r }.export_tile(oldest as u64) {
         Ok(tile) => {
             set_out(tile);
@@ -380,6 +424,7 @@ pub unsafe extern "C" fn renderer_export_tile(r: *mut Renderer, oldest: f64) -> 
 /// `ptr`/`len` must describe readable memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn encode_png(ptr: *const u8, len: usize, width: u32, height: u32) -> u32 {
+    clear_out_unless_aliased(ptr, len);
     match ml2drender::encode_png(unsafe { bytes(ptr, len) }, width, height) {
         Ok(png) => {
             set_out(png);
@@ -399,6 +444,7 @@ pub unsafe extern "C" fn encode_png(ptr: *const u8, len: usize, width: u32, heig
 #[cfg(feature = "extra-encoders")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn encode_webp(ptr: *const u8, len: usize, width: u32, height: u32) -> u32 {
+    clear_out_unless_aliased(ptr, len);
     match ml2drender::encode_webp(unsafe { bytes(ptr, len) }, width, height) {
         Ok(webp) => {
             set_out(webp);
@@ -418,6 +464,7 @@ pub unsafe extern "C" fn encode_webp(ptr: *const u8, len: usize, width: u32, hei
 #[cfg(feature = "extra-encoders")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn encode_jpeg(ptr: *const u8, len: usize, width: u32, height: u32, quality: u32) -> u32 {
+    clear_out_unless_aliased(ptr, len);
     match ml2drender::encode_jpeg(unsafe { bytes(ptr, len) }, width, height, quality.min(100) as u8) {
         Ok(jpeg) => {
             set_out(jpeg);

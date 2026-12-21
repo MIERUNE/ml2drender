@@ -6,6 +6,109 @@
 use std::ops::Range;
 use std::rc::Rc;
 
+/// Packed bitset (`Vec<u64>`), 8× smaller than `Vec<bool>`.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct BitSet {
+    words: Vec<u64>,
+}
+
+impl BitSet {
+    pub fn zeroed(len: usize) -> Self {
+        Self { words: vec![0; len.div_ceil(64)] }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn get(&self, i: usize) -> bool {
+        (self.words[i >> 6] >> (i & 63)) & 1 != 0
+    }
+
+    #[inline(always)]
+    pub fn set(&mut self, i: usize) {
+        self.words[i >> 6] |= 1u64 << (i & 63);
+    }
+
+    #[inline(always)]
+    pub fn clear(&mut self, i: usize) {
+        self.words[i >> 6] &= !(1u64 << (i & 63));
+    }
+
+    #[inline]
+    pub fn set_range(&mut self, range: Range<usize>) {
+        if range.start >= range.end {
+            return;
+        }
+        let first = range.start >> 6;
+        let last = (range.end - 1) >> 6;
+        let start_mask = !0u64 << (range.start & 63);
+        let end_mask = !0u64 >> ((64 - (range.end & 63)) & 63);
+        if first == last {
+            self.words[first] |= start_mask & end_mask;
+        } else {
+            self.words[first] |= start_mask;
+            self.words[first + 1..last].fill(!0u64);
+            self.words[last] |= end_mask;
+        }
+    }
+
+    #[inline]
+    pub fn clear_range(&mut self, range: Range<usize>) {
+        if range.start >= range.end {
+            return;
+        }
+        let first = range.start >> 6;
+        let last = (range.end - 1) >> 6;
+        let start_mask = !0u64 << (range.start & 63);
+        let end_mask = !0u64 >> ((64 - (range.end & 63)) & 63);
+        if first == last {
+            self.words[first] &= !(start_mask & end_mask);
+        } else {
+            self.words[first] &= !start_mask;
+            self.words[first + 1..last].fill(0);
+            self.words[last] &= !end_mask;
+        }
+    }
+
+    #[inline]
+    pub fn any(&self) -> bool {
+        self.words.iter().any(|&w| w != 0)
+    }
+
+    #[inline]
+    pub fn any_in_range(&self, range: Range<usize>) -> bool {
+        if range.start >= range.end {
+            return false;
+        }
+        let first = range.start >> 6;
+        let last = (range.end - 1) >> 6;
+        let start_mask = !0u64 << (range.start & 63);
+        let end_mask = !0u64 >> ((64 - (range.end & 63)) & 63);
+        if first == last {
+            (self.words[first] & start_mask & end_mask) != 0
+        } else {
+            (self.words[first] & start_mask) != 0
+                || self.words[first + 1..last].iter().any(|&w| w != 0)
+                || (self.words[last] & end_mask) != 0
+        }
+    }
+
+    #[inline]
+    pub fn difference_with(&mut self, other: &Self) {
+        for (a, &b) in self.words.iter_mut().zip(&other.words) {
+            *a &= !b;
+        }
+    }
+
+    #[inline]
+    pub fn words(&self) -> &[u64] {
+        &self.words
+    }
+}
+
 /// Premultiplied RGBA8 framebuffer, row-major, top row first.
 pub struct Target {
     pub w: usize,
@@ -13,12 +116,12 @@ pub struct Target {
     pub px: Vec<[u8; 4]>,
     /// When non-empty, pixels written by MapLibre's opaque pass (opaque backgrounds and fill
     /// interiors), which depth-test-free layers drawn later (heatmaps) end up on top of.
-    pub opaque: Vec<bool>,
+    pub opaque: BitSet,
     /// When non-empty, the topmost opaque-pass layer (`layer` value, 0 = none) of each pixel,
     /// standing in for the depth buffer: layers below it skip the pixel, which it overwrites.
-    pub occ: Vec<u16>,
-    /// The layer being drawn: its style index + 1.
-    pub layer: u16,
+    pub occ: Vec<u8>,
+    /// Depth of this layer, shared by layers with the same opaque occluders.
+    pub layer: u8,
     /// Whether `occ` can hide anything from the layers being drawn.
     pub cull: bool,
     /// Triangles only cover pixels in `x0..x1`, `y0..y1` (`[x0, y0, x1, y1]`): the part of the
@@ -43,7 +146,7 @@ impl Target {
     pub(crate) fn from_pixels(w: usize, h: usize, px: Vec<[u8; 4]>) -> Target {
         debug_assert_eq!(px.len(), w * h);
         let memo = ([0; 4], [0; 4], blend_pixel([0; 4], [0.0; 4]));
-        Target { w, h, px, opaque: Vec::new(), occ: Vec::new(), layer: 0, cull: false, clip: [0, 0, w, h], memo }
+        Target { w, h, px, opaque: BitSet::default(), occ: Vec::new(), layer: 0, cull: false, clip: [0, 0, w, h], memo }
     }
 
     /// `gl.blendFunc(ONE, ONE_MINUS_SRC_ALPHA)` into a unorm8 target.
@@ -134,7 +237,7 @@ impl Target {
                 self.occ[range.clone()].fill(layer);
             }
             if !self.opaque.is_empty() {
-                self.opaque[range].fill(true);
+                self.opaque.set_range(range);
             }
             return;
         }
@@ -146,7 +249,7 @@ impl Target {
                 target_arch = "x86_64",
                 all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
             ) => {
-                if pixels.len() >= 8 && self.opaque.is_empty() {
+                if pixels.len() >= 16 && self.opaque.is_empty() {
                     fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                         super::simd::cover_run(simd, pixels, depth, layer, px));
                     return;
@@ -163,16 +266,27 @@ impl Target {
         if !self.opaque.is_empty() {
             for (i, depth) in range.clone().zip(&self.occ[range]) {
                 if *depth == layer {
-                    self.opaque[i] = true;
+                    self.opaque.set(i);
                 }
             }
         }
     }
 
-    pub fn mark_opaque(&mut self, i: usize) {
-        if let Some(o) = self.opaque.get_mut(i) {
-            *o = true;
+    #[inline(always)]
+    pub fn is_opaque(&self, i: usize) -> bool {
+        !self.opaque.is_empty() && self.opaque.get(i)
+    }
+
+    #[inline(always)]
+    pub fn set_opaque(&mut self, i: usize) {
+        if !self.opaque.is_empty() {
+            self.opaque.set(i);
         }
+    }
+
+    #[inline(always)]
+    pub fn mark_opaque(&mut self, i: usize) {
+        self.set_opaque(i);
     }
 
     /// Non-premultiplied RGBA like the render-test harness produces from `readPixels`:
@@ -430,6 +544,21 @@ impl Target {
         if opacity == 0.0 {
             return;
         }
+        if mode == LayerBlend::Normal && (0.0..=1.0).contains(&opacity) {
+            cfg_select! {
+                any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    target_arch = "x86_64",
+                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                ) => {
+                    let occ = self.cull.then_some((self.occ.as_slice(), self.layer));
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                        super::simd::composite_normal(simd, &mut self.px, &layer.px, occ, opacity));
+                    return;
+                }
+                _ => {}
+            }
+        }
         for (i, p) in layer.px.iter().enumerate() {
             if p[3] == 0 || !self.visible(i) {
                 continue;
@@ -466,7 +595,7 @@ enum Coverage {
     },
     /// One contiguous interval per scanline, including empty rows.
     Rows(Vec<Range<usize>>),
-    Pixels(Vec<bool>),
+    Pixels(BitSet),
     /// The pixels whose entry in a row-major map shared by disjoint masks is this one's index.
     Owner(Rc<Vec<u32>>, u32),
 }
@@ -609,7 +738,7 @@ impl Mask {
         match &self.coverage {
             Coverage::Rectangle { x, y } => x[0].max(x0) < x[1].min(x1) && y[0].max(y0) < y[1].min(y1),
             Coverage::Rows(spans) => spans[y0..y1].iter().any(|r| r.start.max(x0) < r.end.min(x1)),
-            Coverage::Pixels(bits) => (y0..y1).any(|r| bits[rows(r)].contains(&true)),
+            Coverage::Pixels(bits) => (y0..y1).any(|r| bits.any_in_range(rows(r))),
             Coverage::Owner(owners, i) => (y0..y1).any(|r| owners[rows(r)].contains(i)),
         }
     }
@@ -620,22 +749,30 @@ impl Mask {
         match &self.coverage {
             Coverage::Rectangle { x: xs, y: ys } => x >= xs[0] && x < xs[1] && y >= ys[0] && y < ys[1],
             Coverage::Rows(rows) => rows[y].contains(&x),
-            Coverage::Pixels(bits) => bits[y * self.w + x],
+            Coverage::Pixels(bits) => bits.get(y * self.w + x),
             Coverage::Owner(owners, i) => owners[y * self.w + x] == *i,
         }
     }
 
-    fn pixels_mut(&mut self) -> &mut [bool] {
+    fn pixels_mut(&mut self) -> &mut BitSet {
         match &self.coverage {
             Coverage::Rectangle { .. } | Coverage::Rows(_) => {
-                let mut bits = vec![false; self.w * self.h];
+                let mut bits = BitSet::zeroed(self.w * self.h);
                 for y in 0..self.h {
                     let row = self.clip_run(y, 0, self.w).unwrap();
-                    bits[y * self.w + row.start..y * self.w + row.end].fill(true);
+                    bits.set_range(y * self.w + row.start..y * self.w + row.end);
                 }
                 self.coverage = Coverage::Pixels(bits);
             }
-            Coverage::Owner(owners, i) => self.coverage = Coverage::Pixels(owners.iter().map(|o| o == i).collect()),
+            Coverage::Owner(owners, i) => {
+                let mut bits = BitSet::zeroed(self.w * self.h);
+                for (idx, o) in owners.iter().enumerate() {
+                    if o == i {
+                        bits.set(idx);
+                    }
+                }
+                self.coverage = Coverage::Pixels(bits);
+            }
             Coverage::Pixels(_) => {}
         }
         let Coverage::Pixels(bits) = &mut self.coverage else { unreachable!() };
@@ -649,17 +786,15 @@ impl Mask {
             Coverage::Rectangle { .. } | Coverage::Rows(_) => {
                 for y in 0..other.h {
                     let row = other.clip_run(y, 0, w).unwrap();
-                    bits[y * w + row.start..y * w + row.end].fill(false);
+                    bits.clear_range(y * w + row.start..y * w + row.end);
                 }
             }
-            Coverage::Pixels(other) => {
-                for (b, &o) in bits.iter_mut().zip(other) {
-                    *b = *b && !o;
-                }
-            }
+            Coverage::Pixels(other) => bits.difference_with(other),
             Coverage::Owner(owners, i) => {
-                for (b, o) in bits.iter_mut().zip(owners.iter()) {
-                    *b = *b && o != i;
+                for (idx, o) in owners.iter().enumerate() {
+                    if o == i {
+                        bits.clear(idx);
+                    }
                 }
             }
         }
@@ -708,7 +843,7 @@ impl Mask {
                         return;
                     }
                 }
-                mask.pixels_mut()[y * w + x0..y * w + x1].fill(true);
+                mask.pixels_mut().set_range(y * w + x0..y * w + x1);
             });
         }
         mask
@@ -1334,6 +1469,63 @@ impl<const N: usize> QuadSetup<N> {
     }
 }
 
+/// Fast solid-color 1px AA GL line (`gl.LINES`) for fill outlines: pre-clips to `clip_rect`,
+/// steps `minor` incrementally without per-pixel division, skips `mask` lookups when `mask` is
+/// `None` (rectangle clip), and uses the hoisted SIMD single-pixel blender.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn line_solid(
+    t: &mut Target,
+    clip_rect: [usize; 4],
+    mask: Option<&Mask>,
+    visible: &impl Fn(usize) -> bool,
+    a: [f64; 2],
+    b: [f64; 2],
+    blender: &super::line_segment::Blender,
+) {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    if (dx == 0.0 && dy == 0.0) || !(dx.is_finite() && dy.is_finite()) {
+        return;
+    }
+    let x_major = dx.abs() >= dy.abs();
+    let (major_a, major_b, minor_a, minor_d) = if x_major { (a[0], b[0], a[1], dy) } else { (a[1], b[1], a[0], dx) };
+    let (lo, hi) = if major_a <= major_b { (major_a, major_b) } else { (major_b, major_a) };
+    let (maj_lo, maj_hi, min_lo, min_hi) = if x_major {
+        (clip_rect[0] as i64, clip_rect[2] as i64, clip_rect[1] as i64, clip_rect[3] as i64)
+    } else {
+        (clip_rect[1] as i64, clip_rect[3] as i64, clip_rect[0] as i64, clip_rect[2] as i64)
+    };
+    let start = ((lo - 0.5).ceil() as i64).max(maj_lo);
+    let end = ((hi - 0.5).ceil() as i64).min(maj_hi);
+    if start >= end {
+        return;
+    }
+    let minor_b = minor_a + minor_d;
+    let (min_m, max_m) = if minor_a <= minor_b { (minor_a, minor_b) } else { (minor_b, minor_a) };
+    if min_m > min_hi as f64 || max_m <= min_lo as f64 {
+        return;
+    }
+    let inv_dm = 1.0 / (major_b - major_a);
+    let w = t.w;
+    let cull = t.cull;
+    let layer = t.layer;
+    for i in start..end {
+        let cur = minor_a + minor_d * ((i as f64 + 0.5 - major_a) * inv_dm);
+        let j = cur.ceil() as i64 - 1;
+        if j < min_lo || j >= min_hi {
+            continue;
+        }
+        let (x, y) = if x_major { (i as usize, j as usize) } else { (j as usize, i as usize) };
+        let index = y * w + x;
+        if (cull && t.occ[index] > layer) || !visible(index) || mask.is_some_and(|m| !m.get(x, y)) {
+            continue;
+        }
+        let d = (j as f64 + 0.5 - cur).abs() as f32;
+        let alpha = 1.0 - d * d * (3.0 - 2.0 * d);
+        t.px[index] = blender.blend(t.px[index], alpha);
+    }
+}
+
 /// Aliased 1px GL line (`gl.LINES`); `shade` gets the distance of the fragment center from
 /// the line and the position along it (0 at `a`, 1 at `b`) for interpolating varyings.
 pub fn line(
@@ -1711,7 +1903,7 @@ mod tests {
             t.layer = 2;
             t.cull = cull;
             t.occ = vec![0, 3, 1, 2, 5, 2, 0, 9];
-            t.opaque = vec![false; 8];
+            t.opaque = BitSet::zeroed(8);
             let c = [0.125, 0.75, 0.5, 1.0];
             let mut expected = t.px.clone();
             for i in 1..7 {
@@ -1722,7 +1914,7 @@ mod tests {
             t.replace_run(1..7, opaque_pixel(c).unwrap());
             assert_eq!(t.px, expected);
             assert_eq!(t.occ, [0, 3, 1, 2, 5, 2, 0, 9]);
-            assert!(!t.opaque.contains(&true));
+            assert!(!t.opaque.any());
         }
     }
 
@@ -1734,7 +1926,7 @@ mod tests {
                 a.occ = vec![0, 3, 1, 2, 5, 2, 0, 9];
             }
             if opaque {
-                a.opaque = vec![false; 8];
+                a.opaque = BitSet::zeroed(8);
             }
             a.cull = cull;
             a.layer = 2;

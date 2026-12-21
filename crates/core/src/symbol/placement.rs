@@ -858,6 +858,8 @@ impl<'a> BucketPlacer<'a> {
         out: &mut InstancePlacement,
         ts: Option<&TileState>,
     ) -> bool {
+        #[cfg(test)]
+        crate::cache_profile::record(|c| c.placement_attempts += 1);
         *out = InstancePlacement::default();
         let bucket = self.bucket;
         let inst = &bucket.instances[i];
@@ -1132,6 +1134,7 @@ mod tests {
             instances: vec![],
             text: vec![],
             icon: vec![],
+            quads: Default::default(),
             line_vertices: vec![],
             text_size: SizeData::Constant(16.),
             icon_size: SizeData::Constant(1.),
@@ -1214,6 +1217,7 @@ mod tests {
             instances: Vec::new(),
             text: Vec::new(),
             icon: Vec::new(),
+            quads: Default::default(),
             line_vertices: Vec::new(),
             text_size: SizeData::Constant(16.0),
             icon_size: SizeData::Constant(1.0),

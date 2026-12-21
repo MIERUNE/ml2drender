@@ -30,6 +30,7 @@ interface WasmExports {
   dealloc(ptr: number, len: number): void;
   out_ptr(): number;
   out_len(): number;
+  clear_out?(): void;
   style_compile(ptr: number, len: number): number;
   style_free(handle: number): void;
   renderer_from_style(style: number, ...view: ViewArgs): number;
@@ -41,7 +42,8 @@ interface WasmExports {
   renderer_set_keep_buckets(handle: number, keep: number): void;
   renderer_needs(handle: number): number;
   renderer_provide(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, found: number): void;
-  renderer_render_frame(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
+  renderer_render_frame(handle: number, oldest: number, time: number): number;
+  renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
   renderer_render(handle: number, oldest: number): number;
   renderer_set_export_source(handle: number, ptr: number, len: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
@@ -110,7 +112,9 @@ async function loadWasm(module: WebAssembly.Module | undefined): Promise<WasmExp
 
 /** Copied output buffer of the last call. */
 function output(w: WasmExports): Uint8Array<ArrayBuffer> {
-  return new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice();
+  const bytes = new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice();
+  w.clear_out?.();
+  return bytes;
 }
 
 function withBytes<T>(w: WasmExports, bytes: Uint8Array, call: (ptr: number, len: number) => T): T {
@@ -248,7 +252,8 @@ class WasmBackend implements Backend {
   render(view: CoreView | CoreBox, state?: CoreState): Promise<Uint8Array<ArrayBuffer>> {
     return this.run(view, new Uint8Array(), state ?? { globalState: null, featureState: null }, (handle, oldest) => {
       const result = (this.onInvalidate || this.fadeDuration) && !view.tiled
-        ? this.wasm.renderer_render_frame(handle, oldest, performance.now(), this.fadeDuration)
+        ? this.wasm.renderer_render_frame_ms?.(handle, oldest, performance.now(), this.fadeDuration)
+          ?? this.wasm.renderer_render_frame(handle, oldest, this.fadeDuration ? performance.now() / this.fadeDuration : NaN)
         : this.wasm.renderer_render(handle, oldest);
       this.isFading = result === 2;
       return result;

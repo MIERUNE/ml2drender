@@ -95,3 +95,72 @@ pub fn sample_fill(img: &StyleImage, v_pos: [f32; 2]) -> [f32; 4] {
 pub fn sample_line(img: &StyleImage, x: f32, y: f32) -> [f32; 4] {
     img.pattern().sample(x, y, Filter::Linear, Filter::Linear, 0.0)
 }
+
+/// Match the low-zoom GL JS background mesh. Keep just two vertex rows.
+/// Clip at the horizon before division and interpolate (u/w, v/w, 1/w).
+pub(super) fn globe_background(
+    target: &mut super::raster::Target,
+    world: &crate::reproject::Warp,
+    img: &StyleImage,
+    world_px: f64,
+    opacity: f32,
+) -> bool {
+    use super::raster;
+    let Some(grid) = world.pattern_grid() else { return false };
+    use crate::projection::PatternVertex as Vertex;
+    let size = display_size(img);
+    let n = grid.cells();
+    let mut upper = Vec::with_capacity(n + 1);
+    let mut lower = Vec::with_capacity(n + 1);
+    grid.row(0, &mut upper);
+    let mut draw = |corners: [Vertex; 3]| {
+        if corners.iter().all(|p| p.d < 0.) {
+            return;
+        }
+        let mut ring = [corners[0]; 4];
+        let mut len = 0;
+        for k in 0..3 {
+            let (a, b) = (corners[k], corners[(k + 1) % 3]);
+            if a.d >= 0. {
+                ring[len] = a;
+                len += 1;
+            }
+            if (a.d < 0.) != (b.d < 0.) {
+                // Always intersect from the visible end so neighbours agree exactly.
+                let (a, b) = if a.d >= 0. { (a, b) } else { (b, a) };
+                let t = a.d / (a.d - b.d);
+                ring[len] = Vertex {
+                    clip: [0, 1, 2].map(|j| a.clip[j] + t * (b.clip[j] - a.clip[j])),
+                    uv: [0, 1].map(|j| a.uv[j] + t * (b.uv[j] - a.uv[j])),
+                    d: 0.,
+                };
+                len += 1;
+            }
+        }
+        for k in 2..len {
+            let tri = [ring[0], ring[k - 1], ring[k]];
+            let p = tri.map(|v| world.globe_clip_to_screen(v.clip));
+            let [a, b, c] = p;
+            if (b[0] - a[0]) * (c[1] - a[1]) <= (b[1] - a[1]) * (c[0] - a[0]) {
+                continue;
+            }
+            let v = tri.map(|v| {
+                let w = v.clip[2];
+                [(v.uv[0] * world_px / w) as f32, (v.uv[1] * world_px / w) as f32, (1. / w) as f32]
+            });
+            raster::triangle(target, None, p, v, &mut |v| {
+                let pos = [v[0] / v[2] / size[0], v[1] / v[2] / size[1]];
+                Some(sample_fill(img, pos).map(|x| x * opacity))
+            });
+        }
+    };
+    for j in 1..=n {
+        grid.row(j, &mut lower);
+        for i in 0..n {
+            draw([upper[i], upper[i + 1], lower[i]]);
+            draw([lower[i], upper[i + 1], lower[i + 1]]);
+        }
+        std::mem::swap(&mut upper, &mut lower);
+    }
+    true
+}

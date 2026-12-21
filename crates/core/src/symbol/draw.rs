@@ -10,9 +10,8 @@ use crate::expression::Value;
 use crate::image::Filter;
 use crate::render::raster::{self, Rgba, Target};
 use crate::render::{Ctx, EXTENT, color, num};
-use crate::style::{Layer, PropValue};
+use crate::style::Layer;
 use crate::tile::{RenderTile, Transform};
-use std::borrow::Cow;
 use std::rc::Rc;
 
 type P = [f64; 2];
@@ -385,7 +384,7 @@ fn draw_pass(
     let lookup = |name: &str| ctx.images.contains_key(name);
     let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
     let mut pass = PassPaint::new(layer, is_text, ctx, &buckets[0], &env);
-    let halo_const = pass.fixed[3].as_ref().map(num);
+    let halo_const = pass.halo_const;
     let letter_spacing = if is_text && layer.layout("text-letter-spacing").is_feature_constant() {
         num(&lay_now("text-letter-spacing"))
     } else {
@@ -497,11 +496,15 @@ fn rotate(v: P, a: f64) -> P {
 /// Color, halo color, opacity, halo width and halo blur for one icon or text pass.
 /// All buckets use the same display zoom. Keep feature-dependent values local
 /// to each symbol and apply formatted text overrides per section.
+#[allow(clippy::large_enum_variant)]
+enum PassPaintKind<'a, 'env> {
+    Fixed([Value; 5]),
+    Scan { layer: &'a Layer, scan: crate::expression::plan::PropertyScan<'env>, needs_state: bool },
+}
+
 struct PassPaint<'a, 'env> {
-    layer: &'a Layer,
-    props: [&'a PropValue; 5],
-    fixed: [Option<Value>; 5],
-    scan: Option<crate::expression::plan::PropertyScan<'env>>,
+    halo_const: Option<f64>,
+    kind: PassPaintKind<'a, 'env>,
 }
 
 impl<'a: 'env, 'env> PassPaint<'a, 'env> {
@@ -512,59 +515,54 @@ impl<'a: 'env, 'env> PassPaint<'a, 'env> {
         bucket: &SymbolBucket,
         env: &crate::expression::Environment<'env>,
     ) -> Self {
+        use crate::expression::analysis::Dependencies;
         use crate::expression::style::Paint as PaintKey;
-        let keys = if is_text {
-            [
-                PaintKey::TextColor,
-                PaintKey::TextHaloColor,
-                PaintKey::TextOpacity,
-                PaintKey::TextHaloWidth,
-                PaintKey::TextHaloBlur,
-            ]
+        let (slot, keys) = if is_text {
+            (
+                &layer.text_paint_plan,
+                [
+                    PaintKey::TextColor,
+                    PaintKey::TextHaloColor,
+                    PaintKey::TextOpacity,
+                    PaintKey::TextHaloWidth,
+                    PaintKey::TextHaloBlur,
+                ],
+            )
         } else {
-            [
-                PaintKey::IconColor,
-                PaintKey::IconHaloColor,
-                PaintKey::IconOpacity,
-                PaintKey::IconHaloWidth,
-                PaintKey::IconHaloBlur,
-            ]
+            (
+                &layer.icon_paint_plan,
+                [
+                    PaintKey::IconColor,
+                    PaintKey::IconHaloColor,
+                    PaintKey::IconOpacity,
+                    PaintKey::IconHaloWidth,
+                    PaintKey::IconHaloBlur,
+                ],
+            )
         };
         let props = keys.map(|k| layer.paint(k));
-        let fixed = props.map(|p| p.is_feature_constant().then(|| ctx.eval(p, None, &bucket.tile, ctx.transform.zoom)));
-        let scan = if fixed.iter().all(Option::is_some) {
-            None
+        if props.iter().all(|p| p.is_feature_constant()) {
+            let fixed = props.map(|p| ctx.eval(p, None, &bucket.tile, ctx.transform.zoom));
+            let halo_const = Some(num(&fixed[3]));
+            Self { halo_const, kind: PassPaintKind::Fixed(fixed) }
         } else {
-            let (slot, keys) = if is_text {
-                (
-                    &layer.text_paint_plan,
-                    [
-                        PaintKey::TextColor,
-                        PaintKey::TextHaloColor,
-                        PaintKey::TextOpacity,
-                        PaintKey::TextHaloWidth,
-                        PaintKey::TextHaloBlur,
-                    ],
-                )
-            } else {
-                (
-                    &layer.icon_paint_plan,
-                    [
-                        PaintKey::IconColor,
-                        PaintKey::IconHaloColor,
-                        PaintKey::IconOpacity,
-                        PaintKey::IconHaloWidth,
-                        PaintKey::IconHaloBlur,
-                    ],
-                )
-            };
-            slot.get_or_init(|| layer.prepare_properties(keys).map(Box::new)).as_ref().map(|plan| plan.scan(env))
-        };
-        Self { layer, props, fixed, scan }
+            let halo_const = props[3]
+                .is_feature_constant()
+                .then(|| num(&ctx.eval(props[3], None, &bucket.tile, ctx.transform.zoom)));
+            let plan = slot.get_or_init(|| Box::new(layer.property_plan(keys)));
+            Self {
+                halo_const,
+                kind: PassPaintKind::Scan {
+                    layer,
+                    scan: plan.scan(env),
+                    needs_state: plan.dependencies().contains(Dependencies::FEATURE_STATE),
+                },
+            }
+        }
     }
 
     fn set_tile(&mut self, tile: crate::expression::CanonicalTileId) {
-        if let Some(scan) = &mut self.scan {
+        if let PassPaintKind::Scan { scan, .. } = &mut self.kind {
             scan.set_tile(tile);
         }
     }
@@ -580,36 +578,23 @@ fn paint_for(
 ) -> Paint {
     let feature = &bucket.features[sym.feature];
     let override_color = if is_text { feature.text_colors.get(section).copied().flatten() } else { None };
-    if let Some(scan) = pass.scan.as_mut() {
-        let row = scan.evaluate_with_state(&feature.f.feature, ctx.feature_state(pass.layer, &feature.f));
-        let fill = match override_color {
-            Some(c) => color(&Value::Color(c), 1.0),
-            None => color(&row[0], 1.0),
-        };
-        return Paint {
-            fill,
-            halo: color(&row[1], 1.0),
-            opacity: num(&row[2]) as f32,
-            halo_width: num(&row[3]) as f32,
-            halo_blur: num(&row[4]) as f32,
-        };
-    }
-    let p = |i: usize| match &pass.fixed[i] {
-        Some(v) => Cow::Borrowed(v),
-        None => {
-            Cow::Owned(ctx.eval_paint(pass.layer, pass.props[i], Some(&feature.f), &bucket.tile, ctx.transform.zoom))
+    let row: &[Value] = match &mut pass.kind {
+        PassPaintKind::Fixed(fixed) => fixed,
+        PassPaintKind::Scan { layer, scan, needs_state } => {
+            let state = needs_state.then(|| ctx.feature_state(layer, &feature.f)).flatten();
+            scan.evaluate_with_state(&feature.f.feature, state)
         }
     };
-    let mut fill = p(0);
-    if let Some(c) = override_color {
-        fill = Cow::Owned(Value::Color(c));
-    }
+    let fill = match override_color {
+        Some(c) => crate::render::rgba_from_color(&c, 1.0),
+        None => color(&row[0], 1.0),
+    };
     Paint {
-        fill: color(&fill, 1.0),
-        halo: color(&p(1), 1.0),
-        opacity: num(&p(2)) as f32,
-        halo_width: num(&p(3)) as f32,
-        halo_blur: num(&p(4)) as f32,
+        fill,
+        halo: color(&row[1], 1.0),
+        opacity: num(&row[2]) as f32,
+        halo_width: num(&row[3]) as f32,
+        halo_blur: num(&row[4]) as f32,
     }
 }
 
@@ -963,9 +948,7 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
                 let n = (x1 - x).min(4) as u32;
                 let mut keep = if n == 4 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
                 if target.cull {
-                    let occ = &target.occ[i..i + 4];
-                    // SAFETY: four u16 are 8 bytes; WASM loads need no alignment.
-                    let occ = u32x4_extend_low_u16x8(unsafe { v128_load64_zero(occ.as_ptr() as *const u64) });
+                    let occ = crate::render::x4::occlusion4(target, i);
                     keep = v128_and(keep, u32x4_le(occ, layer_v));
                 }
                 if v128_any_true(keep) {
@@ -1150,9 +1133,7 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
                 let n = (x1 - x).min(4) as u32;
                 let mut keep = if n == 4 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
                 if target.cull {
-                    let occ = &target.occ[i..i + 4];
-                    // SAFETY: four u16 are 8 bytes; WASM loads need no alignment.
-                    let occ = u32x4_extend_low_u16x8(unsafe { v128_load64_zero(occ.as_ptr() as *const u64) });
+                    let occ = crate::render::x4::occlusion4(target, i);
                     keep = v128_and(keep, u32x4_le(occ, layer_v));
                 }
                 if v128_any_true(keep) {
@@ -1271,12 +1252,13 @@ fn draw_symbol(
         _ => None,
     };
     let mut paint_cache: Option<(usize, Paint, SdfParams)> = None;
-    for (qi, q) in sym.quads.iter().enumerate() {
+    for (qi, q) in bucket.quads(sym).iter().enumerate() {
         let Some((pos, glyph_angle)) = item.positions.get(qi) else { continue };
-        if paint_cache.as_ref().is_none_or(|c| c.0 != q.section) {
-            let paint = paint_for(pass, ctx, bucket, sym, q.section, m.is_text);
+        let section = q.section as usize;
+        if paint_cache.as_ref().is_none_or(|c| c.0 != section) {
+            let paint = paint_for(pass, ctx, bucket, sym, section, m.is_text);
             let sdf_params = SdfParams::new(&paint, item.opacity, gamma_base, fs, m);
-            paint_cache = Some((q.section, paint, sdf_params));
+            paint_cache = Some((section, paint, sdf_params));
         }
         let (_, paint, params) = paint_cache.as_ref().unwrap();
         let total_opacity = params.total_opacity;
@@ -1285,10 +1267,8 @@ fn draw_symbol(
         if paint.opacity < 0.1 || item.opacity == 0. {
             continue;
         }
-        let pxo = |v: f64| int16(v * 16.0) / 16.0;
-        let mfs = [int16(q.min_font_scale[0] * 256.0) / 256.0, int16(q.min_font_scale[1] * 256.0) / 256.0];
+        let mfs = [q.min_font_scale[0] as f64 * (1.0 / 256.0), q.min_font_scale[1] as f64 * (1.0 / 256.0)];
         let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
-        let y = q.glyph_offset[1];
         let (tl, br) = (q.pixel_offset_tl, q.pixel_offset_br);
         let pts = if let Some(warp) = globe_pitched {
             let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
@@ -1300,10 +1280,11 @@ fn draw_symbol(
             let am = [aw[0] / t.world_size, aw[1] / t.world_size];
             let proj_scale = warp.globe_pitched_correction(am) * to_tile;
             let (sin, cos) = angle.sin_cos();
-            let corner = |i: usize, px: P| {
+            let corner = |i: usize, px: [i16; 2]| {
                 let o = q.corners[i];
-                let off = [int16(js_round32(o[0] * 32.0)) / 32.0, int16(js_round32((y + o[1]) * 32.0)) / 32.0];
-                let v = [off[0] * scale[0] + pxo(px[0]), off[1] * scale[1] + pxo(px[1])];
+                let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
+                let v =
+                    [off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0), off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0)];
                 let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
                 t.world_to_screen(to_world([anchor_tile[0] + r[0] * proj_scale, anchor_tile[1] + r[1] * proj_scale]))
             };
@@ -1314,10 +1295,11 @@ fn draw_symbol(
             pts
         } else {
             let (sin, cos) = uniform_sincos.unwrap_or_else(|| (glyph_angle + item.symbol_rotation).sin_cos());
-            let corner = |i: usize, px: P| {
+            let corner = |i: usize, px: [i16; 2]| {
                 let o = q.corners[i];
-                let off = [int16(js_round32(o[0] * 32.0)) / 32.0, int16(js_round32((y + o[1]) * 32.0)) / 32.0];
-                let v = [off[0] * scale[0] + pxo(px[0]), off[1] * scale[1] + pxo(px[1])];
+                let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
+                let v =
+                    [off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0), off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0)];
                 let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
                 [(pos[0] + r[0]) * screen_scale[0], (pos[1] + r[1]) * screen_scale[1]]
             };
@@ -1332,7 +1314,7 @@ fn draw_symbol(
         } else {
             false
         };
-        let rect = q.rect.map(|v| v as f32);
+        let rect = q.rect;
         // Fast direct quad path for non-globe-pitched SDF glyphs (no triangle split, 0..255 domain).
         // Quads overlapping a counter-fading symbol fall through to the layered crossfade path below.
         if !crossfade
@@ -1553,6 +1535,7 @@ fn draw_symbol(
     }
 }
 
+#[cfg(test)]
 fn js_round32(v: f64) -> f64 {
     crate::expression::js::round(v)
 }

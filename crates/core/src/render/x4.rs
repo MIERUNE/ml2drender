@@ -5,6 +5,12 @@
 use super::raster::{self, Mask, Rgba, Target};
 use core::arch::wasm32::*;
 
+#[inline]
+pub(crate) fn occlusion4(t: &Target, i: usize) -> v128 {
+    let packed = u32::from_le_bytes(t.occ[i..i + 4].try_into().unwrap());
+    u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(u32x4_splat(packed)))
+}
+
 /// A shader's result for four pixels: which lanes draw (all bits set), and their premultiplied
 /// colors, one vector per channel. `uniform`: every lane's color is the opaque color of this
 /// pixel (`raster::opaque_pixel`), which blending stores as is.
@@ -19,7 +25,7 @@ pub struct Shaded {
 pub struct K {
     pub(crate) zero: v128,
     pub(crate) one: v128,
-    f255: v128,
+    inv255: v128,
     half: v128,
     pub(crate) lanes: v128,
     pub(crate) channel: [v128; 4],
@@ -27,10 +33,10 @@ pub struct K {
 }
 
 impl K {
-    /// Unpack one RGBA8 pixel per lane with the scalar channel normalization.
+    /// Unpack the first `C` channels (`0..=255.0` as `f32x4`) of one RGBA8 pixel per lane.
     #[inline]
-    pub fn channels(&self, g: v128) -> [v128; 4] {
-        std::array::from_fn(|c| f32x4_div(f32x4_convert_u32x4(u8x16_swizzle(g, self.channel[c])), self.f255))
+    pub fn channels_raw<const C: usize>(&self, g: v128) -> [v128; C] {
+        std::array::from_fn(|c| f32x4_convert_u32x4(u8x16_swizzle(g, self.channel[c])))
     }
 
     pub fn new() -> K {
@@ -41,7 +47,7 @@ impl K {
         });
         let lanes = u32x4(0, 1, 2, std::hint::black_box(3));
         let one_i = i32x4_splat(1);
-        K { zero: f(0.0), one: f(1.0), f255: f32x4_splat(255.0), half: f32x4_splat(0.5), lanes, channel, one_i }
+        K { zero: f(0.0), one: f(1.0), inv255: f(1.0 / 255.0), half: f32x4_splat(0.5), lanes, channel, one_i }
     }
 }
 
@@ -128,9 +134,7 @@ fn row<const N: usize>(
         let n = (x1 - x).min(4) as u32;
         let mut keep = u32x4_lt(k.lanes, u32x4_splat(n));
         if t.cull {
-            let occ = &t.occ[i..i + 4];
-            // SAFETY: four u16 are 8 bytes; WASM loads need no alignment.
-            let occ = u32x4_extend_low_u16x8(unsafe { v128_load64_zero(occ.as_ptr() as *const u64) });
+            let occ = occlusion4(t, i);
             keep = v128_and(keep, u32x4_le(occ, u32x4_splat(t.layer as u32)));
         }
         if let Some(m) = mask {
@@ -185,9 +189,7 @@ pub(crate) fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
 #[inline]
 pub(crate) fn blend_row4(t: &mut Target, i: usize, c: [v128; 4]) {
     let draw = if t.cull {
-        let occ = &t.occ[i..i + 4];
-        // SAFETY: four u16 are 8 bytes; WASM loads need no alignment.
-        let occ = u32x4_extend_low_u16x8(unsafe { v128_load64_zero(occ.as_ptr() as *const u64) });
+        let occ = occlusion4(t, i);
         u32x4_le(occ, u32x4_splat(t.layer as u32))
     } else {
         u32x4_splat(u32::MAX)
@@ -370,24 +372,28 @@ pub fn sample(level: (&crate::image::Level, crate::image::Filter), u: v128, v: v
     sample_pixels((&l.px, l.w, l.h, filter), u, v, k)
 }
 
-/// Sample an RGBA buffer directly, including encoded elevation tiles.
+/// Sample an RGBA buffer directly, returning normalized `[0, 1]` channels.
 #[inline]
-pub fn sample_pixels(
+pub fn sample_pixels(src: (&[[u8; 4]], usize, usize, crate::image::Filter), u: v128, v: v128, k: &K) -> [v128; 4] {
+    let raw = sample_pixels_raw::<4>(src, u, v, k);
+    std::array::from_fn(|c| f32x4_mul(raw[c], k.inv255))
+}
+
+/// Sample the first `C` channels of an RGBA8 buffer in `0..=255.0` float scale.
+#[inline]
+pub fn sample_pixels_raw<const C: usize>(
     (px, w, h, filter): (&[[u8; 4]], usize, usize, crate::image::Filter),
     u: v128,
     v: v128,
     k: &K,
-) -> [v128; 4] {
+) -> [v128; C] {
     let (wf, hf) = (f32x4_splat(w as f32), f32x4_splat(h as f32));
     let (tx, ty) = (f32x4_mul(u, wf), f32x4_mul(v, hf));
-    // floor(t) as i64, clamped: clamping the float to [-1, size] first keeps both the texel and
-    // its +1 neighbor where the i64 clamp puts them (NaN converts to 0 either way).
     let int = |t: v128, size: v128| i32x4_trunc_sat_f32x4(f32x4_pmin(f32x4_pmax(t, f32x4_splat(-1.0)), size));
     let (wmax, hmax) = (i32x4_splat(w as i32 - 1), i32x4_splat(h as i32 - 1));
+    let wi = i32x4_splat(w as i32);
     let cl = |i: v128, max: v128| i32x4_max(i32x4_min(i, max), k.zero);
-    // One texel per lane.
-    let gather = |xi: v128, yi: v128| {
-        let idx = i32x4_add(i32x4_mul(cl(yi, hmax), i32x4_splat(w as i32)), cl(xi, wmax));
+    let gather_idx = |idx: v128| {
         let at = |i: u32| u32::from_ne_bytes(px[i as usize]);
         u32x4(
             at(u32x4_extract_lane::<0>(idx)),
@@ -396,20 +402,64 @@ pub fn sample_pixels(
             at(u32x4_extract_lane::<3>(idx)),
         )
     };
-    let channels = |g| k.channels(g);
     match filter {
-        crate::image::Filter::Nearest => channels(gather(int(f32x4_floor(tx), wf), int(f32x4_floor(ty), hf))),
+        crate::image::Filter::Nearest => {
+            let cxi = cl(int(f32x4_floor(tx), wf), wmax);
+            let ryi = i32x4_mul(cl(int(f32x4_floor(ty), hf), hmax), wi);
+            k.channels_raw::<C>(gather_idx(i32x4_add(ryi, cxi)))
+        }
         crate::image::Filter::Linear => {
             let (x, y) = (f32x4_sub(tx, k.half), f32x4_sub(ty, k.half));
             let (x0, y0) = (f32x4_floor(x), f32x4_floor(y));
             let (fx, fy) = (f32x4_sub(x, x0), f32x4_sub(y, y0));
             let (xi, yi) = (int(x0, wf), int(y0, hf));
-            let (xj, yj) = (i32x4_add(xi, k.one_i), i32x4_add(yi, k.one_i));
+            let (g00, g10, g01, g11) = if w >= 2
+                && h >= 2
+                && px.len() >= w * h
+                && u32x4_all_true(v128_and(
+                    v128_and(i32x4_ge(xi, k.zero), i32x4_lt(xi, wmax)),
+                    v128_and(i32x4_ge(yi, k.zero), i32x4_lt(yi, hmax)),
+                )) {
+                let top = i32x4_add(i32x4_mul(yi, wi), xi);
+                let ptr = px.as_ptr() as *const u8;
+                // SAFETY: Every lane has 0 <= xi < w - 1 and 0 <= yi < h - 1, and px.len() >= w * h,
+                // so both `(xi, yi)..=(xi+1, yi)` and `(xi, yi+1)..=(xi+1, yi+1)` are in-bounds 8-byte pairs.
+                let pair = |idx: u32| unsafe {
+                    let p = ptr.add(idx as usize * 4) as *const u64;
+                    let v = p.read_unaligned();
+                    (v as u32, (v >> 32) as u32)
+                };
+                let (i0, i1, i2, i3) = (
+                    u32x4_extract_lane::<0>(top),
+                    u32x4_extract_lane::<1>(top),
+                    u32x4_extract_lane::<2>(top),
+                    u32x4_extract_lane::<3>(top),
+                );
+                let (a0, b0) = pair(i0);
+                let (a1, b1) = pair(i1);
+                let (a2, b2) = pair(i2);
+                let (a3, b3) = pair(i3);
+                let wu = w as u32;
+                let (c0, d0) = pair(i0 + wu);
+                let (c1, d1) = pair(i1 + wu);
+                let (c2, d2) = pair(i2 + wu);
+                let (c3, d3) = pair(i3 + wu);
+                (u32x4(a0, a1, a2, a3), u32x4(b0, b1, b2, b3), u32x4(c0, c1, c2, c3), u32x4(d0, d1, d2, d3))
+            } else {
+                let (cxi, cxj) = (cl(xi, wmax), cl(i32x4_add(xi, k.one_i), wmax));
+                let (ryi, ryj) = (i32x4_mul(cl(yi, hmax), wi), i32x4_mul(cl(i32x4_add(yi, k.one_i), hmax), wi));
+                (
+                    gather_idx(i32x4_add(ryi, cxi)),
+                    gather_idx(i32x4_add(ryi, cxj)),
+                    gather_idx(i32x4_add(ryj, cxi)),
+                    gather_idx(i32x4_add(ryj, cxj)),
+                )
+            };
             let (t00, t10, t01, t11) = (
-                channels(gather(xi, yi)),
-                channels(gather(xj, yi)),
-                channels(gather(xi, yj)),
-                channels(gather(xj, yj)),
+                k.channels_raw::<C>(g00),
+                k.channels_raw::<C>(g10),
+                k.channels_raw::<C>(g01),
+                k.channels_raw::<C>(g11),
             );
             let (gx, gy) = (f32x4_sub(k.one, fx), f32x4_sub(k.one, fy));
             std::array::from_fn(|c| {

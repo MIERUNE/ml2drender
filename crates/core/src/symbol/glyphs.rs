@@ -120,6 +120,8 @@ pub fn parse(data: &[u8], wanted: &BTreeSet<u32>) -> HashMap<u32, Rc<Glyph>> {
                     && wanted.contains(&id)
                     && let Some(g) = make_glyph(bitmap, metrics)
                 {
+                    #[cfg(test)]
+                    crate::cache_profile::record(|c| c.decoded_glyphs += 1);
                     out.insert(id, Rc::new(g));
                 }
             } else if s.skip(wire).is_none() {
@@ -166,6 +168,14 @@ pub type Dependencies = std::collections::BTreeMap<String, BTreeSet<u32>>;
 pub type RangeNeed = ((String, u32), BTreeSet<u32>);
 
 impl Glyphs {
+    #[cfg(test)]
+    pub(crate) fn bitmap_stats(&self) -> (usize, usize) {
+        self.stacks
+            .values()
+            .flat_map(|stack| stack.glyphs.values())
+            .fold((0, 0), |(count, size), g| (count + 1, size + g.bitmap.capacity()))
+    }
+
     pub fn new(url: Option<&str>) -> Glyphs {
         Glyphs { url: url.map(String::from), stacks: HashMap::default() }
     }
