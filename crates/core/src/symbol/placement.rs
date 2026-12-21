@@ -247,6 +247,19 @@ pub struct InstancePlacement {
     pub variable: Option<VariableOffset>,
     /// Writing mode the text was placed in.
     pub orientation: Option<WritingMode>,
+    /// `showCollisionBoxes`: the boxes and circles tested, in screen CSS px.
+    pub debug: Option<Box<CollisionDebug>>,
+}
+
+/// What GL JS's collision debug overlay draws for one symbol instance (`storeCollisionData`).
+#[derive(Debug, Clone, Default)]
+pub struct CollisionDebug {
+    /// Text box (`[x1, y1, x2, y2]`) and whether it isn't the one in use.
+    pub text: Option<([f64; 4], bool)>,
+    pub icon: Option<([f64; 4], bool)>,
+    /// Circles (x, y, r) along a line label's path, and whether one collided.
+    pub circles: Vec<[f64; 3]>,
+    pub collided: bool,
 }
 
 /// Per-tile projection for collision boxes (CSS px, shifted by the viewport padding).
@@ -314,6 +327,8 @@ pub struct LayerBuckets<'a> {
     pub buckets: &'a [Rc<SymbolBucket>],
     /// Collision group (0 = collides across sources).
     pub group: u32,
+    /// Keep the collision geometry for the debug overlay (`showCollisionBoxes`).
+    pub debug: bool,
 }
 
 /// `IntersectStatus`: which tile borders a box crosses (`flags`: 1 horizontal, 2 vertical), and
@@ -570,6 +585,7 @@ struct BucketPlacer<'a> {
     /// `getAvoidEdges`: in a tile view, `symbol-placement: line` labels and `symbol-avoid-edges` stay inside the tile.
     avoid_edges: Option<[f64; 4]>,
     has_variable_anchors: bool,
+    debug: bool,
 }
 
 impl<'a> BucketPlacer<'a> {
@@ -630,6 +646,7 @@ impl<'a> BucketPlacer<'a> {
             icon_params: params("icon", res.icon_rotation_alignment == "map", res.icon_pitch_alignment == "map"),
             avoid_edges,
             has_variable_anchors: bucket.instances.iter().any(|i| !i.anchor_offsets.is_empty()),
+            debug: lb.debug,
         }
     }
 
@@ -973,6 +990,7 @@ impl<'a> BucketPlacer<'a> {
                     self.text_params.pitch_with_map,
                     self.avoid_edges,
                     circle_persp,
+                    self.debug,
                 );
                 place_text = text_mode == Overlap::Always || (!c.0.is_empty() && !c.1);
                 circles = Some(c);
@@ -1018,6 +1036,26 @@ impl<'a> BucketPlacer<'a> {
                 WritingMode::Horizontal | WritingMode::HorizontalOnly => inst.text.iter().any(Option::is_some),
             });
         }
+        // A globe has no world copies in GL JS, so it shows none of their boxes.
+        if self.debug && !(is_globe && bucket.tile.wrap != 0) {
+            let pad = index.padding;
+            let screen = |b: [f64; 4]| [b[0] - pad, b[1] - pad, b[2] - pad, b[3] - pad];
+            let mut d = CollisionDebug::default();
+            if let Some(text_box) = &inst.text_box {
+                // With no box tried, GL JS shows the unshifted box (`placedFakeGlyphBox`).
+                let b = placed_text.map_or_else(|| self.project_box(text_box, &self.text_params, None), |p| p.0);
+                let unused = self.has_variable_anchors && !inst.anchor_offsets.is_empty() && out.variable.is_none();
+                d.text = Some((screen(b), unused));
+            }
+            if let Some((b, _, _)) = placed_icon {
+                d.icon = Some((screen(b), false));
+            }
+            if let Some((cs, collided)) = circles {
+                d.circles = cs.iter().map(|c| [c[0] - pad, c[1] - pad, c[2]]).collect();
+                d.collided = collided;
+            }
+            out.debug = Some(Box::new(d));
+        }
         out.text || out.icon
     }
 }
@@ -1053,6 +1091,7 @@ fn place_circles(
     pitch_with_map: bool,
     avoid_edges: Option<[f64; 4]>,
     (persp, correction): (f64, f64),
+    debug: bool,
 ) -> (Vec<[f64; 3]>, bool) {
     let scale = if pitch_with_map { correction / persp } else { persp };
     let font_size = bucket.text_size.for_feature(ctx.transform.zoom, symbol.size) * scale;
@@ -1075,6 +1114,7 @@ fn place_circles(
     };
     let mut circles = Vec::new();
     let mut in_grid = false;
+    let mut collided = false;
     for seg in &segments {
         let interp = anchors::PathInterpolator::new(seg, radius * 0.25);
         let n =
@@ -1086,14 +1126,19 @@ fn place_circles(
             circles.push([cx, cy, radius]);
             let b = [cx - radius, cy - radius, cx + radius, cy + radius];
             in_grid |= index.inside_grid(b);
-            if avoid_edges.is_some_and(|e| !inside_tile(b, e))
-                || (mode != Overlap::Always && index.grid.hit_test_circle(cx, cy, radius, mode, group))
-            {
+            if avoid_edges.is_some_and(|e| !inside_tile(b, e)) {
                 return (vec![], true);
+            }
+            if mode != Overlap::Always && index.grid.hit_test_circle(cx, cy, radius, mode, group) {
+                // The debug overlay keeps going to show every circle.
+                collided = true;
+                if !debug {
+                    return (vec![], true);
+                }
             }
         }
     }
-    (if in_grid { circles } else { vec![] }, false)
+    (if in_grid { circles } else { vec![] }, collided)
 }
 
 #[cfg(test)]
@@ -1150,7 +1195,7 @@ mod tests {
             writing_modes: vec![],
         });
         let buckets = [bucket.clone()];
-        let lb = LayerBuckets { layer: &style.layers[0], buckets: &buckets, group: 0 };
+        let lb = LayerBuckets { layer: &style.layers[0], buckets: &buckets, group: 0, debug: false };
         let res = Resolved::for_view(lb.layer, &ctx, &tile);
         let owned = OwnedTiles::default();
         let placer = BucketPlacer::new(&ctx, &lb, &res, &bucket, 100., &owned, false);
@@ -1235,7 +1280,7 @@ mod tests {
         let owned = OwnedTiles::default();
         let images = crate::hash::HashMap::default();
         let cb = CollisionBox { anchor: [4096.0, 4096.0], x1: 0.0, y1: -100.0, x2: 400.0, y2: 100.0 };
-        let lb = LayerBuckets { layer, group: 0, buckets: &[] };
+        let lb = LayerBuckets { layer, group: 0, buckets: &[], debug: false };
 
         // At +90° bearing east points up (-y); at -90° bearing east points down (+y).
         // Even if floating-point rounding produces tx = -0.0, atan2 must not flip by 180°.
