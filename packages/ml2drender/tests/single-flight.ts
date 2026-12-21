@@ -261,3 +261,38 @@ console.log('ok: overlapping zero TTL renders share a core');
     WebAssembly.instantiate = instantiate;
   }
 }
+
+// Non-LRU tile retention discards buckets after each render, so it disables
+// bucket retention during the render as well.
+{
+  const instantiate = WebAssembly.instantiate;
+  const keepCalls: Record<string, number[]> = {};
+  let current = '';
+  try {
+    WebAssembly.instantiate = (async (module: WebAssembly.Module) => {
+      const { exports } = await instantiate(module);
+      const api = exports as Record<string, (...args: number[]) => number>;
+      return { exports: {
+        ...exports,
+        renderer_set_keep_buckets(handle: number, keep: number) {
+          keepCalls[current].push(keep);
+          api.renderer_set_keep_buckets(handle, keep);
+        },
+      } };
+    }) as unknown as typeof WebAssembly.instantiate;
+    for (const tiles of ['none', 'parent', 'lru'] as const) {
+      current = tiles;
+      keepCalls[tiles] = [];
+      const r = await MapRenderer.init(remote, {
+        wasm,
+        cache: { tiles },
+        loadResource: async url => (url === 'metadata' ? metadata : tile),
+      });
+      await r.renderTile(child(0));
+    }
+    assert.deepEqual(keepCalls, { none: [0], parent: [0], lru: [] });
+  } finally {
+    WebAssembly.instantiate = instantiate;
+  }
+}
+console.log('ok: non-LRU tile retention disables bucket retention');

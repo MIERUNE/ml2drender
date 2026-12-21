@@ -70,19 +70,39 @@ fn compare_reuse(first: &[u8], again: &[u8]) -> Option<String> {
     Some(format!("{} differing pixels on reuse, first at index {index} ({a:?} vs {b:?})", 1 + changed.count()))
 }
 
-// Some fixtures use an empty map solely to load a local style before
-// their first frame. Keep the harness options and check the loaded layers.
+// Some fixtures populate a completely empty map before drawing. Keep
+// harness options and check the loaded sources and layers as usual.
 fn initial_style(mut wrapper: Value, load_style: impl FnOnce(&str) -> Value) -> Value {
     let test = &wrapper["metadata"]["test"];
-    let Some([load, camera @ .., wait]) = test["operations"].as_array().map(Vec::as_slice) else { return wrapper };
-    if load[0] != "setStyle"
-        || load.get(2).is_some()
-        || !camera.iter().all(|op| op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name)))
-        || wait[0] != "wait"
+    let Some([load, steps @ .., wait]) = test["operations"].as_array().map(Vec::as_slice) else { return wrapper };
+    if wait[0] != "wait"
         || wait.get(1).is_some()
         || test.get("fadeDuration").is_some_and(|d| d.as_f64() != Some(0.0))
         || wrapper["sources"] != json!({})
         || wrapper["layers"] != json!([])
+    {
+        return wrapper;
+    }
+    // No intermediate frame can observe the source without its layer.
+    if let [layer] = steps
+        && load[0] == "addSource"
+        && let Some(id) = load[1].as_str().filter(|s| !s.is_empty())
+        && load[2].is_object()
+        && load.get(3).is_none()
+        && layer[0] == "addLayer"
+        && layer[1]["source"] == id
+        && layer.get(2).is_none()
+        && wrapper.get("transition").is_none_or(|v| v == &json!({"duration":0}))
+    {
+        let (id, source, layers) = (id.to_owned(), load[2].clone(), json!([layer[1]]));
+        wrapper["sources"][id] = source;
+        wrapper["layers"] = layers;
+        wrapper["metadata"]["test"].as_object_mut().unwrap().remove("operations");
+        return wrapper;
+    }
+    if load[0] != "setStyle"
+        || load.get(2).is_some()
+        || !steps.iter().all(|op| op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name)))
         || wrapper
             .as_object()
             .unwrap()
@@ -99,7 +119,7 @@ fn initial_style(mut wrapper: Value, load_style: impl FnOnce(&str) -> Value) -> 
         return wrapper;
     };
     let mut style = load_style(file);
-    if camera.is_empty() {
+    if steps.is_empty() {
         wrapper["metadata"]["test"].as_object_mut().unwrap().remove("operations");
     } else {
         wrapper["metadata"]["test"]["operations"].as_array_mut().unwrap().remove(0);
@@ -235,12 +255,21 @@ pub fn run(root: &Path, filter: Option<&str>) {
     let outcomes = run_cases(&cases, |(id, path)| {
         let mut style = initial_style(read_json(path), |file| read_json(&suite.assets.join("styles").join(file)));
         let image = initial_image(&mut style);
-        let layer_types: BTreeSet<String> = style["layers"]
+        let mut layer_types: BTreeSet<String> = style["layers"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|l| l["type"].as_str().map(str::to_owned))
             .collect();
+        for op in style["metadata"]["test"]["operations"].as_array().into_iter().flatten() {
+            if op[0] == "setStyle" {
+                for l in op[1]["layers"].as_array().into_iter().flatten() {
+                    if let Some(t) = l["type"].as_str() {
+                        layer_types.insert(t.to_owned());
+                    }
+                }
+            }
+        }
         let (outcome, hash) = match exclusion(&exclusions, &style) {
             Some(reason) => (Outcome::Skip(reason), None),
             None => run_one(path.parent().unwrap(), &style, image.as_ref(), &suite, &out_dir.join(id)),
@@ -548,9 +577,9 @@ fn render(
     suite: &Suite,
     out_dir: &Path,
 ) -> Result<Vec<u8>, String> {
-    let edits = style["metadata"]["test"]["operations"]
-        .as_array()
-        .is_some_and(|ops| ops.iter().any(|op| op[0].as_str().is_some_and(|name| LAYER_OPERATIONS.contains(&name))));
+    let edits = style["metadata"]["test"]["operations"].as_array().is_some_and(|ops| {
+        ops.iter().any(|op| op[0].as_str().is_some_and(|name| LAYER_OPERATIONS.contains(&name) || name == "setStyle"))
+    });
     let mut r = Renderer::new(&style.to_string(), view).map_err(|e| e.to_string())?;
     if let Some(p) = projected {
         r.set_projected_view(p).map_err(|e| e.to_string())?;
@@ -649,25 +678,7 @@ fn load_resources(r: &mut Renderer, suite: &Suite) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_operations(
-    r: &mut Renderer,
-    style: &Value,
-    mut view: View,
-    suite: &Suite,
-) -> Result<Option<(f64, f64)>, String> {
-    let t = &style["metadata"]["test"];
-    let fade_ms = t.get("fadeDuration").and_then(Value::as_f64).unwrap_or(0.0);
-    let Some(ops) = t["operations"].as_array() else {
-        return Ok(None);
-    };
-    let has_timed_wait = ops.iter().any(|op| op[0] == "wait" && op.get(1).is_some());
-    let timed_fade = fade_ms > 0.0 || has_timed_wait;
-    let mut now_ms = 0.0;
-    let mut global_state = serde_json::Map::new();
-    let settle = timed_fade
-        || ops.iter().any(|op| {
-            op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name) || LAYER_OPERATIONS.contains(&name))
-        });
+fn layer_zoom_ranges(style: &Value) -> BTreeMap<&str, (Option<f64>, Option<f64>)> {
     let mut zoom_ranges: BTreeMap<&str, (Option<f64>, Option<f64>)> = BTreeMap::new();
     if let Some(layers) = style["layers"].as_array() {
         for layer in layers {
@@ -680,10 +691,40 @@ fn apply_operations(
             }
         }
     }
+    zoom_ranges
+}
+
+fn apply_operations(
+    r: &mut Renderer,
+    style: &Value,
+    mut view: View,
+    suite: &Suite,
+) -> Result<Option<(f64, f64)>, String> {
+    let t = &style["metadata"]["test"];
+    let fade_ms = t.get("fadeDuration").and_then(Value::as_f64).unwrap_or(0.0);
+    let Some(ops) = t["operations"].as_array() else {
+        return Ok(None);
+    };
+    let has_timed_wait = ops.iter().any(|op| op[0] == "wait" && op.get(1).and_then(Value::as_f64).is_some());
+    let timed_fade = fade_ms > 0.0 || has_timed_wait;
+    let mut now_ms = 0.0;
+    let mut global_state = serde_json::Map::new();
+    let settle = timed_fade
+        || ops.iter().any(|op| {
+            op[0].as_str().is_some_and(|name| {
+                CAMERA_OPERATIONS.contains(&name) || LAYER_OPERATIONS.contains(&name) || name == "setStyle"
+            })
+        });
+    let mut zoom_ranges = layer_zoom_ranges(style);
     let mut edits = Vec::new();
     for (index, op) in ops.iter().enumerate() {
         let Some(name) = op.get(0).and_then(Value::as_str) else { continue };
         match name {
+            "setStyle" => {
+                let next = op.get(1).filter(|v| v.is_object()).ok_or_else(|| format!("invalid setStyle: {op}"))?;
+                r.set_style(&next.to_string()).map_err(|e| e.to_string())?;
+                zoom_ranges = layer_zoom_ranges(next);
+            }
             name if LAYER_OPERATIONS.contains(&name) => {
                 let id = op[1].as_str().ok_or("expected a layer ID")?;
                 let bound =
@@ -818,7 +859,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn exclusion(ex: &Value, style: &Value) -> Option<String> {
+fn style_exclusion(ex: &Value, style: &Value) -> Option<String> {
     let rule = |table: &str, key: &str| ex[table][key].as_str().map(|r| format!("{table}.{key}: {r}"));
     let nonzero = |v: &Value| v.as_f64().is_some_and(|x| x != 0.0);
     if nonzero(&style["pitch"]) {
@@ -829,7 +870,7 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
     }
     if style.get("projection").is_some_and(|p| match p.get("type") {
         None | Some(Value::Array(_)) => false,
-        Some(Value::String(s)) => !matches!(s.as_str(), "mercator" | "globe" | "vertical-perspective"),
+        Some(Value::String(s)) => !matches!(s.as_str(), "mercator" | "globe" | "vertical-perspective" | "identity"),
         _ => true,
     }) {
         return Some("non-mercator projection".into());
@@ -838,36 +879,6 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
         .get("sky")
         .and_then(Value::as_object)
         .is_some_and(|sky| sky.len() == 1 && sky.get("atmosphere-blend").and_then(Value::as_f64) == Some(0.0));
-    let t = &style["metadata"]["test"];
-    let ops = t["operations"].as_array().into_iter().flatten();
-    // Static views and deterministic symbol-fade timelines (`fadeDuration` + timed `wait`).
-    let static_replay = t.get("fadeDuration").is_none_or(|d| d.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0))
-        && ops.clone().all(|op| match op[0].as_str() {
-            Some("idle") => op.get(1).is_none(),
-            Some("wait") => {
-                op.get(1).is_none_or(|v| v.as_f64().is_some_and(|ms| ms.is_finite() && ms >= 0.0))
-                    && op.get(2).is_none()
-            }
-            Some(name) if CAMERA_OPERATIONS.contains(&name) => {
-                op.get(2).is_none_or(Value::is_null) && op.get(3).is_none()
-            }
-            Some("setLayoutProperty") => {
-                op.get(3).is_some()
-                    && op.get(4).is_none()
-                    && op[2].as_str().is_some_and(|k| rule("layout_properties", k).is_none())
-            }
-            Some("setLayerZoomRange") => op.get(3).is_some() && op.get(4).is_none(),
-            Some("setFilter") => op.get(2).is_some() && op.get(3).is_none(),
-            Some(name) => STATE_OPERATIONS.contains(&name),
-            None => false,
-        });
-    if let Some(op) = ops.filter_map(|o| o[0].as_str()).find(|op| {
-        !NOOP_OPERATIONS.contains(op)
-            && !STATE_OPERATIONS.contains(op)
-            && !(static_replay && (CAMERA_OPERATIONS.contains(op) || LAYER_OPERATIONS.contains(op)))
-    }) {
-        return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
-    }
     let layers = style["layers"].as_array().into_iter().flatten();
     let sources = style["sources"].as_object().into_iter().flat_map(|o| o.values());
     let checks = [
@@ -880,9 +891,59 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
             .keys()
             .filter(|k| !(sky_disabled && k.as_str() == "sky"))
             .find_map(|k| rule("style_properties", k)),
-        t.as_object().into_iter().flat_map(|o| o.keys()).find_map(|k| rule("test_options", k)),
     ];
     checks.into_iter().flatten().next()
+}
+
+fn exclusion(ex: &Value, style: &Value) -> Option<String> {
+    let rule = |table: &str, key: &str| ex[table][key].as_str().map(|r| format!("{table}.{key}: {r}"));
+    if let Some(reason) = style_exclusion(ex, style) {
+        return Some(reason);
+    }
+    let t = &style["metadata"]["test"];
+    let ops = t["operations"].as_array().into_iter().flatten();
+    // Synchronous resource loading settles an idle wait before the next draw.
+    // Deterministic symbol-fade timelines (`fadeDuration` + timed `wait`) use `render_frame_ms`;
+    // keep raster cross-fade zoom-out timelines (`raster-fade-duration`) out of timed replay.
+    let has_timed_wait = ops.clone().any(|op| op[0] == "wait" && op.get(1).and_then(Value::as_f64).is_some());
+    let has_raster_fade = style["layers"].as_array().into_iter().flatten().any(|l| {
+        l["type"] == "raster" && l["paint"].get("raster-fade-duration").and_then(Value::as_f64).is_some_and(|d| d > 0.0)
+    });
+    let static_replay = !(has_timed_wait && has_raster_fade)
+        && t.get("fadeDuration").is_none_or(|d| d.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0))
+        && ops.clone().all(|op| match op[0].as_str() {
+            Some("idle") => op.get(1).is_none(),
+            Some("wait") => {
+                op.get(1).is_none()
+                    || (op[1] == "idle" && op.get(2).is_none())
+                    || (op[1].as_f64().is_some_and(|ms| ms.is_finite() && ms >= 0.0) && op.get(2).is_none())
+            }
+            Some(name) if CAMERA_OPERATIONS.contains(&name) => {
+                op.get(2).is_none_or(Value::is_null) && op.get(3).is_none()
+            }
+            Some("setLayoutProperty") => {
+                op.get(3).is_some()
+                    && op.get(4).is_none()
+                    && op[2].as_str().is_some_and(|k| rule("layout_properties", k).is_none())
+            }
+            Some("setLayerZoomRange") => op.get(3).is_some() && op.get(4).is_none(),
+            Some("setFilter") => op.get(2).is_some() && op.get(3).is_none(),
+            Some("setStyle") => op.get(1).is_some_and(Value::is_object) && op.get(2).is_none(),
+            Some(name) => STATE_OPERATIONS.contains(&name),
+            None => false,
+        });
+    if let Some(op) = ops.clone().filter_map(|o| o[0].as_str()).find(|op| {
+        !NOOP_OPERATIONS.contains(op)
+            && !STATE_OPERATIONS.contains(op)
+            && !(static_replay
+                && (CAMERA_OPERATIONS.contains(op) || LAYER_OPERATIONS.contains(op) || *op == "setStyle"))
+    }) {
+        return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
+    }
+    if let Some(reason) = ops.filter(|o| o[0] == "setStyle").find_map(|o| style_exclusion(ex, &o[1])) {
+        return Some(reason);
+    }
+    t.as_object().into_iter().flat_map(|o| o.keys()).find_map(|k| rule("test_options", k))
 }
 
 /// Mismatched pixel count between two same-sized PNGs.
@@ -1021,6 +1082,25 @@ mod tests {
     }
 
     #[test]
+    fn set_style_replaces_zoom_bounds_between_edit_batches() {
+        let suite = empty_suite();
+        let view = View::tile(0, 0, 0, 16);
+        let next = json!({"version":8,"sources":{},"layers":[
+            {"id":"bg","type":"background","minzoom":0,"paint":{"background-color":"blue"}}
+        ]});
+        let style = json!({"version":8,"sources":{},"layers":[
+            {"id":"bg","type":"background","minzoom":1,"paint":{"background-color":"red"}}
+        ],"metadata":{"test":{"operations":[
+            ["setLayerZoomRange","bg",2,4], ["setStyle",next], ["setLayerZoomRange","bg",null,4]
+        ]}}});
+        assert_eq!(exclusion(&json!({}), &style), None);
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        apply_operations(&mut r, &style, view, &suite).unwrap();
+        let mut fresh = Renderer::new(&next.to_string(), view).unwrap();
+        assert_eq!(r.render().unwrap(), fresh.render().unwrap());
+    }
+
+    #[test]
     fn initial_image_preserves_density_and_checks_added_layers() {
         let mut style = json!({"version":8, "sources":{}, "layers":[], "metadata":{"test":{"operations":[
             ["wait"], ["addImage","pin","./image/pin.png",{"pixelRatio":1.5,"sdf":true}], ["wait"],
@@ -1101,15 +1181,50 @@ mod tests {
     }
 
     #[test]
+    fn first_source_and_layer_require_an_empty_map_and_no_intermediate_frames() {
+        let source = json!(["addSource","s",{"type":"geojson","data":"local://points.geojson"}]);
+        let layer = json!(["addLayer",{"id":"dots","type":"circle","source":"s"}]);
+        let wrapper = json!({"version":8,"sources":{},"layers":[],"transition":{"duration":0},
+            "metadata":{"test":{"width":64,"operations":[source,layer,["wait"]]}}});
+        let loaded = initial_style(wrapper.clone(), |_| unreachable!());
+        assert_eq!(loaded["sources"]["s"], source[2]);
+        assert_eq!(loaded["layers"], json!([layer[1]]));
+        assert_eq!(loaded["metadata"]["test"], json!({"width":64}));
+        assert!(exclusion(&json!({"source_types":{"geojson":"excluded"}}), &loaded).is_some());
+        assert!(exclusion(&json!({"layer_types":{"circle":"excluded"}}), &loaded).is_some());
+        let mut fading = wrapper.clone();
+        fading["metadata"]["test"]["fadeDuration"] = json!(50);
+        assert_eq!(initial_style(fading.clone(), |_| unreachable!()), fading);
+        for (path, value) in [
+            ("/sources", json!({"existing":source[2]})),
+            ("/layers", json!([{"type":"background","id":"bg"}])),
+            ("/transition/duration", json!(100)),
+            ("/metadata/test/operations/0", json!(["addSource", "s", source[2], {}])),
+            ("/metadata/test/operations/1/1/source", json!("other")),
+            ("/metadata/test/operations/1", json!(["addLayer", layer[1], "before"])),
+            ("/metadata/test/operations/2", json!(["wait", 50])),
+            ("/metadata/test/operations", json!([source, ["wait"], layer, ["wait"]])),
+        ] {
+            let mut other = wrapper.clone();
+            *other.pointer_mut(path).unwrap() = value;
+            assert_eq!(initial_style(other.clone(), |_| unreachable!()), other);
+        }
+    }
+
+    #[test]
     fn layer_replay_keeps_unsupported_operations_excluded() {
         let rules = json!({"layout_properties":{"symbol-height-offset":"3D"}});
         let mut style = json!({"metadata":{"test":{"operations":[["setZoom", 2], ["wait"],
             ["setFilter","a",null],["setLayoutProperty","a","visibility","none"],
             ["setLayerZoomRange","a",1,4],["wait"]]}}});
         assert_eq!(exclusion(&rules, &style), None);
+        style["metadata"]["test"]["operations"][5] = json!(["wait", "idle"]);
+        assert_eq!(exclusion(&rules, &style), None);
         for op in [
             json!(["wait", -1]),
             json!(["wait", 100, {}]),
+            json!(["wait", "render"]),
+            json!(["wait", "idle", 100]),
             json!(["setPaintProperty", "a", "fill-opacity", 0]),
             json!(["setFilter", "a", null, {}]),
             json!(["setLayoutProperty", "a", "symbol-height-offset", 5]),
@@ -1170,5 +1285,28 @@ mod tests {
         assert_eq!(run_cases(&cases, |n| *n), cases);
         assert!(run_cases(&[] as &[usize], |n| *n).is_empty());
         assert_eq!(run_cases(&[42], |n| *n), [42]);
+    }
+
+    #[test]
+    fn set_style_exclusion_checks_target_style_and_options() {
+        let rules = json!({"layer_types": {"fill-extrusion": "3D layer"}});
+        let base = json!({
+            "version": 8,
+            "sources": {},
+            "layers": [],
+            "metadata": {"test": {"operations": [
+                ["setStyle", {"version": 8, "sources": {}, "layers": [{"id": "bg", "type": "background"}]}],
+                ["wait"]
+            ]}}
+        });
+        assert_eq!(exclusion(&rules, &base), None);
+
+        let mut with_3d = base.clone();
+        with_3d["metadata"]["test"]["operations"][0][1]["layers"][0]["type"] = json!("fill-extrusion");
+        assert!(exclusion(&rules, &with_3d).unwrap().contains("3D layer"));
+
+        let mut with_opts = base.clone();
+        with_opts["metadata"]["test"]["operations"][0] = json!(["setStyle", {"version": 8}, {"diff": false}]);
+        assert!(exclusion(&rules, &with_opts).unwrap().contains("setStyle"));
     }
 }

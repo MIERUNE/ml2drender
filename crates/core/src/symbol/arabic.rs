@@ -99,13 +99,26 @@ fn original(c: char) -> Option<(char, Option<char>, usize)> {
 
 #[cfg(feature = "font-faces")]
 pub fn contextual_input(text: &str, buffer: &mut harfrust::Buffer) -> Option<()> {
-    let mut chars = text.chars();
+    let mut chars = text.chars().peekable();
     let (base, alef, form) = original(chars.next()?)?;
-    buffer.push_str(base.encode_utf8(&mut [0; 4]));
+    // Give the font the logical text. Mark presentation forms are drawn on a
+    // tatweel, and many fonts map no presentation forms at all.
+    let mut logical = String::with_capacity(text.len() + 2);
+    logical.push(base);
     if let Some(alef) = alef {
-        buffer.push_str(alef.encode_utf8(&mut [0; 4]));
+        // `shape` moves the bare marks of the lam after the ligature.
+        while let Some(mark) = chars.next_if(|&c| is_bare_mark(c)) {
+            logical.push(mark);
+        }
+        logical.push(alef);
     }
-    buffer.push_str(chars.as_str());
+    for c in chars {
+        match original(c) {
+            Some((base, alef, _)) => logical.extend([Some(base), alef].into_iter().flatten()),
+            None => logical.push(c),
+        }
+    }
+    buffer.push_str(&logical);
     // A joiner in the surrounding context influences GSUB form selection
     // without adding advance or a visible glyph to the cluster itself.
     if form == Form::Final as usize || form == Form::Medial as usize {
@@ -212,7 +225,12 @@ mod tests {
             ("\u{FEF4}", "ي", true, true),
             ("\u{FE96}", "ت", true, false),
             ("\u{FEFB}", "لا", false, false),
-            ("\u{FEFC}\u{064E}", "لا\u{064E}", true, false),
+            // The mark of the lam goes back between the two letters.
+            ("\u{FEFC}\u{064E}", "ل\u{064E}ا", true, false),
+            ("\u{FEFB}\u{064E}\u{FE76}", "ل\u{064E}ا\u{064E}", false, false),
+            // Mark presentation forms become the marks themselves.
+            ("\u{FE91}\u{FE77}", "ب\u{064E}", false, true),
+            ("\u{FE8F}\u{FE76}\u{0670}", "ب\u{064E}\u{0670}", false, false),
         ] {
             let mut buffer = harfrust::Buffer::new();
             super::contextual_input(form, &mut buffer).unwrap();
