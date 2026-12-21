@@ -981,6 +981,7 @@ impl Renderer {
 
     /// Override `["global-state", ...]` values for subsequent renders. Keys absent from `state`
     /// still fall back to the style's declared `state` defaults; `None` restores all defaults.
+    /// GeoJSON source filters and cluster properties read `global-state` as null, as in GL JS.
     /// Clears cached layer buckets only for layout groups whose filter or layout reads a changed
     /// key (and label plans when a symbol layer's filter, layout, or visibility reads a changed
     /// key), keeping paint-only updates bucket-warm along with decoded tiles, sprites and glyphs.
@@ -3018,6 +3019,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    // GL JS evaluates GeoJSON source filters and cluster expressions without global state
+    // (`geojson_worker_source.ts`), so `global-state` reads null even with a declared default.
+    #[test]
+    fn geojson_filter_reads_global_state_as_null_for_inline_and_provided_data() {
+        use serde_json::json;
+        let points = json!({"type":"FeatureCollection","features":[
+            {"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{}}
+        ]});
+        let render = |remote: bool, filter: J| {
+            let data = if remote { json!("points.geojson") } else { points.clone() };
+            let style = json!({"version":8,"state":{"scale":{"default":3}},
+                "sources":{"g":{"type":"geojson","data":data,"filter":filter}},
+                "layers":[{"id":"pt","type":"circle","source":"g",
+                    "paint":{"circle-radius":10,"circle-color":"red"}}]});
+            let mut renderer = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+            if remote {
+                renderer.provide("points.geojson", Some(points.to_string().as_bytes()));
+            }
+            renderer.render().unwrap()
+        };
+        let present = render(false, json!(true));
+        let absent = render(false, json!(false));
+        assert_ne!(present, absent);
+        for remote in [false, true] {
+            assert!(render(remote, json!(["==", ["global-state", "scale"], 3])) == absent);
+            assert!(render(remote, json!(["==", ["coalesce", ["global-state", "scale"], -1], -1])) == present);
+        }
+    }
+
+    #[test]
+    fn geojson_cluster_map_and_reduce_read_global_state_as_null() {
+        let style = serde_json::json!({"version":8,"layers":[],
+        "state":{"factor":{"default":3},"offset":{"default":7}},
+        "sources":{"g":{"type":"geojson","cluster":true,
+            "clusterProperties":{"total":[
+                ["+",["accumulated"],["get","total"],["coalesce",["global-state","offset"],100]],
+                ["coalesce",["global-state","factor"],-1]
+            ]},
+            "data":{"type":"FeatureCollection","features":[
+                {"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[0,0]}},
+                {"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[0.1,0]}}
+            ]}
+        }}});
+        let compiled = CompiledStyle::compile(&style.to_string()).unwrap();
+        let Data::GeoJson(index) = &compiled.sources["g"].data else { panic!() };
+        let tile = index.tile(0, 0, 0);
+        assert_eq!(tile.features.len(), 1);
+        // Both points map to -1 and the reducer adds the 100 fallback: -1 + -1 + 100.
+        assert_eq!(tile.features[0].properties.get("total").and_then(|v| v.as_f64()), Some(98.));
     }
 
     #[test]
