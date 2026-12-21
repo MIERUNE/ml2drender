@@ -207,7 +207,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
         reports: root.join("target/test-report/render"),
         reuse: (std::env::var("ML2D_VERIFY_REUSE").as_deref() == Ok("1")).then(Mutex::default),
     };
-    let exclusions = read_json(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/exclusions.json"));
+    let exclusions = read_json(&crate::test_data().join("exclusions.json"));
     let out_dir = suite.reports.as_path();
     let _ = fs::remove_dir_all(out_dir);
     fs::create_dir_all(out_dir).unwrap();
@@ -440,10 +440,12 @@ fn write_report(out_dir: &Path, w: usize, h: usize, actual: &[u8], expected: &[u
 
 /// SipHash with fixed keys: stable across runs and builds of the same toolchain.
 fn hash_rgba(rgba: &[u8]) -> String {
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
     #[allow(deprecated)]
     let mut h = std::hash::SipHasher::new();
-    rgba.hash(&mut h);
+    // Match the slice length prefix of existing 64-bit reports on wasm32, too.
+    h.write(&(rgba.len() as u64).to_le_bytes());
+    h.write(rgba);
     format!("{:016x}", h.finish())
 }
 
@@ -452,7 +454,7 @@ fn hash_rgba(rgba: &[u8]) -> String {
 /// (made by this renderer, so they catch changes, not errors). `UPDATE_SNAPSHOTS=1` rewrites those
 /// that differ at all.
 fn run_projected(filter: Option<&str>, suite: &Suite, out_dir: &Path, results: &mut Vec<Value>) -> Tally {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projected");
+    let dir = crate::test_data().join("projected");
     let style = read_json(&dir.join("style.json"));
     let update = std::env::var_os("UPDATE_SNAPSHOTS").is_some();
     let mut tally = Tally::default();
@@ -845,6 +847,17 @@ fn write_png(path: &Path, w: usize, h: usize, color: png::ColorType, data: &[u8]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+    #[test]
+    fn rgba_hash_keeps_native_report_ids() {
+        use std::hash::{Hash, Hasher};
+        let pixels = [8_u8, 10, 25, 255];
+        #[allow(deprecated)]
+        let mut old = std::hash::SipHasher::new();
+        pixels.as_slice().hash(&mut old);
+        assert_eq!(hash_rgba(&pixels), format!("{:016x}", old.finish()));
+    }
 
     #[test]
     fn standalone_compare_rejects_equal_area_with_different_shapes() {

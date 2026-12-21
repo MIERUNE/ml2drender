@@ -288,6 +288,8 @@ pnpm typecheck         # TypeScript type checks, including the API type tests
 pnpm lint              # rustfmt, clippy and Ruff
 pnpm fixtures          # fetches the upstream test data (first time only, about 160 MB)
 pnpm test:render       # render tests → target/test-report/render/
+rustup target add wasm32-wasip1  # once, for the WASM render suite
+pnpm test:render:wasm  # SIMD render tests → target/test-report/wasm/render/
 pnpm build:native      # Node-API addon → packages/ml2drender-node/native/
 pnpm test:node         # Node-API addon tests
 pnpm test:python       # Python binding tests (uses uv)
@@ -300,6 +302,12 @@ CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
 the same view twice on one renderer. A change in any RGBA byte fails the run,
 including for cases with a known difference from GL JS. Add a case substring
 to reproduce a failure, for example `ML2D_VERIFY_REUSE=1 pnpm test:render filter/bearing`.
+
+The `wasm-render` job runs the same Rust CLI and quality checks with SIMD
+under Node's WASI runtime. It always checks renderer reuse. Run
+`pnpm test:render:wasm filter/bearing` for one case. The `wasm-render-report`
+artifact contains the reports and diagnostic images. The separate
+`pnpm test:parity` exercises the published JavaScript API.
 
 The `test-summary` artifact includes the per-case verdicts and hashes in
 `results.json` and the two render times in `reuse.json`. The times are wall

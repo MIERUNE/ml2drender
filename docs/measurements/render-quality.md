@@ -25,6 +25,24 @@ in the CI summary before raising any limit. The summary flags exceptions that
 meet the defaults again and known failures that now pass upstream. Remove obsolete
 entries or move them to overrides if only the upstream criterion is met.
 
+## Run the same checks on WASM
+
+After fetching the fixtures, run `rustup target add wasm32-wasip1` once and
+`pnpm test:render:wasm` with Node 26. The Rust fixture runner uses WASI for
+file access. Both targets replay the same camera, style, image and state
+operations. This includes cases outside the static styles compared by
+`scripts/compare-wasm.ts`. The WASM run also draws each final view twice.
+
+Compare `target/test-report/wasm/render/` with `target/test-report/render/`.
+The same image gets the same hash on wasm32 and 64-bit native builds.
+Look at the per-reference pixel counts and HyAB errors if hashes differ.
+Each target must meet the same quality limits. Only repeated draws on the
+same renderer require identical pixels.
+
+This tests the core with SIMD and the CLI's map options. Use the package
+tests and `pnpm test:parity` to check the JavaScript bindings and the
+`wasm32-unknown-unknown` build.
+
 ## Inspect a regression
 
 Run `cargo run --release --locked -p ml2drender-cli -- render-tests <id>`.

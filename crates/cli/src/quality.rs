@@ -29,7 +29,7 @@ struct Exception {
 
 impl Policy {
     pub fn load() -> Self {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/known-failures.json");
+        let path = crate::test_data().join("known-failures.json");
         Self::parse(&std::fs::read_to_string(path).unwrap())
     }
 
