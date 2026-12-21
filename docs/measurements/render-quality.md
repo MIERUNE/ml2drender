@@ -25,6 +25,42 @@ in the CI summary before raising any limit. The summary flags exceptions that
 meet the defaults again and known failures that now pass upstream. Remove obsolete
 entries or move them to overrides if only the upstream criterion is met.
 
+## Inspect a regression
+
+Run `cargo run --release --locked -p ml2drender-cli -- render-tests <id>`.
+The runner writes images in `target/test-report/render/<id>/` when the GL JS
+comparison fails **or** no reference meets both local limits. A case can
+still have status `pass` in `results.json` when the local policy fails the run.
+
+- `actual.png` and `expected.png` show the compared region. The diagnostic
+  reference has the fewest mismatches. Ties use the lowest HyAB sum and
+  then reference hash, as in `scripts/hyab.py`. A paired CI report can still
+  use the base commit's reference.
+- `diff.png` uses pixelmatch 8 colors. Red pixels count against the GL JS
+  tolerance. Yellow pixels exceed the threshold but are excluded as AA.
+- `hyab.png` shows the distance at every pixel including AA. Black means
+  zero or below display precision. Gray is `round(255 × sqrt(distance))`,
+  capped at white. This fixed scale makes small color shifts visible across
+  runs. Use `hyab.json` for unquantized totals and RMSE.
+
+The standalone command `ml2drender compare a.png b.png [threshold]` prints
+the mismatch count. It exits with status 2 for unreadable inputs, different
+dimensions or a threshold outside 0 to 1.
+
+## Checking the comparator
+
+Run `cargo test --release --locked -p ml2drender-cli`. The mask tests cover
+alpha over the checkerboard, cropped edges, a shifted stroke and changes
+below the pixel threshold. For an upstream upgrade, regenerate the expected
+masks with the pinned JS pixelmatch package. Pass the two RGBA buffers, a
+fresh Uint8Array of the same length, the test dimensions and `{threshold}`.
+Check red and yellow positions separately, including the first and last rows.
+
+For a full comparison, run both builds against the same pinned fixtures with
+`ML2D_VERIFY_REUSE=1` and save each report before the next run. Compare
+`results.json`, `hyab.json`, and the existing failure images. The timings in
+`reuse.json` vary, so compare the case IDs and errors there.
+
 ## Initial baseline
 
 On 2026-12-21 the unmodified renderer at 629f45d compared 1,204 upstream
