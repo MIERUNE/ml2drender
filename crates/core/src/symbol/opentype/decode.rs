@@ -36,17 +36,21 @@ fn woff2(input: &[u8], limit: usize) -> Option<Vec<u8>> {
     }
     let mut source = 0usize;
     let mut decoded = 12 + 16 * count;
+    let mut entries = Vec::with_capacity(count);
+    let mut any_transformed = false;
     for _ in 0..count {
         let flags = *tables.split_off_first()?;
-        let glyf_or_loca = match flags & 63 {
-            10 | 11 => true,
-            63 => matches!(tables.split_off(..4)?, b"glyf" | b"loca"),
-            _ => false,
+        let tag: [u8; 4] = match flags & 63 {
+            63 => tables.split_off(..4)?.try_into().ok()?,
+            known => *KNOWN_TAGS[usize::from(known)],
         };
+        let glyf_or_loca = matches!(&tag, b"glyf" | b"loca");
         let len = base128(&mut tables)?;
         decoded = decoded.checked_add(len.checked_add(3)? & !3)?;
         let transformed = if glyf_or_loca { flags >> 6 != 3 } else { flags >> 6 != 0 };
         let stored = if transformed { base128(&mut tables)? } else { len };
+        any_transformed |= transformed;
+        entries.push((tag, stored));
         source = source.checked_add(stored)?;
         if source > limit || decoded > limit {
             return None;
@@ -59,6 +63,10 @@ fn woff2(input: &[u8], limit: usize) -> Option<Vec<u8>> {
     // Bound the stream independently of what the font claims in its header.
     let compressed = tables.get(..u32be(input, 20)?)?;
     let mut check = brotli_decompressor::Decompressor::new(compressed, 16384).take(source as u64 + 1);
+    if !any_transformed {
+        // CFF and other untransformed fonts can decompress straight into the final sfnt.
+        return assemble(&input[4..8], &entries, decoded, check);
+    }
     if std::io::copy(&mut check, &mut std::io::sink()).ok()? != source as u64 {
         return None;
     }
@@ -67,6 +75,71 @@ fn woff2(input: &[u8], limit: usize) -> Option<Vec<u8>> {
     let end = input.len() - tables.len() + compressed.len();
     let data = woff2_patched::convert_woff2_to_ttf(&mut &input[..end]).ok()?;
     (data.len() <= limit).then_some(data)
+}
+
+const KNOWN_TAGS: [&[u8; 4]; 63] = [
+    b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"name", b"OS/2", b"post", b"cvt ", b"fpgm", b"glyf", b"loca",
+    b"prep", b"CFF ", b"VORG", b"EBDT", b"EBLC", b"gasp", b"hdmx", b"kern", b"LTSH", b"PCLT", b"VDMX", b"vhea",
+    b"vmtx", b"BASE", b"GDEF", b"GPOS", b"GSUB", b"EBSC", b"JSTF", b"MATH", b"CBDT", b"CBLC", b"COLR", b"CPAL",
+    b"SVG ", b"sbix", b"acnt", b"avar", b"bdat", b"bloc", b"bsln", b"cvar", b"fdsc", b"feat", b"fmtx", b"fvar",
+    b"gvar", b"hsty", b"just", b"lcar", b"mort", b"morx", b"opbd", b"prop", b"trak", b"Zapf", b"Silf", b"Glat",
+    b"Gloc", b"Feat", b"Sill",
+];
+
+fn checksum(padded: &[u8]) -> u32 {
+    debug_assert!(padded.len().is_multiple_of(4));
+    padded.as_chunks::<4>().0.iter().fold(0u32, |sum, &word| sum.wrapping_add(u32::from_be_bytes(word)))
+}
+
+/// The directory lists the tables in stream order. sfnt requires a tag-sorted
+/// directory and four-byte table alignment. The size and count were bounded
+/// while parsing the WOFF2 directory.
+fn assemble(flavor: &[u8], entries: &[([u8; 4], usize)], size: usize, mut stream: impl Read) -> Option<Vec<u8>> {
+    let count = entries.len() as u16;
+    let header = 12 + 16 * entries.len();
+    let mut out = vec![0u8; size];
+    let mut offset = header;
+    let mut records = Vec::with_capacity(entries.len());
+    let mut adjustment_at = None;
+    let mut sum = 0u32;
+    for &(tag, len) in entries {
+        let table = out.get_mut(offset..offset.checked_add(len)?)?;
+        stream.read_exact(table).ok()?;
+        if &tag == b"head" {
+            // Both checksums treat checkSumAdjustment as zero.
+            table.get_mut(8..12)?.fill(0);
+            adjustment_at = Some(offset + 8);
+        }
+        let next = (offset + len).next_multiple_of(4);
+        let value = checksum(out.get(offset..next)?);
+        sum = sum.wrapping_add(value);
+        records.push((tag, value, offset as u32, len as u32));
+        offset = next;
+    }
+    if offset != size || stream.read(&mut [0]).ok()? != 0 {
+        return None;
+    }
+    let at = adjustment_at?;
+    records.sort_unstable_by_key(|r| r.0);
+    if records.windows(2).any(|w| w[0].0 == w[1].0) {
+        return None;
+    }
+    let selector = count.ilog2() as u16;
+    let range = 16u16 << selector;
+    out[..4].copy_from_slice(flavor);
+    out[4..6].copy_from_slice(&count.to_be_bytes());
+    out[6..8].copy_from_slice(&range.to_be_bytes());
+    out[8..10].copy_from_slice(&selector.to_be_bytes());
+    out[10..12].copy_from_slice(&(16 * count - range).to_be_bytes());
+    for (record, (tag, value, start, len)) in out[12..header].as_chunks_mut::<16>().0.iter_mut().zip(records) {
+        record[..4].copy_from_slice(&tag);
+        record[4..8].copy_from_slice(&value.to_be_bytes());
+        record[8..12].copy_from_slice(&start.to_be_bytes());
+        record[12..16].copy_from_slice(&len.to_be_bytes());
+    }
+    let adjustment = 0xB1B0AFBAu32.wrapping_sub(sum.wrapping_add(checksum(&out[..header])));
+    out[at..at + 4].copy_from_slice(&adjustment.to_be_bytes());
+    Some(out)
 }
 
 pub(super) fn sfnt(bytes: &[u8], limit: usize) -> Option<Vec<u8>> {
@@ -94,6 +167,33 @@ mod tests {
         for mut invalid in [&[0x80, 1][..], &[0x90, 0x80, 0x80, 0x80, 0], &[0x81; 5], &[0xff]] {
             assert_eq!(base128(&mut invalid), None);
         }
+    }
+
+    #[test]
+    fn single_pass_matches_the_reference_decoder() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/render/assets");
+        let bytes = std::fs::read(root.join("font/NotoSerifCJKjp-Regular.woff2")).unwrap();
+        let size = u32be(&bytes, 16).unwrap();
+        assert!(sfnt(&bytes, size - 1).is_none());
+        let ours = sfnt(&bytes, size).unwrap();
+        let reference = woff2_patched::convert_woff2_to_ttf(&mut &bytes[..]).unwrap();
+        assert!(ours == reference);
+        assert_eq!(checksum(&ours), 0xB1B0AFBA);
+    }
+
+    #[test]
+    fn untransformed_tables_require_exact_stream_and_valid_directory() {
+        let entries = [(*b"head", 12), (*b"CFF ", 3)];
+        let stream = &[1; 15][..];
+        let font = assemble(b"OTTO", &entries, 60, stream).unwrap();
+        assert_eq!(&font[12..16], b"CFF ");
+        assert_eq!(font[59], 0);
+        assert_eq!(checksum(&font), 0xB1B0AFBA);
+        assert!(assemble(b"OTTO", &entries, 60, &[0; 14][..]).is_none());
+        assert!(assemble(b"OTTO", &entries, 60, &[0; 16][..]).is_none());
+        assert!(assemble(b"OTTO", &[(*b"head", 12); 2], 68, &[0; 24][..]).is_none());
+        assert!(assemble(b"OTTO", &[(*b"head", 11)], 40, &[0; 11][..]).is_none());
+        assert!(assemble(b"OTTO", &[(*b"CFF ", 15)], 44, stream).is_none());
     }
 
     #[test]

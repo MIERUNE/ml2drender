@@ -98,37 +98,53 @@ The prior immediate lookup did not reproduce an eviction between those
 two calls. The test explicitly evicts the normal bitmap before comparison.
 
 WOFF2 directory lengths use minimal 32-bit UIntBase128 on both targets.
-The bounded Brotli preflight remains because the decoder reads to EOF and
-does not expose an output cap. It receives only the checked compressed
-stream. TrueType and CFF masks validate control points, command limits,
-placement and byte lengths. The swash checks run after outline extraction.
+When all tables are untransformed, the decoder writes each table straight
+into its final aligned location in the sfnt. It checks the stream length,
+rejects duplicate tags and rebuilds the directory and checksums. Transformed
+tables still go through a bounded Brotli preflight because the reconstruction
+library reads to EOF without an output cap. It receives only the checked
+compressed stream.
+
+TrueType and CFF masks validate control points, command limits, placement
+and byte lengths. The swash checks run after outline extraction.
 They do not bound the work inside the font libraries.
 
 ## Costs
 
 | Wasm profile with default encoders and SIMD | Bytes | gzip -9 bytes |
 | --- | ---: | ---: |
-| Initial default | 4,032,087 | 1,448,048 |
-| Initial `font-faces` | 9,273,056 | 4,392,350 |
-| Reviewed `font-faces` on #214 | 9,279,242 | 4,394,891 |
+| Default, based on `28c8c53` | 4,037,824 | 1,452,197 |
+| `font-faces`, based on `28c8c53` | 9,287,297 | 4,399,336 |
 
-Each initial Node case used a fresh renderer, local files and a precompiled Wasm
-module. The script sampled the linear memory size after the first view and
-before encoding a PNG. Timings are indicative single observations. The
-reviewed build reproduced these four memory sizes and pixel counts. Its
-timings varied under concurrent builds, so no speedup is inferred.
+### WOFF2 decoding
 
-| Case | First view | Wasm linear memory |
-| --- | ---: | ---: |
-| Complex scripts | 52.1 ms | 7.00 MiB |
-| Vertical alternates | 416.4 ms | 77.00 MiB |
-| Vertical forms | 391.1 ms | 77.00 MiB |
-| Formatted sections | 2.9 ms | 5.19 MiB |
+The 16 MiB Noto Serif CJK file in the two vertical tests contains
+untransformed tables. The old implementation decompressed them twice.
+All seven WOFF2 fixtures produced byte-identical sfnt data with the old
+implementation, the new path and the reference decoder. The CJK result
+contains 24,573,840 bytes.
 
-Each vertical case loaded the 16 MiB Noto Serif CJK WOFF2 file. The
-implementation checks the Brotli output length in a bounded pass before
-the decoder expands it again. The measurements exclude network delay,
-JS heap usage and parallel workers.
+A native `rustc -O` harness called `decode::sfnt` from the two revisions
+before and after the single-pass change with the same input slice and
+32 MiB limit. After checking the output once, it timed eight pairs with
+alternating order, excluding file I/O, comparisons and freeing the result.
+Median wall times for that file were 494 ms and 248 ms. The machine was
+also running builds, so these timings are indicative.
+
+The following comparison used the earlier opt-in Wasm build on `75797ec`
+and the current opt-in build on `28c8c53`. It includes two intervening
+changes to the renderer. Each of six pairs ran the same JS script in fresh
+Node processes with the module order reversed every pair. Times are median
+first views with a fresh renderer, local files and a precompiled module.
+Memory is the Wasm linear memory size after that view, before encoding a
+PNG. The script excludes network delay, JS heap usage and parallel workers.
+
+| Case | Earlier | Current | Earlier memory | Current memory |
+| --- | ---: | ---: | ---: | ---: |
+| Complex scripts | 55.0 ms | 52.2 ms | 7.00 MiB | 7.00 MiB |
+| Vertical alternates | 462.2 ms | 225.0 ms | 77.00 MiB | 49.50 MiB |
+| Vertical forms | 459.1 ms | 214.3 ms | 77.00 MiB | 49.50 MiB |
+| Formatted sections | 3.2 ms | 3.2 ms | 5.19 MiB | 5.19 MiB |
 
 The per-renderer limits are 32 MiB per file, 96 MiB of retained decoded
 font bytes and a second-chance glyph lookup cache of 8,192 entries or 4 MiB of
