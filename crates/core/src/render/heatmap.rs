@@ -22,7 +22,7 @@ fn f16(x: f32) -> f32 {
 
 /// The `heatmap-color` ramp: 256 texels over `heatmap-density` 0..1 (`renderColorRamp`).
 fn color_ramp(layer: &Layer, ctx: &Ctx) -> Vec<[u8; 4]> {
-    let prop = layer.paint("heatmap-color");
+    let prop = layer.paint(crate::expression::style::Paint::HeatmapColor);
     (0..256)
         .map(|i| {
             let g = ctx.eval_context(ctx.transform.zoom).with_heatmap_density(i as f64 / 255.0);
@@ -40,11 +40,11 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
     let t = ctx.transform;
     let dummy = super::dummy_tile();
     let mut out = vec![[0.0; 4]; target.w * target.h];
-    let opacity = num(&ctx.paint(layer, "heatmap-opacity", None, &dummy)) as f32;
+    let opacity = num(&ctx.paint(layer, crate::expression::style::Paint::HeatmapOpacity, None, &dummy)) as f32;
     if opacity == 0.0 {
         return out;
     }
-    let intensity = num(&ctx.paint(layer, "heatmap-intensity", None, &dummy)) as f32;
+    let intensity = num(&ctx.paint(layer, crate::expression::style::Paint::HeatmapIntensity, None, &dummy)) as f32;
     // The offscreen framebuffer is a quarter of the canvas (sizes truncated like GLsizei).
     let (w4, h4) = (target.w / 4, target.h / 4);
     if w4 == 0 || h4 == 0 {
@@ -62,8 +62,10 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
         let to_world = ctx.tile_to_world(&tf.tile);
         let extrude_scale = EXTENT / ctx.tile_px(&tf.tile);
         for f in ctx.bucket_features(layer, tf, None) {
-            let weight = num(&ctx.paint(layer, "heatmap-weight", Some(&f), &tf.tile)) as f32;
-            let radius = num(&ctx.paint(layer, "heatmap-radius", Some(&f), &tf.tile)) as f32;
+            let weight =
+                num(&ctx.paint(layer, crate::expression::style::Paint::HeatmapWeight, Some(&f), &tf.tile)) as f32;
+            let radius =
+                num(&ctx.paint(layer, crate::expression::style::Paint::HeatmapRadius, Some(&f), &tf.tile)) as f32;
             // Kernel extent where it falls to `ZERO`, in units of the radius.
             let s = (-2.0 * (ZERO / weight / intensity / GAUSS_COEF).ln()).sqrt() / 3.0;
             if !s.is_finite() {

@@ -567,7 +567,7 @@ struct Gradient {
 
 impl Gradient {
     fn new(layer: &Layer, ctx: &Ctx, clips: &[(f64, f64)], width: usize) -> Gradient {
-        let prop = layer.paint("line-gradient");
+        let prop = layer.paint(crate::expression::style::Paint::LineGradient);
         let nearest = prop.as_expression().is_some_and(|e| e.is_step());
         let rows = clips
             .iter()
@@ -761,10 +761,10 @@ impl LineBucket {
             unreachable!();
         };
         let l = |name| ctx.layout(layer, name, None, tile);
-        let join = l("line-join");
-        let cap = l("line-cap");
-        let miter = num(&l("line-miter-limit"));
-        let round = num(&l("line-round-limit"));
+        let join = l(crate::expression::style::Layout::LineJoin);
+        let cap = l(crate::expression::style::Layout::LineCap);
+        let miter = num(&l(crate::expression::style::Layout::LineMiterLimit));
+        let round = num(&l(crate::expression::style::Layout::LineRoundLimit));
         let join_str = join.as_str().unwrap_or("miter");
         let cap_str = cap.as_str().unwrap_or("butt");
         let mut b = Builder::default();
@@ -867,7 +867,12 @@ impl LineBucket {
 
         let layout = |f| {
             let l = |name| ctx.layout(layer, name, f, &tf.tile);
-            (l("line-join"), l("line-cap"), num(&l("line-miter-limit")), num(&l("line-round-limit")))
+            (
+                l(crate::expression::style::Layout::LineJoin),
+                l(crate::expression::style::Layout::LineCap),
+                num(&l(crate::expression::style::Layout::LineMiterLimit)),
+                num(&l(crate::expression::style::Layout::LineRoundLimit)),
+            )
         };
         let shared = shared_layout.then(|| layout(None));
         let mut b = Builder::default();
@@ -981,7 +986,7 @@ pub fn draw_line(
     let mut needs_state = false;
     // Dash textures by dasharray and cap (MapLibre's LineAtlas).
     let mut dashes = Vec::new();
-    let dash = layer.paint("line-dasharray");
+    let dash = layer.paint(crate::expression::style::Paint::LineDasharray);
     let shared_dash = dash.is_feature_constant();
     let floor_zoom = ctx.transform.zoom.floor();
     let is_mercator = ctx.transform.warp().is_none();
@@ -1003,17 +1008,17 @@ pub fn draw_line(
         // Layout lives in the bucket. Paint can change at fractional zooms even when the bucket is reused.
         let paint = |f| {
             let p = |name| ctx.paint(layer, name, f, &tf.tile);
-            let opacity = num(&p("line-opacity"));
+            let opacity = num(&p(crate::expression::style::Paint::LineOpacity));
             if opacity < MIN_OPACITY {
                 return None;
             }
             Some(LinePaint {
                 opacity,
-                width: num(&p("line-width")),
-                gap: num(&p("line-gap-width")),
-                offset: num(&p("line-offset")),
-                blur: num(&p("line-blur")),
-                c: color(&p("line-color"), opacity),
+                width: num(&p(crate::expression::style::Paint::LineWidth)),
+                gap: num(&p(crate::expression::style::Paint::LineGapWidth)),
+                offset: num(&p(crate::expression::style::Paint::LineOffset)),
+                blur: num(&p(crate::expression::style::Paint::LineBlur)),
+                c: color(&p(crate::expression::style::Paint::LineColor), opacity),
             })
         };
         let shared = if shared_paint {
@@ -1031,8 +1036,8 @@ pub fn draw_line(
                 return None;
             }
             // A non-data-driven dasharray uses the layer's cap only if that is constant too.
-            let round = (!shared_dash || layer.layout("line-cap").is_feature_constant())
-                && ctx.layout(layer, "line-cap", f, &tf.tile).as_str() == Some("round");
+            let round = (!shared_dash || layer.layout(crate::expression::style::Layout::LineCap).is_feature_constant())
+                && ctx.layout(layer, crate::expression::style::Layout::LineCap, f, &tf.tile).as_str() == Some("round");
             let d: Vec<f64> = a.iter().map(num).collect();
             Some(dashes.iter().position(|(k, r, _)| *k == d && *r == round).unwrap_or_else(|| {
                 let texture = make_dash(&d, round);
@@ -1045,10 +1050,10 @@ pub fn draw_line(
         let thin_layout_for = |feature: Option<&BucketFeature>| {
             let l = |name| ctx.layout(layer, name, feature, &tf.tile);
             super::line_segment::ThinLayout {
-                cap: super::line_segment::Cap::parse(l("line-cap").as_str()),
-                join: super::line_segment::Join::parse(l("line-join").as_str()),
-                miter_limit: num(&l("line-miter-limit")),
-                round_limit: num(&l("line-round-limit")),
+                cap: super::line_segment::Cap::parse(l(crate::expression::style::Layout::LineCap).as_str()),
+                join: super::line_segment::Join::parse(l(crate::expression::style::Layout::LineJoin).as_str()),
+                miter_limit: num(&l(crate::expression::style::Layout::LineMiterLimit)),
+                round_limit: num(&l(crate::expression::style::Layout::LineRoundLimit)),
             }
         };
         let shared_thin_layout = (can_thin_tile && shared_layout).then(|| thin_layout_for(None));
@@ -1232,7 +1237,8 @@ pub fn draw_line(
         let LineGeom::Tessellated(tess) = &*geom else { unreachable!() };
         let tileratio = 512.0 * 2f64.powf(floor_zoom.max(0.0) - tf.tile.canonical.z as f64) / EXTENT;
         let gradient = has_gradient.then(|| {
-            let step = layer.paint("line-gradient").as_expression().is_some_and(|e| e.is_step());
+            let step =
+                layer.paint(crate::expression::style::Paint::LineGradient).as_expression().is_some_and(|e| e.is_step());
             let width = if step {
                 let overzoom = if tf.tile.canonical.z == source_maxzoom {
                     (2f64.powf(map_max_zoom - tf.tile.canonical.z as f64)).ceil()
@@ -1365,7 +1371,13 @@ fn dash_width(ctx: &Ctx, layer: &Layer, f: &BucketFeature, tf: &TileFeatures, fl
     if floor_zoom == ctx.transform.zoom {
         return width;
     }
-    let w = num(&ctx.eval_paint(layer, layer.paint("line-width"), Some(f), &tf.tile, floor_zoom));
+    let w = num(&ctx.eval_paint(
+        layer,
+        layer.paint(crate::expression::style::Paint::LineWidth),
+        Some(f),
+        &tf.tile,
+        floor_zoom,
+    ));
     if w > 0.0 { w } else { width }
 }
 
@@ -1395,7 +1407,7 @@ fn draw_feature(
     }
     let floor_zoom = ctx.transform.zoom.floor();
     let pattern = if has_pattern {
-        let prop = layer.paint("line-pattern");
+        let prop = layer.paint(crate::expression::style::Paint::LinePattern);
         let v = if prop.is_feature_constant() {
             ctx.eval(prop, None, &tf.tile, floor_zoom)
         } else {
@@ -1472,11 +1484,12 @@ fn draw_feature(
         && gradient.is_none()
         && offset == 0.0
         && gapwidth == 0.0
-        && let Some(cap_round) = match ctx.layout(layer, "line-cap", Some(f), &tf.tile).as_str() {
-            Some("butt") | None => Some(false),
-            Some("round") => Some(true),
-            _ => None,
-        }
+        && let Some(cap_round) =
+            match ctx.layout(layer, crate::expression::style::Layout::LineCap, Some(f), &tf.tile).as_str() {
+                Some("butt") | None => Some(false),
+                Some("round") => Some(true),
+                _ => None,
+            }
     {
         let l = |name| ctx.layout(layer, name, Some(f), &tf.tile);
         let thin = ThinLine {
@@ -1486,10 +1499,10 @@ fn draw_feature(
             c,
             cap_round,
             polygon: f.ty == GeomType::Polygon,
-            join: match l("line-join").as_str() {
-                Some("round") => Join::Round(num(&l("line-round-limit"))),
+            join: match l(crate::expression::style::Layout::LineJoin).as_str() {
+                Some("round") => Join::Round(num(&l(crate::expression::style::Layout::LineRoundLimit))),
                 Some("bevel") => Join::Miter(1.05),
-                _ => Join::Miter(num(&l("line-miter-limit"))),
+                _ => Join::Miter(num(&l(crate::expression::style::Layout::LineMiterLimit))),
             },
             dash: dash.map(|d| (d, sdfgamma, floorwidth_f, scale_x)),
         };
@@ -2645,8 +2658,10 @@ mod tests {
         let mut previous = None;
         for zoom in [2.0, 2.75, 2.25, 2.0] {
             let mut reference = Renderer::new(&dynamic, view(zoom)).unwrap();
-            assert!(!reference.style.layers[0].paint("line-width").is_feature_constant());
-            assert!(!reference.style.layers[0].paint("line-dasharray").is_feature_constant());
+            assert!(!reference.style.layers[0].paint(crate::expression::style::Paint::LineWidth).is_feature_constant());
+            assert!(
+                !reference.style.layers[0].paint(crate::expression::style::Paint::LineDasharray).is_feature_constant()
+            );
             shared.set_view(view(zoom));
             let rgba = shared.render().unwrap();
             assert!(rgba.iter().any(|&v| v != 0));

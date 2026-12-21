@@ -191,8 +191,8 @@ impl HillshadeParams {
 
     fn new_inner(layer: &Layer, ctx: &Ctx, allow_local_viewport: bool) -> Option<HillshadeParams> {
         let t = super::dummy_tile();
-        let p = |n: &str| ctx.paint(layer, n, None, &t);
-        let exaggeration = num(&p("hillshade-exaggeration")) as f32;
+        let p = |n: crate::expression::style::Paint| ctx.paint(layer, n, None, &t);
+        let exaggeration = num(&p(crate::expression::style::Paint::HillshadeExaggeration)) as f32;
         if exaggeration == 0.0 {
             return None;
         }
@@ -206,10 +206,10 @@ impl HillshadeParams {
             Value::Color(_) => vec![color(&v, 1.0)],
             _ => vec![],
         };
-        let mut direction = numbers(p("hillshade-illumination-direction"));
-        let mut altitude = numbers(p("hillshade-illumination-altitude"));
-        let mut highlights: Vec<Rgba> = colors(p("hillshade-highlight-color"));
-        let mut shadows: Vec<Rgba> = colors(p("hillshade-shadow-color"));
+        let mut direction = numbers(p(crate::expression::style::Paint::HillshadeIlluminationDirection));
+        let mut altitude = numbers(p(crate::expression::style::Paint::HillshadeIlluminationAltitude));
+        let mut highlights: Vec<Rgba> = colors(p(crate::expression::style::Paint::HillshadeHighlightColor));
+        let mut shadows: Vec<Rgba> = colors(p(crate::expression::style::Paint::HillshadeShadowColor));
         let sources = highlights.len().max(1);
         let n = direction.len().max(altitude.len()).max(highlights.len()).max(shadows.len()).max(1);
         fn pad<T: Copy>(v: &mut Vec<T>, n: usize, fallback: T) {
@@ -220,7 +220,7 @@ impl HillshadeParams {
         pad(&mut altitude, n, 45.0);
         pad(&mut highlights, n, [1.0; 4]);
         pad(&mut shadows, n, [0.0, 0.0, 0.0, 1.0]);
-        let viewport = p("hillshade-illumination-anchor").as_str() != Some("map");
+        let viewport = p(crate::expression::style::Paint::HillshadeIlluminationAnchor).as_str() != Some("map");
         let bearing = -ctx.transform.bearing_rad;
         let local_viewport = allow_local_viewport && viewport;
         let azimuths: Vec<f32> = direction
@@ -228,7 +228,7 @@ impl HillshadeParams {
             .map(|d| (d.to_radians() + if viewport && !local_viewport { bearing } else { 0.0 }) as f32)
             .collect();
         let altitudes: Vec<f32> = altitude.iter().map(|a| a.to_radians() as f32).collect();
-        let method = match p("hillshade-method").as_str() {
+        let method = match p(crate::expression::style::Paint::HillshadeMethod).as_str() {
             Some("basic") => 4,
             Some("combined") => 1,
             Some("igor") => 2,
@@ -247,7 +247,7 @@ impl HillshadeParams {
         Some(HillshadeParams {
             method,
             exaggeration,
-            accent: color(&p("hillshade-accent-color"), 1.0),
+            accent: color(&p(crate::expression::style::Paint::HillshadeAccentColor), 1.0),
             azimuth,
             lights,
             base,
@@ -255,7 +255,11 @@ impl HillshadeParams {
             shadows,
             highlights,
             sources,
-            filter: if p("resampling").as_str() == Some("nearest") { Filter::Nearest } else { Filter::Linear },
+            filter: if p(crate::expression::style::Paint::Resampling).as_str() == Some("nearest") {
+                Filter::Nearest
+            } else {
+                Filter::Linear
+            },
             local_viewport,
             fallback_turn: [bearing.cos() as f32, bearing.sin() as f32],
         })
@@ -591,7 +595,7 @@ pub fn ramp_texel(c: &crate::expression::color::Color) -> [u8; 4] {
 impl ColorRamp {
     pub fn new(layer: &Layer, ctx: &Ctx) -> ColorRamp {
         let t = super::dummy_tile();
-        let prop = layer.paint("color-relief-color");
+        let prop = layer.paint(crate::expression::style::Paint::ColorReliefColor);
         let mut elevations = Vec::new();
         let mut colors = Vec::new();
         if let Some(e) = prop.as_expression()
@@ -615,7 +619,7 @@ impl ColorRamp {
         ColorRamp {
             elevations,
             colors,
-            opacity: num(&ctx.paint(layer, "color-relief-opacity", None, &t)) as f32,
+            opacity: num(&ctx.paint(layer, crate::expression::style::Paint::ColorReliefOpacity, None, &t)) as f32,
             filter: if ctx.paint(layer, "resampling", None, &t).as_str() == Some("nearest") {
                 Filter::Nearest
             } else {
