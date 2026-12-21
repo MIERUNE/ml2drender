@@ -130,6 +130,61 @@ fn initial_style(mut wrapper: Value, load_style: impl FnOnce(&str) -> Value) -> 
     style
 }
 
+// The GL JS Mercator view matrix applies -roll, pitch and -bearing in
+// that order. At zero pitch the two rotations share an axis. Combining
+// them would change the value of the bearing expression.
+fn reads_bearing(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => a.first().is_some_and(|op| op == "bearing") || a.iter().any(reads_bearing),
+        Value::Object(o) => o.values().any(reads_bearing),
+        _ => false,
+    }
+}
+
+fn static_fixture(style: &mut Value) {
+    let test = &style["metadata"]["test"];
+    if test.get("operations").is_some() || test.get("fadeDuration").is_some_and(|d| d.as_f64() != Some(0.)) {
+        return;
+    }
+    if let Some(roll) = style["roll"].as_f64().filter(|&r| r != 0.)
+        && style.get("pitch").is_none_or(|p| p.as_f64() == Some(0.))
+        && style.get("projection").is_none_or(|p| p["type"] == "mercator")
+        && !reads_bearing(&style["layers"])
+    {
+        style["bearing"] = json!(style["bearing"].as_f64().unwrap_or(0.) + roll);
+        style.as_object_mut().unwrap().remove("roll");
+    }
+    // The harness draws this PNG at its natural size into a canvas. For
+    // a static frame both sources use the same image quad and raster paint.
+    let canvas = &style["metadata"]["test"]["addFakeCanvas"];
+    let (Some(id), Some(path)) = (canvas["id"].as_str(), canvas["image"].as_str()) else { return };
+    let path = path.strip_prefix("./").unwrap_or(path);
+    if id.is_empty()
+        || !path.ends_with(".png")
+        || !path.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_./".contains(&c))
+        || !path.split('/').all(|s| !matches!(s, "" | "." | ".."))
+    {
+        return;
+    }
+    let url = format!("local://{path}");
+    let id = id.to_owned();
+    let Some(sources) = style.get_mut("sources").and_then(Value::as_object_mut) else { return };
+    let mut used = false;
+    for source in sources.values_mut() {
+        if source["type"] == "canvas" && source["canvas"] == id && source.get("url").is_none() {
+            let source = source.as_object_mut().unwrap();
+            source.remove("canvas");
+            source.remove("animate");
+            source.insert("type".into(), json!("image"));
+            source.insert("url".into(), json!(url));
+            used = true;
+        }
+    }
+    if used {
+        style["metadata"]["test"].as_object_mut().unwrap().remove("addFakeCanvas");
+    }
+}
+
 // A single local image installed before the first drawable frame can use
 // the normal sprite path. Never collapse image replacement or layer edits.
 struct InitialImage {
@@ -252,6 +307,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
         .collect();
     let outcomes = run_cases(&cases, |(id, path)| {
         let mut style = initial_style(read_json(path), |file| read_json(&suite.assets.join("styles").join(file)));
+        static_fixture(&mut style);
         let image = initial_image(&mut style);
         let mut layer_types: BTreeSet<String> = style["layers"]
             .as_array()
@@ -1214,6 +1270,62 @@ mod tests {
         apply_operations(&mut r, &style, view, &suite).unwrap();
         let mut fresh = Renderer::new(&next.to_string(), view).unwrap();
         assert_eq!(r.render().unwrap(), fresh.render().unwrap());
+    }
+
+    #[test]
+    fn flat_roll_adds_to_bearing_only_when_unobservable() {
+        let style = json!({"roll":45,"bearing":30,"layers":[{"type":"symbol"}]});
+        let mut flat = style.clone();
+        static_fixture(&mut flat);
+        assert_eq!(flat["bearing"], 75.);
+        assert!(flat.get("roll").is_none());
+        for other in [
+            json!({"pitch":1}),
+            json!({"projection":{"type":"globe"}}),
+            json!({"projection":{"type":["global-state","projection"]}}),
+            json!({"layers":[{"filter":[">",["bearing"],40]}]}),
+            json!({"metadata":{"test":{"operations":[["setBearing",25]]}}}),
+        ] {
+            let mut unsupported = style.clone();
+            unsupported.as_object_mut().unwrap().extend(other.as_object().unwrap().clone());
+            let original = unsupported.clone();
+            static_fixture(&mut unsupported);
+            assert_eq!(unsupported, original);
+            assert!(exclusion(&json!({}), &unsupported).is_some());
+        }
+    }
+
+    #[test]
+    fn fake_canvas_requires_a_matching_static_local_png() {
+        let style = json!({
+            "sources":{"photo":{"type":"canvas","animate":false,"canvas":"frame","coordinates":[[1,1],[2,1],[2,0],[1,0]]}},
+            "metadata":{"test":{"addFakeCanvas":{"id":"frame","image":"./image/0.png"}}}
+        });
+        let mut converted = style.clone();
+        static_fixture(&mut converted);
+        let source = &converted["sources"]["photo"];
+        assert_eq!(source["type"], "image");
+        assert_eq!(source["url"], "local://image/0.png");
+        assert_eq!(source["coordinates"], style["sources"]["photo"]["coordinates"]);
+        assert!(source.get("canvas").is_none() && source.get("animate").is_none());
+        assert!(converted["metadata"]["test"].get("addFakeCanvas").is_none());
+        for file in ["/x.png", "../x.png", "image/%2E%2E/x.png", "image/../x.png", "https://example.com/x.png", "x.jpg"]
+        {
+            let mut invalid = style.clone();
+            invalid["metadata"]["test"]["addFakeCanvas"]["image"] = json!(file);
+            let original = invalid.clone();
+            static_fixture(&mut invalid);
+            assert_eq!(invalid, original);
+        }
+        let mut wrong_id = style.clone();
+        wrong_id["metadata"]["test"]["addFakeCanvas"]["id"] = json!("other");
+        let mut update = style.clone();
+        update["metadata"]["test"]["operations"] = json!([["wait"], ["updateFakeCanvas", "photo", "a.png", "b.png"]]);
+        for mut unsupported in [wrong_id, update] {
+            let original = unsupported.clone();
+            static_fixture(&mut unsupported);
+            assert_eq!(unsupported, original);
+        }
     }
 
     #[test]

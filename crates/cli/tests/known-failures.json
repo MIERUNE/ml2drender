@@ -17,6 +17,11 @@
     "basic-v9/z0-narrow-y": {"max_diff_pixels": 22},
     "basic-v9/z0-wide-x": {"max_diff_pixels": 22},
     "bright-v9/z0": {"max_diff_pixels": 64, "max_hyab_rmse": 0.005774},
+    "canvas/default": {
+      "max_diff_pixels": 3,
+      "max_hyab_rmse": 0.03139,
+      "reason": "The PNG-backed canvas has the same reference and output as image/default. Use the same bounds."
+    },
     "circle-radius/antimeridian": {"max_diff_pixels": 2, "max_hyab_rmse": 0.010578},
     "color-relief/hillshade": {"max_hyab_rmse": 0.006732},
     "combinations/background-opaque--heatmap-translucent": {"max_hyab_rmse": 0.014505},
