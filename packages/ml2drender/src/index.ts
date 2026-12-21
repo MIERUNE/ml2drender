@@ -466,8 +466,8 @@ class WasmBackend implements Backend {
         ? this.wasm.renderer_from_style(cachedStyle(this.wasm, this.style), ...args)
         : this.withBytes(this.style, (ptr, len) => this.wasm.renderer_new(ptr, len, ...args));
       if (!handle) throw new Error(decoder.decode(this.output()));
-      // A core that is not reused drops buckets as soon as they are drawn.
-      if (this.ttlMs === 0) this.wasm.renderer_set_keep_buckets(handle, 0);
+      // A core that discards buckets after each render drops them as soon as they are drawn.
+      if (this.ttlMs === 0 || this.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
       // Expiring a positive TTL starts a new generation of requests. Zero-TTL
       // batches may still share downloads with an earlier, active batch.
       core = { handle, createdAt: now, active: 0, retired: false, uses: 0, pending: zero ? this.pending : new Map() };

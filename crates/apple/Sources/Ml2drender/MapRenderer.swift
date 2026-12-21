@@ -498,8 +498,8 @@ public actor MapRenderer {
             slot = current
         } else {
             let core = try Core(style: String(decoding: style, as: UTF8.self))
-            // A core that is not reused drops buckets as soon as they are drawn.
-            if ttl == 0 { core.setKeepBuckets(false) }
+            // A core that discards buckets after each render drops them as soon as they are drawn.
+            if ttl == 0 || tiles != .lru { core.setKeepBuckets(false) }
             slot = Slot(core: core, createdAt: now)
             current = slot
         }

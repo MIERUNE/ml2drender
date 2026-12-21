@@ -20,7 +20,7 @@ woff2-patched = { version = "0.4", optional = true }
 unicode-segmentation = { version = "1.13", optional = true }
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"], optional = true }
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
-ml2drender-style = { package = "ml-style-vm", git = "https://github.com/MIERUNE/ml-style-vm.git", rev = "51da3e46fc326ae8bf474bd0ca85b3b307143527" }
+ml2drender-style = { package = "ml-style-vm", git = "https://github.com/MIERUNE/ml-style-vm.git", rev = "d30f430ad2d484731afcc2b8616142b8f1e5936f" }
 serde_json.workspace = true
 indexmap = "2"
 unicode-normalization = "0.1"
