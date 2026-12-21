@@ -277,9 +277,7 @@ impl Projection {
             && g.globeness >= 0.9999
         {
             let (sinphi, cosphi) = Self::globe_lat_sin_cos(y, cache);
-            let dlon = lng - self.p.lon_0;
-            let dlon = if dlon.abs() <= 180.0 { dlon } else { (dlon + 540.0).rem_euclid(360.0) - 180.0 };
-            return g.forward_pure_row(dlon.to_radians(), sinphi, cosphi);
+            return g.forward_pure_row(self.p.globe_lam(lng), sinphi, cosphi);
         }
         if let Method::Laea(l) = &self.method
             && l.pole == 0.0
@@ -379,7 +377,7 @@ impl Projection {
         {
             let (pairs, rest) = points.as_chunks_mut::<2>();
             for [a, b] in pairs {
-                match g.forward_pure_rows2(self.p.lam(a[0]), self.p.lam(b[0]), a[1], b[1]) {
+                match g.forward_pure_rows2(self.p.globe_lam(a[0]), self.p.globe_lam(b[0]), a[1], b[1]) {
                     Some([pa, pb]) => (*a, *b) = (pa, pb),
                     None => {
                         (*a, *b) =
@@ -826,6 +824,15 @@ impl Origin {
     fn lam(&self, lng: f64) -> f64 {
         (lng - self.lon_0).to_radians()
     }
+
+    /// Wrap before converting to radians on a pure globe. A full turn must project
+    /// to exactly the center meridian, even for the SIMD pair of adjacent vertices.
+    fn globe_lam(&self, lng: f64) -> f64 {
+        let dlon = lng - self.lon_0;
+        let dlon = if dlon.abs() <= 180.0 { dlon } else { (dlon + 540.0).rem_euclid(360.0) - 180.0 };
+        dlon.to_radians()
+    }
+
     fn out(&self, p: [f64; 2]) -> [f64; 2] {
         [(self.origin[0] + p[0]) / self.to_meter, (self.origin[1] + p[1]) / self.to_meter]
     }
@@ -3734,6 +3741,20 @@ mod tests {
         assert!(xy[0].is_finite() && xy[1].is_finite());
         let back = z20.inverse(xy).unwrap();
         assert!(close(back, p, 1e-9), "z20 roundtrip {p:?} -> {back:?}");
+    }
+
+    #[test]
+    fn globe_rows_keep_wrapped_meridians_on_the_center_line() {
+        let cache = LatitudeCache::default();
+        for lng in [-180.0, 180.0] {
+            let globe = Projection::globe([lng, 18.0], 150.0, 768.0, 900.0, 1.0);
+            let mut points = [[-lng, 0.5], [lng, 0.5], [lng, 0.55], [-lng, 0.55], [-lng, 0.525]];
+            globe.project_world_rows(&mut points, &cache);
+            for [x, y] in points {
+                assert!(y.is_finite());
+                assert_eq!(x, 0.0);
+            }
+        }
     }
 
     #[test]

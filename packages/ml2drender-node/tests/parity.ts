@@ -310,6 +310,27 @@ const simdSuites: {
     run: (r) => r.renderView({ center: [10, 35], zoom: 2.3, bearing: 22, width: 160, height: 160 }),
   },
   {
+    // The left edge at -180 degrees is exactly on the view's center meridian.
+    // Even a tiny sin(-2π) residual can put its outline in the adjacent column.
+    name: 'globe fill on the wrapped center meridian',
+    maxPremul: 0,
+    style: {
+      version: 8,
+      projection: { type: 'globe' },
+      sources: {
+        v: { type: 'geojson', data: {
+          type: 'Polygon',
+          coordinates: [[[-180, -10], [-150, -10], [-150, 10], [-180, 10], [-180, -10]]],
+        } },
+      },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': 'white' } },
+        { id: 'polygon', type: 'fill', source: 'v', paint: { 'fill-color': 'black', 'fill-opacity': 0.5 } },
+      ],
+    },
+    run: (r) => r.renderView({ center: [180, 18], zoom: 0.8, width: 256, height: 256 }),
+  },
+  {
     name: 'globe fills + lines + SDF point/line symbols + projective image',
     maxPremul: 2,
     style: {
