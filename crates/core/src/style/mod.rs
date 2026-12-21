@@ -16,6 +16,8 @@ pub struct Layer {
     pub circle_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
     pub text_paint_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
     pub icon_paint_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
+    pub text_field_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
+    pub global_state_keys: Option<ex::analysis::LayerGlobalStateKeys>,
     pub spec: ex::style::Layer,
     pub filter_batch: Option<ex::plan::FilterGroup>,
 }
@@ -89,6 +91,8 @@ impl Style {
                 circle_plan: Default::default(),
                 text_paint_plan: Default::default(),
                 icon_paint_plan: Default::default(),
+                text_field_plan: Default::default(),
+                global_state_keys: spec.global_state_keys(),
                 filter_batch,
                 spec,
             });

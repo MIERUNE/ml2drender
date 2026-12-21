@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use crate::hash::FxHasher;
 
@@ -185,7 +186,7 @@ pub struct SymbolInstance {
 
 pub struct SymbolFeature {
     pub f: BucketFeature,
-    pub text: Option<Formatted>,
+    pub text: Option<Arc<Formatted>>,
     pub font_stack: String,
     pub icon: Option<String>,
     pub sort_key: Option<f64>,
@@ -340,7 +341,7 @@ pub fn overlap_mode(layer: &Layer, ctx: &Ctx, tile: &RenderTile, kind: &str) -> 
 }
 
 pub struct FeatureText {
-    pub text: Option<Formatted>,
+    pub text: Option<Arc<Formatted>>,
     pub font_stack: String,
 }
 
@@ -357,7 +358,7 @@ fn font_stack(font: &Value) -> String {
 struct LabelStyle {
     has_text: bool,
     /// `text-field`, if the same expression result for every feature (before token resolution).
-    text_field: Option<Formatted>,
+    text_field: Option<Arc<Formatted>>,
     /// The font stack, if the same for every feature.
     font: Option<String>,
     /// `text-transform`, if the same for every feature.
@@ -367,11 +368,19 @@ struct LabelStyle {
     icon_tokens: bool,
 }
 
-fn value_to_formatted(v: Value) -> Formatted {
+fn value_to_formatted(v: Value) -> Arc<Formatted> {
     match v {
-        Value::Formatted(t) => std::sync::Arc::unwrap_or_clone(t),
-        Value::Null => Formatted { sections: vec![] },
-        v => Formatted::from(v.to_js_string()),
+        Value::Formatted(t) => t,
+        Value::Null => Arc::new(Formatted { sections: vec![] }),
+        v => Arc::new(Formatted::from(v.to_js_string())),
+    }
+}
+
+fn value_ref_to_formatted(v: &Value) -> Arc<Formatted> {
+    match v {
+        Value::Formatted(t) => Arc::clone(t),
+        Value::Null => Arc::new(Formatted { sections: vec![] }),
+        v => Arc::new(Formatted::from(v.to_js_string())),
     }
 }
 
@@ -417,7 +426,14 @@ impl LabelStyle {
 }
 
 /// The text of a feature (`text-field` with tokens and `text-transform`), if the layer has text.
-fn feature_text(layer: &Layer, ctx: &Ctx, tile: &RenderTile, style: &LabelStyle, f: &BucketFeature) -> FeatureText {
+fn feature_text(
+    layer: &Layer,
+    ctx: &Ctx,
+    tile: &RenderTile,
+    style: &LabelStyle,
+    f: &BucketFeature,
+    text_scan: &mut Option<crate::expression::plan::PropertyScan<'_>>,
+) -> FeatureText {
     if !style.has_text {
         return FeatureText { text: None, font_stack: String::new() };
     }
@@ -426,14 +442,17 @@ fn feature_text(layer: &Layer, ctx: &Ctx, tile: &RenderTile, style: &LabelStyle,
         None => font_stack(&ctx.layout(layer, "text-font", Some(f), tile)),
     };
     let mut text = match &style.text_field {
-        Some(template) => template.clone(),
-        None => value_to_formatted(ctx.layout(layer, "text-field", Some(f), tile)),
+        Some(template) => Arc::clone(template),
+        None => match text_scan.as_mut() {
+            Some(scan) => {
+                let row = scan.evaluate(&f.feature);
+                #[cfg(test)]
+                assert_eq!(row[0].to_json(), ctx.layout(layer, "text-field", Some(f), tile).to_json());
+                value_ref_to_formatted(&row[0])
+            }
+            None => value_to_formatted(ctx.layout(layer, "text-field", Some(f), tile)),
+        },
     };
-    if style.text_tokens {
-        for s in &mut text.sections {
-            s.text = resolve_tokens(&f.feature.properties, &s.text);
-        }
-    }
     let feature_transform;
     let transform = match &style.transform {
         Some(transform) => transform,
@@ -442,14 +461,24 @@ fn feature_text(layer: &Layer, ctx: &Ctx, tile: &RenderTile, style: &LabelStyle,
             &feature_transform
         }
     };
-    for s in &mut text.sections {
-        match transform.as_str() {
-            Some("uppercase") => s.text = s.text.to_uppercase(),
-            Some("lowercase") => s.text = s.text.to_lowercase(),
-            _ => {}
+    let case_transform = matches!(transform.as_str(), Some("uppercase" | "lowercase"));
+    let needs_arabic = || text.sections.iter().any(|s| !s.text.is_ascii() && s.text.chars().any(unicode::is_arabic));
+    if style.text_tokens || case_transform || needs_arabic() {
+        let formatted = Arc::make_mut(&mut text);
+        if style.text_tokens {
+            for s in &mut formatted.sections {
+                s.text = resolve_tokens(&f.feature.properties, &s.text);
+            }
         }
-        if let Cow::Owned(shaped) = arabic::shape(&s.text) {
-            s.text = shaped;
+        for s in &mut formatted.sections {
+            match transform.as_str() {
+                Some("uppercase") => s.text = s.text.to_uppercase(),
+                Some("lowercase") => s.text = s.text.to_lowercase(),
+                _ => {}
+            }
+            if let Cow::Owned(shaped) = arabic::shape(&s.text) {
+                s.text = shaped;
+            }
         }
     }
     FeatureText { text: Some(text), font_stack }
@@ -474,10 +503,29 @@ pub struct GlyphPlan {
 
 /// Delay geometry, icon lookup and sorting until the bucket is built.
 fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyle) -> Vec<SymbolFeature> {
-    ctx.filtered_features(layer, tf, None, false)
+    let features = ctx.filtered_features(layer, tf, None, false);
+    if features.is_empty() {
+        return Vec::new();
+    }
+    let lookup = |name: &str| ctx.images.contains_key(name);
+    let env = ctx.eval_environment(tf.tile.overscaled_z as f64).with_image_lookup(&lookup);
+    let mut text_scan = if style.has_text && style.text_field.is_none() {
+        layer
+            .text_field_plan
+            .get_or_init(|| layer.prepare_properties([crate::expression::style::Layout::TextField]).map(Box::new))
+            .as_ref()
+            .map(|plan| {
+                let mut scan = plan.scan(&env);
+                scan.set_tile(Ctx::canonical(&tf.tile));
+                scan
+            })
+    } else {
+        None
+    };
+    features
         .into_iter()
         .map(|f| {
-            let FeatureText { text, font_stack } = feature_text(layer, ctx, &tf.tile, style, &f);
+            let FeatureText { text, font_stack } = feature_text(layer, ctx, &tf.tile, style, &f, &mut text_scan);
             SymbolFeature { f, text, font_stack, icon: None, sort_key: None }
         })
         .collect()

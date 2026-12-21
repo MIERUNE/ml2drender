@@ -725,6 +725,12 @@ impl BucketKey {
     pub(crate) fn geometry(layer: &Layer, ctx: &Ctx) -> Self {
         Self::Geometry { layout: layer.layout_group_index(), crs: ctx.transform.crs_key() }
     }
+
+    pub(crate) fn layout_group(&self) -> usize {
+        match *self {
+            Self::Geometry { layout, .. } | Self::RoundedFill { layout, .. } | Self::Symbol { layout, .. } => layout,
+        }
+    }
 }
 
 /// Camera-independent bucket data of one tile, by layout group. It lives as long as the tile's
