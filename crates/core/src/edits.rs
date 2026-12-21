@@ -48,9 +48,26 @@ impl Renderer {
         let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
         let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
         let editor = style.editor.as_mut().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
+        let edits: Vec<LayerEdit<'a>> = edits.into_iter().collect();
+        let raw_snapshot: Vec<RawEdit<'a>> = edits
+            .iter()
+            .filter_map(|e| match e {
+                LayerEdit::Layout { id, property, value } => {
+                    Some(RawEdit::Layout { id, property, value: value.clone() })
+                }
+                LayerEdit::Filter { id, filter } => Some(RawEdit::Filter { id, filter: filter.clone() }),
+                LayerEdit::ZoomRange { id, min, max } => Some(RawEdit::ZoomRange { id, min: *min, max: *max }),
+                _ => None,
+            })
+            .collect();
         let changes = editor.apply_edits(edits).map_err(|e| Error::Style(e.to_string()))?;
         if changes.edited.is_empty() {
             return Ok(());
+        }
+        if let Some(raw_layers) = style.raw_layers.as_mut() {
+            for edit in raw_snapshot {
+                apply_raw_layer_edit(raw_layers, edit);
+            }
         }
 
         let mut dirty = HashSet::default();
@@ -129,6 +146,129 @@ impl Renderer {
     /// instead of preserving its previous value.
     pub fn set_layer_zoom_range(&mut self, id: &str, min: Option<f64>, max: Option<f64>) -> Result<(), Error> {
         self.apply_layer_edits([LayerEdit::ZoomRange { id, min, max }])
+    }
+
+    /// Set a paint property. JSON null restores the default.
+    pub fn set_paint_property(&mut self, id: &str, name: &str, value: J) -> Result<(), Error> {
+        let raw_layers =
+            self.style.raw_layers.as_ref().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
+        let index = raw_layers
+            .iter()
+            .position(|l| l["id"].as_str() == Some(id))
+            .ok_or_else(|| Error::Style(format!("layer {id:?} not found")))?;
+        let mut next_layers = raw_layers.clone();
+        let obj =
+            next_layers[index].as_object_mut().ok_or_else(|| Error::Style(format!("layer {id:?} is not an object")))?;
+        if value.is_null() {
+            if let Some(paint) = obj.get_mut("paint").and_then(J::as_object_mut) {
+                paint.shift_remove(name);
+            }
+        } else {
+            let paint = obj.entry("paint").or_insert_with(|| J::Object(Default::default()));
+            let paint =
+                paint.as_object_mut().ok_or_else(|| Error::Style(format!("layer {id:?} paint is not an object")))?;
+            paint.insert(name.to_owned(), value);
+        }
+        let mut doc = serde_json::json!({ "version": 8, "layers": next_layers });
+        if let Some(state) = &self.style.raw_state {
+            doc["state"] = state.clone();
+        }
+        let editor = ex_layer_editor(&doc)?;
+        let spec = editor.layers()[index].clone();
+
+        let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
+        let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
+        let layer = &mut style.layers[index];
+        let dirty_group = layer.layout_group_index();
+        let promote_id = layer.promote_id.take();
+        *layer = style::Layer::prepare(spec, layer.filter_batch.clone());
+        layer.promote_id = promote_id;
+        style.editor = Some(editor);
+        style.raw_layers = Some(doc["layers"].as_array().cloned().unwrap_or_default());
+        style.update_state_reader(index);
+
+        let mut reset_symbols = *style.layers[index].layer_type() == LayerType::Symbol;
+        let source_id = style.layers[index].source().map(str::to_owned);
+        self.feature_dependent[dirty_group] = false;
+        let peers: Vec<_> = style.layers.iter().filter(|l| l.layout_group_index() == dirty_group).collect();
+        render::mark_feature_dependent_groups(&mut self.feature_dependent, peers);
+        if let Some(src_id) = source_id.as_deref()
+            && let Some(source) = self.sources.get_mut(src_id)
+        {
+            reset_symbols |= source.include_layer_inputs(&style.layers[index]);
+            source.buckets.get_mut().retain(|_, tile| {
+                let mut buckets = tile.borrow_mut();
+                buckets.retain(|k, _| k.layout_group() != dirty_group);
+                !buckets.is_empty()
+            });
+        }
+        if reset_symbols {
+            self.fades = None;
+            *self.glyph_plan.get_mut() = None;
+        } else {
+            self.invalidate_frame();
+        }
+        if let Some(style) = detached {
+            self.style = Rc::new(style);
+        }
+        Ok(())
+    }
+}
+
+fn ex_layer_editor(doc: &J) -> Result<crate::expression::style::LayerEditor, Error> {
+    crate::expression::style::LayerEditor::new(doc).map_err(|e| Error::Style(e.to_string()))
+}
+
+enum RawEdit<'a> {
+    Layout { id: &'a str, property: &'a str, value: J },
+    Filter { id: &'a str, filter: J },
+    ZoomRange { id: &'a str, min: Option<f64>, max: Option<f64> },
+}
+
+fn apply_raw_layer_edit(raw_layers: &mut [J], edit: RawEdit<'_>) {
+    let id = match &edit {
+        RawEdit::Layout { id, .. } | RawEdit::Filter { id, .. } | RawEdit::ZoomRange { id, .. } => *id,
+    };
+    let Some(layer) = raw_layers.iter_mut().find(|l| l["id"].as_str() == Some(id)) else { return };
+    let Some(obj) = layer.as_object_mut() else { return };
+    match edit {
+        RawEdit::Layout { property, value, .. } => {
+            if value.is_null() {
+                if let Some(layout) = obj.get_mut("layout").and_then(J::as_object_mut) {
+                    layout.shift_remove(property);
+                }
+            } else {
+                let layout = obj.entry("layout").or_insert_with(|| J::Object(Default::default()));
+                if let Some(layout) = layout.as_object_mut() {
+                    layout.insert(property.to_owned(), value);
+                }
+            }
+        }
+        RawEdit::Filter { filter, .. } => {
+            if filter.is_null() {
+                obj.shift_remove("filter");
+            } else {
+                obj.insert("filter".to_owned(), filter);
+            }
+        }
+        RawEdit::ZoomRange { min, max, .. } => {
+            match min {
+                Some(v) => {
+                    obj.insert("minzoom".to_owned(), J::from(v));
+                }
+                None => {
+                    obj.shift_remove("minzoom");
+                }
+            }
+            match max {
+                Some(v) => {
+                    obj.insert("maxzoom".to_owned(), J::from(v));
+                }
+                None => {
+                    obj.shift_remove("maxzoom");
+                }
+            }
+        }
     }
 }
 
@@ -362,5 +502,40 @@ mod tests {
         assert!(first == r.render().unwrap());
         r.set_filter("a", json!(false)).unwrap();
         assert!(first == r.render().unwrap());
+    }
+
+    #[test]
+    fn set_paint_property_updates_rendering_state_and_stays_in_sync_with_layout_edits() {
+        let mut doc = example();
+        doc["state"] = json!({"accent":{"default":"green"}});
+        let view = View::tile(0, 0, 0, 64);
+        let compiled = CompiledStyle::compile(&doc.to_string()).unwrap();
+        let mut r = Renderer::from_style(&compiled, view);
+        let initial = r.render().unwrap();
+        let center = |pixels: &[u8]| pixels.as_chunks::<4>().0[32 * 64 + 32];
+        assert_eq!(center(&initial), [0, 0, 255, 255]);
+
+        // Missing layer is an error and leaves the shared style attached.
+        assert!(r.set_paint_property("missing", "fill-color", json!("green")).is_err());
+        assert!(Rc::ptr_eq(&r.style, &compiled.style));
+
+        // Update paint to read global-state, verify state reader tracking and rendering.
+        r.set_paint_property("b", "fill-color", json!(["global-state", "accent"])).unwrap();
+        assert!(!Rc::ptr_eq(&r.style, &compiled.style));
+        assert_eq!(center(&r.render().unwrap()), [0, 128, 0, 255]);
+        r.set_global_state_json(Some(r#"{"accent":"yellow"}"#)).unwrap();
+        assert_eq!(center(&r.render().unwrap()), [255, 255, 0, 255]);
+
+        // Interleave with layout edit and make sure the paint change is preserved.
+        r.set_layout_property("border", "visibility", json!("none")).unwrap();
+        assert_eq!(center(&r.render().unwrap()), [255, 255, 0, 255]);
+
+        // Null restores the default paint (black fill).
+        r.set_paint_property("b", "fill-color", J::Null).unwrap();
+        assert_eq!(center(&r.render().unwrap()), [0, 0, 0, 255]);
+        assert!(r.style.state_readers.is_empty());
+
+        // Original compiled style and sibling renderers remain untouched.
+        assert_eq!(center(&Renderer::from_style(&compiled, view).render().unwrap()), [0, 0, 255, 255]);
     }
 }

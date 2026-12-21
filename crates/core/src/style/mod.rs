@@ -96,6 +96,8 @@ fn state_reader(index: usize, layer: &Layer) -> Option<StateReader> {
 #[derive(Clone)]
 pub struct Style {
     pub(crate) editor: Option<ex::style::LayerEditor>,
+    pub(crate) raw_layers: Option<Vec<J>>,
+    pub(crate) raw_state: Option<J>,
     pub sprites: Vec<crate::sprite::SpriteSpec>,
     pub glyphs: Option<String>,
     #[cfg(feature = "font-faces")]
@@ -131,6 +133,8 @@ impl Style {
     pub fn parse(json: J) -> Self {
         // Keep lenient rendering of malformed styles without exposing ambiguous edits.
         let editor = ex::style::LayerEditor::new(&json).ok();
+        let raw_layers = editor.is_some().then(|| json["layers"].as_array().cloned().unwrap_or_default());
+        let raw_state = editor.is_some().then(|| json.get("state").filter(|v| !v.is_null()).cloned()).flatten();
         let (layers, symbols) = match &editor {
             Some(editor) => Self::prepare_layers(editor.layers()),
             None => Self::prepare_layers(&ex::style::CompiledLayers::compile(&json).0),
@@ -155,6 +159,8 @@ impl Style {
             projection,
             projection_state_keys,
             editor,
+            raw_layers,
+            raw_state,
         }
     }
 

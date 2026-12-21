@@ -548,9 +548,10 @@ fn render(
     suite: &Suite,
     out_dir: &Path,
 ) -> Result<Vec<u8>, String> {
-    let edits = style["metadata"]["test"]["operations"]
-        .as_array()
-        .is_some_and(|ops| ops.iter().any(|op| op[0].as_str().is_some_and(|name| LAYER_OPERATIONS.contains(&name))));
+    let edits = style["metadata"]["test"]["operations"].as_array().is_some_and(|ops| {
+        ops.iter()
+            .any(|op| op[0].as_str().is_some_and(|name| LAYER_OPERATIONS.contains(&name) || name == "setPaintProperty"))
+    });
     let mut r = Renderer::new(&style.to_string(), view).map_err(|e| e.to_string())?;
     if let Some(p) = projected {
         r.set_projected_view(p).map_err(|e| e.to_string())?;
@@ -651,7 +652,9 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
     };
     let mut global_state = serde_json::Map::new();
     let settle = ops.iter().any(|op| {
-        op[0].as_str().is_some_and(|name| CAMERA_OPERATIONS.contains(&name) || LAYER_OPERATIONS.contains(&name))
+        op[0].as_str().is_some_and(|name| {
+            CAMERA_OPERATIONS.contains(&name) || LAYER_OPERATIONS.contains(&name) || name == "setPaintProperty"
+        })
     });
     let mut zoom_ranges: BTreeMap<&str, (Option<f64>, Option<f64>)> = BTreeMap::new();
     if let Some(layers) = style["layers"].as_array() {
@@ -695,6 +698,12 @@ fn apply_operations(r: &mut Renderer, style: &Value, mut view: View, suite: &Sui
                 if !next.is_some_and(|name| LAYER_OPERATIONS.contains(&name)) {
                     r.apply_layer_edits(edits.drain(..)).map_err(|e| e.to_string())?;
                 }
+            }
+            "setPaintProperty" => {
+                let id = op[1].as_str().ok_or("expected a layer ID")?;
+                let prop = op[2].as_str().ok_or("expected a paint property")?;
+                let value = op.get(3).cloned().unwrap_or(Value::Null);
+                r.set_paint_property(id, prop, value).map_err(|e| e.to_string())?;
             }
             "setGlobalStateProperty" => {
                 let Some(key) = op.get(1).and_then(Value::as_str) else { continue };
@@ -830,6 +839,7 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
                     && op.get(4).is_none()
                     && op[2].as_str().is_some_and(|k| rule("layout_properties", k).is_none())
             }
+            Some("setPaintProperty") => op.get(3).is_some() && op.get(4).is_none(),
             Some("setLayerZoomRange") => op.get(3).is_some() && op.get(4).is_none(),
             Some("setFilter") => op.get(2).is_some() && op.get(3).is_none(),
             Some(name) => STATE_OPERATIONS.contains(&name),
@@ -838,7 +848,8 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
     if let Some(op) = ops.filter_map(|o| o[0].as_str()).find(|op| {
         !NOOP_OPERATIONS.contains(op)
             && !STATE_OPERATIONS.contains(op)
-            && !(static_replay && (CAMERA_OPERATIONS.contains(op) || LAYER_OPERATIONS.contains(op)))
+            && !(static_replay
+                && (CAMERA_OPERATIONS.contains(op) || LAYER_OPERATIONS.contains(op) || *op == "setPaintProperty"))
     }) {
         return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
     }
@@ -1083,7 +1094,7 @@ mod tests {
         assert_eq!(exclusion(&rules, &style), None);
         for op in [
             json!(["wait", 100]),
-            json!(["setPaintProperty", "a", "fill-opacity", 0]),
+            json!(["setPaintProperty", "a", "fill-opacity", 0, {}]),
             json!(["setFilter", "a", null, {}]),
             json!(["setLayoutProperty", "a", "symbol-height-offset", 5]),
         ] {
