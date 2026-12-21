@@ -5,7 +5,6 @@
 use crate::expression::js::{number_to_string as js_number_to_string, round as js_round};
 use crate::expression::{EvalContext, Expression, Feature as EvalFeature, Object, Value};
 use crate::mvt::{Feature, GeomType, Layer};
-use std::rc::Rc;
 use std::sync::Arc;
 
 const SCALE: f64 = 1073741824.0; // 0x40000000
@@ -166,7 +165,8 @@ pub struct Point {
 }
 
 /// `clusterProperties`: per property, the map and reduce expressions.
-pub type ClusterProperties = Rc<[(Arc<str>, Expression, Expression)]>;
+/// Compiled `clusterProperties`, as parsed by the style VM.
+pub type ClusterProperties = Arc<[crate::expression::source::ClusterProperty]>;
 
 #[derive(Clone)]
 pub struct Options {
@@ -254,7 +254,7 @@ impl ClusterIndex {
             return self.cluster_props[item.prop as usize].clone();
         }
         let props = &self.points[item.id as usize].props;
-        self.options.properties.iter().map(|(k, m, _)| (k.clone(), eval(m, props, None))).collect()
+        self.options.properties.iter().map(|p| (p.name.clone(), eval(&p.map, props, None))).collect()
     }
 
     fn cluster(&mut self, tree: &mut Tree, zoom: i64) -> (Vec<i32>, Vec<Item>) {
@@ -297,9 +297,9 @@ impl ClusterIndex {
                         }
                         let other = Arc::new(self.map(&tree.data[n]));
                         let acc = &mut self.cluster_props[prop_index as usize];
-                        for (k, _, red) in self.options.properties.iter() {
-                            let v = eval(red, &other, acc.get(k).cloned());
-                            acc.insert(k.clone(), v);
+                        for p in self.options.properties.iter() {
+                            let v = eval(&p.reduce, &other, acc.get(&p.name).cloned());
+                            acc.insert(p.name.clone(), v);
                         }
                     }
                 }
@@ -404,7 +404,7 @@ mod tests {
             radius: 800.0,
             extent: 8192.0,
             generate_id: false,
-            properties: Rc::from([]),
+            properties: Arc::from([]),
         };
         let idx = ClusterIndex::new(vec![pt(0.5, 0.5), pt(0.500001, 0.5), pt(0.9, 0.9)], opts);
         let z0 = idx.tile(0, 0, 0);
