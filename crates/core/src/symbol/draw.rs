@@ -1542,28 +1542,28 @@ fn js_round32(v: f64) -> f64 {
 
 /// GL JS's collision debug overlay (`drawCollisionDebug`) for one symbol layer: text boxes, then
 /// line label circles, then icon boxes. Boxes are 1 px `gl.LINES`; circles are smoothstep rings.
-pub fn draw_collision_debug(target: &mut Target, ctx: &Ctx, placements: &[Vec<super::placement::InstancePlacement>]) {
+pub fn draw_collision_debug(target: &mut Target, ctx: &Ctx, debug: &[Vec<Option<super::placement::CollisionDebug>>]) {
     let t = ctx.transform;
     let scale = [target.w as f64 / t.width, target.h as f64 / t.height];
-    let all = || placements.iter().flatten().filter_map(|p| Some((p, p.debug.as_deref()?)));
+    let all = || debug.iter().flatten().flatten();
     // `collision_box.fragment.glsl`: red, or half-transparent blue when placed, at half alpha.
     let box_color = |placed: bool, unused: bool| -> Rgba {
         let c = if placed { [0.0, 0.0, 0.5, 0.25] } else { [0.5, 0.0, 0.0, 0.5] };
         if unused { c.map(|v| v * 0.1) } else { c }
     };
-    for (p, d) in all() {
+    for d in all() {
         if let Some((b, unused)) = d.text {
-            debug_box(target, b, scale, box_color(p.text, unused));
+            debug_box(target, b, scale, box_color(d.text_placed, unused));
         }
     }
-    for (_, d) in all() {
+    for d in all() {
         for c in &d.circles {
             debug_circle(target, *c, scale, d.collided);
         }
     }
-    for (p, d) in all() {
+    for d in all() {
         if let Some((b, unused)) = d.icon {
-            debug_box(target, b, scale, box_color(p.icon, unused));
+            debug_box(target, b, scale, box_color(d.icon_placed, unused));
         }
     }
 }
@@ -1576,28 +1576,44 @@ fn debug_box(target: &mut Target, b: [f64; 4], scale: [f64; 2], c: Rgba) {
     }
     // A vertex on a pixel border belongs to the pixel before it (the diamond's left/bottom corner).
     // `a_box_real` is an Int16 attribute: the box is truncated to whole CSS px.
-    let px = |v: f64, s: f64| ((v.trunc() + 0.5) * s).ceil() as i64 - 1;
+    let px = |v: f64, s: f64| (((v.trunc() + 0.5) * s).ceil() as i64).saturating_sub(1);
     let (x0, y0, x1, y1) = (px(b[0], scale[0]), px(b[1], scale[1]), px(b[2], scale[0]), px(b[3], scale[1]));
     let (w, h) = (target.w as i64, target.h as i64);
-    let mut plot = |x: i64, y: i64| {
-        if (0..w).contains(&x) && (0..h).contains(&y) {
-            target.blend((y * w + x) as usize, c);
-        }
-    };
-    if x0 == x1 && y0 == y1 {
+    if x0 > x1 || y0 > y1 || x1 < 0 || y1 < 0 || x0 >= w || y0 >= h || (x0 == x1 && y0 == y1) {
         return;
     }
-    for x in x0..x1 {
-        plot(x, y0);
+    let mut plot = |x: i64, y: i64| target.blend((y * w + x) as usize, c);
+    if x0 == x1 {
+        for y in y0.max(0)..=y1.min(h - 1) {
+            plot(x0, y);
+        }
+        return;
     }
-    for y in y0..y1 {
-        plot(x1, y);
+    if y0 == y1 {
+        for x in x0.max(0)..=x1.min(w - 1) {
+            plot(x, y0);
+        }
+        return;
     }
-    for x in (x0 + 1..=x1).rev() {
-        plot(x, y1);
+    if (0..h).contains(&y0) {
+        for x in x0.max(0)..x1.min(w) {
+            plot(x, y0);
+        }
     }
-    for y in (y0 + 1..=y1).rev() {
-        plot(x0, y);
+    if (0..w).contains(&x1) {
+        for y in y0.max(0)..y1.min(h) {
+            plot(x1, y);
+        }
+    }
+    if (0..h).contains(&y1) {
+        for x in x0.saturating_add(1).max(0)..=x1.min(w - 1) {
+            plot(x, y1);
+        }
+    }
+    if (0..w).contains(&x0) {
+        for y in y0.saturating_add(1).max(0)..=y1.min(h - 1) {
+            plot(x0, y);
+        }
     }
 }
 
@@ -1647,6 +1663,41 @@ mod tests {
             for x in 0..8 {
                 let edge = (1..=5).contains(&x) && (2..=4).contains(&y) && (x == 1 || x == 5 || y == 2 || y == 4);
                 assert_eq!(t.px[y * 8 + x], if edge { once } else { [0; 4] }, "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn collision_debug_box_clamps_huge_boxes_and_avoids_degenerate_double_blend() {
+        let c = [0.0, 0.0, 0.5, 0.25];
+        let once = raster::blend_pixel([0; 4], c);
+
+        // Huge finite coordinates must clamp to viewport bounds without overflowing or spinning.
+        let mut t = Target::new(8, 8);
+        debug_box(&mut t, [-1e30, -1e30, 1e30, 1e30], [1.0, 1.0], c);
+        assert!(t.px.iter().all(|&p| p == [0; 4]));
+
+        debug_box(&mut t, [-1e30, 2.0, 1e30, 5.0], [1.0, 1.0], c);
+        for y in 0..8 {
+            for x in 0..8 {
+                assert_eq!(t.px[y * 8 + x], if y == 2 || y == 5 { once } else { [0; 4] }, "({x}, {y})");
+            }
+        }
+
+        // Degenerate 1-px vertical and horizontal boxes must draw each pixel once.
+        let mut v = Target::new(8, 8);
+        debug_box(&mut v, [3.0, 1.0, 3.0, 6.0], [1.0, 1.0], c);
+        for y in 0..8 {
+            for x in 0..8 {
+                assert_eq!(v.px[y * 8 + x], if x == 3 && (1..=6).contains(&y) { once } else { [0; 4] }, "v({x}, {y})");
+            }
+        }
+
+        let mut h = Target::new(8, 8);
+        debug_box(&mut h, [1.0, 4.0, 6.0, 4.0], [1.0, 1.0], c);
+        for y in 0..8 {
+            for x in 0..8 {
+                assert_eq!(h.px[y * 8 + x], if y == 4 && (1..=6).contains(&x) { once } else { [0; 4] }, "h({x}, {y})");
             }
         }
     }
