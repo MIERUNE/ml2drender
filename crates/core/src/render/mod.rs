@@ -2598,6 +2598,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         _ => true,
     };
     for (tf, bucket, outlines, projected) in prepared {
+        let rect = tf.mask.rectangle_clip(target.clip);
+        let clip_rect = rect.unwrap_or(target.clip);
+        let outline_mask = rect.is_none().then_some(tf.mask);
         let mut cache = projected.as_slice();
         let to_world = world_of(tf);
         let to_screen = |p: [f64; 2]| ctx.transform.world_to_screen(to_world(p));
@@ -2622,6 +2625,10 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 && f64::from(polygon.bounds[3]) <= EXTENT + SMOOTH_BUFFER
         };
         for (range, paint, pattern_size) in outlines {
+            let solid_blender = match paint {
+                FillPaint::Color(color) => Some(line_segment::Blender::new(color)),
+                FillPaint::Pattern { .. } => None,
+            };
             for polygon in &bucket.polygons[range] {
                 let is_smooth_poly = tile_smooth && !polygon.edge && !clip_z0 && poly_near(polygon);
                 let is_flat_poly = tile_flat && is_smooth_poly;
@@ -2666,27 +2673,23 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
                     let open = len >= 2 && points[start] != points[start + len - 1];
                     // Solid Mercator, smooth projected, and on-map pure-globe outlines have no varyings, seams or bent edges.
-                    if let FillPaint::Color(color) = paint
+                    if let Some(blender) = &solid_blender
                         && (!ctx.transform.is_projected() || is_smooth_poly || pure_globe_outline)
                     {
                         let ring = &screen[start..start + len];
-                        let mut segment = |a, b| {
-                            raster::line(
-                                target,
-                                &|x, y| tf.mask.get(x, y) && visible(y * w + x),
-                                a,
-                                b,
-                                &mut |dist, _| {
-                                    let alpha = 1.0 - raster::smoothstep(0.0, 1.0, dist as f32);
-                                    Some(color.map(|c| c * alpha))
-                                },
-                            );
-                        };
                         for &[a, b] in ring.array_windows::<2>() {
-                            segment(a, b);
+                            raster::line_solid(target, clip_rect, outline_mask, &visible, a, b, blender);
                         }
                         if open {
-                            segment(ring[len - 1], ring[0]);
+                            raster::line_solid(
+                                target,
+                                clip_rect,
+                                outline_mask,
+                                &visible,
+                                ring[len - 1],
+                                ring[0],
+                                blender,
+                            );
                         }
                         start += len;
                         continue;

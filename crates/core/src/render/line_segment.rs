@@ -162,7 +162,7 @@ struct Endpoint {
 }
 
 /// Per-feature premultiplied alpha blender with constants hoisted outside the pixel loop.
-struct Blender {
+pub(super) struct Blender {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     c255: core::arch::wasm32::v128,
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -174,7 +174,7 @@ struct Blender {
 
 impl Blender {
     #[inline]
-    fn new(c: Rgba) -> Self {
+    pub(super) fn new(c: Rgba) -> Self {
         let c255 = c.map(|v| v * 255.0);
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
@@ -190,7 +190,7 @@ impl Blender {
     }
 
     #[inline(always)]
-    fn blend(&self, dest: [u8; 4], alpha: f32) -> [u8; 4] {
+    pub(super) fn blend(&self, dest: [u8; 4], alpha: f32) -> [u8; 4] {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use core::arch::wasm32::*;
