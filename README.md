@@ -406,6 +406,11 @@ under Node's WASI runtime. It always checks renderer reuse. Run
 artifact contains the reports and diagnostic images. The separate
 `pnpm test:parity` exercises the published JavaScript API.
 
+On a Mac, the native and WASI reports can also [compare fixtures with GL JS on
+Metal](docs/measurements/gl-js-metal.md). The captures are not checked in;
+set `ML2D_METAL_DIR` to a capture directory. The comparison is diagnostic and
+never changes a verdict.
+
 The `test-summary` artifact includes the per-case verdicts and hashes in
 `results.json` and the two render times in `reuse.json`. The times are wall
 microseconds spent inside `render()`, excluding fixture loading and image
