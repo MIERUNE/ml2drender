@@ -9,7 +9,7 @@ use super::shaping::{self, ONE_EM, Tex, WritingMode};
 use crate::expression::Value;
 use crate::image::Filter;
 use crate::render::raster::{self, Rgba, Target};
-use crate::render::{Ctx, EXTENT, color, num, rgba};
+use crate::render::{Ctx, EXTENT, color, num};
 use crate::style::{Layer, PropValue};
 use crate::tile::{RenderTile, Transform};
 use std::borrow::Cow;
@@ -583,7 +583,7 @@ fn paint_for(
     if let Some(scan) = pass.scan.as_mut() {
         let row = scan.evaluate_with_state(&feature.f.feature, ctx.feature_state(pass.layer, &feature.f));
         let fill = match override_color {
-            Some(c) => rgba(c, 1.0),
+            Some(c) => crate::render::rgba_from_color(&c, 1.0),
             None => color(&row[0], 1.0),
         };
         return Paint {
@@ -601,7 +601,7 @@ fn paint_for(
         }
     };
     let fill = match override_color {
-        Some(c) => rgba(c, 1.0),
+        Some(c) => crate::render::rgba_from_color(&c, 1.0),
         None => color(&p(0), 1.0),
     };
     Paint {

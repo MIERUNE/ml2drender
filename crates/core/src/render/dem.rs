@@ -202,7 +202,7 @@ impl HillshadeParams {
             _ => vec![],
         };
         let colors = |v: Value| match v {
-            Value::ColorArray(a) => a.iter().map(|c| super::rgba(*c, 1.0)).collect(),
+            Value::ColorArray(a) => a.iter().map(|c| super::rgba_from_color(c, 1.0)).collect(),
             Value::Color(_) => vec![color(&v, 1.0)],
             _ => vec![],
         };
