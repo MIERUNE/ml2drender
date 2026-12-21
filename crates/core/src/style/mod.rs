@@ -185,6 +185,15 @@ impl Style {
         (layers, symbols)
     }
 
+    pub fn is_identity_with_state(&self, zoom: f64, global_state: Option<&ex::GlobalState>) -> bool {
+        let Some(root) = &self.projection else { return false };
+        let mut env = ex::Environment::at_zoom(zoom).with_supported_script(self.script_check());
+        if let Some(state) = global_state {
+            env = env.with_global_state(state.clone());
+        }
+        root.evaluate(ex::style::Projection::Type, &env).as_ref().and_then(ex::Value::as_str) == Some("identity")
+    }
+
     /// MapLibre GL JS's `globeness` (0 = flat Web Mercator, 1 = vertical-perspective globe,
     /// 0..1 = transition between them) for the style's `projection.type` at `zoom`.
     #[cfg(test)]
@@ -253,10 +262,10 @@ mod tests {
         ]}));
         assert_eq!(style.symbols, [(1, 1), (2, 2), (3, 1), (4, 2), (5, 5)]);
         let child = &style.layers[3];
-        assert!(child.layout_properties().is_set("text-overlap"));
-        assert!(child.layout_properties().resolves_tokens("text-field"));
-        assert!(child.paint_properties().is_set("text-color"));
-        assert!(!style.layers[4].layout_properties().resolves_tokens("text-field"));
+        assert!(child.layout_properties().is_set(crate::expression::style::Layout::TextOverlap));
+        assert!(child.layout_properties().resolves_tokens(crate::expression::style::Layout::TextField));
+        assert!(child.paint_properties().is_set(crate::expression::style::Paint::TextColor));
+        assert!(!style.layers[4].layout_properties().resolves_tokens(crate::expression::style::Layout::TextField));
     }
 
     #[test]
@@ -265,7 +274,9 @@ mod tests {
             "version": 8, "state": {"limit": {"default": 5}}, "sources": {},
             "layers": [{"id": "l", "type": "line", "source": "x", "layout": {"line-miter-limit": ["global-state", "limit"]}}]
         }));
-        let v = s.layers[0].layout("line-miter-limit").evaluate(&ex::EvalContext::at_zoom(5.0));
+        let v = s.layers[0]
+            .layout(crate::expression::style::Layout::LineMiterLimit)
+            .evaluate(&ex::EvalContext::at_zoom(5.0));
         assert_eq!(v.as_f64(), Some(5.0));
     }
 

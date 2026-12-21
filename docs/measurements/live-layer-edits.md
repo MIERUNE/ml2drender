@@ -14,18 +14,19 @@ or mixed structural and property/state changes remain excluded.
 ## Coverage
 
 Measured on macOS arm64 with GL JS fixtures `e99b5baab` and demotiles
-`601ae60`. The current baseline is `5b59216` after #224 and #232.
+`601ae60`. The current baseline is `d137b3d` after #225, #235 and #236.
 
 | Native release | GL JS passes | Known failures | Skips | Projected passes |
 | --- | ---: | ---: | ---: | ---: |
 | Baseline `a2ed69a` | 1,274 | 14 | 578 | 11 |
 | [Inline style replacement](set-style.md), verified at `5b59216` | 1,348 | 14 | 504 | 11 |
-| Live layer, source and image edits | 1,376 | 14 | 476 | 11 |
-| With `font-faces` | 1,380 | 14 | 472 | 11 |
+| Initial source setup, idle waits and identity projection at `d137b3d` | 1,360 | 14 | 492 | 11 |
+| Live layer, source and image edits | 1,382 | 14 | 470 | 11 |
+| With `font-faces` | 1,386 | 14 | 466 | 11 |
 
-The increase over inline style replacement is 28 cases. Six also run in
-[#225](https://github.com/MIERUNE/ml2drender/pull/225) as empty-map source
-setup. The remaining 22 are required by the
+Six of the original 28 cases now run in the empty-map setup path from
+[#225](https://github.com/MIERUNE/ml2drender/pull/225). The 22 further
+comparisons are required by the
 [coverage manifest](../../crates/cli/tests/render-coverage.txt).
 
 | Group | Additional cases |
@@ -34,19 +35,19 @@ setup. The remaining 22 are required by the
 | Source changes | 2 |
 | Runtime images | 4 |
 
-All 28 cases match at least one reference with zero pixelmatch differences.
-Of these, 27 meet the default quality check. The reference PNG and rendered
+All 22 cases match at least one reference with zero pixelmatch differences.
+Of these, 21 meet the default quality check. The reference PNG and rendered
 output for `runtime-styling/layer-add-fill` are identical to those for
 `runtime-styling/set-style-layer-add-fill` and `fill-opacity/default` on
 both targets. The three cases share reference hash `95f1211afc802fa6`,
 output hash `3256701de152b434` and HyAB RMSE 0.02317434. The new case uses
 the existing 0.023175 bound. No test-specific exclusion is needed.
 
-Native and WASI SIMD each preserved the status and hash of all 1,373
-baseline renders on the same target. All 1,401 repeat renders matched on
-each target. The 28 additional cases also had identical hashes across
-targets. The native `font-faces` build preserved all 1,401 default hashes
-and all 1,405 repeat renders matched.
+Native and WASI SIMD each preserved the status and hash of all 1,385
+baseline renders on the same target. All 1,407 repeat renders matched on
+each target. The 22 additional cases also had identical hashes across
+targets. The native `font-faces` build preserved all 1,407 default hashes
+and all 1,411 repeat renders matched.
 
 ## Reproduction
 

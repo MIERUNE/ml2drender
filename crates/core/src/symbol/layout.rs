@@ -400,24 +400,30 @@ impl Resolved {
     }
 
     fn at_zoom(layer: &Layer, ctx: &Ctx, tile: &RenderTile, zoom: f64) -> Resolved {
-        let s = |n: &str| ctx.eval(layer.layout(n), None, tile, zoom).as_str().unwrap_or("").to_string();
-        let placement = s("symbol-placement");
+        let s = |n: crate::expression::style::Layout| {
+            ctx.eval(layer.layout(n), None, tile, zoom).as_str().unwrap_or("").to_string()
+        };
+        let placement = s(crate::expression::style::Layout::SymbolPlacement);
         let auto = |v: String| {
             if v == "auto" { if placement != "point" { "map".into() } else { "viewport".into() } } else { v }
         };
-        let text_rotation_alignment = auto(s("text-rotation-alignment"));
-        let icon_rotation_alignment = if layer.layout("icon-rotation-alignment").is_feature_constant() {
-            auto(s("icon-rotation-alignment"))
-        } else {
-            auto("auto".into())
-        };
+        let text_rotation_alignment = auto(s(crate::expression::style::Layout::TextRotationAlignment));
+        let icon_rotation_alignment =
+            if layer.layout(crate::expression::style::Layout::IconRotationAlignment).is_feature_constant() {
+                auto(s(crate::expression::style::Layout::IconRotationAlignment))
+            } else {
+                auto("auto".into())
+            };
         let pitch = |v: String, rot: &str| {
             if v == "auto" { if rot == "map" { "map".into() } else { "viewport".into() } } else { v }
         };
-        let text_pitch_alignment = pitch(s("text-pitch-alignment"), &text_rotation_alignment);
-        let icon_pitch_alignment = pitch(s("icon-pitch-alignment"), &icon_rotation_alignment);
-        let z_order = s("symbol-z-order");
-        let sort_by_key = z_order != "viewport-y" && !layer.layout("symbol-sort-key").is_constant();
+        let text_pitch_alignment =
+            pitch(s(crate::expression::style::Layout::TextPitchAlignment), &text_rotation_alignment);
+        let icon_pitch_alignment =
+            pitch(s(crate::expression::style::Layout::IconPitchAlignment), &icon_rotation_alignment);
+        let z_order = s(crate::expression::style::Layout::SymbolZOrder);
+        let sort_by_key =
+            z_order != "viewport-y" && !layer.layout(crate::expression::style::Layout::SymbolSortKey).is_constant();
         Resolved {
             placement,
             text_rotation_alignment,
@@ -497,10 +503,10 @@ fn value_ref_to_formatted(v: &Value) -> Arc<Formatted> {
 
 impl LabelStyle {
     fn new(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
-        let icon_tokens = layer.layout_properties().resolves_tokens("icon-image");
-        let text_prop = layer.layout("text-field");
+        let icon_tokens = layer.layout_properties().resolves_tokens(crate::expression::style::Layout::IconImage);
+        let text_prop = layer.layout(crate::expression::style::Layout::TextField);
         let text_field = if text_prop.is_constant() {
-            let v = ctx.layout(layer, "text-field", None, tile);
+            let v = ctx.layout(layer, crate::expression::style::Layout::TextField, None, tile);
             let empty = match &v {
                 Value::String(s) => s.is_empty(),
                 Value::Formatted(t) => t.is_empty(),
@@ -512,25 +518,27 @@ impl LabelStyle {
             }
             Some(value_to_formatted(v))
         } else if text_prop.is_feature_constant() {
-            Some(value_to_formatted(ctx.layout(layer, "text-field", None, tile)))
+            Some(value_to_formatted(ctx.layout(layer, crate::expression::style::Layout::TextField, None, tile)))
         } else {
             None
         };
-        let font_prop = layer.layout("text-font");
-        let font = font_prop.is_feature_constant().then(|| ctx.layout(layer, "text-font", None, tile));
+        let font_prop = layer.layout(crate::expression::style::Layout::TextFont);
+        let font = font_prop
+            .is_feature_constant()
+            .then(|| ctx.layout(layer, crate::expression::style::Layout::TextFont, None, tile));
         if font_prop.is_constant() && matches!(&font, Some(Value::Array(a)) if a.is_empty()) {
             return Self { icon_tokens, ..Default::default() };
         }
         let transform = layer
-            .layout("text-transform")
+            .layout(crate::expression::style::Layout::TextTransform)
             .is_feature_constant()
-            .then(|| ctx.layout(layer, "text-transform", None, tile));
+            .then(|| ctx.layout(layer, crate::expression::style::Layout::TextTransform, None, tile));
         LabelStyle {
             has_text: true,
             text_field,
             font: font.as_ref().map(font_stack),
             transform,
-            text_tokens: layer.layout_properties().resolves_tokens("text-field"),
+            text_tokens: layer.layout_properties().resolves_tokens(crate::expression::style::Layout::TextField),
             icon_tokens,
         }
     }
@@ -550,7 +558,7 @@ fn feature_text(
     }
     let font_stack = match &style.font {
         Some(stack) => stack.clone(),
-        None => font_stack(&ctx.layout(layer, "text-font", Some(f), tile)),
+        None => font_stack(&ctx.layout(layer, crate::expression::style::Layout::TextFont, Some(f), tile)),
     };
     let mut text = match &style.text_field {
         Some(template) => Arc::clone(template),
@@ -558,7 +566,10 @@ fn feature_text(
             let scan = text_scan.as_mut().expect("text-field scan initialized");
             let row = scan.evaluate(&f.feature);
             #[cfg(test)]
-            assert_eq!(row[0].to_json(), ctx.layout(layer, "text-field", Some(f), tile).to_json());
+            assert_eq!(
+                row[0].to_json(),
+                ctx.layout(layer, crate::expression::style::Layout::TextField, Some(f), tile).to_json()
+            );
             value_ref_to_formatted(&row[0])
         }
     };
@@ -566,7 +577,7 @@ fn feature_text(
     let transform = match &style.transform {
         Some(transform) => transform,
         None => {
-            feature_transform = ctx.layout(layer, "text-transform", Some(f), tile);
+            feature_transform = ctx.layout(layer, crate::expression::style::Layout::TextTransform, Some(f), tile);
             &feature_transform
         }
     };
@@ -594,7 +605,7 @@ fn feature_text(
 }
 
 fn feature_icon(layer: &Layer, ctx: &Ctx, tile: &RenderTile, style: &LabelStyle, f: &BucketFeature) -> Option<String> {
-    let name = match ctx.layout(layer, "icon-image", Some(f), tile) {
+    let name = match ctx.layout(layer, crate::expression::style::Layout::IconImage, Some(f), tile) {
         Value::ResolvedImage(i) => i.name.clone(),
         Value::String(s) if style.icon_tokens => resolve_tokens(&f.feature.properties, &s),
         Value::String(s) => s.to_string(),
@@ -649,9 +660,9 @@ pub fn glyph_dependencies(
         return None;
     }
     let res = Resolved::new(layer, ctx, &tf.tile);
-    let keep_upright = ctx.layout(layer, "text-keep-upright", None, &tf.tile).is_truthy();
+    let keep_upright = ctx.layout(layer, crate::expression::style::Layout::TextKeepUpright, None, &tf.tile).is_truthy();
     let allow_vertical = res.placement == "point"
-        && matches!(ctx.layout(layer, "text-writing-mode", None, &tf.tile), Value::Array(a) if a.iter().any(|m| m.as_str() == Some("vertical")));
+        && matches!(ctx.layout(layer, crate::expression::style::Layout::TextWritingMode, None, &tf.tile), Value::Array(a) if a.iter().any(|m| m.as_str() == Some("vertical")));
     let labels = prepare_labels(layer, ctx, tf, &style);
     // Code points by font stack: Latin-1 (0..256) in a 256-bit mask and higher code points
     // deduplicated by sort before updating the BTreeSets.
@@ -762,7 +773,7 @@ struct LayoutInputs<'a> {
 impl<'a> LayoutInputs<'a> {
     fn new(layer: &'a Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
         let zoom = tile.overscaled_z as f64;
-        let bind = |name: &str, z| {
+        let bind = |name: crate::expression::style::Layout, z| {
             let prop = layer.layout(name);
             if prop.is_feature_constant() {
                 LayoutInput::Shared(ctx.eval(prop, None, tile, z))
@@ -771,28 +782,28 @@ impl<'a> LayoutInputs<'a> {
             }
         };
         Self {
-            text: layer.layout("text-size"),
-            icon: layer.layout("icon-size"),
-            text_size: bind("text-size", zoom),
-            text_line_height: bind("text-line-height", zoom),
-            text_letter_spacing: bind("text-letter-spacing", zoom),
-            text_anchor: bind("text-anchor", zoom),
-            text_radial_offset: bind("text-radial-offset", zoom),
-            text_offset: bind("text-offset", zoom),
-            text_justify: bind("text-justify", zoom),
-            text_max_width: bind("text-max-width", zoom),
-            icon_offset: bind("icon-offset", zoom),
-            symbol_spacing: bind("symbol-spacing", zoom),
-            text_padding: bind("text-padding", zoom),
-            icon_padding: bind("icon-padding", zoom),
-            text_max_angle: bind("text-max-angle", zoom),
-            icon_text_fit: bind("icon-text-fit", zoom),
-            text_rotate: bind("text-rotate", zoom),
-            icon_rotate: bind("icon-rotate", zoom),
-            keep_upright: ctx.layout(layer, "text-keep-upright", None, tile).is_truthy(),
-            next_text: bind("text-size", zoom + 1.0),
-            next_icon: bind("icon-size", zoom + 1.0),
-            max_text: bind("text-size", 18.0),
+            text: layer.layout(crate::expression::style::Layout::TextSize),
+            icon: layer.layout(crate::expression::style::Layout::IconSize),
+            text_size: bind(crate::expression::style::Layout::TextSize, zoom),
+            text_line_height: bind(crate::expression::style::Layout::TextLineHeight, zoom),
+            text_letter_spacing: bind(crate::expression::style::Layout::TextLetterSpacing, zoom),
+            text_anchor: bind(crate::expression::style::Layout::TextAnchor, zoom),
+            text_radial_offset: bind(crate::expression::style::Layout::TextRadialOffset, zoom),
+            text_offset: bind(crate::expression::style::Layout::TextOffset, zoom),
+            text_justify: bind(crate::expression::style::Layout::TextJustify, zoom),
+            text_max_width: bind(crate::expression::style::Layout::TextMaxWidth, zoom),
+            icon_offset: bind(crate::expression::style::Layout::IconOffset, zoom),
+            symbol_spacing: bind(crate::expression::style::Layout::SymbolSpacing, zoom),
+            text_padding: bind(crate::expression::style::Layout::TextPadding, zoom),
+            icon_padding: bind(crate::expression::style::Layout::IconPadding, zoom),
+            text_max_angle: bind(crate::expression::style::Layout::TextMaxAngle, zoom),
+            icon_text_fit: bind(crate::expression::style::Layout::IconTextFit, zoom),
+            text_rotate: bind(crate::expression::style::Layout::TextRotate, zoom),
+            icon_rotate: bind(crate::expression::style::Layout::IconRotate, zoom),
+            keep_upright: ctx.layout(layer, crate::expression::style::Layout::TextKeepUpright, None, tile).is_truthy(),
+            next_text: bind(crate::expression::style::Layout::TextSize, zoom + 1.0),
+            next_icon: bind(crate::expression::style::Layout::IconSize, zoom + 1.0),
+            max_text: bind(crate::expression::style::Layout::TextSize, 18.0),
         }
     }
 }
@@ -800,9 +811,9 @@ impl<'a> LayoutInputs<'a> {
 impl LayoutInputs<'_> {
     fn can_cache_shaping(&self, layer: &Layer) -> bool {
         let lp = layer.layout_properties();
-        layer.layout("text-font").is_feature_constant()
-            && !lp.is_set("text-variable-anchor")
-            && !lp.is_set("text-variable-anchor-offset")
+        layer.layout(crate::expression::style::Layout::TextFont).is_feature_constant()
+            && !lp.is_set(crate::expression::style::Layout::TextVariableAnchor)
+            && !lp.is_set(crate::expression::style::Layout::TextVariableAnchorOffset)
             && matches!(
                 (
                     &self.text_size,
@@ -840,7 +851,12 @@ pub struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    fn lay(&self, name: &str, f: Option<&BucketFeature>, tile: &RenderTile) -> Value {
+    fn lay<'n>(
+        &self,
+        name: impl crate::expression::style::PropertyName<'n, crate::expression::style::Layout>,
+        f: Option<&BucketFeature>,
+        tile: &RenderTile,
+    ) -> Value {
         self.ctx.layout(self.layer, name, f, tile)
     }
 
@@ -853,8 +869,8 @@ impl Builder<'_> {
         let res = Resolved::new(layer, self.ctx, &tile);
         let can_overlap = overlap_mode(layer, self.ctx, &tile, "text") != "never"
             || overlap_mode(layer, self.ctx, &tile, "icon") != "never"
-            || self.lay("text-ignore-placement", None, &tile).is_truthy()
-            || self.lay("icon-ignore-placement", None, &tile).is_truthy();
+            || self.lay(crate::expression::style::Layout::TextIgnorePlacement, None, &tile).is_truthy()
+            || self.lay(crate::expression::style::Layout::IconIgnorePlacement, None, &tile).is_truthy();
         let by_y = res.z_order == "viewport-y" || (res.z_order == "auto" && !res.sort_by_key);
         let mut bucket = SymbolBucket {
             glyph_layer: None,
@@ -865,8 +881,8 @@ impl Builder<'_> {
             icon: Vec::new(),
             quads: QuadArena::default(),
             line_vertices: Vec::new(),
-            text_size: SizeData::new(layer.layout("text-size"), zoom, self.ctx),
-            icon_size: SizeData::new(layer.layout("icon-size"), zoom, self.ctx),
+            text_size: SizeData::new(layer.layout(crate::expression::style::Layout::TextSize), zoom, self.ctx),
+            icon_size: SizeData::new(layer.layout(crate::expression::style::Layout::IconSize), zoom, self.ctx),
             sdf_icons: false,
             icons_need_linear: false,
             has_cursive_text: false,
@@ -880,7 +896,7 @@ impl Builder<'_> {
         };
         if res.placement == "point" {
             let mut modes = Vec::new();
-            if let Value::Array(a) = self.lay("text-writing-mode", None, &tile) {
+            if let Value::Array(a) = self.lay(crate::expression::style::Layout::TextWritingMode, None, &tile) {
                 for m in a.iter().filter_map(|v| v.as_str()) {
                     let m = if m == "vertical" { WritingMode::Vertical } else { WritingMode::Horizontal };
                     if !modes.contains(&m) {
@@ -933,9 +949,12 @@ impl Builder<'_> {
         prepared: Option<Vec<SymbolFeature>>,
     ) -> Vec<SymbolFeature> {
         let tile = tf.tile;
-        let has_icon = !self.layer.layout("icon-image").is_constant()
-            || self.lay("icon-image", None, &tile).as_str().is_some_and(|s| !s.is_empty())
-            || matches!(self.lay("icon-image", None, &tile), Value::ResolvedImage(_));
+        let has_icon = !self.layer.layout(crate::expression::style::Layout::IconImage).is_constant()
+            || self
+                .lay(crate::expression::style::Layout::IconImage, None, &tile)
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            || matches!(self.lay(crate::expression::style::Layout::IconImage, None, &tile), Value::ResolvedImage(_));
         let point = res.placement == "point";
         let sort_prop = res.sort_by_key.then(|| self.layer.layout(crate::expression::style::Layout::SymbolSortKey));
         let style = LabelStyle::new(self.layer, self.ctx, &tile);
@@ -1148,15 +1167,19 @@ impl Builder<'_> {
             shaped_icon = Some(shaping::shape_icon(
                 img.clone(),
                 offset,
-                self.lay("icon-anchor", Some(f), &tile).as_str().unwrap_or("center"),
+                self.lay(crate::expression::style::Layout::IconAnchor, Some(f), &tile).as_str().unwrap_or("center"),
             ));
             is_sdf_icon = img.sdf;
             if sdf_icons.is_none() {
                 *sdf_icons = Some(is_sdf_icon);
             }
             // `icon-rotate`.constantOr(1) at the tile zoom.
-            let rotate = self.layer.layout("icon-rotate");
-            let rotate = if rotate.is_feature_constant() { num(&self.lay("icon-rotate", None, &tile)) } else { 1.0 };
+            let rotate = self.layer.layout(crate::expression::style::Layout::IconRotate);
+            let rotate = if rotate.is_feature_constant() {
+                num(&self.lay(crate::expression::style::Layout::IconRotate, None, &tile))
+            } else {
+                1.0
+            };
             if img.pixel_ratio != self.ctx.transform.pixel_ratio || rotate != 0.0 {
                 bucket.icons_need_linear = true;
             }
@@ -1188,7 +1211,7 @@ impl Builder<'_> {
         let fit = fit.as_str().unwrap_or("none");
         let mut vertical_icon = None;
         if let (Some(icon), true) = (&shaped_icon, fit != "none") {
-            let padding = match self.lay("icon-text-fit-padding", Some(f), &tile) {
+            let padding = match self.lay(crate::expression::style::Layout::IconTextFitPadding, Some(f), &tile) {
                 Value::Array(a) if a.len() == 4 => std::array::from_fn(|i| num(&a[i])),
                 _ => [0.0; 4],
             };
@@ -1317,8 +1340,9 @@ impl Builder<'_> {
     /// `getTextVariableAnchorOffset`: anchors with offsets in em*ONE_EM units.
     fn variable_anchor_offset(&self, f: &BucketFeature, tile: &RenderTile) -> Option<Vec<(String, P)>> {
         let layout = self.layer.layout_properties();
-        if layout.is_set("text-variable-anchor-offset")
-            && let Value::VariableAnchorOffsetCollection(v) = self.lay("text-variable-anchor-offset", Some(f), tile)
+        if layout.is_set(crate::expression::style::Layout::TextVariableAnchorOffset)
+            && let Value::VariableAnchorOffsetCollection(v) =
+                self.lay(crate::expression::style::Layout::TextVariableAnchorOffset, Some(f), tile)
         {
             let mut out = Vec::new();
             for pair in v.chunks(2) {
@@ -1334,17 +1358,17 @@ impl Builder<'_> {
             }
             return Some(out);
         }
-        if !layout.is_set("text-variable-anchor") {
+        if !layout.is_set(crate::expression::style::Layout::TextVariableAnchor) {
             return None;
         }
-        let anchors = match self.lay("text-variable-anchor", Some(f), tile) {
+        let anchors = match self.lay(crate::expression::style::Layout::TextVariableAnchor, Some(f), tile) {
             Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>(),
             _ => return None,
         };
-        let offset = if layout.is_set("text-radial-offset") {
-            [num(&self.lay("text-radial-offset", Some(f), tile)) * ONE_EM, f64::INFINITY]
+        let offset = if layout.is_set(crate::expression::style::Layout::TextRadialOffset) {
+            [num(&self.lay(crate::expression::style::Layout::TextRadialOffset, Some(f), tile)) * ONE_EM, f64::INFINITY]
         } else {
-            let o = num2(&self.lay("text-offset", Some(f), tile));
+            let o = num2(&self.lay(crate::expression::style::Layout::TextOffset, Some(f), tile));
             [o[0] * ONE_EM, o[1] * ONE_EM]
         };
         Some(

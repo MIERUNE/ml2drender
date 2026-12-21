@@ -53,6 +53,8 @@ pub struct Options {
     pub line_metrics: bool,
     /// `cluster: true`: point clustering instead of tiling.
     pub cluster: Option<crate::supercluster::Options>,
+    /// True for the built-in `identity` projection (`[-90..90]×[-90..90]`, no wrapping).
+    pub identity: bool,
 }
 
 pub struct GeoJsonIndex {
@@ -127,14 +129,18 @@ fn position(v: &J) -> Option<[f64; 2]> {
     Some([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?])
 }
 
-fn convert_line(ring: &J, sq_tolerance: f64, is_polygon: bool) -> Option<Slice> {
+fn convert_line(ring: &J, sq_tolerance: f64, is_polygon: bool, identity: bool) -> Option<Slice> {
     let ring = ring.as_array()?;
     let mut points = Vec::with_capacity(ring.len());
     let mut size = 0.0;
     let (mut x0, mut y0) = (0.0, 0.0);
     for (j, p) in ring.iter().enumerate() {
         let [lng, lat] = position(p)?;
-        let (x, y) = (project_x(lng), project_y(lat));
+        let (x, y) = if identity {
+            (crate::tile::identity_x(lng), crate::tile::identity_y(lat))
+        } else {
+            (project_x(lng), project_y(lat))
+        };
         points.push([x, y, 0.0]);
         if j > 0 {
             size += if is_polygon { (x0 * y - x * y0) / 2.0 } else { ((x - x0).powi(2) + (y - y0).powi(2)).sqrt() };
@@ -171,14 +177,16 @@ impl GeoJsonIndex {
             None => {}
         }
         // World copies for features crossing the antimeridian (geojson-vt `wrap`).
-        let b = options.buffer / EXTENT;
-        let left = clip(&features, -1.0 - b, b, Axis::X);
-        let right = clip(&features, 1.0 - b, 2.0 + b, Axis::X);
-        if !left.is_empty() || !right.is_empty() {
-            let mut merged: Vec<GFeature> = left.into_iter().map(|f| shift(f, 1.0)).collect();
-            merged.extend(clip(&features, -b, 1.0 + b, Axis::X));
-            merged.extend(right.into_iter().map(|f| shift(f, -1.0)));
-            features = merged;
+        if !options.identity {
+            let b = options.buffer / EXTENT;
+            let left = clip(&features, -1.0 - b, b, Axis::X);
+            let right = clip(&features, 1.0 - b, 2.0 + b, Axis::X);
+            if !left.is_empty() || !right.is_empty() {
+                let mut merged: Vec<GFeature> = left.into_iter().map(|f| shift(f, 1.0)).collect();
+                merged.extend(clip(&features, -b, 1.0 + b, Axis::X));
+                merged.extend(right.into_iter().map(|f| shift(f, -1.0)));
+                features = merged;
+            }
         }
         // Clustering only takes the points; other geometries are dropped. Only the positions inside
         // the world: `getTile` looks across the antimeridian by itself, so a world copy would be
@@ -349,14 +357,22 @@ fn convert_feature(out: &mut Vec<GFeature>, f: &J, index: usize, sq_tolerance: f
     } else {
         f.get("id").filter(|v| !v.is_null()).map(Value::from_json)
     };
-    let point = |p: &J| position(p).map(|[x, y]| [project_x(x), project_y(y), 0.0]);
+    let point = |p: &J| {
+        position(p).map(|[x, y]| {
+            if o.identity {
+                [crate::tile::identity_x(x), crate::tile::identity_y(y), 0.0]
+            } else {
+                [project_x(x), project_y(y), 0.0]
+            }
+        })
+    };
     let lines = |ls: &J, poly: bool| -> Vec<Slice> {
-        ls.as_array().into_iter().flatten().filter_map(|l| convert_line(l, sq_tolerance, poly)).collect()
+        ls.as_array().into_iter().flatten().filter_map(|l| convert_line(l, sq_tolerance, poly, o.identity)).collect()
     };
     let geom = match geometry["type"].as_str() {
         Some("Point") => Geom::Points(point(coords).into_iter().collect()),
         Some("MultiPoint") => Geom::Points(coords.as_array().into_iter().flatten().filter_map(point).collect()),
-        Some("LineString") => Geom::Lines(convert_line(coords, sq_tolerance, false).into_iter().collect()),
+        Some("LineString") => Geom::Lines(convert_line(coords, sq_tolerance, false, o.identity).into_iter().collect()),
         Some("MultiLineString") if o.line_metrics => {
             for l in lines(coords, false) {
                 out.push(with_bbox(id.clone(), Geom::Lines(vec![l]), props.clone()));
