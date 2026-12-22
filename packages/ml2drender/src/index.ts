@@ -113,6 +113,7 @@ interface Core {
   backgroundErrors?: Map<string, unknown>;
   uses: number;
   pending: Requests;
+  lastGlobalState?: string | null;
 }
 
 interface PendingRequest {
@@ -509,6 +510,7 @@ class WasmBackend implements Backend {
         }
       }
       if (live) {
+        live.lastGlobalState = undefined;
         forgetFeatureState(live);
         this.refreshNotifications(live);
       }
@@ -539,7 +541,7 @@ class WasmBackend implements Backend {
             throw new Error(decoder.decode(this.output()));
           }
           if (this.ttlMs > 0 && !this.core) {
-            this.core = { handle, createdAt: now, active: 0, retired: false, uses: 0, pending: new Map() };
+            this.core = { handle, createdAt: now, active: 0, retired: false, uses: 0, pending: new Map(), lastGlobalState: null };
             keep = true;
           } else if (this.core) {
             this.core.retired = true;
@@ -637,9 +639,12 @@ class WasmBackend implements Backend {
 
   private setState(core: Core, state: CoreState) {
     const { handle } = core;
-    const globalBytes = state.globalState !== null ? encoder.encode(state.globalState) : new Uint8Array();
-    if (!this.withBytes(globalBytes, (ptr, len) => this.wasm.renderer_set_global_state(handle, ptr, len))) {
-      throw new Error(decoder.decode(this.output()));
+    if (core.lastGlobalState !== state.globalState) {
+      const globalBytes = state.globalState !== null ? encoder.encode(state.globalState) : new Uint8Array();
+      if (!this.withBytes(globalBytes, (ptr, len) => this.wasm.renderer_set_global_state(handle, ptr, len))) {
+        throw new Error(decoder.decode(this.output()));
+      }
+      core.lastGlobalState = state.globalState;
     }
     syncFeatureState(core, state.featureState, (base, json) => {
       const result = this.withBytes(encoder.encode(json), (ptr, len) =>
@@ -884,7 +889,7 @@ class WasmBackend implements Backend {
       const handle = this.instantiateHandle(args);
       // Expiring a positive TTL starts a new generation of requests. Zero-TTL
       // batches may still share downloads with an earlier, active batch.
-      core = { handle, createdAt: now, active: 0, retired: false, uses: 0, pending: zero ? this.pending : new Map() };
+      core = { handle, createdAt: now, active: 0, retired: false, uses: 0, pending: zero ? this.pending : new Map(), lastGlobalState: null };
       this.core = core;
     }
     core.active++;

@@ -829,3 +829,63 @@ console.log('ok: layer edits suppress only obsolete progressive glyph errors');
   r.dispose();
 }
 console.log('ok: ProjectedRenderer.project and unproject');
+
+// 7. Skip redundant globalState WASM crossings when unchanged across renders.
+{
+  const stateStyle: StyleSpecification = {
+    version: 8,
+    state: { tint: { default: '#ff0000' } },
+    sources: {
+      s: {
+        type: 'geojson',
+        data: {
+          type: 'Feature',
+          id: 1,
+          properties: {},
+          geometry: { type: 'Polygon', coordinates: [[[-40, -40], [40, -40], [40, 40], [-40, 40], [-40, -40]]] },
+        },
+      },
+    },
+    layers: [{
+      id: 'fill',
+      type: 'fill',
+      source: 's',
+      paint: { 'fill-color': ['global-state', 'tint'] },
+    }],
+  };
+  let globalCalls = 0;
+  const instantiate = WebAssembly.instantiate;
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+    const { exports } = await instantiate(module);
+    const setGlobal = exports.renderer_set_global_state as (h: number, p: number, l: number) => number;
+    return { exports: {
+      ...exports,
+      renderer_set_global_state(h: number, p: number, l: number) { globalCalls++; return setGlobal(h, p, l); },
+    } };
+  });
+  const r = await MapRenderer.init(stateStyle, { wasm, cache: { ttlMs: Infinity } })
+    .finally(() => spy.mock.restore());
+  try {
+    // Default null state makes zero globalState crossings.
+    assert.deepEqual(centerPixel((await r.renderView(view)).data, 64), [255, 0, 0, 255]);
+    assert.equal(globalCalls, 0);
+
+    // Fresh equal globalState objects across sequential renders cross WASM once.
+    assert.deepEqual(centerPixel((await r.renderView(view, { globalState: { tint: '#00ff00' } })).data, 64), [0, 255, 0, 255]);
+    assert.deepEqual(centerPixel((await r.renderView(view, { globalState: { tint: '#00ff00' } })).data, 64), [0, 255, 0, 255]);
+    assert.equal(globalCalls, 1);
+
+    // Replacing the style clears the cached marker so the next render re-syncs cleanly.
+    await r.setStyle(structuredClone(stateStyle));
+    assert.deepEqual(centerPixel((await r.renderView(view, { globalState: { tint: '#00ff00' } })).data, 64), [0, 255, 0, 255]);
+    assert.equal(globalCalls, 2);
+
+    // Clearing back to defaults sends null once and skips repeats.
+    assert.deepEqual(centerPixel((await r.renderView(view)).data, 64), [255, 0, 0, 255]);
+    assert.deepEqual(centerPixel((await r.renderView(view)).data, 64), [255, 0, 0, 255]);
+    assert.equal(globalCalls, 3);
+  } finally {
+    r.dispose();
+  }
+}
+console.log('ok: unchanged globalState skips redundant WASM crossings');

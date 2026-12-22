@@ -99,7 +99,7 @@ class NativeBackend implements Backend {
   readonly #tiles: TileRetention;
   readonly #queryable: boolean;
   /** The reused core (none with a TTL of 0). */
-  #core: { native: NativeRenderer; createdAt: number } | undefined;
+  #core: { native: NativeRenderer; createdAt: number; lastGlobalState?: string | null } | undefined;
   #queue: Promise<unknown> = Promise.resolve();
 
   constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, queryable: boolean) {
@@ -177,11 +177,12 @@ class NativeBackend implements Backend {
     const now = performance.now();
     if (this.#core && now - this.#core.createdAt < this.#ttlMs) {
       this.#core.native.setStyle(json);
+      this.#core.lastGlobalState = undefined;
       forgetFeatureState(this.#core.native);
     } else {
       const native = new binding.Renderer(json);
       if (this.#ttlMs === 0 || this.#tiles !== 'lru') native.setKeepBuckets(false);
-      this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now };
+      this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now, lastGlobalState: null };
     }
     this.#style = json;
     this.snapshot = snapshot;
@@ -232,7 +233,11 @@ class NativeBackend implements Backend {
       if ('projjson' in view) native.setProjectedView(view);
       else native.setView(view);
       if (state !== undefined) {
-        native.setGlobalState(state.globalState);
+        const tracked = this.#core?.native === native ? this.#core : undefined;
+        if (!tracked || tracked.lastGlobalState !== state.globalState) {
+          native.setGlobalState(state.globalState);
+          if (tracked) tracked.lastGlobalState = state.globalState;
+        }
         syncFeatureState(native, state.featureState, (base, json) => {
           if (native.syncFeatureStates) return native.syncFeatureStates(base, json);
           native.setFeatureStates(json || null);
@@ -280,7 +285,7 @@ class NativeBackend implements Backend {
     }
     const editsJson = this.snapshot.replay;
     if (editsJson) native.applyLayerEdits(editsJson);
-    this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now };
+    this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now, lastGlobalState: null };
     return native;
   }
 }
