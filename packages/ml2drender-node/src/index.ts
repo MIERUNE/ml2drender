@@ -13,11 +13,13 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
   fetchResource, type InitOptions, type RenderResult, styleJson, StyleSnapshot, throwIfAborted,
-  type TileRetention,
+  type FrameOptions, type ScreenCamera, type TileRetention,
 } from '../../ml2drender/src/api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
 
-export type { MapFrame, MapSession, MapSnapshot, SessionDiagnostic, SnapshotOptions, SubmitOutcome } from '../../ml2drender/src/session.ts';
+export type {
+  MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
+} from '../../ml2drender/src/session.ts';
 export { projectedStyle } from '../../ml2drender/src/api.ts';
 export type { MapOverlay } from '../../ml2drender/src/overlays.ts';
 
@@ -30,6 +32,7 @@ export type {
 /** The addon's sans-IO renderer. Calls on one renderer must not overlap. */
 interface NativeRenderer {
   setView(view: CoreView): void;
+  screenCamera(): ScreenCamera | null;
   /** Throws for a CRS the renderer does not support. */
   setProjectedView(view: CoreBox): void;
   /** The source `exportTile` returns; null for none. */
@@ -103,11 +106,15 @@ class NativeBackend implements Backend {
     this.#tiles = tiles;
   }
 
-  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal): Promise<RenderResult> {
+  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
+    let camera: ScreenCamera | undefined;
     const bytes = await this.#enqueue(
-      view, null, state ?? { globalState: null, featureState: null }, signal, (native) => native.render(0),
+      view, null, state ?? { globalState: null, featureState: null }, signal, (native) => {
+        if (frame) camera = native.screenCamera() ?? undefined;
+        return native.render(0);
+      },
     );
-    return { bytes, isLoading: false, isFading: false };
+    return { bytes, isLoading: false, isFading: false, camera };
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {

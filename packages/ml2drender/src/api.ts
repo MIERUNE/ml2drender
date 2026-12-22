@@ -340,11 +340,22 @@ export interface CoreState {
   featureState: string | readonly FeatureState[] | null;
 }
 
+/** A session captures the camera together with the pixels, before backend reuse. */
+export interface FrameOptions {
+  nowMs?: number;
+}
+
+export interface ScreenCamera {
+  project(lng: number, lat: number): [x: number, y: number] | null;
+  unproject(x: number, y: number): [lng: number, lat: number] | null;
+}
+
 /** Result of one backend render, with its own per-frame progressive/fade status. */
 export interface RenderResult {
   bytes: Uint8Array<ArrayBuffer>;
   isLoading: boolean;
   isFading: boolean;
+  camera?: ScreenCamera;
 }
 
 /** What a package runs the core on. Its errors reach the caller as they are. */
@@ -354,7 +365,7 @@ export interface Backend {
   /** The initial declarations and successful edits for this style. */
   readonly snapshot: StyleSnapshot;
   /** The view's RGBA pixels, after loading the resources it needs. */
-  render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, nowMs?: number): Promise<RenderResult>;
+  render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult>;
   /** `source`'s data in the box (see `ProjectedRenderer.getTile`), after loading the resources it needs. */
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>>;
   /** PNG, WebP, or JPEG of `quality` (an integer in 1..=100) of RGBA pixels. */
@@ -816,13 +827,13 @@ export abstract class BaseMapRenderer {
     };
   }
 
-  #draw(view: CoreView | CoreBox, state: CoreState, signal?: AbortSignal): Promise<RenderedImage> {
-    return draw(this.#backend, view, state, signal);
+  async #draw(view: CoreView | CoreBox, state: CoreState, signal?: AbortSignal): Promise<RenderedImage> {
+    return renderedImage(this.#backend, view, await this.#backend.render(view, state, signal));
   }
 }
 
-export async function draw(backend: Backend, view: CoreView | CoreBox, state: CoreState, signal?: AbortSignal, nowMs?: number): Promise<RenderedImage> {
-  const { bytes, isLoading, isFading } = await backend.render(view, state, signal, nowMs);
+export function renderedImage(backend: Backend, view: CoreView | CoreBox, result: RenderResult): RenderedImage {
+  const { bytes, isLoading, isFading } = result;
   const width = Math.round(view.width * view.pixelRatio);
   const height = Math.round(view.height * view.pixelRatio);
   const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);

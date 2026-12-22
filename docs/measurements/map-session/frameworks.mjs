@@ -10,7 +10,7 @@ for (const key of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'Text
   globalThis[key] = dom.window[key];
 }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-const { act, createElement, StrictMode, useLayoutEffect, useRef } = await import('react');
+const { act, createElement, StrictMode, useLayoutEffect, useRef, useState, useSyncExternalStore } = await import('react');
 const { createRoot } = await import('react-dom/client');
 const { mount, unmount, flushSync } = await import('svelte');
 const component = new URL('./Map.svelte', import.meta.url);
@@ -48,8 +48,8 @@ const sources = { g: { type: 'geojson', data: {
 } } };
 const layers = filter => [{ id: 'points', type: 'circle', source: 'g', filter, paint: { 'circle-color': '#ff0000' } }];
 const submitted = promise => { commits.push(promise); };
-const snapshot = filter => ({
-  view: { center: [0, 0], zoom: 2, width: 16, height: 16 },
+const snapshot = (filter, center = [0, 0]) => ({
+  view: { center, zoom: 2, width: 16, height: 16 },
   style: {
     version: 8,
     sources, layers: layers(overlays ? false : filter),
@@ -67,33 +67,47 @@ async function checkPixel(session, visible) {
   assert.ok(drawn);
 }
 
+function Marker({ store }) {
+  const map = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  return map && createElement('output', null, `${map.revision} @ ${map.project([0, 0])?.join(',')}`);
+}
+
 function ReactMap({ input }) {
   const session = useRef(null);
+  const [store, setStore] = useState(null);
   useLayoutEffect(() => {
     const instance = create(true);
     session.current = instance;
+    setStore(instance.presented);
     return () => instance.dispose();
   }, []);
   useLayoutEffect(() => { submitted(session.current.submit(input)); }, [input]);
-  return null;
+  return store && createElement(Marker, { store });
 }
 
+const marker = () => root.querySelector('output')?.textContent;
+const east = 360 / 512; // At zoom 2, moving the camera east by four CSS pixels.
 const react = createRoot(root);
-const show = id => act(() => react.render(createElement(StrictMode, null,
-  createElement(ReactMap, { input: snapshot(['==', ['id'], id]) }))));
+const show = (id, lng = 0) => act(() => react.render(createElement(StrictMode, null,
+  createElement(ReactMap, { input: snapshot(['==', ['id'], id], [lng, 0]) }))));
 await show(1);
 assert.deepEqual((await Promise.all(commits)).map(result => result.status), ['disposed', 'applied']);
 assert.equal(await sessions[0].render(), undefined);
-await checkPixel(sessions[1], true);
+assert.equal(marker(), undefined);
+await act(() => checkPixel(sessions[1], true));
+assert.equal(marker(), '1 @ 8,8');
 for (let i = 0; i < 100; i++) await show(1);
 assert.equal(commits.length, 102);
 assert.ok((await Promise.all(commits.slice(2))).every(result => result.status === 'unchanged'));
 assert.deepEqual(notices, [sessions[1]]);
-await show(0);
-await checkPixel(sessions[1], false);
+await show(0, east);
+assert.equal(marker(), '1 @ 8,8');
+await act(() => checkPixel(sessions[1], false));
+assert.equal(marker(), '2 @ 4,8');
+assert.equal(commits.length, 103);
 await act(() => react.unmount());
 assert.equal(await sessions[1].render(), undefined);
-console.log('ok: React Strict Mode cleanup, 100 fresh equal inputs and changed filter');
+console.log('ok: React Strict Mode, 100 fresh equal inputs and useSyncExternalStore marker');
 
 commits.length = notices.length = 0;
 const app = mount(SvelteMap, { target: root, props: { create, snapshot, submitted } });
@@ -105,12 +119,20 @@ app.select(1);
 flushSync();
 assert.deepEqual((await Promise.all(commits)).map(result => result.status), ['superseded', 'applied']);
 assert.deepEqual(notices, [live]);
+assert.equal(marker(), undefined);
 await checkPixel(live, true);
+flushSync();
+assert.equal(marker(), '1 @ 8,8');
 app.select(0);
+app.pan(east);
 flushSync();
 assert.equal((await commits.at(-1)).status, 'applied');
+assert.equal(marker(), '1 @ 8,8');
 await checkPixel(live, false);
+flushSync();
+assert.equal(marker(), '2 @ 4,8');
+assert.equal(commits.length, 3);
 await unmount(app);
 assert.equal(await live.render(), undefined);
-console.log('ok: Svelte 5 nested edits before initialization, live updates and disposal');
+console.log('ok: Svelte 5 nested edits, $presented marker and disposal');
 dom.window.close();
