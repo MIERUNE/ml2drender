@@ -11,14 +11,16 @@ import { createRequire } from 'node:module';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
-  cloneStyleForProjection, fetchResource, type InitOptions, styleJson, type TileRetention,
+  cloneStyleForProjection, fetchResource, type InitOptions, type RenderResult, styleJson, throwIfAborted,
+  type TileRetention,
 } from '../../ml2drender/src/api.ts';
 
 export { projectedStyle } from '../../ml2drender/src/api.ts';
 
 export type {
-  Crs, FeatureState, InitOptions, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
-  RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
+  Crs, FeatureState, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer,
+  QuadTileMatrixSet, RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet,
+  TileRetention, View,
 } from '../../ml2drender/src/api.ts';
 
 /** The addon's sans-IO renderer. Calls on one renderer must not overlap. */
@@ -30,6 +32,8 @@ interface NativeRenderer {
   setExportSource(source: string | null): void;
   setGlobalState(json: string | null): void;
   setFeatureStates(json: string | null): void;
+  setStyle(style: string): void;
+  applyLayerEdits(json: string): void;
   setKeepBuckets(keep: boolean): void;
   /** Drop tiles (all, or all but one overzoom vector parent per source) and layer buckets. */
   trimTiles(keepParent: boolean): void;
@@ -47,6 +51,7 @@ interface Binding {
   /** Box (4 numbers), height over width, CRS units per CSS pixel at zoom 0. */
   tileMatrix(projjson: string, grid: string, z: number, x: number, y: number): number[];
   project(projjson: string, lng: number, lat: number): number[];
+  unproject(projjson: string, x: number, y: number): number[] | null;
   encodePng(rgba: Uint8Array, width: number, height: number): Promise<Uint8Array<ArrayBuffer>>;
   encodeWebp(rgba: Uint8Array, width: number, height: number): Promise<Uint8Array<ArrayBuffer>>;
   encodeJpeg(rgba: Uint8Array, width: number, height: number, quality: number): Promise<Uint8Array<ArrayBuffer>>;
@@ -74,7 +79,9 @@ const binding = load();
 
 /** The core in the addon, one render at a time. */
 class NativeBackend implements Backend {
-  readonly #style: string;
+  #style: string;
+  #edits: string[] = [];
+  #disposed = false;
   readonly #loadResource: NonNullable<InitOptions['loadResource']>;
   readonly #ttlMs: number;
   readonly #tiles: TileRetention;
@@ -89,12 +96,15 @@ class NativeBackend implements Backend {
     this.#tiles = tiles;
   }
 
-  render(view: CoreView | CoreBox, state?: CoreState): Promise<Uint8Array<ArrayBuffer>> {
-    return this.#enqueue(view, null, state ?? { globalState: null, featureState: null }, (native) => native.render(0));
+  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal): Promise<RenderResult> {
+    const bytes = await this.#enqueue(
+      view, null, state ?? { globalState: null, featureState: null }, signal, (native) => native.render(0),
+    );
+    return { bytes, isLoading: false, isFading: false };
   }
 
-  exportTile(box: CoreBox, source: string): Promise<Uint8Array<ArrayBuffer>> {
-    return this.#enqueue(box, source, undefined, (native) => native.exportTile(0));
+  exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+    return this.#enqueue(box, source, undefined, signal, (native) => native.exportTile(0));
   }
 
   encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>> {
@@ -104,6 +114,7 @@ class NativeBackend implements Backend {
   }
 
   tileMatrix(projjson: string, grid: string, z: number, x: number, y: number) {
+    this.#assertUsable();
     let matrix: number[];
     try {
       matrix = binding.tileMatrix(projjson, grid, z, x, y);
@@ -115,18 +126,68 @@ class NativeBackend implements Backend {
   }
 
   forward(projjson: string, lng: number, lat: number): [x: number, y: number] {
+    this.#assertUsable();
     const [x, y] = binding.project(projjson, lng, lat);
     return [x, y];
+  }
+
+  inverse(projjson: string, x: number, y: number): [lng: number, lat: number] | null {
+    this.#assertUsable();
+    const result = binding.unproject(projjson, x, y);
+    return result ? [result[0], result[1]] : null;
+  }
+
+  setStyle(json: string): Promise<void> {
+    this.#assertUsable();
+    const result = this.#queue.then(() => {
+      this.#assertUsable();
+      const now = performance.now();
+      if (this.#core && now - this.#core.createdAt < this.#ttlMs) {
+        this.#core.native.setStyle(json);
+      } else {
+        const native = new binding.Renderer(json);
+        if (this.#ttlMs === 0 || this.#tiles !== 'lru') native.setKeepBuckets(false);
+        this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now };
+      }
+      this.#style = json;
+      this.#edits = [];
+    });
+    this.#queue = result.catch(() => {});
+    return result;
+  }
+
+  editLayers(json: string): Promise<void> {
+    this.#assertUsable();
+    const result = this.#queue.then(() => {
+      this.#assertUsable();
+      const native = this.#acquire();
+      native.applyLayerEdits(json);
+      this.#edits.push(json);
+    });
+    this.#queue = result.catch(() => {});
+    return result;
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    this.#core = undefined;
+  }
+
+  #assertUsable(): void {
+    if (this.#disposed) throw new Error('Renderer has been disposed');
   }
 
   #enqueue(
     view: CoreView | CoreBox,
     source: string | null,
     state: CoreState | undefined,
+    signal: AbortSignal | undefined,
     finish: (native: NativeRenderer) => Promise<Uint8Array<ArrayBuffer>>,
   ): Promise<Uint8Array<ArrayBuffer>> {
+    this.#assertUsable();
+    throwIfAborted(signal);
     // The native renderer takes one call at a time and has one view.
-    const result = this.#queue.then(() => this.#run(view, source, state, finish));
+    const result = this.#queue.then(() => this.#run(view, source, state, signal, finish));
     this.#queue = result.catch(() => {});
     return result;
   }
@@ -135,10 +196,15 @@ class NativeBackend implements Backend {
     view: CoreView | CoreBox,
     source: string | null,
     state: CoreState | undefined,
+    signal: AbortSignal | undefined,
     finish: (native: NativeRenderer) => Promise<Uint8Array<ArrayBuffer>>,
   ): Promise<Uint8Array<ArrayBuffer>> {
+    this.#assertUsable();
+    throwIfAborted(signal);
     const native = this.#acquire();
+    let coreTouched = false;
     try {
+      coreTouched = true;
       if ('projjson' in view) native.setProjectedView(view);
       else native.setView(view);
       if (state !== undefined) {
@@ -147,20 +213,29 @@ class NativeBackend implements Backend {
       }
       native.setExportSource(source);
       for (let round = 0; ; round++) {
+        throwIfAborted(signal);
+        this.#assertUsable();
         const urls = await native.needs();
         if (urls.length === 0) break;
         if (round >= 32) throw new Error('Resource requests did not settle');
-        const resources = await Promise.all(urls.map((url) => this.#loadResource(url)));
+        coreTouched = false;
+        const resources = await Promise.all(urls.map((url) => this.#loadResource(url, signal)));
+        throwIfAborted(signal);
+        this.#assertUsable();
+        coreTouched = true;
         // Only fetching overlaps: calls on the native renderer are awaited one at a time.
         for (let i = 0; i < urls.length; i++) await native.provide(urls[i], resources[i]);
       }
+      throwIfAborted(signal);
+      this.#assertUsable();
       const result = await finish(native);
       // Renders take turns, so each is the last one in progress.
       if (this.#core?.native === native && this.#tiles !== 'lru') native.trimTiles(this.#tiles === 'parent');
       return result;
     } catch (error) {
       // A core whose call failed may be inconsistent (e.g. after a panic): the next render gets a new one.
-      if (this.#core?.native === native) this.#core = undefined;
+      // Aborting while waiting on JS resource fetches leaves the core intact.
+      if (coreTouched && this.#core?.native === native) this.#core = undefined;
       throw error;
     }
   }
@@ -174,6 +249,7 @@ class NativeBackend implements Backend {
       // A core that discards buckets after each render drops them as soon as they are drawn.
       native.setKeepBuckets(false);
     }
+    for (const editsJson of this.#edits) native.applyLayerEdits(editsJson);
     this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now };
     return native;
   }

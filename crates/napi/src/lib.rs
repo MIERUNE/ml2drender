@@ -71,6 +71,14 @@ pub fn project(projjson: String, lng: f64, lat: f64) -> Result<Vec<f64>> {
     Ok(projection.forward(lng, lat).to_vec())
 }
 
+/// CRS units `[x, y]` → `[lng, lat]` (degrees) in the CRS `projjson` (PROJJSON text); null where the inverse has no
+/// point. Throws for a CRS the core does not support.
+#[napi]
+pub fn unproject(projjson: String, x: f64, y: f64) -> Result<Option<Vec<f64>>> {
+    let projection = ml2drender::Projection::parse(&projjson).map_err(error)?;
+    Ok(projection.inverse([x, y]).map(|ll| ll.to_vec()))
+}
+
 fn error(e: ml2drender::Error) -> Error {
     Error::from_reason(e.to_string())
 }
@@ -145,6 +153,18 @@ impl Renderer {
     #[napi]
     pub fn set_feature_states(&self, json: Option<String>) -> Result<()> {
         with(&self.inner, |r| r.set_feature_states_json(json.as_deref()))?.map_err(error)
+    }
+
+    /// Replace the style while keeping compatible fetched resources.
+    #[napi]
+    pub fn set_style(&self, style: String) -> Result<()> {
+        with(&self.inner, |r| r.set_style(&style))?.map_err(error)
+    }
+
+    /// Apply a JSON array of layer edits atomically (see `ml2drender::Renderer::apply_layer_edits_json`).
+    #[napi]
+    pub fn apply_layer_edits(&self, json: String) -> Result<()> {
+        with(&self.inner, |r| r.apply_layer_edits_json(&json))?.map_err(error)
     }
 
     #[napi]

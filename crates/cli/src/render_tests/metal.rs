@@ -52,9 +52,13 @@ impl Row {
 
 impl Metal {
     /// `None` unless `ML2D_METAL_DIR` names a capture directory.
-    pub(super) fn load(root: &Path, reports: &Path, filter: Option<&str>) -> Option<Result<Self, String>> {
-        let dir = std::env::var_os("ML2D_METAL_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from)?;
-        Some(Self::load_from(dir, root, reports, filter))
+    pub(super) fn load(
+        dir: Option<PathBuf>,
+        root: &Path,
+        reports: &Path,
+        filter: Option<&str>,
+    ) -> Option<Result<Self, String>> {
+        dir.filter(|dir| !dir.as_os_str().is_empty()).map(|dir| Self::load_from(dir, root, reports, filter))
     }
 
     fn load_from(dir: PathBuf, root: &Path, reports: &Path, filter: Option<&str>) -> Result<Self, String> {
@@ -129,7 +133,8 @@ impl Manifest {
     }
 }
 
-pub(super) fn report(metal: Result<Metal, String>, out: &Path, md: &mut String) {
+pub(super) fn report(metal: Option<Result<Metal, String>>, out: &Path, md: &mut String) {
+    let Some(metal) = metal else { return };
     let data = match metal {
         Ok(metal) => metal.report(md),
         Err(error) => {
@@ -142,7 +147,24 @@ pub(super) fn report(metal: Result<Metal, String>, out: &Path, md: &mut String) 
 
 #[cfg(test)]
 mod tests {
+    use super::super::encode_png;
     use super::*;
+    use crate::read_json;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir() -> TempDir {
+        let name = format!("ml2drender-metal-{}-{:?}", std::process::id(), std::thread::current().id());
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir(&dir).unwrap();
+        TempDir(dir)
+    }
 
     fn reference() -> Manifest {
         Manifest {
@@ -154,6 +176,81 @@ mod tests {
             missing_glyphs: Vec::new(),
             cases: BTreeSet::from(["text-field/formatted-images".to_owned()]),
         }
+    }
+
+    fn load_cases(root: &Path, cases: &[&str], filter: Option<&str>) -> Metal {
+        let mut manifest = reference();
+        manifest.cases = cases.iter().map(|id| (*id).to_owned()).collect();
+        fs::create_dir(root.join("fixtures")).unwrap();
+        fs::write(root.join("fixtures/VERSION"), format!("maplibre-gl-js {}\n", manifest.commit)).unwrap();
+        fs::write(root.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        Metal::load(Some(root.into()), root, root, filter).unwrap().unwrap()
+    }
+
+    #[test]
+    fn unset_or_empty_capture_directory_leaves_reports_untouched() {
+        let root = &temp_dir().0;
+        for dir in [None, Some(PathBuf::new())] {
+            let mut md = String::from("Render results");
+            let metal = Metal::load(dir, root, root, None);
+            assert!(metal.is_none());
+            report(metal, root, &mut md);
+            assert_eq!(md, "Render results");
+            assert!(fs::read_dir(root).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn missing_and_invalid_manifests_report_the_load_error() {
+        let root = &temp_dir().0;
+        for (contents, prefix) in [(None, "Cannot read Metal manifest"), (Some("{"), "Invalid Metal manifest")] {
+            if let Some(contents) = contents {
+                fs::write(root.join("manifest.json"), contents).unwrap();
+            }
+            let mut md = String::new();
+            let metal = Metal::load(Some(root.clone()), root, root, None);
+            report(metal, root, &mut md);
+            let data = read_json(&root.join("metal.json"));
+            let error = data["error"].as_str().unwrap();
+            assert!(error.starts_with(prefix), "{error}");
+            assert!(md.contains(error));
+        }
+    }
+
+    #[test]
+    fn unusable_captures_produce_unavailable_rows() {
+        let root = &temp_dir().0;
+        let ids = ["missing", "invalid", "wrong-size", "valid"];
+        let metal = load_cases(root, &ids, None);
+        let pixels = [255; 8];
+        for id in ids {
+            fs::create_dir(root.join(id)).unwrap();
+        }
+        fs::write(root.join("invalid/metal.png"), b"invalid").unwrap();
+        encode_png(&root.join("wrong-size/metal.png"), 1, 2, &pixels);
+        encode_png(&root.join("valid/metal.png"), 2, 1, &pixels);
+        for id in ids {
+            metal.compare(id, [2, 1], &pixels, (0, &pixels), 0.1285);
+        }
+        let rows = &metal.report(&mut String::new())["cases"];
+        assert_eq!(rows["missing"]["error"], "Missing or invalid PNG");
+        assert_eq!(rows["invalid"]["error"], "Missing or invalid PNG");
+        assert_eq!(rows["wrong-size"]["error"], "Image dimensions differ");
+        assert_eq!(rows["valid"]["metal_px"], 0);
+    }
+
+    #[test]
+    fn only_selected_unrendered_cases_are_reported() {
+        let root = &temp_dir().0;
+        let metal = load_cases(root, &["line/skipped", "fill/other"], Some("skip"));
+        metal.compare("fill/other", [1, 1], &[255; 4], (0, &[255; 4]), 0.1285);
+        let mut md = String::new();
+        report(Some(Ok(metal)), root, &mut md);
+        let data = read_json(&root.join("metal.json"));
+        assert_eq!(data["capture"]["cases"], json!(["line/skipped"]));
+        assert_eq!(data["cases"], json!({"line/skipped": {"error": "No rendered comparison"}}));
+        assert!(md.contains("`line/skipped`") && md.contains("No rendered comparison"));
+        assert!(!md.contains("fill/other"));
     }
 
     #[test]

@@ -398,6 +398,42 @@ pub unsafe extern "C" fn renderer_set_feature_states(r: *mut Renderer, ptr: *con
     }
 }
 
+/// Replaces the style of a live renderer while keeping compatible fetched resources.
+/// Returns 1, or 0 with an error message in the output buffer.
+///
+/// # Safety
+/// `r` must be a live handle; `ptr`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_set_style(r: *mut Renderer, ptr: *const u8, len: usize) -> u32 {
+    let json = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
+    clear_out_unless_aliased(ptr, len);
+    match unsafe { &mut *r }.set_style(&json) {
+        Ok(()) => 1,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            0
+        }
+    }
+}
+
+/// Applies a JSON array of layer edits atomically (see `Renderer::apply_layer_edits_json`).
+/// Returns 1, or 0 with an error message in the output buffer.
+///
+/// # Safety
+/// `r` must be a live handle; `ptr`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_apply_layer_edits(r: *mut Renderer, ptr: *const u8, len: usize) -> u32 {
+    let json = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
+    clear_out_unless_aliased(ptr, len);
+    match unsafe { &mut *r }.apply_layer_edits_json(&json) {
+        Ok(()) => 1,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            0
+        }
+    }
+}
+
 /// Returns 1 with the export source's tile in the output buffer (see `Renderer::export_tile`), or 0
 /// with an error message.
 ///
@@ -511,6 +547,15 @@ fn set_xy(p: [f64; 2]) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn projection_forward(p: *const Projection, lng: f64, lat: f64) -> u32 {
     set_xy(unsafe { &*p }.forward(lng, lat))
+}
+
+/// CRS units → degrees `[lng, lat]` at `xy_ptr`; returns 0 where the inverse has no point.
+///
+/// # Safety
+/// `p` must be a live handle from `projection_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn projection_inverse(p: *const Projection, x: f64, y: f64) -> u32 {
+    set_xy(unsafe { &*p }.inverse([x, y]).unwrap_or([f64::NAN, f64::NAN]))
 }
 
 /// Tile `z/x/y` of the grid `grid` (JSON, see `TileMatrixSet::parse`) of the CRS `projjson` at `xy_ptr`:

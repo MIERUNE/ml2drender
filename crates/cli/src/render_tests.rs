@@ -277,11 +277,12 @@ impl InitialImage {
 pub fn run(root: &Path, filter: Option<&str>) {
     let tests_dir = root.join("fixtures/render/tests");
     let reports = root.join("target/test-report/render");
+    let metal_dir = std::env::var_os("ML2D_METAL_DIR").map(PathBuf::from);
     let suite = Suite {
         policy: quality::Policy::load(),
         quality: Mutex::default(),
         assets: root.join("fixtures/render/assets"),
-        metal: metal::Metal::load(root, &reports, filter),
+        metal: metal::Metal::load(metal_dir, root, &reports, filter),
         reports,
         reuse: (std::env::var("ML2D_VERIFY_REUSE").as_deref() == Ok("1")).then(Mutex::default),
     };
@@ -411,9 +412,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
     let quality = suite.quality.lock().unwrap();
     fs::write(out_dir.join("hyab.json"), json!({"levels": pixelmatch::LEVELS,"cases": *quality}).to_string()).unwrap();
     invalid |= !quality::report(&suite.policy, &results, &quality, filter, &mut md);
-    if let Some(metal) = suite.metal {
-        metal::report(metal, out_dir, &mut md);
-    }
+    metal::report(suite.metal, out_dir, &mut md);
     print!("{md}");
     fs::write(out_dir.join("summary.md"), &md).unwrap();
     fs::write(out_dir.join("results.json"), serde_json::to_string_pretty(&results).unwrap()).unwrap();

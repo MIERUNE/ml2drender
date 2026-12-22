@@ -40,12 +40,14 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
   }
   if (request.kind === 'clear') {
     generation = request.generation;
+    renderer?.dispose();
     renderer = undefined;
     projected = undefined;
     return;
   }
   if (request.kind === 'init') {
     generation = request.generation;
+    renderer?.dispose();
     renderer = undefined;
     projected = undefined;
     const loadResource = request.cache.ttlMs === 0 ? resourceLoader() : undefined;
@@ -89,7 +91,7 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
       return;
     }
     try {
-      worker.postMessage({ kind: 'image', generation, id: request.id, bitmap, renderMs, loading: active.isLoading, fading: active.isFading } satisfies WorkerResponse, [bitmap]);
+      worker.postMessage({ kind: 'image', generation, id: request.id, bitmap, renderMs, loading: image.isLoading, fading: image.isFading } satisfies WorkerResponse, [bitmap]);
     } catch (error) {
       bitmap.close();
       throw error;
