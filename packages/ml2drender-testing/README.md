@@ -67,8 +67,8 @@ restore();
 - `font-faces`, `symbol-height-offset`, projections added with `addProjection`, and `crossSourceCollisions: false`
 - images drawn with WebGL, and sprite images that the app updates, replaces or removes
 - a globe with `setVerticalFieldOfView`
-- on GL JS 6, labels whose characters combine into one shape, such as Hindi, Thai, and letters with a separate accent character
-- on GL JS 5, after `setGlyphs` changes the glyphs of a font the map already shows: labels that load before the next change to the style (GL JS 5 updates its other labels only then)
+- labels whose characters combine into one shape, such as Hindi, Thai, and letters with a separate accent character
+- MapLibre GL JS 5 and older
 
 Use WebGL for those tests. Keep a few tests on WebGL in any case: with this package, nothing checks that your map draws in WebGL.
 
@@ -79,12 +79,11 @@ Use WebGL for those tests. Keep a few tests on WebGL in any case: with this pack
 - **Animations** are not painted. The canvas keeps the last settled picture while the map moves. If the map moves from the start, `load` fires with a blank canvas.
 - **Requests**: `settled` fetches the style's tiles, sprites and other sources a second time, apart from fonts. This matters for tests that count requests or answer each one once. It follows sources that the app refreshes or replaces, but not tiles that expire.
 - **Characters drawn with local fonts**, such as Japanese by default, are slightly softer than in WebGL.
-- **Line breaks** written as `\r\n` add an empty line to labels on GL JS 5.
 - **Debug overlays** (`showTileBoundaries`, `showCollisionBoxes`) are not painted.
 - **Custom protocols** need their names, because the app's handlers are not visible from outside: `test.use({ mapProtocols: ['pmtiles'] })`, or `install({ protocols: ['pmtiles'] })` before the app calls `addProtocol`.
 - **Content Security Policy**: the page must allow `'wasm-unsafe-eval'` and requests to its own origin.
 - **Request mocks**: in Playwright, a `page.route` that blocks unknown requests must let `/__ml2drender__/renderer.wasm` through.
-- **Supported versions**: MapLibre GL JS 5.24.2 and later 5.x, and 6.22 and later 6.x. The package reads GL JS internals, so a new release can break it. It then fails tests instead of passing them.
+- **Supported versions**: MapLibre GL JS 6.22 and later 6.x. The package reads GL JS internals, so a new release can break it. It then fails tests instead of passing them.
 
 ## Development
 

@@ -33,8 +33,6 @@ interface Internals {
       beginFrame(): void;
     };
     glyphManager: { entries: Record<string, { glyphs: object; requests: Record<number, Promise<Record<number, GLGlyph | null>>> }> };
-    /** Set by `setGlyphs` until GL JS loads its tiles again, which GL JS 5 puts off until the style changes. */
-    _glyphsDidChange: boolean;
   };
   _requestManager: { transformRequest(url: string, type: string): RequestParameters | Promise<RequestParameters> };
   _containerDimensions(): number[];
@@ -150,11 +148,7 @@ function patch(): () => void {
     const known = type === 'webgl2' && taken.get(this);
     if (known) return known;
     const { current } = shared;
-    if (!current || current.mode === 'webgl' || !type.startsWith('webgl') || !this.classList.contains('maplibregl-canvas')) {
-      return getContext.call(this, type, attributes);
-    }
-    if (type !== 'webgl2') {
-      report(`the map asks for a ${type} context. Remove contextType from its canvasContextAttributes, or use WebGL for this test.`);
+    if (!current || current.mode === 'webgl' || type !== 'webgl2' || !this.classList.contains('maplibregl-canvas')) {
       return getContext.call(this, type, attributes);
     }
     const context = nullContext(this, attributes);
@@ -174,11 +168,14 @@ function patch(): () => void {
     if (!entry || !('getCanvas' in owner)) return;
     entry.attached = true;
     const map = owner as GLMap & Internals;
+    if (parseInt(map.version) < 6) {
+      report(`MapLibre GL JS ${map.version} is not supported. Use 6.22 or later, or WebGL for this test.`);
+      return;
+    }
     // The rest of the constructor runs first. The map renders for the first time after that.
     queueMicrotask(() => {
       map._fadeDuration = 0;
-      keepPreparing(map);
-      if (entry.installed.mode === 'settled') paintSettled(map, entry.installed);
+      keepPreparing(map, entry.installed.mode === 'settled' ? paintSettled(map, entry.installed) : undefined);
     });
   });
   return () => {
@@ -188,12 +185,10 @@ function patch(): () => void {
 }
 
 /**
- * GL JS 6 leaves `render` at once when the context is lost. Do what the rest of the map waits for:
- * image, canvas and video sources count as loaded only once they are prepared. GL JS 5 does not look
- * at the context and prepares them itself.
+ * GL JS leaves `render` at once when the context is lost. Do what the rest of the map waits for:
+ * image, canvas and video sources count as loaded only once they are prepared. Then `paint`.
  */
-function keepPreparing(map: GLMap & Internals): void {
-  if (parseInt(map.version) < 6) return;
+function keepPreparing(map: GLMap & Internals, paint?: () => void): void {
   const { painter } = map;
   const render = painter.render;
   painter.render = function (...args) {
@@ -202,6 +197,7 @@ function keepPreparing(map: GLMap & Internals): void {
     for (const tileManager of Object.values(map.style.tileManagers)) {
       if (tileManager.used) tileManager.prepare(painter.context);
     }
+    paint?.();
   };
 }
 
@@ -218,7 +214,7 @@ function nullContext(canvas: HTMLCanvasElement, attributes: unknown): object {
     getExtension: () => null,
     getContextAttributes: () => attributes,
     getParameter: (name: number) => name === WebGL2RenderingContext.MAX_TEXTURE_SIZE ? 16384 : 0,
-    // GL JS 5 throws for any other status.
+    // Only GL JS 5 asks. Its map then loads, and the test fails with the error about its version, not with a timeout.
     checkFramebufferStatus: () => WebGL2RenderingContext.FRAMEBUFFER_COMPLETE,
   };
   return new Proxy(members, {
@@ -234,6 +230,15 @@ function nullContext(canvas: HTMLCanvasElement, attributes: unknown): object {
 
 /** Glyph ranges are asked for under this scheme and answered from the glyphs GL JS has loaded. */
 const GLYPHS = 'ml2drender-glyphs://';
+/** The renderer's glyphs URL. With the style's own: after `setGlyphs` GL JS loads its labels again, and the renderer drops its glyphs. */
+const glyphsTemplate = (style: StyleSpecification) =>
+  `${GLYPHS}${encodeURIComponent(typeof style.glyphs === 'string' ? style.glyphs : '')}/{fontstack}/{range}`;
+/** The font stack and the range of a URL made from that template. */
+function glyphRange(url: string): [stack: string, range: string] {
+  const path = url.slice(url.indexOf('/', GLYPHS.length) + 1);
+  const slash = path.lastIndexOf('/');
+  return [path.slice(0, slash), path.slice(slash + 1)];
+}
 /** Image sources, by their ID. Answered with the image GL JS has. */
 const IMAGES = 'ml2drender-image://';
 /** Set on the canvas after painting. Resizing a canvas clears it and resets this, even if the size stays the same. */
@@ -243,14 +248,13 @@ const REFRESH = '#ml2drender-refresh-';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed): void {
+/** Paint the map with ml2drender when it has settled. Returns what to do after each `render` of GL JS. */
+function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed): () => void {
   let wasm: Wasm | undefined;
   let handle = 0;
   /** The canvas is out of date. GL JS must not report `load` or `idle` yet. */
   let pending = true;
   let removed = false;
-  /** The renderer failed half way through a resource. It is not used again. */
-  let broken = false;
   /** What the renderer has been given. */
   const sent = { style: '', sprite: '', globalState: '', featureStates: '', view: '', zoomOptions: '' };
   const sentImages = new Map<string, GLImage>();
@@ -308,30 +312,6 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     if (announced.has(source)) refresh(sourceId);
     announced.add(source);
   });
-  const glyphsOf = (style: StyleSpecification) => typeof style.glyphs === 'string' ? style.glyphs : '';
-  /** The glyphs URLs of the style at the times the renderer asked for a font stack. */
-  const stackGlyphs = new Map<string, Set<string>>();
-  /** Counts how often the renderer had to drop its glyphs. Part of its glyphs URL. */
-  let glyphsDropped = 0;
-  /**
-   * Keep the renderer's glyphs those of the labels that GL JS shows. Returns whether that cannot be:
-   * GL JS 5 loads tiles with new glyphs at once, but keeps the labels it has until the style changes.
-   */
-  const followGlyphs = (style: StyleSpecification): boolean => {
-    const other = (stack: string) => [...stackGlyphs.get(stack) ?? []].some((url) => url !== glyphsOf(style));
-    if (map.style._glyphsDidChange) return Object.keys(map.style.glyphManager.entries).some(other);
-    if ([...stackGlyphs.keys()].some(other)) {
-      glyphsDropped++;
-      stackGlyphs.clear();
-    }
-    return false;
-  };
-  /** The font stack and the range of a glyphs URL of the renderer. */
-  const glyphRange = (url: string): [stack: string, range: string] => {
-    const path = url.slice(url.indexOf('/', GLYPHS.length) + 1);
-    const slash = path.lastIndexOf('/');
-    return [path.slice(0, slash), path.slice(slash + 1)];
-  };
   /** What each source was when the renderer last got the style. The app can replace a source with an equal one. */
   const sourceObjects = new Map<string, unknown>();
   const sourceImage = (id: string) => (map.getSource(id) as { image?: CanvasImageSource } | undefined)?.image;
@@ -356,9 +336,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
         ...tiles && { tiles: tiles.map((tile) => tile + mark) },
       };
     }
-    // A new URL makes the renderer drop its glyphs (`followGlyphs`).
-    const glyphs = `${GLYPHS}${glyphsDropped}/{fontstack}/{range}`;
-    return JSON.stringify({ ...style, sources, glyphs });
+    return JSON.stringify({ ...style, sources, glyphs: glyphsTemplate(style) });
   };
 
   /** Bring the renderer up to date with the map. Returns whether anything changed. */
@@ -439,10 +417,6 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
 
   const load = async (w: Wasm, url: string, style: StyleSpecification) => {
     requested.add(url);
-    if (url.startsWith(GLYPHS)) {
-      const [stack] = glyphRange(url);
-      stackGlyphs.set(stack, (stackGlyphs.get(stack) ?? new Set()).add(glyphsOf(style)));
-    }
     let data: Uint8Array | undefined;
     try {
       const [address] = url.split(REFRESH);
@@ -453,11 +427,12 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
       // GL JS reports its own failed request for the same resource, and draws the map without it.
     }
     requested.delete(url);
-    if (removed || broken) return;
+    if (removed || !wasm) return;
     try {
       withText(w, url, (u, ul) => withBytes(w, data ?? new Uint8Array(), (d, dl) => w.renderer_provide(handle, u, ul, d, dl, data ? 1 : 0)));
     } catch (error) {
-      broken = true;
+      // The renderer may have stopped half way. It is not used again, nor freed.
+      wasm = undefined;
       pending = false;
       fail(`cannot draw the map. ${error instanceof Error ? error.message : error}`);
       map.triggerRepaint();
@@ -479,7 +454,8 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     // The range file as far as GL JS has it, then the glyphs GL JS has drawn or picked from it.
     const file = await entry?.requests[first / 256]?.catch(() => undefined);
     const glyphs = new Map<number, GLGlyph>();
-    for (const glyph of [...Object.values(file ?? {}), ...entry ? singleGlyphs(entry.glyphs) : []]) {
+    const single = entry ? cachedGlyphs(entry.glyphs).filter(([text, { id }]) => text === String.fromCodePoint(id)).map(([, glyph]) => glyph) : [];
+    for (const glyph of [...Object.values(file ?? {}), ...single]) {
       if (glyph && glyph.id >= first && glyph.id < first + 256) glyphs.set(glyph.id, glyph);
     }
     if (glyphs.size) return encodeGlyphs(stack, range, [...glyphs.values()]);
@@ -513,12 +489,9 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     const style = map.getStyle() as StyleSpecification | undefined;
     if (!style) return;
     const context = canvas.getContext('2d')!;
-    const mixedGlyphs = followGlyphs(style);
-    const problems = canvas.width && canvas.height ? unsupported(map, style) : [];
-    if (mixedGlyphs && canvas.width && canvas.height) {
-      problems.push('Labels loaded after setGlyphs, before GL JS 5 takes the new glyphs for its other labels at the next change to the style,');
-    }
-    if (problems.length || !canvas.width || !canvas.height) {
+    const empty = !canvas.width || !canvas.height;
+    const problems = empty ? [] : unsupported(map, style);
+    if (empty || problems.length) {
       problems.forEach(failUnsupported);
       context.clearRect(0, 0, canvas.width, canvas.height);
       sent.view = '';
@@ -534,11 +507,14 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     const { lng, lat } = map.unproject([width / 2, height / 2]);
     const view = [lng, lat, map.getZoom(), map.getBearing(), width, height, ratio, 0, 0];
     if (synchronize(w, style, view) || context.globalCompositeOperation !== PAINTED) pending = true;
-    if (loaded.call(map)) {
+    const ready = loaded.call(map);
+    if (ready) {
       const { images } = map.style.imageManager;
       for (const [id, image] of Object.entries(images)) if ('spriteData' in image) spriteImages.add(id);
       for (const id of spriteImages) if (!images[id]) failUnsupported(`The removed sprite image '${id}'`);
-      const combined = Object.values(map.style.glyphManager.entries).flatMap(({ glyphs }) => clusters(glyphs));
+      // Texts that GL JS has drawn as one shape, such as Devanagari and Thai syllables.
+      const combined = Object.values(map.style.glyphManager.entries)
+        .flatMap(({ glyphs }) => cachedGlyphs(glyphs).map(([text]) => text).filter((text) => [...text].length > 1));
       const text = combined.length && visibleTexts(map).find((text) =>
         // Glyphs are cached after `text-transform`, which the evaluated label does not have.
         combined.some((cluster) => [text, text.toUpperCase(), text.toLowerCase()].some((label) => label.includes(cluster))));
@@ -547,18 +523,17 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     if (!pending) return;
 
     if (w.renderer_needs(handle)) {
-      const settled = loaded.call(map);
       needed.clear();
       for (const url of decoder.decode(output(w)).split('\n')) {
         needed.add(url);
         // These come from GL JS, which has them once it has loaded.
         const late = url.startsWith(GLYPHS) || url.startsWith(IMAGES);
-        if (!requested.has(url) && (settled || !late)) void load(w, url, style);
+        if (!requested.has(url) && (ready || !late)) void load(w, url, style);
       }
       return;
     }
     // GL JS renders again when the tiles it is waiting for arrive.
-    if (!loaded.call(map)) return;
+    if (!ready) return;
     check(w, w.renderer_render(handle, 0));
     const pixels = new Uint8ClampedArray(output(w).buffer);
     context.putImageData(new ImageData(pixels, Math.round(width * ratio)), 0, 0);
@@ -566,23 +541,9 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     pending = false;
   };
 
-  const { painter } = map;
-  const render = painter.render;
-  painter.render = function (...args) {
-    // Draws nothing, but GL JS prepares its tiles here, which feature queries depend on.
-    render.apply(this, args);
-    if (!wasm || broken || map.isMoving()) return;
-    try {
-      paint(wasm);
-    } catch (error) {
-      fail(`cannot draw the map. ${error instanceof Error ? error.message : error}`);
-      pending = false;
-    }
-  };
-
   map.once('remove', () => {
     removed = true;
-    if (wasm && handle && !broken) wasm.renderer_free(handle);
+    if (wasm && handle) wasm.renderer_free(handle);
   });
   compile().then((module) => WebAssembly.instantiate(module)).then((instance) => {
     if (removed) return;
@@ -593,6 +554,16 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     pending = false;
     if (!removed) map.triggerRepaint();
   });
+
+  return () => {
+    if (!wasm || map.isMoving()) return;
+    try {
+      paint(wasm);
+    } catch (error) {
+      fail(`cannot draw the map. ${error instanceof Error ? error.message : error}`);
+      pending = false;
+    }
+  };
 }
 
 /** `2 atan(1 / 3)`, in degrees. */
@@ -653,22 +624,12 @@ function resourceType(url: string, style: StyleSpecification): string {
   return 'Tile';
 }
 
-/** The glyphs of single characters. GL JS 5 keys them by code point and 6 by variant, then text. */
-function singleGlyphs(cache: object): GLGlyph[] {
-  return Object.entries(cache).flatMap(([key, value]): GLGlyph[] => {
+/** The glyphs GL JS has, each with the text it is for. GL JS keys them by variant, then by text. */
+function cachedGlyphs(cache: object): [text: string, glyph: GLGlyph][] {
+  return Object.entries(cache).flatMap(([key, value]): [string, GLGlyph][] => {
     if (!value) return [];
-    if (!('bitmap' in value)) return key === 'default' ? singleGlyphs(value) : [];
-    const { id } = value as GLGlyph;
-    return key === String(id) || key === String.fromCodePoint(id) ? [value as GLGlyph] : [];
-  });
-}
-
-/** Texts that GL JS 6 has drawn as one shape, such as Devanagari and Thai syllables. */
-function clusters(cache: object): string[] {
-  return Object.entries(cache).flatMap(([key, value]): string[] => {
-    if (!value) return [];
-    if (!('bitmap' in value)) return key === 'default' ? clusters(value) : [];
-    return key !== String((value as GLGlyph).id) && [...key].length > 1 ? [key] : [];
+    if (!('bitmap' in value)) return key === 'default' ? cachedGlyphs(value) : [];
+    return [[key, value as GLGlyph]];
   });
 }
 

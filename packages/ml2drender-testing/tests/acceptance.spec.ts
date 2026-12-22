@@ -1,4 +1,4 @@
-// The package against real WebGL, on every supported major version of GL JS.
+// The package against real WebGL.
 import { type Browser, expect, type Page } from '@playwright/test';
 import { installInContext, test } from '@ml2drender/testing/playwright';
 import type { Map as GLMap } from 'maplibre-gl';
@@ -14,11 +14,11 @@ const SIZE = { width: 900, height: 600 };
 const THRESHOLD = 0.1285;
 const ALLOWED = 0.00025;
 
-async function open(browser: Browser, version: string, mode: 'webgl' | 'settled' | 'none') {
+async function open(browser: Browser, mode: 'webgl' | 'settled' | 'none') {
   const context = await browser.newContext({ viewport: SIZE });
   const check = mode === 'webgl' ? () => {} : await installInContext(context, { mode });
   const page = await context.newPage();
-  await page.goto(`/app.html?version=${version}`);
+  await page.goto('/app.html');
   await page.waitForFunction(() => window.events?.includes('idle'));
   return { page, check, close: () => context.close() };
 }
@@ -49,6 +49,7 @@ const pictures: Record<string, () => void> = {
     window.map.addSource('icon', { type: 'geojson', data: { type: 'Point', coordinates: window.center } });
     window.map.addLayer({ id: 'icon', type: 'symbol', source: 'icon', layout: { 'icon-image': 'square', 'icon-allow-overlap': true } });
   },
+  'setGlyphs': () => { window.map.setGlyphs(`${location.origin}/font2/{fontstack}/{range}.pbf`); },
   'setFeatureState': () => {
     window.map.addSource('state', { type: 'geojson', data: { type: 'Feature', id: 1, properties: {}, geometry: { type: 'Point', coordinates: window.center } } });
     window.map.addLayer({
@@ -78,45 +79,41 @@ const unsupported: Record<string, [action: () => void, message: RegExp]> = {
   'custom layer': [() => { window.map.addLayer({ id: 'three', type: 'custom', render() {} }); }, /custom layer 'three'/],
 };
 
-for (const version of ['v5', 'v6']) {
-  test.describe(`GL JS ${version}`, () => {
-    for (const mode of ['settled', 'none'] as const) {
-      test(`${mode}: the same events and click hits as WebGL`, async ({ browser }) => {
-        const seen = await Promise.all((['webgl', mode] as const).map(async (each) => {
-          const { page, check, close } = await open(browser, version, each);
-          await page.mouse.click(700, 300);
-          const result = await page.evaluate(() => ({ events: [...new Set(window.events)], hits: window.hits }));
-          check();
-          await close();
-          return result;
-        }));
-        expect(seen[0].hits).toBeGreaterThan(0);
-        expect(seen[1]).toEqual(seen[0]);
-      });
-    }
+for (const mode of ['settled', 'none'] as const) {
+  test(`${mode}: the same events and click hits as WebGL`, async ({ browser }) => {
+    const seen = await Promise.all((['webgl', mode] as const).map(async (each) => {
+      const { page, check, close } = await open(browser, each);
+      await page.mouse.click(700, 300);
+      const result = await page.evaluate(() => ({ events: [...new Set(window.events)], hits: window.hits }));
+      check();
+      await close();
+      return result;
+    }));
+    expect(seen[0].hits).toBeGreaterThan(0);
+    expect(seen[1]).toEqual(seen[0]);
+  });
+}
 
-    for (const [name, action] of Object.entries(pictures)) {
-      test(`settled: ${name} looks like WebGL`, async ({ browser }, info) => {
-        const [webgl, settled] = await Promise.all((['webgl', 'settled'] as const).map(async (mode) => {
-          const { page, check, close } = await open(browser, version, mode);
-          await change(page, action);
-          const png = await page.screenshot();
-          await info.attach(mode, { body: png, contentType: 'image/png' });
-          check();
-          await close();
-          return png;
-        }));
-        expect(differentPixels(webgl, settled)).toBeLessThanOrEqual(ALLOWED * SIZE.width * SIZE.height);
-      });
-    }
+for (const [name, action] of Object.entries(pictures)) {
+  test(`settled: ${name} looks like WebGL`, async ({ browser }, info) => {
+    const [webgl, settled] = await Promise.all((['webgl', 'settled'] as const).map(async (mode) => {
+      const { page, check, close } = await open(browser, mode);
+      await change(page, action);
+      const png = await page.screenshot();
+      await info.attach(mode, { body: png, contentType: 'image/png' });
+      check();
+      await close();
+      return png;
+    }));
+    expect(differentPixels(webgl, settled)).toBeLessThanOrEqual(ALLOWED * SIZE.width * SIZE.height);
+  });
+}
 
-    for (const [name, [action, message]] of Object.entries(unsupported)) {
-      test(`settled: ${name} fails and is named`, async ({ browser }) => {
-        const { page, check, close } = await open(browser, version, 'settled');
-        await page.evaluate(`(${action})()`);
-        await expect(() => expect(check).toThrow(message)).toPass({ timeout: 5000 });
-        await close();
-      });
-    }
+for (const [name, [action, message]] of Object.entries(unsupported)) {
+  test(`settled: ${name} fails and is named`, async ({ browser }) => {
+    const { page, check, close } = await open(browser, 'settled');
+    await page.evaluate(`(${action})()`);
+    await expect(() => expect(check).toThrow(message)).toPass({ timeout: 5000 });
+    await close();
   });
 }

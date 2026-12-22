@@ -1,21 +1,12 @@
 <!doctype html>
 <meta charset="utf-8">
 <link rel="icon" href="data:,">
+<link rel="stylesheet" href="/maplibre-gl/maplibre-gl.css">
 <style>body { margin: 0; } #map { width: 900px; height: 600px; }</style>
 <div id="map"></div>
 <script type="module">
   // An app that knows nothing about the package under test.
-  const version = new URLSearchParams(location.search).get('version');
-  document.head.insertAdjacentHTML('beforeend', `<link rel="stylesheet" href="/${version}/maplibre-gl.css">`);
-  if (version === 'v5') {
-    await new Promise((resolve) => {
-      const script = document.createElement('script');
-      script.src = '/v5/maplibre-gl.js';
-      script.onload = resolve;
-      document.head.append(script);
-    });
-  }
-  const gl = version === 'v5' ? window.maplibregl : await import(`/${version}/maplibre-gl.mjs`);
+  import * as gl from '/maplibre-gl/maplibre-gl.mjs';
   // The corner shared by the dense Berlin fixture tiles 14/8802..8803/5374..5375.
   const n = 2 ** 14;
   window.center = [8803 / n * 360 - 180, Math.atan(Math.sinh(Math.PI * (1 - 2 * 5375 / n))) * 180 / Math.PI];
