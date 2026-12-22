@@ -37,6 +37,36 @@ GPUs. Snapping inline image quads made `text-field/formatted-images` match
 upstream exactly, but it moved the output 7 px away from Metal, so that change
 was not adopted.
 
+## Globe text near the poles (2026-12-22)
+
+For `projection/globe/collision-text-point-pole-to-pole`, the GL JS 6.22.0
+capture at `e99b5ba` used Chrome 159.0.8154.113 on the same M4 Pro with ANGLE
+Metal. Against `81568e1`, correcting texture coordinates and SDF smoothing for
+perspective reduces the upstream difference from 27 to 18 pixels. The fixture
+allows 16, so this remains a known failure. The anchor visibility and debug box
+drawing rules are unchanged.
+
+The native renderer's pixelmatch difference from Metal falls from 7 to 0.
+With the correction, native and WASI SIMD both have 216 pixels with some RGBA
+difference from Metal. Metal itself differs from the upstream image by 18
+pixels. With `b98c084` merged, both native and WASI SIMD report 18 shared
+mismatches and zero positions unique to either renderer. At all 18 positions
+the two RGBA values match exactly. Seven corners receive a second blue blend
+in the upstream image and seven receive none. At the remaining four pixels
+(x = 9 or 246, y = 110 or 145, origin at top left), the renderer and Metal
+have opaque white where upstream has a transparent globe edge. None of the
+18 positions is on the glyphs.
+
+To check this, compare the red pixels in the upstream `diff.png` with the
+same positions in `actual.png` and the captured `metal.png`. Keep the original
+16-pixel allowance. The result is specific to this capture and renderer.
+An equal count alone can hide different locations. In the same run on
+`projection/globe/background-pattern`, both images had 80 mismatches
+against upstream, of which only 75 were shared.
+
+To repeat the comparison, use the fixture ID above in the capture and render
+commands below.
+
 ## Making captures
 
 Use a clean local GL JS checkout at the commit listed in `fixtures/VERSION`,
@@ -77,8 +107,10 @@ succeed.
 With `ML2D_METAL_DIR` set, `summary.md` in `target/test-report/render` (native)
 or `target/test-report/wasm/render` (WASI) gains a **GL JS / Metal** section.
 Each row shows the Pixelmatch count against the selected upstream image, the
-count against Metal, the full-frame HyAB RMSE against Metal, the RGBA count, and
-GL JS on Metal against the same upstream image. A count of zero can still hide
+count against Metal, the full-frame HyAB RMSE against Metal, the RGBA count,
+GL JS on Metal against the same upstream image and the intersection of the two
+upstream mismatch masks (`shared_upstream_px` in `metal.json`). Pixelmatch
+applies antialiasing detection to each pair independently. A count of zero can still hide
 small color changes or antialiased edges, which the RGBA count and HyAB include.
 `metal.json` holds the capture metadata and numbers. `metal/<fixture ID>/` holds
 `actual.png`, the capture as `expected.png`, `diff.png` and `hyab.png`. The
@@ -160,4 +192,78 @@ to check the polar change.
 ```sh
 captures=$(node scripts/capture-metal.mjs "$GLJS") &&
   ML2D_METAL_DIR="$captures" ML2D_VERIFY_REUSE=1 target/release/ml2drender render-tests
+```
+
+## Globe label verification on dc2ac88 (2026-12-23)
+
+This run compares the perspective correction with main at `dc2ac88`,
+including the compact symbol quads and the GeoJSON and MVT changes. Both builds
+use the same GL JS 6.22.0 fixtures (`e99b5ba`), `font-faces` and the same
+Chrome 159.0.8154.113 Metal captures. Stretchable icons retain their individual
+patches. Each quad derives its SDF flag from its texture. The Wasm icon
+sampler reads the dimensions from the level it samples.
+
+Nine native image hashes changed, all under `projection/globe/`. HyAB RMSE
+fell in all nine. The upstream pixelmatch counts dropped from 15 to 8 for
+`text-point-pole-to-pole` and from 27 to 18 for its collision-debug variant.
+The latter still exceeds the upstream allowance of 16. Its Metal comparison
+dropped from 7 to 0 and all 18 upstream mismatches were shared with Metal.
+The other seven changed images kept their pixelmatch counts.
+
+Native and WASI SIMD agreed on all verdicts. With 391 skips, 1,466 passes,
+nine known failures and 11 passing projected snapshots, both passed all
+1,486 redraw checks. The separate package comparison also covers five
+terrain variants omitted by the CLI. It reported differences in the nine
+globe scenes and those five variants. The largest premultiplied
+channel difference was 52/255. All 14 exceed the 2/255 comparison limit,
+so `compare-wasm.ts --allow-diff` exits with a failure.
+The other 2,965 comparisons matched byte for byte. A separate comparison
+against the perspective build on `c2b7e0f` before the icon sampling change
+matched all 2,979 images.
+
+### Wasm CPU time
+
+Apple M4 Pro, Node 26.13.0 and Rust 1.100.1. Each row is the median of
+120 paired changes in main-thread CPU time. Positive values mean slower
+draws. The benchmark marks changes under 1% with ⚪ and inconclusive
+changes with ≈. The seven general workloads had identical initial RGBA.
+The last three scenes exercise the corrected globe labels. Their medians
+increased by 0.8–1.5%. A small slowdown remains possible. The Wasm
+package grew by 7,972 bytes (0.49%) with `gzip -6 -n`.
+
+| Workload | Change vs `dc2ac88` |
+| --- | ---: |
+| globe world pole z-0.5 | -0.5% ⚪ |
+| globe world pole z-0.5 (reuse) | +0.4% ⚪ |
+| MVT road lengths, 12 layers | -1.5% ≈ |
+| Tokyo 512 Japanese labels | +1.1% ≈ |
+| Tokyo 512 Japanese labels (reuse) | -0.7% ⚪ |
+| GeoJSON 1024 icons | -0.2% ⚪ |
+| GeoJSON 1024 icons (reuse) | -1.3% ≈ |
+| `collision-text-line-equator` | +0.8% ⚪ |
+| `collision-text-line-pole-to-pole` | +1.3% ≈ |
+| `text-point-pole-to-pole` | +1.5% ≈ |
+
+For the three globe scenes, [the redraw script](globe-symbols.mjs) uses
+the GL JS cameras without collision overlays. It alternates the build order over six
+warmup rounds and 120 measured rounds per scene. Each round averages
+48 redraws per build. It checks each final frame against the
+same build's first frame. The general benchmark uses its usual two warmups
+and compares the first frame of each workload between builds.
+
+To reproduce, put a checkout of `dc2ac88` at `../baseline`, install the
+fixture fonts, and build the package in both checkouts with
+`cargo build --locked --profile wasm --target wasm32-unknown-unknown -p ml2drender-wasm`.
+Use the same capture directory for the native runs described above.
+The general benchmark overlapped a build and image comparisons.
+Run these commands from the candidate root with the package dependencies installed.
+
+```sh
+wasm=target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm
+node scripts/bench.ts base=../baseline head=. --thread-cpu --paired --samples 120 \
+  --filter 'Tokyo 512 Japanese|GeoJSON 1024 icons|globe world pole|MVT road lengths'
+node docs/measurements/globe-symbols.mjs "../baseline/$wasm" "$wasm"
+cargo build --locked --profile wasm --target wasm32-wasip1 -p ml2drender-cli --features font-faces
+ML2D_METAL_DIR="$captures" node scripts/render-wasm.ts
+node scripts/compare-wasm.ts "../baseline/$wasm" "$wasm" --allow-diff
 ```

@@ -996,6 +996,10 @@ pub(super) fn edge_split(e: &Edge, y: usize, lo: usize, hi: usize) -> (usize, bo
 
 impl Setup<4> {
     /// A strictly convex quad with corners `q` in order around it (either way).
+    // Keep edge setup inside QuadSetup::new on Wasm. Perspective symbols
+    // add a second caller with three varyings, which can otherwise force
+    // the two-varying line path to copy the full edge setup per quad.
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
     pub(super) fn quad(clip: [usize; 4], q: [[f64; 2]; 4]) -> Option<Setup<4>> {
         let twice = (0..4).map(|i| q[i][0] * q[(i + 1) % 4][1] - q[(i + 1) % 4][0] * q[i][1]).sum::<f64>();
         if twice == 0.0 || !twice.is_finite() {

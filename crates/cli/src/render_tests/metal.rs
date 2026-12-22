@@ -32,20 +32,35 @@ pub(super) struct Metal {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Row {
-    Measured { upstream_px: usize, metal_px: usize, metal_rmse: f64, rgba_px: usize, metal_vs_upstream_px: usize },
-    Unavailable { error: &'static str },
+    Measured {
+        upstream_px: usize,
+        metal_px: usize,
+        metal_rmse: f64,
+        rgba_px: usize,
+        metal_vs_upstream_px: usize,
+        shared_upstream_px: usize,
+    },
+    Unavailable {
+        error: &'static str,
+    },
 }
 
 impl Row {
     fn measure([w, h]: [usize; 2], actual: &[u8], metal: &[u8], upstream: (usize, &[u8]), threshold: f64) -> Self {
         let metrics = pixelmatch::measure(actual, metal, w, h, threshold);
         let rgba_px = actual.as_chunks::<4>().0.iter().zip(metal.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        let (metal_vs_upstream_px, shared_upstream_px) = if upstream.0 == 0 {
+            (pixelmatch::count(metal, upstream.1, w, h, threshold), 0)
+        } else {
+            pixelmatch::count_overlap(actual, metal, upstream.1, w, h, threshold)
+        };
         Self::Measured {
             upstream_px: upstream.0,
             metal_px: metrics.mismatches,
             metal_rmse: metrics.rmse(w * h),
             rgba_px,
-            metal_vs_upstream_px: pixelmatch::count(metal, upstream.1, w, h, threshold),
+            metal_vs_upstream_px,
+            shared_upstream_px,
         }
     }
 }
@@ -103,17 +118,17 @@ impl Metal {
                 self.manifest.version, self.manifest.chrome, self.manifest.renderer
             )
             .unwrap();
-            md.push_str("Pixelmatch uses the fixture threshold. Both upstream columns use the same official image selected by the runner. RGBA counts every changed pixel, including antialiasing.\n\n");
-            md.push_str("| Fixture | vs upstream (px) | vs Metal (px) | Metal HyAB RMSE | Metal RGBA (px) | Metal vs upstream (px) |\n|---|---:|---:|---:|---:|---:|\n");
+            md.push_str("Pixelmatch uses the fixture threshold. Shared counts positions where both the renderer and Metal differ from the same upstream image. RGBA counts every changed pixel, including antialiasing.\n\n");
+            md.push_str("| Fixture | vs upstream (px) | vs Metal (px) | Metal HyAB RMSE | Metal RGBA (px) | Metal vs upstream (px) | Shared (px) |\n|---|---:|---:|---:|---:|---:|---:|\n");
             for id in &self.manifest.cases {
                 let row = rows.entry(id.clone()).or_insert(Row::Unavailable { error: "No rendered comparison" });
                 match row {
-                    Row::Measured { upstream_px, metal_px, metal_rmse, rgba_px, metal_vs_upstream_px } => writeln!(
+                    Row::Measured { upstream_px, metal_px, metal_rmse, rgba_px, metal_vs_upstream_px, shared_upstream_px } => writeln!(
                         md,
-                        "| `{id}` | {upstream_px} | {metal_px} | {metal_rmse:.6} | {rgba_px} | {metal_vs_upstream_px} |"
+                        "| `{id}` | {upstream_px} | {metal_px} | {metal_rmse:.6} | {rgba_px} | {metal_vs_upstream_px} | {shared_upstream_px} |"
                     )
                     .unwrap(),
-                    Row::Unavailable { error } => writeln!(md, "| `{id}` | — | {error} | — | — | — |").unwrap(),
+                    Row::Unavailable { error } => writeln!(md, "| `{id}` | — | {error} | — | — | — | — |").unwrap(),
                 }
             }
         }
@@ -325,6 +340,25 @@ mod tests {
     }
 
     #[test]
+    fn equal_counts_do_not_imply_equal_mismatch_positions() {
+        let black = [0, 0, 0, 255];
+        let white = [255; 4];
+        let upstream = [white; 4];
+        let actual = [black, black, white, white];
+        let metal = [white, black, black, white];
+        let row = json!(Row::measure(
+            [4, 1],
+            actual.as_flattened(),
+            metal.as_flattened(),
+            (2, upstream.as_flattened()),
+            0.1285,
+        ));
+        assert_eq!(row["upstream_px"], 2);
+        assert_eq!(row["metal_vs_upstream_px"], 2);
+        assert_eq!(row["shared_upstream_px"], 1);
+    }
+
+    #[test]
     fn matching_metal_does_not_erase_a_one_pixel_upstream_mismatch() {
         let black = [0, 0, 0, 255];
         let white = [255; 4];
@@ -332,6 +366,7 @@ mod tests {
         assert_eq!(row["upstream_px"], 1);
         assert_eq!(row["metal_px"], 0);
         assert_eq!(row["metal_vs_upstream_px"], 1);
+        assert_eq!(row["shared_upstream_px"], 1);
         assert_eq!(row["rgba_px"], 0);
         assert_eq!(row["metal_rmse"], 0.0);
     }
