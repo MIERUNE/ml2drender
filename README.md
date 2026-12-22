@@ -577,6 +577,34 @@ additional glyphs. Vector tiles initially keep only attributes the style uses. I
 a discarded attribute, the renderer requests that source's tiles again. The host can serve these
 requests from a byte cache. Edits take effect immediately without transitions.
 
+### Updating individual GeoJSON features in Rust
+
+For an inline GeoJSON `FeatureCollection` with stable, unique IDs, pass
+complete replacement features and the IDs to remove. For example, move
+vehicle 7 and remove vehicle 8 in one update.
+
+```rust
+let vehicle = serde_json::json!({
+    "type": "Feature", "id": 7, "properties": {"color": "blue"},
+    "geometry": {"type": "Point", "coordinates": [139.76, 35.68]}
+});
+renderer.update_geojson("vehicles", &[vehicle], &[serde_json::json!(8)])?;
+```
+
+Removals run first. Replacements keep their original drawing order. New IDs
+and IDs removed and reinserted in the same update go to the end. Feature
+state remains associated with its ID until cleared. IDs may be strings or
+safe integers. The string `"7"` and the number `7` name the same feature.
+The source can use `promoteId`. Clustering, source filters, generated IDs
+and URL data require rebuilding the source.
+
+The Rust method `apply_layer_edits_json` also accepts one
+`{"type":"update-geojson","id":"vehicles","remove":[8]}` entry per source
+alongside layer edits. Both `remove` and `upsert` are optional arrays.
+A rejected batch leaves the data and style unchanged. Check `needs()` again
+before rendering if a new feature may require glyphs or other resources.
+See the [10,000-point example and measurements](docs/measurements/geojson-updates.md).
+
 ### Changing images in Rust
 
 Use `renderer.add_image(name, bytes, pixel_ratio, sdf)?` to register a PNG, JPEG
