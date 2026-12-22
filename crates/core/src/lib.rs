@@ -25,6 +25,7 @@ mod projection;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod proptests;
 mod render;
+mod screen;
 mod sprite;
 #[cfg(test)]
 mod state_replay;
@@ -36,6 +37,7 @@ mod trig;
 #[cfg(test)]
 mod vector_tests;
 pub use projection::Projection;
+pub use screen::{ScreenCamera, ScreenProjection};
 #[cfg(feature = "font-faces")]
 pub use symbol::{
     glyphs::Metrics as LocalGlyphMetrics,
