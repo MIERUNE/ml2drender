@@ -8,7 +8,7 @@ import { type Crs as RendererCrs, projectedStyle } from '@ml2drender/wasm';
 import { stylePresets } from './styles';
 import { tileMargin } from './tile-options.ts';
 import { continuousView } from './continuous';
-import { crsLabel, isContinuousMode, mapProjectionForMode, type RenderMode, workerStyleForMode } from './mode.ts';
+import { crsLabel, isContinuousMode, isGlobeProjection, mapProjectionForMode, type RenderMode, workerStyleForMode } from './mode.ts';
 import { TileWorker } from './worker-client';
 
 // Match GL JS's 512px world at zoom zero. Bound per-tile memory on touch devices.
@@ -258,6 +258,7 @@ function redraw() {
   // A new URL revision bypasses GL JS's tile cache on explicit redraw.
   const revision = `revision=${++tileRevision}${!globe && projection ? `&crs=${encodeURIComponent(projection.name)}` : ''}`;
   const mapProjection = mapProjectionForMode(appliedMode, styleSnapshot, projection?.name);
+  map.getContainer().classList.toggle('globe', isGlobeProjection(mapProjection));
   const crs = projection?.name ?? 'mercator';
   const tiles: StyleSpecification = continuous
     ? { ...emptyStyle(), projection: mapProjection }

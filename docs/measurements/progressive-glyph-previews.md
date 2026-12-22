@@ -78,6 +78,8 @@ Release the collision grid as soon as placement returns when
 This makes the grid storage available to subsequent allocations in the
 same frame. Renderers that retain buckets keep reusing their grid.
 
+The original #252 comparison used `60833b1` as its base.
+
 | WASM peak in pages | Before #247 | 60833b1 | Release after placement |
 | --- | ---: | ---: | ---: |
 | Bright z15 | 168 | 168 | 168 |
@@ -97,3 +99,62 @@ node scripts/bench.ts base=../base:../base.wasm pr=.:../pr.wasm \
 
 To inspect individual draws, record `memory.buffer.byteLength / 65536`
 and `out_ptr()` when `renderer_render` returns the RGBA buffer.
+
+## Buffer allocation after trimming tiles
+
+The merge base for #252 included a VM update (#249). In a 60-pair rerun
+of Bright z16.5 at 17°, the peak went from 167 pages on `42216aa` to
+215 on `f68849b`. The latter stayed at 150 pages for four draws, then
+the output address changed and memory grew by 65 pages on draw five.
+The 4 MiB RGBA image alone needs 64 pages. The same growth reproduced
+on `69f9c5f`. Releasing the collision grid helps with live memory but
+does not keep small allocations from splitting the space available
+for the next output.
+
+After a trim with bucket retention disabled, the next Mercator
+`needs()` reserves uninitialized capacity for RGBA before slicing a
+cached parent or decoding a new tile. If the last frame used depth,
+reserve that smaller buffer second. Both requests together are capped
+at 16 MiB. Drawing consumes the reservation. Trimming again drops it,
+so an idle renderer holds no extra frame after a trim.
+
+On `69f9c5f`, applying the same core change reduced the 60-pair peak
+from 215 to 150 pages. By `bd5e4e1` the original case already stayed
+at 150 pages on its own. Other views still grew by roughly one image.
+
+| View | CSS size | DPR | Tile retention | Peak pages on `bd5e4e1` | With reservation |
+| --- | --- | ---: | --- | ---: | ---: |
+| Bright z16.5, 17° | 1024 × 1024 | 1 | none | 150 | 156 |
+| Bright z16.5, 17° | 1280 × 720 | 1 | parent | 197 | 145 |
+| Basic z15, 0° | 1024 × 1024 | 1 | none | 153 | 160 |
+| Basic z15, 0° | 1024 × 1024 | 1 | parent | 218 | 160 |
+| Bright z16.5, 17° | 640 × 480 | 2 | none | 233 | 164 |
+| Bright z15, 0° | 1280 × 720 | 1 | parent | 152 | 167 |
+
+Run the two parent cases separately to see their peaks. They also
+run in the default benchmark. A zero TTL releases the whole renderer,
+so `--zero-ttl` omits them.
+
+```sh
+node scripts/bench.ts base=../base:../base.wasm pr=.:../pr.wasm \
+  --filter 'parent' --paired --thread-cpu --samples 60
+```
+
+For the wider check, repeat each view 12 times on a fresh instance
+with `cache: {ttlMs: Infinity, tiles}`. Use the Berlin center and
+fixture resolution from `scripts/bench.ts`. Missing 2× sprites return
+no data. Cross Bright and Basic with `none` and `parent`, zooms 14.5,
+15 and 16.5, bearings 0° and 17°, and six CSS sizes. At DPR 1 use
+512², 768², 1024² and 1280 × 720. At DPR 2 use 512² and 640 × 480.
+Read the page count after each draw and compare every frame's RGBA,
+resource requests and loading and fade flags.
+
+Of 144 cases, 28 grew by at least 1 MiB after the first draw on
+`bd5e4e1` and one did with the change. No case grew by 2 MiB after
+the change. Comparing peaks across builds, 48 fell, 46 stayed the
+same and 50 rose by up to 15 pages (0.94 MiB). The highest peak in
+this sweep fell from 233 to 188 pages. The separate 38-case benchmark
+peak rose from 19.4 to 19.6 MiB. The default and `--no-default-features`
+builds had identical page counts throughout the sweep. All frame
+comparisons matched. Unit tests check buffer reuse and initialization
+independently of the allocator's page counts.

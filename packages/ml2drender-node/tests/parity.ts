@@ -270,6 +270,75 @@ for (const [name, call] of cases) {
   });
 }
 
+// Initial styles are read leniently. Replaying a no-op with a color change
+// would revalidate the negative stroke width and fail on the next draw.
+{
+  const original = {
+    version: 8, sources: style.sources,
+    layers: [
+      { id: 'child', ref: 'parent', paint: { 'circle-stroke-width': -1 } },
+      { id: 'parent', type: 'circle', source: 'g', paint: { 'circle-opacity': 0 } },
+    ],
+  } as unknown as StyleSpecification;
+  const cache = { ttlMs: 0 };
+  for (const r of [await WasmRenderer.init(original, { wasm, cache }), await NodeRenderer.init(original, { cache })]) {
+    try {
+      await r.setPaintProperty('child', 'circle-stroke-width', -1);
+      await r.setPaintProperty('child', 'circle-color', '#ff0000');
+      const { data } = await r.renderView({ center: [0, 40], zoom: 2, width: 32, height: 32 });
+      const i = (16 * 32 + 16) * 4;
+      assert.deepEqual([...data.subarray(i, i + 4)], [255, 0, 0, 255]);
+    } finally {
+      r.dispose();
+    }
+  }
+}
+
+// With no retained core, each update and draw restores the accepted edits from the base.
+{
+  const original = {
+    version: 8, sources: { g: { type: 'geojson', data: {
+      type: 'Feature', properties: { rank: 1 }, geometry: { type: 'Point', coordinates: [0, 0] },
+    } } },
+    layers: [
+      { id: 'parent', type: 'circle', source: 'g', filter: false, paint: { 'circle-color': 'red' } },
+      { id: 'child', ref: 'parent', paint: { 'circle-color': 'lime' } },
+    ],
+  } as unknown as StyleSpecification;
+  const cache = { ttlMs: 0, reuseStyle: true };
+  for (const renderer of [await WasmRenderer.init(original, { wasm, cache }), await NodeRenderer.init(original, { cache })]) {
+    const pixel = async () => {
+      const { data } = await renderer.renderView({ center: [0, 0], zoom: 2, width: 32, height: 32 });
+      const i = (16 * 32 + 16) * 4;
+      return [...data.subarray(i, i + 4)];
+    };
+    assert.deepEqual(await pixel(), [0, 0, 0, 0]);
+    await renderer.setFilter('child', null); // Remove the inherited filter, absent from the raw child.
+    assert.deepEqual(await pixel(), [0, 255, 0, 255]);
+    const projected = renderer.projected({ name: 'lcc', projjson: lcc });
+    const layers = () => projected.toStyle({ tiles: () => 'tile' }).layers;
+    assert.deepEqual(layers()[1], {
+      id: 'child', type: 'circle', source: 'g', 'source-layer': 'g', paint: { 'circle-color': 'lime' },
+    });
+    await renderer.setFilter('child', false);
+    const filter = ['==', ['get', 'rank'], 1];
+    const pending = renderer.setFilter('parent', filter);
+    filter[2] = 2;
+    await pending;
+    assert.deepEqual(await pixel(), [255, 0, 0, 255]);
+    const child = layers()[1];
+    assert.ok('filter' in child);
+    assert.equal(child.filter, false);
+    const readFilter = () => (layers()[0] as { filter: unknown[] }).filter;
+    assert.deepEqual(readFilter(), ['==', ['get', 'rank'], 1]);
+    readFilter()[2] = 3;
+    assert.equal(readFilter()[2], 1);
+    await renderer.setStyle(original);
+    assert.deepEqual(await pixel(), [0, 0, 0, 0]);
+    renderer.dispose();
+  }
+}
+
 // Exercise WASM SIMD-specialized rendering paths (Globe, SDF text + halo, raster tiles,
 // projective image, DEM hillshade + color-relief, dashed/patterned lines, heatmap) against Native.
 const richGeoJson = {

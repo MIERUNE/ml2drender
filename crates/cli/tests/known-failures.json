@@ -7,6 +7,7 @@
     "fill-rounded-corner-distance/set-at-runtime": {"max_diff_pixels": 8, "reason": "Paint replay matches a fresh render of the final style."},
     "regressions/mapbox-gl-js#2534": {"max_diff_pixels": 17, "max_hyab_rmse": 0.009356, "reason": "Paint replay matches a fresh render of the final style."},
     "regressions/mapbox-gl-js#5953": {"max_hyab_rmse": 0.023175, "reason": "Paint replay matches a fresh render of the final style."},
+    "regressions/mapbox-gl-js#6238": {"max_hyab_rmse": 0.023175, "reason": "At wait 0 the outline still follows the fill. Same four corner alpha differences and reference as #5953."},
     "runtime-styling/hillshade-array-property-mismatch": {"max_hyab_rmse": 0.013455, "reason": "Paint replay matches a fresh render of the final style."},
 
     "background-color/colorSpace-hcl": {
@@ -305,9 +306,9 @@
       "reason": "Collision debug boxes at viewport-translated icon edges."
     },
     "projection/globe/collision-text-point-pole-to-pole": {
-      "max_diff_pixels": 181,
-      "max_hyab_rmse": 0.021776,
-      "reason": "Collision debug shows red boxes for two labels hidden near the poles; GL JS shows none."
+      "max_diff_pixels": 27,
+      "max_hyab_rmse": 0.007185,
+      "reason": "GL debug box corner-rule differences (14 px), globe horizon edge pixels (4 px), and minor polar glyph subpixel differences (9 px)."
     },
     "projection/globe/icon-text-translate-viewport": {
       "max_diff_pixels": 22,

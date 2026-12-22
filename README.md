@@ -113,13 +113,16 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 
 | Option | Default | Description |
 |---|---|---|
-| `onInvalidate` | unset | WASM only. Opt into partial non-tiled views while resources load. Schedule a redraw in this callback, including when the camera is stationary. Check `renderer.isLoading` on each frame. Background failures reject the next progressive render. Use a persistent renderer per camera with `cache: { ttlMs: Infinity, tiles: "lru" }`. Tile renders still wait for all resources. |
+| `onInvalidate` | unset | WASM only. Opt into partial non-tiled views while resources load. Schedule a redraw in this callback, including when the camera is stationary. Check `renderer.isLoading` on each frame. After a successful style or layer edit, notifications and queued errors apply only to URLs the current view still needs. Use a persistent renderer per camera with `cache: { ttlMs: Infinity, tiles: "lru" }`. Tile renders still wait for all resources. |
+| `onError` | unset | WASM only. Receive background resource failures in progressive mode. Without this callback, the next progressive render rejects with the first relevant error. |
 | `symbolFadeDuration` | `0` | WASM only. Fade labels and icons between non-tiled views, in milliseconds. Use one persistent renderer per camera with a positive cache TTL. Draw sequentially and request another frame while `renderer.isFading` is true. The first view is settled. Rendering a tile or expiring the cache resets the history. |
 | `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
 | `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
 | `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. |
 | `cache.reuseStyle` | `false` | `@ml2drender/wasm` only. Keep the compiled style across resource expiration. With `ttlMs: 0`, renderers using the same WASM module share up to four exact JSON snapshots and their compiled styles, including inline GeoJSON indexes. Fetched resources still expire normally. |
 | `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. A zero TTL always releases fetched resources. |
+
+Overlapping views can use different pixel ratios. The renderer loads the regular sprite sheet for ratios up to 1 and the `@2x` sheet for higher ratios. With `'lru'` it can keep both sheets if both are used. With `'parent'` or `'none'` it keeps only the active density after the last draw finishes.
 
 For vector sources with `sparse: true`, a missing tile triggers a search for the nearest available ancestor, up to 10 zoom levels above the requested tile and no lower than `minzoom`. The renderer clips the ancestor to the requested tile. A successful empty response ends the search.
 
@@ -135,6 +138,13 @@ import pLimit from 'p-limit';
 const limit = pLimit(2); // one limit for every renderer of the module
 const image = await limit(() => renderer.renderTile({ z, x, y }));
 ```
+
+### Updating a style
+
+Use `await renderer.editLayers(edits)` to apply paint, layout, filter and zoom changes together.
+If validation fails, the entire batch is rejected. Changes survive cache expiry on both backends.
+When the renderer needs a new core, it restores the latest values in at most one batch.
+Use `await renderer.setStyle(style)` to replace the style and start from its declarations.
 
 ### Rendering methods
 
@@ -335,8 +345,8 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1465 applicable) | 1450 pass / 15 fail (99.0%) |
-| GL JS render tests with `font-faces` (1469 applicable) | 1454 pass / 15 fail (99.0%) |
+| GL JS render tests, default build (1471 applicable) | 1456 pass / 15 fail (99.0%) |
+| GL JS render tests with `font-faces` (1475 applicable) | 1460 pass / 15 fail (99.0%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
@@ -349,12 +359,14 @@ layers, sources and local PNG images. The runner draws the initial view
 before live edits. An idle wait settles pending resource loads. Before the
 first frame, an empty map can load a local style or add a source and its
 matching layer. A single PNG can also be supplied with density and SDF options.
-See [runtime edit coverage](docs/measurements/live-layer-edits.md) for
-accepted sequences and remaining exclusions.
+The CLI can also sample a batch of [timed color and translation changes](docs/measurements/timed-paint.md)
+at the fixture's requested times. See [runtime edit coverage](docs/measurements/live-layer-edits.md)
+for other accepted sequences and remaining exclusions.
 
-The [static fixture runner](docs/measurements/static-fixtures.md) covers unpitched Mercator roll and PNG-backed canvases under the conditions described there.
+The [fixture runner](docs/measurements/static-fixtures.md) also covers unpitched Mercator roll,
+static PNG-backed canvases and a single play/pause update.
 
-With `font-faces`, the 397 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
+With `font-faces`, the 391 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.

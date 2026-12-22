@@ -4,8 +4,8 @@
 //! Minimal use: `Renderer::new(style, View::tile(z, x, y, 512))` → one XYZ tile image.
 
 use expression::analysis::PropertyKeys;
-pub use expression::style::LayerEdit;
 use expression::style::LayerType;
+pub use expression::style::{Diagnostic, LayerEdit, Layout, Paint, PropertyName};
 /// MapLibre style expressions, compilation and evaluation.
 pub use ml2drender_style as expression;
 #[cfg(test)]
@@ -49,22 +49,37 @@ use tile::{RenderTile, TileId, Transform};
 #[derive(Debug)]
 pub enum Error {
     Style(String),
+    /// Structured validation or compilation diagnostics from `ml-style-vm`.
+    StyleDiagnostics(expression::Errors<Diagnostic>),
     ImageEncoding(String),
     /// `render` called while `needs()` is non-empty.
     NotReady,
     Unsupported(String),
 }
 
+impl Error {
+    /// Structured style diagnostics when this error came from `ml-style-vm` validation or layer edits.
+    pub fn diagnostics(&self) -> Option<&[Diagnostic]> {
+        match self {
+            Error::StyleDiagnostics(errors) => Some(errors),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Style(m) => write!(f, "style error: {m}"),
+            Error::StyleDiagnostics(d) => write!(f, "style error: {d}"),
             Error::ImageEncoding(m) => write!(f, "image encoding error: {m}"),
             Error::NotReady => write!(f, "render called with outstanding needs()"),
             Error::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }
 }
+
+impl std::error::Error for Error {}
 
 /// A resource the host must fetch and hand back via [`Renderer::provide`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -604,6 +619,12 @@ impl RasterFades {
     }
 }
 
+#[derive(Default)]
+struct FrameSpace {
+    pixels: Vec<[u8; 4]>,
+    depth: Vec<u8>,
+}
+
 pub struct Renderer {
     fades: Option<Box<symbol::fade::Fades>>,
     raster_fades: Option<Box<RasterFades>>,
@@ -646,6 +667,10 @@ pub struct Renderer {
     projected: Option<ActiveProjection>,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
     keep_buckets: bool,
+    // Armed by a low-memory trim, filled on the next needs(), consumed
+    // by one draw. A subsequent trim cancels an outstanding reservation.
+    output_space: Option<std::cell::OnceCell<FrameSpace>>,
+    last_frame_used_depth: bool,
     /// Set by `set_export_source`: the source `needs` and `export_tile` are about.
     export: Option<String>,
     /// Runtime overrides for `["global-state", ...]` expressions (`None` uses the style defaults).
@@ -1061,6 +1086,8 @@ impl Renderer {
             collision_debug: false,
             projected: None,
             keep_buckets: true,
+            output_space: None,
+            last_frame_used_depth: false,
             export: None,
             global_state: None,
             feature_states: HashMap::default(),
@@ -1083,13 +1110,10 @@ impl Renderer {
 
     /// Replace the style from a precompiled handle, reusing compatible cached resources.
     pub fn set_compiled_style(&mut self, compiled: &CompiledStyle) {
-        let pixel_ratio = match &self.projected {
-            Some(ActiveProjection::Globe { view, .. }) => view.pixel_ratio,
-            Some(ActiveProjection::Projected(v, _)) => v.pixel_ratio,
-            None => self.view.pixel_ratio,
-        };
         if self.style.sprites != compiled.style.sprites {
-            self.sprites = sprite::Sprites::new(&compiled.style.sprites, pixel_ratio);
+            // Match sync_pixel_ratio. An empty projected view leaves the
+            // previous resource density active until the next usable camera.
+            self.sprites = sprite::Sprites::new(&compiled.style.sprites, self.view.pixel_ratio);
         }
         self.glyphs.update_style(&compiled.style);
         let mut old_sources = std::mem::take(&mut self.sources);
@@ -1148,6 +1172,9 @@ impl Renderer {
     }
 
     fn replace_projection(&mut self, next: Option<ActiveProjection>) {
+        if next.is_some() {
+            self.output_space = None;
+        }
         // A globe CRS includes the camera center and radius. During fractional
         // zooms the same tiles can stay visible indefinitely, so tile eviction
         // alone cannot bound the number of projected meshes on each tile.
@@ -1229,7 +1256,7 @@ impl Renderer {
 
     /// Moves the camera. Fetched resources and the layer buckets built from them are kept (up
     /// to `MAX_CACHED_TILES` per source), so one renderer can draw many views of its style.
-    /// Call `needs()` again afterwards. Crossing the 1x / 2x threshold refetches the sprite.
+    /// Call `needs()` again afterwards. Sprite sheets are cached separately for 1x and 2x.
     pub fn set_view(&mut self, view: View) {
         let tiled = self.tiled();
         let prev_view = match &self.projected {
@@ -1244,6 +1271,10 @@ impl Renderer {
             }
             return;
         }
+        if view.width != self.view.width || view.height != self.view.height || view.pixel_ratio != self.view.pixel_ratio
+        {
+            self.output_space = None;
+        }
         self.sync_pixel_ratio(view.pixel_ratio);
         self.clock += 1;
         self.apply_style_projection(view);
@@ -1252,7 +1283,7 @@ impl Renderer {
     fn sync_pixel_ratio(&mut self, pixel_ratio: f64) {
         if (pixel_ratio > 1.0) != (self.view.pixel_ratio > 1.0) {
             if !self.style.sprites.is_empty() {
-                self.sprites.reload(&self.style.sprites, pixel_ratio);
+                self.sprites.switch_density(&self.style.sprites, pixel_ratio);
             }
             let mut swapped_raster = false;
             for src in self.sources.values_mut() {
@@ -1530,6 +1561,9 @@ impl Renderer {
     pub fn set_keep_buckets(&mut self, keep: bool) {
         self.invalidate_frame();
         self.keep_buckets = keep;
+        if keep {
+            self.output_space = None;
+        }
     }
 
     pub fn set_ticket(&mut self, ticket: u64) {
@@ -1577,6 +1611,7 @@ impl Renderer {
                 .get_mut(id)
                 .filter(|s| matches!(s.ty.as_str(), "vector" | "geojson" | "raster" | "raster-dem" | "image"));
             let src = src.ok_or_else(|| Error::Unsupported(format!("no source {id:?} to export")))?;
+            self.output_space = None;
             if src.ty == "vector" && !src.all_layers {
                 // Decoded with the style's layers only.
                 src.all_layers = true;
@@ -1788,15 +1823,17 @@ impl Renderer {
     }
 
     /// Release tile data after the last outstanding render or export finishes.
-    /// Keeps the style, source definitions, sprites and glyphs. With `keep_parent`,
+    /// Keeps the style, source definitions, current sprite density and glyphs. With `keep_parent`,
     /// each source may also keep one vector tile sliced for the current view.
     /// This discards outstanding tile requests, so do not call it between fetch rounds.
     pub fn trim_tiles(&mut self, keep_parent: bool) {
         self.invalidate_frame();
+        self.output_space = (!self.keep_buckets && self.projected.is_none()).then(std::cell::OnceCell::new);
         self.raster_fades = None;
         self.requested.get_mut().clear();
         self.glyph_urls.get_mut().clear();
         *self.glyph_plan.get_mut() = None;
+        self.sprites.trim();
         for src in self.sources.values_mut() {
             let slices = src.slice_last_used.get_mut();
             // Break ties deterministically when a view spans several parents.
@@ -2112,12 +2149,40 @@ impl Renderer {
         self.frame_needs().0
     }
 
+    // Slicing a cached parent or decoding a fresh tile can fragment the
+    // space released by the previous RGBA image. Claim it first, without
+    // clearing it until we know the background.
+    fn reserve_output(&self) {
+        const MAX_BYTES: usize = 16 * 1024 * 1024; // At most 16 MiB while waiting for resources.
+        let Some(space) = &self.output_space else { return };
+        if self.export.is_some() || self.projected.is_some() {
+            return;
+        }
+        space.get_or_init(|| {
+            let pixels = |css: u32| (css as f64 * self.view.pixel_ratio).round() as usize;
+            let len = pixels(self.view.width).saturating_mul(pixels(self.view.height));
+            let mut buffers = FrameSpace::default();
+            // Allocate largest first. A smaller depth allocation can split
+            // the one free block large enough for the color buffer.
+            if len > MAX_BYTES / 4 || buffers.pixels.try_reserve_exact(len).is_err() {
+                return buffers;
+            }
+            // The previous frame is only a hint. The opaque pass decides
+            // whether to use this capacity and initializes it then.
+            if self.last_frame_used_depth && len <= MAX_BYTES / 5 {
+                let _ = buffers.depth.try_reserve_exact(len);
+            }
+            buffers
+        });
+    }
+
     // The flag means only glyph ranges are outstanding. Check before
     // merging URLs so a sprite/tile URL alias cannot hide a dependency.
     fn frame_needs(&self) -> (Vec<Resource>, bool) {
         if self.active_warp().is_some_and(|w| w.is_empty()) {
             return (vec![], false);
         }
+        self.reserve_output();
         let mut out: BTreeSet<String> = match self.export {
             Some(_) => BTreeSet::new(),
             None => self.sprites.needs().into_iter().collect(),
@@ -2171,7 +2236,7 @@ impl Renderer {
     }
 
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
-        let ctx = render::Ctx::new(transform, &self.sprites.images);
+        let ctx = render::Ctx::new(transform, self.sprites.images());
         #[cfg(feature = "font-faces")]
         let ctx = {
             let mut ctx = ctx;
@@ -2383,9 +2448,7 @@ impl Renderer {
         } else {
             self.invalidate_frame();
         }
-        let image_count = self.sprites.images.len();
-        self.sprites.provide(url, bytes);
-        let mut changed = self.sprites.images.len() != image_count;
+        let mut changed = self.sprites.provide(url, bytes);
         // Glyph ranges are recognized from the last `needs()` (evaluating text is costly).
         #[cfg(feature = "font-faces")]
         self.glyphs.provide_font(url, bytes);
@@ -2590,6 +2653,7 @@ impl Renderer {
         if let Some((rf, _)) = &mut raster_animation {
             rf.pending = false;
         }
+        let space = self.output_space.take().and_then(std::cell::OnceCell::into_inner);
         if let Some(w) = self.active_warp().filter(|w| w.is_empty()) {
             if let Some((fades, _)) = animation {
                 *fades = Default::default();
@@ -2660,10 +2724,27 @@ impl Renderer {
             );
         let background = animation.as_ref().and_then(|(f, _)| f.background.as_ref());
         let start = background.map_or(0, |(i, _)| *i);
-        let mut target = if let Some((_, pixels)) = background {
-            render::raster::Target::from_pixels(w, h, pixels.clone())
+        // A heatmap can still need its margin, or a fade can supply pixels.
+        // Drop a mismatched reservation before allocating any other target.
+        let mut reserved = space.filter(|v| warp.is_none() && background.is_none() && v.pixels.capacity() == w * h);
+        // Restore pixels only in the final drawing target. The intermediate
+        // Mercator picture may have a different resolution and margin.
+        let mut output = |w, h| match background {
+            Some((_, pixels)) => render::raster::Target::from_pixels(w, h, pixels.clone()),
+            None => match reserved.take() {
+                Some(FrameSpace { mut pixels, depth }) => {
+                    pixels.resize(w * h, clear.unwrap_or_default());
+                    let mut target = render::raster::Target::from_pixels(w, h, pixels);
+                    target.occ = depth;
+                    target
+                }
+                None => render::raster::Target::cleared(w, h, clear.unwrap_or_default()),
+            },
+        };
+        let mut target = if warp.is_none() {
+            output(w, h)
         } else if mercator_drawn {
-            render::raster::Target::cleared(w, h, if warp.is_none() { clear.unwrap_or_default() } else { [0; 4] })
+            render::raster::Target::new(w, h)
         } else {
             render::raster::Target::new(0, 0)
         };
@@ -2675,7 +2756,7 @@ impl Renderer {
             inner(&mut target, margin);
         }
         let mut out = draw_warp.as_ref().map(|dw| {
-            let mut o = render::raster::Target::cleared(dw.size[0], dw.size[1], clear.unwrap_or_default());
+            let mut o = output(dw.size[0], dw.size[1]);
             inner(&mut o, dw.margin);
             o
         });
@@ -2704,12 +2785,13 @@ impl Renderer {
                 fades.placed = Some(placed.clone());
             }
             fades.update(time, out_ctx.transform.zoom, &self.style, &mut placed);
-            // Limit the extra premultiplied buffer to 16 MiB. Heatmaps
-            // need additional compositing state and warps use two targets.
+            // A direct Globe has no intermediate picture to restore. Other
+            // warps and heatmaps can require extra compositing state.
+            // Limit the saved premultiplied output to 16 MiB.
             if ((fades.stationary && fades.pending) || (self.glyph_preview && fades.waiting_for_glyphs))
                 && start == 0
-                && warp.is_none()
-                && target.px.len() <= 4 * 1024 * 1024
+                && draw_warp.as_ref().is_none_or(|w| w.is_globe() && !mercator_drawn)
+                && out.as_ref().unwrap_or(&target).px.len() <= 4 * 1024 * 1024
                 && !self.style.layers.iter().any(|l| l.layer_type() == &LayerType::Heatmap)
             {
                 save = Some(&mut fades.background);
@@ -2734,6 +2816,7 @@ impl Renderer {
                 drawn
             }
         };
+        let used_depth = !target.occ.is_empty();
         // Only layers strictly below the highest occluder can be hidden.
         let top_opaque = opaque_drawn.iter().rposition(|&drawn| drawn).unwrap_or(0);
         // In a projected view, layers drawn from vertices go straight into `out` (through `out_ctx`).
@@ -2798,7 +2881,7 @@ impl Renderer {
                 && let Some(slot) = save.take()
                 && i > top_opaque
             {
-                *slot = Some((i, target.px.clone()));
+                *slot = Some((i, out.as_ref().unwrap_or(&target).px.clone()));
             }
             if !visible[i] {
                 continue;
@@ -3040,6 +3123,7 @@ impl Renderer {
             }
             _ => (target.into_unpremultiplied(), w, margin),
         };
+        self.last_frame_used_depth = used_depth;
         Ok(crop(rgba, w, margin))
     }
 
@@ -3179,7 +3263,7 @@ impl Renderer {
                     *v && Some(i) > lowest && matches!(l.layer_type(), LayerType::Background | LayerType::Fill)
                 });
         if occlusion {
-            target.occ = vec![0; target.w * target.h];
+            target.occ.resize(target.w * target.h, 0);
             // The first opaque layer can overwrite whole runs, including
             // pixels previously covered at the same depth.
             target.cull = false;
@@ -3737,8 +3821,15 @@ mod tests {
 
     #[test]
     fn glyph_previews_reuse_labels_but_reposition_on_delivery() {
+        for projection in ["mercator", "globe"] {
+            check_glyph_previews(projection);
+        }
+    }
+
+    fn check_glyph_previews(projection: &str) {
         let style = serde_json::json!({
             "version":8, "state":{"bg":{"default":"red"}}, "glyphs":"/{fontstack}/{range}",
+            "projection":{"type":projection},
             "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[45,40]}}},
             "layers":[
                 {"id":"bg","type":"background","paint":{"background-color":["global-state","bg"]}},
@@ -4127,6 +4218,114 @@ mod tests {
     }
 
     #[test]
+    fn trimmed_frames_use_the_space_reserved_before_tile_decode() {
+        let style = r##"{"version":8,"sources":{"s":{"type":"vector","tiles":["/s/{z}/{x}/{y}"],"maxzoom":0}},
+            "layers":[{"type":"background","id":"b","paint":{"background-color":"#395cab"}},
+            {"type":"line","id":"l","source":"s","source-layer":"lines"}]}"##;
+        let view = View { pixel_ratio: 1.5, margin: 8, ..View::tile(0, 0, 0, 128) };
+        let mut r = Renderer::new(style, view).unwrap();
+        let supply = |r: &mut Renderer| {
+            let needs = r.needs();
+            assert!(!needs.is_empty());
+            for need in needs {
+                r.provide(&need.url, Some(&[]));
+            }
+        };
+        supply(&mut r);
+        assert!(r.output_space.is_none());
+        let reference = r.render().unwrap();
+        assert_eq!(&reference[..4], &[57, 92, 171, 255]);
+
+        r.set_keep_buckets(false);
+        for _ in 0..8 {
+            r.trim_tiles(false);
+            assert!(r.output_space.as_ref().unwrap().get().is_none());
+            supply(&mut r);
+            let space = &r.output_space.as_ref().unwrap().get().unwrap().pixels;
+            assert!(space.is_empty());
+            assert_eq!(space.capacity(), reference.len() / 4);
+            let ptr = space.as_ptr().cast::<u8>();
+            let pixels = r.render().unwrap();
+            assert_eq!(pixels.as_ptr(), ptr);
+            assert!(pixels == reference);
+            assert!(r.output_space.is_none());
+        }
+
+        // The view can change after a response and before drawing.
+        r.trim_tiles(false);
+        supply(&mut r);
+        r.set_view(View { pixel_ratio: 1.0, ..view });
+        assert!(r.output_space.is_none());
+        let resized = r.render().unwrap();
+        assert_eq!(resized.len(), 128 * 128 * 4);
+        assert!(resized.as_chunks::<4>().0.iter().all(|p| p == &reference[..4]));
+        assert!(r.output_space.is_none());
+
+        r.trim_tiles(false);
+        r.set_export_source(Some("s")).unwrap();
+        assert!(!r.needs().is_empty());
+        assert!(r.output_space.is_none());
+    }
+
+    #[test]
+    fn reserved_depth_is_only_used_when_the_current_frame_needs_it() {
+        let style = r#"{"version":8,"sources":{},"layers":[
+            {"type":"background","id":"b","paint":{"background-color":"red"}},
+            {"type":"background","id":"top","minzoom":1,"paint":{"background-color":"blue"}}
+        ]}"#;
+        let view = View { zoom: 1.0, ..View::tile(0, 0, 0, 64) };
+        let mut r = Renderer::new(style, view).unwrap();
+        r.set_keep_buckets(false);
+        let blue = r.render().unwrap();
+        assert_eq!(&blue[..4], &[0, 0, 255, 255]);
+        for zoom in [1.0, 0.0] {
+            r.trim_tiles(false);
+            r.set_view(View { zoom, ..view });
+            assert!(r.needs().is_empty());
+            let buffers = r.output_space.as_ref().unwrap().get().unwrap();
+            assert!(buffers.depth.is_empty());
+            assert_eq!(buffers.depth.capacity(), 64 * 64);
+            let pixels = r.render().unwrap();
+            if zoom == 1.0 {
+                assert!(pixels == blue);
+            } else {
+                assert!(pixels.as_chunks::<4>().0.iter().all(|p| *p == [255, 0, 0, 255]));
+            }
+        }
+        assert!(!r.last_frame_used_depth);
+    }
+
+    #[test]
+    fn output_reservation_is_bounded_and_released_on_cancellation() {
+        let view = View::tile(0, 0, 0, 256);
+        let mut r = Renderer::new(r#"{"version":8,"sources":{},"layers":[]}"#, view).unwrap();
+        r.trim_tiles(false);
+        assert!(r.needs().is_empty());
+        assert!(r.output_space.is_none());
+        r.set_keep_buckets(false);
+        r.trim_tiles(true);
+        assert!(r.needs().is_empty());
+        let reserved = r.output_space.as_ref().unwrap().get().unwrap();
+        assert_eq!(reserved.pixels.capacity(), 256 * 256);
+        assert_eq!(reserved.depth.capacity(), 0);
+        let ptr = reserved.pixels.as_ptr();
+        assert!(r.needs().is_empty());
+        let pixels = r.render().unwrap();
+        assert_eq!(pixels.as_ptr(), ptr.cast::<u8>());
+        r.trim_tiles(true);
+        assert!(r.needs().is_empty());
+        r.trim_tiles(false);
+        assert!(r.output_space.as_ref().unwrap().get().is_none());
+        r.set_view(View { width: 2049, height: 2048, ..view });
+        assert!(r.output_space.is_none());
+        r.trim_tiles(false);
+        assert!(r.needs().is_empty());
+        assert_eq!(r.output_space.as_ref().unwrap().get().unwrap().pixels.capacity(), 0);
+        r.set_keep_buckets(true);
+        assert!(r.output_space.is_none());
+    }
+
+    #[test]
     fn overzoom_evicts_children_without_refetching_their_parent() {
         let style = r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["/s/{z}/{x}/{y}"],"maxzoom":0}},"layers":[{"type":"line","id":"l","source":"s","source-layer":"lines","paint":{"line-width":32}}]}"#;
         let bytes = mvt::encode(&[mvt::Layer {
@@ -4356,7 +4555,7 @@ mod tests {
             r.provide(&format!("/sheet{suffix}.png"), Some(&png));
             let first = r.render().unwrap();
             assert!(first.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
-            r.set_projected_view(&reproject::ProjectedView {
+            let empty = reproject::ProjectedView {
                 projjson: crs.clone(),
                 bbox: [9e6, 9e6, 10e6, 10e6],
                 bearing: 0.,
@@ -4365,8 +4564,8 @@ mod tests {
                 pixel_ratio: other,
                 margin: 0,
                 tiled: false,
-            })
-            .unwrap();
+            };
+            r.set_projected_view(&empty).unwrap();
             assert!(r.needs().is_empty());
             let blank = r.render().unwrap();
             assert_eq!(blank.len(), (64 * other as usize).pow(2) * 4);
@@ -4374,6 +4573,14 @@ mod tests {
             r.set_view(view);
             assert!(r.needs().is_empty());
             assert_eq!(r.render().unwrap(), first);
+
+            // Even a style change while the view is empty must leave the
+            // new sprite sources aligned with the last usable camera.
+            r.set_projected_view(&empty).unwrap();
+            r.set_style(&style.replace("/sheet", "/new")).unwrap();
+            r.set_view(view);
+            let urls: Vec<_> = r.needs().into_iter().map(|need| need.url).collect();
+            assert_eq!(urls, [format!("/new{suffix}.json"), format!("/new{suffix}.png")]);
         }
     }
 
@@ -5263,17 +5470,26 @@ mod tests {
 
     #[test]
     fn stationary_fades_track_state_changes() {
-        let style = r#"{"version":8,"state":{"bg":{"default":"red"}},"sprite":"/sheet",
+        for projection in ["mercator", "globe"] {
+            check_fade_state_changes(projection);
+        }
+    }
+
+    fn check_fade_state_changes(projection: &str) {
+        let style = serde_json::json!({
+            "version":8,"state":{"bg":{"default":"red"}},"sprite":"/sheet",
+            "projection":{"type":projection},
             "sources":{"s":{"type":"geojson","data":{"type":"Feature","id":1,"properties":{},"geometry":{"type":"Point","coordinates":[0,0]}}}},
             "layers":[
                 {"id":"bg","type":"background","paint":{"background-color":["global-state","bg"]}},
                 {"id":"dot","type":"circle","source":"s","paint":{"circle-radius":24,"circle-color":["coalesce",["feature-state","color"],"red"]}},
                 {"id":"i","type":"symbol","source":"s","minzoom":4,"layout":{"icon-image":"dot"}},
                 {"id":"overlay","type":"circle","source":"s","paint":{"circle-color":"green","circle-opacity":0.3}}
-            ]}"#;
+            ]
+        }).to_string();
         let view = View { width: 128, height: 128, tiled: false, ..View::tile(0, 0, 0, 512) };
         let make = || {
-            let mut r = Renderer::new(style, view).unwrap();
+            let mut r = Renderer::new(&style, view).unwrap();
             r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
             r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
             r
@@ -5403,18 +5619,35 @@ mod tests {
 
     #[test]
     fn stationary_fades_match_full_redraw_with_overlays_and_reversal() {
-        let style = r#"{"version":8,"sprite":"/sheet",
+        check_stationary_fades(false);
+    }
+
+    #[test]
+    fn globe_stationary_fades_match_full_redraw_with_overlays_and_reversal() {
+        check_stationary_fades(true);
+    }
+
+    fn check_stationary_fades(globe: bool) {
+        let mut style = serde_json::json!({
+            "version":8,"sprite":"/sheet",
             "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
             "layers":[
                 {"id":"bg","type":"background","paint":{"background-color":["step",["zoom"],"blue",4,"red"]}},
                 {"id":"i","type":"symbol","source":"s","minzoom":4,"layout":{"icon-image":"dot"}},
                 {"id":"overlay","type":"circle","source":"s","paint":{"circle-color":"green","circle-opacity":0.3}}
-            ]}"#;
-        let view = View { width: 128, height: 128, tiled: false, ..View::tile(0, 0, 0, 512) };
+            ]
+        });
+        let mut view = View { width: 128, height: 128, tiled: false, ..View::tile(0, 0, 0, 512) };
+        if globe {
+            style["projection"] = serde_json::json!({"type":"globe"});
+            view = View { bearing: 37., pixel_ratio: 2., margin: 9, ..view };
+        }
+        let style = style.to_string();
         let make = || {
-            let mut r = Renderer::new(style, view).unwrap();
-            r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
-            r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+            let mut r = Renderer::new(&style, view).unwrap();
+            let sheet = if globe { "/sheet@2x" } else { "/sheet" };
+            r.provide(&format!("{sheet}.json"), Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+            r.provide(&format!("{sheet}.png"), Some(&encode_png(&[255; 256], 8, 8).unwrap()));
             r
         };
         let (mut cached, mut reference) = (make(), make());
@@ -5422,6 +5655,7 @@ mod tests {
             let camera = View { zoom, ..view };
             cached.set_view(camera);
             reference.set_view(camera);
+            assert_eq!(cached.active_warp().is_some_and(|w| w.is_globe()), globe);
             reference.invalidate_frame();
             let time = Some(step as f64 / 5.);
             let (pixels, pending) = cached.render_frame(0, time).unwrap();
@@ -5430,7 +5664,8 @@ mod tests {
             assert!(pixels == expected, "frame {step}");
             let fades = cached.fades.as_ref().unwrap();
             if step == 2 || step == 5 {
-                assert!(fades.background.is_some());
+                let (_, background) = fades.background.as_ref().unwrap();
+                assert_eq!(background.len() * 4, pixels.len());
                 assert!(fades.placed.is_some());
             }
             if step == 5 {
@@ -5447,17 +5682,18 @@ mod tests {
             }
         }
 
-        // At the physical pixel limit and one column beyond it, only
+        // At the physical pixel limit and one CSS column beyond it, only
         // the background copy is conditional on the memory budget.
-        for width in [2048, 2049] {
+        let limit = if globe { 1024 } else { 2048 };
+        for width in [limit, limit + 1] {
             let mut r = make();
             for (step, zoom) in [3., 4., 4.].into_iter().enumerate() {
-                r.set_view(View { width, height: 2048, zoom, ..view });
+                r.set_view(View { width, height: limit, zoom, ..view });
                 r.render_frame(0, Some(step as f64 / 5.)).unwrap();
             }
             let fades = r.fades.as_ref().unwrap();
             assert!(fades.pending && fades.placed.is_some());
-            assert_eq!(fades.background.is_some(), width == 2048);
+            assert_eq!(fades.background.is_some(), width == limit);
         }
     }
 
@@ -7982,6 +8218,36 @@ mod tests {
     }
 
     #[test]
+    fn globe_fill_redraw_keeps_subdivided_outline_vertices() {
+        // A hole can make the triangulator skip collinear grid points. Subdivision
+        // then adds vertices on the boundary, beyond the original ring vertices.
+        let bytes = mvt::encode(&[mvt::Layer {
+            name: "land".into(),
+            extent: 8192,
+            features: vec![mvt::Feature {
+                id: None,
+                ty: mvt::GeomType::Polygon,
+                properties: Default::default(),
+                geometry: mvt::Geometry::from_paths(vec![
+                    vec![[0, 0], [8192, 0], [8192, 8192], [0, 8192], [0, 0]],
+                    vec![[256, 256], [256, 768], [768, 768], [768, 256], [256, 256]],
+                ]),
+            }],
+        }]);
+        let style = r#"{"version":8,"projection":{"type":"globe"},
+            "sources":{"v":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+            "layers":[{"id":"f","type":"fill","source":"v","source-layer":"land","paint":{"fill-antialias":false}}]}"#;
+        let view = View { center: [0., 0.], tiled: false, ..View::tile(4, 8, 8, 512) };
+        let mut renderer = Renderer::new(style, view).unwrap();
+        for need in renderer.needs() {
+            renderer.provide(&need.url, (need.url == "/4/8/8").then_some(&bytes[..]));
+        }
+        let first = renderer.render().unwrap();
+        assert!(first.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+        assert!(first == renderer.render().unwrap());
+    }
+
+    #[test]
     fn globe_fill_redraw_and_edge_cache_match_fresh_renders() {
         // Exercises both on-map translucent globe fills (ring-outline scan) and horizon-crossing
         // fills (`edge_cache` keyed by screen mapping, tile wrap, and fill-translate).
@@ -8541,8 +8807,15 @@ mod tests {
         assert!(r.raster_fades.as_ref().unwrap().active.is_empty());
 
         // A stationary symbol fade must not freeze an animating raster layer beneath it.
+        for projection in ["mercator", "globe"] {
+            check_raster_under_fading_symbol(projection, view, &red, &blue);
+        }
+    }
+
+    fn check_raster_under_fading_symbol(projection: &str, view: View, red: &[u8], blue: &[u8]) {
         let mixed_style = serde_json::json!({
             "version": 8,
+            "projection": { "type": projection },
             "sprite": "/sheet",
             "sources": {
                 "r": { "type": "raster", "tiles": ["/tile/{z}/{x}/{y}"], "tileSize": 512, "maxzoom": 1 },
@@ -8554,23 +8827,28 @@ mod tests {
             ]
         })
         .to_string();
-        let merc_view = View { center: [-90.0, 60.0], zoom: 0.0, ..view };
-        let mut r = Renderer::new(&mixed_style, merc_view).unwrap();
+        let view = View { center: [-90.0, 60.0], zoom: 0.0, ..view };
+        let mut r = Renderer::new(&mixed_style, view).unwrap();
         r.needs();
         r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":4,"height":4,"pixelRatio":1}}"#));
         r.provide("/sheet.png", Some(&encode_png(&[255; 64], 4, 4).unwrap()));
-        r.provide("/tile/0/0/0", Some(&red));
+        r.provide("/tile/0/0/0", Some(red));
         r.render_frame_ms(0, Some(0.0), 200.0).unwrap();
-        r.set_view(View { zoom: 1.0, ..merc_view });
-        r.needs();
+        r.set_view(View { zoom: 1.0, ..view });
+        for res in r.needs() {
+            if res.url != "/tile/1/0/0" {
+                r.provide(&res.url, Some(red));
+            }
+        }
         r.render_frame_ms(0, Some(500.0), 200.0).unwrap();
-        r.provide("/tile/1/0/0", Some(&blue));
+        r.provide("/tile/1/0/0", Some(blue));
         let corner = |rgba: &[u8]| rgba.as_chunks::<4>().0[4 * 128 + 4];
         let (f0, a0) = r.render_frame_ms(0, Some(500.0), 200.0).unwrap();
         assert!(a0);
         assert_eq!(corner(&f0), [255, 0, 0, 255]);
         let (f1, a1) = r.render_frame_ms(0, Some(650.0), 200.0).unwrap();
         assert!(a1);
+        assert!(r.fades.as_ref().unwrap().background.is_none());
         let got = corner(&f1);
         assert!(got[0].abs_diff(128) <= 1 && got[2].abs_diff(128) <= 1, "{got:?}");
         let (f2, a2) = r.render_frame_ms(0, Some(801.0), 200.0).unwrap();

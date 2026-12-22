@@ -119,3 +119,114 @@ matched on 1,877 results, 1,476 image hashes and repeat draws, and
 1,465 HyAB records. The 11 independent projection snapshots account for
 the difference between the image and HyAB counts. No reference images or
 thresholds changed.
+
+## Skipping solar paths in shadow
+
+With a unit light direction, let `d` be the distance from a sample `p`
+to the far side of the atmosphere along the solar ray. The second of
+three samples is halfway there. Its squared radius is
+`(|p|² + AIR²)/2 − d²/4`. For `|p| ≤ AIR` and `d ≥ 2,400 km` this puts
+the midpoint over 12 km below the surface. This one sample contributes
+at least `800,000 × exp(10)` to the Mie depth, far beyond the existing
+cutoff of 5,000,000 where transmission rounds to zero in f32.
+
+The renderer first tests the lower bound `d ≥ −2 dot(p, sun)` at the
+five view samples. If all five qualify, it keeps the ground flag and
+returns transparent black. For a partly lit ray it uses the computed
+path length at each sample to skip individual solar integrations.
+The view depth still accumulates through the shadow. Omitting that
+depth changes the blue channel by one in the 45° limb test.
+
+### Light direction trace
+
+Compare with `bd5e4e1` using the builds above. Copy the revised
+`crates/core/examples/atmosphere_cpu.rs` to the baseline before building.
+Pass `--lights` to each example for eight light directions with the same
+512 × 512 solid background. Each case starts at zoom 1 and advances by
+0.1 per frame through zoom 1.9. Exclude frame zero and take the median
+render time of frames 1–9 in each process.
+
+On Apple Silicon with Rust 1.100.1 and Node 26.13.0, alternate the order
+of the two processes over twelve pairs. This trace measures render
+thread CPU time on both targets. The Node WASI preview1 host supplies
+the monotonic clock from `process.threadCpuUsage()`. Times are medians
+in milliseconds. Percentages are medians of the within-pair changes.
+Negative values mean less CPU time.
+
+| Light (azimuth, polar) | Native (ms) | Change | Faster | WASI SIMD (ms) | Change | Faster |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default (210°, 30°) | 2.906 → 2.745 | -4.7% | 9/12 | 3.606 → 3.491 | -3.3% | 9/12 |
+| Lit side (210°, 150°) | 6.859 → 6.643 | -1.6% | 9/12 | 8.216 → 8.429 | -0.8% | 8/12 |
+| Night (0°, 0°) | 1.760 → 1.649 | -7.9% | 11/12 | 2.213 → 2.004 | -10.5% | 12/12 |
+| Oblique (38°, 117°) | 7.033 → 6.862 | -3.9% | 7/12 | 8.800 → 8.721 | -1.8% | 8/12 |
+| West (285°, 80°) | 8.067 → 7.422 | -9.2% | 9/12 | 8.662 → 8.578 | -0.2% | 7/12 |
+| North (32°, 57°) | 5.426 → 5.135 | -6.3% | 7/12 | 5.973 → 5.684 | -4.5% | 10/12 |
+| Near (155°, 71°) | 5.548 → 5.087 | -6.4% | 7/12 | 6.210 → 6.048 | -5.5% | 10/12 |
+| Day (0°, 180°) | 7.297 → 6.902 | -0.7% | 8/12 | 7.995 → 7.986 | -0.7% | 7/12 |
+
+The night case benefits most consistently. In the day control the new
+checks cannot skip any paths. Small differences there give an indication
+of timing noise. The lit-side WASI medians went up even though eight
+of twelve paired comparisons took less CPU time.
+
+For the eleven GL JS atmosphere fixtures, use the same thread CPU
+clock with the WASI CLI and sum first and repeat render times separately
+in each process. In eight alternating pairs first renders took 93.913 →
+90.749 ms (-2.1%, faster in six pairs). Repeat renders took 29.716 →
+28.237 ms (-3.6%, faster in six pairs). Both builds can reuse rays on
+the second draw. The repeated views do little integration work, so the
+repeat timing variation should not be attributed to the shortcut.
+
+All 240 frame hashes from the original, motion and light traces matched
+within each target. Comparing the integral on one million randomized
+rays per target preserved the ground flag and every RGBA bit with and
+without the density table. Both native and WASI full render runs kept
+byte-identical `results.json` and `hyab.json` and all 1,476 repeat draws
+matched on each target.
+
+Cache limits are unchanged. The WASI example ended at 122 pages for
+the original trace and 129 for motion in both builds. With `gzip -6 -cn`
+the WASI CLI grew by 28 bytes and the browser module by 30 bytes.
+
+## Compositing opaque spans four pixels at a time
+
+Once the existing midpoint test accepts an opaque span on the globe,
+the renderer interpolates and screens four pixels per SIMD vector. Each
+lane uses the original pixel index within the span. Single pixels,
+transparent edges and short tails use scalar arithmetic with the same
+half-up rounding as the vector code. Sampling and cache limits are unchanged.
+
+Compare with `12e1833` using the builds and thread CPU clocks above
+(Apple Silicon, Rust 1.100.1, Node 26.13.0). Run the original trace,
+`--motion` and `--lights` for eight alternating process pairs each.
+Take the median render time of frames 1–9 per case. The table gives
+medians in milliseconds, median paired changes and faster pair counts.
+
+| Solid background | Native (ms) | Change | Faster | WASI SIMD (ms) | Change | Faster |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Motion, zoom 4 → 4.9 | 7.126 → 6.687 | -6.4% | 8/8 | 10.266 → 9.165 | -9.7% | 8/8 |
+| Motion, zoom 1 → 1.9, default light | 2.445 → 2.412 | -0.8% | 5/8 | 3.232 → 3.198 | +0.3% | 4/8 |
+| Motion, zoom 1 → 1.9, lit side | 6.399 → 6.149 | -2.9% | 5/8 | 8.348 → 7.939 | -3.9% | 6/8 |
+| Original, fixed 512 × 512 | 0.328 → 0.283 | -10.7% | 8/8 | 0.682 → 0.576 | -12.9% | 6/8 |
+| Original, fixed 1024 × 512 | 2.035 → 1.780 | -12.5% | 8/8 | 4.082 → 2.969 | -29.1% | 8/8 |
+
+The largest gains came on repeated draws with many opaque pixels.
+Changing just the scalar rounding in the baseline to
+`(value + 0.5_f32.next_down()) as u8` isolates the SIMD contribution.
+Against this control, vectorization saved 5.9% on Native and 4.3%
+on WASI at zoom 4 → 4.9, faster in all five pairs on both targets.
+The low-zoom light sweep was mixed. Median paired changes ranged from
+-5.5% to +6.1% on Native and -7.3% to +7.7% on WASI.
+
+For the eleven GL JS atmosphere fixtures, sum the WASI CLI render
+times per process as above. First draws took 101.826 → 97.367 ms
+(-5.7%, faster in 7/8 pairs) and repeat draws 32.303 → 27.184 ms
+(-15.4%, 8/8). These totals apply to the atmosphere scenes only.
+
+All 240 trace hashes matched per target. The full Native and WASI suites
+kept identical `results.json` and `hyab.json` and all 1,476 repeat draws
+matched on each target. Running `node scripts/compare-wasm.ts` on the two
+browser modules matched RGBA for 2,979 views. Final WASI memory held at
+122 pages for the original trace, 129 for motion and 123 for the CLI
+atmosphere scenes. With `gzip -6 -cn` the CLI shrank by 193 bytes and
+the browser module by 159 bytes.

@@ -23,7 +23,10 @@ fn now() -> u128 {
 fn main() {
     println!("case,frame,update_us,render_us,hash");
     let motion = std::env::args().any(|arg| arg == "--motion");
-    let cases = if motion {
+    let lights = std::env::args().any(|arg| arg == "--lights");
+    let cases = if lights {
+        ["zoom-default", "zoom-lit", "night", "oblique", "west", "north", "near", "day"]
+    } else if motion {
         ["zoom", "zoom-default", "zoom-lit", "zoom-high", "map", "map-west", "latitude", "still"]
     } else {
         ["off", "still", "pan", "map", "latitude", "blend", "halo", "large"]
@@ -36,8 +39,18 @@ fn main() {
         if case == "zoom-default" {
             doc.as_object_mut().unwrap().remove("light");
         }
-        if case == "zoom-lit" {
-            doc["light"]["position"] = json!([1.5, 210, 150]);
+        let position = match case {
+            "zoom-lit" => Some((210, 150)),
+            "night" => Some((0, 0)),
+            "oblique" => Some((38, 117)),
+            "west" => Some((285, 80)),
+            "north" => Some((32, 57)),
+            "near" => Some((155, 71)),
+            "day" => Some((0, 180)),
+            _ => None,
+        };
+        if let Some((azimuth, polar)) = position {
+            doc["light"]["position"] = json!([1.5, azimuth, polar]);
         }
         if case != "off" {
             doc["sky"] = json!({"atmosphere-blend":["global-state","amount"]});
@@ -55,7 +68,7 @@ fn main() {
         for i in 0..10 {
             let mut next = view;
             match case {
-                "zoom" | "zoom-default" | "zoom-lit" | "zoom-high" => next.zoom += i as f64 * 0.1,
+                _ if lights || case.starts_with("zoom") => next.zoom += i as f64 * 0.1,
                 "map-west" => next.center[0] = -(i as f64) * 2.,
                 "map" | "pan" => next.center[0] = i as f64 * 2.,
                 "latitude" => next.center[1] = i as f64 * 2.,
