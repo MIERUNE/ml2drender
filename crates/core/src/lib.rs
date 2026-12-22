@@ -37,6 +37,7 @@ mod trig;
 #[cfg(test)]
 mod vector_tests;
 pub use projection::Projection;
+pub use render::TextQuality;
 pub use screen::{ScreenCamera, ScreenProjection};
 #[cfg(feature = "font-faces")]
 pub use symbol::{
@@ -666,6 +667,7 @@ pub struct Renderer {
     cross_source_collisions: bool,
     /// Draw collision boxes and circles over symbol layers (`showCollisionBoxes`).
     collision_debug: bool,
+    text_quality: render::TextQuality,
     /// Set by `set_projected_view` or by a style declaring `projection: { type: "globe" | ... }`:
     /// `view` is then the Mercator render of its rasters and DEMs, warped into it.
     projected: Option<ActiveProjection>,
@@ -1100,6 +1102,7 @@ impl Renderer {
             max_zoom: 22.0,
             cross_source_collisions: true,
             collision_debug: false,
+            text_quality: render::TextQuality::GlJs,
             projected: None,
             keep_buckets: true,
             output_space: None,
@@ -1914,6 +1917,14 @@ impl Renderer {
         self.collision_debug = enabled;
     }
 
+    /// Edge antialiasing of SDF text. The default matches GL JS.
+    pub fn set_text_quality(&mut self, quality: TextQuality) {
+        if self.text_quality != quality {
+            self.invalidate_frame();
+            self.text_quality = quality;
+        }
+    }
+
     /// Sources referenced by layers visible at the current zoom.
     fn used_sources(&self) -> BTreeSet<&str> {
         if let Some(id) = &self.export {
@@ -2245,7 +2256,8 @@ impl Renderer {
     }
 
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
-        let ctx = render::Ctx::new(transform, self.sprites.images());
+        let mut ctx = render::Ctx::new(transform, self.sprites.images());
+        ctx.text_quality = self.text_quality;
         #[cfg(feature = "font-faces")]
         let ctx = {
             let mut ctx = ctx;
