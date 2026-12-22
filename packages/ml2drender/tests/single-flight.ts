@@ -103,6 +103,44 @@ await compiled.renderTile(child(1));
 assert.equal(metadataCalls, 4, 'a compiled style must not retain fetched TileJSON at zero TTL');
 console.log('ok: tile retention, overlapping siblings and zero TTL');
 
+// Interleave both sprite sheets on one core. Even an immediate loader yields
+// to the next view between needs() and provide().
+const camera = { center: [0, 0] as [number, number], zoom: 0, width: 32, height: 32 };
+const patterned = {
+  version: 8 as const, sources: {}, sprite: 'sheet',
+  layers: [{ id: 'b', type: 'background' as const, paint: { 'background-pattern': 'dot' } }],
+};
+const sheets = new Map<string, Uint8Array>();
+for (const [ratio, color] of [[1, 'red'], [2, 'blue']] as const) {
+  const name = ratio === 1 ? 'sheet' : 'sheet@2x';
+  const size = 4 * ratio;
+  const solid = await MapRenderer.init({
+    version: 8, sources: {}, layers: [{ id: 'b', type: 'background', paint: { 'background-color': color } }],
+  }, { wasm });
+  const image = await solid.renderView({ ...camera, width: size, height: size });
+  sheets.set(name + '.png', await image.toPng());
+  sheets.set(name + '.json', new TextEncoder().encode(JSON.stringify({
+    dot: { x: 0, y: 0, width: size, height: size, pixelRatio: ratio },
+  })));
+  solid.dispose();
+}
+for (const cache of [{ tiles: 'lru' }, { tiles: 'none' }, { tiles: 'parent' }, { ttlMs: 0 }] as const) {
+  const requests: string[] = [];
+  const r = await MapRenderer.init(patterned, { wasm, cache, loadResource: async url => {
+    requests.push(url);
+    return sheets.get(url) ?? null;
+  } });
+  const ratios = [1, 2, 1, 1.5];
+  const images = await Promise.all(ratios.map(pixelRatio => r.renderView({ ...camera, pixelRatio })));
+  assert.deepEqual(requests.sort(), [...sheets.keys()].sort());
+  for (const [i, image] of images.entries()) {
+    assert.equal(image.width, camera.width * ratios[i]);
+    assert.deepEqual([...image.data.slice(0, 4)], ratios[i] === 1 ? [255, 0, 0, 255] : [0, 0, 255, 255]);
+  }
+  r.dispose();
+}
+console.log('ok: concurrent views share one request per sprite URL across pixel ratios');
+
 // Expiring a core must not retire the replacement when the old request completes.
 let resume!: () => void;
 let started!: () => void;
