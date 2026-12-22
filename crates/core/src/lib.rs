@@ -1832,32 +1832,34 @@ impl Renderer {
     fn export_vector(&self, id: &str, src: &Source, warp: &reproject::Warp) -> Vec<u8> {
         const EXTENT: f64 = 4096.0;
         const BUFFER: f64 = 128.0;
-        let id = id.to_string();
-        let mut layers: Vec<mvt::Layer> = Vec::new();
         // The pieces of polygons the source tiles cut, by layer and properties (ids need not be the
         // same in each tile), with the longest segment of their tiles and their id if they share it.
-        let mut cut: hash::IndexMap<(String, String), (mvt::Feature, Vec<Vec<[f64; 2]>>, f64, Option<u64>)> =
-            Default::default();
+        struct CutPolygon {
+            properties: expression::Properties,
+            rings: Vec<Vec<[f64; 2]>>,
+            segment: f64,
+            id: Option<u64>,
+        }
+        let mut layers: Vec<mvt::Layer> = Vec::new();
+        let mut cut = hash::IndexMap::<(usize, String), CutPolygon>::default();
         for (rt, tl, _) in self.tile_layers(src) {
             let n = (1u64 << rt.canonical.z) as f64;
+            let segment = 1.0 / n / 32.0;
             let (ox, oy) = (rt.wrap as f64 * n + rt.canonical.x as f64, rt.canonical.y as f64);
             for l in tl.iter().flat_map(|ls| ls.iter()) {
-                let name = if src.ty == "geojson" { &id } else { &l.name };
+                let name = if src.ty == "geojson" { id } else { &l.name };
                 let e = l.extent as f64;
-                let to_world = |g: &[Vec<[f64; 2]>]| -> Vec<Vec<[f64; 2]>> {
-                    g.iter().map(|r| r.iter().map(|p| [(ox + p[0] / e) / n, (oy + p[1] / e) / n]).collect()).collect()
-                };
-                let index = match layers.iter().position(|o| &o.name == name) {
+                let index = match layers.iter().position(|o| o.name == name) {
                     Some(i) => i,
                     None => {
-                        layers.push(mvt::Layer { name: name.clone(), extent: EXTENT as u32, features: vec![] });
+                        layers.push(mvt::Layer { name: name.to_owned(), extent: EXTENT as u32, features: vec![] });
                         layers.len() - 1
                     }
                 };
                 for f in &l.features {
-                    let geom: Vec<Vec<[f64; 2]>> =
+                    let mut geom: Vec<Vec<[f64; 2]>> =
                         f.geometry.iter().map(|r| r.iter().map(|p| [p[0] as f64, p[1] as f64]).collect()).collect();
-                    if f.ty == mvt::GeomType::Polygon {
+                    let crosses_edge = if f.ty == mvt::GeomType::Polygon {
                         let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
                         for p in geom.iter().flatten() {
                             (lo, hi) = ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]);
@@ -1866,64 +1868,60 @@ impl Renderer {
                         if hi[0] <= 0.0 || hi[1] <= 0.0 || lo[0] >= e || lo[1] >= e {
                             continue;
                         }
-                        // Cut by the tile's edge: merged below with its other pieces, so that the
-                        // cuts add no edges.
-                        if lo[0] < 0.0 || lo[1] < 0.0 || hi[0] > e || hi[1] > e {
-                            let props = f
-                                .properties
-                                .to_object()
-                                .iter()
-                                .map(|(k, v)| (k.to_string(), v.to_json()))
-                                .collect::<serde_json::Map<_, _>>();
-                            let id = f.id.as_ref().and_then(mvt::FeatureId::wire_id);
-                            let entry = cut.entry((name.clone(), J::Object(props).to_string())).or_insert_with(|| {
-                                (
-                                    mvt::Feature { geometry: mvt::Geometry::Ready(Default::default()), ..f.clone() },
-                                    vec![],
-                                    0.0,
-                                    id,
-                                )
-                            });
-                            entry.1.extend(to_world(&geom));
-                            entry.2 = f64::max(entry.2, 1.0 / n / 32.0);
-                            if entry.3 != id {
-                                entry.3 = None;
-                            }
+                        lo[0] < 0.0 || lo[1] < 0.0 || hi[0] > e || hi[1] > e
+                    } else {
+                        // Clip points and lines to the tile so that neighbors do not overlap.
+                        for axis in 0..2 {
+                            reproject::clip_if_needed(&mut geom, f.ty, 0.0, e, axis);
+                        }
+                        if geom.is_empty() {
                             continue;
                         }
-                        // Whole, unclipped.
-                        let geometry = warp.project(f.ty, to_world(&geom), 1.0 / n / 32.0, EXTENT, BUFFER);
-                        if !geometry.is_empty() {
-                            layers[index].features.push(mvt::Feature {
-                                geometry: mvt::Geometry::Ready(geometry.into_iter().collect()),
-                                ..f.clone()
-                            });
+                        false
+                    };
+                    for p in geom.iter_mut().flatten() {
+                        *p = [(ox + p[0] / e) / n, (oy + p[1] / e) / n];
+                    }
+                    if crosses_edge {
+                        // Merge cut pieces below so the tile boundaries add no edges.
+                        let props = f.properties.to_object();
+                        let key = expression::Value::Object(props.clone()).to_json().to_string();
+                        let id = f.id.as_ref().and_then(mvt::FeatureId::wire_id);
+                        let entry = cut.entry((index, key)).or_insert_with(|| CutPolygon {
+                            properties: expression::Properties::Object(props),
+                            rings: Vec::new(),
+                            segment,
+                            id,
+                        });
+                        entry.rings.extend(geom);
+                        entry.segment = entry.segment.max(segment);
+                        if entry.id != id {
+                            entry.id = None;
                         }
                         continue;
                     }
-                    // Clipped to the tile, so that neighbors do not overlap.
-                    let geom = mvt::clip_axis(&mvt::clip_axis(&geom, f.ty, 0.0, e, 0), f.ty, 0.0, e, 1);
-                    let geometry = warp.project(f.ty, to_world(&geom), 1.0 / n / 32.0, EXTENT, BUFFER);
+                    let geometry = warp.project(f.ty, geom, segment, EXTENT, BUFFER);
                     if !geometry.is_empty() {
                         layers[index].features.push(mvt::Feature {
-                            geometry: mvt::Geometry::Ready(geometry.into_iter().collect()),
-                            ..f.clone()
+                            id: f.id.clone(),
+                            ty: f.ty,
+                            properties: f.properties.clone(),
+                            geometry: mvt::Geometry::Ready(geometry),
                         });
                     }
                 }
             }
         }
-        for ((name, _), (feature, rings, segment, id)) in cut {
-            let layer = layers.iter_mut().find(|l| l.name == name).unwrap();
+        for ((index, _), polygon) in cut {
             // A feature for each polygon of the union, so that separate features stay apart.
-            for shape in union(rings) {
-                let geometry = warp.project(mvt::GeomType::Polygon, shape, segment, EXTENT, BUFFER);
+            for shape in union(polygon.rings) {
+                let geometry = warp.project(mvt::GeomType::Polygon, shape, polygon.segment, EXTENT, BUFFER);
                 if !geometry.is_empty() {
-                    let id = id.map(mvt::FeatureId::Mvt);
-                    layer.features.push(mvt::Feature {
-                        geometry: mvt::Geometry::Ready(geometry.into_iter().collect()),
-                        id,
-                        ..feature.clone()
+                    layers[index].features.push(mvt::Feature {
+                        id: polygon.id.map(mvt::FeatureId::Mvt),
+                        ty: mvt::GeomType::Polygon,
+                        properties: polygon.properties.clone(),
+                        geometry: mvt::Geometry::Ready(geometry),
                     });
                 }
             }
