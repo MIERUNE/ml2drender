@@ -917,6 +917,19 @@ fn sample_glyph_255(g: &super::glyphs::Glyph, tx_m05: f32, ty_m05: f32) -> f32 {
     top + (bot - top) * fy
 }
 
+// Produce the same four rounded coordinates as four iterations of the scalar loop.
+// Adding four times the step in one operation can change an 8-bit SDF edge.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn sdf_advance4(cursor: &mut f32, step: f32) -> core::arch::wasm32::v128 {
+    let a = *cursor;
+    let b = a + step;
+    let c = b + step;
+    let d = c + step;
+    *cursor = d + step;
+    core::arch::wasm32::f32x4(a, b, c, d)
+}
+
 /// Direct axis-aligned SDF glyph quad rasterizer: no triangle split, constant `ty` per row,
 /// linear `tx` stepping, zero divisions in sampling or smoothstep.
 fn draw_sdf_glyph_aa<const MODE: u8>(
@@ -949,9 +962,7 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
         use core::arch::wasm32::*;
         let s = params.simd.as_ref().unwrap();
         let max_x = u32x4_splat(g.bw as u32 + 2);
-        let du4 = f32x4_splat((du * 4.0) as f32);
-        let u_init =
-            f32x4(u_start as f32, (u_start + du) as f32, (u_start + 2.0 * du) as f32, (u_start + 3.0 * du) as f32);
+        let du_f = du as f32;
         let all_ones = u32x4_splat(u32::MAX);
         let layer_v = u32x4_splat(target.layer as u32);
         for y in y0..y1 {
@@ -963,9 +974,10 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
             let row0 = &g.bitmap[yi * stride..(yi + 1) * stride];
             let row1 = &g.bitmap[(yi + 1) * stride..(yi + 2) * stride];
             let row_base = y * w;
-            let mut u = u_init;
+            let mut tx = u_start as f32;
             let mut x = x0;
             while x < x1 && row_base + x + 4 <= target.px.len() {
+                let u = sdf_advance4(&mut tx, du_f);
                 let i = row_base + x;
                 let n = (x1 - x).min(4) as u32;
                 let mut keep = if n == 4 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
@@ -999,15 +1011,15 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
                     }
                 }
                 x += 4;
-                u = f32x4_add(u, du4);
             }
             for x in x..x1 {
+                let position = tx;
+                tx += du_f;
                 let i = row_base + x;
                 if !target.visible(i) {
                     continue;
                 }
-                let tx = (rx as f64 + (x as f64 + 0.5 - left) * du) as f32 - 0.5;
-                let dist255 = sample_glyph_255_row(row0, row1, g.bw, tx, fy_s);
+                let dist255 = sample_glyph_255_row(row0, row1, g.bw, position, fy_s);
                 if let Some(c) = params.shade_scalar::<MODE>(dist255) {
                     target.blend(i, c);
                 }
@@ -1101,14 +1113,12 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
     let cutoff_positive = params.cutoff255 > 0.0;
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let (max_x_v, max_y_v, stride_v, du4, dv4, all_ones, layer_v) = {
+    let (max_x_v, max_y_v, stride_v, all_ones, layer_v) = {
         use core::arch::wasm32::*;
         (
             u32x4_splat(g.bw as u32 + 2),
             u32x4_splat(g.bh as u32 + 2),
             i32x4_splat(stride as i32),
-            f32x4_splat((gx_u * 4.0) as f32),
-            f32x4_splat((gx_v * 4.0) as f32),
             u32x4_splat(u32::MAX),
             u32x4_splat(target.layer as u32),
         )
@@ -1147,10 +1157,12 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
         {
             use core::arch::wasm32::*;
             let s = params.simd.as_ref().unwrap();
-            let mut u = f32x4(u0 as f32, (u0 + gx_u) as f32, (u0 + 2.0 * gx_u) as f32, (u0 + 3.0 * gx_u) as f32);
-            let mut v = f32x4(v0 as f32, (v0 + gx_v) as f32, (v0 + 2.0 * gx_v) as f32, (v0 + 3.0 * gx_v) as f32);
+            let (mut tx, mut ty) = (u0 as f32, v0 as f32);
+            let (du_f, dv_f) = (gx_u as f32, gx_v as f32);
             let mut x = x0;
             while x < x1 && row_base + x + 4 <= target.px.len() {
+                let u = sdf_advance4(&mut tx, du_f);
+                let v = sdf_advance4(&mut ty, dv_f);
                 let i = row_base + x;
                 let n = (x1 - x).min(4) as u32;
                 let mut keep = if n == 4 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
@@ -1193,18 +1205,16 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
                     }
                 }
                 x += 4;
-                u = f32x4_add(u, du4);
-                v = f32x4_add(v, dv4);
             }
             for x in x..x1 {
+                let (u, v) = (tx, ty);
+                tx += du_f;
+                ty += dv_f;
                 let i = row_base + x;
                 if !target.visible(i) {
                     continue;
                 }
-                let dx = x as f64 + 0.5 - p0[0];
-                let tx = (rx as f64 + gx_u * dx + gy_u * dy0) as f32 - 0.5;
-                let ty = (ry as f64 + gx_v * dx + gy_v * dy0) as f32 - 0.5;
-                let dist255 = sample_glyph_255(g, tx, ty);
+                let dist255 = sample_glyph_255(g, u, v);
                 if let Some(c) = params.shade_scalar::<MODE>(dist255) {
                     target.blend(i, c);
                 }
@@ -1580,7 +1590,7 @@ fn draw_textured_quad<const N: usize>(
                 Tex::Image(img) => {
                     let filter = if sdf { Filter::Linear } else { m.filter };
                     let level = img.icon().level(filter, filter, 0.0);
-                    let c = x4::sample(
+                    let c = x4::sample_icon(
                         level,
                         f32x4_div(v[0], f32x4_splat(level.0.w as f32)),
                         f32x4_div(v[1], f32x4_splat(level.0.h as f32)),
