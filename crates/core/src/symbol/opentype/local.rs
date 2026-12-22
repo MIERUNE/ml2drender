@@ -104,7 +104,7 @@ impl LocalFont {
     }
 
     /// Thicken a regular face when the requested heavier weight is missing.
-    /// Strokes the outlines by 1/32 em without changing advances.
+    /// Apply a 0.03 em stroke and increase edge coverage without changing advances.
     #[must_use]
     pub fn with_synthetic_bold(mut self) -> Self {
         self.face.host_rasterizer().synthetic_bold = true;

@@ -7,6 +7,23 @@ use swash::{
     zeno::Vector,
 };
 
+// A synthetic weight needs more ink at partially covered edges. Apply
+// the same curve once to the complete cluster so overlaps between marks
+// and their base glyph do not receive a second increase in coverage.
+// See docs/measurements/host-glyphs.md for the calibration.
+fn bold_coverage(alpha: &mut [u8]) {
+    static TABLE: std::sync::LazyLock<[u8; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|a| {
+            let uncovered = 1. - a as f64 / 255.;
+            (255. * (1. - uncovered.powf(5. / 3.))).round() as u8
+        })
+    });
+    let table = &*TABLE;
+    for a in alpha {
+        *a = table[*a as usize];
+    }
+}
+
 // Each source mask must be tightly packed alpha. Validate before accumulating
 // its bounds or using its row stride to index the combined mask.
 fn valid_mask(image: &Image) -> bool {
@@ -131,6 +148,9 @@ impl Face {
                 *pixel = a + ((u16::from(*pixel) * (255 - u16::from(a)) + 127) / 255) as u8;
             }
         }
+        if self.light.as_ref().is_some_and(|r| r.synthetic_bold) {
+            bold_coverage(&mut alpha);
+        }
         // Local glyphs have twice the resolution of the 24 px PBF atlas.
         let metrics = Metrics {
             width: w as f64 / 2.,
@@ -146,6 +166,16 @@ impl Face {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bold_edges_preserve_coverage_order_and_endpoints() {
+        let mut coverage: [u8; 256] = std::array::from_fn(|i| i as u8);
+        bold_coverage(&mut coverage);
+        assert_eq!((coverage[0], coverage[255]), (0, 255));
+        assert!(coverage.is_sorted());
+        assert!(coverage.iter().enumerate().all(|(i, &v)| v as usize >= i));
+        assert!(coverage[128] > 128);
+    }
 
     #[test]
     fn only_bounded_tightly_packed_masks_reach_the_compositor() {

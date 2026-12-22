@@ -96,17 +96,17 @@ of the captures. A match is specific to the tested browser and GPU.
 
 On 2026-12-23 the default capture set on the Mac below grouped eight
 upstream failures with zero Metal differences and one with a difference.
-The Rust table had three more failures without a capture. Those three
-passed with the optional Chrome glyph overlay. To reproduce both reports,
-run the same captures first without the overlay and then with it.
+The Rust font table and the optional Chrome glyph overlay produced
+the same grouping. To reproduce both reports, run the same captures
+first without the overlay and then with it.
 
 ## Checking the remaining nine cases
 
-On 2026-12-23, the [local font table with a Chrome overlay](host-glyphs.md#render-comparison-on-2026-12-23)
+On 2026-12-23, the [Rust font table](host-glyphs.md#render-comparison-on-2026-12-23)
 left nine GL JS failures. All nine used the same captures from GL JS
 6.22.0 (`e99b5baab`), Style Spec 27.6.0, Chrome 159.0.8154.113 and
 ANGLE Metal on an Apple M4 Pro. The native renderer used the globe and
-fill code at `348c815`. No glyph ranges were missing from these captures.
+fill code at `250562f`. No glyph ranges were missing from these captures.
 
 | Fixture | Renderer vs upstream | Renderer vs Metal | Metal vs upstream |
 | --- | ---: | ---: | ---: |
@@ -143,16 +143,19 @@ also worsened both globe variable-anchor cases. The renderer retains
 its existing sampling and corner rules. The GL JS verdicts and regression
 limits remain in force.
 
-To reproduce, build the optional CLI and generate `atlas` as described
-in [host glyphs](host-glyphs.md#reproducing). Use the GL JS and Style Spec
-checkouts described above.
+A separate local build combining these changes with [PR #277](https://github.com/MIERUNE/ml2drender/pull/277)
+at `8422bf3` reduced the polar label case to 18 pixels against upstream
+and zero against Metal. All 18 positions are shared with Metal. This
+still exceeds the GL JS allowance of 16. The other eight failures
+remained at zero against Metal. This comparison used the same capture
+directory with both builds.
+
+To reproduce, build the optional CLI as described in
+[host glyphs](host-glyphs.md#reproducing). Use the GL JS and Style Spec
+checkouts described above. Run the same command on the combined branch
+to check the polar change.
 
 ```sh
-captures=$(node scripts/capture-metal.mjs "$GLJS" \
-  combinations/symbol-translucent--fill-translucent 'regressions/mapbox-gl-js#5740' \
-  projection/globe/background-pattern projection/globe/collision-icon-text-translate-map \
-  projection/globe/collision-text-point-pole-to-pole projection/globe/icon-text-translate-viewport \
-  symbol-placement/line-overscaled-debug text-field/formatted-images visibility/symbol/visible) &&
-  ML2D_METAL_DIR="$captures" ML2D_LOCAL_GLYPH_OVERLAY="$atlas" ML2D_VERIFY_REUSE=1 \
-  target/release/ml2drender render-tests
+captures=$(node scripts/capture-metal.mjs "$GLJS") &&
+  ML2D_METAL_DIR="$captures" ML2D_VERIFY_REUSE=1 target/release/ml2drender render-tests
 ```

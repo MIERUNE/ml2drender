@@ -3,6 +3,21 @@
     "icon-text-fit/image-in-text"
   ],
   "overrides": {
+    "is-supported-script/filter": {
+      "max_diff_pixels": 3,
+      "max_hyab_rmse": 0.004255,
+      "reason": "Synthetic bold on Noto Sans Devanagari retains outline differences from the platform fallback."
+    },
+    "is-supported-script/layout": {
+      "max_diff_pixels": 3,
+      "max_hyab_rmse": 0.004255,
+      "reason": "Synthetic bold on Noto Sans Devanagari retains outline differences from the platform fallback."
+    },
+    "regressions/mapbox-gl-native#11729": {
+      "max_diff_pixels": 5,
+      "max_hyab_rmse": 0.003756,
+      "reason": "Synthetic bold on Noto Sans Khmer retains outline differences from the platform fallback."
+    },
     "symbol-placement/point-polygon-high-zoom": {
       "max_diff_pixels": 0,
       "max_hyab_rmse": 0.008741,
@@ -12,23 +27,6 @@
       "max_diff_pixels": 57,
       "max_hyab_rmse": 0.016553,
       "reason": "Noto Sans Devanagari glyphs from tests/local-glyphs.json. Outline edges differ from the canvas reference."
-    }
-  },
-  "known_failures": {
-    "is-supported-script/filter": {
-      "max_diff_pixels": 58,
-      "max_hyab_rmse": 0.018921,
-      "reason": "Synthetic bold on Noto Sans Devanagari retains outline differences from the platform fallback."
-    },
-    "is-supported-script/layout": {
-      "max_diff_pixels": 58,
-      "max_hyab_rmse": 0.018921,
-      "reason": "Synthetic bold on Noto Sans Devanagari retains outline differences from the platform fallback."
-    },
-    "regressions/mapbox-gl-native#11729": {
-      "max_diff_pixels": 40,
-      "max_hyab_rmse": 0.006476,
-      "reason": "Synthetic bold on Noto Sans Khmer retains outline differences from the platform fallback."
     }
   }
 }

@@ -36,7 +36,6 @@ struct Exception {
 struct HostLimits {
     strict: Vec<String>,
     overrides: BTreeMap<String, Exception>,
-    known_failures: BTreeMap<String, Exception>,
 }
 
 #[cfg(any(feature = "font-faces", test))]
@@ -62,14 +61,12 @@ impl Policy {
             // Host glyphs improve cases already covered by the PBF-only run.
             let local = host_limits();
             for id in local.strict.iter().chain(local.overrides.keys()) {
+                let old = policy.limits(id);
                 assert!(policy.known_failures.remove(id).is_some(), "missing PBF baseline: {id}");
-            }
-            for (id, limit) in local.known_failures {
-                let old = policy.limits(&id);
-                assert!(limit.max_diff_pixels.is_some_and(|n| n <= old.max_diff_pixels));
-                assert!(limit.max_hyab_rmse.is_some_and(|n| n >= 0. && n <= old.max_hyab_rmse));
-                assert!(limit.reason.as_ref().is_some_and(|s| !s.trim().is_empty()));
-                assert!(policy.known_failures.insert(id, limit).is_some());
+                if let Some(limit) = local.overrides.get(id) {
+                    assert!(limit.max_diff_pixels.is_some_and(|n| n <= old.max_diff_pixels), "{id}");
+                    assert!(limit.max_hyab_rmse.is_some_and(|n| n <= old.max_hyab_rmse), "{id}");
+                }
             }
             for (id, limit) in faces.into_iter().chain(local.overrides) {
                 assert!(limit.max_diff_pixels.is_some() && limit.max_hyab_rmse.is_some_and(|n| n >= 0.));
@@ -284,14 +281,11 @@ mod tests {
     fn local_glyphs_upgrade_existing_comparisons_without_changing_coverage() {
         let policy = Policy::load();
         let local = host_limits();
-        for id in local.strict.iter().chain(local.overrides.keys()).chain(local.known_failures.keys()) {
+        for id in local.strict.iter().chain(local.overrides.keys()) {
             assert_eq!(policy.expected_ids().filter(|&expected| expected == id).count(), 1, "{id}");
             let host = cfg!(feature = "font-faces");
-            assert_eq!(policy.known_failures.contains_key(id), !host || local.known_failures.contains_key(id), "{id}");
+            assert_eq!(policy.known_failures.contains_key(id), !host, "{id}");
             assert_eq!(policy.overrides.contains_key(id), host && local.overrides.contains_key(id), "{id}");
-            if host && let Some(failure) = local.known_failures.get(id) {
-                assert_eq!(Some(policy.limits(id).max_diff_pixels), failure.max_diff_pixels);
-            }
         }
     }
 

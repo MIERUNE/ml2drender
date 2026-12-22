@@ -79,23 +79,25 @@ ink mask while retaining the shaped advances.
 
 - `with_unhinted_outlines()` draws the original outlines at 48 px per em
   with quarter-texel vertical positioning.
-- `with_synthetic_bold()` strokes the outline at 1/32 em and composites
-  the fill over it. It also uses the quarter-texel vertical grid.
+- `with_synthetic_bold()` uses the same vertical grid, strokes the outline
+  at 0.03 em and composites the fill over it. It increases partial coverage
+  once per complete grapheme, before the distance transform.
 
 The `font-faces` runner uses the same [font table](../../crates/cli/tests/local-glyphs.json)
 for the entire suite. It lists three stacks and 22 graphemes. The regular
 Latin fallback uses unhinted Arimo 400, which has Arial-compatible metrics.
-The semibold stack uses Noto Sans Devanagari and Khmer 400 with synthetic
-bold. The regular Devanagari stack uses the default rasterizer.
-`scripts/fetch-font-faces.py` verifies the pinned Fontsource packages and
-installs the OFL subsets and their licenses. The fonts for styles with
+The semibold stack uses the 400 weight of Noto Sans Devanagari and Khmer
+2.001 from `notofonts/noto-fonts` at `20bc59189`. The regular Devanagari
+stack keeps its WOFF2 subset and default rasterizer.
+`scripts/fetch-font-faces.py` verifies the SHA-512 digests of the TrueType
+files, their license and the Fontsource packages before installing them. The fonts for styles with
 [declared faces](../../crates/cli/tests/font-faces.json) remain unchanged.
 
 ### Render comparison on 2026-12-23
 
 GL JS 6.22.0 (`e99b5baab`), macOS arm64. Counts are pixelmatch differences
 against the upstream images. The baseline is the `font-faces` build at
-`348c815`. The last column replaces the 14 semibold clusters with TinySDF
+`348c815`. The updated renderer is based on `250562f`. The last column replaces the 14 semibold clusters with TinySDF
 masks drawn by Chrome 159.0.8154.113 on the same machine. The other two
 stacks still use Rust. A zero count allows small color and edge differences.
 
@@ -103,33 +105,46 @@ stacks still use Rust. A zero count allows small color and edge differences.
 | --- | ---: | ---: | ---: |
 | text-local-glyphs/complex-script | 57 | 57 | 57 |
 | symbol-placement/point-polygon-high-zoom | 19 | 0 | 0 |
-| is-supported-script/filter | 220 | 58 | 0 |
-| is-supported-script/layout | 220 | 58 | 0 |
-| regressions/mapbox-gl-native#11729 | 284 | 40 | 0 |
+| is-supported-script/filter | 220 | 3 | 0 |
+| is-supported-script/layout | 220 | 3 | 0 |
+| regressions/mapbox-gl-native#11729 | 284 | 5 | 0 |
 | icon-text-fit/image-in-text | 700 | 0 | 0 |
 
-The Rust table brings three of the six cases within GL JS tolerance.
-`icon-text-fit/image-in-text` now meets the default quality limits with
-HyAB RMSE 0.002553. The [local limits](../../crates/cli/tests/local-glyph-limits.json)
-also require zero pixelmatch differences for the polygon case and cap
-both metrics at the improved values for the three remaining failures.
-All six IDs remain in the common coverage list. The PBF-only build
-retains its own limits. The optional browser run passes all six here.
-Results depend on the installed fonts and browser version.
+The Rust table passes all six cases. `icon-text-fit/image-in-text` meets
+the default quality limits with HyAB RMSE 0.002553. The [local limits](../../crates/cli/tests/local-glyph-limits.json)
+also require zero pixelmatch differences for the polygon case. The three
+semibold cases are limited to 3, 3 and 5 differences, below the GL JS
+allowances of 4, 4 and 16. All six IDs remain in the common coverage list.
+The PBF-only build retains its own limits.
 
 Across the 1,475 upstream comparisons with `font-faces`, the native pass
-count rose from 1,462 to 1,463. Only five image hashes changed and each
-improved on both metrics. The Chrome overlay changed three more outcomes
-for 1,466 passes. WASI SIMD matched the native outcomes and the counts in
-the table for each configuration. All 11 projected snapshots passed and
-each of the 1,486 redraws matched its first render within each build.
-See the [Metal comparison](gl-js-metal.md#checking-the-remaining-nine-cases)
-for the remaining nine upstream differences.
+count rose from 1,462 to 1,466. Five image hashes changed, all with lower
+pixelmatch counts and HyAB RMSE. The optional Chrome overlay changed three
+images without changing the number of passes. WASI SIMD matched the
+native outcomes and the counts in this table. All 11 projected snapshots
+passed and each of the 1,486 redraws matched the first render within its
+build. See the [Metal comparison](gl-js-metal.md#checking-the-remaining-nine-cases)
+for the nine remaining upstream differences.
 
-Earlier experiments with the actual Noto 600 and 700 weights increased
-the pixelmatch difference for both scripts. A synthetic stroke on
-the 400 outlines preserves their advances. The remaining differences
-are concentrated on the outlines of the platform fallback glyphs.
+### Calibrating synthetic bold
+
+Actual Noto weights 600 and 700 changed the shaped advances and increased
+the pixelmatch difference. Synthetic bold uses the regular face metrics.
+At 48 px per em the initial 1.5 texel stroke with the declared WOFF2
+subsets produced 58 differences for each Devanagari case and 40 for Khmer.
+Using the 2.001 outlines with the same stroke reduced those counts to
+54 and 24. These outlines gave the same results as the regular faces
+from Ubuntu's `fonts-noto-core` version `20201225-2`.
+
+The final stroke width and edge coverage are empirical. A single curve
+maps fractional coverage `a` to `1 - (1 - a)^(5/3)` for both scripts. It
+preserves empty and fully covered pixels. Applying it after composing
+all marks avoids repeatedly increasing coverage where the marks overlap.
+With the 0.03 em stroke, varying the exponent from 1.625 through 1.75
+kept both scripts within tolerance in the native trials. The resulting
+default for synthetic bold gave HyAB RMSE 0.004254 for Devanagari and
+0.003755 for Khmer. The curve is independent of the fixture, script,
+paint color and camera. The TinySDF distance transform is unchanged.
 
 ### Reproducing
 

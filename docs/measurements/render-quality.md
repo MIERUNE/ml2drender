@@ -7,8 +7,8 @@ projected snapshots. Builds with `font-faces` also require the four IDs from
 For six cases already on the common list, these builds apply
 [local glyph limits](../../crates/cli/tests/local-glyph-limits.json)
 with the [Rust font table](host-glyphs.md#local-fonts-in-ci).
-Three must pass upstream, including one under the default quality limits.
-The remaining three have tighter pixelmatch and HyAB limits than the PBF baseline.
+All six must pass upstream. One meets the defaults and five have
+individual pixelmatch and HyAB limits tighter than their PBF baselines.
 Removing a fixture, skipping it or losing its rendered
 image fails the check even if another case starts passing. A filtered run
 still checks quality limits for the selected tests.

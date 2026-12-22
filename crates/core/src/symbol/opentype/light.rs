@@ -141,7 +141,7 @@ impl Rasterizer {
         }
         // Stroke the contours symmetrically without changing the advance.
         // The fill and stroke masks use the same bounds checks.
-        let mut stroke = swash::zeno::Stroke::new(super::EM / 32.);
+        let mut stroke = swash::zeno::Stroke::new(super::EM * 0.03);
         stroke.join(swash::zeno::Join::Round);
         let mut ink = raster(Mask::new(path.commands.as_slice()).style(stroke), offset)?;
         let (src, dst) = (fill.placement, ink.placement);
