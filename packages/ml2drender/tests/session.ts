@@ -19,6 +19,7 @@ async function pixel(session: MapSession) {
 
 /** Exercise the same state transitions and actual rendered pixels in both packages. */
 export async function checkSession(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  await checkPresentation(create({ cache: { ttlMs: 0 } }));
   const session = create();
   let notices = 0;
   const stop = session.subscribe(() => { notices++; });
@@ -56,10 +57,13 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   await other.submit(red);
   await other.submit(blue);
   assert.equal(other.present(newer, () => assert.fail('unexpected draw')), false);
+  assert.equal(other.presented.getSnapshot(), undefined);
   other.dispose();
   assert.equal(session.present(newer, image => assert.equal(image, newer.image)), true);
   assert.equal(session.present(newer, () => assert.fail('unexpected draw')), false);
   assert.equal(session.present(frame, () => assert.fail('unexpected draw')), false);
+  const shown = session.presented.getSnapshot();
+  assert.equal(shown?.sequence, newer.sequence);
 
   const stale = await session.render(13);
   assert.ok(stale);
@@ -77,6 +81,7 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   stop();
   assert.equal((await session.submit(red)).status, 'applied');
   assert.equal(session.present(stale, () => assert.fail('unexpected draw')), false);
+  assert.equal(session.presented.getSnapshot(), shown);
   assert.equal(notices, 2);
   const abandoned = session.submit(blue);
   session.dispose();
@@ -168,4 +173,86 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   assert.equal(await oldFrame, undefined);
   blocked.dispose();
   console.log('ok: map session submissions, rollback, captured state, frame ownership and late resources');
+}
+
+async function checkPresentation(session: MapSession) {
+  const { subscribe, getSnapshot } = session.presented;
+  const sequences: (number | undefined)[] = [];
+  subscribe(map => sequences.push(map?.sequence));
+  assert.deepEqual(sequences, [undefined]);
+  let redraws = 0;
+  session.subscribe(() => { redraws++; });
+  const camera: View = { center: [0, 0], zoom: 0, bearing: 90, width: 128, height: 128, pixelRatio: 2, margin: 7 };
+  const style: StyleSpecification = {
+    version: 8,
+    state: { p: { default: 'mercator' } },
+    projection: { type: ['global-state', 'p'] },
+    sources: { g: { type: 'geojson', data: {
+      type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [22.5, 0] },
+    } } },
+    layers: [{ id: 'marker', type: 'circle', source: 'g', paint: { 'circle-color': '#ff0000' } }],
+  };
+  const update = async (p: string) => {
+    assert.equal((await session.submit({ view: camera, style, globalState: { p } })).status, 'applied');
+    const frame = await session.render();
+    assert.ok(frame);
+    return frame;
+  };
+  const flat = await update('mercator');
+  assert.equal(getSnapshot(), undefined);
+  assert.ok(session.present(flat, () => assert.equal(getSnapshot(), undefined)));
+  const first = getSnapshot();
+  assert.ok(first && Object.isFrozen(first) && Object.isFrozen(first.view) && Object.isFrozen(first.view.center));
+  assert.equal(first.revision, flat.revision);
+  assert.deepEqual(first.project([22.5, 0]), [64, 32]);
+  assert.deepEqual(first.unproject([64, 32]), [22.5, 0]);
+  assert.equal(first.project([0, NaN]), null);
+  assert.equal(first.unproject([Infinity, 0]), null);
+  assert.equal(redraws, 1);
+  const stop = subscribe(value => assert.equal(value, first));
+  stop();
+
+  const globe = await update('globe');
+  assert.equal(getSnapshot(), first);
+  assert.throws(() => session.present(globe, () => { throw new Error('draw failed'); }), /draw failed/);
+  assert.equal(getSnapshot(), first);
+  assert.deepEqual(sequences, [undefined, flat.sequence]);
+  assert.ok(session.present(globe, () => {
+    assert.equal(getSnapshot(), first);
+    assert.equal(session.present(globe, () => assert.fail('recursive draw')), false);
+  }));
+  const second = getSnapshot();
+  assert.ok(second && second !== first);
+  assert.equal(second.project([180, 0]), null);
+  assert.equal(second.unproject([0, 0]), null);
+  const point = second.project([22.5, 0]);
+  assert.ok(point && point[1] > 33 && point[1] < 34);
+  const ll = second.unproject(point);
+  assert.ok(ll && Math.abs(ll[0] - 22.5) < 1e-8 && Math.abs(ll[1]) < 1e-8);
+  for (const [map, frame] of [[first, flat], [second, globe]] as const) {
+    const [x, y] = map.project([22.5, 0])!;
+    const { data, width } = frame.image;
+    const offset = (Math.floor(y * 2) * width + Math.floor(x * 2)) * 4;
+    assert.deepEqual([...data.subarray(offset, offset + 4)], [255, 0, 0, 255]);
+  }
+  const identity = await update('identity');
+  camera.center[0] = 90;
+  assert.ok(session.present(identity, () => {}));
+  assert.deepEqual(getSnapshot()?.view.center, [0, 0]);
+  assert.deepEqual(getSnapshot()?.project([11.25, 0]), [64, 32]);
+  assert.deepEqual(getSnapshot()?.unproject([64, 32]), [11.25, 0]);
+  const next = await session.render();
+  assert.ok(next && session.present(next, () => {}));
+  assert.equal(getSnapshot()?.revision, identity.revision);
+  assert.equal(getSnapshot()?.sequence, next.sequence);
+  assert.equal(redraws, 3);
+  const final = await session.render();
+  assert.ok(final);
+  assert.equal(session.present(final, () => session.dispose()), false);
+  assert.equal(getSnapshot(), undefined);
+  assert.deepEqual(sequences, [undefined, flat.sequence, globe.sequence, identity.sequence, next.sequence, undefined]);
+  // Neither a newer view nor expiration of the underlying render handle changes an old snapshot.
+  assert.deepEqual(first.project([22.5, 0]), [64, 32]);
+  assert.deepEqual(second.project([22.5, 0]), point);
+  console.log('ok: presented coordinates, projection state, CSS pixels, failed and nested draws, disposal');
 }

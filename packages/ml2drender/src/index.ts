@@ -2,11 +2,13 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   abortReason, type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
   fetchResource, type InitOptions as CommonInitOptions, type LayerEdit, type RenderResult, styleJson, StyleSnapshot,
-  throwIfAborted, type TileRetention,
+  type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 
-export type { MapFrame, MapSession, MapSnapshot, SessionDiagnostic, SnapshotOptions, SubmitOutcome } from './session.ts';
+export type {
+  MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
+} from './session.ts';
 export { projectedStyle } from './api.ts';
 
 export type {
@@ -58,6 +60,9 @@ interface WasmExports {
   renderer_from_style(style: number, ...view: ViewArgs): number;
   renderer_new(stylePtr: number, styleLen: number, ...view: ViewArgs): number;
   renderer_set_view(handle: number, ...view: ViewArgs): void;
+  renderer_screen_camera(handle: number): number;
+  screen_point(lng: number, lat: number, zoom: number, bearing: number, width: number, height: number,
+    pixelRatio: number, weight: number, inverse: number, x: number, y: number): number;
   renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
   renderer_set_ticket(handle: number, ticket: number): void;
   renderer_trim_tiles(handle: number, keepParent: number): void;
@@ -271,6 +276,21 @@ function viewArgs(view: CoreView | CoreBox): ViewArgs {
   return [view.lng, view.lat, view.zoom, view.bearing, view.width, view.height, view.pixelRatio, view.margin, tiled];
 }
 
+// Retain only the numeric view and stateless Wasm functions. The renderer
+// handle can expire immediately after this render, even with the frame on screen.
+function screenCamera(w: WasmExports, handle: number, view: CoreView): ScreenCamera {
+  if (!w.renderer_screen_camera(handle)) throw new Error('Expected a style camera');
+  const [zoom, weight] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
+  const { lng, lat, bearing, width, height, pixelRatio } = view;
+  function point(inverse: number, x: number, y: number): [number, number] | null {
+    if (brokenInstances.has(w)) throw new Error('The renderer crashed earlier');
+    if (!w.screen_point(lng, lat, zoom, bearing, width, height, pixelRatio, weight, inverse, x, y)) return null;
+    const pair = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
+    return [pair[0], pair[1]];
+  }
+  return { project: (lng, lat) => point(0, lng, lat), unproject: (x, y) => point(1, x, y) };
+}
+
 /** The core in WASM, with resources fetched once for overlapping renders. */
 class WasmBackend implements Backend {
   /** The core accepting new renders. */
@@ -329,7 +349,9 @@ class WasmBackend implements Backend {
     this.onError = onError;
   }
 
-  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, nowMs?: number): Promise<RenderResult> {
+  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
+    const nowMs = frame?.nowMs;
+    let camera: ScreenCamera | undefined;
     let fading = false;
     let loading = false;
     const bytes = await this.run(
@@ -348,10 +370,11 @@ class WasmBackend implements Backend {
           : this.wasm.renderer_render(handle, oldest);
         fading = result === 2;
         this.isFading = fading;
+        if (result && frame && !('projjson' in view)) camera = screenCamera(this.wasm, handle, view);
         return result;
       },
     );
-    return { bytes, isLoading: loading, isFading: fading };
+    return { bytes, isLoading: loading, isFading: fading, camera };
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {

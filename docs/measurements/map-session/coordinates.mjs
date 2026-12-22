@@ -1,0 +1,70 @@
+// Optional comparison with the camera used by MapLibre GL JS's project and unproject.
+// Run with a local checkout of the revision in README.md and its JS dependencies.
+import assert from 'node:assert/strict';
+import { createRequire, registerHooks } from 'node:module';
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { createMapSession as createWasm } from '../../../packages/ml2drender/src/index.ts';
+import { createMapSession as createNative } from '../../../packages/ml2drender-node/src/index.ts';
+
+if (!process.argv[2]) throw new Error('Pass a path to a MapLibre GL JS checkout');
+const root = pathToFileURL(process.argv[2] + '/src/');
+// Some of GL JS's TypeScript needs transformation beyond Node's type stripping.
+const ts = createRequire(root)('typescript');
+const hooks = registerHooks({
+  load(url, context, next) {
+    if (!url.startsWith(root.href) || !url.endsWith('.ts')) return next(url, context);
+    const { outputText: source } = ts.transpileModule(readFileSync(new URL(url), 'utf8'), {
+      fileName: url, compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext },
+    });
+    return { source, format: 'module', shortCircuit: true };
+  },
+});
+const source = name => import(new URL(name + '.ts', root));
+const { createCameraContext } = await source('camera/camera_context');
+const { createCameraViewState } = await source('store/camera_view_state');
+const { resize, setZoom, setCenter, setBearing } = await source('camera/camera_updates');
+const { projectCamera } = await source('camera/project_camera');
+const { getCameraMath } = await source('camera/camera_math_factory');
+const { LngLat } = await source('geo/lng_lat');
+hooks.deregister();
+
+const wasm = await WebAssembly.compile(readFileSync(new URL(
+  '../../../packages/ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url,
+)));
+for (const [backend, session] of [['wasm', createWasm({ wasm })], ['node', createNative()]]) {
+  for (const projection of ['mercator', 'globe']) {
+    let maxPx = 0;
+    let maxDegrees = 0;
+    let points = 0;
+    const style = { version: 8, sources: {}, layers: [], projection: { type: projection } };
+    const context = createCameraContext({ projection });
+    for (const [center, zoom, bearing] of [[[0, 0], 0, 90], [[139.75, 35.68], 5.25, 37], [[-120, -45], 9.5, -58]]) {
+      const view = { center, zoom, bearing, width: 256, height: 192, margin: 5, pixelRatio: 1.5 };
+      const result = await session.submit({ style, view });
+      assert.equal(result.status, 'applied');
+      assert.ok(session.present(await session.render(0), () => {}));
+      const map = session.presented.getSnapshot();
+      let state = createCameraViewState({ minZoom: -2, maxZoom: 22, minPitch: 0, maxPitch: 85, renderWorldCopies: true });
+      state = resize(state, context, view.width, view.height);
+      state = setZoom(state, context, zoom);
+      state = setCenter(state, context, new LngLat(...center));
+      state = setBearing(state, bearing);
+      const camera = projectCamera(state, context);
+      const math = getCameraMath(camera);
+      for (const dx of [-12, 0, 12]) for (const dy of [-9, 0, 9]) {
+        const ll = new LngLat(center[0] + dx / 2 ** zoom, center[1] + dy / 2 ** zoom);
+        const point = math.locationToScreenPoint(camera, context.worldCoordinateHelper, ll);
+        const expected = math.screenPointToLocation(camera, context.worldCoordinateHelper, point);
+        const [x, y] = map.project(ll.toArray());
+        const [lng, lat] = map.unproject([point.x, point.y]);
+        maxPx = Math.max(maxPx, Math.hypot(x - point.x, y - point.y));
+        maxDegrees = Math.max(maxDegrees, Math.abs(lng - expected.lng), Math.abs(lat - expected.lat));
+        points++;
+      }
+    }
+    console.log({ backend, projection, points, maxPx, maxDegrees });
+    assert.ok(maxPx < 1e-6 && maxDegrees < 1e-7);
+  }
+  session.dispose();
+}
