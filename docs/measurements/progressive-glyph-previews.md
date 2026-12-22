@@ -65,3 +65,35 @@ features in view. The WASM grew by 1,343 bytes with gzip level 9.
 5. In a separate untimed pass, advance both builds in lockstep and compare
    RGBA bytes, request sequences and animation flags. All 78 frames matched
    across the three sequences and two DPRs.
+
+## Memory when the host drops tile buckets
+
+The static Bright z16.5 benchmark started using an extra 65 WASM pages on
+the third draw after #247. This path renders complete frames with bucket
+retention disabled. It never uses preview placement or label retention.
+The 1024 × 1024 RGBA output moved to another region of linear memory.
+
+Release the collision grid as soon as placement returns when
+`set_keep_buckets(false)` is in effect. Drawing only needs the placements.
+This makes the grid storage available to subsequent allocations in the
+same frame. Renderers that retain buckets keep reusing their grid.
+
+| WASM peak in pages | Before #247 | 60833b1 | Release after placement |
+| --- | ---: | ---: | ---: |
+| Bright z15 | 168 | 168 | 168 |
+| Bright z16.5 bearing 17° | 167 | 232 | 150 |
+| Bright LAEA Europe z15, margin 64 | 119 | 102 | 101 |
+| Tokyo 512 Japanese labels | 140 | 91 | 89 |
+
+Measured on macOS arm64 with Rust 1.100.1, default WASM features and
+Node 26.13.0. Page counts depend on the allocator and the build. Run
+individual cases to see changes hidden by the suite peak. With fixtures,
+TypeScript and both builds available, run from the candidate checkout.
+
+```sh
+node scripts/bench.ts base=../base:../base.wasm pr=.:../pr.wasm \
+  --filter 'bright z16[.]5' --paired --thread-cpu --samples 15
+```
+
+To inspect individual draws, record `memory.buffer.byteLength / 65536`
+and `out_ptr()` when `renderer_render` returns the RGBA buffer.

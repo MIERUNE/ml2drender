@@ -3081,6 +3081,11 @@ impl Renderer {
             .collect();
         let (placements, debug) =
             symbol::placement::place(ctx, &placement_input, self.tiled(), &mut self.collision.borrow_mut());
+        // The draw pass only reads the placements. In low-memory mode let
+        // it reuse the grid's allocations before building the other layers.
+        if !self.keep_buckets {
+            *self.collision.borrow_mut() = None;
+        }
         symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug }
     }
 
@@ -5122,7 +5127,7 @@ mod tests {
         assert_eq!(count(&r), 0);
     }
 
-    fn point_symbol_pixels(layout: serde_json::Value, paint: serde_json::Value) -> Vec<u8> {
+    fn point_symbol_renderer(layout: serde_json::Value, paint: serde_json::Value) -> Renderer {
         let style = serde_json::json!({"version":8,"sprite":"/sheet","glyphs":"/glyphs/{fontstack}/{range}",
             "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
             "layers":[{"id":"i","type":"symbol","source":"s","layout":layout,"paint":paint}]});
@@ -5137,9 +5142,32 @@ mod tests {
             glyph.extend([24, 4, 32, 4, 40, 0, 48, 8, 56, 24]);
             r.provide("/glyphs/Test/0-255", Some(&glyph));
         }
+        r
+    }
+
+    fn point_symbol_pixels(layout: serde_json::Value, paint: serde_json::Value) -> Vec<u8> {
+        let mut r = point_symbol_renderer(layout, paint);
         let pixels = r.render().unwrap();
         assert!(pixels.iter().any(|&v| v != 0));
         pixels
+    }
+
+    #[test]
+    fn collision_grid_follows_bucket_retention() {
+        let mut r = point_symbol_renderer(serde_json::json!({"icon-image":"bar"}), serde_json::json!({}));
+        let reference = r.render().unwrap();
+        assert!(reference.as_chunks::<4>().0.iter().any(|px| px[3] != 0));
+        assert!(r.collision.borrow().is_some());
+
+        r.set_keep_buckets(false);
+        for _ in 0..3 {
+            assert!(r.render().unwrap() == reference);
+            assert!(r.collision.borrow().is_none());
+            r.trim_tiles(false);
+        }
+        r.set_keep_buckets(true);
+        assert!(r.render().unwrap() == reference);
+        assert!(r.collision.borrow().is_some());
     }
 
     #[test]
