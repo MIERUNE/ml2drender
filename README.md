@@ -242,6 +242,46 @@ chosen world copy. Padding reserves space inside the viewport. The separate
 through 22 and constrains the center near the poles, which can shift the
 anchor or limit the achievable fit. Both helpers assume flat Web Mercator.
 
+#### Animate a Web Mercator camera
+
+Keep one `createMercatorMotion()` per map. Start a command from the last
+accepted view in an event handler. Each call to `sample` uses the caller's
+clock and returns a proposed view. Commit it through the same store as a drag.
+
+```ts
+import { createMercatorMotion, type ReadonlyView, type View } from '@ml2drender/wasm';
+
+const motion = createMercatorMotion();
+
+function visit(view: ReadonlyView, accept: (view: View) => void) {
+  const flight = motion.flyTo(view, { center: [139.75, 35.68], zoom: 12 }, performance.now());
+  function tick(now: number) {
+    const next = flight.sample(now);
+    if (!next) return;
+    accept(next.view);
+    if (!next.done && next.isCurrent()) requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+  return flight.cancel;
+}
+```
+
+- `easeTo` takes the same arguments and defaults to 500 ms. `flyTo` computes
+  its duration from the path. Both take the shorter route across the
+  antimeridian and around north, keeping longitude and bearing continuous.
+  Set `durationMs: 0` and sample immediately for reduced motion.
+- On drag release, `motion.panInertia(view, [vx, vy], now)` accepts the
+  pointer velocity in CSS pixels per second, positive right and down.
+  The host measures velocity and can skip inertia.
+- A new command supersedes the previous one. Call `motion.cancel()` before
+  an external camera change, resize or fresh drag. A late tick then returns
+  `undefined`. Check `next.isCurrent()` before committing an asynchronous
+  decision. The cleanup returned by `visit` cancels only that flight.
+
+Both packages work with explicit timestamps, including offline rendering.
+Camera commands stay outside `MapSnapshot` so resubmitting state never
+restarts an animation.
+
 #### Read the displayed map
 
 Use `session.presented` for clicks and markers. It changes after a successful synchronous

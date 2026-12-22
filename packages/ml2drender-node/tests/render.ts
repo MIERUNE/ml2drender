@@ -4,11 +4,11 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { createMapSession, fitMercatorBounds, type InitOptions, MapRenderer, transformMercatorView } from '../src/index.ts';
+import { createMapSession, createMercatorMotion, fitMercatorBounds, type InitOptions, MapRenderer, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from '../../ml2drender/tests/camera.ts';
 import { checkSession } from '../../ml2drender/tests/session.ts';
 
-await checkCamera(createMapSession(), transformMercatorView, fitMercatorBounds);
+await checkCamera(createMapSession(), transformMercatorView, fitMercatorBounds, createMercatorMotion);
 await checkSession(createMapSession);
 
 const style: StyleSpecification = {

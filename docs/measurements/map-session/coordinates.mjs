@@ -29,6 +29,11 @@ const { projectCamera } = await source('camera/project_camera');
 const { getCameraMath } = await source('camera/camera_math_factory');
 const { LngLat } = await source('geo/lng_lat');
 const { getCameraMotions } = await source('camera/camera_motions_factory');
+const { Camera } = await source('ui/camera');
+const { HandlerInertia } = await source('ui/handler_inertia');
+const { TaskQueue } = await source('util/task_queue');
+const { createMapStore } = await source('store/map_state');
+const { setNow, restoreNow } = await source('util/time_control');
 const { getCameraSolver } = await source('camera/camera_solver_factory');
 const { LngLatBounds } = await source('geo/lng_lat_bounds');
 const { polygonIntersectsBufferedPoint, polygonIntersectsMultiPolygon, polygonIntersectsBufferedMultiLine } =
@@ -90,11 +95,76 @@ function compareControls(backend, { fitMercatorBounds, transformMercatorView }) 
   assert.ok(maxCenterError < 1e-7 && maxZoomError < 1e-9);
 }
 
+// Drive GL JS's own movement scheduler from a fixed clock, including its
+// automatic flight duration and the pan velocity inferred at release.
+function compareMotion(backend, { createMercatorMotion }) {
+  const motion = createMercatorMotion();
+  const queue = new TaskQueue();
+  const camera = new Camera({
+    store: createMapStore(), minZoom: -2, maxZoom: 22, minPitch: 0, maxPitch: 85,
+    bearingSnap: 0, zoomSnap: 0, zoomSnapOffset: 0, renderWorldCopies: true,
+    renderLoop: { requestRenderFrame: fn => queue.add(fn), cancelRenderFrame: id => queue.remove(id) },
+  });
+  const size = { width: 720, height: 480 };
+  camera.resize(size.width, size.height, true);
+  const degrees = d => Math.abs(d - 360 * Math.round(d / 360));
+  let samples = 0, maxDegrees = 0, maxZoomError = 0;
+  function compare(command, startMs) {
+    for (const part of [0, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 1]) {
+      const now = startMs + command.durationMs * part;
+      setNow(now);
+      queue.run(now);
+      const { view, done } = command.sample(now);
+      assert.equal(done, part === 1);
+      const { lng, lat } = camera.getCenter();
+      maxDegrees = Math.max(maxDegrees, degrees(view.center[0] - lng),
+        Math.abs(view.center[1] - lat), degrees(view.bearing - camera.getBearing()));
+      maxZoomError = Math.max(maxZoomError, Math.abs(view.zoom - camera.getZoom()));
+      samples++;
+    }
+    camera.stop();
+  }
+  for (const [center, zoom, bearing, target] of [
+    [[10, 20], 5, 20, { center: [139, 35], zoom: 9, bearing: -78 }],
+    [[179, 1], 6.25, 171, { center: [-174, 1.7], zoom: 3.3, bearing: -169 }],
+    [[139.15, 31.9], 5.25, 20, { zoom: 8.75 }],
+    [[139.15, 31.9], 5.25, 20, { bearing: -95 }],
+    [[-77, 34], 9.25, -163, { center: [157, -30], zoom: 4.25, bearing: 175 }],
+    [[0, 0], 9.25, -163, { center: [178, 0], zoom: 4.25, bearing: 175 }],
+  ]) {
+    for (const method of ['easeTo', 'flyTo']) for (const durationMs of [undefined, 900]) {
+      setNow(0);
+      camera.jumpTo({ center, zoom, bearing });
+      const duration = durationMs === undefined ? {} : { duration: durationMs };
+      camera[method]({ ...target, ...duration, essential: true });
+      compare(motion[method]({ ...size, center, zoom, bearing }, { ...target, durationMs }, 0), 0);
+    }
+  }
+  for (const bearing of [0, 37]) for (const [dx, dy] of [[40, -20], [240, 32]]) {
+    setNow(0);
+    const start = { center: [10, 20], zoom: 5, bearing };
+    camera.jumpTo(start);
+    const inertia = new HandlerInertia(camera);
+    inertia.record({ panDelta: new Point(0, 0) });
+    setNow(40);
+    inertia.record({ panDelta: new Point(dx, dy) });
+    const options = inertia._onMoveEnd();
+    camera.easeTo({ ...options, essential: true });
+    const command = motion.panInertia({ ...size, ...start }, [dx * 25, dy * 25], 40);
+    assert.ok(Math.abs(command.durationMs - options.duration) < 1e-9);
+    compare(command, 40);
+  }
+  restoreNow();
+  console.log({ backend, motionSamples: samples, maxDegrees, maxZoomError });
+  assert.ok(maxDegrees < 1e-7 && maxZoomError < 1e-9);
+}
+
 const wasm = await WebAssembly.compile(readFileSync(new URL(
   '../../../packages/ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url,
 )));
 for (const [backend, api] of [['wasm', wasmApi], ['node', nodeApi]]) {
   compareControls(backend, api);
+  compareMotion(backend, api);
   const create = api.createMapSession;
   const loadResource = await symbolResources(create({ wasm }));
   const session = create({ wasm, queryable: true, loadResource });
