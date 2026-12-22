@@ -1,6 +1,7 @@
 //! Mapbox Vector Tile (protobuf) decoding and encoding.
 
 use crate::expression::{Properties, TagTable, TagValue, Value, analysis::PropertyKeys};
+use crate::hash::IndexSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -259,13 +260,18 @@ impl Geometry {
         Self::Ready(paths.into_iter().collect())
     }
 
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[[i32; 2]]> {
+    fn parts(&self) -> (&[[i32; 2]], &[u32]) {
         let flat = match self {
-            Self::Point(p) => return FlatPaths::parts(std::slice::from_ref(p), &[]),
+            Self::Point(p) => return (std::slice::from_ref(p), &[]),
             Self::Ready(paths) => paths,
             Self::Packed(packed) => &packed.decoded().paths,
         };
-        FlatPaths::parts(&flat.points, &flat.offsets)
+        (&flat.points, &flat.offsets)
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[[i32; 2]]> {
+        let (points, offsets) = self.parts();
+        FlatPaths::parts(points, offsets)
     }
 
     #[cfg(test)]
@@ -707,34 +713,34 @@ fn clip_path(
 /// dropped, then lines under 2 points, rings under 3 and layers without features.
 pub fn encode(layers: &[Layer]) -> Vec<u8> {
     let mut tile = Vec::new();
+    let mut geom = Vec::new();
+    let mut tags = Vec::new();
+    let mut feature = Vec::new();
+    let mut value = Vec::new();
     for l in layers {
         let mut out = Vec::new();
-        let (mut keys, mut key_ids) = (Vec::new(), crate::hash::HashMap::<Arc<str>, u32>::default());
-        let (mut values, mut value_ids) = (Vec::new(), crate::hash::HashMap::<Vec<u8>, u32>::default());
+        // MVT tag indices are the insertion positions in the layer's dictionaries.
+        let mut keys = IndexSet::default();
+        let mut values = IndexSet::default();
         for f in &l.features {
-            let geom = encode_geometry(&f.geometry, f.ty);
+            geom.clear();
+            encode_geometry(&mut geom, &f.geometry, f.ty);
             if geom.is_empty() {
                 continue;
             }
-            let mut tags = Vec::new();
+            tags.clear();
             for (k, v) in f.properties.to_object().iter() {
-                let Some(v) = encode_value(v) else { continue };
-                tags.push(*key_ids.entry(k.clone()).or_insert_with(|| {
-                    keys.push(k.clone());
-                    keys.len() as u32 - 1
-                }));
-                tags.push(*value_ids.entry(v).or_insert_with_key(|v| {
-                    values.push(v.clone());
-                    values.len() as u32 - 1
-                }));
+                let Some(index) = intern_value(&mut values, &mut value, v) else { continue };
+                varint(&mut tags, keys.insert_full(k.clone()).0 as u64);
+                varint(&mut tags, index as u64);
             }
-            let mut feature = Vec::new();
+            feature.clear();
             if let Some(id) = f.id.as_ref().and_then(FeatureId::wire_id) {
                 put_varint(&mut feature, 1 << 3, id);
             }
-            put_packed(&mut feature, 2, &tags);
+            put_bytes(&mut feature, 2, &tags);
             put_varint(&mut feature, 3 << 3, f.ty as u64);
-            put_packed(&mut feature, 4, &geom);
+            put_bytes(&mut feature, 4, &geom);
             put_bytes(&mut out, 2, &feature);
         }
         if out.is_empty() {
@@ -774,70 +780,67 @@ fn put_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn put_packed(out: &mut Vec<u8>, field: u64, vs: &[u32]) {
-    let mut b = Vec::with_capacity(vs.len());
-    for &v in vs {
-        varint(&mut b, v as u64);
-    }
-    put_bytes(out, field, &b);
-}
-
-fn encode_value(v: &Value) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+fn intern_value(values: &mut IndexSet<Vec<u8>>, out: &mut Vec<u8>, v: &Value) -> Option<usize> {
+    out.clear();
     match v {
         Value::Null => return None,
-        Value::Bool(b) => put_varint(&mut out, 7 << 3, *b as u64),
-        Value::String(s) => put_bytes(&mut out, 1, s.as_bytes()),
+        Value::Bool(b) => put_varint(out, 7 << 3, *b as u64),
+        Value::String(s) => put_bytes(out, 1, s.as_bytes()),
         &Value::Number(n) if n.fract() == 0.0 && n.abs() < 9.2e18 => match n >= 0.0 {
-            true => put_varint(&mut out, 5 << 3, n as u64),
-            false => put_varint(&mut out, 6 << 3, ((n as i64) << 1 ^ (n as i64) >> 63) as u64),
+            true => put_varint(out, 5 << 3, n as u64),
+            false => put_varint(out, 6 << 3, ((n as i64) << 1 ^ (n as i64) >> 63) as u64),
         },
         Value::Number(n) => {
             out.push(3 << 3 | 1);
             out.extend_from_slice(&n.to_le_bytes());
         }
-        v => put_bytes(&mut out, 1, v.to_json().to_string().as_bytes()),
+        v => put_bytes(out, 1, v.to_json().to_string().as_bytes()),
     }
-    Some(out)
+    // Keep the scratch buffer for repeated values. New entries take ownership of the bytes.
+    Some(values.get_index_of(out.as_slice()).unwrap_or_else(|| values.insert_full(std::mem::take(out)).0))
 }
 
-fn encode_geometry(geom: &Geometry, ty: GeomType) -> Vec<u32> {
-    let mut out = Vec::new();
+fn encode_geometry(out: &mut Vec<u8>, geom: &Geometry, ty: GeomType) {
     let mut cursor = [0i32; 2];
-    let mut to = |out: &mut Vec<u32>, p: [i32; 2]| {
+    let mut to = |out: &mut Vec<u8>, p: [i32; 2]| {
         for k in 0..2 {
             let d = p[k].wrapping_sub(cursor[k]);
-            out.push(((d << 1) ^ (d >> 31)) as u32);
+            varint(out, u64::from(((d << 1) ^ (d >> 31)) as u32));
         }
         cursor = p;
     };
     if ty == GeomType::Point {
-        let points: Vec<[i32; 2]> = geom.iter().flatten().copied().collect();
+        let (points, _) = geom.parts();
         if !points.is_empty() {
-            out.push(1 | (points.len() as u32) << 3);
-            points.into_iter().for_each(|p| to(&mut out, p));
+            varint(out, 1 | (points.len() as u64) << 3);
+            for &p in points {
+                to(out, p);
+            }
         }
-        return out;
+        return;
     }
     let polygon = ty == GeomType::Polygon;
     for ring in geom.iter() {
-        let mut pts = ring.to_vec();
-        pts.dedup();
-        if polygon && pts.len() > 1 && pts[0] == pts[pts.len() - 1] {
-            pts.pop();
+        let Some(&first) = ring.first() else { continue };
+        let mut steps = ring.windows(2).filter_map(|w| (w[0] != w[1]).then_some(w[1]));
+        // ClosePath supplies the final step even if the closing point was repeated.
+        if polygon && ring.last() == Some(&first) {
+            steps.next_back();
         }
-        if pts.len() < if polygon { 3 } else { 2 } {
+        let count = steps.clone().count();
+        if count < if polygon { 2 } else { 1 } {
             continue;
         }
-        out.push(1 | 1 << 3);
-        to(&mut out, pts[0]);
-        out.push(2 | ((pts.len() - 1) as u32) << 3);
-        pts[1..].iter().for_each(|&p| to(&mut out, p));
+        varint(out, 1 | 1 << 3);
+        to(out, first);
+        varint(out, 2 | (count as u64) << 3);
+        for p in steps {
+            to(out, p);
+        }
         if polygon {
-            out.push(7 | 1 << 3);
+            varint(out, 7 | 1 << 3);
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -1171,6 +1174,53 @@ mod tests {
         for x in [-1., 0.5, f64::NAN, f64::INFINITY, u64::MAX as f64] {
             assert_eq!(FeatureId::Number(x).wire_id(), None);
         }
+    }
+
+    #[test]
+    fn encoding_keeps_dictionary_order_and_resets_feature_tags() {
+        let point = |key: &str, value: Value| {
+            let mut props = Object::default();
+            props.insert(key.into(), value);
+            Feature {
+                id: None,
+                ty: GeomType::Point,
+                properties: Properties::Object(Arc::new(props)),
+                geometry: Geometry::Point([1, 2]),
+            }
+        };
+        let layer = Layer {
+            name: "tags".into(),
+            extent: 4096,
+            features: vec![
+                point("z", Value::from("1")),
+                point("a", Value::Number(1.)),
+                point("a", Value::from("1")),
+                point("skip", Value::Null),
+                point("z", Value::Number(1.)),
+            ],
+        };
+        let bytes = encode(&[layer]);
+        let decoded = decode(&bytes, |_| true).unwrap();
+        let tags = decoded[0].features.iter().map(|f| {
+            let Properties::Tags(tags) = &f.properties else { panic!() };
+            tags
+        });
+        let table = tags.clone().next().unwrap().table();
+        assert_eq!(table.keys().collect::<Vec<_>>(), ["z", "a"]);
+        assert_eq!(table.values().len(), 2);
+        let pairs: Vec<_> = tags.map(|tags| tags.pairs().collect::<Vec<_>>()).collect();
+        assert_eq!(pairs, [vec![(0, 0)], vec![(1, 1)], vec![(1, 0)], vec![], vec![(0, 1)]]);
+        assert_eq!(encode(&decoded), bytes);
+    }
+
+    #[test]
+    fn repeated_ring_closures_and_degenerate_paths_preserve_the_delta_cursor() {
+        let [a, b, c, d] = [[0, 0], [10, 0], [10, 10], [0, 10]];
+        let geom = Geometry::from_paths(vec![vec![], vec![a, a, b, b, c, a, a], vec![b, c, c, b], vec![d, a, c]]);
+        let mut bytes = Vec::new();
+        encode_geometry(&mut bytes, &geom, GeomType::Polygon);
+        // The second MoveTo is relative to c. ClosePath and the discarded ring leave it there.
+        assert_eq!(bytes, [9, 0, 0, 18, 20, 0, 0, 20, 15, 9, 19, 0, 18, 0, 19, 20, 20, 15]);
     }
 
     #[test]
