@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification } from '../src/index.ts';
+import { symbolResources } from './symbol-resources.ts';
 
 const point = (label: string, lng = 0, rank = 0) => ({
   type: 'Feature' as const, properties: { label, rank }, geometry: { type: 'Point' as const, coordinates: [lng, 0] },
@@ -23,7 +24,11 @@ async function render(session: MapSession, input: MapSnapshot) {
   return frame;
 }
 
-export async function checkQueries(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+type CreateSession = (options?: InitOptions & SnapshotOptions) => MapSession;
+
+export async function checkQueries(create: CreateSession) {
+  await checkSymbols(create);
+  await checkLines(create);
   await checkFills(create);
   const session = create({ queryable: true, cache: { ttlMs: 0 } });
   const first = await render(session, {
@@ -149,7 +154,7 @@ export async function checkQueries(create: (options?: InitOptions & SnapshotOpti
   console.log('ok: displayed circle queries, scope, state, sorting, filters, wrap, failure and expiry');
 }
 
-async function checkFills(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+function pathFixture(create: CreateSession) {
   const picking = create({ queryable: true });
   const plain = create();
   const camera = { ...view, zoom: 0, margin: 11, pixelRatio: 1.5 };
@@ -157,6 +162,116 @@ async function checkFills(create: (options?: InitOptions & SnapshotOptions) => M
     (x - 64) * 360 / 512, Math.atan(Math.sinh((64 - y) * 2 * Math.PI / 512)) * 180 / Math.PI,
   ];
   const rect = (l: number, t: number, r: number, b: number) => [ll(l, t), ll(l, b), ll(r, b), ll(r, t), ll(l, t)];
+  // Query collection must preserve pixels, also on warm cached draws.
+  async function present(input: MapSnapshot) {
+    const frame = await render(picking, input);
+    const reference = await render(plain, input);
+    assert.deepEqual(frame.image.data, reference.image.data);
+    assert.ok(picking.present(frame, () => {}));
+    return { map: picking.presented.getSnapshot()!, pixels: frame.image.data };
+  }
+  return { camera, ll, rect, present, dispose() { picking.dispose(); plain.dispose(); } };
+}
+
+async function checkSymbols(create: CreateSession) {
+  const loadResource = await symbolResources(create());
+  const { camera, ll, present, dispose } = pathFixture(options => create({ ...options, loadResource }));
+  type SymbolLayer = Extract<StyleSpecification['layers'][number], { type: 'symbol' }>;
+  const icon = { 'icon-image': 'square', 'icon-padding': 2 };
+  const text = { 'text-field': 'AAAA', 'text-font': ['Test'], 'text-size': 24, 'text-padding': 3 };
+  const places = (layout: SymbolLayer['layout']): SymbolLayer => ({ id: 'places', type: 'symbol', source: 'g', layout });
+  const style: StyleSpecification = {
+    version: 8, sprite: 'sheet', glyphs: 'fonts/{fontstack}/{range}.pbf',
+    sources: { g: { type: 'geojson', data: { type: 'FeatureCollection', features: [
+      { ...point('first', 0, 1), id: 9 }, { ...point('second', 0, 2), id: 1 },
+    ] } } },
+    layers: [places(icon)],
+  };
+  const { map } = await present({ view: camera, style });
+  const q = map.queryRenderedFeatures;
+  // Only the first icon was placed. Its 8 px sprite has two extra CSS px of padding.
+  assert.deepEqual(q().features.map(h => [h.layer.type, h.id, h.properties.label]), [['symbol', 9, 'first']]);
+  assert.deepEqual(q([58, 58]).features, q(center).features);
+  assert.equal(q([70, 64]).features.length, 0);
+  assert.equal(q([[56, 70], [59, 72]]).features.length, 1); // Contains the lower left collision-box vertex.
+  assert.equal(q([[58, 63], [40, 65]]).features.length, 1);
+  assert.equal(q(center, { filter: ['==', ['get', 'label'], 'second'] }).features.length, 0);
+
+  const ignored = places({ ...icon, 'icon-ignore-placement': true, 'symbol-sort-key': ['get', 'rank'] });
+  const { map: stacked } = await present({ view: camera, style: { ...style, layers: [
+    { id: 'dots', type: 'circle', source: 'g' }, ignored, { ...ignored, id: 'copy' },
+  ] } });
+  assert.deepEqual(stacked.queryRenderedFeatures(center).features.map(h => h.layer.id), [
+    'copy', 'copy', 'places', 'places', 'dots', 'dots',
+  ]);
+  assert.deepEqual(stacked.queryRenderedFeatures(center, { layers: ['places'] }).features.map(h => h.id), [1, 9]);
+
+  // One feature with separated text and icon has two hit regions and one occurrence.
+  const both = places({ ...icon, ...text, 'text-offset': [1.5, 0] });
+  const { map: labels } = await present({ view: camera, style: { ...style, layers: [both] } });
+  const pick = labels.queryRenderedFeatures;
+  assert.equal(pick().features.length, 1);
+  assert.deepEqual(pick([100, 64]).features, pick(center).features);
+  assert.equal(pick([74, 64]).features.length, 0);
+  // A higher layer blocks just the optional icon. Its rejected box must
+  // stay out of the index even though the same feature has visible text.
+  const optional = places({ ...both.layout, 'icon-optional': true });
+  const overlay = { scope: 'pin', style: {
+    sources: style.sources, layers: [places({ ...icon, 'icon-padding': 1 })],
+  } };
+  const { map: partial } = await present({
+    view: camera, style: { ...style, layers: [optional] }, overlays: [overlay],
+  });
+  assert.deepEqual(partial.queryRenderedFeatures(center).features.map(h => h.scope), ['pin']);
+  assert.deepEqual(partial.queryRenderedFeatures([100, 64]).features.map(h => h.scope), [undefined]);
+  assert.equal(partial.queryRenderedFeatures(center, { layers: ['places'] }).features.length, 0);
+
+  const shifted = places({ ...text, 'text-variable-anchor': ['left', 'right'] });
+  const { map: variable } = await present({
+    view: camera, style: { ...style, sources: { g: { type: 'geojson', data: point('one') } }, layers: [shifted] },
+  });
+  assert.equal(variable.queryRenderedFeatures([54, 64]).features.length, 0);
+  assert.equal(variable.queryRenderedFeatures([94, 64]).features.length, 1);
+
+  const ordered = places({ ...icon, 'icon-allow-overlap': true, 'symbol-z-order': 'viewport-y' });
+  const pair: StyleSpecification = {
+    ...style, layers: [ordered], sources: { g: { type: 'geojson', data: {
+      type: 'FeatureCollection', features: [1, 2].map(id => ({
+        ...point('pair'), id, geometry: { type: 'Point' as const, coordinates: [0, id === 1 ? 2 : -2] },
+      })),
+    } } },
+  };
+  for (const bearing of [0, 180]) {
+    const { map } = await present({ view: { ...camera, bearing }, style: pair });
+    assert.deepEqual(map.queryRenderedFeatures(center).features.map(h => h.id), bearing ? [1, 2] : [2, 1]);
+  }
+
+  const road = { type: 'LineString' as const, coordinates: [ll(6, 64), ll(122, 64)] };
+  const along = places({ ...text, 'symbol-placement': 'line-center', 'text-field': 'A', 'text-line-height': 1 });
+  const { map: path } = await present({
+    view: camera, style: { ...style, sources: { g: { type: 'geojson', data: road } }, layers: [along] },
+  });
+  assert.equal(path.queryRenderedFeatures(center).features[0].geometry?.type, 'LineString');
+  assert.equal(path.queryRenderedFeatures([78, 64]).features.length, 1);
+  assert.equal(path.queryRenderedFeatures([78, 78]).features.length, 0); // Outside the collision circle.
+
+  for (const type of ['mercator', 'globe'] as const) {
+    const translated: SymbolLayer = {
+      ...places(icon), paint: { 'icon-translate': [18, 0], 'icon-translate-anchor': 'viewport' },
+    };
+    const { map } = await present({
+      view: { ...camera, zoom: 2, bearing: 37 }, style: { ...style, projection: { type }, layers: [translated] },
+    });
+    assert.equal(map.queryRenderedFeatures(center).features.length, 0);
+    const hit = map.queryRenderedFeatures([82, 64]).features[0];
+    assert.deepEqual(hit.geometry, { type: 'Point', coordinates: [0, 0] });
+  }
+  dispose();
+  console.log('ok: placed symbol queries, collision grids, shared layout, text, line labels and translation');
+}
+
+async function checkFills(create: CreateSession) {
+  const { camera, ll, rect, present, dispose } = pathFixture(create);
   const source: StyleSpecification['sources'][string] = { type: 'geojson', data: { type: 'FeatureCollection', features: [
     { type: 'Feature', id: 1, properties: { rank: 2, label: 'park' }, geometry: {
       type: 'Polygon', coordinates: [rect(30, 30, 98, 98), rect(48, 48, 80, 80).reverse()],
@@ -173,14 +288,6 @@ async function checkFills(create: (options?: InitOptions & SnapshotOptions) => M
   };
   const style: StyleSpecification = { version: 8, sources: { g: source }, layers: [area] };
 
-  // Query collection must preserve pixels, also on warm cached draws.
-  async function present(input: MapSnapshot) {
-    const frame = await render(picking, input);
-    const reference = await render(plain, input);
-    assert.deepEqual(frame.image.data, reference.image.data);
-    assert.ok(picking.present(frame, () => {}));
-    return { map: picking.presented.getSnapshot()!, pixels: frame.image.data };
-  }
   const { map: flat } = await present({ style, view: camera });
   const q = flat.queryRenderedFeatures;
   assert.equal(q(center).features.length, 0);
@@ -240,7 +347,122 @@ async function checkFills(create: (options?: InitOptions & SnapshotOptions) => M
       if (picked !== visible) assert.fail(JSON.stringify({ projection: mapStyle.projection, bearing, lon, zoom, x, y, visible }));
     }
   }
-  picking.dispose();
-  plain.dispose();
+  dispose();
   console.log('ok: fill queries, holes, multipolygons, mixed order, translation and unchanged pixels');
+}
+
+async function checkLines(create: CreateSession) {
+  const { camera, ll, rect, present, dispose } = pathFixture(create);
+  const source: StyleSpecification['sources'][string] = { type: 'geojson', data: { type: 'FeatureCollection', features: [
+    { type: 'Feature', id: 1, properties: { rank: 2, name: 'street' }, geometry: {
+      type: 'LineString', coordinates: [ll(24, 64), ll(96, 64), ll(96, 28)],
+    } },
+    { type: 'Feature', id: 2, properties: { rank: 1, name: 'trail' }, geometry: {
+      type: 'MultiLineString', coordinates: [[ll(44, 36), ll(44, 76)], [ll(58, 92), ll(82, 92)]],
+    } },
+  ] } };
+  type Line = Extract<StyleSpecification['layers'][number], { type: 'line' }>;
+  const street: Line = {
+    id: 'path', type: 'line', source: 'g',
+    layout: { 'line-sort-key': ['get', 'rank'] },
+    paint: { 'line-width': 6 },
+  };
+  const style: StyleSpecification = { version: 8, sources: { g: source }, layers: [street] };
+  const { map } = await present({ view: camera, style });
+  const q = map.queryRenderedFeatures;
+  assert.deepEqual(q([44, 64]).features.map(h => h.id), [1, 2]);
+  assert.equal(q([60, 66.99]).features.length, 1);
+  assert.equal(q([60, 67]).features.length, 0); // Exact tangency.
+  assert.equal(q([[70, 76], [60, 52]]).features.length, 1); // Crosses without containing vertices.
+  assert.equal(q([[60, 67], [70, 76]]).features.length, 0);
+  const first = q(center, { filter: ['==', ['get', 'name'], 'street'] }).features[0];
+  assert.equal(first.layer.type, 'line');
+  assert.equal(first.geometry?.type, 'LineString');
+  assert.equal(q([70, 92]).features[0].geometry?.type, 'MultiLineString');
+  assert.equal(q([51, 84]).features.length, 0); // No segment connecting separate paths.
+  assert.deepEqual(q().features.map(h => h.id), [1, 2]);
+
+  // As in GL JS, the query buffer stays round even on butt caps and miter joins.
+  for (const [cap, join] of [['butt', 'miter'], ['round', 'round'], ['square', 'bevel']] as const) {
+    const line: Line = { ...street, layout: { 'line-cap': cap, 'line-join': join } };
+    const { map } = await present({ view: camera, style: { ...style, layers: [line] } });
+    const hit = map.queryRenderedFeatures;
+    assert.equal(hit([22, 64]).features.length, 1);
+    assert.equal(hit([21, 64]).features.length, 0);
+    assert.equal(hit([98, 66]).features.length, 1);
+    assert.equal(hit([98.5, 66.5]).features.length, 0);
+  }
+  assert.throws(() => q(center), /expired/);
+
+  // Change the same bucket from a thin stroke to a wide one and back.
+  const stateful: StyleSpecification = { ...style, layers: [{
+    ...street, paint: { 'line-width': ['case', ['boolean', ['feature-state', 'selected'], false], 24, 2] },
+  }] };
+  for (const selected of [false, true, false]) {
+    const { map } = await present({
+      view: camera, style: stateful, featureState: [{ source: 'g', id: 1, state: { selected } }],
+    });
+    assert.equal(map.queryRenderedFeatures([64, 73]).features.length, Number(selected));
+    assert.deepEqual(map.queryRenderedFeatures([44, 64]).features.map(h => h.id), [1, 2]);
+  }
+
+  const shifted: Line = { ...street, paint: {
+    'line-width': 3, 'line-gap-width': 4, 'line-offset': 8, 'line-translate': [0, 4], 'line-opacity': 0,
+  } };
+  const { map: overlay } = await present({
+    view: camera, style, overlays: [{ scope: 'routes', style: { sources: { g: source }, layers: [shifted] } }],
+  });
+  const options = { layers: [{ scope: 'routes', id: 'path' }] };
+  const shiftedHit = overlay.queryRenderedFeatures([64, 76], options).features[0];
+  assert.equal(shiftedHit.scope, 'routes');
+  assert.deepEqual(shiftedHit.geometry, first.geometry);
+  assert.equal(overlay.queryRenderedFeatures([64, 80.99], options).features.length, 1);
+  assert.equal(overlay.queryRenderedFeatures([64, 81], options).features.length, 0);
+  assert.equal(overlay.queryRenderedFeatures(center, options).features.length, 0);
+
+  // A viewport translation stays fixed as the line's offset rotates with the map.
+  const anchored: StyleSpecification = {
+    version: 8, sources: { g: { type: 'geojson', data: {
+      type: 'Feature', properties: { stroke: 6 }, geometry: {
+        type: 'LineString', coordinates: [[-21, 0], [0, 0], [0, 0], [21, 0]],
+      },
+    } } },
+    layers: [{ id: 'path', source: 'g', type: 'line', paint: {
+      'line-width': ['get', 'stroke'], 'line-translate-anchor': 'viewport', 'line-translate': [5, -9], 'line-offset': 4,
+    } }],
+  };
+  for (const bearing of [-120, -85, -37, 0, 32, 90, 132]) for (const pixelRatio of [1, 1.5, 2]) {
+    const { map } = await present({ style: anchored, view: { ...camera, margin: 13, bearing, pixelRatio } });
+    const [x, y] = map.project([0, 0])!;
+    const [x1, y1] = map.project([2, 0])!;
+    const len = Math.hypot(x1 - x, y1 - y);
+    for (const d of [-3.05, -2.95, 0, 2.95, 3.05]) {
+      const px = x + 5 - (y1 - y) / len * (4 + d);
+      const py = y - 9 + (x1 - x) / len * (4 + d);
+      assert.equal(map.queryRenderedFeatures([px, py]).features.length, Number(Math.abs(d) < 3));
+    }
+  }
+
+  const mixed: StyleSpecification = {
+    ...style, sources: { ...style.sources,
+      park: { type: 'geojson', data: { type: 'Polygon', coordinates: [rect(32, 32, 96, 96)] } },
+      pin: { type: 'geojson', data: { type: 'Point', coordinates: [0, 0] } },
+    },
+    layers: [
+      { id: 'land', source: 'park', type: 'fill' },
+      { ...street, paint: { 'line-dasharray': [1, 8], 'line-width': 4 } },
+      { id: 'pin', source: 'pin', type: 'circle' },
+      { ...street, id: 'hidden', layout: { visibility: 'none' } },
+      { ...street, id: 'border', source: 'park', layout: {} },
+    ],
+  };
+  for (const type of ['mercator', 'globe'] as const) {
+    const { map } = await present({ view: { ...camera, bearing: 32 }, style: { ...mixed, projection: { type } } });
+    assert.deepEqual(map.queryRenderedFeatures(center).features.map(h => h.layer.type), ['circle', 'line', 'fill']);
+    const border = map.queryRenderedFeatures(map.project(ll(32, 32))!, { layers: ['border'] }).features[0];
+    assert.equal(border.geometry?.type, 'Polygon');
+    assert.equal(border.layer.type, 'line');
+  }
+  dispose();
+  console.log('ok: line queries, widths, offsets, endpoints, joins, cached state, scopes and mixed order');
 }

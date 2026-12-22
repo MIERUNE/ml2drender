@@ -1376,8 +1376,7 @@ impl FillBucket {
         // Buckets outlive the build, often for many renders. Drop the growth slack, and the
         // features themselves when drawing reads only constants from the first one.
         let (mut features, mut groups, mut polygons) = (features, groups, polygons);
-        if !ctx.queryable
-            && !ctx.keeps_bucket_features(layer)
+        if !ctx.keeps_bucket_features(layer)
             && let Some(&(first, _)) = groups.first()
         {
             features.swap(0, first);
@@ -1468,7 +1467,7 @@ impl<'a> Ctx<'a> {
     /// Whether buckets of the layer's layout group need every feature at draw time.
     /// Without the table (tests and one-off contexts), keep them all.
     pub(crate) fn keeps_bucket_features(&self, layer: &Layer) -> bool {
-        self.bucket_inputs.get(layer.layout_group_index()).is_none_or(BucketInputs::per_feature)
+        self.queryable || self.bucket_inputs.get(layer.layout_group_index()).is_none_or(BucketInputs::per_feature)
     }
 
     pub(crate) fn with_state(
@@ -2335,7 +2334,7 @@ pub fn draw_fill(
         let bucket = tf.bucket_keyed(key, || FillBucket::new(layer, ctx, tf, meters));
         let Some((first, _)) = bucket.groups.first() else { continue };
         if let Some(index) = &mut index {
-            index.begin_fill_tile(tf.mask);
+            index.begin_tile(tf.mask);
         }
         let mut outline = bucket.outline.borrow_mut();
         let mut triangles_buf = bucket.triangles.borrow_mut();
@@ -2818,7 +2817,7 @@ pub fn draw_fill(
                 }
             }
             if let Some(index) = &mut index {
-                index.finish_fill(tf, f);
+                index.finish_cached_feature(tf, f);
             }
         }
         drop(triangles_buf);
