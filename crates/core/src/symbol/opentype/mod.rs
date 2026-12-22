@@ -212,6 +212,8 @@ pub(crate) struct Faces {
     local: Option<LocalGlyphs>,
     declarations: Rc<Declarations>,
     files: Vec<File>,
+    /// Files arriving in parts, by URL index.
+    streams: crate::hash::HashMap<usize, decode::Stream>,
     remaining: usize,
     cache: RefCell<Cache>,
 }
@@ -234,6 +236,7 @@ impl Faces {
         Self {
             local: style.local.clone(),
             files: (0..declarations.urls.len()).map(|_| File::Pending).collect(),
+            streams: Default::default(),
             declarations: declarations.clone(),
             remaining: TOTAL_FONT_BYTES,
             cache: RefCell::default(),
@@ -292,12 +295,34 @@ impl Faces {
     }
 
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
-        let Some(id) = self.declarations.urls.get_index_of(url) else { return };
-        if !matches!(self.files[id], File::Pending) {
-            return;
+        let Some(id) = self.pending(url) else { return };
+        self.streams.remove(&id);
+        let data = bytes.and_then(|data| decode::sfnt(data, self.remaining.min(MAX_FONT_BYTES)));
+        self.install(id, data);
+    }
+
+    /// The URL index of a declared file that has not been provided yet.
+    pub fn pending(&self, url: &str) -> Option<usize> {
+        let id = self.declarations.urls.get_index_of(url)?;
+        matches!(self.files[id], File::Pending).then_some(id)
+    }
+
+    /// Decode a declared file as its parts arrive. Only the decoded font and
+    /// small decoder buffers are held for untransformed WOFF2 files.
+    pub fn provide_part(&mut self, url: &str, part: &[u8], last: bool) {
+        let Some(id) = self.pending(url) else { return };
+        let limit = self.remaining.min(MAX_FONT_BYTES);
+        self.streams.entry(id).or_insert_with(|| decode::Stream::new(limit)).push(part);
+        if last {
+            let data = self.streams.remove(&id).and_then(decode::Stream::finish);
+            self.install(id, data);
         }
+    }
+
+    fn install(&mut self, id: usize, data: Option<Vec<u8>>) {
         self.files[id] = File::Failed;
-        let Some(data) = bytes.and_then(|data| decode::sfnt(data, self.remaining.min(MAX_FONT_BYTES))) else { return };
+        // Another file may have finished while this one was streaming.
+        let Some(data) = data.filter(|d| d.len() <= self.remaining) else { return };
         let len = data.len();
         if let Some(font) = Face::new(data) {
             self.remaining -= len;
@@ -367,6 +392,45 @@ mod tests {
 
     fn urls(r: &Renderer) -> Vec<String> {
         r.needs().into_iter().map(|n| n.url).collect()
+    }
+
+    #[test]
+    fn parts_render_like_whole_files() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/render/assets");
+        let font = std::fs::read(root.join("font/NotoSerifCJKjp-Regular.woff2")).unwrap();
+        let mut spec = style();
+        spec["font-faces"] = json!({"Primary":"/cjk"});
+        spec["sources"]["a"] = json!({"type":"geojson","data":"/points"});
+        let points = json!({"type":"Feature","properties":{"name":"東京"},
+            "geometry":{"type":"Point","coordinates":[0,0]}})
+        .to_string();
+        let draw = |parts: Option<usize>| {
+            let mut r = Renderer::new(&spec.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+            let mut rounds = 0;
+            while !r.needs().is_empty() {
+                for url in urls(&r) {
+                    let bytes = if url == "/cjk" { &font[..] } else { points.as_bytes() };
+                    match parts {
+                        None => r.provide(&url, Some(bytes)),
+                        Some(n) => bytes.chunks(n).for_each(|part| r.provide_part(&url, part, bytes.len())),
+                    }
+                }
+                rounds += 1;
+                assert!(rounds < 4);
+            }
+            r.render().unwrap()
+        };
+        let whole = draw(None);
+        assert!(whole.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        assert!(draw(Some(1 << 20)) == whole);
+        assert!(draw(Some(17)) == whole);
+        // Parts beyond the announced total fail the file and leave the label undrawn.
+        let mut r = Renderer::new(&spec.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        r.provide("/points", Some(points.as_bytes()));
+        assert_eq!(urls(&r), ["/cjk"]);
+        r.provide_part("/cjk", &font[..10], 5);
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap() != whole);
     }
 
     #[test]

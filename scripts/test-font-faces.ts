@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {mkdtempSync, readFileSync, realpathSync, writeFileSync} from 'node:fs';
 import {join, sep} from 'node:path';
+import {mock} from 'node:test';
 import {MapRenderer, type StyleSpecification} from '../packages/ml2drender/src/index.ts';
 
 const root = join(import.meta.dirname, '..');
@@ -20,6 +21,17 @@ for (const id of Object.keys(cases)) {
   const {width, height} = style.metadata.test;
   const view = {center: style.center, zoom: style.zoom, width, height};
   const urls = new Set<string>();
+  // The PNG comparison alone would also pass if the CJK file were copied whole.
+  let parts = 0, expectedParts = 0;
+  const instantiate = WebAssembly.instantiate;
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+    const {exports} = await instantiate(module);
+    const providePart = exports.renderer_provide_part as (...args: number[]) => void;
+    return {exports: {...exports, renderer_provide_part(...args: number[]) {
+      parts++;
+      providePart(...args);
+    }}};
+  });
   const renderer = await MapRenderer.init(style, {
     wasm,
     cache: {ttlMs: Infinity},
@@ -28,9 +40,11 @@ for (const id of Object.keys(cases)) {
       urls.add(url);
       const path = realpathSync(join(assets, decodeURIComponent(url.slice('local://'.length))));
       assert.ok(path.startsWith(assets + sep));
-      return new Uint8Array(readFileSync(path));
+      const data = new Uint8Array(readFileSync(path));
+      if (url.endsWith('.woff2') && data.length > 2 ** 20) expectedParts += Math.ceil(data.length / 2 ** 20);
+      return data;
     },
-  });
+  }).finally(() => spy.mock.restore());
   const start = performance.now();
   const first = await renderer.renderView(view);
   const elapsed = performance.now() - start;
@@ -39,6 +53,7 @@ for (const id of Object.keys(cases)) {
   const bytes = (renderer as unknown as Instance).backend?.wasm?.memory.buffer.byteLength;
   const peak = bytes ? (bytes / 2 ** 20).toFixed(2) + ' MiB' : 'unknown';
   assert.ok([...urls].some(url => url.endsWith('.woff2')), `${id} did not request a font`);
+  assert.equal(parts, expectedParts, `${id} WOFF2 part count`);
   const png = join(out, id.replaceAll('/', '-') + '.png');
   writeFileSync(png, await first.toPng());
   const snapshot = Buffer.from(first.data);
@@ -100,7 +115,7 @@ for (const id of Object.keys(cases)) {
     {urls: [face, pbf], empty: false},
   ]) {
     const requests: string[] = [];
-    let response = Promise.withResolvers<Uint8Array | null>();
+    let response = Promise.withResolvers<Uint8Array<ArrayBuffer> | null>();
     let ready = Promise.withResolvers<void>();
     const r = await MapRenderer.init({
       ...style,
@@ -120,7 +135,7 @@ for (const id of Object.keys(cases)) {
       assert.ok(preview.data.every(v => v === 0), url);
       response.resolve(empty ? new Uint8Array() : null);
       await ready.promise;
-      response = Promise.withResolvers<Uint8Array | null>();
+      response = Promise.withResolvers<Uint8Array<ArrayBuffer> | null>();
       ready = Promise.withResolvers<void>();
     }
     const settled = await r.renderView(view);

@@ -72,6 +72,7 @@ interface WasmExports {
   renderer_set_keep_buckets(handle: number, keep: number): void;
   renderer_needs(handle: number): number;
   renderer_provide(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, found: number): void;
+  renderer_provide_part?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, total: number): void;
   renderer_render_frame(handle: number, oldest: number, time: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
   renderer_render(handle: number, oldest: number): number;
@@ -158,6 +159,11 @@ function output(w: WasmExports): Uint8Array<ArrayBuffer> {
   w.clear_out?.();
   return bytes;
 }
+
+// Only the WOFF2 decoder can consume parts directly. Other formats would
+// keep both the transfer buffer and a reassembled copy in WASM memory.
+const PART_BYTES = 1 << 20;
+const WOFF2_SIGNATURE = 0x774f4632; // wOF2
 
 function withBytes<T>(w: WasmExports, bytes: Uint8Array, call: (ptr: number, len: number) => T): T {
   const ptr = w.alloc(bytes.length);
@@ -734,15 +740,30 @@ class WasmBackend implements Backend {
       created.request = this.loadResource(url, controller.signal).then((bytes) => {
         // A custom loader may resolve even after its last waiter cancelled.
         if (controller.signal.aborted || brokenInstances.has(w) || this.disposed) return;
-        withBytes(w, encoder.encode(url), (urlPtr, urlLen) =>
+        // A sibling request may have failed and released this core.
+        const live = [...waiters].filter(([target]) => !(target.active === 0 && target.retired));
+        withBytes(w, encoder.encode(url), (urlPtr, urlLen) => {
+          const providePart = w.renderer_provide_part;
+          if (bytes && bytes.length > PART_BYTES && providePart &&
+              new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0) === WOFF2_SIGNATURE) {
+            // Inspect the response itself. A custom loader may use any URL.
+            for (let at = 0; at < bytes.length; at += PART_BYTES) {
+              withBytes(w, bytes.subarray(at, at + PART_BYTES), (dataPtr, dataLen) => {
+                for (const [target, latest] of live) {
+                  w.renderer_set_ticket(target.handle, latest);
+                  providePart.call(w, target.handle, urlPtr, urlLen, dataPtr, dataLen, bytes.length);
+                }
+              });
+            }
+            return;
+          }
           withBytes(w, bytes ?? new Uint8Array(), (dataPtr, dataLen) => {
-            for (const [target, latest] of waiters) {
-              // A sibling request may have failed and released this core.
-              if (target.active === 0 && target.retired) continue;
+            for (const [target, latest] of live) {
               w.renderer_set_ticket(target.handle, latest);
               w.renderer_provide(target.handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1);
             }
-          }));
+          });
+        });
       }).finally(() => {
         if (core.pending.get(url) === created) core.pending.delete(url);
       });
