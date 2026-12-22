@@ -44,7 +44,9 @@ replace a snapshot. An empty table has the same behavior as ordinary compilation
 Declared font faces get first choice. For a single character supported by
 PBF, an available range takes precedence even if that range omits the
 character. Missing endpoints, failed ranges, and complex clusters can use a
-host glyph. The ordinary PBF request cycle stays in place.
+host glyph. Progressive frames wait for the selected declared font or the
+ordinary character's PBF range to finish loading before using a fallback.
+An unrelated pending range does not block other glyphs.
 
 JS `setStyle` keeps the snapshot supplied to `MapRenderer.init`. A new
 renderer can use another snapshot. In Rust, use `set_compiled_style` to

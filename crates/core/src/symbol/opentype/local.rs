@@ -88,18 +88,32 @@ impl super::Faces {
             && (!text.is_ascii() || font.is_none_or(|f| f.range_failed(0)))
     }
 
-    pub(in crate::symbol) fn fallback(&self, stack: &str, text: &str, font: Option<&FontStack>) -> Option<Variants> {
+    pub(in crate::symbol) fn fallback(
+        &self,
+        stack: &str,
+        text: &str,
+        font: Option<&FontStack>,
+        has_pbf: bool,
+    ) -> Option<Variants> {
         let host = self.local.as_ref()?;
         let c = text.chars().next()?;
-        // Ordinary characters retain their PBF glyphs. A successful range
-        // missing a single character is distinct from a failed range.
-        if c.len_utf8() == text.len()
+        // On progressive frames the stack may not exist yet. Only fall back
+        // for an ordinary character after its range request has failed.
+        if has_pbf
+            && c.len_utf8() == text.len()
             && unicode::pbf_supports(c)
-            && font.is_some_and(|f| !f.range_failed(c as u32 / 256))
+            && font.is_none_or(|f| !f.range_failed(c as u32 / 256))
         {
             return None;
         }
-        Some(Variants { normal: host.lookup(stack, text)?, alternate: None })
+        let normal = host.lookup(stack, text)?;
+        // Wait for the same face chosen by requests(), even without a PBF URL.
+        if self.has_declarations()
+            && self.candidates(stack, c as u32).next().is_some_and(|id| matches!(self.files[id], super::File::Pending))
+        {
+            return None;
+        }
+        Some(Variants { normal, alternate: None })
     }
 }
 
@@ -170,17 +184,43 @@ mod tests {
     }
 
     #[test]
-    fn failed_range_allows_fallback_but_successful_range_does_not() {
+    fn preview_waits_for_a_pbf_range_before_using_a_host_glyph() {
         let mut spec = spec("A");
         spec["glyphs"] = json!("/{fontstack}/{range}.pbf");
         let mut atlas = LocalGlyphs::default();
         insert(&mut atlas, "A", 255);
         let compiled = CompiledStyle::compile_with_local_glyphs(&spec.to_string(), &atlas).unwrap();
+        let view = View { tiled: false, ..View::tile(0, 0, 0, 128) };
+        for bytes in [Some(&[][..]), None] {
+            let mut renderer = Renderer::from_style(&compiled, view);
+            let url = renderer.needs().into_iter().find(|r| r.url.ends_with(".pbf")).unwrap().url;
+            let (pending, _) = renderer.render_frame(0, None).unwrap();
+            renderer.provide(&url, bytes);
+            assert!(renderer.needs().is_empty());
+            let settled = renderer.render().unwrap();
+            let visible = |rgba: &[u8]| rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+            assert_eq!(visible(&settled) > 0, bytes.is_none());
+            assert_eq!(visible(&pending), 0, "a pending range is not a failed range");
+        }
+    }
+
+    #[test]
+    fn failed_range_allows_fallback_but_successful_range_does_not() {
+        let mut spec = spec("A");
+        spec["glyphs"] = json!("/{fontstack}/{range}.pbf");
+        let mut atlas = LocalGlyphs::default();
+        insert(&mut atlas, "A", 255);
+        insert(&mut atlas, "Ā", 255);
+        insert(&mut atlas, "दे", 255);
+        let compiled = CompiledStyle::compile_with_local_glyphs(&spec.to_string(), &atlas).unwrap();
         for bytes in [None, Some(&[][..])] {
             let mut glyphs = Glyphs::from_style(&compiled.style);
             glyphs.provide(("Test".to_owned(), 0), &BTreeSet::from([65]), bytes);
             let faces = glyphs.faces.as_ref().unwrap();
-            assert_eq!(faces.fallback("Test", "A", glyphs.stack("Test")).is_some(), bytes.is_none());
+            let font = glyphs.stack("Test");
+            assert_eq!(faces.fallback("Test", "A", font, true).is_some(), bytes.is_none());
+            assert!(faces.fallback("Test", "Ā", font, true).is_none()); // range 1 is still pending
+            assert!(faces.fallback("Test", "दे", font, true).is_some()); // PBF cannot serve the cluster
         }
     }
 
@@ -191,8 +231,11 @@ mod tests {
         let mut atlas = LocalGlyphs::default();
         insert(&mut atlas, "A", 255);
         let style = CompiledStyle::compile_with_local_glyphs(&spec.to_string(), &atlas).unwrap();
-        let mut r = Renderer::from_style(&style, View::tile(0, 0, 0, 128));
+        let view = View { tiled: false, ..View::tile(0, 0, 0, 128) };
+        let mut r = Renderer::from_style(&style, view);
         assert!(r.needs().iter().any(|n| n.url == "declared.ttf"));
+        let (pending, _) = r.render_frame(0, None).unwrap();
+        assert!(pending.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
         r.provide("declared.ttf", None);
         assert!(r.needs().is_empty());
         assert!(r.render().unwrap().as_chunks::<4>().0.iter().any(|p| p[3] > 0));

@@ -86,6 +86,30 @@ for (const id of Object.keys(cases)) {
   const invalid = await MapRenderer.init(style, {wasm, localGlyphs: [{...glyph, data: data.subarray(1)}]});
   await assert.rejects(invalid.renderView(view), /Invalid local glyphs/);
   invalid.dispose();
+
+  // A preview must not flash a local letter while its PBF range is in flight.
+  // A successful empty range and a failed request have different outcomes.
+  for (const result of [new Uint8Array(), null]) {
+    const range = Promise.withResolvers<Uint8Array | null>();
+    const ready = Promise.withResolvers<void>();
+    const r = await MapRenderer.init({
+      ...style, glyphs: 'local://{fontstack}/{range}.pbf',
+      layers: [{id: 'label', source: 'p', type: 'symbol',
+        layout: {'text-field': 'A', 'text-font': ['Test'], 'text-size': 24}}],
+    }, {
+      wasm, localGlyphs: [{...glyph, text: 'A', data: data.slice().fill(255)}],
+      loadResource: () => range.promise, onInvalidate: () => ready.resolve(),
+    });
+    const preview = await r.renderView(view);
+    assert.equal(preview.isLoading, true);
+    assert.ok(preview.data.every(v => v === 0));
+    range.resolve(result);
+    await ready.promise;
+    const settled = await r.renderView(view);
+    assert.equal(settled.isLoading, false);
+    assert.equal(settled.data.some(v => v !== 0), result === null);
+    r.dispose();
+  }
 }
 
 // A Latin-only font can draw the base but lacks a Devanagari combining mark.
