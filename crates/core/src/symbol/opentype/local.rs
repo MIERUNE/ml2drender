@@ -45,7 +45,7 @@ impl LocalGlyphs {
     /// the font lacks a glyph for any part of the grapheme.
     pub fn insert_from_font(&mut self, stack: &str, text: &str, font: &LocalFont) -> Result<bool, &'static str> {
         check_key(stack, text)?;
-        let glyph = font.face.draw(&mut font.scale.borrow_mut(), text, false);
+        let glyph = font.face.draw(&mut font.scale.borrow_mut(), text, false, false);
         Ok(glyph.map(|g| self.put(stack, text, g)).is_some())
     }
 
@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(atlas.insert_from_font("Test", "दे", &font), Ok(true));
         let glyph = atlas.lookup("Test", "दे").unwrap();
         // Same bitmap and metrics as a declared font face draws for this cluster.
-        let drawn = font.face.draw(&mut Default::default(), "दे", false).unwrap();
+        let drawn = font.face.draw(&mut Default::default(), "दे", false, false).unwrap();
         assert!(glyph.double && glyph.bitmap == drawn.bitmap && glyph.metrics == drawn.metrics);
         let style = CompiledStyle::compile_with_local_glyphs(&spec("दे").to_string(), &atlas).unwrap();
         let mut r = Renderer::from_style(&style, View::tile(0, 0, 0, 128));
