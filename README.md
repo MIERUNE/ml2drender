@@ -136,6 +136,13 @@ const limit = pLimit(2); // one limit for every renderer of the module
 const image = await limit(() => renderer.renderTile({ z, x, y }));
 ```
 
+### Updating a style
+
+Use `await renderer.editLayers(edits)` to apply paint, layout, filter and zoom changes together.
+If validation fails, the entire batch is rejected. Changes survive cache expiry on both backends.
+When the renderer needs a new core, it restores the latest values in at most one batch.
+Use `await renderer.setStyle(style)` to replace the style and start from its declarations.
+
 ### Rendering methods
 
 Each one fetches what it needs and resolves to a `RenderedImage` of all the style's layers. One renderer can mix views, methods and CRSs, even concurrently, and they share fetched resources.

@@ -4,8 +4,9 @@
 // Run: node tests/ergonomics.ts (after pnpm build:wasm)
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { mock } from 'node:test';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { MapRenderer } from '../src/index.ts';
+import { type LayerEdit, MapRenderer } from '../src/index.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 
@@ -92,6 +93,71 @@ const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 6
   zeroTtl.dispose();
 }
 console.log('ok: dynamic layer edits, rollback, toStyle sync, and ttlMs=0 replay');
+
+// Observe the actual batches sent to a newly created core, separately from live edits.
+{
+  const batches: LayerEdit[][] = [];
+  const instantiate = WebAssembly.instantiate;
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+    const { exports } = await instantiate(module);
+    const apply = exports.renderer_apply_layer_edits as (...args: number[]) => number;
+    return { exports: {
+      ...exports,
+      renderer_apply_layer_edits(handle: number, ptr: number, len: number) {
+        const bytes = new Uint8Array((exports.memory as WebAssembly.Memory).buffer, ptr, len);
+        batches.push(JSON.parse(new TextDecoder().decode(bytes)));
+        return apply(handle, ptr, len);
+      },
+    } };
+  });
+  const r = await MapRenderer.init(polygonStyle, { wasm, cache: { ttlMs: 100, reuseStyle: true } })
+    .finally(() => spy.mock.restore());
+  let now = 1;
+  const clock = mock.method(performance, 'now', () => now);
+  const expire = async () => {
+    const live = (await r.renderView(view)).data;
+    batches.length = 0;
+    now += 100;
+    assert.deepEqual((await r.renderView(view)).data, live);
+    return batches.slice();
+  };
+  try {
+    for (let i = 0; i < 100; i++) await r.setPaintProperty('fill', 'fill-color', i % 2 ? '#00ff00' : '#0000ff');
+    const first = await expire();
+    const green = { type: 'paint', id: 'fill', property: 'fill-color', value: '#00ff00' };
+    assert.equal(first.length, 1);
+    assert.deepEqual(first[0], [green]);
+
+    // Reverting to the original declaration needs no replay.
+    await r.setPaintProperty('fill', 'fill-color', '#ff0000');
+    assert.deepEqual(await expire(), []);
+
+    // Clearing an original property is itself an edit, and zoom bounds form a pair.
+    await r.setLayerZoomRange('fill', 3, 12);
+    const accepted: LayerEdit[] = [
+      { type: 'zoom-range', id: 'fill', min: null, max: 8 },
+      { type: 'paint', id: 'fill', property: 'fill-color', value: null },
+      { type: 'paint', id: 'fill', property: 'fill-opacity', value: 0.5 },
+      { type: 'layout', id: 'bg', property: 'visibility', value: 'none' },
+      { type: 'filter', id: 'fill', filter: ['==', ['get', 'kind'], 'a'] },
+    ];
+    await r.editLayers([{ type: 'filter', id: 'fill', filter: false }, ...accepted]);
+    await assert.rejects(r.editLayers([
+      { type: 'filter', id: 'fill', filter: false },
+      { type: 'paint', id: 'fill', property: 'fill-opacity', value: -1 },
+    ]));
+    const restored = await expire();
+    assert.equal(restored.length, 1);
+    assert.equal(restored[0].length, accepted.length);
+    assert.deepEqual(new Set(restored[0]), new Set(accepted));
+    await r.setStyle(polygonStyle);
+    assert.deepEqual(await expire(), []);
+  } finally {
+    clock.mock.restore();
+    r.dispose();
+  }
+}
+console.log('ok: expired cores restore only the latest changes in one batch');
 
 // 2. `setStyle` retains cached vector tiles while replacing layers and rejecting invalid styles atomically.
 {

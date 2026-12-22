@@ -11,7 +11,7 @@ import { createRequire } from 'node:module';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
-  cloneStyleForProjection, fetchResource, type InitOptions, type RenderResult, styleJson, throwIfAborted,
+  fetchResource, type InitOptions, type RenderResult, styleJson, StyleSnapshot, throwIfAborted,
   type TileRetention,
 } from '../../ml2drender/src/api.ts';
 
@@ -80,7 +80,7 @@ const binding = load();
 /** The core in the addon, one render at a time. */
 class NativeBackend implements Backend {
   #style: string;
-  #edits: string[] = [];
+  snapshot: StyleSnapshot;
   #disposed = false;
   readonly #loadResource: NonNullable<InitOptions['loadResource']>;
   readonly #ttlMs: number;
@@ -89,8 +89,9 @@ class NativeBackend implements Backend {
   #core: { native: NativeRenderer; createdAt: number } | undefined;
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor(style: string, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention) {
+  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention) {
     this.#style = style;
+    this.snapshot = snapshot;
     this.#loadResource = loadResource;
     this.#ttlMs = ttlMs;
     this.#tiles = tiles;
@@ -137,7 +138,7 @@ class NativeBackend implements Backend {
     return result ? [result[0], result[1]] : null;
   }
 
-  setStyle(json: string): Promise<void> {
+  setStyle(json: string, snapshot: StyleSnapshot): Promise<void> {
     this.#assertUsable();
     const result = this.#queue.then(() => {
       this.#assertUsable();
@@ -150,7 +151,7 @@ class NativeBackend implements Backend {
         this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now };
       }
       this.#style = json;
-      this.#edits = [];
+      this.snapshot = snapshot;
     });
     this.#queue = result.catch(() => {});
     return result;
@@ -162,7 +163,7 @@ class NativeBackend implements Backend {
       this.#assertUsable();
       const native = this.#acquire();
       native.applyLayerEdits(json);
-      this.#edits.push(json);
+      this.snapshot.record(json);
     });
     this.#queue = result.catch(() => {});
     return result;
@@ -249,7 +250,8 @@ class NativeBackend implements Backend {
       // A core that discards buckets after each render drops them as soon as they are drawn.
       native.setKeepBuckets(false);
     }
-    for (const editsJson of this.#edits) native.applyLayerEdits(editsJson);
+    const editsJson = this.snapshot.replay;
+    if (editsJson) native.applyLayerEdits(editsJson);
     this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now };
     return native;
   }
@@ -269,7 +271,7 @@ export class MapRenderer extends BaseMapRenderer {
   /** Snapshot a style object and load the renderer. Resource URLs are passed to `loadResource` as written. */
   static async init(style: StyleSpecification, options: InitOptions = {}): Promise<MapRenderer> {
     const ttlMs = cacheTtl(options);
-    const backend = new NativeBackend(styleJson(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options));
-    return new MapRenderer(backend, cloneStyleForProjection(style));
+    const backend = new NativeBackend(styleJson(style), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options));
+    return new MapRenderer(backend);
   }
 }
