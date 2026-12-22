@@ -76,7 +76,7 @@ pnpm build:native                  # Node-API アドオン
 pnpm build:docs                    # API リファレンス(TypeDoc)→ target/docs/
 pnpm test:render [filter]          # → target/test-report/render/{summary.md,results.json,<id>/diff.png}
 UPDATE_SNAPSHOTS=1 pnpm test:render projected/  # 投影ビューのスナップショットを書き直す
-pnpm bench base=<checkout> head=. # WASM の性能比較(fixture 使用、各 checkout で pnpm build:wasm 済み)。PR では .github/workflows/bench.yml が base と比較しコメント
+pnpm bench base=<checkout> head=. # WASM の性能比較(fixture 使用、各 checkout で pnpm build:wasm 済み)。PR では .github/workflows/bench.yml が base と比較しコメント(`packages/ml2drender-testing/`・`testing.yml`・Markdown・`pnpm-lock.yaml` だけの変更では走らない)
 pnpm demo                          # wasm ビルド + Vite dev server(examples/browser)
 pnpm typecheck                     # tsc --noEmit(全パッケージ)
 pnpm lint                          # cargo fmt --check・clippy -D warnings(ネイティブと wasm32)・ruff check / format --check

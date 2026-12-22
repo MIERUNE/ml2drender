@@ -3,6 +3,12 @@ name: Benchmark
 
 on:
   pull_request:
+    # The benchmark measures the renderer's Wasm, which these files cannot change.
+    paths-ignore:
+      - packages/ml2drender-testing/**
+      - .github/workflows/testing.yml
+      - "**.md"
+      - pnpm-lock.yaml
 
 permissions:
   contents: read
