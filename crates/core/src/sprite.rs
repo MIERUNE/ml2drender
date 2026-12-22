@@ -1,7 +1,7 @@
 //! Sprites (style `sprite`): JSON index + sheet image, `@2x` for pixel ratios above 1.
 //! Images of sprite `id` are registered as `id:name`, except for the `default` sprite.
 
-use crate::hash::HashMap;
+use crate::hash::{HashMap, HashSet};
 use crate::image::{Image, Texture};
 use serde_json::Value as J;
 use std::cell::{Cell, OnceCell};
@@ -90,7 +90,51 @@ pub struct Sprites {
 #[derive(Default)]
 struct SheetSet {
     sources: Vec<Source>,
+    images: ImageMap,
+}
+
+/// Images by name. The names are also kept on their own: `StyleImage` is not `Sync`,
+/// and expression image lookups must be.
+#[derive(Default)]
+pub struct ImageMap {
     images: HashMap<String, Rc<StyleImage>>,
+    names: HashSet<String>,
+}
+
+impl std::ops::Deref for ImageMap {
+    type Target = HashMap<String, Rc<StyleImage>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.images
+    }
+}
+
+impl ImageMap {
+    /// Image names, shareable with `image` and `coalesce` lookups.
+    pub fn names(&self) -> &HashSet<String> {
+        &self.names
+    }
+
+    pub fn insert(&mut self, name: String, image: Rc<StyleImage>) {
+        self.names.insert(name.clone());
+        self.images.insert(name, image);
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        self.names.remove(name);
+        self.images.remove(name);
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&String, &Rc<StyleImage>) -> bool) {
+        let names = &mut self.names;
+        self.images.retain(|name, image| {
+            let kept = keep(name, image);
+            if !kept {
+                names.remove(name);
+            }
+            kept
+        });
+    }
 }
 
 /// `normalizeSpriteURL`: append `@2x` and the extension to the path, before any query.
@@ -122,7 +166,7 @@ impl Sprites {
         }
         let other = self.other.get_or_insert_with(|| {
             let mut set = SheetSet::new(specs, pixel_ratio);
-            for (name, image) in &self.current.images {
+            for (name, image) in self.current.images.iter() {
                 if image.runtime {
                     set.images.insert(name.clone(), Rc::clone(image));
                 }
@@ -137,7 +181,7 @@ impl Sprites {
         self.idle.set(true);
     }
 
-    pub fn images(&self) -> &HashMap<String, Rc<StyleImage>> {
+    pub fn images(&self) -> &ImageMap {
         &self.current.images
     }
 
@@ -173,7 +217,7 @@ impl SheetSet {
                     png: None,
                 })
                 .collect(),
-            images: HashMap::default(),
+            images: ImageMap::default(),
         }
     }
 
@@ -307,6 +351,20 @@ impl crate::Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_map_names_follow_inserts_removals_and_retain() {
+        let mut map = ImageMap::default();
+        map.insert("a".into(), StyleImage::solid_for_test(1, 1, 1.));
+        map.insert("b".into(), StyleImage::solid_for_test(1, 1, 1.));
+        map.insert("c".into(), StyleImage::solid_for_test(1, 1, 1.));
+        map.remove("a");
+        map.retain(|name, _| name != "b");
+        let mut names: Vec<_> = map.names().iter().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["c"]);
+        assert_eq!(map.keys().collect::<Vec<_>>(), ["c"]);
+    }
 
     #[test]
     fn interleaved_sprite_parts_resolve_in_the_density_that_requested_them() {

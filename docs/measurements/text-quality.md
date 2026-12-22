@@ -2,9 +2,12 @@
 
 `Renderer::set_text_quality(TextQuality::Sharp)` narrows the antialiased edge
 of SDF text from GL JS's 0.105 to 0.08 SDF units at 24 px (before dividing by
-font scale and pixel ratio). The default, `TextQuality::GlJs`, keeps the GL JS
-render tests unchanged. The CLI's own projected-view snapshots use `Sharp`,
-because no GL JS reference exists for them. Icons keep the GL JS width.
+font scale and pixel ratio). Because halo shading adds the same base edge term
+(`gamma_halo`), `Sharp` narrows halo edges as well; this single-glyph fill
+measurement does not separately evaluate halo edge error. The default,
+`TextQuality::GlJs`, keeps the GL JS render tests unchanged. The CLI's own
+projected-view snapshots use `Sharp`, because no GL JS reference exists for
+them. Icons keep the GL JS width.
 
 ## Method
 
@@ -42,8 +45,9 @@ scale. GL JS uses 0.105.
 | 32 | 2x, linear | 12.3 (−0.1%) | 10.6 (−0.2%) | 14.7 (−0.5%) |
 | 48 | 2x, linear | 9.4 (+0.2%) | 9.2 (+0.2%) | 13.1 (+0.1%) |
 
-- At 8–24 px, 0.08 lowers the error from 1x sources by about 15–25% against
-  GL JS's width. Narrower edges alias more.
+- Across 10–24 px on 1x sources, 0.08 lowers RMSE by 20–26% at 10–12 px,
+  ~12% at 14–16 px, and ~3% at 24 px against GL JS's width. Narrower edges
+  alias more.
 - 2x sources with linear coverage encoding have the lowest error at every
   size. At 32–48 px it is roughly half that of 1x sources. This needs font
   outlines, so PBF-only builds cannot use it.

@@ -1428,7 +1428,7 @@ impl Warp {
         segment: f64,
         extent: f64,
         buffer: f64,
-    ) -> Vec<Vec<[i32; 2]>> {
+    ) -> mvt::FlatPaths {
         let m = self.margin as f64;
         let scale = [extent / (self.size[0] as f64 - 2.0 * m), extent / (self.size[1] as f64 - 2.0 * m)];
         let mut projected = self.project_screen(ty, geom, crate::render::Split::Even(segment));
@@ -1440,7 +1440,7 @@ impl Warp {
         for axis in 0..2 {
             clip_if_needed(&mut projected, ty, -buffer, extent + buffer, axis);
         }
-        projected.iter().map(|r| r.iter().map(|p| [p[0].round() as i32, p[1].round() as i32]).collect()).collect()
+        projected.iter().map(|r| r.iter().map(|p| [p[0].round() as i32, p[1].round() as i32])).collect()
     }
 
     /// `project` in output device pixels (margins included), unclipped.
@@ -1974,7 +1974,7 @@ struct Run {
 
 /// Keep the original buffers only when clipping would also preserve the path structure.
 /// The clipper drops empty paths, splits multipoints and closes open polygon rings.
-fn clip_if_needed(paths: &mut Vec<Vec<[f64; 2]>>, ty: mvt::GeomType, lo: f64, hi: f64, axis: usize) {
+pub(super) fn clip_if_needed(paths: &mut Vec<Vec<[f64; 2]>>, ty: mvt::GeomType, lo: f64, hi: f64, axis: usize) {
     let unchanged = paths.iter().all(|path| {
         let normalized = match ty {
             mvt::GeomType::Point => path.len() == 1,
@@ -2262,7 +2262,7 @@ mod tests {
             r.windows(2).map(|w| w[0][0] as i64 * w[1][1] as i64 - w[1][0] as i64 * w[0][1] as i64).sum::<i64>() / 2
         };
         // The disk (radius ~2084 extent units, π r² ≈ 13.6M) but for the polar caps past 85°.
-        let total: i64 = rings.iter().map(|r| area(r)).sum();
+        let total: i64 = rings.iter().map(area).sum();
         assert!(total > 13_000_000, "{total}: {:?}", rings.iter().map(|r| (r.len(), area(r))).collect::<Vec<_>>());
     }
 
@@ -2293,11 +2293,11 @@ mod tests {
         };
         let total: i64 = [0.0, 180.0]
             .iter()
-            .flat_map(|&w| {
+            .map(|&w| {
                 let ring = vec![m(w, 85.0), m(w + 180.0, 85.0), m(w + 180.0, -3.0), m(w, -3.0), m(w, 85.0)];
-                warp.project(mvt::GeomType::Polygon, vec![ring], 1.0 / 64.0, 4096.0, 128.0)
+                let rings = warp.project(mvt::GeomType::Polygon, vec![ring], 1.0 / 64.0, 4096.0, 128.0);
+                rings.iter().map(area).sum::<i64>()
             })
-            .map(|r| area(&r))
             .sum();
         let full = 4352 * 4352;
         assert!((total - full).abs() < full / 100, "{total} of {full}");

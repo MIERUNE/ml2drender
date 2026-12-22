@@ -100,26 +100,37 @@ impl KdBush {
         self.coords.swap(2 * i, 2 * j);
         self.coords.swap(2 * i + 1, 2 * j + 1);
     }
+}
 
+/// Reuse the traversal stack and results for every point at a zoom level.
+#[derive(Default)]
+struct KdSearch {
+    stack: Vec<(usize, usize, usize)>,
+    ids: Vec<usize>,
+}
+
+impl KdSearch {
     /// Depth-first traversal of the kd nodes in kdbush's stack order.
     fn visit(
-        &self,
+        &mut self,
+        kd: &KdBush,
         inside_node: impl Fn(f64, f64) -> bool,
         go_left: impl Fn(usize, f64, f64) -> bool,
         go_right: impl Fn(usize, f64, f64) -> bool,
-    ) -> Vec<usize> {
-        let mut out = Vec::new();
-        if self.ids.is_empty() {
+    ) -> &[usize] {
+        let Self { stack, ids: out } = self;
+        out.clear();
+        if kd.ids.is_empty() {
             return out;
         }
-        let mut stack: Vec<(usize, usize, usize)> = vec![(0, self.ids.len() - 1, 0)];
-        let at = |i: usize| (self.coords[2 * i] as f64, self.coords[2 * i + 1] as f64);
+        stack.push((0, kd.ids.len() - 1, 0));
+        let at = |i: usize| (kd.coords[2 * i] as f64, kd.coords[2 * i + 1] as f64);
         while let Some((left, right, axis)) = stack.pop() {
-            if right - left <= self.node_size {
+            if right - left <= kd.node_size {
                 for i in left..=right {
                     let (x, y) = at(i);
                     if inside_node(x, y) {
-                        out.push(self.ids[i] as usize);
+                        out.push(kd.ids[i] as usize);
                     }
                 }
                 continue;
@@ -127,7 +138,7 @@ impl KdBush {
             let m = (left + right) >> 1;
             let (x, y) = at(m);
             if inside_node(x, y) {
-                out.push(self.ids[m] as usize);
+                out.push(kd.ids[m] as usize);
             }
             if go_left(axis, x, y) && m > left {
                 stack.push((left, m - 1, 1 - axis));
@@ -139,17 +150,19 @@ impl KdBush {
         out
     }
 
-    fn range(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<usize> {
+    fn range(&mut self, kd: &KdBush, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> &[usize] {
         self.visit(
+            kd,
             |x, y| x >= min_x && x <= max_x && y >= min_y && y <= max_y,
             |axis, x, y| if axis == 0 { min_x <= x } else { min_y <= y },
             |axis, x, y| if axis == 0 { max_x >= x } else { max_y >= y },
         )
     }
 
-    fn within(&self, qx: f64, qy: f64, r: f64) -> Vec<usize> {
+    fn within(&mut self, kd: &KdBush, qx: f64, qy: f64, r: f64) -> &[usize] {
         let r2 = r * r;
         self.visit(
+            kd,
             |x, y| (x - qx) * (x - qx) + (y - qy) * (y - qy) <= r2,
             |axis, x, y| if axis == 0 { qx - r <= x } else { qy - r <= y },
             |axis, x, y| if axis == 0 { qx + r >= x } else { qy + r >= y },
@@ -208,7 +221,7 @@ fn eval(
     props: &crate::expression::Properties,
     accumulated: Option<Value>,
 ) -> Value {
-    let parts = crate::expression::FeatureParts { properties: props, geometry_type: None, id: None };
+    let parts = crate::expression::FeatureParts::new(props);
     let mut ctx =
         EvalContext::default().with_feature_parts(parts).with_supported_script(&crate::symbol::is_supported_script);
     ctx.accumulated = accumulated;
@@ -276,16 +289,17 @@ impl ClusterIndex {
         let mut reduce_scans: Vec<_> = props_spec.iter().map(|p| p.reduce.scan()).collect();
         let n_points = self.points.len() as i64;
         let (mut next_coords, mut next_data) = (Vec::new(), Vec::new());
+        let mut search = KdSearch::default();
         for index in 0..tree.data.len() {
             if tree.data[index].zoom <= zoom {
                 continue;
             }
             tree.data[index].zoom = zoom;
             let (x, y) = (tree.coords[index * 2] as f64, tree.coords[index * 2 + 1] as f64);
-            let neighbors = tree.kd.within(x, y, r);
+            let neighbors = search.within(&tree.kd, x, y, r);
             let origin = tree.data[index].num;
             let mut num = origin;
-            for &n in &neighbors {
+            for &n in neighbors {
                 if tree.data[n].zoom > zoom {
                     num += tree.data[n].num;
                 }
@@ -294,7 +308,7 @@ impl ClusterIndex {
                 let (mut wx, mut wy) = (x * origin as f64, y * origin as f64);
                 let mut prop_index = -1;
                 let id = ((index as i64) << 5) + (zoom + 1) + n_points;
-                for &n in &neighbors {
+                for &n in neighbors {
                     if tree.data[n].zoom <= zoom {
                         continue;
                     }
@@ -324,7 +338,7 @@ impl ClusterIndex {
                 next_coords.extend_from_slice(&tree.coords[index * 2..index * 2 + 2]);
                 next_data.push(tree.data[index]);
                 if num > 1 {
-                    for &n in &neighbors {
+                    for &n in neighbors {
                         if tree.data[n].zoom <= zoom {
                             continue;
                         }
@@ -346,26 +360,24 @@ impl ClusterIndex {
         let p = self.options.radius / self.options.extent;
         let (x, y) = (x as f64, y as f64);
         let (top, bottom) = (encode((y - p) / z2), encode((y + 1.0 + p) / z2));
-        self.add(
-            &mut layer,
-            tree,
-            tree.kd.range(encode((x - p) / z2), top, encode((x + 1.0 + p) / z2), bottom),
-            x,
-            y,
-            z2,
-        );
+        let mut search = KdSearch::default();
+        let mut add_range = |left, right, tile_x| {
+            let ids = search.range(&tree.kd, encode(left), top, encode(right), bottom);
+            self.add(&mut layer, tree, ids, tile_x, y, z2);
+        };
+        add_range((x - p) / z2, (x + 1.0 + p) / z2, x);
         if x == 0.0 {
-            self.add(&mut layer, tree, tree.kd.range(encode(1.0 - p / z2), top, encode(1.0), bottom), z2, y, z2);
+            add_range(1.0 - p / z2, 1.0, z2);
         }
         if x == z2 - 1.0 {
-            self.add(&mut layer, tree, tree.kd.range(encode(0.0), top, encode(p / z2), bottom), -1.0, y, z2);
+            add_range(0.0, p / z2, -1.0);
         }
         layer
     }
 
-    fn add(&self, layer: &mut Layer, tree: &Tree, ids: Vec<usize>, x: f64, y: f64, z2: f64) {
+    fn add(&self, layer: &mut Layer, tree: &Tree, ids: &[usize], x: f64, y: f64, z2: f64) {
         let extent = self.options.extent;
-        for i in ids {
+        for &i in ids {
             let d = &tree.data[i];
             let cluster = d.num > 1;
             let (props, px, py, id) = if cluster {
@@ -408,6 +420,16 @@ impl ClusterIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_searches_keep_depth_first_order_and_clear_previous_results() {
+        let kd = KdBush::new(&[-10, 0, 0, 0, 10, 0], 1);
+        let mut search = KdSearch::default();
+        assert_eq!(search.within(&kd, 0., 0., 10.), [1, 2, 0]);
+        assert_eq!(search.within(&kd, -10., 0., 1.), [0]);
+        assert_eq!(search.range(&kd, 0., 0., 10., 0.), [1, 2]);
+        assert!(search.range(&kd, 20., 0., 30., 0.).is_empty());
+    }
 
     #[test]
     fn clusters_nearby_points() {

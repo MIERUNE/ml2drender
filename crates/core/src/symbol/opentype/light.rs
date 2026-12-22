@@ -32,6 +32,7 @@ struct Path {
     commands: Vec<Command>,
     last: Vector,
     invalid: bool,
+    fine: bool,
 }
 impl Path {
     fn add(&mut self, cmd: Command, end: Vector) {
@@ -59,9 +60,11 @@ impl OutlinePen for Path {
             return;
         }
         // For n equal steps the per-axis error is bounded by |P0 - 2P1 + P2| / (4n²).
-        // Use a sixth of a texel at 48 px, before the SDF is generated.
+        // For quarter-grid masks flatten within 1/16 texel before rounding
+        // to the quarter-texel grid. Otherwise retain the 1/6 texel bound.
+        let factor = if self.fine { 4. } else { 1.5 };
         let chord = start + end - control * 2.;
-        let n = ((chord.x.abs().max(chord.y.abs()) * 1.5).sqrt().ceil() as usize).max(1);
+        let n = ((chord.x.abs().max(chord.y.abs()) * factor).sqrt().ceil() as usize).max(1);
         if self.invalid || n > MAX_COMMANDS - self.commands.len() {
             self.invalid = true;
             return;
@@ -85,25 +88,76 @@ impl OutlinePen for Path {
     }
 }
 
-pub(super) struct Light(HintingInstance);
-impl Light {
+/// Use light autohinting for declared fonts unless the local host requests
+/// unhinted outlines on a four-scanline-per-texel grid.
+#[derive(Default)]
+pub(super) struct Rasterizer {
+    pub hints: Option<HintingInstance>,
+    pub synthetic_bold: bool,
+}
+impl Rasterizer {
     pub fn new(data: &[u8]) -> Option<Self> {
         let outlines = FontRef::from_index(data, 0).ok()?.outline_glyphs();
         let options = HintingOptions { engine: Engine::Auto(None), target: SmoothMode::Light.into() };
-        HintingInstance::new(&outlines, Size::new(super::EM), LocationRef::default(), options).ok().map(Self)
+        HintingInstance::new(&outlines, Size::new(super::EM), LocationRef::default(), options)
+            .ok()
+            .map(|hints| Self { hints: Some(hints), synthetic_bold: false })
     }
 
     pub fn raster(&self, data: &[u8], id: u16, offset: Vector) -> Option<Image> {
         let glyph = FontRef::from_index(data, 0).ok()?.outline_glyphs().get(GlyphId::new(id as u32))?;
-        let mut path = Path::default();
-        glyph.draw(DrawSettings::hinted(&self.0, false), &mut path).ok()?;
+        let quarter_grid = self.hints.is_none() || self.synthetic_bold;
+        let mut path = Path { fine: quarter_grid, ..Path::default() };
+        let settings = match &self.hints {
+            Some(hints) => DrawSettings::hinted(hints, false),
+            None => DrawSettings::unhinted(Size::new(super::EM), LocationRef::default()),
+        };
+        glyph.draw(settings, &mut path).ok()?;
         if path.invalid {
             return None;
         }
         if path.commands.is_empty() {
             return Some(Image::default());
         }
-        raster(&mut Mask::new(path.commands.as_slice()), offset)
+        if quarter_grid {
+            // Snap after flattening. This preserves the original quadratic
+            // control points and leaves horizontal subpixel positioning intact.
+            for cmd in &mut path.commands {
+                let snap = |v: &mut Vector| v.y = (v.y * 4.).round() / 4.;
+                match cmd {
+                    Command::MoveTo(p) | Command::LineTo(p) => snap(p),
+                    Command::CurveTo(a, b, c) => {
+                        snap(a);
+                        snap(b);
+                        snap(c);
+                    }
+                    Command::QuadTo(..) | Command::Close => {}
+                }
+            }
+        }
+        let fill = raster(&mut Mask::new(path.commands.as_slice()), offset)?;
+        if !self.synthetic_bold || fill.data.is_empty() {
+            return Some(fill);
+        }
+        // Stroke the contours symmetrically without changing the advance.
+        // The fill and stroke masks use the same bounds checks.
+        let mut stroke = swash::zeno::Stroke::new(super::EM * 0.03);
+        stroke.join(swash::zeno::Join::Round);
+        let mut ink = raster(Mask::new(path.commands.as_slice()).style(stroke), offset)?;
+        let (src, dst) = (fill.placement, ink.placement);
+        let x = usize::try_from(src.left - dst.left).ok()?;
+        let y = usize::try_from(dst.top - src.top).ok()?;
+        let (width, stride) = (src.width as usize, dst.width as usize);
+        if x + width > stride || y + src.height as usize > dst.height as usize {
+            return None;
+        }
+        for (row, line) in fill.data.chunks_exact(width).enumerate() {
+            let start = (y + row) * stride + x;
+            for (&a, b) in line.iter().zip(&mut ink.data[start..start + width]) {
+                *b = a + ((u16::from(*b) * (255 - u16::from(a)) + 127) / 255) as u8;
+            }
+        }
+        Some(ink)
     }
 }
 

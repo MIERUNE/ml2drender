@@ -109,7 +109,7 @@ impl Metal {
         self.rows.lock().unwrap().insert(id.to_owned(), row);
     }
 
-    fn report(self, md: &mut String) -> serde_json::Value {
+    fn report(self, upstream: &[serde_json::Value], md: &mut String) -> serde_json::Value {
         let mut rows = self.rows.into_inner().unwrap();
         if !self.manifest.cases.is_empty() {
             write!(
@@ -132,8 +132,36 @@ impl Metal {
                 }
             }
         }
-        json!({"capture": self.manifest, "cases": rows})
+        let failures = failure_groups(upstream, &rows, md);
+        json!({"capture": self.manifest, "cases": rows, "upstream_failures": failures})
     }
+}
+
+/// Use the final GL JS verdict. A nonzero difference can still be within
+/// the fixture allowance. The optional capture cannot change that verdict.
+fn failure_groups(upstream: &[serde_json::Value], rows: &BTreeMap<String, Row>, md: &mut String) -> serde_json::Value {
+    let (mut matched, mut differed, mut unavailable) = (Vec::new(), Vec::new(), Vec::new());
+    for result in upstream.iter().filter(|r| r["status"] == "fail") {
+        let id = result["id"].as_str().unwrap();
+        match rows.get(id) {
+            Some(Row::Measured { metal_px: 0, .. }) => matched.push(id),
+            Some(Row::Measured { .. }) => differed.push(id),
+            Some(Row::Unavailable { .. }) | None => unavailable.push(id),
+        }
+    }
+    if !matched.is_empty() || !differed.is_empty() {
+        md.push_str("\n#### Upstream failures by Metal comparison\n\n");
+        for (label, ids) in [
+            ("Zero pixelmatch differences", &matched),
+            ("Different from Metal", &differed),
+            ("No comparison", &unavailable),
+        ] {
+            if !ids.is_empty() {
+                writeln!(md, "- {label} ({}) — `{}`", ids.len(), ids.join("`, `")).unwrap();
+            }
+        }
+    }
+    json!({"matched_metal": matched, "differed_from_metal": differed, "not_compared": unavailable})
 }
 
 impl Manifest {
@@ -148,10 +176,15 @@ impl Manifest {
     }
 }
 
-pub(super) fn report(metal: Option<Result<Metal, String>>, out: &Path, md: &mut String) {
+pub(super) fn report(
+    metal: Option<Result<Metal, String>>,
+    out: &Path,
+    upstream: &[serde_json::Value],
+    md: &mut String,
+) {
     let Some(metal) = metal else { return };
     let data = match metal {
-        Ok(metal) => metal.report(md),
+        Ok(metal) => metal.report(upstream, md),
         Err(error) => {
             writeln!(md, "\n### GL JS / Metal · diagnostic only\n\nUnavailable. {error}").unwrap();
             json!({"error": error})
@@ -209,7 +242,7 @@ mod tests {
             let mut md = String::from("Render results");
             let metal = Metal::load(dir, root, root, None);
             assert!(metal.is_none());
-            report(metal, root, &mut md);
+            report(metal, root, &[], &mut md);
             assert_eq!(md, "Render results");
             assert!(fs::read_dir(root).unwrap().next().is_none());
         }
@@ -224,7 +257,7 @@ mod tests {
             }
             let mut md = String::new();
             let metal = Metal::load(Some(root.clone()), root, root, None);
-            report(metal, root, &mut md);
+            report(metal, root, &[], &mut md);
             let data = read_json(&root.join("metal.json"));
             let error = data["error"].as_str().unwrap();
             assert!(error.starts_with(prefix), "{error}");
@@ -247,11 +280,39 @@ mod tests {
         for id in ids {
             metal.compare(id, [2, 1], &pixels, (0, &pixels), 0.1285);
         }
-        let rows = &metal.report(&mut String::new())["cases"];
+        let rows = &metal.report(&[], &mut String::new())["cases"];
         assert_eq!(rows["missing"]["error"], "Missing or invalid PNG");
         assert_eq!(rows["invalid"]["error"], "Missing or invalid PNG");
         assert_eq!(rows["wrong-size"]["error"], "Image dimensions differ");
         assert_eq!(rows["valid"]["metal_px"], 0);
+    }
+
+    #[test]
+    fn group_only_failed_upstream_cases_using_current_captures() {
+        let black = [0, 0, 0, 255];
+        let white = [255; 4];
+        let matched = || Row::measure([1, 1], &black, &black, (1, &white), 0.1285);
+        let rows = BTreeMap::from([
+            ("allowed".into(), matched()),
+            ("same".into(), matched()),
+            ("different".into(), Row::measure([1, 1], &black, &white, (1, &white), 0.1285)),
+            ("broken".into(), Row::Unavailable { error: "Invalid PNG" }),
+        ]);
+        let results = [
+            json!({"id": "allowed", "status": "pass"}),
+            json!({"id": "skipped", "status": "skip"}),
+            json!({"id": "same", "status": "fail"}),
+            json!({"id": "different", "status": "fail"}),
+            json!({"id": "broken", "status": "fail"}),
+            json!({"id": "absent", "status": "fail"}),
+        ];
+        let mut md = String::new();
+        let groups = failure_groups(&results, &rows, &mut md);
+        assert_eq!(groups["matched_metal"], json!(["same"]));
+        assert_eq!(groups["differed_from_metal"], json!(["different"]));
+        assert_eq!(groups["not_compared"], json!(["broken", "absent"]));
+        assert!(md.contains("Zero pixelmatch differences (1)"));
+        assert!(!md.contains("allowed") && !md.contains("skipped"));
     }
 
     #[test]
@@ -260,7 +321,7 @@ mod tests {
         let metal = load_cases(root, &["line/skipped", "fill/other"], Some("skip"));
         metal.compare("fill/other", [1, 1], &[255; 4], (0, &[255; 4]), 0.1285);
         let mut md = String::new();
-        report(Some(Ok(metal)), root, &mut md);
+        report(Some(Ok(metal)), root, &[], &mut md);
         let data = read_json(&root.join("metal.json"));
         assert_eq!(data["capture"]["cases"], json!(["line/skipped"]));
         assert_eq!(data["cases"], json!({"line/skipped": {"error": "No rendered comparison"}}));

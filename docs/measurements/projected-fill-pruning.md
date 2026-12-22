@@ -28,3 +28,25 @@ Skipping unused triangle meshes for this common background accounts for
 large savings in those cases. The checkerboard measurement isolates many
 small polygons. The small change there is inconclusive. No WASM timing
 was collected.
+
+## Fill projections and tile masks, 2026-12-23
+
+Compared with `348c815` on macOS arm64 using Rust 1.100.1, Node 26.13.0
+and GL JS fixtures `e99b5ba`. The candidate includes the
+[label preparation changes](symbol-layout-inputs.md) as well as the shared
+fill projection, borrowed ring coordinates and tile mask changes.
+
+The native reports matched byte for byte, including all 1,482 image hashes.
+Rendering each case twice also matched. All 11 Wasm cases returned identical
+RGBA. Paired median CPU time changes ranged from −4.7% for repeated Bright
+fills to +4.4% for translucent globe fills. No case met the benchmark's
+80% consistency threshold. Peak Wasm memory went from 13.0 to 12.9 MiB.
+
+Build each checkout with `pnpm build:wasm` and run the native command below
+in each. Compare `target/test-report/render/results.json` between checkouts.
+Run the paired benchmark from the candidate with the baseline at `../base`.
+
+```sh
+ML2D_VERIFY_REUSE=1 cargo run --locked --release -p ml2drender-cli -- render-tests
+node scripts/bench.ts base=../base head=. --paired --thread-cpu --samples 51 --filter 'bright z14$|bright fill only|LAEA Europe|globe translucent fills|hillshade \+ color-relief$|raster tile|bright tile 15'
+```

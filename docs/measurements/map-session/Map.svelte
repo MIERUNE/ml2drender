@@ -1,9 +1,10 @@
 <script>
   import { onDestroy } from 'svelte';
 
-  let { create, snapshot, submitted } = $props();
+  let { create, snapshot, submitted, motion } = $props();
   const session = create();
   const presented = session.presented;
+  const hit = $derived($presented?.queryRenderedFeatures([8, 8]).features[0]);
   const filter = $state(['==', ['id'], 0]);
   const center = $state([0, 0]);
 
@@ -11,8 +12,9 @@
     filter[2] = id;
   }
 
-  export function pan(lng) {
+  export function pan([lng, lat]) {
     center[0] = lng;
+    center[1] = lat;
   }
 
   $effect(() => {
@@ -20,8 +22,9 @@
   });
 
   onDestroy(() => session.dispose());
+  onDestroy(() => motion.cancel());
 </script>
 
 {#if $presented}
-  <output>{$presented.revision} @ {$presented.project([0, 0])?.join(',')}</output>
+  <output data-hit={hit?.id} data-scope={hit?.scope}>{$presented.revision} @ {$presented.project([0, 0])?.join(',')}</output>
 {/if}

@@ -7,7 +7,6 @@ use super::bidi;
 use super::glyphs::{BORDER, FontStack, Glyph, Glyphs, Metrics};
 use super::unicode;
 use crate::expression::value::Formatted;
-use crate::hash::HashMap;
 use crate::sprite::StyleImage;
 use std::rc::Rc;
 
@@ -129,10 +128,22 @@ struct Ctx<'a> {
 }
 
 /// A line of text: characters and the section of each.
-#[derive(Clone)]
 struct Tagged {
     chars: Vec<char>,
     section: Vec<usize>,
+}
+
+impl Tagged {
+    fn trim(&mut self) {
+        let end = self.chars.iter().rposition(|&c| !unicode::is_whitespace(c)).map_or(0, |i| i + 1);
+        self.chars.truncate(end);
+        self.section.truncate(end);
+        let start = self.chars.iter().take_while(|&&c| unicode::is_whitespace(c)).count();
+        if start > 0 {
+            self.chars.drain(..start);
+            self.section.drain(..start);
+        }
+    }
 }
 
 impl Section<'_> {
@@ -510,7 +521,7 @@ fn faces_for<'a>(text: &Formatted, glyphs: &'a Glyphs, default_font_stack: &str)
 pub fn shape_text(
     text: &Formatted,
     glyphs: &Glyphs,
-    images: &HashMap<String, Rc<StyleImage>>,
+    images: &crate::sprite::ImageMap,
     default_font_stack: &str,
     max_width: f64,
     line_height: f64,
@@ -577,18 +588,20 @@ pub fn shape_text(
             Some("center") => 0.5,
             _ => 1.0,
         };
-        let (kind, chars): (SectionKind, Vec<char>) = match &s.image {
+        let kind = match &s.image {
             Some(img) if !img.name.is_empty() => {
                 // Each image takes a private-use code point.
                 let c = char::from_u32(image_cp).unwrap_or('\u{e000}');
                 image_cp += 1;
-                (SectionKind::Image { image: images.get(&img.name) }, vec![c])
+                input.chars.push(c);
+                SectionKind::Image { image: images.get(&img.name) }
             }
             Some(_) => continue,
             None => {
                 let stack = s.font_stack.as_deref().unwrap_or(default_font_stack);
                 let font = glyphs.stack(stack);
-                let mut chars = Vec::with_capacity(s.text.len());
+                let chars = &mut input.chars;
+                chars.reserve(s.text.len());
                 // The alef of a lam-alef ligature the font lacks, held back until the marks of the lam
                 // (the bare ones after the ligature) are out.
                 let mut alef = None;
@@ -613,7 +626,7 @@ pub fn shape_text(
                     }
                 }
                 chars.extend(alef);
-                (SectionKind::Text { font }, chars)
+                SectionKind::Text { font }
             }
         };
         let scale =
@@ -627,21 +640,11 @@ pub fn shape_text(
             #[cfg(feature = "font-faces")]
             local: None,
         });
-        input.section.extend(std::iter::repeat_n(ctx.sections.len() - 1, chars.len()));
-        if input.chars.is_empty() {
-            input.chars = chars;
-        } else {
-            input.chars.extend(chars);
-        }
+        input.section.resize(input.chars.len(), ctx.sections.len() - 1);
     }
-    let start = input.chars.iter().position(|&c| !unicode::is_whitespace(c)).unwrap_or(input.chars.len());
-    let end = input.chars.iter().rposition(|&c| !unicode::is_whitespace(c)).map_or(start, |i| i + 1);
-    if start == end {
+    input.trim();
+    if input.chars.is_empty() {
         return None;
-    }
-    if start > 0 || end < input.chars.len() {
-        input.chars = input.chars[start..end].to_vec();
-        input.section = input.section[start..end].to_vec();
     }
     #[cfg(feature = "font-faces")]
     let local = faces.map(|faces| {
@@ -733,15 +736,7 @@ fn shape_lines(
     let justify = justification(text_justify);
     let size_factor = ONE_EM / layout_text_size_this_zoom;
     for mut line in lines {
-        // trim()
-        while line.chars.first().is_some_and(|&c| unicode::is_whitespace(c)) {
-            line.chars.remove(0);
-            line.section.remove(0);
-        }
-        while line.chars.last().is_some_and(|&c| unicode::is_whitespace(c)) {
-            line.chars.pop();
-            line.section.pop();
-        }
+        line.trim();
         let line_max_scale = line.section.iter().map(|&s| ctx.sections[s].scale).fold(0.0, f64::max);
         let mut positioned = PositionedLine::default();
         let mut image_offset: f64 = 0.0;
@@ -902,7 +897,7 @@ fn upright_in_run(c: char) -> bool {
 /// `determineLineVerticals` (line labels): which characters stand upright, replacing
 /// punctuation surrounded by upright characters with its vertical form.
 fn line_verticals(line: &mut Tagged, sections: &[Section]) -> Vec<bool> {
-    let cps = line.chars.clone();
+    let cps = &line.chars;
     let mut verticals: Vec<bool> = cps.iter().map(|&c| unicode::has_upright_vertical_orientation(c)).collect();
     let is_image = |i: usize| matches!(sections[line.section[i]].kind, SectionKind::Image { .. });
     let run_char = |v: &[bool], i: usize| !v[i] && !unicode::is_whitespace(cps[i]) && !is_image(i);
@@ -928,15 +923,15 @@ fn line_verticals(line: &mut Tagged, sections: &[Section]) -> Vec<bool> {
         start = end + 1;
     }
     // verticalizeSurroundedPunctuation
-    for i in 0..cps.len() {
+    for (i, c) in line.chars.iter_mut().enumerate() {
         if verticals[i] {
             continue;
         }
-        let Some(v) = unicode::verticalized(line.chars[i]) else { continue };
-        if (i == 0 || verticals[i - 1]) && (i == cps.len() - 1 || verticals[i + 1]) {
+        let Some(v) = unicode::verticalized(*c) else { continue };
+        if (i == 0 || verticals[i - 1]) && (i == verticals.len() - 1 || verticals[i + 1]) {
             verticals[i] = true;
             if !sections[line.section[i]].has_alternate() {
-                line.chars[i] = v;
+                *c = v;
             }
         }
     }
@@ -1057,7 +1052,7 @@ mod tests {
                 shape_text(
                     text,
                     &glyphs,
-                    &HashMap::default(),
+                    &crate::sprite::ImageMap::default(),
                     "f",
                     120.,
                     28.8,
@@ -1093,7 +1088,7 @@ mod tests {
         shape_text(
             &text,
             &glyphs(),
-            &HashMap::default(),
+            &crate::sprite::ImageMap::default(),
             "f",
             f64::INFINITY,
             ONE_EM * 1.2,
@@ -1120,7 +1115,7 @@ mod tests {
         let shaping = shape_text(
             &text,
             &glyphs,
-            &HashMap::default(),
+            &crate::sprite::ImageMap::default(),
             "f",
             f64::INFINITY,
             ONE_EM * 1.2,
@@ -1178,7 +1173,7 @@ mod tests {
 
     fn img_sec(name: &str, available: bool, valign: Option<&str>) -> crate::expression::value::FormattedSection {
         let mut s = Formatted::from(String::new()).sections.pop().unwrap();
-        s.image = Some(std::sync::Arc::new(crate::expression::value::ResolvedImage { name: name.into(), available }));
+        s.image = Some(std::sync::Arc::new(crate::expression::value::ResolvedImage::new(name, available)));
         s.vertical_align = valign.map(str::to_owned);
         s
     }
@@ -1190,7 +1185,7 @@ mod tests {
     #[test]
     fn shape_text_returns_none_for_null_empty_whitespace_and_missing() {
         let g = latin_cjk_glyphs();
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let run = |fmt: &Formatted| {
             shape_text(
                 fmt,
@@ -1209,21 +1204,21 @@ mod tests {
                 24.0,
             )
         };
-        assert!(run(&Formatted { sections: vec![] }).is_none());
+        assert!(run(&Formatted::new(vec![])).is_none());
         assert!(run(&Formatted::from(String::new())).is_none());
         assert!(run(&Formatted::from("   ".to_owned())).is_none());
         assert!(run(&Formatted::from("\n\n\t ".to_owned())).is_none());
         // Code points absent from the font stack yield no positioned glyphs.
         assert!(run(&Formatted::from("\u{2603}\u{2604}".to_owned())).is_none());
         // Empty or unresolved image section yields None.
-        assert!(run(&Formatted { sections: vec![img_sec("", false, None)] }).is_none());
-        assert!(run(&Formatted { sections: vec![img_sec("missing", false, None)] }).is_none());
+        assert!(run(&Formatted::new(vec![img_sec("", false, None)])).is_none());
+        assert!(run(&Formatted::new(vec![img_sec("missing", false, None)])).is_none());
     }
 
     #[test]
     fn shape_text_breaks_before_opening_bracket() {
         let g = latin_cjk_glyphs();
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         // "Hello(World)" = 12 chars * 10 = 120 > max_width 80 -> breaks before '(' into "Hello" (5) and "(World)" (7).
         let s = shape_text(
             &Formatted::from("Hello(World)".to_owned()),
@@ -1288,7 +1283,7 @@ mod tests {
     #[test]
     fn shape_text_prefers_zero_width_space_over_ideographic_breaks() {
         let g = latin_cjk_glyphs();
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         // 8 CJK chars (width 192), max_width 120:
         // Without ZWSP -> balanced 4 + 4 split ("北海道札" / "幌市中央").
         let plain = shape_text(
@@ -1352,9 +1347,17 @@ mod tests {
     }
 
     #[test]
+    fn trim_keeps_characters_and_sections_aligned() {
+        let mut line = Tagged { chars: "\u{feff}  A東 \t".chars().collect(), section: vec![0, 0, 1, 1, 2, 2, 3] };
+        line.trim();
+        assert_eq!(line.chars, ['A', '東']);
+        assert_eq!(line.section, [1, 2]);
+    }
+
+    #[test]
     fn shape_text_linebreak_and_newlines_in_middle() {
         let g = latin_cjk_glyphs();
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let lh = ONE_EM * 1.2;
         let run = |text: &str, max_width: f64, anchor: &str, justify: &str| {
             shape_text(
@@ -1408,7 +1411,7 @@ mod tests {
     #[test]
     fn shape_text_inline_images_horizontal_and_vertical() {
         let g = latin_cjk_glyphs();
-        let mut images = HashMap::default();
+        let mut images = crate::sprite::ImageMap::default();
         // Display size: [20, 16] at 2x (40x32 px) and tall [16, 36] at 1x.
         images.insert("wide".into(), make_image(40, 32, 2.0));
         images.insert("tall".into(), make_image(16, 36, 1.0));
@@ -1417,7 +1420,7 @@ mod tests {
         // Tall image height 36 > ONE_EM (24) expands line_offset by 12 and total height to lh + 12.
         let lh = ONE_EM * 1.2;
         let horiz = shape_text(
-            &Formatted { sections: vec![text_sec("A"), img_sec("tall", true, Some("center")), text_sec("B")] },
+            &Formatted::new(vec![text_sec("A"), img_sec("tall", true, Some("center")), text_sec("B")]),
             &g,
             &images,
             "f",
@@ -1444,9 +1447,11 @@ mod tests {
 
         // Wrapping breaks after an inline image when exceeding max_width.
         let wrapped = shape_text(
-            &Formatted {
-                sections: vec![img_sec("wide", true, None), img_sec("wide", true, None), img_sec("wide", true, None)],
-            },
+            &Formatted::new(vec![
+                img_sec("wide", true, None),
+                img_sec("wide", true, None),
+                img_sec("wide", true, None),
+            ]),
             &g,
             &images,
             "f",
@@ -1466,7 +1471,7 @@ mod tests {
 
         // Vertical writing mode with CJK + non-square image ("wide": display size [20, 16]).
         let vert = shape_text(
-            &Formatted { sections: vec![text_sec("東"), img_sec("wide", true, None), text_sec("京")] },
+            &Formatted::new(vec![text_sec("東"), img_sec("wide", true, None), text_sec("京")]),
             &g,
             &images,
             "f",

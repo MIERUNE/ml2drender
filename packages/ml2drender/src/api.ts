@@ -21,6 +21,9 @@ export interface View {
   margin?: number;
 }
 
+/** A view whose fields and center tuple can both be read from an immutable snapshot. */
+export type ReadonlyView = Readonly<Omit<View, 'center'>> & { readonly center: readonly [lng: number, lat: number] };
+
 /** An XYZ tile of the Web Mercator grid (`tileSize` CSS pixels square). */
 export interface Tile {
   /** Zoom level: an integer in 0..=30. */
@@ -350,12 +353,19 @@ export interface ScreenCamera {
   unproject(x: number, y: number): [lng: number, lat: number] | null;
 }
 
+/** Detached from the live renderer. The session owns it until retirement. */
+export interface FeatureIndex {
+  query(request: string): string;
+  dispose(): void;
+}
+
 /** Result of one backend render, with its own per-frame progressive/fade status. */
 export interface RenderResult {
   bytes: Uint8Array<ArrayBuffer>;
   isLoading: boolean;
   isFading: boolean;
   camera?: ScreenCamera;
+  index?: FeatureIndex;
 }
 
 /** What a package runs the core on. Its errors reach the caller as they are. */
@@ -438,7 +448,7 @@ export function styleJson(style: StyleSpecification): string {
   return JSON.stringify(style);
 }
 
-export function coreView(view: View, tiled: boolean): CoreView {
+export function coreView(view: ReadonlyView, tiled: boolean): CoreView {
   const [lng, lat] = view.center;
   const bearing = view.bearing ?? 0;
   for (const [name, value] of Object.entries({ lng, lat, zoom: view.zoom, bearing })) {
@@ -473,7 +483,7 @@ function tileView({ z, x, y, tileSize = 256, pixelRatio, margin }: Tile): View {
   if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= n || y >= n) throw new RangeError('x and y must be integers in 0..2^z');
   if (!Number.isInteger(tileSize) || tileSize < 1) throw new RangeError('tileSize must be a positive integer');
   return {
-    center: [((x + 0.5) / n) * 360 - 180, Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 0.5)) / n))) * 180 / Math.PI],
+    center: [((x + 0.5) / n) * 360 - 180, mercatorLat((y + 0.5) / n)],
     // MapLibre's zoom puts the world in 512 CSS pixels at zoom 0.
     zoom: z + Math.log2(tileSize / 512),
     width: tileSize,
@@ -485,18 +495,25 @@ function tileView({ z, x, y, tileSize = 256, pixelRatio, margin }: Tile): View {
 
 const MAX_LAT = 85.0511287798066;
 
+// Web Mercator y in world units (0 at the north edge, 1 at the south edge).
+export function mercatorY(latitude: number): number {
+  const lat = Math.max(-MAX_LAT, Math.min(MAX_LAT, latitude));
+  return (1 - Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360)) / Math.PI) / 2;
+}
+
+export function mercatorLat(y: number): number {
+  return Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180 / Math.PI;
+}
+
 function fitLngLat({ bbox: [west, south, east, north], size, pixelRatio, margin }: LngLatBox): View {
   if (east < west) east += 360;
-  [south, north] = [south, north].map((lat) => Math.max(-MAX_LAT, Math.min(MAX_LAT, lat)));
-  if (!(east > west && north > south)) throw new RangeError('bbox must be [west, south, east, north] with a non-empty area');
-  // Web Mercator y in world units (0 at the north edge, 1 at the south edge).
-  const my = (lat: number) => (1 - Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360)) / Math.PI) / 2;
-  const [y0, y1] = [my(north), my(south)];
+  const [y0, y1] = [mercatorY(north), mercatorY(south)];
+  if (!(east > west && y1 > y0)) throw new RangeError('bbox must be [west, south, east, north] with a non-empty area');
   const [dx, dy] = [(east - west) / 360, y1 - y0];
   const [width, height, scale] = fitSize(dx, dy, size);
   const lng = (west + east) / 2;
   return {
-    center: [lng > 180 ? lng - 360 : lng, Math.atan(Math.sinh(Math.PI * (1 - (y0 + y1)))) * 180 / Math.PI],
+    center: [lng > 180 ? lng - 360 : lng, mercatorLat((y0 + y1) / 2)],
     // `scale` is CSS pixels per world.
     zoom: Math.log2(scale / 512),
     width,

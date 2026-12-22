@@ -3,7 +3,7 @@ import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
   abortReason, type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
   fetchResource, type InitOptions as CommonInitOptions, type LayerEdit, type RenderResult, styleJson, StyleSnapshot,
-  type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
+  type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 
@@ -11,11 +11,16 @@ export type {
   MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
 } from './session.ts';
 export { projectedStyle } from './api.ts';
+export { fitMercatorBounds, transformMercatorView, type MercatorFitOptions, type MercatorTransform } from './camera.ts';
+export {
+  createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
+} from './motion.ts';
 export type { MapOverlay } from './overlays.ts';
+export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
 
 export type {
   Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
-  RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
+  ReadonlyView, RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from './api.ts';
 
 /** A horizontal GL JS-style SDF at 48 px/em with six texels of padding.
@@ -64,6 +69,10 @@ interface WasmExports {
   renderer_new(stylePtr: number, styleLen: number, ...view: ViewArgs): number;
   renderer_set_view(handle: number, ...view: ViewArgs): void;
   renderer_screen_camera(handle: number): number;
+  renderer_enable_feature_queries(handle: number): void;
+  renderer_take_feature_index(handle: number): number;
+  feature_index_query(index: number, ptr: number, len: number): number;
+  feature_index_free(index: number): void;
   screen_point(lng: number, lat: number, zoom: number, bearing: number, width: number, height: number,
     pixelRatio: number, weight: number, inverse: number, x: number, y: number): number;
   renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
@@ -302,6 +311,23 @@ function screenCamera(w: WasmExports, handle: number, view: CoreView): ScreenCam
   return { project: (lng, lat) => point(0, lng, lat), unproject: (x, y) => point(1, x, y) };
 }
 
+function takeFeatureIndex(w: WasmExports, handle: number): FeatureIndex {
+  const index = w.renderer_take_feature_index(handle);
+  if (!index) throw new Error('Expected a feature index');
+  return {
+    query(request) {
+      if (brokenInstances.has(w)) throw new Error('The renderer crashed earlier');
+      const ok = withBytes(w, encoder.encode(request), (ptr, len) => w.feature_index_query(index, ptr, len));
+      const response = decoder.decode(output(w));
+      if (!ok) throw new Error(response);
+      return response;
+    },
+    dispose() {
+      if (!brokenInstances.has(w)) w.feature_index_free(index);
+    },
+  };
+}
+
 /** The core in WASM, with resources fetched once for overlapping renders. */
 class WasmBackend implements Backend {
   /** Each draw waits on its own downloads, which overlapping draws share. */
@@ -333,6 +359,7 @@ class WasmBackend implements Backend {
   private readonly ttlMs: number;
   private readonly tiles: TileRetention;
   private readonly fadeDuration: number;
+  private readonly queryable: boolean;
 
   constructor(
     module: WebAssembly.Module | undefined,
@@ -345,6 +372,7 @@ class WasmBackend implements Backend {
     ttlMs: number,
     tiles: TileRetention,
     fadeDuration: number,
+    queryable: boolean,
     onInvalidate?: () => void,
     onError?: (error: unknown) => void,
   ) {
@@ -358,6 +386,7 @@ class WasmBackend implements Backend {
     this.ttlMs = ttlMs;
     this.tiles = tiles;
     this.fadeDuration = fadeDuration;
+    this.queryable = queryable;
     this.onInvalidate = onInvalidate;
     this.onError = onError;
   }
@@ -365,6 +394,7 @@ class WasmBackend implements Backend {
   async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
     const nowMs = frame?.nowMs;
     let camera: ScreenCamera | undefined;
+    let index: FeatureIndex | undefined;
     let fading = false;
     let loading = false;
     const bytes = await this.run(
@@ -384,10 +414,11 @@ class WasmBackend implements Backend {
         fading = result === 2;
         this.isFading = fading;
         if (result && frame && !('projjson' in view)) camera = screenCamera(this.wasm, handle, view);
+        if (result && this.queryable) index = takeFeatureIndex(this.wasm, handle);
         return result;
       },
     );
-    return { bytes, isLoading: loading, isFading: fading, camera };
+    return { bytes, isLoading: loading, isFading: fading, camera, index };
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
@@ -831,6 +862,7 @@ class WasmBackend implements Backend {
       }
     }
     if (!handle) throw new Error(decoder.decode(this.output()));
+    if (this.queryable) this.wasm.renderer_enable_feature_queries(handle);
     if (this.ttlMs === 0 || this.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
     const editsJson = this.snapshot.replay;
     if (editsJson) {
@@ -921,7 +953,7 @@ export class MapRenderer extends BaseMapRenderer {
   }
 }
 
-async function createBackend(style: StyleSpecification, options: InitOptions): Promise<WasmBackend> {
+async function createBackend(style: StyleSpecification, options: InitOptions, queryable = false): Promise<WasmBackend> {
   const ttlMs = cacheTtl(options);
   const tiles = cacheTiles(options);
   if (options.onInvalidate && (!ttlMs || tiles !== 'lru')) {
@@ -939,11 +971,14 @@ async function createBackend(style: StyleSpecification, options: InitOptions): P
     : reuseStyle ? prepared : encoder.encode(prepared);
   const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
   const wasm = await instance;
+  if (queryable && !wasm.renderer_enable_feature_queries) {
+    throw new Error('This WASM build does not support rendered feature queries');
+  }
   if (isLocalStyle(input) && (!wasm.style_compile_with_local_glyphs || !wasm.renderer_set_compiled_style)) {
     throw new Error('Local glyphs require a WASM build with font-faces');
   }
   return new WasmBackend(
-    options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration,
+    options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
     options.onInvalidate, options.onError,
   );
 }
@@ -953,7 +988,8 @@ export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & Sna
 
 /** Create a declarative map session. Submissions can start before Wasm finishes loading. */
 export function createMapSession(options: SessionOptions = {}): MapSession {
+  const { queryable } = options;
   return createSession((style, invalidate) => createBackend(style, {
     ...options, onInvalidate: options.progressive ? invalidate : undefined,
-  }), options);
+  }, queryable), options);
 }

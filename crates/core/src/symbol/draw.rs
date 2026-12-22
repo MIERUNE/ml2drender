@@ -2,7 +2,7 @@
 //! `symbol_text_and_icon` shaders): glyph and icon quads rasterized with the GL rules.
 
 use super::crossfade::SymbolFades;
-use super::layout::{PlacedSymbol, Resolved, SymbolBucket, int16};
+use super::layout::{IconPatch, PlacedSymbol, Resolved, SymbolBucket, int16};
 use super::placement::InstancePlacement;
 use super::projection::LineProjector;
 use super::shaping::{self, ONE_EM, Tex, WritingMode};
@@ -59,8 +59,12 @@ struct Paint {
     halo_blur: f32,
 }
 
+pub(crate) fn screen_scale(t: &Transform, width: usize, height: usize) -> P {
+    if t.warp().is_none() { [width as f64 / t.width, height as f64 / t.height] } else { [t.pixel_ratio; 2] }
+}
+
 /// Draw higher zooms first, then top to bottom and left to right on screen.
-fn tile_draw_order(transform: &Transform) -> impl Fn(&RenderTile, &RenderTile) -> std::cmp::Ordering {
+pub(crate) fn tile_draw_order(transform: &Transform) -> impl Fn(&RenderTile, &RenderTile) -> std::cmp::Ordering {
     // Transform already stores the negative of the camera bearing.
     let (sin, cos) = transform.bearing_rad.sin_cos();
     let rotated = move |tile: &RenderTile| {
@@ -388,7 +392,8 @@ fn draw_pass(
             .into_iter()
             .all(|out| items.iter().any(|i| i.outgoing == out && i.opacity > 0. && i.opacity < 1.)))
     .then(|| SymbolFades::new(target.w, target.h, is_text || buckets.iter().any(|b| b.sdf_icons)));
-    let lookup = |name: &str| ctx.images.contains_key(name);
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
     let mut pass = PassPaint::new(layer, is_text, ctx, &buckets[0], &env);
     let halo_const = pass.halo_const;
@@ -408,8 +413,7 @@ fn draw_pass(
     // GL projects CSS coordinates into the integer drawing buffer. At
     // fractional DPR the effective x and y scales can differ. Keep the
     // requested DPR for shader parameters such as SDF smoothing.
-    let screen_scale =
-        if t.warp().is_none() { [target.w as f64 / t.width, target.h as f64 / t.height] } else { [t.pixel_ratio; 2] };
+    let screen_scale = screen_scale(t, target.w, target.h);
 
     // For animated symbols, find blocks touched by both directions
     // before shading. Most quads can still use the normal SIMD path.
@@ -1279,6 +1283,7 @@ fn draw_symbol(
         _ => None,
     };
     let mut paint_cache: Option<(usize, Paint, SdfParams)> = None;
+    let patches = bucket.quads.patches(sym.quads);
     for (qi, q) in bucket.quads(sym).iter().enumerate() {
         let Some((pos, glyph_angle)) = item.positions.get(qi) else { continue };
         let section = q.section as usize;
@@ -1293,9 +1298,10 @@ fn draw_symbol(
         if paint.opacity < 0.1 || item.opacity == 0. {
             continue;
         }
-        let mfs = [q.min_font_scale[0] as f64 * (1.0 / 256.0), q.min_font_scale[1] as f64 * (1.0 / 256.0)];
+        let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
+        let mfs = [patch.min_font_scale[0] as f64 * (1.0 / 256.0), patch.min_font_scale[1] as f64 * (1.0 / 256.0)];
         let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
-        let (tl, br) = (q.pixel_offset_tl, q.pixel_offset_br);
+        let (tl, br) = (patch.pixel_offset_tl, patch.pixel_offset_br);
         let mut inverse_depth = [1.0f32; 4];
         let pts = if let Some(warp) = globe_pitched {
             let (anchor_tile, proj_scale, (sin, cos)) = uniform_pitched.unwrap_or_else(|| {
@@ -1339,11 +1345,10 @@ fn draw_symbol(
         } else {
             false
         };
-        let rect = q.rect;
+        let rect = patch.rect;
         // Fast direct quad path for non-globe-pitched SDF glyphs (no triangle split, 0..255 domain).
         // Quads overlapping a counter-fading symbol fall through to the layered crossfade path below.
         if !crossfade
-            && q.is_sdf
             && globe_pitched.is_none()
             && params.fast
             && let Tex::Glyph(g) = &q.tex
@@ -1431,9 +1436,9 @@ fn draw_symbol(
                 let s = inverse_depth[i];
                 [uv[i][0] * s, uv[i][1] * s, s]
             });
-            draw_textured_quad(target, blend, m, q, paint, params, pts, attr);
+            draw_textured_quad(target, blend, m, &q.tex, paint, params, pts, attr);
         } else {
-            draw_textured_quad(target, blend, m, q, paint, params, pts, uv);
+            draw_textured_quad(target, blend, m, &q.tex, paint, params, pts, uv);
         }
     }
 }
@@ -1445,13 +1450,16 @@ fn draw_textured_quad<const N: usize>(
     target: &mut Target,
     fades: Option<(&mut SymbolFades, &Item)>,
     m: &Mode,
-    q: &super::layout::Quad,
+    tex: &Tex,
     paint: &Paint,
     params: &SdfParams,
     pts: [P; 4],
     uv: [[f32; N]; 4],
 ) {
-    let sdf = q.is_sdf;
+    let sdf = match tex {
+        Tex::Glyph(_) => true,
+        Tex::Image(image) => image.sdf,
+    };
     let (gamma, gamma_halo, edge, cutoff) = (params.gamma, params.gamma_halo, params.edge, params.cutoff);
     // In shared blocks compose the halo and fill at their original paint
     // opacity. The placement fade applies to the resulting image once.
@@ -1463,12 +1471,11 @@ fn draw_textured_quad<const N: usize>(
     // Select the plain glyph shader once per quad so the scalar inner loop
     // can skip texture dispatch and halo checks. Fades use their own blend.
     if N == 3
-        && sdf
         && m.plain
         && !m.halo
         && params.fast
         && fades.is_none()
-        && let Tex::Glyph(g) = &q.tex
+        && let Tex::Glyph(g) = tex
     {
         let fill = params.fill;
         let mut shade = |v: &[f32; N]| {
@@ -1489,7 +1496,7 @@ fn draw_textured_quad<const N: usize>(
     }
     let mut shade = |v: &[f32; N]| -> Option<Rgba> {
         let depth = v.get(2).map_or(1.0, |w| w.recip());
-        let s = sample(&q.tex, v[0] * depth, v[1] * depth, m.filter);
+        let s = sample(tex, v[0] * depth, v[1] * depth, m.filter);
         if !sdf {
             return Some(s.map(|c| c * total_opacity));
         }
@@ -1569,14 +1576,14 @@ fn draw_textured_quad<const N: usize>(
             let depth = v.get(2).map_or(one, |w| f32x4_div(one, *w));
             let v = [f32x4_mul(v[0], depth), f32x4_mul(v[1], depth)];
             let draw = u32x4_splat(u32::MAX);
-            let dist = match &q.tex {
+            let dist = match tex {
                 Tex::Image(img) => {
-                    let (w, h) = img.icon().size();
-                    let filter = if img.sdf { Filter::Linear } else { m.filter };
+                    let filter = if sdf { Filter::Linear } else { m.filter };
+                    let level = img.icon().level(filter, filter, 0.0);
                     let c = x4::sample(
-                        img.icon().level(filter, filter, 0.0),
-                        f32x4_div(v[0], f(w as f32)),
-                        f32x4_div(v[1], f(h as f32)),
+                        level,
+                        f32x4_div(v[0], f32x4_splat(level.0.w as f32)),
+                        f32x4_div(v[1], f32x4_splat(level.0.h as f32)),
                         k,
                     );
                     if !sdf {
@@ -1827,33 +1834,32 @@ mod tests {
         for [a, b] in [[173, 218], [157, 157]] {
             let mut bitmap = vec![0; 6 * 5];
             bitmap[14..16].copy_from_slice(&[a, b]);
-            let q = super::super::layout::Quad {
-                tex: Tex::Glyph(Rc::new(super::super::glyphs::Glyph {
-                    bitmap,
-                    bw: 2,
-                    bh: 1,
-                    metrics: Default::default(),
-                    #[cfg(feature = "font-faces")]
-                    double: false,
-                })),
-                is_sdf: true,
-                rect: [1.5, 1.5, 1., 0.],
-                corners: [[0; 2]; 4],
-                pixel_offset_tl: [0; 2],
-                pixel_offset_br: [0; 2],
-                min_font_scale: [0; 2],
-                glyph_offset_x: 0.,
-                section: 0,
-            };
+            let tex = Tex::Glyph(Rc::new(super::super::glyphs::Glyph {
+                bitmap,
+                bw: 2,
+                bh: 1,
+                metrics: Default::default(),
+                #[cfg(feature = "font-faces")]
+                double: false,
+            }));
             let mut t = Target::new(8, 1);
-            draw_textured_quad(&mut t, None, &m, &q, &paint, &params, pts, [left, right, left, right]);
+            draw_textured_quad(&mut t, None, &m, &tex, &paint, &params, pts, [left, right, left, right]);
 
             // A transparent halo takes the general SDF path but must not
             // change the fill, including the partially covered far edge.
             let halo = Mode { halo: true, ..m };
             let halo_params = SdfParams::new(&paint, 1., 0.105, 1., &halo);
             let mut reference = Target::new(8, 1);
-            draw_textured_quad(&mut reference, None, &halo, &q, &paint, &halo_params, pts, [left, right, left, right]);
+            draw_textured_quad(
+                &mut reference,
+                None,
+                &halo,
+                &tex,
+                &paint,
+                &halo_params,
+                pts,
+                [left, right, left, right],
+            );
             assert_eq!(t.px, reference.px);
             for x in 0..8 {
                 let u = (x as f32 + 0.5) / 8.;

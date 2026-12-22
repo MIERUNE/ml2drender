@@ -4,7 +4,7 @@
 //! exactly as in MapLibre (which renders without MSAA).
 
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Packed bitset (`Vec<u64>`), 8× smaller than `Vec<bool>`.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -597,13 +597,14 @@ enum Coverage {
     Rows(Vec<Range<usize>>),
     Pixels(BitSet),
     /// The pixels whose entry in a row-major map shared by disjoint masks is this one's index.
-    Owner(Rc<Vec<u32>>, u32),
+    // Presented fill indexes can outlive the renderer and move to the host thread.
+    Owner(Arc<Vec<u32>>, u32),
 }
 
 impl Mask {
     /// Intersect rectangular coverage with the target clip once per tile.
     /// Other masks still require per-row or per-pixel coverage tests.
-    pub(super) fn rectangle_clip(&self, [left, top, right, bottom]: [usize; 4]) -> Option<[usize; 4]> {
+    pub(crate) fn rectangle_clip(&self, [left, top, right, bottom]: [usize; 4]) -> Option<[usize; 4]> {
         let Coverage::Rectangle { x, y } = &self.coverage else { return None };
         Some([left.max(x[0]), top.max(y[0]), right.min(x[1]), bottom.min(y[1])])
     }
@@ -622,8 +623,8 @@ impl Mask {
         visit: impl FnOnce(&mut dyn FnMut(usize, usize, usize, u32)),
     ) -> Vec<Mask> {
         let dense_masks = |pixels: Vec<u32>| {
-            let owners = Rc::new(pixels);
-            (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Rc::clone(&owners), i) }).collect()
+            let owners = Arc::new(pixels);
+            (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Arc::clone(&owners), i) }).collect()
         };
         if count.saturating_mul(size_of::<Range<usize>>()) >= w.saturating_mul(size_of::<u32>()) {
             let mut pixels = vec![u32::MAX; w * h];
@@ -676,8 +677,8 @@ impl Mask {
     #[cfg(test)]
     pub fn from_owners(w: usize, h: usize, count: usize, mut owners: impl Iterator<Item = u32>) -> Vec<Mask> {
         let dense = |pixels: Vec<u32>| {
-            let owners = Rc::new(pixels);
-            (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Rc::clone(&owners), i) }).collect()
+            let owners = Arc::new(pixels);
+            (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Arc::clone(&owners), i) }).collect()
         };
         // Projected tile borders can curve. Store row intervals only when
         // smaller than the shared pixel map and the coverage is contiguous.

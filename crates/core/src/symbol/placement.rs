@@ -3,7 +3,7 @@
 //! where the settled state is "visible iff placed").
 
 use super::anchors::{self, P};
-use super::layout::{BucketSymbol, CollisionBox, Resolved, SymbolBucket, overlap_mode};
+use super::layout::{CollisionBox, Resolved, SymbolBucket, overlap_mode};
 use super::shaping::{self, WritingMode};
 use crate::render::{Ctx, EXTENT, num};
 use crate::style::Layer;
@@ -437,6 +437,15 @@ impl TileState {
 /// Tiles of a layer's buckets, by (overscaled z, wrap, x, y).
 type OwnedTiles = crate::hash::HashSet<(u8, i32, u32, u32)>;
 
+/// Accepted collision geometry in CSS pixels relative to the camera center.
+pub type QueryBoxes = Vec<(usize, QueryBox)>;
+
+#[derive(Clone, Copy)]
+pub struct QueryBox {
+    pub bounds: [f64; 4],
+    pub circle: bool,
+}
+
 /// Place all symbol layers (top-most first). Returns, per layer and bucket, the placement of
 /// each instance and (when any layer enables `debug`) its collision debug geometry.
 /// `tiled`: the view is a tile (see `View::tiled`).
@@ -446,6 +455,7 @@ pub fn place(
     layers: &[LayerBuckets],
     tiled: bool,
     scratch: &mut Option<CollisionIndex>,
+    queries: &mut [Vec<QueryBoxes>],
 ) -> (Vec<Vec<Vec<InstancePlacement>>>, Vec<Vec<Vec<Option<CollisionDebug>>>>) {
     let t = ctx.transform;
     let padding = if tiled { TILE_VIEWPORT_PADDING } else { VIEWPORT_PADDING };
@@ -549,18 +559,13 @@ pub fn place(
             }
         }
         // The label text (Native compares hashes of it), only for the labels crossing a border.
-        // Features by source index, per bucket with such labels.
-        let mut features: crate::hash::HashMap<(usize, usize), crate::hash::HashMap<usize, &BucketSymbol>> =
-            Default::default();
         let mut keyed: Vec<_> = intersections
             .into_iter()
             .map(|x| {
                 let (_, _, li, bi, i) = x;
                 let b = &layers[li].buckets[bi];
-                let by_index =
-                    features.entry((li, bi)).or_insert_with(|| b.features.iter().map(|f| (f.f.index, f)).collect());
                 let inst = &b.instances[i];
-                let text: &str = by_index.get(&inst.feature_index).map(|f| f.text.as_ref()).unwrap_or("");
+                let text: &str = &b.features[inst.feature].text;
                 // In world px: the anchors of tiles drawn together compare as in one tile.
                 (x, placers[&(li, bi)].proj.world(inst.anchor), text)
             })
@@ -581,7 +586,8 @@ pub fn place(
             }
             let p = &placers[&(li, bi)];
             let debug_slot = debug_out.get_mut(li).and_then(|l| l.get_mut(bi)).map(|b| &mut b[i]);
-            let placed = p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, Some(ts));
+            let query = queries.get_mut(li).map(|b| &mut b[bi]);
+            let placed = p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, query, Some(ts));
             // Labels with variable anchors try their other anchors in the second pass.
             if !placed && p.has_variable_anchors {
                 continue;
@@ -597,7 +603,8 @@ pub fn place(
             for i in p.order(start, end) {
                 if !seen.contains(&(li, bi, i)) {
                     let debug_slot = debug_out.get_mut(li).and_then(|l| l.get_mut(bi)).map(|b| &mut b[i]);
-                    p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, tile.as_ref());
+                    let query = queries.get_mut(li).map(|b| &mut b[bi]);
+                    p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, query, tile.as_ref());
                 }
             }
         }
@@ -920,6 +927,7 @@ impl<'a> BucketPlacer<'a> {
         index: &mut CollisionIndex,
         out: &mut InstancePlacement,
         debug_out: Option<&mut Option<CollisionDebug>>,
+        mut query: Option<&mut QueryBoxes>,
         ts: Option<&TileState>,
     ) -> bool {
         #[cfg(test)]
@@ -1067,16 +1075,35 @@ impl<'a> BucketPlacer<'a> {
             place_icon = place_icon && place_text;
         }
         let group = self.group;
+        // Snapshot exactly what enters either collision grid. Debug boxes include
+        // rejected candidates and the draw pass can also contain fading labels.
+        let padding = index.padding;
+        let mut record = |bounds: [f64; 4], circle| {
+            if let Some(boxes) = &mut query {
+                // Subtract the same padded center used for projection. Removing
+                // the margin separately can shift an exact edge at fractional DPR.
+                let t = self.ctx.transform;
+                let x = padding + t.width * 0.5;
+                let y = padding + t.height * 0.5;
+                let [l, top, r, bottom] = bounds;
+                let bounds = [l - x, top - y, r - x, bottom - y];
+                boxes.push((i, QueryBox { bounds, circle }));
+            }
+        };
         if place_text && let Some((b, true, _)) = placed_text {
             index.insert(b, text_mode, group, self.text_ignore);
+            record(b, false);
         }
         if place_icon && let Some((b, true, _)) = placed_icon {
             index.insert(b, icon_mode, group, self.icon_ignore);
+            record(b, false);
         }
         if let (Some((cs, _)), true) = (&circles, place_text) {
             let grid = if self.text_ignore { &mut index.ignored } else { &mut index.grid };
             for c in cs {
                 grid.insert_circle(text_mode, group, c[0], c[1], c[2]);
+                let [x, y, r] = *c;
+                record([x - r, y - r, x + r, y + r], true);
             }
         }
         out.text = (place_text || self.always_show_text) && !text_occluded;
@@ -1122,9 +1149,8 @@ pub fn sorted_symbol_indexes(bucket: &SymbolBucket, angle: f64) -> Vec<usize> {
         .map(|s| crate::expression::js::round(sin * s.anchor[0] + cos * s.anchor[1]) as i64)
         .collect();
     let mut idx: Vec<usize> = (0..bucket.instances.len()).collect();
-    idx.sort_by(|&a, &b| {
-        ys[a].cmp(&ys[b]).then(bucket.instances[b].feature_index.cmp(&bucket.instances[a].feature_index))
-    });
+    let source_index = |i: usize| bucket.features[bucket.instances[i].feature].f.index;
+    idx.sort_by(|&a, &b| ys[a].cmp(&ys[b]).then_with(|| source_index(b).cmp(&source_index(a))));
     idx
 }
 
@@ -1222,7 +1248,7 @@ mod tests {
             crate::View { center: [0., 0.], zoom: 1.6, width: 512, height: 512, ..crate::View::tile(0, 0, 0, 512) };
         let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
         let transform = Transform::new(view.center, view.zoom, 0., 512., 512., 1.).reprojected(Rc::new(warp));
-        let images = crate::hash::HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let tile = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 1, y: 0 } };
         let style = crate::style::Style::parse(serde_json::json!({
@@ -1323,7 +1349,7 @@ mod tests {
         drop(buckets);
         Rc::get_mut(&mut bucket).unwrap().instances.push(crate::symbol::layout::SymbolInstance {
             anchor: occluded_anchor_wide.anchor,
-            feature_index: 0,
+            feature: 0,
             text: [None, None, None],
             vertical_text: None,
             icon: None,
@@ -1341,7 +1367,9 @@ mod tests {
         });
         let debug_buckets = [bucket];
         let debug_lb = LayerBuckets { layer: &style.layers[0], buckets: &debug_buckets, group: 0, debug: true };
-        let (placements, debug_out) = place(&ctx, &[debug_lb], false, &mut None);
+        let mut queries = [vec![vec![]]];
+        let (placements, debug_out) = place(&ctx, &[debug_lb], false, &mut None, &mut queries);
+        assert!(queries[0][0].is_empty());
         assert!(!placements[0][0][0].text && !placements[0][0][0].icon);
         let debug = debug_out[0][0][0].as_ref().expect("debug entry recorded");
         assert!(debug.text.is_none() && debug.icon.is_none(), "occluded globe symbol must not emit debug boxes");
@@ -1379,7 +1407,7 @@ mod tests {
             writing_modes: Vec::new(),
         };
         let owned = OwnedTiles::default();
-        let images = crate::hash::HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let cb = CollisionBox { anchor: [4096.0, 4096.0], x1: 0.0, y1: -100.0, x2: 400.0, y2: 100.0 };
         let lb = LayerBuckets { layer, group: 0, buckets: &[], debug: false };
 

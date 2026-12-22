@@ -203,6 +203,85 @@ await update({ style, view, globalState: { selectedId } });
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
 
+#### Control a Web Mercator camera
+
+`fitMercatorBounds` and `transformMercatorView` return new views in both packages.
+They run synchronously, even before the first submission. Keep the accepted view in
+your application state and submit it with the other map inputs.
+
+```ts
+import { fitMercatorBounds, transformMercatorView, type ReadonlyView } from '@ml2drender/wasm';
+
+const initial = fitMercatorBounds([139.68, 35.63, 139.82, 35.74], {
+  width: 800, height: 480, padding: { left: 240, right: 20, top: 20, bottom: 20 }, maxZoom: 16,
+});
+
+// Capture the accepted view and pointer position once on pointer down.
+function startDrag(view: ReadonlyView, from: readonly [number, number]) {
+  return (to: readonly [number, number]) => transformMercatorView(view, { from, to });
+}
+const drag = startDrag(initial, [400, 240]);
+const proposed = drag([436, 248]);
+
+// Keep the location under the cursor fixed during zoom and rotation.
+const zoomed = transformMercatorView(initial, {
+  from: [520, 220], zoom: Math.min(initial.zoom + 1, 16), bearing: 30,
+});
+```
+
+Use CSS pixels from the top left. For a pinch, pass the initial and current
+midpoints as `from` and `to` together with the target zoom and bearing.
+All samples in one drag use the same starting view, so a delayed React commit
+can skip intermediate samples. Restart the drag from the current pointer and
+accepted view after an external change. A rejected proposal has no side effects.
+
+Bounds use `[west, south, east, north]`. A west value greater than east
+crosses the antimeridian. Longitudes can stay outside ±180° to keep the
+chosen world copy. Padding reserves space inside the viewport. The separate
+`margin` option adds coverage outside it. The renderer limits zoom to −2
+through 22 and constrains the center near the poles, which can shift the
+anchor or limit the achievable fit. Both helpers assume flat Web Mercator.
+
+#### Animate a Web Mercator camera
+
+Keep one `createMercatorMotion()` per map. Start a command from the last
+accepted view in an event handler. Each call to `sample` uses the caller's
+clock and returns a proposed view. Commit it through the same store as a drag.
+
+```ts
+import { createMercatorMotion, type ReadonlyView, type View } from '@ml2drender/wasm';
+
+const motion = createMercatorMotion();
+
+function visit(view: ReadonlyView, accept: (view: View) => void) {
+  const flight = motion.flyTo(view, { center: [139.75, 35.68], zoom: 12 }, performance.now());
+  function tick(now: number) {
+    const next = flight.sample(now);
+    if (!next) return;
+    accept(next.view);
+    if (!next.done && next.isCurrent()) requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+  return flight.cancel;
+}
+```
+
+- `easeTo` takes the same arguments and defaults to 500 ms. `flyTo` computes
+  its duration from the path. Both take the shorter route across the
+  antimeridian and around north, keeping longitude and bearing continuous.
+  Set `durationMs: 0` and sample immediately for reduced motion.
+- On drag release, `motion.panInertia(view, [vx, vy], now)` accepts the
+  pointer velocity in CSS pixels per second, positive right and down.
+  The host measures velocity and can skip inertia.
+- A new command supersedes the previous one. Call `motion.cancel()` before
+  an external camera change, resize or fresh drag. A late tick then returns
+  `undefined`. Check `next.isCurrent()` before committing an asynchronous
+  decision. The cleanup returned by `visit` cancels only that flight.
+
+Both packages work with explicit timestamps, including offline rendering.
+Camera commands stay outside `MapSnapshot` so resubmitting state never
+restarts an animation.
+
 #### Read the displayed map
 
 Use `session.presented` for clicks and markers. It changes after a successful synchronous
@@ -234,6 +313,62 @@ React can read `useSyncExternalStore(subscribe, getSnapshot)`. In Svelte, bind
 `const presented = session.presented` and read `$presented` in markup.
 See the [React and Svelte checks](docs/measurements/map-session/README.md) and the
 [interactive map design and GL JS feature roadmap](docs/interactive-map-api.md).
+
+#### Pick displayed features
+
+Set `queryable: true` when creating the session to enable `queryRenderedFeatures`.
+Wasm and Node support **circle, fill, line and symbol layers**. Pass a point or two opposite
+corners in the same CSS pixels as `project` and `unproject`. Omit the geometry
+to query the viewport.
+
+```ts
+const session = createMapSession({ queryable: true });
+// Submit, render and present as above. Read the current snapshot for each click.
+function pick(x: number, y: number) {
+  const map = session.presented.getSnapshot();
+  return map?.queryRenderedFeatures([x, y], {
+    layers: ['districts', 'roads', 'places', { scope: 'search', id: 'dots' }],
+  }).features[0];
+}
+
+const result = session.presented.getSnapshot()?.queryRenderedFeatures([[10, 20], [90, 80]], {
+  filter: ['==', ['get', 'kind'], 'station'],
+});
+```
+
+Results contain `revision`, `sequence` and `features` in topmost-first order. Each hit
+has a `key` for its occurrence in the result. Repeated world copies collapse, while
+different layers and tile fragments remain distinct. For selection use the optional
+`scope`, local `source`, optional `sourceLayer` and `id` together. Anonymous hits have
+no `id`. Query filters can use properties, IDs, geometry and tile zoom. MVT filters
+use the wire ID and the result uses the promoted ID when configured.
+
+Use `hit.layer.type` to distinguish circles, fills, lines and symbols. Picking accounts for circle
+radius and stroke, fill holes and paint translation. A box crossing a polygon
+edge can hit it even if all corners lie outside. A box inside a hole misses.
+Setting `fill-opacity` or `line-opacity` to zero keeps the geometry selectable.
+
+Lines use the GL JS query rule. The selectable area follows the offset and
+translated centerline with round ends and joins for every cap and join style.
+It includes the spaces between dashes and the gap in a double line. For example,
+a 6 px line can be picked less than 3 px beyond a butt cap. Exact tangency misses.
+
+Symbols use the padded collision boxes of placed icons and text, including
+the circles along a line label. A label hidden by a collision misses. An
+icon and its text return one feature per layer, even when a box covers both.
+During a fade, picking follows the current placement immediately. A new
+label can be picked as it fades in and a displaced label stops taking hits.
+
+The returned `geometry` uses tile precision before paint translation, offset or
+rounding. It can be a `Point`, `MultiPoint`, `LineString`, `MultiLineString`,
+`Polygon` or `MultiPolygon`. A polygon drawn with a line layer keeps its polygon
+geometry.
+
+Subscribe to `session.presented` to recompute hover at a stationary pointer. After
+replacement or disposal, a saved map can still project coordinates. Querying its
+expired feature index throws. A throwing draw leaves the previous index active.
+The default session skips indexing. Enabling it retains all attributes of vector
+source layers used by circles, fills, lines or symbols and records geometry for each outstanding frame.
 
 ### Updating a style
 
@@ -484,14 +619,14 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 | Suite | Result |
 |---|---|
 | GL JS render tests, default build (1471 applicable) | 1456 pass / 15 fail (99.0%) |
-| GL JS render tests with `font-faces` (1475 applicable) | 1462 pass / 13 fail (99.1%) |
+| GL JS render tests with `font-faces` (1475 applicable) | 1466 pass / 9 fail (99.4%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 GL JS render tests use GL JS's text edge width. Projected view snapshots have no GL JS reference and use the sharper `TextQuality::Sharp` (Rust `Renderer::set_text_quality`). See the [text edge measurements](docs/measurements/text-quality.md).
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 
-If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` adds the Noto subsets used by the font tests.
+If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` installs the Noto and Arimo files used by the font tests.
 
 The runner replays untimed camera, state, inline style, paint, layout, filter and
 layer zoom range updates on one renderer. It can also replay changes to
@@ -506,9 +641,10 @@ for other accepted sequences and remaining exclusions.
 The [fixture runner](docs/measurements/static-fixtures.md) also covers unpitched Mercator roll,
 static PNG-backed canvases and a single play/pause update.
 
+The `font-faces` runner passes all six [local glyph cases](docs/measurements/host-glyphs.md#local-fonts-in-ci) with fonts rasterized in Rust. Across the nine upstream failures, [a GL JS comparison on Metal](docs/measurements/gl-js-metal.md#checking-the-remaining-nine-cases) found zero pixelmatch differences in eight cases. The upstream results still count all nine failures.
+
 With `font-faces`, the 391 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
-- Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari. The `font-faces` runner substitutes [Noto glyphs drawn in Rust](docs/measurements/host-glyphs.md#glyphs-drawn-from-noto-in-ci), which bring 2 of 6 such cases within tolerance.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
 - Locale-sensitive collation, and `number-format` in locales other than en-US.
 - Sub-pixel rounding of the GPU the reference images were drawn with (SwiftShader snaps vertices to 1/16 px). It moves a pixel row or texel in a few tests.

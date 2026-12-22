@@ -1,6 +1,37 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { MapRenderer, type InitOptions, type LayerEdit } from '../src/index';
+import {
+  createMapSession, createMercatorMotion, fitMercatorBounds, MapRenderer, transformMercatorView,
+  type FeatureQueryResult, type InitOptions, type LayerEdit, type View,
+} from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
+
+function pick(): FeatureQueryResult | undefined {
+  const session = createMapSession({ queryable: true, wasm });
+  const displayed = session.presented.getSnapshot();
+  const initial = fitMercatorBounds([170, -10, -170, 10], { width: 640, height: 480, padding: { left: 48 } });
+  const moved: View = transformMercatorView(displayed?.view ?? initial, { from: [5, 8], to: [15, 9] });
+  moved.center[0] = 170;
+  const motion = createMercatorMotion();
+  const animation = motion.flyTo(displayed?.view ?? initial, moved, 0);
+  const sample = animation.sample(16);
+  if (sample?.isCurrent()) moved.center = sample.view.center;
+  // @ts-expect-error A motion needs an explicit start time.
+  motion.easeTo(initial, { zoom: 5 });
+  // @ts-expect-error Velocity must include both axes.
+  motion.panInertia(moved, [8], 0);
+  // @ts-expect-error The original displayed center is immutable.
+  if (displayed) displayed.view.center[0] = 170;
+  // @ts-expect-error A drag needs both screen coordinates.
+  transformMercatorView(initial, { to: [5] });
+  const result = displayed?.queryRenderedFeatures([[0, 2], [20, 5]], {
+    layers: ['places', { scope: 'search', id: 'pins' }],
+    filter: ['==', ['get', 'kind'], 'site'],
+  });
+  // @ts-expect-error A point needs both coordinates.
+  displayed?.queryRenderedFeatures([0]);
+  session.dispose();
+  return result;
+}
 
 async function pngResponse() {
   const style: StyleSpecification = await (await fetch('https://example.com/style.json')).json();

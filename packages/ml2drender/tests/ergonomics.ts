@@ -7,11 +7,40 @@ import { readFileSync } from 'node:fs';
 import { mock } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { createMapSession, type LayerEdit, MapRenderer } from '../src/index.ts';
+import { createMapSession, createMercatorMotion, fitMercatorBounds, type LayerEdit, MapRenderer, transformMercatorView } from '../src/index.ts';
+import { checkCamera } from './camera.ts';
 import { checkSession } from './session.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+await checkCamera(createMapSession({ wasm }), transformMercatorView, fitMercatorBounds, createMercatorMotion);
 await checkSession(options => createMapSession({ ...options, wasm }));
+
+// A stationary pointer follows presentation even when only the resources changed.
+{
+  const data = Promise.withResolvers<Uint8Array>();
+  const session = createMapSession({ wasm, progressive: true, queryable: true, loadResource: () => data.promise });
+  await session.submit({
+    view: { center: [0, 0], width: 64, height: 64, zoom: 1 },
+    style: { version: 8, sources: { g: { type: 'geojson', data: 'test://points' } },
+      layers: [{ id: 'points', type: 'circle', source: 'g' }] },
+  });
+  const hover: number[] = [];
+  session.presented.subscribe(map => { if (map) hover.push(map.queryRenderedFeatures([32, 32]).features.length); });
+  const preview = await session.render(0);
+  assert.ok(preview?.image.isLoading && session.present(preview, () => {}));
+  const shown = session.presented.getSnapshot()!;
+  data.resolve(new TextEncoder().encode(JSON.stringify({ type: 'Point', coordinates: [0, 0] })));
+  await nextTurn();
+  const settled = await session.render(1);
+  assert.ok(settled && !settled.image.isLoading && settled.revision === preview.revision);
+  assert.deepEqual(hover, [0]);
+  assert.equal(shown.queryRenderedFeatures().features.length, 0);
+  assert.ok(session.present(settled, () => {}));
+  assert.deepEqual(hover, [0, 1]);
+  assert.equal(session.presented.getSnapshot()!.queryRenderedFeatures().sequence, settled.sequence);
+  assert.throws(() => shown.queryRenderedFeatures(), /expired/);
+  session.dispose();
+}
 
 // A camera change during a draw shares its download on the same renderer.
 // The native backend draws one at a time, so it stages a replacement instead.
@@ -156,6 +185,7 @@ for (const legacy of [false, true]) {
     assert.equal(spy.mock.callCount(), 1);
     await session.render(42);
     assert.deepEqual(clock, [42]);
+    assert.ok(!calls.some(name => name.includes('feature_index') || name === 'renderer_enable_feature_queries'));
     calls.length = 0;
     for (let i = 0; i < 100; i++) await session.submit(structuredClone(latest));
     await session.submit({ ...latest, view, globalState: { active: true } });
@@ -182,6 +212,29 @@ for (const legacy of [false, true]) {
     assert.equal((await session.submit(moved)).status, 'applied');
     assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
       ['renderer_apply_layer_edits']);
+
+    // Retire the underlying Wasm indexes even while the host retains every frame.
+    calls.length = 0;
+    const picking = createMapSession({ wasm, queryable: true });
+    const indexes = () => calls.filter(name => name === 'renderer_take_feature_index').length
+      - calls.filter(name => name === 'feature_index_free').length;
+    await picking.submit({ style, view });
+    const a = await picking.render();
+    const b = await picking.render();
+    const c = await picking.render();
+    assert.ok(a && b && c && picking.present(a, () => {}));
+    assert.throws(() => picking.present(c, () => { throw new Error('draw'); }), /draw/);
+    assert.equal(indexes(), 3);
+    assert.ok(picking.present(c, () => {}));
+    assert.equal(indexes(), 1);
+    const d = await picking.render();
+    assert.equal(indexes(), 2);
+    await picking.submit({ style, view: latest.view });
+    assert.equal(indexes(), 1);
+    assert.equal(picking.present(d!, () => assert.fail()), false);
+    assert.equal(picking.present(b, () => assert.fail()), false);
+    picking.dispose();
+    assert.equal(indexes(), 0);
   } finally {
     ready.resolve();
     session.dispose();

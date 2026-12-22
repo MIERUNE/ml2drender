@@ -81,6 +81,9 @@ impl Atmosphere {
         let use_chords = shared.as_ref().is_some_and(|rays| {
             (!rays.moving || rays.key.as_ref() == Some(&key)) && key.prefer_chords(target, per_row)
         });
+        // The opaque chord cache indexes complete half-rows. Only pack
+        // spans in the sparse cache, where an uncached row is also valid.
+        let radius2 = if use_chords { f64::INFINITY } else { air_radius_squared(camera[2], focal) };
         let max_blocks = if use_chords { MAX_ENDPOINTS } else { MAX_BLOCKS };
         let rows = if retain { (y1 - y0).min(max_blocks / per_row) } else { 0 };
         let first = y0 + (y1 - y0 - rows) / 2;
@@ -103,12 +106,23 @@ impl Atmosphere {
             None => (&mut bypass, None),
         };
         let mut blocks = blocks.iter_mut();
-        for y in y0..y1 {
-            // Keep the central rows on large targets. Other rays use the
-            // exact same integration without retaining their results.
-            let cached = (first..first + rows).contains(&y);
-            let mut next_block = || if cached { blocks.next() } else { None };
+        // Keep sequential access when no rows can be gained. Otherwise
+        // pack from the middle out until blocks.next() runs out.
+        let cy = target.h as f64 * 0.5 - 0.5;
+        let pack = rows != 0 && rows < y1 - y0 && radius2 < f64::from(cx).powi(2) + cy * cy;
+        let center = y0 + (y1 - y0) / 2;
+        for i in 0..y1 - y0 {
+            let y = if !pack {
+                y0 + i
+            } else if i % 2 == 0 {
+                center + i / 2
+            } else {
+                center - 1 - i / 2
+            };
             let dy = target.h as f32 * 0.5 - (y as f32 + 0.5);
+            let Some([x0, x1]) = air_row(radius2, dy, cx, [x0, mid, x1]) else { continue };
+            let cached = if pack { blocks.len() != 0 } else { (first..first + rows).contains(&y) };
+            let mut next_block = || if cached { blocks.next() } else { None };
             let ray = |x: usize| integrate(camera, normalize([x as f32 - cx, dy, -focal]), sun, table);
             let row = &mut target.px[y * target.w..(y + 1) * target.w];
             if cached && let Some(chords) = &mut chords {
@@ -170,6 +184,39 @@ impl Atmosphere {
             }
         }
     }
+}
+
+// Project the tangent cone from the camera to the outer atmosphere.
+// In interval(), the discriminant for a normalized viewing ray is
+// AIR² - z² * r² / (r² + focal²), where r is the screen-space radius.
+// Pad the squared sphere radius on the scale of z² to cover f32 rounding
+// in normalization and both dot products, including distant cameras.
+fn air_radius_squared(z: f32, focal: f32) -> f64 {
+    let z2 = f64::from(z).powi(2);
+    let air2 = f64::from(AIR).powi(2) + 32. * f64::from(f32::EPSILON) * z2;
+    if z2 <= air2 || !(z * z).is_finite() {
+        return f64::INFINITY;
+    }
+    f64::from(focal).powi(2) * air2 / (z2 - air2)
+}
+
+// Round outwards to the original endpoints on each half-row. Shifting
+// their phase would change the midpoint test and the interpolated colors.
+fn air_row(radius2: f64, dy: f32, cx: f32, [x0, mid, x1]: [usize; 3]) -> Option<[usize; 2]> {
+    let dx2 = radius2 - f64::from(dy).powi(2);
+    if dx2 < 0. {
+        return None;
+    }
+    let cx = f64::from(cx);
+    if dx2 >= cx * cx {
+        return Some([x0, x1]);
+    }
+    let dx = dx2.sqrt();
+    let lo = ((cx - dx) as usize).clamp(x0, mid);
+    let hi = ((cx + dx).ceil() as usize).clamp(mid, x1);
+    let start = x0 + (lo - x0) / SPAN * SPAN;
+    let end = (mid + (hi - mid).next_multiple_of(SPAN) + 1).min(x1);
+    Some([start, end])
 }
 
 // A ray can miss the air entirely, hit the surface, or just skim the limb.
@@ -698,6 +745,56 @@ mod tests {
     use super::*;
     use crate::Renderer;
     use serde_json::json;
+
+    #[test]
+    fn air_rows_preserve_the_grid_and_only_discard_misses() {
+        assert_eq!(air_row(31. * 31., 0., 65., [4, 65, 127]), Some([20, 98]));
+        assert_eq!(air_row(31. * 31., 32., 65., [4, 65, 127]), None);
+        let focal = 150.;
+        for (w, x0, x1) in [(160, 0, 160), (161, 7, 154), (160, 6, 48), (161, 81, 160)] {
+            let cx = w as f32 * 0.5 - 0.5;
+            let mid = (w / 2).clamp(x0, x1);
+            for z in [AIR.next_up(), 15e6, 30e6, 1e9, 1e12] {
+                let radius2 = air_radius_squared(z, focal);
+                for i in 0..=200 {
+                    let dy = i as f32 * 0.5 - 50.;
+                    let bounds = air_row(radius2, dy, cx, [x0, mid, x1]);
+                    if let Some([lo, hi]) = bounds {
+                        assert!(x0 <= lo && lo <= mid && mid <= hi && hi <= x1);
+                        assert_eq!((lo - x0) % SPAN, 0);
+                        assert!(hi == x1 || (hi - 1 - mid).is_multiple_of(SPAN));
+                    }
+                    for x in x0..x1 {
+                        if bounds.is_none_or(|[lo, hi]| x < lo || x >= hi) {
+                            let ray = normalize([x as f32 - cx, dy, -focal]);
+                            assert!(interval([0., 0., z], ray, AIR).is_none(), "{z} {dy} {x}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_view_caches_the_disk_within_the_existing_index() {
+        let style = crate::CompiledStyle::compile(
+            r#"{"version":8,"sources":{},"projection":{"type":"globe"},"sky":{"atmosphere-blend":0.8},
+                "layers":[{"id":"bg","type":"background"}]}"#,
+        )
+        .unwrap();
+        let view = View { width: 1537, height: 513, zoom: 2., tiled: false, ..View::tile(0, 0, 0, 512) };
+        let mut renderer = Renderer::from_style(&style, view);
+        let first = renderer.render().unwrap();
+        // Full-width rows would exhaust the index. Skipping the outer
+        // spans leaves room for both limbs and unused blocks at the end.
+        let sky = style.style.atmosphere.as_ref().unwrap();
+        let rays = sky.rays.borrow();
+        let Storage::Sparse(cache) = &rays.storage else { panic!() };
+        assert!(cache.blocks[0].seen != 0 && cache.blocks.last().unwrap().seen == 0);
+        assert!(cache.samples.colors.len() < cache.samples.limit);
+        drop(rays);
+        assert!(renderer.render().unwrap() == first);
+    }
 
     #[test]
     fn density_lookup_matches_direct_evaluation_including_the_boundaries() {

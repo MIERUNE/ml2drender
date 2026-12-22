@@ -20,6 +20,46 @@ verify the projected point against a red circle in the actual RGBA buffer,
 check hidden globe coordinates, retry a throwing draw, and keep saved camera
 queries usable after renderer disposal.
 
+The [rendered feature tests](../../../packages/ml2drender/tests/queries.ts) cover
+point, box and viewport queries, state-driven radius and stroke, scoped IDs,
+cross-tile ordering, translated and hidden circles, repeated worlds, anonymous
+features and globe alignment. They keep A queryable after rendering B and
+after a failed presentation of B. Wasm also checks a second presentation of
+one revision after a resource arrives. Rust tests check vector attributes unused
+by paint, source layer, exact 64-bit IDs and promotion after a style change.
+
+Fill tests cover holes, boxes crossing edges, multipolygons, constant paint,
+transparent translated overlays and ordering with circles. They compare every
+RGBA byte with indexing on and off. For opaque fills with antialiasing disabled,
+they also compare hits at pixel centers with the alpha channel on a 96 × 80 grid.
+Seven views each in Mercator and globe give 107,520 checks per binding, including
+rotated tiles and polygons crossing the horizon. Rust tests enable picking after
+an ordinary draw and check buffered vector tiles. A point near the seam matches
+one tile while a box across the seam returns both fragments.
+For a 32 px `fill-translate` transition over one second, Rust keeps the indexes
+from 0, 500 and 1,000 ms. After the transition ends, each index must still match
+the pixels from its own frame at offsets 0, 16 and 32 px respectively.
+
+Line tests compare RGBA bytes with picking on and off. They exercise a thin
+line that grows with feature state and shrinks again, disconnected paths,
+polygon outlines, scoped transparent strokes and ordering with fills and
+circles. For a 6 px stroke with a 4 px offset and viewport translation, they
+sample the center and 0.05 px on either side of both edges at seven bearings
+and three pixel ratios (105 checks per binding).
+Rust also checks tile ownership at a seam and compares the query
+buffer to the drawn stroke at 0, 500 and 1,000 ms as width changes from 4
+to 12 px and offset from 0 to 16 px. A globe test picks a line crossing
+the antimeridian with the camera centered at 180°, −180° and 165°.
+
+Symbol tests use an [in-memory sprite and glyph](../../../packages/ml2drender/tests/symbol-resources.ts).
+They check collision rejection, ignored placement, shared layout, sort keys,
+viewport order after rotation, optional icons blocked by an overlay,
+icon and text deduplication, variable anchors, line labels and translated
+icons on Mercator and globe views. Each draw is compared byte for byte with
+queries disabled. Rust tests verify promoted IDs and unstyled attributes on
+a vector tile, then sample a symbol entering and leaving its zoom range during
+100 ms fades. Only the current placement receives hits.
+
 The [Wasm tests](../../../packages/ml2drender/tests/ergonomics.ts) count calls
 through the module exports. They check one initializer for overlapping
 submissions, zero calls for 100 equal inputs and a view/state update,
@@ -32,10 +72,40 @@ pnpm install --frozen-lockfile
 pnpm build:wasm
 pnpm build:native
 cargo test --release --locked -p ml2drender --lib screen::tests
+cargo test --release --locked -p ml2drender --lib circle_queries
+cargo test --release --locked -p ml2drender --lib fill_queries
+cargo test --release --locked -p ml2drender --lib line_queries
+cargo test --release --locked -p ml2drender --lib symbol_queries
 pnpm --filter @ml2drender/wasm test
 pnpm test:node
 pnpm test:parity
 ```
+
+## Controlled drag
+
+[gestures.mjs](gestures.mjs) replays a horizontal drag at zoom 4 over a
+320 × 200 Mercator map with one queryable circle. A direct longitude update
+and `transformMercatorView` use the same positions and alternate which runs
+first. Each has its own immutable session. Each sample checks the projected
+point, hit count and red pixel after timing. The first interval runs from
+input through view calculation and `submit` settlement. The second covers
+`render` through synchronous `present` with an empty draw callback.
+These timings exclude browser event handling, canvas upload and display refresh.
+
+One local run on macOS arm64 with Node 26.13.0 on 2026-12-23 used 20 warm-ups
+and 200 samples per method. Each column shows p50 / p95 in microseconds.
+
+| Binding | View calculation | Input to acceptance | Acceptance to presentation | Total |
+| --- | --- | ---: | ---: | ---: |
+| Wasm | Direct | 3.4 / 7.5 | 36.0 / 54.6 | 39.5 / 58.6 |
+| Wasm | Gesture | 5.5 / 14.4 | 36.0 / 72.4 | 42.2 / 83.8 |
+| Node | Direct | 2.8 / 7.6 | 41.4 / 90.9 | 44.6 / 93.3 |
+| Node | Gesture | 4.2 / 12.4 | 41.6 / 93.6 | 45.8 / 103.2 |
+
+After building both bindings, run `node docs/measurements/map-session/gestures.mjs`.
+The [package tests](../../../packages/ml2drender/tests/camera.ts) also project the
+anchor through a combined pan, rotation and zoom, and check all four fitted
+corners with asymmetric padding on an odd-sized viewport at four pixel ratios.
 
 ## Camera updates during a draw
 
@@ -80,6 +150,20 @@ check center pixels and disposal on unmount. A marker reads the displayed
 camera through React's `useSyncExternalStore` or Svelte's `$presented`.
 Moving the center east by four CSS pixels leaves the marker at (8, 8)
 until presentation. It then moves to (4, 8) without another submission.
+React delays the accepted drag by one presentation and discards an earlier
+proposal. Svelte assigns two proposed centers to its nested state before
+flushing. Both start each sample from the same displayed view.
+React then replaces a pending glide with a flight and discards the delayed
+proposal. Svelte overwrites a glide with an external center in one flush.
+Both return the marker to (8, 8) in one submission and cancel a new command
+on unmount. The shared package tests also interrupt inertia with a resize
+and bounds fit, rejecting both a pending proposal and a rendered frame.
+Both components also derive the hit at a stationary (8, 8) pointer from
+the displayed snapshot. The hit disappears when the new filter is presented.
+Use `--overlays` to repeat with the same IDs on a scoped layer and the base.
+Use `--fill` to run the same components with a polygon under the pointer.
+Use `--line` to repeat with a line across the pointer.
+Use `--symbol` for a placed icon from an in-memory sprite sheet.
 The framework dependencies are local to this optional check.
 
 ```sh
@@ -88,6 +172,20 @@ npm install --prefix "$D" --no-save --package-lock=false --ignore-scripts \
   react@19.3.1 react-dom@19.3.1 svelte@5.60.2 jsdom@31.0.1
 node --conditions=browser "$D/frameworks.mjs"
 node --conditions=browser "$D/frameworks.mjs" --native
+node --conditions=browser "$D/frameworks.mjs" --overlays
+node --conditions=browser "$D/frameworks.mjs" --native --overlays
+node --conditions=browser "$D/frameworks.mjs" --fill
+node --conditions=browser "$D/frameworks.mjs" --fill --native
+node --conditions=browser "$D/frameworks.mjs" --fill --overlays
+node --conditions=browser "$D/frameworks.mjs" --fill --native --overlays
+node --conditions=browser "$D/frameworks.mjs" --line
+node --conditions=browser "$D/frameworks.mjs" --line --native
+node --conditions=browser "$D/frameworks.mjs" --line --overlays
+node --conditions=browser "$D/frameworks.mjs" --line --native --overlays
+node --conditions=browser "$D/frameworks.mjs" --symbol
+node --conditions=browser "$D/frameworks.mjs" --symbol --native
+node --conditions=browser "$D/frameworks.mjs" --symbol --overlays
+node --conditions=browser "$D/frameworks.mjs" --symbol --native --overlays
 ```
 
 ## Coordinate comparison
@@ -101,6 +199,27 @@ Build both bindings as above, then run from the renderer root.
 ```sh
 node docs/measurements/map-session/coordinates.mjs "$GL_JS"
 ```
+
+For Web Mercator gestures the script compares against the GL JS
+[camera solver](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/camera/mercator_camera_solver.ts#L43-L75)
+and [bounds fit](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/camera/mercator_camera_motions.ts#L69-L139).
+Each binding covers 288 transforms and 64 fits with a 720 × 480 viewport.
+Cases include a changing anchor, asymmetric padding, antimeridian crossing
+and a point capped at maximum zoom. Longitudes are compared modulo 360°.
+The maximum center error was 6.03e-12 degrees and maximum zoom error
+6.22e-15, below the respective tolerances of 1e-7 and 1e-9.
+
+The same script advances the GL JS
+[camera](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/ui/camera.ts#L1298)
+and its frame queue on a fixed clock. Each binding samples 28 commands at
+10 timestamps each, including the endpoints. Six camera pairs cover
+`easeTo` and `flyTo` with automatic and explicit durations, antimeridian
+crossing, rotation, zoom in place and long flights. Four pans use the
+[inertia handler](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/ui/handler_inertia.ts#L143)
+with two bearings and velocities below and above the speed cap. The maximum
+error over the 280 samples per binding was 1.23e-10 degrees for center and
+bearing (modulo 360° for longitude and bearing), and 1.48e-12 for zoom.
+This comparison starts at release and excludes input velocity estimation.
 
 Each projection uses nine positions near each of three centers at zooms
 0, 5.25 and 9.5, with bearings 90°, 37° and −58°. The viewport is 256 × 192
@@ -117,6 +236,42 @@ The check fails at 1e-6 px or 1e-7 degrees. It samples visible points on
 zero-pitch cameras. It does not compare horizon behavior, camera constraints,
 the projection transition or GL JS rendering. Rust checks the transition at
 zoom 11.5 against the actual output transform with rounded device dimensions.
+
+The same script compares the [GL JS circle intersection predicate](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/util/intersection_tests.ts#L24-L29)
+with a presented Mercator circle of radius 4 CSS pixels and stroke width 2.
+Each point of a 21 × 21 grid centered on the circle defines both a point query
+and a 3 × 2 box. All 882 checks per binding matched at 1.5× with an 11 px
+margin, including exact tangencies.
+
+For fills, the script tiles a polygon with a hole at zoom 0 using GL JS's
+`@maplibre/geojson-vt` with extent 8192. It applies the
+[GL JS polygon intersection predicate](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/util/intersection_tests.ts#L29-L49)
+to those rings in tile coordinates. Each point of a 33 × 29 grid spaced two CSS
+pixels apart defines a point query and a 6 × 4 box. The session receives the box
+corners in reverse order. All 1,914 checks per binding matched at 1.5× with an
+11 px margin, including points on the outer ring and hole boundary.
+
+For lines, the script uses [GL JS offset and translation](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/style/query_utils.ts#L41-L103)
+and the [buffered line predicate](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/util/intersection_tests.ts#L52-L66).
+The zoom 0 path has a right angle and a diagonal segment. Three cap and join
+combinations exercise positive and negative offsets, a double line and
+translation. Each uses 37 × 33 points and 6 × 4 boxes with reversed corners.
+All 7,326 checks per binding matched at 1.5× with an 11 px margin.
+The script calls `render()` to compare settled styles. Passing `0` would
+sample the start of a paint transition from the previous style.
+
+For symbols, the script calls [`CollisionIndex.queryRenderedSymbols`](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/symbol/collision_index.ts#L376-L431).
+It inserts a 12 × 12 px box in the ignored grid and, in a separate run,
+a circle of radius 15 px in the regular grid. The renderer lays out the
+matching 8 px icon with 2 px padding and a centered glyph on a line with
+24 px line height and 3 px padding. Each point in a 41 × 41 grid defines
+a point query and a 3 × 2 box. The 11 px margin at 1.5× produces a fractional
+CSS offset, so queries exactly on a box edge also check rounding.
+All 20,172 checks per binding matched at 1×, 1.5× and 2×.
+
+These comparisons cover the intersection predicates with known geometry.
+The package tests cover sorting, deduplication and placement changes.
+Comparing full-map label placement with GL JS remains open.
 
 ## Equal submissions
 
