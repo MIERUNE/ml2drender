@@ -199,7 +199,37 @@ await update({ style, view, globalState: { selectedId } });
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
 
-See the [React and Svelte checks](docs/measurements/map-session/README.md) for lifecycle examples.
+#### Read the displayed map
+
+Use `session.presented` for clicks and markers. It changes after a successful synchronous
+`present(frame, draw)`. A new submission or a finished render can leave the old map on screen.
+The store returns `undefined` before the first presentation and after disposal.
+
+```ts
+const { getSnapshot, subscribe } = session.presented;
+const stop = subscribe(map => {
+  // Called immediately and after each display change. Hide the marker if there is no point.
+  const point = map?.project([139.767, 35.681]);
+  marker.hidden = !point;
+  if (point) marker.style.transform = `translate(${point[0]}px, ${point[1]}px)`;
+});
+
+function locationAt(x: number, y: number) {
+  return getSnapshot()?.unproject([x, y]);
+}
+// Call stop() in component cleanup.
+```
+
+Coordinates are CSS pixels from the top left of the displayed image. Size the image's CSS box
+to `view.width` × `view.height`. The camera accounts for pixel ratio, cropped margin, bearing,
+zoom limits and the style's evaluated projection. Mercator preserves explicit longitude wraps.
+An offscreen position can have valid coordinates. Hidden globe points and pixels beyond the globe
+return `null`. The explicit CRS API on `ProjectedRenderer` uses CRS units instead.
+
+React can read `useSyncExternalStore(subscribe, getSnapshot)`. In Svelte, bind
+`const presented = session.presented` and read `$presented` in markup.
+See the [React and Svelte checks](docs/measurements/map-session/README.md) and the
+[interactive map design and GL JS feature roadmap](docs/interactive-map-api.md).
 
 ### Updating a style
 

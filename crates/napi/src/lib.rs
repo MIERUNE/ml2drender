@@ -83,6 +83,23 @@ fn error(e: ml2drender::Error) -> Error {
     Error::from_reason(e.to_string())
 }
 
+/// Small value copy. Point queries never need to wait for a render on the thread pool.
+#[napi]
+pub struct ScreenCamera(ml2drender::ScreenCamera);
+
+#[napi]
+impl ScreenCamera {
+    #[napi]
+    pub fn project(&self, lng: f64, lat: f64) -> Option<Vec<f64>> {
+        self.0.project([lng, lat]).map(|p| p.to_vec())
+    }
+
+    #[napi]
+    pub fn unproject(&self, x: f64, y: f64) -> Option<Vec<f64>> {
+        self.0.unproject([x, y]).map(|p| p.to_vec())
+    }
+}
+
 /// A renderer that moves between threads as a whole.
 struct Movable(ml2drender::Renderer);
 
@@ -124,6 +141,11 @@ impl Renderer {
     #[napi]
     pub fn set_view(&self, view: View) -> Result<()> {
         with(&self.inner, |r| r.set_view(view.into()))
+    }
+
+    #[napi]
+    pub fn screen_camera(&self) -> Result<Option<ScreenCamera>> {
+        with(&self.inner, |r| r.screen_camera().map(ScreenCamera))
     }
 
     /// Draw a box of a CRS instead of a Mercator camera. Fails for a CRS the core does not support.

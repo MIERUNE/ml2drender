@@ -1,7 +1,7 @@
 # MapSession verification
 
 Tested on macOS arm64 with Node.js 26.13.0 and Rust 1.100.1, 2026-12-22.
-The implementation covers the style, view and state subset of
+The implementation covers style, view, state and [displayed coordinates](../../interactive-map-api.md) from
 [ADR 0002](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md).
 Scoped overlays, runtime images and gesture handling remain outside the session.
 
@@ -12,6 +12,10 @@ With red applied, submitting blue and red without awaiting blue yields
 `superseded` and `unchanged`. Pixels stay red. An invalid batch preserves
 the earlier frame and view. An unresolved download cannot delay a replacement.
 A late failure from the earlier draw produces no frame.
+With cache TTL zero the tests change projection through global state. They
+verify the projected point against a red circle in the actual RGBA buffer,
+check hidden globe coordinates, retry a throwing draw, and keep saved camera
+queries usable after renderer disposal.
 
 The [Wasm tests](../../../packages/ml2drender/tests/ergonomics.ts) count calls
 through the module exports. They check one initializer for overlapping
@@ -23,6 +27,7 @@ They also check clock forwarding and a replacement source with the same URL.
 pnpm install --frozen-lockfile
 pnpm build:wasm
 pnpm build:native
+cargo test --release --locked -p ml2drender --lib screen::tests
 pnpm --filter @ml2drender/wasm test
 pnpm test:node
 pnpm test:parity
@@ -35,7 +40,10 @@ a [Svelte 5 component](Map.svelte) in jsdom. The React cleanup disposes the
 first session. Recreating equivalent inputs 100 times causes no additional
 notifications. Two writes into a Svelte filter array before the first
 publication produce one applied snapshot with the final value. Both tests
-check center pixels on the live Wasm renderer and disposal on unmount.
+check center pixels and disposal on unmount. A marker reads the displayed
+camera through React's `useSyncExternalStore` or Svelte's `$presented`.
+Moving the center east by four CSS pixels leaves the marker at (8, 8)
+until presentation. It then moves to (4, 8) without another submission.
 The framework dependencies are local to this optional check.
 
 ```sh
@@ -43,7 +51,36 @@ D=docs/measurements/map-session
 npm install --prefix "$D" --no-save --package-lock=false --ignore-scripts \
   react@19.3.1 react-dom@19.3.1 svelte@5.60.2 jsdom@31.0.1
 node --conditions=browser "$D/frameworks.mjs"
+node --conditions=browser "$D/frameworks.mjs" --native
 ```
+
+## Coordinate comparison
+
+[coordinates.mjs](coordinates.mjs) loads the camera math behind `Map.project`
+and `Map.unproject` from a checkout of
+[MapLibre GL JS 6.23.0](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/ui/map.ts#L2180).
+Pass a checkout of that revision with its JS dependencies installed.
+Build both bindings as above, then run from the renderer root.
+
+```sh
+node docs/measurements/map-session/coordinates.mjs "$GL_JS"
+```
+
+Each projection uses nine positions near each of three centers at zooms
+0, 5.25 and 9.5, with bearings 90°, 37° and −58°. The viewport is 256 × 192
+CSS pixels at 1.5× with a 5 px margin. The forward error is the Euclidean
+distance in CSS pixels. Inverse queries use the GL JS point as input and
+measure the larger absolute error in longitude or latitude.
+
+| Projection | Points per binding | Max forward error, Wasm / Node (px) | Max inverse error, Wasm / Node (°) |
+| --- | ---: | ---: | ---: |
+| Mercator | 27 | 1.71e-11 / 1.71e-11 | 2.54e-12 / 2.53e-12 |
+| Globe | 27 | 1.05e-11 / 1.05e-11 | 4.83e-13 / 4.83e-13 |
+
+The check fails at 1e-6 px or 1e-7 degrees. It samples visible points on
+zero-pitch cameras. It does not compare horizon behavior, camera constraints,
+the projection transition or GL JS rendering. Rust checks the transition at
+zoom 11.5 against the actual output transform with rounded device dimensions.
 
 ## Equal submissions
 
