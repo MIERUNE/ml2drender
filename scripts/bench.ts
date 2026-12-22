@@ -118,6 +118,16 @@ const lines = (count: number) => ({
   })}})))},
   layers: Array.from({length: count}, (_, i) => ({id: `line-${i}`, type: 'line', source: 'data', filter: ['==', ['get', 'kind'], i], paint: {'line-width': 1 + i % 3, 'line-color': '#557799'}})),
 });
+const pointLabels = (names: number) => ({
+  version: 8, glyphs: 'local://glyphs/{fontstack}/{range}.pbf',
+  sources: {data: geojson(Array.from({length: 10000}, (_, i) => ({
+    type: 'Feature', properties: {name: `Label ${i % names}`},
+    geometry: {type: 'Point', coordinates: point(i, 100, 0.0004)},
+  })))},
+  layers: [{id: 'labels', type: 'symbol', source: 'data', layout: {
+    'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 10,
+  }}],
+});
 const styles: Record<string, object> = {
   bright: streets('bright-v9.json'),
   fill: brightLayers('fill'),
@@ -148,8 +158,22 @@ const styles: Record<string, object> = {
   satellite: {version: 8, sources: {satellite: {type: 'raster', tiles: ['local://tiles/{z}-{x}-{y}.satellite.png'], tileSize: 256, maxzoom: 12}}, layers: [{id: 'satellite', type: 'raster', source: 'satellite'}]},
   lines: lines(8),
   lines32: lines(32),
-  labels: {version: 8, glyphs: 'local://glyphs/{fontstack}/{range}.pbf', sources: {data: geojson(Array.from({length: 10000}, (_, i) => ({type: 'Feature', properties: {name: `Label ${i % 97}`}, geometry: {type: 'Point', coordinates: point(i, 100, 0.0004)}})))},
-    layers: [{id: 'labels', type: 'symbol', source: 'data', layout: {'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 10}}]},
+  // Several anchors per path. Keep every vertex so the cost of retaining a road
+  // per anchor is visible even when the label is short.
+  lineLabels: {
+    version: 8, glyphs: 'local://glyphs/{fontstack}/{range}.pbf',
+    sources: {data: {...geojson(Array.from({length: 16}, (_, j) => ({
+      type: 'Feature', properties: {name: `Road ${j}`},
+      geometry: {type: 'LineString', coordinates: Array.from({length: 1024}, (_, i) =>
+        [-172 + 344 * i / 1023, -67 + 9 * j + 0.3 * Math.sin(12 * i / 1023)])},
+    }))), tolerance: 0}},
+    layers: [{id: 'roads', type: 'symbol', source: 'data', layout: {
+      'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 10,
+      'symbol-placement': 'line', 'symbol-spacing': 48,
+    }}],
+  },
+  labels: pointLabels(97),
+  uniqueLabels: pointLabels(10000),
   japanese: {
     version: 8, glyphs: 'local://glyphs/{fontstack}/{range}.pbf',
     sources: {data: geojson(Array.from({length: 512}, (_, i) => ({
@@ -273,7 +297,9 @@ const cases: Case[] = tileCount ? [
   {name: 'raster Conus Albers, margin 128', style: 'satellite', crs: crs('EPSG:5070'), view: {center: tile(12, 758.5, 1608.5), zoom: 11.4, width: 128, height: 128, pixelRatio: 2, margin: 128}},
   {name: 'raster', style: 'satellite', view: {center: terrain, zoom: 13.5, bearing: 17, width: 512, height: 512, pixelRatio: 2}},
   {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}},
+  {name: 'GeoJSON repeated line labels', style: 'lineLabels', view: {center: [0, 0], zoom: 0, width: 512, height: 512}},
   {name: 'GeoJSON 10k labels', style: 'labels', view: {center: berlin, zoom: 14, width: 512, height: 512}},
+  {name: 'GeoJSON 10k unique labels', style: 'uniqueLabels', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   {name: 'Tokyo 512 Japanese labels', style: 'japanese', view: tokyoView},
   {name: 'Tokyo 512 Japanese labels (reuse)', style: 'japanese', view: tokyoView, then: Array<View>(4).fill(tokyoView)},
   {name: 'GeoJSON 1024 icons', style: 'icons', view: iconView},
@@ -497,7 +523,7 @@ for (const c of selected) {
         const start = now();
         for (const view of views) {
           const image = await draw(renderer, view, c.crs);
-          if (hash && (c.style === 'japanese' || c.style === 'akihabara') && !image.data.some(Boolean)) {
+          if (hash && ['japanese', 'akihabara', 'lineLabels', 'labels', 'uniqueLabels'].includes(c.style) && !image.data.some(Boolean)) {
             throw new Error('Empty label image in ' + c.name);
           }
           hash?.update(image.data);
