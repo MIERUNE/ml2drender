@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
 import { compile } from 'svelte/compiler';
 import { createMapSession as createWasm } from '../../../packages/ml2drender/src/index.ts';
+import { symbolResources } from '../../../packages/ml2drender/tests/symbol-resources.ts';
 
 const dom = new JSDOM('<main></main>');
 for (const key of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'Text', 'Comment', 'Event', 'customElements']) {
@@ -36,27 +37,36 @@ const sessions = [];
 const commits = [];
 const notices = [];
 function create(immutable = false) {
-  const session = createMapSession({ immutable, queryable: true, wasm });
+  const session = createMapSession({ immutable, queryable: true, wasm, loadResource });
   session.subscribe(() => notices.push(session));
   sessions.push(session);
   return session;
 }
 const overlays = process.argv.includes('--overlays');
-const fill = process.argv.includes('--fill');
+const type = ['symbol', 'line', 'fill'].find(kind => process.argv.includes('--' + kind)) ?? 'circle';
+const loadResource = type === 'symbol' ? await symbolResources(createMapSession({ wasm })) : undefined;
 // Only the overlay reads the reactive filter when both scopes use the same IDs.
-const geometry = fill
-  ? { type: 'Polygon', coordinates: [[[-2, -2], [2, -2], [2, 2], [-2, 2], [-2, -2]]] }
-  : { type: 'Point', coordinates: [0, 0] };
+const geometry = {
+  circle: { type: 'Point', coordinates: [0, 0] },
+  symbol: { type: 'Point', coordinates: [0, 0] },
+  fill: { type: 'Polygon', coordinates: [[[-2, -2], [2, -2], [2, 2], [-2, 2], [-2, -2]]] },
+  line: { type: 'LineString', coordinates: [[-2, 0], [2, 0]] },
+}[type];
 const sources = { g: { type: 'geojson', data: {
   type: 'Feature', id: 1, properties: {}, geometry,
 } } };
-const type = fill ? 'fill' : 'circle';
-const layers = filter => [{ id: 'points', type, source: 'g', filter, paint: { [type + '-color']: '#ff0000' } }];
+const layers = filter => [{
+  id: 'points', type, source: 'g', filter,
+  ...(type === 'symbol'
+    ? { layout: { 'icon-image': 'square' } }
+    : { paint: { [type + '-color']: '#ff0000', ...(type === 'line' && { 'line-width': 4 }) } }),
+}];
 const submitted = promise => { commits.push(promise); };
 const snapshot = (filter, center = [0, 0]) => ({
   view: { center, zoom: 2, width: 16, height: 16 },
   style: {
     version: 8,
+    ...(type === 'symbol' && { sprite: 'sheet' }),
     sources, layers: layers(overlays ? false : filter),
   },
   overlays: overlays ? [{ scope: 'points', style: { sources, layers: layers(filter) } }] : undefined,

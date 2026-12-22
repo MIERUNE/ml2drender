@@ -1072,7 +1072,9 @@ impl CompiledStyle {
                     .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
                     .map(|l| l.max_zoom())
                     .fold(f64::NEG_INFINITY, f64::max);
-                let queryable = layers.iter().any(|l| matches!(l.layer_type(), LayerType::Circle | LayerType::Fill));
+                let queryable = layers.iter().any(|l| {
+                    matches!(l.layer_type(), LayerType::Circle | LayerType::Fill | LayerType::Line | LayerType::Symbol)
+                });
                 let mut keys = PropertyKeys::for_layers(layers);
                 // Promotion and the cluster fallback read keys outside expressions.
                 if let (PropertyKeys::Known(keys), Some(id)) = (&mut keys, promote) {
@@ -3177,6 +3179,18 @@ impl Renderer {
                     if let Some(debug) = placed.debug.get(i) {
                         symbol::draw::draw_collision_debug(main, lctx, debug);
                     }
+                    if let Some(index) = index.as_deref_mut()
+                        && let Some(boxes) = placed.queries.as_ref().and_then(|rows| rows.get(i))
+                        && let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
+                    {
+                        let resolved = frame.get(self, name, src);
+                        index.begin_layer(layer, main.clip);
+                        index.symbols(lctx, (lw, lh), &placed.layers[i].1, boxes, |bi| {
+                            let (tile, layers, _) = resolved.layers.get(bi)?;
+                            debug_assert_eq!(*tile, placed.layers[i].1[bi].tile);
+                            self.source_layer(src, layer, layers.as_deref())
+                        });
+                    }
                 }
                 continue;
             }
@@ -3248,6 +3262,7 @@ impl Renderer {
                         self.max_zoom,
                         has_gradient,
                         has_pattern,
+                        index.as_deref_mut(),
                     )
                 }
                 LayerType::Circle => render::draw_circle(dest, layer, lctx, tiles, index.as_deref_mut()),
@@ -3414,14 +3429,25 @@ impl Renderer {
                 symbol::placement::LayerBuckets { layer, buckets, group, debug: self.collision_debug }
             })
             .collect();
-        let (placements, debug) =
-            symbol::placement::place(ctx, &placement_input, self.tiled(), &mut self.collision.borrow_mut());
+        let mut queries: Vec<_> = if self.queries_enabled {
+            symbol_layers.iter().map(|(_, b)| vec![Vec::new(); b.len()]).collect()
+        } else {
+            Vec::new()
+        };
+        let (placements, debug) = symbol::placement::place(
+            ctx,
+            &placement_input,
+            self.tiled(),
+            &mut self.collision.borrow_mut(),
+            &mut queries,
+        );
         // The draw pass only reads the placements. In low-memory mode let
         // it reuse the grid's allocations before building the other layers.
         if !self.keep_buckets {
             *self.collision.borrow_mut() = None;
         }
-        symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug }
+        let queries = (!queries.is_empty()).then(|| queries.into());
+        symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug, queries }
     }
 
     /// The opaque pass of a Mercator render, top-down (see `render::Pass`): records the pixels

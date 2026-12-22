@@ -1,5 +1,8 @@
 //! Immutable picking data, detached from the renderer and the tile cache.
 mod fill;
+mod line;
+mod symbol;
+mod tile;
 
 use crate::{
     Error, HashMap, J, LayerRequirements, PropertyKeys, RenderTile, Renderer, ScreenCamera,
@@ -8,6 +11,7 @@ use crate::{
     mvt::FeatureId,
     render::{BucketFeature, CircleGrid, Ctx, TileFeatures, circle_triangles},
     style::Layer,
+    symbol::placement::QueryBox,
 };
 use serde_json::json;
 use std::rc::Rc;
@@ -24,7 +28,7 @@ pub(super) fn retain_properties(reqs: &mut Rc<HashMap<String, LayerRequirements>
 }
 
 impl Renderer {
-    /// Collect circle and fill hits on subsequent style-camera draws. Call before `needs`.
+    /// Collect circle, fill, line and symbol hits on subsequent style-camera draws. Call before `needs`.
     pub fn enable_feature_queries(&mut self) {
         if self.queries_enabled {
             return;
@@ -32,7 +36,7 @@ impl Renderer {
         self.queries_enabled = true;
         self.invalidate_frame();
         for src in self.sources.values_mut() {
-            // Existing constant-paint fill buckets can lack individual feature IDs.
+            // Existing constant-paint fill and line buckets can lack individual feature IDs.
             src.buckets.get_mut().clear();
             if !src.all_layers && retain_properties(&mut src.requirements) {
                 src.tiles.clear();
@@ -51,6 +55,7 @@ impl Renderer {
 }
 
 type Bounds = [f64; 4];
+type Point = [f64; 2];
 
 struct LayerInfo {
     id: String,
@@ -77,6 +82,8 @@ struct Circle {
 enum Shape {
     Circle(Circle),
     Fill(fill::Polygon),
+    Line(line::Line),
+    Symbol(QueryBox),
 }
 
 impl Shape {
@@ -84,6 +91,8 @@ impl Shape {
         match self {
             Self::Circle(Circle { center: [x, y], radius: r, .. }) => [x - r, y - r, x + r, y + r],
             Self::Fill(polygon) => polygon.bounds,
+            Self::Line(line) => line.bounds,
+            Self::Symbol(hit) => hit.bounds,
         }
     }
 
@@ -91,6 +100,8 @@ impl Shape {
         match self {
             Self::Circle(circle) => circle.intersects(bounds),
             Self::Fill(polygon) => polygon.intersects(index, bounds),
+            Self::Line(line) => line.intersects(index, bounds),
+            Self::Symbol(hit) => hit.intersects(bounds),
         }
     }
 }
@@ -149,7 +160,9 @@ pub struct FeatureIndex {
     layers: Vec<LayerInfo>,
     records: Vec<Record>,
     shapes: Vec<Shape>,
-    fills: fill::Fills,
+    edges: Vec<[Point; 2]>,
+    line_points: Vec<Point>,
+    masks: Vec<crate::render::raster::Mask>,
     cells: HashMap<(u32, u32), Vec<usize>>,
     large: Vec<usize>,
 }
@@ -171,7 +184,9 @@ impl FeatureIndex {
             id: layer.id().to_owned(),
             kind: match layer.layer_type() {
                 crate::LayerType::Fill => "fill",
+                crate::LayerType::Line => "line",
                 crate::LayerType::Circle => "circle",
+                crate::LayerType::Symbol => "symbol",
                 _ => unreachable!("unsupported query layer"),
             },
             source: layer.source().unwrap_or_default().to_owned(),
@@ -261,6 +276,14 @@ impl FeatureIndex {
                 json!({"type":"Polygon", "coordinates":polygons.pop().unwrap()})
             } else {
                 json!({"type":"MultiPolygon", "coordinates":polygons})
+            });
+        }
+        if record.feature.geometry_type == Some(ex::GeometryType::LineString) {
+            let mut lines: Vec<Vec<_>> = paths.iter().map(|path| path.iter().map(to_coords).collect()).collect();
+            return Some(if lines.len() == 1 {
+                json!({"type":"LineString", "coordinates":lines.pop().unwrap()})
+            } else {
+                json!({"type":"MultiLineString", "coordinates":lines})
             });
         }
         if record.feature.geometry_type != Some(ex::GeometryType::Point) {
