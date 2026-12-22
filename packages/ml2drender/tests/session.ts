@@ -1,0 +1,171 @@
+import assert from 'node:assert/strict';
+import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification, View } from '../src/index.ts';
+
+const view: View = { center: [0, 0], width: 16, height: 16, zoom: 2 };
+const background = (color: string): MapSnapshot => ({
+  view,
+  style: { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': color } }] },
+});
+const red = background('#ff0000');
+const blue = background('#0000ff');
+
+async function pixel(session: MapSession) {
+  const frame = await session.render();
+  assert.ok(frame);
+  const { data, width, height } = frame.image;
+  const i = (width * (height / 2) + width / 2) * 4;
+  return [...data.subarray(i, i + 4)];
+}
+
+/** Exercise the same state transitions and actual rendered pixels in both packages. */
+export async function checkSession(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  const session = create();
+  let notices = 0;
+  const stop = session.subscribe(() => { notices++; });
+  assert.equal(await session.render(), undefined);
+  assert.equal((await session.submit({ ...red, view: { ...view, width: 0 } })).status, 'rejected');
+  assert.equal(await session.render(), undefined);
+
+  // The first renderer may still be initializing. Only the last submission owns publication.
+  const first = session.submit(blue);
+  await Promise.resolve();
+  const pending = session.submit(red);
+  assert.equal(session.submit(background('#ff0000')), pending);
+  assert.equal((await first).status, 'superseded');
+  assert.deepEqual(await pending, { status: 'applied', revision: 1, diagnostics: [] });
+  assert.deepEqual(await pixel(session), [255, 0, 0, 255]);
+
+  // Returning to A while B is pending differs from applying A after B committed.
+  const results = await Promise.all([session.submit(blue), session.submit(red)]);
+  assert.deepEqual(results.map(r => r.status), ['superseded', 'unchanged']);
+  assert.equal(notices, 1);
+  assert.deepEqual(await pixel(session), [255, 0, 0, 255]);
+  const a = session.submit(blue);
+  const b = session.submit(background('#00ff00'));
+  const c = session.submit(blue);
+  assert.deepEqual((await Promise.all([a, b, c])).map(r => r.status), ['superseded', 'superseded', 'applied']);
+  assert.deepEqual(await pixel(session), [0, 0, 255, 255]);
+
+  const frame = await session.render(12);
+  const newer = await session.render(12);
+  assert.ok(frame && newer);
+  assert.equal(newer.revision, 2);
+  assert.equal(newer.needsRedraw, false);
+  await assert.rejects(session.render(11), /nowMs/);
+  const other = create();
+  await other.submit(red);
+  await other.submit(blue);
+  assert.equal(other.present(newer, () => assert.fail('unexpected draw')), false);
+  other.dispose();
+  assert.equal(session.present(newer, image => assert.equal(image, newer.image)), true);
+  assert.equal(session.present(newer, () => assert.fail('unexpected draw')), false);
+  assert.equal(session.present(frame, () => assert.fail('unexpected draw')), false);
+
+  const stale = await session.render(13);
+  assert.ok(stale);
+  const invalid: StyleSpecification = {
+    ...red.style,
+    layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#ff0000', 'background-opacity': -1 } }],
+  };
+  const reject = await session.submit({ style: invalid, view: { ...view, width: 32 } });
+  assert.ok(reject.status === 'rejected' && reject.diagnostics[0].message.includes('background-opacity'));
+  assert.equal((await session.submit({ ...red, view: { ...view, width: 0 } })).status, 'rejected');
+  assert.equal((await session.submit({ ...red, featureState: [{ source: 'x', id: NaN, state: {} }] })).status, 'rejected');
+  assert.equal((await session.render(14))!.image.width, 16);
+  assert.deepEqual(await pixel(session), [0, 0, 255, 255]);
+  assert.equal(notices, 2);
+  stop();
+  assert.equal((await session.submit(red)).status, 'applied');
+  assert.equal(session.present(stale, () => assert.fail('unexpected draw')), false);
+  assert.equal(notices, 2);
+  const abandoned = session.submit(blue);
+  session.dispose();
+  session.dispose();
+  assert.equal((await abandoned).status, 'disposed');
+  assert.equal((await session.submit(red)).status, 'disposed');
+  assert.equal(await session.render(), undefined);
+
+  // Capture nested data before the first await. A later submit reads in-place
+  // mutations and dropping overrides restores the original state.
+  const map = create();
+  const state = { selected: true };
+  const snapshot: MapSnapshot = {
+    style: {
+      version: 8,
+      sources: { g: { type: 'geojson', data: {
+        type: 'Feature', id: 1, properties: {}, geometry: { type: 'Point', coordinates: [0, 0] },
+      } } },
+      state: { color: { default: '#ff0000' } },
+      layers: [{ id: 'point', source: 'g', type: 'circle', paint: {
+        'circle-color': ['case', ['boolean', ['feature-state', 'selected'], false], '#0000ff', ['global-state', 'color']],
+      } }],
+    },
+    view: { ...view, center: [0, 0] },
+    featureState: [{ source: 'g', id: 1, state }],
+    globalState: { color: '#00ff00' },
+  };
+  const captured = map.submit(snapshot);
+  state.selected = false;
+  snapshot.view.center[0] = 90;
+  assert.equal((await captured).status, 'applied');
+  assert.deepEqual(await pixel(map), [0, 0, 255, 255]);
+  snapshot.view.center[0] = 0;
+  await map.submit(snapshot);
+  assert.deepEqual(await pixel(map), [0, 255, 0, 255]);
+  await map.submit({ style: snapshot.style, view });
+  assert.deepEqual(await pixel(map), [255, 0, 0, 255]);
+  map.dispose();
+
+  // Stable branches need no traversal in immutable mode. Fresh equal
+  // records (including reordered keys) still skip publication.
+  let reads = 0;
+  const inputs = create({ immutable: true });
+  const style = {
+    ...red.style,
+    get layers() { reads++; return red.style.layers; },
+  };
+  await inputs.submit({ view, style, globalState: { a: 1, b: 2 } });
+  const initialReads = reads;
+  assert.equal((await inputs.submit({ view, style, globalState: { b: 2, a: 1 } })).status, 'unchanged');
+  assert.equal(reads, initialReads);
+  await inputs.submit({ view, style: { ...style, layers: blue.style.layers } });
+  assert.deepEqual(await pixel(inputs), [0, 0, 255, 255]);
+  inputs.dispose();
+
+  // Changing a parent in a declarative style must update its ref child too.
+  const inherited = create();
+  const withParent = (filter: boolean): StyleSpecification => ({
+    ...snapshot.style,
+    layers: [
+      { id: 'parent', type: 'circle', source: 'g', filter, paint: { 'circle-color': '#ff0000' } },
+      { id: 'child', ref: 'parent', paint: { 'circle-color': '#00ff00' } },
+    ],
+  } as unknown as StyleSpecification);
+  await inherited.submit({ view, style: withParent(false) });
+  assert.deepEqual(await pixel(inherited), [0, 0, 0, 0]);
+  await inherited.submit({ view, style: withParent(true) });
+  assert.deepEqual(await pixel(inherited), [0, 255, 0, 255]);
+  inherited.dispose();
+
+  // The old fetch ignores cancellation and fails late. Publishing B must not
+  // depend on finishing A, and a rejected A frame must not escape the session.
+  let began!: () => void;
+  const started = new Promise<void>(resolve => { began = resolve; });
+  let fail!: (reason: Error) => void;
+  const late = new Promise<never>((_, reject) => { fail = reject; });
+  let calls = 0;
+  const blocked = create({ loadResource: () => { calls++; began(); return late; } });
+  const remote = {
+    ...snapshot.style, sources: { g: { type: 'geojson' as const, data: 'test://delayed' } },
+  };
+  assert.equal((await blocked.submit({ style: remote, view })).status, 'applied');
+  assert.equal(calls, 0);
+  const oldFrame = blocked.render();
+  await started;
+  assert.equal((await blocked.submit(blue)).status, 'applied');
+  assert.deepEqual(await pixel(blocked), [0, 0, 255, 255]);
+  fail(new Error('late'));
+  assert.equal(await oldFrame, undefined);
+  blocked.dispose();
+  console.log('ok: map session submissions, rollback, captured state, frame ownership and late resources');
+}
