@@ -62,6 +62,18 @@ impl Renderer {
         let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
         let editor = style.editor.as_mut().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
         let changes = editor.apply_edits(edits.iter().cloned()).map_err(Error::StyleDiagnostics)?;
+        let moved = !changes.previous_indices.is_empty();
+        if moved {
+            let mut destination = vec![0; changes.previous_indices.len()];
+            for (now, &old) in changes.previous_indices.iter().enumerate() {
+                destination[old] = now;
+            }
+            if let Some(fades) = &mut self.raster_fades {
+                fades.reorder(&destination);
+            }
+            style.reorder(destination);
+        }
+        let editor = style.editor.as_ref().unwrap();
         // Apply per-property `*-transition` updates even when no paint values changed.
         let mut transition_edits = false;
         let mut paint_targets: Vec<(usize, Paint)> = Vec::new();
@@ -84,7 +96,7 @@ impl Renderer {
                 }
             }
         }
-        if changes.edited.is_empty() && !transition_edits {
+        if changes.edited.is_empty() && !transition_edits && !moved {
             return Ok(());
         }
 
@@ -95,18 +107,34 @@ impl Renderer {
 
         let mut dirty = HashMap::default();
         let mut filter_dirty = Vec::new();
-        for &i in &changes.affected {
+        // An order change can elect a new first member without changing the
+        // bucket. For splits and merges use the lowest stable slot in each
+        // final group. Distinct groups cannot claim the same slot.
+        let regroup =
+            !changes.filter_edited.is_empty() || !changes.layout_edited.is_empty() || !changes.zoom_edited.is_empty();
+        let mut buckets = Vec::new();
+        if regroup {
+            buckets.resize(style.layers.len(), usize::MAX);
+            for (layer, spec) in style.layers.iter().zip(editor.layers()) {
+                let id = &mut buckets[spec.layout_group_index()];
+                *id = (*id).min(layer.index);
+            }
+        }
+        let affected = if regroup { &changes.affected } else { &changes.edited };
+        for &i in affected {
             let layer = &mut style.layers[i];
             let spec = &editor.layers()[i];
-            let old = layer.layout_group_index();
-            let new = spec.layout_group_index();
+            let old = layer.bucket_id;
+            let new = if regroup { buckets[spec.layout_group_index()] } else { old };
             let paint_only = changes.is_paint_only(i);
             // Rounding changes the mesh even for a constant paint value. A layout
             // edit can also move an unchanged peer into or out of a group.
             let rounded = |layer: &crate::expression::style::Layer| {
                 layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance)
             };
-            let rebuild = !paint_only || (*spec.layer_type() == LayerType::Fill && (rounded(layer) || rounded(spec)));
+            let rebuild = !paint_only
+                || !matches!(spec.layer_type(), LayerType::Fill | LayerType::Line)
+                || (*spec.layer_type() == LayerType::Fill && (rounded(layer) || rounded(spec)));
             for group in [old, new] {
                 let (_, force) = dirty.entry(group).or_insert((self.bucket_inputs[group], false));
                 *force |= rebuild;
@@ -122,12 +150,25 @@ impl Renderer {
                     filter_dirty.push(i);
                     None
                 };
-                *layer = style::Layer::prepare(i, spec.clone(), filter_batch);
+                let filter_id = layer.filter_id;
+                *layer = style::Layer::prepare(layer.index, spec.clone(), filter_batch);
+                layer.filter_id = filter_id;
                 layer.promote_id = promote_id;
                 layer.paint_transitions = paint_transitions;
             } else {
                 // Peers keep their compiled plans. Only the group indices changed.
                 layer.spec = spec.clone();
+            }
+            layer.bucket_id = new;
+        }
+        if moved {
+            // Peers can have new positional group indices even if no declaration changed.
+            for (layer, spec) in style.layers.iter_mut().zip(editor.layers()) {
+                if layer.layout_group_index() != spec.layout_group_index()
+                    || layer.layout_zoom_group_index() != spec.layout_zoom_group_index()
+                {
+                    layer.spec = spec.clone();
+                }
             }
         }
         for (i, key, parsed) in pending_transitions {
@@ -157,11 +198,15 @@ impl Renderer {
                     Some(old_spec.paint(key).clone())
                 };
                 let target_unset = key == Paint::FillOutlineColor && !style.layers[i].paint_properties().is_set(key);
-                self.paint_transitions.record(i, key, old_prop, target_unset, timing);
+                self.paint_transitions.record(style.layers[i].index, key, old_prop, target_unset, timing);
             }
         }
         if !filter_dirty.is_empty() {
             for (i, group) in editor.layers().filter_groups_for_layers(&filter_dirty) {
+                // Unchanged batches may still use their original slot after a move.
+                if let Some(g) = &group {
+                    style.layers[i].filter_id = style.layers[g.index()].index;
+                }
                 style.layers[i].filter_batch = group.map(Rc::new);
             }
         }
@@ -170,15 +215,10 @@ impl Renderer {
         }
 
         // Reuse a constant mesh only if every member still needs the same inputs.
-        dirty.retain(|&group, (before, force)| {
-            *force
-                || before.per_feature()
-                || *before != self.bucket_inputs[group]
-                || !matches!(style.layers[group].layer_type(), LayerType::Fill | LayerType::Line)
-        });
+        dirty.retain(|&group, (before, force)| *force || before.per_feature() || *before != self.bucket_inputs[group]);
 
         let mut sources = HashSet::default();
-        let mut reset_symbols = false;
+        let mut reset_symbols = moved;
         for &i in &changes.edited {
             let layer = &style.layers[i];
             let paint_only = changes.is_paint_only(i);
@@ -260,10 +300,25 @@ impl Renderer {
     /// Parse a JSON array of layer edits and apply them atomically.
     ///
     /// Each entry is an object with `"type"` set to `"paint"`, `"layout"`, `"filter"`,
-    /// or `"zoom-range"`.
+    /// `"zoom-range"`, or `"move-layer"` (optional string `before`).
     pub fn apply_layer_edits_json(&mut self, json: &str) -> Result<(), Error> {
         let root: J = serde_json::from_str(json).map_err(|e| Error::Style(format!("invalid layer edits JSON: {e}")))?;
-        let items = root.as_array().ok_or_else(|| Error::Style("layer edits must be a JSON array".into()))?;
+        // Legacy edit arrays still serve direct callers. Sessions can also replay a
+        // compacted patch against a newly constructed handle (revision zero).
+        let (items, revision) = if root.is_object() {
+            let base = root["baseRevision"].as_u64().ok_or_else(|| Error::Style("invalid base revision".into()))?;
+            if base != self.style_revision {
+                return Err(Error::Style("stale style revision".into()));
+            }
+            let next = root["revision"]
+                .as_u64()
+                .filter(|&r| r > base)
+                .ok_or_else(|| Error::Style("invalid target revision".into()))?;
+            (&root["edits"], Some(next))
+        } else {
+            (&root, None)
+        };
+        let items = items.as_array().ok_or_else(|| Error::Style("layer edits must be a JSON array".into()))?;
         let mut edits = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
             let obj =
@@ -290,6 +345,14 @@ impl Renderer {
                     }
                 }
                 "filter" => LayerEdit::Filter { id, filter: obj.get("filter").cloned().unwrap_or(J::Null) },
+                "move-layer" => {
+                    let before = match obj.get("before") {
+                        None | Some(J::Null) => None,
+                        Some(J::String(id)) => Some(id.as_str()),
+                        Some(_) => return Err(Error::Style(format!("layer edit[{index}] invalid 'before'"))),
+                    };
+                    LayerEdit::MoveLayer { id, before }
+                }
                 "zoom-range" => {
                     let bound = |key: &str| -> Result<Option<f64>, Error> {
                         match obj.get(key) {
@@ -305,7 +368,11 @@ impl Renderer {
             };
             edits.push(edit);
         }
-        self.apply_layer_edits(edits)
+        self.apply_layer_edits(edits)?;
+        if let Some(revision) = revision {
+            self.style_revision = revision;
+        }
+        Ok(())
     }
 }
 
@@ -324,6 +391,88 @@ mod tests {
             {"id":"b","ref":"a","paint":{"fill-color":"blue"}},
             {"id":"border","type":"line","source":"s","paint":{"line-width":2}}
         ]})
+    }
+
+    #[test]
+    fn moves_retain_buckets_across_leader_changes_and_match_fresh_pixels() {
+        let mut doc = example();
+        doc["layers"][1] = json!({"id":"b","source":"s","type":"fill","paint":{"fill-color":"blue"}});
+        let view = View { tiled: false, ..View::tile(0, 0, 0, 128) };
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let original = r.render().unwrap();
+        let meshes = |r: &Renderer| {
+            let mut out = Vec::new();
+            for tile in r.sources["s"].buckets.borrow().values() {
+                for bucket in tile.borrow().values() {
+                    out.push(bucket.clone());
+                }
+            }
+            out
+        };
+        let warm = meshes(&r);
+        assert!(warm.len() >= 2);
+        r.apply_layer_edits([LayerEdit::move_layer("a", None)]).unwrap();
+        doc["layers"].as_array_mut().unwrap().rotate_left(1);
+        let after = r.render().unwrap();
+        assert!(original != after);
+        assert!(after == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+        let current = meshes(&r);
+        assert_eq!(warm.len(), current.len());
+        assert!(warm.iter().all(|old| current.iter().any(|new| Rc::ptr_eq(old, new))));
+        // Split and merge the relocated group, then paint its current leader.
+        for filter in [Some(false), None] {
+            r.set_filter("a", json!(filter)).unwrap();
+            if let Some(value) = filter {
+                doc["layers"][2]["filter"] = json!(value);
+            } else {
+                doc["layers"][2].as_object_mut().unwrap().shift_remove("filter");
+            }
+            assert!(r.render().unwrap() == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+        }
+        r.apply_layer_edits([LayerEdit::paint("b", Paint::FillColor, "green"), LayerEdit::move_layer("b", None)])
+            .unwrap();
+        doc["layers"][0]["paint"]["fill-color"] = json!("green");
+        doc["layers"].as_array_mut().unwrap().rotate_left(1);
+        let b = &r.style.layers[2];
+        assert_eq!(b.id(), "b");
+        assert_eq!(b.index, 1);
+        assert!(r.paint_transitions.has_layer(b.index));
+        let (start, _) = r.render_frame_ms(0, Some(0.0), 0.0).unwrap();
+        let (middle, _) = r.render_frame_ms(0, Some(150.0), 0.0).unwrap();
+        assert!(start != middle);
+        r.apply_layer_edits([LayerEdit::move_layer("b", Some("border"))]).unwrap();
+        assert!(r.paint_transitions.has_layer(r.style.layers[0].index));
+        assert!(!r.paint_transitions.has_layer(r.style.layers[2].index));
+        r.apply_layer_edits([LayerEdit::move_layer("b", None)]).unwrap();
+        let (same_time, _) = r.render_frame_ms(0, Some(150.0), 0.0).unwrap();
+        assert!(middle == same_time);
+        let (end, _) = r.render_frame_ms(0, Some(500.0), 0.0).unwrap();
+        assert!(end == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+    }
+
+    #[test]
+    fn invalid_or_stale_move_patches_cannot_publish_partial_edits() {
+        let mut r = Renderer::new(&example().to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        let before = r.render().unwrap();
+        let patch = |base, anchor: J| {
+            json!({"baseRevision":base,"revision":base+1,"edits":[
+                {"type":"paint","id":"a","property":"fill-color","value":"green"},
+                {"type":"move-layer","id":"a","before":anchor}
+            ]})
+            .to_string()
+        };
+        for bad in [patch(1, J::Null), patch(0, json!(23)), patch(0, json!("missing"))] {
+            assert!(r.apply_layer_edits_json(&bad).is_err());
+            assert_eq!(r.style_revision, 0);
+            assert!(before == r.render().unwrap());
+        }
+        let good = patch(0, J::Null);
+        r.apply_layer_edits_json(&good).unwrap();
+        assert_eq!(r.style_revision, 1);
+        assert_eq!(r.style.layers[2].id(), "a");
+        assert!(r.apply_layer_edits_json(&good).is_err());
+        r.set_style(&example().to_string()).unwrap();
+        assert_eq!(r.style_revision, 0);
     }
 
     #[test]

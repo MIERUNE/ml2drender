@@ -5,6 +5,10 @@ type Fields = Record<string, unknown>;
 // Read mutable JSON (including reactive proxies) now. Only compare against
 // values we own. Reuse equal branches so the planner can skip entire layers.
 export function capture(value: unknown, base?: unknown, immutable?: WeakMap<object, unknown>): unknown {
+  return captureField(value, base, immutable);
+}
+
+function captureField(value: unknown, base: unknown, immutable?: WeakMap<object, unknown>, identity?: 'id' | 'scope'): unknown {
   if (typeof value === 'number' && !Number.isFinite(value)) throw new TypeError('Expected a finite JSON number');
   if (value === null || typeof value !== 'object') {
     if (typeof value === 'function' || typeof value === 'bigint' || typeof value === 'symbol') {
@@ -13,17 +17,28 @@ export function capture(value: unknown, base?: unknown, immutable?: WeakMap<obje
     return value;
   }
   if (value === base || (base !== undefined && immutable?.get(value) === base)) return base;
-  const owned = captureObject(value, base, immutable);
+  const owned = captureObject(value, base, immutable, identity);
   immutable?.set(value, owned);
   return owned;
 }
 
-function captureObject(value: object, base: unknown, immutable?: WeakMap<object, unknown>): unknown {
+function captureObject(value: object, base: unknown, immutable?: WeakMap<object, unknown>, identity?: 'id' | 'scope'): unknown {
   if (Array.isArray(value)) {
     const previous = Array.isArray(base) ? base : undefined;
+    let byId: Map<string, unknown> | undefined;
     let copy: unknown[] | undefined = previous?.length === value.length ? undefined : [];
     for (let i = 0; i < value.length; i++) {
-      const item = capture(value[i] ?? null, previous?.[i], immutable);
+      const raw = value[i] ?? null;
+      let old = previous?.[i];
+      if (identity && previous && raw && typeof raw === 'object') {
+        const id = raw[identity];
+        if (typeof id === 'string' && id !== old?.[identity]) {
+          byId ??= new Map(previous.map(item => [item?.[identity], item]));
+          old = byId.get(id);
+        }
+      }
+      // Identity only selects an earlier capture. Mutable inputs still need a value comparison.
+      const item = capture(raw, old, immutable);
       if (!copy && item !== previous![i]) copy = previous!.slice(0, i);
       copy?.push(item);
     }
@@ -37,7 +52,8 @@ function captureObject(value: object, base: unknown, immutable?: WeakMap<object,
   for (const key of keys) {
     const field = (value as Fields)[key];
     if (field === undefined) continue;
-    const item = capture(field, previous?.[key], immutable);
+    const identity = key === 'layers' ? 'id' : key === 'overlays' ? 'scope' : undefined;
+    const item = captureField(field, previous?.[key], immutable, identity);
     result[key] = item;
     count++;
     if (item !== previous?.[key]) same = false;
@@ -53,16 +69,64 @@ function sameExcept(a: Fields, b: Fields, except: Set<string>): boolean {
     && Object.keys(b).every(key => except.has(key) || Object.hasOwn(a, key));
 }
 
+export type LayerMove = { type: 'move-layer'; id: string; before: string | null };
+export type StyleEdit = LayerEdit | LayerMove;
+
+// Find a longest increasing subsequence of original positions. Keep those
+// layers in place and move each remaining layer once, from top to bottom,
+// so the anchor is already in its final relative position.
+export function planMoves(old: readonly string[], next: readonly string[]): LayerMove[] | null {
+  if (old.length !== next.length) return null;
+  const positions = new Map(old.map((id, i) => [id, i]));
+  if (positions.size !== old.length || new Set(next).size !== next.length) return null;
+  const prior: number[] = [];
+  const tails: number[] = [];
+  const indices: number[] = [];
+  for (const [i, id] of next.entries()) {
+    const pos = positions.get(id);
+    if (!id || typeof id !== 'string' || pos === undefined) return null;
+    let lo = 0, hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (tails[mid] < pos) lo = mid + 1;
+      else hi = mid;
+    }
+    prior.push(lo ? indices[lo - 1] : -1);
+    tails[lo] = pos;
+    indices[lo] = i;
+  }
+  const moves: LayerMove[] = [];
+  let keep = indices.at(-1);
+  for (let i = next.length - 1; i >= 0; --i) {
+    if (i === keep) keep = prior[i];
+    else moves.push({ type: 'move-layer', id: next[i], before: next[i + 1] ?? null });
+  }
+  return moves;
+}
+
 // null means replace the document. A batch must match fresh compilation,
 // including when an edit removes one bound or an inherited property.
-export function planEdits(before: StyleSpecification, after: StyleSpecification): LayerEdit[] | null {
+export function planEdits(before: StyleSpecification, after: StyleSpecification): StyleEdit[] | null {
   if (before === after) return [];
   if (!sameExcept(before, after, layers) || before.layers.length !== after.layers.length) return null;
-  const edits: LayerEdit[] = [];
+  const reordered = after.layers.some((layer, i) => layer.id !== before.layers[i].id);
+  const edits: StyleEdit[] = [];
+  let prior: Map<string, StyleSpecification['layers'][number]> | undefined;
+  if (reordered) {
+    const moves = planMoves(before.layers.map(l => l.id), after.layers.map(l => l.id));
+    if (moves === null) return null;
+    for (const move of moves) edits.push(move);
+    prior = new Map(before.layers.map(layer => [layer.id, layer]));
+  }
   for (const [i, layer] of after.layers.entries()) {
-    const old = before.layers[i];
+    const old = prior ? prior.get(layer.id)! : before.layers[i];
     if (old === layer) continue;
     if (!sameExcept(old, layer, editable)) return null;
+    // An explicit null in a snapshot must go through document validation.
+    // In the legacy edit API it can mean removal of a declaration.
+    for (const field of editable) {
+      if ((layer as Fields)[field] === null) return null;
+    }
     const id = layer.id;
     for (const type of ['paint', 'layout'] as const) {
       if (old[type] === layer[type]) continue;
@@ -70,7 +134,6 @@ export function planEdits(before: StyleSpecification, after: StyleSpecification)
       const b = (layer[type] ?? {}) as Fields;
       for (const property of new Set([...Object.keys(a), ...Object.keys(b)])) {
         if (a[property] === b[property]) continue;
-        // An explicit null in a document is distinct from deleting a property.
         if (b[property] === null) return null;
         edits.push({ type, id, property, value: b[property] ?? null });
       }

@@ -11,7 +11,10 @@ use serde_json::Value as J;
 use std::rc::Rc;
 
 pub struct Layer {
+    // Stable slots in this renderer. Only the position in Style.layers denotes draw order.
     pub index: usize,
+    pub bucket_id: usize,
+    pub filter_id: usize,
     pub blend: Option<LayerBlend>,
     pub promote_id: Option<String>,
     pub paint_transitions: HashMap<ex::style::Paint, PartialTransition>,
@@ -31,6 +34,8 @@ impl Clone for Layer {
     // Compiled expressions and filter batches are shared, plans are filled lazily.
     fn clone(&self) -> Self {
         let mut layer = Self::with_metadata(self.index, self.spec.clone(), self.filter_batch.clone(), self.blend);
+        layer.bucket_id = self.bucket_id;
+        layer.filter_id = self.filter_id;
         layer.promote_id = self.promote_id.clone();
         layer.paint_transitions = self.paint_transitions.clone();
         layer
@@ -62,6 +67,8 @@ impl Layer {
     ) -> Self {
         Self {
             index,
+            bucket_id: spec.layout_group_index(),
+            filter_id: filter_batch.as_ref().map_or(index, |group| group.index()),
             blend,
             promote_id: None,
             paint_transitions: HashMap::default(),
@@ -224,6 +231,26 @@ impl Style {
             }
             (Err(i), Some(entry)) => self.state_readers.insert(i, entry),
             (Err(_), None) => {}
+        }
+    }
+
+    // The editor has committed its permutation. Keep plans and stable slots with
+    // their layers, and translate the small lists that address draw positions.
+    pub(crate) fn reorder(&mut self, mut destination: Vec<usize>) {
+        for (i, _) in &mut self.state_readers {
+            *i = destination[*i];
+        }
+        self.state_readers.sort_unstable_by_key(|e| e.0);
+        for (i, _) in &mut self.symbols {
+            *i = destination[*i];
+        }
+        self.symbols.sort_unstable_by_key(|e| e.0);
+        for i in 0..destination.len() {
+            while destination[i] != i {
+                let j = destination[i];
+                self.layers.swap(i, j);
+                destination.swap(i, j);
+            }
         }
     }
 

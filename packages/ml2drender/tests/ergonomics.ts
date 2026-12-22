@@ -158,6 +158,7 @@ for (const legacy of [false, true]) {
   const instantiate = WebAssembly.instantiate;
   const calls: string[] = [];
   const clock: number[] = [];
+  let stale = false;
   const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
     started.resolve();
     await ready.promise;
@@ -168,6 +169,15 @@ for (const legacy of [false, true]) {
       wrapped[name] = (...args: number[]) => {
         calls.push(name);
         if (name === 'renderer_render_frame_ms') clock.push(args[2]);
+        if (stale && name === 'renderer_apply_layer_edits') {
+          stale = false;
+          // Simulate a client with an older base, leaving the real Wasm core intact.
+          const bytes = new Uint8Array((exports.memory as WebAssembly.Memory).buffer, args[1], args[2]);
+          const patch = JSON.parse(new TextDecoder().decode(bytes));
+          assert.equal(patch.baseRevision, 2);
+          patch.baseRevision = 1;
+          bytes.set(new TextEncoder().encode(JSON.stringify(patch)));
+        }
         return fn(...args);
       };
     }
@@ -196,7 +206,14 @@ for (const legacy of [false, true]) {
     assert.equal(calls.filter(name => name === 'renderer_apply_layer_edits').length, 1);
     style.layers.reverse();
     await session.submit({ style, view });
+    assert.equal(calls.filter(name => name === 'renderer_set_style').length, 0);
+    assert.equal(calls.filter(name => name === 'renderer_apply_layer_edits').length, 2);
+    stale = true;
+    style.layers.reverse();
+    assert.equal((await session.submit({ style, view })).status, 'applied');
+    assert.equal(stale, false);
     assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
+    assert.equal((await session.submit({ style, view })).status, 'unchanged');
 
     const overlay = { scope: 'selection', style: structuredClone(polygonStyle) };
     const input = { style: polygonStyle, view, overlays: [overlay] };

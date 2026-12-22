@@ -61,7 +61,14 @@ export async function checkOverlays(create: (options?: InitOptions) => MapSessio
     assert.deepEqual(await sample(warm, 32, 64, 96), [blue, green, blue]);
     await warm.submit({ ...scoped, featureState: [] });
     assert.deepEqual(await sample(warm, 32, 64, 96), [red, green, blue]);
+    // Changing the anchor must keep both kinds of state in the same scope.
+    const pin = { ...overlay, beforeId: 'points', globalState: { points: 'red' } };
+    const moved = { ...scoped, featureState: [], overlays: [pin, scoped.overlays[1]] };
+    assert.equal((await warm.submit(moved)).status, 'applied');
+    assert.deepEqual(await sample(warm, 32, 64, 96), [red, red, blue]);
     state.selected = true;
+    assert.equal((await warm.submit(moved)).status, 'applied');
+    assert.deepEqual(await sample(warm, 32, 64, 96), [red, blue, blue]);
   } finally {
     warm.dispose();
   }

@@ -2,10 +2,11 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
   abortReason, type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
-  fetchResource, type InitOptions as CommonInitOptions, type LayerEdit, type RenderResult, styleJson, StyleSnapshot,
+  fetchResource, type InitOptions as CommonInitOptions, type RenderResult, styleJson, StyleSnapshot,
   type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
+import type { StyleEdit } from './snapshot.ts';
 
 export type {
   MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
@@ -561,7 +562,7 @@ class WasmBackend implements Backend {
     });
   }
 
-  private refreshNotifications(core: Core, edits?: readonly LayerEdit[]): void {
+  private refreshNotifications(core: Core, edits?: readonly StyleEdit[]): void {
     if (!core.subscriptions?.size && !core.backgroundErrors?.size) return;
     // Scalar paint updates cannot change visibility or glyphs. Expressions
     // and legacy functions may require new vector tile attributes.

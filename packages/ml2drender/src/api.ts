@@ -2,6 +2,7 @@
 // `MapRenderer` extend with `init`. One file, so that the two packages cannot drift apart; each runs the core on
 // its own `Backend` (WASM, or the Node-API addon).
 import type { LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
+import { planMoves, type StyleEdit } from './snapshot.ts';
 
 /** A camera, of Web Mercator (`MapRenderer.renderView`) or of a CRS (`ProjectedRenderer.renderView`). */
 export interface View {
@@ -396,7 +397,7 @@ export interface Backend {
   enqueueWrite?(write: () => void): Promise<void>;
   /** Apply synchronously so a session can publish the revision in the same turn. */
   setStyle(styleJson: string, snapshot: StyleSnapshot): void;
-  /** Apply a serialized JSON array of layer edits atomically. */
+  /** Apply a direct edit array or a revisioned session patch atomically. */
   editLayers(editsJson: string): void;
   /** Release the underlying core immediately (or once active renders settle). Idempotent. */
   dispose(): void;
@@ -583,14 +584,23 @@ function nonnegative(value: number, name: string): number {
 }
 
 export function serializeLayerEdits(edits: readonly LayerEdit[]): string {
+  return JSON.stringify(normalizeEdits(edits, false));
+}
+
+export function serializeStylePatch(edits: readonly StyleEdit[], baseRevision: number): string {
+  return JSON.stringify({ baseRevision, revision: baseRevision + 1, edits: normalizeEdits(edits, true) });
+}
+
+function normalizeEdits(edits: readonly StyleEdit[], session: boolean) {
   if (!Array.isArray(edits)) throw new TypeError('edits must be an array');
-  const normalized = edits.map((edit) => {
+  return edits.map((edit) => {
     if (!edit || typeof edit !== 'object' || Array.isArray(edit)) {
       throw new TypeError('each layer edit must be an object');
     }
     if (typeof edit.id !== 'string' || !edit.id) {
       throw new TypeError('layer edit id must be a non-empty string');
     }
+    if (session && edit.type === 'move-layer') return edit;
     if (edit.type === 'paint' || edit.type === 'layout') {
       if (typeof edit.property !== 'string' || !edit.property) {
         throw new TypeError(`${edit.type} edit property must be a non-empty string`);
@@ -610,7 +620,6 @@ export function serializeLayerEdits(edits: readonly LayerEdit[]): string {
     }
     throw new TypeError(`unknown layer edit type: ${String((edit as { type?: unknown }).type)}`);
   });
-  return JSON.stringify(normalized);
 }
 
 function applyEditsToStyleSnapshot(style: StyleSpecification, edits: Iterable<LayerEdit>): void {
@@ -673,6 +682,10 @@ export class StyleSnapshot {
   readonly #edits = new Map<string, LayerEdit>();
   #layers?: Map<string, LayerSpecification>;
   #replay?: string;
+  #originalOrder?: string[];
+  #revision = 0;
+
+  get revision(): number { return this.#revision; }
 
   constructor(style: StyleSpecification) {
     this.#base = cloneStyleForProjection(style);
@@ -680,11 +693,22 @@ export class StyleSnapshot {
 
   /** Record and return the accepted batch. Use the submitted JSON so later
    * mutations of caller-owned arrays cannot affect either snapshot. */
-  record(json: string): readonly LayerEdit[] {
+  record(json: string): readonly StyleEdit[] {
     if (json === '[]') return [];
-    const edits = JSON.parse(json) as LayerEdit[];
+    const patch = JSON.parse(json) as LayerEdit[] | { revision: number; edits: StyleEdit[] };
+    const edits = Array.isArray(patch) ? patch : patch.edits;
+    if (!Array.isArray(patch)) this.#revision = patch.revision;
     this.#layers ??= new Map(resolveLayerRefs(this.#base.layers).map(layer => [layer.id, layer]));
     for (const edit of edits) {
+      if (edit.type === 'move-layer') {
+        // Keep the accepted order, never a history of moves. No inline source data lives here.
+        const layers = this.#base.layers;
+        this.#originalOrder ??= layers.map(layer => layer.id);
+        const [moved] = layers.splice(layers.findIndex(l => l.id === edit.id), 1);
+        const at = edit.before === null ? layers.length : layers.findIndex(l => l.id === edit.before);
+        layers.splice(at, 0, moved);
+        continue;
+      }
       const key = JSON.stringify([edit.id, edit.type, 'property' in edit ? edit.property : null]);
       const layer = this.#layers.get(edit.id);
       if (layer && restoresOriginal(layer, edit)) this.#edits.delete(key);
@@ -696,8 +720,15 @@ export class StyleSnapshot {
 
   /** Serialize lazily. A zero-TTL renderer can reuse the same batch across draws. */
   get replay(): string | undefined {
-    if (!this.#edits.size) return undefined;
-    return this.#replay ??= JSON.stringify([...this.#edits.values()]);
+    if (this.#replay) return this.#replay;
+    if (!this.#revision && !this.#edits.size) return undefined;
+    const edits: StyleEdit[] = [...this.#edits.values()];
+    if (this.#originalOrder) {
+      const moves = planMoves(this.#originalOrder, this.#base.layers.map(l => l.id))!;
+      for (const move of moves) edits.push(move);
+    }
+    // A new handle starts at zero, including after a round trip to the base style.
+    return this.#replay = JSON.stringify(this.#revision ? { baseRevision: 0, revision: this.#revision, edits } : edits);
   }
 
   toStyle(name: string, tiles: (source: string) => string): StyleSpecification {

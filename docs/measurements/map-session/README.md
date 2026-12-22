@@ -63,7 +63,8 @@ a vector tile, then sample a symbol entering and leaving its zoom range during
 The [Wasm tests](../../../packages/ml2drender/tests/ergonomics.ts) count calls
 through the module exports. They check one initializer for overlapping
 submissions, zero calls for 100 equal inputs and a view/state update,
-one batch for two paint changes, and full replacement on layer reorder.
+one batch for two paint changes, one batch for a reorder, and full
+replacement when a patch arrives with a stale base revision.
 They also check clock forwarding and a replacement source with the same URL,
 and that a camera change during a draw shares its download on the same renderer.
 
@@ -106,6 +107,63 @@ After building both bindings, run `node docs/measurements/map-session/gestures.m
 The [package tests](../../../packages/ml2drender/tests/camera.ts) also project the
 anchor through a combined pan, rotation and zoom, and check all four fitted
 corners with asymmetric padding on an odd-sized viewport at four pixel ratios.
+
+## Moving a scoped layer, 2026-12-23
+
+[moves.mjs](moves.mjs) compares the session in 250562f with the prototype
+on that revision. Both sessions use the same prototype binary for each
+binding. The control submits the complete style. The trial submits a
+revisioned move. Both reuse immutable inputs and keep a warm renderer
+with infinite TTL.
+
+The base contains 383 hidden backgrounds and one red circle at index 12.
+An overlay with one green circle and a 1 MiB GeoJSON label alternates
+between anchors 8 and 16. After each move the probe checks every RGBA byte
+against the control and checks the expected center color in a 64 × 64 view.
+The workload emphasizes style replacement and transfer. It has no resource
+requests, visible labels or expensive geometry.
+
+On macOS arm64 with Node 26.13.0 and Rust 1.100.1, each process ran 10
+warmups and 40 measured pairs per binding. The first session in each pair
+alternated every two iterations. Each cell gives wall-clock p50 / p95 in
+milliseconds, using nearest ranks. The final column starts before submit
+and ends when the next render resolves. It excludes presentation.
+
+| Binding | Run | Session | Submit | Through render |
+| --- | ---: | --- | ---: | ---: |
+| Wasm | 1 | Control | 2.870 / 63.474 | 2.961 / 63.638 |
+| Wasm | 1 | Patch | 0.256 / 0.982 | 0.320 / 15.064 |
+| Wasm | 2 | Control | 4.675 / 17.451 | 4.876 / 17.626 |
+| Wasm | 2 | Patch | 0.283 / 4.222 | 0.360 / 8.248 |
+| Wasm | 3 | Control | 2.761 / 23.237 | 2.846 / 23.364 |
+| Wasm | 3 | Patch | 0.213 / 0.882 | 0.270 / 1.243 |
+| Node | 1 | Control | 3.374 / 10.921 | 4.571 / 22.761 |
+| Node | 1 | Patch | 0.430 / 1.045 | 0.958 / 10.436 |
+| Node | 2 | Control | 2.459 / 5.670 | 3.110 / 7.661 |
+| Node | 2 | Patch | 0.479 / 0.740 | 0.859 / 5.888 |
+| Node | 3 | Control | 2.242 / 4.826 | 2.658 / 5.198 |
+| Node | 3 | Patch | 0.326 / 0.574 | 0.660 / 1.883 |
+
+The medians improved in all six comparisons. Tail latencies varied widely
+between processes. Treat these as local measurements for the specified
+fixture. The [shared tests](../../../packages/ml2drender/tests/moves.ts)
+also check warm and expired handles, query order across presentations,
+rejected mixed batches and replay over 120 permutations.
+
+After building both bindings as above, run from the renderer root with
+the prototype applied and the patched VM in the adjacent `ml-style-vm`
+directory.
+
+```sh
+control=$(mktemp -d)
+git archive 250562fbb50d22fe93c270d33fda1ef7008c672f \
+  packages/ml2drender/src packages/ml2drender/package.json \
+  packages/ml2drender-node/src packages/ml2drender-node/package.json | tar -x -C "$control"
+ln -s "$PWD/packages/ml2drender-node/native" "$control/packages/ml2drender-node/native"
+for pass in 1 2 3; do
+  node docs/measurements/map-session/moves.mjs "$control"
+done
+```
 
 ## Camera updates during a draw
 

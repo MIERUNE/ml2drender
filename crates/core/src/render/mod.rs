@@ -740,7 +740,7 @@ impl BucketInputs {
 pub(crate) fn bucket_inputs(layers: &[Layer]) -> Vec<BucketInputs> {
     let mut groups = vec![BucketInputs::default(); layers.len()];
     for layer in layers {
-        if let Some(group) = groups.get_mut(layer.layout_group_index()) {
+        if let Some(group) = groups.get_mut(layer.bucket_id) {
             group.add(layer);
         }
     }
@@ -782,7 +782,7 @@ pub(crate) enum BucketKey {
 
 impl BucketKey {
     pub(crate) fn geometry(layer: &Layer, ctx: &Ctx) -> Self {
-        Self::Geometry { layout: layer.layout_group_index(), crs: ctx.transform.crs_key() }
+        Self::Geometry { layout: layer.bucket_id, crs: ctx.transform.crs_key() }
     }
 
     pub(crate) fn layout_group(&self) -> usize {
@@ -1492,7 +1492,7 @@ impl<'a> Ctx<'a> {
     /// Whether buckets of the layer's layout group need every feature at draw time.
     /// Without the table (tests and one-off contexts), keep them all.
     pub(crate) fn keeps_bucket_features(&self, layer: &Layer) -> bool {
-        self.queryable || self.bucket_inputs.get(layer.layout_group_index()).is_none_or(BucketInputs::per_feature)
+        self.queryable || self.bucket_inputs.get(layer.bucket_id).is_none_or(BucketInputs::per_feature)
     }
 
     pub(crate) fn with_state(
@@ -1855,10 +1855,8 @@ impl<'a> Ctx<'a> {
             mvt::GeomType::LineString => ex::GeometryType::LineString,
             mvt::GeomType::Polygon => ex::GeometryType::Polygon,
         };
-        let needs_geometry = self
-            .bucket_inputs
-            .get(layer.layout_group_index())
-            .map_or_else(|| layer.needs_geometry(), |g| g.geometry_readers != 0);
+        let needs_geometry =
+            self.bucket_inputs.get(layer.bucket_id).map_or_else(|| layer.needs_geometry(), |g| g.geometry_readers != 0);
         let mut prepare = |index: usize, accepted: bool| {
             let f = &tf.layer.features[index];
             let scale_geometry = || tf.scaled_geometry(index);
@@ -1894,7 +1892,7 @@ impl<'a> Ctx<'a> {
         };
         let mut cache = self.filter_matches.borrow_mut();
         let matched = layer.filter_batch.as_ref().map(|batch| {
-            let result = cache.entry((batch.index(), tf.tile)).or_insert_with(|| {
+            let result = cache.entry((layer.filter_id, tf.tile)).or_insert_with(|| {
                 let display = self.transform.zoom;
                 let env = self.eval_environment(display).with_filter_zoom(zoom);
                 batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
@@ -2435,11 +2433,7 @@ pub fn draw_fill(
         // Unlike other fill paint, rounding changes the shared mesh.
         let meters = rounding.map_or(0., |p| num(&ctx.eval(p, None, &tf.tile, tf.tile.overscaled_z as f64)));
         let key = if meters > 0. {
-            BucketKey::RoundedFill {
-                layout: layer.layout_group_index(),
-                crs: ctx.transform.crs_key(),
-                meters: meters.to_bits(),
-            }
+            BucketKey::RoundedFill { layout: layer.bucket_id, crs: ctx.transform.crs_key(), meters: meters.to_bits() }
         } else {
             BucketKey::geometry(layer, ctx)
         };

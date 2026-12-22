@@ -1,7 +1,7 @@
 import {
   type Backend, type CoreState, type CoreView, type FeatureState, type ReadonlyView, type RenderedImage,
   type ScreenCamera, type StyleSpecification, type View, StyleSnapshot, coreState, coreView, renderedImage,
-  serializeLayerEdits, styleJson,
+  serializeStylePatch, styleJson,
 } from './api.ts';
 import { capture, planEdits } from './snapshot.ts';
 import { disabled, FrameQuery, type FeatureQueryOptions, type FeatureQueryResult, type QueryGeometry } from './query.ts';
@@ -265,12 +265,13 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       } else if (edits.length || staged) {
         // init() is lazy. Even an empty batch validates a fresh core without fetching resources.
         try {
-          backend.editLayers(serializeLayerEdits(edits));
+          backend.editLayers(edits.length ? serializeStylePatch(edits, backend.snapshot.revision) : '[]');
         } catch (error) {
           // Attribute a failed fast edit to its local fragment without
           // validating whole overlays on every successful paint change.
           if (!checkFragments) validateOverlays(backend, input, previous?.input);
-          throw error;
+          if (!(error instanceof Error) || error.message !== 'style error: stale style revision') throw error;
+          backend.setStyle(styleJson(next), new StyleSnapshot(next));
         }
       }
       const revision = (previous?.revision ?? 0) + 1;

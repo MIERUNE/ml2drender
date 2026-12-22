@@ -532,6 +532,16 @@ struct RasterFades {
 }
 
 impl RasterFades {
+    // Raster fades use draw indices to look up their source in prune().
+    fn reorder(&mut self, destination: &[usize]) {
+        self.rendered =
+            std::mem::take(&mut self.rendered).into_iter().map(|(layer, ids)| (destination[layer], ids)).collect();
+        self.active = std::mem::take(&mut self.active)
+            .into_iter()
+            .map(|((layer, tile), fade)| ((destination[layer], tile), fade))
+            .collect();
+    }
+
     fn resolve_fades(
         &mut self,
         layer: usize,
@@ -648,6 +658,8 @@ pub struct Renderer {
     fades: Option<Box<symbol::fade::Fades>>,
     raster_fades: Option<Box<RasterFades>>,
     paint_transitions: transition::PaintTransitions,
+    // A session patch names a style revision. View/state-only submissions do not advance it.
+    style_revision: u64,
     // Only true inside render_inner while the current view is missing resources.
     preview: bool,
     glyph_preview: bool,
@@ -1151,6 +1163,7 @@ impl Renderer {
             fades: None,
             raster_fades: None,
             paint_transitions: Default::default(),
+            style_revision: 0,
             preview: false,
             glyph_preview: false,
             glyph_plan: Default::default(),
@@ -1245,6 +1258,7 @@ impl Renderer {
         self.raster_fades = None;
         self.paint_transitions.clear();
         self.style = compiled.style.clone();
+        self.style_revision = 0;
         self.bucket_inputs = render::bucket_inputs(&self.style.layers);
         match &self.projected {
             Some(ActiveProjection::Projected(..)) => self.rebuild_transform(),
@@ -1422,7 +1436,7 @@ impl Renderer {
             let is_symbol = *layer.layer_type() == LayerType::Symbol;
             if bucket_dirty {
                 if let Some(source) = layer.source() {
-                    invalidated_layouts.entry(source).or_default().insert(layer.layout_group_index());
+                    invalidated_layouts.entry(source).or_default().insert(layer.bucket_id);
                 }
                 if is_symbol {
                     clear_glyph_plan = true;
@@ -1435,7 +1449,7 @@ impl Renderer {
                 )
                 && let Some(source) = layer.source()
             {
-                invalidated_rounded.entry(source).or_default().insert(layer.layout_group_index());
+                invalidated_rounded.entry(source).or_default().insert(layer.bucket_id);
             }
             if visibility_dirty && is_symbol {
                 clear_glyph_plan = true;
@@ -2373,7 +2387,7 @@ impl Renderer {
 
     fn symbol_key(&self, layer: &style::Layer, tile: RenderTile) -> render::BucketKey {
         render::BucketKey::Symbol {
-            layout: layer.layout_group_index(),
+            layout: layer.bucket_id,
             wrap: tile.wrap,
             // Symbols use the output DPR even when the intermediate Mercator
             // picture is downscaled to bound raster memory.
@@ -3020,7 +3034,7 @@ impl Renderer {
                     && self.layer_opacity(layer) != Some(0.0)
                     && let Some(src) = layer.source()
                 {
-                    let entry = last_bucket_use.entry((src, layer.layout_group_index())).or_default();
+                    let entry = last_bucket_use.entry((src, layer.bucket_id)).or_default();
                     entry.0 = i;
                     entry.1 |= *layer.layer_type() == LayerType::Fill
                         && layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance);
@@ -3271,8 +3285,7 @@ impl Renderer {
                 }
                 _ => {}
             });
-            if let Some(&(last, rounded)) =
-                last_bucket_use.get(&(layer.source().unwrap_or(""), layer.layout_group_index()))
+            if let Some(&(last, rounded)) = last_bucket_use.get(&(layer.source().unwrap_or(""), layer.bucket_id))
                 && last == i
             {
                 let key = render::BucketKey::geometry(layer, lctx);
@@ -3280,7 +3293,7 @@ impl Renderer {
                     let mut cache = buckets.borrow_mut();
                     cache.remove(&key);
                     if rounded {
-                        cache.retain(|k, _| !matches!(k, render::BucketKey::RoundedFill {layout,..} if *layout == layer.layout_group_index()));
+                        cache.retain(|k, _| !matches!(k, render::BucketKey::RoundedFill {layout,..} if *layout == layer.bucket_id));
                     }
                 }
             }
@@ -9024,6 +9037,28 @@ mod tests {
         assert!(r.render_frame_ms(0, Some(500.0), 0.0).unwrap().1);
 
         (r, style)
+    }
+
+    #[test]
+    fn moving_raster_preserves_its_crossfade() {
+        let (style, red, blue, view) = raster_fade_fixture(Some(300.0));
+        let mut doc: J = serde_json::from_str(&style).unwrap();
+        doc["layers"].as_array_mut().unwrap().push(serde_json::json!({
+            "id":"hidden", "type":"background", "layout":{"visibility":"none"}
+        }));
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        r.needs();
+        r.provide("/tile/0/0/0", Some(&red));
+        r.render_frame_ms(0, Some(0.0), 0.0).unwrap();
+        r.set_view(View { zoom: 1.0, ..view });
+        r.needs();
+        r.render_frame_ms(0, Some(500.0), 0.0).unwrap();
+        r.provide("/tile/1/0/0", Some(&blue));
+        assert!(r.render_frame_ms(0, Some(500.0), 0.0).unwrap().1);
+        let before = r.render_frame_ms(0, Some(600.0), 0.0).unwrap();
+        r.apply_layer_edits([LayerEdit::move_layer("r", None)]).unwrap();
+        assert!(r.raster_fades.as_ref().unwrap().active.keys().any(|(i, _)| *i == 1));
+        assert!(before == r.render_frame_ms(0, Some(600.0), 0.0).unwrap());
     }
 
     #[test]
