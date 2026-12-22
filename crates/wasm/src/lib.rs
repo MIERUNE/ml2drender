@@ -104,6 +104,22 @@ pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
     drop(unsafe { Vec::from_raw_parts(ptr, 0, len) });
 }
 
+/// Check a session overlay before publishing the composed style.
+///
+/// # Safety
+/// `ptr` and `len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn validate_overlay(ptr: *const u8, len: usize) -> u32 {
+    let json = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
+    match CompiledStyle::validate_overlay(&json) {
+        Ok(()) => 1,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            0
+        }
+    }
+}
+
 /// Return a new instance-local style handle, or zero on error.
 ///
 /// # Safety
