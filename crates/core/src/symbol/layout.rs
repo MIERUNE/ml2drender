@@ -276,7 +276,8 @@ pub struct SymbolInstance {
     pub vertical_text_box: Option<CollisionBox>,
     pub icon_box: Option<CollisionBox>,
     pub vertical_icon_box: Option<CollisionBox>,
-    pub feature_index: usize,
+    /// Index in `SymbolBucket::features`, shared with the placed glyphs and icons.
+    pub feature: usize,
     pub num_glyph_vertices: usize,
     pub num_vertical_glyph_vertices: usize,
     pub num_icon_vertices: usize,
@@ -1557,7 +1558,7 @@ impl Builder<'_> {
             vertical_text_box,
             icon_box,
             vertical_icon_box,
-            feature_index: f.index,
+            feature: c.fi,
             num_glyph_vertices,
             num_vertical_glyph_vertices,
             num_icon_vertices,

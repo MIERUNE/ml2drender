@@ -954,6 +954,100 @@ impl LineBucket {
     }
 }
 
+// Apply the GL JS query offset at the intersection of neighboring offset
+// segments. Keep endpoints on their own normal and ignore repeated vertices.
+fn offset_path(points: impl Iterator<Item = P>, offset: f64) -> impl Iterator<Item = (P, P)> {
+    let mut last = None;
+    let mut points = points.filter(move |&p| last.replace(p) != Some(p)).peekable();
+    let mut incoming = [0., 0.];
+    std::iter::from_fn(move || {
+        let point = points.next()?;
+        if offset == 0. {
+            return Some((point, [0., 0.]));
+        }
+        let outgoing = points.peek().map_or([0., 0.], |&p| perp(unit(sub(p, point))));
+        let sum = add(incoming, outgoing);
+        incoming = outgoing;
+        let len = mag(sum);
+        let normal = if len == 0. { [0., 0.] } else { mult(sum, 1. / len) };
+        let dot = normal[0] * outgoing[0] + normal[1] * outgoing[1];
+        Some((point, mult(normal, if dot == 0. { offset } else { offset / dot })))
+    })
+}
+
+impl LineBucket {
+    // Index each source path once before any thin-line drawing or fallback.
+    // Tessellation can insert extra vertices at sharp corners and round joins.
+    fn capture(
+        &self,
+        index: &mut crate::FeatureIndex,
+        layer: &Layer,
+        ctx: &Ctx,
+        tf: &TileFeatures,
+        tr: P,
+        shared: Option<LinePaint>,
+    ) {
+        index.begin_tile(tf.mask);
+        let transform = ctx.transform;
+        let to_world = ctx.tile_to_world(&tf.tile);
+        let globe = transform.warp().filter(|w| w.is_globe());
+        let dimensions = |f: &BucketFeature| {
+            let value = |key| num(&ctx.paint(layer, key, Some(f), &tf.tile));
+            let (width, gap, offset) = match shared {
+                Some(p) => (p.width, p.gap, p.offset),
+                None => (value(Paint::LineWidth), value(Paint::LineGapWidth), value(Paint::LineOffset)),
+            };
+            let half = if gap > 0. { gap / 2. + width } else { width / 2. };
+            (if width > 0. { half * transform.pixel_ratio } else { 0. }, offset)
+        };
+        let project = |(p, delta): (P, P)| {
+            let w = to_world(p);
+            let shift = if let Some(warp) = globe
+                && delta != [0., 0.]
+            {
+                let correction = warp.globe_pitched_correction(mult(w, 1. / transform.world_size));
+                add(tr, mult(delta, correction))
+            } else {
+                add(tr, delta)
+            };
+            // The z0 antimeridian clip is local to this tile. The camera can
+            // display a wrapped copy whose world x lies outside [0, world_size].
+            if globe.is_some()
+                && tf.tile.canonical.z == 0
+                && !(0.0..=EXTENT).contains(&(p[0] + shift[0] * EXTENT / ctx.tile_px(&tf.tile)))
+            {
+                return None;
+            }
+            transform.on_map(add(w, shift))
+        };
+        match &*self.geom.borrow() {
+            LineGeom::Raw(raw) => {
+                for &fl in &raw.lines {
+                    let f = &self.features[fl.feature_index()];
+                    let (radius, offset) = dimensions(f);
+                    for path in raw.paths(fl) {
+                        index.line_path(offset_path(path.iter().copied(), offset).map(project), radius);
+                    }
+                    index.finish_cached_feature(tf, f);
+                }
+            }
+            LineGeom::Tessellated(tess) => {
+                for &fl in &tess.lines {
+                    let f = &self.features[fl.feature_index()];
+                    let (radius, offset) = dimensions(f);
+                    let slice = tess.slice(fl);
+                    for (i, &start) in slice.line_starts.iter().enumerate() {
+                        let end = slice.line_starts.get(i + 1).map_or(slice.vertices.len(), |&s| s as usize);
+                        let path = slice.vertices[start as usize..end].iter().filter(|v| v.source_point).map(|v| v.pos);
+                        index.line_path(offset_path(path, offset).map(project), radius);
+                    }
+                    index.finish_cached_feature(tf, f);
+                }
+            }
+        }
+    }
+}
+
 const MIN_OPACITY: f64 = 0.01;
 
 #[allow(clippy::too_many_arguments)]
@@ -966,7 +1060,11 @@ pub fn draw_line(
     map_max_zoom: f64,
     has_gradient: bool,
     has_pattern: bool,
+    mut queries: Option<&mut crate::FeatureIndex>,
 ) {
+    if let Some(index) = &mut queries {
+        index.begin_layer(layer, target.clip);
+    }
     let dpr = ctx.transform.pixel_ratio;
     let keys = [
         Paint::LineOpacity,
@@ -1029,12 +1127,11 @@ pub fn draw_line(
                 c: color(&p(crate::expression::style::Paint::LineColor), opacity),
             })
         };
-        let shared = if shared_paint {
-            let Some(values) = paint(None) else { continue };
-            Some(values)
-        } else {
-            None
-        };
+        let shared = shared_paint.then(|| paint(None)).flatten();
+        let transparent = shared_paint && shared.is_none();
+        if transparent && queries.is_none() {
+            continue;
+        }
         // Patterns take over the whole layer. Dashes use the integer camera zoom.
         let dash_index = |dashes: &mut Vec<(Vec<f64>, bool, Dash)>, f: Option<&BucketFeature>| {
             let Value::Array(a) = ctx.eval_paint(layer, dash, f, &tf.tile, floor_zoom) else {
@@ -1109,6 +1206,12 @@ pub fn draw_line(
                 bucket
             }
         };
+        if let Some(index) = &mut queries {
+            bucket.capture(index, layer, ctx, tf, tr, shared);
+            if transparent {
+                continue;
+            }
+        }
         let to_world = ctx.tile_to_world(&tf.tile);
         let tile_affine = can_thin_layer.then(|| {
             let w0 = to_world([0.0, 0.0]);
@@ -2454,7 +2557,7 @@ mod tests {
         let mask = raster::Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
         let tf = TileFeatures { tile, layer: &roads, mask: &mask, buckets: Some(&buckets) };
         let mut target = Target::new(512, 512);
-        draw_line(&mut target, &style.layers[0], &ctx, std::slice::from_ref(&tf), 9, 22., false, false);
+        draw_line(&mut target, &style.layers[0], &ctx, std::slice::from_ref(&tf), 9, 22., false, false, None);
         let key = crate::render::BucketKey::geometry(&style.layers[0], &ctx);
         let bucket = tf.cached_bucket::<LineBucket>(key).unwrap();
         let geom = bucket.geom.borrow();
@@ -2486,7 +2589,7 @@ mod tests {
         let tiles = [TileFeatures { tile, layer: &roads, mask: &mask, buckets: Some(&buckets) }];
         let draw = || {
             let mut target = Target::new(32, 32);
-            draw_line(&mut target, &style.layers[0], &ctx, &tiles, 9, 22., false, false);
+            draw_line(&mut target, &style.layers[0], &ctx, &tiles, 9, 22., false, false, None);
             target.px
         };
         let first = draw();
