@@ -142,7 +142,7 @@ const image = await limit(() => renderer.renderTile({ z, x, y }));
 ### Declarative map sessions
 
 Use `createMapSession()` from either JavaScript package when the application owns the map state.
-Submit one complete snapshot per UI update. A session captures JSON values immediately,
+Submit one complete snapshot per UI update. A session captures JSON values and image bytes immediately,
 including nested changes on reactive proxies. The first submission starts initialization.
 
 ```ts
@@ -184,7 +184,7 @@ await update({ style, view, globalState: { selectedId } });
 // In component cleanup, call unsubscribe() and session.dispose().
 ```
 
-- `submit({ style, view, globalState, featureState })` publishes one revision, independently of tile loading.
+- `submit({ style, view, globalState, featureState, images })` publishes one revision, independently of tile loading.
   Omitted state overrides are cleared. An invalid update leaves the previous revision available.
   Equal inputs return `unchanged`. A newer input supersedes a pending submission, even when returning
   to the currently applied value. Equal pending submissions share a promise.
@@ -202,6 +202,34 @@ await update({ style, view, globalState: { selectedId } });
   as resources arrive. Only `needsRedraw` requests a follow-up animation frame.
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
+
+#### Declare runtime images
+
+Pass a complete `images` record to the session in either package. Keys are the
+names used by icons, patterns and `image` expressions in the base and overlays.
+A runtime image wins over the same name in a sprite sheet, even if the sheet
+arrives later. Remove the key to reveal the sprite or a fallback expression.
+
+```ts
+import type { MapImage, MapSession, MapSnapshot } from '@ml2drender/wasm';
+
+async function updatePin(session: MapSession, map: MapSnapshot, png: Uint8Array) {
+  const pin: MapImage = { data: png, pixelRatio: 2 };
+  return session.submit({ ...map, images: { ...map.images, pin } });
+}
+```
+
+Use PNG, JPEG or WebP bytes without dimensions, or supply `width`, `height`
+and straight RGBA8 `data` together. Canvas `ImageData` with 8-bit channels
+has this shape. `pixelRatio` defaults to 1. Set `sdf: true` for a signed
+distance field icon. Invalid images reject the whole submission.
+
+Keep passing the record when changing styles. A warm session transfers only
+changed images and removals. Replacing the renderer restores the complete set.
+`submit` captures bytes synchronously. With `immutable: true`, replace the
+record and changed entries. In Svelte, replace a typed array when changing
+its contents so the reactive effect observes the assignment. If the host
+loads bytes asynchronously, discard obsolete responses before submitting.
 
 #### Control a Web Mercator camera
 
@@ -416,8 +444,8 @@ await session.submit({ style: nightStyle, view }); // Remove the overlay and its
   Duplicate scopes, duplicate local layer IDs and invalid overlay expressions reject the update.
 - Top-level overrides affect the base. Each overlay has its own `globalState` and
   `featureState`. Omitting a global override restores the local default.
-  All fragments use the base projection, glyphs and sprites. Session overlays do not yet
-  accept runtime image registrations.
+  All fragments share the base projection, glyphs, sprites and
+  [runtime image names](#declare-runtime-images).
 
 ### Rendering methods
 
@@ -555,6 +583,11 @@ Use `renderer.add_image(name, bytes, pixel_ratio, sdf)?` to register a PNG, JPEG
 or WebP for patterns, icons and image expressions. Supply a new name and a finite,
 positive pixel ratio. To replace a registered image, call `renderer.remove_image(name)?`
 and register the new image. Removal is limited to images added by the caller.
+
+`renderer.sync_images_json(base, json, bytes)?` applies an atomic batch.
+Use base zero for a full replacement or the last returned revision for a patch.
+A zero result requests a fresh full replacement. The [method documentation](crates/core/src/sprite.rs)
+describes the metadata and binary payload.
 
 The renderer retains registered images when the pixel ratio changes or a replacement
 style uses the same sprite sources. Changing those sources clears the registrations.

@@ -62,7 +62,8 @@ const layers = filter => [{
     : { paint: { [type + '-color']: '#ff0000', ...(type === 'line' && { 'line-width': 4 }) } }),
 }];
 const submitted = promise => { commits.push(promise); };
-const snapshot = (filter, center = [0, 0]) => ({
+const snapshot = (filter, center = [0, 0], images) => ({
+  images,
   view: { center, zoom: 2, width: 16, height: 16 },
   style: {
     version: 8,
@@ -71,12 +72,14 @@ const snapshot = (filter, center = [0, 0]) => ({
   },
   overlays: overlays ? [{ scope: 'points', style: { sources, layers: layers(filter) } }] : undefined,
 });
-async function checkPixel(session, visible) {
+const blue = [0, 0, 255, 255];
+const square = color => ({ width: 8, height: 8, data: Uint8ClampedArray.from(Array(64).fill(color).flat()) });
+async function checkPixel(session, visible, color = [255, 0, 0, 255]) {
   const frame = await session.render(0);
   let drawn = false;
   session.present(frame, image => {
     const i = (8 * 16 + 8) * 4;
-    assert.deepEqual([...image.data.subarray(i, i + 4)], visible ? [255, 0, 0, 255] : [0, 0, 0, 0]);
+    assert.deepEqual([...image.data.subarray(i, i + 4)], visible ? color : [0, 0, 0, 0]);
     drawn = true;
   });
   assert.ok(drawn);
@@ -118,8 +121,8 @@ function drag(session) {
 }
 const react = createRoot(root);
 const reactMotion = createMercatorMotion();
-const show = (id, center) => act(() => react.render(createElement(StrictMode, null,
-  createElement(ReactMap, { input: snapshot(['==', ['id'], id], center), motion: reactMotion }))));
+const show = (id, center, images) => act(() => react.render(createElement(StrictMode, null,
+  createElement(ReactMap, { input: snapshot(['==', ['id'], id], center, images), motion: reactMotion }))));
 await show(1);
 assert.deepEqual((await Promise.all(commits)).map(result => result.status), ['disposed', 'applied']);
 assert.equal(await sessions[0].render(), undefined);
@@ -156,6 +159,15 @@ assert.equal(commits.length, 104);
 assert.equal((await commits.at(-1)).status, 'applied');
 await act(() => checkPixel(sessions[1], false));
 assert.equal(marker(), '3 @ 8,8');
+if (type === 'symbol') {
+  await show(1, [0, 0], { square: square(blue) });
+  assert.equal((await commits.at(-1)).status, 'applied');
+  await show(1, [0, 0], { square: square(blue) });
+  assert.equal((await commits.at(-1)).status, 'unchanged');
+  await act(() => checkPixel(sessions[1], true, blue));
+  await show(1);
+  await act(() => checkPixel(sessions[1], true));
+}
 const reactPending = reactMotion.easeTo(here, { zoom: 4 }, 320);
 await act(() => react.unmount());
 assert.equal(reactPending.sample(400), undefined);
@@ -200,6 +212,21 @@ assert.equal((await commits.at(-1)).status, 'applied');
 await checkPixel(live, false);
 flushSync();
 assert.equal(marker(), '3 @ 8,8');
+if (type === 'symbol') {
+  app.select(1);
+  app.setSquare(square([0, 255, 0, 255]).data);
+  flushSync();
+  assert.equal((await commits.at(-1)).status, 'applied');
+  await checkPixel(live, true, [0, 255, 0, 255]);
+  app.setSquare(square(blue).data);
+  flushSync();
+  assert.equal((await commits.at(-1)).status, 'applied');
+  await checkPixel(live, true, blue);
+  app.setSquare(undefined);
+  flushSync();
+  assert.equal((await commits.at(-1)).status, 'applied');
+  await checkPixel(live, true);
+}
 const sveltePending = motion.flyTo(live.presented.getSnapshot().view, { zoom: 4 }, 100);
 await unmount(app);
 assert.equal(sveltePending.sample(200), undefined);
