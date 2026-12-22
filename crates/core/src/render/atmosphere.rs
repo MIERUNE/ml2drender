@@ -283,11 +283,31 @@ impl Samples {
 fn screen<const N: usize>(pixel: &mut [u8; 4], scatter: [f32; N]) {
     for (dst, src) in pixel.iter_mut().zip(scatter) {
         let value = *dst as f32 + (255. - *dst as f32) * src;
-        #[cfg(target_arch = "wasm32")]
-        let rounded = super::raster::round(value);
-        #[cfg(not(target_arch = "wasm32"))]
-        let rounded = value.round();
-        *dst = rounded as u8;
+        // Match simd::round_bytes. Adding 0.5 itself would also round
+        // the f32 just below 0.5 up to 1.
+        *dst = (value + 0.5_f32.next_down()) as u8;
+    }
+}
+
+// The caller checked opacity. Screen leaves each destination alpha at 255.
+#[inline]
+fn screen_span(pixels: &mut [[u8; 4]], a: [f32; 4], step: [f32; 4]) {
+    let (start, tail) = cfg_select! {
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            target_arch = "x86_64",
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+        ) => {{
+            let (chunks, tail) = pixels.as_chunks_mut::<4>();
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                super::simd::screen_atmosphere(simd, chunks, a, step);
+            });
+            (chunks.len() * 4, tail)
+        }}
+        _ => { (0, pixels) }
+    };
+    for (i, dst) in tail.iter_mut().enumerate() {
+        screen::<3>(dst, std::array::from_fn(|c| a[c] + (start + i) as f32 * step[c]));
     }
 }
 
@@ -317,10 +337,7 @@ fn draw_span(pixels: &mut [[u8; 4]], x: usize, left: Sample, right: Sample, samp
                 // Premultiplied endpoints give zero RGB throughout this chord.
                 return;
             }
-            for (i, dst) in pixels.iter_mut().enumerate() {
-                // Every destination is opaque. Screen leaves its alpha at 255.
-                screen::<3>(dst, std::array::from_fn(|c| a[c] + i as f32 * step[c]));
-            }
+            screen_span(pixels, a, step);
             return;
         }
     }
@@ -727,6 +744,40 @@ mod tests {
             .unwrap();
             let sun = sky.sun(&view, &env);
             assert!(sun.into_iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{anchor} {sun:?}");
+        }
+    }
+
+    #[test]
+    fn screen_matches_scalar_rounding_at_byte_boundaries() {
+        for n in 0..=255 {
+            let s = (n as f32 + 0.5) / 255.;
+            let scatter = [s.next_down(), s, s.next_up(), s];
+            let mut pixel = [0; 4];
+            screen(&mut pixel, scatter);
+            assert_eq!(pixel, scatter.map(|x| (255. * x).round() as u8));
+        }
+    }
+
+    #[test]
+    fn opaque_screen_matches_individual_pixels_across_chunks_and_tails() {
+        let a = [1., 0., 0.5, 1.];
+        let b = [0., 0.9, 0.125, 1.];
+        for len in 1..=SPAN {
+            let step: [f32; 4] = std::array::from_fn(|c| (b[c] - a[c]) / len as f32);
+            let mut row: [[u8; 4]; SPAN] = std::array::from_fn(|i| {
+                let x = i as u8 * 17;
+                [x, 255 - x, x ^ 0x55, 255]
+            });
+            let mut expected = row;
+            for (i, pixel) in expected[..len].iter_mut().enumerate() {
+                for c in 0..3 {
+                    let dst = pixel[c] as f32;
+                    let scatter = a[c] + i as f32 * step[c];
+                    pixel[c] = (dst + (255. - dst) * scatter).round() as u8;
+                }
+            }
+            screen_span(&mut row[..len], a, step);
+            assert_eq!(row, expected, "span length {len}");
         }
     }
 
