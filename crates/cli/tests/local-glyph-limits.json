@@ -1,0 +1,12 @@
+{
+  "symbol-placement/point-polygon-high-zoom": {
+    "max_diff_pixels": 19,
+    "max_hyab_rmse": 0.009788,
+    "reason": "Noto Latin glyphs from tests/local-glyphs.json stand in for the browser font of a style without a glyphs URL."
+  },
+  "text-local-glyphs/complex-script": {
+    "max_diff_pixels": 57,
+    "max_hyab_rmse": 0.016553,
+    "reason": "Noto Sans Devanagari glyphs from tests/local-glyphs.json; outline edges differ from the canvas reference."
+  }
+}

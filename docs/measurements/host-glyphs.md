@@ -71,7 +71,7 @@ separation between cached styles, and rejection of truncated bitmaps.
 
 ## Glyphs drawn from Noto in CI
 
-A host without its own rasterizer can draw entries in Rust:
+A host without its own rasterizer can draw entries in Rust.
 `LocalFont::new(bytes)` decodes an OpenType, TrueType or WOFF2 font and
 `LocalGlyphs::insert_from_font(stack, text, &font)` draws one grapheme with
 the declared-font rasterizer. The bitmap and metrics have the layout above.
@@ -84,7 +84,7 @@ installs, and lists the 22 graphemes in those cases. No test IDs, placement data
 reference images reach the renderer. The table is the same for every case.
 Only the 400 weight is installed, so the `Open Sans Semibold` stack also uses it.
 
-Against the GL JS `e99b5baab` images (2026-12-22, base `59c54a5`):
+The table compares rendering against the GL JS `e99b5baab` images (2026-12-22, base `59c54a5`).
 
 | Case | Without host glyphs | Noto in Rust | Chrome TinySDF (macOS) |
 | --- | --- | --- | --- |
@@ -97,10 +97,20 @@ Against the GL JS `e99b5baab` images (2026-12-22, base `59c54a5`):
 
 "diff" is the GL JS fraction of differing pixels. The Chrome column is the
 earlier browser-atlas prototype and is not run in CI. The two passing cases
-have limits in `crates/cli/tests/font-faces.json`. These limits replace the
-known-failure entries in `font-faces` builds. The default PBF-only build keeps the
-known failures. All other cases render identical images with and without the
-Noto table.
+have [local glyph limits](../../crates/cli/tests/local-glyph-limits.json)
+that replace the two known failures in `font-faces` builds. Both cases stay
+in the common coverage list. The default PBF-only build keeps its existing
+limits. All other cases render identical images with and without the Noto table.
+
+The [declared font cases](../../crates/cli/tests/font-faces.json) are separate.
+`scripts/test-font-faces.ts` verifies that each one actually requests a
+WOFF2 file. The two local glyph cases get their glyphs from the host.
+
+On macOS arm64 the native and WASI SIMD runners with `font-faces` agreed on
+all 1,877 outcomes, including skips and projected snapshots. Both measured
+57 and 19 differing pixels for the two new passes. The RGBA hashes for
+`complex-script` differed between targets (HyAB RMSE 0.01654609 and
+0.01654607). Within each build, all 1,486 redraws matched the first frame.
 
 The reference images draw the bold Devanagari and Khmer cases with a heavier
 face. Its advances match Noto 400, but the outlines differ. The 600 and 700
@@ -116,6 +126,13 @@ sh scripts/fetch-fixtures.sh
 cargo build --release --locked -p ml2drender-cli --features font-faces
 ML2D_VERIFY_REUSE=1 target/release/ml2drender render-tests          # Noto table
 ML2D_LOCAL_GLYPHS= target/release/ml2drender render-tests           # no host glyphs
+```
+
+To repeat the Noto comparison on WASI SIMD, run the same CLI under Node.
+
+```sh
+cargo build --locked -p ml2drender-cli --features font-faces --profile wasm --target wasm32-wasip1
+node scripts/render-wasm.ts
 ```
 
 `ML2D_LOCAL_GLYPHS` set to a path replaces the Noto table with a JSON object
