@@ -50,6 +50,14 @@ import { install } from '@ml2drender/testing';
 install({ mode: 'none' });
 ```
 
+`install` returns a function that goes back to what was installed before. For a test that needs WebGL:
+
+```ts
+const restore = install({ mode: 'webgl' });
+// create the map and test it
+restore();
+```
+
 ## What fails a test
 
 `settled` never paints a picture it knows to be wrong. It reports an uncaught error that names the cause for:
@@ -57,20 +65,24 @@ install({ mode: 'none' });
 - a pitched or rolled map, terrain, and `fill-extrusion` and custom layers (deck.gl, three.js)
 - canvas and video sources, MLT tiles, and sources added with `addSourceType`
 - `font-faces`, `symbol-height-offset`, projections added with `addProjection`, and `crossSourceCollisions: false`
-- images drawn with WebGL, and sprite images changed with `updateImage`
+- images drawn with WebGL, and sprite images changed with `updateImage` or `removeImage`
+- a globe with `setVerticalFieldOfView`
+- on GL JS 6, text whose characters combine into one shape, such as Hindi and Thai
 
-Use `webgl` for those tests. Keep a few tests on WebGL in any case: with this package, nothing checks that your map draws in WebGL.
+Use WebGL for those tests. Keep a few tests on WebGL in any case: with this package, nothing checks that your map draws in WebGL.
 
 ## Things to know
 
 - **Screenshots** are close to WebGL but not identical. Create the baselines in the mode that you compare in.
 - **Label fades** are off in both modes. Paint transitions are not: each `setPaintProperty` takes 300 ms unless the style has `"transition": { "duration": 0 }`.
-- **Animations** are not painted. The canvas keeps the last settled picture while the map moves.
+- **Animations** are not painted. The canvas keeps the last settled picture while the map moves. If the map moves from the start, `load` fires with a blank canvas.
+- **Requests**: `settled` fetches the style's tiles, sprites and other sources a second time, apart from fonts. This matters for tests that count requests or answer each one once. It does not refetch tiles that expire, only those the app refreshes with `refreshTiles`.
 - **Characters drawn with local fonts**, such as Japanese by default, are slightly softer than in WebGL.
 - **Debug overlays** (`showTileBoundaries`, `showCollisionBoxes`) are not painted.
 - **Custom protocols** need their names, because the app's handlers are not visible from outside: `test.use({ mapProtocols: ['pmtiles'] })`, or `install({ protocols: ['pmtiles'] })` before the app calls `addProtocol`.
 - **Content Security Policy**: the page must allow `'wasm-unsafe-eval'` and requests to its own origin.
-- **Supported versions**: MapLibre GL JS 5.24.2 and later 5.x, and 6.15 and later 6.x. The package reads GL JS internals, so a new release can break it. It then fails tests instead of passing them.
+- **Request mocks**: in Playwright, a `page.route` that blocks unknown requests must let `/__ml2drender__/renderer.wasm` through.
+- **Supported versions**: MapLibre GL JS 5.24.2 and later 5.x, and 6.22 and later 6.x. The package reads GL JS internals, so a new release can break it. It then fails tests instead of passing them.
 
 ## Development
 

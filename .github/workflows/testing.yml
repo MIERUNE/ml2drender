@@ -1,5 +1,5 @@
 # Check @ml2drender/testing against software WebGL. It reads internals of MapLibre GL JS, so it also
-# runs every week on the newest release.
+# runs every week on the newest release that is at least a week old (minimumReleaseAge).
 name: Testing package
 
 on:
@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: testing-${{ github.ref }}
+  group: testing-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -36,7 +36,7 @@ jobs:
           key: fixtures-${{ hashFiles('scripts/fetch-fixtures.sh', 'scripts/fetch-font-faces.py') }}
       - run: test -d fixtures/render || pnpm fixtures
       - run: pnpm install --frozen-lockfile
-      - name: Use the newest GL JS
+      - name: Use the newest GL JS 6
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: pnpm --filter @ml2drender/testing update --latest maplibre-gl
       - run: pnpm build:wasm

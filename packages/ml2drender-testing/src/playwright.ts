@@ -37,8 +37,11 @@ export async function installInContext(context: BrowserContext, options: Omit<In
     const { message } = event.error();
     if (message.startsWith(ERROR_PREFIX)) errors.push(message);
   });
-  await context.route((url) => url.pathname === WASM_PATH, (route) => route.fulfill({ contentType: 'application/wasm', body: wasm }));
-  await context.addInitScript({ content: `(() => {\n${script}\ninstall(${JSON.stringify({ ...options, wasm: WASM_PATH })});\n})();` });
+  await context.route((url) => url.pathname === WASM_PATH, (route) =>
+    route.fulfill({ contentType: 'application/wasm', headers: { 'access-control-allow-origin': '*' }, body: wasm }));
+  // A page without an origin, such as one from `page.setContent`, has no path of its own.
+  const url = `location.protocol.startsWith('http') ? '${WASM_PATH}' : 'https://ml2drender.invalid${WASM_PATH}'`;
+  await context.addInitScript({ content: `(() => {\n${script}\ninstall({ ...${JSON.stringify(options)}, wasm: ${url} });\n})();` });
   return () => { if (errors.length) throw new Error([...new Set(errors)].join('\n')); };
 }
 

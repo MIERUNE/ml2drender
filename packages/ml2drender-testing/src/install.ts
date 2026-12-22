@@ -7,8 +7,11 @@
 import type { FeatureIdentifier, Map as GLMap, StyleSpecification } from 'maplibre-gl';
 
 export interface InstallOptions {
-  /** `settled` (default) paints the map with ml2drender when it stops changing. `none` paints nothing. */
-  mode?: 'settled' | 'none';
+  /**
+   * `settled` (default) paints the map with ml2drender when it stops changing. `none` paints nothing.
+   * `webgl` leaves maps alone, to undo an earlier `install` for a while.
+   */
+  mode?: 'settled' | 'none' | 'webgl';
   /** URL of `@ml2drender/wasm/renderer.wasm`. Required for `settled`. */
   wasm?: string | URL;
   /** Schemes the app registers with `addProtocol`, such as `pmtiles`. Install before the app registers them. */
@@ -22,8 +25,9 @@ type ProtocolHandler = (request: object, controller: AbortController) => Promise
 
 /** What the app does not expose and this reads from GL JS. Checked in CI for each supported version. */
 interface Internals {
-  painter: { render(...args: unknown[]): void };
+  painter: { context: unknown; render(...args: unknown[]): void };
   style: {
+    tileManagers: Record<string, { used: boolean; prepare(context: unknown): void }>;
     imageManager: {
       images: Record<string, GLImage>;
       beginFrame(): void;
@@ -32,6 +36,7 @@ interface Internals {
     glyphManager: { entries: Record<string, { glyphs: object; requests: Record<number, Promise<Record<number, GLGlyph | null>>> }> };
   };
   _requestManager: { transformRequest(url: string, type: string): RequestParameters | Promise<RequestParameters> };
+  _containerDimensions(): number[];
   _fadeDuration: number;
   _crossSourceCollisions: boolean;
   _zoomLevelsToOverscale: number | undefined;
@@ -39,6 +44,13 @@ interface Internals {
 type RequestParameters = { url: string } & Pick<RequestInit, 'method' | 'headers' | 'body' | 'credentials' | 'cache'>;
 interface GLImage {
   data: { width: number; height: number; data: Uint8Array };
+  pixelRatio: number;
+  sdf: boolean;
+  stretchX?: [number, number][];
+  stretchY?: [number, number][];
+  content?: number[];
+  textFitWidth?: string;
+  textFitHeight?: string;
   version?: number;
   userImage?: { render?(): boolean };
   isWebGLImage?: boolean;
@@ -69,27 +81,80 @@ interface Wasm {
   renderer_render(handle: number, oldest: number): number;
 }
 
+interface Installed {
+  mode: 'settled' | 'none' | 'webgl';
+  compile(): Promise<WebAssembly.Module>;
+  handlers: Map<string, ProtocolHandler>;
+}
+
+/** The latest `install`, which decides about new maps. */
+let current: Installed | undefined;
+let unpatch: (() => void) | undefined;
+
 /**
  * Take over every map the page creates from now on. Call it before the app creates one.
  * Anything that would make the picture wrong is reported as an uncaught error, which fails the test.
  *
- * @returns a function that gives later maps WebGL again
+ * @returns a function that goes back to what was installed before
  */
 export function install({ mode = 'settled', wasm, protocols = [] }: InstallOptions = {}): () => void {
   if (mode === 'settled' && !wasm) throw new TypeError(`${ERROR_PREFIX}the 'settled' mode needs the URL of renderer.wasm`);
-  const contexts = new Map<object, { attached: boolean }>();
-  const handlers = new Map<string, ProtocolHandler>();
+  const previous = current;
   let compiled: Promise<WebAssembly.Module> | undefined;
-  const compile = () => compiled ??= WebAssembly.compileStreaming(fetch(wasm!));
+  const handlers = new Map(previous?.handlers);
+  current = { mode, handlers, compile: () => compiled ??= WebAssembly.compileStreaming(fetch(wasm!)) };
+  unpatch ??= patch();
+  const unwatch = protocols.map((scheme) =>
+    watch(scheme, (_, value) => { if (typeof value === 'function') handlers.set(scheme, value as ProtocolHandler); }));
 
-  const getContext = HTMLCanvasElement.prototype.getContext as (this: HTMLCanvasElement, type: string, attributes?: unknown) => unknown;
+  return () => {
+    for (const stop of unwatch) stop();
+    current = previous;
+    if (!current) {
+      unpatch?.();
+      unpatch = undefined;
+    }
+  };
+}
+
+/**
+ * Call `seen` for every assignment to the property `name` of any object. Nothing leads from the page
+ * to a map or a protocol that the app does not expose. A setter on Object.prototype sees GL JS assign
+ * them, and leaves an ordinary property behind.
+ */
+function watch(name: string, seen: (owner: object, value: unknown) => void): () => void {
+  const previous = Object.getOwnPropertyDescriptor(Object.prototype, name);
+  Object.defineProperty(Object.prototype, name, {
+    configurable: true,
+    get() { return undefined; },
+    set(this: object, value: unknown) {
+      Object.defineProperty(this, name, { value, writable: true, configurable: true, enumerable: true });
+      seen(this, value);
+    },
+  });
+  return () => {
+    delete (Object.prototype as Record<string, unknown>)[name];
+    if (previous) Object.defineProperty(Object.prototype, name, previous);
+  };
+}
+
+/** Give maps a context that does nothing, and find each map by the context it was given. */
+function patch(): () => void {
+  const contexts = new Map<object, { installed: Installed; attached: boolean }>();
   const taken = new WeakMap<HTMLCanvasElement, object>();
+  const getContext = HTMLCanvasElement.prototype.getContext as (this: HTMLCanvasElement, type: string, attributes?: unknown) => unknown;
   HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, attributes?: unknown) {
-    if (type !== 'webgl2' || !this.classList.contains('maplibregl-canvas')) return getContext.call(this, type, attributes);
-    const known = taken.get(this);
+    const known = type === 'webgl2' && taken.get(this);
     if (known) return known;
+    if (!current || current.mode === 'webgl' || !type.startsWith('webgl') || !this.classList.contains('maplibregl-canvas')) {
+      return getContext.call(this, type, attributes);
+    }
+    if (type !== 'webgl2') {
+      report(`the map asks for a ${type} context. Remove contextType from its canvasContextAttributes, or use WebGL for this test.`);
+      return getContext.call(this, type, attributes);
+    }
     const context = nullContext(this, attributes);
-    const entry = { attached: false };
+    const entry = { installed: current, attached: false };
     taken.set(this, context);
     contexts.set(context, entry);
     // The Map constructor asks for the context and assigns `this.painter` before it returns.
@@ -100,19 +165,7 @@ export function install({ mode = 'settled', wasm, protocols = [] }: InstallOptio
     return context;
   } as typeof HTMLCanvasElement.prototype.getContext;
 
-  // Nothing leads from the page to a map or a protocol that the app does not expose. A setter on
-  // Object.prototype sees GL JS assign them, and leaves an ordinary property behind.
-  const watch = (name: string, seen: (owner: object, value: unknown) => void) => {
-    Object.defineProperty(Object.prototype, name, {
-      configurable: true,
-      get() { return undefined; },
-      set(this: object, value: unknown) {
-        Object.defineProperty(this, name, { value, writable: true, configurable: true, enumerable: true });
-        seen(this, value);
-      },
-    });
-  };
-  watch('painter', (owner, value) => {
+  const unwatch = watch('painter', (owner, value) => {
     const entry = contexts.get((value as { context?: { gl?: object } } | undefined)?.context?.gl ?? {});
     if (!entry || !('getCanvas' in owner)) return;
     entry.attached = true;
@@ -120,16 +173,31 @@ export function install({ mode = 'settled', wasm, protocols = [] }: InstallOptio
     // The rest of the constructor runs first. The map renders for the first time after that.
     queueMicrotask(() => {
       map._fadeDuration = 0;
-      if (mode === 'settled') paintSettled(map, compile, handlers);
+      keepPreparing(map);
+      if (entry.installed.mode === 'settled') paintSettled(map, entry.installed);
     });
   });
-  for (const scheme of protocols) {
-    watch(scheme, (_, value) => { if (typeof value === 'function') handlers.set(scheme, value as ProtocolHandler); });
-  }
-
   return () => {
     HTMLCanvasElement.prototype.getContext = getContext as typeof HTMLCanvasElement.prototype.getContext;
-    for (const name of ['painter', ...protocols]) delete (Object.prototype as Record<string, unknown>)[name];
+    unwatch();
+  };
+}
+
+/**
+ * GL JS 6 leaves `render` at once when the context is lost. Do what the rest of the map waits for:
+ * image, canvas and video sources count as loaded only once they are prepared. GL JS 5 does not look
+ * at the context and prepares them itself.
+ */
+function keepPreparing(map: GLMap & Internals): void {
+  if (parseInt(map.version) < 6) return;
+  const { painter } = map;
+  const render = painter.render;
+  painter.render = function (...args) {
+    render.apply(this, args);
+    map.style.imageManager.beginFrame();
+    for (const tileManager of Object.values(map.style.tileManagers)) {
+      if (tileManager.used) tileManager.prepare(painter.context);
+    }
   };
 }
 
@@ -164,10 +232,12 @@ function nullContext(canvas: HTMLCanvasElement, attributes: unknown): object {
 const GLYPHS = 'ml2drender-glyphs://';
 /** Set on the canvas after painting. Resizing a canvas clears it and resets this, even if the size stays the same. */
 const PAINTED = 'copy';
+/** Ends the URLs of a source whose tiles were refreshed, so that the renderer asks for them again. */
+const REFRESH = '#ml2drender-refresh-';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-function paintSettled(map: GLMap & Internals, compile: () => Promise<WebAssembly.Module>, handlers: Map<string, ProtocolHandler>): void {
+function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed): void {
   let wasm: Wasm | undefined;
   let handle = 0;
   /** The canvas is out of date. GL JS must not report `load` or `idle` yet. */
@@ -177,7 +247,13 @@ function paintSettled(map: GLMap & Internals, compile: () => Promise<WebAssembly
   const sent = { style: '', sprite: '', globalState: '', featureStates: '', view: '', zoomOptions: '' };
   const sentImages = new Map<string, GLImage>();
   const sentVersions = new Map<string, number>();
+  /** Requests on their way, and those among them that the current view waits for. */
   const requested = new Set<string>();
+  const needed = new Set<string>();
+  /** How often the app has refreshed the tiles of a source. */
+  const refreshes = new Map<string, number>();
+  /** Images that came with the style's sprite. */
+  const spriteImages = new Set<string>();
   const reported = new Set<string>();
   /** Features the app has given a state. GL JS merges the changes. */
   const stateful = new Map<string, FeatureIdentifier>();
@@ -187,6 +263,8 @@ function paintSettled(map: GLMap & Internals, compile: () => Promise<WebAssembly
     reported.add(message);
     report(message);
   };
+  const failUnsupported = (what: string) =>
+    fail(`${what} cannot be drawn without WebGL. Use WebGL for this test, or the 'none' mode if it does not look at the map.`);
 
   const withBytes = <T>(w: Wasm, bytes: Uint8Array, call: (ptr: number, len: number) => T): T => {
     const ptr = w.alloc(bytes.length);
@@ -197,27 +275,53 @@ function paintSettled(map: GLMap & Internals, compile: () => Promise<WebAssembly
   const output = (w: Wasm) => new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice();
   const check = (w: Wasm, ok: number) => { if (!ok) throw new Error(decoder.decode(output(w))); };
 
+  /** Whether GL JS accepts a state for the feature. It fires an error event otherwise. */
+  const hasState = ({ source, sourceLayer, id }: FeatureIdentifier) => {
+    const type = map.getSource(source)?.type;
+    return type !== undefined && id !== undefined && (type !== 'vector' || !!sourceLayer);
+  };
   const setFeatureState = map.setFeatureState;
   map.setFeatureState = function (feature, state) {
-    stateful.set(JSON.stringify([feature.source, feature.sourceLayer, feature.id]), { ...feature });
+    if (hasState(feature)) stateful.set(JSON.stringify([feature.source, feature.sourceLayer, feature.id]), { ...feature });
     return setFeatureState.call(this, feature, state);
   };
+  const refreshTiles = map.refreshTiles;
+  map.refreshTiles = function (source, tiles) {
+    refreshTiles.call(this, source, tiles);
+    refreshes.set(source, (refreshes.get(source) ?? 0) + 1);
+  };
 
+  // Nothing is painted while the camera moves, so nothing is worth waiting for either.
   const loaded = map.loaded;
-  map.loaded = () => loaded.call(map) && !pending;
+  map.loaded = () => loaded.call(map) && (!pending || map.isMoving());
+
+  /** The style as the renderer gets it. */
+  const rendererStyle = (style: StyleSpecification): string => {
+    const sources: Record<string, object> = { ...style.sources };
+    for (const [id, count] of refreshes) {
+      const source = sources[id] as { url?: string; tiles?: string[] } | undefined;
+      if (!source) continue;
+      const refreshed = (url: string) => `${url}${REFRESH}${count}`;
+      sources[id] = { ...source, ...source.url && { url: refreshed(source.url) }, ...source.tiles && { tiles: source.tiles.map(refreshed) } };
+    }
+    return JSON.stringify({ ...style, sources, glyphs: `${GLYPHS}{fontstack}/{range}` });
+  };
 
   /** Bring the renderer up to date with the map. Returns whether anything changed. */
   const synchronize = (w: Wasm, style: StyleSpecification, view: number[]): boolean => {
     let changed = false;
-    const styleText = JSON.stringify({ ...style, glyphs: `${GLYPHS}{fontstack}/{range}` });
+    const styleText = rendererStyle(style);
     if (styleText !== sent.style) {
       withText(w, styleText, (ptr, len) => {
         if (handle) check(w, w.renderer_set_style(handle, ptr, len));
         else check(w, handle = w.renderer_new(ptr, len, ...view));
       });
       const sprite = JSON.stringify(style.sprite) ?? '';
-      // The renderer drops every image with the old sprite.
-      if (sprite !== sent.sprite) sentImages.clear();
+      if (sprite !== sent.sprite) {
+        // The renderer drops every image with the old sprite.
+        sentImages.clear();
+        spriteImages.clear();
+      }
       Object.assign(sent, { style: styleText, sprite, globalState: '', featureStates: '' });
       changed = true;
     }
@@ -226,8 +330,6 @@ function paintSettled(map: GLMap & Internals, compile: () => Promise<WebAssembly
     // An image from a sprite has the key `spriteData`, also after GL JS has unpacked it.
     const runtime = Object.entries(imageManager.images).filter(([, image]) => !('spriteData' in image));
     imageManager.dispatchRenderCallbacks(runtime.filter(([, image]) => image.userImage?.render).map(([id]) => id));
-    // Allows each image to render again in the next frame.
-    imageManager.beginFrame();
     const images = new Map(runtime);
     for (const [id, image] of sentImages) {
       if (images.get(id) === image && sentVersions.get(id) === image.version) continue;
@@ -237,7 +339,8 @@ function paintSettled(map: GLMap & Internals, compile: () => Promise<WebAssembly
     }
     for (const [id, image] of images) {
       if (sentImages.has(id)) continue;
-      const { data, version = 0, ...options } = image;
+      const { data, version = 0, pixelRatio, sdf, stretchX, stretchY, content, textFitWidth, textFitHeight } = image;
+      const options = { pixelRatio, sdf, stretchX, stretchY, content, textFitWidth, textFitHeight };
       withText(w, id, (n, nl) => withBytes(w, data.data, (d, dl) => withText(w, JSON.stringify(options), (o, ol) =>
         check(w, w.renderer_add_image(handle, n, nl, d, dl, data.width, data.height, o, ol)))));
       sentImages.set(id, image);
@@ -252,7 +355,7 @@ function paintSettled(map: GLMap & Internals, compile: () => Promise<WebAssembly
       changed = true;
     }
     const featureStates = JSON.stringify([...stateful.values()]
-      .filter(({ source }) => source in style.sources)
+      .filter(hasState)
       .map(({ source, sourceLayer, id }) => ({ source, sourceLayer, id, state: map.getFeatureState({ source, sourceLayer, id }) ?? {} }))
       .filter(({ state }) => Object.keys(state).length));
     if (featureStates !== sent.featureStates) {
@@ -281,14 +384,16 @@ function paintSettled(map: GLMap & Internals, compile: () => Promise<WebAssembly
     requested.add(url);
     let data: Uint8Array | undefined;
     try {
-      data = url.startsWith(GLYPHS) ? await loadGlyphs(url, style) : await loadResource(url, resourceType(url, style));
+      const address = url.replace(/#ml2drender-refresh-\d+$/, '');
+      data = url.startsWith(GLYPHS) ? await loadGlyphs(url, style) : await loadResource(address, resourceType(address, style));
     } catch {
       // GL JS reports its own failed request for the same resource, and draws the map without it.
     }
     requested.delete(url);
     if (removed) return;
     withText(w, url, (u, ul) => withBytes(w, data ?? new Uint8Array(), (d, dl) => w.renderer_provide(handle, u, ul, d, dl, data ? 1 : 0)));
-    if (!requested.size) map.triggerRepaint();
+    // Requests for earlier views may still be on their way.
+    if (needed.delete(url) && !needed.size) map.triggerRepaint();
   };
 
   const loadGlyphs = async (url: string, style: StyleSpecification): Promise<Uint8Array | undefined> => {
@@ -335,25 +440,32 @@ function paintSettled(map: GLMap & Internals, compile: () => Promise<WebAssembly
     const context = canvas.getContext('2d')!;
     const problems = canvas.width && canvas.height ? unsupported(map, style) : [];
     if (problems.length || !canvas.width || !canvas.height) {
-      for (const problem of problems) fail(`${problem} cannot be drawn without WebGL. Use WebGL for this test, or the 'none' mode if it does not look at the map.`);
+      problems.forEach(failUnsupported);
       context.clearRect(0, 0, canvas.width, canvas.height);
       sent.view = '';
       pending = false;
       return;
     }
 
-    const cssWidth = parseFloat(canvas.style.width);
-    const ratio = canvas.width / cssWidth;
-    const cssHeight = canvas.height / ratio;
-    // The middle of the canvas. Padding moves the map's center away from it.
-    const { lng, lat } = map.unproject([cssWidth / 2, cssHeight / 2]);
-    const view = [lng, lat, map.getZoom(), map.getBearing(), Math.round(cssWidth), Math.round(cssHeight), ratio, 0, 0];
+    // GL JS lays the map out in whole CSS pixels, which can differ from the canvas by a fraction of one.
+    const ratio = canvas.width / parseFloat(canvas.style.width);
+    const [width, height] = map._containerDimensions();
+    // The middle of the picture. Padding moves the map's center away from it.
+    const { lng, lat } = map.unproject([width / 2, height / 2]);
+    const view = [lng, lat, map.getZoom(), map.getBearing(), width, height, ratio, 0, 0];
     if (synchronize(w, style, view) || context.globalCompositeOperation !== PAINTED) pending = true;
+    if (loaded.call(map)) {
+      const { images } = map.style.imageManager;
+      for (const [id, image] of Object.entries(images)) if ('spriteData' in image) spriteImages.add(id);
+      for (const id of spriteImages) if (!images[id]) failUnsupported(`The removed sprite image '${id}'`);
+    }
     if (!pending) return;
 
     if (w.renderer_needs(handle)) {
       const settled = loaded.call(map);
+      needed.clear();
       for (const url of decoder.decode(output(w)).split('\n')) {
+        needed.add(url);
         // GL JS has all its glyphs once it has loaded.
         if (!requested.has(url) && (settled || !url.startsWith(GLYPHS))) void load(w, url, style);
       }
@@ -362,7 +474,8 @@ function paintSettled(map: GLMap & Internals, compile: () => Promise<WebAssembly
     // GL JS renders again when the tiles it is waiting for arrive.
     if (!loaded.call(map)) return;
     check(w, w.renderer_render(handle, 0));
-    context.putImageData(new ImageData(new Uint8ClampedArray(output(w).buffer), canvas.width, canvas.height), 0, 0);
+    const pixels = new Uint8ClampedArray(output(w).buffer);
+    context.putImageData(new ImageData(pixels, Math.round(width * ratio)), 0, 0);
     context.globalCompositeOperation = PAINTED;
     pending = false;
   };
@@ -370,7 +483,7 @@ function paintSettled(map: GLMap & Internals, compile: () => Promise<WebAssembly
   const { painter } = map;
   const render = painter.render;
   painter.render = function (...args) {
-    // Draws nothing. GL JS 5 also prepares its tiles here, which feature queries depend on.
+    // Draws nothing, but GL JS prepares its tiles here, which feature queries depend on.
     render.apply(this, args);
     if (!wasm || map.isMoving()) return;
     try {
@@ -396,6 +509,9 @@ function paintSettled(map: GLMap & Internals, compile: () => Promise<WebAssembly
   });
 }
 
+/** `2 atan(1 / 3)`, in degrees. */
+const DEFAULT_FOV = 36.86989764584402;
+
 /** What the map shows that ml2drender does not draw. */
 function unsupported(map: GLMap & Internals, style: StyleSpecification): string[] {
   const found: string[] = [];
@@ -406,6 +522,13 @@ function unsupported(map: GLMap & Internals, style: StyleSpecification): string[
   if (map._crossSourceCollisions === false) found.push('crossSourceCollisions: false');
   const projection = style.projection?.type;
   if (typeof projection === 'string' && !['mercator', 'globe', 'vertical-perspective'].includes(projection)) found.push(`The projection '${projection}'`);
+
+  // The field of view changes the size of a globe, but not of a flat map that is not pitched.
+  if (projection !== undefined && projection !== 'mercator' && Math.abs(map.getVerticalFieldOfView() - DEFAULT_FOV) > 1e-3) found.push('A globe with setVerticalFieldOfView');
+  for (const { glyphs } of Object.values(map.style.glyphManager.entries)) {
+    const text = clusters(glyphs)[0];
+    if (text) found.push(`The text '${text}', whose characters combine into one shape,`);
+  }
 
   const sources = new Set<string>();
   const visible = new Set<string>();
@@ -420,10 +543,11 @@ function unsupported(map: GLMap & Internals, style: StyleSpecification): string[
     if (visible.has(layer.id) && 'symbol-height-offset' in (layer.layout ?? {})) found.push(`symbol-height-offset in the layer '${layer.id}'`);
   }
   for (const id of sources) {
-    const source = style.sources[id] as { type: string; encoding?: string } | undefined;
-    if (!source) continue;
-    if (!['vector', 'raster', 'raster-dem', 'geojson', 'image'].includes(source.type)) found.push(`The ${source.type} source '${id}'`);
-    else if (source.encoding === 'mlt') found.push(`The MLT tiles of the source '${id}'`);
+    const type = style.sources[id]?.type as string | undefined;
+    if (!type) continue;
+    if (!['vector', 'raster', 'raster-dem', 'geojson', 'image'].includes(type)) found.push(`The ${type} source '${id}'`);
+    // The live source also has the encoding that its TileJSON gives.
+    else if (type === 'vector' && (map.getSource(id) as { encoding?: string }).encoding === 'mlt') found.push(`The MLT tiles of the source '${id}'`);
   }
   for (const [id, image] of Object.entries(map.style.imageManager.images)) {
     if (image.isWebGLImage) found.push(`The WebGL image '${id}'`);
@@ -454,6 +578,15 @@ function singleGlyphs(cache: object): GLGlyph[] {
     if (!('bitmap' in value)) return key === 'default' ? singleGlyphs(value) : [];
     const { id } = value as GLGlyph;
     return key === String(id) || key === String.fromCodePoint(id) ? [value as GLGlyph] : [];
+  });
+}
+
+/** Texts that GL JS 6 draws as one shape, such as Devanagari and Thai syllables. Those with a single composed character are fine. */
+function clusters(cache: object): string[] {
+  return Object.entries(cache).flatMap(([key, value]): string[] => {
+    if (!value) return [];
+    if (!('bitmap' in value)) return key === 'default' ? clusters(value) : [];
+    return key !== String((value as GLGlyph).id) && [...key.normalize('NFC')].length > 1 ? [key] : [];
   });
 }
 
