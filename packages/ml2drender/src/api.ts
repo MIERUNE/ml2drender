@@ -240,7 +240,7 @@ export interface ProjectedRenderer {
    * `getTile`, whose URL templates (`{z}/{x}/{y}` of the CRS's grid) `tiles` gives for each source: vector and
    * GeoJSON sources become vector sources (layers of a GeoJSON source read the layer named after it), raster and
    * image sources raster sources, raster-dem sources terrarium ones, all of 512 px tiles. Layers of other sources
-   * (video) are left out. The style is the one given to `init`.
+   * (video) are left out. The style includes successful edits since `init` or the last `setStyle`.
    */
   toStyle(options: { tiles: (source: string) => string }): StyleSpecification;
 }
@@ -349,6 +349,8 @@ export interface RenderResult {
 
 /** What a package runs the core on. Its errors reach the caller as they are. */
 export interface Backend {
+  /** The initial declarations and successful edits for this style. */
+  readonly snapshot: StyleSnapshot;
   /** The view's RGBA pixels, after loading the resources it needs. */
   render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal): Promise<RenderResult>;
   /** `source`'s data in the box (see `ProjectedRenderer.getTile`), after loading the resources it needs. */
@@ -366,7 +368,7 @@ export interface Backend {
   /** CRS `[x, y]` to `[lng, lat]` (degrees) in `projjson`; `null` where the inverse has no point. Throws for an unsupported CRS. */
   inverse(projjson: string, x: number, y: number): [lng: number, lat: number] | null;
   /** Replace the style while retaining compatible decoded resources. */
-  setStyle(styleJson: string): Promise<void>;
+  setStyle(styleJson: string, snapshot: StyleSnapshot): Promise<void>;
   /** Apply a serialized JSON array of layer edits atomically. */
   editLayers(editsJson: string): Promise<void>;
   /** Release the underlying core immediately (or once active renders settle). Idempotent. */
@@ -571,9 +573,10 @@ function serializeLayerEdits(edits: readonly LayerEdit[]): string {
   return JSON.stringify(normalized);
 }
 
-function applyEditsToStyleSnapshot(style: StyleSpecification, edits: readonly LayerEdit[]): void {
+function applyEditsToStyleSnapshot(style: StyleSpecification, edits: Iterable<LayerEdit>): void {
+  const layers = new Map(style.layers.map(layer => [layer.id, layer]));
   for (const edit of edits) {
-    const layer = style.layers.find((entry) => entry.id === edit.id) as Record<string, unknown> | undefined;
+    const layer = layers.get(edit.id) as Record<string, unknown> | undefined;
     if (!layer) continue;
     if (edit.type === 'paint' || edit.type === 'layout') {
       const bucket = (layer[edit.type] && typeof layer[edit.type] === 'object' ? layer[edit.type] : (layer[edit.type] = {})) as Record<string, unknown>;
@@ -591,19 +594,86 @@ function applyEditsToStyleSnapshot(style: StyleSpecification, edits: readonly La
   }
 }
 
+// Match LayerEditor: freeze direct references before applying any edits.
+// Only the fields present on the original parent override the child. Paint is local.
+function resolveLayerRefs(layers: LayerSpecification[]): LayerSpecification[] {
+  if (!layers.some(layer => 'ref' in layer)) return layers;
+  const byId = new Map(layers.map(layer => [layer.id, layer]));
+  const inherited = new Set(['type', 'source', 'source-layer', 'filter', 'layout', 'minzoom', 'maxzoom']);
+  return layers.map(layer => {
+    if (!('ref' in layer) || typeof layer.ref !== 'string') return layer;
+    const parent = byId.get(layer.ref);
+    if (!parent || 'ref' in parent) return layer;
+    const resolved: Record<string, unknown> = { ...layer };
+    delete resolved.ref;
+    for (const [key, value] of Object.entries(parent)) {
+      if (inherited.has(key)) resolved[key] = value;
+    }
+    // toStyle edits layout objects in place. A child must own its copy.
+    return structuredClone(resolved) as LayerSpecification;
+  });
+}
+
+function restoresOriginal(layer: LayerSpecification, edit: LayerEdit): boolean {
+  if (edit.type === 'zoom-range') {
+    return (layer.minzoom ?? null) === edit.min && (layer.maxzoom ?? null) === edit.max;
+  }
+  const original = edit.type === 'filter'
+    ? ('filter' in layer ? layer.filter : undefined)
+    : (layer[edit.type] as Record<string, unknown> | undefined)?.[edit.property];
+  const value = edit.type === 'filter' ? edit.filter : edit.value;
+  if (original === undefined || original === null) return value === undefined || value === null;
+  if (typeof original !== 'object' || typeof value !== 'object' || value === null) return original === value;
+  return JSON.stringify(original) === JSON.stringify(value);
+}
+
+/** Keep one successful write per field since setStyle, shared by replay and toStyle(). */
+export class StyleSnapshot {
+  readonly #base: StyleSpecification;
+  readonly #edits = new Map<string, LayerEdit>();
+  #layers?: Map<string, LayerSpecification>;
+  #replay?: string;
+
+  constructor(style: StyleSpecification) {
+    this.#base = cloneStyleForProjection(style);
+  }
+
+  /** Called only after the core accepts the entire batch. Use the submitted JSON
+   * so later mutations of caller-owned arrays cannot affect either snapshot. */
+  record(json: string): void {
+    if (json === '[]') return;
+    this.#layers ??= new Map(resolveLayerRefs(this.#base.layers).map(layer => [layer.id, layer]));
+    for (const edit of JSON.parse(json) as LayerEdit[]) {
+      const key = JSON.stringify([edit.id, edit.type, 'property' in edit ? edit.property : null]);
+      const layer = this.#layers.get(edit.id);
+      if (layer && restoresOriginal(layer, edit)) this.#edits.delete(key);
+      else this.#edits.set(key, edit);
+    }
+    this.#replay = undefined;
+  }
+
+  /** Serialize lazily. A zero-TTL renderer can reuse the same batch across draws. */
+  get replay(): string | undefined {
+    if (!this.#edits.size) return undefined;
+    return this.#replay ??= JSON.stringify([...this.#edits.values()]);
+  }
+
+  toStyle(name: string, tiles: (source: string) => string): StyleSpecification {
+    const result = projectedStyle(this.#base, name, tiles);
+    if (this.#edits.size) applyEditsToStyleSnapshot(result, this.#edits.values());
+    return result;
+  }
+}
+
 /**
  * Render a MapLibre Style as a static 2D RGBA image: what `MapRenderer` of `@ml2drender/wasm` and of
  * `@ml2drender/node` do, on their own backends.
  */
 export abstract class BaseMapRenderer {
   readonly #backend: Backend;
-  /** The style as given, for `toStyle`. */
-  #style: StyleSpecification;
 
-  /** `style` is a snapshot, which the renderer keeps for `toStyle`. */
-  protected constructor(backend: Backend, style: StyleSpecification) {
+  protected constructor(backend: Backend) {
     this.#backend = backend;
-    this.#style = style;
   }
 
   /**
@@ -620,9 +690,7 @@ export abstract class BaseMapRenderer {
    */
   async setStyle(style: StyleSpecification): Promise<void> {
     const json = styleJson(style);
-    const snapshot = cloneStyleForProjection(style);
-    await this.#backend.setStyle(json);
-    this.#style = snapshot;
+    await this.#backend.setStyle(json, new StyleSnapshot(style));
   }
 
   /**
@@ -632,7 +700,6 @@ export abstract class BaseMapRenderer {
   async editLayers(edits: readonly LayerEdit[]): Promise<void> {
     const json = serializeLayerEdits(edits);
     await this.#backend.editLayers(json);
-    applyEditsToStyleSnapshot(this.#style, edits);
   }
 
   /** Set a layer paint property (`null` restores the default). */
@@ -728,7 +795,7 @@ export abstract class BaseMapRenderer {
         const box = coreBox(projjson, { bbox: tile(sourceTile).bbox, width: 512, height: 512 });
         return backend.exportTile(box, sourceTile.source, options?.signal);
       },
-      toStyle: ({ tiles }) => projectedStyle(this.#style, crs.name ?? '', tiles),
+      toStyle: ({ tiles }) => backend.snapshot.toStyle(crs.name ?? '', tiles),
     };
   }
 
@@ -783,7 +850,7 @@ export function projectedStyle(style: StyleSpecification, name: string, tiles: (
     else if (source.type === 'raster' || source.type === 'image') sources[id] = { type: 'raster', tileSize: 512, ...common };
     else if (source.type === 'raster-dem') sources[id] = { type: 'raster-dem', tileSize: 512, encoding: 'terrarium', ...common };
   }
-  const layers = style.layers.flatMap((layer): LayerSpecification[] => {
+  const layers = resolveLayerRefs(style.layers).flatMap((layer): LayerSpecification[] => {
     if (!('source' in layer) || typeof layer.source !== 'string') return [layer];
     if (!sources[layer.source]) return [];
     return [style.sources[layer.source].type === 'geojson' ? { ...layer, 'source-layer': layer.source } as LayerSpecification : layer];

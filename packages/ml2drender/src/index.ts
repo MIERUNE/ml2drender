@@ -1,7 +1,7 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   abortReason, type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
-  cloneStyleForProjection, fetchResource, type InitOptions as CommonInitOptions, type RenderResult, styleJson,
+  fetchResource, type InitOptions as CommonInitOptions, type RenderResult, styleJson, StyleSnapshot,
   throwIfAborted, type TileRetention,
 } from './api.ts';
 
@@ -292,8 +292,7 @@ class WasmBackend implements Backend {
   /** JSON, its bytes, or an isolated snapshot including host glyphs. */
   private style: string | Uint8Array | LocalStyle;
   private readonly reuseStyle: boolean;
-  /** Validated layer edit JSON batches replayed if a new core is instantiated later. */
-  private edits: string[] = [];
+  snapshot: StyleSnapshot;
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
   private readonly ttlMs: number;
   private readonly tiles: TileRetention;
@@ -304,6 +303,7 @@ class WasmBackend implements Backend {
     instance: Promise<WasmExports>,
     wasm: WasmExports,
     style: string | Uint8Array | LocalStyle,
+    snapshot: StyleSnapshot,
     reuseStyle: boolean,
     loadResource: NonNullable<InitOptions['loadResource']>,
     ttlMs: number,
@@ -316,6 +316,7 @@ class WasmBackend implements Backend {
     this.instance = instance;
     this.wasm = wasm;
     this.style = style;
+    this.snapshot = snapshot;
     this.reuseStyle = reuseStyle;
     this.loadResource = loadResource;
     this.ttlMs = ttlMs;
@@ -406,7 +407,7 @@ class WasmBackend implements Backend {
     });
   }
 
-  async setStyle(json: string): Promise<void> {
+  async setStyle(json: string, snapshot: StyleSnapshot): Promise<void> {
     this.guardWasm(() => {
       const w = this.wasm;
       const next = isLocalStyle(this.style) ? {json, glyphs: this.style.glyphs, key: Symbol()} : encoder.encode(json);
@@ -445,7 +446,7 @@ class WasmBackend implements Backend {
       }
       this.releaseGlyphStyle();
       this.style = this.reuseStyle && next instanceof Uint8Array ? json : next;
-      this.edits = [];
+      this.snapshot = snapshot;
     });
   }
 
@@ -481,7 +482,7 @@ class WasmBackend implements Backend {
           if (!keep && !brokenInstances.has(w)) w.renderer_free(handle);
         }
       }
-      this.edits.push(json);
+      this.snapshot.record(json);
     });
   }
 
@@ -748,7 +749,8 @@ class WasmBackend implements Backend {
     }
     if (!handle) throw new Error(decoder.decode(this.output()));
     if (this.ttlMs === 0 || this.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
-    for (const editsJson of this.edits) {
+    const editsJson = this.snapshot.replay;
+    if (editsJson) {
       if (!this.withBytes(encoder.encode(editsJson), (ptr, len) => this.wasm.renderer_apply_layer_edits(handle, ptr, len))) {
         const message = decoder.decode(this.output());
         if (!brokenInstances.has(this.wasm)) this.wasm.renderer_free(handle);
@@ -819,8 +821,8 @@ export class MapRenderer extends BaseMapRenderer {
   /** Its WASM instance, which tests read. */
   private readonly backend: WasmBackend;
 
-  private constructor(backend: WasmBackend, style: StyleSpecification) {
-    super(backend, style);
+  private constructor(backend: WasmBackend) {
+    super(backend);
     this.backend = backend;
   }
 
@@ -842,6 +844,7 @@ export class MapRenderer extends BaseMapRenderer {
     if (duration && !ttlMs) throw new RangeError('symbolFadeDuration requires a positive cache.ttlMs');
     const loadResource = options.loadResource ?? fetchResource;
     const prepared = styleJson(style);
+    const snapshot = new StyleSnapshot(style);
     const reuseStyle = !!options.cache?.reuseStyle;
     const input = options.localGlyphs?.length
       ? {json: prepared, glyphs: packGlyphs(options.localGlyphs), key: Symbol()}
@@ -852,9 +855,9 @@ export class MapRenderer extends BaseMapRenderer {
       throw new Error('Local glyphs require a WASM build with font-faces');
     }
     const backend = new WasmBackend(
-      options.wasm, instance, wasm, input, reuseStyle, loadResource, ttlMs, tiles, duration,
+      options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration,
       options.onInvalidate, options.onError,
     );
-    return new MapRenderer(backend, cloneStyleForProjection(style));
+    return new MapRenderer(backend);
   }
 }
