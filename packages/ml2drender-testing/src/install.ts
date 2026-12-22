@@ -234,6 +234,8 @@ function nullContext(canvas: HTMLCanvasElement, attributes: unknown): object {
 
 /** Glyph ranges are asked for under this scheme and answered from the glyphs GL JS has loaded. */
 const GLYPHS = 'ml2drender-glyphs://';
+/** Image sources, by their ID. Answered with the image GL JS has. */
+const IMAGES = 'ml2drender-image://';
 /** Set on the canvas after painting. Resizing a canvas clears it and resets this, even if the size stays the same. */
 const PAINTED = 'copy';
 /** Ends the URLs of a source with new content, so that the renderer asks for them again. */
@@ -304,8 +306,8 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     if (announced.has(source)) refresh(sourceId);
     announced.add(source);
   });
-  // An image source can get a new image without a new URL.
-  const sourceImages = new Map<string, CanvasImageSource>();
+  /** What each source was when the renderer last got the style. The app can replace a source with an equal one. */
+  const sourceObjects = new Map<string, unknown>();
   const sourceImage = (id: string) => (map.getSource(id) as { image?: CanvasImageSource } | undefined)?.image;
 
   // Nothing is painted while the camera moves, so nothing is worth waiting for either.
@@ -315,17 +317,18 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
   /** The style as the renderer gets it. */
   const rendererStyle = (style: StyleSpecification): string => {
     const sources: Record<string, object> = { ...style.sources };
-    for (const [id, { type }] of Object.entries(style.sources)) {
-      const image = type === 'image' && sourceImage(id);
-      if (!image) continue;
-      if (sourceImages.has(id) && sourceImages.get(id) !== image) refresh(id);
-      sourceImages.set(id, image);
-    }
-    for (const [id, count] of refreshes) {
-      const source = sources[id] as { url?: string; tiles?: string[] } | undefined;
-      if (!source) continue;
-      const refreshed = (url: string) => `${url}${REFRESH}${count}-${encodeURIComponent(id)}`;
-      sources[id] = { ...source, ...source.url && { url: refreshed(source.url) }, ...source.tiles && { tiles: source.tiles.map(refreshed) } };
+    for (const [id, source] of Object.entries(style.sources)) {
+      // An image source can also get a new image without a new URL, or have no URL at all.
+      const content = source.type === 'image' ? sourceImage(id) : map.getSource(id);
+      if (content && sourceObjects.has(id) && sourceObjects.get(id) !== content) refresh(id);
+      if (content) sourceObjects.set(id, content);
+      const mark = refreshes.has(id) ? `${REFRESH}${refreshes.get(id)}` : '';
+      const { url, tiles } = source as { url?: string; tiles?: string[] };
+      sources[id] = {
+        ...source,
+        ...source.type === 'image' ? { url: `${IMAGES}${encodeURIComponent(id)}${mark}` } : url && { url: url + mark },
+        ...tiles && { tiles: tiles.map((tile) => tile + mark) },
+      };
     }
     return JSON.stringify({ ...style, sources, glyphs: `${GLYPHS}{fontstack}/{range}` });
   };
@@ -407,22 +410,14 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     return changed;
   };
 
-  /** What `url` stands for in the style: the URL there, and the image source it belongs to. */
-  const resolve = (url: string, style: StyleSpecification) => {
-    const [address, mark] = url.split(REFRESH);
-    const refreshed = mark && decodeURIComponent(mark.slice(mark.indexOf('-') + 1));
-    const image = Object.entries(style.sources).find(([id, source]) =>
-      source.type === 'image' && source.url === address && (!refreshed || id === refreshed))?.[0];
-    return { address, image };
-  };
-
   const load = async (w: Wasm, url: string, style: StyleSpecification) => {
     requested.add(url);
     let data: Uint8Array | undefined;
     try {
-      const { address, image } = resolve(url, style);
-      data = url.startsWith(GLYPHS) ? await loadGlyphs(url, style)
-        : image && await encodeImage(sourceImage(image)) || await loadResource(address, resourceType(address, style));
+      const [address] = url.split(REFRESH);
+      if (url.startsWith(GLYPHS)) data = await loadGlyphs(url, style);
+      else if (url.startsWith(IMAGES)) data = await loadImage(decodeURIComponent(address.slice(IMAGES.length)), style);
+      else data = await loadResource(address, resourceType(address, style));
     } catch {
       // GL JS reports its own failed request for the same resource, and draws the map without it.
     }
@@ -431,6 +426,11 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     withText(w, url, (u, ul) => withBytes(w, data ?? new Uint8Array(), (d, dl) => w.renderer_provide(handle, u, ul, d, dl, data ? 1 : 0)));
     // Requests for earlier views may still be on their way.
     if (needed.delete(url) && !needed.size) map.triggerRepaint();
+  };
+
+  const loadImage = async (id: string, style: StyleSpecification): Promise<Uint8Array | undefined> => {
+    const { url } = style.sources[id] as { url?: string };
+    return await encodeImage(sourceImage(id)) ?? (url ? loadResource(url, 'Image') : undefined);
   };
 
   const loadGlyphs = async (url: string, style: StyleSpecification): Promise<Uint8Array | undefined> => {
@@ -496,7 +496,9 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
       for (const [id, image] of Object.entries(images)) if ('spriteData' in image) spriteImages.add(id);
       for (const id of spriteImages) if (!images[id]) failUnsupported(`The removed sprite image '${id}'`);
       const combined = Object.values(map.style.glyphManager.entries).flatMap(({ glyphs }) => clusters(glyphs));
-      const text = combined.length && visibleTexts(map).find((text) => combined.some((cluster) => text.includes(cluster)));
+      const text = combined.length && visibleTexts(map).find((text) =>
+        // Glyphs are cached after `text-transform`, which the evaluated label does not have.
+        combined.some((cluster) => [text, text.toUpperCase(), text.toLowerCase()].some((label) => label.includes(cluster))));
       if (text) failUnsupported(`The label ${JSON.stringify(text)}, whose characters combine into one shape,`);
     }
     if (!pending) return;
@@ -507,7 +509,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
       for (const url of decoder.decode(output(w)).split('\n')) {
         needed.add(url);
         // These come from GL JS, which has them once it has loaded.
-        const late = url.startsWith(GLYPHS) || resolve(url, style).image !== undefined;
+        const late = url.startsWith(GLYPHS) || url.startsWith(IMAGES);
         if (!requested.has(url) && (settled || !late)) void load(w, url, style);
       }
       return;
@@ -596,7 +598,7 @@ function unsupported(map: GLMap & Internals, style: StyleSpecification): string[
 /** The type GL JS passes to `transformRequest` for a URL of the style. */
 function resourceType(url: string, style: StyleSpecification): string {
   for (const source of Object.values(style.sources)) {
-    if ('url' in source && source.url === url) return source.type === 'image' ? 'Image' : 'Source';
+    if ('url' in source && source.url === url) return 'Source';
     if (source.type === 'geojson' && source.data === url) return 'Source';
   }
   const sprites = typeof style.sprite === 'string' ? [style.sprite] : (style.sprite ?? []).map((sprite) => sprite.url);
