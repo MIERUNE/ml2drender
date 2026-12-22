@@ -27,7 +27,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "node tests/load-wasm.ts && node tests/single-flight.ts && node tests/shared-instance.ts && node tests/projected-view.ts && node tests/unsupported-layers.ts && node tests/ergonomics.ts",
+    "test": "node tests/load-wasm.ts && node tests/single-flight.ts && node tests/shared-instance.ts && node tests/projected-view.ts && node tests/unsupported-layers.ts && node tests/ergonomics.ts && node tests/large-resource.ts",
     "docs": "typedoc"
   },
   "peerDependencies": {

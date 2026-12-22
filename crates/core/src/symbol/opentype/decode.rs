@@ -22,13 +22,34 @@ fn base128(data: &mut &[u8]) -> Option<usize> {
     None
 }
 
-fn woff2(input: &[u8], limit: usize) -> Option<Vec<u8>> {
+/// The parsed WOFF2 header and table directory.
+struct Directory {
+    flavor: [u8; 4],
+    /// The whole file length declared in the header.
+    length: usize,
+    /// Tables in stream order with their stored length.
+    entries: Vec<([u8; 4], usize)>,
+    /// Decoded sfnt size.
+    size: usize,
+    /// Decompressed stream size.
+    source: usize,
+    any_transformed: bool,
+    /// Offset and length of the compressed stream.
+    stream: (usize, usize),
+}
+
+/// The longest directory: 128 tables of a flag, a custom tag and two
+/// five-byte UIntBase128 lengths.
+const MAX_HEAD: usize = 48 + 128 * 15;
+
+/// Parse the header and directory from a prefix of the file. `None` means
+/// the prefix is invalid, or too short to hold the directory.
+fn directory(input: &[u8], limit: usize) -> Option<Directory> {
     let mut tables = input.get(48..)?;
     let count = u16::from_be_bytes([input[12], input[13]]) as usize;
     let size = u32be(input, 16)?;
     if !matches!(&input[4..8], b"OTTO" | b"\0\x01\0\0")
         || !(1..=128).contains(&count)
-        || u32be(input, 8)? != input.len()
         || size > limit
         || size < 12 + 16 * count
     {
@@ -59,22 +80,111 @@ fn woff2(input: &[u8], limit: usize) -> Option<Vec<u8>> {
     if decoded != size {
         return None;
     }
-    // The decoder reserves from the directory but otherwise expands until EOF.
-    // Bound the stream independently of what the font claims in its header.
-    let compressed = tables.get(..u32be(input, 20)?)?;
-    let mut check = brotli_decompressor::Decompressor::new(compressed, 16384).take(source as u64 + 1);
-    if !any_transformed {
-        // CFF and other untransformed fonts can decompress straight into the final sfnt.
-        return assemble(&input[4..8], &entries, decoded, check);
+    Some(Directory {
+        flavor: input[4..8].try_into().ok()?,
+        length: u32be(input, 8)?,
+        entries,
+        size,
+        source,
+        any_transformed,
+        stream: (input.len() - tables.len(), u32be(input, 20)?),
+    })
+}
+
+/// A font file delivered in parts. Untransformed WOFF2 tables, which include
+/// every CFF font, decompress straight into the final sfnt, so the whole file
+/// never needs to be held. Other formats are collected and decoded at the end.
+pub(super) struct Stream {
+    limit: usize,
+    received: usize,
+    state: State,
+}
+
+enum State {
+    /// The first bytes, until the WOFF2 directory can be parsed.
+    Head(Vec<u8>),
+    Direct {
+        directory: Directory,
+        writer: Box<brotli_decompressor::DecompressorWriter<Assembler>>,
+    },
+    Whole(Vec<u8>),
+    Failed,
+}
+
+impl Stream {
+    pub fn new(limit: usize) -> Self {
+        Self { limit, received: 0, state: State::Head(Vec::new()) }
     }
-    if std::io::copy(&mut check, &mut std::io::sink()).ok()? != source as u64 {
-        return None;
+
+    pub fn push(&mut self, part: &[u8]) {
+        let start = self.received;
+        self.received = self.received.saturating_add(part.len());
+        if self.received > super::MAX_FONT_BYTES {
+            self.state = State::Failed;
+            return;
+        }
+        let State::Head(head) = &mut self.state else { return self.feed(start, part) };
+        let take = part.len().min(MAX_HEAD - head.len());
+        head.extend_from_slice(&part[..take]);
+        if head.len() == MAX_HEAD {
+            self.leave_head();
+            self.feed(start + take, &part[take..]);
+        }
     }
-    // The decoder reads to EOF. Do not expose optional metadata or private
-    // blocks after the exact compressed stream that was checked above.
-    let end = input.len() - tables.len() + compressed.len();
-    let data = woff2_patched::convert_woff2_to_ttf(&mut &input[..end]).ok()?;
-    (data.len() <= limit).then_some(data)
+
+    /// Choose a decoding path once the directory fits or the input ends.
+    fn leave_head(&mut self) {
+        let State::Head(head) = std::mem::replace(&mut self.state, State::Failed) else { return };
+        if !head.starts_with(b"wOF2") {
+            self.state = State::Whole(head);
+            return;
+        }
+        let Some(d) = directory(&head, self.limit) else { return };
+        if d.any_transformed {
+            // Transformed glyf and loca need the whole file.
+            self.state = State::Whole(head);
+            return;
+        }
+        let Some(out) = Assembler::new(&d.flavor, &d.entries, d.size) else { return };
+        let writer = Box::new(brotli_decompressor::DecompressorWriter::new(out, 16384));
+        self.state = State::Direct { directory: d, writer };
+        self.feed(0, &head);
+    }
+
+    /// Bytes at `offset` in the file. Only the compressed stream is decoded.
+    /// Optional metadata and private blocks after it are counted, not read.
+    fn feed(&mut self, offset: usize, bytes: &[u8]) {
+        match &mut self.state {
+            State::Direct { directory, writer } => {
+                let (at, len) = directory.stream;
+                let from = at.saturating_sub(offset).min(bytes.len());
+                let to = (at + len).saturating_sub(offset).min(bytes.len());
+                if from < to && std::io::Write::write_all(writer, &bytes[from..to]).is_err() {
+                    self.state = State::Failed;
+                }
+            }
+            State::Whole(data) => data.extend_from_slice(bytes),
+            State::Head(_) | State::Failed => {}
+        }
+    }
+
+    pub fn finish(mut self) -> Option<Vec<u8>> {
+        if matches!(self.state, State::Head(_)) {
+            self.leave_head();
+        }
+        match self.state {
+            State::Direct { directory, mut writer } => {
+                let (at, len) = directory.stream;
+                if self.received != directory.length || at + len > directory.length {
+                    return None;
+                }
+                writer.close().ok()?;
+                writer.into_inner().ok()?.finish()
+            }
+            State::Whole(data) => sfnt(&data, self.limit),
+            State::Head(_) | State::Failed => None,
+        }
+    }
 }
 
 const KNOWN_TAGS: [&[u8; 4]; 63] = [
@@ -91,55 +201,143 @@ fn checksum(padded: &[u8]) -> u32 {
     padded.as_chunks::<4>().0.iter().fold(0u32, |sum, &word| sum.wrapping_add(u32::from_be_bytes(word)))
 }
 
-/// The directory lists the tables in stream order. sfnt requires a tag-sorted
-/// directory and four-byte table alignment. The size and count were bounded
-/// while parsing the WOFF2 directory.
-fn assemble(flavor: &[u8], entries: &[([u8; 4], usize)], size: usize, mut stream: impl Read) -> Option<Vec<u8>> {
-    let count = entries.len() as u16;
-    let header = 12 + 16 * entries.len();
-    let mut out = vec![0u8; size];
-    let mut offset = header;
-    let mut records = Vec::with_capacity(entries.len());
-    let mut adjustment_at = None;
-    let mut sum = 0u32;
-    for &(tag, len) in entries {
-        let table = out.get_mut(offset..offset.checked_add(len)?)?;
-        stream.read_exact(table).ok()?;
-        if &tag == b"head" {
-            // Both checksums treat checkSumAdjustment as zero.
-            table.get_mut(8..12)?.fill(0);
-            adjustment_at = Some(offset + 8);
+fn woff2(input: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let d = directory(input, limit)?;
+    if d.length != input.len() {
+        return None;
+    }
+    // The decoder reserves from the directory but otherwise expands until EOF.
+    // Bound the stream independently of what the font claims in its header.
+    let compressed = input.get(d.stream.0..)?.get(..d.stream.1)?;
+    let mut check = brotli_decompressor::Decompressor::new(compressed, 16384).take(d.source as u64 + 1);
+    if !d.any_transformed {
+        // CFF and other untransformed fonts can decompress straight into the final sfnt.
+        let mut out = Assembler::new(&d.flavor, &d.entries, d.size)?;
+        std::io::copy(&mut check, &mut out).ok()?;
+        return out.finish();
+    }
+    if std::io::copy(&mut check, &mut std::io::sink()).ok()? != d.source as u64 {
+        return None;
+    }
+    // The decoder reads to EOF. Do not expose optional metadata or private
+    // blocks after the exact compressed stream that was checked above.
+    let data = woff2_patched::convert_woff2_to_ttf(&mut &input[..d.stream.0 + d.stream.1]).ok()?;
+    (data.len() <= limit).then_some(data)
+}
+
+/// Writes the decompressed tables, which arrive in directory order, into an
+/// sfnt. sfnt requires a tag-sorted directory and four-byte table alignment.
+/// The size and count were bounded while parsing the WOFF2 directory.
+struct Assembler {
+    flavor: [u8; 4],
+    entries: Vec<([u8; 4], usize)>,
+    out: Vec<u8>,
+    /// The current table, its offset and the bytes written to it.
+    index: usize,
+    offset: usize,
+    filled: usize,
+}
+
+impl Assembler {
+    fn new(flavor: &[u8], entries: &[([u8; 4], usize)], size: usize) -> Option<Self> {
+        let header = 12 + 16 * entries.len();
+        if header > size || entries.is_empty() {
+            return None;
         }
-        let next = (offset + len).next_multiple_of(4);
-        let value = checksum(out.get(offset..next)?);
-        sum = sum.wrapping_add(value);
-        records.push((tag, value, offset as u32, len as u32));
-        offset = next;
+        Some(Self {
+            flavor: flavor.try_into().ok()?,
+            entries: entries.to_vec(),
+            out: vec![0; size],
+            index: 0,
+            offset: header,
+            filled: 0,
+        })
     }
-    if offset != size || stream.read(&mut [0]).ok()? != 0 {
-        return None;
+
+    /// Move past complete tables, including empty ones.
+    fn advance(&mut self) {
+        while let Some(&(_, len)) = self.entries.get(self.index)
+            && self.filled == len
+        {
+            self.offset = (self.offset + len).next_multiple_of(4);
+            self.index += 1;
+            self.filled = 0;
+        }
     }
-    let at = adjustment_at?;
-    records.sort_unstable_by_key(|r| r.0);
-    if records.windows(2).any(|w| w[0].0 == w[1].0) {
-        return None;
+
+    fn finish(mut self) -> Option<Vec<u8>> {
+        self.advance();
+        let Self { flavor, entries, mut out, index, offset, .. } = self;
+        if index != entries.len() || offset != out.len() {
+            return None;
+        }
+        let count = entries.len() as u16;
+        let header = 12 + 16 * entries.len();
+        let mut offset = header;
+        let mut records = Vec::with_capacity(entries.len());
+        let mut adjustment_at = None;
+        let mut sum = 0u32;
+        for &(tag, len) in &entries {
+            if &tag == b"head" {
+                // Both checksums treat checkSumAdjustment as zero.
+                out.get_mut(offset..offset + len)?.get_mut(8..12)?.fill(0);
+                adjustment_at = Some(offset + 8);
+            }
+            let next = (offset + len).next_multiple_of(4);
+            let value = checksum(out.get(offset..next)?);
+            sum = sum.wrapping_add(value);
+            records.push((tag, value, offset as u32, len as u32));
+            offset = next;
+        }
+        let at = adjustment_at?;
+        records.sort_unstable_by_key(|r| r.0);
+        if records.windows(2).any(|w| w[0].0 == w[1].0) {
+            return None;
+        }
+        let selector = count.ilog2() as u16;
+        let range = 16u16 << selector;
+        out[..4].copy_from_slice(&flavor);
+        out[4..6].copy_from_slice(&count.to_be_bytes());
+        out[6..8].copy_from_slice(&range.to_be_bytes());
+        out[8..10].copy_from_slice(&selector.to_be_bytes());
+        out[10..12].copy_from_slice(&(16 * count - range).to_be_bytes());
+        for (record, (tag, value, start, len)) in out[12..header].as_chunks_mut::<16>().0.iter_mut().zip(records) {
+            record[..4].copy_from_slice(&tag);
+            record[4..8].copy_from_slice(&value.to_be_bytes());
+            record[8..12].copy_from_slice(&start.to_be_bytes());
+            record[12..16].copy_from_slice(&len.to_be_bytes());
+        }
+        let adjustment = 0xB1B0AFBAu32.wrapping_sub(sum.wrapping_add(checksum(&out[..header])));
+        out[at..at + 4].copy_from_slice(&adjustment.to_be_bytes());
+        Some(out)
     }
-    let selector = count.ilog2() as u16;
-    let range = 16u16 << selector;
-    out[..4].copy_from_slice(flavor);
-    out[4..6].copy_from_slice(&count.to_be_bytes());
-    out[6..8].copy_from_slice(&range.to_be_bytes());
-    out[8..10].copy_from_slice(&selector.to_be_bytes());
-    out[10..12].copy_from_slice(&(16 * count - range).to_be_bytes());
-    for (record, (tag, value, start, len)) in out[12..header].as_chunks_mut::<16>().0.iter_mut().zip(records) {
-        record[..4].copy_from_slice(&tag);
-        record[4..8].copy_from_slice(&value.to_be_bytes());
-        record[8..12].copy_from_slice(&start.to_be_bytes());
-        record[12..16].copy_from_slice(&len.to_be_bytes());
+}
+
+impl std::io::Write for Assembler {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.advance();
+        let excess = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+        let &(_, len) = self.entries.get(self.index).ok_or_else(excess)?;
+        let n = (len - self.filled).min(buf.len());
+        let at = self.offset + self.filled;
+        self.out.get_mut(at..at + n).ok_or_else(excess)?.copy_from_slice(&buf[..n]);
+        self.filled += n;
+        Ok(n)
     }
-    let adjustment = 0xB1B0AFBAu32.wrapping_sub(sum.wrapping_add(checksum(&out[..header])));
-    out[at..at + 4].copy_from_slice(&adjustment.to_be_bytes());
-    Some(out)
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn assemble(flavor: &[u8], entries: &[([u8; 4], usize)], size: usize, mut stream: impl Read) -> Option<Vec<u8>> {
+    let mut out = Assembler::new(flavor, entries, size)?;
+    std::io::copy(&mut stream, &mut out).ok()?;
+    out.finish()
 }
 
 pub(super) fn sfnt(bytes: &[u8], limit: usize) -> Option<Vec<u8>> {
@@ -293,5 +491,58 @@ mod tests {
         }
         data[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(sfnt(&data, 32).is_none());
+    }
+
+    fn streamed(bytes: &[u8], part: usize, limit: usize) -> Option<Vec<u8>> {
+        let mut stream = Stream::new(limit);
+        for chunk in bytes.chunks(part.max(1)) {
+            stream.push(chunk);
+        }
+        stream.finish()
+    }
+
+    #[test]
+    fn streamed_parts_decode_like_the_whole_file() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/render/assets");
+        let mut stack = vec![root];
+        let mut inputs = Vec::new();
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                stack.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+            } else if path.extension().is_some_and(|ext| ext == "woff2") {
+                let original = std::fs::read(&path).unwrap();
+                let reference = woff2_patched::convert_woff2_to_ttf(&mut &original[..]).unwrap();
+                inputs.push(untransformed_woff2(&reference));
+                inputs.push(reference);
+                inputs.push(original);
+            }
+        }
+        assert!(inputs.len() >= 21);
+        let max = super::super::MAX_FONT_BYTES;
+        for input in &inputs {
+            let whole = sfnt(input, max);
+            assert!(whole.is_some());
+            // Small parts only on small files to keep the test fast.
+            let parts: &[usize] =
+                if input.len() < 1 << 20 { &[1, 7, 2016, 65536, usize::MAX] } else { &[4093, 1 << 20, usize::MAX] };
+            for &part in parts {
+                assert!(streamed(input, part, max) == whole, "{} bytes in parts of {part}", input.len());
+            }
+            let truncated = &input[..input.len() - 1];
+            assert_eq!(streamed(truncated, 4093, max), sfnt(truncated, max));
+            let mut extended = input.clone();
+            extended.push(0);
+            assert_eq!(streamed(&extended, 4093, max), sfnt(&extended, max));
+            let size = whole.as_ref().unwrap().len();
+            assert_eq!(streamed(input, 4093, size - 1), None);
+        }
+    }
+
+    #[test]
+    fn streamed_input_keeps_the_size_limit() {
+        let mut stream = Stream::new(usize::MAX);
+        stream.push(&vec![0; super::super::MAX_FONT_BYTES]);
+        stream.push(&[0]);
+        assert!(stream.finish().is_none());
     }
 }

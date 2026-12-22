@@ -191,6 +191,40 @@ this check and 16.8 ms after it. Each figure is the best of five renders
 after the glyph and font requests failed. The outputs of all 1,866 render
 cases were unchanged.
 
+### Decoding files in parts
+
+`Renderer::provide_part(url, part, total)` accepts a file in ordered parts.
+For a declared font, untransformed WOFF2 tables, including every CFF font,
+pass through the streaming brotli decoder straight into the final sfnt.
+Only the header and table directory, at most 1,968 bytes, are buffered.
+Transformed `glyf` and plain sfnt files are collected and decoded at the end
+as before. The JS package copies resources larger than 1 MiB into WASM memory
+in 1 MiB parts. Smaller resources still use a single `provide` call.
+
+For the 16 MiB Noto Serif CJK file:
+
+| Measurement | Whole file | 1 MiB parts |
+| --- | ---: | ---: |
+| Native peak heap while loading and drawing | 44.77 MiB | 29.78 MiB |
+| Native live heap after drawing | 24.59 MiB | 24.59 MiB |
+| Wasm linear memory after the first view | 49.50 MiB | 34.56 MiB |
+
+The remaining peak is the 23.4 MiB decoded sfnt, which the outlines need,
+about 5.4 MiB of brotli decoder state and one part. The images were
+identical. First-view times stayed within run-to-run variation (222–233 ms
+before, 218–229 ms after, three runs each).
+
+The native column uses a counting global allocator around
+`Renderer::provide` or `provide_part` and the first render of a
+one-label style. It excludes the host's own copy of the file and counts a
+renderer-owned copy of each input, as the WASM bindings make one. The
+WASM column is `memory.buffer.byteLength` after `renderTile` of the same style
+through `MapRenderer` with a `font-faces` module. `scripts/test-font-faces.ts`
+reports the same 34.56 MiB for both vertical cases. A unit test decodes every
+WOFF2 fixture, its decoded sfnt and an untransformed re-encoding in parts as
+small as one byte and compares them with whole-file decoding, including
+truncated, extended and over-limit input.
+
 ### Default Wasm build and repeated draws
 
 The Bright view at z16.5 and 17° bearing reached 167 Wasm pages (10.4 MiB)

@@ -630,6 +630,13 @@ struct FrameSpace {
     depth: Vec<u8>,
 }
 
+/// A resource delivered through `Renderer::provide_part`. Declared font
+/// files decode in the glyph store and keep no bytes here.
+struct Partial {
+    received: usize,
+    bytes: Option<Vec<u8>>,
+}
+
 pub struct Renderer {
     fades: Option<Box<symbol::fade::Fades>>,
     raster_fades: Option<Box<RasterFades>>,
@@ -647,6 +654,8 @@ pub struct Renderer {
     /// Glyph range URLs returned by `needs()`, with the code points to keep from each, so
     /// `provide()` need not re-evaluate text.
     glyph_urls: std::cell::RefCell<HashMap<String, symbol::glyphs::RangeNeed>>,
+    /// Resources arriving through `provide_part`.
+    parts: HashMap<String, Partial>,
     /// `render::bucket_inputs` of the style.
     bucket_inputs: Vec<render::BucketInputs>,
     /// Prepared labels and code points by font stack. They depend on source data and camera, not
@@ -1126,6 +1135,7 @@ impl Renderer {
             sprites,
             glyphs,
             glyph_urls: Default::default(),
+            parts: Default::default(),
             bucket_inputs,
             fades: None,
             raster_fades: None,
@@ -2502,6 +2512,48 @@ impl Renderer {
         match &src.data {
             Data::GeoJson(_) => ls.first(),
             _ => ls.iter().find(|l| Some(l.name.as_str()) == layer.source_layer()),
+        }
+    }
+
+    /// Hand over the fetched bytes of `url` in order, in parts that add up to
+    /// `total` bytes. The call that completes them has the effect of
+    /// [`provide`](Self::provide) with all bytes. A declared font file
+    /// (`font-faces`) decodes as its parts arrive, so its whole file is never
+    /// held when the WOFF2 tables are untransformed, as in CFF fonts. A URL that
+    /// is a pending font is treated only as a font. Other resources are
+    /// collected first. Parts beyond `total` fail the resource. Until the
+    /// last part, `needs()` still lists the URL.
+    pub fn provide_part(&mut self, url: &str, part: &[u8], total: usize) {
+        let partial = self.parts.entry(url.to_owned()).or_insert_with(|| Partial {
+            received: 0,
+            #[cfg(feature = "font-faces")]
+            bytes: (!self.glyphs.pending_font(url)).then(|| Vec::with_capacity(total.min(1 << 26))),
+            #[cfg(not(feature = "font-faces"))]
+            bytes: Some(Vec::with_capacity(total.min(1 << 26))),
+        });
+        partial.received = partial.received.saturating_add(part.len());
+        if partial.received > total {
+            self.parts.remove(url);
+            self.provide(url, None);
+            return;
+        }
+        let last = partial.received == total;
+        match &mut partial.bytes {
+            Some(bytes) => bytes.extend_from_slice(part),
+            #[cfg(feature = "font-faces")]
+            None => {
+                self.glyphs.provide_font_part(url, part, last);
+                if last {
+                    self.parts.remove(url);
+                    self.invalidate_frame();
+                }
+                return;
+            }
+            #[cfg(not(feature = "font-faces"))]
+            None => {}
+        }
+        if last && let Some(Partial { bytes: Some(bytes), .. }) = self.parts.remove(url) {
+            self.provide(url, Some(&bytes));
         }
     }
 
