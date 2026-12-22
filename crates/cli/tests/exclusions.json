@@ -7,11 +7,11 @@
     "symbol-height-offset": "3D symbol altitude"
   },
   "source_types": {
-    "video": "video source (browser only)",
+    "video": "only a static local VP8 keyframe is supported",
     "canvas": "canvas source (browser only)"
   },
   "source_encodings": {
-    "mlt": "MLT tile encoding; only MVT in scope"
+    "mlt": "no host conversion for this MLT source"
   },
   "style_properties": {
     "terrain": "terrain",
@@ -19,11 +19,11 @@
     "font-faces": "requires the font-faces feature"
   },
   "test_options": {
-    "debug": "debug overlay",
-    "showOverdrawInspector": "debug overlay",
+    "debug": "tile labels or unsupported tile grid",
+    "showOverdrawInspector": "unsupported overdraw shader or view",
     "showPadding": "debug overlay",
     "localIdeographFontFamily": "browser-side local font rendering",
     "addFakeCanvas": "canvas source (browser only)",
-    "antialias": "MSAA canvas; rendered like GL without MSAA"
+    "antialias": "MSAA outside static hard fill edges over an opaque background"
   }
 }

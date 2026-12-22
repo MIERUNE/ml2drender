@@ -2690,7 +2690,10 @@ pub fn draw_fill(
                     }};
                 }
                 // Row by row over the whole polygon instead of triangle by triangle.
-                let scanned = if !skip_interior && let FillPaint::Color(c) = paint {
+                let scanned = if !skip_interior
+                    && !target.counting_fragments()
+                    && let FillPaint::Color(c) = paint
+                {
                     let boundary = if let Some(range) = globe_outline {
                         Some(&outline[range])
                     } else if !ctx.transform.is_projected() || is_smooth_poly {
@@ -2758,6 +2761,11 @@ pub fn draw_fill(
                         index.fill_triangle(p);
                     }
                     if skip_interior {
+                        return;
+                    }
+                    #[cfg(feature = "render-tests")]
+                    if target.counting_fragments() {
+                        target.count_triangle(tf.mask, p);
                         return;
                     }
                     if let Some(px) = opaque {

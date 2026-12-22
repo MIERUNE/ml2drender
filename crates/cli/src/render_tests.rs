@@ -1,9 +1,11 @@
 //! Runs maplibre-gl-js render tests (fixtures/render) and reports pass rates.
 
+mod flat;
 #[cfg(feature = "font-faces")]
 mod local;
 mod metal;
 mod structure;
+mod video;
 
 use crate::{Tally, find_files, pixelmatch, quality, read_json};
 use ml2drender::expression;
@@ -166,6 +168,7 @@ fn static_fixture(style: &mut Value) {
         style["bearing"] = json!(style["bearing"].as_f64().unwrap_or(0.) + roll);
         style.as_object_mut().unwrap().remove("roll");
     }
+    video::use_still_frame(style);
     // The harness draws this PNG at its natural size into a canvas. For
     // a static frame both sources use the same image quad and raster paint.
     let canvas = &style["metadata"]["test"]["addFakeCanvas"];
@@ -366,6 +369,10 @@ pub fn run(root: &Path, filter: Option<&str>) {
             style = updated;
         } else {
             static_fixture(&mut style);
+        }
+        flat::use_converted_tiles(&mut style);
+        if let Some(next) = flat::null_island(&style) {
+            style["metadata"]["test"]["operations"] = json!([["setStyle", next], ["wait"]]);
         }
         let image = initial_image(&mut style);
         let mut layer_types: BTreeSet<String> = style["layers"]
@@ -788,8 +795,15 @@ fn render(
     }
     let final_clock = apply_operations(&mut r, style, view, suite)?;
     load_resources(&mut r, suite)?;
+    let borders = flat::borders(style);
     let render_final = |r: &mut Renderer| match final_clock {
         Some((now_ms, fade_ms)) => r.render_frame_ms(0, Some(now_ms), fade_ms).map(|(rgba, _)| rgba),
+        None if style["metadata"]["test"]["antialias"] == true => flat::multisample(r, style, view.pixel_ratio),
+        None if style["metadata"]["test"]["showOverdrawInspector"] == true => r.render_overdraw(),
+        None if let Some(borders) = &borders => r.render().map(|mut rgba| {
+            borders.draw(&mut rgba, &suite.assets);
+            rgba
+        }),
         None => r.render(),
     };
     let Some(reuse) = &suite.reuse else {
@@ -859,8 +873,25 @@ fn load_resources(r: &mut Renderer, suite: &Suite) -> Result<(), String> {
                 r.provide(&res.url, Some(&bytes));
                 continue;
             }
+            if video::local_webm(&res.url) {
+                let file = local_path(&res.url, &suite.assets).unwrap();
+                let bytes = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+                let frame = video::first_frame(&bytes).ok_or_else(|| format!("unsupported WebM frame: {}", res.url))?;
+                r.provide(&res.url, Some(&frame));
+                continue;
+            }
             // The upstream test server answers 204 (empty body) for these, 404 otherwise.
-            let bytes = if res.url.contains("/sparse204/1-") {
+            let bytes = if let Some(original) = flat::original_tile(&res.url) {
+                if local_path(&original, &suite.assets).is_some_and(|p| p.is_file()) {
+                    let path = local_path(&res.url, &suite.assets).unwrap();
+                    Some(
+                        fs::read(&path)
+                            .map_err(|e| format!("{}: {e} (run node scripts/prepare-mlt.mjs)", path.display()))?,
+                    )
+                } else {
+                    None
+                }
+            } else if res.url.contains("/sparse204/1-") {
                 Some(vec![])
             } else {
                 local_path(&res.url, &suite.assets).and_then(|p| fs::read(p).ok())
@@ -1210,7 +1241,13 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
     if let Some(reason) = ops.filter(|o| o[0] == "setStyle").find_map(|o| style_exclusion(ex, &o[1])) {
         return Some(reason);
     }
-    t.as_object().into_iter().flat_map(|o| o.keys()).find_map(|k| rule("test_options", k))
+    t.as_object()
+        .into_iter()
+        .flat_map(|o| o.keys())
+        .filter(|k| !(k.as_str() == "antialias" && flat::can_multisample(style)))
+        .filter(|k| !(k.as_str() == "debug" && flat::borders(style).is_some()))
+        .filter(|k| !(k.as_str() == "showOverdrawInspector" && flat::can_count_fragments(style)))
+        .find_map(|k| rule("test_options", k))
 }
 
 /// Mismatched pixel count between two same-sized PNGs.

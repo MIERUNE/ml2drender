@@ -1066,7 +1066,7 @@ pub fn draw_line(
     let is_mercator = ctx.transform.warp().is_none();
     let projected = ctx.transform.warp().filter(|w| !w.is_globe());
     let bounded_projection = projected.is_some_and(|w| w.bounded_aspect());
-    let can_thin_base = !has_gradient && !has_pattern && dpr > 0.0 && dpr.is_finite();
+    let can_thin_base = !target.counting_fragments() && !has_gradient && !has_pattern && dpr > 0.0 && dpr.is_finite();
     let can_thin_layer = can_thin_base && is_mercator;
     let key = super::BucketKey::geometry(layer, ctx);
     let mut seg_scratch = super::line_segment::Scratch::default();
@@ -1560,7 +1560,8 @@ fn draw_feature(
     // Thin Mercator lines: shade each segment from the distance to its centre line instead of
     // rasterizing the extruded strip triangle by triangle.
     let radius = outset * ctx.transform.pixel_ratio;
-    if radius > 0.0
+    if !target.counting_fragments()
+        && radius > 0.0
         && radius <= THIN_MAX_PX
         && rotations.is_none()
         && globe_warp.is_none()
@@ -1787,6 +1788,11 @@ fn draw_feature(
             }
         }
         let tri = [screen[t[0]], screen[t[1]], screen[t[2]]];
+        #[cfg(feature = "render-tests")]
+        if target.counting_fragments() {
+            target.count_triangle(tf.mask, tri);
+            continue;
+        }
         if globe_warp.is_some() && !tri.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
             continue;
         }

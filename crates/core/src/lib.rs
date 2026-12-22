@@ -2813,6 +2813,51 @@ impl Renderer {
         self.render_retaining(self.clock)
     }
 
+    /// Test-only overdraw inspector for static Mercator fills and lines above
+    /// one opaque background. GL JS disables offscreen layer blending here.
+    #[cfg(feature = "render-tests")]
+    pub fn render_overdraw(&self) -> Result<Vec<u8>, Error> {
+        if !self.needs().is_empty() {
+            return Err(Error::NotReady);
+        }
+        let t = &self.transform;
+        let (w, h) = ((t.width * t.pixel_ratio).round() as usize, (t.height * t.pixel_ratio).round() as usize);
+        let ctx = self.ctx();
+        let eval = self.eval_context(t.zoom);
+        let mut layers = self.style.layers.iter().filter(|l| !l.is_hidden(&eval));
+        if self.active_warp().is_some()
+            || self.view.margin != 0
+            || !layers.next().is_some_and(|l| l.layer_type() == &LayerType::Background)
+        {
+            return Err(Error::Unsupported("overdraw view or background".into()));
+        }
+        let mut target = render::raster::Target::inspector(w, h);
+        let mut frame = FrameTiles::default();
+        for layer in layers {
+            let source = layer.source().and_then(|name| Some((name, self.sources.get(name)?)));
+            let Some((name, src)) = source else { return Err(Error::Unsupported("overdraw source".into())) };
+            let resolved = frame.get(self, name, src);
+            self.with_tiles(resolved, &ctx, src, layer, (w, h, target.clip), |tiles| {
+                match layer.layer_type() {
+                    LayerType::Fill => {
+                        render::draw_fill(&mut target, layer, &ctx, tiles, render::Pass::All, None);
+                    }
+                    LayerType::Line => {
+                        let maxzoom = match &src.data {
+                            Data::Tiled(tj) => tj.maxzoom,
+                            Data::GeoJson(g) => g.maxzoom(),
+                            _ => return Err(Error::Unsupported("overdraw line source".into())),
+                        };
+                        render::draw_line(&mut target, layer, &ctx, tiles, maxzoom, self.max_zoom, false, false, None);
+                    }
+                    _ => return Err(Error::Unsupported("overdraw layer".into())),
+                }
+                Ok(())
+            })?;
+        }
+        Ok(target.px.into_flattened())
+    }
+
     /// `render`, keeping the cached tiles needed by tickets `oldest` and later (see `set_ticket`);
     /// 0 is `render`.
     pub fn render_retaining(&mut self, oldest: u64) -> Result<Vec<u8>, Error> {

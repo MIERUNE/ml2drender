@@ -1,7 +1,7 @@
 # Render quality limits
 
 Full runs also check [render-coverage.txt](../../crates/cli/tests/render-coverage.txt).
-The common list covers 1,473 upstream comparisons at GL JS `e99b5ba` and 11
+The common list covers 1,489 upstream comparisons at GL JS `e99b5ba` and 11
 projected snapshots. Builds with `font-faces` also require the four IDs from
 [font-faces.json](../../crates/cli/tests/font-faces.json).
 For six cases already on the common list, these builds apply
@@ -12,6 +12,10 @@ individual pixelmatch and HyAB limits tighter than their PBF baselines.
 Removing a fixture, skipping it or losing its rendered
 image fails the check even if another case starts passing. A filtered run
 still checks quality limits for the selected tests.
+
+The [16 flat render comparisons](flat-render-tests.md) use the upstream images and
+tolerances. Eleven satisfy the local defaults. Four MLT comparisons and a video
+frame have individual pixel and color limits based on the measured results.
 
 After adding support or updating fixtures, compare the sorted IDs from a full
 default build with this list. Review each removal against the upstream change. Check in
