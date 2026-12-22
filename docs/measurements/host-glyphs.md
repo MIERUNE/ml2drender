@@ -90,16 +90,18 @@ The semibold stack uses the 400 weight of Noto Sans Devanagari and Khmer
 2.001 from `notofonts/noto-fonts` at `20bc59189`. The regular Devanagari
 stack keeps its WOFF2 subset and default rasterizer.
 `scripts/fetch-font-faces.py` verifies the SHA-512 digests of the TrueType
-files, their license and the Fontsource packages before installing them. The fonts for styles with
-[declared faces](../../crates/cli/tests/font-faces.json) remain unchanged.
+files, their license and the Fontsource packages before installing them.
+The fonts for styles with [declared faces](../../crates/cli/tests/font-faces.json)
+remain unchanged.
 
 ### Render comparison on 2026-12-23
 
 GL JS 6.22.0 (`e99b5baab`), macOS arm64. Counts are pixelmatch differences
-against the upstream images. The baseline is the `font-faces` build at
-`348c815`. The updated renderer is based on `250562f`. The last column replaces the 14 semibold clusters with TinySDF
-masks drawn by Chrome 159.0.8154.113 on the same machine. The other two
-stacks still use Rust. A zero count allows small color and edge differences.
+against the upstream images. The baseline and the updated renderer both
+use `font-faces` on top of `main` at `1387a0c`. The last column replaces
+the 14 semibold clusters with TinySDF masks drawn by Chrome 159.0.8154.113
+on the same machine. The other two stacks still use Rust. A zero count
+allows small color and edge differences.
 
 | Case | Baseline | Rust | Rust + Chrome |
 | --- | ---: | ---: | ---: |
@@ -125,6 +127,10 @@ native outcomes and the counts in this table. All 11 projected snapshots
 passed and each of the 1,486 redraws matched the first render within its
 build. See the [Metal comparison](gl-js-metal.md#checking-the-remaining-nine-cases)
 for the nine remaining upstream differences.
+
+The default PBF build passed 1,456 of 1,471 upstream comparisons in both
+revisions. All 1,482 image hashes, including the 11 projected snapshots,
+were identical between the two native builds.
 
 ### Calibrating synthetic bold
 
@@ -158,6 +164,11 @@ ML2D_VERIFY_REUSE=1 target/release/ml2drender render-tests
 cargo build --locked -p ml2drender-cli --features font-faces --profile wasm --target wasm32-wasip1
 node scripts/render-wasm.ts
 ```
+
+For the PBF comparison, build the native CLI without `--features font-faces`
+in each checkout, using separate Cargo target directories. Run the same
+`render-tests` command and compare the `status` and `hash` fields by
+`id` in each checkout's `target/test-report/render/results.json`.
 
 For the optional host comparison, point `GLJS` at the checkout matching
 `fixtures/VERSION` with its Node dependencies installed. The capture uses

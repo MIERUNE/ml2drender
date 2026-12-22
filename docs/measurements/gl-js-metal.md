@@ -105,8 +105,9 @@ first without the overlay and then with it.
 On 2026-12-23, the [Rust font table](host-glyphs.md#render-comparison-on-2026-12-23)
 left nine GL JS failures. All nine used the same captures from GL JS
 6.22.0 (`e99b5baab`), Style Spec 27.6.0, Chrome 159.0.8154.113 and
-ANGLE Metal on an Apple M4 Pro. The native renderer used the globe and
-fill code at `250562f`. No glyph ranges were missing from these captures.
+ANGLE Metal on an Apple M4 Pro. Repeating the native comparison after
+updating the base from `250562f` to `1387a0c` gave the same counts for
+every capture. No glyph ranges were missing from these captures.
 
 | Fixture | Renderer vs upstream | Renderer vs Metal | Metal vs upstream |
 | --- | ---: | ---: | ---: |
@@ -143,8 +144,9 @@ also worsened both globe variable-anchor cases. The renderer retains
 its existing sampling and corner rules. The GL JS verdicts and regression
 limits remain in force.
 
-A separate local build combining these changes with [PR #277](https://github.com/MIERUNE/ml2drender/pull/277)
-at `8422bf3` reduced the polar label case to 18 pixels against upstream
+A separate local build on `250562f` combined the font changes with
+[PR #277](https://github.com/MIERUNE/ml2drender/pull/277) at `8422bf3`.
+It reduced the polar label case to 18 pixels against upstream
 and zero against Metal. All 18 positions are shared with Metal. This
 still exceeds the GL JS allowance of 16. The other eight failures
 remained at zero against Metal. This comparison used the same capture
