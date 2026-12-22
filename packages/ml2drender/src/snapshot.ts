@@ -62,7 +62,8 @@ function captureObject(value: object, base: unknown, immutable?: WeakMap<object,
 }
 
 const editable = new Set(['paint', 'layout', 'filter', 'minzoom', 'maxzoom']);
-const layers = new Set(['layers']);
+const styleFields = new Set(['layers', 'sources']);
+const dataField = new Set(['data']);
 
 function sameExcept(a: Fields, b: Fields, except: Set<string>): boolean {
   return Object.keys(a).every(key => except.has(key) || a[key] === b[key])
@@ -70,7 +71,29 @@ function sameExcept(a: Fields, b: Fields, except: Set<string>): boolean {
 }
 
 export type LayerMove = { type: 'move-layer'; id: string; before: string | null };
-export type StyleEdit = LayerEdit | LayerMove;
+export type SourceUpdate = { type: 'update-source-data'; id: string; data: object };
+export type StyleEdit = LayerEdit | LayerMove | SourceUpdate;
+
+// Only captured inline payloads can be swapped on a live source. Changing
+// a URL or a tiling, filtering or ID option needs the full source lifecycle.
+function planSources(before: StyleSpecification['sources'], after: StyleSpecification['sources']): SourceUpdate[] | null {
+  if (before === after) return [];
+  if (!before || !after || Object.keys(before).length !== Object.keys(after).length) return null;
+  const updates: SourceUpdate[] = [];
+  for (const [id, source] of Object.entries(after)) {
+    if (!Object.hasOwn(before, id)) return null;
+    const old = before[id];
+    if (source === old) continue;
+    if (!id || source?.type !== 'geojson' || old?.type !== 'geojson'
+      || !sameExcept(old, source, dataField) || !old.data || typeof old.data !== 'object'
+      || typeof source.data === 'string') return null;
+    if (!source.data || typeof source.data !== 'object' || Array.isArray(source.data)) {
+      throw new TypeError(`Expected GeoJSON data for source "${id}"`);
+    }
+    updates.push({ type: 'update-source-data', id, data: source.data });
+  }
+  return updates;
+}
 
 // Find a longest increasing subsequence of original positions. Keep those
 // layers in place and move each remaining layer once, from top to bottom,
@@ -108,9 +131,11 @@ export function planMoves(old: readonly string[], next: readonly string[]): Laye
 // including when an edit removes one bound or an inherited property.
 export function planEdits(before: StyleSpecification, after: StyleSpecification): StyleEdit[] | null {
   if (before === after) return [];
-  if (!sameExcept(before, after, layers) || before.layers.length !== after.layers.length) return null;
+  if (!sameExcept(before, after, styleFields) || before.layers.length !== after.layers.length) return null;
+  const sources = planSources(before.sources, after.sources);
+  if (!sources || before.layers === after.layers) return sources;
   const reordered = after.layers.some((layer, i) => layer.id !== before.layers[i].id);
-  const edits: StyleEdit[] = [];
+  const edits: StyleEdit[] = [...sources];
   let prior: Map<string, StyleSpecification['layers'][number]> | undefined;
   if (reordered) {
     const moves = planMoves(before.layers.map(l => l.id), after.layers.map(l => l.id));
@@ -146,5 +171,5 @@ export function planEdits(before: StyleSpecification, after: StyleSpecification)
   }
   // The editor freezes inherited values. Recompile so an unchanged child
   // sees a new declaration on its parent in a submitted style.
-  return edits.length && after.layers.some(layer => 'ref' in layer) ? null : edits;
+  return edits.length > sources.length && after.layers.some(layer => 'ref' in layer) ? null : edits;
 }

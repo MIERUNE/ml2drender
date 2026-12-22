@@ -16,6 +16,7 @@ import {
   type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention,
 } from '../../ml2drender/src/api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
+import type { StyleEdit } from '../../ml2drender/src/snapshot.ts';
 
 export type {
   MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
@@ -194,9 +195,9 @@ class NativeBackend implements Backend {
     this.snapshot = snapshot;
   }
 
-  editLayers(json: string): void {
+  editLayers(json: string, captured?: readonly StyleEdit[]): void {
     this.#acquire().applyLayerEdits(json);
-    this.snapshot.record(json);
+    this.snapshot.record(json, captured);
   }
 
   dispose(): void {

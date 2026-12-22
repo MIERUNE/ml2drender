@@ -525,7 +525,7 @@ class WasmBackend implements Backend {
     });
   }
 
-  editLayers(json: string): void {
+  editLayers(json: string, captured?: readonly StyleEdit[]): void {
     this.guardWasm(() => {
       const w = this.wasm;
       const bytes = encoder.encode(json);
@@ -557,7 +557,7 @@ class WasmBackend implements Backend {
           if (!keep && !brokenInstances.has(w)) w.renderer_free(handle);
         }
       }
-      const edits = this.snapshot.record(json);
+      const edits = this.snapshot.record(json, captured);
       if (live) this.refreshNotifications(live, edits);
     });
   }

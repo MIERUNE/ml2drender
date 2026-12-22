@@ -52,6 +52,45 @@ impl Source {
 }
 
 impl Renderer {
+    fn stage_source_data(&self, id: &str, data: J) -> Result<Rc<crate::geojson::GeoJsonIndex>, Error> {
+        let Some(crate::Data::GeoJson { inline: Some(config), .. }) = self.sources.get(id).map(|s| &s.data) else {
+            return Err(Error::Style(format!("expected an existing inline GeoJSON source {id:?}")));
+        };
+        if !crate::geojson::valid_update(&data) {
+            return Err(Error::Style(format!("invalid GeoJSON data for source {id:?}")));
+        }
+        Ok(Rc::new(config.build(data, self.style.script_check())))
+    }
+
+    // Validation and indexing have already succeeded. Layer edits cannot change
+    // the source set, so publishing these replacements is infallible.
+    fn publish_source_data(&mut self, updates: HashMap<&str, Rc<crate::geojson::GeoJsonIndex>>) {
+        if updates.is_empty() {
+            return;
+        }
+        let affects_symbols = self
+            .style
+            .symbols
+            .iter()
+            .any(|(i, _)| self.style.layers[*i].source().is_some_and(|id| updates.contains_key(id)));
+        for (id, replacement) in updates {
+            let src = self.sources.get_mut(id).unwrap();
+            let crate::Data::GeoJson { index, .. } = &mut src.data else { unreachable!() };
+            *index = replacement;
+            src.vector_layers.get_mut().clear();
+            src.buckets.get_mut().clear();
+            src.last_used.get_mut().clear();
+            src.slice_last_used.get_mut().clear();
+        }
+        if affects_symbols {
+            self.fades = None;
+            *self.glyph_plan.get_mut() = None;
+            self.glyph_urls.get_mut().clear();
+        } else {
+            self.invalidate_frame();
+        }
+    }
+
     /// Apply a batch atomically and in order. Each edited layer compiles once.
     /// Other renderers sharing a CompiledStyle are unaffected. Check needs()
     /// after the batch for any newly required attributes or glyphs.
@@ -297,12 +336,15 @@ impl Renderer {
         self.apply_layer_edits([LayerEdit::ZoomRange { id, min, max }])
     }
 
-    /// Parse a JSON array of layer edits and apply them atomically.
+    /// Apply a JSON array of layer edits or a revisioned session patch atomically.
     ///
     /// Each entry is an object with `"type"` set to `"paint"`, `"layout"`, `"filter"`,
     /// `"zoom-range"`, or `"move-layer"` (optional string `before`).
+    /// A session patch may also contain `"update-source-data"` with an existing
+    /// inline GeoJSON source `id` and a replacement `data` object.
     pub fn apply_layer_edits_json(&mut self, json: &str) -> Result<(), Error> {
-        let root: J = serde_json::from_str(json).map_err(|e| Error::Style(format!("invalid layer edits JSON: {e}")))?;
+        let mut root: J =
+            serde_json::from_str(json).map_err(|e| Error::Style(format!("invalid layer edits JSON: {e}")))?;
         // Legacy edit arrays still serve direct callers. Sessions can also replay a
         // compacted patch against a newly constructed handle (revision zero).
         let (items, revision) = if root.is_object() {
@@ -314,15 +356,19 @@ impl Renderer {
                 .as_u64()
                 .filter(|&r| r > base)
                 .ok_or_else(|| Error::Style("invalid target revision".into()))?;
-            (&root["edits"], Some(next))
+            (&mut root["edits"], Some(next))
         } else {
-            (&root, None)
+            (&mut root, None)
         };
-        let items = items.as_array().ok_or_else(|| Error::Style("layer edits must be a JSON array".into()))?;
+        let items = items.as_array_mut().ok_or_else(|| Error::Style("layer edits must be a JSON array".into()))?;
         let mut edits = Vec::with_capacity(items.len());
-        for (index, item) in items.iter().enumerate() {
-            let obj =
-                item.as_object().ok_or_else(|| Error::Style(format!("layer edit[{index}] must be a JSON object")))?;
+        let mut updates = HashMap::default();
+        for (index, item) in items.iter_mut().enumerate() {
+            let obj = item
+                .as_object_mut()
+                .ok_or_else(|| Error::Style(format!("layer edit[{index}] must be a JSON object")))?;
+            // Move large feature collections out of the parsed request without cloning.
+            let data = obj.shift_remove("data");
             let kind = obj
                 .get("type")
                 .and_then(J::as_str)
@@ -332,6 +378,11 @@ impl Renderer {
                 .and_then(J::as_str)
                 .ok_or_else(|| Error::Style(format!("layer edit[{index}] missing string 'id'")))?;
             let edit = match kind {
+                "update-source-data" if revision.is_some() => {
+                    let replacement = self.stage_source_data(id, data.unwrap_or(J::Null))?;
+                    updates.insert(id, replacement);
+                    continue;
+                }
                 "paint" | "layout" => {
                     let property = obj
                         .get("property")
@@ -368,13 +419,21 @@ impl Renderer {
             };
             edits.push(edit);
         }
-        self.apply_layer_edits(edits)?;
+        // Preserve the initialization check for an empty array. A data-only
+        // patch needs no editor, no VM validation and no shared style detach.
+        if !edits.is_empty() || updates.is_empty() {
+            self.apply_layer_edits(edits)?;
+        }
+        self.publish_source_data(updates);
         if let Some(revision) = revision {
             self.style_revision = revision;
         }
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod source_tests;
 
 #[cfg(test)]
 mod tests {

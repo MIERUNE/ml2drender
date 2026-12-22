@@ -265,7 +265,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       } else if (edits.length || staged) {
         // init() is lazy. Even an empty batch validates a fresh core without fetching resources.
         try {
-          backend.editLayers(edits.length ? serializeStylePatch(edits, backend.snapshot.revision) : '[]');
+          backend.editLayers(edits.length ? serializeStylePatch(edits, backend.snapshot.revision) : '[]', edits);
         } catch (error) {
           // Attribute a failed fast edit to its local fragment without
           // validating whole overlays on every successful paint change.

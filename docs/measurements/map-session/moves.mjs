@@ -8,23 +8,30 @@ const control = pathToFileURL(resolve(process.argv[2], 'packages') + '/');
 const trial = new URL('../../../packages/', import.meta.url);
 const wasm = await WebAssembly.compile(readFileSync(new URL('ml2drender/wasm/ml2drender_wasm.wasm', trial)));
 const view = { center: [0, 0], width: 64, height: 64, zoom: 2 };
-const point = (label) => ({
+const mode = process.argv[3] ?? 'anchor';
+assert.ok(['anchor', 'small-update', 'large-update'].includes(mode));
+const label = 'x'.repeat(1024 * 1024);
+const point = (label, x = 0) => ({
   type: 'geojson', data: { type: 'Feature', id: 42, properties: { label },
-    geometry: { type: 'Point', coordinates: [0, 0] } },
+    geometry: { type: 'Point', coordinates: [x, 0] } },
 });
 const circle = (id, color) => ({
   id, type: 'circle', source: 'points', paint: { 'circle-radius': 8, 'circle-color': color },
 });
 const style = {
-  version: 8, sources: { points: point('') },
+  version: 8, sources: { points: point(mode === 'small-update' ? label : '') },
   layers: Array.from({ length: 384 }, (_, i) => i === 12 ? circle('base12', '#ff0000')
     : { id: 'base' + i, type: 'background', layout: { visibility: 'none' } }),
 };
-const overlay = {
-  scope: 'tool', style: { version: 8, sources: { points: point('x'.repeat(1024 * 1024)) },
+const overlay = (x) => ({
+  scope: 'tool', style: { version: 8, sources: { points: point(mode === 'small-update' ? '' : label, x) },
     layers: [circle('dot', '#00ff00')] },
-};
-const inputs = ['base8', 'base16'].map(beforeId => ({ style, view, overlays: [{ ...overlay, beforeId }] }));
+});
+const marker = overlay(0);
+const inputs = mode === 'anchor'
+  ? ['base8', 'base16'].map(beforeId => ({ style, view, overlays: [{ ...marker, beforeId }] }))
+  : [overlay(2.8125), marker].map(item => ({ style, view, overlays: [item] }));
+console.log(mode);
 
 function percentiles(values) {
   const sorted = values.toSorted((a, b) => a - b);

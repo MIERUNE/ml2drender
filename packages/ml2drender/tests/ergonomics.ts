@@ -230,6 +230,16 @@ for (const legacy of [false, true]) {
     assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
       ['renderer_apply_layer_edits']);
 
+    calls.length = 0;
+    Object.assign(overlay.style.sources.s, { data: { type: 'FeatureCollection', features: [] } });
+    assert.equal((await session.submit(moved)).status, 'applied');
+    assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
+      ['renderer_apply_layer_edits']);
+    calls.length = 0;
+    Object.assign(overlay.style.sources.s, { promoteId: 'key' });
+    assert.equal((await session.submit(moved)).status, 'applied');
+    assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
+
     // Retire the underlying Wasm indexes even while the host retains every frame.
     calls.length = 0;
     const picking = createMapSession({ wasm, queryable: true });
@@ -287,6 +297,48 @@ for (const legacy of [false, true]) {
   assert.equal(notifications, 3);
   assert.equal((await session.render(2))?.image.isLoading, false);
   session.dispose();
+}
+// A late response must not fill the source after it became inline, even
+// if the next revision goes back to the same URL.
+{
+  const old = Promise.withResolvers<Uint8Array>();
+  const fresh = Promise.withResolvers<Uint8Array>();
+  let loads = 0;
+  const session = createMapSession({
+    wasm, progressive: true, loadResource: () => ++loads === 1 ? old.promise : fresh.promise,
+  });
+  const url: StyleSpecification = {
+    ...polygonStyle, sources: { s: { type: 'geojson', data: 'test://polygon' } },
+  };
+  const empty: StyleSpecification = {
+    ...polygonStyle, sources: { s: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } } },
+  };
+  const bytes = (style: StyleSpecification) => {
+    const source = style.sources.s;
+    assert.ok(source.type === 'geojson');
+    return new TextEncoder().encode(JSON.stringify(source.data));
+  };
+  try {
+    await session.submit({ style: url, view });
+    assert.ok((await session.render())?.image.isLoading);
+    await session.submit({ style: polygonStyle, view });
+    assert.deepEqual(centerPixel((await session.render())!.image.data, 64), [255, 0, 0, 255]);
+    await session.submit({ style: empty, view });
+    assert.deepEqual(centerPixel((await session.render())!.image.data, 64), [17, 34, 51, 255]);
+    await session.submit({ style: url, view });
+    assert.ok((await session.render())?.image.isLoading);
+    assert.equal(loads, 2);
+    old.resolve(bytes(polygonStyle));
+    await nextTurn();
+    assert.ok((await session.render())?.image.isLoading);
+    fresh.resolve(bytes(empty));
+    await nextTurn();
+    const frame = await session.render();
+    assert.ok(frame && !frame.image.isLoading);
+    assert.deepEqual(centerPixel(frame.image.data, 64), [17, 34, 51, 255]);
+  } finally {
+    session.dispose();
+  }
 }
 console.log('ok: session routing, host clock and progressive resource ownership');
 

@@ -165,6 +165,56 @@ for pass in 1 2 3; do
 done
 ```
 
+## Inline GeoJSON replacement, 2026-12-23
+
+Use the [same comparison](#moving-a-scoped-layer-2026-12-23) with fixed
+layer order. The overlay point now alternates between longitudes 2.8125
+and 0. Both cases use a red base point and a green overlay point with the
+same local source name. The 1 MiB ASCII label belongs to the static
+base in `small-update` and to the moving point in `large-update`.
+Both sessions use the same binary with the data patch. The control runs
+the JS code at 250562f and sends the full style. Each frame is compared
+byte for byte and the center pixel must alternate between red and green.
+
+With the same machine, runtime, warmups and pairing as above, each cell
+shows p50 / p95 in milliseconds. Each percentile is the median of the
+three per-process estimates, with 40 measured updates per process.
+
+| Payload | Binding | Session | Submit | Through render |
+| --- | --- | --- | ---: | ---: |
+| small-update | Wasm | control | 2.148 / 2.411 | 2.237 / 2.520 |
+| small-update | Wasm | patch | 0.108 / 0.153 | 0.155 / 0.214 |
+| small-update | Node | control | 1.456 / 1.612 | 1.565 / 1.776 |
+| small-update | Node | patch | 0.096 / 0.149 | 0.190 / 0.582 |
+| large-update | Wasm | control | 2.228 / 2.324 | 2.287 / 2.417 |
+| large-update | Wasm | patch | 1.121 / 1.261 | 1.190 / 1.357 |
+| large-update | Node | control | 1.371 / 1.541 | 1.432 / 1.652 |
+| large-update | Node | patch | 0.534 / 0.666 | 0.605 / 0.748 |
+
+The unchanged base never crosses the binding in a data patch. The full
+changed source still crosses it and is indexed again. A 1 MiB property
+on one point measures payload overhead. A large collection of geometries
+can cost more to tile. Expiring a handle also has a separate cost because
+the new core loads the original style before replaying the latest data.
+
+Use the control directory created above and run
+
+```sh
+for pass in 1 2 3; do
+  for mode in small-update large-update; do
+    node docs/measurements/map-session/moves.mjs "$control" "$mode"
+  done
+done
+```
+
+[Rust checks](../../../crates/core/src/edits/source_tests.rs) cover shared
+styles, unrelated buckets, source filters, clusters, generated IDs, glyph
+needs and rollback. The [shared session tests](../../../packages/ml2drender/tests/source-data.ts)
+cover promoted IDs and feature state, displayed queries, mutable inputs,
+expiry and mixed edits. A replay after 100 updates contains one payload
+for the source. The Wasm tests also check that returning to a URL after
+an inline update ignores a response to the first request.
+
 ## Camera updates during a draw
 
 [camera.mjs](camera.mjs) submits a new zoom every 16 ms for 120 updates while

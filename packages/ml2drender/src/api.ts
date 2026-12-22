@@ -2,7 +2,7 @@
 // `MapRenderer` extend with `init`. One file, so that the two packages cannot drift apart; each runs the core on
 // its own `Backend` (WASM, or the Node-API addon).
 import type { LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { planMoves, type StyleEdit } from './snapshot.ts';
+import { planMoves, type SourceUpdate, type StyleEdit } from './snapshot.ts';
 
 /** A camera, of Web Mercator (`MapRenderer.renderView`) or of a CRS (`ProjectedRenderer.renderView`). */
 export interface View {
@@ -398,7 +398,7 @@ export interface Backend {
   /** Apply synchronously so a session can publish the revision in the same turn. */
   setStyle(styleJson: string, snapshot: StyleSnapshot): void;
   /** Apply a direct edit array or a revisioned session patch atomically. */
-  editLayers(editsJson: string): void;
+  editLayers(editsJson: string, captured?: readonly StyleEdit[]): void;
   /** Release the underlying core immediately (or once active renders settle). Idempotent. */
   dispose(): void;
 }
@@ -600,7 +600,7 @@ function normalizeEdits(edits: readonly StyleEdit[], session: boolean) {
     if (typeof edit.id !== 'string' || !edit.id) {
       throw new TypeError('layer edit id must be a non-empty string');
     }
-    if (session && edit.type === 'move-layer') return edit;
+    if (session && (edit.type === 'move-layer' || edit.type === 'update-source-data')) return edit;
     if (edit.type === 'paint' || edit.type === 'layout') {
       if (typeof edit.property !== 'string' || !edit.property) {
         throw new TypeError(`${edit.type} edit property must be a non-empty string`);
@@ -680,6 +680,7 @@ function restoresOriginal(layer: LayerSpecification, edit: LayerEdit): boolean {
 export class StyleSnapshot {
   readonly #base: StyleSpecification;
   readonly #edits = new Map<string, LayerEdit>();
+  readonly #sources = new Map<string, SourceUpdate>();
   #layers?: Map<string, LayerSpecification>;
   #replay?: string;
   #originalOrder?: string[];
@@ -691,17 +692,22 @@ export class StyleSnapshot {
     this.#base = cloneStyleForProjection(style);
   }
 
-  /** Record and return the accepted batch. Use the submitted JSON so later
-   * mutations of caller-owned arrays cannot affect either snapshot. */
-  record(json: string): readonly StyleEdit[] {
+  /** Sessions own immutable captures, so a large data update needs no second
+   * JSON parse. For caller-owned direct edits use the submitted JSON. */
+  record(json: string, captured?: readonly StyleEdit[]): readonly StyleEdit[] {
     if (json === '[]') return [];
-    const patch = JSON.parse(json) as LayerEdit[] | { revision: number; edits: StyleEdit[] };
+    const patch = captured ? { revision: this.#revision + 1, edits: captured }
+      : JSON.parse(json) as LayerEdit[] | { revision: number; edits: StyleEdit[] };
     const edits = Array.isArray(patch) ? patch : patch.edits;
     if (!Array.isArray(patch)) this.#revision = patch.revision;
-    this.#layers ??= new Map(resolveLayerRefs(this.#base.layers).map(layer => [layer.id, layer]));
     for (const edit of edits) {
+      if (edit.type === 'update-source-data') {
+        // Keep just the latest captured data per source for a replacement core.
+        this.#sources.set(edit.id, edit);
+        continue;
+      }
       if (edit.type === 'move-layer') {
-        // Keep the accepted order, never a history of moves. No inline source data lives here.
+        // Keep the accepted order, never a history of moves.
         const layers = this.#base.layers;
         this.#originalOrder ??= layers.map(layer => layer.id);
         const [moved] = layers.splice(layers.findIndex(l => l.id === edit.id), 1);
@@ -710,6 +716,7 @@ export class StyleSnapshot {
         continue;
       }
       const key = JSON.stringify([edit.id, edit.type, 'property' in edit ? edit.property : null]);
+      this.#layers ??= new Map(resolveLayerRefs(this.#base.layers).map(layer => [layer.id, layer]));
       const layer = this.#layers.get(edit.id);
       if (layer && restoresOriginal(layer, edit)) this.#edits.delete(key);
       else this.#edits.set(key, edit);
@@ -722,7 +729,7 @@ export class StyleSnapshot {
   get replay(): string | undefined {
     if (this.#replay) return this.#replay;
     if (!this.#revision && !this.#edits.size) return undefined;
-    const edits: StyleEdit[] = [...this.#edits.values()];
+    const edits: StyleEdit[] = [...this.#sources.values(), ...this.#edits.values()];
     if (this.#originalOrder) {
       const moves = planMoves(this.#originalOrder, this.#base.layers.map(l => l.id))!;
       for (const move of moves) edits.push(move);

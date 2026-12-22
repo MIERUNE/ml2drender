@@ -251,7 +251,12 @@ enum Data {
     Pending(String, PendingConfig),
     Failed,
     Tiled(TileJson),
-    GeoJson(Rc<geojson::GeoJsonIndex>),
+    GeoJson {
+        index: Rc<geojson::GeoJsonIndex>,
+        // Retain the compiled filter and cluster options for inline replacements.
+        // URL-backed sources keep the existing request lifecycle.
+        inline: Option<Rc<GeoJsonConfig>>,
+    },
     /// Image source: URL, corner coordinates (tl, tr, br, bl) and the decoded image.
     Image {
         url: String,
@@ -1037,7 +1042,10 @@ impl CompiledStyle {
                     let config = GeoJsonConfig::from_json(&src, identity_proj);
                     match inline {
                         J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
-                        data => Data::GeoJson(Rc::new(config.build(data, script_check))),
+                        data => Data::GeoJson {
+                            index: Rc::new(config.build(data, script_check)),
+                            inline: Some(Rc::new(config)),
+                        },
                     }
                 }
                 "image" => {
@@ -2051,7 +2059,7 @@ impl Renderer {
     fn covering(&self, src: &Source) -> Vec<RenderTile> {
         let (tile_size, minzoom, maxzoom, bounds) = match &src.data {
             Data::Tiled(tj) => (tj.tile_size, tj.minzoom, tj.maxzoom, tj.bounds),
-            Data::GeoJson(g) => (512.0, 0, g.maxzoom(), None),
+            Data::GeoJson { index: g, .. } => (512.0, 0, g.maxzoom(), None),
             _ => return vec![],
         };
         let raster = matches!(src.ty.as_str(), "raster" | "raster-dem");
@@ -2218,7 +2226,7 @@ impl Renderer {
         let mut last_used = src.last_used.borrow_mut();
         let Data::Tiled(tj) = &src.data else {
             let covering = self.covering(src);
-            if matches!(src.data, Data::GeoJson(_)) {
+            if matches!(src.data, Data::GeoJson { .. }) {
                 for t in &covering {
                     stamp(&mut last_used, t.canonical, self.clock);
                 }
@@ -2516,7 +2524,7 @@ impl Renderer {
             .into_iter()
             .map(|(rt, data_id)| {
                 let layers = match &src.data {
-                    Data::GeoJson(g) => Some(Rc::clone(
+                    Data::GeoJson { index: g, .. } => Some(Rc::clone(
                         src.vector_layers
                             .borrow_mut()
                             .entry((rt.canonical, rt.canonical, false))
@@ -2573,7 +2581,7 @@ impl Renderer {
     ) -> Option<&'a mvt::Layer> {
         let ls = layers?;
         match &src.data {
-            Data::GeoJson(_) => ls.first(),
+            Data::GeoJson { .. } => ls.first(),
             _ => ls.iter().find(|l| Some(l.name.as_str()) == layer.source_layer()),
         }
     }
@@ -2654,7 +2662,7 @@ impl Renderer {
                     let doc = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok());
                     src.data = match (doc, config) {
                         (Some(doc), PendingConfig::GeoJson(cfg)) => {
-                            Data::GeoJson(Rc::new(cfg.build(doc, self.style.script_check())))
+                            Data::GeoJson { index: Rc::new(cfg.build(doc, self.style.script_check())), inline: None }
                         }
                         (Some(doc), PendingConfig::TileJson(overrides)) => Data::Tiled(tilejson_from(&doc, overrides)),
                         (None, _) => Data::Failed,
@@ -3260,7 +3268,7 @@ impl Renderer {
                 LayerType::Line => {
                     let source_maxzoom = match &src.data {
                         Data::Tiled(tj) => tj.maxzoom,
-                        Data::GeoJson(g) => g.maxzoom(),
+                        Data::GeoJson { index: g, .. } => g.maxzoom(),
                         _ => 22,
                     };
                     let has_gradient = layer.paint_properties().is_set(crate::expression::style::Paint::LineGradient);
@@ -3852,7 +3860,7 @@ mod tests {
             ]}
         }}});
         let compiled = CompiledStyle::compile(&style.to_string()).unwrap();
-        let Data::GeoJson(index) = &compiled.sources["g"].data else { panic!() };
+        let Data::GeoJson { index, .. } = &compiled.sources["g"].data else { panic!() };
         let tile = index.tile(0, 0, 0);
         assert_eq!(tile.features.len(), 1);
         // Both points map to -1 and the reducer adds the 100 fallback: -1 + -1 + 100.
@@ -4743,7 +4751,7 @@ mod tests {
             if remote {
                 renderer.provide(url, Some(data.to_string().as_bytes()));
             }
-            let Data::GeoJson(index) = &renderer.sources["g"].data else { panic!() };
+            let Data::GeoJson { index, .. } = &renderer.sources["g"].data else { panic!() };
             let tile = index.tile(0, 0, 0);
             assert_eq!(tile.features.len(), 2);
             for (i, original) in [7., 4.].into_iter().enumerate() {
@@ -6842,7 +6850,7 @@ mod tests {
             "tolerance":0,"data":{"type":"LineString","coordinates":[[0,0],[0,0]]}}},
             "layers":[{"id":"l","type":"line","source":"g"}]}"#;
         let r = Renderer::new(style, View::tile(0, 0, 0, 64)).unwrap();
-        let Data::GeoJson(g) = &r.sources["g"].data else { unreachable!() };
+        let Data::GeoJson { index: g, .. } = &r.sources["g"].data else { unreachable!() };
         let tile = g.tile(0, 0, 0);
         for key in [geojson::CLIP_START, geojson::CLIP_END] {
             assert_eq!(tile.features[0].properties.get(key).unwrap().to_value().as_f64(), Some(0.0));
