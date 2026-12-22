@@ -18,9 +18,8 @@ const MIE: f32 = 21e-6;
 type Vec3 = [f32; 3];
 
 impl Atmosphere {
-    pub fn compile(json: &serde_json::Value) -> Option<Self> {
-        json.get("sky")?.get("atmosphere-blend")?;
-        Some(Self { sky: RootProperties::from_style(json)?, light: RootProperties::from_style(json) })
+    pub fn new(sky: RootProperties<Sky>, light: Option<RootProperties<Light>>) -> Self {
+        Self { sky, light }
     }
 
     fn sun(&self, view: &View, env: &Environment<'_>) -> Vec3 {
@@ -255,12 +254,20 @@ mod tests {
     }
 
     #[test]
+    fn atmosphere_requires_an_explicit_blend_even_with_sky_defaults() {
+        let style = |sky| crate::style::Style::parse(json!({"version":8,"sky":sky,"sources":{},"layers":[]}));
+        assert!(style(json!({})).atmosphere.is_none());
+        assert!(style(json!({"atmosphere-blend":0})).atmosphere.is_some());
+    }
+
+    #[test]
     fn light_anchor_selects_camera_or_rotating_map() {
         let view = View { bearing: 90., ..View::tile(0, 0, 0, 512) };
         let env = Environment::at_zoom(0.);
         for (anchor, expected) in [("map", [0., 1., 0.]), ("viewport", [1., 0., 0.])] {
-            let sky = Atmosphere::compile(&json!({"version":8,"sky":{"atmosphere-blend":1.0},
+            let sky = crate::style::Style::parse(json!({"version":8,"sky":{"atmosphere-blend":1.0},
                 "light":{"anchor":anchor,"position":[1.5,90,90]}}))
+            .atmosphere
             .unwrap();
             let sun = sky.sun(&view, &env);
             assert!(sun.into_iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{anchor} {sun:?}");
