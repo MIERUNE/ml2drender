@@ -10,6 +10,9 @@ pub struct Policy {
     defaults: Limits,
     overrides: BTreeMap<String, Exception>,
     known_failures: BTreeMap<String, Exception>,
+    #[cfg(feature = "font-faces")]
+    #[serde(skip)]
+    font_ids: Vec<String>,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -40,6 +43,7 @@ impl Policy {
                 assert!(!policy.known_failures.contains_key(&id));
                 assert!(limit.max_diff_pixels.is_some() && limit.max_hyab_rmse.is_some_and(|n| n >= 0.));
                 assert!(limit.reason.as_ref().is_some_and(|s| !s.trim().is_empty()));
+                policy.font_ids.push(id.clone());
                 assert!(policy.overrides.insert(id, limit).is_none());
             }
             policy
@@ -49,6 +53,14 @@ impl Policy {
 
     pub fn accepts(&self, id: &str, case: &Value) -> bool {
         accepts(case, self.limits(id))
+    }
+
+    fn expected_ids(&self) -> impl Iterator<Item = &str> {
+        let common = include_str!("../tests/render-coverage.txt").lines();
+        // A default build skips the comparisons supplied by font-faces.json.
+        #[cfg(feature = "font-faces")]
+        let common = common.chain(self.font_ids.iter().map(String::as_str));
+        common
     }
 
     fn parse(json: &str) -> Self {
@@ -93,7 +105,7 @@ fn accepts(case: &Value, limits: Limits) -> bool {
 
 // Compare IDs, not totals: discovering a new fixture must not hide a lost one.
 // Include snapshots, which have a hash but no upstream pixelmatch metrics.
-fn coverage(expected: &str, results: &[Value], failures: &mut String, md: &mut String) {
+fn coverage<'a>(expected: impl Iterator<Item = &'a str>, results: &[Value], failures: &mut String, md: &mut String) {
     let mut rows = BTreeMap::new();
     for row in results {
         let id = row["id"].as_str().unwrap();
@@ -101,7 +113,7 @@ fn coverage(expected: &str, results: &[Value], failures: &mut String, md: &mut S
             writeln!(failures, "- `{id}` duplicate result").unwrap();
         }
     }
-    for id in expected.lines() {
+    for id in expected {
         match rows.remove(id) {
             None => writeln!(failures, "- `{id}` missing fixture").unwrap(),
             Some(row) if row["status"] == "skip" => {
@@ -127,7 +139,7 @@ pub fn report(
     let mut failures = String::new();
     let mut improved = String::new();
     if filter.is_none() {
-        coverage(include_str!("../tests/render-coverage.txt"), results, &mut failures, md);
+        coverage(policy.expected_ids(), results, &mut failures, md);
     }
     let (mut strict, mut relaxed, mut known) = (0, 0, 0);
     for id in policy.overrides.keys().chain(policy.known_failures.keys()) {
@@ -229,6 +241,16 @@ mod tests {
     }
 
     #[test]
+    fn feature_specific_ids_require_images_only_when_enabled() {
+        let policy = Policy::load();
+        let ids: BTreeMap<String, Exception> = serde_json::from_str(include_str!("../tests/font-faces.json")).unwrap();
+        for id in ids.keys() {
+            let count = policy.expected_ids().filter(|&expected| expected == id).count();
+            assert_eq!(count, usize::from(cfg!(feature = "font-faces")), "{id}");
+        }
+    }
+
+    #[test]
     fn new_cases_cannot_mask_missing_skipped_or_unrendered_cases() {
         let rows = [
             json!({"id":"new","status":"pass","hash":"a"}),
@@ -238,7 +260,7 @@ mod tests {
             json!({"id":"projected/snapshot","status":"pass","hash":"c"}),
         ];
         let (mut failures, mut md) = (String::new(), String::new());
-        coverage("gone\nknown\nold\nprojected/snapshot\nunrendered\n", &rows, &mut failures, &mut md);
+        coverage("gone\nknown\nold\nprojected/snapshot\nunrendered\n".lines(), &rows, &mut failures, &mut md);
         assert!(failures.contains("`gone` missing fixture"));
         assert!(failures.contains("`old` now skipped") && failures.contains("debug overlay"));
         assert!(failures.contains("`unrendered` missing rendered image"));
@@ -250,7 +272,7 @@ mod tests {
     fn coverage_rejects_duplicate_ids() {
         let row = json!({"id":"test","status":"pass","hash":"a"});
         let mut failures = String::new();
-        coverage("test\n", &[row.clone(), row], &mut failures, &mut String::new());
+        coverage("test\n".lines(), &[row.clone(), row], &mut failures, &mut String::new());
         assert!(failures.contains("duplicate result"));
     }
 
