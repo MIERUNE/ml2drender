@@ -119,3 +119,71 @@ matched on 1,877 results, 1,476 image hashes and repeat draws, and
 1,465 HyAB records. The 11 independent projection snapshots account for
 the difference between the image and HyAB counts. No reference images or
 thresholds changed.
+
+## Skipping solar paths in shadow
+
+With a unit light direction, let `d` be the distance from a sample `p`
+to the far side of the atmosphere along the solar ray. The second of
+three samples is halfway there. Its squared radius is
+`(|p|² + AIR²)/2 − d²/4`. For `|p| ≤ AIR` and `d ≥ 2,400 km` this puts
+the midpoint over 12 km below the surface. This one sample contributes
+at least `800,000 × exp(10)` to the Mie depth, far beyond the existing
+cutoff of 5,000,000 where transmission rounds to zero in f32.
+
+The renderer first tests the lower bound `d ≥ −2 dot(p, sun)` at the
+five view samples. If all five qualify, it keeps the ground flag and
+returns transparent black. For a partly lit ray it uses the computed
+path length at each sample to skip individual solar integrations.
+The view depth still accumulates through the shadow. Omitting that
+depth changes the blue channel by one in the 45° limb test.
+
+### Light direction trace
+
+Compare with `bd5e4e1` using the builds above. Copy the revised
+`crates/core/examples/atmosphere_cpu.rs` to the baseline before building.
+Pass `--lights` to each example for eight light directions with the same
+512 × 512 solid background. Each case starts at zoom 1 and advances by
+0.1 per frame through zoom 1.9. Exclude frame zero and take the median
+render time of frames 1–9 in each process.
+
+On Apple Silicon with Rust 1.100.1 and Node 26.13.0, alternate the order
+of the two processes over twelve pairs. This trace measures render
+thread CPU time on both targets. The Node WASI preview1 host supplies
+the monotonic clock from `process.threadCpuUsage()`. Times are medians
+in milliseconds. Percentages are medians of the within-pair changes.
+Negative values mean less CPU time.
+
+| Light (azimuth, polar) | Native (ms) | Change | Faster | WASI SIMD (ms) | Change | Faster |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default (210°, 30°) | 2.906 → 2.745 | -4.7% | 9/12 | 3.606 → 3.491 | -3.3% | 9/12 |
+| Lit side (210°, 150°) | 6.859 → 6.643 | -1.6% | 9/12 | 8.216 → 8.429 | -0.8% | 8/12 |
+| Night (0°, 0°) | 1.760 → 1.649 | -7.9% | 11/12 | 2.213 → 2.004 | -10.5% | 12/12 |
+| Oblique (38°, 117°) | 7.033 → 6.862 | -3.9% | 7/12 | 8.800 → 8.721 | -1.8% | 8/12 |
+| West (285°, 80°) | 8.067 → 7.422 | -9.2% | 9/12 | 8.662 → 8.578 | -0.2% | 7/12 |
+| North (32°, 57°) | 5.426 → 5.135 | -6.3% | 7/12 | 5.973 → 5.684 | -4.5% | 10/12 |
+| Near (155°, 71°) | 5.548 → 5.087 | -6.4% | 7/12 | 6.210 → 6.048 | -5.5% | 10/12 |
+| Day (0°, 180°) | 7.297 → 6.902 | -0.7% | 8/12 | 7.995 → 7.986 | -0.7% | 7/12 |
+
+The night case benefits most consistently. In the day control the new
+checks cannot skip any paths. Small differences there give an indication
+of timing noise. The lit-side WASI medians went up even though eight
+of twelve paired comparisons took less CPU time.
+
+For the eleven GL JS atmosphere fixtures, use the same thread CPU
+clock with the WASI CLI and sum first and repeat render times separately
+in each process. In eight alternating pairs first renders took 93.913 →
+90.749 ms (-2.1%, faster in six pairs). Repeat renders took 29.716 →
+28.237 ms (-3.6%, faster in six pairs). Both builds can reuse rays on
+the second draw. The repeated views do little integration work, so the
+repeat timing variation should not be attributed to the shortcut.
+
+All 240 frame hashes from the original, motion and light traces matched
+within each target. Comparing the integral on one million randomized
+rays per target preserved the ground flag and every RGBA bit with and
+without the density table. Both native and WASI full render runs kept
+byte-identical `results.json` and `hyab.json` and all 1,476 repeat draws
+matched on each target.
+
+Cache limits are unchanged. The WASI example ended at 122 pages for
+the original trace and 129 for motion in both builds. With `gzip -6 -cn`
+the WASI CLI grew by 28 bytes and the browser module by 30 bytes.
