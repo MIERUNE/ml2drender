@@ -1222,7 +1222,7 @@ mod tests {
             crate::View { center: [0., 0.], zoom: 1.6, width: 512, height: 512, ..crate::View::tile(0, 0, 0, 512) };
         let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
         let transform = Transform::new(view.center, view.zoom, 0., 512., 512., 1.).reprojected(Rc::new(warp));
-        let images = crate::hash::HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let tile = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 1, y: 0 } };
         let style = crate::style::Style::parse(serde_json::json!({
@@ -1379,7 +1379,7 @@ mod tests {
             writing_modes: Vec::new(),
         };
         let owned = OwnedTiles::default();
-        let images = crate::hash::HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let cb = CollisionBox { anchor: [4096.0, 4096.0], x1: 0.0, y1: -100.0, x2: 400.0, y2: 100.0 };
         let lb = LayerBuckets { layer, group: 0, buckets: &[], debug: false };
 

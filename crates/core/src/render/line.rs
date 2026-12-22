@@ -2446,7 +2446,7 @@ mod tests {
     #[test]
     fn projected_raw_line_preserves_curvature() {
         let (style, roads, transform, tile) = projected_line_fixture(vec![vec![[0, 4096], [8192, 4096]]]);
-        let images = crate::hash::HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         assert!(ctx.smooth_tile(&tile) && !ctx.flat_tile(&tile));
         let q = ctx.tile_screen_quad(&tile).expect("certified quadratic");
@@ -2469,7 +2469,7 @@ mod tests {
     fn projected_multipath_fallback_blends_only_once() {
         let (style, roads, transform, tile) =
             projected_line_fixture(vec![vec![[0, 4096], [8192, 4096]], vec![[0, 8192], [8192, 8192]]]);
-        let images = crate::hash::HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         // Inject a quadratic whose second path overflows inside the buffer.
         let q = super::super::TileScreenQuad {
@@ -2533,7 +2533,7 @@ mod tests {
         let tile =
             crate::tile::RenderTile { canonical: crate::tile::TileId { z: 0, x: 0, y: 0 }, overscaled_z: 0, wrap: 0 };
         let transform = crate::tile::Transform::new([0.0, 0.0], 0.0, 0.0, 512.0, 512.0, 1.0);
-        let images = crate::hash::HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let tf = TileFeatures { tile, layer: &mvt_layer, mask: &raster::Mask::empty(), buckets: None };
         let bucket = LineBucket::new(&doc.layers[0], &ctx, &tf, false);

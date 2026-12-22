@@ -25,7 +25,7 @@ pub(crate) mod x4;
 use crate::expression::{self as ex, CanonicalTileId, Value};
 use crate::hash::HashMap;
 use crate::mvt::{self, GeomType};
-use crate::style::{Layer, PropValue};
+use crate::style::{Layer, PropertyValue};
 use crate::tile::{RenderTile, Transform};
 use raster::{Mask, Rgba, Target};
 use std::cell::RefCell;
@@ -649,8 +649,8 @@ pub struct Ctx<'a> {
     pub transform: &'a Transform,
     pub text_quality: TextQuality,
     #[cfg(feature = "font-faces")]
-    pub script_check: &'a dyn Fn(&str) -> bool,
-    pub images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>,
+    pub script_check: &'a (dyn Fn(&str) -> bool + Sync),
+    pub images: &'a crate::sprite::ImageMap,
     global_state: Option<&'a ex::GlobalState>,
     feature_states: Option<&'a FeatureStates>,
     // A context borrows one immutable transform and lives for one render. Keeping the
@@ -1418,7 +1418,7 @@ pub struct BucketFeature {
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(transform: &'a Transform, images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>) -> Self {
+    pub fn new(transform: &'a Transform, images: &'a crate::sprite::ImageMap) -> Self {
         Self {
             transform,
             text_quality: TextQuality::GlJs,
@@ -1901,12 +1901,13 @@ impl<'a> Ctx<'a> {
     pub(crate) fn eval_paint(
         &self,
         layer: &Layer,
-        p: &PropValue,
+        p: &PropertyValue,
         f: Option<&BucketFeature>,
         tile: &RenderTile,
         zoom: f64,
     ) -> Value {
-        let lookup = |name: &str| self.images.contains_key(name);
+        let names = self.images.names();
+        let lookup = |name: &str| names.contains(name);
         let mut input = self.eval_context(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
         if let Some(f) = f {
             input.set_feature(Some(&f.feature));
@@ -1929,8 +1930,9 @@ impl<'a> Ctx<'a> {
         self.eval(layer.layout(name), f, tile, tile.overscaled_z as f64)
     }
 
-    pub(crate) fn eval(&self, p: &PropValue, f: Option<&BucketFeature>, tile: &RenderTile, zoom: f64) -> Value {
-        let lookup = |name: &str| self.images.contains_key(name);
+    pub(crate) fn eval(&self, p: &PropertyValue, f: Option<&BucketFeature>, tile: &RenderTile, zoom: f64) -> Value {
+        let names = self.images.names();
+        let lookup = |name: &str| names.contains(name);
         let mut input = self.eval_context(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
         input.set_feature(f.map(|f| &f.feature));
         p.evaluate(&input)
@@ -2288,7 +2290,8 @@ pub fn draw_fill(
             [w[0] + tr[0], w[1] + tr[1]]
         }
     };
-    let lookup = |name: &str| ctx.images.contains_key(name);
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut fill_scan = None;
     let mut fill_needs_state = false;
@@ -3113,7 +3116,8 @@ pub fn draw_circle(
         let row = KEYS.map(|k| ctx.eval(layer.paint(k), None, &dummy, ctx.transform.zoom));
         paint_from(&row)
     });
-    let lookup = |name: &str| ctx.images.contains_key(name);
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut scan = None;
     let mut needs_state = false;
@@ -3720,7 +3724,7 @@ mod tests {
             {"id":"second","source":"s","type":"circle","filter":["has","class"]}
         ]}));
         let transform = Transform::new([0., 0.], 0., 0., 32., 32., 1.);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let features = ["road", "park"]
             .into_iter()
@@ -3848,7 +3852,7 @@ mod tests {
         let view = crate::View { zoom: 5., ..crate::View::tile(0, 0, 0, 512) };
         let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
         let transform = Transform::new([0., 0.], 5., 0., 512., 512., 1.).reprojected(Rc::new(warp));
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let tile = |x| RenderTile { canonical: TileId { z: 5, x, y: 16 }, overscaled_z: 5, wrap: 0 };
         let warp = transform.warp().unwrap();
@@ -4161,9 +4165,7 @@ mod tests {
             .map(|i| {
                 // A resolved image cannot be encoded in the batch input frame.
                 let lanes = match i {
-                    0 | 32 | 63 => {
-                        Value::ResolvedImage(Arc::new(ex::value::ResolvedImage { name: "x".into(), available: true }))
-                    }
+                    0 | 32 | 63 => Value::ResolvedImage(Arc::new(ex::value::ResolvedImage::new("x", true))),
                     31 | 33 | 64 | 66 => Value::Number(2.),
                     _ => Value::Number(1.),
                 };
@@ -4189,7 +4191,7 @@ mod tests {
             {"id":"one","source":"s","type":"circle","filter":["==",["id"],1]}
         ]}));
         let transform = Transform::new([0., 0.], 0., 0., 32., 32., 1.);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let layer = mvt::Layer {
             name: "points".into(),
@@ -4252,7 +4254,7 @@ mod tests {
             .collect();
         let mut style = crate::style::Style::parse(json!({"version": 8, "layers": layers}));
         let transform = Transform::new([0.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let mut properties: Vec<_> = [
             json!({"kind": -0.0, "rank": 2}),
@@ -4313,7 +4315,7 @@ mod tests {
     #[test]
     fn masks_share_coverage_without_reusing_parent_only_or_wrapped_masks() {
         let transform = Transform::new([0.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let parent = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
         let child = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 1, y: 1 } };
@@ -4344,7 +4346,7 @@ mod tests {
 
     #[test]
     fn new_render_context_reprojects_the_same_tile_set() {
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let tile = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 1, y: 1 } };
         let first = Transform::new([0.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
         let second = Transform::new([30.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
