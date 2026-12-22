@@ -36,9 +36,23 @@ for (const id of cases) {
     'Fixture style differs from pinned GL JS ' + id);
   const style = JSON.parse(raw.replaceAll('local://', origin + '/'));
   const options = style.metadata?.test ?? {};
+  const supported = [
+    'width', 'height', 'collisionDebug', 'threshold', 'allowed', 'pixelRatio', 'description', 'fadeDuration', 'operations',
+  ];
   for (const key of Object.keys(options)) {
-    assert(['width', 'height', 'collisionDebug', 'threshold', 'allowed', 'pixelRatio'].includes(key),
-      'Unsupported test option ' + key + ' in ' + id);
+    assert(supported.includes(key), 'Unsupported test option ' + key + ' in ' + id);
+  }
+  if (options.operations !== undefined) {
+    const ops = options.operations;
+    assert(Array.isArray(ops) && !options.collisionDebug, 'Unsupported operation sequence in ' + id);
+    // Keep the replay vocabulary explicit. Never dispatch an arbitrary map method.
+    for (const op of ops) {
+      assert(Array.isArray(op) && (
+        (op[0] === 'setZoom' && op.length === 2 && Number.isFinite(op[1])) ||
+        (op[0] === 'wait' && (op.length === 1 || (op.length === 2 && Number.isFinite(op[1]) && op[1] >= 0)))
+      ), 'Unsupported operation in ' + id);
+    }
+    assert(ops.at(-1)?.[0] === 'wait', 'Expected a final wait in ' + id);
   }
   styles.set(id, style);
 }
@@ -75,7 +89,7 @@ async function draw(style) {
   div.style.width = (opt.width ?? 512) + 'px';
   div.style.height = (opt.height ?? 512) + 'px';
   const map = new lib.Map({
-    container: div, style, pixelRatio: opt.pixelRatio ?? 1, fadeDuration: 0,
+    container: div, style, pixelRatio: opt.pixelRatio ?? 1, fadeDuration: opt.fadeDuration ?? 0,
     attributionControl: false, interactive: false, localIdeographFontFamily: false,
     canvasContextAttributes: { preserveDrawingBuffer: true, antialias: false },
   });
@@ -89,6 +103,22 @@ async function draw(style) {
     new Promise((_, reject) => map.on('error', e => reject(e.error))),
     new Promise((_, reject) => setTimeout(() => reject(Error('GL JS idle timeout')), 30000)),
     (async () => {
+      if (opt.operations) {
+        // Follow the GL JS render runner. A bare wait checks loaded(),
+        // while a numeric wait (including zero) forces the next frame.
+        map.repaint = true;
+        await map.once('load');
+        for (const [op, value] of opt.operations) {
+          if (op === 'setZoom') map.setZoom(value);
+          else if (value === undefined) {
+            while (!map.loaded()) await map.once('render');
+          } else {
+            await new Promise(resolve => setTimeout(resolve, value));
+            map._render();
+          }
+        }
+        return;
+      }
       if (opt.collisionDebug) {
         await map.once('load');
         map.showCollisionBoxes = true;
