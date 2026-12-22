@@ -123,13 +123,13 @@ impl Scratch {
     }
 }
 
-/// Linear half-plane clip at a segment endpoint, with `inv_dx` precomputed once per endpoint.
+/// Linear half-plane clip at a segment endpoint.
 #[derive(Clone, Copy)]
 enum EndClip {
     /// Keep `s < 0 || (s == 0 && include_zero)` for `is_end = true`, or
     /// `s > 0 || (s == 0 && include_zero)` for `is_end = false`, where
     /// `s(P) = dot(P - origin, dir)`.
-    HalfPlane { origin: [f64; 2], dir: [f64; 2], inv_dx: f64, include_zero: bool },
+    HalfPlane { origin: [f64; 2], dir: [f64; 2], include_zero: bool },
     /// No linear clip (used for round caps).
     None,
 }
@@ -137,8 +137,7 @@ enum EndClip {
 impl EndClip {
     #[inline(always)]
     fn half_plane(origin: [f64; 2], dir: [f64; 2], include_zero: bool) -> Self {
-        let inv_dx = if dir[0] != 0.0 { 1.0 / dir[0] } else { 0.0 };
-        Self::HalfPlane { origin, dir, inv_dx, include_zero }
+        Self::HalfPlane { origin, dir, include_zero }
     }
 }
 
@@ -572,7 +571,6 @@ fn make_join(pt: [f64; 2], u_prev: [f64; 2], u_next: [f64; 2], layout: ThinLayou
 /// Clip integer pixel interval `[rx0, rx1)` on row `cy` by a linear half-plane.
 /// Guaranteed bit-complementary for adjacent segments sharing `(origin, dir)` with
 /// opposite `is_end` and opposite `include_zero`.
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn clip_half_plane(
     rx0: i64,
@@ -580,50 +578,37 @@ fn clip_half_plane(
     cy: f64,
     origin: [f64; 2],
     dir: [f64; 2],
-    inv_dx: f64,
     is_end: bool,
     include_zero: bool,
 ) -> (i64, i64) {
-    let y_term = (cy - origin[1]) * dir[1];
-    let dx = dir[0];
+    // Face the normal into the segment. The signed distance is monotone
+    // across a row, so testing its minimum usually accepts the whole span.
+    let [dx, dy] = if is_end { [-dir[0], -dir[1]] } else { dir };
+    let y_term = (cy - origin[1]) * dy;
+    let inside = |x: i64| {
+        let s = (x as f64 + 0.5 - origin[0]) * dx + y_term;
+        if include_zero { s >= 0.0 } else { s > 0.0 }
+    };
+    let keep_left = dx < 0.0;
+    if inside(if keep_left { rx1 - 1 } else { rx0 }) {
+        return (rx0, rx1);
+    }
     if dx == 0.0 {
-        let keep = if is_end {
-            y_term < 0.0 || (y_term == 0.0 && include_zero)
+        return (rx1, rx1);
+    }
+
+    // The tested pixel is outside. Find the first pixel on the right
+    // side of the cut using the same predicate, including ties.
+    let (mut lo, mut hi) = if keep_left { (rx0, rx1 - 1) } else { (rx0 + 1, rx1) };
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if inside(mid) == keep_left {
+            lo = mid + 1;
         } else {
-            y_term > 0.0 || (y_term == 0.0 && include_zero)
-        };
-        return if keep { (rx0, rx1) } else { (rx1, rx1) };
+            hi = mid;
+        }
     }
-    let ox = origin[0];
-    let x_cross = ox - y_term * inv_dx - 0.5;
-    let mut t = (x_cross.floor() as i64 + 1).clamp(rx0, rx1);
-    if dx > 0.0 {
-        let strict_gt = if is_end { include_zero } else { !include_zero };
-        let in_right = |x: i64| {
-            let s = (x as f64 + 0.5 - ox) * dx + y_term;
-            if strict_gt { s > 0.0 } else { s >= 0.0 }
-        };
-        while t > rx0 && in_right(t - 1) {
-            t -= 1;
-        }
-        while t < rx1 && !in_right(t) {
-            t += 1;
-        }
-        if is_end { (rx0, t) } else { (t, rx1) }
-    } else {
-        let strict_lt = if is_end { !include_zero } else { include_zero };
-        let in_right = |x: i64| {
-            let s = (x as f64 + 0.5 - ox) * dx + y_term;
-            if strict_lt { s < 0.0 } else { s <= 0.0 }
-        };
-        while t > rx0 && in_right(t - 1) {
-            t -= 1;
-        }
-        while t < rx1 && !in_right(t) {
-            t += 1;
-        }
-        if is_end { (t, rx1) } else { (rx0, t) }
-    }
+    if keep_left { (rx0, lo) } else { (lo, rx1) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -768,14 +753,14 @@ fn rasterize_segment<const CULL: bool>(
         }
 
         // Clip against start and end half-planes (caps and join bisectors).
-        if let EndClip::HalfPlane { origin, dir, inv_dx, include_zero } = start.clip {
-            (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, inv_dx, false, include_zero);
+        if let EndClip::HalfPlane { origin, dir, include_zero } = start.clip {
+            (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, false, include_zero);
             if rx0 >= rx1 {
                 continue;
             }
         }
-        if let EndClip::HalfPlane { origin, dir, inv_dx, include_zero } = end.clip {
-            (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, inv_dx, true, include_zero);
+        if let EndClip::HalfPlane { origin, dir, include_zero } = end.clip {
+            (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, true, include_zero);
             if rx0 >= rx1 {
                 continue;
             }
@@ -891,6 +876,33 @@ mod tests {
     }
 
     #[test]
+    fn half_plane_spans_match_pixel_centers() {
+        let check = |origin: [f64; 2], dir: [f64; 2], cy: f64, is_end, include_zero| {
+            for (x0, x1) in [(3, 8), (8, 9), (9, 14), (0, 17), (0, 512)] {
+                let (lo, hi) = clip_half_plane(x0, x1, cy, origin, dir, is_end, include_zero);
+                for x in x0..x1 {
+                    let s = (x as f64 + 0.5 - origin[0]) * dir[0] + (cy - origin[1]) * dir[1];
+                    let inside = if is_end { s < 0.0 } else { s > 0.0 };
+                    assert_eq!(
+                        (lo..hi).contains(&x),
+                        inside || (s == 0.0 && include_zero),
+                        "{origin:?} {dir:?} at ({x}, {cy}) end={is_end} include_zero={include_zero}"
+                    );
+                }
+            }
+        };
+        for dir in [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0], [0.3, -0.7], [-1e-14, 1.0]] {
+            for ox in [8.5_f64.next_down(), 8.5, 8.5_f64.next_up()] {
+                for cy in [1.5, 4.5, 7.5] {
+                    for (is_end, include_zero) in [(false, false), (false, true), (true, false), (true, true)] {
+                        check([ox, 4.5], dir, cy, is_end, include_zero);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn half_plane_join_partitions_every_row_without_overlap_or_gap() {
         let angles: &[(f64, f64)] = &[
             (0.0, 1.0),
@@ -908,12 +920,12 @@ mod tests {
             let origin = [10.5, 10.5];
             let bx = u0[0] + u1[0];
             let by = u0[1] + u1[1];
-            let inv_dx = if bx != 0.0 { 1.0 / bx } else { 0.0 };
+
             let end_inc = bx > 0.0 || (bx == 0.0 && by > 0.0);
             for y in 0..20 {
                 let cy = y as f64 + 0.5;
-                let (e0, e1) = clip_half_plane(0, 20, cy, origin, [bx, by], inv_dx, true, end_inc);
-                let (s0, s1) = clip_half_plane(0, 20, cy, origin, [bx, by], inv_dx, false, !end_inc);
+                let (e0, e1) = clip_half_plane(0, 20, cy, origin, [bx, by], true, end_inc);
+                let (s0, s1) = clip_half_plane(0, 20, cy, origin, [bx, by], false, !end_inc);
                 for x in 0..20 {
                     let in_end = x >= e0 && x < e1;
                     let in_start = x >= s0 && x < s1;
