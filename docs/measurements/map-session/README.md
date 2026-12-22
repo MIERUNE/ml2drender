@@ -43,7 +43,10 @@ the pixels from its own frame at offsets 0, 16 and 32 px respectively.
 Line tests compare RGBA bytes with picking on and off. They exercise a thin
 line that grows with feature state and shrinks again, disconnected paths,
 polygon outlines, scoped transparent strokes and ordering with fills and
-circles. Rust also checks tile ownership at a seam and compares the query
+circles. For a 6 px stroke with a 4 px offset and viewport translation, they
+sample the center and 0.05 px on either side of both edges at seven bearings
+and three pixel ratios (105 checks per binding).
+Rust also checks tile ownership at a seam and compares the query
 buffer to the drawn stroke at 0, 500 and 1,000 ms as width changes from 4
 to 12 px and offset from 0 to 16 px. A globe test picks a line crossing
 the antimeridian with the camera centered at 180°, −180° and 165°.

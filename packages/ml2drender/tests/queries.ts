@@ -320,6 +320,30 @@ async function checkLines(create: CreateSession) {
   assert.equal(overlay.queryRenderedFeatures([64, 80.99], options).features.length, 1);
   assert.equal(overlay.queryRenderedFeatures([64, 81], options).features.length, 0);
   assert.equal(overlay.queryRenderedFeatures(center, options).features.length, 0);
+
+  // A viewport translation stays fixed as the line's offset rotates with the map.
+  const anchored: StyleSpecification = {
+    version: 8, sources: { g: { type: 'geojson', data: {
+      type: 'Feature', properties: { stroke: 6 }, geometry: {
+        type: 'LineString', coordinates: [[-21, 0], [0, 0], [0, 0], [21, 0]],
+      },
+    } } },
+    layers: [{ id: 'path', source: 'g', type: 'line', paint: {
+      'line-width': ['get', 'stroke'], 'line-translate-anchor': 'viewport', 'line-translate': [5, -9], 'line-offset': 4,
+    } }],
+  };
+  for (const bearing of [-120, -85, -37, 0, 32, 90, 132]) for (const pixelRatio of [1, 1.5, 2]) {
+    const { map } = await present({ style: anchored, view: { ...camera, margin: 13, bearing, pixelRatio } });
+    const [x, y] = map.project([0, 0])!;
+    const [x1, y1] = map.project([2, 0])!;
+    const len = Math.hypot(x1 - x, y1 - y);
+    for (const d of [-3.05, -2.95, 0, 2.95, 3.05]) {
+      const px = x + 5 - (y1 - y) / len * (4 + d);
+      const py = y - 9 + (x1 - x) / len * (4 + d);
+      assert.equal(map.queryRenderedFeatures([px, py]).features.length, Number(Math.abs(d) < 3));
+    }
+  }
+
   const mixed: StyleSpecification = {
     ...style, sources: { ...style.sources,
       park: { type: 'geojson', data: { type: 'Polygon', coordinates: [rect(32, 32, 96, 96)] } },
