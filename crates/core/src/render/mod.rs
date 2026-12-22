@@ -624,8 +624,30 @@ impl SourceFeatureStates {
 
 pub(crate) type FeatureStates = HashMap<String, SourceFeatureStates>;
 
+/// How SDF text edges are antialiased.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextQuality {
+    /// GL JS's edge width, for matching its render tests.
+    #[default]
+    GlJs,
+    /// A narrower edge closer to exact glyph coverage. See
+    /// docs/measurements/text-quality.md.
+    Sharp,
+}
+
+impl TextQuality {
+    /// Half-width of the edge ramp in SDF units at 24 px and a pixel ratio of 1.
+    pub(crate) fn edge_gamma(self) -> f32 {
+        match self {
+            Self::GlJs => 0.105,
+            Self::Sharp => 0.08,
+        }
+    }
+}
+
 pub struct Ctx<'a> {
     pub transform: &'a Transform,
+    pub text_quality: TextQuality,
     #[cfg(feature = "font-faces")]
     pub script_check: &'a dyn Fn(&str) -> bool,
     pub images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>,
@@ -646,6 +668,8 @@ pub struct Ctx<'a> {
     smooth_tiles: RefCell<HashMap<RenderTile, (TileSmooth, Option<TileScreenQuad>)>>,
     /// Inputs required by all layers sharing each layout group's buckets.
     bucket_inputs: &'a [BucketInputs],
+    /// Active paint transitions at the current animation timestamp, if any.
+    paint_transitions: Option<&'a crate::transition::PaintTransitions>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1395,6 +1419,7 @@ impl<'a> Ctx<'a> {
     pub fn new(transform: &'a Transform, images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>) -> Self {
         Self {
             transform,
+            text_quality: TextQuality::GlJs,
             images,
             #[cfg(feature = "font-faces")]
             script_check: &crate::symbol::is_supported_script,
@@ -1407,12 +1432,33 @@ impl<'a> Ctx<'a> {
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
             bucket_inputs: &[],
+            paint_transitions: None,
         }
     }
 
     pub(crate) fn with_bucket_inputs(mut self, groups: &'a [BucketInputs]) -> Self {
         self.bucket_inputs = groups;
         self
+    }
+
+    pub(crate) fn with_paint_transitions(
+        mut self,
+        paint_transitions: Option<&'a crate::transition::PaintTransitions>,
+    ) -> Self {
+        self.paint_transitions = paint_transitions;
+        self
+    }
+
+    pub(crate) fn has_paint_transition(&self, layer_index: usize) -> bool {
+        self.paint_transitions.is_some_and(|pt| pt.has_layer(layer_index))
+    }
+
+    pub(crate) fn has_paint_transition_key(&self, layer_index: usize, key: ex::style::Paint) -> bool {
+        self.paint_transitions.is_some_and(|pt| pt.get(layer_index, key).is_some())
+    }
+
+    pub(crate) fn is_paint_transition_unset(&self, layer_index: usize, key: ex::style::Paint) -> bool {
+        self.paint_transitions.is_some_and(|pt| pt.is_unset(layer_index, key))
     }
 
     /// Whether buckets of the layer's layout group need every feature at draw time.
@@ -1833,7 +1879,19 @@ impl<'a> Ctx<'a> {
         f: Option<&BucketFeature>,
         tile: &RenderTile,
     ) -> Value {
-        self.eval_paint(layer, layer.paint(name), f, tile, self.transform.zoom)
+        let resolved = name.resolve();
+        let (prop, key) = match resolved {
+            Ok(key) => (layer.paint(key), Some(key)),
+            Err(raw) => (layer.paint(raw), <ex::style::Paint as ex::style::Key>::from_name(raw)),
+        };
+        if let Some(transitions) = self.paint_transitions
+            && let Some(key) = key
+            && let Some(active) = transitions.get(layer.index, key)
+        {
+            return active
+                .evaluate(transitions.now_ms(), prop, &|p| self.eval_paint(layer, p, f, tile, self.transform.zoom));
+        }
+        self.eval_paint(layer, prop, f, tile, self.transform.zoom)
     }
 
     pub(crate) fn eval_paint(
@@ -1887,7 +1945,7 @@ impl<'a> Ctx<'a> {
             _ => return [0.0, 0.0],
         };
         let zoom = self.transform.zoom;
-        let t = num2(&self.eval_paint(layer, layer.paint(translate), None, tile, zoom));
+        let t = num2(&self.paint(layer, translate, None, tile));
         let anchor = self.eval_paint(layer, layer.paint(anchor), None, tile, zoom);
         if anchor.as_str() == Some("viewport") {
             // Screen-aligned: undo the map rotation.
@@ -2170,7 +2228,11 @@ fn extend_screen(
 }
 
 pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], pass: Pass) -> bool {
-    let has_outline_color = layer.paint_properties().is_set(crate::expression::style::Paint::FillOutlineColor);
+    let transitioning = ctx.has_paint_transition(layer.index);
+    let has_outline_color = !ctx
+        .is_paint_transition_unset(layer.index, crate::expression::style::Paint::FillOutlineColor)
+        && (layer.paint_properties().is_set(crate::expression::style::Paint::FillOutlineColor)
+            || ctx.has_paint_transition_key(layer.index, crate::expression::style::Paint::FillOutlineColor));
     let has_pattern = layer.paint_properties().is_set(crate::expression::style::Paint::FillPattern);
     let constant_opaque = !has_pattern
         && layer.paint(crate::expression::style::Paint::FillColor).is_constant()
@@ -2193,7 +2255,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let mut covered = raster::BitSet::zeroed(if outline_hidden && pass == Pass::All { target.w * target.h } else { 0 });
     let pattern_prop = layer.paint(crate::expression::style::Paint::FillPattern);
     // Shared layouts can have different paint, so combine groups only at draw time.
-    let shared_paint = !has_pattern
+    let shared_paint = !transitioning
+        && !has_pattern
         && layer.paint(crate::expression::style::Paint::FillColor).is_feature_constant()
         && layer.paint(crate::expression::style::Paint::FillOpacity).is_feature_constant()
         && (!has_outline_color || layer.paint(crate::expression::style::Paint::FillOutlineColor).is_feature_constant());
@@ -2287,7 +2350,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         let reuse = ctx.transform.is_projected() && antialias && pass == Pass::All;
         let shared = [(*first, 0..bucket.polygons.len())];
         let groups = if shared_paint { &shared[..] } else { &bucket.groups };
-        if !shared_paint && fill_scan.is_none() {
+        if !shared_paint && !transitioning && fill_scan.is_none() {
             use ex::style::Paint;
             let keys: &[Paint] = if has_outline_color {
                 &[Paint::FillOpacity, Paint::FillColor, Paint::FillOutlineColor]
@@ -2992,7 +3055,8 @@ pub fn draw_circle(
     let dpr = ctx.transform.pixel_ratio;
     let sort_tiles =
         tiles.len() > 1 && !layer.layout(crate::expression::style::Layout::CircleSortKey).is_feature_constant();
-    let shared_paint = KEYS.iter().all(|&k| layer.paint(k).is_feature_constant());
+    let transitioning = ctx.has_paint_transition(layer.index);
+    let shared_paint = !transitioning && KEYS.iter().all(|&k| layer.paint(k).is_feature_constant());
     let shared = shared_paint.then(|| {
         let dummy = dummy_tile();
         let row = KEYS.map(|k| ctx.eval(layer.paint(k), None, &dummy, ctx.transform.zoom));
@@ -3121,7 +3185,7 @@ pub fn draw_circle(
         }
         let to_world = ctx.tile_to_world(&tf.tile);
         let tr = ctx.translate(layer, "circle", &tf.tile);
-        if shared.is_none() && scan.is_none() {
+        if !transitioning && shared.is_none() && scan.is_none() {
             let plan = layer.circle_plan.get_or_init(|| Box::new(layer.property_plan(KEYS)));
             needs_state = plan.dependencies().contains(ex::analysis::Dependencies::FEATURE_STATE);
             scan = Some(plan.scan(&env));
@@ -3132,6 +3196,9 @@ pub fn draw_circle(
         let eval_paint = |scan: &mut Option<ex::plan::PropertyScan<'_>>, f: &BucketFeature| {
             if let Some(p) = shared {
                 p
+            } else if transitioning {
+                let row = KEYS.map(|k| ctx.paint(layer, k, Some(f), &tf.tile));
+                paint_from(&row)
             } else {
                 let scan = scan.as_mut().expect("circle scan initialized");
                 let state = needs_state.then(|| ctx.feature_state(layer, f)).flatten();

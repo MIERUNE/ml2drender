@@ -4,6 +4,7 @@ use super::{
     expression::style::Key,
     hash::{HashMap, HashSet},
     style,
+    transition::{PartialTransition, is_transitionable},
 };
 use std::rc::Rc;
 
@@ -55,13 +56,41 @@ impl Renderer {
     /// Other renderers sharing a CompiledStyle are unaffected. Check needs()
     /// after the batch for any newly required attributes or glyphs.
     pub fn apply_layer_edits<'a>(&mut self, edits: impl IntoIterator<Item = LayerEdit<'a>>) -> Result<(), Error> {
+        let edits: Vec<LayerEdit<'a>> = edits.into_iter().collect();
         // A failed or empty batch must leave the shared style attached.
         let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
         let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
         let editor = style.editor.as_mut().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
-        let changes = editor.apply_edits(edits).map_err(Error::StyleDiagnostics)?;
-        if changes.edited.is_empty() {
+        let changes = editor.apply_edits(edits.iter().cloned()).map_err(Error::StyleDiagnostics)?;
+        // Apply per-property `*-transition` updates even when no paint values changed.
+        let mut transition_edits = false;
+        let mut paint_targets: Vec<(usize, Paint)> = Vec::new();
+        let mut pending_transitions: Vec<(usize, Paint, Option<PartialTransition>)> = Vec::new();
+        for edit in &edits {
+            if let LayerEdit::Paint { id, property, value } = edit
+                && let Some(i) = editor.layer_index(id)
+            {
+                if let Some(base) = property.strip_suffix("-transition") {
+                    if let Some(key) = Paint::from_name(base) {
+                        let parsed = (!value.is_null()).then(|| PartialTransition::parse(value)).flatten();
+                        pending_transitions.push((i, key, parsed));
+                        transition_edits = true;
+                    }
+                } else if let Some(key) = Paint::from_name(property)
+                    && is_transitionable(key)
+                    && !paint_targets.contains(&(i, key))
+                {
+                    paint_targets.push((i, key));
+                }
+            }
+        }
+        if changes.edited.is_empty() && !transition_edits {
             return Ok(());
+        }
+
+        let mut old_specs: HashMap<usize, crate::expression::style::Layer> = HashMap::default();
+        for &(i, _) in &paint_targets {
+            old_specs.entry(i).or_insert_with(|| style.layers[i].spec.clone());
         }
 
         let mut dirty = HashMap::default();
@@ -86,17 +115,49 @@ impl Renderer {
             self.bucket_inputs[new].add(spec);
             if changes.edited.binary_search(&i).is_ok() {
                 let promote_id = layer.promote_id.take();
+                let paint_transitions = std::mem::take(&mut layer.paint_transitions);
                 let filter_batch = if paint_only {
                     layer.filter_batch.take()
                 } else {
                     filter_dirty.push(i);
                     None
                 };
-                *layer = style::Layer::prepare(spec.clone(), filter_batch);
+                *layer = style::Layer::prepare(i, spec.clone(), filter_batch);
                 layer.promote_id = promote_id;
+                layer.paint_transitions = paint_transitions;
             } else {
                 // Peers keep their compiled plans. Only the group indices changed.
                 layer.spec = spec.clone();
+            }
+        }
+        for (i, key, parsed) in pending_transitions {
+            match parsed {
+                Some(tr) => {
+                    style.layers[i].paint_transitions.insert(key, tr);
+                }
+                None => {
+                    style.layers[i].paint_transitions.remove(&key);
+                }
+            }
+        }
+        let base_transition = style.transition;
+        for (i, key) in paint_targets {
+            if let Some(old_spec) = old_specs.get(&i)
+                && changes.paint_edited.binary_search(&i).is_ok()
+            {
+                let timing = if !style.layers[i].paint(key).is_feature_constant() {
+                    crate::transition::TransitionTiming { duration: 0.0, delay: 0.0 }
+                } else {
+                    style.layers[i].paint_transitions.get(&key).copied().unwrap_or_default().resolve(base_transition)
+                };
+                // GL JS keeps an unset `fill-outline-color` tied to `fill-color` until `now > end`.
+                let old_prop = if key == Paint::FillOutlineColor && !old_spec.paint_properties().is_set(key) {
+                    None
+                } else {
+                    Some(old_spec.paint(key).clone())
+                };
+                let target_unset = key == Paint::FillOutlineColor && !style.layers[i].paint_properties().is_set(key);
+                self.paint_transitions.record(i, key, old_prop, target_unset, timing);
             }
         }
         if !filter_dirty.is_empty() {
@@ -168,9 +229,12 @@ impl Renderer {
         self.apply_layer_edits([LayerEdit::Layout { id, property: resolve_property(name), value: value.into() }])
     }
 
-    /// Set a paint property immediately using a typed [`Paint`] key or JSON property name.
+    /// Set a paint property using a typed [`Paint`] key or JSON property name.
     /// Accepts plain Rust literals (`"red"`, `3.0`) or `serde_json::Value` expressions;
-    /// JSON null restores the default. Check `needs()` afterwards if the property reads new tile attributes.
+    /// JSON null restores the default. Static `render()` applies the new value immediately,
+    /// while `render_frame_ms()` interpolates transitionable properties using the style's
+    /// `transition` and `<property>-transition` timings. Check `needs()` afterwards if the
+    /// property reads new tile attributes.
     pub fn set_paint_property<'a>(
         &mut self,
         id: &str,

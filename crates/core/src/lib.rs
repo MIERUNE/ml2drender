@@ -34,11 +34,13 @@ mod style;
 mod supercluster;
 mod symbol;
 mod tile;
+mod transition;
 mod trig;
 #[cfg(test)]
 mod vector_tests;
 pub use projection::Projection;
 pub use query::FeatureIndex;
+pub use render::TextQuality;
 pub use screen::{ScreenCamera, ScreenProjection};
 #[cfg(feature = "font-faces")]
 pub use symbol::{
@@ -633,11 +635,19 @@ struct FrameSpace {
     depth: Vec<u8>,
 }
 
+/// A resource delivered through `Renderer::provide_part`. Declared font
+/// files decode in the glyph store and keep no bytes here.
+struct Partial {
+    received: usize,
+    bytes: Option<Vec<u8>>,
+}
+
 pub struct Renderer {
     queries_enabled: bool,
     feature_index: Option<Box<FeatureIndex>>,
     fades: Option<Box<symbol::fade::Fades>>,
     raster_fades: Option<Box<RasterFades>>,
+    paint_transitions: transition::PaintTransitions,
     // Only true inside render_inner while the current view is missing resources.
     preview: bool,
     glyph_preview: bool,
@@ -652,6 +662,8 @@ pub struct Renderer {
     /// Glyph range URLs returned by `needs()`, with the code points to keep from each, so
     /// `provide()` need not re-evaluate text.
     glyph_urls: std::cell::RefCell<HashMap<String, symbol::glyphs::RangeNeed>>,
+    /// Resources arriving through `provide_part`.
+    parts: HashMap<String, Partial>,
     /// `render::bucket_inputs` of the style.
     bucket_inputs: Vec<render::BucketInputs>,
     /// Prepared labels and code points by font stack. They depend on source data and camera, not
@@ -671,6 +683,7 @@ pub struct Renderer {
     cross_source_collisions: bool,
     /// Draw collision boxes and circles over symbol layers (`showCollisionBoxes`).
     collision_debug: bool,
+    text_quality: render::TextQuality,
     /// Set by `set_projected_view` or by a style declaring `projection: { type: "globe" | ... }`:
     /// `view` is then the Mercator render of its rasters and DEMs, warped into it.
     projected: Option<ActiveProjection>,
@@ -1133,11 +1146,13 @@ impl Renderer {
             sprites,
             glyphs,
             glyph_urls: Default::default(),
+            parts: Default::default(),
             bucket_inputs,
             queries_enabled: false,
             feature_index: None,
             fades: None,
             raster_fades: None,
+            paint_transitions: Default::default(),
             preview: false,
             glyph_preview: false,
             glyph_plan: Default::default(),
@@ -1150,6 +1165,7 @@ impl Renderer {
             max_zoom: 22.0,
             cross_source_collisions: true,
             collision_debug: false,
+            text_quality: render::TextQuality::GlJs,
             projected: None,
             keep_buckets: true,
             output_space: None,
@@ -1229,6 +1245,7 @@ impl Renderer {
         self.requested.get_mut().clear();
         self.fades = None;
         self.raster_fades = None;
+        self.paint_transitions.clear();
         self.style = compiled.style.clone();
         self.bucket_inputs = render::bucket_inputs(&self.style.layers);
         match &self.projected {
@@ -1990,6 +2007,14 @@ impl Renderer {
         self.collision_debug = enabled;
     }
 
+    /// Edge antialiasing of SDF text. The default matches GL JS.
+    pub fn set_text_quality(&mut self, quality: TextQuality) {
+        if self.text_quality != quality {
+            self.invalidate_frame();
+            self.text_quality = quality;
+        }
+    }
+
     /// Sources referenced by layers visible at the current zoom.
     fn used_sources(&self) -> BTreeSet<&str> {
         if let Some(id) = &self.export {
@@ -2321,14 +2346,17 @@ impl Renderer {
     }
 
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
-        let ctx = render::Ctx::new(transform, self.sprites.images());
+        let mut ctx = render::Ctx::new(transform, self.sprites.images());
+        ctx.text_quality = self.text_quality;
         #[cfg(feature = "font-faces")]
         let ctx = {
             let mut ctx = ctx;
             ctx.script_check = self.style.script_check();
             ctx
         };
-        ctx.with_state(self.global_state.as_ref(), Some(&self.feature_states)).with_bucket_inputs(&self.bucket_inputs)
+        ctx.with_state(self.global_state.as_ref(), Some(&self.feature_states))
+            .with_bucket_inputs(&self.bucket_inputs)
+            .with_paint_transitions((!self.paint_transitions.is_empty()).then_some(&self.paint_transitions))
     }
 
     fn symbol_key(&self, layer: &style::Layer, tile: RenderTile) -> render::BucketKey {
@@ -2436,8 +2464,14 @@ impl Renderer {
 
     /// `*-layer-opacity`, if the layer type has one.
     fn layer_opacity(&self, layer: &style::Layer) -> Option<f64> {
-        let p = layer.paint(layer.layer_type().layer_opacity_key()?);
-        let opacity = render::num(&p.evaluate(&self.eval_context(self.transform.zoom)));
+        let key = layer.layer_type().layer_opacity_key()?;
+        let p = layer.paint(key);
+        let eval_ctx = self.eval_context(self.transform.zoom);
+        let value = match self.paint_transitions.get(layer.index, key) {
+            Some(active) => active.evaluate(self.paint_transitions.now_ms(), p, &|prop| prop.evaluate(&eval_ctx)),
+            None => p.evaluate(&eval_ctx),
+        };
+        let opacity = render::num(&value);
         // Both bucket retention and drawing must skip layers that composite at zero alpha.
         // Keep the original precision for the opaque-pass threshold.
         Some(if opacity as f32 == 0.0 { 0.0 } else { opacity })
@@ -2518,10 +2552,56 @@ impl Renderer {
         }
     }
 
+    /// Hand over the fetched bytes of `url` in order, in parts that add up to
+    /// `total` bytes. The call that completes them has the effect of
+    /// [`provide`](Self::provide) with all bytes. A declared font file
+    /// (`font-faces`) decodes as its parts arrive, so its whole file is never
+    /// held when the WOFF2 tables are untransformed, as in CFF fonts. A URL that
+    /// is a pending font is treated only as a font. Other resources are
+    /// collected first. Parts beyond `total` fail the resource. Until the
+    /// last part, `needs()` still lists the URL. End an interrupted transfer
+    /// with `provide(url, None)` or replace it with the full response.
+    pub fn provide_part(&mut self, url: &str, part: &[u8], total: usize) {
+        let partial = self.parts.entry(url.to_owned()).or_insert_with(|| Partial {
+            received: 0,
+            #[cfg(feature = "font-faces")]
+            bytes: (!self.glyphs.pending_font(url)).then(|| Vec::with_capacity(total.min(1 << 26))),
+            #[cfg(not(feature = "font-faces"))]
+            bytes: Some(Vec::with_capacity(total.min(1 << 26))),
+        });
+        partial.received = partial.received.saturating_add(part.len());
+        if partial.received > total {
+            self.parts.remove(url);
+            self.provide(url, None);
+            return;
+        }
+        let last = partial.received == total;
+        match &mut partial.bytes {
+            Some(bytes) => bytes.extend_from_slice(part),
+            #[cfg(feature = "font-faces")]
+            None => {
+                self.glyphs.provide_font_part(url, part, last);
+                if last {
+                    self.parts.remove(url);
+                    self.invalidate_frame();
+                }
+                return;
+            }
+            #[cfg(not(feature = "font-faces"))]
+            None => {}
+        }
+        if last && let Some(Partial { bytes: Some(bytes), .. }) = self.parts.remove(url) {
+            self.provide(url, Some(&bytes));
+        }
+    }
+
     /// Hand over fetched bytes for `url` (as returned by `needs()`). `None` means the host could
     /// not fetch it (e.g. 404). Raster and sparse vector sources try an ancestor.
     /// Other vector tiles are empty. Missing glyph ranges leave their glyphs unavailable.
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
+        // A complete response (including a failed download) supersedes the
+        // prefix. A later request for the same URL starts at byte zero.
+        self.parts.remove(url);
         // A range can change metrics and collision outcomes. Drop the
         // placement before decoding, but keep an eligible preview background.
         let glyph_key = self.glyph_urls.get_mut().remove(url);
@@ -2636,6 +2716,7 @@ impl Renderer {
         }
         self.fades = None;
         self.raster_fades = None;
+        self.paint_transitions.clear();
         self.render_inner(oldest, None, None)
     }
 
@@ -2695,6 +2776,11 @@ impl Renderer {
         if self.preview && !(glyph_wait && self.fades.as_ref().is_some_and(|f| f.waiting_for_glyphs)) {
             self.invalidate_frame();
         }
+        match now_ms {
+            Some(ms) => self.paint_transitions.advance(ms),
+            None => self.paint_transitions.clear(),
+        }
+        let paint_pending = now_ms.is_some() && !self.paint_transitions.is_empty();
         let mut fades = self.fades.take();
         let animation = symbol_time.map(|t| (fades.get_or_insert_with(Default::default).as_mut(), t));
         let mut raster_fades = self.raster_fades.take();
@@ -2702,10 +2788,10 @@ impl Renderer {
         let result = self.render_inner(oldest, animation, raster_animation);
         let raster_pending = now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| rf.pending);
         if let Some(f) = &mut fades {
-            if glyph_wait && !raster_pending && result.is_ok() {
+            if glyph_wait && !raster_pending && !paint_pending && result.is_ok() {
                 // Wait for a second preview at this camera before copying pixels.
                 f.waiting_for_glyphs = true;
-            } else if f.pending && !self.preview && !raster_pending && result.is_ok() {
+            } else if f.pending && !self.preview && !raster_pending && !paint_pending && result.is_ok() {
                 f.waiting_for_glyphs = false;
                 f.stationary = true;
             } else {
@@ -2726,7 +2812,7 @@ impl Renderer {
         if now_ms.is_some() {
             self.raster_fades = raster_fades;
         }
-        result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending) || raster_pending))
+        result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending) || raster_pending || paint_pending))
     }
 
     fn render_inner(
@@ -3984,7 +4070,7 @@ mod tests {
     #[test]
     fn live_edits_invalidate_glyph_previews() {
         let style = serde_json::json!({
-            "version":8, "glyphs":"/{fontstack}/{range}",
+            "version":8, "glyphs":"/{fontstack}/{range}", "transition":{"duration":0},
             "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[45,40]}}},
             "layers":[
                 {"id":"bg","type":"background","paint":{"background-color":"red"}},
@@ -5246,6 +5332,35 @@ mod tests {
         assert_ne!(render(&mut shared), camera_a, "tiles and cameras place the labels differently");
         shared.set_view(camera(a));
         assert_eq!(render(&mut shared), camera_a);
+    }
+
+    #[test]
+    fn providing_a_complete_response_ends_the_previous_partial_transfer() {
+        let style = r#"{"version":8,"sources":{"g":{"type":"geojson","data":"/points"}},"layers":[{"id":"p","source":"g","type":"circle"}]}"#;
+        let bytes = br#"{"type":"Point","coordinates":[0,0]}"#;
+        let view = View::tile(0, 0, 0, 128);
+        let mut fresh = Renderer::new(style, view).unwrap();
+        assert_eq!(fresh.needs()[0].url, "/points");
+        fresh.provide("/points", Some(bytes));
+        let expected = fresh.render().unwrap();
+        assert!(expected.iter().any(|&b| b != 0));
+        for replacement in [None, Some(bytes.as_slice())] {
+            let mut r = Renderer::new(style, view).unwrap();
+            assert_eq!(r.needs()[0].url, "/points");
+            r.provide_part("/points", &bytes[..4], bytes.len());
+            assert_eq!(r.needs()[0].url, "/points");
+            r.provide("/points", replacement);
+            assert!(r.needs().is_empty());
+            assert!(!r.parts.contains_key("/points"));
+            // A refreshed GeoJSON source requests the same URL again.
+            r.set_style(style).unwrap();
+            assert_eq!(r.needs()[0].url, "/points");
+            for chunk in bytes.chunks(12) {
+                r.provide_part("/points", chunk, bytes.len());
+            }
+            assert!(r.needs().is_empty());
+            assert!(r.render().unwrap() == expected, "restart failed, replacement = {}", replacement.is_some());
+        }
     }
 
     #[test]
