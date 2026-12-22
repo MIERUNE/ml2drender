@@ -649,7 +649,8 @@ class WasmBackend implements Backend {
       const waiters = new Map([[core, ticket]]);
       const created: PendingRequest = { waiters, controller, liveWaiters: 1, request: Promise.resolve() };
       created.request = this.loadResource(url, controller.signal).then((bytes) => {
-        if (brokenInstances.has(w) || this.disposed) return;
+        // A custom loader may resolve even after its last waiter cancelled.
+        if (controller.signal.aborted || brokenInstances.has(w) || this.disposed) return;
         withBytes(w, encoder.encode(url), (urlPtr, urlLen) =>
           withBytes(w, bytes ?? new Uint8Array(), (dataPtr, dataLen) => {
             for (const [target, latest] of waiters) {
@@ -674,9 +675,14 @@ class WasmBackend implements Backend {
       const onAbort = () => {
         if (settled) return;
         settled = true;
+        const reason = abortReason(signal);
         activeEntry.liveWaiters--;
-        if (activeEntry.liveWaiters <= 0) activeEntry.controller.abort(abortReason(signal));
-        reject(abortReason(signal));
+        if (activeEntry.liveWaiters === 0) {
+          // An abort handler can start another draw before the loader settles.
+          if (core.pending.get(url) === activeEntry) core.pending.delete(url);
+          activeEntry.controller.abort(reason);
+        }
+        reject(reason);
       };
       if (signal.aborted) {
         onAbort();

@@ -177,13 +177,16 @@ console.log('ok: setStyle retains cached tiles and rolls back invalid styles');
   const soloGate = Promise.withResolvers<void>();
   const soloStarted = Promise.withResolvers<void>();
   let soloAborted = false;
+  let soloFetches = 0;
   const r2 = await MapRenderer.init(tiledStyle, {
     wasm,
     cache: { ttlMs: Infinity },
     loadResource: async (_url, signal) => {
+      if (++soloFetches > 1) return null;
       signal?.addEventListener('abort', () => { soloAborted = true; }, { once: true });
       soloStarted.resolve();
       await soloGate.promise;
+      signal?.throwIfAborted();
       return null;
     },
   });
@@ -191,14 +194,51 @@ console.log('ok: setStyle retains cached tiles and rolls back invalid styles');
   const pSolo = r2.renderTile({ z: 0, x: 0, y: 0, tileSize: 32 }, { signal: solo.signal });
   await soloStarted.promise;
   solo.abort(new Error('solo-cancel'));
+  // Retry before the original loader has acknowledged the abort.
+  const retry = r2.renderTile({ z: 0, x: 0, y: 0, tileSize: 32 });
   await assert.rejects(pSolo, /solo-cancel/);
   assert.equal(soloAborted, true, 'underlying fetch aborts when all waiters detach');
   soloGate.resolve();
+  assert.equal((await retry).width, 32);
+  assert.equal(soloFetches, 2);
 
   r.dispose();
   r2.dispose();
 }
 console.log('ok: AbortSignal cancellation and shared-fetch sibling isolation');
+
+// A loader can still deliver a missing response after its last waiter aborts.
+// It must not mark the source as missing before the replacement response arrives.
+{
+  const source = polygonStyle.sources.s;
+  assert.equal(source.type, 'geojson');
+  const bytes = new TextEncoder().encode(JSON.stringify(source.data));
+  const started = Promise.withResolvers<void>();
+  const stale = Promise.withResolvers<null>();
+  const fresh = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  let loads = 0;
+  const r = await MapRenderer.init({
+    ...polygonStyle, sources: { s: { type: 'geojson', data: 'polygon' } },
+  }, {
+    wasm,
+    loadResource: () => {
+      started.resolve();
+      return ++loads === 1 ? stale.promise : fresh.promise;
+    },
+  });
+  const controller = new AbortController();
+  const first = r.renderView(view, { signal: controller.signal });
+  await started.promise;
+  controller.abort(new Error('cancel-polygon'));
+  await assert.rejects(first, /cancel-polygon/);
+  const retry = r.renderView(view);
+  stale.resolve(null);
+  fresh.resolve(bytes);
+  assert.deepEqual(centerPixel((await retry).data, 64), [255, 0, 0, 255]);
+  assert.equal(loads, 2);
+  r.dispose();
+}
+console.log('ok: an aborted response cannot poison the next draw');
 
 // 4. `dispose()` frees the WASM core immediately (or after an in-flight render) and is idempotent.
 {
