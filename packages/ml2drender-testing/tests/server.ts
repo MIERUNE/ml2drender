@@ -2,7 +2,7 @@
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, extname, join, resolve, sep } from 'node:path';
 
 const assets = resolve(import.meta.dirname, '../../../fixtures/render/assets');
 const require = createRequire(import.meta.url);
@@ -11,6 +11,13 @@ const libraries: Record<string, string> = { v5: dist('maplibre-gl-v5'), v6: dist
 const types: Record<string, string> = {
   '.css': 'text/css', '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json', '.mjs': 'text/javascript', '.png': 'image/png',
 };
+
+/** The file `name` in `root`. A decoded request path can name any file. */
+function inside(root: string, name: string): string {
+  const file = resolve(root, name);
+  if (!file.startsWith(root + sep)) throw new Error(`${name} is outside ${root}`);
+  return file;
+}
 
 async function body(path: string, origin: string): Promise<string | Buffer> {
   const [, top, ...rest] = path.split('/');
@@ -24,8 +31,8 @@ async function body(path: string, origin: string): Promise<string | Buffer> {
     style.transition = { duration: 0 };
     return JSON.stringify(style);
   }
-  if (top in libraries) return readFile(join(libraries[top], file));
-  if (top === 'sprites') return readFile(join(assets, 'sprites', file));
+  if (top in libraries) return readFile(inside(libraries[top], file));
+  if (top === 'sprites') return readFile(inside(join(assets, 'sprites'), file));
   // The fixtures have one Latin font stack. Use it for every label.
   if (top === 'font') return readFile(join(assets, 'glyphs/Open Sans Semibold,Arial Unicode MS Bold', rest.at(-1)!));
   // The fixtures cover the middle of the view with four tiles. Tiles around it are empty.
