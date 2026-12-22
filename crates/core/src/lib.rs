@@ -4,8 +4,8 @@
 //! Minimal use: `Renderer::new(style, View::tile(z, x, y, 512))` → one XYZ tile image.
 
 use expression::analysis::PropertyKeys;
-pub use expression::style::LayerEdit;
 use expression::style::LayerType;
+pub use expression::style::{Diagnostic, LayerEdit, Layout, Paint, PropertyName};
 /// MapLibre style expressions, compilation and evaluation.
 pub use ml2drender_style as expression;
 #[cfg(test)]
@@ -49,22 +49,37 @@ use tile::{RenderTile, TileId, Transform};
 #[derive(Debug)]
 pub enum Error {
     Style(String),
+    /// Structured validation or compilation diagnostics from `ml-style-vm`.
+    StyleDiagnostics(expression::Errors<Diagnostic>),
     ImageEncoding(String),
     /// `render` called while `needs()` is non-empty.
     NotReady,
     Unsupported(String),
 }
 
+impl Error {
+    /// Structured style diagnostics when this error came from `ml-style-vm` validation or layer edits.
+    pub fn diagnostics(&self) -> Option<&[Diagnostic]> {
+        match self {
+            Error::StyleDiagnostics(errors) => Some(errors),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Style(m) => write!(f, "style error: {m}"),
+            Error::StyleDiagnostics(d) => write!(f, "style error: {d}"),
             Error::ImageEncoding(m) => write!(f, "image encoding error: {m}"),
             Error::NotReady => write!(f, "render called with outstanding needs()"),
             Error::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }
 }
+
+impl std::error::Error for Error {}
 
 /// A resource the host must fetch and hand back via [`Renderer::provide`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
