@@ -634,8 +634,9 @@ pub enum TextQuality {
     /// GL JS's edge width, for matching its render tests.
     #[default]
     GlJs,
-    /// A narrower edge closer to exact glyph coverage. See
-    /// docs/measurements/text-quality.md.
+    /// A narrower edge closer to exact glyph coverage. Glyphs drawn from
+    /// declared fonts also keep their coverage linear instead of thickening
+    /// it like TinySDF. See docs/measurements/text-quality.md.
     Sharp,
 }
 
@@ -646,6 +647,10 @@ impl TextQuality {
             Self::GlJs => 0.105,
             Self::Sharp => 0.08,
         }
+    }
+
+    pub(crate) fn linear_sdf(self) -> bool {
+        self == Self::Sharp
     }
 }
 

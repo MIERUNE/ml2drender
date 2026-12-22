@@ -9,6 +9,12 @@ measurement does not separately evaluate halo edge error. The default,
 projected-view snapshots use `Sharp`, because no GL JS reference exists for
 them. Icons keep the GL JS width.
 
+`Sharp` also changes how glyphs drawn from `font-faces` declarations are
+encoded: coverage is used as the edge distance as is, instead of being raised
+to the power 1/2.2 first (see below). Switching the quality redraws those
+glyphs and lays out symbol buckets again. PBF glyphs and glyphs supplied by
+the host (`LocalGlyphs`) are encoded by their source and do not change.
+
 ## Method
 
 `crates/core/src/symbol/opentype/quality.rs` compares SDF text with exact
@@ -51,10 +57,21 @@ scale. GL JS uses 0.105.
 - 2x sources with linear coverage encoding have the lowest error at every
   size. At 32–48 px it is roughly half that of 1x sources. This needs font
   outlines, so PBF-only builds cannot use it.
-- The renderer's current 2x encoder raises coverage to the power 1/2.2 before
+- The GL JS-compatible 2x encoder raises coverage to the power 1/2.2 before
   the distance transform to match Chrome's canvas, as GL JS's TinySDF path sees
-  it. That thickens strokes by 5–8%. A non-compatible linear 2x encoding is a
-  possible follow-up.
+  it. That thickens strokes by 5–8%. `Sharp` uses the linear encoding for
+  declared-font glyphs instead.
+Both 2x encodings with `Sharp`'s 0.08 edge, RMSE ×1000 (ink bias):
+
+| px | Latin, 1/2.2 | Latin, linear | Devanagari, 1/2.2 | Devanagari, linear |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 18.2 (+7.9%) | 17.5 (+5.3%) | 23.9 (+9.5%) | 22.8 (+6.9%) |
+| 12 | 15.8 (+4.6%) | 14.6 (+1.2%) | 17.8 (+0.9%) | 17.4 (−2.7%) |
+| 16 | 18.7 (+6.0%) | 15.7 (+1.4%) | 18.1 (+0.1%) | 17.2 (−3.2%) |
+| 24 | 15.7 (+5.7%) | 10.6 (+0.3%) | 14.6 (+3.8%) | 10.1 (−1.3%) |
+| 32 | 18.1 (+6.0%) | 10.6 (−0.2%) | 16.4 (+4.7%) | 10.4 (−1.1%) |
+| 48 | 24.2 (+8.7%) | 9.2 (+0.2%) | 24.2 (+7.5%) | 9.8 (−0.2%) |
+
 - Devanagari shows the same ordering. The full table for both scripts and a
   linear-ramp variant is printed by the command below.
 

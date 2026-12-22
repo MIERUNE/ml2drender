@@ -2017,9 +2017,20 @@ impl Renderer {
 
     /// Edge antialiasing of SDF text. The default matches GL JS.
     pub fn set_text_quality(&mut self, quality: TextQuality) {
-        if self.text_quality != quality {
-            self.invalidate_frame();
-            self.text_quality = quality;
+        if self.text_quality == quality {
+            return;
+        }
+        self.invalidate_frame();
+        self.text_quality = quality;
+        // Glyphs drawn from declared fonts change, and symbol buckets hold them.
+        if self.glyphs.set_linear_sdf(quality.linear_sdf()) {
+            *self.glyph_plan.get_mut() = None;
+            for source in self.sources.values_mut() {
+                for buckets in source.buckets.get_mut().values() {
+                    buckets.borrow_mut().retain(|key, _| !matches!(key, render::BucketKey::Symbol { .. }));
+                }
+                source.buckets.get_mut().retain(|_, buckets| !buckets.borrow().is_empty());
+            }
         }
     }
 
