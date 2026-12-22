@@ -22,11 +22,23 @@ fn now() -> u128 {
 
 fn main() {
     println!("case,frame,update_us,render_us,hash");
-    for case in ["off", "still", "pan", "map", "latitude", "blend", "halo", "large"] {
+    let motion = std::env::args().any(|arg| arg == "--motion");
+    let cases = if motion {
+        ["zoom", "zoom-default", "zoom-lit", "zoom-high", "map", "map-west", "latitude", "still"]
+    } else {
+        ["off", "still", "pan", "map", "latitude", "blend", "halo", "large"]
+    };
+    for case in cases {
         let mut doc = json!({"version":8,"sources":{},"projection":{"type":"globe"},
             "layers":[{"id":"bg","type":"background","paint":{"background-color":"#345678"}}],
-            "light":{"anchor":if case=="map" {"map"} else {"viewport"},"position":[1.5,90,90]},
+            "light":{"anchor":if case.starts_with("map") {"map"} else {"viewport"},"position":[1.5,90,90]},
             "state":{"amount":{"default":0.8}}});
+        if case == "zoom-default" {
+            doc.as_object_mut().unwrap().remove("light");
+        }
+        if case == "zoom-lit" {
+            doc["light"]["position"] = json!([1.5, 210, 150]);
+        }
         if case != "off" {
             doc["sky"] = json!({"atmosphere-blend":["global-state","amount"]});
         }
@@ -34,7 +46,7 @@ fn main() {
             doc["layers"][0]["paint"]["background-opacity"] = json!(0.75);
         }
         let view = View {
-            zoom: if case == "large" { 4.0 } else { 1.0 },
+            zoom: if matches!(case, "large" | "zoom-high") { 4.0 } else { 1.0 },
             tiled: false,
             width: if case == "large" { 1024 } else { 512 },
             ..View::tile(0, 0, 0, 512)
@@ -43,6 +55,8 @@ fn main() {
         for i in 0..10 {
             let mut next = view;
             match case {
+                "zoom" | "zoom-default" | "zoom-lit" | "zoom-high" => next.zoom += i as f64 * 0.1,
+                "map-west" => next.center[0] = -(i as f64) * 2.,
                 "map" | "pan" => next.center[0] = i as f64 * 2.,
                 "latitude" => next.center[1] = i as f64 * 2.,
                 _ => (),

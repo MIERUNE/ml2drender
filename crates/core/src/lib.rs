@@ -1465,6 +1465,8 @@ impl Renderer {
     /// With `false`, a render drops each fill and line bucket once the last layer using it is
     /// drawn, instead of keeping it for later renders: a renderer that draws one view needs less
     /// memory (WASM memory never shrinks, so its peak is what a host must fit).
+    /// A one-shot render also bypasses the compiled sky's ray cache. It does not
+    /// evict cached rays belonging to other renderers that share the style.
     pub fn set_keep_buckets(&mut self, keep: bool) {
         self.invalidate_frame();
         self.keep_buckets = keep;
@@ -2960,7 +2962,7 @@ impl Renderer {
                     if let Some(state) = &self.global_state {
                         env = env.with_global_state(state.clone());
                     }
-                    atmosphere.draw(o, view, wp, &env);
+                    atmosphere.draw(o, view, wp, &env, self.keep_buckets);
                 }
             }
             _ => render::heatmap::reapply(&mut target, &heatmaps),
