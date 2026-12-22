@@ -13,6 +13,37 @@ import { checkSession } from './session.ts';
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 await checkSession(options => createMapSession({ ...options, wasm }));
 
+// A camera change during a draw shares its download on the same renderer.
+// The native backend draws one at a time, so it stages a replacement instead.
+{
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let loads = 0;
+  const point = { type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [0, 0] } };
+  const moving = createMapSession({
+    wasm, loadResource: async () => { loads++; await gate; return new TextEncoder().encode(JSON.stringify(point)); },
+  });
+  const style: StyleSpecification = {
+    version: 8,
+    sources: { g: { type: 'geojson', data: 'test://shared' } },
+    layers: [{ id: 'point', type: 'circle', source: 'g', paint: { 'circle-color': '#ff0000' } }],
+  };
+  const camera = { center: [0, 0] as [number, number], width: 16, height: 16, zoom: 2 };
+  assert.equal((await moving.submit({ style, view: camera })).status, 'applied');
+  const superseded = moving.render();
+  assert.equal(loads, 1);
+  assert.equal((await moving.submit({ style, view: { ...camera, zoom: 3 } })).status, 'applied');
+  const latest = moving.render();
+  release();
+  assert.equal(await superseded, undefined);
+  const frame = await latest;
+  assert.equal(frame?.revision, 2);
+  assert.equal(loads, 1);
+  assert.deepEqual([...frame.image.data.subarray((16 * 8 + 8) * 4, (16 * 8 + 8) * 4 + 4)], [255, 0, 0, 255]);
+  moving.dispose();
+  console.log('ok: a camera change joins the download of an outstanding draw');
+}
+
 const polygonStyle: StyleSpecification = {
   version: 8,
   sources: {
