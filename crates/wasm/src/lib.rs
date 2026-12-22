@@ -198,16 +198,13 @@ pub unsafe extern "C" fn renderer_set_view(
     unsafe { &mut *r }.set_view(view);
 }
 
-/// The map options `maxZoom` and `zoomLevelsToOverscale` (see `Renderer::set_max_zoom` and
-/// `Renderer::set_zoom_levels_to_overscale`). A negative `levels` stands for `None`.
+/// The map option `maxZoom` (see `Renderer::set_max_zoom`).
 ///
 /// # Safety
 /// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn renderer_set_zoom_options(r: *mut Renderer, max_zoom: f64, levels: i32) {
-    let r = unsafe { &mut *r };
-    r.set_max_zoom(max_zoom);
-    r.set_zoom_levels_to_overscale(u8::try_from(levels).ok());
+pub unsafe extern "C" fn renderer_set_max_zoom(r: *mut Renderer, max_zoom: f64) {
+    unsafe { &mut *r }.set_max_zoom(max_zoom);
 }
 
 /// Renders a box of a projected CRS instead of a Mercator camera (see

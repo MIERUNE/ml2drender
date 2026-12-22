@@ -69,7 +69,7 @@ interface Wasm {
   renderer_free(handle: number): void;
   renderer_set_style(handle: number, ptr: number, len: number): number;
   renderer_set_view(handle: number, ...view: number[]): void;
-  renderer_set_zoom_options(handle: number, maxZoom: number, levels: number): void;
+  renderer_set_max_zoom(handle: number, maxZoom: number): void;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
   renderer_set_feature_states(handle: number, ptr: number, len: number): number;
   renderer_add_image(handle: number, ...args: number[]): number;
@@ -256,7 +256,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
   let pending = true;
   let removed = false;
   /** What the renderer has been given. */
-  const sent = { style: '', sprite: '', globalState: '', featureStates: '', view: '', zoomOptions: '' };
+  const sent = { style: '', sprite: '', globalState: '', featureStates: '', view: '', maxZoom: NaN };
   const sentImages = new Map<string, GLImage>();
   const sentVersions = new Map<string, number>();
   /** Requests on their way, and those among them that the current view waits for. */
@@ -399,10 +399,10 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
       changed = true;
     }
 
-    const zoomOptions = [map.getMaxZoom(), map._zoomLevelsToOverscale ?? -1] as const;
-    if (zoomOptions.join() !== sent.zoomOptions) {
-      w.renderer_set_zoom_options(handle, ...zoomOptions);
-      sent.zoomOptions = zoomOptions.join();
+    const maxZoom = map.getMaxZoom();
+    if (maxZoom !== sent.maxZoom) {
+      w.renderer_set_max_zoom(handle, maxZoom);
+      sent.maxZoom = maxZoom;
       changed = true;
     }
 
@@ -577,6 +577,8 @@ function unsupported(map: GLMap & Internals, style: StyleSpecification): string[
   if (map.getTerrain()) found.push('Terrain');
   if (style['font-faces' as keyof StyleSpecification]) found.push("The style's font-faces");
   if (map._crossSourceCollisions === false) found.push('crossSourceCollisions: false');
+  // The core splits tiles by the default.
+  if (map._zoomLevelsToOverscale !== 4) found.push(`zoomLevelsToOverscale: ${map._zoomLevelsToOverscale}`);
   const projection = style.projection?.type;
   if (typeof projection === 'string' && !['mercator', 'globe', 'vertical-perspective'].includes(projection)) found.push(`The projection '${projection}'`);
 

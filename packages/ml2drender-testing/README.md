@@ -64,7 +64,7 @@ restore();
 
 - a pitched or rolled map, terrain, and `fill-extrusion` and custom layers (deck.gl, three.js)
 - canvas and video sources, MLT tiles, and sources added with `addSourceType`
-- `font-faces`, `symbol-height-offset`, projections added with `addProjection`, and `crossSourceCollisions: false`
+- `font-faces`, `symbol-height-offset`, projections added with `addProjection`, and the map options `crossSourceCollisions: false` and `zoomLevelsToOverscale` other than 4 (its default)
 - images drawn with WebGL, and sprite images that the app updates, replaces or removes
 - a globe with `setVerticalFieldOfView`
 - labels whose characters combine into one shape, such as Hindi, Thai, and letters with a separate accent character
