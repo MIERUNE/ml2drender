@@ -42,6 +42,29 @@ export async function checkOverlays(create: (options?: InitOptions) => MapSessio
   const input: MapSnapshot = {
     view, style: points(-22.5, 'black'), globalState: { points: 'red' }, overlays: [overlay, other],
   };
+  // Same local ID in three scopes. Change just one selection at a time on
+  // the same renderer, including removing an entry and changing its type.
+  const warm = create();
+  try {
+    const entry = (selected: boolean) => [{ source: 'points', id: 42, state: { selected } }];
+    const scoped = {
+      ...input, featureState: entry(true),
+      overlays: [overlay, { ...other, featureState: entry(false) }],
+    };
+    await warm.submit(scoped);
+    assert.deepEqual(await sample(warm, 32, 64, 96), [blue, blue, green]);
+    state.selected = false;
+    await warm.submit(scoped);
+    assert.deepEqual(await sample(warm, 32, 64, 96), [blue, green, green]);
+    scoped.overlays[1].featureState = [{ source: 'points', id: '42', state: { selected: true } }];
+    await warm.submit(scoped);
+    assert.deepEqual(await sample(warm, 32, 64, 96), [blue, green, blue]);
+    await warm.submit({ ...scoped, featureState: [] });
+    assert.deepEqual(await sample(warm, 32, 64, 96), [red, green, blue]);
+    state.selected = true;
+  } finally {
+    warm.dispose();
+  }
   const first = session.submit(input);
   state.selected = false;
   assert.equal((await first).status, 'applied');

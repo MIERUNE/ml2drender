@@ -164,6 +164,19 @@ export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) 
   return { style, diagnostics: Object.freeze(diagnostics) };
 }
 
+// Reuse the scoped entry while a captured feature stays in the same fragment.
+// Captures are private to the session and may be shared across revisions.
+const scopedFeatures = new WeakMap<FeatureState, { scope: string; entry: FeatureState }>();
+
+function scopedFeature(scope: string, entry: FeatureState) {
+  if (!scope && !entry.source.startsWith('@')) return entry;
+  const cached = scopedFeatures.get(entry);
+  if (cached?.scope === scope) return cached.entry;
+  const mapped = { ...entry, source: name(scope, entry.source) };
+  scopedFeatures.set(entry, { scope, entry: mapped });
+  return mapped;
+}
+
 export function composeState(input: MapSnapshot) {
   if (!input.overlays?.length) return input;
   const globalState: Record<string, unknown> = Object.create(null);
@@ -172,7 +185,7 @@ export function composeState(input: MapSnapshot) {
     validateState(fragment);
     append(globalState, scope, fragment.globalState);
     for (const entry of fragment.featureState ?? []) {
-      featureState.push({ ...entry, source: name(scope, entry.source) });
+      featureState.push(scopedFeature(scope, entry));
     }
   }
   add('', input);
