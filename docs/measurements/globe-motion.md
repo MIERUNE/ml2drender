@@ -187,3 +187,46 @@ matched on each target.
 Cache limits are unchanged. The WASI example ended at 122 pages for
 the original trace and 129 for motion in both builds. With `gzip -6 -cn`
 the WASI CLI grew by 28 bytes and the browser module by 30 bytes.
+
+## Compositing opaque spans four pixels at a time
+
+Once the existing midpoint test accepts an opaque span on the globe,
+the renderer interpolates and screens four pixels per SIMD vector. Each
+lane uses the original pixel index within the span. Single pixels,
+transparent edges and short tails use scalar arithmetic with the same
+half-up rounding as the vector code. Sampling and cache limits are unchanged.
+
+Compare with `12e1833` using the builds and thread CPU clocks above
+(Apple Silicon, Rust 1.100.1, Node 26.13.0). Run the original trace,
+`--motion` and `--lights` for eight alternating process pairs each.
+Take the median render time of frames 1–9 per case. The table gives
+medians in milliseconds, median paired changes and faster pair counts.
+
+| Solid background | Native (ms) | Change | Faster | WASI SIMD (ms) | Change | Faster |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Motion, zoom 4 → 4.9 | 7.126 → 6.687 | -6.4% | 8/8 | 10.266 → 9.165 | -9.7% | 8/8 |
+| Motion, zoom 1 → 1.9, default light | 2.445 → 2.412 | -0.8% | 5/8 | 3.232 → 3.198 | +0.3% | 4/8 |
+| Motion, zoom 1 → 1.9, lit side | 6.399 → 6.149 | -2.9% | 5/8 | 8.348 → 7.939 | -3.9% | 6/8 |
+| Original, fixed 512 × 512 | 0.328 → 0.283 | -10.7% | 8/8 | 0.682 → 0.576 | -12.9% | 6/8 |
+| Original, fixed 1024 × 512 | 2.035 → 1.780 | -12.5% | 8/8 | 4.082 → 2.969 | -29.1% | 8/8 |
+
+The largest gains came on repeated draws with many opaque pixels.
+Changing just the scalar rounding in the baseline to
+`(value + 0.5_f32.next_down()) as u8` isolates the SIMD contribution.
+Against this control, vectorization saved 5.9% on Native and 4.3%
+on WASI at zoom 4 → 4.9, faster in all five pairs on both targets.
+The low-zoom light sweep was mixed. Median paired changes ranged from
+-5.5% to +6.1% on Native and -7.3% to +7.7% on WASI.
+
+For the eleven GL JS atmosphere fixtures, sum the WASI CLI render
+times per process as above. First draws took 101.826 → 97.367 ms
+(-5.7%, faster in 7/8 pairs) and repeat draws 32.303 → 27.184 ms
+(-15.4%, 8/8). These totals apply to the atmosphere scenes only.
+
+All 240 trace hashes matched per target. The full Native and WASI suites
+kept identical `results.json` and `hyab.json` and all 1,476 repeat draws
+matched on each target. Running `node scripts/compare-wasm.ts` on the two
+browser modules matched RGBA for 2,979 views. Final WASI memory held at
+122 pages for the original trace, 129 for motion and 123 for the CLI
+atmosphere scenes. With `gzip -6 -cn` the CLI shrank by 193 bytes and
+the browser module by 159 bytes.
