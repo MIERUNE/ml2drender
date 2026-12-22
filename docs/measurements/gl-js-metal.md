@@ -57,9 +57,10 @@ captures=$(node scripts/capture-metal.mjs "$GLJS" background-color/default) &&
   ML2D_METAL_DIR="$captures" pnpm test:render:wasm background-color/default
 ```
 
-Without fixture IDs, the script captures the five cases above. It uses a fresh
-browser page for each case, blocks network requests, waits for the map to go
-idle and checks the actual WebGL renderer. A fallback to SwiftShader produces an
+Without fixture IDs, the script captures the nine cases in the table below
+and `icon-text-fit/image-in-text`. It uses a fresh browser page for each case,
+blocks network requests, waits for static maps to go idle and checks the
+actual WebGL renderer. A fallback to SwiftShader produces an
 error. It handles static fixtures with simple size, pixel ratio, threshold and
 collision debug options. For zoom replays it accepts `fadeDuration` and
 sequences of `setZoom`, bare waits and numeric waits ending in a wait.
@@ -82,6 +83,22 @@ small color changes or antialiased edges, which the RGBA count and HyAB include.
 `metal.json` holds the capture metadata and numbers. `metal/<fixture ID>/` holds
 `actual.png`, the capture as `expected.png`, `diff.png` and `hyab.png`. The
 runner refuses captures made with another renderer or for other fixtures.
+
+### Grouping upstream failures
+
+The report groups failures from the current upstream run by their actual
+pixelmatch comparison with Metal. The `upstream_failures` object in
+`metal.json` lists the IDs under `matched_metal`, `differed_from_metal`
+and `not_compared`. Missing captures and unusable images go in the last
+group. Passing fixtures, skips and projected snapshots never enter these
+lists. The counts in `results.json` and the regression policy are independent
+of the captures. A match is specific to the tested browser and GPU.
+
+On 2026-12-23 the default capture set on the Mac below grouped eight
+upstream failures with zero Metal differences and one with a difference.
+The Rust table had three more failures without a capture. Those three
+passed with the optional Chrome glyph overlay. To reproduce both reports,
+run the same captures first without the overlay and then with it.
 
 ## Checking the remaining nine cases
 

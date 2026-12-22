@@ -17,10 +17,15 @@ assert.equal(readFileSync(join(fixtures, 'VERSION'), 'utf8').split('\n')[0], 'ma
   'GL JS checkout and fixtures must have the same revision');
 git('diff', '--quiet', 'HEAD', '--', 'src', 'package.json');
 
-// Known failures whose difference from the upstream images was traced to the WebGL backend.
+// Include the local font fallback and the remaining differences seen with host glyphs.
 const reviewed = [
   'combinations/symbol-translucent--fill-translucent',
   'icon-text-fit/image-in-text',
+  'projection/globe/background-pattern',
+  'projection/globe/collision-icon-text-translate-map',
+  'projection/globe/collision-text-point-pole-to-pole',
+  'projection/globe/icon-text-translate-viewport',
+  'regressions/mapbox-gl-js#5740',
   'symbol-placement/line-overscaled-debug',
   'text-field/formatted-images',
   'visibility/symbol/visible',
