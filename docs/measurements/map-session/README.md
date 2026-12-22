@@ -21,7 +21,8 @@ The [Wasm tests](../../../packages/ml2drender/tests/ergonomics.ts) count calls
 through the module exports. They check one initializer for overlapping
 submissions, zero calls for 100 equal inputs and a view/state update,
 one batch for two paint changes, and full replacement on layer reorder.
-They also check clock forwarding and a replacement source with the same URL.
+They also check clock forwarding and a replacement source with the same URL,
+and that a camera change during a draw shares its download on the same renderer.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -31,6 +32,38 @@ cargo test --release --locked -p ml2drender --lib screen::tests
 pnpm --filter @ml2drender/wasm test
 pnpm test:node
 pnpm test:parity
+```
+
+## Camera updates during a draw
+
+[camera.mjs](camera.mjs) submits a new zoom every 16 ms for 120 updates while
+the host draws back to back. Liberty from
+`https://tiles.openfreemap.org/styles/liberty` (SHA-256 `40824546…eee2a`)
+renders 1024×768 at Tokyo with `cache: { ttlMs: Infinity, tiles: 'lru' }`.
+`LATENCY` delays the first load of each URL. Later loads of a URL return the
+cached bytes at once. "Repeated loads" counts `loadResource` calls after the
+first for each URL. All 120 submissions settled as `applied` in every run.
+
+| Draw mode | Latency | Before: instances / repeated loads | After: instances / repeated loads |
+| --- | ---: | ---: | ---: |
+| Default | 0 ms | 1 / 285 | 0 / 125 |
+| Default | 100 ms | 26 / 2,599 | 0 / 125 |
+| Default | 300 ms | 54 / 3,144 | 0 / 125 |
+| Progressive | 300 ms | 1 / 124 | 0 / 121 |
+
+Before, a view or state update while a draw waited on I/O staged a new Wasm
+instance, and its draw downloaded every resource again. Now an unchanged style
+keeps the Wasm backend, whose draws can overlap. The older draw is cancelled
+only after the newer draw has joined its downloads. The native backend draws
+one at a time, so a draw blocked on I/O would delay the next one. It still
+stages a replacement. The longest gap between presented frames stays about the
+same (642 ms against 662 ms at 300 ms), because default draws still wait for
+new tiles. "Before" is `6497f4d`.
+
+```sh
+mkdir -p "$CACHE"
+LATENCY=300 node docs/measurements/map-session/camera.mjs "$PWD" "$STYLE" "$CACHE"
+PROGRESSIVE=1 LATENCY=300 node docs/measurements/map-session/camera.mjs "$PWD" "$STYLE" "$CACHE"
 ```
 
 ## Frameworks

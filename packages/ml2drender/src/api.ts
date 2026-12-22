@@ -378,6 +378,8 @@ export interface Backend {
   forward(projjson: string, lng: number, lat: number): [x: number, y: number];
   /** CRS `[x, y]` to `[lng, lat]` (degrees) in `projjson`; `null` where the inverse has no point. Throws for an unsupported CRS. */
   inverse(projjson: string, x: number, y: number): [lng: number, lat: number] | null;
+  /** A draw waiting on resources does not delay a later draw on the same backend. */
+  readonly concurrentDraws?: boolean;
   /** Direct callers share the native renderer's queue. A session owns its idle backend exclusively. */
   enqueueWrite?(write: () => void): Promise<void>;
   /** Apply synchronously so a session can publish the revision in the same turn. */

@@ -293,6 +293,8 @@ function screenCamera(w: WasmExports, handle: number, view: CoreView): ScreenCam
 
 /** The core in WASM, with resources fetched once for overlapping renders. */
 class WasmBackend implements Backend {
+  /** Each draw waits on its own downloads, which overlapping draws share. */
+  readonly concurrentDraws = true;
   /** The core accepting new renders. */
   private core?: Core;
   /** A trap (Rust panic or out of memory) left the WASM instance in an unknown state. */
