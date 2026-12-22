@@ -384,12 +384,16 @@ fn density(table: &[[f32; 2]], p: Vec3, step: f32) -> [f32; 2] {
     [r * step, m * step]
 }
 
-// For b = -dot(p, sun) > 1,800 km the distance d to the far atmosphere
-// is at least 2b. At the first of three solar midpoints (d/6), squared
-// radius is at most AIR^2 - 5*d^2/36. This puts the point over 40 km
-// underground, enough for Mie transmission to round to zero in f32.
+const SUN_STEPS: usize = 3;
+// The second solar sample is halfway from p to the far atmosphere.
+// For a path of length d its squared radius is (|p|² + AIR²)/2 - d²/4.
+// At d >= 2,400 km and |p| <= AIR it is over 12 km underground. Even
+// this sample alone gives Mie depth >= 800,000 * exp(10), far past 5e6.
+const SHADOW_PATH: f32 = 2_400_000.;
+
 fn in_deep_shadow(p: Vec3, sun: Vec3) -> bool {
-    dot(p, sun) < -1_800_000. && (EARTH * EARTH..=AIR * AIR).contains(&dot(p, p))
+    // With a unit sun direction, d >= -2 * dot(p, sun) inside the sphere.
+    dot(p, sun) < -SHADOW_PATH / 2. && (EARTH * EARTH..=AIR * AIR).contains(&dot(p, p))
 }
 
 // Integrate through the visible atmosphere. Five midpoint samples along the
@@ -423,10 +427,16 @@ fn integrate(camera: Vec3, ray: Vec3, sun: Vec3, table: &[[f32; 2]]) -> Sample {
         let [dr, dm] = density(table, p, step);
         depth[0] += dr;
         depth[1] += dm;
-        let light_step = interval(p, sun, AIR)?[1] / 3.;
+        let light_step = interval(p, sun, AIR)?[1] / SUN_STEPS as f32;
+        // A partially lit ray still accumulates view depth through shadow.
+        // The actual path length can rule out this sample even when the
+        // cheaper bound above could not rule out the whole ray.
+        if light_step > SHADOW_PATH / SUN_STEPS as f32 && dot(p, p) <= AIR * AIR && dr.is_finite() && dm.is_finite() {
+            continue;
+        }
         let mut light_time = light_step * 0.5;
         let mut light_depth = [0., 0.];
-        for _ in 0..3 {
+        for _ in 0..SUN_STEPS {
             let [r, m] = density(table, along(p, sun, light_time), light_step);
             light_depth[0] += r;
             light_depth[1] += m;
@@ -481,23 +491,43 @@ mod tests {
     }
 
     #[test]
-    fn shadow_test_implies_zero_transmission_at_the_first_solar_midpoint() {
+    fn shadow_bounds_imply_zero_transmission_at_the_middle_solar_sample() {
         for radius in [EARTH, EARTH + 50_000., AIR] {
             let p = [0., 0., radius];
-            for b in [1_799_990., 1_800_010., 2_000_000., radius] {
+            for b in [1_100_000., 1_199_990., 1_200_010., 1_800_010., radius] {
                 let z = -b / radius;
                 let sun = [(1. - z * z).sqrt(), 0., z];
-                assert_eq!(in_deep_shadow(p, sun), b > 1_800_000.);
+                let d = interval(p, sun, AIR).unwrap()[1];
+                assert_eq!(in_deep_shadow(p, sun), b > 1_200_000.);
                 if in_deep_shadow(p, sun) {
-                    let step = interval(p, sun, AIR).unwrap()[1] / 3.;
-                    let first = along(p, sun, step * 0.5);
-                    let [_, m] = density(&[], first, step);
+                    assert!(d > SHADOW_PATH);
+                }
+                if d > SHADOW_PATH {
+                    let step = d / SUN_STEPS as f32;
+                    let middle = along(p, sun, step * 0.5 + step);
+                    let [_, m] = density(&[], middle, step);
+                    assert!(m >= 5e6);
                     assert_eq!((-MIE * m).exp(), 0.);
                 }
             }
         }
         let down = [0., 0., -1.];
         assert_eq!(integrate([0., 0., 8e6], down, down, &[]), Some(([0.; 4], true)));
+        let limb = [0.8, 0., -0.6];
+        let sun = [-0.6, 0., -0.8];
+        assert_eq!(integrate([0., 0., 8e6], limb, sun, &[]), Some(([0.; 4], false)));
+    }
+
+    #[test]
+    fn shadowed_view_samples_still_attenuate_the_lit_limb() {
+        // At 45 degrees this ray crosses from shadow into sunlight.
+        // Omitting the shadowed part of the view depth changes blue to 55.
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let (rgba, ground) = integrate([0., 0., 8e6], [0.8, 0., -0.6], [s, 0., -s], &[]).unwrap();
+        assert!(!ground);
+        let mut pixel = [0; 4];
+        screen(&mut pixel, rgba);
+        assert_eq!(pixel, [47, 56, 54, 56]);
     }
 
     #[test]
