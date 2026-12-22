@@ -1122,6 +1122,28 @@ impl Renderer {
         self.projected.as_ref().map(ActiveProjection::warp)
     }
 
+    fn replace_projection(&mut self, next: Option<ActiveProjection>) {
+        // A globe CRS includes the camera center and radius. During fractional
+        // zooms the same tiles can stay visible indefinitely, so tile eviction
+        // alone cannot bound the number of projected meshes on each tile.
+        if let Some(ActiveProjection::Globe { warp, .. }) = std::mem::replace(&mut self.projected, next)
+            && self.active_warp().is_none_or(|w| w.crs_key != warp.crs_key)
+        {
+            use render::BucketKey;
+            for source in self.sources.values_mut() {
+                for buckets in source.buckets.get_mut().values() {
+                    buckets.borrow_mut().retain(|key, _| match key {
+                        BucketKey::Geometry { crs, .. } | BucketKey::RoundedFill { crs, .. } => {
+                            *crs != Some(warp.crs_key)
+                        }
+                        BucketKey::Symbol { .. } => true,
+                    });
+                }
+            }
+        }
+        self.rebuild_transform();
+    }
+
     fn apply_style_projection(&mut self, view: View) {
         let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
         let globeness = self.style.globeness_with_state(zoom, self.global_state.as_ref());
@@ -1129,12 +1151,11 @@ impl Renderer {
             let clamped = View { zoom, ..view };
             let (warp, mercator) = reproject::Warp::new_globe(&clamped, globeness);
             self.view = mercator.unwrap_or(clamped);
-            self.projected = Some(ActiveProjection::Globe { view, warp: Rc::new(warp) });
+            self.replace_projection(Some(ActiveProjection::Globe { view, warp: Rc::new(warp) }));
         } else {
             self.view = view;
-            self.projected = None;
+            self.replace_projection(None);
         }
-        self.rebuild_transform();
     }
 
     // Keep fade history for cross-tile matching, but never reuse pixels
@@ -1491,8 +1512,7 @@ impl Renderer {
             self.view = mercator;
         }
         self.clock += 1;
-        self.projected = Some(ActiveProjection::Projected(view.clone(), Rc::new(warp)));
-        self.rebuild_transform();
+        self.replace_projection(Some(ActiveProjection::Projected(view.clone(), Rc::new(warp))));
         if view.tiled != tiled {
             *self.glyph_plan.get_mut() = None;
         }
@@ -7848,6 +7868,55 @@ mod tests {
         }
         let rotated = View { zoom: 2.0, bearing: 37.0, width: 256, height: 256, pixel_ratio: 2.0, ..view };
         assert_eq!(covered(rotated), covered(View { margin: 32, ..rotated }));
+    }
+
+    #[test]
+    fn globe_zoom_releases_previous_camera_geometry() {
+        use render::BucketKey;
+        let style = r#"{"version":8,"projection":{"type":"globe"},
+            "sources":{"g":{"type":"geojson","data":{"type":"Polygon",
+                "coordinates":[[[139,33],[142,33],[142,36],[139,36],[139,33]]]}}},
+            "layers":[
+                {"id":"fill","type":"fill","source":"g"},
+                {"id":"round","type":"fill","source":"g","paint":{"fill-rounded-corner-distance":10000}},
+                {"id":"line","type":"line","source":"g"},
+                {"id":"label","type":"symbol","source":"g","layout":{"icon-image":"missing"}}
+            ]}"#;
+        let view = View {
+            center: [140.57, 34.32],
+            zoom: 2.87,
+            width: 128,
+            height: 96,
+            tiled: false,
+            ..View::tile(2, 3, 1, 128)
+        };
+        let mut r = Renderer::new(style, view).unwrap();
+        let mut symbol = None;
+        for delta in [0., 0.04, 0.08, 0.03, -0.03, -0.07, 0.] {
+            let camera = View { zoom: view.zoom + delta, ..view };
+            r.set_view(camera);
+            assert!(r.needs().is_empty());
+            let pixels = r.render().unwrap();
+            assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+            let mut fresh = Renderer::new(style, camera).unwrap();
+            assert!(fresh.needs().is_empty());
+            assert!(pixels == fresh.render().unwrap());
+            let mut count = [0; 3];
+            for buckets in r.sources["g"].buckets.borrow().values() {
+                for (key, bucket) in buckets.borrow().iter() {
+                    count[match key {
+                        BucketKey::Geometry { .. } => 0,
+                        BucketKey::RoundedFill { .. } => 1,
+                        BucketKey::Symbol { .. } => {
+                            let first = symbol.get_or_insert_with(|| Rc::clone(bucket));
+                            assert!(Rc::ptr_eq(first, bucket));
+                            2
+                        }
+                    }] += 1;
+                }
+            }
+            assert_eq!(count, [2, 1, 1], "zoom {}", camera.zoom);
+        }
     }
 
     #[test]
