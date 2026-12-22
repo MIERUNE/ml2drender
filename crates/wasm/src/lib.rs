@@ -515,6 +515,31 @@ pub unsafe extern "C" fn renderer_set_style(r: *mut Renderer, ptr: *const u8, le
     }
 }
 
+/// Apply runtime image updates (see `Renderer::sync_images_json`).
+/// Returns the new revision, zero on a stale base or -1 on error.
+///
+/// # Safety
+/// `r` must be a live renderer. Both pointer and length pairs must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_sync_images(
+    r: *mut Renderer,
+    base: u32,
+    ptr: *const u8,
+    len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i32 {
+    let json = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
+    let data = unsafe { bytes(data_ptr, data_len) };
+    match unsafe { &mut *r }.sync_images_json(base, &json, data) {
+        Ok(revision) => revision as i32,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            -1
+        }
+    }
+}
+
 /// Applies a JSON array of layer edits atomically (see `Renderer::apply_layer_edits_json`).
 /// Returns 1, or 0 with an error message in the output buffer.
 ///

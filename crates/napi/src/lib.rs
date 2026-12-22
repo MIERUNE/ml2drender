@@ -216,6 +216,12 @@ impl Renderer {
         with(&self.inner, |r| r.sync_feature_states_json(base, &json))?.map_err(error)
     }
 
+    /// Apply image metadata and its concatenated bytes as one update.
+    #[napi]
+    pub fn sync_images(&self, base: u32, json: String, data: Uint8Array) -> Result<u32> {
+        with(&self.inner, |r| r.sync_images_json(base, &json, &data))?.map_err(error)
+    }
+
     /// Replace the style while keeping compatible fetched resources.
     #[napi]
     pub fn set_style(&self, style: String) -> Result<()> {

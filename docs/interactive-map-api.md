@@ -21,7 +21,7 @@ a server without a DOM, GPU, or live map widget.
 
 | What the application does | Boundary | Owner |
 | --- | --- | --- |
-| Declare persistent state | Submit one complete `MapSnapshot` after a committed UI update. Omitting a previously supplied override clears it. | The app owns style, scoped overlays, view, global and feature state. Runtime images are planned. |
+| Declare persistent state | Submit one complete `MapSnapshot` after a committed UI update. Omitting a previously supplied override clears it. | The app owns style, scoped overlays, view, runtime images, global and feature state. |
 | Ask for a redraw | `session.subscribe(invalidate)` signals an applied change or resource arrival. The host schedules `render(nowMs)` and observes `needsRedraw`. | The host owns time and scheduling. The core reports needs and consumes responses. |
 | Read what is visible | `session.presented` exposes the last successful synchronous presentation. Its revision identifies the declaration and its sequence identifies the frame within the session. | The session publishes immutable coordinates and an optional index of displayed circles, fills, lines and placed symbols. |
 | Perform an action | `transformMercatorView` and `fitMercatorBounds` calculate proposed views. `createMercatorMotion` samples easing, flight and pan inertia on the host clock. | The app accepts, modifies or rejects each proposal. Interruptions cancel motion by identity. Replaying state never restarts a command. |
@@ -98,7 +98,7 @@ decision about the rendering model or host platform.
 | P0 | Add, remove, move and inspect layers and sources across `setStyle` | Complete styles, atomic layer edits, scoped overlays and state overrides work. Structural changes replace the document. | Preserve selection and declared order across base A → B → A, including delayed resources and missing anchors. |
 | P0 · partial | [Query rendered features](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#queryrenderedfeatures) for hover, selection and layer events | Circles, fills, lines and placed symbols support CSS points, boxes and viewport, scoped layers, feature filters and frame identity. Tests cover collisions, fades, line widths and offsets, holes, tile seams and mixed draw order. | Check ordering and tile fragments across layer types against full GL JS maps. |
 | P0 · partial | Controlled pan, zoom, rotation, bounds and camera animation | Both packages support flat Mercator gestures, padded bounds, easing, flight and pan inertia. Tests interrupt a glide with a resize and fit, then reject late proposals and frames. | Extend controls to globe and identity projections. Check gestures and interrupted motion on real input devices. |
-| P0 | Add, update and remove runtime images | Rust accepts registered images. Session snapshots cannot yet declare them. | Replace a same-name icon during a style swap. Delayed bytes from the old request cannot replace the new image. Check pixel ratio, SDF, fallbacks and computed image names. |
+| P0 · delivered | Add, update and remove runtime images | Both sessions accept encoded or RGBA images with pixel ratio and SDF metadata. [Checks](measurements/map-session/README.md#runtime-images) cover computed names, fallbacks and late sprite responses across style swaps. | Measure bucket reuse for repeated updates of large animated icons. Evaluate per-overlay image scopes. |
 | P1 | [Query source features](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#querysourcefeatures), update GeoJSON and inspect clusters | Sources render. Replacing inline data uses a style update. | Distinguish loaded tiles from visible features. Compare [ID-based edits](https://maplibre.org/maplibre-gl-js/docs/API/classes/GeoJSONSource/#updatedata) with full replacement. Check children, leaves, expansion zoom and unaffected tile reuse. |
 | P1 | Style transitions, events, loading, custom resource protocols and export | Wasm has progressive frames, an explicit clock and symbol fades. Node renders static frames. Both allow custom loaders and image encoding. | Replay interrupted transitions at fixed times. Test retry, abort, idle, style replacement, and an export of a known revision while a newer one is loading. |
 | P1 | Markers, popups, navigation, attribution, keyboard and touch controls | Hosts can position DOM content from CSS pixels. No bundled widget or control layer. | Drive equivalent React and Svelte examples with keyboard, pointer and touch input. Check focus, reduced motion, teardown and accessible names. |
@@ -115,8 +115,18 @@ missing `beforeId` when its anchor returns.
 Reject duplicate IDs within one scope atomically. Keep a layer whose source is
 temporarily absent inactive with a diagnostic. Translate internal names back
 to public IDs in queries and diagnostics. Test `ref`, state defaults and
-computed image names. Scoped overlays currently share the base sprite; scoped
-runtime images will need lookup after evaluating the name.
+computed image names. Scoped overlays share the base sprite and the session's
+[runtime images](../README.md#declare-runtime-images). The renderer resolves
+computed names in this shared namespace. Separate per-overlay image names
+would need scope-aware lookup after evaluating the name.
+
+The host supplies resolved image bytes, keeping responsibility for cancellation
+of its own downloads. A session captures those bytes on submission and the
+renderer validates a complete batch before installing it. Image-only changes
+keep decoded source tiles and invalidate derived buckets, glyph planning and
+symbol fades. Simultaneous style and image changes use a separate renderer
+until both are valid. Each density retains the sprite entries hidden by
+overrides. Removing an override reveals the corresponding sheet entry.
 
 | Final declaration | Result |
 | --- | --- |

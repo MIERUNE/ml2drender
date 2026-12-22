@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { checkOverlays } from './overlays.ts';
 import { checkQueries } from './queries.ts';
+import { checkImages } from './images.ts';
 import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification, View } from '../src/index.ts';
 
 const view: View = { center: [0, 0], width: 16, height: 16, zoom: 2 };
@@ -21,6 +22,7 @@ async function pixel(session: MapSession) {
 
 /** Exercise the same state transitions and actual rendered pixels in both packages. */
 export async function checkSession(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  await checkImages(create);
   await checkQueries(create);
   await checkPresentation(create({ cache: { ttlMs: 0 } }));
   const session = create();
