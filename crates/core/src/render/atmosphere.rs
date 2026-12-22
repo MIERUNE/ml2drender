@@ -4,11 +4,13 @@ use super::raster::Target;
 use crate::expression::style::{Light, RootProperties, Sky};
 use crate::expression::{Environment, Value};
 use crate::{View, reproject::Warp};
+use std::cell::RefCell;
 use std::f32::consts::PI;
 
 pub(crate) struct Atmosphere {
     sky: RootProperties<Sky>,
     light: Option<RootProperties<Light>>,
+    rays: RefCell<RayCache>,
 }
 
 const EARTH: f32 = 6_371_000.;
@@ -19,7 +21,7 @@ type Vec3 = [f32; 3];
 
 impl Atmosphere {
     pub fn new(sky: RootProperties<Sky>, light: Option<RootProperties<Light>>) -> Self {
-        Self { sky, light }
+        Self { sky, light, rays: RefCell::default() }
     }
 
     fn sun(&self, view: &View, env: &Environment<'_>) -> Vec3 {
@@ -63,11 +65,14 @@ impl Atmosphere {
             return;
         }
         let cx = target.w as f32 * 0.5 - 0.5;
+        let mut rays = self.rays.borrow_mut();
+        let offset = rays.prepare(RayKey { camera, focal, sun, size: [target.w, target.h] });
         for y in y0..y1 {
             let dy = target.h as f32 * 0.5 - (y as f32 + 0.5);
-            let sample = |x: usize| {
-                let ray = normalize([x as f32 - cx, dy, -focal]);
-                integrate(camera, ray, sun).map(|(rgba, ground)| (rgba.map(|v| v * blend), ground))
+            let mut sample = |x: usize| {
+                let index = (y * target.w + x).wrapping_sub(offset);
+                let scattering = rays.sample(index, || integrate(camera, normalize([x as f32 - cx, dy, -focal]), sun));
+                scattering.map(|(rgba, ground)| (rgba.map(|v| v * blend), ground))
             };
             let row = &mut target.px[y * target.w..(y + 1) * target.w];
             // Distance from the axis is monotone on each half-row, so equal
@@ -82,7 +87,7 @@ impl Atmosphere {
                 for x in (range.start..last).step_by(16) {
                     let end = (x + 16).min(last);
                     let right = sample(end);
-                    draw_span(&mut row[x..end], x, left, right, &sample);
+                    draw_span(&mut row[x..end], x, left, right, &mut sample);
                     left = right;
                 }
                 if let Some((rgba, _)) = left {
@@ -96,16 +101,77 @@ impl Atmosphere {
 // A ray can miss the air entirely, hit the surface, or just skim the limb.
 type Sample = Option<([f32; 4], bool)>;
 
-fn screen(pixel: &mut [u8; 4], scatter: [f32; 4]) {
+// Index by pixel, not traversal order: changing the blend or the map's
+// opacity can make the adaptive sampler split different spans. Only the
+// scattering integral is reusable. Always composite with the current frame.
+#[derive(PartialEq)]
+struct RayKey {
+    camera: Vec3,
+    focal: f32,
+    sun: Vec3,
+    size: [usize; 2],
+}
+
+#[derive(Default)]
+struct RayCache {
+    key: Option<RayKey>,
+    slots: Vec<u16>,
+    samples: Vec<Sample>,
+}
+
+impl RayCache {
+    const MAX_PIXELS: usize = 512 * 1024;
+    const EMPTY: u16 = u16::MAX;
+
+    // At most 1 MiB of indices and 1.25 MiB of samples per compiled sky.
+    // On larger targets center the cached region on the globe.
+    fn prepare(&mut self, key: RayKey) -> usize {
+        let pixels = key.size[0] * key.size[1];
+        if self.key.as_ref() != Some(&key) {
+            self.key = Some(key);
+            self.samples.clear();
+            // Every ray missing the atmosphere shares slot zero.
+            self.samples.push(None);
+            self.slots.clear();
+            let len = pixels.min(Self::MAX_PIXELS);
+            self.slots.reserve_exact(len);
+            self.slots.resize(len, Self::EMPTY);
+        }
+        (pixels - self.slots.len()) / 2
+    }
+
+    #[inline]
+    fn sample(&mut self, index: usize, compute: impl FnOnce() -> Sample) -> Sample {
+        let Some(slot) = self.slots.get_mut(index) else { return compute() };
+        if *slot != Self::EMPTY {
+            return self.samples[*slot as usize];
+        }
+        let result = compute();
+        if result.is_none() {
+            *slot = 0;
+        } else if self.samples.len() < Self::EMPTY as usize {
+            *slot = self.samples.len() as u16;
+            self.samples.push(result);
+        }
+        result
+    }
+}
+
+fn screen<const N: usize>(pixel: &mut [u8; 4], scatter: [f32; N]) {
     for (dst, src) in pixel.iter_mut().zip(scatter) {
-        *dst = (*dst as f32 + (255. - *dst as f32) * src).round() as u8;
+        let value = *dst as f32 + (255. - *dst as f32) * src;
+        #[cfg(target_arch = "wasm32")]
+        let rounded = super::raster::round(value);
+        #[cfg(not(target_arch = "wasm32"))]
+        let rounded = value.round();
+        *dst = rounded as u8;
     }
 }
 
 // Draw [x, x + len), sharing the right endpoint with the next span. Check the
 // midpoint against the chord in premultiplied RGBA, down to individual pixels
 // at a silhouette. At most four splits for the 16 input intervals.
-fn draw_span(pixels: &mut [[u8; 4]], x: usize, left: Sample, right: Sample, sample: &impl Fn(usize) -> Sample) {
+fn draw_span(pixels: &mut [[u8; 4]], x: usize, left: Sample, right: Sample, sample: &mut impl FnMut(usize) -> Sample) {
     if left.is_none() && right.is_none() {
         return;
     }
@@ -125,7 +191,8 @@ fn draw_span(pixels: &mut [[u8; 4]], x: usize, left: Sample, right: Sample, samp
         let step: [f32; 4] = std::array::from_fn(|c| (b[c] - a[c]) / pixels.len() as f32);
         if (0..4).all(|c| (a[c] + step[c] * mid as f32 - m[c]).abs() <= 0.25 / 255.) {
             for (i, dst) in pixels.iter_mut().enumerate() {
-                screen(dst, std::array::from_fn(|c| a[c] + i as f32 * step[c]));
+                // Every destination is opaque. Screen leaves its alpha at 255.
+                screen::<3>(dst, std::array::from_fn(|c| a[c] + i as f32 * step[c]));
             }
             return;
         }
@@ -179,8 +246,9 @@ fn integrate(camera: Vec3, ray: Vec3, sun: Vec3) -> Sample {
     let mut depth = [0., 0.];
     let mut molecular = [0.; 3];
     let mut aerosol = [0.; 3];
-    for _ in 0..5 {
+    'view: for _ in 0..5 {
         let p = along(camera, ray, time);
+        time += step;
         let [dr, dm] = density(p, step);
         depth[0] += dr;
         depth[1] += dm;
@@ -191,6 +259,11 @@ fn integrate(camera: Vec3, ray: Vec3, sun: Vec3) -> Sample {
             let [r, m] = density(along(p, sun, light_time), light_step);
             light_depth[0] += r;
             light_depth[1] += m;
+            // A sun ray through the planet can have enormous optical depth.
+            // exp(-21e-6 * 5e6) rounds to zero in f32, even without Rayleigh.
+            if light_depth[1] >= 5e6 && dr.is_finite() && dm.is_finite() {
+                continue 'view;
+            }
             light_time += light_step;
         }
         for i in 0..3 {
@@ -198,7 +271,6 @@ fn integrate(camera: Vec3, ray: Vec3, sun: Vec3) -> Sample {
             molecular[i] += dr * transmission;
             aerosol[i] += dm * transmission;
         }
-        time += step;
     }
     const G: f32 = 0.758;
     let mu = dot(ray, sun);
@@ -261,6 +333,60 @@ mod tests {
     }
 
     #[test]
+    fn ray_cache_handles_sparse_traversal_and_falls_back_at_both_limits() {
+        let key = |width| RayKey { camera: [0., 0., 8e6], sun: [0., 0., 1.], focal: 768., size: [width, 512] };
+        let mut cache = RayCache::default();
+        assert_eq!(cache.prepare(key(768)), 0);
+        assert_eq!(cache.prepare(key(1026)), 512);
+        assert!(cache.slots.capacity() <= RayCache::MAX_PIXELS);
+        let value = Some(([0.1, 0.2, 0.3, 0.4], true));
+        assert_eq!(cache.sample(17, || value), value);
+        assert_eq!(cache.sample(9, || None), None);
+        cache.prepare(key(1026));
+        assert_eq!(cache.sample(9, || unreachable!()), None);
+        assert_eq!(cache.sample(17, || unreachable!()), value);
+        assert_eq!(cache.sample(usize::MAX, || value), value);
+        cache.samples.resize(u16::MAX as usize, None);
+        assert_eq!(cache.sample(18, || value), value);
+        assert_eq!(cache.sample(18, || None), None);
+        assert_eq!(cache.sample(17, || unreachable!()), value);
+        cache.prepare(key(768));
+        assert_eq!(cache.sample(17, || None), None);
+    }
+
+    #[test]
+    fn changing_coverage_blend_and_light_matches_a_fresh_renderer() {
+        let style = json!({
+            "version":8,"sources":{},"projection":{"type":"globe"},
+            "state":{"strength":{"default":1.0},"opacity":{"default":1.0}},
+            "sky":{"atmosphere-blend":["global-state","strength"]},
+            "light":{"anchor":"map","position":[1.5,90,90]},
+            "layers":[{"id":"bg","type":"background","paint":{
+                "background-color":"#345678","background-opacity":["global-state","opacity"]}}]
+        })
+        .to_string();
+        let view = View { width: 117, height: 87, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let mut live = Renderer::new(&style, view).unwrap();
+        for (v, opacity, strength) in [
+            (view, 1., 1.),
+            (view, 0.5, 0.2),
+            (view, 1., 0.7),
+            (View { center: [80., 0.], ..view }, 1., 0.7),
+            (View { zoom: 0.25, ..view }, 1., 0.7),
+            (View { pixel_ratio: 2., ..view }, 1., 0.7),
+        ] {
+            let state = json!({"opacity":opacity,"strength":strength}).to_string();
+            live.set_view(v);
+            live.set_global_state_json(Some(&state)).unwrap();
+            let mut fresh = Renderer::new(&style, v).unwrap();
+            fresh.set_global_state_json(Some(&state)).unwrap();
+            let expected = fresh.render().unwrap();
+            assert!(live.render().unwrap() == expected);
+            assert!(live.render().unwrap() == expected);
+        }
+    }
+
+    #[test]
     fn light_anchor_selects_camera_or_rotating_map() {
         let view = View { bearing: 90., ..View::tile(0, 0, 0, 512) };
         let env = Environment::at_zoom(0.);
@@ -278,32 +404,32 @@ mod tests {
     fn smooth_opaque_spans_need_only_three_samples_but_low_alpha_is_exact() {
         use std::cell::Cell;
         let calls = Cell::new(0);
-        let sample = |x: usize| {
+        let mut sample = |x: usize| {
             calls.set(calls.get() + 1);
             Some(([x as f32 / 32.; 4], true))
         };
         let mut row = [[0, 0, 0, 255]; 16];
-        draw_span(&mut row, 0, sample(0), sample(16), &sample);
+        draw_span(&mut row, 0, sample(0), sample(16), &mut sample);
         assert_eq!(calls.get(), 3);
         for (i, pixel) in row.into_iter().enumerate() {
             assert_eq!(pixel, [(i * 8) as u8, (i * 8) as u8, (i * 8) as u8, 255]);
         }
         let mut translucent = [[0, 0, 0, 1]; 16];
         calls.set(0);
-        draw_span(&mut translucent, 0, sample(0), sample(16), &sample);
+        draw_span(&mut translucent, 0, sample(0), sample(16), &mut sample);
         assert_eq!(calls.get(), 17);
     }
 
     #[test]
     fn interpolation_respects_both_silhouettes_and_the_exclusive_end() {
-        let sample = |i| match i {
+        let mut sample = |i| match i {
             0..=2 => None,
             3..=4 => Some(([0.3; 4], false)),
             _ => Some(([0.7; 4], true)),
         };
         for length in 1..=16 {
             let mut row = vec![[0; 4]; length];
-            draw_span(&mut row, 0, sample(0), sample(length), &sample);
+            draw_span(&mut row, 0, sample(0), sample(length), &mut sample);
             for (i, px) in row.into_iter().enumerate() {
                 let mut expected = [0; 4];
                 if let Some((color, _)) = sample(i) {
