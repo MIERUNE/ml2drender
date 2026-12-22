@@ -30,6 +30,20 @@ struct Exception {
     reason: Option<String>,
 }
 
+#[cfg(any(feature = "font-faces", test))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostLimits {
+    strict: Vec<String>,
+    overrides: BTreeMap<String, Exception>,
+    known_failures: BTreeMap<String, Exception>,
+}
+
+#[cfg(any(feature = "font-faces", test))]
+fn host_limits() -> HostLimits {
+    serde_json::from_str(include_str!("../tests/local-glyph-limits.json")).unwrap()
+}
+
 impl Policy {
     pub fn load() -> Self {
         let path = crate::test_data().join("known-failures.json");
@@ -46,12 +60,18 @@ impl Policy {
                 policy.font_ids.push(id.clone());
             }
             // Host glyphs improve cases already covered by the PBF-only run.
-            let local: BTreeMap<String, Exception> =
-                serde_json::from_str(include_str!("../tests/local-glyph-limits.json")).unwrap();
-            for id in local.keys() {
+            let local = host_limits();
+            for id in local.strict.iter().chain(local.overrides.keys()) {
                 assert!(policy.known_failures.remove(id).is_some(), "missing PBF baseline: {id}");
             }
-            for (id, limit) in faces.into_iter().chain(local) {
+            for (id, limit) in local.known_failures {
+                let old = policy.limits(&id);
+                assert!(limit.max_diff_pixels.is_some_and(|n| n <= old.max_diff_pixels));
+                assert!(limit.max_hyab_rmse.is_some_and(|n| n >= 0. && n <= old.max_hyab_rmse));
+                assert!(limit.reason.as_ref().is_some_and(|s| !s.trim().is_empty()));
+                assert!(policy.known_failures.insert(id, limit).is_some());
+            }
+            for (id, limit) in faces.into_iter().chain(local.overrides) {
                 assert!(limit.max_diff_pixels.is_some() && limit.max_hyab_rmse.is_some_and(|n| n >= 0.));
                 assert!(limit.reason.as_ref().is_some_and(|s| !s.trim().is_empty()));
                 assert!(policy.overrides.insert(id, limit).is_none());
@@ -263,12 +283,15 @@ mod tests {
     #[test]
     fn local_glyphs_upgrade_existing_comparisons_without_changing_coverage() {
         let policy = Policy::load();
-        let ids: BTreeMap<String, Exception> =
-            serde_json::from_str(include_str!("../tests/local-glyph-limits.json")).unwrap();
-        for id in ids.keys() {
+        let local = host_limits();
+        for id in local.strict.iter().chain(local.overrides.keys()).chain(local.known_failures.keys()) {
             assert_eq!(policy.expected_ids().filter(|&expected| expected == id).count(), 1, "{id}");
-            assert_eq!(policy.known_failures.contains_key(id), !cfg!(feature = "font-faces"), "{id}");
-            assert_eq!(policy.overrides.contains_key(id), cfg!(feature = "font-faces"), "{id}");
+            let host = cfg!(feature = "font-faces");
+            assert_eq!(policy.known_failures.contains_key(id), !host || local.known_failures.contains_key(id), "{id}");
+            assert_eq!(policy.overrides.contains_key(id), host && local.overrides.contains_key(id), "{id}");
+            if host && let Some(failure) = local.known_failures.get(id) {
+                assert_eq!(Some(policy.limits(id).max_diff_pixels), failure.max_diff_pixels);
+            }
         }
     }
 

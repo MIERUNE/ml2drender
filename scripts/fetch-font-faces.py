@@ -1,4 +1,4 @@
-"""Install the Noto subsets served by GL JS as local://fonts/ in render tests."""
+"""Install the GL JS Noto subsets and an Arial-compatible local fallback."""
 import hashlib
 import io
 import subprocess
@@ -15,14 +15,17 @@ PACKAGES = [
 ]
 
 
+# Arimo is metrically compatible with Arial. Only the local glyph host uses it.
+ARIMO = ("arimo", "5.2.6", "0f67c9d031d88c9cf49928aab5de07532904691675a3484cc72160f3f4009c37cd8996a93c35ca69f9515f8643bb2c70908fe88b327dc999307412fbe4c167a1", ("latin",))
+
+
 def install(dest):
-    for script, version, digest in PACKAGES:
-        name = f"noto-sans-{script}"
+    noto = [(f"noto-sans-{s}", v, digest, (s, "latin") if s == "hebrew" else (s,)) for s, v, digest in PACKAGES]
+    for name, version, digest, subsets in [*noto, ARIMO]:
         url = f"https://registry.npmjs.org/@fontsource/{name}/-/{name}-{version}.tgz"
         data = subprocess.check_output(["curl", "-fsSL", "--retry", "3", url])
         if hashlib.sha512(data).hexdigest() != digest:
             raise SystemExit(f"Unexpected {name} checksum")
-        subsets = (script, "latin") if script == "hebrew" else (script,)
         files = ["LICENSE"] + [f"files/{name}-{lang}-400-normal.woff2" for lang in subsets]
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
             for file in files:

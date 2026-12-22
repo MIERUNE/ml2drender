@@ -23,7 +23,7 @@ pub(super) struct Face {
     bytes: Arc<Vec<u8>>,
     font: Font,
     key: swash::CacheKey,
-    light: Option<light::Light>,
+    light: Option<light::Rasterizer>,
 }
 
 impl Face {
@@ -36,8 +36,12 @@ impl Face {
         }
         let key = swash::FontRef::from_index(&bytes, 0)?.key;
         // CFF, or TrueType the autohinter rejects, uses the swash outline path.
-        let light = if bytes.starts_with(b"OTTO") { None } else { light::Light::new(&bytes) };
+        let light = if bytes.starts_with(b"OTTO") { None } else { light::Rasterizer::new(&bytes) };
         Some(Self { bytes, font, key, light })
+    }
+
+    pub fn host_rasterizer(&mut self) -> &mut light::Rasterizer {
+        self.light.get_or_insert_with(Default::default)
     }
 
     pub fn covers(&self, cp: u32) -> bool {

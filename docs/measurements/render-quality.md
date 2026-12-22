@@ -4,9 +4,11 @@ Full runs also check [render-coverage.txt](../../crates/cli/tests/render-coverag
 The common list covers 1,471 upstream comparisons at GL JS `e99b5ba` and 11
 projected snapshots. Builds with `font-faces` also require the four IDs from
 [font-faces.json](../../crates/cli/tests/font-faces.json).
-For two cases already on the common list, these builds apply
+For six cases already on the common list, these builds apply
 [local glyph limits](../../crates/cli/tests/local-glyph-limits.json)
-and require an upstream pass with the [Noto table](host-glyphs.md#glyphs-drawn-from-noto-in-ci).
+with the [Rust font table](host-glyphs.md#local-fonts-in-ci).
+Three must pass upstream, including one under the default quality limits.
+The remaining three have tighter pixelmatch and HyAB limits than the PBF baseline.
 Removing a fixture, skipping it or losing its rendered
 image fails the check even if another case starts passing. A filtered run
 still checks quality limits for the selected tests.

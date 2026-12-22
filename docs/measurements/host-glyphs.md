@@ -69,74 +69,99 @@ the optional CLI and Wasm targets as described in the README, run
 in-memory synthetic glyph. The latter tests mutation of caller buffers,
 separation between cached styles, and rejection of truncated bitmaps.
 
-## Glyphs drawn from Noto in CI
+## Local fonts in CI
 
-A host without its own rasterizer can draw entries in Rust.
-`LocalFont::new(bytes)` decodes an OpenType, TrueType or WOFF2 font and
-`LocalGlyphs::insert_from_font(stack, text, &font)` draws one grapheme with
-the declared-font rasterizer. The bitmap and metrics have the layout above.
-It returns `Ok(false)` when the font cannot draw the grapheme.
+A host can use `LocalFont::new(bytes)` to decode an OpenType, TrueType or
+WOFF2 font. `LocalGlyphs::insert_from_font(stack, text, &font)` draws one
+grapheme in Rust and returns `Ok(false)` if it cannot be drawn. By default
+this uses the declared-font rasterizer. Two optional settings change the
+ink mask while retaining the shaped advances.
 
-The `font-faces` render-test runner uses this path by default.
-`crates/cli/tests/local-glyphs.json` maps the three font stacks of the six
-local-glyph cases to the OFL Noto subsets that `scripts/fetch-font-faces.py`
-installs, and lists the 22 graphemes in those cases. No test IDs, placement data or
-reference images reach the renderer. The table is the same for every case.
-Only the 400 weight is installed, so the `Open Sans Semibold` stack also uses it.
+- `with_unhinted_outlines()` draws the original outlines at 48 px per em
+  with quarter-texel vertical positioning.
+- `with_synthetic_bold()` strokes the outline at 1/32 em and composites
+  the fill over it. It also uses the quarter-texel vertical grid.
 
-The table compares rendering against the GL JS `e99b5baab` images (2026-12-22, base `59c54a5`).
+The `font-faces` runner uses the same [font table](../../crates/cli/tests/local-glyphs.json)
+for the entire suite. It lists three stacks and 22 graphemes. The regular
+Latin fallback uses unhinted Arimo 400, which has Arial-compatible metrics.
+The semibold stack uses Noto Sans Devanagari and Khmer 400 with synthetic
+bold. The regular Devanagari stack uses the default rasterizer.
+`scripts/fetch-font-faces.py` verifies the pinned Fontsource packages and
+installs the OFL subsets and their licenses. The fonts for styles with
+[declared faces](../../crates/cli/tests/font-faces.json) remain unchanged.
 
-| Case | Without host glyphs | Noto in Rust | Chrome TinySDF (macOS) |
-| --- | --- | --- | --- |
-| text-local-glyphs/complex-script | fail, diff 0.02347 | **pass**, 57 px | pass, 0 px |
-| symbol-placement/point-polygon-high-zoom | fail, diff 0.00026 | **pass**, 19 px | pass, 40 px |
-| is-supported-script/filter | fail, diff 0.02100 | fail, diff 0.01343 | pass, 0 px |
-| is-supported-script/layout | fail, diff 0.03809 | fail, diff 0.01343 | pass, 0 px |
-| regressions/mapbox-gl-native#11729 | fail, diff 0.00925 | fail, diff 0.00433 | pass, 0 px |
-| icon-text-fit/image-in-text | fail, diff 0.09363 | fail, diff 0.04272 | fail, 107 px |
+### Render comparison on 2026-12-23
 
-"diff" is the GL JS fraction of differing pixels. The Chrome column is the
-earlier browser-atlas prototype and is not run in CI. The two passing cases
-have [local glyph limits](../../crates/cli/tests/local-glyph-limits.json)
-that replace the two known failures in `font-faces` builds. Both cases stay
-in the common coverage list. The default PBF-only build keeps its existing
-limits. All other cases render identical images with and without the Noto table.
+GL JS 6.22.0 (`e99b5baab`), macOS arm64. Counts are pixelmatch differences
+against the upstream images. The baseline is the `font-faces` build at
+`348c815`. The last column replaces the 14 semibold clusters with TinySDF
+masks drawn by Chrome 159.0.8154.113 on the same machine. The other two
+stacks still use Rust. A zero count allows small color and edge differences.
 
-The [declared font cases](../../crates/cli/tests/font-faces.json) are separate.
-`scripts/test-font-faces.ts` verifies that each one actually requests a
-WOFF2 file. The two local glyph cases get their glyphs from the host.
+| Case | Baseline | Rust | Rust + Chrome |
+| --- | ---: | ---: | ---: |
+| text-local-glyphs/complex-script | 57 | 57 | 57 |
+| symbol-placement/point-polygon-high-zoom | 19 | 0 | 0 |
+| is-supported-script/filter | 220 | 58 | 0 |
+| is-supported-script/layout | 220 | 58 | 0 |
+| regressions/mapbox-gl-native#11729 | 284 | 40 | 0 |
+| icon-text-fit/image-in-text | 700 | 0 | 0 |
 
-On macOS arm64 the native and WASI SIMD runners with `font-faces` agreed on
-all 1,877 outcomes, including skips and projected snapshots. Both measured
-57 and 19 differing pixels for the two new passes. The RGBA hashes for
-`complex-script` differed between targets (HyAB RMSE 0.01654609 and
-0.01654607). Within each build, all 1,486 redraws matched the first frame.
+The Rust table brings three of the six cases within GL JS tolerance.
+`icon-text-fit/image-in-text` now meets the default quality limits with
+HyAB RMSE 0.002553. The [local limits](../../crates/cli/tests/local-glyph-limits.json)
+also require zero pixelmatch differences for the polygon case and cap
+both metrics at the improved values for the three remaining failures.
+All six IDs remain in the common coverage list. The PBF-only build
+retains its own limits. The optional browser run passes all six here.
+Results depend on the installed fonts and browser version.
 
-The reference images draw the bold Devanagari and Khmer cases with a heavier
-face. Its advances match Noto 400, but the outlines differ. The 600 and 700
-`@fontsource` weights increased the difference: Devanagari 0.01440 and
-0.02045, Khmer 0.01161 and 0.01207. Outline emboldening of the 400 weight
-(0.5 to 2 texels, as in browser synthetic bold) gave at best 0.00934 and
-0.00325. Neither change was adopted.
+Across the 1,475 upstream comparisons with `font-faces`, the native pass
+count rose from 1,462 to 1,463. Only five image hashes changed and each
+improved on both metrics. The Chrome overlay changed three more outcomes
+for 1,466 passes. WASI SIMD matched the native outcomes and the counts in
+the table for each configuration. All 11 projected snapshots passed and
+each of the 1,486 redraws matched its first render within each build.
+See the [Metal comparison](gl-js-metal.md#checking-the-remaining-nine-cases)
+for the remaining nine upstream differences.
+
+Earlier experiments with the actual Noto 600 and 700 weights increased
+the pixelmatch difference for both scripts. A synthetic stroke on
+the 400 outlines preserves their advances. The remaining differences
+are concentrated on the outlines of the platform fallback glyphs.
 
 ### Reproducing
 
+From a checkout with the GL JS fixtures, refresh the fonts, then build
+the CLI for native and WASI SIMD.
+
 ```sh
-sh scripts/fetch-fixtures.sh
+python3 scripts/fetch-font-faces.py
 cargo build --release --locked -p ml2drender-cli --features font-faces
-ML2D_VERIFY_REUSE=1 target/release/ml2drender render-tests          # Noto table
-ML2D_LOCAL_GLYPHS= target/release/ml2drender render-tests           # no host glyphs
-```
-
-To repeat the Noto comparison on WASI SIMD, run the same CLI under Node.
-
-```sh
+ML2D_VERIFY_REUSE=1 target/release/ml2drender render-tests
 cargo build --locked -p ml2drender-cli --features font-faces --profile wasm --target wasm32-wasip1
 node scripts/render-wasm.ts
 ```
 
-`ML2D_LOCAL_GLYPHS` set to a path replaces the Noto table with a JSON object
-mapping font stack strings to arrays of records. A record has `text`,
-`metrics`, `data` (a byte array), and the padded bitmap `width` and `height`.
-An empty value disables host glyphs. Expect the two cases above to fail
-against their font-faces limits when host glyphs are disabled.
+For the optional host comparison, point `GLJS` at the checkout matching
+`fixtures/VERSION` with its Node dependencies installed. The capture uses
+its Puppeteer and TinySDF with the installed Chrome on macOS. Set
+`CHROME_PATH` to select another executable. The page runs offline and
+uses only the font stacks and grapheme inventory. No fixture IDs, placement
+data or reference images are involved in selecting glyphs.
+
+```sh
+GLJS=/absolute/path/to/maplibre-gl-js
+atlas=$(node scripts/capture-local-glyphs.mjs "$GLJS") &&
+  ML2D_LOCAL_GLYPH_OVERLAY="$atlas" ML2D_VERIFY_REUSE=1 target/release/ml2drender render-tests &&
+  ML2D_LOCAL_GLYPH_OVERLAY="$atlas" node scripts/render-wasm.ts
+```
+
+`ML2D_LOCAL_GLYPH_OVERLAY` replaces individual stack and grapheme pairs
+in the Rust table. `ML2D_LOCAL_GLYPHS` replaces the entire table, and an
+empty value disables host glyphs. Use one setting at a time. Both accept
+a path to a JSON object mapping font stacks to arrays of records with
+`text`, `metrics`, `data` (a byte array) and padded bitmap `width` and
+`height`. The WASI runner stages a copy of the selected file under its
+test report directory. Neither the atlas nor platform fonts are shipped.
