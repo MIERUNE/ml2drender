@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import type { fitMercatorBounds, transformMercatorView, MapSession, View } from '../src/index.ts';
+import type { createMercatorMotion, fitMercatorBounds, transformMercatorView, MapSession, View } from '../src/index.ts';
 
 const style = { version: 8 as const, sources: {}, layers: [] };
 
@@ -9,7 +9,7 @@ function close(point: [number, number] | null, expected: readonly [number, numbe
 }
 
 export async function checkCamera(
-  session: MapSession, move: typeof transformMercatorView, fit: typeof fitMercatorBounds,
+  session: MapSession, move: typeof transformMercatorView, fit: typeof fitMercatorBounds, createMotion: typeof createMercatorMotion,
 ) {
   const start = Object.freeze({
     center: Object.freeze([139.75, 35.68] as const), zoom: 5.25, width: 129, height: 101, margin: 11,
@@ -85,19 +85,103 @@ export async function checkCamera(
       close([gaps[0], gaps[2]], [gaps[1], gaps[3]]);
     }
   }
-  // An external resize and fit supersede a frame still waiting for presentation.
-  const pending = session.submit({ style, view: { ...accepted, pixelRatio: undefined, margin: undefined } });
-  assert.equal(session.submit({ style, view: { ...accepted, pixelRatio: 1, margin: 0 } }), pending);
+  const motion = createMotion();
+  const glide = motion.panInertia(accepted, [1000, 0], 10);
+  assert.equal(glide.durationMs, 400);
+  const first = glide.sample(110)!;
+  assert.ok(!first.done && first.isCurrent());
+  const pending = session.submit({ style, view: { ...first.view, pixelRatio: undefined, margin: undefined } });
+  assert.equal(session.submit({ style, view: { ...first.view, pixelRatio: 1, margin: 0 } }), pending);
   assert.equal((await pending).status, 'applied');
   const stale = await session.render();
   assert.ok(stale);
+  // An external resize and fit invalidate both uncommitted input and an unpresented frame.
+  const delayed = glide.sample(210)!;
+  assert.ok(!first.isCurrent() && delayed.isCurrent());
+  motion.cancel();
   const resized = fit([-1, -1, 1, 1], { width: 300, height: 160, padding: 16 });
   const latest = await display(resized);
+  assert.equal(glide.sample(510), undefined);
+  assert.ok(!delayed.isCurrent());
   assert.equal(session.present(stale, () => assert.fail('stale motion')), false);
   close(latest.project([0, 0]), [150, 80]);
   const polar = await display({ ...baseline, center: [0, 90], zoom: 2 });
   const actualCenter = polar.unproject([64.5, 50.5])!;
-  close((await display(move(polar.view, { zoom: 3 }))).project(actualCenter), [64.5, 50.5]);
+  const inPlace = move(polar.view, { zoom: 3 });
+  for (const command of ['easeTo', 'flyTo'] as const) {
+    const zoom = motion[command](polar.view, { zoom: 3, durationMs: 500 }, 0);
+    const halfway = zoom.sample(250)!.view;
+    close((await display(halfway)).project(actualCenter), [64.5, 50.5]);
+    assert.deepEqual(zoom.sample(500)?.view, inPlace);
+    close((await display(inPlace)).project(actualCenter), [64.5, 50.5]);
+  }
   session.dispose();
+  checkMotion(createMotion);
   console.log('ok: controlled Mercator gestures, delayed acceptance, padded bounds and camera constraints');
+}
+
+function checkMotion(createMotion: typeof createMercatorMotion) {
+  const motion = createMotion();
+  const view: View = { center: [179, 0], bearing: 170, width: 720, height: 480, zoom: 5 };
+  const target = { center: [-175, 10] as [number, number], bearing: -170, zoom: 6 };
+  const ease = motion.easeTo(view, target, 100);
+  target.center[0] = 0;
+  assert.equal(ease.durationMs, 500);
+  const start = ease.sample(100)!;
+  assert.deepEqual(start.view, view);
+  start.view.center[0] = 0;
+  const middle = ease.sample(350)!;
+  assert.equal(ease.sample(349), undefined);
+  assert.deepEqual(ease.sample(350)?.view, middle.view);
+  assert.ok(middle.view.center[0] > 179 && middle.view.center[0] < 185);
+  assert.ok(middle.view.bearing! > 170 && middle.view.bearing! < 190);
+  const last = ease.sample(600)!;
+  assert.deepEqual(last.view, { ...view, center: [185, 10], bearing: 190, zoom: 6 });
+  assert.ok(last.done && last.isCurrent());
+  assert.equal(ease.sample(700), undefined);
+
+  const flight = motion.flyTo(view, { center: [35, 0], durationMs: 1000 }, 800);
+  assert.ok(!last.isCurrent());
+  const far = flight.sample(1100)!;
+  assert.ok(far.view.zoom < view.zoom - 1);
+  const restart = motion.flyTo(view, { center: [35, 0], durationMs: 1000 }, 5000);
+  assert.equal(flight.sample(1800), undefined);
+  assert.ok(!far.isCurrent());
+  flight.cancel(); // Late cleanup must not cancel the new command.
+  const replay = restart.sample(5300)!;
+  assert.deepEqual(replay.view, far.view);
+  assert.throws(() => motion.flyTo(view, { center: [Infinity, 0] }, 5300), RangeError);
+  assert.throws(() => motion.easeTo(view, { durationMs: -1 }, 5300), RangeError);
+  assert.throws(() => motion.panInertia(view, [0, NaN], 5300), RangeError);
+  assert.throws(() => motion.easeTo(view, {}, Infinity), RangeError);
+  assert.throws(() => restart.sample(NaN), RangeError);
+  assert.ok(replay.isCurrent()); // An invalid replacement has no effect.
+  restart.cancel();
+  assert.ok(!replay.isCurrent());
+  assert.equal(restart.sample(6000), undefined);
+
+  const stop = motion.panInertia(view, [0, 0], 0);
+  assert.equal(stop.durationMs, 0);
+  assert.deepEqual(stop.sample(0)?.view, view);
+  const frozen = Object.freeze({ ...view, center: Object.freeze([0, 0] as const), bearing: 0 });
+  const glide = motion.panInertia(frozen, [1000, 0], 0);
+  close(glide.sample(400)!.view.center, [-60 * 360 / (512 * 2 ** 5), 0]);
+  const capped = motion.panInertia(frozen, [100_000, 0], 0);
+  assert.ok(capped.durationMs < 1900);
+  assert.deepEqual(capped.sample(2000)?.view, motion.panInertia(frozen, [5000, 0], 0).sample(2000)?.view);
+  const jump = motion.flyTo(frozen, { zoom: 30, durationMs: 0 }, 100);
+  const immediate = jump.sample(100)!;
+  assert.ok(immediate.done);
+  assert.equal(immediate.view.zoom, 22);
+  const vertical = motion.flyTo(frozen, { zoom: 7 }, 0);
+  const zoom = vertical.sample(vertical.durationMs / 2)!.view.zoom;
+  assert.ok(zoom > 5 && zoom < 7);
+  assert.equal(vertical.sample(vertical.durationMs)?.view.zoom, 7);
+  // GL JS 6.23.0, halfway through a 1 s flight (coordinates.mjs).
+  const reference = motion.flyTo({ ...view, center: [10, 20], bearing: 20 },
+    { center: [139, 35], zoom: 9, bearing: -78, durationMs: 1000 }, 0).sample(500)!.view;
+  close(reference.center, [138.95150451334848, 34.99476910589635]);
+  assert.ok(Math.abs(reference.zoom - 6.607910077795319) < 1e-9);
+  assert.ok(Math.abs(reference.bearing! + 58.63553199415042) < 1e-7);
+  console.log('ok: Mercator animation timing, interruption, delayed proposals and replay');
 }

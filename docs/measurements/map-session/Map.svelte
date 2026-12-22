@@ -1,7 +1,7 @@
 <script>
   import { onDestroy } from 'svelte';
 
-  let { create, snapshot, submitted } = $props();
+  let { create, snapshot, submitted, motion } = $props();
   const session = create();
   const presented = session.presented;
   const hit = $derived($presented?.queryRenderedFeatures([8, 8]).features[0]);
@@ -22,6 +22,7 @@
   });
 
   onDestroy(() => session.dispose());
+  onDestroy(() => motion.cancel());
 </script>
 
 {#if $presented}

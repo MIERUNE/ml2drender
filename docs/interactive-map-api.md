@@ -24,7 +24,7 @@ a server without a DOM, GPU, or live map widget.
 | Declare persistent state | Submit one complete `MapSnapshot` after a committed UI update. Omitting a previously supplied override clears it. | The app owns style, scoped overlays, view, global and feature state. Runtime images are planned. |
 | Ask for a redraw | `session.subscribe(invalidate)` signals an applied change or resource arrival. The host schedules `render(nowMs)` and observes `needsRedraw`. | The host owns time and scheduling. The core reports needs and consumes responses. |
 | Read what is visible | `session.presented` exposes the last successful synchronous presentation. Its revision identifies the declaration and its sequence identifies the frame within the session. | The session publishes immutable coordinates and an optional index of displayed circles, fills, lines and placed symbols. |
-| Perform an action | `transformMercatorView` and `fitMercatorBounds` calculate proposed views from gesture samples and geographic bounds. | The app accepts, modifies or rejects an intent. Interruptions cancel motion by identity. Replaying state must never restart a command. |
+| Perform an action | `transformMercatorView` and `fitMercatorBounds` calculate proposed views. `createMercatorMotion` samples easing, flight and pan inertia on the host clock. | The app accepts, modifies or rejects each proposal. Interruptions cancel motion by identity. Replaying state never restarts a command. |
 | Observe progress and errors | Submission outcomes, frame loading and fade flags exist. Per-resource progress, idle events and typed failures are planned. | A host loader handles I/O and cancellation. Report only results that still belong to the request. |
 
 Keep framework dependencies in adapters. The shared TypeScript session captures
@@ -97,7 +97,7 @@ decision about the rendering model or host platform.
 | P0 · delivered | [Project](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#project) a marker, [unproject](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#unproject) a click | `presented.getSnapshot()` and `presented.subscribe` work with style-driven flat, identity and zero-pitch globe views. | Keep the [camera and component comparisons](measurements/map-session/README.md) passing on both packages. |
 | P0 | Add, remove, move and inspect layers and sources across `setStyle` | Complete styles, atomic layer edits, scoped overlays and state overrides work. Structural changes replace the document. | Preserve selection and declared order across base A → B → A, including delayed resources and missing anchors. |
 | P0 · partial | [Query rendered features](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#queryrenderedfeatures) for hover, selection and layer events | Circles, fills, lines and placed symbols support CSS points, boxes and viewport, scoped layers, feature filters and frame identity. Tests cover collisions, fades, line widths and offsets, holes, tile seams and mixed draw order. | Check ordering and tile fragments across layer types against full GL JS maps. |
-| P0 · partial | Controlled pan, zoom, rotation, bounds and camera animation | Both packages compute flat Mercator views from pointer positions, target zoom and bearing, or padded bounds. The app commits its choice. | Interrupt inertia with an external view, resize, then fit bounds. Test stale motion callbacks, the globe and identity projections. |
+| P0 · partial | Controlled pan, zoom, rotation, bounds and camera animation | Both packages support flat Mercator gestures, padded bounds, easing, flight and pan inertia. Tests interrupt a glide with a resize and fit, then reject late proposals and frames. | Extend controls to globe and identity projections. Check gestures and interrupted motion on real input devices. |
 | P0 | Add, update and remove runtime images | Rust accepts registered images. Session snapshots cannot yet declare them. | Replace a same-name icon during a style swap. Delayed bytes from the old request cannot replace the new image. Check pixel ratio, SDF, fallbacks and computed image names. |
 | P1 | [Query source features](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#querysourcefeatures), update GeoJSON and inspect clusters | Sources render. Replacing inline data uses a style update. | Distinguish loaded tiles from visible features. Compare [ID-based edits](https://maplibre.org/maplibre-gl-js/docs/API/classes/GeoJSONSource/#updatedata) with full replacement. Check children, leaves, expansion zoom and unaffected tile reuse. |
 | P1 | Style transitions, events, loading, custom resource protocols and export | Wasm has progressive frames, an explicit clock and symbol fades. Node renders static frames. Both allow custom loaders and image encoding. | Replay interrupted transitions at fixed times. Test retry, abort, idle, style replacement, and an export of a known revision while a newer one is loading. |
@@ -213,6 +213,21 @@ Record input to acceptance and acceptance to presentation separately.
 Compare p50 and p95 against a direct controller under the same load.
 Include a React commit delayed by a frame and a nested Svelte update.
 No proposal may bypass host constraints or echo an accepted change.
+
+Keep a [motion controller](../README.md#animate-a-web-mercator-camera) per map.
+Start commands at an explicit time from the host's accepted view. Each sample
+uses elapsed time since the start, so skipping a frame leaves the path intact.
+The host schedules ticks independently of resource loading and paint fades.
+Starting a valid command replaces the previous one even when the targets are
+equal. An invalid command leaves the current one intact. Replaying a snapshot
+has no effect on motion.
+
+An animation's `cancel()` only affects that command. Call the controller's
+`cancel()` before a resize, new drag or external view change. Call
+`sample.isCurrent()` after a delayed decision to guard against a later
+sample, cancellation or replacement. The final proposal remains valid for
+acceptance until cancellation or replacement. The session separately guards
+against presentation of superseded frames.
 
 For paint transitions, use the first render that samples a changed target
 as the start time. Submissions superseded before sampling never start a

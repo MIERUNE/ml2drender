@@ -153,6 +153,11 @@ until presentation. It then moves to (4, 8) without another submission.
 React delays the accepted drag by one presentation and discards an earlier
 proposal. Svelte assigns two proposed centers to its nested state before
 flushing. Both start each sample from the same displayed view.
+React then replaces a pending glide with a flight and discards the delayed
+proposal. Svelte overwrites a glide with an external center in one flush.
+Both return the marker to (8, 8) in one submission and cancel a new command
+on unmount. The shared package tests also interrupt inertia with a resize
+and bounds fit, rejecting both a pending proposal and a rendered frame.
 Both components also derive the hit at a stationary (8, 8) pointer from
 the displayed snapshot. The hit disappears when the new filter is presented.
 Use `--overlays` to repeat with the same IDs on a scoped layer and the base.
@@ -203,6 +208,18 @@ Cases include a changing anchor, asymmetric padding, antimeridian crossing
 and a point capped at maximum zoom. Longitudes are compared modulo 360°.
 The maximum center error was 6.03e-12 degrees and maximum zoom error
 6.22e-15, below the respective tolerances of 1e-7 and 1e-9.
+
+The same script advances the GL JS
+[camera](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/ui/camera.ts#L1298)
+and its frame queue on a fixed clock. Each binding samples 28 commands at
+10 timestamps each, including the endpoints. Six camera pairs cover
+`easeTo` and `flyTo` with automatic and explicit durations, antimeridian
+crossing, rotation, zoom in place and long flights. Four pans use the
+[inertia handler](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/ui/handler_inertia.ts#L143)
+with two bearings and velocities below and above the speed cap. The maximum
+error over the 280 samples per binding was 1.23e-10 degrees for center and
+bearing (modulo 360° for longitude and bearing), and 1.48e-12 for zoom.
+This comparison starts at release and excludes input velocity estimation.
 
 Each projection uses nine positions near each of three centers at zooms
 0, 5.25 and 9.5, with bearings 90°, 37° and −58°. The viewport is 256 × 192

@@ -22,8 +22,8 @@ export interface MercatorFitOptions extends Pick<View, 'width' | 'height' | 'pix
   maxZoom?: number;
 }
 
-const clampZoom = (zoom: number) => Math.max(-2, Math.min(22, zoom));
-const worldSize = (zoom: number) => 512 * 2 ** zoom;
+export const clampZoom = (zoom: number) => Math.max(-2, Math.min(22, zoom));
+export const worldSize = (zoom: number) => 512 * 2 ** zoom;
 
 // Match the flat ScreenCamera. At fractional density each bitmap dimension
 // is rounded independently, then displayed at the requested CSS size.
@@ -33,7 +33,7 @@ function scale(size: number, ratio: number): number {
   return value;
 }
 
-function constrainY(y: number, height: number, world: number) {
+export function constrainY(y: number, height: number, world: number) {
   const edge = Math.min(0.5, height / (2 * world));
   return Math.max(edge, Math.min(1 - edge, y));
 }
