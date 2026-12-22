@@ -651,6 +651,10 @@ pub struct Renderer {
     global_state: Option<expression::GlobalState>,
     /// Runtime `["feature-state", ...]` values, by source, optional source layer and stringified ID.
     feature_states: render::FeatureStates,
+    /// The `set_feature_states_json` input that produced `feature_states`. Hosts resend the
+    /// same selection on every render; equal input skips parsing it. Every other change to
+    /// `feature_states` clears it.
+    feature_states_json: Option<Box<str>>,
 }
 
 fn layer_feature_states_eq(
@@ -1058,6 +1062,7 @@ impl Renderer {
             export: None,
             global_state: None,
             feature_states: HashMap::default(),
+            feature_states_json: None,
         };
         r.apply_style_projection(view);
         r
@@ -1105,6 +1110,7 @@ impl Renderer {
             .collect();
         // Drop feature-state belonging to removed or type-changed sources.
         self.feature_states.retain(|id, _| retained_types.contains_key(id));
+        self.feature_states_json = None;
         if let Some(id) = self.export.as_deref() {
             match self
                 .sources
@@ -1368,6 +1374,7 @@ impl Renderer {
         if state.is_empty() {
             return;
         }
+        self.feature_states_json = None;
         let entry = self
             .feature_states
             .entry(source.to_owned())
@@ -1394,6 +1401,7 @@ impl Renderer {
         id: Option<&str>,
         key: Option<&str>,
     ) {
+        self.feature_states_json = None;
         let Some(src) = self.feature_states.get_mut(source) else {
             return;
         };
@@ -1442,6 +1450,7 @@ impl Renderer {
 
     /// Clear all `feature-state` overrides.
     pub fn clear_feature_states(&mut self) {
+        self.feature_states_json = None;
         if !self.feature_states.is_empty() {
             self.feature_states.clear();
             self.invalidate_frame();
@@ -1456,6 +1465,9 @@ impl Renderer {
             self.clear_feature_states();
             return Ok(());
         };
+        if self.feature_states_json.as_deref() == Some(json) {
+            return Ok(());
+        }
         let parsed: J = serde_json::from_str(json).map_err(|e| Error::Style(format!("feature state: {e}")))?;
         let entries = parsed.as_array().ok_or_else(|| Error::Style("feature state must be a JSON array".into()))?;
         let mut next: render::FeatureStates = HashMap::default();
@@ -1491,6 +1503,7 @@ impl Renderer {
             self.feature_states = next;
             self.invalidate_frame();
         }
+        self.feature_states_json = Some(json.into());
         Ok(())
     }
 
@@ -7493,10 +7506,8 @@ mod tests {
         assert_eq!(px(&base, rx, 32), [255, 255, 255, 255]);
 
         // Set state for promoted string IDs that would collide as f64.
-        r.set_feature_states_json(Some(
-            r##"[{"source":"g","id":"9007199254740992","state":{"color":"#ff0000"}},{"source":"g","id":"9007199254740993","state":{"color":"#0000ff"}}]"##,
-        ))
-        .unwrap();
+        let colors = r##"[{"source":"g","id":"9007199254740992","state":{"color":"#ff0000"}},{"source":"g","id":"9007199254740993","state":{"color":"#0000ff"}}]"##;
+        r.set_feature_states_json(Some(colors)).unwrap();
         let colored = r.render().unwrap();
         assert_eq!(px(&colored, lx, 32), [255, 0, 0, 255]);
         assert_eq!(px(&colored, rx, 32), [0, 0, 255, 255]);
@@ -7507,9 +7518,32 @@ mod tests {
         assert_eq!(px(&partial, lx, 32), [255, 255, 255, 255]);
         assert_eq!(px(&partial, rx, 32), [0, 0, 255, 255]);
 
+        // The JSON applied before a direct edit is applied again, not skipped as unchanged.
+        r.set_feature_states_json(Some(colors)).unwrap();
+        assert_eq!(r.render().unwrap(), colored);
+        let expression::Value::Object(green) = expression::Value::from_json(&serde_json::json!({ "color": "#00ff00" }))
+        else {
+            unreachable!()
+        };
+        r.set_feature_state("g", None, "9007199254740993", &green);
+        assert_eq!(px(&r.render().unwrap(), rx, 32), [0, 255, 0, 255]);
+        r.set_feature_states_json(Some(colors)).unwrap();
+        assert_eq!(r.render().unwrap(), colored);
+        r.remove_feature_state("g", None, Some("9007199254740992"), Some("color"));
+
         // Clearing feature states matches the original render bit for bit.
+        r.set_feature_states_json(Some(colors)).unwrap();
         r.set_feature_states_json(None).unwrap();
         assert_eq!(r.render().unwrap(), base);
+        r.set_feature_states_json(Some(colors)).unwrap();
+        assert_eq!(r.render().unwrap(), colored);
+
+        // A style without the source drops its states; the same JSON then applies them again.
+        r.set_style(r#"{"version":8,"sources":{},"layers":[]}"#).unwrap();
+        r.set_style(&style).unwrap();
+        assert_eq!(r.render().unwrap(), base);
+        r.set_feature_states_json(Some(colors)).unwrap();
+        assert_eq!(r.render().unwrap(), colored);
     }
 
     #[test]
