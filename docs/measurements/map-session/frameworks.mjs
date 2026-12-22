@@ -42,16 +42,20 @@ function create(immutable = false) {
   return session;
 }
 const overlays = process.argv.includes('--overlays');
-const fill = process.argv.includes('--fill');
+const type = process.argv.includes('--line') ? 'line' : process.argv.includes('--fill') ? 'fill' : 'circle';
 // Only the overlay reads the reactive filter when both scopes use the same IDs.
-const geometry = fill
-  ? { type: 'Polygon', coordinates: [[[-2, -2], [2, -2], [2, 2], [-2, 2], [-2, -2]]] }
-  : { type: 'Point', coordinates: [0, 0] };
+const geometry = {
+  circle: { type: 'Point', coordinates: [0, 0] },
+  fill: { type: 'Polygon', coordinates: [[[-2, -2], [2, -2], [2, 2], [-2, 2], [-2, -2]]] },
+  line: { type: 'LineString', coordinates: [[-2, 0], [2, 0]] },
+}[type];
 const sources = { g: { type: 'geojson', data: {
   type: 'Feature', id: 1, properties: {}, geometry,
 } } };
-const type = fill ? 'fill' : 'circle';
-const layers = filter => [{ id: 'points', type, source: 'g', filter, paint: { [type + '-color']: '#ff0000' } }];
+const layers = filter => [{
+  id: 'points', type, source: 'g', filter,
+  paint: { [type + '-color']: '#ff0000', ...(type === 'line' && { 'line-width': 4 }) },
+}];
 const submitted = promise => { commits.push(promise); };
 const snapshot = (filter, center = [0, 0]) => ({
   view: { center, zoom: 2, width: 16, height: 16 },

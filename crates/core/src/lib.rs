@@ -1076,7 +1076,9 @@ impl CompiledStyle {
                     .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
                     .map(|l| l.max_zoom())
                     .fold(f64::NEG_INFINITY, f64::max);
-                let queryable = layers.iter().any(|l| matches!(l.layer_type(), LayerType::Circle | LayerType::Fill));
+                let queryable = layers
+                    .iter()
+                    .any(|l| matches!(l.layer_type(), LayerType::Circle | LayerType::Fill | LayerType::Line));
                 let mut keys = PropertyKeys::for_layers(layers);
                 // Promotion and the cluster fallback read keys outside expressions.
                 if let (PropertyKeys::Known(keys), Some(id)) = (&mut keys, promote) {
@@ -3252,6 +3254,7 @@ impl Renderer {
                         self.max_zoom,
                         has_gradient,
                         has_pattern,
+                        index.as_deref_mut(),
                     )
                 }
                 LayerType::Circle => render::draw_circle(dest, layer, lctx, tiles, index.as_deref_mut()),

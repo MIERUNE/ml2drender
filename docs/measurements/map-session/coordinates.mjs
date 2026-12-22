@@ -27,7 +27,9 @@ const { resize, setZoom, setCenter, setBearing } = await source('camera/camera_u
 const { projectCamera } = await source('camera/project_camera');
 const { getCameraMath } = await source('camera/camera_math_factory');
 const { LngLat } = await source('geo/lng_lat');
-const { polygonIntersectsBufferedPoint, polygonIntersectsMultiPolygon } = await source('util/intersection_tests');
+const { polygonIntersectsBufferedPoint, polygonIntersectsMultiPolygon, polygonIntersectsBufferedMultiLine } =
+  await source('util/intersection_tests');
+const { offsetLine, translate } = await source('style/query_utils');
 const { default: Point } = createRequire(root)('@mapbox/point-geometry');
 const { GeoJSONVT } = createRequire(root)('@maplibre/geojson-vt');
 hooks.deregister();
@@ -123,5 +125,42 @@ for (const [backend, session] of [['wasm', createWasm({ wasm, queryable: true })
     }
   }
   console.log({ backend, fillQueries });
+
+  // Exercise exact tangencies, ends, bends, and a diagonal segment. Match
+  // LineStyleLayer.queryIntersectsFeature at 16 tile units per CSS pixel.
+  const path = { type: 'LineString', coordinates: [[36, 74], [68, 74], [68, 48], [88, 58]].map(toLngLat) };
+  const lineTile = new GeoJSONVT(path, { extent: 8192 }).getTile(0, 0, 0);
+  const paths = lineTile.features[0].geometry.map(line => line.map(([x, y]) => new Point(x, y)));
+  let lineQueries = 0;
+  for (const [cap, join, width, gap, offset, shift] of [
+    ['butt', 'miter', 4, 0, 0, [0, 0]],
+    ['round', 'round', 8, 0, 6, [2, -4]],
+    ['square', 'bevel', 3, 6, -4, [-2, 6]],
+  ]) {
+    const line = {
+      version: 8, sources: { g: { type: 'geojson', data: path } },
+      layers: [{ id: 'road', source: 'g', type: 'line',
+        layout: { 'line-cap': cap, 'line-join': join },
+        paint: { 'line-width': width, 'line-gap-width': gap, 'line-offset': offset, 'line-translate': shift },
+      }],
+    };
+    assert.equal((await session.submit({ style: line, view: { ...view, zoom: 0 } })).status, 'applied');
+    // Compare the final paint values. Passing 0 starts a transition from the previous case.
+    assert.ok(session.present(await session.render(), () => {}));
+    const pick = session.presented.getSnapshot().queryRenderedFeatures;
+    const shifted = offset ? offsetLine(paths, offset * 16) : paths;
+    const radius = (gap > 0 ? gap + 2 * width : width) * 8;
+    for (let x = 28; x <= 100; x += 2) for (let y = 32; y <= 96; y += 2) {
+      for (const box of [false, true]) {
+        const p = inTile(x, y);
+        const polygon = box ? [p, inTile(x + 6, y), inTile(x + 6, y + 4), inTile(x, y + 4), p] : [p];
+        const expected = polygonIntersectsBufferedMultiLine(translate(polygon, shift, 'map', 0, 16), shifted, radius);
+        const geometry = box ? [[x + 6, y + 4], [x, y]] : [x, y];
+        assert.equal(pick(geometry).features.length, Number(expected), JSON.stringify({ backend, cap, geometry }));
+        lineQueries++;
+      }
+    }
+  }
+  console.log({ backend, lineQueries });
   session.dispose();
 }

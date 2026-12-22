@@ -126,9 +126,78 @@ fn fill_queries_follow_the_drawn_translation_during_a_transition() {
 
 #[test]
 fn fill_queries_clip_buffered_geometry_to_the_owning_tile() {
+    check_query_tile_ownership("fill", json!({"fill-antialias":false}), |x| {
+        (
+            mvt::GeomType::Polygon,
+            vec![[x - 256, 1792], [x + 256, 1792], [x + 256, 2304], [x - 256, 2304], [x - 256, 1792]],
+        )
+    });
+}
+
+#[test]
+fn line_queries_keep_both_sides_of_the_globe_antimeridian() {
+    let style = json!({
+        "version": 8, "projection": {"type": "globe"},
+        "sources": {"s": {"type": "geojson", "data": {"type":"LineString","coordinates":[[158,0],[185,0]]}}},
+        "layers": [{"id": "road", "type": "line", "source": "s", "paint": {"line-width": 4}}]
+    });
+    let view = View { center: [180., 0.], width: 192, height: 160, tiled: false, ..View::tile(0, 0, 0, 512) };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.enable_feature_queries();
+    for (lon, left, right) in [(180., 90, 100), (-180., 90, 100), (165., 110, 121)] {
+        r.set_view(View { center: [lon, 0.], ..view });
+        let pixels = r.render().unwrap();
+        let index = r.take_feature_index().unwrap();
+        for x in left..=right {
+            assert!(pixels[(80 * 192 + x) * 4 + 3] > 127);
+            let query = json!({"bounds":[x,80,x,80]});
+            let hits: Vec<J> = serde_json::from_str(&index.query_json(&query.to_string()).unwrap()).unwrap();
+            assert_eq!(hits.len(), 1, "lon={lon} x={x}");
+        }
+    }
+}
+
+#[test]
+fn line_queries_follow_animated_width_and_offset() {
+    let style = json!({
+        "version": 8, "transition": {"duration": 1000},
+        "sources": {"s": {"type": "geojson", "data": {"type":"LineString","coordinates":[[-20,0],[20,0]]}}},
+        "layers": [{"id": "road", "type": "line", "source": "s", "paint": {"line-width": 4, "line-offset": 0}}]
+    });
+    let view = View { tiled: false, ..View::tile(0, 0, 0, 512) };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.enable_feature_queries();
+    r.render().unwrap();
+    r.apply_layer_edits([
+        LayerEdit::Paint { id: "road", property: "line-width", value: json!(12) },
+        LayerEdit::Paint { id: "road", property: "line-offset", value: json!(16) },
+    ])
+    .unwrap();
+    for (now, offset, radius) in [(0., 0, 2), (500., 8, 4), (1000., 16, 6)] {
+        let (pixels, pending) = r.render_frame_ms(0, Some(now), 0.).unwrap();
+        assert_eq!(pending, now < 1000.);
+        let index = r.take_feature_index().unwrap();
+        for y in 248..280 {
+            let py = y as f64 + 0.5;
+            let expected = (py - (256 + offset) as f64).abs() < radius as f64;
+            let query = json!({"bounds":[256,py,256,py]});
+            assert_eq!(index.query_json(&query.to_string()).unwrap() != "[]", expected, "time={now} y={y}");
+            assert_eq!(pixels[(y * 512 + 256) * 4 + 3] >= 128, expected, "time={now} y={y}");
+        }
+    }
+}
+
+#[test]
+fn line_queries_clip_buffered_geometry_to_the_owning_tile() {
+    check_query_tile_ownership("line", json!({"line-width":16}), |x| {
+        (mvt::GeomType::LineString, vec![[x - 256, 2048], [x + 256, 2048]])
+    });
+}
+
+fn check_query_tile_ownership(kind: &str, paint: J, geometry: impl Fn(i32) -> (mvt::GeomType, Vec<[i32; 2]>)) {
     let style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
-        "layers":[{"id":"area","type":"fill","source":"s","source-layer":"p","paint":{"fill-antialias":false}}]});
-    // Both buffered fragments cover the same square across the tile boundary.
+        "layers":[{"id":"layer","type":kind,"source":"s","source-layer":"p","paint":paint}]});
+    // Both buffered fragments cover the same geometry across the tile boundary.
     // A point selects one owner, while a box across the seam keeps both fragments.
     let view = View {
         width: 128,
@@ -148,11 +217,8 @@ fn fill_queries_clip_buffered_geometry_to_the_owning_tile() {
             "/1/1/0" => (0, "east"),
             _ => panic!("unexpected tile {}", need.url),
         };
-        let data = tile(
-            mvt::GeomType::Polygon,
-            vec![[x - 256, 1792], [x + 256, 1792], [x + 256, 2304], [x - 256, 2304], [x - 256, 1792]],
-            &[("side", Value::from(side))],
-        );
+        let (ty, path) = geometry(x);
+        let data = tile(ty, path, &[("side", Value::from(side))]);
         r.provide(&need.url, Some(&data));
     }
     for bearing in [0., 32.] {
@@ -168,7 +234,7 @@ fn fill_queries_clip_buffered_geometry_to_the_owning_tile() {
             assert_eq!(hits.len(), 1, "{hits:?}");
             assert_eq!(hits[0]["properties"]["side"], side);
             assert_eq!(hits[0]["sourceLayer"], "p");
-            assert_eq!(hits[0]["layerType"], "fill");
+            assert_eq!(hits[0]["layerType"], kind);
             assert_eq!(rgba[(96 * 192 + (1.5 * x) as usize) * 4 + 3], 255);
         }
         assert_eq!(query(58., 70.).len(), 2);

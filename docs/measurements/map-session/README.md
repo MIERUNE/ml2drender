@@ -40,6 +40,14 @@ For a 32 px `fill-translate` transition over one second, Rust keeps the indexes
 from 0, 500 and 1,000 ms. After the transition ends, each index must still match
 the pixels from its own frame at offsets 0, 16 and 32 px respectively.
 
+Line tests compare RGBA bytes with picking on and off. They exercise a thin
+line that grows with feature state and shrinks again, disconnected paths,
+polygon outlines, scoped transparent strokes and ordering with fills and
+circles. Rust also checks tile ownership at a seam and compares the query
+buffer to the drawn stroke at 0, 500 and 1,000 ms as width changes from 4
+to 12 px and offset from 0 to 16 px. A globe test picks a line crossing
+the antimeridian with the camera centered at 180°, −180° and 165°.
+
 The [Wasm tests](../../../packages/ml2drender/tests/ergonomics.ts) count calls
 through the module exports. They check one initializer for overlapping
 submissions, zero calls for 100 equal inputs and a view/state update,
@@ -54,6 +62,7 @@ pnpm build:native
 cargo test --release --locked -p ml2drender --lib screen::tests
 cargo test --release --locked -p ml2drender --lib circle_queries
 cargo test --release --locked -p ml2drender --lib fill_queries
+cargo test --release --locked -p ml2drender --lib line_queries
 pnpm --filter @ml2drender/wasm test
 pnpm test:node
 pnpm test:parity
@@ -106,6 +115,7 @@ Both components also derive the hit at a stationary (8, 8) pointer from
 the displayed snapshot. The hit disappears when the new filter is presented.
 Use `--overlays` to repeat with the same IDs on a scoped layer and the base.
 Use `--fill` to run the same components with a polygon under the pointer.
+Use `--line` to repeat with a line across the pointer.
 The framework dependencies are local to this optional check.
 
 ```sh
@@ -120,6 +130,10 @@ node --conditions=browser "$D/frameworks.mjs" --fill
 node --conditions=browser "$D/frameworks.mjs" --fill --native
 node --conditions=browser "$D/frameworks.mjs" --fill --overlays
 node --conditions=browser "$D/frameworks.mjs" --fill --native --overlays
+node --conditions=browser "$D/frameworks.mjs" --line
+node --conditions=browser "$D/frameworks.mjs" --line --native
+node --conditions=browser "$D/frameworks.mjs" --line --overlays
+node --conditions=browser "$D/frameworks.mjs" --line --native --overlays
 ```
 
 ## Coordinate comparison
@@ -163,6 +177,15 @@ to those rings in tile coordinates. Each point of a 33 × 29 grid spaced two CSS
 pixels apart defines a point query and a 6 × 4 box. The session receives the box
 corners in reverse order. All 1,914 checks per binding matched at 1.5× with an
 11 px margin, including points on the outer ring and hole boundary.
+
+For lines, the script uses [GL JS offset and translation](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/style/query_utils.ts#L41-L103)
+and the [buffered line predicate](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/util/intersection_tests.ts#L52-L66).
+The zoom 0 path has a right angle and a diagonal segment. Three cap and join
+combinations exercise positive and negative offsets, a double line and
+translation. Each uses 37 × 33 points and 6 × 4 boxes with reversed corners.
+All 7,326 checks per binding matched at 1.5× with an 11 px margin.
+The script calls `render()` to compare settled styles. Passing `0` would
+sample the start of a paint transition from the previous style.
 
 These comparisons cover individual intersection predicates. The package tests
 cover the other steps such as sorting and deduplication.

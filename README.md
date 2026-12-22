@@ -235,10 +235,10 @@ React can read `useSyncExternalStore(subscribe, getSnapshot)`. In Svelte, bind
 See the [React and Svelte checks](docs/measurements/map-session/README.md) and the
 [interactive map design and GL JS feature roadmap](docs/interactive-map-api.md).
 
-#### Pick displayed circles and fills
+#### Pick displayed features
 
 Set `queryable: true` when creating the session to enable `queryRenderedFeatures`.
-Wasm and Node support **circle and fill layers**. Pass a point or two opposite
+Wasm and Node support **circle, fill and line layers**. Pass a point or two opposite
 corners in the same CSS pixels as `project` and `unproject`. Omit the geometry
 to query the viewport.
 
@@ -248,7 +248,7 @@ const session = createMapSession({ queryable: true });
 function pick(x: number, y: number) {
   const map = session.presented.getSnapshot();
   return map?.queryRenderedFeatures([x, y], {
-    layers: ['districts', 'places', { scope: 'search', id: 'dots' }],
+    layers: ['districts', 'roads', 'places', { scope: 'search', id: 'dots' }],
   }).features[0];
 }
 
@@ -264,18 +264,26 @@ different layers and tile fragments remain distinct. For selection use the optio
 no `id`. Query filters can use properties, IDs, geometry and tile zoom. MVT filters
 use the wire ID and the result uses the promoted ID when configured.
 
-Use `hit.layer.type` to distinguish circles and fills. Picking accounts for circle
+Use `hit.layer.type` to distinguish circles, fills and lines. Picking accounts for circle
 radius and stroke, fill holes and paint translation. A box crossing a polygon
 edge can hit it even if all corners lie outside. A box inside a hole misses.
-Setting `fill-opacity` to zero keeps a fill selectable. The returned `geometry`
-uses tile precision before paint translation or rounding. It can be a `Point`,
-`MultiPoint`, `Polygon` or `MultiPolygon`.
+Setting `fill-opacity` or `line-opacity` to zero keeps the geometry selectable.
+
+Lines use the GL JS query rule. The selectable area follows the offset and
+translated centerline with round ends and joins for every cap and join style.
+It includes the spaces between dashes and the gap in a double line. For example,
+a 6 px line can be picked less than 3 px beyond a butt cap. Exact tangency misses.
+
+The returned `geometry` uses tile precision before paint translation, offset or
+rounding. It can be a `Point`, `MultiPoint`, `LineString`, `MultiLineString`,
+`Polygon` or `MultiPolygon`. A polygon drawn with a line layer keeps its polygon
+geometry.
 
 Subscribe to `session.presented` to recompute hover at a stationary pointer. After
 replacement or disposal, a saved map can still project coordinates. Querying its
 expired feature index throws. A throwing draw leaves the previous index active.
 The default session skips indexing. Enabling it retains all attributes of vector
-source layers used by circles or fills and records geometry for each outstanding frame.
+source layers used by circles, fills or lines and records geometry for each outstanding frame.
 
 ### Updating a style
 
