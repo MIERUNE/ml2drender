@@ -499,6 +499,11 @@ impl Warp {
         (dist_ratio, !(in_meridian && in_front), corr)
     }
 
+    pub(crate) fn globe_symbol_vertex(&self, p: [f64; 2]) -> ([f64; 2], f32) {
+        let (crs, scale) = self.proj.globe_symbol_vertex(p[0] * 360.0 - 180.0, p[1], &self.rows);
+        (self.crs_to_screen(crs), scale as f32)
+    }
+
     /// Project a pure-globe Mercator point `p` (world = 1) to output device pixels and report
     /// whether it is visible (`in_domain`), computing both in a single cached pass.
     pub fn globe_pure_project_screen(&self, p: [f64; 2]) -> ([f64; 2], bool) {
@@ -2956,6 +2961,13 @@ mod tests {
                     let p = [mx, my];
                     let (dr, occ, corr) = warp.globe_perspective_info(p);
                     let ref_dr = warp.globe_perspective_scale(p);
+                    let (vertex, inv_depth) = warp.globe_symbol_vertex(p);
+                    let screen = warp.world_to_screen(p);
+                    assert_eq!(vertex.map(f64::is_finite), screen.map(f64::is_finite));
+                    if screen[0].is_finite() {
+                        assert_eq!(vertex, screen);
+                        assert!((inv_depth as f64 - ref_dr).abs() < 1e-6);
+                    }
                     let ref_occ = warp.on_map(p).is_none();
                     let ref_corr = warp.globe_pitched_correction(p);
                     assert!((dr - ref_dr).abs() < 1e-11, "dr mismatch at {p:?}: {dr} vs {ref_dr}");
