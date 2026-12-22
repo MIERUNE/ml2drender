@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mock } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { type LayerEdit, MapRenderer } from '../src/index.ts';
 
@@ -266,13 +267,16 @@ console.log('ok: setStyle retains cached tiles and rolls back invalid styles');
   const soloGate = Promise.withResolvers<void>();
   const soloStarted = Promise.withResolvers<void>();
   let soloAborted = false;
+  let soloFetches = 0;
   const r2 = await MapRenderer.init(tiledStyle, {
     wasm,
     cache: { ttlMs: Infinity },
     loadResource: async (_url, signal) => {
+      if (++soloFetches > 1) return null;
       signal?.addEventListener('abort', () => { soloAborted = true; }, { once: true });
       soloStarted.resolve();
       await soloGate.promise;
+      signal?.throwIfAborted();
       return null;
     },
   });
@@ -280,14 +284,51 @@ console.log('ok: setStyle retains cached tiles and rolls back invalid styles');
   const pSolo = r2.renderTile({ z: 0, x: 0, y: 0, tileSize: 32 }, { signal: solo.signal });
   await soloStarted.promise;
   solo.abort(new Error('solo-cancel'));
+  // Retry before the original loader has acknowledged the abort.
+  const retry = r2.renderTile({ z: 0, x: 0, y: 0, tileSize: 32 });
   await assert.rejects(pSolo, /solo-cancel/);
   assert.equal(soloAborted, true, 'underlying fetch aborts when all waiters detach');
   soloGate.resolve();
+  assert.equal((await retry).width, 32);
+  assert.equal(soloFetches, 2);
 
   r.dispose();
   r2.dispose();
 }
 console.log('ok: AbortSignal cancellation and shared-fetch sibling isolation');
+
+// A loader can still deliver a missing response after its last waiter aborts.
+// It must not mark the source as missing before the replacement response arrives.
+{
+  const source = polygonStyle.sources.s;
+  assert.equal(source.type, 'geojson');
+  const bytes = new TextEncoder().encode(JSON.stringify(source.data));
+  const started = Promise.withResolvers<void>();
+  const stale = Promise.withResolvers<null>();
+  const fresh = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  let loads = 0;
+  const r = await MapRenderer.init({
+    ...polygonStyle, sources: { s: { type: 'geojson', data: 'polygon' } },
+  }, {
+    wasm,
+    loadResource: () => {
+      started.resolve();
+      return ++loads === 1 ? stale.promise : fresh.promise;
+    },
+  });
+  const controller = new AbortController();
+  const first = r.renderView(view, { signal: controller.signal });
+  await started.promise;
+  controller.abort(new Error('cancel-polygon'));
+  await assert.rejects(first, /cancel-polygon/);
+  const retry = r.renderView(view);
+  stale.resolve(null);
+  fresh.resolve(bytes);
+  assert.deepEqual(centerPixel((await retry).data, 64), [255, 0, 0, 255]);
+  assert.equal(loads, 2);
+  r.dispose();
+}
+console.log('ok: an aborted response cannot poison the next draw');
 
 // 4. `dispose()` frees the WASM core immediately (or after an in-flight render) and is idempotent.
 {
@@ -350,6 +391,91 @@ console.log('ok: dispose() frees WASM core immediately and rejects subsequent ca
   r.dispose();
 }
 console.log('ok: per-frame isLoading and immediate onError callback');
+
+// 5a. The replacement keeps one URL and drops another. Both can fail before
+// setStyle, between setStyle and the next frame, or after that frame.
+{
+  const remote: StyleSpecification = {
+    ...polygonStyle, sources: { s: { type: 'geojson', data: 'shared' } },
+  };
+  const initial: StyleSpecification = {
+    ...remote,
+    sources: { ...remote.sources, old: { type: 'geojson', data: 'obsolete' } },
+    layers: [...remote.layers, { id: 'old', type: 'fill', source: 'old' }],
+  };
+  for (const order of ['queued', 'before-redraw', 'after-redraw', 'restore', 'invalid'] as const) {
+    for (const handled of [false, true]) {
+      const obsolete = Promise.withResolvers<null>();
+      const shared = Promise.withResolvers<null>();
+      const errors: unknown[] = [];
+      const loads: string[] = [];
+      let invalidations = 0;
+      const r = await MapRenderer.init(initial, {
+        wasm,
+        onInvalidate: () => { invalidations++; },
+        onError: handled ? error => errors.push(error) : undefined,
+        loadResource: url => {
+          loads.push(url);
+          return url === 'shared' ? shared.promise : obsolete.promise;
+        },
+      });
+      assert.equal((await r.renderView(view)).isLoading, true);
+      if (order === 'invalid') {
+        await assert.rejects(r.setStyle({ version: 8, sources: {} } as unknown as StyleSpecification), /layers array/);
+      } else if (order !== 'queued') {
+        if (order === 'restore') await r.setStyle(polygonStyle);
+        await r.setStyle(remote);
+        if (order === 'after-redraw' || order === 'restore') assert.equal((await r.renderView(view)).isLoading, true);
+      }
+      const oldError = new Error('obsolete failed');
+      const sharedError = new Error('shared failed');
+      obsolete.reject(oldError);
+      await nextTurn();
+      shared.reject(sharedError);
+      await nextTurn();
+      if (order === 'queued') await r.setStyle(remote);
+      const both = order === 'queued' || order === 'invalid';
+      assert.equal(invalidations, both ? 2 : 1);
+      if (handled) {
+        assert.deepEqual(errors, both ? [oldError, sharedError] : [sharedError]);
+      } else {
+        await assert.rejects(r.renderView(view), order === 'invalid' ? oldError : sharedError);
+      }
+      assert.deepEqual(loads.sort(), ['obsolete', 'shared']);
+      await r.setStyle(polygonStyle);
+      assert.deepEqual(centerPixel((await r.renderView(view)).data, 64), [255, 0, 0, 255]);
+      r.dispose();
+    }
+  }
+}
+console.log('ok: progressive notifications follow the URLs kept by setStyle');
+
+// 5b. A shared tile can arrive after replacement but before the next view.
+{
+  const style: StyleSpecification = {
+    version: 8,
+    sources: { v: { type: 'vector', tiles: ['t/{z}/{x}/{y}'] } },
+    layers: [{ id: 'f', type: 'fill', source: 'v', 'source-layer': 'l' }],
+  };
+  const tile = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  let invalidations = 0;
+  let loads = 0;
+  const r = await MapRenderer.init(style, {
+    wasm,
+    onInvalidate: () => { invalidations++; },
+    loadResource: () => { loads++; return tile.promise; },
+  });
+  const camera = { ...view, zoom: 0 };
+  assert.equal((await r.renderView(camera)).isLoading, true);
+  await r.setStyle({ ...style, name: 'same tile' });
+  tile.resolve(new Uint8Array([26, 5, 10, 1, 108, 120, 2]));
+  await nextTurn();
+  assert.equal(invalidations, 1);
+  assert.equal((await r.renderView(camera)).isLoading, false);
+  assert.equal(loads, 1);
+  r.dispose();
+}
+console.log('ok: setStyle retains tiles arriving before the next progressive frame');
 
 // 6. `ProjectedRenderer.project` and `unproject`.
 {

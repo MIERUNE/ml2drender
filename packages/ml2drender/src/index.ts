@@ -31,8 +31,10 @@ export interface InitOptions extends CommonInitOptions {
    * Default: 0 (static). Requires a positive cache TTL. Render again while isFading is true. */
   symbolFadeDuration?: number;
   /** Opt into progressive non-tiled views. Redraw on notification to pick up
-   * loaded resources or receive a background error. Requires retained tiles
-   * and a positive TTL. Use one renderer per camera and draw sequentially. */
+   * loaded resources or receive a background error. After setStyle succeeds,
+   * notifications continue for URLs still needed by the current view.
+   * Requires retained tiles and a positive TTL. Use one renderer per camera
+   * and draw sequentially. */
   onInvalidate?: () => void;
   /** Receive background resource-fetch failures triggered in `onInvalidate` mode immediately,
    * instead of surfacing them on the next `renderView()` call. */
@@ -89,7 +91,8 @@ interface Core {
   createdAt: number;
   active: number;
   retired: boolean;
-  backgroundError?: { error: unknown };
+  subscriptions?: Map<Promise<void>, { url: string; needed: boolean }>;
+  backgroundErrors?: Map<string, unknown>;
   uses: number;
   pending: Requests;
 }
@@ -432,6 +435,15 @@ class WasmBackend implements Backend {
           this.core = undefined;
         }
       }
+      if (live && (live.subscriptions?.size || live.backgroundErrors?.size)) {
+        // setStyle clears the tile and glyph URL mappings. Rebuild them for
+        // downloads that may finish before the first frame of the new style.
+        const needed = new Set(w.renderer_needs(live.handle) ? decoder.decode(this.output()).split('\n') : []);
+        for (const sub of live.subscriptions?.values() ?? []) sub.needed = needed.has(sub.url);
+        if (live.backgroundErrors) {
+          for (const url of live.backgroundErrors.keys()) if (!needed.has(url)) live.backgroundErrors.delete(url);
+        }
+      }
       this.releaseGlyphStyle();
       this.style = this.reuseStyle && next instanceof Uint8Array ? json : next;
       this.snapshot = snapshot;
@@ -583,9 +595,11 @@ class WasmBackend implements Backend {
     this.tickets.add(ticket);
     try {
       const notify = !view.tiled && !source.length ? this.onInvalidate : undefined;
-      if (notify && core.backgroundError) {
-        const { error } = core.backgroundError;
-        core.backgroundError = undefined;
+      if (notify && core.backgroundErrors?.size) {
+        // Report the first failure as before, after any style change has
+        // filtered out failures for URLs that are no longer needed.
+        const error = core.backgroundErrors.values().next().value;
+        core.backgroundErrors.clear();
         throw error;
       }
       // Other renders may move the camera while this one awaits resources.
@@ -604,16 +618,27 @@ class WasmBackend implements Backend {
         if (round >= 32) throw new Error('Resource requests did not settle');
         const urls = decoder.decode(this.output()).split('\n');
         if (notify) {
+          const subscriptions = core.subscriptions ??= new Map();
           for (const url of urls) {
-            const fresh = !core.pending.has(url);
             const request = this.fetch(core, url, ticket);
-            // Update the ticket on every frame, but subscribe only once.
-            if (fresh) void request.catch(error => {
+            // Refresh the ticket every frame, but subscribe only once.
+            const existing = subscriptions.get(request);
+            if (existing) {
+              existing.needed = true;
+              continue;
+            }
+            const subscription = { url, needed: true };
+            subscriptions.set(request, subscription);
+            const current = () => !this.disposed && !core.retired && subscription.needed;
+            void request.catch(error => {
               if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
-              if (this.disposed) return;
+              if (!current()) return;
               if (this.onError) this.onError(error);
-              else core.backgroundError ??= { error };
-            }).then(() => { if (!core.retired && !this.disposed) notify(); });
+              else (core.backgroundErrors ??= new Map()).set(url, error);
+            }).finally(() => {
+              subscriptions.delete(request);
+              if (current()) notify();
+            });
           }
           break;
         }
@@ -650,7 +675,8 @@ class WasmBackend implements Backend {
       const waiters = new Map([[core, ticket]]);
       const created: PendingRequest = { waiters, controller, liveWaiters: 1, request: Promise.resolve() };
       created.request = this.loadResource(url, controller.signal).then((bytes) => {
-        if (brokenInstances.has(w) || this.disposed) return;
+        // A custom loader may resolve even after its last waiter cancelled.
+        if (controller.signal.aborted || brokenInstances.has(w) || this.disposed) return;
         withBytes(w, encoder.encode(url), (urlPtr, urlLen) =>
           withBytes(w, bytes ?? new Uint8Array(), (dataPtr, dataLen) => {
             for (const [target, latest] of waiters) {
@@ -675,9 +701,14 @@ class WasmBackend implements Backend {
       const onAbort = () => {
         if (settled) return;
         settled = true;
+        const reason = abortReason(signal);
         activeEntry.liveWaiters--;
-        if (activeEntry.liveWaiters <= 0) activeEntry.controller.abort(abortReason(signal));
-        reject(abortReason(signal));
+        if (activeEntry.liveWaiters === 0) {
+          // An abort handler can start another draw before the loader settles.
+          if (core.pending.get(url) === activeEntry) core.pending.delete(url);
+          activeEntry.controller.abort(reason);
+        }
+        reject(reason);
       };
       if (signal.aborted) {
         onAbort();
