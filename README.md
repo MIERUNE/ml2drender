@@ -188,6 +188,9 @@ await update({ style, view, globalState: { selectedId } });
   Omitted state overrides are cleared. An invalid update leaves the previous revision available.
   Equal inputs return `unchanged`. A newer input supersedes a pending submission, even when returning
   to the currently applied value. Equal pending submissions share a promise.
+- Keep passing the complete `featureState` array. On a warm renderer a session can send just
+  the changed features. Omitting a property clears that override and omitting a feature clears
+  its state. [Transfer measurements](docs/measurements/map-session/feature-state.md) cover both packages.
 - Include [scoped overlays](#keep-an-overlay-across-base-style-changes) to keep application layers across base changes.
 - The session batches paint, layout, filter and zoom edits. Structural changes and edits to a style
   with legacy `ref` layers use the full document. An update during an outstanding draw may start

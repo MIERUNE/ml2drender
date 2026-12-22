@@ -8,6 +8,7 @@
  * @module
  */
 import { createRequire } from 'node:module';
+import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/feature-state.ts';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
@@ -35,6 +36,7 @@ interface NativeRenderer {
   setExportSource(source: string | null): void;
   setGlobalState(json: string | null): void;
   setFeatureStates(json: string | null): void;
+  syncFeatureStates?(base: number, json: string): number;
   setStyle(style: string): void;
   applyLayerEdits(json: string): void;
   setKeepBuckets(keep: boolean): void;
@@ -160,6 +162,7 @@ class NativeBackend implements Backend {
     const now = performance.now();
     if (this.#core && now - this.#core.createdAt < this.#ttlMs) {
       this.#core.native.setStyle(json);
+      forgetFeatureState(this.#core.native);
     } else {
       const native = new binding.Renderer(json);
       if (this.#ttlMs === 0 || this.#tiles !== 'lru') native.setKeepBuckets(false);
@@ -215,7 +218,11 @@ class NativeBackend implements Backend {
       else native.setView(view);
       if (state !== undefined) {
         native.setGlobalState(state.globalState);
-        native.setFeatureStates(state.featureState);
+        syncFeatureState(native, state.featureState, (base, json) => {
+          if (native.syncFeatureStates) return native.syncFeatureStates(base, json);
+          native.setFeatureStates(json || null);
+          return 0;
+        });
       }
       native.setExportSource(source);
       for (let round = 0; ; round++) {

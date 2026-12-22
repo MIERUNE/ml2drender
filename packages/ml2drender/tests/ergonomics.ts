@@ -36,6 +36,61 @@ const centerPixel = (data: Uint8ClampedArray, size: number) => {
 };
 const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 64 };
 
+// Count the actual transfers, including the retry after a stale feature state revision.
+for (const legacy of [false, true]) {
+  const instantiate = WebAssembly.instantiate;
+  const calls: [number, number][] = [];
+  let stale = false;
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+    const { exports } = await instantiate(module);
+    const wrapped = { ...exports };
+    if (legacy) delete wrapped.renderer_sync_feature_states;
+    for (const name of ['renderer_sync_feature_states', 'renderer_set_feature_states']) {
+      const fn = wrapped[name];
+      if (typeof fn !== 'function') continue;
+      wrapped[name] = (...args: number[]) => {
+        const base = args.length === 4 ? args[1] : 0;
+        calls.push([base, args.at(-1)!]);
+        if (base && stale) return 0;
+        return fn(...args);
+      };
+    }
+    return { exports: wrapped };
+  });
+  const session = createMapSession({ wasm, immutable: true });
+  try {
+    const featureState = Array.from({ length: 1000 }, (_, id) => ({ source: 's', id, state: { selected: true } }));
+    const changed = featureState.with(42, { source: 's', id: 42, state: { selected: false } });
+    const bytes = (entries: unknown) => Buffer.byteLength(JSON.stringify(entries));
+    const draw = async (values: typeof featureState) => {
+      calls.length = 0;
+      await session.submit({ style: polygonStyle, view, featureState: values });
+      assert.equal(calls.length, 0);
+      await session.render();
+      return calls.slice();
+    };
+    assert.deepEqual(await draw(featureState), [[0, bytes(featureState)]]);
+    assert.deepEqual(await draw(featureState), []);
+    const updates = await draw(changed);
+    if (legacy) {
+      assert.deepEqual(updates, [[0, bytes(changed)]]);
+    } else {
+      assert.equal(updates.length, 1);
+      assert.ok(updates[0][0] > 0);
+      assert.equal(updates[0][1], bytes([changed[42]]));
+      stale = true;
+      const retry = await draw(featureState);
+      assert.equal(retry.length, 2);
+      assert.ok(retry[0][0] > 0);
+      assert.deepEqual(retry[1], [0, bytes(featureState)]);
+      assert.deepEqual(await draw(featureState.toReversed()), []);
+    }
+  } finally {
+    session.dispose();
+    spy.mock.restore();
+  }
+}
+
 // Watch the actual Wasm boundary, including submissions during initialization.
 {
   const ready = Promise.withResolvers<void>();

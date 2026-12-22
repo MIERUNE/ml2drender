@@ -334,10 +334,10 @@ export interface CoreBox {
   tiled: boolean;
 }
 
-/** Serialized per-render state overrides (`null` restores defaults / clears). */
+/** Direct renders own JSON strings. Sessions have already captured immutable inputs. */
 export interface CoreState {
   globalState: string | null;
-  featureState: string | null;
+  featureState: string | readonly FeatureState[] | null;
 }
 
 /** Result of one backend render, with its own per-frame progressive/fade status. */
@@ -538,11 +538,12 @@ export function validateState(options?: StateInput): void {
   }
 }
 
-export function coreState(options?: StateInput): CoreState {
+export function coreState(options?: StateInput, mode: 'direct' | 'captured' = 'direct'): CoreState {
   validateState(options);
   return {
     globalState: options?.globalState === undefined ? null : JSON.stringify(options.globalState),
-    featureState: options?.featureState === undefined ? null : JSON.stringify(options.featureState),
+    featureState: options?.featureState === undefined ? null
+      : mode === 'captured' ? options.featureState : JSON.stringify(options.featureState),
   };
 }
 

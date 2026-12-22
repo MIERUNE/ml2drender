@@ -683,6 +683,8 @@ pub struct Renderer {
     /// same selection on every render; equal input skips parsing it. Every other change to
     /// `feature_states` clears it.
     feature_states_json: Option<Box<str>>,
+    // Local to this renderer. Zero requests a full replacement from the host.
+    feature_state_revision: u32,
 }
 
 fn layer_feature_states_eq(
@@ -715,6 +717,45 @@ fn json_feature_id_key(id: Option<&J>) -> Option<String> {
             .or_else(|| n.as_i64().map(|i| i.to_string()))
             .or_else(|| n.as_f64().filter(|x| x.is_finite()).map(expression::js::number_to_string)),
         _ => None,
+    }
+}
+
+fn parse_feature_states(json: &str) -> Result<Vec<J>, Error> {
+    match serde_json::from_str(json).map_err(|e| Error::Style(format!("feature state: {e}")))? {
+        J::Array(entries) => Ok(entries),
+        _ => Err(Error::Style("feature state must be a JSON array".into())),
+    }
+}
+
+struct FeatureStateEntry<'a> {
+    source: &'a str,
+    layer: Option<&'a str>,
+    id: String,
+    state: Option<std::sync::Arc<expression::Object>>,
+}
+
+impl<'a> FeatureStateEntry<'a> {
+    fn parse(entry: &'a J) -> Result<Self, Error> {
+        let source = entry["source"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Style("feature state entry requires a non-empty string source".into()))?;
+        let layer = match entry.get("sourceLayer") {
+            None | Some(J::Null) => None,
+            Some(J::String(s)) => Some(s.as_str()),
+            _ => return Err(Error::Style("feature state sourceLayer must be a string".into())),
+        };
+        let id = json_feature_id_key(entry.get("id"))
+            .ok_or_else(|| Error::Style("feature state entry requires a string or finite number id".into()))?;
+        let state = match entry.get("state") {
+            Some(J::Null) => None,
+            Some(value @ J::Object(_)) => {
+                let expression::Value::Object(obj) = expression::Value::from_json(value) else { unreachable!() };
+                Some(obj)
+            }
+            _ => return Err(Error::Style("feature state entry requires a state object".into())),
+        };
+        Ok(Self { source, layer, id, state })
     }
 }
 
@@ -1106,6 +1147,7 @@ impl Renderer {
             global_state: None,
             feature_states: HashMap::default(),
             feature_states_json: None,
+            feature_state_revision: 1,
         };
         r.apply_style_projection(view);
         r
@@ -1150,7 +1192,7 @@ impl Renderer {
             .collect();
         // Drop feature-state belonging to removed or type-changed sources.
         self.feature_states.retain(|id, _| retained_types.contains_key(id));
-        self.feature_states_json = None;
+        self.advance_feature_state();
         if let Some(id) = self.export.as_deref() {
             match self
                 .sources
@@ -1421,7 +1463,7 @@ impl Renderer {
         if state.is_empty() {
             return;
         }
-        self.feature_states_json = None;
+        self.advance_feature_state();
         let entry = self
             .feature_states
             .entry(source.to_owned())
@@ -1448,7 +1490,7 @@ impl Renderer {
         id: Option<&str>,
         key: Option<&str>,
     ) {
-        self.feature_states_json = None;
+        self.advance_feature_state();
         let Some(src) = self.feature_states.get_mut(source) else {
             return;
         };
@@ -1497,7 +1539,7 @@ impl Renderer {
 
     /// Clear all `feature-state` overrides.
     pub fn clear_feature_states(&mut self) {
-        self.feature_states_json = None;
+        self.advance_feature_state();
         if !self.feature_states.is_empty() {
             self.feature_states.clear();
             self.invalidate_frame();
@@ -1515,43 +1557,64 @@ impl Renderer {
         if self.feature_states_json.as_deref() == Some(json) {
             return Ok(());
         }
-        let parsed: J = serde_json::from_str(json).map_err(|e| Error::Style(format!("feature state: {e}")))?;
-        let entries = parsed.as_array().ok_or_else(|| Error::Style("feature state must be a JSON array".into()))?;
+        let entries = parse_feature_states(json)?;
         let mut next: render::FeatureStates = HashMap::default();
-        for entry in entries {
-            let source = entry["source"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| Error::Style("feature state entry requires a non-empty string source".into()))?;
-            let source_layer = match entry.get("sourceLayer") {
-                None | Some(J::Null) => None,
-                Some(J::String(s)) => Some(s.as_str()),
-                _ => return Err(Error::Style("feature state sourceLayer must be a string".into())),
-            };
-            let id = json_feature_id_key(entry.get("id"))
-                .ok_or_else(|| Error::Style("feature state entry requires a string or finite number id".into()))?;
-            let state_json = entry
-                .get("state")
-                .filter(|v| v.is_object())
-                .ok_or_else(|| Error::Style("feature state entry requires a state object".into()))?;
-            let expression::Value::Object(state) = expression::Value::from_json(state_json) else { unreachable!() };
-            let target = next
-                .entry(source.to_owned())
+        for entry in &entries {
+            let FeatureStateEntry { source, layer, id, state } = FeatureStateEntry::parse(entry)?;
+            let state = state.ok_or_else(|| Error::Style("feature state entry requires a state object".into()))?;
+            next.entry(source.to_owned())
                 .or_default()
-                .map_for_mut(source_layer)
+                .map_for_mut(layer)
                 .entry(id)
-                .or_insert_with(|| std::sync::Arc::new(expression::Object::new()));
-            let obj = std::sync::Arc::make_mut(target);
-            for (k, v) in state.iter() {
-                obj.insert(k.clone(), v.clone());
-            }
+                .and_modify(|target| {
+                    let obj = std::sync::Arc::make_mut(target);
+                    for (k, v) in state.iter() {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                })
+                .or_insert(state);
         }
         if !feature_states_eq(&self.feature_states, &next) {
             self.feature_states = next;
             self.invalidate_frame();
         }
+        self.advance_feature_state();
         self.feature_states_json = Some(json.into());
         Ok(())
+    }
+
+    fn advance_feature_state(&mut self) {
+        self.feature_states_json = None;
+        // Keep the revision positive across the signed Wasm i32 boundary.
+        self.feature_state_revision = self.feature_state_revision % i32::MAX as u32 + 1;
+    }
+
+    /// Synchronize feature state on one renderer. Base zero replaces the complete selection
+    /// with the array accepted by [Self::set_feature_states_json]. Otherwise each entry replaces
+    /// one feature's entire state, or removes it for an explicit `state: null`.
+    /// Returns the next revision, or zero without making changes if the base is stale.
+    pub fn sync_feature_states_json(&mut self, base: u32, json: &str) -> Result<u32, Error> {
+        if base == 0 {
+            self.set_feature_states_json(Some(json))?;
+        } else if base != self.feature_state_revision {
+            return Ok(0);
+        } else {
+            // Parse the whole patch before touching any live entries.
+            let entries = parse_feature_states(json)?;
+            let changes = entries.iter().map(FeatureStateEntry::parse).collect::<Result<Vec<_>, _>>()?;
+            for FeatureStateEntry { source, layer, id, state } in changes {
+                if let Some(state) = state {
+                    self.feature_states.entry(source.to_owned()).or_default().map_for_mut(layer).insert(id, state);
+                } else {
+                    self.remove_feature_state(source, layer, Some(&id), None);
+                }
+            }
+            if !entries.is_empty() {
+                self.advance_feature_state();
+                self.invalidate_frame();
+            }
+        }
+        Ok(self.feature_state_revision)
     }
 
     /// For hosts running overlapping renders on one renderer (each one's `set_view`, `needs`,
@@ -7697,6 +7760,60 @@ mod tests {
         assert_eq!(r.render().unwrap(), default_img);
         assert!(Rc::ptr_eq(&fill_b, &bucket_for(&r, "a", 0)));
         assert!(Rc::ptr_eq(&sym_b, &bucket_for(&r, "b", 1)));
+    }
+
+    #[test]
+    fn sparse_feature_state_is_atomic_and_bound_to_the_applied_selection() {
+        let style = r#"{"version":8,"sources":{},"layers":[]}"#;
+        let make = || Renderer::new(style, View::tile(0, 0, 0, 64)).unwrap();
+        let mut r = make();
+        let initial = r#"[
+            {"source":"s","id":1,"state":{"a":true}},
+            {"source":"s","id":"1","state":{"b":false}},
+            {"source":"s","sourceLayer":"","id":1,"state":{"c":true}},
+            {"source":"s","sourceLayer":"land","id":1,"state":{"d":true}}
+        ]"#;
+        let first = r.sync_feature_states_json(0, initial).unwrap();
+        assert_ne!(first, 0);
+        assert_eq!(r.feature_states["s"].geojson["1"].len(), 2);
+        let before = r.feature_states.clone();
+        for bad in [
+            r#"[{"source":"s","id":"1","state":null},{"source":"s","id":1}]"#,
+            r#"[{"source":"s","id":1,"state":{}},{"source":"","id":1,"state":null}]"#,
+            r#"[{"source":"s","id":1,"state":false}]"#,
+        ] {
+            assert!(r.sync_feature_states_json(first, bad).is_err());
+            assert!(feature_states_eq(&r.feature_states, &before));
+            assert_eq!(r.feature_state_revision, first);
+        }
+        assert!(r.sync_feature_states_json(0, r#"[{"source":"s","id":1,"state":null}]"#).is_err());
+        let patch = r#"[
+            {"source":"s","id":"1","state":{"b":true}},
+            {"source":"s","sourceLayer":"","id":1,"state":null},
+            {"source":"t","id":1,"state":{}}
+        ]"#;
+        let second = r.sync_feature_states_json(first, patch).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(r.sync_feature_states_json(first, initial).unwrap(), 0);
+        let mut fresh = make();
+        fresh
+            .set_feature_states_json(Some(
+                r#"[
+            {"source":"s","id":1,"state":{"b":true}},
+            {"source":"s","sourceLayer":"land","id":1,"state":{"d":true}},
+            {"source":"t","id":"1","state":{}}
+        ]"#,
+            ))
+            .unwrap();
+        assert!(feature_states_eq(&r.feature_states, &fresh.feature_states));
+        let third = r.sync_feature_states_json(0, initial).unwrap();
+        assert!(feature_states_eq(&r.feature_states, &before));
+        r.remove_feature_state("s", None, Some("1"), None);
+        assert_eq!(r.sync_feature_states_json(third, patch).unwrap(), 0);
+        let fourth = r.sync_feature_states_json(0, initial).unwrap();
+        r.set_style(style).unwrap();
+        assert_eq!(r.sync_feature_states_json(fourth, patch).unwrap(), 0);
+        assert!(r.feature_states.is_empty());
     }
 
     #[test]

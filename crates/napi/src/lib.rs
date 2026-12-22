@@ -161,6 +161,12 @@ impl Renderer {
         with(&self.inner, |r| r.set_feature_states_json(json.as_deref()))?.map_err(error)
     }
 
+    /// Replace or patch feature states against a revision of this renderer.
+    #[napi]
+    pub fn sync_feature_states(&self, base: u32, json: String) -> Result<u32> {
+        with(&self.inner, |r| r.sync_feature_states_json(base, &json))?.map_err(error)
+    }
+
     /// Replace the style while keeping compatible fetched resources.
     #[napi]
     pub fn set_style(&self, style: String) -> Result<()> {

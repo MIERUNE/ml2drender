@@ -1,4 +1,5 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
+import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
   abortReason, type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
   fetchResource, type InitOptions as CommonInitOptions, type LayerEdit, type RenderResult, styleJson, StyleSnapshot,
@@ -72,6 +73,7 @@ interface WasmExports {
   renderer_set_export_source(handle: number, ptr: number, len: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
   renderer_set_feature_states(handle: number, ptr: number, len: number): number;
+  renderer_sync_feature_states?(handle: number, base: number, ptr: number, len: number): number;
   renderer_set_style(handle: number, ptr: number, len: number): number;
   renderer_apply_layer_edits(handle: number, ptr: number, len: number): number;
   renderer_export_tile(handle: number, oldest: number): number;
@@ -448,7 +450,10 @@ class WasmBackend implements Backend {
           this.core = undefined;
         }
       }
-      if (live) this.refreshNotifications(live);
+      if (live) {
+        forgetFeatureState(live);
+        this.refreshNotifications(live);
+      }
       this.releaseGlyphStyle();
       this.style = this.reuseStyle && next instanceof Uint8Array ? json : next;
       this.snapshot = snapshot;
@@ -572,15 +577,19 @@ class WasmBackend implements Backend {
     if (!ok) throw new Error(decoder.decode(this.output()));
   }
 
-  private setState(handle: number, state: CoreState) {
+  private setState(core: Core, state: CoreState) {
+    const { handle } = core;
     const globalBytes = state.globalState !== null ? encoder.encode(state.globalState) : new Uint8Array();
     if (!this.withBytes(globalBytes, (ptr, len) => this.wasm.renderer_set_global_state(handle, ptr, len))) {
       throw new Error(decoder.decode(this.output()));
     }
-    const featureBytes = state.featureState !== null ? encoder.encode(state.featureState) : new Uint8Array();
-    if (!this.withBytes(featureBytes, (ptr, len) => this.wasm.renderer_set_feature_states(handle, ptr, len))) {
-      throw new Error(decoder.decode(this.output()));
-    }
+    syncFeatureState(core, state.featureState, (base, json) => {
+      const result = this.withBytes(encoder.encode(json), (ptr, len) =>
+        this.wasm.renderer_sync_feature_states?.(handle, base, ptr, len)
+        ?? (this.wasm.renderer_set_feature_states(handle, ptr, len) ? 0 : -1));
+      if (result < 0) throw new Error(decoder.decode(this.output()));
+      return result;
+    });
   }
 
   /** The fetch loop of `view` for the export source `source` (empty: none), then `finish(handle, oldest)`'s output. */
@@ -630,7 +639,7 @@ class WasmBackend implements Backend {
         throwIfAborted(signal);
         this.assertUsable();
         this.setView(core.handle, view);
-        if (state !== undefined) this.setState(core.handle, state);
+        if (state !== undefined) this.setState(core, state);
         if (!this.withBytes(source, (ptr, len) => w.renderer_set_export_source(core.handle, ptr, len))) {
           throw new Error(decoder.decode(this.output()));
         }

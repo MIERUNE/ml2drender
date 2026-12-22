@@ -417,6 +417,22 @@ pub unsafe extern "C" fn renderer_set_feature_states(r: *mut Renderer, ptr: *con
     }
 }
 
+/// Returns the new feature state revision, zero for a stale base or -1 for invalid input.
+///
+/// # Safety
+/// `r` must be a live handle and `ptr`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_sync_feature_states(r: *mut Renderer, base: u32, ptr: *const u8, len: usize) -> i32 {
+    let json = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
+    match unsafe { &mut *r }.sync_feature_states_json(base, &json) {
+        Ok(revision) => revision as i32,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            -1
+        }
+    }
+}
+
 /// Replaces the style of a live renderer while keeping compatible fetched resources.
 /// Returns 1, or 0 with an error message in the output buffer.
 ///

@@ -78,7 +78,7 @@ function compose(input: MapSnapshot, previous?: Composition): Composition {
   const sameState = before && before.globalState === input.globalState && before.featureState === input.featureState
     && sameScopes && overlays.every((o, i) => o.globalState === old[i].globalState && o.featureState === old[i].featureState);
   const { style, diagnostics } = previous && sameStyle ? previous : composeStyle(input, previous?.style);
-  const state = previous && sameState ? previous.state : coreState(composeState(input));
+  const state = previous && sameState ? previous.state : coreState(composeState(input), 'captured');
   return { input, style, state, diagnostics };
 }
 
