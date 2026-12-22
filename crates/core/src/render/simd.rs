@@ -69,6 +69,26 @@ fn round_bytes<S: Simd>(simd: S, value: f32x4<S>) -> u32x4<S> {
     biased.to_int_precise::<i32x4<S>>().min(i32x4::splat(simd, 255)).bitcast::<u32x4<S>>()
 }
 
+/// Screen interpolated atmospheric scattering over opaque ground.
+/// Keep the span-relative index so each lane rounds like the scalar tail.
+pub(super) fn screen_atmosphere<S: Simd>(simd: S, chunks: &mut [[[u8; 4]; 4]], a: [f32; 4], step: [f32; 4]) {
+    let full = f32x4::splat(simd, 255.);
+    let mask = u32x4::splat(simd, 255);
+    let lanes = f32x4::from_slice(simd, &[0., 1., 2., 3.]);
+    for (j, chunk) in chunks.iter_mut().enumerate() {
+        let rgba = u32x4::from_slice(simd, &chunk.map(u32::from_le_bytes));
+        let mut out = u32x4::splat(simd, 0xff00_0000);
+        let i = lanes + f32x4::splat(simd, (j * 4) as f32);
+        for c in 0..3 {
+            let shift = c as u32 * 8;
+            let dst = ((rgba >> shift) & mask).to_float::<f32x4<S>>();
+            let scatter = f32x4::splat(simd, a[c]) + i * f32x4::splat(simd, step[c]);
+            out |= round_bytes(simd, dst + (full - dst) * scatter) << shift;
+        }
+        *chunk = out.to_array().map(u32::to_le_bytes);
+    }
+}
+
 /// One pixel per vector, with RGBA in consecutive lanes.
 #[inline(always)]
 pub(super) fn blend_pixel<S: Simd>(simd: S, dest: [u8; 4], color: [f32; 4]) -> [u8; 4] {
