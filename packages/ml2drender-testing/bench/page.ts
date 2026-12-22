@@ -2,8 +2,6 @@
 import type * as GL from 'maplibre-gl';
 
 export interface Result {
-  /** Milliseconds per step. */
-  steps: Record<string, number>;
   /** What the test would assert on, equal in every mode. */
   features: number;
   hit: number;
@@ -18,41 +16,45 @@ const fadeDuration = Number(new URLSearchParams(location.search).get('fade'));
 const n = 2 ** 14;
 const center: [number, number] = [8803 / n * 360 - 180, Math.atan(Math.sinh(Math.PI * (1 - 2 * 5375 / n))) * 180 / Math.PI];
 
-async function run(): Promise<Result> {
-  const steps: Record<string, number> = {};
-  const step = async (name: string, body: () => Promise<unknown>) => {
-    const start = performance.now();
-    await body();
-    steps[name] = performance.now() - start;
-  };
-  let map!: GL.Map;
-  const settle = async (change: () => unknown) => {
-    const idle = map.once('idle');
-    change();
-    await idle;
-  };
-  await step('load', async () => {
+let map: GL.Map;
+const settle = async (change: () => unknown) => {
+  const idle = map.once('idle');
+  change();
+  await idle;
+};
+
+const steps = {
+  'load': async () => {
     map = new gl.Map({container: 'map', style: fadeDuration ? '/style.json' : '/style-still.json', center, zoom: 14, fadeDuration, attributionControl: false});
     await map.once('idle');
-  });
-  await step('5 jumps', async () => {
+  },
+  '5 jumps': async () => {
     for (let i = 1; i <= 5; i++) {
       await settle(() => map.jumpTo({center: [center[0] + i * 0.001, center[1]], zoom: 14 + i * 0.2, bearing: i * 10}));
     }
-  });
-  await step('3 edits', async () => {
+  },
+  '3 edits': async () => {
     await settle(() => map
       .addSource('pin', {type: 'geojson', data: {type: 'Feature', properties: {}, geometry: {type: 'Point', coordinates: center}}})
       .addLayer({id: 'pin', type: 'circle', source: 'pin', paint: {'circle-radius': 20, 'circle-color': 'red'}}));
     await settle(() => map.setPaintProperty('pin', 'circle-color', 'blue'));
     await settle(() => map.setLayoutProperty(map.getStyle().layers.find((l) => l.type === 'symbol')!.id, 'visibility', 'none'));
-  });
-  await step('1 s ease', () => settle(() => map.easeTo({center, zoom: 14, bearing: 0, duration: 1000, essential: true})));
+  },
+  '1 s ease': () => settle(() => map.easeTo({center, zoom: 14, bearing: 0, duration: 1000, essential: true})),
+};
+export type Step = keyof typeof steps;
 
+/** Runs a step until the map is idle, and returns its milliseconds. */
+async function run(step: Step): Promise<number> {
+  const start = performance.now();
+  await steps[step]();
+  return performance.now() - start;
+}
+
+function result(): Result {
   const context = map.getCanvas().getContext('webgl2');
   const info = context?.getExtension('WEBGL_debug_renderer_info');
   return {
-    steps,
     features: map.queryRenderedFeatures().length,
     hit: map.queryRenderedFeatures(map.project(center), {layers: ['pin']}).length,
     renderer: info ? String(context!.getParameter(info.UNMASKED_RENDERER_WEBGL)) : 'none',
@@ -76,6 +78,6 @@ async function differentPixels(a: string, b: string): Promise<number> {
 }
 
 declare global {
-  interface Window { bench: {run: typeof run; differentPixels: typeof differentPixels} }
+  interface Window { bench: {run: typeof run; result: typeof result; differentPixels: typeof differentPixels} }
 }
-window.bench = {run, differentPixels};
+window.bench = {run, result, differentPixels};

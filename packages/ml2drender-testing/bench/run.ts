@@ -10,7 +10,7 @@ import {availableParallelism} from 'node:os';
 import {join} from 'node:path';
 import {parseArgs} from 'node:util';
 import {chromium} from 'playwright-core';
-import type {Result} from './page.ts';
+import type {Result, Step} from './page.ts';
 import {script, serve} from './server.ts';
 import type {Stats} from '../src/shim.ts';
 
@@ -55,7 +55,12 @@ function cpuSeconds(root: number): number {
   return rows.reduce((sum, row) => sum + (family.has(row.pid) ? row.seconds : 0), 0);
 }
 
-interface Sample {ms: Record<string, number>; cpu: number; result: Result; png: Buffer}
+// GL JS can report idle before the software GL has finished. A screenshot waits for the rest, so
+// one follows each part of the scenario. The first two do not depend on the animation.
+const SCENARIO: (Step | 'shot 1' | 'shot 2' | 'shot 3')[] = ['load', 'shot 1', '5 jumps', '3 edits', 'shot 2', '1 s ease', 'shot 3'];
+const STILL = SCENARIO.slice(0, SCENARIO.indexOf('1 s ease'));
+
+interface Sample {ms: Record<string, number>; cpu: number; result: Result; pngs: Buffer[]}
 
 const server = await serve();
 const shim = (await script('src/shim.ts')).replaceAll(/^export /gm, '');
@@ -87,21 +92,31 @@ async function sample(mode: string): Promise<Sample> {
     const before = cpuSeconds(pid);
     version = browser.version();
     let timer: NodeJS.Timeout | undefined;
-    const result = await Promise.race([
-      page.evaluate(() => window.bench.run()),
+    const ms: Record<string, number> = {};
+    const pngs: Buffer[] = [];
+    const scenario = async () => {
+      for (const step of SCENARIO) {
+        if (step.startsWith('shot')) {
+          const start = performance.now();
+          pngs.push(await page.screenshot());
+          ms[step] = performance.now() - start;
+        } else {
+          ms[step] = await page.evaluate((name) => window.bench.run(name), step as Step);
+        }
+      }
+    };
+    await Promise.race([
+      scenario(),
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${mode}: timed out. ${errors.join('; ')}`)), TIMEOUT_MS); }),
     ]).finally(() => clearTimeout(timer));
-    // GL JS can report idle before the software GL has finished. The screenshot waits for it.
-    const start = performance.now();
-    const png = await page.screenshot();
-    const screenshot = performance.now() - start;
     const cpu = (cpuSeconds(pid) - before) * 1000;
+    const result = await page.evaluate(() => window.bench.result());
     const stats = await page.evaluate('window.shimStats') as Stats | undefined;
     if (errors.length || stats?.errors.length) throw new Error(`${mode}: ${[...errors, ...stats?.errors ?? []].join('; ')}`);
     if (real !== result.renderer.includes('SwiftShader')) throw new Error(`${mode}: unexpected renderer ${result.renderer}`);
     if (mode === 'settled' && !stats?.draws) throw new Error('settled: ml2drender did not draw');
-    const total = Object.values(result.steps).reduce((a, b) => a + b, screenshot);
-    return {ms: {...result.steps, screenshot, total}, cpu, result, png};
+    ms.total = SCENARIO.reduce((sum, step) => sum + ms[step], 0);
+    return {ms, cpu, result, pngs};
   } finally {
     await launched.close();
   }
@@ -147,13 +162,25 @@ try {
     lines.push(`| ${mode} | ${columns.map((c) => Math.round(median(runs.map((r) => r.ms[c])))).join(' | ')} | ${Math.round(median(runs.map((r) => r.cpu)))} |`);
   }
   const [webgl, settled] = [all.get('webgl'), all.get('settled')];
-  let different = 0;
+  const different: number[] = [];
   if (webgl && settled) {
-    different = await differentPixels(webgl[0].png, settled[0].png);
-    const ratio = (of: (s: Sample) => number) => (median(webgl.map(of)) / median(settled.map(of))).toFixed(2);
-    const active = (s: Sample) => s.ms.total - s.ms['1 s ease'];
-    lines.push('', `webgl / settled: ${ratio((s) => s.ms.total)}x total, ${ratio(active)}x without the fixed 1 s animation, ${ratio((s) => s.cpu)}x CPU. `
-      + `Their screenshots differ in ${different} of ${1280 * 720} pixels.`);
+    for (const [i, png] of webgl[0].pngs.entries()) different.push(await differentPixels(png, settled[0].pngs[i]));
+    lines.push('', `The \`webgl\` and \`settled\` screenshots differ in ${different.join(', ')} of ${1280 * 720} pixels.`);
+  }
+  if (webgl) {
+    const sum = (steps: string[]) => (s: Sample) => steps.reduce((total, step) => total + s.ms[step], 0);
+    const measures: [string, (s: Sample) => number][] = [
+      ['load + shot 1', sum(['load', 'shot 1'])],
+      ['all before the animation', sum(STILL)],
+      ['animation + shot 3', sum(['1 s ease', 'shot 3'])],
+      ['total', (s) => s.ms.total],
+      ['CPU', (s) => s.cpu],
+    ];
+    lines.push('', `| Times faster than webgl | ${measures.map(([name]) => name).join(' | ')} |`, `|---|${'---:|'.repeat(measures.length)}`);
+    for (const [mode, runs] of all) {
+      if (mode === 'webgl') continue;
+      lines.push(`| ${mode} | ${measures.map(([, of]) => (median(webgl.map(of)) / median(runs.map(of))).toFixed(2)).join(' | ')} |`);
+    }
   }
   const report = `${lines.join('\n')}\n`;
   console.log(report);
@@ -161,9 +188,9 @@ try {
     mkdirSync(options.out, {recursive: true});
     writeFileSync(join(options.out, 'report.md'), report);
     writeFileSync(join(options.out, 'samples.json'), JSON.stringify([...all].map(([mode, runs]) => ({mode, runs: runs.map(({ms, cpu}) => ({ms, cpu}))})), null, 1));
-    for (const [mode, [first]] of all) writeFileSync(join(options.out, `${mode}.png`), first.png);
+    for (const [mode, [first]] of all) first.pngs.forEach((png, i) => writeFileSync(join(options.out, `${mode}-${i + 1}.png`), png));
   }
-  if (different > MAX_DIFFERENT_PIXELS) throw new Error(`settled: ${different} pixels differ from WebGL`);
+  if (different.some((count) => count > MAX_DIFFERENT_PIXELS)) throw new Error(`settled: ${different.join(', ')} pixels differ from WebGL`);
 } finally {
   server.close();
 }
