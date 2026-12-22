@@ -24,6 +24,72 @@ fn request(r: &Renderer) -> String {
 }
 
 #[test]
+fn circle_queries_retain_unstyled_attributes_and_exact_ids_only_when_requested() {
+    let mut style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+        "layers":[{"id":"dots","type":"circle","source":"s","source-layer":"p"}]});
+    let data = mvt::encode(&[mvt::Layer {
+        name: "p".into(),
+        extent: 4096,
+        features: vec![mvt::Feature {
+            ty: mvt::GeomType::Point,
+            id: Some(mvt::FeatureId::Mvt(u64::MAX)),
+            geometry: mvt::Geometry::Point([2048, 2048]),
+            properties: Properties::Object(std::sync::Arc::new(
+                [("label".into(), Value::from("007"))].into_iter().collect(),
+            )),
+        }],
+    }]);
+    let mut renderer = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+    renderer.provide(&request(&renderer), Some(&data));
+    let pixels = renderer.render().unwrap();
+    assert!(renderer.take_feature_index().is_none());
+    renderer.enable_feature_queries();
+    renderer.provide(&request(&renderer), Some(&data));
+    assert_eq!(renderer.render().unwrap(), pixels);
+    let index = renderer.take_feature_index().unwrap();
+    assert!(renderer.take_feature_index().is_none());
+    style["sources"]["s"]["promoteId"] = json!("label");
+    renderer.set_style(&style.to_string()).unwrap();
+    assert!(renderer.needs().is_empty());
+    renderer.render().unwrap();
+    let promoted = renderer.take_feature_index().unwrap();
+    drop(renderer);
+    let query = |index: &FeatureIndex| {
+        let request = json!({"bounds":[256,256,256,256],"filter":["==",["get","label"],"007"]});
+        let hits: J = serde_json::from_str(&index.query_json(&request.to_string()).unwrap()).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["properties"], json!({"label":"007"}));
+        assert_eq!(hits[0]["sourceLayer"], "p");
+        assert_eq!(hits[0]["geometry"], json!({"type":"Point","coordinates":[0.0,0.0]}));
+        hits[0]["id"].clone()
+    };
+    assert_eq!(query(&index), u64::MAX.to_string());
+    assert_eq!(query(&promoted), "007");
+    let by_id = json!({"bounds":[256,256,256,256],"filter":["==",["id"],"007"]});
+    assert_eq!(promoted.query_json(&by_id.to_string()).unwrap(), "[]");
+}
+
+#[test]
+fn query_keeps_matching_ids_from_distinct_tiles() {
+    let style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+        "layers":[{"id":"dots","type":"circle","source":"s","source-layer":"p"}]});
+    let view = View { width: 1024, height: 1024, zoom: 1., tiled: false, ..View::tile(0, 0, 0, 512) };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.enable_feature_queries();
+    let data = tile(mvt::GeomType::Point, vec![[2048, 2048]], &[]);
+    for need in r.needs() {
+        r.provide(&need.url, Some(&data));
+    }
+    r.render().unwrap();
+    let index = r.take_feature_index().unwrap();
+    let hits: Vec<J> = serde_json::from_str(&index.query_json(r#"{"bounds":[0,0,1024,1024]}"#).unwrap()).unwrap();
+    assert_eq!(hits.len(), 4);
+    assert!(hits.iter().all(|hit| hit["id"].as_f64() == Some(7.)), "{hits:?}");
+    let keys: BTreeSet<_> = hits.iter().map(|hit| hit["occurrence"].to_string()).collect();
+    assert_eq!(keys.len(), 4);
+}
+
+#[test]
 fn filters_and_sort_keys_use_wire_id_but_paint_uses_promoted_id() {
     for (promote, expected) in [
         (json!("fid"), json!(42)),

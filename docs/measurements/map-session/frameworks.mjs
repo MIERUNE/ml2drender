@@ -6,7 +6,7 @@ import { compile } from 'svelte/compiler';
 import { createMapSession as createWasm } from '../../../packages/ml2drender/src/index.ts';
 
 const dom = new JSDOM('<main></main>');
-for (const key of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'Text', 'Comment', 'Event']) {
+for (const key of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'Text', 'Comment', 'Event', 'customElements']) {
   globalThis[key] = dom.window[key];
 }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -36,7 +36,7 @@ const sessions = [];
 const commits = [];
 const notices = [];
 function create(immutable = false) {
-  const session = createMapSession(native ? { immutable } : { wasm, immutable });
+  const session = createMapSession({ immutable, queryable: true, wasm });
   session.subscribe(() => notices.push(session));
   sessions.push(session);
   return session;
@@ -69,7 +69,9 @@ async function checkPixel(session, visible) {
 
 function Marker({ store }) {
   const map = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  return map && createElement('output', null, `${map.revision} @ ${map.project([0, 0])?.join(',')}`);
+  const hit = map?.queryRenderedFeatures([8, 8]).features[0];
+  return map && createElement('output', { 'data-hit': hit?.id, 'data-scope': hit?.scope },
+    `${map.revision} @ ${map.project([0, 0])?.join(',')}`);
 }
 
 function ReactMap({ input }) {
@@ -85,7 +87,15 @@ function ReactMap({ input }) {
   return store && createElement(Marker, { store });
 }
 
-const marker = () => root.querySelector('output')?.textContent;
+function marker() {
+  const output = root.querySelector('output');
+  if (output) {
+    const visible = output.textContent.startsWith('1 @');
+    assert.equal(output.dataset.hit, visible ? '1' : undefined);
+    assert.equal(output.dataset.scope, visible && overlays ? 'points' : undefined);
+  }
+  return output?.textContent;
+}
 const east = 360 / 512; // At zoom 2, moving the camera east by four CSS pixels.
 const react = createRoot(root);
 const show = (id, lng = 0) => act(() => react.render(createElement(StrictMode, null,

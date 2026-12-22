@@ -1,11 +1,12 @@
 import type { FilterSpecification } from '@maplibre/maplibre-gl-style-spec';
-import type { FeatureIndex } from './api.ts';
+import type { CoreView, FeatureIndex } from './api.ts';
 import { localName, name } from './overlays.ts';
 import type { MapFrame, PresentedMap } from './session.ts';
 
-type Point = readonly [x: number, y: number];
+/** CSS pixels from the top left of the displayed map. */
+export type QueryPoint = readonly [x: number, y: number];
 /** A point or two opposite corners, in CSS pixels from the top left. */
-export type QueryGeometry = Point | readonly [Point, Point];
+export type QueryGeometry = QueryPoint | readonly [QueryPoint, QueryPoint];
 
 export interface FeatureQueryOptions {
   /** Strings select base layers. Use a scope and local ID for an overlay. */
@@ -24,6 +25,8 @@ export interface RenderedFeature {
   sourceLayer?: string;
   /** Missing on anonymous features. Large MVT integers are exact decimal strings. */
   id?: number | string;
+  /** Tile-quantized coordinates for point features, before paint translation. */
+  geometry?: { type: 'Point'; coordinates: [number, number] } | { type: 'MultiPoint'; coordinates: [number, number][] };
   properties: Record<string, unknown>;
 }
 
@@ -46,7 +49,8 @@ function resolve(hit: Hit, composed: boolean): RenderedFeature {
 
 function bounds(geometry: QueryGeometry | undefined, width: number, height: number) {
   if (geometry === undefined) return [0, 0, width, height];
-  const point = (p: unknown): p is Point => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]);
+  const point = (p: unknown): p is QueryPoint =>
+    Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]);
   if (point(geometry)) return [...geometry, ...geometry];
   if (!Array.isArray(geometry) || geometry.length !== 2 || !point(geometry[0]) || !point(geometry[1])) {
     throw new TypeError('Expected a finite point or two opposite corners');
@@ -59,17 +63,24 @@ export function disabled(): never {
   throw new Error('Enable queryable when creating the map session');
 }
 
-// Dropping a frame without presenting it must also release a shared Wasm instance's index.
-const abandoned = new FinalizationRegistry<FeatureIndex>(index => index.dispose());
+// The host can discard a frame without presenting it. Keep only weak references
+// for explicit retirement, with a fallback for abandoned frames on shared Wasm.
+type Pending = Map<number, WeakRef<FrameQuery>>;
+let abandoned: FinalizationRegistry<{ index: FeatureIndex; sequence: number; pending: Pending }> | undefined;
 
 /** A held snapshot keeps its camera, but cannot retain a retired index or a live session. */
 export class FrameQuery {
   #index?: FeatureIndex;
   readonly query: PresentedMap['queryRenderedFeatures'];
 
-  constructor(index: FeatureIndex, { revision, sequence }: MapFrame, width: number, height: number, composed: boolean) {
+  constructor(index: FeatureIndex, { revision, sequence }: MapFrame, { width, height }: CoreView, composed: boolean, pending: Pending) {
     this.#index = index;
-    abandoned.register(this, index, this);
+    pending.set(sequence, new WeakRef(this));
+    abandoned ??= new FinalizationRegistry(({ index, sequence, pending }) => {
+      pending.delete(sequence);
+      index.dispose();
+    });
+    abandoned.register(this, { index, sequence, pending }, this);
     this.query = (geometry, options = {}) => {
       const layers = options.layers?.flatMap(layer => {
         if (typeof layer === 'string') return [composed ? name('', layer) : layer];
@@ -86,7 +97,7 @@ export class FrameQuery {
   }
 
   dispose() {
-    abandoned.unregister(this);
+    abandoned?.unregister(this);
     this.#index?.dispose();
     this.#index = undefined;
   }

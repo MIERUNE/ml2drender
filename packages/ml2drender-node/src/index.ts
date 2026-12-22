@@ -22,7 +22,7 @@ export type {
 } from '../../ml2drender/src/session.ts';
 export { projectedStyle } from '../../ml2drender/src/api.ts';
 export type { MapOverlay } from '../../ml2drender/src/overlays.ts';
-export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, RenderedFeature } from '../../ml2drender/src/query.ts';
+export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from '../../ml2drender/src/query.ts';
 
 export type {
   Crs, FeatureState, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer,

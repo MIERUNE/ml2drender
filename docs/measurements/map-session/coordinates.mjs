@@ -27,12 +27,14 @@ const { resize, setZoom, setCenter, setBearing } = await source('camera/camera_u
 const { projectCamera } = await source('camera/project_camera');
 const { getCameraMath } = await source('camera/camera_math_factory');
 const { LngLat } = await source('geo/lng_lat');
+const { polygonIntersectsBufferedPoint } = await source('util/intersection_tests');
+const { default: Point } = createRequire(root)('@mapbox/point-geometry');
 hooks.deregister();
 
 const wasm = await WebAssembly.compile(readFileSync(new URL(
   '../../../packages/ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url,
 )));
-for (const [backend, session] of [['wasm', createWasm({ wasm })], ['node', createNative()]]) {
+for (const [backend, session] of [['wasm', createWasm({ wasm, queryable: true })], ['node', createNative({ queryable: true })]]) {
   for (const projection of ['mercator', 'globe']) {
     let maxPx = 0;
     let maxDegrees = 0;
@@ -66,5 +68,27 @@ for (const [backend, session] of [['wasm', createWasm({ wasm })], ['node', creat
     console.log({ backend, projection, points, maxPx, maxDegrees });
     assert.ok(maxPx < 1e-6 && maxDegrees < 1e-7);
   }
+  // Compare against GL JS's circle intersection predicate in a flat, unpitched
+  // view. Include exact tangencies, stroke, box corners and reversed corners.
+  const view = { center: [0, 0], zoom: 2, width: 128, height: 128, margin: 11, pixelRatio: 1.5 };
+  const style = {
+    version: 8, sources: { g: { type: 'geojson', data: { type: 'Point', coordinates: [0, 0] } } },
+    layers: [{ id: 'dots', source: 'g', type: 'circle', paint: { 'circle-radius': 4, 'circle-stroke-width': 2 } }],
+  };
+  assert.equal((await session.submit({ style, view })).status, 'applied');
+  assert.ok(session.present(await session.render(0), () => {}));
+  const { queryRenderedFeatures } = session.presented.getSnapshot();
+  let queries = 0;
+  for (let x = 54; x <= 74; x++) for (let y = 54; y <= 74; y++) {
+    for (const box of [false, true]) {
+      const p = new Point(x, y);
+      const polygon = box ? [p, new Point(x + 3, y), new Point(x + 3, y + 2), new Point(x, y + 2), p] : [p];
+      const expected = polygonIntersectsBufferedPoint(polygon, new Point(64, 64), 6);
+      const geometry = box ? [[x + 3, y + 2], [x, y]] : [x, y];
+      assert.equal(queryRenderedFeatures(geometry).features.length, Number(expected), JSON.stringify(geometry));
+      queries++;
+    }
+  }
+  console.log({ backend, queries });
   session.dispose();
 }

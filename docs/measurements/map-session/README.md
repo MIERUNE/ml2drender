@@ -20,6 +20,14 @@ verify the projected point against a red circle in the actual RGBA buffer,
 check hidden globe coordinates, retry a throwing draw, and keep saved camera
 queries usable after renderer disposal.
 
+The [circle query tests](../../../packages/ml2drender/tests/queries.ts) cover
+point, box and viewport queries, state-driven radius and stroke, scoped IDs,
+cross-tile ordering, translated and hidden circles, repeated worlds, anonymous
+features and globe alignment. They keep A queryable after rendering B and
+after a failed presentation of B. Wasm also checks a second presentation of
+one revision after a resource arrives. The Rust test checks vector attributes
+unused by paint, source layer, exact 64-bit IDs and promotion after a style change.
+
 The [Wasm tests](../../../packages/ml2drender/tests/ergonomics.ts) count calls
 through the module exports. They check one initializer for overlapping
 submissions, zero calls for 100 equal inputs and a view/state update,
@@ -32,6 +40,7 @@ pnpm install --frozen-lockfile
 pnpm build:wasm
 pnpm build:native
 cargo test --release --locked -p ml2drender --lib screen::tests
+cargo test --release --locked -p ml2drender --lib circle_queries
 pnpm --filter @ml2drender/wasm test
 pnpm test:node
 pnpm test:parity
@@ -80,6 +89,9 @@ check center pixels and disposal on unmount. A marker reads the displayed
 camera through React's `useSyncExternalStore` or Svelte's `$presented`.
 Moving the center east by four CSS pixels leaves the marker at (8, 8)
 until presentation. It then moves to (4, 8) without another submission.
+Both components also derive the hit at a stationary (8, 8) pointer from
+the displayed snapshot. The hit disappears when the new filter is presented.
+Use `--overlays` to repeat with the same IDs on a scoped layer and the base.
 The framework dependencies are local to this optional check.
 
 ```sh
@@ -88,6 +100,8 @@ npm install --prefix "$D" --no-save --package-lock=false --ignore-scripts \
   react@19.3.1 react-dom@19.3.1 svelte@5.60.2 jsdom@31.0.1
 node --conditions=browser "$D/frameworks.mjs"
 node --conditions=browser "$D/frameworks.mjs" --native
+node --conditions=browser "$D/frameworks.mjs" --overlays
+node --conditions=browser "$D/frameworks.mjs" --native --overlays
 ```
 
 ## Coordinate comparison
@@ -117,6 +131,13 @@ The check fails at 1e-6 px or 1e-7 degrees. It samples visible points on
 zero-pitch cameras. It does not compare horizon behavior, camera constraints,
 the projection transition or GL JS rendering. Rust checks the transition at
 zoom 11.5 against the actual output transform with rounded device dimensions.
+
+The same script compares the [GL JS circle intersection predicate](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/util/intersection_tests.ts#L24-L29)
+with a presented Mercator circle of radius 4 CSS pixels and stroke width 2.
+Each point of a 21 × 21 grid centered on the circle defines both a point query
+and a 3 × 2 box. All 882 checks per binding matched at 1.5× with an 11 px
+margin, including exact tangencies. This compares the intersection predicate
+alone. The package tests cover the other steps such as sorting and deduplication.
 
 ## Equal submissions
 

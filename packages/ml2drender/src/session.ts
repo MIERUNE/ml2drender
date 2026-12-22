@@ -17,7 +17,7 @@ export interface MapSnapshot {
   featureState?: readonly FeatureState[];
 }
 
-/** How a session reads input objects shared between submissions. */
+/** How a session captures input and displayed frames. */
 export interface SnapshotOptions {
   /** Skip a previously captured branch when its reference is reused. Only enable
    * this when every input is immutable, including nested arrays and state. */
@@ -79,7 +79,7 @@ export interface MapSession {
   subscribe(invalidate: () => void): () => void;
   /** Draw the applied revision. Supply nondecreasing milliseconds for reproducible Wasm fades. */
   render(nowMs?: number): Promise<MapFrame | undefined>;
-  /** Draw a current, newer frame synchronously. Publish coordinates only after draw returns successfully. */
+  /** Draw a current, newer frame synchronously. Publish its camera and hits after draw succeeds. */
   present(frame: MapFrame, draw: (image: RenderedImage) => void): boolean;
   /** Cancel pending work, detach subscribers and release the renderer. Safe to repeat. */
   dispose(): void;
@@ -318,7 +318,10 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
         result.index?.dispose();
         return undefined;
       }
-      if (!result.camera) throw new Error('Expected a style camera');
+      if (!result.camera) {
+        result.index?.dispose();
+        throw new Error('Expected a style camera');
+      }
       const image = renderedImage(active.backend, active.view, result);
       active.loading = image.isLoading;
       const frame = Object.freeze({ revision: active.revision, sequence: ticket, image, needsRedraw: image.isFading });
@@ -327,8 +330,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
         if (displayed && ticket <= displayed.sequence) {
           result.index.dispose();
         } else {
-          query = new FrameQuery(result.index, frame, active.view.width, active.view.height, !!active.input.overlays?.length);
-          pendingQueries.set(ticket, new WeakRef(query));
+          query = new FrameQuery(result.index, frame, active.view, !!active.input.overlays?.length, pendingQueries);
         }
       }
       frames.set(frame, { camera: result.camera, query });

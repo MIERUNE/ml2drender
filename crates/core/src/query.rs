@@ -4,7 +4,7 @@ use crate::{
     expression::{self as ex, analysis::Dependencies as D},
     hash::HashSet,
     mvt::FeatureId,
-    render::{BucketFeature, Ctx},
+    render::{BucketFeature, CircleGrid, Ctx, TileFeatures, circle_triangles},
     style::Layer,
 };
 use serde_json::json;
@@ -67,6 +67,7 @@ struct Record {
 struct Circle {
     center: [f64; 2],
     radius: f64,
+    grid: Option<Box<CircleGrid>>,
 }
 
 impl Circle {
@@ -74,8 +75,43 @@ impl Circle {
         let [x, y] = self.center;
         let dx = x - x.clamp(left, right);
         let dy = y - y.clamp(top, bottom);
-        dx * dx + dy * dy <= self.radius * self.radius
+        dx * dx + dy * dy < self.radius * self.radius
+            && self.grid.as_ref().is_none_or(|grid| {
+                circle_triangles(grid).any(|(p, uv)| intersects_triangle(p, uv, [left, top, right, bottom]))
+            })
     }
+}
+
+// Clip the projected triangle to the query, carrying its unit-disk coordinates.
+// Every triangle lies in one quadrant, so the nearest point to the origin is
+// on a clipped edge. A point query can leave an edge of length zero.
+fn intersects_triangle(p: [[f64; 2]; 3], uv: [[f32; 2]; 3], bounds: Bounds) -> bool {
+    let mut polygon: Vec<[f64; 4]> = (0..3).map(|i| [p[i][0], p[i][1], uv[i][0] as f64, uv[i][1] as f64]).collect();
+    let mut clipped = Vec::new();
+    for (i, edge) in bounds.into_iter().enumerate() {
+        let axis = i % 2;
+        let inside = |v: [f64; 4]| if i < 2 { v[axis] >= edge } else { v[axis] <= edge };
+        let Some(mut a) = polygon.last().copied() else { return false };
+        for &b in &polygon {
+            if inside(a) != inside(b) {
+                let t = (edge - a[axis]) / (b[axis] - a[axis]);
+                clipped.push(std::array::from_fn(|k| a[k] + t * (b[k] - a[k])));
+            }
+            if inside(b) {
+                clipped.push(b);
+            }
+            a = b;
+        }
+        std::mem::swap(&mut polygon, &mut clipped);
+        clipped.clear();
+    }
+    polygon.iter().zip(polygon.iter().cycle().skip(1)).any(|(a, b)| {
+        let (u, v) = (a[2], a[3]);
+        let (du, dv) = (b[2] - u, b[3] - v);
+        let len2 = du * du + dv * dv;
+        let t = if len2 == 0. { 0. } else { (-(u * du + v * dv) / len2).clamp(0., 1.) };
+        (u + t * du).powi(2) + (v + t * dv).powi(2) < 1.
+    })
 }
 
 /// A single draw's circle geometry in output device pixels, in paint order.
@@ -83,6 +119,7 @@ impl Circle {
 #[derive(Default)]
 pub struct FeatureIndex {
     css: [f64; 2],
+    identity: bool,
     clip: Bounds,
     layers: Vec<LayerInfo>,
     records: Vec<Record>,
@@ -98,7 +135,8 @@ fn cells(bounds: Bounds) -> [u32; 4] {
 impl FeatureIndex {
     pub(crate) fn new(camera: Option<ScreenCamera>) -> Self {
         let css = camera.map_or([0.; 2], |c| [c.view.width as f64, c.view.height as f64]);
-        Self { css, ..Self::default() }
+        let identity = camera.is_some_and(|c| c.projection == crate::ScreenProjection::Identity);
+        Self { css, identity, ..Self::default() }
     }
 
     pub(crate) fn begin_layer(&mut self, layer: &Layer, clip: [usize; 4]) {
@@ -111,13 +149,22 @@ impl FeatureIndex {
     }
 
     pub(crate) fn circle(&mut self, center: [f64; 2], radius: f64) {
-        let circle = Circle { center, radius };
+        let circle = Circle { center, radius, grid: None };
         if radius > 0. && radius.is_finite() && circle.intersects(self.clip) {
             self.circles.push(circle);
         }
     }
 
-    pub(crate) fn finish_feature(&mut self, tile: RenderTile, f: &BucketFeature) {
+    pub(crate) fn globe_circle(&mut self, center: [f64; 2], grid: CircleGrid) {
+        let radius =
+            grid.iter().flatten().flatten().map(|p| (p[0] - center[0]).hypot(p[1] - center[1])).fold(0., f64::max);
+        let circle = Circle { center, radius, grid: Some(Box::new(grid)) };
+        if radius > 0. && circle.intersects(self.clip) {
+            self.circles.push(circle);
+        }
+    }
+
+    pub(crate) fn finish_feature(&mut self, tf: &TileFeatures, f: &mut BucketFeature) {
         let start = self.records.last().map_or(0, |r| r.shapes.end);
         let shapes = start..self.circles.len();
         if shapes.is_empty() {
@@ -142,18 +189,52 @@ impl FeatureIndex {
                 }
             }
         }
-        let mut feature = f.feature.clone();
+        // The temporary draw bucket is finished with this feature. Move its
+        // tile coordinates and shared properties into the index.
+        let mut feature = std::mem::take(&mut f.feature);
+        // As in GL JS, the MVT query filter sees the wire ID even when
+        // the returned feature uses a promoted ID for feature-state.
+        if self.layers.last().is_some_and(|layer| layer.source_layer.is_some()) {
+            feature.id = tf.layer.features[f.index].id.as_ref().map(FeatureId::to_value);
+        }
         if feature.geometry().is_none() {
-            feature = feature.with_geometry(f.geometry.clone());
+            feature = feature.with_geometry(std::mem::take(&mut f.geometry));
         }
         self.records.push(Record {
             layer: self.layers.len() - 1,
-            tile,
+            tile: tf.tile,
             index: f.index,
-            id: f.id.clone(),
+            id: f.id.take(),
             feature,
             shapes,
         });
+    }
+
+    fn point_geometry(&self, record: &Record) -> Option<J> {
+        if record.feature.geometry_type != Some(ex::GeometryType::Point) {
+            return None;
+        }
+        let tile = record.tile.canonical;
+        let n = (1u64 << tile.z) as f64;
+        let coords: Vec<_> = record
+            .feature
+            .geometry()?
+            .iter()
+            .flatten()
+            .map(|p| {
+                let x = (tile.x as f64 + p[0] / crate::render::EXTENT) / n;
+                let y = (tile.y as f64 + p[1] / crate::render::EXTENT) / n;
+                if self.identity {
+                    [180. * x - 90., 90. - 180. * y]
+                } else {
+                    [360. * x - 180., crate::tile::mercator_lat(y)]
+                }
+            })
+            .collect();
+        Some(match coords.as_slice() {
+            [p] => json!({"type":"Point", "coordinates":p}),
+            _ => json!({"type":"MultiPoint", "coordinates":coords}),
+        })
     }
 
     fn candidates(&self, bounds: Bounds) -> Vec<usize> {
@@ -238,6 +319,9 @@ impl FeatureIndex {
             });
             if let Some(name) = &layer.source_layer {
                 hit["sourceLayer"] = json!(name);
+            }
+            if let Some(geometry) = self.point_geometry(record) {
+                hit["geometry"] = geometry;
             }
             if let Some(id) = &record.id {
                 hit["id"] = match id {

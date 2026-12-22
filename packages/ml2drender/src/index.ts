@@ -12,7 +12,7 @@ export type {
 } from './session.ts';
 export { projectedStyle } from './api.ts';
 export type { MapOverlay } from './overlays.ts';
-export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, RenderedFeature } from './query.ts';
+export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
 
 export type {
   Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
@@ -941,6 +941,9 @@ async function createBackend(style: StyleSpecification, options: InitOptions, qu
     : reuseStyle ? prepared : encoder.encode(prepared);
   const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
   const wasm = await instance;
+  if (queryable && !wasm.renderer_enable_feature_queries) {
+    throw new Error('This WASM build does not support rendered feature queries');
+  }
   if (isLocalStyle(input) && (!wasm.style_compile_with_local_glyphs || !wasm.renderer_set_compiled_style)) {
     throw new Error('Local glyphs require a WASM build with font-faces');
   }
