@@ -2,7 +2,7 @@
 //! `symbol_text_and_icon` shaders): glyph and icon quads rasterized with the GL rules.
 
 use super::crossfade::SymbolFades;
-use super::layout::{PlacedSymbol, Resolved, SymbolBucket, int16};
+use super::layout::{IconPatch, PlacedSymbol, Resolved, SymbolBucket, int16};
 use super::placement::InstancePlacement;
 use super::projection::LineProjector;
 use super::shaping::{self, ONE_EM, Tex, WritingMode};
@@ -1274,6 +1274,7 @@ fn draw_symbol(
         _ => None,
     };
     let mut paint_cache: Option<(usize, Paint, SdfParams)> = None;
+    let patches = bucket.quads.patches(sym.quads);
     for (qi, q) in bucket.quads(sym).iter().enumerate() {
         let Some((pos, glyph_angle)) = item.positions.get(qi) else { continue };
         let section = q.section as usize;
@@ -1289,9 +1290,10 @@ fn draw_symbol(
         if paint.opacity < 0.1 || item.opacity == 0. {
             continue;
         }
-        let mfs = [q.min_font_scale[0] as f64 * (1.0 / 256.0), q.min_font_scale[1] as f64 * (1.0 / 256.0)];
+        let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
+        let mfs = [patch.min_font_scale[0] as f64 * (1.0 / 256.0), patch.min_font_scale[1] as f64 * (1.0 / 256.0)];
         let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
-        let (tl, br) = (q.pixel_offset_tl, q.pixel_offset_br);
+        let (tl, br) = (patch.pixel_offset_tl, patch.pixel_offset_br);
         let pts = if let Some(warp) = globe_pitched {
             let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
             let (anchor_tile, angle) = match item.pitched_tile_anchor {
@@ -1336,11 +1338,10 @@ fn draw_symbol(
         } else {
             false
         };
-        let rect = q.rect;
+        let rect = patch.rect;
         // Fast direct quad path for non-globe-pitched SDF glyphs (no triangle split, 0..255 domain).
         // Quads overlapping a counter-fading symbol fall through to the layered crossfade path below.
         if !crossfade
-            && q.is_sdf
             && globe_pitched.is_none()
             && params.fast
             && let Tex::Glyph(g) = &q.tex
@@ -1420,7 +1421,10 @@ fn draw_symbol(
         }
         let [rx, ry, rw, rh] = rect;
         let uv = [[rx, ry], [rx + rw, ry], [rx, ry + rh], [rx + rw, ry + rh]];
-        let sdf = q.is_sdf;
+        let sdf = match &q.tex {
+            Tex::Glyph(_) => true,
+            Tex::Image(image) => image.sdf,
+        };
         let (gamma, gamma_halo, inner, edge, cutoff) =
             (params.gamma, params.gamma_halo, params.inner, params.edge, params.cutoff);
         // In shared blocks compose the halo and fill at their original paint

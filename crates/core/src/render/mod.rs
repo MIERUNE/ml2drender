@@ -1063,6 +1063,35 @@ impl FillPolygon {
         outside_clip_padded(&[[l, t], [r, t], [r, b], [l, b]].map(to_screen), clip, pad)
     }
 
+    fn triangulate<'a>(
+        points: &[[f64; 2]],
+        ring_lens: &[usize],
+        earcut: &mut Option<earcut::Earcut<f64>>,
+        holes: &mut Vec<usize>,
+        indices: &'a mut Vec<usize>,
+    ) -> &'a [usize] {
+        if ring_lens.len() == 1 {
+            let m = points.len() - usize::from(points.len() >= 2 && points.first() == points.last());
+            if m < 3 {
+                return &[];
+            }
+            if m == 3 {
+                return &[0, 1, 2];
+            }
+        }
+        holes.clear();
+        let mut offset = 0;
+        for (k, &len) in ring_lens.iter().enumerate() {
+            if k != 0 {
+                holes.push(offset);
+            }
+            offset += len;
+        }
+        indices.clear();
+        earcut.get_or_insert_with(earcut::Earcut::new).earcut_slice(points, holes, indices);
+        indices
+    }
+
     /// Ensure this polygon's triangulation is populated in `storage`.
     fn ensure_triangles<'a>(
         &self,
@@ -1075,31 +1104,7 @@ impl FillPolygon {
     ) -> &'a [usize] {
         let range = self.triangles.get_or_init(|| {
             let start = storage.len();
-            if ring_lens.len() == 1 {
-                let m = if points.len() >= 2 && points[0] == points[points.len() - 1] {
-                    points.len() - 1
-                } else {
-                    points.len()
-                };
-                if m < 3 {
-                    return start..start;
-                }
-                if m == 3 {
-                    storage.extend_from_slice(&[0, 1, 2]);
-                    return start..storage.len();
-                }
-            }
-            holes.clear();
-            let mut offset = 0;
-            for (k, &len) in ring_lens.iter().enumerate() {
-                if k != 0 {
-                    holes.push(offset);
-                }
-                offset += len;
-            }
-            indices.clear();
-            earcut.get_or_insert_with(earcut::Earcut::new).earcut_slice(points, holes, indices);
-            storage.extend_from_slice(indices);
+            storage.extend_from_slice(Self::triangulate(points, ring_lens, earcut, holes, indices));
             start..storage.len()
         });
         &storage[range.clone()]
@@ -1134,11 +1139,24 @@ impl FillPolygon {
                     return start..storage.len();
                 }
             }
-            let tris = self.ensure_triangles(points, ring_lens, triangles_storage, earcut, holes, indices);
-            if tris.len() <= 3 {
-                return start..start;
+            // A solid scan reuses the outline. Keep Mercator indices in scratch
+            // until a pattern or triangle fallback actually needs them.
+            if let Some(range) = self.triangles.get() {
+                let tris = &triangles_storage[range.clone()];
+                if tris.len() > 3 {
+                    triangle_outline(points, tris, storage, edges);
+                }
+            } else {
+                let tris = Self::triangulate(points, ring_lens, earcut, holes, indices);
+                if tris.len() > 3 {
+                    triangle_outline(points, tris, storage, edges);
+                }
+                if start == storage.len() {
+                    let base = triangles_storage.len();
+                    triangles_storage.extend_from_slice(tris);
+                    let _ = self.triangles.set(base..triangles_storage.len());
+                }
             }
-            triangle_outline(points, tris, storage, edges);
             start..storage.len()
         });
         (!range.is_empty()).then(|| &storage[range.clone()])
@@ -3497,6 +3515,49 @@ mod tests {
             let [l, t, r, b] = FillPolygon::bounds_of(&[[-x, -x], [x, x]]).map(f64::from);
             assert!(l <= -x && t <= -x && r >= x && b >= x);
         }
+    }
+
+    #[test]
+    fn fill_outline_defers_persistent_triangles_until_a_pattern_needs_them() {
+        let points = [[0., 0.], [8., 0.], [8., 4.], [4., 4.], [4., 8.], [0., 8.]];
+        let rings = [points.len()];
+        let polygon = FillPolygon {
+            points: 0..points.len(),
+            ring_lens: 0..1,
+            triangles: Default::default(),
+            outline: Default::default(),
+            bounds: FillPolygon::bounds_of(&points),
+            edge: false,
+            ring_outline: false,
+        };
+        let mut outline = Vec::new();
+        let mut triangles = vec![9, 10, 11];
+        let (mut earcut, mut holes, mut indices, mut edges) = (None, vec![], vec![], vec![]);
+        for _ in 0..2 {
+            let boundary = polygon.boundary_lazy(
+                &points,
+                &rings,
+                &mut outline,
+                &mut triangles,
+                &mut earcut,
+                &mut holes,
+                &mut indices,
+                &mut edges,
+            );
+            assert_eq!(boundary.unwrap().len(), 6);
+            assert!(polygon.triangles.get().is_none());
+            assert_eq!(triangles, [9, 10, 11]);
+        }
+        let expected = indices.clone();
+        assert_eq!(expected.len(), 12);
+        indices.clear();
+        for _ in 0..2 {
+            let actual =
+                polygon.ensure_triangles(&points, &rings, &mut triangles, &mut earcut, &mut holes, &mut indices);
+            assert_eq!(actual, expected);
+            assert_eq!(triangles.len(), 15);
+        }
+        assert_eq!(outline.len(), 6);
     }
 
     #[test]
