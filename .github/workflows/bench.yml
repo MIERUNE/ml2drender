@@ -8,7 +8,6 @@ on:
       - packages/ml2drender-testing/**
       - .github/workflows/testing.yml
       - "**.md"
-      - pnpm-lock.yaml
 
 permissions:
   contents: read
