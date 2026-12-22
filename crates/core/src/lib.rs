@@ -1304,6 +1304,14 @@ impl Renderer {
         self.rebuild_transform();
     }
 
+    fn refresh_style_projection(&mut self) {
+        match &self.projected {
+            Some(ActiveProjection::Projected(..)) => {}
+            Some(ActiveProjection::Globe { view, .. }) => self.apply_style_projection(*view),
+            None => self.apply_style_projection(self.view),
+        }
+    }
+
     fn apply_style_projection(&mut self, view: View) {
         let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
         let globeness = self.style.globeness_with_state(zoom, self.global_state.as_ref());
@@ -1470,11 +1478,7 @@ impl Renderer {
         self.invalidate_frame();
         self.global_state = state;
         if update_projection {
-            match &self.projected {
-                Some(ActiveProjection::Projected(..)) => {}
-                Some(ActiveProjection::Globe { view, .. }) => self.apply_style_projection(*view),
-                None => self.apply_style_projection(self.view),
-            }
+            self.refresh_style_projection();
         }
         if clear_glyph_plan {
             *self.glyph_plan.get_mut() = None;

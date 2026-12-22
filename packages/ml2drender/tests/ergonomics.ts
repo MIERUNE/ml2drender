@@ -240,6 +240,14 @@ for (const legacy of [false, true]) {
     assert.equal((await session.submit(moved)).status, 'applied');
     assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
 
+    calls.length = 0;
+    for (const state of [{ active: { default: true } }, { active: { default: false } }, undefined]) {
+      overlay.style.state = state;
+      assert.equal((await session.submit(moved)).status, 'applied');
+    }
+    assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
+      Array(3).fill('renderer_apply_layer_edits'));
+
     // Retire the underlying Wasm indexes even while the host retains every frame.
     calls.length = 0;
     const picking = createMapSession({ wasm, queryable: true });

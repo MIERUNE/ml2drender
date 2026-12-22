@@ -21,6 +21,15 @@ const MIE: f32 = 21e-6;
 type Vec3 = [f32; 3];
 
 impl Atmosphere {
+    pub(crate) fn rebind_state_defaults(&self, defaults: &crate::expression::GlobalState) -> Option<Self> {
+        let sky = self.sky.rebind_state_defaults(defaults);
+        let light = self.light.as_ref().and_then(|l| l.rebind_state_defaults(defaults));
+        if sky.is_none() && light.is_none() {
+            return None;
+        }
+        Some(Self::new(sky.unwrap_or_else(|| self.sky.clone()), light.or_else(|| self.light.clone())))
+    }
+
     pub fn new(sky: RootProperties<Sky>, light: Option<RootProperties<Light>>) -> Self {
         Self { sky, light, rays: RefCell::default() }
     }

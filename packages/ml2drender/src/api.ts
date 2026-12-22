@@ -2,7 +2,7 @@
 // `MapRenderer` extend with `init`. One file, so that the two packages cannot drift apart; each runs the core on
 // its own `Backend` (WASM, or the Node-API addon).
 import type { LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { planMoves, type SourceUpdate, type StyleEdit } from './snapshot.ts';
+import { planMoves, type SourceUpdate, type StateEdit, type StyleEdit } from './snapshot.ts';
 
 /** A camera, of Web Mercator (`MapRenderer.renderView`) or of a CRS (`ProjectedRenderer.renderView`). */
 export interface View {
@@ -597,6 +597,12 @@ function normalizeEdits(edits: readonly StyleEdit[], session: boolean) {
     if (!edit || typeof edit !== 'object' || Array.isArray(edit)) {
       throw new TypeError('each layer edit must be an object');
     }
+    if (edit.type === 'set-state-default' || edit.type === 'remove-state-declaration') {
+      if (!session || typeof edit.key !== 'string' || (edit.type === 'set-state-default' && edit.value === undefined)) {
+        throw new TypeError('Invalid state declaration edit');
+      }
+      return edit;
+    }
     if (typeof edit.id !== 'string' || !edit.id) {
       throw new TypeError('layer edit id must be a non-empty string');
     }
@@ -681,6 +687,7 @@ export class StyleSnapshot {
   readonly #base: StyleSpecification;
   readonly #edits = new Map<string, LayerEdit>();
   readonly #sources = new Map<string, SourceUpdate>();
+  readonly #defaults = new Map<string, StateEdit>();
   #layers?: Map<string, LayerSpecification>;
   #replay?: string;
   #originalOrder?: string[];
@@ -701,6 +708,14 @@ export class StyleSnapshot {
     const edits = Array.isArray(patch) ? patch : patch.edits;
     if (!Array.isArray(patch)) this.#revision = patch.revision;
     for (const edit of edits) {
+      if (edit.type === 'set-state-default' || edit.type === 'remove-state-declaration') {
+        const original = this.#base.state;
+        const declared = original && Object.hasOwn(original, edit.key);
+        // Keys introduced and later removed need no tombstone on a fresh core.
+        if (edit.type === 'remove-state-declaration' && !declared) this.#defaults.delete(edit.key);
+        else this.#defaults.set(edit.key, edit);
+        continue;
+      }
       if (edit.type === 'update-source-data') {
         // Keep just the latest captured data per source for a replacement core.
         this.#sources.set(edit.id, edit);
@@ -729,7 +744,7 @@ export class StyleSnapshot {
   get replay(): string | undefined {
     if (this.#replay) return this.#replay;
     if (!this.#revision && !this.#edits.size) return undefined;
-    const edits: StyleEdit[] = [...this.#sources.values(), ...this.#edits.values()];
+    const edits: StyleEdit[] = [...this.#sources.values(), ...this.#defaults.values(), ...this.#edits.values()];
     if (this.#originalOrder) {
       const moves = planMoves(this.#originalOrder, this.#base.layers.map(l => l.id))!;
       for (const move of moves) edits.push(move);
@@ -740,6 +755,14 @@ export class StyleSnapshot {
 
   toStyle(name: string, tiles: (source: string) => string): StyleSpecification {
     const result = projectedStyle(this.#base, name, tiles);
+    if (this.#defaults.size) {
+      const state = Object.assign(Object.create(null), result.state);
+      for (const edit of this.#defaults.values()) {
+        if (edit.type === 'remove-state-declaration') delete state[edit.key];
+        else state[edit.key] = { default: structuredClone(edit.value) };
+      }
+      result.state = state;
+    }
     if (this.#edits.size) applyEditsToStyleSnapshot(result, this.#edits.values());
     return result;
   }

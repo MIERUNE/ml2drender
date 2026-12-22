@@ -62,7 +62,7 @@ function captureObject(value: object, base: unknown, immutable?: WeakMap<object,
 }
 
 const editable = new Set(['paint', 'layout', 'filter', 'minzoom', 'maxzoom']);
-const styleFields = new Set(['layers', 'sources']);
+const styleFields = new Set(['layers', 'sources', 'state']);
 const dataField = new Set(['data']);
 
 function sameExcept(a: Fields, b: Fields, except: Set<string>): boolean {
@@ -72,7 +72,28 @@ function sameExcept(a: Fields, b: Fields, except: Set<string>): boolean {
 
 export type LayerMove = { type: 'move-layer'; id: string; before: string | null };
 export type SourceUpdate = { type: 'update-source-data'; id: string; data: object };
-export type StyleEdit = LayerEdit | LayerMove | SourceUpdate;
+export type StateEdit = { type: 'set-state-default'; key: string; value: unknown }
+  | { type: 'remove-state-declaration'; key: string };
+export type StyleEdit = LayerEdit | LayerMove | SourceUpdate | StateEdit;
+
+// Scoped keys are already escaped during composition. Only simple declaration
+// records round-trip through the VM. Removal and a literal null are distinct.
+function planDefaults(before: StyleSpecification['state'], after: StyleSpecification['state']): StateEdit[] | null {
+  if (before === after) return [];
+  const record = (v: unknown): v is Fields => !!v && typeof v === 'object' && !Array.isArray(v);
+  if ((before !== undefined && !record(before)) || (after !== undefined && !record(after))) return null;
+  const simple = (v: unknown) => record(v) && Object.hasOwn(v, 'default') && Object.keys(v).length === 1;
+  const updates: StateEdit[] = [];
+  for (const key of new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})])) {
+    const a = before && Object.hasOwn(before, key) ? before[key] : undefined;
+    const b = after && Object.hasOwn(after, key) ? after[key] : undefined;
+    if (a === b) continue;
+    if ((a !== undefined && !simple(a)) || (b !== undefined && !simple(b))) return null;
+    if (b === undefined) updates.push({ type: 'remove-state-declaration', key });
+    else updates.push({ type: 'set-state-default', key, value: b.default });
+  }
+  return updates;
+}
 
 // Only captured inline payloads can be swapped on a live source. Changing
 // a URL or a tiling, filtering or ID option needs the full source lifecycle.
@@ -133,9 +154,12 @@ export function planEdits(before: StyleSpecification, after: StyleSpecification)
   if (before === after) return [];
   if (!sameExcept(before, after, styleFields) || before.layers.length !== after.layers.length) return null;
   const sources = planSources(before.sources, after.sources);
-  if (!sources || before.layers === after.layers) return sources;
+  const defaults = planDefaults(before.state, after.state);
+  if (!sources || !defaults) return null;
+  const edits: StyleEdit[] = [...sources, ...defaults];
+  if (before.layers === after.layers) return edits;
+  const rootEdits = edits.length;
   const reordered = after.layers.some((layer, i) => layer.id !== before.layers[i].id);
-  const edits: StyleEdit[] = [...sources];
   let prior: Map<string, StyleSpecification['layers'][number]> | undefined;
   if (reordered) {
     const moves = planMoves(before.layers.map(l => l.id), after.layers.map(l => l.id));
@@ -171,5 +195,5 @@ export function planEdits(before: StyleSpecification, after: StyleSpecification)
   }
   // The editor freezes inherited values. Recompile so an unchanged child
   // sees a new declaration on its parent in a submitted style.
-  return edits.length > sources.length && after.layers.some(layer => 'ref' in layer) ? null : edits;
+  return edits.length > rootEdits && after.layers.some(layer => 'ref' in layer) ? null : edits;
 }

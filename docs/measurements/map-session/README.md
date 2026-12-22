@@ -215,6 +215,47 @@ expiry and mixed edits. A replay after 100 updates contains one payload
 for the source. The Wasm tests also check that returning to a URL after
 an inline update ignores a response to the first request.
 
+## Changing a declared state default, 2026-12-23
+
+The `default` mode in [moves.mjs](moves.mjs) uses the same pair of sessions
+and warm renderer settings as the anchor comparison. The 384-layer base
+and the overlay's inline GeoJSON point with a 1 MiB ASCII property stay
+fixed. One circle reads `["global-state", "ink"]`. Alternate its scoped
+default between red and green. Both backends must match every RGBA byte
+of the control and display the expected center pixel on every update.
+
+The control uses the session code at 250562f with complete style replacement.
+Both sessions use the same Rust binary with default edits enabled. On macOS
+arm64 with Node 26.13.0 and Rust 1.100.1, each process ran 10 warmups and
+40 measured pairs. Each cell gives p50 / p95 in milliseconds, taking
+the median of the three estimates for each percentile. Through-render time
+starts before submission and ends at the completion of the next draw.
+
+| Binding | Session | Submit | Through render |
+| --- | --- | ---: | ---: |
+| Wasm | control | 3.417 / 7.646 | 3.846 / 7.974 |
+| Wasm | patch | 0.179 / 0.725 | 0.240 / 1.050 |
+| Node | control | 2.432 / 4.760 | 3.169 / 8.017 |
+| Node | patch | 0.202 / 0.535 | 0.575 / 3.320 |
+
+These results reflect a warm 64 × 64 view with one visible overlay,
+no downloads and one reader. Measure the actual workload separately
+when many layers depend on the key or it changes layout or projection.
+With the control directory from the move comparison, run
+
+```sh
+for pass in 1 2 3; do
+  node docs/measurements/map-session/moves.mjs "$control" default
+done
+```
+
+The [shared checks](../../../packages/ml2drender/tests/state-defaults.ts)
+cover mutable input, scoped keys, an override hiding a new default, null,
+removal, rejected mixed edits, bounded replay, zero TTL and projection
+changes. The Wasm test counts one batch per add, update and removal.
+The Rust checks also cover filter results, visibility, retained fill
+geometry, atmosphere and multiple renderers sharing an initial style.
+
 ## Camera updates during a draw
 
 [camera.mjs](camera.mjs) submits a new zoom every 16 ms for 120 updates while

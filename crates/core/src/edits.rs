@@ -135,8 +135,21 @@ impl Renderer {
                 }
             }
         }
-        if changes.edited.is_empty() && !transition_edits && !moved {
+        if changes.edited.is_empty() && !transition_edits && !moved && changes.changed_defaults.is_empty() {
             return Ok(());
+        }
+        let mut update_projection = false;
+        if !changes.changed_defaults.is_empty() {
+            // The revision must include defaults hidden by a runtime override.
+            // Do not read or replace the override while updating these programs.
+            let defaults = editor.state_defaults();
+            if let Some(projection) = style.projection.as_ref().and_then(|p| p.rebind_state_defaults(defaults)) {
+                style.projection = Some(Rc::new(projection));
+                update_projection = true;
+            }
+            if let Some(sky) = style.atmosphere.as_ref().and_then(|a| a.rebind_state_defaults(defaults)) {
+                style.atmosphere = Some(Rc::new(sky));
+            }
         }
 
         let mut old_specs: HashMap<usize, crate::expression::style::Layer> = HashMap::default();
@@ -293,6 +306,9 @@ impl Renderer {
         if let Some(style) = detached {
             self.style = Rc::new(style);
         }
+        if update_projection {
+            self.refresh_style_projection();
+        }
         Ok(())
     }
 
@@ -342,6 +358,8 @@ impl Renderer {
     /// `"zoom-range"`, or `"move-layer"` (optional string `before`).
     /// A session patch may also contain `"update-source-data"` with an existing
     /// inline GeoJSON source `id` and a replacement `data` object.
+    /// `"set-state-default"` requires a `key` and a literal `value` (including
+    /// null). Use `"remove-state-declaration"` with a `key` to remove it.
     pub fn apply_layer_edits_json(&mut self, json: &str) -> Result<(), Error> {
         let mut root: J =
             serde_json::from_str(json).map_err(|e| Error::Style(format!("invalid layer edits JSON: {e}")))?;
@@ -373,6 +391,20 @@ impl Renderer {
                 .get("type")
                 .and_then(J::as_str)
                 .ok_or_else(|| Error::Style(format!("layer edit[{index}] missing string 'type'")))?;
+            if revision.is_some() && matches!(kind, "set-state-default" | "remove-state-declaration") {
+                let key = obj
+                    .get("key")
+                    .and_then(J::as_str)
+                    .ok_or_else(|| Error::Style(format!("state edit[{index}] missing string 'key'")))?;
+                edits.push(if kind == "set-state-default" {
+                    let value =
+                        obj.get("value").ok_or_else(|| Error::Style(format!("state edit[{index}] missing 'value'")))?;
+                    LayerEdit::set_state_default(key, value.clone())
+                } else {
+                    LayerEdit::remove_state_declaration(key)
+                });
+                continue;
+            }
             let id = obj
                 .get("id")
                 .and_then(J::as_str)
@@ -450,6 +482,74 @@ mod tests {
             {"id":"b","ref":"a","paint":{"fill-color":"blue"}},
             {"id":"border","type":"line","source":"s","paint":{"line-width":2}}
         ]})
+    }
+
+    #[test]
+    fn state_defaults_follow_filter_visibility_and_runtime_overrides() {
+        let mut doc = example();
+        doc["layers"] = json!([{"id":"a","type":"fill","source":"s",
+            "filter":["global-state","keep"],
+            "layout":{"visibility":["global-state","show"]},
+            "paint":{"fill-color":["global-state","ink"]}}]);
+        doc["state"] = json!({"keep":{"default":true},"show":{"default":"visible"},"ink":{"default":"red"}});
+        let view = View { tiled: false, ..View::tile(0, 0, 0, 128) };
+        let compiled = CompiledStyle::compile(&doc.to_string()).unwrap();
+        let mut r = Renderer::from_style(&compiled, view);
+        let red = r.render().unwrap();
+        let bucket = |r: &Renderer| {
+            r.sources["s"].buckets.borrow().values().next().unwrap().borrow().values().next().unwrap().clone()
+        };
+        let mesh = bucket(&r);
+        r.set_global_state_json(Some(r#"{"ink":"lime"}"#)).unwrap();
+        let lime = r.render().unwrap();
+        assert!(lime != red);
+        r.apply_layer_edits([LayerEdit::set_state_default("ink", "blue")]).unwrap();
+        assert!(r.render().unwrap() == lime);
+        r.set_global_state(None);
+        doc["state"]["ink"]["default"] = json!("blue");
+        let blue = r.render().unwrap();
+        assert!(blue != red && blue == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+        assert!(Rc::ptr_eq(&mesh, &bucket(&r)));
+        assert!(Renderer::from_style(&compiled, view).render().unwrap() == red);
+        for (key, value) in
+            [("keep", json!(false)), ("keep", json!(true)), ("show", json!("none")), ("show", json!("visible"))]
+        {
+            doc["state"][key]["default"] = value.clone();
+            r.apply_layer_edits([LayerEdit::set_state_default(key, value)]).unwrap();
+            assert!(r.render().unwrap() == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+        }
+    }
+
+    #[test]
+    fn defaults_are_atomic_with_inline_data_and_other_edits() {
+        let mut doc = example();
+        doc["state"] = json!({"ink":{"default":"blue"}});
+        doc["layers"][1]["paint"]["fill-color"] = json!(["global-state", "ink"]);
+        let view = View::tile(0, 0, 0, 128);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let blue = r.render().unwrap();
+        let patch = |last: J| {
+            json!({"baseRevision":0,"revision":1,"edits":[
+                {"type":"set-state-default","key":"ink","value":"red"},
+                {"type":"update-source-data","id":"s","data":{"type":"FeatureCollection","features":[]}},
+                last
+            ]})
+            .to_string()
+        };
+        for bad in [
+            json!({"type":"set-state-default","key":"k"}),
+            json!({"type":"move-layer","id":"missing"}),
+            json!({"type":"filter","id":"a","filter":["=="]}),
+        ] {
+            assert!(r.apply_layer_edits_json(&patch(bad)).is_err());
+            assert_eq!(r.style_revision, 0);
+            assert!(r.render().unwrap() == blue);
+        }
+        r.apply_layer_edits_json(&patch(json!({"type":"set-state-default","key":"k","value":null}))).unwrap();
+        let state = r.style.editor.as_ref().unwrap().state_defaults().values();
+        assert!(state.get("k").unwrap().is_null());
+        assert_eq!(state.get("ink").unwrap().as_str(), Some("red"));
+        assert!(r.render().unwrap() != blue);
     }
 
     #[test]
