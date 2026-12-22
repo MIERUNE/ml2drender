@@ -87,27 +87,46 @@ for (const id of Object.keys(cases)) {
   await assert.rejects(invalid.renderView(view), /Invalid local glyphs/);
   invalid.dispose();
 
-  // A preview must not flash a local letter while its PBF range is in flight.
-  // A successful empty range and a failed request have different outcomes.
-  for (const result of [new Uint8Array(), null]) {
-    const range = Promise.withResolvers<Uint8Array | null>();
-    const ready = Promise.withResolvers<void>();
+  // A declared face can fail first, then request the PBF range. The host
+  // letter must stay hidden throughout both previews. An empty range is a
+  // successful response, so it must keep the letter hidden after settling.
+  const face = 'local://declared.ttf';
+  const pbf = 'local://Test/0-255.pbf';
+  for (const {urls, empty} of [
+    {urls: [], empty: false},
+    {urls: [pbf], empty: true},
+    {urls: [pbf], empty: false},
+    {urls: [face], empty: false},
+    {urls: [face, pbf], empty: false},
+  ]) {
+    const requests: string[] = [];
+    let response = Promise.withResolvers<Uint8Array | null>();
+    let ready = Promise.withResolvers<void>();
     const r = await MapRenderer.init({
-      ...style, glyphs: 'local://{fontstack}/{range}.pbf',
+      ...style,
+      ...(urls.includes(face) && {'font-faces': {Test: face}}),
+      ...(urls.includes(pbf) && {glyphs: 'local://{fontstack}/{range}.pbf'}),
       layers: [{id: 'label', source: 'p', type: 'symbol',
         layout: {'text-field': 'A', 'text-font': ['Test'], 'text-size': 24}}],
     }, {
       wasm, localGlyphs: [{...glyph, text: 'A', data: data.slice().fill(255)}],
-      loadResource: () => range.promise, onInvalidate: () => ready.resolve(),
+      loadResource(url) { requests.push(url); return response.promise; },
+      onInvalidate: () => ready.resolve(),
     });
-    const preview = await r.renderView(view);
-    assert.equal(preview.isLoading, true);
-    assert.ok(preview.data.every(v => v === 0));
-    range.resolve(result);
-    await ready.promise;
+    for (const [i, url] of urls.entries()) {
+      const preview = await r.renderView(view);
+      assert.equal(preview.isLoading, true);
+      assert.equal(requests[i], url);
+      assert.ok(preview.data.every(v => v === 0), url);
+      response.resolve(empty ? new Uint8Array() : null);
+      await ready.promise;
+      response = Promise.withResolvers<Uint8Array | null>();
+      ready = Promise.withResolvers<void>();
+    }
     const settled = await r.renderView(view);
     assert.equal(settled.isLoading, false);
-    assert.equal(settled.data.some(v => v !== 0), result === null);
+    assert.deepEqual(requests, urls);
+    assert.equal(settled.data.some(v => v !== 0), !empty);
     r.dispose();
   }
 }
