@@ -1,13 +1,15 @@
 # Render quality limits
 
 Full runs also check [render-coverage.txt](../../crates/cli/tests/render-coverage.txt).
-The initial list covers 1,232 upstream comparisons at GL JS `e99b5ba` and 11
-projected snapshots. Removing a fixture, skipping it or losing its rendered
+The common list covers 1,465 upstream comparisons at GL JS `e99b5ba` and 11
+projected snapshots. Builds with `font-faces` also require the four IDs from
+[font-faces.json](../../crates/cli/tests/font-faces.json).
+Removing a fixture, skipping it or losing its rendered
 image fails the check even if another case starts passing. A filtered run
 still checks quality limits for the selected tests.
 
 After adding support or updating fixtures, compare the sorted IDs from a full
-run with this list. Review each removal against the upstream change. Check in
+default build with this list. Review each removal against the upstream change. Check in
 new IDs with their tests to protect them on subsequent runs. New comparisons
 are reported without blocking unrelated additions.
 
