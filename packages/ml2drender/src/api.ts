@@ -638,18 +638,20 @@ export class StyleSnapshot {
     this.#base = cloneStyleForProjection(style);
   }
 
-  /** Called only after the core accepts the entire batch. Use the submitted JSON
-   * so later mutations of caller-owned arrays cannot affect either snapshot. */
-  record(json: string): void {
-    if (json === '[]') return;
+  /** Record and return the accepted batch. Use the submitted JSON so later
+   * mutations of caller-owned arrays cannot affect either snapshot. */
+  record(json: string): readonly LayerEdit[] {
+    if (json === '[]') return [];
+    const edits = JSON.parse(json) as LayerEdit[];
     this.#layers ??= new Map(resolveLayerRefs(this.#base.layers).map(layer => [layer.id, layer]));
-    for (const edit of JSON.parse(json) as LayerEdit[]) {
+    for (const edit of edits) {
       const key = JSON.stringify([edit.id, edit.type, 'property' in edit ? edit.property : null]);
       const layer = this.#layers.get(edit.id);
       if (layer && restoresOriginal(layer, edit)) this.#edits.delete(key);
       else this.#edits.set(key, edit);
     }
     this.#replay = undefined;
+    return edits;
   }
 
   /** Serialize lazily. A zero-TTL renderer can reuse the same batch across draws. */
