@@ -147,6 +147,9 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
   let presenting = false;
   let lastTime = -Infinity;
   const frames = new WeakMap<MapFrame, ScreenCamera>();
+  // Draws of older revisions on the current backend. Cancel them only after a
+  // newer draw has joined their downloads.
+  let superseded: AbortController[] = [];
   const listeners = new Set<() => void>();
   const observers = new Set<() => void>();
 
@@ -209,7 +212,10 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       // A native draw can be blocked on arbitrary user I/O. A progressive
       // download can also outlive its source, even if the new URL is identical.
       // Keep the old backend until validation of the candidate succeeds.
-      if (!previous || previous.draws || (previous.loading && (
+      // Capture shares an unchanged style. A view or state change needs no edit,
+      // so a later draw can share downloads with one still waiting on I/O.
+      const reusable = style === base && previous?.backend.concurrentDraws;
+      if (!previous || (previous.draws && !reusable) || (previous.loading && (
         base?.sources !== style.sources || base.sprite !== style.sprite || base.glyphs !== style.glyphs
       ))) {
         staged = await initialize(base ?? style, () => {
@@ -259,9 +265,20 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       scheduled = false;
       if (pending) schedule();
     }
-    previous?.controller.abort();
-    if (previous && previous.backend !== current?.backend) previous.backend.dispose();
+    if (previous && previous.backend === current?.backend) {
+      superseded.push(previous.controller);
+    } else if (previous) {
+      abortSuperseded();
+      previous.controller.abort();
+      previous.backend.dispose();
+    }
     notifyAll(listeners);
+  }
+
+  function abortSuperseded() {
+    const controllers = superseded;
+    superseded = [];
+    for (const controller of controllers) controller.abort();
   }
 
   async function render(nowMs?: number): Promise<MapFrame | undefined> {
@@ -274,7 +291,10 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
     const ticket = ++sequence;
     active.draws++;
     try {
-      const result = await active.backend.render(active.view, active.state, active.controller.signal, { nowMs });
+      // The backend requests resources before its first await.
+      const drawing = active.backend.render(active.view, active.state, active.controller.signal, { nowMs });
+      if (active === current) abortSuperseded();
+      const result = await drawing;
       if (active !== current) return undefined;
       if (!result.camera) throw new Error('Expected a style camera');
       const image = renderedImage(active.backend, active.view, result);
@@ -335,6 +355,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       cancel('disposed');
       const active = current;
       current = undefined;
+      abortSuperseded();
       active?.controller.abort();
       active?.backend.dispose();
       try {
