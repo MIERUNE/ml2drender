@@ -20,13 +20,22 @@ verify the projected point against a red circle in the actual RGBA buffer,
 check hidden globe coordinates, retry a throwing draw, and keep saved camera
 queries usable after renderer disposal.
 
-The [circle query tests](../../../packages/ml2drender/tests/queries.ts) cover
+The [rendered feature tests](../../../packages/ml2drender/tests/queries.ts) cover
 point, box and viewport queries, state-driven radius and stroke, scoped IDs,
 cross-tile ordering, translated and hidden circles, repeated worlds, anonymous
 features and globe alignment. They keep A queryable after rendering B and
 after a failed presentation of B. Wasm also checks a second presentation of
-one revision after a resource arrives. The Rust test checks vector attributes
-unused by paint, source layer, exact 64-bit IDs and promotion after a style change.
+one revision after a resource arrives. Rust tests check vector attributes unused
+by paint, source layer, exact 64-bit IDs and promotion after a style change.
+
+Fill tests cover holes, boxes crossing edges, multipolygons, constant paint,
+transparent translated overlays and ordering with circles. They compare every
+RGBA byte with indexing on and off. For opaque fills with antialiasing disabled,
+they also compare hits at pixel centers with the alpha channel on a 96 × 80 grid.
+Seven views each in Mercator and globe give 107,520 checks per binding, including
+rotated tiles and polygons crossing the horizon. Rust tests enable picking after
+an ordinary draw and check buffered vector tiles. A point near the seam matches
+one tile while a box across the seam returns both fragments.
 
 The [Wasm tests](../../../packages/ml2drender/tests/ergonomics.ts) count calls
 through the module exports. They check one initializer for overlapping
@@ -41,6 +50,7 @@ pnpm build:wasm
 pnpm build:native
 cargo test --release --locked -p ml2drender --lib screen::tests
 cargo test --release --locked -p ml2drender --lib circle_queries
+cargo test --release --locked -p ml2drender --lib fill_queries
 pnpm --filter @ml2drender/wasm test
 pnpm test:node
 pnpm test:parity
@@ -92,6 +102,7 @@ until presentation. It then moves to (4, 8) without another submission.
 Both components also derive the hit at a stationary (8, 8) pointer from
 the displayed snapshot. The hit disappears when the new filter is presented.
 Use `--overlays` to repeat with the same IDs on a scoped layer and the base.
+Use `--fill` to run the same components with a polygon under the pointer.
 The framework dependencies are local to this optional check.
 
 ```sh
@@ -102,6 +113,10 @@ node --conditions=browser "$D/frameworks.mjs"
 node --conditions=browser "$D/frameworks.mjs" --native
 node --conditions=browser "$D/frameworks.mjs" --overlays
 node --conditions=browser "$D/frameworks.mjs" --native --overlays
+node --conditions=browser "$D/frameworks.mjs" --fill
+node --conditions=browser "$D/frameworks.mjs" --fill --native
+node --conditions=browser "$D/frameworks.mjs" --fill --overlays
+node --conditions=browser "$D/frameworks.mjs" --fill --native --overlays
 ```
 
 ## Coordinate comparison
@@ -136,8 +151,18 @@ The same script compares the [GL JS circle intersection predicate](https://githu
 with a presented Mercator circle of radius 4 CSS pixels and stroke width 2.
 Each point of a 21 × 21 grid centered on the circle defines both a point query
 and a 3 × 2 box. All 882 checks per binding matched at 1.5× with an 11 px
-margin, including exact tangencies. This compares the intersection predicate
-alone. The package tests cover the other steps such as sorting and deduplication.
+margin, including exact tangencies.
+
+For fills, the script tiles a polygon with a hole at zoom 0 using GL JS's
+`@maplibre/geojson-vt` with extent 8192. It applies the
+[GL JS polygon intersection predicate](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/util/intersection_tests.ts#L29-L49)
+to those rings in tile coordinates. Each point of a 33 × 29 grid spaced two CSS
+pixels apart defines a point query and a 6 × 4 box. The session receives the box
+corners in reverse order. All 1,914 checks per binding matched at 1.5× with an
+11 px margin, including points on the outer ring and hole boundary.
+
+These comparisons cover individual intersection predicates. The package tests
+cover the other steps such as sorting and deduplication.
 
 ## Equal submissions
 

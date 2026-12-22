@@ -20,13 +20,17 @@ export interface RenderedFeature {
   key: string;
   /** Omitted for the base style. Layer and source IDs are local to this scope. */
   scope?: string;
-  layer: { id: string; type: 'circle' };
+  layer: { id: string; type: 'circle' | 'fill' };
   source: string;
   sourceLayer?: string;
   /** Missing on anonymous features. Large MVT integers are exact decimal strings. */
   id?: number | string;
-  /** Tile-quantized coordinates for point features, before paint translation. */
-  geometry?: { type: 'Point'; coordinates: [number, number] } | { type: 'MultiPoint'; coordinates: [number, number][] };
+  /** Tile-quantized source geometry, before paint translation or corner rounding. */
+  geometry?:
+    | { type: 'Point'; coordinates: [number, number] }
+    | { type: 'MultiPoint'; coordinates: [number, number][] }
+    | { type: 'Polygon'; coordinates: [number, number][][] }
+    | { type: 'MultiPolygon'; coordinates: [number, number][][][] };
   properties: Record<string, unknown>;
 }
 
@@ -37,14 +41,19 @@ export interface FeatureQueryResult {
   features: RenderedFeature[];
 }
 
-type Hit = Omit<RenderedFeature, 'key' | 'layer' | 'scope'> & { layer: string; occurrence: number[] };
+type Hit = Omit<RenderedFeature, 'key' | 'layer' | 'scope'> & {
+  layer: string;
+  layerType?: RenderedFeature['layer']['type'];
+  occurrence: number[];
+};
 
 function resolve(hit: Hit, composed: boolean): RenderedFeature {
-  const { layer, source, occurrence, ...fields } = hit;
+  // Older Wasm modules only return circles and omit the layer type.
+  const { layer, layerType = 'circle', source, occurrence, ...fields } = hit;
   const [scope, id] = composed ? localName(layer) : ['', layer];
   const local = composed ? localName(source)[1] : source;
   const key = JSON.stringify([scope, id, local, hit.sourceLayer, ...occurrence]);
-  return { key, ...(scope && { scope }), layer: { id, type: 'circle' }, source: local, ...fields };
+  return { key, ...(scope && { scope }), layer: { id, type: layerType }, source: local, ...fields };
 }
 
 function bounds(geometry: QueryGeometry | undefined, width: number, height: number) {
