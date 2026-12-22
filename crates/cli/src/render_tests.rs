@@ -4,6 +4,7 @@
 mod local;
 mod metal;
 mod structure;
+mod transitions;
 
 use crate::{Tally, find_files, pixelmatch, quality, read_json};
 use ml2drender::expression;
@@ -145,6 +146,14 @@ fn reads_bearing(v: &Value) -> bool {
     }
 }
 
+fn canvas_png(path: &str) -> Option<&str> {
+    let path = path.strip_prefix("./").unwrap_or(path);
+    (path.ends_with(".png")
+        && path.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_./".contains(&c))
+        && path.split('/').all(|s| !matches!(s, "" | "." | "..")))
+    .then_some(path)
+}
+
 fn static_fixture(style: &mut Value) {
     let test = &style["metadata"]["test"];
     if test.get("operations").is_some() || test.get("fadeDuration").is_some_and(|d| d.as_f64() != Some(0.)) {
@@ -162,12 +171,8 @@ fn static_fixture(style: &mut Value) {
     // a static frame both sources use the same image quad and raster paint.
     let canvas = &style["metadata"]["test"]["addFakeCanvas"];
     let (Some(id), Some(path)) = (canvas["id"].as_str(), canvas["image"].as_str()) else { return };
-    let path = path.strip_prefix("./").unwrap_or(path);
-    if id.is_empty()
-        || !path.ends_with(".png")
-        || !path.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_./".contains(&c))
-        || !path.split('/').all(|s| !matches!(s, "" | "." | ".."))
-    {
+    let Some(path) = canvas_png(path) else { return };
+    if id.is_empty() {
         return;
     }
     let url = format!("local://{path}");
@@ -187,6 +192,47 @@ fn static_fixture(style: &mut Value) {
     if used {
         style["metadata"]["test"].as_object_mut().unwrap().remove("addFakeCanvas");
     }
+}
+
+// The GL JS harness plays a PNG-backed canvas, draws one frame, pauses,
+// then draws a second frame into the canvas before rendering the map.
+fn canvas_update(style: &Value, size: impl Fn(&str) -> Option<(u32, u32)>) -> Option<Value> {
+    let test = &style["metadata"]["test"];
+    test.get("addFakeCanvas")?;
+    let [wait, op] = test["operations"].as_array()?.as_slice() else { return None };
+    let [name, id, playing, paused] = op.as_array()?.as_slice() else { return None };
+    let id = id.as_str()?;
+    let source = &style["sources"][id];
+    // Replaying a URL change on one source cannot update a shared canvas.
+    if wait != &json!(["wait"])
+        || name != "updateFakeCanvas"
+        || source["type"] != "canvas"
+        || source["animate"] != false
+        || style["sources"]
+            .as_object()?
+            .iter()
+            .any(|(key, other)| key != id && other["type"] == "canvas" && other["canvas"] == source["canvas"])
+        || style["layers"].as_array()?.iter().any(|l| {
+            l["source"] == id && (l["type"] != "raster" || l["paint"]["raster-fade-duration"].as_f64() != Some(0.))
+        })
+    {
+        return None;
+    }
+    let mut initial = style.clone();
+    initial["metadata"]["test"].as_object_mut()?.remove("operations");
+    static_fixture(&mut initial);
+    if initial["sources"][id]["type"] != "image" {
+        return None;
+    }
+    // CanvasSource.pause uploads the playing frame. A subsequent prepare
+    // only replaces that texture if the canvas was resized while paused.
+    let playing = canvas_png(playing.as_str()?)?;
+    let paused = canvas_png(paused.as_str()?)?;
+    let frame = if size(playing)? == size(paused)? { playing } else { paused };
+    let mut next = initial.clone();
+    next["sources"][id]["url"] = json!(format!("local://{frame}"));
+    initial["metadata"]["test"]["operations"] = json!([wait, ["setStyle", next], ["wait"]]);
+    Some(initial)
 }
 
 // A single local image installed before the first drawable frame can use
@@ -314,7 +360,17 @@ pub fn run(root: &Path, filter: Option<&str>) {
         .collect();
     let outcomes = run_cases(&cases, |(id, path)| {
         let mut style = initial_style(read_json(path), |file| read_json(&suite.assets.join("styles").join(file)));
-        static_fixture(&mut style);
+        if let Some(updated) = canvas_update(&style, |path| {
+            let file = fs::File::open(suite.assets.join(path)).ok()?;
+            Some(png::Decoder::new(std::io::BufReader::new(file)).read_info().ok()?.info().size())
+        }) {
+            style = updated;
+        } else {
+            static_fixture(&mut style);
+        }
+        if let Some(samples) = transitions::sample(&style) {
+            style["metadata"]["test"]["operations"] = Value::Array(samples);
+        }
         let image = initial_image(&mut style);
         let mut layer_types: BTreeSet<String> = style["layers"]
             .as_array()
@@ -1302,6 +1358,29 @@ mod tests {
     }
 
     #[test]
+    fn paint_transition_keeps_the_fill_color_until_the_outline_is_set() {
+        // The upstream wait-0 fixture uses black for both fill and outline.
+        // Contrasting colors make a premature switch visible.
+        let mut style = json!({"version":8,"sources":{"g":{"type":"geojson","data":{
+            "type":"Polygon","coordinates":[[[-10,-10],[-10,10],[10,10],[10,-10],[-10,-10]]]
+        }}},"layers":[{"id":"f","type":"fill","source":"g","paint":{"fill-color":"red"}}]});
+        let draw =
+            |s: &Value| render(s, View::tile(0, 0, 0, 512), None, None, &empty_suite(), Path::new("outline")).unwrap();
+        let initial = draw(&style);
+        let mut end = style.clone();
+        end["layers"][0]["paint"]["fill-outline-color"] = json!("blue");
+        let final_pixels = draw(&end);
+        assert!(initial != final_pixels);
+        for (ms, expected) in [(0, &initial), (300, &initial), (301, &final_pixels)] {
+            style["metadata"] = json!({"test":{"operations":[
+                ["wait"], ["setPaintProperty","f","fill-outline-color","blue"], ["wait",0], ["wait",ms]
+            ]}});
+            style["metadata"]["test"]["operations"] = Value::Array(transitions::sample(&style).unwrap());
+            assert!(draw(&style) == *expected, "wrong outline at {ms} ms");
+        }
+    }
+
+    #[test]
     fn paint_after_inline_style_matches_a_fresh_draw() {
         let next = json!({"version":8,"sources":{},"layers":[
             {"id":"bg","type":"background","paint":{"background-color":"red"}}
@@ -1406,6 +1485,47 @@ mod tests {
             let original = unsupported.clone();
             static_fixture(&mut unsupported);
             assert_eq!(unsupported, original);
+        }
+    }
+
+    #[test]
+    fn canvas_pause_keeps_the_playing_frame_unless_the_canvas_resizes() {
+        let style = json!({
+            "sources":{"s":{"type":"canvas","animate":false,"canvas":"frame"}},
+            "layers":[{"type":"raster","source":"s","paint":{"raster-fade-duration":0}}],
+            "metadata":{"test":{
+                "addFakeCanvas":{"id":"frame","image":"./initial.png"},
+                "operations":[["wait"],["updateFakeCanvas","s","./playing.png","./paused.png"]]
+            }}
+        });
+        for (width, frame) in [(10, "local://playing.png"), (11, "local://paused.png")] {
+            let replay = canvas_update(&style, |path| match path {
+                "playing.png" => Some((10, 15)),
+                "paused.png" => Some((width, 15)),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(replay["sources"]["s"]["url"], "local://initial.png");
+            let ops = &replay["metadata"]["test"]["operations"];
+            assert_eq!(ops[0], json!(["wait"]));
+            assert_eq!(ops[1][0], "setStyle");
+            assert_eq!(ops[1][1]["sources"]["s"]["url"], frame);
+            assert_eq!(ops[2], json!(["wait"]));
+        }
+        assert!(canvas_update(&style, |_| None).is_none());
+        let mut shared = style.clone();
+        shared["sources"]["other"] = style["sources"]["s"].clone();
+        assert!(canvas_update(&shared, |_| panic!("unexpected PNG read")).is_none());
+        for (pointer, value) in [
+            ("/metadata/test/operations/1/2", json!("../bad.png")),
+            ("/metadata/test/operations/1/3", json!("https://example.com/x.png")),
+            ("/metadata/test/operations/0", json!(["wait", 0])),
+            ("/sources/s/canvas", json!("other")),
+            ("/layers/0/paint/raster-fade-duration", json!(300)),
+        ] {
+            let mut invalid = style.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value;
+            assert!(canvas_update(&invalid, |_| panic!("unexpected PNG read")).is_none());
         }
     }
 

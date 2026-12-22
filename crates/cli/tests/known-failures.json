@@ -7,6 +7,7 @@
     "fill-rounded-corner-distance/set-at-runtime": {"max_diff_pixels": 8, "reason": "Paint replay matches a fresh render of the final style."},
     "regressions/mapbox-gl-js#2534": {"max_diff_pixels": 17, "max_hyab_rmse": 0.009356, "reason": "Paint replay matches a fresh render of the final style."},
     "regressions/mapbox-gl-js#5953": {"max_hyab_rmse": 0.023175, "reason": "Paint replay matches a fresh render of the final style."},
+    "regressions/mapbox-gl-js#6238": {"max_hyab_rmse": 0.023175, "reason": "At wait 0 the outline still follows the fill. Same four corner alpha differences and reference as #5953."},
     "runtime-styling/hillshade-array-property-mismatch": {"max_hyab_rmse": 0.013455, "reason": "Paint replay matches a fresh render of the final style."},
 
     "background-color/colorSpace-hcl": {
