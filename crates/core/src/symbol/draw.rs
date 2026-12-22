@@ -1249,7 +1249,8 @@ fn draw_symbol(
         }
     }
     let font_scale = if m.is_text { size / 24.0 } else { size };
-    let gamma_base = 0.105 * gamma_scale_factor / dpr as f32;
+    let edge = if m.is_text { ctx.text_quality.edge_gamma() } else { 0.105 };
+    let gamma_base = edge * gamma_scale_factor / dpr as f32;
     let fs = font_scale as f32;
     let globe_pitched = globe_warp.filter(|_| pitch_with_map);
     let uniform_sincos = match item.positions {

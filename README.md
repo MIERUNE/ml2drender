@@ -487,6 +487,8 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 | GL JS render tests with `font-faces` (1475 applicable) | 1462 pass / 13 fail (99.1%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
+GL JS render tests use GL JS's text edge width. Projected view snapshots have no GL JS reference and use the sharper `TextQuality::Sharp` (Rust `Renderer::set_text_quality`). See the [text edge measurements](docs/measurements/text-quality.md).
+
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 
 If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` adds the Noto subsets used by the font tests.

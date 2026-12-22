@@ -4,6 +4,8 @@ mod decode;
 mod light;
 mod local;
 pub use local::{LocalFont, LocalGlyphs};
+#[cfg(test)]
+mod quality;
 mod raster;
 mod sdf;
 
