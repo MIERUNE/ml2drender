@@ -3,7 +3,7 @@
 Tested on macOS arm64 with Node.js 26.13.0 and Rust 1.100.1, 2026-12-22.
 The implementation covers style, view, state and [displayed coordinates](../../interactive-map-api.md) from
 [ADR 0002](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md).
-The session also composes scoped overlays. Runtime images and gesture handling remain outside the session.
+The session also composes scoped overlays and runtime images. The host handles gestures.
 
 ## Package checks
 
@@ -80,6 +80,36 @@ pnpm --filter @ml2drender/wasm test
 pnpm test:node
 pnpm test:parity
 ```
+
+## Runtime images
+
+The [shared image tests](../../../packages/ml2drender/tests/images.ts) run in
+both packages with cache TTLs of zero and infinity. A computed icon name and
+an image fallback drive actual pixels and symbol hits through updates, SDF
+coloring, density changes, omission and invalid batches. The tests release
+an old sprite response after a newer style and override are visible. Rust
+tests cover both arrival orders and restoration at two sheet densities.
+
+The [Wasm boundary test](../../../packages/ml2drender/tests/ergonomics.ts)
+counts calls and binary payload lengths at `renderer_sync_images`. A 16 × 16
+and a 2 × 2 RGBA image initially transfer 1,040 bytes. Recreating equal inputs
+100 times and moving the camera make zero Wasm calls during submission.
+Changing the smaller image transfers 16 bytes. Simulating a stale base on
+the next change yields a 16-byte attempt and a full 1,040-byte retry. Removing
+the small image transfers only metadata. These counts exclude JSON metadata.
+
+After building both bindings, run the following from the repository root.
+
+```sh
+cargo test --release --locked -p ml2drender --lib sprite::tests
+pnpm --filter @ml2drender/wasm test
+pnpm test:node
+```
+
+The framework checks below with `--symbol` also replace a sprite with an
+app image and restore the sprite by omission. React recreates equal bytes.
+Svelte updates a nested `data` property and deletes the key. Both paths run
+against the base and a scoped overlay.
 
 ## Controlled drag
 
@@ -320,9 +350,8 @@ one renderer. The app supplies ordinary Style Spec IDs. The session encodes
 scope and ID as a tuple and escapes the reserved prefix on base IDs. It
 qualifies local `ref`, layer sources, feature-state sources, state defaults,
 overrides and literal `global-state` keys. Source data, expression literals,
-match labels and sprite names stay unchanged. Image expressions still use
-the base sprite. Supporting scoped runtime images will require scope-aware
-lookup after evaluating computed names.
+match labels and sprite names stay unchanged. Image expressions resolve
+against the shared runtime image set and base sprite.
 
 Rust validates a fragment before structural publication. The session
 suspends a layer with an undeclared source and its referring children.

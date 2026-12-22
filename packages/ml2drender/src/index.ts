@@ -6,6 +6,9 @@ import {
   type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
+import { syncImages, type ImageSet } from './images.ts';
+
+export type { MapImage } from './images.ts';
 
 export type {
   MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
@@ -91,6 +94,7 @@ interface WasmExports {
   renderer_sync_feature_states?(handle: number, base: number, ptr: number, len: number): number;
   renderer_set_style(handle: number, ptr: number, len: number): number;
   renderer_apply_layer_edits(handle: number, ptr: number, len: number): number;
+  renderer_sync_images(handle: number, base: number, ptr: number, len: number, dataPtr: number, dataLen: number): number;
   renderer_export_tile(handle: number, oldest: number): number;
   encode_png(ptr: number, len: number, width: number, height: number): number;
   encode_webp(ptr: number, len: number, width: number, height: number): number;
@@ -354,6 +358,7 @@ class WasmBackend implements Backend {
   /** JSON, its bytes, or an isolated snapshot including host glyphs. */
   private style: string | Uint8Array | LocalStyle;
   private readonly reuseStyle: boolean;
+  private images?: ImageSet;
   snapshot: StyleSnapshot;
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
   private readonly ttlMs: number;
@@ -538,14 +543,15 @@ class WasmBackend implements Backend {
         }
       } else {
         // Validate on a fresh core (with prior edits replayed) so invalid edits fail atomically.
-        const handle = this.instantiateHandle([0, 0, 0, 0, 256, 256, 1, 0, 0]);
+        const core = this.createCore([0, 0, 0, 0, 256, 256, 1, 0, 0], now, new Map());
+        const { handle } = core;
         let keep = false;
         try {
           if (!this.withBytes(bytes, (ptr, len) => w.renderer_apply_layer_edits(handle, ptr, len))) {
             throw new Error(decoder.decode(this.output()));
           }
           if (this.ttlMs > 0 && !this.core) {
-            this.core = { handle, createdAt: now, active: 0, retired: false, uses: 0, pending: new Map(), lastGlobalState: null };
+            this.core = core;
             keep = true;
           } else if (this.core) {
             this.core.retired = true;
@@ -558,6 +564,28 @@ class WasmBackend implements Backend {
       }
       const edits = this.snapshot.record(json);
       if (live) this.refreshNotifications(live, edits);
+    });
+  }
+
+  setImages(images: ImageSet | undefined): void {
+    this.guardWasm(() => {
+      const core = this.acquire([0, 0, 0, 0, 256, 256, 1, 0, 0]);
+      try {
+        this.writeImages(core, images);
+        this.images = images;
+        this.refreshNotifications(core);
+      } finally {
+        if (!brokenInstances.has(this.wasm)) this.release(core);
+      }
+    });
+  }
+
+  private writeImages(core: Core, images?: ImageSet): void {
+    syncImages(core, images, (base, json, data) => {
+      const result = this.withBytes(encoder.encode(json), (ptr, len) => this.withBytes(data,
+        (bytes, size) => this.wasm.renderer_sync_images(core.handle, base, ptr, len, bytes, size)));
+      if (result < 0) throw new Error(decoder.decode(this.output()));
+      return result;
     });
   }
 
@@ -846,7 +874,7 @@ class WasmBackend implements Backend {
     });
   }
 
-  private instantiateHandle(args: ViewArgs): number {
+  private createCore(args: ViewArgs, createdAt: number, pending: Requests): Core {
     const style = this.style;
     let handle: number;
     if (style instanceof Uint8Array) {
@@ -864,15 +892,18 @@ class WasmBackend implements Backend {
     if (!handle) throw new Error(decoder.decode(this.output()));
     if (this.queryable) this.wasm.renderer_enable_feature_queries(handle);
     if (this.ttlMs === 0 || this.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
-    const editsJson = this.snapshot.replay;
-    if (editsJson) {
-      if (!this.withBytes(encoder.encode(editsJson), (ptr, len) => this.wasm.renderer_apply_layer_edits(handle, ptr, len))) {
-        const message = decoder.decode(this.output());
-        if (!brokenInstances.has(this.wasm)) this.wasm.renderer_free(handle);
-        throw new Error(message);
+    try {
+      const editsJson = this.snapshot.replay;
+      if (editsJson && !this.withBytes(encoder.encode(editsJson), (ptr, len) => this.wasm.renderer_apply_layer_edits(handle, ptr, len))) {
+        throw new Error(decoder.decode(this.output()));
       }
+      const core = { handle, createdAt, active: 0, retired: false, uses: 0, pending, lastGlobalState: null };
+      if (this.images) this.writeImages(core, this.images);
+      return core;
+    } catch (error) {
+      if (!brokenInstances.has(this.wasm)) this.wasm.renderer_free(handle);
+      throw error;
     }
-    return handle;
   }
 
   /**
@@ -890,10 +921,9 @@ class WasmBackend implements Backend {
     }
     let core = this.core;
     if (!core) {
-      const handle = this.instantiateHandle(args);
       // Expiring a positive TTL starts a new generation of requests. Zero-TTL
       // batches may still share downloads with an earlier, active batch.
-      core = { handle, createdAt: now, active: 0, retired: false, uses: 0, pending: zero ? this.pending : new Map(), lastGlobalState: null };
+      core = this.createCore(args, now, zero ? this.pending : new Map());
       this.core = core;
     }
     core.active++;
