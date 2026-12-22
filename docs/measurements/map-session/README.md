@@ -7,6 +7,9 @@ The session also composes scoped overlays. Runtime images and gesture handling r
 
 ## Package checks
 
+The [feature-state probe](feature-state.md) separates submission from drawing.
+It compares transfer sizes and rendered pixels for direct and scoped selections.
+
 The [shared tests](../../../packages/ml2drender/tests/session.ts) exercise both backends.
 With red applied, submitting blue and red without awaiting blue yields
 `superseded` and `unchanged`. Pixels stay red. An invalid batch preserves

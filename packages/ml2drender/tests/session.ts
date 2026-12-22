@@ -122,6 +122,49 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   assert.deepEqual(await pixel(map), [255, 0, 0, 255]);
   map.dispose();
 
+  // Restore the whole selection on a new handle. A warm one must get
+  // replacements, including removed keys, keyed by source/layer/string ID.
+  for (const ttlMs of [0, 60_000]) {
+    const selected = create({ cache: { ttlMs } });
+    const other = [
+      { source: 'g', sourceLayer: '', id: 1, state: { selected: true } },
+      { source: 'g', sourceLayer: 'land', id: 1, state: { selected: true } },
+      { source: 'elsewhere', id: 1, state: { selected: true } },
+    ];
+    const on = { source: 'g', id: 1, state: { selected: true } };
+    const off = { source: 'g', id: '1', state: { other: true } };
+    const check = async (featureState: MapSnapshot['featureState'], active: boolean) => {
+      const input = { ...snapshot, featureState };
+      const outcome = await selected.submit(input);
+      assert.ok(outcome.status === 'applied' || outcome.status === 'unchanged');
+      const frame = (await selected.render())!;
+      const fresh = create();
+      try {
+        await fresh.submit(input);
+        assert.deepEqual(frame.image.data, (await fresh.render())!.image.data);
+        assert.deepEqual(await pixel(selected), active ? [0, 0, 255, 255] : [0, 255, 0, 255]);
+      } finally {
+        fresh.dispose();
+      }
+    };
+    try {
+      await check([on, ...other], true);
+      await check([off, ...other], false);
+      await check([...other, on], true);
+      await check(other, false);
+      await check([on, off, ...other], true); // duplicates merge in declaration order
+      await check([on, { ...on, state: { selected: false } }, ...other], false);
+      // Two submissions between draws. The first one never reached this handle.
+      await selected.submit({ ...snapshot, featureState: [off, ...other] });
+      await check([on, ...other], true);
+      await selected.submit(red);
+      await check([on, ...other], true);
+      await check(undefined, false);
+    } finally {
+      selected.dispose();
+    }
+  }
+
   // Stable branches need no traversal in immutable mode. Fresh equal
   // records (including reordered keys) still skip publication.
   let reads = 0;
