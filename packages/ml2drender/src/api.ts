@@ -350,12 +350,19 @@ export interface ScreenCamera {
   unproject(x: number, y: number): [lng: number, lat: number] | null;
 }
 
+/** Detached from the live renderer. The session owns it until retirement. */
+export interface FeatureIndex {
+  query(request: string): string;
+  dispose(): void;
+}
+
 /** Result of one backend render, with its own per-frame progressive/fade status. */
 export interface RenderResult {
   bytes: Uint8Array<ArrayBuffer>;
   isLoading: boolean;
   isFading: boolean;
   camera?: ScreenCamera;
+  index?: FeatureIndex;
 }
 
 /** What a package runs the core on. Its errors reach the caller as they are. */

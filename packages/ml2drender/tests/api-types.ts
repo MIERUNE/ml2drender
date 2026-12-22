@@ -1,6 +1,19 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { MapRenderer, type InitOptions, type LayerEdit } from '../src/index';
+import { createMapSession, MapRenderer, type FeatureQueryResult, type InitOptions, type LayerEdit } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
+
+function pick(): FeatureQueryResult | undefined {
+  const session = createMapSession({ queryable: true, wasm });
+  const displayed = session.presented.getSnapshot();
+  const result = displayed?.queryRenderedFeatures([[0, 2], [20, 5]], {
+    layers: ['places', { scope: 'search', id: 'pins' }],
+    filter: ['==', ['get', 'kind'], 'site'],
+  });
+  // @ts-expect-error A point needs both coordinates.
+  displayed?.queryRenderedFeatures([0]);
+  session.dispose();
+  return result;
+}
 
 async function pngResponse() {
   const style: StyleSpecification = await (await fetch('https://example.com/style.json')).json();

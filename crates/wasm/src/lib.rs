@@ -15,37 +15,84 @@ use std::cell::RefCell;
 thread_local! {
     // Handles are local to one instance and never recycled. Renderer::from_style
     // clones the Arcs it needs, so eviction cannot invalidate a live renderer.
-    static STYLES: RefCell<Styles> = const { RefCell::new(Styles { last: 0, entries: Vec::new() }) };
+    static STYLES: RefCell<Handles<CompiledStyle>> = const { RefCell::new(Handles::new()) };
+    static INDEXES: RefCell<Handles<Box<ml2drender::FeatureIndex>>> = const { RefCell::new(Handles::new()) };
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// Numeric results of point, camera and tile matrix queries, read via `xy_ptr`.
     static XY: RefCell<[f64; 6]> = const { RefCell::new([0.0; 6]) };
 }
 
-struct Styles {
+struct Handles<T> {
     last: u32,
-    entries: Vec<(u32, CompiledStyle)>,
+    entries: Vec<(u32, T)>,
 }
 
-impl Styles {
-    fn insert(&mut self, style: CompiledStyle) -> u32 {
+impl<T> Handles<T> {
+    const fn new() -> Self {
+        Self { last: 0, entries: Vec::new() }
+    }
+
+    fn insert(&mut self, value: T) -> u32 {
         let Some(handle) = self.last.checked_add(1) else {
-            set_out(b"Style handles exhausted".to_vec());
+            set_out(b"Handles exhausted".to_vec());
             return 0;
         };
         self.last = handle;
-        self.entries.push((handle, style));
+        self.entries.push((handle, value));
         handle
+    }
+
+    fn free(&mut self, handle: u32) {
+        if let Some(i) = self.entries.iter().position(|(id, _)| *id == handle) {
+            self.entries.swap_remove(i);
+        }
     }
 }
 
 /// Release the style handle. Renderers created from it remain valid.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_free(handle: u32) {
-    STYLES.with_borrow_mut(|styles| {
-        if let Some(i) = styles.entries.iter().position(|(id, _)| *id == handle) {
-            styles.entries.swap_remove(i);
-        }
+    STYLES.with_borrow_mut(|styles| styles.free(handle));
+}
+
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_enable_feature_queries(r: *mut Renderer) {
+    unsafe { &mut *r }.enable_feature_queries();
+}
+
+/// Detach the index without disturbing the last render's RGBA output.
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_take_feature_index(r: *mut Renderer) -> u32 {
+    let Some(index) = unsafe { &mut *r }.take_feature_index() else { return 0 };
+    INDEXES.with_borrow_mut(|indexes| indexes.insert(index))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn feature_index_free(handle: u32) {
+    INDEXES.with_borrow_mut(|indexes| indexes.free(handle));
+}
+
+/// # Safety
+/// `ptr` and `len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn feature_index_query(handle: u32, ptr: *const u8, len: usize) -> u32 {
+    let request = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
+    let result = INDEXES.with_borrow(|indexes| {
+        let (_, index) = indexes
+            .entries
+            .iter()
+            .find(|(id, _)| *id == handle)
+            .ok_or_else(|| ml2drender::Error::Unsupported("feature index expired".into()))?;
+        index.query_json(&request)
     });
+    let ok = result.is_ok();
+    set_out(result.unwrap_or_else(|error| error.to_string()).into_bytes());
+    ok as u32
 }
 
 fn set_out(bytes: Vec<u8>) {

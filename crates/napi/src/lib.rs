@@ -106,6 +106,23 @@ impl ScreenCamera {
     }
 }
 
+/// Independent of the renderer's mutex, including while the next frame draws.
+#[napi]
+pub struct FeatureIndex(Option<Box<ml2drender::FeatureIndex>>);
+
+#[napi]
+impl FeatureIndex {
+    #[napi]
+    pub fn query(&self, request: String) -> Result<String> {
+        self.0.as_ref().ok_or_else(|| Error::from_reason("Feature index expired"))?.query_json(&request).map_err(error)
+    }
+
+    #[napi]
+    pub fn dispose(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// A renderer that moves between threads as a whole.
 struct Movable(ml2drender::Renderer);
 
@@ -152,6 +169,16 @@ impl Renderer {
     #[napi]
     pub fn screen_camera(&self) -> Result<Option<ScreenCamera>> {
         with(&self.inner, |r| r.screen_camera().map(ScreenCamera))
+    }
+
+    #[napi]
+    pub fn enable_feature_queries(&self) -> Result<()> {
+        with(&self.inner, |r| r.enable_feature_queries())
+    }
+
+    #[napi]
+    pub fn take_feature_index(&self) -> Result<FeatureIndex> {
+        with(&self.inner, |r| FeatureIndex(r.take_feature_index()))
     }
 
     /// Draw a box of a CRS instead of a Mercator camera. Fails for a CRS the core does not support.

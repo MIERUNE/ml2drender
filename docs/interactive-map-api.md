@@ -1,6 +1,6 @@
 # Interactive maps with React and Svelte
 
-**Status** Proposed roadmap. The first step, presented coordinates, is implemented.
+**Status** Proposed roadmap. Both bindings expose presented coordinates, scoped overlays and circle queries.
 
 The goal is to support the workflows of [MapLibre GL JS](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/)
 through an API that a React or Svelte component can own. The baseline is
@@ -20,9 +20,9 @@ a server without a DOM, GPU, or live map widget.
 
 | What the application does | Boundary | Owner |
 | --- | --- | --- |
-| Declare persistent state | Submit one complete `MapSnapshot` after a committed UI update. Omitting a previously supplied override clears it. | The app owns style, view, global and feature state. Scoped overlays and images are planned. |
+| Declare persistent state | Submit one complete `MapSnapshot` after a committed UI update. Omitting a previously supplied override clears it. | The app owns style, scoped overlays, view, global and feature state. Runtime images are planned. |
 | Ask for a redraw | `session.subscribe(invalidate)` signals an applied change or resource arrival. The host schedules `render(nowMs)` and observes `needsRedraw`. | The host owns time and scheduling. The core reports needs and consumes responses. |
-| Read what is visible | `session.presented` exposes the last successful synchronous presentation. Its revision identifies the declaration and its sequence identifies the frame within the session. | The session publishes immutable coordinates. Future rendered-feature queries must use the matching placement and draw order. |
+| Read what is visible | `session.presented` exposes the last successful synchronous presentation. Its revision identifies the declaration and its sequence identifies the frame within the session. | The session publishes immutable coordinates and an optional index of displayed circles. |
 | Perform an action | A controller should translate gestures and commands such as `fitBounds` and `flyTo` into proposed views. | The app accepts, modifies or rejects an intent. Interruptions cancel motion by identity. Replaying state must never restart a command. |
 | Observe progress and errors | Submission outcomes, frame loading and fade flags exist. Per-resource progress, idle events and typed failures are planned. | A host loader handles I/O and cancellation. Report only results that still belong to the request. |
 
@@ -72,8 +72,8 @@ decision about the rendering model or host platform.
 | Priority | GL JS workflow | Current capability | Next acceptance test |
 | --- | --- | --- | --- |
 | P0 · delivered | [Project](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#project) a marker, [unproject](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#unproject) a click | `presented.getSnapshot()` and `presented.subscribe` work with style-driven flat, identity and zero-pitch globe views. | Keep the [camera and component comparisons](measurements/map-session/README.md) passing on both packages. |
-| P0 | Add, remove, move and inspect layers and sources across `setStyle` | Complete styles, atomic layer edits and state overrides work. Structural changes replace the document. The app currently composes one ID space. | Base A → B → A with colliding IDs, a missing anchor, a delayed A response and overlays mounted in either order. Preserve selection and declared order. |
-| P0 | [Query rendered features](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#queryrenderedfeatures) for hover, selection and layer events | Coordinate conversion is available. The session lacks a hit index. | Match GL JS point and box queries, layer and expression filters, topmost order, hidden labels and edge duplicates. A late query must identify its frame. |
+| P0 | Add, remove, move and inspect layers and sources across `setStyle` | Complete styles, atomic layer edits, scoped overlays and state overrides work. Structural changes replace the document. | Preserve selection and declared order across base A → B → A, including delayed resources and missing anchors. |
+| P0 · partial | [Query rendered features](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#queryrenderedfeatures) for hover, selection and layer events | Circle queries support CSS points, boxes and viewport, scoped layers, feature filters and frame identity. | Add fill holes and edges, line widths and joins, then placed symbols including collisions and fades. Compare ordering and tile fragments across layer types. |
 | P0 | Controlled pan, zoom, rotation, bounds and camera animation | `view` controls center, zoom, bearing, size and pixel ratio. The browser demo delegates input to GL JS. | Drag, interrupt inertia with an external view, resize, then fit bounds with padding. No feedback loop or stale motion. Compare input-to-display p50/p95 with direct camera control. |
 | P0 | Add, update and remove runtime images | Rust accepts registered images. Session snapshots cannot yet declare them. | Replace a same-name icon during a style swap. Delayed bytes from the old request cannot replace the new image. Check pixel ratio, SDF, fallbacks and computed image names. |
 | P1 | [Query source features](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#querysourcefeatures), update GeoJSON and inspect clusters | Sources render. Replacing inline data uses a style update. | Distinguish loaded tiles from visible features. Compare [ID-based edits](https://maplibre.org/maplibre-gl-js/docs/API/classes/GeoJSONSource/#updatedata) with full replacement. Check children, leaves, expansion zoom and unaffected tile reuse. |
@@ -105,6 +105,16 @@ also remain open. Test a highlight over base buildings when a replacement
 style drops the building source.
 
 ### Query the displayed frame
+
+With [`queryable: true`](../README.md#pick-displayed-circles), Rust captures the
+projected circles, evaluated radius and stroke, translation and tile features
+in draw order. A map-aligned globe circle uses the same projected mesh as the
+draw. Visibility, style filters and zoom determine eligibility. A transparent
+circle can still be queried. A query tests geometry, without reading back RGBA.
+The bindings detach each index before the renderer can draw again. The host
+receives only matching features. A session retires older indexes on presentation,
+discards pending indexes on revision changes and releases both on disposal.
+See the [comparison and component checks](measurements/map-session/README.md).
 
 For picking, keep the rendered index bounded to the displayed frame and
 outstanding work. Release replaced indexes. A query uses the placement,
