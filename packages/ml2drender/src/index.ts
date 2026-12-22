@@ -1,7 +1,7 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   abortReason, type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
-  fetchResource, type InitOptions as CommonInitOptions, type RenderResult, styleJson, StyleSnapshot,
+  fetchResource, type InitOptions as CommonInitOptions, type LayerEdit, type RenderResult, styleJson, StyleSnapshot,
   throwIfAborted, type TileRetention,
 } from './api.ts';
 
@@ -31,8 +31,9 @@ export interface InitOptions extends CommonInitOptions {
    * Default: 0 (static). Requires a positive cache TTL. Render again while isFading is true. */
   symbolFadeDuration?: number;
   /** Opt into progressive non-tiled views. Redraw on notification to pick up
-   * loaded resources or receive a background error. After setStyle succeeds,
-   * notifications continue for URLs still needed by the current view.
+   * loaded resources or receive a background error. After setStyle or
+   * editLayers succeeds, only URLs still needed by the current view can
+   * trigger notifications or surface queued errors.
    * Requires retained tiles and a positive TTL. Use one renderer per camera
    * and draw sequentially. */
   onInvalidate?: () => void;
@@ -435,15 +436,7 @@ class WasmBackend implements Backend {
           this.core = undefined;
         }
       }
-      if (live && (live.subscriptions?.size || live.backgroundErrors?.size)) {
-        // setStyle clears the tile and glyph URL mappings. Rebuild them for
-        // downloads that may finish before the first frame of the new style.
-        const needed = new Set(w.renderer_needs(live.handle) ? decoder.decode(this.output()).split('\n') : []);
-        for (const sub of live.subscriptions?.values() ?? []) sub.needed = needed.has(sub.url);
-        if (live.backgroundErrors) {
-          for (const url of live.backgroundErrors.keys()) if (!needed.has(url)) live.backgroundErrors.delete(url);
-        }
-      }
+      if (live) this.refreshNotifications(live);
       this.releaseGlyphStyle();
       this.style = this.reuseStyle && next instanceof Uint8Array ? json : next;
       this.snapshot = snapshot;
@@ -482,8 +475,26 @@ class WasmBackend implements Backend {
           if (!keep && !brokenInstances.has(w)) w.renderer_free(handle);
         }
       }
-      this.snapshot.record(json);
+      const edits = this.snapshot.record(json);
+      if (live) this.refreshNotifications(live, edits);
     });
+  }
+
+  private refreshNotifications(core: Core, edits?: readonly LayerEdit[]): void {
+    if (!core.subscriptions?.size && !core.backgroundErrors?.size) return;
+    // Scalar paint updates cannot change visibility or glyphs. Expressions
+    // and legacy functions may require new vector tile attributes.
+    if (edits?.every(edit => edit.type === 'paint' && (edit.value === null || typeof edit.value !== 'object'))) {
+      return;
+    }
+
+    // Rebuild URL mappings before in-flight downloads can finish. The next
+    // frame starts any new requests. A shared URL keeps its subscription.
+    const needed = new Set(this.wasm.renderer_needs(core.handle) ? decoder.decode(this.output()).split('\n') : []);
+    for (const sub of core.subscriptions?.values() ?? []) sub.needed = needed.has(sub.url);
+    if (core.backgroundErrors) {
+      for (const url of core.backgroundErrors.keys()) if (!needed.has(url)) core.backgroundErrors.delete(url);
+    }
   }
 
   // Local handles are unique to this snapshot. No other renderer can hit

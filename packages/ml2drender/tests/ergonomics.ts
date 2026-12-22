@@ -477,6 +477,93 @@ console.log('ok: progressive notifications follow the URLs kept by setStyle');
 }
 console.log('ok: setStyle retains tiles arriving before the next progressive frame');
 
+// 5c. Filter pending and queued glyph failures by URL after a successful edit.
+{
+  const style: StyleSpecification = {
+    version: 8, glyphs: 'fonts/{fontstack}/{range}.pbf',
+    sources: { p: { type: 'geojson', data: { type: 'Point', coordinates: [0, 0] } } },
+    layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': 'blue' } },
+      { id: 'label', type: 'symbol', source: 'p', layout: { 'text-field': 'A', 'text-font': ['Test'] } },
+    ],
+  };
+  const hide: LayerEdit = { type: 'layout', id: 'label', property: 'visibility', value: 'none' };
+  const color: LayerEdit = { type: 'paint', id: 'label', property: 'text-color', value: 'red' };
+  const cases: [string, boolean, (r: MapRenderer) => Promise<void>][] = [
+    ['hide', false, r => r.editLayers([color, hide])],
+    ['zoom', false, r => r.setLayerZoomRange('label', 3, 10)],
+    ['filter', false, r => r.setFilter('label', false)],
+    ['new range', false, r => r.setLayoutProperty('label', 'text-field', '東')],
+    ['same range', true, r => r.setLayoutProperty('label', 'text-field', 'B')],
+    ['paint', true, r => r.editLayers([color])],
+    ['rejected', true, r => assert.rejects(r.editLayers([
+      hide, { type: 'paint', id: 'label', property: 'text-opacity', value: -1 },
+    ]))],
+  ];
+  for (const [name, keep, edit] of cases) {
+    for (const timing of ['queued', 'late', 'handled'] as const) {
+      const pending = Promise.withResolvers<null>();
+      const failure = new Error(name);
+      const urls: string[] = [];
+      const errors: unknown[] = [];
+      let notices = 0;
+      const r = await MapRenderer.init(style, {
+        wasm, onInvalidate: () => { notices++; },
+        onError: timing === 'handled' ? err => errors.push(err) : undefined,
+        loadResource: async url => { urls.push(url); return urls.length === 1 ? pending.promise : null; },
+      });
+      assert.equal((await r.renderView(view)).isLoading, true);
+      if (timing !== 'queued') await edit(r);
+      pending.reject(failure);
+      await nextTurn();
+      if (timing === 'queued') await edit(r);
+      assert.deepEqual(urls, ['fonts/Test/0-255.pbf'], name);
+      assert.equal(notices, timing === 'queued' || keep ? 1 : 0, name);
+      if (timing === 'handled') {
+        assert.deepEqual(errors, keep ? [failure] : [], name);
+      } else if (keep) {
+        await assert.rejects(r.renderView(view), failure);
+      } else {
+        const frame = await r.renderView(view);
+        assert.deepEqual(centerPixel(frame.data, 64), [0, 0, 255, 255]);
+        assert.equal(frame.isLoading, name === 'new range', name);
+        if (frame.isLoading) assert.deepEqual(urls, ['fonts/Test/0-255.pbf', 'fonts/Test/26368-26623.pbf']);
+      }
+      r.dispose();
+    }
+  }
+
+  // Count resource scans while the first glyph download is in flight.
+  const pending = Promise.withResolvers<null>();
+  let scans = 0;
+  const instantiate = WebAssembly.instantiate;
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+    const { exports } = await instantiate(module);
+    const needs = exports.renderer_needs as (handle: number) => number;
+    return { exports: {
+      ...exports,
+      renderer_needs(handle: number) { scans++; return needs(handle); },
+    } };
+  });
+  const r = await MapRenderer.init(style, {
+    wasm, onInvalidate: () => {}, loadResource: () => pending.promise,
+  }).finally(() => spy.mock.restore());
+  assert.equal((await r.renderView(view)).isLoading, true);
+  const initial = scans;
+  await r.editLayers([color, { type: 'paint', id: 'label', property: 'text-opacity', value: 0.5 }]);
+  await r.setPaintProperty('label', 'text-color', null);
+  assert.equal(scans, initial, 'scalar paint edits reuse pending requests');
+  await r.setPaintProperty('label', 'text-color', ['case', ['has', 'kind'], 'red', 'blue']);
+  assert.equal(scans, initial + 1, 'expressions may require additional tile attributes');
+  await r.editLayers([color, hide]);
+  assert.equal((await r.renderView(view)).isLoading, false);
+  pending.reject(new Error('hidden glyph'));
+  await nextTurn();
+  assert.equal((await r.renderView(view)).isLoading, false);
+  r.dispose();
+}
+console.log('ok: layer edits suppress only obsolete progressive glyph errors');
+
 // 6. `ProjectedRenderer.project` and `unproject`.
 {
   const ortho = {
