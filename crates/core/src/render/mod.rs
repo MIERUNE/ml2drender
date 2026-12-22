@@ -1020,8 +1020,13 @@ impl FillPolygon {
     }
 
     /// Whether an affine `to_screen` puts every point off one side of `clip` (`outside_clip`).
-    fn off_screen(&self, to_screen: &impl Fn([f64; 2]) -> [f64; 2], clip: [usize; 4]) -> bool {
+    fn off_screen(&self, to_screen: &impl Fn([f64; 2]) -> [f64; 2], clip: [usize; 4], north_up: bool) -> bool {
         let [l, t, r, b] = self.bounds.map(f64::from);
+        // North-up Mercator keeps both axes independent, including translation.
+        // Opposite corners give the same four extrema with the same rounding.
+        if north_up {
+            return outside_clip(&[[l, t], [r, b]].map(to_screen), clip);
+        }
         outside_clip(&[[l, t], [r, t], [r, b], [l, b]].map(to_screen), clip)
     }
 
@@ -2241,6 +2246,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             BucketKey::geometry(layer, ctx)
         };
         let bucket = tf.bucket_keyed(key, || FillBucket::new(layer, ctx, tf, meters));
+        let Some((first, _)) = bucket.groups.first() else { continue };
         let mut outline = bucket.outline.borrow_mut();
         let mut triangles_buf = bucket.triangles.borrow_mut();
         let mut edge_cache = ctx.transform.is_projected().then(|| bucket.edge_cache.borrow_mut());
@@ -2273,7 +2279,6 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         // Edge polygons are retriangulated on screen and cannot share those vertices.
         let mut projected = Vec::new();
         let reuse = ctx.transform.is_projected() && antialias && pass == Pass::All;
-        let Some((first, _)) = bucket.groups.first() else { continue };
         let shared = [(*first, 0..bucket.polygons.len())];
         let groups = if shared_paint { &shared[..] } else { &bucket.groups };
         if !shared_paint && fill_scan.is_none() {
@@ -2399,7 +2404,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 let polygon = &bucket.polygons[poly_idx];
                 let is_smooth_poly = tile_smooth && !polygon.edge && !clip_z0_tile && poly_near(polygon);
                 let is_flat_poly = tile_flat && is_smooth_poly;
-                if !ctx.transform.is_projected() && polygon.off_screen(&to_screen, target.clip) {
+                if tile_warp.is_none() && polygon.off_screen(&to_screen, target.clip, ctx.transform.bearing_rad == 0.) {
                     continue;
                 }
                 if is_flat_poly {
@@ -2696,7 +2701,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         drop(triangles_buf);
         drop(edge_cache);
         drop(outline);
-        prepared.push((tf, bucket, outlines, projected));
+        if !outlines.is_empty() {
+            prepared.push((tf, bucket, outlines, projected));
+        }
     }
     // Outlines are drawn after all fills (MapLibre's separate outline pass). Reading `occ`
     // while drawing needs it out of the target, so its culling is applied here instead.
@@ -2744,7 +2751,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
             for polygon in &bucket.polygons[range] {
                 let is_smooth_poly = tile_smooth && !polygon.edge && !clip_z0 && poly_near(polygon);
                 let is_flat_poly = tile_flat && is_smooth_poly;
-                if !ctx.transform.is_projected() && polygon.off_screen(&to_screen, target.clip) {
+                if tile_warp.is_none() && polygon.off_screen(&to_screen, target.clip, ctx.transform.bearing_rad == 0.) {
                     continue;
                 }
                 if is_flat_poly {
