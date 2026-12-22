@@ -6,13 +6,15 @@ and interpolation tolerance. The benchmark runs at zero pitch.
 
 ## What stays resident
 
-- Each compiled sky budgets 1 MiB for the span index and full-precision
-  colors together. Each 16-pixel span has masks for visited positions, ground
-  hits and stored colors. Missing colors beyond the budget are recomputed.
-  Replaying a row can visit a different subset of rays when opacity changes.
+- Each compiled sky budgets 1 MiB for indices and full-precision colors
+  together. The sparse cache uses masks per 16-pixel span for visited
+  positions, ground hits and stored colors. Large opaque ground views can
+  use [shared RGB endpoints](#reusing-opaque-ground-spans) instead. Only
+  one representation is live. Rays outside the budget are recomputed.
 - During motion, the camera or light changes too often to reuse entire rays.
   After two consecutive changes, if at least 10,000 cached rays hit the
-  atmosphere on the previous frame, moving skies can share a 1 MiB table of
+  atmosphere on the previous frame or it used the opaque span cache,
+  moving skies can share a 1 MiB table of
   Rayleigh and Mie densities. Adjacent f32 radii in the outer 65.536 km
   index the exact values of the original formula. Other radii still use
   the exponential functions. The first repeated view or disabling the
@@ -230,3 +232,125 @@ browser modules matched RGBA for 2,979 views. Final WASI memory held at
 122 pages for the original trace, 129 for motion and 123 for the CLI
 atmosphere scenes. With `gzip -6 -cn` the CLI shrank by 193 bytes and
 the browser module by 159 bytes.
+
+## Reusing opaque ground spans
+
+At zoom 4, panning east with a viewport light can leave the camera rays
+and sun direction unchanged while the satellite image underneath moves.
+On a 1024 × 1024 daylight frame, the sparse cache stored 49,176 colors
+and integrated 83,944 rays again on the next pan. All 65,536 intervals
+had already passed the existing midpoint test.
+
+For large opaque views inside the globe, the renderer can store just
+the full-precision RGB at each shared endpoint and a bit for each accepted
+interval. The same frame uses 67,584 slots (800.25 KiB including the
+bitset) and needs zero integrations on the next pan. Completely dark
+views can use the bits alone. Failed intervals still use adaptive
+sampling. The renderer checks destination opacity on every draw and
+invalidates the decisions on a change to the ray key or effective blend.
+
+The sparse index retains individual samples from subdivided intervals.
+When it can index every row, the renderer keeps it near the day/night
+boundary. On a 1024 × 512 evening pan, switching to endpoints there
+would have raised the number of repeated integrations from 8,424 to
+25,496. Larger views that exceed the index capacity benefit from the
+extra rows of endpoints even in the evening.
+
+### Satellite pan and zoom replay
+
+Compare `7716de1` with this change using Apple Silicon, Rust 1.100.1
+and Node 26.13.0. In each checkout build the browser module with
+`cargo build --locked --profile wasm --target wasm32-unknown-unknown -p ml2drender-wasm`.
+Run `node docs/measurements/globe-opaque-pans.mjs BASE.wasm HEAD.wasm`
+from the candidate checkout, passing both builds of
+`target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm`. The script uses
+the local GL JS `e99b5baab` atmosphere/base fixture, including its four
+zoom-1 satellite tiles enlarged at higher zooms.
+
+For each case warm up a pair of renderers for ten frames, then run six
+pairs of ten frames, alternating draw order. Measure thread CPU time
+around `renderView`, including the JS interface. Compare RGBA outside the
+timer. Take medians over frames 1–9 and then over pairs. Percentages use
+the median of paired changes. Pan from longitude 0° to 18° at the equator
+at zoom 4. The default viewport is 512 × 512 CSS pixels.
+
+| Output pixels and operation | Base → candidate (ms) | Change | Faster | Wasm pages |
+| --- | ---: | ---: | ---: | ---: |
+| 512 × 512, day (210°, 150°) | 3.96 → 3.96 | +0.5% | 3/6 | 90 → 90 |
+| 768 × 768, day | 20.16 → 8.28 | −58.9% | 6/6 | 146 → 138 |
+| 1024 × 1024, day | 56.99 → 15.36 | −73.2% | 6/6 | 207 → 202 |
+| 1024 × 1024, oblique (38°, 117°) | 53.68 → 14.64 | −72.7% | 6/6 | 207 → 202 |
+| 1024 × 1024, evening (90°, 90°) | 55.55 → 22.82 | −59.0% | 6/6 | 207 → 202 |
+| 1024 × 1024, default light | 15.24 → 13.87 | −9.0% | 6/6 | 189 → 189 |
+| 1024 × 512, evening | 11.93 → 11.95 | −0.3% | 4/6 | 146 → 146 |
+| 2048 × 1024, evening | 102.16 → 68.39 | −33.0% | 6/6 | 333 → 335 |
+| 1024 × 1024, map-anchored day | 55.51 → 55.97 | +0.7% | 0/6 | 272 → 267 |
+| 1024 × 1024, default zoom 1 → 1.9 | 23.26 → 23.46 | +1.3% | 0/6 | 230 → 230 |
+
+All 1,500 measured frames matched byte for byte. Zoom changes and
+map-anchored pans usually invalidate the rays and showed little benefit.
+Peak linear memory depends on allocation history. The wide evening case
+grew by two 64 KiB pages despite the unchanged 1 MiB per-sky budget.
+With `gzip -6 -cn` the browser module grew by 1,937 bytes and the WASI
+CLI by 2,831 bytes.
+
+### Solid background controls
+
+Run the original `atmosphere_cpu` and `--motion` traces above in 12
+alternating pairs of fresh processes. Take median render CPU time over
+frames 1–9, then the median paired change. For this run the WASI host
+supplied Node's `process.threadCpuUsage()` as the monotonic clock.
+
+Some smaller scenes slowed down. The native 512 × 512 still took
+0.307 → 0.324 ms (+5.8%). The map-anchored pan took +0.1% in the
+original trace and +8.5% in the motion trace, so the size of that change
+depends on the run. WASI SIMD measured −0.3% for the original still and
++4.7% for the westward map pan. The 1024 × 512 evening scene took +0.9%
+on native and +1.9% on WASI. The large wins above apply to repeated
+high-resolution pans with a fixed sun direction in camera space.
+
+All 240 frame hashes across the original, `--lights` and `--motion`
+traces matched the respective baseline on native and WASI. Fixture
+results and HyAB reports were unchanged on both targets. The browser
+module also matched RGBA for 2,979 views with `scripts/compare-wasm.ts`.
+
+### Recheck against `80b513c`
+
+The previous two tables and controls describe the initial prototype
+(`2716d67`). The revision selects the endpoint path before entering the
+sparse span loop. Consecutive camera or sun changes skip the opacity
+scan and use the sparse cache until the key repeats. On replay, a
+half-row interval bounded by two misses can also skip the sparse
+lookup if its block recorded only the right-hand miss. Such a block
+owns no colors, so skipping it preserves the offset for later samples.
+
+On the M4 Pro, build the browser module and run the satellite replay
+above twice with the same Node and Rust versions. The first run overlapped
+a native build and tests. A second run after they finished gave the
+numbers below. The 512 × 512 day pan measured +5.56% in the first run
+and +0.81% in the second. All 1,500 measured frames in each run were
+byte-identical to the baseline.
+
+| Output pixels and operation | Base → candidate (ms) | Paired change | Faster |
+| --- | ---: | ---: | ---: |
+| 512 × 512, day | 3.838 → 3.891 | +0.81% | 0/6 |
+| 768 × 768, day | 19.846 → 8.070 | −59.48% | 6/6 |
+| 1024 × 1024, day | 55.172 → 14.320 | −74.05% | 6/6 |
+| 1024 × 1024, oblique | 53.408 → 14.363 | −73.13% | 6/6 |
+| 1024 × 1024, evening | 55.758 → 22.570 | −59.60% | 6/6 |
+| 1024 × 1024, map-anchored day | 56.111 → 56.417 | +0.49% | 2/6 |
+| 2048 × 1024, evening | 100.597 → 67.454 | −33.05% | 6/6 |
+| 1024 × 1024, default zoom | 23.648 → 23.657 | +0.04% | 3/6 |
+
+For the native `atmosphere_cpu` controls use the commands above and ten
+alternating process pairs per trace. Frames 1–9 of the original
+512 × 512 still took 0.282 → 0.230 ms (median paired change −19.0%,
+10/10 faster). The viewport pan took −6.6%, blend changes −19.2% and the
+halo −12.5%. Map-anchored pans took +1.93% in the original trace and
++0.88% in the motion trace. The 1024 × 512 evening still took +1.32%.
+All 240 frame hashes across the three traces matched in each pair.
+
+All 1,877 native results and HyAB records were identical, including 15
+known failures. All 1,482 reuse checks passed with `ML2D_VERIFY_REUSE=1`.
+`node scripts/compare-wasm.ts BASE.wasm HEAD.wasm` matched 2,979 views.
+The browser module grew by 3,239 bytes with `gzip -6 -cn`.
