@@ -180,6 +180,83 @@ drawing the globe at its new position.
 | Background opacity 0.75 | 13.380 | 0.683 | 94.9% |
 | Large, fixed view | 19.142 | 3.253 | 82.8% |
 
+## Sharing scattering between reflected rows
+
+With a light in the camera's xz plane, reflecting a view ray in that
+plane preserves the distances to both spheres, all sampled densities
+and the angle between the ray and the sun. For a vertically centered
+clip we can therefore process opposite rows together. When the sparse
+cache is too small for the entire view, it prioritizes the center. An odd center row is drawn once. The rows share ray
+samples, including both endpoints of each span. Each row still uses
+its own map pixels to choose subdivisions and apply the screen blend.
+The cache can record the union of the positions requested by both rows.
+It retains the same one MiB limit. Only distinct hits count toward the
+density table threshold. The separate opaque chord cache keeps its existing
+row layout and does not pair rows.
+
+### Floating-point guard
+
+The direct case is `sun.y == 0`. An azimuth of 90 degrees can leave a
+residual near −1.22 × 10⁻¹⁶ from sin(π). For a nonzero residual the
+guard in `RayKey::can_pair_rows` admits a conservative subset of views
+where that term cannot change a rounded result. The original sun vector
+is preserved.
+
+- A width and height at most 16,384 and a focal length at most 24,576
+  bound the length before normalization below 32,768. Even width keeps
+  the horizontal pixel offset at least 0.5 in magnitude. A paired row
+  also has vertical offset of at least 0.5. Thus the two normalized
+  components have magnitudes above 1/65,536.
+- For camera distance 8–80 million meters from the center, the sampled
+  view distances are between 1 and 170 million meters. The closest
+  possible entry is over 1.5 million meters away and the far root is
+  bounded by twice the camera distance for unit rays. These loose bounds
+  allow for f32 rounding. Hence |p.y| exceeds 15 m and, for |sun.x| at
+  least 0.5, |p.x × sun.x| exceeds 7 m.
+- For |sun.y| at most 2 × 10⁻¹⁶ the y product in the left-to-right dot
+  product is below half an ulp of its first term. This holds for both the
+  normalized ray and the sample point (below 5 × 10⁻⁸ m for the latter).
+  Even 500 million meters of light travel would displace y by at most
+  10⁻⁷ m, below half an ulp of p.y. Thus the reflected light samples
+  have identical squared radii. Other directions and views outside the
+  guard keep the independent integration path.
+
+### Reflected row measurements against `301aa0a`
+
+On macOS arm64 with Rust 1.100.1, all 1,920 paired frame hashes matched
+across the three traces. The table reports the sum of render thread CPU
+time for frames 1 through 9 in each run. The light in the first three
+cases is at [1.5, 90, 90]. The last two use independent rows.
+
+| Motion trace | Base ms | Paired rows ms | Median change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| zoom | 61.104 | 36.080 | −40.7% | 8/8 |
+| zoom-high | 62.524 | 34.480 | −45.3% | 8/8 |
+| latitude | 40.147 | 23.296 | −41.7% | 8/8 |
+| zoom-default | 21.835 | 21.869 | +0.2% | 3/8 |
+| zoom-lit | 57.245 | 57.085 | −0.4% | 4/8 |
+
+Build the [camera trace](#camera-trace) in the baseline and candidate
+checkouts with the default features. Run each of these three commands
+in both checkouts eight times, alternating which checkout goes first.
+
+```sh
+target/release/examples/atmosphere_cpu
+target/release/examples/atmosphere_cpu --motion
+target/release/examples/atmosphere_cpu --lights
+```
+
+Compare each hash at the same trace, case and frame number. For timing,
+group by case, skip frame zero and sum `render_us` within each process.
+Take the median of the eight sums for each build and the median of the
+eight percentage changes calculated within pairs.
+
+For the WASI fixture check, follow the [reproduction steps](#reproduction)
+with `node scripts/render-wasm.ts atmosphere` in both checkouts. On the
+same baseline all 11 applicable cases passed, including the second draw
+on the same renderer. The `results.json` and `hyab.json` reports matched
+byte for byte.
+
 ## Browser module
 
 On the original `5b59216` base the default `ml2drender-wasm` build grew from 4,078,171 to 4,094,124 bytes.
@@ -206,7 +283,7 @@ Compare `results.json` by ID and hash in `target/test-report/render` and
 `target/test-report/wasm/render`. For timing, add `atmosphere` after
 `render-tests` or `render-wasm.ts` and sum `first_us` and `reuse_us`
 separately in each run's `reuse.json`. For the dense control, replace the
-two half-row loops in `Atmosphere::draw` with the following per-pixel loop.
+two half-row loops in `RayCache::draw` with the following per-pixel loop.
 
 ```rust
 for (x, pixel) in row.iter_mut().enumerate().take(x1).skip(x0) {
