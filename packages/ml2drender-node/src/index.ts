@@ -24,6 +24,9 @@ export { projectedStyle } from '../../ml2drender/src/api.ts';
 export {
   fitMercatorBounds, transformMercatorView, type MercatorFitOptions, type MercatorTransform,
 } from '../../ml2drender/src/camera.ts';
+export {
+  createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
+} from '../../ml2drender/src/motion.ts';
 export type { MapOverlay } from '../../ml2drender/src/overlays.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from '../../ml2drender/src/query.ts';
 

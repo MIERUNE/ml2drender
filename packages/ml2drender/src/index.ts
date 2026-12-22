@@ -12,6 +12,9 @@ export type {
 } from './session.ts';
 export { projectedStyle } from './api.ts';
 export { fitMercatorBounds, transformMercatorView, type MercatorFitOptions, type MercatorTransform } from './camera.ts';
+export {
+  createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
+} from './motion.ts';
 export type { MapOverlay } from './overlays.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
 
