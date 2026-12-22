@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::hash::FxHasher;
@@ -290,8 +291,7 @@ pub struct SymbolInstance {
 #[derive(Clone)]
 pub struct SymbolFeature {
     pub f: BucketFeature,
-    pub text: Option<Arc<Formatted>>,
-    pub font_stack: String,
+    pub text: Option<FeatureText>,
     pub icon: Option<String>,
     pub sort_key: Option<f64>,
 }
@@ -314,7 +314,7 @@ impl BucketSymbol {
     fn from_feature(mut feature: SymbolFeature, tiled: bool) -> Self {
         feature.f.geometry = Vec::new();
         let (text, text_colors, text_hash) = match feature.text {
-            Some(t) => {
+            Some(FeatureText { formatted: t, .. }) => {
                 let mut hash = FxHasher::default();
                 for section in &t.sections {
                     section.text.hash(&mut hash);
@@ -453,43 +453,35 @@ pub fn overlap_mode(layer: &Layer, ctx: &Ctx, tile: &RenderTile, kind: &str) -> 
     layer.layout_properties().overlap_mode(key, &eval_ctx).unwrap_or("never")
 }
 
+#[derive(Clone)]
 pub struct FeatureText {
-    pub text: Option<Arc<Formatted>>,
-    pub font_stack: String,
+    pub formatted: Arc<Formatted>,
+    font_stack: Rc<str>,
 }
 
-fn font_stack(font: &Value) -> String {
+fn font_stack(font: &Value) -> Rc<str> {
     match font {
-        Value::Array(a) => a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join(","),
-        _ => String::new(),
+        Value::Array(a) if a.len() == 1 => Rc::from(a[0].as_str().unwrap_or("")),
+        Value::Array(a) => a.iter().map(|v| v.as_str().unwrap_or("")).collect::<Vec<_>>().join(",").into(),
+        _ => Rc::from(""),
     }
 }
 
-/// What `feature_text` and `feature_icon` take from a layer's style for one tile, resolved once
-/// instead of per feature. Values that features can change are left to the feature.
+/// Text inputs shared by all features in a tile. Feature-dependent values are resolved later.
 #[derive(Default)]
 struct LabelStyle {
     has_text: bool,
     /// `text-field`, if the same expression result for every feature (before token resolution).
     text_field: Option<Arc<Formatted>>,
     /// The font stack, if the same for every feature.
-    font: Option<String>,
+    font: Option<Rc<str>>,
     /// `text-transform`, if the same for every feature.
     transform: Option<Value>,
-    /// Whether `text-field` / `icon-image` are resolved for `{token}`s.
+    /// Whether `text-field` is resolved for `{token}`s.
     text_tokens: bool,
-    icon_tokens: bool,
 }
 
-fn value_to_formatted(v: Value) -> Arc<Formatted> {
-    match v {
-        Value::Formatted(t) => t,
-        Value::Null => Arc::new(Formatted::new(vec![])),
-        v => Arc::new(Formatted::from(v.to_js_string())),
-    }
-}
-
-fn value_ref_to_formatted(v: &Value) -> Arc<Formatted> {
+fn value_to_formatted(v: &Value) -> Arc<Formatted> {
     match v {
         Value::Formatted(t) => Arc::clone(t),
         Value::Null => Arc::new(Formatted::new(vec![])),
@@ -499,7 +491,6 @@ fn value_ref_to_formatted(v: &Value) -> Arc<Formatted> {
 
 impl LabelStyle {
     fn new(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
-        let icon_tokens = layer.layout_properties().resolves_tokens(crate::expression::style::Layout::IconImage);
         let text_prop = layer.layout(crate::expression::style::Layout::TextField);
         let text_field = if text_prop.is_constant() {
             let v = ctx.layout(layer, crate::expression::style::Layout::TextField, None, tile);
@@ -510,11 +501,11 @@ impl LabelStyle {
                 _ => false,
             };
             if empty {
-                return Self { icon_tokens, ..Default::default() };
+                return Self::default();
             }
-            Some(value_to_formatted(v))
+            Some(value_to_formatted(&v))
         } else if text_prop.is_feature_constant() {
-            Some(value_to_formatted(ctx.layout(layer, crate::expression::style::Layout::TextField, None, tile)))
+            Some(value_to_formatted(&ctx.layout(layer, crate::expression::style::Layout::TextField, None, tile)))
         } else {
             None
         };
@@ -523,7 +514,7 @@ impl LabelStyle {
             .is_feature_constant()
             .then(|| ctx.layout(layer, crate::expression::style::Layout::TextFont, None, tile));
         if font_prop.is_constant() && matches!(&font, Some(Value::Array(a)) if a.is_empty()) {
-            return Self { icon_tokens, ..Default::default() };
+            return Self::default();
         }
         let transform = layer
             .layout(crate::expression::style::Layout::TextTransform)
@@ -535,7 +526,6 @@ impl LabelStyle {
             font: font.as_ref().map(font_stack),
             transform,
             text_tokens: layer.layout_properties().resolves_tokens(crate::expression::style::Layout::TextField),
-            icon_tokens,
         }
     }
 }
@@ -548,12 +538,12 @@ fn feature_text(
     style: &LabelStyle,
     f: &BucketFeature,
     text_scan: &mut Option<crate::expression::plan::PropertyScan<'_>>,
-) -> FeatureText {
+) -> Option<FeatureText> {
     if !style.has_text {
-        return FeatureText { text: None, font_stack: String::new() };
+        return None;
     }
     let font_stack = match &style.font {
-        Some(stack) => stack.clone(),
+        Some(stack) => Rc::clone(stack),
         None => font_stack(&ctx.layout(layer, crate::expression::style::Layout::TextFont, Some(f), tile)),
     };
     let mut text = match &style.text_field {
@@ -566,7 +556,7 @@ fn feature_text(
                 row[0].to_json(),
                 ctx.layout(layer, crate::expression::style::Layout::TextField, Some(f), tile).to_json()
             );
-            value_ref_to_formatted(&row[0])
+            value_to_formatted(&row[0])
         }
     };
     let feature_transform;
@@ -597,13 +587,13 @@ fn feature_text(
             }
         }
     }
-    FeatureText { text: Some(text), font_stack }
+    Some(FeatureText { formatted: text, font_stack })
 }
 
-fn feature_icon(layer: &Layer, ctx: &Ctx, tile: &RenderTile, style: &LabelStyle, f: &BucketFeature) -> Option<String> {
+fn feature_icon(layer: &Layer, ctx: &Ctx, tile: &RenderTile, icon_tokens: bool, f: &BucketFeature) -> Option<String> {
     let name = match ctx.layout(layer, crate::expression::style::Layout::IconImage, Some(f), tile) {
         Value::ResolvedImage(i) => i.name.clone(),
-        Value::String(s) if style.icon_tokens => resolve_tokens(&f.feature.properties, &s),
+        Value::String(s) if icon_tokens => resolve_tokens(&f.feature.properties, &s),
         Value::String(s) => s.to_string(),
         _ => return None,
     };
@@ -641,8 +631,8 @@ fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyl
     features
         .into_iter()
         .map(|f| {
-            let FeatureText { text, font_stack } = feature_text(layer, ctx, &tf.tile, style, &f, &mut text_scan);
-            SymbolFeature { f, text, font_stack, icon: None, sort_key: None }
+            let text = feature_text(layer, ctx, &tf.tile, style, &f, &mut text_scan);
+            SymbolFeature { f, text, icon: None, sort_key: None }
         })
         .collect()
 }
@@ -665,15 +655,15 @@ pub fn glyph_dependencies(
     let labels = prepare_labels(layer, ctx, tf, &style);
     // Code points by font stack: Latin-1 (0..256) in a 256-bit mask and higher code points
     // deduplicated by sort before updating the BTreeSets.
-    let mut found: Vec<(&String, [u64; 4], Vec<u32>)> = Vec::new();
+    let mut found: Vec<(&str, [u64; 4], Vec<u32>)> = Vec::new();
     let check_vertical = (res.text_along_line() && keep_upright) || allow_vertical;
     for ft in &labels {
-        let Some(text) = &ft.text else { continue };
+        let Some(FeatureText { formatted: text, font_stack }) = &ft.text else { continue };
         // Vertical labels may swap punctuation for its vertical form.
         let vertical_forms =
             check_vertical && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
         for s in text.sections.iter().filter(|s| s.image.is_none()) {
-            let stack = s.font_stack.as_ref().unwrap_or(&ft.font_stack);
+            let stack = s.font_stack.as_deref().unwrap_or(font_stack);
             let i = match found.iter().position(|(f, _, _)| *f == stack) {
                 Some(i) => i,
                 None => {
@@ -709,7 +699,7 @@ pub fn glyph_dependencies(
     for (stack, ascii, mut extra) in found {
         let set = match out.get_mut(stack) {
             Some(set) => set,
-            None => out.entry(stack.clone()).or_default(),
+            None => out.entry(stack.to_owned()).or_default(),
         };
         for (word_idx, mut bits) in ascii.into_iter().enumerate() {
             let base = (word_idx as u32) << 6;
@@ -920,7 +910,7 @@ impl Builder<'_> {
         }
         let inputs = LayoutInputs::new(layer, self.ctx, &tile);
         let can_cache_shaping = inputs.can_cache_shaping(layer);
-        let mut shaping_cache: HashMap<String, Option<std::rc::Rc<Shaping>>> = HashMap::default();
+        let mut shaping_cache = HashMap::default();
         let mut compare_text: HashMap<String, Vec<P>> = HashMap::default();
         let mut sdf_icons: Option<bool> = None;
         // Most features place one instance with one text symbol. Reserve that much up front; the
@@ -959,16 +949,15 @@ impl Builder<'_> {
         prepared: Option<Vec<SymbolFeature>>,
     ) -> Vec<SymbolFeature> {
         let tile = tf.tile;
-        let has_icon = !self.layer.layout(crate::expression::style::Layout::IconImage).is_constant()
-            || self
-                .lay(crate::expression::style::Layout::IconImage, None, &tile)
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-            || matches!(self.lay(crate::expression::style::Layout::IconImage, None, &tile), Value::ResolvedImage(_));
+        let icon_image = crate::expression::style::Layout::IconImage;
+        let has_icon = !self.layer.layout(icon_image).is_constant() || {
+            let icon = self.lay(icon_image, None, &tile);
+            matches!(icon, Value::ResolvedImage(_)) || icon.as_str().is_some_and(|s| !s.is_empty())
+        };
         let point = res.placement == "point";
         let sort_prop = res.sort_by_key.then(|| self.layer.layout(crate::expression::style::Layout::SymbolSortKey));
-        let style = LabelStyle::new(self.layer, self.ctx, &tile);
-        let mut features = prepared.unwrap_or_else(|| prepare_labels(self.layer, self.ctx, tf, &style));
+        let icon_tokens = has_icon && self.layer.layout_properties().resolves_tokens(icon_image);
+        let mut features = prepared.unwrap_or_else(|| self.prepare_labels(tf));
         features.retain_mut(|label| {
             let f = &mut label.f;
             f.geometry = tf.scaled_geometry(f.index);
@@ -976,10 +965,10 @@ impl Builder<'_> {
                 return false;
             }
             let text = &label.text;
-            if let Some(t) = text {
+            if let Some(FeatureText { formatted: t, .. }) = text {
                 bucket.has_cursive_text |= t.sections.iter().any(|s| !super::unicode::allows_letter_spacing(&s.text));
             }
-            let icon = if has_icon { feature_icon(self.layer, self.ctx, &tile, &style, f) } else { None };
+            let icon = if has_icon { feature_icon(self.layer, self.ctx, &tile, icon_tokens, f) } else { None };
             if text.is_none() && icon.is_none() {
                 return false;
             }
@@ -994,7 +983,7 @@ impl Builder<'_> {
         });
         if res.placement == "line" {
             anchors::merge_lines(features.iter_mut().map(|s| {
-                let text = s.text.as_ref().map(|t| match t.sections.as_slice() {
+                let text = s.text.as_ref().map(|t| match t.formatted.sections.as_slice() {
                     [only] => Cow::Borrowed(only.text.as_str()),
                     many => Cow::Owned(many.iter().map(|s| s.text.as_str()).collect::<String>()),
                 });
@@ -1012,11 +1001,11 @@ impl Builder<'_> {
     fn layout_feature<'a>(
         &self,
         bucket: &mut SymbolBucket,
-        feature: &SymbolFeature,
+        feature: &'a SymbolFeature,
         fi: usize,
         res: &Resolved,
         inputs: &'a LayoutInputs,
-        shaping_cache: Option<&mut HashMap<String, Option<std::rc::Rc<Shaping>>>>,
+        shaping_cache: Option<&mut HashMap<&'a str, Option<Rc<Shaping>>>>,
         compare_text: &mut HashMap<String, Vec<P>>,
         sdf_icons: &mut Option<bool>,
         overscaling: f64,
@@ -1028,7 +1017,7 @@ impl Builder<'_> {
         let mut preclipped: Option<Vec<Vec<P>>> = None;
         if res.placement == "line"
             && feature.icon.is_none()
-            && feature.text.as_ref().is_none_or(|t| t.sections.iter().all(|s| s.image.is_none()))
+            && feature.text.as_ref().is_none_or(|t| t.formatted.sections.iter().all(|s| s.image.is_none()))
         {
             let clipped = anchors::clip_line(&f.geometry, 0.0, 0.0, EXTENT, EXTENT);
             if clipped.is_empty() {
@@ -1042,15 +1031,14 @@ impl Builder<'_> {
         let layout_icon_size = num(&get(&inputs.next_icon));
         let line_height = num(&get(&inputs.text_line_height)) * ONE_EM;
         let along_line = res.text_along_line();
-        let fontstack = &feature.font_stack;
 
         // (justification, shaping) in insertion order.
-        let mut horizontal: Vec<(&'static str, std::rc::Rc<Shaping>)> = Vec::new();
+        let mut horizontal: Vec<(&'static str, Rc<Shaping>)> = Vec::new();
         let mut vertical: Option<Shaping> = None;
         let keep_upright = inputs.keep_upright;
         let mut text_offset = [0.0, 0.0];
         let variable = self.variable_anchor_offset(f, &tile);
-        if let Some(text) = &feature.text {
+        if let Some(FeatureText { formatted: text, font_stack }) = &feature.text {
             let base_spacing = num(&get(&inputs.text_letter_spacing)) * ONE_EM;
             let spacing =
                 if base_spacing == 0.0 || text.sections.iter().all(|s| unicode::allows_letter_spacing(&s.text)) {
@@ -1078,7 +1066,7 @@ impl Builder<'_> {
                     text,
                     self.glyphs,
                     self.ctx.images,
-                    fontstack,
+                    font_stack,
                     max_width,
                     line_height,
                     anchor,
@@ -1122,11 +1110,11 @@ impl Builder<'_> {
                 let mut single_line = false;
                 for j in justifications {
                     if single_line {
-                        let first = std::rc::Rc::clone(&horizontal[0].1);
+                        let first = Rc::clone(&horizontal[0].1);
                         horizontal.push((j, first));
                     } else if let Some(s) = shape("center", j) {
                         single_line = s.lines.len() == 1;
-                        horizontal.push((j, std::rc::Rc::new(s)));
+                        horizontal.push((j, Rc::new(s)));
                     }
                 }
                 vertical = point_vertical();
@@ -1134,30 +1122,18 @@ impl Builder<'_> {
                 if justify == "auto" {
                     justify = shaping::anchor_justification(text_anchor);
                 }
-                let cached_key = shaping_cache.and_then(|cache| {
-                    if !can_vertical
-                        && spacing == base_spacing
-                        && let [s] = text.sections.as_slice()
-                        && s.image.is_none()
-                        && s.scale.is_none()
-                        && s.font_stack.is_none()
-                    {
-                        Some((cache, s.text.as_str()))
-                    } else {
-                        None
-                    }
-                });
-                let shaped = match cached_key {
-                    Some((cache, key)) => {
-                        if let Some(hit) = cache.get(key) {
-                            hit.clone()
-                        } else {
-                            let built = shape(text_anchor, justify).map(std::rc::Rc::new);
-                            cache.insert(key.to_string(), built.clone());
-                            built
-                        }
-                    }
-                    None => shape(text_anchor, justify).map(std::rc::Rc::new),
+                let build = || shape(text_anchor, justify).map(Rc::new);
+                let shaped = if let Some(cache) = shaping_cache
+                    && !can_vertical
+                    && spacing == base_spacing
+                    && let [s] = text.sections.as_slice()
+                    && s.image.is_none()
+                    && s.scale.is_none()
+                    && s.font_stack.is_none()
+                {
+                    cache.entry(&s.text).or_insert_with(build).clone()
+                } else {
+                    build()
                 };
                 if let Some(s) = shaped {
                     horizontal.push((static_j(justify), s));
@@ -1590,7 +1566,7 @@ impl Builder<'_> {
 
 struct AddSymbol<'a> {
     fi: usize,
-    horizontal: &'a [(&'static str, std::rc::Rc<Shaping>)],
+    horizontal: &'a [(&'static str, Rc<Shaping>)],
     vertical: Option<&'a Shaping>,
     shaped_icon: Option<&'a PositionedIcon>,
     vertical_icon: Option<&'a PositionedIcon>,
@@ -1995,8 +1971,10 @@ mod tests {
                 assert!(glyph_dependencies(layer, &ctx, &tf, &mut Default::default()).is_none());
                 let labels = prepare_labels(layer, &ctx, &tf, &style);
                 let label = &labels[0];
-                assert!(label.text.is_none() && label.font_stack.is_empty());
-                assert_eq!(feature_icon(layer, &ctx, &tile, &style, &label.f).as_deref(), Some("station"));
+                assert!(label.text.is_none());
+                let icon_tokens =
+                    layer.layout_properties().resolves_tokens(crate::expression::style::Layout::IconImage);
+                assert_eq!(feature_icon(layer, &ctx, &tile, icon_tokens, &label.f).as_deref(), Some("station"));
             }
         }
     }
@@ -2132,6 +2110,9 @@ mod tests {
         let mut deps = Default::default();
         let labels = glyph_dependencies(&style.layers[0], &ctx, &tf, &mut deps).unwrap();
         assert_eq!(labels.len(), 2);
+        let first = labels[0].text.as_ref().unwrap();
+        let second = labels[1].text.as_ref().unwrap();
+        assert!(Rc::ptr_eq(&first.font_stack, &second.font_stack));
         let cps = &deps["Noto Sans Regular"];
         // ASCII + Latin-1 ('ß') without verticalized '-' (no vertical chars in first label).
         assert!(cps.contains(&('S' as u32)));
@@ -2148,7 +2129,6 @@ mod tests {
     #[test]
     fn quad_arena_grows_in_bounded_chunks_without_reallocating() {
         use super::super::glyphs::{Glyph, Metrics};
-        use std::rc::Rc;
 
         assert!(size_of::<Quad>() <= 72, "Quad unexpectedly large: {} bytes", size_of::<Quad>());
         let glyph = Rc::new(Glyph {
