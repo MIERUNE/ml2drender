@@ -97,20 +97,6 @@ pub struct SpriteSpec {
     pub url: String,
 }
 
-impl SpriteSpec {
-    pub fn parse(sprite: &J) -> Vec<Self> {
-        let list = match sprite {
-            J::String(url) => vec![Self { id: "default".into(), url: url.clone() }],
-            J::Array(a) => a
-                .iter()
-                .filter_map(|s| Some(Self { id: s["id"].as_str()?.to_string(), url: s["url"].as_str()?.to_string() }))
-                .collect(),
-            _ => Vec::new(),
-        };
-        list.into_iter().filter(|s| !s.url.is_empty()).collect()
-    }
-}
-
 impl Sprites {
     pub fn new(specs: &[SpriteSpec], pixel_ratio: f64) -> Sprites {
         let format = if pixel_ratio > 1.0 { "@2x" } else { "" };

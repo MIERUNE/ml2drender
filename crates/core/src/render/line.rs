@@ -568,7 +568,7 @@ struct Gradient {
 impl Gradient {
     fn new(layer: &Layer, ctx: &Ctx, clips: &[(f64, f64)], width: usize) -> Gradient {
         let prop = layer.paint(crate::expression::style::Paint::LineGradient);
-        let nearest = prop.as_expression().is_some_and(|e| e.is_step());
+        let nearest = prop.is_step();
         let rows = clips
             .iter()
             .map(|&(start, end)| {
@@ -1250,8 +1250,7 @@ pub fn draw_line(
         let LineGeom::Tessellated(tess) = &*geom else { unreachable!() };
         let tileratio = 512.0 * 2f64.powf(floor_zoom.max(0.0) - tf.tile.canonical.z as f64) / EXTENT;
         let gradient = has_gradient.then(|| {
-            let step =
-                layer.paint(crate::expression::style::Paint::LineGradient).as_expression().is_some_and(|e| e.is_step());
+            let step = layer.paint(crate::expression::style::Paint::LineGradient).is_step();
             let width = if step {
                 let overzoom = if tf.tile.canonical.z == source_maxzoom {
                     (2f64.powf(map_max_zoom - tf.tile.canonical.z as f64)).ceil()

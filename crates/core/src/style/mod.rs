@@ -35,13 +35,13 @@ impl Clone for Layer {
 impl Layer {
     pub(crate) fn prepare(spec: ex::style::Layer, filter_batch: Option<Rc<ex::plan::FilterGroup>>) -> Self {
         // The opaque pass checks even hidden layers for a shader blend.
-        let blend =
-            spec.layer_type().layer_blend_key().is_none_or(|key| spec.paint(key).is_input_independent()).then(|| {
-                blend_at(
-                    &spec,
-                    &ex::EvalContext::at_zoom(0.0).with_supported_script(&crate::symbol::is_supported_script),
-                )
-            });
+        let blend = match spec.layer_type().layer_blend_key() {
+            None => Some(LayerBlend::Normal),
+            Some(key) => spec
+                .paint(key)
+                .constant_value()
+                .map(|v| v.as_str().and_then(LayerBlend::parse).unwrap_or(LayerBlend::Normal)),
+        };
         Self::with_metadata(spec, filter_batch, blend)
     }
 
@@ -130,16 +130,27 @@ impl Style {
     }
 
     pub fn parse(json: J) -> Self {
+        #[cfg(feature = "font-faces")]
+        let font_faces = crate::symbol::opentype::FontFaces::parse(&json["font-faces"]).map(Rc::new);
+        // The compiled sky also contains defaults. Only an explicit blend opts in.
+        let has_atmosphere = json.pointer("/sky/atmosphere-blend").is_some();
         // Keep lenient rendering of malformed styles without exposing ambiguous edits.
-        let editor = ex::style::LayerEditor::new(&json).ok();
-        let (layers, symbols) = match &editor {
-            Some(editor) => Self::prepare_layers(editor.layers()),
-            None => Self::prepare_layers(&ex::style::CompiledLayers::compile(&json).0),
-        };
+        let (parsed, editor) = ex::style::Style::parse_lenient_with_editor(json);
+        let parts = parsed.into_parts();
+        let atmosphere = parts
+            .sky
+            .filter(|_| has_atmosphere)
+            .map(|sky| Rc::new(crate::render::atmosphere::Atmosphere::new(sky, parts.light)));
+        let (layers, symbols) = Self::prepare_layers(&parts.layers);
         let state_readers = layers.iter().enumerate().filter_map(|(i, layer)| state_reader(i, layer)).collect();
-        let sprites = crate::sprite::SpriteSpec::parse(&json["sprite"]);
-        let glyphs = json["glyphs"].as_str().map(str::to_owned);
-        let projection = ex::style::RootProperties::from_style(&json).map(Rc::new);
+        let sprites = parts
+            .sprites
+            .into_iter()
+            .filter(|s| !s.url.is_empty())
+            .map(|s| crate::sprite::SpriteSpec { id: s.id, url: s.url })
+            .collect();
+        let glyphs = parts.glyphs;
+        let projection = parts.projection.map(Rc::new);
         let projection_state_keys = projection
             .as_ref()
             .and_then(|root| root.get(ex::style::Projection::Type))
@@ -149,13 +160,13 @@ impl Style {
             sprites,
             glyphs,
             #[cfg(feature = "font-faces")]
-            font_faces: crate::symbol::opentype::FontFaces::parse(&json["font-faces"]).map(Rc::new),
+            font_faces,
             layers,
             state_readers,
             symbols,
             projection,
             projection_state_keys,
-            atmosphere: crate::render::atmosphere::Atmosphere::compile(&json).map(Rc::new),
+            atmosphere,
             editor,
         }
     }
@@ -204,28 +215,14 @@ impl Style {
     }
 
     pub fn globeness_with_state(&self, zoom: f64, state: Option<&ex::GlobalState>) -> f64 {
+        let Some(projection) = self.projection.as_ref() else {
+            return 0.0;
+        };
         let mut env = ex::Environment::at_zoom(zoom).with_supported_script(self.script_check());
         if let Some(state) = state {
             env = env.with_global_state(state.clone());
         }
-        let Some(val) = self.projection.as_ref().and_then(|p| p.evaluate(ex::style::Projection::Type, &env)) else {
-            return 0.0;
-        };
-        let name_globeness = |name: &str| match name {
-            "vertical-perspective" => 1.0,
-            // MapLibre GL JS expands `"globe"` to `["interpolate", ["linear"], ["zoom"], 11, "vertical-perspective", 12, "mercator"]`.
-            "globe" => (12.0 - zoom).clamp(0.0, 1.0),
-            _ => 0.0,
-        };
-        match &val {
-            ex::Value::String(name) => name_globeness(name),
-            ex::Value::ProjectionDefinition(def) => {
-                let from = name_globeness(&def.from);
-                let to = name_globeness(&def.to);
-                (from + (to - from) * def.transition).clamp(0.0, 1.0)
-            }
-            _ => 0.0,
-        }
+        projection.globeness(&env)
     }
 }
 

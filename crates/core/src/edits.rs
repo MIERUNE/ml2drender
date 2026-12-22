@@ -52,34 +52,39 @@ impl Renderer {
         let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
         let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
         let editor = style.editor.as_mut().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
-        // Rounding changes the mesh even if the new distance is constant.
-        let mut draw_only = true;
-        let edits = edits.into_iter().inspect(|edit| {
-            draw_only &=
-                matches!(edit, LayerEdit::Paint { property, .. } if *property != "fill-rounded-corner-distance");
-        });
         let changes = editor.apply_edits(edits).map_err(|e| Error::Style(e.to_string()))?;
         if changes.edited.is_empty() {
             return Ok(());
         }
 
         let mut dirty = HashMap::default();
+        let mut filter_dirty = Vec::new();
         for &i in &changes.affected {
             let layer = &mut style.layers[i];
             let spec = &editor.layers()[i];
             let old = layer.layout_group_index();
             let new = spec.layout_group_index();
+            let paint_only = changes.is_paint_only(i);
+            // Rounding changes the mesh even for a constant paint value. A layout
+            // edit can also move an unchanged peer into or out of a group.
+            let rounded = |layer: &crate::expression::style::Layer| {
+                layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance)
+            };
+            let rebuild = !paint_only || (*spec.layer_type() == LayerType::Fill && (rounded(layer) || rounded(spec)));
             for group in [old, new] {
-                dirty.entry(group).or_insert(self.bucket_inputs[group]);
+                let (_, force) = dirty.entry(group).or_insert((self.bucket_inputs[group], false));
+                *force |= rebuild;
             }
-            // Paint edits can omit unchanged peers from `affected`. Update only
-            // this layer's contribution, including when it changes groups.
             self.bucket_inputs[old].remove(layer);
             self.bucket_inputs[new].add(spec);
             if changes.edited.binary_search(&i).is_ok() {
-                // An edited filter must no longer use the old shared selection.
                 let promote_id = layer.promote_id.take();
-                let filter_batch = if draw_only { layer.filter_batch.take() } else { None };
+                let filter_batch = if paint_only {
+                    layer.filter_batch.take()
+                } else {
+                    filter_dirty.push(i);
+                    None
+                };
                 *layer = style::Layer::prepare(spec.clone(), filter_batch);
                 layer.promote_id = promote_id;
             } else {
@@ -87,25 +92,31 @@ impl Renderer {
                 layer.spec = spec.clone();
             }
         }
+        if !filter_dirty.is_empty() {
+            for (i, group) in editor.layers().filter_groups_for_layers(&filter_dirty) {
+                style.layers[i].filter_batch = group.map(Rc::new);
+            }
+        }
         for &i in &changes.edited {
             style.update_state_reader(i);
         }
 
-        if draw_only {
-            // Reuse a constant fill/line mesh only while the whole group
-            // still needs the same feature data and coordinates.
-            dirty.retain(|&group, before| {
-                before.per_feature()
-                    || *before != self.bucket_inputs[group]
-                    || !matches!(style.layers[group].layer_type(), LayerType::Fill | LayerType::Line)
-            });
-        }
+        // Reuse a constant mesh only if every member still needs the same inputs.
+        dirty.retain(|&group, (before, force)| {
+            *force
+                || before.per_feature()
+                || *before != self.bucket_inputs[group]
+                || !matches!(style.layers[group].layer_type(), LayerType::Fill | LayerType::Line)
+        });
 
         let mut sources = HashSet::default();
         let mut reset_symbols = false;
-        for i in changes.edited {
+        for &i in &changes.edited {
             let layer = &style.layers[i];
-            reset_symbols |= *layer.layer_type() == LayerType::Symbol;
+            let paint_only = changes.is_paint_only(i);
+            if !paint_only {
+                reset_symbols |= *layer.layer_type() == LayerType::Symbol;
+            }
             if let Some(id) = layer.source()
                 && let Some(source) = self.sources.get_mut(id)
             {
@@ -213,6 +224,54 @@ mod tests {
         r.set_layer_zoom_range("b", None, None).unwrap();
         assert!(r.render().unwrap() == first);
         assert!(Rc::ptr_eq(&retained, &line(&r)));
+    }
+
+    #[test]
+    fn mixed_batch_refreshes_filters_without_evicting_unrelated_constant_meshes() {
+        let mut doc = example();
+        doc["sources"]["t"] = doc["sources"]["s"].clone();
+        doc["layers"][0]["filter"] = json!(true);
+        doc["layers"][2]["source"] = json!("t");
+        doc["layers"][2]["filter"] = json!(true);
+        let view = View::tile(0, 0, 0, 128);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let original = r.render().unwrap();
+        let fill = |r: &Renderer| {
+            r.sources["s"].buckets.borrow().values().find_map(|tile| tile.borrow().values().next().cloned()).unwrap()
+        };
+        let batch = |r: &Renderer, i: usize| r.style.layers[i].filter_batch.as_ref().unwrap().clone();
+        let (mesh, fills, lines) = (fill(&r), batch(&r, 1), batch(&r, 2));
+        r.apply_layer_edits([
+            LayerEdit::Paint { id: "b", property: "fill-color", value: json!("lime") },
+            LayerEdit::Filter { id: "border", filter: json!(false) },
+        ])
+        .unwrap();
+        doc["layers"][1]["paint"]["fill-color"] = json!("lime");
+        doc["layers"][2]["filter"] = json!(false);
+        let actual = r.render().unwrap();
+        assert!(actual != original);
+        assert!(actual == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+        assert!(Rc::ptr_eq(&mesh, &fill(&r)));
+        assert!(Rc::ptr_eq(&fills, &batch(&r, 1)));
+        assert!(!Rc::ptr_eq(&lines, &batch(&r, 2)));
+        assert!(r.bucket_inputs == crate::render::bucket_inputs(&r.style.layers));
+    }
+
+    #[test]
+    fn adding_and_clearing_rounding_rebuilds_the_fill_mesh() {
+        let mut doc = example();
+        doc["layers"].as_array_mut().unwrap().truncate(1);
+        let view = View::tile(0, 0, 0, 256);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let original = r.render().unwrap();
+        let key = "fill-rounded-corner-distance";
+        doc["layers"][0]["paint"][key] = json!(5000000);
+        r.set_paint_property("a", key, json!(5000000)).unwrap();
+        let rounded = r.render().unwrap();
+        assert!(rounded != original);
+        assert!(rounded == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+        r.set_paint_property("a", key, J::Null).unwrap();
+        assert!(r.render().unwrap() == original);
     }
 
     #[test]
@@ -482,6 +541,10 @@ mod tests {
             json["layers"][i]["filter"] = value;
             let mut fresh = Renderer::new(&json.to_string(), view).unwrap();
             assert_eq!(groups(&r), groups(&fresh));
+            assert_eq!(
+                r.style.layers.iter().map(|l| l.filter_batch.is_some()).collect::<Vec<_>>(),
+                fresh.style.layers.iter().map(|l| l.filter_batch.is_some()).collect::<Vec<_>>(),
+            );
             assert!(r.render().unwrap() == fresh.render().unwrap());
         }
     }

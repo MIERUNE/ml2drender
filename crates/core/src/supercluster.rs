@@ -3,7 +3,7 @@
 //! the order of features in a tile and the order `clusterProperties` are reduced in.
 
 use crate::expression::js::{number_to_string as js_number_to_string, round as js_round};
-use crate::expression::{EvalContext, Expression, Feature as EvalFeature, Object, Value};
+use crate::expression::{EvalContext, Object, Value};
 use crate::mvt::{Feature, GeomType, Layer};
 use std::sync::Arc;
 
@@ -203,11 +203,16 @@ pub struct ClusterIndex {
     cluster_props: Vec<Object>,
 }
 
-fn eval(e: &Expression, props: &Arc<Object>, accumulated: Option<Value>) -> Value {
-    let f = EvalFeature::new(crate::expression::Properties::Object(props.clone()));
-    let mut ctx = EvalContext::new(&f).with_supported_script(&crate::symbol::is_supported_script);
+fn eval(
+    scan: &mut crate::expression::ExpressionScan<'_>,
+    props: &crate::expression::Properties,
+    accumulated: Option<Value>,
+) -> Value {
+    let parts = crate::expression::FeatureParts { properties: props, geometry_type: None, id: None };
+    let mut ctx =
+        EvalContext::default().with_feature_parts(parts).with_supported_script(&crate::symbol::is_supported_script);
     ctx.accumulated = accumulated;
-    e.evaluate(&ctx)
+    scan.evaluate(&ctx)
 }
 
 impl ClusterIndex {
@@ -249,18 +254,26 @@ impl ClusterIndex {
     }
 
     /// The mapped properties of a point (`options.map`), or a cluster's accumulated ones.
-    fn map(&self, item: &Item) -> Object {
+    fn map(&self, item: &Item, map_scans: &mut [crate::expression::ExpressionScan<'_>]) -> Object {
         if item.num > 1 {
             return self.cluster_props[item.prop as usize].clone();
         }
-        let props = &self.points[item.id as usize].props;
-        self.options.properties.iter().map(|p| (p.name.clone(), eval(&p.map, props, None))).collect()
+        let props = crate::expression::Properties::Object(self.points[item.id as usize].props.clone());
+        self.options
+            .properties
+            .iter()
+            .zip(map_scans.iter_mut())
+            .map(|(p, scan)| (p.name.clone(), eval(scan, &props, None)))
+            .collect()
     }
 
     fn cluster(&mut self, tree: &mut Tree, zoom: i64) -> (Vec<i32>, Vec<Item>) {
         let o = &self.options;
         let r = o.radius / (o.extent * 2f64.powi(zoom as i32)) * SCALE;
         let reduce = !o.properties.is_empty();
+        let props_spec = self.options.properties.clone();
+        let mut map_scans: Vec<_> = props_spec.iter().map(|p| p.map.scan()).collect();
+        let mut reduce_scans: Vec<_> = props_spec.iter().map(|p| p.reduce.scan()).collect();
         let n_points = self.points.len() as i64;
         let (mut next_coords, mut next_data) = (Vec::new(), Vec::new());
         for index in 0..tree.data.len() {
@@ -291,14 +304,15 @@ impl ClusterIndex {
                     wy += tree.coords[n * 2 + 1] as f64 * n2;
                     if reduce {
                         if prop_index < 0 {
-                            let p = self.map(&tree.data[index]);
+                            let p = self.map(&tree.data[index], &mut map_scans);
                             prop_index = self.cluster_props.len() as i64;
                             self.cluster_props.push(p);
                         }
-                        let other = Arc::new(self.map(&tree.data[n]));
+                        let other =
+                            crate::expression::Properties::Object(Arc::new(self.map(&tree.data[n], &mut map_scans)));
                         let acc = &mut self.cluster_props[prop_index as usize];
-                        for p in self.options.properties.iter() {
-                            let v = eval(&p.reduce, &other, acc.get(&p.name).cloned());
+                        for (p, scan) in props_spec.iter().zip(reduce_scans.iter_mut()) {
+                            let v = eval(scan, &other, acc.get(&p.name).cloned());
                             acc.insert(p.name.clone(), v);
                         }
                     }
