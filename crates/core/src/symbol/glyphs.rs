@@ -207,6 +207,9 @@ pub struct Glyphs {
     stacks: HashMap<String, FontStack>,
     #[cfg(feature = "font-faces")]
     pub(super) faces: Option<Box<super::opentype::Faces>>,
+    /// Carried over to faces created by later style updates.
+    #[cfg_attr(not(feature = "font-faces"), allow(dead_code))]
+    linear_sdf: bool,
 }
 
 /// The code points of text by font stack.
@@ -247,8 +250,24 @@ impl Glyphs {
         match &style.font_faces {
             None => self.faces = None,
             Some(decl) if self.faces.as_ref().is_some_and(|faces| faces.matches(decl)) => {}
-            Some(decl) => self.faces = Some(Box::new(super::opentype::Faces::new(decl))),
+            Some(decl) => {
+                let mut faces = super::opentype::Faces::new(decl);
+                faces.set_linear(self.linear_sdf);
+                self.faces = Some(Box::new(faces));
+            }
         }
+    }
+
+    /// Encode glyphs drawn from declared fonts with linear coverage. Returns
+    /// whether glyphs already drawn were dropped.
+    pub(crate) fn set_linear_sdf(&mut self, linear: bool) -> bool {
+        self.linear_sdf = linear;
+        #[cfg(feature = "font-faces")]
+        if let Some(faces) = self.faces.as_mut() {
+            faces.set_linear(linear);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn has_faces(&self) -> bool {

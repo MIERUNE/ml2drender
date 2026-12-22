@@ -65,7 +65,7 @@ impl Face {
         ShaperFont::new(&self.font).nominal_glyph(cp).is_some_and(|id| id.to_u32() != 0)
     }
 
-    pub fn draw(&self, ctx: &mut ScaleContext, text: &str, vertical: bool) -> Option<Glyph> {
+    pub fn draw(&self, ctx: &mut ScaleContext, text: &str, vertical: bool, linear: bool) -> Option<Glyph> {
         let shaper = ShaperFont::new(&self.font);
         let mut buffer = Buffer::new();
         let c = text.chars().next()?;
@@ -159,7 +159,7 @@ impl Face {
             top: top as f64 / 2. - 27.5,
             advance: x / 2.,
         };
-        Glyph::local(&sdf::encode(&alpha, w, h), metrics)
+        Glyph::local(&sdf::encode(&alpha, w, h, linear), metrics)
     }
 }
 
