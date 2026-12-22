@@ -44,3 +44,20 @@ Node 26.13.0, using `scripts/bench.ts --filter globe --paired --thread-cpu --sam
   bearing/margin/DPR/camera invalidation, and `fill-translate`).
 - `ML2D_VERIFY_REUSE=1 target/release/ml2drender render-tests`: 1,155 pass / 15 fail /
   696 skip, 11/11 projected snapshots pass, 1,181/1,181 renderer reuse checks pass.
+
+## Redrawing a subdivided boundary
+
+The ring-only projection above requires a boundary that survived subdivision
+intact. A smooth tile can also cache an outline on its first draw by scanning
+the subdivided triangles. That outline may reference new midpoints. Keep
+projecting the full mesh for it on subsequent draws.
+
+On `a74b24c`, zooming from 1 through 4 at [0, 0] with OpenFreeMap Liberty
+in Globe mode (1062 × 420 CSS pixels, DPR 2) trapped at zoom 4. A diagnostic
+Wasm build reported vertex index 408 into a slice of length 397. The same
+trap occurred with atmospheric scattering disabled.
+
+Run `cargo test --locked -p ml2drender --lib globe_fill_redraw_keeps_subdivided_outline_vertices`
+for an offline reproduction. It draws a single vector tile with a hole at
+zoom 4 twice. Before the fix the second draw indexed vertex 51 in a slice
+of length 38. With the fix the two nonempty frames match byte for byte.
