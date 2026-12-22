@@ -6,6 +6,7 @@ use crate::expression::{Environment, Value};
 use crate::{View, reproject::Warp};
 use std::cell::RefCell;
 use std::f32::consts::PI;
+use std::sync::{Arc, Mutex, Weak};
 
 pub(crate) struct Atmosphere {
     sky: RootProperties<Sky>,
@@ -46,7 +47,7 @@ impl Atmosphere {
         [x as f32, y as f32, z as f32]
     }
 
-    pub fn draw(&self, target: &mut Target, view: &View, warp: &Warp, env: &Environment<'_>) {
+    pub fn draw(&self, target: &mut Target, view: &View, warp: &Warp, env: &Environment<'_>, retain: bool) {
         let Some(Value::Number(blend)) = self.sky.evaluate(Sky::AtmosphereBlend, env) else { return };
         let radius = warp.globe_radius_px();
         let distance = 1.5 * view.height as f64;
@@ -55,6 +56,9 @@ impl Atmosphere {
         let t = h.clamp(0., 1.);
         let blend = (blend.clamp(0., 1.) * warp.globeness() * t * t * (3. - 2. * t)) as f32;
         if !blend.is_finite() || blend <= 0. {
+            if retain {
+                *self.rays.borrow_mut() = RayCache::default();
+            }
             return;
         }
         let sun = self.sun(view, env);
@@ -65,29 +69,63 @@ impl Atmosphere {
             return;
         }
         let cx = target.w as f32 * 0.5 - 0.5;
-        let mut rays = self.rays.borrow_mut();
-        let offset = rays.prepare(RayKey { camera, focal, sun, size: [target.w, target.h] });
+        let key = RayKey { camera, focal, sun, size: [target.w, target.h], clip: target.clip };
+        let mid = (target.w / 2).clamp(x0, x1);
+        // Each half-row has a left endpoint and one block per span.
+        let count = |n: usize| if n == 0 { 0 } else { 1 + (n - 1).div_ceil(SPAN) };
+        let per_row = count(mid - x0) + count(x1 - mid);
+        let rows = if retain { (y1 - y0).min(MAX_BLOCKS / per_row) } else { 0 };
+        let first = y0 + (y1 - y0 - rows) / 2;
+        // One-shot renderers can share a style with a retained renderer.
+        // Use the uncached row path without touching its rays or motion history.
+        let mut shared = retain.then(|| self.rays.borrow_mut());
+        let mut bypass = RayCache::default();
+        let rays = match shared.as_deref_mut() {
+            Some(rays) => {
+                rays.prepare(key, rows * per_row);
+                rays
+            }
+            None => &mut bypass,
+        };
+        let RayCache { table, blocks, samples, .. } = rays;
+        let table = table.as_ref().map_or(&[][..], |t| t.as_slice());
+        let mut blocks = blocks.iter_mut();
         for y in y0..y1 {
+            // Keep the central rows on large targets. Other rays use the
+            // exact same integration without retaining their results.
+            let cached = (first..first + rows).contains(&y);
+            let mut next_block = || if cached { blocks.next() } else { None };
             let dy = target.h as f32 * 0.5 - (y as f32 + 0.5);
-            let mut sample = |x: usize| {
-                let index = (y * target.w + x).wrapping_sub(offset);
-                let scattering = rays.sample(index, || integrate(camera, normalize([x as f32 - cx, dy, -focal]), sun));
-                scattering.map(|(rgba, ground)| (rgba.map(|v| v * blend), ground))
-            };
+            let ray = |x: usize| integrate(camera, normalize([x as f32 - cx, dy, -focal]), sun, table);
             let row = &mut target.px[y * target.w..(y + 1) * target.w];
             // Distance from the axis is monotone on each half-row, so equal
             // endpoint regions cannot conceal either sphere's silhouette.
-            let mid = (target.w / 2).clamp(x0, x1);
             for range in [x0..mid, mid..x1] {
                 if range.is_empty() {
                     continue;
                 }
                 let last = range.end - 1;
-                let mut left = sample(range.start);
-                for x in (range.start..last).step_by(16) {
-                    let end = (x + 16).min(last);
+                let mut left = samples.span(next_block(), ray, blend)(range.start);
+                for x in (range.start..last).step_by(SPAN) {
+                    let end = (x + SPAN).min(last);
+                    let mut sample = samples.span(next_block(), ray, blend);
                     let right = sample(end);
-                    draw_span(&mut row[x..end], x, left, right, &mut sample);
+                    // No subspan of a translucent ground run can use opaque
+                    // interpolation. Walk it once without recursive bisection.
+                    let pixels = &mut row[x..end];
+                    if pixels[0][3] != 255
+                        && let (Some((rgba, true)), Some((_, true))) = (left, right)
+                        && pixels[1..].iter().all(|p| p[3] != 255)
+                    {
+                        screen(&mut pixels[0], rgba);
+                        for (i, pixel) in pixels.iter_mut().enumerate().skip(1) {
+                            if let Some((rgba, _)) = sample(x + i) {
+                                screen(pixel, rgba);
+                            }
+                        }
+                    } else {
+                        draw_span(pixels, x, left, right, &mut sample);
+                    }
                     left = right;
                 }
                 if let Some((rgba, _)) = left {
@@ -101,59 +139,144 @@ impl Atmosphere {
 // A ray can miss the air entirely, hit the surface, or just skim the limb.
 type Sample = Option<([f32; 4], bool)>;
 
-// Index by pixel, not traversal order: changing the blend or the map's
-// opacity can make the adaptive sampler split different spans. Only the
-// scattering integral is reusable. Always composite with the current frame.
 #[derive(PartialEq)]
 struct RayKey {
     camera: Vec3,
     focal: f32,
     sun: Vec3,
     size: [usize; 2],
+    clip: [usize; 4],
 }
+
+const SPAN: usize = u16::BITS as usize;
+// One MiB per sky, at most a quarter for the index. The independent
+// density table can use another MiB shared across active skies.
+const CACHE_BYTES: usize = 1024 * 1024;
+const MAX_BLOCKS: usize = CACHE_BYTES / 4 / size_of::<Block>();
+type DensityTable = Vec<[f32; 2]>;
 
 #[derive(Default)]
 struct RayCache {
     key: Option<RayKey>,
-    slots: Vec<u16>,
-    samples: Vec<Sample>,
+    blocks: Vec<Block>,
+    samples: Samples,
+    table: Option<Arc<DensityTable>>,
+    moving: bool,
 }
 
 impl RayCache {
-    const MAX_PIXELS: usize = 512 * 1024;
-    const EMPTY: u16 = u16::MAX;
-
-    // At most 1 MiB of indices and 1.25 MiB of samples per compiled sky.
-    // On larger targets center the cached region on the globe.
-    fn prepare(&mut self, key: RayKey) -> usize {
-        let pixels = key.size[0] * key.size[1];
-        if self.key.as_ref() != Some(&key) {
-            self.key = Some(key);
-            self.samples.clear();
-            // Every ray missing the atmosphere shares slot zero.
-            self.samples.push(None);
-            self.slots.clear();
-            let len = pixels.min(Self::MAX_PIXELS);
-            self.slots.reserve_exact(len);
-            self.slots.resize(len, Self::EMPTY);
+    fn prepare(&mut self, key: RayKey, n: usize) {
+        debug_assert!(n <= MAX_BLOCKS);
+        if self.key.as_ref() == Some(&key) {
+            self.table = None;
+            self.moving = false;
+            self.samples.limit = 0;
+            self.samples.offset = 0;
+            return;
         }
-        (pixels - self.slots.len()) / 2
+        // Wait for consecutive changes so isolated edits and pairs of
+        // identical frames don't repeatedly allocate a density table.
+        if self.moving && self.samples.hits >= 10_000 {
+            self.table.get_or_insert_with(density_table);
+        } else {
+            self.table = None;
+        }
+        self.moving = self.key.is_some();
+        self.key = Some(key);
+        if self.blocks.len() != n {
+            self.samples.colors = Vec::new();
+            self.blocks = vec![Block::default(); n];
+        } else {
+            self.blocks.fill(Block::default());
+            self.samples.colors.clear();
+        }
+        self.samples.limit = (CACHE_BYTES - n * size_of::<Block>()) / size_of::<[f32; 4]>();
+        self.samples.hits = 0;
+    }
+}
+
+// Keep three bit masks for each 16-pixel span. The left endpoint is
+// shared with the previous span, with a separate block at the row start.
+// A miss needs only a seen bit, a dark ground hit needs no color either.
+#[derive(Default, Clone, Copy)]
+struct Block {
+    seen: u16,
+    ground: u16,
+    stored: u16,
+}
+
+#[derive(Default)]
+struct Samples {
+    colors: Vec<[f32; 4]>,
+    // On replay limit is zero and offset walks the stored colors.
+    offset: usize,
+    limit: usize,
+    hits: usize,
+}
+
+impl Samples {
+    // Blocks are always visited in order. Within a block the blend and
+    // coverage can change which pixels are sampled and in which order.
+    // Each block covers at most SPAN consecutive positions, so x % SPAN
+    // gives a distinct bit. Store in bit order and look up by rank.
+    #[inline]
+    fn span<'a>(
+        &'a mut self,
+        block: Option<&'a mut Block>,
+        ray: impl Fn(usize) -> Sample + 'a,
+        blend: f32,
+    ) -> impl FnMut(usize) -> Sample + 'a {
+        let start = if self.limit != 0 {
+            self.colors.len()
+        } else {
+            let start = self.offset;
+            if let Some(b) = &block {
+                self.offset += b.stored.count_ones() as usize;
+            }
+            start
+        };
+        let mut block = block;
+        move |x| {
+            let value =
+                if let Some(b) = &mut block { self.sample(b, start, 1 << (x % SPAN), || ray(x)) } else { ray(x) };
+            value.map(|(rgba, ground)| (rgba.map(|v| v * blend), ground))
+        }
     }
 
     #[inline]
-    fn sample(&mut self, index: usize, compute: impl FnOnce() -> Sample) -> Sample {
-        let Some(slot) = self.slots.get_mut(index) else { return compute() };
-        if *slot != Self::EMPTY {
-            return self.samples[*slot as usize];
+    fn sample(&mut self, b: &mut Block, start: usize, bit: u16, compute: impl FnOnce() -> Sample) -> Sample {
+        let index = || start + (b.stored & (bit - 1)).count_ones() as usize;
+        if b.seen & bit != 0 {
+            let ground = b.ground & bit != 0;
+            if b.stored & bit == 0 {
+                return ground.then_some(([0.; 4], true));
+            }
+            return Some((self.colors[index()], ground));
         }
-        let result = compute();
-        if result.is_none() {
-            *slot = 0;
-        } else if self.samples.len() < Self::EMPTY as usize {
-            *slot = self.samples.len() as u16;
-            self.samples.push(result);
+        let value = compute();
+        if self.limit == 0 {
+            return value;
         }
-        result
+        if let Some((rgba, ground)) = value {
+            self.hits += 1;
+            if !ground || rgba != [0.; 4] {
+                let len = self.colors.len();
+                if len >= self.limit {
+                    return value;
+                }
+                if len == self.colors.capacity() {
+                    self.colors.reserve_exact(len.clamp(256, 4096).min(self.limit - len));
+                }
+                // Inserting into the current block moves at most 15 colors.
+                self.colors.insert(index(), rgba);
+                b.stored |= bit;
+            }
+            if ground {
+                b.ground |= bit;
+            }
+        }
+        b.seen |= bit;
+        value
     }
 }
 
@@ -190,6 +313,10 @@ fn draw_span(pixels: &mut [[u8; 4]], x: usize, left: Sample, right: Sample, samp
     {
         let step: [f32; 4] = std::array::from_fn(|c| (b[c] - a[c]) / pixels.len() as f32);
         if (0..4).all(|c| (a[c] + step[c] * mid as f32 - m[c]).abs() <= 0.25 / 255.) {
+            if a[3] == 0. && b[3] == 0. {
+                // Premultiplied endpoints give zero RGB throughout this chord.
+                return;
+            }
             for (i, dst) in pixels.iter_mut().enumerate() {
                 // Every destination is opaque. Screen leaves its alpha at 255.
                 screen::<3>(dst, std::array::from_fn(|c| a[c] + i as f32 * step[c]));
@@ -227,36 +354,80 @@ fn interval(origin: Vec3, ray: Vec3, radius: f32) -> Option<[f32; 2]> {
     Some([(b - s) / a, (b + s) / a])
 }
 
-fn density(p: Vec3, step: f32) -> [f32; 2] {
-    let h = dot(p, p).sqrt() - EARTH;
-    [(-h / 8000.).exp() * step, (-h / 1200.).exp() * step]
+fn air_density(radius: f32) -> [f32; 2] {
+    let h = radius - EARTH;
+    [(-h / 8000.).exp(), (-h / 1200.).exp()]
+}
+
+// The outer 65.536 km capture many of the sun samples. Use adjacent
+// f32 radii (0.5 m apart), without introducing additional rounding.
+// A sky drops its strong reference on the next repeated view or when
+// disabled. A Weak referencing the Vec does not retain its buffer.
+fn density_table() -> Arc<DensityTable> {
+    static TABLE: Mutex<Weak<DensityTable>> = Mutex::new(Weak::new());
+    let mut table = TABLE.lock().unwrap();
+    if let Some(existing) = table.upgrade() {
+        return existing;
+    }
+    let n = CACHE_BYTES / size_of::<[f32; 2]>();
+    let values = Arc::new((0..n).map(|i| air_density(f32::from_bits(AIR.to_bits() - i as u32))).collect());
+    *table = Arc::downgrade(&values);
+    values
+}
+
+fn density(table: &[[f32; 2]], p: Vec3, step: f32) -> [f32; 2] {
+    let radius = dot(p, p).sqrt();
+    // Lower altitudes and samples outside the atmosphere use the same
+    // exponential calculation as a first draw, including below ground.
+    let index = AIR.to_bits().wrapping_sub(radius.to_bits()) as usize;
+    let [r, m] = table.get(index).copied().unwrap_or_else(|| air_density(radius));
+    [r * step, m * step]
+}
+
+// For b = -dot(p, sun) > 1,800 km the distance d to the far atmosphere
+// is at least 2b. At the first of three solar midpoints (d/6), squared
+// radius is at most AIR^2 - 5*d^2/36. This puts the point over 40 km
+// underground, enough for Mie transmission to round to zero in f32.
+fn in_deep_shadow(p: Vec3, sun: Vec3) -> bool {
+    dot(p, sun) < -1_800_000. && (EARTH * EARTH..=AIR * AIR).contains(&dot(p, p))
 }
 
 // Integrate through the visible atmosphere. Five midpoint samples along the
 // camera ray each use three samples toward the sun to estimate optical depth.
-fn integrate(camera: Vec3, ray: Vec3, sun: Vec3) -> Sample {
+fn integrate(camera: Vec3, ray: Vec3, sun: Vec3, table: &[[f32; 2]]) -> Sample {
     let [near, mut far] = interval(camera, ray, AIR)?;
     let near = near.max(0.);
     let surface = interval(camera, ray, EARTH).filter(|t| t[0] > 0.);
     if let Some([ground, _]) = surface {
         far = far.min(ground);
     }
-    let step = (far - near) / 5.;
+    const STEPS: usize = 5;
+    let step = (far - near) / STEPS as f32;
     let mut time = near + step * 0.5;
+    // Use the same sequence of rounded positions as the integration loop.
+    // A ray through dark air still counts as a hit for adaptive sampling.
+    let mut probe = time;
+    if (0..STEPS).all(|_| {
+        let p = along(camera, ray, probe);
+        probe += step;
+        in_deep_shadow(p, sun)
+    }) {
+        return Some(([0.; 4], surface.is_some()));
+    }
     let mut depth = [0., 0.];
     let mut molecular = [0.; 3];
     let mut aerosol = [0.; 3];
-    'view: for _ in 0..5 {
+    'view: for _ in 0..STEPS {
         let p = along(camera, ray, time);
         time += step;
-        let [dr, dm] = density(p, step);
+        let [dr, dm] = density(table, p, step);
         depth[0] += dr;
         depth[1] += dm;
         let light_step = interval(p, sun, AIR)?[1] / 3.;
         let mut light_time = light_step * 0.5;
         let mut light_depth = [0., 0.];
         for _ in 0..3 {
-            let [r, m] = density(along(p, sun, light_time), light_step);
+            let [r, m] = density(table, along(p, sun, light_time), light_step);
             light_depth[0] += r;
             light_depth[1] += m;
             // A sun ray through the planet can have enormous optical depth.
@@ -294,6 +465,42 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn density_lookup_matches_direct_evaluation_including_the_boundaries() {
+        let table = density_table();
+        assert_eq!(table.capacity() * size_of::<[f32; 2]>(), CACHE_BYTES);
+        assert!(Arc::ptr_eq(&table, &density_table()));
+        for (i, &entry) in table.iter().enumerate() {
+            let radius = AIR - i as f32 * 0.5;
+            assert_eq!(entry, air_density(radius));
+        }
+        let low = AIR - (table.len() - 1) as f32 * 0.5;
+        for radius in [EARTH - 5_000., EARTH, low - 0.5, low, low + 0.5, AIR - 0.5, AIR, AIR + 0.5] {
+            let p = [0., 0., radius];
+            assert_eq!(density(&table, p, 1234.5), density(&[], p, 1234.5));
+        }
+    }
+
+    #[test]
+    fn shadow_test_implies_zero_transmission_at_the_first_solar_midpoint() {
+        for radius in [EARTH, EARTH + 50_000., AIR] {
+            let p = [0., 0., radius];
+            for b in [1_799_990., 1_800_010., 2_000_000., radius] {
+                let z = -b / radius;
+                let sun = [(1. - z * z).sqrt(), 0., z];
+                assert_eq!(in_deep_shadow(p, sun), b > 1_800_000.);
+                if in_deep_shadow(p, sun) {
+                    let step = interval(p, sun, AIR).unwrap()[1] / 3.;
+                    let first = along(p, sun, step * 0.5);
+                    let [_, m] = density(&[], first, step);
+                    assert_eq!((-MIE * m).exp(), 0.);
+                }
+            }
+        }
+        let down = [0., 0., -1.];
+        assert_eq!(integrate([0., 0., 8e6], down, down, &[]), Some(([0.; 4], true)));
+    }
+
+    #[test]
     fn globe_blend_tracks_state_zoom_and_camera_changes() {
         let base = json!({
             "version":8,"sources":{},"projection":{"type":"globe"},
@@ -325,33 +532,119 @@ mod tests {
         assert!(r.render().unwrap() == clear);
     }
 
-    #[test]
-    fn atmosphere_requires_an_explicit_blend_even_with_sky_defaults() {
-        let style = |sky| crate::style::Style::parse(json!({"version":8,"sky":sky,"sources":{},"layers":[]}));
-        assert!(style(json!({})).atmosphere.is_none());
-        assert!(style(json!({"atmosphere-blend":0})).atmosphere.is_some());
+    fn key(focal: f32) -> RayKey {
+        RayKey { camera: [0., 0., 8e6], sun: [0., 0., 1.], focal, size: [512, 512], clip: [0, 0, 512, 512] }
     }
 
     #[test]
-    fn ray_cache_handles_sparse_traversal_and_falls_back_at_both_limits() {
-        let key = |width| RayKey { camera: [0., 0., 8e6], sun: [0., 0., 1.], focal: 768., size: [width, 512] };
+    fn sparse_blocks_survive_different_traversal_and_blend() {
         let mut cache = RayCache::default();
-        assert_eq!(cache.prepare(key(768)), 0);
-        assert_eq!(cache.prepare(key(1026)), 512);
-        assert!(cache.slots.capacity() <= RayCache::MAX_PIXELS);
-        let value = Some(([0.1, 0.2, 0.3, 0.4], true));
-        assert_eq!(cache.sample(17, || value), value);
-        assert_eq!(cache.sample(9, || None), None);
-        cache.prepare(key(1026));
-        assert_eq!(cache.sample(9, || unreachable!()), None);
-        assert_eq!(cache.sample(17, || unreachable!()), value);
-        assert_eq!(cache.sample(usize::MAX, || value), value);
-        cache.samples.resize(u16::MAX as usize, None);
-        assert_eq!(cache.sample(18, || value), value);
-        assert_eq!(cache.sample(18, || None), None);
-        assert_eq!(cache.sample(17, || unreachable!()), value);
-        cache.prepare(key(768));
-        assert_eq!(cache.sample(17, || None), None);
+        let ray = |x| match x {
+            9 => None,
+            10 => Some(([0.; 4], true)),
+            11 => Some(([0.; 4], false)),
+            _ => Some(([x as f32; 4], true)),
+        };
+        cache.prepare(key(768.), 2);
+        {
+            let mut sample = cache.samples.span(cache.blocks.first_mut(), ray, 1.);
+            for x in [17, 9, 4, 16, 10, 11] {
+                assert_eq!(sample(x), ray(x));
+            }
+        }
+        assert_eq!(cache.samples.colors.len(), 4);
+        cache.samples.span(cache.blocks.get_mut(1), ray, 1.)(22);
+        cache.prepare(key(768.), 2);
+        {
+            let mut sample = cache.samples.span(
+                cache.blocks.first_mut(),
+                |x| {
+                    assert_eq!(x, 5);
+                    ray(x)
+                },
+                0.5,
+            );
+            for x in [11, 10, 9, 5, 16, 4, 17] {
+                assert_eq!(sample(x), ray(x).map(|(rgba, ground)| (rgba.map(|v| v * 0.5), ground)));
+            }
+        }
+        assert_eq!(cache.samples.span(cache.blocks.get_mut(1), |_| unreachable!(), 1.)(22), ray(22));
+        assert_eq!(cache.samples.span(None, ray, 1.)(38), ray(38));
+        let clipped = RayKey { clip: [1, 0, 512, 512], ..key(768.) };
+        cache.prepare(clipped, 2);
+        assert_eq!(cache.samples.span(cache.blocks.first_mut(), |_| None, 1.)(17), None);
+    }
+
+    #[test]
+    fn full_cache_stays_within_budget_and_recomputes_overflow() {
+        let mut cache = RayCache::default();
+        cache.prepare(key(768.), MAX_BLOCKS);
+        let limit = cache.samples.limit;
+        let hit = Some(([0.25; 4], true));
+        for block in cache.blocks.iter_mut().take(limit / SPAN + 1) {
+            let mut sample = cache.samples.span(Some(block), |_| hit, 1.);
+            for x in 0..SPAN {
+                assert_eq!(sample(x), hit);
+            }
+        }
+        assert_eq!(cache.samples.colors.len(), limit);
+        let bytes =
+            cache.blocks.capacity() * size_of::<Block>() + cache.samples.colors.capacity() * size_of::<[f32; 4]>();
+        assert!(bytes <= CACHE_BYTES);
+        cache.prepare(key(768.), MAX_BLOCKS);
+        for (i, block) in cache.blocks.iter_mut().take(limit / SPAN + 1).enumerate() {
+            let mut sample = cache.samples.span(Some(block), |_| None, 1.);
+            for x in 0..SPAN {
+                assert_eq!(sample(x), if i * SPAN + x < limit { hit } else { None });
+            }
+        }
+    }
+
+    #[test]
+    fn only_sustained_motion_holds_the_density_table() {
+        let mut cache = RayCache::default();
+        cache.prepare(key(768.), 1);
+        cache.samples.hits = 10_000;
+        cache.prepare(key(769.), 1);
+        assert!(cache.table.is_none());
+        cache.samples.hits = 10_000;
+        cache.prepare(key(770.), 1);
+        assert!(cache.table.is_some());
+        let hit = Some(([0.25; 4], true));
+        cache.samples.span(cache.blocks.first_mut(), |_| hit, 1.)(1);
+        cache.prepare(key(770.), 1);
+        assert!(cache.table.is_none());
+        assert_eq!(cache.samples.span(cache.blocks.first_mut(), |_| unreachable!(), 1.)(1), hit);
+        cache.samples.hits = 10_000;
+        cache.prepare(key(771.), 1);
+        assert!(cache.table.is_none());
+    }
+
+    #[test]
+    fn one_shot_render_leaves_shared_sky_untouched() {
+        let style = crate::CompiledStyle::compile(
+            &json!({"version":8,"sources":{},"projection":{"type":"globe"},
+                "sky":{"atmosphere-blend":1.0},"layers":[]})
+            .to_string(),
+        )
+        .unwrap();
+        let sky = style.style.atmosphere.as_ref().unwrap();
+        let view = View { width: 125, height: 93, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let mut once = Renderer::from_style(&style, view);
+        once.set_keep_buckets(false);
+        let first = once.render().unwrap();
+        assert!(sky.rays.borrow().key.is_none());
+        let mut live = Renderer::from_style(&style, view);
+        assert!(first == live.render().unwrap());
+        let cache = sky.rays.borrow();
+        assert!(!cache.blocks.is_empty());
+        assert!(!cache.samples.colors.is_empty());
+        // Any attempt to update this sky through the other renderer would
+        // now require an exclusive borrow, even if it drew the same pixels.
+        once.set_view(View { zoom: 1., ..view });
+        once.render().unwrap();
+        drop(cache);
+        assert!(first == live.render().unwrap());
     }
 
     #[test]
@@ -387,6 +680,13 @@ mod tests {
     }
 
     #[test]
+    fn atmosphere_requires_an_explicit_blend_even_with_sky_defaults() {
+        let style = |sky| crate::style::Style::parse(json!({"version":8,"sky":sky,"sources":{},"layers":[]}));
+        assert!(style(json!({})).atmosphere.is_none());
+        assert!(style(json!({"atmosphere-blend":0})).atmosphere.is_some());
+    }
+
+    #[test]
     fn light_anchor_selects_camera_or_rotating_map() {
         let view = View { bearing: 90., ..View::tile(0, 0, 0, 512) };
         let env = Environment::at_zoom(0.);
@@ -398,6 +698,15 @@ mod tests {
             let sun = sky.sun(&view, &env);
             assert!(sun.into_iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{anchor} {sun:?}");
         }
+    }
+
+    #[test]
+    fn dark_endpoints_still_require_the_midpoint_test() {
+        let mut sample = |x: usize| Some(([if x == 8 { 1. } else { 0. }; 4], true));
+        let mut row = [[20, 30, 40, 255]; 16];
+        draw_span(&mut row, 0, sample(0), sample(16), &mut sample);
+        assert_eq!(row[8], [255; 4]);
+        assert_eq!(row[2], [20, 30, 40, 255]);
     }
 
     #[test]
