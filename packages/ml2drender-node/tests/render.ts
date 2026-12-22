@@ -4,7 +4,10 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { type InitOptions, MapRenderer } from '../src/index.ts';
+import { createMapSession, type InitOptions, MapRenderer } from '../src/index.ts';
+import { checkSession } from '../../ml2drender/tests/session.ts';
+
+await checkSession(createMapSession);
 
 const style: StyleSpecification = {
   version: 8,

@@ -4,11 +4,14 @@
 // Run: node tests/ergonomics.ts (after pnpm build:wasm)
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { mock } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { MapRenderer } from '../src/index.ts';
+import { createMapSession, type LayerEdit, MapRenderer } from '../src/index.ts';
+import { checkSession } from './session.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+await checkSession(options => createMapSession({ ...options, wasm }));
 
 const polygonStyle: StyleSpecification = {
   version: 8,
@@ -32,6 +35,89 @@ const centerPixel = (data: Uint8ClampedArray, size: number) => {
   return [data[o], data[o + 1], data[o + 2], data[o + 3]];
 };
 const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 64 };
+
+// Watch the actual Wasm boundary, including submissions during initialization.
+{
+  const ready = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const instantiate = WebAssembly.instantiate;
+  const calls: string[] = [];
+  const clock: number[] = [];
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+    started.resolve();
+    await ready.promise;
+    const { exports } = await instantiate(module);
+    const wrapped = { ...exports };
+    for (const [name, fn] of Object.entries(exports)) {
+      if (typeof fn !== 'function') continue;
+      wrapped[name] = (...args: number[]) => {
+        calls.push(name);
+        if (name === 'renderer_render_frame_ms') clock.push(args[2]);
+        return fn(...args);
+      };
+    }
+    return { exports: wrapped };
+  });
+  const session = createMapSession({ wasm });
+  try {
+    const first = session.submit({ style: polygonStyle, view });
+    await started.promise;
+    const latest = { style: polygonStyle, view: { ...view, zoom: 2 } };
+    const replacement = session.submit(latest);
+    assert.equal((await first).status, 'superseded');
+    ready.resolve();
+    assert.equal((await replacement).status, 'applied');
+    assert.equal(spy.mock.callCount(), 1);
+    await session.render(42);
+    assert.deepEqual(clock, [42]);
+    calls.length = 0;
+    for (let i = 0; i < 100; i++) await session.submit(structuredClone(latest));
+    await session.submit({ ...latest, view, globalState: { active: true } });
+    assert.deepEqual(calls, []);
+    const style = structuredClone(polygonStyle);
+    style.layers[1].paint = { 'fill-color': '#00ff00', 'fill-opacity': 0.5 };
+    await session.submit({ style, view });
+    assert.equal(calls.filter(name => name === 'renderer_apply_layer_edits').length, 1);
+    style.layers.reverse();
+    await session.submit({ style, view });
+    assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
+  } finally {
+    ready.resolve();
+    session.dispose();
+    spy.mock.restore();
+  }
+}
+
+// A preview waits for notification. A replacement must stop listening to the
+// old download, including when both source definitions use the same URL.
+{
+  const old = Promise.withResolvers<null>();
+  const latest = Promise.withResolvers<null>();
+  let loads = 0;
+  let notifications = 0;
+  const session = createMapSession({
+    wasm, progressive: true, loadResource: () => ++loads === 1 ? old.promise : latest.promise,
+  });
+  session.subscribe(() => { notifications++; });
+  const style = (maxzoom: number): StyleSpecification => ({
+    ...polygonStyle, sources: { s: { type: 'geojson', data: 'polygon', maxzoom } },
+  });
+  await session.submit({ style: style(14), view });
+  const preview = await session.render(0);
+  assert.ok(preview?.image.isLoading && !preview.needsRedraw);
+  await session.submit({ style: style(15), view });
+  assert.ok((await session.render(1))?.image.isLoading);
+  assert.equal(loads, 2);
+  old.reject(new Error('obsolete'));
+  await nextTurn();
+  assert.equal(notifications, 2);
+  latest.resolve(null);
+  await nextTurn();
+  assert.equal(notifications, 3);
+  assert.equal((await session.render(2))?.image.isLoading, false);
+  session.dispose();
+}
+console.log('ok: session routing, host clock and progressive resource ownership');
 
 // 1. Dynamic layer edits (paint, layout, filter, zoom-range, atomic rollback, ttlMs: 0 replay, toStyle sync).
 {
@@ -93,6 +179,94 @@ const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 6
   zeroTtl.dispose();
 }
 console.log('ok: dynamic layer edits, rollback, toStyle sync, and ttlMs=0 replay');
+
+// Observe the actual batches sent to a newly created core, separately from live edits.
+{
+  const batches: LayerEdit[][] = [];
+  const instantiate = WebAssembly.instantiate;
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+    const { exports } = await instantiate(module);
+    const apply = exports.renderer_apply_layer_edits as (...args: number[]) => number;
+    return { exports: {
+      ...exports,
+      renderer_apply_layer_edits(handle: number, ptr: number, len: number) {
+        const bytes = new Uint8Array((exports.memory as WebAssembly.Memory).buffer, ptr, len);
+        batches.push(JSON.parse(new TextDecoder().decode(bytes)));
+        return apply(handle, ptr, len);
+      },
+    } };
+  });
+  const r = await MapRenderer.init(polygonStyle, { wasm, cache: { ttlMs: 100, reuseStyle: true } })
+    .finally(() => spy.mock.restore());
+  let now = 1;
+  const clock = mock.method(performance, 'now', () => now);
+  const expire = async () => {
+    const live = (await r.renderView(view)).data;
+    batches.length = 0;
+    now += 100;
+    assert.deepEqual((await r.renderView(view)).data, live);
+    return batches.slice();
+  };
+  try {
+    for (let i = 0; i < 100; i++) await r.setPaintProperty('fill', 'fill-color', i % 2 ? '#00ff00' : '#0000ff');
+    const first = await expire();
+    const green = { type: 'paint', id: 'fill', property: 'fill-color', value: '#00ff00' };
+    assert.equal(first.length, 1);
+    assert.deepEqual(first[0], [green]);
+
+    // Reverting to the original declaration needs no replay.
+    await r.setPaintProperty('fill', 'fill-color', '#ff0000');
+    assert.deepEqual(await expire(), []);
+
+    // Clearing an original property is itself an edit, and zoom bounds form a pair.
+    await r.setLayerZoomRange('fill', 3, 12);
+    const accepted: LayerEdit[] = [
+      { type: 'zoom-range', id: 'fill', min: null, max: 8 },
+      { type: 'paint', id: 'fill', property: 'fill-color', value: null },
+      { type: 'paint', id: 'fill', property: 'fill-opacity', value: 0.5 },
+      { type: 'layout', id: 'bg', property: 'visibility', value: 'none' },
+      { type: 'filter', id: 'fill', filter: ['==', ['get', 'kind'], 'a'] },
+    ];
+    await r.editLayers([{ type: 'filter', id: 'fill', filter: false }, ...accepted]);
+    await assert.rejects(r.editLayers([
+      { type: 'filter', id: 'fill', filter: false },
+      { type: 'paint', id: 'fill', property: 'fill-opacity', value: -1 },
+    ]));
+    const restored = await expire();
+    assert.equal(restored.length, 1);
+    assert.equal(restored[0].length, accepted.length);
+    assert.deepEqual(new Set(restored[0]), new Set(accepted));
+    await r.setStyle(polygonStyle);
+    assert.deepEqual(await expire(), []);
+
+    // A reset differs from the child's inherited declaration even when the
+    // child's own JSON omits the key. Restoring the inherited value is a no-op.
+    await r.setStyle({
+      ...polygonStyle,
+      layers: [
+        { id: 'parent', type: 'fill', source: 's', minzoom: 4, maxzoom: 8, layout: { visibility: 'none' } },
+        { id: 'child', ref: 'parent', paint: { 'fill-color': '#00ff00' } },
+      ],
+    } as unknown as StyleSpecification);
+    const resets: LayerEdit[] = [
+      { type: 'layout', id: 'child', property: 'visibility', value: null },
+      { type: 'zoom-range', id: 'child', min: null, max: null },
+    ];
+    await r.editLayers(resets);
+    assert.deepEqual(await expire(), [resets]);
+    assert.deepEqual(centerPixel((await r.renderView(view)).data, 64), [0, 255, 0, 255]);
+    const projected = r.projected({ name: 'eqc', projjson: {} }).toStyle({ tiles: () => 'tile' });
+    assert.equal(projected.layers[0].layout?.visibility, 'none');
+    assert.equal(projected.layers[1].layout?.visibility, undefined);
+    await r.setLayoutProperty('child', 'visibility', 'none');
+    await r.setLayerZoomRange('child', 4, 8);
+    assert.deepEqual(await expire(), []);
+  } finally {
+    clock.mock.restore();
+    r.dispose();
+  }
+}
+console.log('ok: expired cores restore only the latest changes in one batch');
 
 // 2. `setStyle` retains cached vector tiles while replacing layers and rejecting invalid styles atomically.
 {
@@ -387,6 +561,93 @@ console.log('ok: progressive notifications follow the URLs kept by setStyle');
   r.dispose();
 }
 console.log('ok: setStyle retains tiles arriving before the next progressive frame');
+
+// 5c. Filter pending and queued glyph failures by URL after a successful edit.
+{
+  const style: StyleSpecification = {
+    version: 8, glyphs: 'fonts/{fontstack}/{range}.pbf',
+    sources: { p: { type: 'geojson', data: { type: 'Point', coordinates: [0, 0] } } },
+    layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': 'blue' } },
+      { id: 'label', type: 'symbol', source: 'p', layout: { 'text-field': 'A', 'text-font': ['Test'] } },
+    ],
+  };
+  const hide: LayerEdit = { type: 'layout', id: 'label', property: 'visibility', value: 'none' };
+  const color: LayerEdit = { type: 'paint', id: 'label', property: 'text-color', value: 'red' };
+  const cases: [string, boolean, (r: MapRenderer) => Promise<void>][] = [
+    ['hide', false, r => r.editLayers([color, hide])],
+    ['zoom', false, r => r.setLayerZoomRange('label', 3, 10)],
+    ['filter', false, r => r.setFilter('label', false)],
+    ['new range', false, r => r.setLayoutProperty('label', 'text-field', '東')],
+    ['same range', true, r => r.setLayoutProperty('label', 'text-field', 'B')],
+    ['paint', true, r => r.editLayers([color])],
+    ['rejected', true, r => assert.rejects(r.editLayers([
+      hide, { type: 'paint', id: 'label', property: 'text-opacity', value: -1 },
+    ]))],
+  ];
+  for (const [name, keep, edit] of cases) {
+    for (const timing of ['queued', 'late', 'handled'] as const) {
+      const pending = Promise.withResolvers<null>();
+      const failure = new Error(name);
+      const urls: string[] = [];
+      const errors: unknown[] = [];
+      let notices = 0;
+      const r = await MapRenderer.init(style, {
+        wasm, onInvalidate: () => { notices++; },
+        onError: timing === 'handled' ? err => errors.push(err) : undefined,
+        loadResource: async url => { urls.push(url); return urls.length === 1 ? pending.promise : null; },
+      });
+      assert.equal((await r.renderView(view)).isLoading, true);
+      if (timing !== 'queued') await edit(r);
+      pending.reject(failure);
+      await nextTurn();
+      if (timing === 'queued') await edit(r);
+      assert.deepEqual(urls, ['fonts/Test/0-255.pbf'], name);
+      assert.equal(notices, timing === 'queued' || keep ? 1 : 0, name);
+      if (timing === 'handled') {
+        assert.deepEqual(errors, keep ? [failure] : [], name);
+      } else if (keep) {
+        await assert.rejects(r.renderView(view), failure);
+      } else {
+        const frame = await r.renderView(view);
+        assert.deepEqual(centerPixel(frame.data, 64), [0, 0, 255, 255]);
+        assert.equal(frame.isLoading, name === 'new range', name);
+        if (frame.isLoading) assert.deepEqual(urls, ['fonts/Test/0-255.pbf', 'fonts/Test/26368-26623.pbf']);
+      }
+      r.dispose();
+    }
+  }
+
+  // Count resource scans while the first glyph download is in flight.
+  const pending = Promise.withResolvers<null>();
+  let scans = 0;
+  const instantiate = WebAssembly.instantiate;
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+    const { exports } = await instantiate(module);
+    const needs = exports.renderer_needs as (handle: number) => number;
+    return { exports: {
+      ...exports,
+      renderer_needs(handle: number) { scans++; return needs(handle); },
+    } };
+  });
+  const r = await MapRenderer.init(style, {
+    wasm, onInvalidate: () => {}, loadResource: () => pending.promise,
+  }).finally(() => spy.mock.restore());
+  assert.equal((await r.renderView(view)).isLoading, true);
+  const initial = scans;
+  await r.editLayers([color, { type: 'paint', id: 'label', property: 'text-opacity', value: 0.5 }]);
+  await r.setPaintProperty('label', 'text-color', null);
+  assert.equal(scans, initial, 'scalar paint edits reuse pending requests');
+  await r.setPaintProperty('label', 'text-color', ['case', ['has', 'kind'], 'red', 'blue']);
+  assert.equal(scans, initial + 1, 'expressions may require additional tile attributes');
+  await r.editLayers([color, hide]);
+  assert.equal((await r.renderView(view)).isLoading, false);
+  pending.reject(new Error('hidden glyph'));
+  await nextTurn();
+  assert.equal((await r.renderView(view)).isLoading, false);
+  r.dispose();
+}
+console.log('ok: layer edits suppress only obsolete progressive glyph errors');
 
 // 6. `ProjectedRenderer.project` and `unproject`.
 {

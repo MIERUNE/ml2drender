@@ -37,13 +37,23 @@ impl Policy {
         #[cfg(feature = "font-faces")]
         let policy = {
             let mut policy = policy;
-            let limits: BTreeMap<String, Exception> =
+            // The Wasm font test also reads font-faces.json. Each of those
+            // styles must request a declared font and is skipped by default.
+            let faces: BTreeMap<String, Exception> =
                 serde_json::from_str(include_str!("../tests/font-faces.json")).unwrap();
-            for (id, limit) in limits {
-                assert!(!policy.known_failures.contains_key(&id));
+            for id in faces.keys() {
+                assert!(!policy.known_failures.contains_key(id));
+                policy.font_ids.push(id.clone());
+            }
+            // Host glyphs improve cases already covered by the PBF-only run.
+            let local: BTreeMap<String, Exception> =
+                serde_json::from_str(include_str!("../tests/local-glyph-limits.json")).unwrap();
+            for id in local.keys() {
+                assert!(policy.known_failures.remove(id).is_some(), "missing PBF baseline: {id}");
+            }
+            for (id, limit) in faces.into_iter().chain(local) {
                 assert!(limit.max_diff_pixels.is_some() && limit.max_hyab_rmse.is_some_and(|n| n >= 0.));
                 assert!(limit.reason.as_ref().is_some_and(|s| !s.trim().is_empty()));
-                policy.font_ids.push(id.clone());
                 assert!(policy.overrides.insert(id, limit).is_none());
             }
             policy
@@ -247,6 +257,18 @@ mod tests {
         for id in ids.keys() {
             let count = policy.expected_ids().filter(|&expected| expected == id).count();
             assert_eq!(count, usize::from(cfg!(feature = "font-faces")), "{id}");
+        }
+    }
+
+    #[test]
+    fn local_glyphs_upgrade_existing_comparisons_without_changing_coverage() {
+        let policy = Policy::load();
+        let ids: BTreeMap<String, Exception> =
+            serde_json::from_str(include_str!("../tests/local-glyph-limits.json")).unwrap();
+        for id in ids.keys() {
+            assert_eq!(policy.expected_ids().filter(|&expected| expected == id).count(), 1, "{id}");
+            assert_eq!(policy.known_failures.contains_key(id), !cfg!(feature = "font-faces"), "{id}");
+            assert_eq!(policy.overrides.contains_key(id), cfg!(feature = "font-faces"), "{id}");
         }
     }
 

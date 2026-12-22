@@ -37,7 +37,10 @@ mod trig;
 mod vector_tests;
 pub use projection::Projection;
 #[cfg(feature = "font-faces")]
-pub use symbol::{glyphs::Metrics as LocalGlyphMetrics, opentype::LocalGlyphs};
+pub use symbol::{
+    glyphs::Metrics as LocalGlyphMetrics,
+    opentype::{LocalFont, LocalGlyphs},
+};
 pub mod reproject;
 
 use hash::HashMap;
@@ -1108,13 +1111,10 @@ impl Renderer {
 
     /// Replace the style from a precompiled handle, reusing compatible cached resources.
     pub fn set_compiled_style(&mut self, compiled: &CompiledStyle) {
-        let pixel_ratio = match &self.projected {
-            Some(ActiveProjection::Globe { view, .. }) => view.pixel_ratio,
-            Some(ActiveProjection::Projected(v, _)) => v.pixel_ratio,
-            None => self.view.pixel_ratio,
-        };
         if self.style.sprites != compiled.style.sprites {
-            self.sprites = sprite::Sprites::new(&compiled.style.sprites, pixel_ratio);
+            // Match sync_pixel_ratio. An empty projected view leaves the
+            // previous resource density active until the next usable camera.
+            self.sprites = sprite::Sprites::new(&compiled.style.sprites, self.view.pixel_ratio);
         }
         self.glyphs.update_style(&compiled.style);
         let mut old_sources = std::mem::take(&mut self.sources);
@@ -1250,7 +1250,7 @@ impl Renderer {
 
     /// Moves the camera. Fetched resources and the layer buckets built from them are kept (up
     /// to `MAX_CACHED_TILES` per source), so one renderer can draw many views of its style.
-    /// Call `needs()` again afterwards. Crossing the 1x / 2x threshold refetches the sprite.
+    /// Call `needs()` again afterwards. Sprite sheets are cached separately for 1x and 2x.
     pub fn set_view(&mut self, view: View) {
         let tiled = self.tiled();
         let prev_view = match &self.projected {
@@ -1277,7 +1277,7 @@ impl Renderer {
     fn sync_pixel_ratio(&mut self, pixel_ratio: f64) {
         if (pixel_ratio > 1.0) != (self.view.pixel_ratio > 1.0) {
             if !self.style.sprites.is_empty() {
-                self.sprites.reload(&self.style.sprites, pixel_ratio);
+                self.sprites.switch_density(&self.style.sprites, pixel_ratio);
             }
             let mut swapped_raster = false;
             for src in self.sources.values_mut() {
@@ -1817,7 +1817,7 @@ impl Renderer {
     }
 
     /// Release tile data after the last outstanding render or export finishes.
-    /// Keeps the style, source definitions, sprites and glyphs. With `keep_parent`,
+    /// Keeps the style, source definitions, current sprite density and glyphs. With `keep_parent`,
     /// each source may also keep one vector tile sliced for the current view.
     /// This discards outstanding tile requests, so do not call it between fetch rounds.
     pub fn trim_tiles(&mut self, keep_parent: bool) {
@@ -1827,6 +1827,7 @@ impl Renderer {
         self.requested.get_mut().clear();
         self.glyph_urls.get_mut().clear();
         *self.glyph_plan.get_mut() = None;
+        self.sprites.trim();
         for src in self.sources.values_mut() {
             let slices = src.slice_last_used.get_mut();
             // Break ties deterministically when a view spans several parents.
@@ -2229,7 +2230,7 @@ impl Renderer {
     }
 
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
-        let ctx = render::Ctx::new(transform, &self.sprites.images);
+        let ctx = render::Ctx::new(transform, self.sprites.images());
         #[cfg(feature = "font-faces")]
         let ctx = {
             let mut ctx = ctx;
@@ -2441,9 +2442,7 @@ impl Renderer {
         } else {
             self.invalidate_frame();
         }
-        let image_count = self.sprites.images.len();
-        self.sprites.provide(url, bytes);
-        let mut changed = self.sprites.images.len() != image_count;
+        let mut changed = self.sprites.provide(url, bytes);
         // Glyph ranges are recognized from the last `needs()` (evaluating text is costly).
         #[cfg(feature = "font-faces")]
         self.glyphs.provide_font(url, bytes);
@@ -4550,7 +4549,7 @@ mod tests {
             r.provide(&format!("/sheet{suffix}.png"), Some(&png));
             let first = r.render().unwrap();
             assert!(first.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
-            r.set_projected_view(&reproject::ProjectedView {
+            let empty = reproject::ProjectedView {
                 projjson: crs.clone(),
                 bbox: [9e6, 9e6, 10e6, 10e6],
                 bearing: 0.,
@@ -4559,8 +4558,8 @@ mod tests {
                 pixel_ratio: other,
                 margin: 0,
                 tiled: false,
-            })
-            .unwrap();
+            };
+            r.set_projected_view(&empty).unwrap();
             assert!(r.needs().is_empty());
             let blank = r.render().unwrap();
             assert_eq!(blank.len(), (64 * other as usize).pow(2) * 4);
@@ -4568,6 +4567,14 @@ mod tests {
             r.set_view(view);
             assert!(r.needs().is_empty());
             assert_eq!(r.render().unwrap(), first);
+
+            // Even a style change while the view is empty must leave the
+            // new sprite sources aligned with the last usable camera.
+            r.set_projected_view(&empty).unwrap();
+            r.set_style(&style.replace("/sheet", "/new")).unwrap();
+            r.set_view(view);
+            let urls: Vec<_> = r.needs().into_iter().map(|need| need.url).collect();
+            assert_eq!(urls, [format!("/new{suffix}.json"), format!("/new{suffix}.png")]);
         }
     }
 
@@ -8202,6 +8209,36 @@ mod tests {
             }
             assert_eq!(count, [2, 1, 1], "zoom {}", camera.zoom);
         }
+    }
+
+    #[test]
+    fn globe_fill_redraw_keeps_subdivided_outline_vertices() {
+        // A hole can make the triangulator skip collinear grid points. Subdivision
+        // then adds vertices on the boundary, beyond the original ring vertices.
+        let bytes = mvt::encode(&[mvt::Layer {
+            name: "land".into(),
+            extent: 8192,
+            features: vec![mvt::Feature {
+                id: None,
+                ty: mvt::GeomType::Polygon,
+                properties: Default::default(),
+                geometry: mvt::Geometry::from_paths(vec![
+                    vec![[0, 0], [8192, 0], [8192, 8192], [0, 8192], [0, 0]],
+                    vec![[256, 256], [256, 768], [768, 768], [768, 256], [256, 256]],
+                ]),
+            }],
+        }]);
+        let style = r#"{"version":8,"projection":{"type":"globe"},
+            "sources":{"v":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+            "layers":[{"id":"f","type":"fill","source":"v","source-layer":"land","paint":{"fill-antialias":false}}]}"#;
+        let view = View { center: [0., 0.], tiled: false, ..View::tile(4, 8, 8, 512) };
+        let mut renderer = Renderer::new(style, view).unwrap();
+        for need in renderer.needs() {
+            renderer.provide(&need.url, (need.url == "/4/8/8").then_some(&bytes[..]));
+        }
+        let first = renderer.render().unwrap();
+        assert!(first.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+        assert!(first == renderer.render().unwrap());
     }
 
     #[test]

@@ -8,6 +8,15 @@ There is no scattering pass without an explicit blend, at zero blend, or
 inside the atmosphere. Terrain, pitched cameras, fog and other sky
 properties remain outside the fixture runner's scope.
 
+In the [browser demo](../../examples/browser), Globe mode sets
+`sky.atmosphere-blend` to 0.8 when the style omits it. Set it to 0 to
+disable scattering. Switching modes leaves the editor JSON intact.
+The [altitude fade](https://github.com/maplibre/maplibre-gl-js/blob/v6.15.0/src/geo/projection/globe_utils.ts#L530-L541)
+depends on the map height and center latitude. For a map centered on
+the equator and 512 CSS pixels tall, the blend starts to decrease near
+zoom 5.9 and reaches zero near zoom 9.2. The `globe` preset transitions
+to Web Mercator separately, between zooms 11 and 12.
+
 The model follows the pinned GL JS
 [atmosphere shader](https://github.com/maplibre/maplibre-gl-js/blob/e99b5baab06c25354812490f9565ebd97b0dd8cf/src/shaders/glsl/atmosphere.fragment.glsl)
 and [camera and light transforms](https://github.com/maplibre/maplibre-gl-js/blob/e99b5baab06c25354812490f9565ebd97b0dd8cf/src/webgl/draw/draw_sky.ts).

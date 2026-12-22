@@ -1003,6 +1003,9 @@ struct FillPolygon {
     /// antipode, which spreads over its outline): triangles cannot follow the edge there, so the
     /// polygon is triangulated on screen instead, along the edge (`Warp::project_screen`).
     edge: bool,
+    /// Only an outline certified intact during subdivision can use just the ring vertices.
+    /// A later `boundary_lazy` scan can cache edges that reference new midpoints.
+    ring_outline: bool,
 }
 
 impl FillPolygon {
@@ -1197,6 +1200,7 @@ impl FillBucket {
                         ring_lens: ring_start..ring_lens.len(),
                         triangles: Default::default(),
                         edge: false,
+                        ring_outline: false,
                     });
                     continue;
                 }
@@ -1229,6 +1233,7 @@ impl FillBucket {
                         ring_lens: ring_start..ring_lens.len(),
                         triangles: tri_cell,
                         edge: true,
+                        ring_outline: false,
                     });
                     continue;
                 }
@@ -1333,6 +1338,7 @@ impl FillBucket {
                 let _ = tri_cell.set(tri_start..triangles.len());
                 polygons.push(FillPolygon {
                     bounds: FillPolygon::bounds_of(&points[start..]),
+                    ring_outline: pre_outline.get().is_some(),
                     outline: pre_outline,
                     points: start..points.len(),
                     ring_lens: ring_start..ring_lens.len(),
@@ -1802,7 +1808,7 @@ impl<'a> Ctx<'a> {
                 let env = self.eval_environment(display).with_filter_zoom(zoom);
                 batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
             });
-            result.features(batch.slot())
+            result.features_for(batch)
         });
         if let Some(indices) = matched {
             for &index in indices {
@@ -2418,12 +2424,12 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 }
                 let points = &bucket.points[polygon.points.clone()];
                 let ring_lens = &bucket.ring_lens[polygon.ring_lens.clone()];
-                let globe_outline = if pure_globe_untranslated && !polygon.edge && matches!(paint, FillPaint::Color(_))
-                {
-                    polygon.outline.get().filter(|r| !r.is_empty()).cloned()
-                } else {
-                    None
-                };
+                let globe_outline =
+                    if pure_globe_untranslated && polygon.ring_outline && matches!(paint, FillPaint::Color(_)) {
+                        polygon.outline.get().cloned()
+                    } else {
+                        None
+                    };
                 let mut ring_only = 0usize;
                 let mut owned_edge: Option<EdgeMesh> = None;
                 let (active_screen, edge_tris): (&[[f64; 2]], Option<&[usize]>) =
@@ -3369,6 +3375,7 @@ mod tests {
             outline: Default::default(),
             bounds: [0.0, 0.0, 4096.0, 4096.0],
             edge: false,
+            ring_outline: false,
         };
         let points = [[0., 0.], [8., 0.], [8., 8.], [0., 8.]];
         let mut storage = Vec::new();

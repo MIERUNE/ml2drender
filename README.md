@@ -113,13 +113,16 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 
 | Option | Default | Description |
 |---|---|---|
-| `onInvalidate` | unset | WASM only. Opt into partial non-tiled views while resources load. Schedule a redraw in this callback, including when the camera is stationary. Check `renderer.isLoading` on each frame. Background failures reject the next progressive render. Use a persistent renderer per camera with `cache: { ttlMs: Infinity, tiles: "lru" }`. Tile renders still wait for all resources. |
+| `onInvalidate` | unset | WASM only. Opt into partial non-tiled views while resources load. Schedule a redraw in this callback, including when the camera is stationary. Check `renderer.isLoading` on each frame. After a successful style or layer edit, notifications and queued errors apply only to URLs the current view still needs. Use a persistent renderer per camera with `cache: { ttlMs: Infinity, tiles: "lru" }`. Tile renders still wait for all resources. |
+| `onError` | unset | WASM only. Receive background resource failures in progressive mode. Without this callback, the next progressive render rejects with the first relevant error. |
 | `symbolFadeDuration` | `0` | WASM only. Fade labels and icons between non-tiled views, in milliseconds. Use one persistent renderer per camera with a positive cache TTL. Draw sequentially and request another frame while `renderer.isFading` is true. The first view is settled. Rendering a tile or expiring the cache resets the history. |
 | `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
 | `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
 | `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. |
 | `cache.reuseStyle` | `false` | `@ml2drender/wasm` only. Keep the compiled style across resource expiration. With `ttlMs: 0`, renderers using the same WASM module share up to four exact JSON snapshots and their compiled styles, including inline GeoJSON indexes. Fetched resources still expire normally. |
 | `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. A zero TTL always releases fetched resources. |
+
+Overlapping views can use different pixel ratios. The renderer loads the regular sprite sheet for ratios up to 1 and the `@2x` sheet for higher ratios. With `'lru'` it can keep both sheets if both are used. With `'parent'` or `'none'` it keeps only the active density after the last draw finishes.
 
 For vector sources with `sparse: true`, a missing tile triggers a search for the nearest available ancestor, up to 10 zoom levels above the requested tile and no lower than `minzoom`. The renderer clips the ancestor to the requested tile. A successful empty response ends the search.
 
@@ -135,6 +138,75 @@ import pLimit from 'p-limit';
 const limit = pLimit(2); // one limit for every renderer of the module
 const image = await limit(() => renderer.renderTile({ z, x, y }));
 ```
+
+### Declarative map sessions
+
+Use `createMapSession()` from either JavaScript package when the application owns the map state.
+Submit one complete snapshot per UI update. A session captures JSON values immediately,
+including nested changes on reactive proxies. The first submission starts initialization.
+
+```ts
+import { createMapSession, type MapSnapshot } from '@ml2drender/wasm';
+
+const session = createMapSession({ progressive: true });
+const context = canvas.getContext('2d')!;
+let scheduled = false;
+let dirty = false;
+
+function invalidate() {
+  dirty = true;
+  if (scheduled) return;
+  scheduled = true;
+  requestAnimationFrame(async now => {
+    dirty = false;
+    try {
+      const frame = await session.render(now);
+      if (frame) session.present(frame, image => {
+        context.putImageData(new ImageData(image.data, image.width, image.height), 0, 0);
+        if (frame.needsRedraw) invalidate();
+      });
+    } catch (error) {
+      console.error(error);
+    } finally {
+      scheduled = false;
+      if (dirty) invalidate();
+    }
+  });
+}
+
+const unsubscribe = session.subscribe(invalidate);
+async function update(next: MapSnapshot) {
+  const result = await session.submit(next);
+  if (result.status === 'rejected') console.error(result.diagnostics);
+}
+
+await update({ style, view, globalState: { selectedId } });
+// In component cleanup, call unsubscribe() and session.dispose().
+```
+
+- `submit({ style, view, globalState, featureState })` publishes one revision, independently of tile loading.
+  Omitted state overrides are cleared. An invalid update leaves the previous revision available.
+  Equal inputs return `unchanged`. A newer input supersedes a pending submission, even when returning
+  to the currently applied value. Equal pending submissions share a promise.
+- The session batches paint, layout, filter and zoom edits. Structural changes and edits to a style
+  with legacy `ref` layers use the full document. An update during an outstanding draw may start
+  a new renderer so the old download cannot block publication.
+- `render(nowMs?)` returns a frame or `undefined` before publication, after disposal or when overtaken.
+  `present` returns false for another session's frame, an old revision or an already presented sequence.
+  Pass nondecreasing milliseconds to control Wasm fades. Native renders are static.
+- Wasm's `progressive: true` uses the same cache requirements as `onInvalidate`. Subscribe to redraw
+  as resources arrive. Only `needsRedraw` requests a follow-up animation frame.
+- With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
+  and array when using this option. Leave it off for in-place changes.
+
+See the [React and Svelte checks](docs/measurements/map-session/README.md) for lifecycle examples.
+
+### Updating a style
+
+Use `await renderer.editLayers(edits)` to apply paint, layout, filter and zoom changes together.
+If validation fails, the entire batch is rejected. Changes survive cache expiry on both backends.
+When the renderer needs a new core, it restores the latest values in at most one batch.
+Use `await renderer.setStyle(style)` to replace the style and start from its declarations.
 
 ### Rendering methods
 
@@ -325,7 +397,8 @@ Hosts that already rasterize text can also pass a snapshot of horizontal
 glyphs in the same `font-faces` build. In JS use
 `MapRenderer.init(style, {wasm, localGlyphs})` with an array of
 `{stack, text, metrics, data}` records. In Rust populate `LocalGlyphs` with
-`insert` and call `CompiledStyle::compile_with_local_glyphs`. Both interfaces
+`insert`, or draw entries from a font with `LocalFont` and `insert_from_font`,
+and call `CompiledStyle::compile_with_local_glyphs`. Both interfaces
 copy the input. [Glyph format, selection and limits](docs/measurements/host-glyphs.md).
 
 ## Conformance
@@ -334,8 +407,8 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1465 applicable) | 1450 pass / 15 fail (99.0%) |
-| GL JS render tests with `font-faces` (1469 applicable) | 1454 pass / 15 fail (99.0%) |
+| GL JS render tests, default build (1471 applicable) | 1456 pass / 15 fail (99.0%) |
+| GL JS render tests with `font-faces` (1475 applicable) | 1462 pass / 13 fail (99.1%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
@@ -348,14 +421,16 @@ layers, sources and local PNG images. The runner draws the initial view
 before live edits. An idle wait settles pending resource loads. Before the
 first frame, an empty map can load a local style or add a source and its
 matching layer. A single PNG can also be supplied with density and SDF options.
-See [runtime edit coverage](docs/measurements/live-layer-edits.md) for
-accepted sequences and remaining exclusions.
+The CLI can also sample a batch of [timed color and translation changes](docs/measurements/timed-paint.md)
+at the fixture's requested times. See [runtime edit coverage](docs/measurements/live-layer-edits.md)
+for other accepted sequences and remaining exclusions.
 
-The [static fixture runner](docs/measurements/static-fixtures.md) covers unpitched Mercator roll and PNG-backed canvases under the conditions described there.
+The [fixture runner](docs/measurements/static-fixtures.md) also covers unpitched Mercator roll,
+static PNG-backed canvases and a single play/pause update.
 
-With `font-faces`, the 397 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
+With `font-faces`, the 391 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
-- Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
+- Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari. The `font-faces` runner substitutes [Noto glyphs drawn in Rust](docs/measurements/host-glyphs.md#glyphs-drawn-from-noto-in-ci), which bring 2 of 6 such cases within tolerance.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
 - Locale-sensitive collation, and `number-format` in locales other than en-US.
 - Sub-pixel rounding of the GPU the reference images were drawn with (SwiftShader snaps vertices to 1/16 px). It moves a pixel row or texel in a few tests.

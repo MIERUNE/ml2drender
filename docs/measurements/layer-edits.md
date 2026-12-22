@@ -85,6 +85,7 @@ byte before cropping. A stale bucket could give two identical live draws.
 To reproduce the comparison, run the native and WASM commands above.
 In each `reuse.json` the 39 cases with `fresh_paint` set to true must have
 a null `error`. Image tolerances only apply to the comparison with GL JS.
+The later [timed paint replay](timed-paint.md) adds five more cases to this check.
 
 Run `cargo test --locked -p ml2drender --lib paint_edits` to check mesh
 reuse, changes to per-feature evaluation, global state, atomic rollback
