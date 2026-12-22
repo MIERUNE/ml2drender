@@ -13,7 +13,7 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
   fetchResource, type InitOptions, type RenderResult, styleJson, StyleSnapshot, throwIfAborted,
-  type FrameOptions, type ScreenCamera, type TileRetention,
+  type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention,
 } from '../../ml2drender/src/api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
 
@@ -22,6 +22,7 @@ export type {
 } from '../../ml2drender/src/session.ts';
 export { projectedStyle } from '../../ml2drender/src/api.ts';
 export type { MapOverlay } from '../../ml2drender/src/overlays.ts';
+export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, RenderedFeature } from '../../ml2drender/src/query.ts';
 
 export type {
   Crs, FeatureState, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer,
@@ -33,6 +34,8 @@ export type {
 interface NativeRenderer {
   setView(view: CoreView): void;
   screenCamera(): ScreenCamera | null;
+  enableFeatureQueries(): void;
+  takeFeatureIndex(): FeatureIndex;
   /** Throws for a CRS the renderer does not support. */
   setProjectedView(view: CoreBox): void;
   /** The source `exportTile` returns; null for none. */
@@ -94,27 +97,32 @@ class NativeBackend implements Backend {
   readonly #loadResource: NonNullable<InitOptions['loadResource']>;
   readonly #ttlMs: number;
   readonly #tiles: TileRetention;
+  readonly #queryable: boolean;
   /** The reused core (none with a TTL of 0). */
   #core: { native: NativeRenderer; createdAt: number } | undefined;
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention) {
+  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, queryable: boolean) {
     this.#style = style;
     this.snapshot = snapshot;
     this.#loadResource = loadResource;
     this.#ttlMs = ttlMs;
     this.#tiles = tiles;
+    this.#queryable = queryable;
   }
 
   async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
     let camera: ScreenCamera | undefined;
+    let index: FeatureIndex | undefined;
     const bytes = await this.#enqueue(
-      view, null, state ?? { globalState: null, featureState: null }, signal, (native) => {
+      view, null, state ?? { globalState: null, featureState: null }, signal, async (native) => {
         if (frame) camera = native.screenCamera() ?? undefined;
-        return native.render(0);
+        const pixels = await native.render(0);
+        if (this.#queryable) index = native.takeFeatureIndex();
+        return pixels;
       },
     );
-    return { bytes, isLoading: false, isFading: false, camera };
+    return { bytes, isLoading: false, isFading: false, camera, index };
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
@@ -265,6 +273,7 @@ class NativeBackend implements Backend {
     const now = performance.now();
     if (this.#core && now - this.#core.createdAt < this.#ttlMs) return this.#core.native;
     const native = new binding.Renderer(this.#style);
+    if (this.#queryable) native.enableFeatureQueries();
     if (this.#ttlMs === 0 || this.#tiles !== 'lru') {
       // A core that discards buckets after each render drops them as soon as they are drawn.
       native.setKeepBuckets(false);
@@ -293,14 +302,15 @@ export class MapRenderer extends BaseMapRenderer {
   }
 }
 
-function createBackend(style: StyleSpecification, options: InitOptions) {
+function createBackend(style: StyleSpecification, options: InitOptions, queryable = false) {
   const ttlMs = cacheTtl(options);
-  return new NativeBackend(styleJson(style), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options));
+  return new NativeBackend(styleJson(style), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), queryable);
 }
 
 /** Create a declarative map session. The first submission initializes the renderer. */
 export function createMapSession(options: SessionOptions = {}): MapSession {
-  return createSession(async style => createBackend(style, options), options);
+  const { queryable } = options;
+  return createSession(async style => createBackend(style, options, queryable), options);
 }
 
 /** Options for a declarative native map session. */

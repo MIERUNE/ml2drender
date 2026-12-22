@@ -26,9 +26,15 @@ export class OverlayError extends Error {
 
 // A tuple cannot collide with a separator in a user ID. Escape the same
 // prefix on the base, including references to currently undeclared keys.
-function name(scope: string, id: string): string {
+export function name(scope: string, id: string): string {
   if (!scope) return id.startsWith('@') ? '@' + id : id;
   return '@' + JSON.stringify([scope, id]);
+}
+
+/** Inverse of name(), only for styles that actually went through composition. */
+export function localName(value: string): [scope: string, id: string] {
+  if (!value.startsWith('@')) return ['', value];
+  return value.startsWith('@@') ? ['', value.slice(1)] : JSON.parse(value.slice(1));
 }
 
 // Only expression-bearing fields enter here. Keep literal data, match

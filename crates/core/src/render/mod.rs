@@ -2936,7 +2936,16 @@ pub(crate) fn dummy_tile() -> RenderTile {
 
 pub use line::draw_line;
 
-pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) {
+pub fn draw_circle(
+    target: &mut Target,
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    mut index: Option<&mut crate::FeatureIndex>,
+) {
+    if let Some(index) = &mut index {
+        index.begin_layer(layer, target.clip);
+    }
     use ex::style::Paint;
     const KEYS: [Paint; 7] = [
         Paint::CircleRadius,
@@ -2982,11 +2991,12 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
     let scale_with_map = globe_warp.is_some()
         && ctx.paint(layer, crate::expression::style::Paint::CirclePitchScale, None, &dummy_tile()).as_str()
             != Some("viewport");
-    let draw_feature = |target: &mut Target,
-                        to_world: &dyn Fn([f64; 2]) -> [f64; 2],
-                        tr: [f64; 2],
-                        f: &BucketFeature,
-                        p: CirclePaint| {
+    let mut draw_feature = |target: &mut Target,
+                            tile: RenderTile,
+                            to_world: &dyn Fn([f64; 2]) -> [f64; 2],
+                            tr: [f64; 2],
+                            f: &BucketFeature,
+                            p: CirclePaint| {
         let CirclePaint { radius, blur, stroke_width, fill, stroke } = p;
         let base_size = (radius + stroke_width) as f64 * dpr;
         let aa_blur = -(1.0 / dpr as f32 / (radius + stroke_width)).max(blur);
@@ -3085,6 +3095,9 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                 }
                 _ => base_size,
             };
+            if let Some(index) = &mut index {
+                index.circle(c, size);
+            }
             let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
             let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
             let v = q.map(|e| [e[0] as f32, e[1] as f32]);
@@ -3099,6 +3112,9 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                 raster::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade);
                 raster::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade);
             }
+        }
+        if let Some(index) = &mut index {
+            index.finish_feature(tile, f);
         }
     };
     let mut batches = Vec::new();
@@ -3128,11 +3144,11 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         };
         if sort_tiles {
             let paints: Vec<CirclePaint> = features.iter().map(|f| eval_paint(&mut scan, f)).collect();
-            batches.push((to_world, tr, features, paints));
+            batches.push((tf.tile, to_world, tr, features, paints));
         } else {
             for f in &features {
                 let p = eval_paint(&mut scan, f);
-                draw_feature(target, &to_world, tr, f, p);
+                draw_feature(target, tf.tile, &to_world, tr, f, p);
             }
         }
     }
@@ -3140,20 +3156,20 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
     // Each tile is already sorted. Stable sorting equal-key runs preserves
     // tile order on ties and keeps the paint bindings with their source tile.
     let mut runs = Vec::new();
-    for (to_world, tr, features, paints) in &batches {
+    for (tile, to_world, tr, features, paints) in &batches {
         let mut offset = 0;
         for run in features.chunk_by(|a, b| a.sort_key == b.sort_key) {
             let end = offset + run.len();
-            runs.push((to_world, *tr, run, &paints[offset..end]));
+            runs.push((*tile, to_world, *tr, run, &paints[offset..end]));
             offset = end;
         }
     }
-    runs.sort_by(|(_, _, a, _), (_, _, b, _)| {
+    runs.sort_by(|(_, _, _, a, _), (_, _, _, b, _)| {
         a[0].sort_key.partial_cmp(&b[0].sort_key).unwrap_or(std::cmp::Ordering::Equal)
     });
-    for (to_world, tr, run, paints) in runs {
+    for (tile, to_world, tr, run, paints) in runs {
         for (f, &p) in run.iter().zip(paints) {
-            draw_feature(target, to_world, tr, f, p);
+            draw_feature(target, tile, to_world, tr, f, p);
         }
     }
 }

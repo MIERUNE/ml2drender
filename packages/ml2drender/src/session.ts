@@ -4,6 +4,7 @@ import {
   serializeLayerEdits, styleJson,
 } from './api.ts';
 import { capture, planEdits } from './snapshot.ts';
+import { disabled, FrameQuery, type FeatureQueryOptions, type FeatureQueryResult, type QueryGeometry } from './query.ts';
 import { type MapOverlay, OverlayError, composeState, composeStyle, validateOverlays } from './overlays.ts';
 
 /** One complete declaration. Omitted overrides cease to apply. */
@@ -21,6 +22,8 @@ export interface SnapshotOptions {
   /** Skip a previously captured branch when its reference is reused. Only enable
    * this when every input is immutable, including nested arrays and state. */
   immutable?: boolean;
+  /** Capture a hit index for circle layers on each frame. Off by default. */
+  queryable?: boolean;
 }
 
 /** The part of the declaration that failed validation and the reason. */
@@ -53,6 +56,9 @@ export interface PresentedMap {
   project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
   /** CSS pixels to degrees. Returns null where the projection has no inverse. */
   unproject(point: readonly [x: number, y: number]): [lng: number, lat: number] | null;
+  /** Query displayed circles at a point, in a box, or across the viewport.
+   * Throws if queryable was off, the frame was replaced, or the session was disposed. */
+  queryRenderedFeatures(geometry?: QueryGeometry, options?: FeatureQueryOptions): FeatureQueryResult;
 }
 
 /** A Svelte readable store, also usable with React's useSyncExternalStore. */
@@ -125,7 +131,7 @@ function rejected(path: string, error: unknown): SubmitOutcome {
   return { status: 'rejected', diagnostics: [{ path, message: error instanceof Error ? error.message : String(error) }] };
 }
 
-function presentation({ revision, sequence }: MapFrame, input: CoreView, camera: ScreenCamera): PresentedMap {
+function presentation({ revision, sequence }: MapFrame, input: CoreView, camera: ScreenCamera, query?: FrameQuery): PresentedMap {
   const { lng, lat, width, height, zoom, bearing, pixelRatio, margin } = input;
   const center = Object.freeze([lng, lat] as const);
   const view = Object.freeze({ center, width, height, zoom, bearing, pixelRatio, margin });
@@ -133,6 +139,7 @@ function presentation({ revision, sequence }: MapFrame, input: CoreView, camera:
     revision, sequence, view,
     project: ([lng, lat]) => camera.project(lng, lat),
     unproject: ([x, y]) => camera.unproject(x, y),
+    queryRenderedFeatures: query?.query ?? disabled,
   });
 }
 
@@ -146,7 +153,18 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
   let displayed: PresentedMap | undefined;
   let presenting = false;
   let lastTime = -Infinity;
-  const frames = new WeakMap<MapFrame, ScreenCamera>();
+  const frames = new WeakMap<MapFrame, { camera: ScreenCamera; query?: FrameQuery }>();
+  const pendingQueries = new Map<number, WeakRef<FrameQuery>>();
+  let shownQuery: FrameQuery | undefined;
+
+  function retireBefore(sequence: number) {
+    for (const [id, ref] of pendingQueries) {
+      if (id < sequence) {
+        ref.deref()?.dispose();
+        pendingQueries.delete(id);
+      }
+    }
+  }
   // Draws of older revisions on the current backend. Cancel them only after a
   // newer draw has joined their downloads.
   let superseded: AbortController[] = [];
@@ -248,6 +266,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
         }
       }
       const revision = (previous?.revision ?? 0) + 1;
+      retireBefore(Infinity);
       current = {
         input, style: next, view, state, diagnostics, backend, revision, controller: new AbortController(),
         draws: 0, loading: !staged && !!previous?.loading,
@@ -295,12 +314,24 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       const drawing = active.backend.render(active.view, active.state, active.controller.signal, { nowMs });
       if (active === current) abortSuperseded();
       const result = await drawing;
-      if (active !== current) return undefined;
+      if (active !== current) {
+        result.index?.dispose();
+        return undefined;
+      }
       if (!result.camera) throw new Error('Expected a style camera');
       const image = renderedImage(active.backend, active.view, result);
       active.loading = image.isLoading;
       const frame = Object.freeze({ revision: active.revision, sequence: ticket, image, needsRedraw: image.isFading });
-      frames.set(frame, result.camera);
+      let query: FrameQuery | undefined;
+      if (result.index) {
+        if (displayed && ticket <= displayed.sequence) {
+          result.index.dispose();
+        } else {
+          query = new FrameQuery(result.index, frame, active.view.width, active.view.height, !!active.input.overlays?.length);
+          pendingQueries.set(ticket, new WeakRef(query));
+        }
+      }
+      frames.set(frame, { camera: result.camera, query });
       return frame;
     } catch (error) {
       if (active !== current) return undefined;
@@ -333,14 +364,18 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       return () => { listeners.delete(subscription); };
     },
     present(frame, draw) {
-      const camera = frames.get(frame);
-      if (!camera || presenting || current?.revision !== frame.revision) return false;
+      const captured = frames.get(frame);
+      if (!captured || presenting || current?.revision !== frame.revision) return false;
       if (displayed && frame.sequence <= displayed.sequence) return false;
       presenting = true;
       try {
         draw(frame.image);
         if (disposed) return false;
-        displayed = presentation(frame, current.view, camera);
+        pendingQueries.delete(frame.sequence);
+        retireBefore(frame.sequence);
+        shownQuery?.dispose();
+        shownQuery = captured.query;
+        displayed = presentation(frame, current.view, captured.camera, shownQuery);
         notifyAll(observers);
         return true;
       } finally {
@@ -350,6 +385,9 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
     dispose() {
       if (disposed) return;
       disposed = true;
+      retireBefore(Infinity);
+      shownQuery?.dispose();
+      shownQuery = undefined;
       immutable = undefined;
       listeners.clear();
       cancel('disposed');
