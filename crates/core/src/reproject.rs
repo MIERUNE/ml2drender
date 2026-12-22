@@ -1152,8 +1152,25 @@ impl Warp {
         (0..h).flat_map(move |y| self.world_row(y + o, o, o + w))
     }
 
-    /// Visit contiguous horizontal owner runs `(y, x0, x1, owner)` covering every output pixel
-    /// once, in strictly increasing `x` order within each row `y`.
+    // A cell can straddle the limb even if all four corners miss the disk.
+    // Use full-frame coordinates, including for a cropped warp.
+    #[inline]
+    fn cell_touches_globe(&self, i: usize, j: usize) -> bool {
+        if !self.globe {
+            return false;
+        }
+        let r = self.proj.globe_disk_radius_px() * self.pixel_ratio + 1.0;
+        let distance = |cell: usize, size: usize| {
+            let center = size as f64 / 2.0;
+            center.clamp((cell * GRID) as f64, ((cell + 1) * GRID) as f64) - center
+        };
+        let dx = distance(i, self.full_size[0]);
+        let dy = distance(j, self.full_size[1]);
+        dx * dx + dy * dy <= r * r
+    }
+
+    /// Emit owned runs `(y, x0, x1, owner)` in increasing x order within each row.
+    /// Missing coordinates have no owner (`u32::MAX`) and may skip lookup entirely.
     pub fn for_each_owner_run(
         &self,
         zoom: u8,
@@ -1177,6 +1194,10 @@ impl Warp {
                 } else {
                     let nodes =
                         [self.nodes[k], self.nodes[k + 1], self.nodes[k + self.cols], self.nodes[k + self.cols + 1]];
+                    // world_row yields only missing coordinates throughout this cell.
+                    if nodes.iter().all(|p| p[0].is_nan()) && !self.cell_touches_globe(i, row_cell) {
+                        continue;
+                    }
                     let a = nodes[0];
                     let guard = 32.0 * f64::EPSILON * a[0].abs().max(a[1].abs()).max(1.0);
                     let safe = nodes.iter().all(|p| {
@@ -1362,16 +1383,7 @@ impl Warp {
             let span = xs.iter().fold(f64::MIN, |s, &v| s.max(v)) - xs.iter().fold(f64::MAX, |s, &v| s.min(v));
             let yspan = ys.iter().fold(f64::MIN, |s, &v| s.max(v)) - ys.iter().fold(f64::MAX, |s, &v| s.min(v));
             let polar = self.globe && ys.iter().any(|&v| v < 0.02 || v > 0.98);
-            let any = xs.iter().any(|v| v.is_finite())
-                || (self.globe && {
-                    let r = self.proj.globe_disk_radius_px() * self.pixel_ratio;
-                    let (cx, cy) = (self.full_size[0] as f64 / 2.0, self.full_size[1] as f64 / 2.0);
-                    let (x0, x1) = ((i * GRID) as f64, ((i + 1) * GRID) as f64);
-                    let (y0, y1) = ((j * GRID) as f64, ((j + 1) * GRID) as f64);
-                    let dx = cx.clamp(x0, x1) - cx;
-                    let dy = cy.clamp(y0, y1) - cy;
-                    dx * dx + dy * dy <= (r + 1.0) * (r + 1.0)
-                });
+            let any = xs.iter().any(|v| v.is_finite()) || self.cell_touches_globe(i, j);
             let linear_ok = if self.globe { !polar && span <= 0.015 && yspan <= 0.015 } else { span <= 0.5 };
             ((i * GRID).max(left)..((i + 1) * GRID).min(right)).map(move |x| {
                 let fx = ((x as f64 + 0.5) / GRID as f64).fract();
@@ -2682,6 +2694,22 @@ mod tests {
                     height: 91,
                     pixel_ratio: 1.0,
                     margin: 7,
+                    tiled: false,
+                },
+                1.0,
+            )
+            .0
+            .without_margin(),
+            // Entirely empty cells on both sides, with partial cells along the limb.
+            Warp::new_globe(
+                &View {
+                    center: [179.0, 8.0],
+                    zoom: 0.25,
+                    bearing: 37.0,
+                    width: 313,
+                    height: 157,
+                    pixel_ratio: 1.5,
+                    margin: 11,
                     tiled: false,
                 },
                 1.0,
