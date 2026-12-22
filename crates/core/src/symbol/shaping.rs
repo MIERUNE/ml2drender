@@ -124,6 +124,8 @@ pub fn display_size(img: &StyleImage) -> [f64; 2] {
 
 struct Ctx<'a> {
     sections: Vec<Section<'a>>,
+    #[cfg(feature = "font-faces")]
+    has_pbf: bool,
 }
 
 /// A line of text: characters and the section of each.
@@ -237,7 +239,7 @@ impl Ctx<'_> {
         let SectionKind::Text { font } = sec.kind else { return None };
         let c = text.chars().next()?;
         let super::opentype::Variants { normal, alternate } =
-            faces.glyph(sec.stack, text, vertical).or_else(|| faces.fallback(sec.stack, text, font))?;
+            faces.glyph(sec.stack, text, vertical).or_else(|| faces.fallback(sec.stack, text, font, self.has_pbf))?;
         let punctuation = if vertical && alternate.is_none() {
             unicode::verticalized(c)
                 .and_then(|v| faces.glyph(sec.stack, v.encode_utf8(&mut [0; 4]), false).map(|g| (v, g.normal)))
@@ -562,7 +564,11 @@ pub fn shape_text(
         align(&mut shaping, text_anchor, justify, line_height, width, line_height.max(0.0), line_height);
         return Some(shaping);
     }
-    let mut ctx = Ctx { sections: Vec::with_capacity(text.sections.len()) };
+    let mut ctx = Ctx {
+        sections: Vec::with_capacity(text.sections.len()),
+        #[cfg(feature = "font-faces")]
+        has_pbf: glyphs.url.is_some(),
+    };
     let mut input = Tagged { chars: Vec::new(), section: Vec::new() };
     let mut image_cp = 0xE000u32;
     for s in &text.sections {
