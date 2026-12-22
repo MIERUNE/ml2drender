@@ -9,9 +9,10 @@ Count a workflow as covered when the user can perform it and observe the
 result through the public API. A matching method name or a passing image
 fixture alone cannot establish interactive parity.
 
-This document owns the application contract. It builds on the
-[original cross-project proposal](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md)
-and the VM's guarantee that incremental evaluation must match a fresh compile.
+This document specifies the renderer's interactive TypeScript session contract
+and roadmap under [ADR 0002](https://github.com/MIERUNE/ml-style-vm/blob/main/docs/adr/0002-reactive-state-and-control-api.md)
+(see also the [original cross-project proposal](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md)),
+building on the VM's guarantee that incremental evaluation matches a fresh compile.
 It targets the Wasm and Node packages. UI controls and input devices belong
 to a browser adapter. The same state and coordinate queries should work on
 a server without a DOM, GPU, or live map widget.
@@ -40,11 +41,33 @@ still needs a key in a UI list.
 
 Collect declarations from committed UI updates. Cleanup releases only the
 registration it created. Capture mutable values during submission, including
-before initialization. Reject invalid candidates atomically. In A → B → A,
+before initialization. Compare values of fresh records, preserve array order,
+and include pixel contents in image equality. Any incremental patch sent over
+Wasm must identify its base revision and fall back to a full snapshot if the
+receiver has moved on. Reject invalid candidates atomically. In A → B → A,
 the first A's late success or failure cannot affect the final A. Resource
 identity includes a generation even if a URL repeats. A pan can still share
 a compatible download. Verify that changing a tile template and zoom together
 issues the first new request with both new values.
+
+### Submission outcomes and disposal
+
+`submit(next)` settles with `applied`, `unchanged`, `rejected`, `superseded`,
+or `disposed`. Equal pending values share validation; a different value
+supersedes the pending submission immediately, even if it matches the applied
+state. With A already on screen, submitting A has four distinct outcomes:
+
+| Applied | Pending | Action |
+| --- | --- | --- |
+| A | None | Return `unchanged` without a backend update |
+| A | B | Supersede B and return `unchanged` |
+| B | None | Apply A again and reject late B frames once A is applied |
+| B | A | Share the pending submission for A |
+
+`dispose()` is idempotent. It detaches subscriptions, settles pending and
+future submissions as `disposed`, suppresses late draws, and releases owned
+resources as in-flight work finishes. A new session can reuse the same public
+IDs immediately.
 
 ### When a click happens during a pan
 
@@ -85,15 +108,24 @@ decision about the rendering model or host platform.
 
 An overlay and the base can both have source `points` and feature 42.
 A query must identify the scope, source, source layer and feature ID before
-the app can apply selection safely. [The overlay prototype](https://github.com/MIERUNE/ml2drender/pull/287)
-composes ordinary Style Spec fragments in the shared TypeScript session.
+the app can apply selection safely. [Scoped overlays](https://github.com/MIERUNE/ml2drender/pull/287)
+compose ordinary Style Spec fragments in the shared TypeScript session.
 Reserve the base scope, preserve overlay array order and reattach a
 missing `beforeId` when its anchor returns.
 Reject duplicate IDs within one scope atomically. Keep a layer whose source is
 temporarily absent inactive with a diagnostic. Translate internal names back
 to public IDs in queries and diagnostics. Test `ref`, state defaults and
-computed image names. The prototype uses the base sprite. Scoped runtime
-images will need lookup after evaluating the name.
+computed image names. Scoped overlays currently share the base sprite; scoped
+runtime images will need lookup after evaluating the name.
+
+| Final declaration | Result |
+| --- | --- |
+| A source and its last layer leave in either order | Remove both without a transient error |
+| An overlay layer lacks its source | Keep it inactive with a diagnostic and retry when the source returns |
+| A declared source lacks tiles | Apply the revision and report resource needs |
+| An image is missing | Evaluate available fallbacks and reevaluate consumers on arrival |
+| An overlay's `beforeId` is absent from the base | Append in overlay order and restore placement when the anchor returns |
+| Duplicate scope, duplicate layer ID within a scope or invalid expression | Reject the entire submission |
 
 [Mapbox imports and config](https://docs.mapbox.com/style-spec/reference/imports/)
 compose styles and expose configurable options. [Slots](https://docs.mapbox.com/style-spec/reference/slots/)
