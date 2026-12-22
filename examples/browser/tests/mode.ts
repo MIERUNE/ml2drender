@@ -24,8 +24,32 @@ test('globe mode implies continuous rendering and injects globe projection when 
   assert.equal(isGlobeProjection(interpGlobeStyle.projection), true);
 
   assert.deepEqual(workerStyleForMode(baseStyle, 'globe').projection, { type: 'globe' });
-  assert.equal(workerStyleForMode(vpStyle, 'globe'), vpStyle);
-  assert.equal(workerStyleForMode(baseStyle, 'continuous'), baseStyle);
+  assert.equal(workerStyleForMode(vpStyle, 'globe').projection, vpStyle.projection);
+  assert.equal(workerStyleForMode(interpGlobeStyle, 'globe').projection, interpGlobeStyle.projection);
+});
+
+test('only Globe mode supplies a default atmosphere, leaving the editor style intact', () => {
+  assert.deepEqual(workerStyleForMode(baseStyle, 'globe').sky, { 'atmosphere-blend': 0.8 });
+  assert.equal(baseStyle.sky, undefined);
+  assert.equal(baseStyle.projection, undefined);
+
+  const style: StyleSpecification = { ...vpStyle, sky: { 'sky-color': '#123456' } };
+  assert.deepEqual(workerStyleForMode(style, 'globe').sky, { 'sky-color': '#123456', 'atmosphere-blend': 0.8 });
+  assert.deepEqual(style.sky, { 'sky-color': '#123456' });
+  for (const mode of ['continuous', 'raster', 'gl'] as const) {
+    assert.equal(workerStyleForMode(style, mode), style);
+  }
+});
+
+test('Globe mode respects an explicit atmosphere blend, including zero and zoom expressions', () => {
+  const skies: StyleSpecification['sky'][] = [
+    { 'atmosphere-blend': 0 },
+    { 'atmosphere-blend': 0.35 },
+    { 'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 5, 0] },
+  ];
+  for (const sky of skies) {
+    assert.deepEqual(workerStyleForMode({ ...globeStyle, sky }, 'globe').sky, sky);
+  }
 });
 
 test('map projection and header label match globe mode and style-declared globe in continuous mode', () => {
