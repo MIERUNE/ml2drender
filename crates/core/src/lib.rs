@@ -8209,6 +8209,36 @@ mod tests {
     }
 
     #[test]
+    fn globe_fill_redraw_keeps_subdivided_outline_vertices() {
+        // A hole can make the triangulator skip collinear grid points. Subdivision
+        // then adds vertices on the boundary, beyond the original ring vertices.
+        let bytes = mvt::encode(&[mvt::Layer {
+            name: "land".into(),
+            extent: 8192,
+            features: vec![mvt::Feature {
+                id: None,
+                ty: mvt::GeomType::Polygon,
+                properties: Default::default(),
+                geometry: mvt::Geometry::from_paths(vec![
+                    vec![[0, 0], [8192, 0], [8192, 8192], [0, 8192], [0, 0]],
+                    vec![[256, 256], [256, 768], [768, 768], [768, 256], [256, 256]],
+                ]),
+            }],
+        }]);
+        let style = r#"{"version":8,"projection":{"type":"globe"},
+            "sources":{"v":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+            "layers":[{"id":"f","type":"fill","source":"v","source-layer":"land","paint":{"fill-antialias":false}}]}"#;
+        let view = View { center: [0., 0.], tiled: false, ..View::tile(4, 8, 8, 512) };
+        let mut renderer = Renderer::new(style, view).unwrap();
+        for need in renderer.needs() {
+            renderer.provide(&need.url, (need.url == "/4/8/8").then_some(&bytes[..]));
+        }
+        let first = renderer.render().unwrap();
+        assert!(first.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+        assert!(first == renderer.render().unwrap());
+    }
+
+    #[test]
     fn globe_fill_redraw_and_edge_cache_match_fresh_renders() {
         // Exercises both on-map translucent globe fills (ring-outline scan) and horizon-crossing
         // fills (`edge_cache` keyed by screen mapping, tile wrap, and fill-translate).
