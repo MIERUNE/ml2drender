@@ -94,11 +94,11 @@ usually rotates during the same pan.
 Cache the unscaled integral and ground intersection at sampled pixel
 locations. Always choose spans using the current blend and destination
 alpha, then composite over the current map. An opacity or blend change
-can request additional samples in any order. The first active draw
-allocates the index. At most 524,288 pixel indices (1 MiB) and 65,534
-distinct hits (up to 1.25 MiB of storage) are retained per compiled sky.
-The index covers the middle rows on larger targets. Uncached rays use
-the same integration path. On the night side a light path can already
+can request additional samples in any order. The initial implementation
+measured below retained up to 1 MiB of indices and 1.25 MiB of colors.
+The [current cache](globe-motion.md) caps their combined size at 1 MiB per
+sky and covers central rows on large targets. One-shot renderers skip it.
+Uncached rays use the same integration path. On the night side a light path can already
 have zero transmission in all three channels in f32. The remaining sun
 samples for that view point can then be skipped.
 
