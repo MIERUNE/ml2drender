@@ -354,3 +354,79 @@ All 1,877 native results and HyAB records were identical, including 15
 known failures. All 1,482 reuse checks passed with `ML2D_VERIFY_REUSE=1`.
 `node scripts/compare-wasm.ts BASE.wasm HEAD.wasm` matched 2,979 views.
 The browser module grew by 3,239 bytes with `gzip -6 -cn`.
+
+## Low-zoom views on a wide screen
+
+The outer atmosphere projects to a disk at zero pitch. On each row the
+sparse cache now skips spans outside a conservative bound on this disk.
+The bound allows for rounding in the f32 ray intersection test. Rounding
+out to the original 16-pixel grid on each half-row keeps the sampling
+positions and interpolation tests at the limb unchanged.
+
+If full-width rows would exhaust the index and the disk leaves part of
+the screen uncovered, the renderer visits rows from the middle out.
+Only the spans it visits consume slots. When slots run out, it continues
+sampling without storing the results. The opaque ground cache still
+uses complete half-rows.
+
+### Reproduction
+
+Build the browser module in separate checkouts of `348c815` and the
+candidate. Set `A` and `B` to the respective paths to
+`target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm`. Run the Node
+commands in the candidate checkout with GL JS fixtures at `e99b5baab`.
+
+```sh
+cargo build --locked --profile wasm -p ml2drender-wasm --target wasm32-unknown-unknown
+node docs/measurements/globe-air-bounds.mjs "$A" "$B" > satellite.csv
+node scripts/compare-wasm.ts "$A" "$B"
+```
+
+The [satellite replay](globe-air-bounds.mjs) starts at 36.5°E, 19.3°N
+with a 1062 × 420 CSS pixel viewport at DPR 2, default viewport light
+and `atmosphere-blend` of 0.8. Pan east by 2° per frame or zoom in by
+0.1 per frame. After a ten-frame warmup, run eight pairs of ten frames,
+alternating the render order. For each pair take the median thread CPU
+time of frames 1–9. Report the median of the eight times per build and
+the median of the eight paired percentage changes. Timing covers
+`MapRenderer.renderView` with local tiles and excludes RGBA comparison,
+worker messaging and display.
+
+### Browser Wasm SIMD on Apple Silicon
+
+Rust 1.100.1 and Node 26.13.0. The machine was busy during this run.
+The paired changes were consistent for low-zoom pans. Zooming changes
+the rays every frame, and at zoom 4 the disk covers the viewport.
+
+| Satellite view | Base (ms) | Candidate (ms) | Paired change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Eastward pan, zoom 1.31 | 31.429 | 18.172 | −41.5% | 8/8 |
+| Eastward pan, zoom 2 | 33.603 | 24.241 | −27.3% | 8/8 |
+| Eastward pan, zoom 4 | 37.643 | 37.611 | +0.01% | 4/8 |
+| Zoom 1.31 → 2.21 | 37.806 | 36.062 | −2.7% | 5/8 |
+
+All 360 frame pairs including warmup matched byte for byte, as did
+the 2,979 views in `scripts/compare-wasm.ts`. Peak linear memory was
+unchanged in all four traces. The browser module grew by 376 bytes
+with `gzip -6 -cn` (1,611,327 → 1,611,703 bytes).
+
+A second process measured −41.0% and −27.3% on the satellite pans at
+zooms 1.31 and 2. It also replayed a local OpenFreeMap Liberty snapshot
+(`20261220_080001_pt` tiles, center [0°, 0°], same viewport, no fades).
+Panning east by 0.2° per frame at zoom 1.31 took 46.315 → 34.830 ms
+(−27.2%, 8/8 faster). Zooming from 1 to 1.9 gave mixed results
+(−1.6%, 5/8 faster). Only the satellite replay uses pinned fixtures.
+
+The per-sky limit stays at 1 MiB for the index and colors combined.
+Whole-module peak memory depends on the viewport and allocation history.
+Across eight Liberty zoom traces with local tile coverage, five peaks
+fell, two were unchanged and one rose. Repeating zoom 1 → 1.9 nine
+times at 1062 × 420 CSS pixels and DPR 2 took 1,096 → 1,069 pages.
+At 1024 × 512 and DPR 2, five repetitions took 1,141 → 1,158 pages
+(+1.06 MiB). Four other traces lacked local tiles and were excluded.
+
+In a separate Liberty replay at 1062 × 420 and DPR 2, six round trips
+from zoom 1 to 4 and back in steps of 1/7 matched all 253 frames.
+The candidate reached 1,551 pages in the first round and stayed there.
+The baseline ended the first round at 1,465 pages and the second at
+1,574, with no further growth.
