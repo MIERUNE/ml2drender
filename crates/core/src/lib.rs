@@ -24,6 +24,7 @@ mod pbf;
 mod projection;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod proptests;
+mod query;
 mod render;
 mod screen;
 mod sprite;
@@ -38,6 +39,7 @@ mod trig;
 #[cfg(test)]
 mod vector_tests;
 pub use projection::Projection;
+pub use query::FeatureIndex;
 pub use render::TextQuality;
 pub use screen::{ScreenCamera, ScreenProjection};
 #[cfg(feature = "font-faces")]
@@ -271,6 +273,7 @@ enum TileData {
 struct LayerRequirements {
     max_zoom: f64,
     keys: PropertyKeys,
+    circles: bool,
 }
 
 struct Source {
@@ -640,6 +643,8 @@ struct Partial {
 }
 
 pub struct Renderer {
+    queries_enabled: bool,
+    feature_index: Option<Box<FeatureIndex>>,
     fades: Option<Box<symbol::fade::Fades>>,
     raster_fades: Option<Box<RasterFades>>,
     paint_transitions: transition::PaintTransitions,
@@ -1071,12 +1076,14 @@ impl CompiledStyle {
                     .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
                     .map(|l| l.max_zoom())
                     .fold(f64::NEG_INFINITY, f64::max);
+                let circles = layers.iter().any(|l| l.layer_type() == &LayerType::Circle);
                 let mut keys = PropertyKeys::for_layers(layers);
                 // Promotion and the cluster fallback read keys outside expressions.
                 if let (PropertyKeys::Known(keys), Some(id)) = (&mut keys, promote) {
                     keys.extend([id.to_owned(), "cluster".into(), "cluster_id".into()]);
                 }
-                Rc::make_mut(&mut src.requirements).insert(name.to_owned(), LayerRequirements { max_zoom, keys });
+                Rc::make_mut(&mut src.requirements)
+                    .insert(name.to_owned(), LayerRequirements { max_zoom, keys, circles });
             }
         }
         Ok(Self { style: Rc::new(style), sources })
@@ -1141,6 +1148,8 @@ impl Renderer {
             glyph_urls: Default::default(),
             parts: Default::default(),
             bucket_inputs,
+            queries_enabled: false,
+            feature_index: None,
             fades: None,
             raster_fades: None,
             paint_transitions: Default::default(),
@@ -1196,14 +1205,18 @@ impl Renderer {
             .sources
             .iter()
             .map(|(id, def)| {
+                let mut def = def.clone();
+                if self.queries_enabled {
+                    query::retain_properties(&mut def.requirements);
+                }
                 let source = match old_sources.remove(id) {
                     Some(old) => {
                         if old.ty == def.ty {
                             retained_types.insert(id.clone(), old.ty.clone());
                         }
-                        Source::reuse_from(old, def.clone())
+                        Source::reuse_from(old, def)
                     }
-                    None => Source::from_compiled(def.clone()),
+                    None => Source::from_compiled(def),
                 };
                 (id.clone(), source)
             })
@@ -2812,11 +2825,14 @@ impl Renderer {
             rf.pending = false;
         }
         let space = self.output_space.take().and_then(std::cell::OnceCell::into_inner);
+        let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
         if let Some(w) = self.active_warp().filter(|w| w.is_empty()) {
             if let Some((fades, _)) = animation {
                 *fades = Default::default();
             }
-            return Ok(vec![0; (w.size[0] - 2 * w.margin) * (w.size[1] - 2 * w.margin) * 4]);
+            let len = (w.size[0] - 2 * w.margin) * (w.size[1] - 2 * w.margin) * 4;
+            self.feature_index = index;
+            return Ok(vec![0; len]);
         }
         // Preview resolution stamps fallback tiles during drawing.
         if !self.preview {
@@ -2880,7 +2896,8 @@ impl Renderer {
                     Some(dw) => render::background_clear(l, out_ctx, dw.size[0], dw.size[1]),
                 },
             );
-        let background = animation.as_ref().and_then(|(f, _)| f.background.as_ref());
+        // A cached pixel prefix has no geometry for picking.
+        let background = animation.as_ref().filter(|_| index.is_none()).and_then(|(f, _)| f.background.as_ref());
         let start = background.map_or(0, |(i, _)| *i);
         // A heatmap can still need its margin, or a fade can supply pixels.
         // Drop a mismatched reservation before allocating any other target.
@@ -2948,6 +2965,7 @@ impl Renderer {
             // Limit the saved premultiplied output to 16 MiB.
             if ((fades.stationary && fades.pending) || (self.glyph_preview && fades.waiting_for_glyphs))
                 && start == 0
+                && index.is_none()
                 && draw_warp.as_ref().is_none_or(|w| w.is_globe() && !mercator_drawn)
                 && out.as_ref().unwrap_or(&target).px.len() <= 4 * 1024 * 1024
                 && !self.style.layers.iter().any(|l| l.layer_type() == &LayerType::Heatmap)
@@ -3219,7 +3237,7 @@ impl Renderer {
                         has_pattern,
                     )
                 }
-                LayerType::Circle => render::draw_circle(dest, layer, lctx, tiles),
+                LayerType::Circle => render::draw_circle(dest, layer, lctx, tiles, index.as_deref_mut()),
                 LayerType::Heatmap => {
                     let colors = render::heatmap::draw_heatmap(dest, layer, lctx, tiles);
                     render::heatmap::blend(dest, &colors, None);
@@ -3282,6 +3300,7 @@ impl Renderer {
             _ => (target.into_unpremultiplied(), w, margin),
         };
         self.last_frame_used_depth = used_depth;
+        self.feature_index = index;
         Ok(crop(rgba, w, margin))
     }
 

@@ -2999,7 +2999,34 @@ pub(crate) fn dummy_tile() -> RenderTile {
 
 pub use line::draw_line;
 
-pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) {
+// A map-aligned circle on a globe uses the same subdivided tangent plane
+// for rasterization and picking. Omit any quad crossing the horizon.
+const CIRCLE_STEPS: usize = 4;
+pub(crate) type CircleGrid = [[Option<[f64; 2]>; CIRCLE_STEPS + 1]; CIRCLE_STEPS + 1];
+
+pub(crate) fn circle_triangles(grid: &CircleGrid) -> impl Iterator<Item = ([[f64; 2]; 3], [[f32; 2]; 3])> {
+    let coord = |i| -1. + 2. * i as f32 / CIRCLE_STEPS as f32;
+    (0..CIRCLE_STEPS).flat_map(move |y| {
+        (0..CIRCLE_STEPS)
+            .filter_map(move |x| {
+                let (a, b, c, d) = (grid[y][x]?, grid[y][x + 1]?, grid[y + 1][x + 1]?, grid[y + 1][x]?);
+                let (u, v, s, t) = (coord(x), coord(y), coord(x + 1), coord(y + 1));
+                Some([([a, b, c], [[u, v], [s, v], [s, t]]), ([a, c, d], [[u, v], [s, t], [u, t]])])
+            })
+            .flatten()
+    })
+}
+
+pub fn draw_circle(
+    target: &mut Target,
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    mut index: Option<&mut crate::FeatureIndex>,
+) {
+    if let Some(index) = &mut index {
+        index.begin_layer(layer, target.clip);
+    }
     use ex::style::Paint;
     const KEYS: [Paint; 7] = [
         Paint::CircleRadius,
@@ -3046,11 +3073,12 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
     let scale_with_map = globe_warp.is_some()
         && ctx.paint(layer, crate::expression::style::Paint::CirclePitchScale, None, &dummy_tile()).as_str()
             != Some("viewport");
-    let draw_feature = |target: &mut Target,
-                        to_world: &dyn Fn([f64; 2]) -> [f64; 2],
-                        tr: [f64; 2],
-                        f: &BucketFeature,
-                        p: CirclePaint| {
+    let mut draw_feature = |target: &mut Target,
+                            tf: &TileFeatures,
+                            to_world: &dyn Fn([f64; 2]) -> [f64; 2],
+                            tr: [f64; 2],
+                            f: &mut BucketFeature,
+                            p: CirclePaint| {
         let CirclePaint { radius, blur, stroke_width, fill, stroke } = p;
         let base_size = (radius + stroke_width) as f64 * dpr;
         let aa_blur = -(1.0 / dpr as f32 / (radius + stroke_width)).max(blur);
@@ -3103,7 +3131,7 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                 if !scale_with_map {
                     angle_scale /= persp;
                 }
-                const N: usize = 4;
+                const N: usize = CIRCLE_STEPS;
                 let mut grid = [[None; N + 1]; N + 1];
                 for gy in 0..=N {
                     let ey = -1.0 + 2.0 * gy as f64 / N as f64;
@@ -3112,33 +3140,11 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                         grid[gy][gx] = warp.globe_rotate_to_screen(m, ex * angle_scale, ey * angle_scale);
                     }
                 }
-                for gy in 0..N {
-                    let (ey0, ey1) =
-                        ((-1.0 + 2.0 * gy as f64 / N as f64) as f32, (-1.0 + 2.0 * (gy + 1) as f64 / N as f64) as f32);
-                    for gx in 0..N {
-                        let (ex0, ex1) = (
-                            (-1.0 + 2.0 * gx as f64 / N as f64) as f32,
-                            (-1.0 + 2.0 * (gx + 1) as f64 / N as f64) as f32,
-                        );
-                        if let (Some(p00), Some(p10), Some(p11), Some(p01)) =
-                            (grid[gy][gx], grid[gy][gx + 1], grid[gy + 1][gx + 1], grid[gy + 1][gx])
-                        {
-                            raster::triangle(
-                                target,
-                                None,
-                                [p00, p10, p11],
-                                [[ex0, ey0], [ex1, ey0], [ex1, ey1]],
-                                &mut shade,
-                            );
-                            raster::triangle(
-                                target,
-                                None,
-                                [p00, p11, p01],
-                                [[ex0, ey0], [ex1, ey1], [ex0, ey1]],
-                                &mut shade,
-                            );
-                        }
-                    }
+                for (p, uv) in circle_triangles(&grid) {
+                    raster::triangle(target, None, p, uv, &mut shade);
+                }
+                if let Some(index) = &mut index {
+                    index.globe_circle(c, grid);
                 }
                 continue;
             }
@@ -3149,6 +3155,9 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                 }
                 _ => base_size,
             };
+            if let Some(index) = &mut index {
+                index.circle(c, size);
+            }
             let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
             let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
             let v = q.map(|e| [e[0] as f32, e[1] as f32]);
@@ -3164,10 +3173,13 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                 raster::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade);
             }
         }
+        if let Some(index) = &mut index {
+            index.finish_feature(tf, f);
+        }
     };
     let mut batches = Vec::new();
     for tf in tiles {
-        let features = ctx.bucket_features(layer, tf, Some("circle-sort-key"));
+        let mut features = ctx.bucket_features(layer, tf, Some("circle-sort-key"));
         if features.is_empty() {
             continue;
         }
@@ -3195,11 +3207,11 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         };
         if sort_tiles {
             let paints: Vec<CirclePaint> = features.iter().map(|f| eval_paint(&mut scan, f)).collect();
-            batches.push((to_world, tr, features, paints));
+            batches.push((tf, to_world, tr, features, paints));
         } else {
-            for f in &features {
+            for f in &mut features {
                 let p = eval_paint(&mut scan, f);
-                draw_feature(target, &to_world, tr, f, p);
+                draw_feature(target, tf, &to_world, tr, f, p);
             }
         }
     }
@@ -3207,20 +3219,20 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
     // Each tile is already sorted. Stable sorting equal-key runs preserves
     // tile order on ties and keeps the paint bindings with their source tile.
     let mut runs = Vec::new();
-    for (to_world, tr, features, paints) in &batches {
+    for (tf, to_world, tr, features, paints) in &mut batches {
         let mut offset = 0;
-        for run in features.chunk_by(|a, b| a.sort_key == b.sort_key) {
+        for run in features.chunk_by_mut(|a, b| a.sort_key == b.sort_key) {
             let end = offset + run.len();
-            runs.push((to_world, *tr, run, &paints[offset..end]));
+            runs.push((*tf, &*to_world, *tr, run, &paints[offset..end]));
             offset = end;
         }
     }
-    runs.sort_by(|(_, _, a, _), (_, _, b, _)| {
+    runs.sort_by(|(_, _, _, a, _), (_, _, _, b, _)| {
         a[0].sort_key.partial_cmp(&b[0].sort_key).unwrap_or(std::cmp::Ordering::Equal)
     });
-    for (to_world, tr, run, paints) in runs {
-        for (f, &p) in run.iter().zip(paints) {
-            draw_feature(target, to_world, tr, f, p);
+    for (tf, to_world, tr, run, paints) in runs {
+        for (f, &p) in run.iter_mut().zip(paints) {
+            draw_feature(target, tf, to_world, tr, f, p);
         }
     }
 }

@@ -235,6 +235,42 @@ React can read `useSyncExternalStore(subscribe, getSnapshot)`. In Svelte, bind
 See the [React and Svelte checks](docs/measurements/map-session/README.md) and the
 [interactive map design and GL JS feature roadmap](docs/interactive-map-api.md).
 
+#### Pick displayed circles
+
+Set `queryable: true` when creating the session to enable `queryRenderedFeatures`.
+The first implementation covers **circle layers** on Wasm and Node. Use the same CSS
+pixels as `project` and `unproject`. Pass a point, two opposite corners, or omit the
+geometry to query the viewport.
+
+```ts
+const session = createMapSession({ queryable: true });
+// Submit, render and present as above. Read the current snapshot for each click.
+function pick(x: number, y: number) {
+  const map = session.presented.getSnapshot();
+  return map?.queryRenderedFeatures([x, y], {
+    layers: ['places', { scope: 'search', id: 'dots' }],
+  }).features[0];
+}
+
+const result = session.presented.getSnapshot()?.queryRenderedFeatures([[10, 20], [90, 80]], {
+  filter: ['==', ['get', 'kind'], 'station'],
+});
+```
+
+Results contain `revision`, `sequence` and `features` in topmost-first order. Each hit
+has a `key` for its occurrence in the result. Repeated world copies collapse, while
+different layers and tile fragments remain distinct. For selection use the optional
+`scope`, local `source`, optional `sourceLayer` and `id` together. Anonymous hits have
+no `id`. Point geometry uses tile precision. Query filters can use properties, IDs,
+geometry and tile zoom. MVT filters use the wire ID and the result uses the
+promoted ID when configured. State can affect the drawn radius and stroke.
+
+Subscribe to `session.presented` to recompute hover at a stationary pointer. After
+replacement or disposal, a saved map can still project coordinates. Querying its
+expired feature index throws. A throwing draw leaves the previous index active.
+The default session skips indexing. Enabling it retains all attributes of vector
+source layers used by circles and records geometry for each outstanding frame.
+
 ### Updating a style
 
 Use `await renderer.editLayers(edits)` to apply paint, layout, filter and zoom changes together.

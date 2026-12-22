@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { checkOverlays } from './overlays.ts';
+import { checkQueries } from './queries.ts';
 import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification, View } from '../src/index.ts';
 
 const view: View = { center: [0, 0], width: 16, height: 16, zoom: 2 };
@@ -20,6 +21,7 @@ async function pixel(session: MapSession) {
 
 /** Exercise the same state transitions and actual rendered pixels in both packages. */
 export async function checkSession(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  await checkQueries(create);
   await checkPresentation(create({ cache: { ttlMs: 0 } }));
   const session = create();
   let notices = 0;
@@ -65,6 +67,7 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   assert.equal(session.present(frame, () => assert.fail('unexpected draw')), false);
   const shown = session.presented.getSnapshot();
   assert.equal(shown?.sequence, newer.sequence);
+  assert.throws(() => shown!.queryRenderedFeatures(), /queryable/);
 
   const stale = await session.render(13);
   assert.ok(stale);
