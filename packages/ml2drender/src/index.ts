@@ -160,8 +160,10 @@ function output(w: WasmExports): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-// Resources above this size are copied into WASM memory in parts of this size.
+// Only the WOFF2 decoder can consume parts directly. Other formats would
+// keep both the transfer buffer and a reassembled copy in WASM memory.
 const PART_BYTES = 1 << 20;
+const WOFF2_SIGNATURE = 0x774f4632; // wOF2
 
 function withBytes<T>(w: WasmExports, bytes: Uint8Array, call: (ptr: number, len: number) => T): T {
   const ptr = w.alloc(bytes.length);
@@ -742,9 +744,9 @@ class WasmBackend implements Backend {
         const live = [...waiters].filter(([target]) => !(target.active === 0 && target.retired));
         withBytes(w, encoder.encode(url), (urlPtr, urlLen) => {
           const providePart = w.renderer_provide_part;
-          if (bytes && bytes.length > PART_BYTES && providePart) {
-            // Copy large files in parts. Declared fonts decode as the parts
-            // arrive, so the whole file is never copied into WASM memory.
+          if (bytes && bytes.length > PART_BYTES && providePart &&
+              new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0) === WOFF2_SIGNATURE) {
+            // Inspect the response itself. A custom loader may use any URL.
             for (let at = 0; at < bytes.length; at += PART_BYTES) {
               withBytes(w, bytes.subarray(at, at + PART_BYTES), (dataPtr, dataLen) => {
                 for (const [target, latest] of live) {

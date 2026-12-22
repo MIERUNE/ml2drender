@@ -2522,7 +2522,8 @@ impl Renderer {
     /// held when the WOFF2 tables are untransformed, as in CFF fonts. A URL that
     /// is a pending font is treated only as a font. Other resources are
     /// collected first. Parts beyond `total` fail the resource. Until the
-    /// last part, `needs()` still lists the URL.
+    /// last part, `needs()` still lists the URL. End an interrupted transfer
+    /// with `provide(url, None)` or replace it with the full response.
     pub fn provide_part(&mut self, url: &str, part: &[u8], total: usize) {
         let partial = self.parts.entry(url.to_owned()).or_insert_with(|| Partial {
             received: 0,
@@ -2561,6 +2562,9 @@ impl Renderer {
     /// not fetch it (e.g. 404). Raster and sparse vector sources try an ancestor.
     /// Other vector tiles are empty. Missing glyph ranges leave their glyphs unavailable.
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
+        // A complete response (including a failed download) supersedes the
+        // prefix. A later request for the same URL starts at byte zero.
+        self.parts.remove(url);
         // A range can change metrics and collision outcomes. Drop the
         // placement before decoding, but keep an eligible preview background.
         let glyph_key = self.glyph_urls.get_mut().remove(url);
@@ -5279,6 +5283,35 @@ mod tests {
         assert_ne!(render(&mut shared), camera_a, "tiles and cameras place the labels differently");
         shared.set_view(camera(a));
         assert_eq!(render(&mut shared), camera_a);
+    }
+
+    #[test]
+    fn providing_a_complete_response_ends_the_previous_partial_transfer() {
+        let style = r#"{"version":8,"sources":{"g":{"type":"geojson","data":"/points"}},"layers":[{"id":"p","source":"g","type":"circle"}]}"#;
+        let bytes = br#"{"type":"Point","coordinates":[0,0]}"#;
+        let view = View::tile(0, 0, 0, 128);
+        let mut fresh = Renderer::new(style, view).unwrap();
+        assert_eq!(fresh.needs()[0].url, "/points");
+        fresh.provide("/points", Some(bytes));
+        let expected = fresh.render().unwrap();
+        assert!(expected.iter().any(|&b| b != 0));
+        for replacement in [None, Some(bytes.as_slice())] {
+            let mut r = Renderer::new(style, view).unwrap();
+            assert_eq!(r.needs()[0].url, "/points");
+            r.provide_part("/points", &bytes[..4], bytes.len());
+            assert_eq!(r.needs()[0].url, "/points");
+            r.provide("/points", replacement);
+            assert!(r.needs().is_empty());
+            assert!(!r.parts.contains_key("/points"));
+            // A refreshed GeoJSON source requests the same URL again.
+            r.set_style(style).unwrap();
+            assert_eq!(r.needs()[0].url, "/points");
+            for chunk in bytes.chunks(12) {
+                r.provide_part("/points", chunk, bytes.len());
+            }
+            assert!(r.needs().is_empty());
+            assert!(r.render().unwrap() == expected, "restart failed, replacement = {}", replacement.is_some());
+        }
     }
 
     #[test]

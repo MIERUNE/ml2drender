@@ -194,14 +194,19 @@ cases were unchanged.
 ### Decoding files in parts
 
 `Renderer::provide_part(url, part, total)` accepts a file in ordered parts.
+Calling `provide(url, None)` ends an interrupted transfer. A full response
+through `provide` also discards the partial buffer for that URL. A later
+request for the same resource starts at byte zero.
 For a declared font, untransformed WOFF2 tables, including every CFF font,
 pass through the streaming brotli decoder straight into the final sfnt.
 Only the header and table directory, at most 1,968 bytes, are buffered.
 Transformed `glyf` and plain sfnt files are collected and decoded at the end
-as before. The JS package copies resources larger than 1 MiB into WASM memory
-in 1 MiB parts. Smaller resources still use a single `provide` call.
+as before. The JS package recognizes WOFF2 by the `wOF2` signature in the
+response and copies files larger than 1 MiB into WASM in 1 MiB parts.
+All other responses use a single `provide` call. Splitting a GeoJSON file
+would keep a transfer buffer alongside the copy reassembled by the core.
 
-For the 16 MiB Noto Serif CJK file:
+The 16 MiB Noto Serif CJK fixture shows the effect of streaming.
 
 | Measurement | Whole file | 1 MiB parts |
 | --- | ---: | ---: |
@@ -224,6 +229,14 @@ reports the same 34.56 MiB for both vertical cases. A unit test decodes every
 WOFF2 fixture, its decoded sfnt and an untransformed re-encoding in parts as
 small as one byte and compares them with whole-file decoding, including
 truncated, extended and over-limit input.
+
+As a control, I compared the JS wrapper at `3187518` with WOFF2-only
+chunking, using the same default Wasm module and fresh renderers under
+Node 26.13 on macOS arm64. A single GeoJSON point padded with whitespace
+to 8 MiB used 10.56 MiB with chunking and 9.50 MiB
+with one copy. For a 1,416,794-byte collection of 8,000 points the peaks
+were 15.06 and 14.69 MiB. The GL JS `tiles/osm/1-0-0.pbf` fixture stayed
+at 7.25 MiB. In each pair the first render produced identical RGBA.
 
 ### Default Wasm build and repeated draws
 
