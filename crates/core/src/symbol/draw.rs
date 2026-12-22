@@ -19,6 +19,9 @@ type P = [f64; 2];
 /// Per-quad label-plane placements: one anchor+angle for point labels, or per-quad for line labels.
 enum Positions {
     Uniform(P, f64),
+    /// A point label on the globe with map pitch alignment. Its translated,
+    /// shifted anchor stays in tile coordinates until its corners are projected.
+    Tile(P, f64),
     PerQuad(Vec<(P, f64)>),
 }
 
@@ -26,7 +29,7 @@ impl Positions {
     #[inline]
     fn get(&self, qi: usize) -> Option<(P, f64)> {
         match self {
-            Self::Uniform(p, a) => Some((*p, *a)),
+            Self::Uniform(p, a) | Self::Tile(p, a) => Some((*p, *a)),
             Self::PerQuad(v) => v.get(qi).copied(),
         }
     }
@@ -43,8 +46,6 @@ struct Item {
     positions: Positions,
     /// Tile-space translation (for globe perspective ratio evaluation).
     translation: P,
-    /// For globe `pitch-alignment: map`, the tile-space anchor (with translation & variable shift).
-    pitched_tile_anchor: Option<P>,
     /// Per-symbol screen rotation for `rotation-alignment: map` on a globe (varies by longitude/latitude).
     symbol_rotation: f64,
 }
@@ -271,7 +272,6 @@ fn draw_pass(
             let sym = &symbols[si];
             let inst = &bucket.instances[ii];
             let placement = &placements[bi][ii];
-            let mut pitched_tile_anchor = None;
             let mut symbol_rotation = if rotate_with_map && !along_line { map_angle } else { 0.0 };
             let positions = if along_line {
                 match line_positions[si].take() {
@@ -279,7 +279,12 @@ fn draw_pass(
                     None => continue,
                 }
             } else {
-                let base = projector.project(sym.anchor);
+                let pitched = globe_warp.filter(|_| pitch_with_map);
+                let base = if pitched.is_some() {
+                    [sym.anchor[0] + translation[0], sym.anchor[1] + translation[1]]
+                } else {
+                    projector.project(sym.anchor)
+                };
                 let map_aligned_angle = if globe_warp.is_some() && !pitch_with_map {
                     let east = projector.project([sym.anchor[0] + 1.0, sym.anchor[1]]);
                     (east[1] - base[1]).atan2(east[0] - base[0])
@@ -322,9 +327,7 @@ fn draw_pass(
                             (-(h - 0.5) * v.width / v.text_box_scale + v.text_offset[0]) * render_size,
                             (-(vv - 0.5) * v.height / v.text_box_scale + v.text_offset[1]) * render_size,
                         ];
-                        if let Some(warp) = globe_warp
-                            && pitch_with_map
-                        {
+                        let point = if let Some(warp) = pitched {
                             let wp = to_world(t_anchor);
                             let corr = warp.globe_pitched_correction([wp[0] / t.world_size, wp[1] / t.world_size]);
                             let px_to_tile = EXTENT / (512.0 * 2f64.powf(t.zoom - tile.overscaled_z as f64));
@@ -332,25 +335,25 @@ fn draw_pass(
                             if res.text_rotation_alignment != "map" {
                                 tshift = rotate(tshift, -t.bearing_rad);
                             }
-                            pitched_tile_anchor = Some([t_anchor[0] + tshift[0], t_anchor[1] + tshift[1]]);
-                        }
-                        let shift =
-                            if res.text_rotation_alignment == "map" { rotate(shift, map_aligned_angle) } else { shift };
-                        let base = projector.project(a_tile);
-                        (
-                            [base[0] + shift[0], base[1] + shift[1]],
-                            vertical_angle(placement.orientation == Some(WritingMode::Vertical)),
-                        )
+                            [t_anchor[0] + tshift[0], t_anchor[1] + tshift[1]]
+                        } else {
+                            let shift = if res.text_rotation_alignment == "map" {
+                                rotate(shift, map_aligned_angle)
+                            } else {
+                                shift
+                            };
+                            let base = projector.project(a_tile);
+                            [base[0] + shift[0], base[1] + shift[1]]
+                        };
+                        (point, vertical_angle(placement.orientation == Some(WritingMode::Vertical)))
                     }
-                    None => {
-                        if globe_warp.is_some() && pitch_with_map {
-                            pitched_tile_anchor =
-                                Some([sym.anchor[0] + translation[0], sym.anchor[1] + translation[1]]);
-                        }
-                        (base, vertical_angle(sym.writing_mode == WritingMode::Vertical))
-                    }
+                    None => (base, vertical_angle(sym.writing_mode == WritingMode::Vertical)),
                 };
-                Positions::Uniform(point, glyph_angle)
+                if pitched.is_some() {
+                    Positions::Tile(point, glyph_angle)
+                } else {
+                    Positions::Uniform(point, glyph_angle)
+                }
             };
             let sort_key = bucket.features[sym.feature].sort_key.unwrap_or(0.0);
             if has_sort_key && bucket.can_overlap {
@@ -365,7 +368,6 @@ fn draw_pass(
                 sort_key,
                 positions,
                 translation,
-                pitched_tile_anchor,
                 symbol_rotation,
             });
         }
@@ -650,7 +652,8 @@ fn sample_glyph4(g: &super::glyphs::Glyph, v: &[core::arch::wasm32::v128; 2]) ->
         read(u32x4_extract_lane::<2>(indices)),
         read(u32x4_extract_lane::<3>(indices)),
     );
-    let byte = |n| f32x4_div(f32x4_convert_u32x4(v128_and(u32x4_shr(pixels, n), u32x4_splat(255))), f32x4_splat(255.));
+    // Masking to a byte makes signed conversion exact.
+    let byte = |n| f32x4_div(f32x4_convert_i32x4(v128_and(u32x4_shr(pixels, n), u32x4_splat(255))), f32x4_splat(255.));
     let lerp = |a, b, t| f32x4_add(f32x4_mul(a, f32x4_sub(f32x4_splat(1.), t)), f32x4_mul(b, t));
     lerp(lerp(byte(0), byte(8), fx), lerp(byte(16), byte(24), fx), fy)
 }
@@ -1244,7 +1247,21 @@ fn draw_symbol(
     let fs = font_scale as f32;
     let globe_pitched = globe_warp.filter(|_| pitch_with_map);
     let uniform_sincos = match item.positions {
-        Positions::Uniform(_, ga) if globe_pitched.is_none() => Some((ga + item.symbol_rotation).sin_cos()),
+        Positions::Uniform(_, ga) => Some((ga + item.symbol_rotation).sin_cos()),
+        _ => None,
+    };
+    // All the quads of a point label share a tile anchor and rotation.
+    // Along a line, the anchor and angle are specific to each glyph.
+    let pitched = |warp: &crate::reproject::Warp, anchor: P, angle: f64, to_tile: f64| {
+        let world = to_world(anchor);
+        let scale = warp.globe_pitched_correction(world.map(|x| x / t.world_size)) * to_tile;
+        (anchor, scale, angle.sin_cos())
+    };
+    let uniform_pitched = match (globe_pitched, &item.positions) {
+        (Some(warp), Positions::Tile(anchor, angle)) => {
+            let angle = angle + if rotate_with_map { 0.0 } else { -t.bearing_rad };
+            Some(pitched(warp, *anchor, angle, EXTENT / ctx.tile_px(&bucket.tile)))
+        }
         _ => None,
     };
     let mut paint_cache: Option<(usize, Paint, SdfParams)> = None;
@@ -1267,15 +1284,10 @@ fn draw_symbol(
         let (tl, br) = (q.pixel_offset_tl, q.pixel_offset_br);
         let mut inverse_depth = [1.0f32; 4];
         let pts = if let Some(warp) = globe_pitched {
-            let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
-            let (anchor_tile, angle) = match item.pitched_tile_anchor {
-                Some(a) => (a, glyph_angle + if rotate_with_map { 0.0 } else { -t.bearing_rad }),
-                None => ([pos[0] * to_tile, pos[1] * to_tile], glyph_angle),
-            };
-            let aw = to_world(anchor_tile);
-            let am = [aw[0] / t.world_size, aw[1] / t.world_size];
-            let proj_scale = warp.globe_pitched_correction(am) * to_tile;
-            let (sin, cos) = angle.sin_cos();
+            let (anchor_tile, proj_scale, (sin, cos)) = uniform_pitched.unwrap_or_else(|| {
+                let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
+                pitched(warp, pos.map(|x| x * to_tile), glyph_angle, to_tile)
+            });
             let mut corner = |i: usize, px: [i16; 2]| {
                 let o = q.corners[i];
                 let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
@@ -1431,6 +1443,36 @@ fn draw_textured_quad<const N: usize>(
     // opacity. The placement fade applies to the resulting image once.
     let total_opacity =
         if fades.as_ref().is_some_and(|(f, _)| f.layered()) { paint.opacity } else { params.total_opacity };
+    let (a, b) = ([0, 2, 1], [1, 2, 3]);
+    let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv[i]));
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    // Select the plain glyph shader once per quad so the scalar inner loop
+    // can skip texture dispatch and halo checks. Fades use their own blend.
+    if N == 3
+        && sdf
+        && m.plain
+        && !m.halo
+        && params.fast
+        && fades.is_none()
+        && let Tex::Glyph(g) = &q.tex
+    {
+        let fill = params.fill;
+        let mut shade = |v: &[f32; N]| {
+            let depth = v[2].recip();
+            let radius = gamma * depth;
+            let dist = sample_glyph(g, v[0] * depth, v[1] * depth);
+            if dist < 0.75 - radius {
+                return None;
+            }
+            let alpha = raster::smoothstep(0.75 - radius, 0.75 + radius, dist);
+            Some(fill.map(|c| c * alpha))
+        };
+        for t in [a, b] {
+            let (p, v) = tri(t);
+            raster::triangle(target, None, p, v, &mut shade);
+        }
+        return;
+    }
     let mut shade = |v: &[f32; N]| -> Option<Rgba> {
         let depth = v.get(2).map_or(1.0, |w| w.recip());
         let s = sample(&q.tex, v[0] * depth, v[1] * depth, m.filter);
@@ -1472,8 +1514,6 @@ fn draw_textured_quad<const N: usize>(
         };
         Some(out)
     };
-    let (a, b) = ([0, 2, 1], [1, 2, 3]);
-    let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv[i]));
     if let Some((fades, item)) = fades {
         let mut blend = |t: &mut Target, i, c| fades.blend(t, i, c, item.opacity, item.outgoing);
         for t in [a, b] {
@@ -1532,6 +1572,14 @@ fn draw_textured_quad<const N: usize>(
                 }
                 Tex::Glyph(g) => sample_glyph4(g, &v),
             };
+            if N == 3 && sdf && m.plain && !m.halo && params.fast {
+                let radius = f32x4_mul(gamma, depth);
+                if u32x4_all_true(f32x4_lt(dist, f32x4_sub(base, radius))) {
+                    return x4::Shaded { draw: u32x4_splat(0), c: [f32x4_splat(0.0); 4], uniform: None };
+                }
+                let alpha = x4::Smoothstep::varying(base, radius).eval(dist, k);
+                return x4::Shaded { draw, c: fill.map(|x| f32x4_mul(x, alpha)), uniform: None };
+            }
             let (text_ss, halo_ss, cutoff) = if N == 2 { &affine } else { &steps(depth) };
             if u32x4_all_true(f32x4_lt(dist, *cutoff)) {
                 return x4::Shaded { draw: u32x4_splat(0), c: [f32x4_splat(0.0); 4], uniform: None };
@@ -1785,6 +1833,14 @@ mod tests {
             };
             let mut t = Target::new(8, 1);
             draw_textured_quad(&mut t, None, &m, &q, &paint, &params, pts, [left, right, left, right]);
+
+            // A transparent halo takes the general SDF path but must not
+            // change the fill, including the partially covered far edge.
+            let halo = Mode { halo: true, ..m };
+            let halo_params = SdfParams::new(&paint, 1., 0.105, 1., &halo);
+            let mut reference = Target::new(8, 1);
+            draw_textured_quad(&mut reference, None, &halo, &q, &paint, &halo_params, pts, [left, right, left, right]);
+            assert_eq!(t.px, reference.px);
             for x in 0..8 {
                 let u = (x as f32 + 0.5) / 8.;
                 let w = 1. / (1. - 0.5 * u);
