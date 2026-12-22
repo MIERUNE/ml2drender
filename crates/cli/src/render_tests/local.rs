@@ -98,7 +98,95 @@ fn load_fonts() -> Result<LocalGlyphs, String> {
     Ok(out)
 }
 
-pub(super) fn compile(json: &str) -> Result<CompiledStyle, String> {
+pub(crate) fn ideographs_enabled() -> bool {
+    std::env::var("ML2D_IDEOGRAPHS").as_deref() == Ok("1")
+}
+
+fn ideograph_atlas(family: &str) -> Result<LocalGlyphs, String> {
+    let dir = crate::workspace().join("fixtures/render/assets");
+    let face = |path: &str| -> Result<LocalFont, String> {
+        let bytes = std::fs::read(dir.join(path)).map_err(|e| format!("{path}: {e}"))?;
+        LocalFont::new(&bytes).ok_or_else(|| format!("{path}: unsupported font"))
+    };
+    let mut atlas = LocalGlyphs::default();
+    let semi = "Open Sans Semibold,Arial Unicode MS Bold";
+    let regular = "Open Sans Regular,Arial Unicode MS Regular";
+    // A finite font inventory shared by all styles requesting the same family.
+    // Keep combining sequences intact, including the mark used in isolation.
+    match family {
+        "sans-serif" => {
+            let latin = face("fonts/ideographs/LiberationSans-Bold.ttf")?.fixture_face(1., false, true);
+            let georgian = face("fonts/ideographs/DejaVuSans.ttf")?.fixture_face(1., true, false);
+            let cjk = face("fonts/ideographs/JP-Regular.otf")?.fixture_face(1., true, false);
+            for c in "Georgia ()საქრთველოあいうえお阿衣乌唉哦아이우茹𦨭ー、。𪚥".chars()
+            {
+                let text = c.to_string();
+                let font = if latin.covers(&text) {
+                    &latin
+                } else if georgian.covers(&text) && ('\u{10a0}'..='\u{10ff}').contains(&c) {
+                    &georgian
+                } else if cjk.covers(&text) {
+                    &cjk
+                } else {
+                    &latin
+                };
+                if !atlas.insert_from_font(semi, &text, font)? {
+                    return Err(format!("cannot draw {text:?}"));
+                }
+            }
+        }
+        "MapLibre Test CJK Serif" => {
+            let serif = "font/NotoSerifCJKjp-Regular.woff2";
+            for (stack, scale, bold) in
+                [(regular, 1., false), (semi, 1., true), ("MapLibre Test CJK Layer", 0.75, false)]
+            {
+                let font = face(serif)?.fixture_face(scale, bold, false);
+                for text in ["東", "京", "都"] {
+                    if !atlas.insert_from_font(stack, text, &font)? {
+                        return Err(format!("cannot draw {text:?}"));
+                    }
+                }
+                if stack == regular {
+                    for text in ["が", "か", "゙"] {
+                        if !atlas.insert_from_font("NotoCJK", text, &font)? {
+                            return Err(format!("cannot draw {text:?}"));
+                        }
+                    }
+                }
+            }
+            let latin = face("fonts/ideographs/LiberationSans-Regular.ttf")?;
+            if !atlas.insert_from_font("NotoCJK", "á", &latin)? {
+                return Err("cannot draw Latin cluster".into());
+            }
+        }
+        _ => return Err(format!("unsupported local ideograph family {family}")),
+    }
+    Ok(atlas)
+}
+
+pub(super) fn compile(style: &serde_json::Value) -> Result<CompiledStyle, String> {
+    if let Some(family) = style["metadata"]["test"]["localIdeographFontFamily"].as_str()
+        && ideographs_enabled()
+    {
+        let mut input = style.clone();
+        if let Some(url) = input["glyphs"].as_str().and_then(|s| s.strip_prefix("local://glyphs/")) {
+            input["glyphs"] = format!("local://ideograph-host/{url}").into();
+        }
+        thread_local! {
+            static FAMILIES: std::cell::RefCell<BTreeMap<String, LocalGlyphs>> = std::cell::RefCell::default();
+        }
+        let atlas = FAMILIES.with(|cache| -> Result<LocalGlyphs, String> {
+            let mut cache = cache.borrow_mut();
+            if let Some(atlas) = cache.get(family) {
+                return Ok(atlas.clone());
+            }
+            let atlas = ideograph_atlas(family)?;
+            cache.insert(family.to_owned(), atlas.clone());
+            Ok(atlas)
+        })?;
+        return CompiledStyle::compile_with_local_glyphs(&input.to_string(), &atlas).map_err(|e| e.to_string());
+    }
+    let json = &style.to_string();
     thread_local! {
         static LOCAL: Result<Option<LocalGlyphs>, String> = load();
     }
