@@ -24,6 +24,63 @@ fn request(r: &Renderer) -> String {
 }
 
 #[test]
+fn symbol_queries_keep_original_tile_ids_and_unstyled_properties() {
+    let style = json!({
+        "version": 8, "sprite": "/sheet",
+        "sources": {"s": {"type": "vector", "tiles": ["/{z}/{x}/{y}"], "promoteId":"key"}},
+        "layers": [{"id":"icons","type":"symbol","source":"s","source-layer":"p","layout":{"icon-image":"dot"}}]
+    });
+    let data =
+        tile(mvt::GeomType::Point, vec![[2048, 2048]], &[("key", Value::from("poi")), ("name", Value::from("Park"))]);
+    let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+    r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+    r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+    r.provide(&request(&r), Some(&data));
+    let plain = r.render().unwrap();
+    r.enable_feature_queries();
+    r.provide(&request(&r), Some(&data));
+    assert_eq!(r.render().unwrap(), plain);
+    let index = r.take_feature_index().unwrap();
+    drop(r);
+    let request = json!({"bounds":[256,256,256,256],"filter":["==",["id"],7]});
+    let hits: Vec<J> = serde_json::from_str(&index.query_json(&request.to_string()).unwrap()).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], "poi");
+    assert_eq!(hits[0]["sourceLayer"], "p");
+    assert_eq!(hits[0]["properties"]["name"], "Park");
+    assert_eq!(hits[0]["geometry"], json!({"type":"Point","coordinates":[0.,0.]}));
+}
+
+#[test]
+fn symbol_queries_follow_current_placement_during_fades() {
+    let style = json!({
+        "version": 8, "sprite":"/sheet",
+        "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+        "layers":[{"id":"poi","type":"symbol","source":"s","minzoom":4,"layout":{"icon-image":"dot"}}]
+    });
+    let view = View { width: 128, height: 128, tiled: false, ..View::tile(0, 0, 0, 512) };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.enable_feature_queries();
+    r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+    r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+    let draw = |r: &mut Renderer, now, visible, hit| {
+        let (pixels, _) = r.render_frame_ms(0, Some(now), 100.).unwrap();
+        let index = r.take_feature_index().unwrap();
+        assert_eq!(pixels[(64 * 128 + 64) * 4 + 3] != 0, visible, "pixels at {now}");
+        assert_eq!(index.query_json(r#"{"bounds":[64,64,64,64]}"#).unwrap() != "[]", hit, "query at {now}");
+    };
+    draw(&mut r, 0., false, false);
+    r.set_view(View { zoom: 4., ..view });
+    draw(&mut r, 10., false, true);
+    draw(&mut r, 60., true, true);
+    draw(&mut r, 110., true, true);
+    r.set_view(view);
+    draw(&mut r, 120., true, false);
+    draw(&mut r, 170., true, false);
+    draw(&mut r, 230., false, false);
+}
+
+#[test]
 fn circle_queries_retain_unstyled_attributes_and_exact_ids_only_when_requested() {
     let mut style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
         "layers":[{"id":"dots","type":"circle","source":"s","source-layer":"p"}]});

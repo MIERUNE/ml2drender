@@ -1,6 +1,7 @@
 //! Immutable picking data, detached from the renderer and the tile cache.
 mod fill;
 mod line;
+mod symbol;
 mod tile;
 
 use crate::{
@@ -10,6 +11,7 @@ use crate::{
     mvt::FeatureId,
     render::{BucketFeature, CircleGrid, Ctx, TileFeatures, circle_triangles},
     style::Layer,
+    symbol::placement::QueryBox,
 };
 use serde_json::json;
 use std::rc::Rc;
@@ -26,7 +28,7 @@ pub(super) fn retain_properties(reqs: &mut Rc<HashMap<String, LayerRequirements>
 }
 
 impl Renderer {
-    /// Collect circle, fill and line hits on subsequent style-camera draws. Call before `needs`.
+    /// Collect circle, fill, line and symbol hits on subsequent style-camera draws. Call before `needs`.
     pub fn enable_feature_queries(&mut self) {
         if self.queries_enabled {
             return;
@@ -81,6 +83,7 @@ enum Shape {
     Circle(Circle),
     Fill(fill::Polygon),
     Line(line::Line),
+    Symbol(QueryBox),
 }
 
 impl Shape {
@@ -89,6 +92,7 @@ impl Shape {
             Self::Circle(Circle { center: [x, y], radius: r, .. }) => [x - r, y - r, x + r, y + r],
             Self::Fill(polygon) => polygon.bounds,
             Self::Line(line) => line.bounds,
+            Self::Symbol(hit) => hit.bounds,
         }
     }
 
@@ -97,6 +101,7 @@ impl Shape {
             Self::Circle(circle) => circle.intersects(bounds),
             Self::Fill(polygon) => polygon.intersects(index, bounds),
             Self::Line(line) => line.intersects(index, bounds),
+            Self::Symbol(hit) => hit.intersects(bounds),
         }
     }
 }
@@ -181,6 +186,7 @@ impl FeatureIndex {
                 crate::LayerType::Fill => "fill",
                 crate::LayerType::Line => "line",
                 crate::LayerType::Circle => "circle",
+                crate::LayerType::Symbol => "symbol",
                 _ => unreachable!("unsupported query layer"),
             },
             source: layer.source().unwrap_or_default().to_owned(),

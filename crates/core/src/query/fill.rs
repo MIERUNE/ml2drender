@@ -70,6 +70,10 @@ fn ccw(a: Point, b: Point, c: Point) -> bool {
     (c[1] - a[1]) * (b[0] - a[0]) > (b[1] - a[1]) * (c[0] - a[0])
 }
 
+pub(super) fn crosses(p: Point, q: Point, a: Point, b: Point) -> bool {
+    ccw(p, a, b) != ccw(q, a, b) && ccw(p, q, a) != ccw(p, q, b)
+}
+
 fn intersects(edges: &[Edge], [l, t, r, b]: Bounds) -> bool {
     if l == r && t == b {
         return contains(edges, [l, t]);
@@ -82,7 +86,7 @@ fn intersects(edges: &[Edge], [l, t, r, b]: Bounds) -> bool {
         || corners
             .iter()
             .zip(corners.iter().cycle().skip(1))
-            .any(|(&p, &q)| edges.iter().any(|&[a, b]| ccw(p, a, b) != ccw(q, a, b) && ccw(p, q, a) != ccw(p, q, b)))
+            .any(|(&p, &q)| edges.iter().any(|&[a, b]| crosses(p, q, a, b)))
 }
 
 impl Polygon {

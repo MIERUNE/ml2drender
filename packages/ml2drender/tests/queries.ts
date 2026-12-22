@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification } from '../src/index.ts';
+import { symbolResources } from './symbol-resources.ts';
 
 const point = (label: string, lng = 0, rank = 0) => ({
   type: 'Feature' as const, properties: { label, rank }, geometry: { type: 'Point' as const, coordinates: [lng, 0] },
@@ -26,6 +27,7 @@ async function render(session: MapSession, input: MapSnapshot) {
 type CreateSession = (options?: InitOptions & SnapshotOptions) => MapSession;
 
 export async function checkQueries(create: CreateSession) {
+  await checkSymbols(create);
   await checkLines(create);
   await checkFills(create);
   const session = create({ queryable: true, cache: { ttlMs: 0 } });
@@ -169,6 +171,103 @@ function pathFixture(create: CreateSession) {
     return { map: picking.presented.getSnapshot()!, pixels: frame.image.data };
   }
   return { camera, ll, rect, present, dispose() { picking.dispose(); plain.dispose(); } };
+}
+
+async function checkSymbols(create: CreateSession) {
+  const loadResource = await symbolResources(create());
+  const { camera, ll, present, dispose } = pathFixture(options => create({ ...options, loadResource }));
+  type SymbolLayer = Extract<StyleSpecification['layers'][number], { type: 'symbol' }>;
+  const icon = { 'icon-image': 'square', 'icon-padding': 2 };
+  const text = { 'text-field': 'AAAA', 'text-font': ['Test'], 'text-size': 24, 'text-padding': 3 };
+  const places = (layout: SymbolLayer['layout']): SymbolLayer => ({ id: 'places', type: 'symbol', source: 'g', layout });
+  const style: StyleSpecification = {
+    version: 8, sprite: 'sheet', glyphs: 'fonts/{fontstack}/{range}.pbf',
+    sources: { g: { type: 'geojson', data: { type: 'FeatureCollection', features: [
+      { ...point('first', 0, 1), id: 9 }, { ...point('second', 0, 2), id: 1 },
+    ] } } },
+    layers: [places(icon)],
+  };
+  const { map } = await present({ view: camera, style });
+  const q = map.queryRenderedFeatures;
+  // Only the first icon was placed. Its 8 px sprite has two extra CSS px of padding.
+  assert.deepEqual(q().features.map(h => [h.layer.type, h.id, h.properties.label]), [['symbol', 9, 'first']]);
+  assert.deepEqual(q([58, 58]).features, q(center).features);
+  assert.equal(q([70, 64]).features.length, 0);
+  assert.equal(q([[56, 70], [59, 72]]).features.length, 1); // Contains the lower left collision-box vertex.
+  assert.equal(q([[58, 63], [40, 65]]).features.length, 1);
+  assert.equal(q(center, { filter: ['==', ['get', 'label'], 'second'] }).features.length, 0);
+
+  const ignored = places({ ...icon, 'icon-ignore-placement': true, 'symbol-sort-key': ['get', 'rank'] });
+  const { map: stacked } = await present({ view: camera, style: { ...style, layers: [
+    { id: 'dots', type: 'circle', source: 'g' }, ignored, { ...ignored, id: 'copy' },
+  ] } });
+  assert.deepEqual(stacked.queryRenderedFeatures(center).features.map(h => h.layer.id), [
+    'copy', 'copy', 'places', 'places', 'dots', 'dots',
+  ]);
+  assert.deepEqual(stacked.queryRenderedFeatures(center, { layers: ['places'] }).features.map(h => h.id), [1, 9]);
+
+  // One feature with separated text and icon has two hit regions and one occurrence.
+  const both = places({ ...icon, ...text, 'text-offset': [1.5, 0] });
+  const { map: labels } = await present({ view: camera, style: { ...style, layers: [both] } });
+  const pick = labels.queryRenderedFeatures;
+  assert.equal(pick().features.length, 1);
+  assert.deepEqual(pick([100, 64]).features, pick(center).features);
+  assert.equal(pick([74, 64]).features.length, 0);
+  // A higher layer blocks just the optional icon. Its rejected box must
+  // stay out of the index even though the same feature has visible text.
+  const optional = places({ ...both.layout, 'icon-optional': true });
+  const overlay = { scope: 'pin', style: {
+    sources: style.sources, layers: [places({ ...icon, 'icon-padding': 1 })],
+  } };
+  const { map: partial } = await present({
+    view: camera, style: { ...style, layers: [optional] }, overlays: [overlay],
+  });
+  assert.deepEqual(partial.queryRenderedFeatures(center).features.map(h => h.scope), ['pin']);
+  assert.deepEqual(partial.queryRenderedFeatures([100, 64]).features.map(h => h.scope), [undefined]);
+  assert.equal(partial.queryRenderedFeatures(center, { layers: ['places'] }).features.length, 0);
+
+  const shifted = places({ ...text, 'text-variable-anchor': ['left', 'right'] });
+  const { map: variable } = await present({
+    view: camera, style: { ...style, sources: { g: { type: 'geojson', data: point('one') } }, layers: [shifted] },
+  });
+  assert.equal(variable.queryRenderedFeatures([54, 64]).features.length, 0);
+  assert.equal(variable.queryRenderedFeatures([94, 64]).features.length, 1);
+
+  const ordered = places({ ...icon, 'icon-allow-overlap': true, 'symbol-z-order': 'viewport-y' });
+  const pair: StyleSpecification = {
+    ...style, layers: [ordered], sources: { g: { type: 'geojson', data: {
+      type: 'FeatureCollection', features: [1, 2].map(id => ({
+        ...point('pair'), id, geometry: { type: 'Point' as const, coordinates: [0, id === 1 ? 2 : -2] },
+      })),
+    } } },
+  };
+  for (const bearing of [0, 180]) {
+    const { map } = await present({ view: { ...camera, bearing }, style: pair });
+    assert.deepEqual(map.queryRenderedFeatures(center).features.map(h => h.id), bearing ? [1, 2] : [2, 1]);
+  }
+
+  const road = { type: 'LineString' as const, coordinates: [ll(6, 64), ll(122, 64)] };
+  const along = places({ ...text, 'symbol-placement': 'line-center', 'text-field': 'A', 'text-line-height': 1 });
+  const { map: path } = await present({
+    view: camera, style: { ...style, sources: { g: { type: 'geojson', data: road } }, layers: [along] },
+  });
+  assert.equal(path.queryRenderedFeatures(center).features[0].geometry?.type, 'LineString');
+  assert.equal(path.queryRenderedFeatures([78, 64]).features.length, 1);
+  assert.equal(path.queryRenderedFeatures([78, 78]).features.length, 0); // Outside the collision circle.
+
+  for (const type of ['mercator', 'globe'] as const) {
+    const translated: SymbolLayer = {
+      ...places(icon), paint: { 'icon-translate': [18, 0], 'icon-translate-anchor': 'viewport' },
+    };
+    const { map } = await present({
+      view: { ...camera, zoom: 2, bearing: 37 }, style: { ...style, projection: { type }, layers: [translated] },
+    });
+    assert.equal(map.queryRenderedFeatures(center).features.length, 0);
+    const hit = map.queryRenderedFeatures([82, 64]).features[0];
+    assert.deepEqual(hit.geometry, { type: 'Point', coordinates: [0, 0] });
+  }
+  dispose();
+  console.log('ok: placed symbol queries, collision grids, shared layout, text, line labels and translation');
 }
 
 async function checkFills(create: CreateSession) {

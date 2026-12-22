@@ -58,8 +58,12 @@ struct Paint {
     halo_blur: f32,
 }
 
+pub(crate) fn screen_scale(t: &Transform, width: usize, height: usize) -> P {
+    if t.warp().is_none() { [width as f64 / t.width, height as f64 / t.height] } else { [t.pixel_ratio; 2] }
+}
+
 /// Draw higher zooms first, then top to bottom and left to right on screen.
-fn tile_draw_order(transform: &Transform) -> impl Fn(&RenderTile, &RenderTile) -> std::cmp::Ordering {
+pub(crate) fn tile_draw_order(transform: &Transform) -> impl Fn(&RenderTile, &RenderTile) -> std::cmp::Ordering {
     // Transform already stores the negative of the camera bearing.
     let (sin, cos) = transform.bearing_rad.sin_cos();
     let rotated = move |tile: &RenderTile| {
@@ -406,8 +410,7 @@ fn draw_pass(
     // GL projects CSS coordinates into the integer drawing buffer. At
     // fractional DPR the effective x and y scales can differ. Keep the
     // requested DPR for shader parameters such as SDF smoothing.
-    let screen_scale =
-        if t.warp().is_none() { [target.w as f64 / t.width, target.h as f64 / t.height] } else { [t.pixel_ratio; 2] };
+    let screen_scale = screen_scale(t, target.w, target.h);
 
     // For animated symbols, find blocks touched by both directions
     // before shading. Most quads can still use the normal SIMD path.

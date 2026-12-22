@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { createMapSession as createWasm } from '../../../packages/ml2drender/src/index.ts';
 import { createMapSession as createNative } from '../../../packages/ml2drender-node/src/index.ts';
+import { symbolResources } from '../../../packages/ml2drender/tests/symbol-resources.ts';
 
 if (!process.argv[2]) throw new Error('Pass a path to a MapLibre GL JS checkout');
 const root = pathToFileURL(process.argv[2] + '/src/');
@@ -30,6 +31,7 @@ const { LngLat } = await source('geo/lng_lat');
 const { polygonIntersectsBufferedPoint, polygonIntersectsMultiPolygon, polygonIntersectsBufferedMultiLine } =
   await source('util/intersection_tests');
 const { offsetLine, translate } = await source('style/query_utils');
+const { CollisionIndex, viewportPadding } = await source('symbol/collision_index');
 const { default: Point } = createRequire(root)('@mapbox/point-geometry');
 const { GeoJSONVT } = createRequire(root)('@maplibre/geojson-vt');
 hooks.deregister();
@@ -37,7 +39,9 @@ hooks.deregister();
 const wasm = await WebAssembly.compile(readFileSync(new URL(
   '../../../packages/ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url,
 )));
-for (const [backend, session] of [['wasm', createWasm({ wasm, queryable: true })], ['node', createNative({ queryable: true })]]) {
+for (const [backend, create] of [['wasm', createWasm], ['node', createNative]]) {
+  const loadResource = await symbolResources(create({ wasm }));
+  const session = create({ wasm, queryable: true, loadResource });
   for (const projection of ['mercator', 'globe']) {
     let maxPx = 0;
     let maxDegrees = 0;
@@ -162,5 +166,44 @@ for (const [backend, session] of [['wasm', createWasm({ wasm, queryable: true })
     }
   }
   console.log({ backend, lineQueries });
+  // Insert known CSS geometry into GL JS's two grids and use its real query
+  // path. The renderer obtains the same geometry by laying out the fixture.
+  let symbolQueries = 0;
+  for (const pixelRatio of [1, 1.5, 2]) for (const line of [false, true]) {
+    const reference = new CollisionIndex({ width: 128, height: 128, pitch: 0, cameraToCenterDistance: 192 });
+    const c = 64 + viewportPadding;
+    if (line) {
+      // One centered glyph, 24 px line height and 3 px padding.
+      reference.insertCollisionCircles([c, c, 15, 0], 'never', false, 1, 0, 0);
+    } else {
+      // 8 px icon with 2 px padding, in the ignored grid.
+      reference.insertCollisionBox([c - 6, c - 6, c + 6, c + 6], 'never', true, 1, 0, 0);
+    }
+    const data = line
+      ? { type: 'LineString', coordinates: [[6, 64], [122, 64]].map(toLngLat) }
+      : { type: 'Point', coordinates: [0, 0] };
+    const layout = line
+      ? { 'text-field': 'A', 'text-font': ['Test'], 'text-size': 24, 'text-line-height': 1,
+          'text-padding': 3, 'symbol-placement': 'line-center' }
+      : { 'icon-image': 'square', 'icon-padding': 2, 'icon-ignore-placement': true };
+    const labels = {
+      version: 8, sprite: 'sheet', glyphs: 'fonts/{fontstack}/{range}.pbf',
+      sources: { g: { type: 'geojson', data } }, layers: [{ id: 'label', type: 'symbol', source: 'g', layout }],
+    };
+    assert.equal((await session.submit({ style: labels, view: { ...view, zoom: 0, pixelRatio } })).status, 'applied');
+    assert.ok(session.present(await session.render(0), () => {}));
+    const pick = session.presented.getSnapshot().queryRenderedFeatures;
+    for (let x = 44; x <= 84; x++) for (let y = 44; y <= 84; y++) {
+      for (const box of [false, true]) {
+        const p = new Point(x, y);
+        const polygon = box ? [p, new Point(x + 3, y), new Point(x + 3, y + 2), new Point(x, y + 2), p] : [p];
+        const expected = reference.queryRenderedSymbols(polygon)[1]?.length ?? 0;
+        const geometry = box ? [[x, y], [x + 3, y + 2]] : [x, y];
+        assert.equal(pick(geometry).features.length, expected, JSON.stringify({ backend, pixelRatio, line, geometry }));
+        symbolQueries++;
+      }
+    }
+  }
+  console.log({ backend, symbolQueries });
   session.dispose();
 }

@@ -22,7 +22,7 @@ export interface SnapshotOptions {
   /** Skip a previously captured branch when its reference is reused. Only enable
    * this when every input is immutable, including nested arrays and state. */
   immutable?: boolean;
-  /** Capture a hit index for circle, fill and line layers on each frame. Off by default. */
+  /** Capture a hit index for circle, fill, line and symbol layers on each frame. Off by default. */
   queryable?: boolean;
 }
 
@@ -56,7 +56,8 @@ export interface PresentedMap {
   project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
   /** CSS pixels to degrees. Returns null where the projection has no inverse. */
   unproject(point: readonly [x: number, y: number]): [lng: number, lat: number] | null;
-  /** Query displayed circles, fills and lines at a point, in a box, or across the viewport.
+  /** Query circles, fills, lines and placed symbols at a point, in a box, or across the viewport.
+   * Symbol hits use the current placement's padded collision boxes, including line label circles.
    * Line hits include dash gaps and use round ends and joins for every line style.
    * Throws if queryable was off, the frame was replaced, or the session was disposed. */
   queryRenderedFeatures(geometry?: QueryGeometry, options?: FeatureQueryOptions): FeatureQueryResult;

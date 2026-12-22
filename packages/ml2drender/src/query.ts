@@ -20,7 +20,7 @@ export interface RenderedFeature {
   key: string;
   /** Omitted for the base style. Layer and source IDs are local to this scope. */
   scope?: string;
-  layer: { id: string; type: 'circle' | 'fill' | 'line' };
+  layer: { id: string; type: 'circle' | 'fill' | 'line' | 'symbol' };
   source: string;
   sourceLayer?: string;
   /** Missing on anonymous features. Large MVT integers are exact decimal strings. */

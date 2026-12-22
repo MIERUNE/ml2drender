@@ -238,7 +238,7 @@ See the [React and Svelte checks](docs/measurements/map-session/README.md) and t
 #### Pick displayed features
 
 Set `queryable: true` when creating the session to enable `queryRenderedFeatures`.
-Wasm and Node support **circle, fill and line layers**. Pass a point or two opposite
+Wasm and Node support **circle, fill, line and symbol layers**. Pass a point or two opposite
 corners in the same CSS pixels as `project` and `unproject`. Omit the geometry
 to query the viewport.
 
@@ -264,7 +264,7 @@ different layers and tile fragments remain distinct. For selection use the optio
 no `id`. Query filters can use properties, IDs, geometry and tile zoom. MVT filters
 use the wire ID and the result uses the promoted ID when configured.
 
-Use `hit.layer.type` to distinguish circles, fills and lines. Picking accounts for circle
+Use `hit.layer.type` to distinguish circles, fills, lines and symbols. Picking accounts for circle
 radius and stroke, fill holes and paint translation. A box crossing a polygon
 edge can hit it even if all corners lie outside. A box inside a hole misses.
 Setting `fill-opacity` or `line-opacity` to zero keeps the geometry selectable.
@@ -273,6 +273,12 @@ Lines use the GL JS query rule. The selectable area follows the offset and
 translated centerline with round ends and joins for every cap and join style.
 It includes the spaces between dashes and the gap in a double line. For example,
 a 6 px line can be picked less than 3 px beyond a butt cap. Exact tangency misses.
+
+Symbols use the padded collision boxes of placed icons and text, including
+the circles along a line label. A label hidden by a collision misses. An
+icon and its text return one feature per layer, even when a box covers both.
+During a fade, picking follows the current placement immediately. A new
+label can be picked as it fades in and a displaced label stops taking hits.
 
 The returned `geometry` uses tile precision before paint translation, offset or
 rounding. It can be a `Point`, `MultiPoint`, `LineString`, `MultiLineString`,
@@ -283,7 +289,7 @@ Subscribe to `session.presented` to recompute hover at a stationary pointer. Aft
 replacement or disposal, a saved map can still project coordinates. Querying its
 expired feature index throws. A throwing draw leaves the previous index active.
 The default session skips indexing. Enabling it retains all attributes of vector
-source layers used by circles, fills or lines and records geometry for each outstanding frame.
+source layers used by circles, fills, lines or symbols and records geometry for each outstanding frame.
 
 ### Updating a style
 
