@@ -188,6 +188,7 @@ await update({ style, view, globalState: { selectedId } });
   Omitted state overrides are cleared. An invalid update leaves the previous revision available.
   Equal inputs return `unchanged`. A newer input supersedes a pending submission, even when returning
   to the currently applied value. Equal pending submissions share a promise.
+- Include [scoped overlays](#keep-an-overlay-across-base-style-changes) to keep application layers across base changes.
 - The session batches paint, layout, filter and zoom edits. Structural changes and edits to a style
   with legacy `ref` layers use the full document. An update during an outstanding draw may start
   a new renderer so the old download cannot block publication.
@@ -207,6 +208,48 @@ Use `await renderer.editLayers(edits)` to apply paint, layout, filter and zoom c
 If validation fails, the entire batch is rejected. Changes survive cache expiry on both backends.
 When the renderer needs a new core, it restores the latest values in at most one batch.
 Use `await renderer.setStyle(style)` to replace the style and start from its declarations.
+
+### Keep an overlay across base style changes
+
+Give each fragment a stable, nonempty `scope`. The base and every overlay may reuse the
+same source, layer and feature IDs, and the same global state keys.
+
+```ts
+import { createMapSession, type MapOverlay } from '@ml2drender/wasm';
+
+const session = createMapSession();
+const pins: MapOverlay = {
+  scope: 'search',
+  beforeId: 'road-labels',
+  style: {
+    sources: { points: { type: 'geojson', data: {
+      type: 'Feature', id: 42, properties: {},
+      geometry: { type: 'Point', coordinates: [139.767, 35.681] },
+    } } },
+    state: { color: { default: '#0077bb' } },
+    layers: [{
+      id: 'dots', source: 'points', type: 'circle',
+      paint: { 'circle-color': ['case', ['boolean', ['feature-state', 'selected'], false],
+        '#ff5522', ['global-state', 'color']] },
+    }],
+  },
+  featureState: [{ source: 'points', id: 42, state: { selected: true } }],
+};
+
+await session.submit({ style, view, overlays: [pins] });
+await session.submit({ style: nightStyle, view, overlays: [pins] });
+await session.submit({ style: nightStyle, view }); // Remove the overlay and its state.
+```
+
+- `beforeId` names a base layer. Fragments at the same anchor follow array order.
+  A missing anchor moves the fragment to the end until the anchor returns.
+- A layer can refer only to local sources and local `ref` parents. A missing local
+  source suspends its layers with diagnostics. Supplying the source activates them.
+  Duplicate scopes, duplicate local layer IDs and invalid overlay expressions reject the update.
+- Top-level overrides affect the base. Each overlay has its own `globalState` and
+  `featureState`. Omitting a global override restores the local default.
+  All fragments use the base projection, glyphs and sprites. Session overlays do not yet
+  accept runtime image registrations.
 
 ### Rendering methods
 

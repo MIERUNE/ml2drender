@@ -8,6 +8,7 @@ import { createSession, type MapSession, type SnapshotOptions } from './session.
 
 export type { MapFrame, MapSession, MapSnapshot, SessionDiagnostic, SnapshotOptions, SubmitOutcome } from './session.ts';
 export { projectedStyle } from './api.ts';
+export type { MapOverlay } from './overlays.ts';
 
 export type {
   Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
@@ -52,6 +53,7 @@ interface WasmExports {
   out_len(): number;
   clear_out?(): void;
   style_compile(ptr: number, len: number): number;
+  validate_overlay(ptr: number, len: number): number;
   style_compile_with_local_glyphs?(ptr: number, len: number, glyphs: number, size: number): number;
   renderer_set_compiled_style?(handle: number, style: number): number;
   style_free(handle: number): void;
@@ -406,6 +408,14 @@ class WasmBackend implements Backend {
         return [lng, lat] as [lng: number, lat: number];
       } finally {
         if (!brokenInstances.has(w)) w.projection_free(handle);
+      }
+    });
+  }
+
+  validateOverlay(json: string): void {
+    this.guardWasm(() => {
+      if (!this.withBytes(encoder.encode(json), (ptr, len) => this.wasm.validate_overlay(ptr, len))) {
+        throw new Error(decoder.decode(this.output()));
       }
     });
   }

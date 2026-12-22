@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
 import { compile } from 'svelte/compiler';
-import { createMapSession } from '../../../packages/ml2drender/src/index.ts';
+import { createMapSession as createWasm } from '../../../packages/ml2drender/src/index.ts';
 
 const dom = new JSDOM('<main></main>');
 for (const key of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'Text', 'Comment', 'Event']) {
@@ -24,7 +24,11 @@ const hook = registerHooks({
 const { default: SvelteMap } = await import(component);
 hook.deregister();
 
-const wasm = await WebAssembly.compile(readFileSync(new URL(
+const native = process.argv.includes('--native');
+const createMapSession = native
+  ? (await import('../../../packages/ml2drender-node/src/index.ts')).createMapSession
+  : createWasm;
+const wasm = native ? undefined : await WebAssembly.compile(readFileSync(new URL(
   '../../../packages/ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url,
 )));
 const root = document.querySelector('main');
@@ -32,21 +36,25 @@ const sessions = [];
 const commits = [];
 const notices = [];
 function create(immutable = false) {
-  const session = createMapSession({ wasm, immutable });
+  const session = createMapSession(native ? { immutable } : { wasm, immutable });
   session.subscribe(() => notices.push(session));
   sessions.push(session);
   return session;
 }
+const overlays = process.argv.includes('--overlays');
+// Only the overlay reads the reactive filter when both scopes use the same IDs.
+const sources = { g: { type: 'geojson', data: {
+  type: 'Feature', id: 1, properties: {}, geometry: { type: 'Point', coordinates: [0, 0] },
+} } };
+const layers = filter => [{ id: 'points', type: 'circle', source: 'g', filter, paint: { 'circle-color': '#ff0000' } }];
 const submitted = promise => { commits.push(promise); };
 const snapshot = filter => ({
   view: { center: [0, 0], zoom: 2, width: 16, height: 16 },
   style: {
     version: 8,
-    sources: { g: { type: 'geojson', data: {
-      type: 'Feature', id: 1, properties: {}, geometry: { type: 'Point', coordinates: [0, 0] },
-    } } },
-    layers: [{ id: 'points', type: 'circle', source: 'g', filter, paint: { 'circle-color': '#ff0000' } }],
+    sources, layers: layers(overlays ? false : filter),
   },
+  overlays: overlays ? [{ scope: 'points', style: { sources, layers: layers(filter) } }] : undefined,
 });
 async function checkPixel(session, visible) {
   const frame = await session.render(0);

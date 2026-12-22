@@ -3,10 +3,13 @@ import {
   type StyleSpecification, type View, StyleSnapshot, coreState, coreView, draw, serializeLayerEdits, styleJson,
 } from './api.ts';
 import { capture, planEdits } from './snapshot.ts';
+import { type MapOverlay, OverlayError, composeState, composeStyle, validateOverlays } from './overlays.ts';
 
 /** One complete declaration. Omitted overrides cease to apply. */
 export interface MapSnapshot {
   style: StyleSpecification;
+  /** Independently scoped fragments, in drawing order at each base layer anchor. */
+  overlays?: readonly MapOverlay[];
   view: View;
   globalState?: Record<string, unknown>;
   featureState?: readonly FeatureState[];
@@ -55,26 +58,47 @@ export interface MapSession {
 
 type Initialize = (style: StyleSpecification, invalidate: () => void) => Promise<Backend>;
 
-interface Pending {
+interface Composition {
   input: MapSnapshot;
-  view: CoreView;
+  style: StyleSpecification;
   state: CoreState;
+  diagnostics: readonly SessionDiagnostic[];
+}
+
+function compose(input: MapSnapshot, previous?: Composition): Composition {
+  if (input.overlays !== undefined && !Array.isArray(input.overlays)) {
+    throw new OverlayError('overlays', 'Expected an array of overlays');
+  }
+  const before = previous?.input;
+  const overlays = input.overlays ?? [];
+  const old = before?.overlays ?? [];
+  const sameScopes = overlays.length === old.length && overlays.every((o, i) => o?.scope === old[i].scope);
+  const sameStyle = before?.style === input.style && sameScopes
+    && overlays.every((o, i) => o.style === old[i].style && o.beforeId === old[i].beforeId);
+  const sameState = before && before.globalState === input.globalState && before.featureState === input.featureState
+    && sameScopes && overlays.every((o, i) => o.globalState === old[i].globalState && o.featureState === old[i].featureState);
+  const { style, diagnostics } = previous && sameStyle ? previous : composeStyle(input, previous?.style);
+  const state = previous && sameState ? previous.state : coreState(composeState(input));
+  return { input, style, state, diagnostics };
+}
+
+interface Pending extends Composition {
+  view: CoreView;
   promise: Promise<SubmitOutcome>;
   resolve: (outcome: SubmitOutcome) => void;
 }
 
-interface Applied {
-  input: MapSnapshot;
+interface Applied extends Composition {
   backend: Backend;
   revision: number;
   view: CoreView;
-  state: CoreState;
   controller: AbortController;
   draws: number;
   loading: boolean;
 }
 
 function rejected(path: string, error: unknown): SubmitOutcome {
+  if (error instanceof OverlayError) path = error.path;
   return { status: 'rejected', diagnostics: [{ path, message: error instanceof Error ? error.message : String(error) }] };
 }
 
@@ -106,23 +130,23 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
     let path = 'snapshot';
     try {
       const { style, view, globalState, featureState } = next;
-      const input = capture({ style, view, globalState, featureState }, current?.input, immutable) as MapSnapshot;
+      const overlays = Array.isArray(next.overlays) && !next.overlays.length ? undefined : next.overlays;
+      const input = capture({ style, overlays, view, globalState, featureState }, current?.input, immutable) as MapSnapshot;
       if (pending && capture(input, pending.input) === pending.input) return pending.promise;
       // Returning to A while B is pending must also cancel B.
       cancel('superseded');
       if (current && input === current.input) {
-        return Promise.resolve({ status: 'unchanged', revision: current.revision, diagnostics: [] });
+        return Promise.resolve({ status: 'unchanged', revision: current.revision, diagnostics: current.diagnostics });
       }
       path = 'view';
       const camera = coreView(input.view, false);
-      path = 'state';
-      const state = current && input.globalState === current.input.globalState
-        && input.featureState === current.input.featureState ? current.state : coreState(input);
       path = 'style';
       if (!Array.isArray(input.style?.layers)) throw new TypeError('Style must contain a layers array');
+      path = 'state';
+      const composed = compose(input, current);
       let resolve!: Pending['resolve'];
       const promise = new Promise<SubmitOutcome>(settle => { resolve = settle; });
-      pending = { input, view: camera, state, promise, resolve };
+      pending = { ...composed, view: camera, promise, resolve };
       schedule();
       return promise;
     } catch (error) {
@@ -144,8 +168,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
     let staged: Backend | undefined;
     try {
       if (!request) return;
-      const style = request.input.style;
-      const base = previous?.input.style;
+      const style = request.style;
+      const base = previous?.style;
       // A native draw can be blocked on arbitrary user I/O. A progressive
       // download can also outlive its source, even if the new URL is identical.
       // Keep the old backend until validation of the candidate succeeds.
@@ -161,24 +185,33 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
         }
         request = pending;
       }
-      const { input, view, state } = request;
+      const { input, style: next, view, state, diagnostics } = request;
       const backend = staged ?? previous!.backend;
       // No await between choosing the latest candidate, mutating the
       // backend and publishing its matching view and state.
-      const edits = base ? planEdits(base, input.style) : (input.style === style ? [] : null);
+      const edits = base ? planEdits(base, next) : (next === style ? [] : null);
+      const checkFragments = next !== base && (!edits?.length || diagnostics.length > 0);
+      if (checkFragments) validateOverlays(backend, input, previous?.input);
       if (edits === null) {
-        backend.setStyle(styleJson(input.style), new StyleSnapshot(input.style));
+        backend.setStyle(styleJson(next), new StyleSnapshot(next));
       } else if (edits.length || staged) {
         // init() is lazy. Even an empty batch validates a fresh core without fetching resources.
-        backend.editLayers(serializeLayerEdits(edits));
+        try {
+          backend.editLayers(serializeLayerEdits(edits));
+        } catch (error) {
+          // Attribute a failed fast edit to its local fragment without
+          // validating whole overlays on every successful paint change.
+          if (!checkFragments) validateOverlays(backend, input, previous?.input);
+          throw error;
+        }
       }
       const revision = (previous?.revision ?? 0) + 1;
       current = {
-        input, view, state, backend, revision, controller: new AbortController(),
+        input, style: next, view, state, diagnostics, backend, revision, controller: new AbortController(),
         draws: 0, loading: !staged && !!previous?.loading,
       };
       pending = undefined;
-      request.resolve({ status: 'applied', revision, diagnostics: [] });
+      request.resolve({ status: 'applied', revision, diagnostics });
     } catch (error) {
       staged?.dispose();
       if (request && request === pending) {

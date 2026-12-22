@@ -349,6 +349,8 @@ export interface RenderResult {
 
 /** What a package runs the core on. Its errors reach the caller as they are. */
 export interface Backend {
+  /** Validate a local overlay before structural changes reach the renderer. */
+  validateOverlay(json: string): void;
   /** The initial declarations and successful edits for this style. */
   readonly snapshot: StyleSnapshot;
   /** The view's RGBA pixels, after loading the resources it needs. */
@@ -504,15 +506,14 @@ function marginArg(value = 0): number {
   return margin;
 }
 
-export function coreState(options?: Pick<RenderOptions, 'globalState'> & { featureState?: readonly FeatureState[] }): CoreState {
-  let globalState: string | null = null;
+type StateInput = Pick<RenderOptions, 'globalState'> & { featureState?: readonly FeatureState[] };
+
+export function validateState(options?: StateInput): void {
   if (options?.globalState !== undefined) {
     if (options.globalState === null || typeof options.globalState !== 'object' || Array.isArray(options.globalState)) {
       throw new TypeError('globalState must be an object');
     }
-    globalState = JSON.stringify(options.globalState);
   }
-  let featureState: string | null = null;
   if (options?.featureState !== undefined) {
     if (!Array.isArray(options.featureState)) {
       throw new TypeError('featureState must be an array');
@@ -534,9 +535,15 @@ export function coreState(options?: Pick<RenderOptions, 'globalState'> & { featu
         throw new TypeError('featureState.state must be an object');
       }
     }
-    featureState = JSON.stringify(options.featureState);
   }
-  return { globalState, featureState };
+}
+
+export function coreState(options?: StateInput): CoreState {
+  validateState(options);
+  return {
+    globalState: options?.globalState === undefined ? null : JSON.stringify(options.globalState),
+    featureState: options?.featureState === undefined ? null : JSON.stringify(options.featureState),
+  };
 }
 
 function nonnegative(value: number, name: string): number {
@@ -840,7 +847,7 @@ export function cloneStyleForProjection(style: StyleSpecification): StyleSpecifi
     return structuredClone(style);
   }
   let stripped = false;
-  const sources: Record<string, SourceSpecification> = {};
+  const sources: Record<string, SourceSpecification> = Object.create(null);
   for (const [id, source] of Object.entries(style.sources)) {
     if (source && source.type === 'geojson' && typeof source.data !== 'string') {
       sources[id] = { ...source, data: { type: 'FeatureCollection', features: [] } };

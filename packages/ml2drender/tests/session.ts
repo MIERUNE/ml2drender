@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { checkOverlays } from './overlays.ts';
 import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification, View } from '../src/index.ts';
 
 const view: View = { center: [0, 0], width: 16, height: 16, zoom: 2 };
@@ -167,5 +168,6 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   fail(new Error('late'));
   assert.equal(await oldFrame, undefined);
   blocked.dispose();
+  await checkOverlays(create);
   console.log('ok: map session submissions, rollback, captured state, frame ownership and late resources');
 }

@@ -3,7 +3,7 @@
 Tested on macOS arm64 with Node.js 26.13.0 and Rust 1.100.1, 2026-12-22.
 The implementation covers the style, view and state subset of
 [ADR 0002](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md).
-Scoped overlays, runtime images and gesture handling remain outside the session.
+The session also composes scoped overlays. Runtime images and gesture handling remain outside the session.
 
 ## Package checks
 
@@ -71,3 +71,57 @@ Run after building Wasm.
 (cd "$ASSETS" && shasum -a 256 -c "$VM/docs/measurements/layer-edits/styles.sha256")
 node docs/measurements/map-session/updates.mjs "$VM" "$ASSETS"
 ```
+
+## Scoped overlays
+
+The overlay runs use the same layer and source names in the base and the
+fragment, with only the overlay filter reacting to changes. They repeat
+the mount, equality, pixel and cleanup checks on Wasm and Node.
+
+After installing the optional dependencies under [Frameworks](#frameworks), run
+
+```sh
+D=docs/measurements/map-session
+node --conditions=browser "$D/frameworks.mjs" --overlays
+node --conditions=browser "$D/frameworks.mjs" --overlays --native
+```
+
+The shared TypeScript session composes one document for the renderer. This
+keeps label collision, layer ordering and the existing atomic edit batch in
+one renderer. The app supplies ordinary Style Spec IDs. The session encodes
+scope and ID as a tuple and escapes the reserved prefix on base IDs. It
+qualifies local `ref`, layer sources, feature-state sources, state defaults,
+overrides and literal `global-state` keys. Source data, expression literals,
+match labels and sprite names stay unchanged. Image expressions still use
+the base sprite. Supporting scoped runtime images will require scope-aware
+lookup after evaluating computed names.
+
+Rust validates a fragment before structural publication. The session
+suspends a layer with an undeclared source and its referring children.
+Successful active paint and filter changes use the existing edit validator.
+The [Wasm call checks](../../../packages/ml2drender/tests/ergonomics.ts)
+observe zero calls on 100 fresh equal submissions and a view/state change,
+then one edit batch for two paint changes. The
+[shared overlay tests](../../../packages/ml2drender/tests/overlays.ts)
+cover colliding names, local state, failed edits, anchor removal and recovery,
+and a late resource from the first base in A → B → A.
+
+Use the same `VM` and `ASSETS` as above. [overlays.mjs](overlays.mjs)
+moves the local point layer, source and state into one overlay and checks
+three frames byte for byte against freshly rendered flat styles. With
+immutable inputs it then alternates radius and filter for 12 warm-ups and
+100 timed updates. Times run from submission through settlement, excluding
+input construction, drawing and resource I/O.
+
+```sh
+node docs/measurements/map-session/overlays.mjs "$VM" "$ASSETS"
+```
+
+| Base style | p50 µs | p95 µs |
+| --- | ---: | ---: |
+| Liberty | 127.1 | 1628.7 |
+| Americana | 182.0 | 742.3 |
+
+These are observations from one local run on the machine above. The base
+layer mappings are cached by captured object identity. The session still
+walks the layer order when a fragment's declarations change.
