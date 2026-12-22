@@ -1,11 +1,18 @@
 //! Layer edits use the same renderer and resource loop as the initial draw.
-use super::LayerType;
 use super::{
-    Error, J, LayerEdit, PropertyKeys, Renderer, Source,
+    Error, J, LayerEdit, LayerType, Layout, Paint, PropertyKeys, PropertyName, Renderer, Source,
+    expression::style::Key,
     hash::{HashMap, HashSet},
     style,
 };
 use std::rc::Rc;
+
+fn resolve_property<'a, K: Key>(name: impl PropertyName<'a, K>) -> &'a str {
+    match name.resolve() {
+        Ok(key) => key.name(),
+        Err(raw) => raw,
+    }
+}
 
 impl Source {
     // The decoder may already have discarded keys. Widen the selection only
@@ -52,7 +59,7 @@ impl Renderer {
         let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
         let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
         let editor = style.editor.as_mut().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
-        let changes = editor.apply_edits(edits).map_err(|e| Error::Style(e.to_string()))?;
+        let changes = editor.apply_edits(edits).map_err(Error::StyleDiagnostics)?;
         if changes.edited.is_empty() {
             return Ok(());
         }
@@ -149,20 +156,34 @@ impl Renderer {
         Ok(())
     }
 
-    /// Set a layout property. JSON null restores the default.
-    pub fn set_layout_property(&mut self, id: &str, name: &str, value: J) -> Result<(), Error> {
-        self.apply_layer_edits([LayerEdit::Layout { id, property: name, value }])
+    /// Set a layout property using a typed [`Layout`] key or JSON property name.
+    /// Accepts plain Rust literals (`"none"`, `true`, `12.0`) or `serde_json::Value` expressions;
+    /// JSON null restores the default.
+    pub fn set_layout_property<'a>(
+        &mut self,
+        id: &str,
+        name: impl PropertyName<'a, Layout>,
+        value: impl Into<J>,
+    ) -> Result<(), Error> {
+        self.apply_layer_edits([LayerEdit::Layout { id, property: resolve_property(name), value: value.into() }])
     }
 
-    /// Set a paint property immediately. JSON null restores the default.
-    /// Check `needs()` afterwards if the property reads new tile attributes.
-    pub fn set_paint_property(&mut self, id: &str, name: &str, value: J) -> Result<(), Error> {
-        self.apply_layer_edits([LayerEdit::Paint { id, property: name, value }])
+    /// Set a paint property immediately using a typed [`Paint`] key or JSON property name.
+    /// Accepts plain Rust literals (`"red"`, `3.0`) or `serde_json::Value` expressions;
+    /// JSON null restores the default. Check `needs()` afterwards if the property reads new tile attributes.
+    pub fn set_paint_property<'a>(
+        &mut self,
+        id: &str,
+        name: impl PropertyName<'a, Paint>,
+        value: impl Into<J>,
+    ) -> Result<(), Error> {
+        self.apply_layer_edits([LayerEdit::Paint { id, property: resolve_property(name), value: value.into() }])
     }
 
-    /// Replace the filter. JSON null removes it.
-    pub fn set_filter(&mut self, id: &str, filter: J) -> Result<(), Error> {
-        self.apply_layer_edits([LayerEdit::Filter { id, filter }])
+    /// Replace the filter. Accepts `serde_json::Value` expressions or plain booleans;
+    /// JSON null removes the filter.
+    pub fn set_filter(&mut self, id: &str, filter: impl Into<J>) -> Result<(), Error> {
+        self.apply_layer_edits([LayerEdit::Filter { id, filter: filter.into() }])
     }
 
     /// Set the inclusive minimum and exclusive maximum zoom.
@@ -663,5 +684,37 @@ mod tests {
 
         r.apply_layer_edits_json(&json!([{"type": "filter", "id": "b", "filter": false}]).to_string()).unwrap();
         assert_eq!(center(&r.render().unwrap()), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn typed_keys_plain_literals_and_structured_diagnostics() {
+        let view = View::tile(0, 0, 0, 64);
+        let mut r = Renderer::new(&example().to_string(), view).unwrap();
+        let center = |pixels: &[u8]| pixels.as_chunks::<4>().0[32 * 64 + 32];
+        assert_eq!(center(&r.render().unwrap()), [0, 0, 255, 255]);
+
+        // Plain literals and typed Paint/Layout keys work without wrapping in json!().
+        r.set_paint_property("b", "fill-color", "lime").unwrap();
+        assert_eq!(center(&r.render().unwrap()), [0, 255, 0, 255]);
+        r.set_paint_property("b", Paint::FillColor, "cyan").unwrap();
+        assert_eq!(center(&r.render().unwrap()), [0, 255, 255, 255]);
+        r.set_paint_property("border", "line-width", 3.0).unwrap();
+        r.set_paint_property("border", Paint::LineWidth, json!(["interpolate", ["linear"], ["zoom"], 0, 1, 10, 4]))
+            .unwrap();
+        r.set_layout_property("b", Layout::Visibility, "none").unwrap();
+        assert_eq!(center(&r.render().unwrap()), [255, 0, 0, 255]);
+        r.set_layout_property("b", Layout::Visibility, J::Null).unwrap();
+        assert_eq!(center(&r.render().unwrap()), [0, 255, 255, 255]);
+        r.set_filter("b", false).unwrap();
+        assert_eq!(center(&r.render().unwrap()), [255, 0, 0, 255]);
+        r.set_filter("b", J::Null).unwrap();
+        assert_eq!(center(&r.render().unwrap()), [0, 255, 255, 255]);
+
+        // Validation errors preserve structured VM diagnostics (path, code, severity, message).
+        let err = r.set_paint_property("b", Paint::FillOpacity, -1.0).unwrap_err();
+        let diags = err.diagnostics().expect("structured diagnostics preserved");
+        assert!(!diags.is_empty());
+        assert_eq!(diags[0].path, "layers[1].paint[\"fill-opacity\"]");
+        assert!(err.to_string().starts_with("style error: "));
     }
 }
