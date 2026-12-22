@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
 import { compile } from 'svelte/compiler';
-import { createMapSession as createWasm } from '../../../packages/ml2drender/src/index.ts';
+import * as wasmApi from '../../../packages/ml2drender/src/index.ts';
 import { symbolResources } from '../../../packages/ml2drender/tests/symbol-resources.ts';
 
 const dom = new JSDOM('<main></main>');
@@ -26,9 +26,9 @@ const { default: SvelteMap } = await import(component);
 hook.deregister();
 
 const native = process.argv.includes('--native');
-const createMapSession = native
-  ? (await import('../../../packages/ml2drender-node/src/index.ts')).createMapSession
-  : createWasm;
+const { createMapSession, transformMercatorView } = native
+  ? await import('../../../packages/ml2drender-node/src/index.ts')
+  : wasmApi;
 const wasm = native ? undefined : await WebAssembly.compile(readFileSync(new URL(
   '../../../packages/ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url,
 )));
@@ -111,10 +111,13 @@ function marker() {
   }
   return output?.textContent;
 }
-const east = 360 / 512; // At zoom 2, moving the camera east by four CSS pixels.
+function drag(session) {
+  const baseline = session.presented.getSnapshot().view;
+  return x => transformMercatorView(baseline, { from: [8, 8], to: [x, 8] });
+}
 const react = createRoot(root);
-const show = (id, lng = 0) => act(() => react.render(createElement(StrictMode, null,
-  createElement(ReactMap, { input: snapshot(['==', ['id'], id], [lng, 0]) }))));
+const show = (id, center) => act(() => react.render(createElement(StrictMode, null,
+  createElement(ReactMap, { input: snapshot(['==', ['id'], id], center) }))));
 await show(1);
 assert.deepEqual((await Promise.all(commits)).map(result => result.status), ['disposed', 'applied']);
 assert.equal(await sessions[0].render(), undefined);
@@ -125,7 +128,16 @@ for (let i = 0; i < 100; i++) await show(1);
 assert.equal(commits.length, 102);
 assert.ok((await Promise.all(commits.slice(2))).every(result => result.status === 'unchanged'));
 assert.deepEqual(notices, [sessions[1]]);
-await show(0, east);
+// Delay the React commit by one presentation. A rejected proposal has no
+// effect and the eventual drag uses all four CSS pixels from pointer down.
+const reactDrag = drag(sessions[1]);
+const rejected = reactDrag(6);
+await act(() => checkPixel(sessions[1], true));
+assert.equal(marker(), '1 @ 8,8');
+const accepted = reactDrag(4);
+assert.equal(accepted.center[0], 2 * rejected.center[0]);
+await show(0, accepted.center);
+assert.equal((await commits.at(-1)).status, 'applied');
 assert.equal(marker(), '1 @ 8,8');
 await act(() => checkPixel(sessions[1], false));
 assert.equal(marker(), '2 @ 4,8');
@@ -149,7 +161,9 @@ await checkPixel(live, true);
 flushSync();
 assert.equal(marker(), '1 @ 8,8');
 app.select(0);
-app.pan(east);
+const svelteDrag = drag(live);
+app.pan(svelteDrag(6).center);
+app.pan(svelteDrag(4).center);
 flushSync();
 assert.equal((await commits.at(-1)).status, 'applied');
 assert.equal(marker(), '1 @ 8,8');

@@ -81,6 +81,32 @@ pnpm test:node
 pnpm test:parity
 ```
 
+## Controlled drag
+
+[gestures.mjs](gestures.mjs) replays a horizontal drag at zoom 4 over a
+320 × 200 Mercator map with one queryable circle. A direct longitude update
+and `transformMercatorView` use the same positions and alternate which runs
+first. Each has its own immutable session. Each sample checks the projected
+point, hit count and red pixel after timing. The first interval runs from
+input through view calculation and `submit` settlement. The second covers
+`render` through synchronous `present` with an empty draw callback.
+These timings exclude browser event handling, canvas upload and display refresh.
+
+One local run on macOS arm64 with Node 26.13.0 on 2026-12-23 used 20 warm-ups
+and 200 samples per method. Each column shows p50 / p95 in microseconds.
+
+| Binding | View calculation | Input to acceptance | Acceptance to presentation | Total |
+| --- | --- | ---: | ---: | ---: |
+| Wasm | Direct | 3.4 / 7.5 | 36.0 / 54.6 | 39.5 / 58.6 |
+| Wasm | Gesture | 5.5 / 14.4 | 36.0 / 72.4 | 42.2 / 83.8 |
+| Node | Direct | 2.8 / 7.6 | 41.4 / 90.9 | 44.6 / 93.3 |
+| Node | Gesture | 4.2 / 12.4 | 41.6 / 93.6 | 45.8 / 103.2 |
+
+After building both bindings, run `node docs/measurements/map-session/gestures.mjs`.
+The [package tests](../../../packages/ml2drender/tests/camera.ts) also project the
+anchor through a combined pan, rotation and zoom, and check all four fitted
+corners with asymmetric padding on an odd-sized viewport at four pixel ratios.
+
 ## Camera updates during a draw
 
 [camera.mjs](camera.mjs) submits a new zoom every 16 ms for 120 updates while
@@ -124,6 +150,9 @@ check center pixels and disposal on unmount. A marker reads the displayed
 camera through React's `useSyncExternalStore` or Svelte's `$presented`.
 Moving the center east by four CSS pixels leaves the marker at (8, 8)
 until presentation. It then moves to (4, 8) without another submission.
+React delays the accepted drag by one presentation and discards an earlier
+proposal. Svelte assigns two proposed centers to its nested state before
+flushing. Both start each sample from the same displayed view.
 Both components also derive the hit at a stationary (8, 8) pointer from
 the displayed snapshot. The hit disappears when the new filter is presented.
 Use `--overlays` to repeat with the same IDs on a scoped layer and the base.
@@ -165,6 +194,15 @@ Build both bindings as above, then run from the renderer root.
 ```sh
 node docs/measurements/map-session/coordinates.mjs "$GL_JS"
 ```
+
+For Web Mercator gestures the script compares against the GL JS
+[camera solver](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/camera/mercator_camera_solver.ts#L43-L75)
+and [bounds fit](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/camera/mercator_camera_motions.ts#L69-L139).
+Each binding covers 288 transforms and 64 fits with a 720 × 480 viewport.
+Cases include a changing anchor, asymmetric padding, antimeridian crossing
+and a point capped at maximum zoom. Longitudes are compared modulo 360°.
+The maximum center error was 6.03e-12 degrees and maximum zoom error
+6.22e-15, below the respective tolerances of 1e-7 and 1e-9.
 
 Each projection uses nine positions near each of three centers at zooms
 0, 5.25 and 9.5, with bearings 90°, 37° and −58°. The viewport is 256 × 192

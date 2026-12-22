@@ -1,10 +1,20 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { createMapSession, MapRenderer, type FeatureQueryResult, type InitOptions, type LayerEdit } from '../src/index';
+import {
+  createMapSession, fitMercatorBounds, MapRenderer, transformMercatorView,
+  type FeatureQueryResult, type InitOptions, type LayerEdit, type View,
+} from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
 
 function pick(): FeatureQueryResult | undefined {
   const session = createMapSession({ queryable: true, wasm });
   const displayed = session.presented.getSnapshot();
+  const initial = fitMercatorBounds([170, -10, -170, 10], { width: 640, height: 480, padding: { left: 48 } });
+  const moved: View = transformMercatorView(displayed?.view ?? initial, { from: [5, 8], to: [15, 9] });
+  moved.center[0] = 170;
+  // @ts-expect-error The original displayed center is immutable.
+  if (displayed) displayed.view.center[0] = 170;
+  // @ts-expect-error A drag needs both screen coordinates.
+  transformMercatorView(initial, { to: [5] });
   const result = displayed?.queryRenderedFeatures([[0, 2], [20, 5]], {
     layers: ['places', { scope: 'search', id: 'pins' }],
     filter: ['==', ['get', 'kind'], 'site'],
