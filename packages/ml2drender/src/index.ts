@@ -558,7 +558,12 @@ class WasmBackend implements Backend {
         }
       }
       const edits = this.snapshot.record(json, captured);
-      if (live) this.refreshNotifications(live, edits);
+      if (live) {
+        // A deleted generation loses its selection even if the next draw
+        // presents exactly the same snapshot of feature state.
+        if (edits.some(e => e.type === 'remove-source')) forgetFeatureState(live);
+        this.refreshNotifications(live, edits);
+      }
     });
   }
 

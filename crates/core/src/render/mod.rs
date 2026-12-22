@@ -674,7 +674,7 @@ pub struct Ctx<'a> {
     /// `(tile_smoothness, tile_screen_quad)` by tile.
     smooth_tiles: RefCell<HashMap<RenderTile, (TileSmooth, Option<TileScreenQuad>)>>,
     /// Inputs required by all layers sharing each layout group's buckets.
-    bucket_inputs: &'a [BucketInputs],
+    bucket_inputs: Option<&'a HashMap<usize, BucketInputs>>,
     queryable: bool,
     /// Active paint transitions at the current animation timestamp, if any.
     paint_transitions: Option<&'a crate::transition::PaintTransitions>,
@@ -706,6 +706,7 @@ const LINE_DRAW_PROPERTIES: [&str; 8] = [
 /// Count readers so editing one layer need not visit its unchanged peers.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct BucketInputs {
+    members: usize,
     feature_readers: usize,
     geometry_readers: usize,
 }
@@ -723,13 +724,23 @@ impl BucketInputs {
     }
 
     pub(crate) fn add(&mut self, layer: &ex::style::Layer) {
+        self.members += 1;
         self.feature_readers += usize::from(Self::reads_features(layer));
         self.geometry_readers += usize::from(layer.needs_geometry());
     }
 
     pub(crate) fn remove(&mut self, layer: &ex::style::Layer) {
+        self.members -= 1;
         self.feature_readers -= usize::from(Self::reads_features(layer));
         self.geometry_readers -= usize::from(layer.needs_geometry());
+    }
+
+    pub(crate) fn empty(&self) -> bool {
+        self.members == 0
+    }
+
+    pub(crate) fn compatible(&self, other: &Self) -> bool {
+        self.per_feature() == other.per_feature() && (self.geometry_readers == 0) == (other.geometry_readers == 0)
     }
 
     pub(crate) fn per_feature(&self) -> bool {
@@ -737,12 +748,10 @@ impl BucketInputs {
     }
 }
 
-pub(crate) fn bucket_inputs(layers: &[Layer]) -> Vec<BucketInputs> {
-    let mut groups = vec![BucketInputs::default(); layers.len()];
+pub(crate) fn bucket_inputs(layers: &[Layer]) -> HashMap<usize, BucketInputs> {
+    let mut groups: HashMap<usize, BucketInputs> = HashMap::default();
     for layer in layers {
-        if let Some(group) = groups.get_mut(layer.bucket_id) {
-            group.add(layer);
-        }
+        groups.entry(layer.bucket_id).or_default().add(layer);
     }
     groups
 }
@@ -1457,14 +1466,14 @@ impl<'a> Ctx<'a> {
             rotations: RefCell::default(),
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
-            bucket_inputs: &[],
+            bucket_inputs: None,
             queryable: false,
             paint_transitions: None,
         }
     }
 
-    pub(crate) fn with_bucket_inputs(mut self, groups: &'a [BucketInputs], queryable: bool) -> Self {
-        self.bucket_inputs = groups;
+    pub(crate) fn with_bucket_inputs(mut self, groups: &'a HashMap<usize, BucketInputs>, queryable: bool) -> Self {
+        self.bucket_inputs = Some(groups);
         self.queryable = queryable;
         self
     }
@@ -1492,7 +1501,7 @@ impl<'a> Ctx<'a> {
     /// Whether buckets of the layer's layout group need every feature at draw time.
     /// Without the table (tests and one-off contexts), keep them all.
     pub(crate) fn keeps_bucket_features(&self, layer: &Layer) -> bool {
-        self.queryable || self.bucket_inputs.get(layer.bucket_id).is_none_or(BucketInputs::per_feature)
+        self.queryable || self.bucket_inputs.and_then(|b| b.get(&layer.bucket_id)).is_none_or(BucketInputs::per_feature)
     }
 
     pub(crate) fn with_state(
@@ -1855,8 +1864,10 @@ impl<'a> Ctx<'a> {
             mvt::GeomType::LineString => ex::GeometryType::LineString,
             mvt::GeomType::Polygon => ex::GeometryType::Polygon,
         };
-        let needs_geometry =
-            self.bucket_inputs.get(layer.bucket_id).map_or_else(|| layer.needs_geometry(), |g| g.geometry_readers != 0);
+        let needs_geometry = self
+            .bucket_inputs
+            .and_then(|b| b.get(&layer.bucket_id))
+            .map_or_else(|| layer.needs_geometry(), |g| g.geometry_readers != 0);
         let mut prepare = |index: usize, accepted: bool| {
             let f = &tf.layer.features[index];
             let scale_geometry = || tf.scaled_geometry(index);

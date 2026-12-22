@@ -143,3 +143,199 @@ fn inline_replacement_reuses_filter_clustering_and_generated_ids() {
     assert_eq!(tile.features[0].id.as_ref().unwrap().wire_id(), Some(0));
     assert_eq!(tile.features[1].id.as_ref().unwrap().wire_id(), Some(1));
 }
+
+fn meshes(r: &Renderer, id: &str) -> Vec<Rc<dyn std::any::Any>> {
+    let mut out = Vec::new();
+    for tile in r.sources[id].buckets.borrow().values() {
+        out.extend(tile.borrow().values().cloned());
+    }
+    out
+}
+
+#[test]
+fn mount_and_unmount_retain_all_384_unrelated_groups() {
+    let mut doc = style();
+    let overlay = doc["sources"].as_object_mut().unwrap().shift_remove("tool").unwrap();
+    let mut layer = doc["layers"][1].clone();
+    layer["paint"]["fill-color"] = json!(["global-state", "ink"]);
+    // Distinct true filters give 384 real meshes in one tile. Translucent
+    // paint keeps the layers visible through the opaque pass.
+    doc["layers"] = J::Array(
+        (0..384)
+            .map(|i| {
+                json!({
+                    "id":format!("base{i}"),"type":"fill","source":"base","filter":["!",["has",format!("absent{i}")]],
+                    "paint":{"fill-color":"red","fill-opacity":0.01}
+                })
+            })
+            .collect(),
+    );
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    let pixels = r.render().unwrap();
+    assert_eq!(r.style.layers.iter().filter(|l| l.has_uncompiled_inputs()).count(), 0);
+    assert_eq!(r.style.state_readers.len(), 0);
+    let original = meshes(&r, "base");
+    assert_eq!(original.len(), 384);
+    let before: Vec<_> = r.style.layers.iter().map(|l| (l.index, l.bucket_id)).collect();
+    let original_index = index(&r, "base").clone();
+    let mut full = doc.clone();
+    full["sources"]["tool"] = overlay.clone();
+    full["layers"].as_array_mut().unwrap().insert(8, layer.clone());
+    full["state"] = json!({"ink":{"default":"blue"}});
+    let mounted = Renderer::new(&full.to_string(), view()).unwrap().render().unwrap();
+    assert!(mounted != pixels);
+    let mut last = None;
+    for step in 0..4 {
+        let edits = if step % 2 == 0 {
+            json!([
+                {"type":"add-layer","id":"marker","before":"base8","layer":layer},
+                {"type":"add-source","id":"tool","source":overlay},
+                {"type":"set-state-default","key":"ink","value":"blue"}
+            ])
+        } else {
+            json!([
+                {"type":"remove-source","id":"tool"},
+                {"type":"remove-state-declaration","key":"ink"},
+                {"type":"remove-layer","id":"marker"}
+            ])
+        };
+        r.apply_layer_edits_json(&patch(step, edits)).unwrap();
+        let frame = r.render().unwrap();
+        if step % 2 == 0 {
+            assert!(frame == mounted);
+            assert_eq!(r.style.layers[8].id(), "marker");
+            let new = (r.style.layers[8].index, r.style.layers[8].bucket_id);
+            if let Some((id, group)) = last {
+                assert!(new.0 > id && new.1 > group);
+            }
+            last = Some(new);
+        } else {
+            assert!(frame == pixels);
+            assert!(!r.sources.contains_key("tool"));
+        }
+        assert_eq!(r.bucket_inputs.len(), r.style.layers.len());
+        assert!(r.bucket_inputs == crate::render::bucket_inputs(&r.style.layers));
+        assert!(Rc::ptr_eq(&original_index, index(&r, "base")));
+        assert!(
+            r.style
+                .layers
+                .iter()
+                .filter(|l| l.id() != "marker")
+                .map(|l| (l.index, l.bucket_id))
+                .eq(before.iter().copied())
+        );
+        let live = meshes(&r, "base");
+        assert_eq!(live.len(), original.len());
+        assert!(original.iter().all(|m| live.iter().any(|n| Rc::ptr_eq(m, n))));
+    }
+}
+
+#[test]
+fn surviving_peer_keeps_its_mesh_and_replacements_drop_transitions() {
+    use crate::LayerEdit;
+    let mut doc = style();
+    doc["layers"][1]["source"] = json!("base");
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    let original = r.render().unwrap();
+    let mesh = meshes(&r, "base").pop().unwrap();
+    let old = r.style.layers[0].index;
+    let peer = r.style.layers[1].index;
+    let group = r.style.layers[1].bucket_id;
+    r.set_paint_property("base", "fill-color", json!("black")).unwrap();
+    r.set_paint_property("marker", "fill-opacity", json!(0.5)).unwrap();
+    assert!(r.paint_transitions.has_layer(old) && r.paint_transitions.has_layer(peer));
+    r.apply_layer_edits([LayerEdit::remove_layer("base")]).unwrap();
+    assert!(!r.paint_transitions.has_layer(old) && r.paint_transitions.has_layer(peer));
+    assert_eq!(r.style.layers[0].index, peer);
+    assert_eq!(r.style.layers[0].bucket_id, group);
+    assert_eq!(r.style.layers[0].layout_group_index(), 0);
+    r.render().unwrap();
+    assert!(Rc::ptr_eq(&mesh, &meshes(&r, "base")[0]));
+    r.apply_layer_edits([
+        LayerEdit::add_layer(doc["layers"][0].clone(), Some("marker")),
+        LayerEdit::paint("marker", "fill-opacity", J::Null),
+    ])
+    .unwrap();
+    assert!(r.render().unwrap() == original);
+    assert_ne!(r.style.layers[0].index, old);
+    assert_eq!(r.style.layers[0].bucket_id, group);
+    assert!(Rc::ptr_eq(&mesh, &meshes(&r, "base")[0]));
+    let old_id = r.style.layers[0].index;
+    r.apply_layer_edits([
+        LayerEdit::remove_layer("base"),
+        LayerEdit::remove_layer("marker"),
+        LayerEdit::add_layer(doc["layers"][0].clone(), None),
+    ])
+    .unwrap();
+    assert_ne!(r.style.layers[0].index, old_id);
+    assert_ne!(r.style.layers[0].bucket_id, group);
+    assert!(meshes(&r, "base").is_empty());
+    r.render().unwrap();
+    assert!(!Rc::ptr_eq(&mesh, &meshes(&r, "base")[0]));
+    r.apply_layer_edits([LayerEdit::remove_layer("base")]).unwrap();
+    assert!(r.style.layers.is_empty() && r.bucket_inputs.is_empty() && meshes(&r, "base").is_empty());
+}
+
+#[test]
+fn rejected_membership_patches_preserve_revision_generations_and_data() {
+    let doc = style();
+    let compiled = CompiledStyle::compile(&doc.to_string()).unwrap();
+    let mut r = Renderer::from_style(&compiled, view());
+    let before = r.render().unwrap();
+    let old_index = index(&r, "base").clone();
+    let source = json!({"type":"add-source","id":"new","source":doc["sources"]["tool"]});
+    let add = json!({"type":"add-layer","id":"new","layer":{"id":"new","type":"fill","source":"new"}});
+    for bad in [
+        json!({"type":"remove-source","id":"base"}),
+        json!({"type":"remove-layer","id":"missing"}),
+        json!({"type":"add-source","id":"new","source":{"type":"geojson","data":{}}}),
+        json!({"type":"add-layer","id":"bad","layer":{"id":"another","type":"background"}}),
+        json!({"type":"add-layer","id":"bad","layer":{"id":"bad","type":"circle","source":"x"}}),
+        json!({"type":"paint","id":"new","property":"fill-opacity","value":3}),
+        json!({"type":"remove-source","id":"tool"}),
+        json!({"type":"add-layer","id":"new","layer":{"id":"new","type":"background"}}),
+    ] {
+        let edits = json!([source, add, update("base", json!({"type":"FeatureCollection","features":[]})), bad]);
+        assert!(r.apply_layer_edits_json(&patch(0, edits)).is_err());
+        assert_eq!(r.style_revision, 0);
+        assert!(Rc::ptr_eq(&r.style, &compiled.style));
+        assert!(Rc::ptr_eq(&old_index, index(&r, "base")));
+        assert!(!r.sources.contains_key("new"));
+        assert!(r.render().unwrap() == before);
+    }
+    r.apply_layer_edits_json(&patch(0, json!([source, add]))).unwrap();
+    assert_eq!(r.style.layers[2].index, 2);
+}
+
+#[test]
+fn new_vector_layer_widens_decode_inputs_and_keeps_promoted_ids() {
+    let doc = json!({"version":8,"sources":{"v":{"type":"vector","tiles":["tile"],"promoteId":{"towns":"code"}}},"layers":[]});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    let town = json!({"id":"town","type":"circle","source":"v","source-layer":"towns"});
+    r.apply_layer_edits([crate::LayerEdit::add_layer(town, None)]).unwrap();
+    assert_eq!(r.style.layers[0].promote_id.as_deref(), Some("code"));
+    assert!(r.sources["v"].requirements["towns"].keys.contains("code"));
+    r.enable_feature_queries();
+    assert!(matches!(r.sources["v"].requirements["towns"].keys, crate::PropertyKeys::All));
+}
+
+#[test]
+fn added_line_and_symbol_layers_keep_query_attributes_across_reordering() {
+    let doc = json!({"version":8,"sources":{"v":{"type":"vector","tiles":["tile"]}},"layers":[]});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    r.enable_feature_queries();
+    for (id, ty) in [("roads", "line"), ("labels", "symbol")] {
+        let layer = json!({"id":id,"type":ty,"source":"v","source-layer":id});
+        r.apply_layer_edits([crate::LayerEdit::add_layer(layer, None)]).unwrap();
+        let inputs = &r.sources["v"].requirements[id];
+        assert!(inputs.queryable);
+        assert!(matches!(inputs.keys, crate::PropertyKeys::All));
+    }
+    assert_eq!(r.style.symbols, [(1, 1)]);
+    let label_id = r.style.layers[1].index;
+    r.apply_layer_edits([crate::LayerEdit::remove_layer("roads")]).unwrap();
+    assert_eq!(r.style.symbols, [(0, 0)]);
+    assert_eq!(r.style.layers[0].index, label_id);
+    r.apply_layer_edits([crate::LayerEdit::remove_layer("labels")]).unwrap();
+    assert!(r.style.symbols.is_empty());
+}

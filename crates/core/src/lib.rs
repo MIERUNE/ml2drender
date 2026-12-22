@@ -538,12 +538,16 @@ struct RasterFades {
 
 impl RasterFades {
     // Raster fades use draw indices to look up their source in prune().
-    fn reorder(&mut self, destination: &[usize]) {
-        self.rendered =
-            std::mem::take(&mut self.rendered).into_iter().map(|(layer, ids)| (destination[layer], ids)).collect();
+    fn reorder(&mut self, destination: &[usize], len: usize) {
+        self.rendered = std::mem::take(&mut self.rendered)
+            .into_iter()
+            .filter_map(|(layer, ids)| (destination[layer] < len).then_some((destination[layer], ids)))
+            .collect();
         self.active = std::mem::take(&mut self.active)
             .into_iter()
-            .map(|((layer, tile), fade)| ((destination[layer], tile), fade))
+            .filter_map(|((layer, tile), fade)| {
+                (destination[layer] < len).then_some(((destination[layer], tile), fade))
+            })
             .collect();
     }
 
@@ -682,7 +686,7 @@ pub struct Renderer {
     /// Resources arriving through `provide_part`.
     parts: HashMap<String, Partial>,
     /// `render::bucket_inputs` of the style.
-    bucket_inputs: Vec<render::BucketInputs>,
+    bucket_inputs: HashMap<usize, render::BucketInputs>,
     /// Prepared labels and code points by font stack. They depend on source data and camera, not
     /// on downloaded glyphs.
     glyph_plan: std::cell::RefCell<Option<symbol::layout::GlyphPlan>>,
@@ -957,9 +961,20 @@ struct CompiledSource {
     requirements: Rc<HashMap<String, LayerRequirements>>,
 }
 
+#[derive(Clone)]
 enum PromoteId {
     Single(String),
     ByLayer(HashMap<String, String>),
+}
+
+impl PromoteId {
+    fn for_layer(&self, name: &str) -> String {
+        match self {
+            Self::Single(key) => key.clone(),
+            // GL JS reads the property named "undefined" for a missing entry.
+            Self::ByLayer(map) => map.get(name).cloned().unwrap_or_else(|| "undefined".to_owned()),
+        }
+    }
 }
 
 impl CompiledStyle {
@@ -1003,6 +1018,21 @@ impl CompiledStyle {
             _ => Default::default(),
         };
         let identity_proj = json.get("projection").and_then(|p| p.get("type")).and_then(J::as_str) == Some("identity");
+        // The editor needs source types for future insertions, never the payloads.
+        if !sources_json.is_empty() {
+            json["sources"] = J::Object(
+                sources_json
+                    .iter()
+                    .filter(|(_, s)| !s.is_null())
+                    .map(|(id, s)| {
+                        (
+                            id.clone(),
+                            serde_json::json!({"type":s["type"].as_str(),"lineMetrics":s["lineMetrics"]==true}),
+                        )
+                    })
+                    .collect(),
+            );
+        }
         // Inline GeoJSON filters can consult the style's font declarations.
         // Otherwise release the source JSON before allocating the layer plans.
         #[cfg(feature = "font-faces")]
@@ -1073,15 +1103,7 @@ impl CompiledStyle {
                 && let Some(src) = sources.get(id)
                 && src.ty == "vector"
             {
-                // FeatureIndex.getId indexes the properties with an undefined key
-                // when the object has no entry for this source layer.
-                layer.promote_id = match promote_ids.get(id) {
-                    Some(PromoteId::Single(key)) => Some(key.clone()),
-                    Some(PromoteId::ByLayer(map)) => {
-                        Some(map.get(name).cloned().unwrap_or_else(|| "undefined".to_owned()))
-                    }
-                    None => None,
-                };
+                layer.promote_id = promote_ids.get(id).map(|p| p.for_layer(name));
                 consumers.entry((id, name)).or_insert_with(|| (layer.promote_id.as_deref(), Vec::new())).1.push(spec);
             }
         }
@@ -1092,9 +1114,7 @@ impl CompiledStyle {
                     .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
                     .map(|l| l.max_zoom())
                     .fold(f64::NEG_INFINITY, f64::max);
-                let queryable = layers.iter().any(|l| {
-                    matches!(l.layer_type(), LayerType::Circle | LayerType::Fill | LayerType::Line | LayerType::Symbol)
-                });
+                let queryable = layers.iter().any(|l| query::supports_layer(l.layer_type()));
                 let mut keys = PropertyKeys::for_layers(layers);
                 // Promotion and the cluster fallback read keys outside expressions.
                 if let (PropertyKeys::Known(keys), Some(id)) = (&mut keys, promote) {
@@ -1104,6 +1124,8 @@ impl CompiledStyle {
                     .insert(name.to_owned(), LayerRequirements { max_zoom, keys, queryable });
             }
         }
+        style.promote_ids = Rc::new(promote_ids);
+        style.identity_proj = identity_proj;
         Ok(Self { style: Rc::new(style), sources })
     }
 }

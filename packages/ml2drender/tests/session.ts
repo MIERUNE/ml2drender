@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { checkOverlays } from './overlays.ts';
+import { checkMembership } from './membership.ts';
 import { checkMoves } from './moves.ts';
 import { checkSourceData } from './source-data.ts';
 import { checkDefaults } from './state-defaults.ts';
@@ -25,6 +26,7 @@ async function pixel(session: MapSession) {
 /** Exercise the same state transitions and actual rendered pixels in both packages. */
 export async function checkSession(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
   await checkMoves(create);
+  await checkMembership(create);
   await checkSourceData(create);
   await checkDefaults(create);
   await checkQueries(create);

@@ -196,8 +196,10 @@ class NativeBackend implements Backend {
   }
 
   editLayers(json: string, captured?: readonly StyleEdit[]): void {
-    this.#acquire().applyLayerEdits(json);
-    this.snapshot.record(json, captured);
+    const native = this.#acquire();
+    native.applyLayerEdits(json);
+    const edits = this.snapshot.record(json, captured);
+    if (edits.some(e => e.type === 'remove-source')) forgetFeatureState(native);
   }
 
   dispose(): void {

@@ -150,9 +150,10 @@ fixture. The [shared tests](../../../packages/ml2drender/tests/moves.ts)
 also check warm and expired handles, query order across presentations,
 rejected mixed batches and replay over 120 permutations.
 
-After building both bindings as above, run from the renderer root with
-the prototype applied and the patched VM in the adjacent `ml-style-vm`
-directory.
+Run from the renderer root after building both bindings. Cargo pins
+the editor revision. The move, membership, data and default measurements
+used the prototype on 250562f. Repeating the commands on a later branch
+also exercises subsequent renderer changes.
 
 ```sh
 control=$(mktemp -d)
@@ -164,6 +165,68 @@ for pass in 1 2 3; do
   node docs/measurements/map-session/moves.mjs "$control"
 done
 ```
+
+## Overlay membership, 2026-12-23
+
+Use the same control checkout and bindings as in the [move comparison](#moving-a-scoped-layer-2026-12-23).
+Run the following command from the patched renderer root.
+
+```sh
+for pass in 1 2 3; do
+  node docs/measurements/map-session/moves.mjs "$control" membership
+done
+```
+
+The 384-layer synthetic base contains one red circle and 383 hidden
+backgrounds. Its unchanged point has a 1 MiB ASCII label. Each mount
+adds an independent inline point, a scoped default for the circle color
+and one circle before base16. The expected center switches between red
+and green. Every frame matched the control byte for byte on both bindings.
+The 64 × 64 view uses immutable inputs, a warm handle and no network I/O.
+
+Both sessions use the same patched renderer binaries. The control runs
+the JS from 250562f and replaces the document. The trial sends a batch.
+Each run uses 10 warmups and 40 measured pairs of control and trial
+submissions, alternating between mount and unmount. Each row
+reports the median of three per-process p50s and p95s in milliseconds.
+Through render includes submission and excludes presentation.
+
+| Binding | Session | Submit p50 / p95 | Through render p50 / p95 |
+| --- | --- | ---: | ---: |
+| Wasm | Control | 2.082 / 2.354 | 2.135 / 2.424 |
+| Wasm | Patch | 0.374 / 0.543 | 0.422 / 0.604 |
+| Node | Control | 1.327 / 1.468 | 1.387 / 1.604 |
+| Node | Patch | 0.279 / 0.376 | 0.334 / 0.515 |
+
+A [separate Rust test](../../../crates/core/src/edits/source_tests.rs)
+renders 384 translucent fills with different valid filters on a single
+tile. It inserts an overlay at position 8 and removes it twice. All 384
+cached meshes and the base GeoJSON index kept pointer identity at every
+step. The overlay got fresh layer and bucket IDs on remount. Tests also
+remove a shared group's leader, replace a same-name layer, check active
+transitions, widen vector decode inputs and reject invalid mixed batches.
+
+[Session tests](../../../packages/ml2drender/tests/membership.ts) cover
+expiry, warm draws, displayed query results and selection restoration
+after removing and re-adding a source between draws. Replay retains live
+additions and final field writes. Removing a transient layer or source
+drops its data and edits. Replacing an original name emits a removal
+followed by an insertion on a fresh handle.
+
+On the integration branch based on 2b1b1e3, the [session probe](https://github.com/MIERUNE/ml-style-vm/blob/35d717371f2fa7efc62532dce88deb51cd685f2e/docs/measurements/structural-edits/session.md#overlay-membership-2026-12-23)
+gave the same JSON sizes as the original prototype. For an overlay with a
+small point and a 1 MiB label in an unchanged base source, the mount sent
+526 bytes and the unmount sent 216 bytes. Each made one edit call.
+The membership tests also mount a line and a symbol in the same scope,
+remove the symbol, remove the source and then mount both layers again.
+They check hit order and properties at each step.
+
+The fast path accepts non-ref layers and inline GeoJSON membership with
+optional boolean `generateId`, boolean `lineMetrics` and string `promoteId`.
+Source option changes, URL and clustered source membership, rich state
+declarations and ambiguous changes in reserved name escaping use the full
+document. A new vector consumer may require decoding extra attributes.
+The timings above do not predict the cost of loading those tiles.
 
 ## Inline GeoJSON replacement, 2026-12-23
 

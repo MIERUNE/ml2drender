@@ -43,6 +43,21 @@ impl Clone for Layer {
 }
 
 impl Layer {
+    pub(crate) fn transitions(raw: &J) -> HashMap<ex::style::Paint, PartialTransition> {
+        let mut map = HashMap::default();
+        if let Some(paint) = raw.get("paint").and_then(J::as_object) {
+            for (k, v) in paint {
+                if let Some(base) = k.strip_suffix("-transition")
+                    && let Some(key) = <ex::style::Paint as ex::style::Key>::from_name(base)
+                    && let Some(tr) = PartialTransition::parse(v)
+                {
+                    map.insert(key, tr);
+                }
+            }
+        }
+        map
+    }
+
     pub(crate) fn prepare(
         index: usize,
         spec: ex::style::Layer,
@@ -120,6 +135,11 @@ pub struct Style {
     #[cfg(feature = "font-faces")]
     pub font_faces: Option<Rc<crate::symbol::opentype::FontFaces>>,
     pub layers: Vec<Layer>,
+    // Monotonic within one style handle. Dead IDs never address a later layer.
+    pub(crate) next_layer: usize,
+    pub(crate) next_bucket: usize,
+    pub(crate) promote_ids: Rc<HashMap<String, crate::PromoteId>>,
+    pub(crate) identity_proj: bool,
     // Only layers that read global state or could not be fully compiled.
     pub state_readers: Vec<StateReader>,
     // (layer index, placement group), in drawing order.
@@ -159,25 +179,7 @@ impl Style {
         let layer_transitions: Vec<HashMap<ex::style::Paint, PartialTransition>> = json
             .get("layers")
             .and_then(J::as_array)
-            .map(|layers| {
-                layers
-                    .iter()
-                    .map(|raw| {
-                        let mut map = HashMap::default();
-                        if let Some(paint) = raw.get("paint").and_then(J::as_object) {
-                            for (k, v) in paint {
-                                if let Some(base) = k.strip_suffix("-transition")
-                                    && let Some(key) = <ex::style::Paint as ex::style::Key>::from_name(base)
-                                    && let Some(tr) = PartialTransition::parse(v)
-                                {
-                                    map.insert(key, tr);
-                                }
-                            }
-                        }
-                        map
-                    })
-                    .collect()
-            })
+            .map(|layers| layers.iter().map(Layer::transitions).collect())
             .unwrap_or_default();
         // Keep lenient rendering of malformed styles without exposing ambiguous edits.
         let (parsed, editor) = ex::style::Style::parse_lenient_with_editor(json);
@@ -209,6 +211,10 @@ impl Style {
             glyphs,
             #[cfg(feature = "font-faces")]
             font_faces,
+            next_layer: layers.len(),
+            next_bucket: layers.len(),
+            promote_ids: Default::default(),
+            identity_proj: false,
             layers,
             state_readers,
             symbols,
@@ -236,15 +242,55 @@ impl Style {
 
     // The editor has committed its permutation. Keep plans and stable slots with
     // their layers, and translate the small lists that address draw positions.
-    pub(crate) fn reorder(&mut self, mut destination: Vec<usize>) {
-        for (i, _) in &mut self.state_readers {
-            *i = destination[*i];
+    pub(crate) fn prepare_order(
+        &mut self,
+        changes: &ex::style::LayerChanges,
+        additions: &HashMap<&str, (usize, &J)>,
+    ) -> Vec<usize> {
+        use ex::style::LayerType;
+        let editor = self.editor.as_ref().unwrap();
+        let n = editor.layers().len();
+        let mut destination = vec![0; self.layers.len() + changes.inserted.len()];
+        for (i, &old) in changes.removed.iter().enumerate() {
+            destination[old] = n + i;
         }
+        for i in 0..n {
+            if let Some(old) = changes.previous_index(i) {
+                destination[old] = i;
+            }
+        }
+        for &i in &changes.inserted {
+            let spec = &editor.layers()[i];
+            let mut layer = Layer::prepare(self.next_layer, spec.clone(), None);
+            self.next_layer += 1;
+            layer.paint_transitions = Layer::transitions(additions[spec.id()].1);
+            if let (Some(id), Some(name)) = (spec.source(), spec.source_layer()) {
+                layer.promote_id = self.promote_ids.get(id).map(|p| p.for_layer(name));
+            }
+            let slot = self.layers.len();
+            destination[slot] = i;
+            if spec.layer_type() == &LayerType::Symbol {
+                self.symbols.push((slot, spec.layout_zoom_group_index()));
+            }
+            if let Some(reader) = state_reader(slot, &layer) {
+                self.state_readers.push(reader);
+            }
+            self.layers.push(layer);
+        }
+        self.state_readers.retain_mut(|(i, _)| {
+            *i = destination[*i];
+            *i < n
+        });
         self.state_readers.sort_unstable_by_key(|e| e.0);
-        for (i, _) in &mut self.symbols {
+        self.symbols.retain_mut(|(i, _)| {
             *i = destination[*i];
-        }
+            *i < n
+        });
         self.symbols.sort_unstable_by_key(|e| e.0);
+        destination
+    }
+
+    pub(crate) fn permute(&mut self, mut destination: Vec<usize>) {
         for i in 0..destination.len() {
             while destination[i] != i {
                 let j = destination[i];
@@ -252,6 +298,7 @@ impl Style {
                 destination.swap(i, j);
             }
         }
+        self.layers.truncate(self.editor.as_ref().unwrap().layers().len());
     }
 
     fn prepare_layers(compiled: &ex::style::CompiledLayers) -> (Vec<Layer>, Vec<(usize, usize)>) {

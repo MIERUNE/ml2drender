@@ -96,6 +96,17 @@ interface Composition {
   diagnostics: readonly SessionDiagnostic[];
 }
 
+// Adding the first scope or removing the last one changes the encoding
+// of reserved base names. An encoded overlay can then match a raw base ID.
+function changesEscaping(before: MapSnapshot | undefined, next: MapSnapshot): boolean {
+  if (!before || !!before.overlays?.length === !!next.overlays?.length) return false;
+  const reserved = (id: string) => id.startsWith('@');
+  return [before.style, next.style].some(style =>
+    style.layers.some(l => typeof l.id === 'string' && reserved(l.id))
+    || Object.keys(style.sources ?? {}).some(reserved)
+    || Object.keys(style.state ?? {}).some(reserved));
+}
+
 function compose(input: MapSnapshot, previous?: Composition): Composition {
   if (input.overlays !== undefined && !Array.isArray(input.overlays)) {
     throw new OverlayError('overlays', 'Expected an array of overlays');
@@ -257,7 +268,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       const backend = staged ?? previous!.backend;
       // No await between choosing the latest candidate, mutating the
       // backend and publishing its matching view and state.
-      const edits = base ? planEdits(base, next) : (next === style ? [] : null);
+      const edits = changesEscaping(previous?.input, input) ? null
+        : base ? planEdits(base, next) : (next === style ? [] : null);
       const checkFragments = next !== base && (!edits?.length || diagnostics.length > 0);
       if (checkFragments) validateOverlays(backend, input, previous?.input);
       if (edits === null) {

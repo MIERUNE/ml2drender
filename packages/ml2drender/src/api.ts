@@ -2,7 +2,7 @@
 // `MapRenderer` extend with `init`. One file, so that the two packages cannot drift apart; each runs the core on
 // its own `Backend` (WASM, or the Node-API addon).
 import type { LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { planMoves, type SourceUpdate, type StateEdit, type StyleEdit } from './snapshot.ts';
+import { planStructure, type SourceAdd, type SourceUpdate, type StateEdit, type StyleEdit } from './snapshot.ts';
 
 /** A camera, of Web Mercator (`MapRenderer.renderView`) or of a CRS (`ProjectedRenderer.renderView`). */
 export interface View {
@@ -606,7 +606,9 @@ function normalizeEdits(edits: readonly StyleEdit[], session: boolean) {
     if (typeof edit.id !== 'string' || !edit.id) {
       throw new TypeError('layer edit id must be a non-empty string');
     }
-    if (session && (edit.type === 'move-layer' || edit.type === 'update-source-data')) return edit;
+    if (session && (edit.type === 'move-layer' || edit.type === 'update-source-data'
+      || edit.type === 'add-layer' || edit.type === 'remove-layer'
+      || edit.type === 'add-source' || edit.type === 'remove-source')) return edit;
     if (edit.type === 'paint' || edit.type === 'layout') {
       if (typeof edit.property !== 'string' || !edit.property) {
         throw new TypeError(`${edit.type} edit property must be a non-empty string`);
@@ -687,6 +689,9 @@ export class StyleSnapshot {
   readonly #base: StyleSpecification;
   readonly #edits = new Map<string, LayerEdit>();
   readonly #sources = new Map<string, SourceUpdate>();
+  readonly #inserted = new Set<string>();
+  readonly #addedSources = new Map<string, SourceAdd>();
+  #originalSources?: Set<string>;
   readonly #defaults = new Map<string, StateEdit>();
   #layers?: Map<string, LayerSpecification>;
   #replay?: string;
@@ -716,18 +721,44 @@ export class StyleSnapshot {
         else this.#defaults.set(edit.key, edit);
         continue;
       }
-      if (edit.type === 'update-source-data') {
-        // Keep just the latest captured data per source for a replacement core.
-        this.#sources.set(edit.id, edit);
+      if (edit.type === 'add-source' || edit.type === 'remove-source') {
+        const sources = this.#base.sources;
+        this.#originalSources ??= new Set(Object.keys(sources));
+        this.#sources.delete(edit.id);
+        if (edit.type === 'remove-source') {
+          delete sources[edit.id];
+          this.#addedSources.delete(edit.id);
+        } else {
+          this.#addedSources.set(edit.id, edit);
+          const value = { ...edit.source, data: { type: 'FeatureCollection', features: [] } };
+          Object.defineProperty(sources, edit.id, { value, writable: true, enumerable: true, configurable: true });
+        }
         continue;
       }
-      if (edit.type === 'move-layer') {
-        // Keep the accepted order, never a history of moves.
+      if (edit.type === 'update-source-data') {
+        const added = this.#addedSources.get(edit.id);
+        if (added) {
+          const data = edit.data as SourceAdd['source']['data'];
+          this.#addedSources.set(edit.id, { ...added, source: { ...added.source, data } });
+        } else this.#sources.set(edit.id, edit);
+        continue;
+      }
+      if (edit.type === 'move-layer' || edit.type === 'add-layer' || edit.type === 'remove-layer') {
         const layers = this.#base.layers;
         this.#originalOrder ??= layers.map(layer => layer.id);
-        const [moved] = layers.splice(layers.findIndex(l => l.id === edit.id), 1);
+        const layer = edit.type === 'add-layer' ? edit.layer : layers.splice(layers.findIndex(l => l.id === edit.id), 1)[0];
+        if (edit.type === 'remove-layer') {
+          this.#inserted.delete(edit.id);
+          this.#layers?.delete(edit.id);
+          for (const [key, old] of this.#edits) if (old.id === edit.id) this.#edits.delete(key);
+          continue;
+        }
+        if (edit.type === 'add-layer') {
+          this.#inserted.add(edit.id);
+          this.#layers?.set(edit.id, layer);
+        }
         const at = edit.before === null ? layers.length : layers.findIndex(l => l.id === edit.before);
-        layers.splice(at, 0, moved);
+        layers.splice(at, 0, layer);
         continue;
       }
       const key = JSON.stringify([edit.id, edit.type, 'property' in edit ? edit.property : null]);
@@ -744,11 +775,17 @@ export class StyleSnapshot {
   get replay(): string | undefined {
     if (this.#replay) return this.#replay;
     if (!this.#revision && !this.#edits.size) return undefined;
-    const edits: StyleEdit[] = [...this.#sources.values(), ...this.#defaults.values(), ...this.#edits.values()];
-    if (this.#originalOrder) {
-      const moves = planMoves(this.#originalOrder, this.#base.layers.map(l => l.id))!;
-      for (const move of moves) edits.push(move);
+    const edits: StyleEdit[] = [];
+    for (const id of this.#originalSources ?? []) {
+      if (this.#addedSources.has(id) || !Object.hasOwn(this.#base.sources, id)) edits.push({ type: 'remove-source', id });
     }
+    for (const edit of this.#addedSources.values()) edits.push(edit);
+    for (const edit of this.#sources.values()) edits.push(edit);
+    for (const edit of this.#defaults.values()) edits.push(edit);
+    if (this.#originalOrder) {
+      for (const edit of planStructure(this.#originalOrder, this.#base.layers, this.#inserted)!) edits.push(edit);
+    }
+    for (const edit of this.#edits.values()) edits.push(edit);
     // A new handle starts at zero, including after a round trip to the base style.
     return this.#replay = JSON.stringify(this.#revision ? { baseRevision: 0, revision: this.#revision, edits } : edits);
   }

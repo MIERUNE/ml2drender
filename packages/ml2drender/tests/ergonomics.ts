@@ -219,7 +219,10 @@ for (const legacy of [false, true]) {
     const input = { style: polygonStyle, view, overlays: [overlay] };
     calls.length = 0;
     assert.equal((await session.submit(input)).status, 'applied');
-    assert.equal(calls.filter(name => name === 'validate_overlay').length, 1);
+    assert.equal((await session.submit({ style: polygonStyle, view })).status, 'applied');
+    assert.equal((await session.submit(input)).status, 'applied');
+    assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
+      Array(3).fill('renderer_apply_layer_edits'));
     calls.length = 0;
     for (let i = 0; i < 100; i++) assert.equal((await session.submit(structuredClone(input))).status, 'unchanged');
     const moved = { ...input, view: latest.view, overlays: [{ ...overlay, globalState: { enabled: true } }] };
@@ -247,6 +250,15 @@ for (const legacy of [false, true]) {
     }
     assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
       Array(3).fill('renderer_apply_layer_edits'));
+
+    // When the first scope appears a raw base ID can be mistaken for
+    // the new scoped ID. Keep those ambiguous transitions on the full path.
+    const escaped = structuredClone(polygonStyle);
+    escaped.layers[0].id = '@["selection","bg"]';
+    await session.submit({ view, style: escaped });
+    calls.length = 0;
+    assert.equal((await session.submit({ view, style: escaped, overlays: [overlay] })).status, 'applied');
+    assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
 
     // Retire the underlying Wasm indexes even while the host retains every frame.
     calls.length = 0;
