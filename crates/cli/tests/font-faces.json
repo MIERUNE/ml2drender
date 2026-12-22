@@ -14,9 +14,19 @@
     "max_hyab_rmse": 0.006309,
     "reason": "CFF vertical glyph outlines differ from the Ubuntu canvas reference."
   },
+  "symbol-placement/point-polygon-high-zoom": {
+    "max_diff_pixels": 19,
+    "max_hyab_rmse": 0.009788,
+    "reason": "Noto Latin glyphs from tests/local-glyphs.json stand in for the browser font of a style without a glyphs URL."
+  },
   "text-field/formatted-grapheme-sections": {
     "max_diff_pixels": 14,
     "max_hyab_rmse": 0.010816,
     "reason": "The enlarged Latin outlines differ from the Ubuntu canvas reference."
+  },
+  "text-local-glyphs/complex-script": {
+    "max_diff_pixels": 57,
+    "max_hyab_rmse": 0.016553,
+    "reason": "Noto Sans Devanagari glyphs from tests/local-glyphs.json; outline edges differ from the canvas reference."
   }
 }

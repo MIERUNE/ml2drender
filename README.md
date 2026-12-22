@@ -335,7 +335,8 @@ Hosts that already rasterize text can also pass a snapshot of horizontal
 glyphs in the same `font-faces` build. In JS use
 `MapRenderer.init(style, {wasm, localGlyphs})` with an array of
 `{stack, text, metrics, data}` records. In Rust populate `LocalGlyphs` with
-`insert` and call `CompiledStyle::compile_with_local_glyphs`. Both interfaces
+`insert`, or draw entries from a font with `LocalFont` and `insert_from_font`,
+and call `CompiledStyle::compile_with_local_glyphs`. Both interfaces
 copy the input. [Glyph format, selection and limits](docs/measurements/host-glyphs.md).
 
 ## Conformance
@@ -345,7 +346,7 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 | Suite | Result |
 |---|---|
 | GL JS render tests, default build (1471 applicable) | 1456 pass / 15 fail (99.0%) |
-| GL JS render tests with `font-faces` (1475 applicable) | 1460 pass / 15 fail (99.0%) |
+| GL JS render tests with `font-faces` (1475 applicable) | 1462 pass / 13 fail (99.1%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
@@ -367,7 +368,7 @@ static PNG-backed canvases and a single play/pause update.
 
 With `font-faces`, the 391 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
-- Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
+- Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari. The `font-faces` runner substitutes [Noto glyphs drawn in Rust](docs/measurements/host-glyphs.md#glyphs-drawn-from-noto-in-ci), which bring 2 of 6 such cases within tolerance.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
 - Locale-sensitive collation, and `number-format` in locales other than en-US.
 - Sub-pixel rounding of the GPU the reference images were drawn with (SwiftShader snaps vertices to 1/16 px). It moves a pixel row or texel in a few tests.

@@ -40,10 +40,12 @@ impl Policy {
             let limits: BTreeMap<String, Exception> =
                 serde_json::from_str(include_str!("../tests/font-faces.json")).unwrap();
             for (id, limit) in limits {
-                assert!(!policy.known_failures.contains_key(&id));
                 assert!(limit.max_diff_pixels.is_some() && limit.max_hyab_rmse.is_some_and(|n| n >= 0.));
                 assert!(limit.reason.as_ref().is_some_and(|s| !s.trim().is_empty()));
-                policy.font_ids.push(id.clone());
+                // Host glyphs drawn from the Noto fixtures fix some default-build failures.
+                if policy.known_failures.remove(&id).is_none() {
+                    policy.font_ids.push(id.clone());
+                }
                 assert!(policy.overrides.insert(id, limit).is_none());
             }
             policy
@@ -244,9 +246,13 @@ mod tests {
     fn feature_specific_ids_require_images_only_when_enabled() {
         let policy = Policy::load();
         let ids: BTreeMap<String, Exception> = serde_json::from_str(include_str!("../tests/font-faces.json")).unwrap();
+        let common: Vec<&str> = include_str!("../tests/render-coverage.txt").lines().collect();
         for id in ids.keys() {
             let count = policy.expected_ids().filter(|&expected| expected == id).count();
-            assert_eq!(count, usize::from(cfg!(feature = "font-faces")), "{id}");
+            // Entries that supersede a known failure are already in the common list.
+            let fixes = common.contains(&id.as_str());
+            assert_eq!(count, usize::from(fixes || cfg!(feature = "font-faces")), "{id}");
+            assert_eq!(policy.known_failures.contains_key(id), fixes && !cfg!(feature = "font-faces"), "{id}");
         }
     }
 

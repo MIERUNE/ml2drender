@@ -3,6 +3,7 @@
 The optional `font-faces` build accepts a host's precomputed SDF bitmaps.
 The host owns font selection, rasterization, and the right to use those fonts.
 No fonts, reference images, or platform drawing libraries are bundled.
+Hosts can also draw the entries in Rust from a font they supply.
 
 ## Input
 
@@ -68,9 +69,57 @@ the optional CLI and Wasm targets as described in the README, run
 in-memory synthetic glyph. The latter tests mutation of caller buffers,
 separation between cached styles, and rejection of truncated bitmaps.
 
-For a local render-suite comparison, set `ML2D_LOCAL_GLYPHS` to the path of a
-JSON object mapping font stack strings to arrays of records. A record has
-`text`, `metrics`, `data` (a byte array), and the padded bitmap `width` and
-`height`. Use the same table for all cases. The option is limited to the
-`font-faces` test runner. Normal CI has no host table and retains the existing
-expectations.
+## Glyphs drawn from Noto in CI
+
+A host without its own rasterizer can draw entries in Rust:
+`LocalFont::new(bytes)` decodes an OpenType, TrueType or WOFF2 font and
+`LocalGlyphs::insert_from_font(stack, text, &font)` draws one grapheme with
+the declared-font rasterizer. The bitmap and metrics have the layout above.
+It returns `Ok(false)` when the font cannot draw the grapheme.
+
+The `font-faces` render-test runner uses this path by default.
+`crates/cli/tests/local-glyphs.json` maps the three font stacks of the six
+local-glyph cases to the OFL Noto subsets that `scripts/fetch-font-faces.py`
+installs, and lists the 22 graphemes in those cases. No test IDs, placement data or
+reference images reach the renderer. The table is the same for every case.
+Only the 400 weight is installed, so the `Open Sans Semibold` stack also uses it.
+
+Against the GL JS `e99b5baab` images (2026-12-22, base `59c54a5`):
+
+| Case | Without host glyphs | Noto in Rust | Chrome TinySDF (macOS) |
+| --- | --- | --- | --- |
+| text-local-glyphs/complex-script | fail, diff 0.02347 | **pass**, 57 px | pass, 0 px |
+| symbol-placement/point-polygon-high-zoom | fail, diff 0.00026 | **pass**, 19 px | pass, 40 px |
+| is-supported-script/filter | fail, diff 0.02100 | fail, diff 0.01343 | pass, 0 px |
+| is-supported-script/layout | fail, diff 0.03809 | fail, diff 0.01343 | pass, 0 px |
+| regressions/mapbox-gl-native#11729 | fail, diff 0.00925 | fail, diff 0.00433 | pass, 0 px |
+| icon-text-fit/image-in-text | fail, diff 0.09363 | fail, diff 0.04272 | fail, 107 px |
+
+"diff" is the GL JS fraction of differing pixels. The Chrome column is the
+earlier browser-atlas prototype and is not run in CI. The two passing cases
+have limits in `crates/cli/tests/font-faces.json`. These limits replace the
+known-failure entries in `font-faces` builds. The default PBF-only build keeps the
+known failures. All other cases render identical images with and without the
+Noto table.
+
+The reference images draw the bold Devanagari and Khmer cases with a heavier
+face. Its advances match Noto 400, but the outlines differ. The 600 and 700
+`@fontsource` weights increased the difference: Devanagari 0.01440 and
+0.02045, Khmer 0.01161 and 0.01207. Outline emboldening of the 400 weight
+(0.5 to 2 texels, as in browser synthetic bold) gave at best 0.00934 and
+0.00325. Neither change was adopted.
+
+### Reproducing
+
+```sh
+sh scripts/fetch-fixtures.sh
+cargo build --release --locked -p ml2drender-cli --features font-faces
+ML2D_VERIFY_REUSE=1 target/release/ml2drender render-tests          # Noto table
+ML2D_LOCAL_GLYPHS= target/release/ml2drender render-tests           # no host glyphs
+```
+
+`ML2D_LOCAL_GLYPHS` set to a path replaces the Noto table with a JSON object
+mapping font stack strings to arrays of records. A record has `text`,
+`metrics`, `data` (a byte array), and the padded bitmap `width` and `height`.
+An empty value disables host glyphs. Expect the two cases above to fail
+against their font-faces limits when host glyphs are disabled.

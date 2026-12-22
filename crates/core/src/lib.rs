@@ -37,7 +37,10 @@ mod trig;
 mod vector_tests;
 pub use projection::Projection;
 #[cfg(feature = "font-faces")]
-pub use symbol::{glyphs::Metrics as LocalGlyphMetrics, opentype::LocalGlyphs};
+pub use symbol::{
+    glyphs::Metrics as LocalGlyphMetrics,
+    opentype::{LocalFont, LocalGlyphs},
+};
 pub mod reproject;
 
 use hash::HashMap;
