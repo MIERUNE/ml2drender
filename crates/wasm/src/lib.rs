@@ -305,6 +305,23 @@ pub unsafe extern "C" fn renderer_provide(
     unsafe { &mut *r }.provide(&url, data);
 }
 
+/// One part of a resource of `total` bytes. See `Renderer::provide_part`.
+///
+/// # Safety
+/// `r` must be a live handle; pointers must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_provide_part(
+    r: *mut Renderer,
+    url_ptr: *const u8,
+    url_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+    total: usize,
+) {
+    let url = String::from_utf8_lossy(unsafe { bytes(url_ptr, url_len) });
+    unsafe { &mut *r }.provide_part(&url, unsafe { bytes(data_ptr, data_len) }, total);
+}
+
 /// Returns 1 with RGBA in the output buffer, or 0 with an error message. Keeps the tiles of
 /// tickets `oldest` and later (see `renderer_set_ticket`).
 ///
