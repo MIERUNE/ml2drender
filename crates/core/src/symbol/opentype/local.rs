@@ -1,0 +1,200 @@
+//! Optional 2x SDFs produced by the host. This is an immutable snapshot at
+//! compile time: inline source filters may run before the first needs() call.
+use super::{FontFaces, Variants};
+use crate::hash::HashMap;
+use crate::symbol::glyphs::{FontStack, Glyph, Metrics};
+use crate::symbol::{shaping, unicode};
+use std::rc::Rc;
+
+#[derive(Clone, Default)]
+struct Atlas {
+    stacks: HashMap<String, HashMap<String, Rc<Glyph>>>,
+    // is-supported-script has no font stack. Index whole clusters, not
+    // individual marks that happen to be part of another cluster.
+    clusters: std::collections::BTreeSet<String>,
+}
+
+/// A host's pre-rasterized glyphs keyed by font stack and grapheme.
+/// Clones share the data until the next insertion.
+#[derive(Clone, Default)]
+pub struct LocalGlyphs(Rc<Atlas>);
+
+impl LocalGlyphs {
+    /// Supply one horizontal glyph. Metrics are at 24 px per em, the SDF
+    /// at 48 px per em with six texels of padding on each side. Positions
+    /// use the same baseline as GL JS StyleGlyph. Reject inconsistent data.
+    pub fn insert(&mut self, stack: &str, text: &str, metrics: Metrics, sdf: &[u8]) -> Result<(), &'static str> {
+        if stack.trim().is_empty()
+            || text.is_empty()
+            || text.len() > 256
+            || text.chars().any(char::is_control)
+            || shaping::clusters(text).len() != 1
+        {
+            return Err("expected a font stack and a single grapheme");
+        }
+        let side = |x: f64| (0.0..=250.0).contains(&x) && (2. * x).fract() == 0.;
+        if !side(metrics.width)
+            || !side(metrics.height)
+            || ![metrics.left, metrics.top, metrics.advance].iter().all(|v| v.abs() <= 512.)
+            || sdf.len() != ((2. * metrics.width) as usize + 12) * ((2. * metrics.height) as usize + 12)
+        {
+            return Err("invalid local glyph metrics or bitmap length");
+        }
+        let glyph = Glyph::local(sdf, metrics).ok_or("invalid local glyph bitmap")?;
+        let atlas = Rc::make_mut(&mut self.0);
+        if !unicode::is_supported_script(text) {
+            atlas.clusters.insert(text.to_owned());
+        }
+        atlas.stacks.entry(stack.to_owned()).or_default().insert(text.to_owned(), Rc::new(glyph));
+        Ok(())
+    }
+
+    pub(super) fn has_stack(&self, stack: &str) -> bool {
+        self.0.stacks.contains_key(stack)
+    }
+
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(super) fn lookup(&self, stack: &str, text: &str) -> Option<Rc<Glyph>> {
+        self.0.stacks.get(stack)?.get(text).cloned()
+    }
+}
+
+impl FontFaces {
+    pub(crate) fn attach(style: &mut crate::style::Style, glyphs: &LocalGlyphs) {
+        if glyphs.0.stacks.is_empty() {
+            return;
+        }
+        let original = style.font_faces.take();
+        let declarations = original.as_ref().map(|f| f.declarations.clone()).unwrap_or_default();
+        let atlas = glyphs.clone();
+        let supported_script = Box::new(move |text: &str| {
+            let supports = |s: &str| {
+                original.as_ref().map_or_else(|| unicode::is_supported_script(s), |f| (f.supported_script)(s))
+            };
+            supports(text) || shaping::clusters(text).into_iter().all(|s| supports(s) || atlas.0.clusters.contains(s))
+        });
+        style.font_faces = Some(Rc::new(Self { declarations, supported_script, local: Some(glyphs.clone()) }));
+    }
+}
+
+impl super::Faces {
+    // Complete ASCII ranges never use a host SDF. Keep the single-line
+    // shaping fast path even when the host knows this stack.
+    pub(in crate::symbol) fn may_use_local(&self, stack: &str, text: &str, font: Option<&FontStack>) -> bool {
+        self.local.as_ref().is_some_and(|host| host.has_stack(stack))
+            && (!text.is_ascii() || font.is_none_or(|f| f.range_failed(0)))
+    }
+
+    pub(in crate::symbol) fn fallback(&self, stack: &str, text: &str, font: Option<&FontStack>) -> Option<Variants> {
+        let host = self.local.as_ref()?;
+        let c = text.chars().next()?;
+        // Ordinary characters retain their PBF glyphs. A successful range
+        // missing a single character is distinct from a failed range.
+        if c.len_utf8() == text.len()
+            && unicode::pbf_supports(c)
+            && font.is_some_and(|f| !f.range_failed(c as u32 / 256))
+        {
+            return None;
+        }
+        Some(Variants { normal: host.lookup(stack, text)?, alternate: None })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbol::glyphs::Glyphs;
+    use crate::{CompiledStyle, Renderer, View};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    fn metrics() -> Metrics {
+        Metrics { width: 8., height: 8., left: 0., top: -14., advance: 10. }
+    }
+
+    fn insert(host: &mut LocalGlyphs, text: &str, alpha: u8) {
+        host.insert("Test", text, metrics(), &[alpha; 28 * 28]).unwrap();
+    }
+
+    fn spec(text: &str) -> serde_json::Value {
+        json!({"version":8,"sources":{"p":{"type":"geojson","data":{"type":"FeatureCollection",
+            "features":[{"type":"Feature","properties":{"name":text},"geometry":{"type":"Point","coordinates":[0,0]}}]}}},
+            "layers":[{"id":"label","source":"p","type":"symbol","layout":{"text-font":["Test"],
+            "text-field":["get","name"],"text-size":24}}]})
+    }
+
+    #[test]
+    fn strict_dimensions_and_single_cluster() {
+        let mut atlas = LocalGlyphs::default();
+        let data = [255; 28 * 28];
+        for bad in ["", "AB", "\n", "x\u{0}"] {
+            assert!(atlas.insert("Test", bad, metrics(), &data).is_err());
+        }
+        for width in [-1., f64::NAN, f64::INFINITY, 8.125, 1.0e20] {
+            assert!(atlas.insert("Test", "A", Metrics { width, ..metrics() }, &data).is_err());
+        }
+        assert!(atlas.insert("Test", "A", metrics(), &data[..50]).is_err());
+        assert!(atlas.insert("Test", "A", Metrics { left: f64::NAN, ..metrics() }, &data).is_err());
+        insert(&mut atlas, "दे", 255);
+        assert!(atlas.lookup("Other", "दे").is_none());
+        assert!(atlas.lookup("Test", "द").is_none());
+        assert!(atlas.lookup("Test", "दे").unwrap().double);
+    }
+
+    #[test]
+    fn host_coverage_before_inline_filters_and_no_stale_glyphs() {
+        let mut spec = spec("दे");
+        spec["sources"]["p"]["filter"] = json!(["is-supported-script", ["get", "name"]]);
+        let json = spec.to_string();
+        let mut atlas = LocalGlyphs::default();
+        insert(&mut atlas, "दे", 255);
+        let first = CompiledStyle::compile_with_local_glyphs(&json, &atlas).unwrap();
+        assert!((first.style.script_check())("दे"));
+        assert!(!(first.style.script_check())("दि"));
+        insert(&mut atlas, "दे", 0);
+        let second = CompiledStyle::compile_with_local_glyphs(&json, &atlas).unwrap();
+        let mut r = Renderer::from_style(&first, View::tile(0, 0, 0, 128));
+        assert!(r.needs().is_empty());
+        let visible = r.render().unwrap();
+        assert!(visible.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        r.set_compiled_style(&second);
+        let empty = r.render().unwrap();
+        assert!(empty.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
+        r.set_compiled_style(&first);
+        assert_eq!(r.render().unwrap(), visible);
+        r.set_style(&json).unwrap();
+        assert_eq!(r.render().unwrap(), empty);
+    }
+
+    #[test]
+    fn failed_range_allows_fallback_but_successful_range_does_not() {
+        let mut spec = spec("A");
+        spec["glyphs"] = json!("/{fontstack}/{range}.pbf");
+        let mut atlas = LocalGlyphs::default();
+        insert(&mut atlas, "A", 255);
+        let compiled = CompiledStyle::compile_with_local_glyphs(&spec.to_string(), &atlas).unwrap();
+        for bytes in [None, Some(&[][..])] {
+            let mut glyphs = Glyphs::from_style(&compiled.style);
+            glyphs.provide(("Test".to_owned(), 0), &BTreeSet::from([65]), bytes);
+            let faces = glyphs.faces.as_ref().unwrap();
+            assert_eq!(faces.fallback("Test", "A", glyphs.stack("Test")).is_some(), bytes.is_none());
+        }
+    }
+
+    #[test]
+    fn declared_font_selection_still_precedes_host_glyphs() {
+        let mut spec = spec("A");
+        spec["font-faces"] = json!({"Test":[{"url":"declared.ttf","unicode-range":["U+0041"]}]});
+        let mut atlas = LocalGlyphs::default();
+        insert(&mut atlas, "A", 255);
+        let style = CompiledStyle::compile_with_local_glyphs(&spec.to_string(), &atlas).unwrap();
+        let mut r = Renderer::from_style(&style, View::tile(0, 0, 0, 128));
+        assert!(r.needs().iter().any(|n| n.url == "declared.ttf"));
+        r.provide("declared.ttf", None);
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap().as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    }
+}

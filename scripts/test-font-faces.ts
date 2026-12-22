@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {mkdtempSync, readFileSync, realpathSync, writeFileSync} from 'node:fs';
 import {join, sep} from 'node:path';
-import {MapRenderer} from '../packages/ml2drender/src/index.ts';
+import {MapRenderer, type StyleSpecification} from '../packages/ml2drender/src/index.ts';
 
 const root = join(import.meta.dirname, '..');
 const fixtures = join(root, 'fixtures/render');
@@ -47,6 +47,45 @@ for (const id of Object.keys(cases)) {
   const diff = Number(execFileSync(cli, ['compare', png, join(dir, 'expected-ubuntu.png')], {encoding: 'utf8'}).trim());
   assert.ok(diff <= cases[id].max_diff_pixels, `${id} differs by ${diff} pixels`);
   console.log(`${id} differs by ${diff} pixels, redraw matches, first view ${elapsed.toFixed(1)} ms, Wasm ${peak}`);
+}
+
+// One synthetic cluster, no system fonts. Two renderers reuse styles on the
+// same instance, but must never use each other's glyphs for identical JSON.
+{
+  const style: StyleSpecification = {
+    version: 8,
+    sources: {p: {type: 'geojson', data: {type: 'Point', coordinates: [0, 0]}}},
+    layers: [{id: 'label', source: 'p', type: 'symbol',
+      layout: {'text-field': 'दे', 'text-font': ['Test'], 'text-size': 24}}],
+  };
+  const view = {center: [0, 0] as [number, number], zoom: 0, width: 128, height: 128};
+  const options = {wasm, cache: {ttlMs: 0, reuseStyle: true}};
+  const data = new Uint8Array(28 * 28).fill(255);
+  const glyph = {stack: 'Test', text: 'दे', metrics: {width: 8, height: 8, left: 0, top: -14, advance: 10}, data};
+  const a = await MapRenderer.init(style, {...options, localGlyphs: [glyph]});
+  data.fill(0);
+  const b = await MapRenderer.init(style, {...options, localGlyphs: [glyph]});
+  const first = Buffer.from((await a.renderView(view)).data);
+  assert.ok(first.some(v => v > 0));
+  assert.ok((await b.renderView(view)).data.every(v => v === 0));
+  assert.deepEqual(Buffer.from((await a.renderView(view)).data), first);
+  // Exercise both the validation-only path (no retained core) and replacing
+  // a live style. In both paths the original host snapshot must survive.
+  for (const r of [a, await MapRenderer.init(style, {
+    wasm, localGlyphs: [{...glyph, data: new Uint8Array(28 * 28).fill(255)}], cache: {ttlMs: Infinity},
+  })]) {
+    assert.deepEqual(Buffer.from((await r.renderView(view)).data), first);
+    await r.setStyle({...style, layers: []});
+    assert.ok((await r.renderView(view)).data.every(v => v === 0));
+    await r.setStyle(style);
+    await assert.rejects(r.setStyle({version: 8, sources: {}} as unknown as StyleSpecification));
+    assert.deepEqual(Buffer.from((await r.renderView(view)).data), first);
+    r.dispose();
+  }
+  b.dispose();
+  const invalid = await MapRenderer.init(style, {wasm, localGlyphs: [{...glyph, data: data.subarray(1)}]});
+  await assert.rejects(invalid.renderView(view), /Invalid local glyphs/);
+  invalid.dispose();
 }
 
 // A Latin-only font can draw the base but lacks a Devanagari combining mark.

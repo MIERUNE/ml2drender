@@ -321,6 +321,13 @@ Shaping runs per grapheme cluster. Full-run shaping, system font lookup and
 `localIdeographFontFamily` are outside this feature. See the
 [render results and resource limits](docs/measurements/font-faces.md).
 
+Hosts that already rasterize text can also pass a snapshot of horizontal
+glyphs in the same `font-faces` build. In JS use
+`MapRenderer.init(style, {wasm, localGlyphs})` with an array of
+`{stack, text, metrics, data}` records. In Rust populate `LocalGlyphs` with
+`insert` and call `CompiledStyle::compile_with_local_glyphs`. Both interfaces
+copy the input. [Glyph format, selection and limits](docs/measurements/host-glyphs.md).
+
 ## Conformance
 
 The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tree/main/test/integration/render) are run with GL JS's own comparison: pixelmatch, with each test's tolerances.

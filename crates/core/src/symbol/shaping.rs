@@ -187,6 +187,43 @@ impl Section<'_> {
     }
 }
 
+#[cfg(feature = "font-faces")]
+pub(super) fn clusters(text: &str) -> Vec<&str> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut groups: Vec<&str> = Vec::new();
+    let mut start = 0;
+    for (i, part) in text.grapheme_indices(true) {
+        use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+        let spacing_mark = part.chars().next().unwrap().general_category() == GeneralCategory::SpacingMark;
+        if groups.last().is_some_and(|prev| {
+            spacing_mark
+                || prev.ends_with([
+                    '\u{1039}',
+                    '\u{17d2}',
+                    '\u{1a60}',
+                    '\u{1bab}',
+                    '\u{200d}',
+                    '\u{aaf6}',
+                    '\u{10a3f}',
+                    '\u{11133}',
+                    '\u{113d0}',
+                    '\u{1193e}',
+                    '\u{11a47}',
+                    '\u{11a99}',
+                    '\u{11d45}',
+                    '\u{11d97}',
+                    '\u{11f42}',
+                ])
+        }) {
+            *groups.last_mut().unwrap() = &text[start..i + part.len()];
+        } else {
+            start = i;
+            groups.push(part);
+        }
+    }
+    groups
+}
+
 impl Ctx<'_> {
     #[cfg(feature = "font-faces")]
     fn local_section(
@@ -197,9 +234,10 @@ impl Ctx<'_> {
         vertical: bool,
     ) -> Option<usize> {
         let sec = &self.sections[index];
-        let SectionKind::Text { .. } = sec.kind else { return None };
+        let SectionKind::Text { font } = sec.kind else { return None };
         let c = text.chars().next()?;
-        let super::opentype::Variants { normal, alternate } = faces.glyph(sec.stack, text, vertical)?;
+        let super::opentype::Variants { normal, alternate } =
+            faces.glyph(sec.stack, text, vertical).or_else(|| faces.fallback(sec.stack, text, font))?;
         let punctuation = if vertical && alternate.is_none() {
             unicode::verticalized(c)
                 .and_then(|v| faces.glyph(sec.stack, v.encode_utf8(&mut [0; 4]), false).map(|g| (v, g.normal)))
@@ -227,38 +265,7 @@ impl Ctx<'_> {
     ) -> Vec<usize> {
         // Keep the first scalar for bidi. A group can cross format sections, so
         // carry the original section for paint instead of using private-use tokens.
-        use unicode_segmentation::UnicodeSegmentation;
-        let mut groups: Vec<&str> = Vec::new();
-        let mut start = 0;
-        for (i, part) in text.grapheme_indices(true) {
-            use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
-            let spacing_mark = part.chars().next().unwrap().general_category() == GeneralCategory::SpacingMark;
-            if groups.last().is_some_and(|prev| {
-                spacing_mark
-                    || prev.ends_with([
-                        '\u{1039}',
-                        '\u{17d2}',
-                        '\u{1a60}',
-                        '\u{1bab}',
-                        '\u{200d}',
-                        '\u{aaf6}',
-                        '\u{10a3f}',
-                        '\u{11133}',
-                        '\u{113d0}',
-                        '\u{1193e}',
-                        '\u{11a47}',
-                        '\u{11a99}',
-                        '\u{11d45}',
-                        '\u{11d97}',
-                        '\u{11f42}',
-                    ])
-            }) {
-                *groups.last_mut().unwrap() = &text[start..i + part.len()];
-            } else {
-                start = i;
-                groups.push(part);
-            }
-        }
+        let groups = clusters(text);
         let starts: Vec<usize> = if input.chars.iter().copied().any(unspaced) {
             icu_segmenter::WordSegmenter::new_dictionary(Default::default()).segment_str(text).collect()
         } else {
@@ -488,8 +495,10 @@ fn faces_for<'a>(text: &Formatted, glyphs: &'a Glyphs, default_font_stack: &str)
         .iter()
         .filter(|s| s.image.is_none())
         .any(|s| {
-            s.text.chars().any(unspaced)
-                || faces.declares(s.font_stack.as_deref().unwrap_or(default_font_stack), &s.text)
+            let stack = s.font_stack.as_deref().unwrap_or(default_font_stack);
+            (faces.has_declarations() && s.text.chars().any(unspaced))
+                || faces.declares(stack, &s.text)
+                || faces.may_use_local(stack, &s.text, glyphs.stack(stack))
         })
         .then_some(faces)
 }

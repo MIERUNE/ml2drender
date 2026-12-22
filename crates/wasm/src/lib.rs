@@ -3,6 +3,9 @@
 //! Byte results (needs list, RGBA, PNG, error messages) go to a shared output buffer read via
 //! `out_ptr`/`out_len`; it stays valid until `clear_out` or the next call that writes to it. Inputs are copied in via `alloc`.
 
+#[cfg(feature = "font-faces")]
+mod local;
+
 use ml2drender::{
     CompiledStyle, Projection, Renderer, View,
     reproject::{ProjectedView, TileMatrixSet},
