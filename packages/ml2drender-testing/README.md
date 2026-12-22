@@ -68,6 +68,7 @@ restore();
 - images drawn with WebGL, and sprite images that the app updates, replaces or removes
 - a globe with `setVerticalFieldOfView`
 - on GL JS 6, labels whose characters combine into one shape, such as Hindi, Thai, and letters with a separate accent character
+- on GL JS 5, after `setGlyphs` changes the glyphs of a font the map already shows: labels that load before the next change to the style (GL JS 5 updates its other labels only then)
 
 Use WebGL for those tests. Keep a few tests on WebGL in any case: with this package, nothing checks that your map draws in WebGL.
 
