@@ -643,6 +643,7 @@ dependencies = [
  "ml-style-vm",
  "png",
  "proptest",
+ "serde",
  "serde_json",
  "skrifa",
  "swash",

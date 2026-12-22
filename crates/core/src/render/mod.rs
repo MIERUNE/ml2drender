@@ -806,6 +806,18 @@ pub struct TileFeatures<'a> {
 }
 
 impl TileFeatures<'_> {
+    /// Circle and heatmap layers draw each vertex once in its owning tile.
+    /// Round before testing ownership, just as for the full scaled geometry.
+    fn points_in_tile(&self, index: usize) -> impl Iterator<Item = [f64; 2]> {
+        let scale = EXTENT / self.layer.extent as f64;
+        self.layer.features[index]
+            .geometry
+            .points()
+            .iter()
+            .map(move |p| scale_point(p, scale))
+            .filter(|[x, y]| (0.0..EXTENT).contains(x) && (0.0..EXTENT).contains(y))
+    }
+
     pub(crate) fn scaled_geometry(&self, index: usize) -> Vec<Vec<[f64; 2]>> {
         let scale = EXTENT / self.layer.extent as f64;
         self.layer.features[index]
@@ -1195,7 +1207,7 @@ impl FillBucket {
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Self {
         let mut rounding = (meters > 0.)
             .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
-        let features = ctx.filtered_features(layer, tf, Some("fill-sort-key"), false);
+        let features = ctx.bucket_features(layer, tf, Some("fill-sort-key"));
         let mut rings = BucketPaths::default();
         let mut earcut: Option<earcut::Earcut<f64>> = None;
         let mut holes = Vec::new();
@@ -1428,14 +1440,13 @@ impl FillBucket {
     }
 }
 
-/// A feature ready for bucket building: geometry in EXTENT (8192) units.
+/// Feature metadata for bucket building. Only spatial expressions need owned geometry here.
 #[derive(Clone)]
 pub struct BucketFeature {
     pub feature: ex::Feature,
     /// Original feature ID (preserving 64-bit MVT integers and exact promoted strings) for `feature-state`.
     pub id: Option<mvt::FeatureId>,
     pub ty: GeomType,
-    pub geometry: Vec<Vec<[f64; 2]>>,
     pub sort_key: f64,
     /// Index of the feature in its source layer.
     pub index: usize,
@@ -1827,20 +1838,9 @@ impl<'a> Ctx<'a> {
         CanonicalTileId { z: tile.canonical.z, x: tile.canonical.x, y: tile.canonical.y }
     }
 
-    /// Filter and prepare a tile layer's features (MapLibre `populate`): geometry scaled to
-    /// EXTENT, filter evaluated at the tile's zoom, sorted by `sort_key_prop` if set.
+    /// Filter at the tile's zoom and sort by `sort_key_prop` if set.
+    /// Each bucket reads the selected geometry in the form it needs.
     pub fn bucket_features(&self, layer: &Layer, tf: &TileFeatures, sort_key_prop: Option<&str>) -> Vec<BucketFeature> {
-        self.filtered_features(layer, tf, sort_key_prop, true)
-    }
-
-    /// `bucket_features`, with empty `BucketFeature::geometry` unless `with_geometry`.
-    pub fn filtered_features(
-        &self,
-        layer: &Layer,
-        tf: &TileFeatures,
-        sort_key_prop: Option<&str>,
-        with_geometry: bool,
-    ) -> Vec<BucketFeature> {
         if tf.layer.features.is_empty() {
             return Vec::new();
         }
@@ -1861,16 +1861,12 @@ impl<'a> Ctx<'a> {
             .map_or_else(|| layer.needs_geometry(), |g| g.geometry_readers != 0);
         let mut prepare = |index: usize, accepted: bool| {
             let f = &tf.layer.features[index];
-            let scale_geometry = || tf.scaled_geometry(index);
-            // Most filters only inspect properties. Avoid allocating and transforming
-            // geometry for rejected features; geometry expressions still see EXTENT units.
-            let geometry = needs_geometry.then(scale_geometry);
             let mut id = f.id.clone();
             let mut feature = ex::Feature::new(f.properties.clone());
             feature.id = id.as_ref().map(mvt::FeatureId::to_value);
             feature.geometry_type = Some(geometry_type(f.ty));
-            if let Some(g) = &geometry {
-                feature = feature.with_geometry(g.clone());
+            if needs_geometry {
+                feature = feature.with_geometry(tf.scaled_geometry(index));
             }
             if !accepted && let Some(filter) = filter {
                 let ctx = self.eval_context(zoom).with_feature(&feature).with_canonical(canonical);
@@ -1878,7 +1874,6 @@ impl<'a> Ctx<'a> {
                     return;
                 }
             }
-            let geometry = if with_geometry { geometry.unwrap_or_else(scale_geometry) } else { Vec::new() };
             let sort_key = match sort_prop {
                 Some(p) => num(&p.evaluate(&self.eval_context(zoom).with_feature(&feature).with_canonical(canonical))),
                 None => 0.0,
@@ -1890,7 +1885,7 @@ impl<'a> Ctx<'a> {
                     id = feature.id.clone().map(mvt::FeatureId::from);
                 }
             }
-            out.push(BucketFeature { feature, id, ty: f.ty, geometry, sort_key, index });
+            out.push(BucketFeature { feature, id, ty: f.ty, sort_key, index });
         };
         let mut cache = self.filter_matches.borrow_mut();
         let matched = layer.filter_batch.as_ref().map(|batch| {
@@ -2898,7 +2893,7 @@ pub fn draw_fill(
                 }
             }
             if let Some(index) = &mut index {
-                index.finish_cached_feature(tf, f);
+                index.finish_feature(tf, f);
             }
         }
         drop(triangles_buf);
@@ -3184,7 +3179,7 @@ pub fn draw_circle(
                             tf: &TileFeatures,
                             to_world: &dyn Fn([f64; 2]) -> [f64; 2],
                             tr: [f64; 2],
-                            f: &mut BucketFeature,
+                            f: &BucketFeature,
                             p: CirclePaint| {
         let CirclePaint { radius, blur, stroke_width, fill, stroke } = p;
         let base_size = (radius + stroke_width) as f64 * dpr;
@@ -3194,11 +3189,8 @@ pub fn draw_circle(
         let interior = interior.iter().any(|&x| x >= 0.5 / 255.0).then_some(interior);
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         let circle4 = x4::Circle::new(fill, stroke, radius, stroke_width, aa_blur, interior);
-        for pt in f.geometry.iter().flatten() {
-            if pt[0] < 0.0 || pt[0] >= EXTENT || pt[1] < 0.0 || pt[1] >= EXTENT {
-                continue;
-            }
-            let w = to_world(*pt);
+        for pt in tf.points_in_tile(f.index) {
+            let w = to_world(pt);
             let Some(c) = ctx.transform.on_map(w) else {
                 continue;
             };
@@ -3286,7 +3278,7 @@ pub fn draw_circle(
     };
     let mut batches = Vec::new();
     for tf in tiles {
-        let mut features = ctx.bucket_features(layer, tf, Some("circle-sort-key"));
+        let features = ctx.bucket_features(layer, tf, Some("circle-sort-key"));
         if features.is_empty() {
             continue;
         }
@@ -3316,7 +3308,7 @@ pub fn draw_circle(
             let paints: Vec<CirclePaint> = features.iter().map(|f| eval_paint(&mut scan, f)).collect();
             batches.push((tf, to_world, tr, features, paints));
         } else {
-            for f in &mut features {
+            for f in &features {
                 let p = eval_paint(&mut scan, f);
                 draw_feature(target, tf, &to_world, tr, f, p);
             }
@@ -3326,11 +3318,11 @@ pub fn draw_circle(
     // Each tile is already sorted. Stable sorting equal-key runs preserves
     // tile order on ties and keeps the paint bindings with their source tile.
     let mut runs = Vec::new();
-    for (tf, to_world, tr, features, paints) in &mut batches {
+    for (tf, to_world, tr, features, paints) in &batches {
         let mut offset = 0;
-        for run in features.chunk_by_mut(|a, b| a.sort_key == b.sort_key) {
+        for run in features.chunk_by(|a, b| a.sort_key == b.sort_key) {
             let end = offset + run.len();
-            runs.push((*tf, &*to_world, *tr, run, &paints[offset..end]));
+            runs.push((*tf, to_world, *tr, run, &paints[offset..end]));
             offset = end;
         }
     }
@@ -3338,7 +3330,7 @@ pub fn draw_circle(
         a[0].sort_key.partial_cmp(&b[0].sort_key).unwrap_or(std::cmp::Ordering::Equal)
     });
     for (tf, to_world, tr, run, paints) in runs {
-        for (f, &p) in run.iter_mut().zip(paints) {
+        for (f, &p) in run.iter().zip(paints) {
             draw_feature(target, tf, to_world, tr, f, p);
         }
     }
@@ -3804,6 +3796,28 @@ mod tests {
     }
 
     #[test]
+    fn point_layers_round_before_clipping_and_keep_source_order() {
+        let layer = mvt::Layer {
+            name: "dots".into(),
+            extent: 32768,
+            features: vec![mvt::Feature {
+                id: None,
+                ty: GeomType::Point,
+                properties: Default::default(),
+                geometry: mvt::Geometry::from_paths(vec![
+                    vec![[-1, 4], [-2, 4], [32766, 0]],
+                    vec![],
+                    vec![[32765, 5], [0, 32768], [4, 8]],
+                ]),
+            }],
+        };
+        let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &layer, buckets: None };
+        assert!(tf.points_in_tile(0).eq([[0., 1.], [8191., 1.], [1., 2.]]));
+        // A query still returns the original feature, including its buffered points.
+        assert_eq!(tf.scaled_geometry(0).iter().flatten().count(), 6);
+    }
+
+    #[test]
     fn packed_paths_are_shared_only_after_filtering() {
         use crate::mvt::Geometry;
         use serde_json::json;
@@ -3837,20 +3851,22 @@ mod tests {
         };
         let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer, buckets: None };
         assert_eq!((cached(0), cached(1)), (None, None));
-        let selected = ctx.filtered_features(&style.layers[0], &tf, None, false);
+        let selected = ctx.bucket_features(&style.layers[0], &tf, None);
+        assert_eq!(selected.len(), 1);
         let mut paths = BucketPaths::default();
         paths.load(&ctx, &tf, &selected[0]);
         assert_eq!(paths.points, [[4., 6.], [8., 10.]]);
         assert_eq!(paths.offsets, [0, 1, 2]);
         assert_eq!((cached(0), cached(1)), (None, None));
-        let first = ctx.bucket_features(&style.layers[0], &tf, None);
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].geometry[0][0], [4., 6.]);
+        assert!(tf.points_in_tile(selected[0].index).eq([[4., 6.], [8., 10.]]));
         let original = cached(0).unwrap();
         paths.load(&ctx, &tf, &selected[0]);
-        assert!(paths.iter().eq(first[0].geometry.iter().map(Vec::as_slice)));
+        assert!(paths.iter().eq(tf.scaled_geometry(selected[0].index).iter().map(Vec::as_slice)));
         assert!(cached(1).is_none());
-        assert_eq!(ctx.bucket_features(&style.layers[1], &tf, None).len(), 2);
+        let second = ctx.bucket_features(&style.layers[1], &tf, None);
+        assert_eq!(second.len(), 2);
+        assert!(cached(1).is_none());
+        assert_eq!(second.iter().flat_map(|f| tf.points_in_tile(f.index)).count(), 4);
         assert_eq!(cached(0), Some(original));
         assert!(cached(1).is_some());
     }
@@ -4326,7 +4342,7 @@ mod tests {
         let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &layer, buckets: None };
         let first = ctx.bucket_features(&style.layers[0], &tf, Some("circle-sort-key"));
         assert_eq!(first.iter().map(|f| f.index).collect::<Vec<_>>(), [1, 0]);
-        assert_eq!(first[0].geometry[0][0], [2., 0.]);
+        assert!(tf.points_in_tile(first[0].index).eq([[2., 0.]]));
         // A failed number guard in the first filter must not suppress the second filter.
         assert_eq!(ctx.bucket_features(&style.layers[1], &tf, None).len(), 5);
         let by_id = ctx.bucket_features(&style.layers[2], &tf, None);

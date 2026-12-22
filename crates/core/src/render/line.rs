@@ -806,7 +806,7 @@ impl LineBucket {
     }
 
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, prefer_raw: bool) -> Self {
-        let mut features = ctx.filtered_features(layer, tf, Some("line-sort-key"), false);
+        let mut features = ctx.bucket_features(layer, tf, Some("line-sort-key"));
         let mut paths = super::BucketPaths::default();
         let overscaling = 2f64.powi(tf.tile.overscaled_z as i32 - tf.tile.canonical.z as i32);
         let shared_layout = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
@@ -990,7 +990,7 @@ impl LineBucket {
                     for path in raw.paths(fl) {
                         index.line_path(offset_path(path.iter().copied(), offset).map(project), radius);
                     }
-                    index.finish_cached_feature(tf, f);
+                    index.finish_feature(tf, f);
                 }
             }
             LineGeom::Tessellated(tess) => {
@@ -1001,7 +1001,7 @@ impl LineBucket {
                         let path = vertices.iter().filter(|v| v.source_point).map(|v| v.pos);
                         index.line_path(offset_path(path, offset).map(project), radius);
                     }
-                    index.finish_cached_feature(tf, f);
+                    index.finish_feature(tf, f);
                 }
             }
         }

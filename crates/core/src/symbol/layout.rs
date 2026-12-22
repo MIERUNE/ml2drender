@@ -317,6 +317,8 @@ pub struct SymbolInstance {
 #[derive(Clone)]
 pub struct SymbolFeature {
     pub f: BucketFeature,
+    /// Temporary layout paths. Adjacent line labels may merge them.
+    pub geometry: Vec<Vec<P>>,
     pub text: Option<FeatureText>,
     pub icon: Option<String>,
     pub sort_key: Option<f64>,
@@ -337,8 +339,7 @@ pub struct BucketSymbol {
 }
 
 impl BucketSymbol {
-    fn from_feature(mut feature: SymbolFeature, tiled: bool) -> Self {
-        feature.f.geometry = Vec::new();
+    fn from_feature(feature: SymbolFeature, tiled: bool) -> Self {
         let (text, text_colors, text_hash) = match feature.text {
             Some(FeatureText { formatted: t, .. }) => {
                 let mut hash = FxHasher::default();
@@ -637,7 +638,7 @@ pub struct GlyphPlan {
 
 /// Delay geometry, icon lookup and sorting until the bucket is built.
 fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyle) -> Vec<SymbolFeature> {
-    let features = ctx.filtered_features(layer, tf, None, false);
+    let features = ctx.bucket_features(layer, tf, None);
     if features.is_empty() {
         return Vec::new();
     }
@@ -658,7 +659,7 @@ fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyl
         .into_iter()
         .map(|f| {
             let text = feature_text(layer, ctx, &tf.tile, style, &f, &mut text_scan);
-            SymbolFeature { f, text, icon: None, sort_key: None }
+            SymbolFeature { f, geometry: Vec::new(), text, icon: None, sort_key: None }
         })
         .collect()
 }
@@ -986,8 +987,12 @@ impl Builder<'_> {
         let mut features = prepared.unwrap_or_else(|| self.prepare_labels(tf));
         features.retain_mut(|label| {
             let f = &mut label.f;
-            f.geometry = tf.scaled_geometry(f.index);
-            if point && !self.tiled && f.ty == GeomType::Point && f.geometry.iter().flatten().all(|p| is_outside(*p)) {
+            label.geometry = tf.scaled_geometry(f.index);
+            if point
+                && !self.tiled
+                && f.ty == GeomType::Point
+                && label.geometry.iter().flatten().all(|p| is_outside(*p))
+            {
                 return false;
             }
             let text = &label.text;
@@ -1013,9 +1018,9 @@ impl Builder<'_> {
                     [only] => Cow::Borrowed(only.text.as_str()),
                     many => Cow::Owned(many.iter().map(|s| s.text.as_str()).collect::<String>()),
                 });
-                (text, &mut s.f.geometry)
+                (text, &mut s.geometry)
             }));
-            features.retain(|s| !s.f.geometry.is_empty());
+            features.retain(|s| !s.geometry.is_empty());
         }
         if res.sort_by_key {
             features.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
@@ -1045,7 +1050,7 @@ impl Builder<'_> {
             && feature.icon.is_none()
             && feature.text.as_ref().is_none_or(|t| t.formatted.sections.iter().all(|s| s.image.is_none()))
         {
-            let clipped = anchors::clip_line(&f.geometry, 0.0, 0.0, EXTENT, EXTENT);
+            let clipped = anchors::clip_line(&feature.geometry, 0.0, 0.0, EXTENT, EXTENT);
             if clipped.is_empty() {
                 return;
             }
@@ -1272,7 +1277,7 @@ impl Builder<'_> {
             }
             self.add_symbol(bucket, feature, anchor, line, &ctx);
         };
-        let geometry = &f.geometry;
+        let geometry = &feature.geometry;
         let ty = f.ty;
         match res.placement.as_str() {
             "line" => {
@@ -1995,7 +2000,6 @@ mod tests {
             feature: Feature::new(Properties::Object(Default::default())),
             id: None,
             ty: GeomType::Point,
-            geometry: Vec::new(),
             sort_key: 0.,
             index: 0,
         };
@@ -2049,8 +2053,7 @@ mod tests {
             let bucket = Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled }.build(&tf, None);
             assert_eq!(bucket.features.len(), 1);
             let stored = &bucket.features[0];
-            assert!(stored.f.geometry.is_empty());
-            assert_eq!(stored.f.geometry.capacity(), 0);
+            assert!(stored.f.feature.geometry().is_none());
             assert_eq!(stored.sort_key, Some(7.0));
             assert!(stored.text_hash.is_some());
             assert!(stored.icon_hash.is_some());

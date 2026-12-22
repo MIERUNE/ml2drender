@@ -274,6 +274,11 @@ impl Geometry {
         FlatPaths::parts(points, offsets)
     }
 
+    /// Vertices in source order for layers that do not need path boundaries.
+    pub(crate) fn points(&self) -> &[[i32; 2]] {
+        self.parts().0
+    }
+
     #[cfg(test)]
     pub fn to_vec(&self) -> Vec<Vec<[i32; 2]>> {
         self.iter().map(<[_]>::to_vec).collect()
