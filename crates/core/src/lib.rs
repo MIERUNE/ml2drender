@@ -33,6 +33,7 @@ mod style;
 mod supercluster;
 mod symbol;
 mod tile;
+mod transition;
 mod trig;
 #[cfg(test)]
 mod vector_tests;
@@ -633,6 +634,7 @@ struct FrameSpace {
 pub struct Renderer {
     fades: Option<Box<symbol::fade::Fades>>,
     raster_fades: Option<Box<RasterFades>>,
+    paint_transitions: transition::PaintTransitions,
     // Only true inside render_inner while the current view is missing resources.
     preview: bool,
     glyph_preview: bool,
@@ -1129,6 +1131,7 @@ impl Renderer {
             bucket_inputs,
             fades: None,
             raster_fades: None,
+            paint_transitions: Default::default(),
             preview: false,
             glyph_preview: false,
             glyph_plan: Default::default(),
@@ -1216,6 +1219,7 @@ impl Renderer {
         self.requested.get_mut().clear();
         self.fades = None;
         self.raster_fades = None;
+        self.paint_transitions.clear();
         self.style = compiled.style.clone();
         self.bucket_inputs = render::bucket_inputs(&self.style.layers);
         match &self.projected {
@@ -2315,7 +2319,9 @@ impl Renderer {
             ctx.script_check = self.style.script_check();
             ctx
         };
-        ctx.with_state(self.global_state.as_ref(), Some(&self.feature_states)).with_bucket_inputs(&self.bucket_inputs)
+        ctx.with_state(self.global_state.as_ref(), Some(&self.feature_states))
+            .with_bucket_inputs(&self.bucket_inputs)
+            .with_paint_transitions((!self.paint_transitions.is_empty()).then_some(&self.paint_transitions))
     }
 
     fn symbol_key(&self, layer: &style::Layer, tile: RenderTile) -> render::BucketKey {
@@ -2423,8 +2429,14 @@ impl Renderer {
 
     /// `*-layer-opacity`, if the layer type has one.
     fn layer_opacity(&self, layer: &style::Layer) -> Option<f64> {
-        let p = layer.paint(layer.layer_type().layer_opacity_key()?);
-        let opacity = render::num(&p.evaluate(&self.eval_context(self.transform.zoom)));
+        let key = layer.layer_type().layer_opacity_key()?;
+        let p = layer.paint(key);
+        let eval_ctx = self.eval_context(self.transform.zoom);
+        let value = match self.paint_transitions.get(layer.index, key) {
+            Some(active) => active.evaluate(self.paint_transitions.now_ms(), p, &|prop| prop.evaluate(&eval_ctx)),
+            None => p.evaluate(&eval_ctx),
+        };
+        let opacity = render::num(&value);
         // Both bucket retention and drawing must skip layers that composite at zero alpha.
         // Keep the original precision for the opaque-pass threshold.
         Some(if opacity as f32 == 0.0 { 0.0 } else { opacity })
@@ -2623,6 +2635,7 @@ impl Renderer {
         }
         self.fades = None;
         self.raster_fades = None;
+        self.paint_transitions.clear();
         self.render_inner(oldest, None, None)
     }
 
@@ -2682,6 +2695,11 @@ impl Renderer {
         if self.preview && !(glyph_wait && self.fades.as_ref().is_some_and(|f| f.waiting_for_glyphs)) {
             self.invalidate_frame();
         }
+        match now_ms {
+            Some(ms) => self.paint_transitions.advance(ms),
+            None => self.paint_transitions.clear(),
+        }
+        let paint_pending = now_ms.is_some() && !self.paint_transitions.is_empty();
         let mut fades = self.fades.take();
         let animation = symbol_time.map(|t| (fades.get_or_insert_with(Default::default).as_mut(), t));
         let mut raster_fades = self.raster_fades.take();
@@ -2689,10 +2707,10 @@ impl Renderer {
         let result = self.render_inner(oldest, animation, raster_animation);
         let raster_pending = now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| rf.pending);
         if let Some(f) = &mut fades {
-            if glyph_wait && !raster_pending && result.is_ok() {
+            if glyph_wait && !raster_pending && !paint_pending && result.is_ok() {
                 // Wait for a second preview at this camera before copying pixels.
                 f.waiting_for_glyphs = true;
-            } else if f.pending && !self.preview && !raster_pending && result.is_ok() {
+            } else if f.pending && !self.preview && !raster_pending && !paint_pending && result.is_ok() {
                 f.waiting_for_glyphs = false;
                 f.stationary = true;
             } else {
@@ -2713,7 +2731,7 @@ impl Renderer {
         if now_ms.is_some() {
             self.raster_fades = raster_fades;
         }
-        result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending) || raster_pending))
+        result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending) || raster_pending || paint_pending))
     }
 
     fn render_inner(
@@ -3965,7 +3983,7 @@ mod tests {
     #[test]
     fn live_edits_invalidate_glyph_previews() {
         let style = serde_json::json!({
-            "version":8, "glyphs":"/{fontstack}/{range}",
+            "version":8, "glyphs":"/{fontstack}/{range}", "transition":{"duration":0},
             "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[45,40]}}},
             "layers":[
                 {"id":"bg","type":"background","paint":{"background-color":"red"}},
