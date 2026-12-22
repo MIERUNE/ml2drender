@@ -494,17 +494,7 @@ mod tests {
             double: false,
             metrics: Metrics { width: 0., height: 0., left: 0., top: 0., advance: 0. },
         });
-        Quad {
-            corners: [[0; 2]; 4],
-            tex: Tex::Glyph(glyph),
-            rect: [0.; 4],
-            pixel_offset_tl: [0; 2],
-            pixel_offset_br: [0; 2],
-            min_font_scale: [0; 2],
-            glyph_offset_x: offset_x as f32,
-            section: 0,
-            is_sdf: true,
-        }
+        Quad { corners: [[0; 2]; 4], tex: Tex::Glyph(glyph), glyph_offset_x: offset_x as f32, section: 0 }
     }
 
     fn line_bucket(tile: RenderTile, line: &[[f64; 2]]) -> SymbolBucket {
@@ -542,7 +532,7 @@ mod tests {
         let ctx = Ctx::new(&transform, &images);
         let tile = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 0, y: 0 } };
         let mut bucket = line_bucket(tile, &[[1000., 4096.], [7000., 4096.]]);
-        let quads = bucket.quads.push_from(2, |q| {
+        let quads = bucket.quads.push_from(2, |q, _| {
             q.push(dummy_quad(-60.));
             q.push(dummy_quad(60.));
         });
@@ -584,7 +574,7 @@ mod tests {
         let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
         let mut bucket = line_bucket(tile, &[[4096., 4096.], [8192., 4096.]]);
         // Anchor near the eastern limb: left end stays visible while right end crosses behind the horizon.
-        let quads = bucket.quads.push_from(2, |q| {
+        let quads = bucket.quads.push_from(2, |q, _| {
             q.push(dummy_quad(-60.));
             q.push(dummy_quad(60.));
         });

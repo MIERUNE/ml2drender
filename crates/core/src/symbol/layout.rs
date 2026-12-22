@@ -133,6 +133,15 @@ pub struct Quad {
     /// tl, tr, bl, br: `[int16(js_round(x * 32)), int16(js_round((glyph_offset_y + y) * 32))]`.
     pub corners: [[i16; 2]; 4],
     pub tex: Tex,
+    /// Horizontal glyph offset along a line label (`glyph_offset[0]` as f32).
+    pub glyph_offset_x: f32,
+    pub section: u32,
+}
+
+/// Stretchable icons can have a different texture rectangle and fixed offsets
+/// for each part. Glyphs and ordinary icons use the entire padded texture.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct IconPatch {
     /// Texture rect within the padded image: x, y, w, h.
     pub rect: [f32; 4],
     /// `int16(v * 16)` for `pixel_offset_tl`.
@@ -141,36 +150,38 @@ pub struct Quad {
     pub pixel_offset_br: [i16; 2],
     /// `int16(v * 256)` for `min_font_scale`.
     pub min_font_scale: [i16; 2],
-    /// Horizontal glyph offset along a line label (`glyph_offset[0]` as f32).
-    pub glyph_offset_x: f32,
-    pub section: u32,
-    pub is_sdf: bool,
 }
 
-impl Quad {
-    #[allow(clippy::too_many_arguments)]
-    fn pack(
-        corners: [P; 4],
-        tex: Tex,
-        rect: [f64; 4],
-        pixel_offset_tl: P,
-        pixel_offset_br: P,
-        min_font_scale: P,
-        glyph_offset: P,
-        section: usize,
-        is_sdf: bool,
-    ) -> Self {
-        let y = glyph_offset[1];
+impl IconPatch {
+    #[inline]
+    pub fn full(tex: &Tex) -> Self {
+        let (w, h) = tex.rect_size();
         Self {
-            corners: corners.map(|o| [to_i16(js_round(o[0] * 32.0)), to_i16(js_round((y + o[1]) * 32.0))]),
-            tex,
+            rect: [0., 0., w as f32, h as f32],
+            pixel_offset_tl: [0; 2],
+            pixel_offset_br: [0; 2],
+            min_font_scale: [0; 2],
+        }
+    }
+
+    fn pack(rect: [f64; 4], pixel_offset_tl: P, pixel_offset_br: P, min_font_scale: P) -> Self {
+        Self {
             rect: rect.map(|v| v as f32),
             pixel_offset_tl: [to_i16(pixel_offset_tl[0] * 16.0), to_i16(pixel_offset_tl[1] * 16.0)],
             pixel_offset_br: [to_i16(pixel_offset_br[0] * 16.0), to_i16(pixel_offset_br[1] * 16.0)],
             min_font_scale: [to_i16(min_font_scale[0] * 256.0), to_i16(min_font_scale[1] * 256.0)],
+        }
+    }
+}
+
+impl Quad {
+    fn pack(corners: [P; 4], tex: Tex, glyph_offset: P, section: usize) -> Self {
+        let y = glyph_offset[1];
+        Self {
+            corners: corners.map(|o| [to_i16(js_round(o[0] * 32.0)), to_i16(js_round((y + o[1]) * 32.0))]),
+            tex,
             glyph_offset_x: glyph_offset[0] as f32,
             section: section as u32,
-            is_sdf,
         }
     }
 }
@@ -181,6 +192,8 @@ pub struct QuadSlice {
     chunk: u32,
     start: u32,
     len: u32,
+    /// A nonempty run ends after index zero, so this costs just one word.
+    patch_end: Option<std::num::NonZeroUsize>,
 }
 
 impl QuadSlice {
@@ -195,6 +208,7 @@ impl QuadSlice {
 #[derive(Default)]
 pub struct QuadArena {
     chunks: Vec<Vec<Quad>>,
+    patches: Vec<IconPatch>,
 }
 
 impl QuadArena {
@@ -205,11 +219,15 @@ impl QuadArena {
     pub(crate) fn cache_bytes(&self) -> usize {
         use crate::cache_profile::bytes;
         // Symbols share chunks. Include the arena's directory and each allocation once.
-        bytes(&self.chunks) + self.chunks.iter().map(bytes).sum::<usize>()
+        bytes(&self.chunks) + self.chunks.iter().map(bytes).sum::<usize>() + bytes(&self.patches)
     }
 
     /// Reserve a contiguous slot for `count` quads and populate it via `fill`.
-    pub fn push_from(&mut self, count: usize, fill: impl FnOnce(&mut Vec<Quad>)) -> QuadSlice {
+    pub(super) fn push_from(
+        &mut self,
+        count: usize,
+        fill: impl FnOnce(&mut Vec<Quad>, &mut Vec<IconPatch>),
+    ) -> QuadSlice {
         if count == 0 {
             return QuadSlice::default();
         }
@@ -224,10 +242,18 @@ impl QuadArena {
         let chunk_idx = self.chunks.len() - 1;
         let chunk = &mut self.chunks[chunk_idx];
         let start = chunk.len();
-        fill(chunk);
+        let first_patch = self.patches.len();
+        fill(chunk, &mut self.patches);
         let len = chunk.len() - start;
         debug_assert_eq!(len, count);
-        QuadSlice { chunk: chunk_idx as u32, start: start as u32, len: len as u32 }
+        let patch_end = std::num::NonZeroUsize::new(self.patches.len()).filter(|end| end.get() > first_patch);
+        debug_assert!(patch_end.is_none() || self.patches.len() - first_patch == len);
+        QuadSlice { chunk: chunk_idx as u32, start: start as u32, len: len as u32, patch_end }
+    }
+
+    #[inline]
+    pub(super) fn patches(&self, s: QuadSlice) -> Option<&[IconPatch]> {
+        s.patch_end.map(|end| &self.patches[end.get() - s.len()..end.get()])
     }
 
     #[inline]
@@ -1171,7 +1197,6 @@ impl Builder<'_> {
         }
 
         let mut shaped_icon = None;
-        let mut is_sdf_icon = false;
         if let Some(img) = feature.icon.as_ref().and_then(|n| self.ctx.images.get(n)) {
             let offset = num2(&get(&inputs.icon_offset));
             shaped_icon = Some(shaping::shape_icon(
@@ -1179,9 +1204,8 @@ impl Builder<'_> {
                 offset,
                 self.lay(crate::expression::style::Layout::IconAnchor, Some(f), &tile).as_str().unwrap_or("center"),
             ));
-            is_sdf_icon = img.sdf;
             if sdf_icons.is_none() {
-                *sdf_icons = Some(is_sdf_icon);
+                *sdf_icons = Some(img.sdf);
             }
             // `icon-rotate`.constantOr(1) at the tile zoom.
             let rotate = self.layer.layout(crate::expression::style::Layout::IconRotate);
@@ -1253,7 +1277,6 @@ impl Builder<'_> {
             vertical: vertical.as_ref(),
             shaped_icon: shaped_icon.as_ref(),
             vertical_icon: vertical_icon.as_ref(),
-            is_sdf_icon,
             text_box_scale,
             text_padding,
             text_along_line: along_line,
@@ -1451,14 +1474,7 @@ impl Builder<'_> {
         let mut icon_box = None;
         let mut num_icon_vertices = 0;
         if let Some(icon) = c.shaped_icon {
-            let quads = icon_quads(
-                &mut bucket.quads,
-                icon,
-                icon_rotate,
-                c.is_sdf_icon,
-                c.has_icon_text_fit,
-                c.layout_icon_size,
-            );
+            let quads = icon_quads(&mut bucket.quads, icon, icon_rotate, c.has_icon_text_fit, c.layout_icon_size);
             icon_box = collision_box(
                 &anchor,
                 CollisionShape::Icon(icon),
@@ -1473,14 +1489,7 @@ impl Builder<'_> {
             bucket.icon.push(symbol(quads, icon_size, c.icon_offset, WritingMode::HorizontalOnly));
             icon_index = Some(bucket.icon.len() - 1);
             if let Some(vi) = c.vertical_icon {
-                let quads = icon_quads(
-                    &mut bucket.quads,
-                    vi,
-                    icon_rotate,
-                    c.is_sdf_icon,
-                    c.has_icon_text_fit,
-                    c.layout_icon_size,
-                );
+                let quads = icon_quads(&mut bucket.quads, vi, icon_rotate, c.has_icon_text_fit, c.layout_icon_size);
                 bucket.icon.push(symbol(quads, icon_size, c.icon_offset, WritingMode::Vertical));
                 vertical_icon_index = Some(bucket.icon.len() - 1);
             }
@@ -1594,7 +1603,6 @@ struct AddSymbol<'a> {
     vertical: Option<&'a Shaping>,
     shaped_icon: Option<&'a PositionedIcon>,
     vertical_icon: Option<&'a PositionedIcon>,
-    is_sdf_icon: bool,
     text_box_scale: f64,
     text_padding: f64,
     text_along_line: bool,
@@ -1771,17 +1779,16 @@ fn glyph_quads(
 ) -> QuadSlice {
     let rotate = text_rotate_deg * std::f64::consts::PI / 180.0;
     let count: usize = shaping.lines.iter().map(|l| l.glyphs.len()).sum();
-    arena.push_from(count, |quads| {
+    arena.push_from(count, |quads, _| {
         for line in &shaping.lines {
             for g in &line.glyphs {
-                let (mut rect_buffer, mut is_sdf, mut pixel_ratio) = (BORDER as f64 + 1.0, true, 1.0);
+                let (mut rect_buffer, mut pixel_ratio) = (BORDER as f64 + 1.0, 1.0);
                 let is_image = matches!(g.tex, Tex::Image(_));
                 #[cfg(feature = "font-faces")]
                 if matches!(&g.tex, Tex::Glyph(glyph) if glyph.double) {
                     pixel_ratio = 2.;
                 }
                 if let Tex::Image(img) = &g.tex {
-                    is_sdf = img.sdf;
                     pixel_ratio = img.pixel_ratio;
                     rect_buffer = IMAGE_PADDING / pixel_ratio;
                 }
@@ -1826,17 +1833,7 @@ fn glyph_quads(
                     }
                 }
                 rotate_quad(&mut corners, rotate);
-                quads.push(Quad::pack(
-                    corners,
-                    g.tex.clone(),
-                    [0.0, 0.0, rw, rh],
-                    [0.0, 0.0],
-                    [0.0, 0.0],
-                    [0.0, 0.0],
-                    glyph_offset,
-                    g.section,
-                    is_sdf,
-                ));
+                quads.push(Quad::pack(corners, g.tex.clone(), glyph_offset, g.section));
             }
         }
     })
@@ -1850,7 +1847,6 @@ fn icon_quads(
     arena: &mut QuadArena,
     icon: &PositionedIcon,
     rotate_deg: f64,
-    is_sdf: bool,
     has_icon_text_fit: bool,
     icon_size: f64,
 ) -> QuadSlice {
@@ -1908,22 +1904,22 @@ fn icon_quads(
         rotate_quad(&mut corners, rotate_deg * std::f64::consts::PI / 180.0);
         let (x1, x2) = (l.stretch + l.fixed, r.stretch + r.fixed);
         let (y1, y2) = (t.stretch + t.fixed, bo.stretch + bo.fixed);
-        Quad::pack(
-            corners,
-            Tex::Image(image.clone()),
+        let patch = IconPatch::pack(
             [IMAGE_PADDING + x1, IMAGE_PADDING + y1, x2 - x1, y2 - y1],
             [left_px * pixel_scale, top_px * pixel_scale],
             [right_px * pixel_scale, bottom_px * pixel_scale],
             [fc_w * pixel_scale / icon_w, fc_h * pixel_scale / icon_h],
-            [0.0, 0.0],
-            0,
-            is_sdf,
-        )
+        );
+        (Quad::pack(corners, Tex::Image(image.clone()), [0.; 2], 0), patch)
     };
     if !has_icon_text_fit || (image.stretch_x.is_none() && image.stretch_y.is_none()) {
         let c = |stretch: f64| Cut { fixed: 0.0, stretch };
-        return arena.push_from(1, |quads| {
-            quads.push(make(c(-1.0), c(-1.0), c(image_w + 1.0), c(image_h + 1.0)));
+        return arena.push_from(1, |quads, patches| {
+            let (quad, patch) = make(c(-1.0), c(-1.0), c(image_w + 1.0), c(image_h + 1.0));
+            if patch != IconPatch::full(&quad.tex) {
+                patches.push(patch);
+            }
+            quads.push(quad);
         });
     }
     let cuts = |zones: &[[f64; 2]], fixed: f64, stretch: f64| {
@@ -1938,10 +1934,12 @@ fn icon_quads(
     };
     let (xc, yc) = (cuts(stretch_x, fixed_w, stretch_w), cuts(stretch_y, fixed_h, stretch_h));
     let count = (xc.len() - 1) * (yc.len() - 1);
-    arena.push_from(count, |quads| {
+    arena.push_from(count, |quads, patches| {
         for xi in 0..xc.len() - 1 {
             for yi in 0..yc.len() - 1 {
-                quads.push(make(xc[xi], yc[yi], xc[xi + 1], yc[yi + 1]));
+                let (quad, patch) = make(xc[xi], yc[yi], xc[xi + 1], yc[yi + 1]);
+                quads.push(quad);
+                patches.push(patch);
             }
         }
     })
@@ -2146,11 +2144,45 @@ mod tests {
     }
 
     #[test]
+    fn only_stretched_icons_keep_patch_data_and_each_slice_reads_its_own() {
+        use crate::sprite::StyleImage;
+        use std::rc::Rc;
+
+        let mut arena = QuadArena::default();
+        let plain = shaping::shape_icon(StyleImage::solid_for_test(16, 12, 1.0), [0.; 2], "center");
+        let full = icon_quads(&mut arena, &plain, 0., false, 1.);
+        assert!(arena.patches(full).is_none());
+        assert_eq!(arena.patches.capacity(), 0);
+        assert_eq!(IconPatch::full(&arena.slice(full)[0].tex).rect, [0., 0., 18., 14.]);
+
+        let mut image = StyleImage::solid_for_test(16, 12, 1.0);
+        let sprite = Rc::get_mut(&mut image).unwrap();
+        sprite.stretch_x = Some(vec![[4., 12.]]);
+        sprite.stretch_y = Some(vec![[3., 9.]]);
+        let stretch = shaping::shape_icon(image, [0.; 2], "center");
+        let first = icon_quads(&mut arena, &stretch, 0., true, 1.);
+        let normal = icon_quads(&mut arena, &plain, 45., false, 1.);
+        let second = icon_quads(&mut arena, &stretch, 0., true, 2.);
+        assert!(arena.patches(normal).is_none());
+        let a = arena.patches(first).unwrap();
+        let b = arena.patches(second).unwrap();
+        assert_eq!((a.len(), b.len()), (9, 9));
+        assert_eq!(a[0].rect, [0., 0., 5., 4.]);
+        assert_eq!(a[4].rect, [5., 4., 8., 6.]);
+        assert_eq!(a[8].rect, [13., 10., 5., 4.]);
+        assert_eq!(a[0].pixel_offset_tl, [-16, -16]);
+        assert_eq!(b[0].pixel_offset_tl, [-32, -32]);
+        assert_eq!(a[4].min_font_scale, [128, 128]);
+        assert_eq!(b[4].min_font_scale, [256, 256]);
+    }
+
+    #[test]
     fn quad_arena_grows_in_bounded_chunks_without_reallocating() {
         use super::super::glyphs::{Glyph, Metrics};
         use std::rc::Rc;
 
-        assert!(size_of::<Quad>() <= 72, "Quad unexpectedly large: {} bytes", size_of::<Quad>());
+        assert!(size_of::<Quad>() <= 40, "Quad unexpectedly large: {} bytes", size_of::<Quad>());
+        assert!(size_of::<QuadSlice>() <= if cfg!(target_pointer_width = "32") { 16 } else { 24 });
         let glyph = Rc::new(Glyph {
             bitmap: vec![],
             bw: 0,
@@ -2162,17 +2194,12 @@ mod tests {
         let make = |id: u32| Quad {
             corners: [[id as i16, 0]; 4],
             tex: Tex::Glyph(glyph.clone()),
-            rect: [0.; 4],
-            pixel_offset_tl: [0; 2],
-            pixel_offset_br: [0; 2],
-            min_font_scale: [0; 2],
             glyph_offset_x: id as f32,
             section: id,
-            is_sdf: true,
         };
 
         let mut arena = QuadArena::default();
-        let empty = arena.push_from(0, |_| {});
+        let empty = arena.push_from(0, |_, _| {});
         assert!(arena.slice(empty).is_empty());
         assert!(arena.chunks.is_empty());
         assert_eq!(arena.cache_bytes(), 0);
@@ -2180,7 +2207,7 @@ mod tests {
         let mut slices = Vec::new();
         let mut next = 0u32;
         for count in [1, 7, 30, 50, 200, 1200] {
-            let s = arena.push_from(count, |out| {
+            let s = arena.push_from(count, |out, _| {
                 for _ in 0..count {
                     out.push(make(next));
                     next += 1;
@@ -2200,6 +2227,8 @@ mod tests {
         }
         for (s, start, count) in slices {
             let qs = arena.slice(s);
+            assert!(arena.patches(s).is_none());
+            assert_eq!(IconPatch::full(&qs[0].tex).rect, [0., 0., 2., 2.]);
             assert_eq!(qs.len(), count);
             for (i, q) in qs.iter().enumerate() {
                 assert_eq!(q.section, start + i as u32);
