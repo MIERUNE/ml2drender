@@ -1,7 +1,7 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   createMapSession, createMercatorMotion, fitMercatorBounds, MapRenderer, transformMercatorView,
-  type FeatureQueryResult, type InitOptions, type LayerEdit, type View,
+  type FeatureQueryResult, type InitOptions, type LayerEdit, type MapImage, type View,
 } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
 
@@ -10,6 +10,11 @@ function pick(): FeatureQueryResult | undefined {
   const displayed = session.presented.getSnapshot();
   const initial = fitMercatorBounds([170, -10, -170, 10], { width: 640, height: 480, padding: { left: 48 } });
   const moved: View = transformMercatorView(displayed?.view ?? initial, { from: [5, 8], to: [15, 9] });
+  const pin: MapImage = { data: new Uint8Array([0, 0, 255, 255]), width: 1, height: 1, pixelRatio: 2 };
+  const badge: MapImage = { data: new Uint8Array([1, 2, 3]), sdf: true };
+  void session.submit({ style: { version: 8, sources: {}, layers: [] }, view: moved, images: { pin, badge } });
+  // @ts-expect-error Raw image dimensions must be supplied together.
+  const incomplete: MapImage = { data: pin.data, width: 1 };
   moved.center[0] = 170;
   const motion = createMercatorMotion();
   const animation = motion.flyTo(displayed?.view ?? initial, moved, 0);

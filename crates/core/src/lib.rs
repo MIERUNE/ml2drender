@@ -678,6 +678,7 @@ pub struct Renderer {
     transform: Transform,
     sources: HashMap<String, Source>,
     sprites: sprite::Sprites,
+    image_revision: u32,
 
     glyphs: symbol::glyphs::Glyphs,
     /// Glyph range URLs returned by `needs()`, with the code points to keep from each, so
@@ -1184,6 +1185,7 @@ impl Renderer {
             transform: Transform::new([0.0; 2], 0.0, 0.0, 1.0, 1.0, 1.0),
             sources,
             sprites,
+            image_revision: 1,
             glyphs,
             glyph_urls: Default::default(),
             parts: Default::default(),
@@ -1238,6 +1240,7 @@ impl Renderer {
             // Match sync_pixel_ratio. An empty projected view leaves the
             // previous resource density active until the next usable camera.
             self.sprites = sprite::Sprites::new(&compiled.style.sprites, self.view.pixel_ratio);
+            self.advance_image_revision();
         }
         self.glyphs.update_style(&compiled.style);
         let mut old_sources = std::mem::take(&mut self.sources);

@@ -10,6 +10,7 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { createMapSession, createMercatorMotion, fitMercatorBounds, type LayerEdit, MapRenderer, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from './camera.ts';
 import { checkSession } from './session.ts';
+import { symbolResources } from './symbol-resources.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 await checkCamera(createMapSession({ wasm }), transformMercatorView, fitMercatorBounds, createMercatorMotion);
@@ -159,6 +160,8 @@ for (const legacy of [false, true]) {
   const calls: string[] = [];
   const clock: number[] = [];
   let stale = false;
+  const imageWrites: { full: boolean; bytes: number }[] = [];
+  let staleImages = false;
   const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
     started.resolve();
     await ready.promise;
@@ -177,6 +180,10 @@ for (const legacy of [false, true]) {
           assert.equal(patch.baseRevision, 2);
           patch.baseRevision = 1;
           bytes.set(new TextEncoder().encode(JSON.stringify(patch)));
+        }
+        if (name === 'renderer_sync_images') {
+          imageWrites.push({ full: args[1] === 0, bytes: args[5] });
+          if (staleImages && args[1]) return 0;
         }
         return fn(...args);
       };
@@ -260,6 +267,32 @@ for (const legacy of [false, true]) {
     assert.equal((await session.submit({ view, style: escaped, overlays: [overlay] })).status, 'applied');
     assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
 
+    // The initial upload and a stale retry use the full set. Equal declarations
+    // and camera changes send nothing. Deletion sends no pixel data.
+    const icon = (n: number) => ({ width: n, height: n, data: new Uint8Array(n * n * 4) });
+    const images = { large: icon(16), small: icon(2) };
+    assert.equal((await session.submit({ ...moved, images })).status, 'applied');
+    calls.length = 0;
+    for (let i = 0; i < 100; i++) {
+      assert.equal((await session.submit(structuredClone({ ...moved, images }))).status, 'unchanged');
+    }
+    const base = { ...moved, view };
+    assert.equal((await session.submit({ ...base, images })).status, 'applied');
+    assert.equal(calls.length, 0);
+    images.small.data[0] = 1;
+    assert.equal((await session.submit({ ...base, images })).status, 'applied');
+    staleImages = true;
+    images.small.data[0] = 2;
+    assert.equal((await session.submit({ ...base, images })).status, 'applied');
+    staleImages = false;
+    assert.equal((await session.submit({ ...base, images: { large: images.large } })).status, 'applied');
+    assert.deepEqual(imageWrites, [
+      { full: true, bytes: 1040 }, { full: false, bytes: 16 },
+      { full: false, bytes: 16 }, { full: true, bytes: 1040 },
+      { full: false, bytes: 0 },
+    ]);
+    assert.deepEqual(calls.filter(name => name.startsWith('renderer_')), Array(4).fill('renderer_sync_images'));
+
     // Retire the underlying Wasm indexes even while the host retains every frame.
     calls.length = 0;
     const picking = createMapSession({ wasm, queryable: true });
@@ -287,6 +320,36 @@ for (const legacy of [false, true]) {
     session.dispose();
     spy.mock.restore();
   }
+}
+
+// The sheet may arrive after a preview and an image-only submission.
+// Removing the override reveals the cached entry without a new download.
+{
+  const load = await symbolResources(createMapSession({ wasm }));
+  const wait = Promise.withResolvers<void>();
+  let downloads = 0;
+  const session = createMapSession({
+    wasm, progressive: true,
+    loadResource: async url => { downloads++; await wait.promise; return load(url); },
+  });
+  const style: StyleSpecification = { version: 8, sprite: 'sheet', sources: {}, layers: [
+    { type: 'background', id: 'pattern', paint: { 'background-pattern': 'square' } },
+  ] };
+  const blue = [0, 0, 255, 255];
+  const square = { width: 8, height: 8, data: Uint8Array.from(Array(64).fill(blue).flat()) };
+  assert.equal((await session.submit({ style, view })).status, 'applied');
+  assert.ok((await session.render())?.image.isLoading);
+  assert.equal((await session.submit({ style, view, images: { square } })).status, 'applied');
+  assert.deepEqual(centerPixel((await session.render())!.image.data, 64), blue);
+  wait.resolve();
+  await nextTurn();
+  const ready = await session.render();
+  assert.ok(ready && !ready.image.isLoading);
+  assert.deepEqual(centerPixel(ready.image.data, 64), blue);
+  assert.equal((await session.submit({ style, view })).status, 'applied');
+  assert.deepEqual(centerPixel((await session.render())!.image.data, 64), [255, 0, 0, 255]);
+  assert.equal(downloads, 2);
+  session.dispose();
 }
 
 // A preview waits for notification. A replacement must stop listening to the

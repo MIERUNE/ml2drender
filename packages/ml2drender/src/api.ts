@@ -3,6 +3,7 @@
 // its own `Backend` (WASM, or the Node-API addon).
 import type { LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { planStructure, type SourceAdd, type SourceUpdate, type StateEdit, type StyleEdit } from './snapshot.ts';
+import type { ImageSet } from './images.ts';
 
 /** A camera, of Web Mercator (`MapRenderer.renderView`) or of a CRS (`ProjectedRenderer.renderView`). */
 export interface View {
@@ -399,6 +400,8 @@ export interface Backend {
   setStyle(styleJson: string, snapshot: StyleSnapshot): void;
   /** Apply a direct edit array or a revisioned session patch atomically. */
   editLayers(editsJson: string, captured?: readonly StyleEdit[]): void;
+  /** Apply a session's captured image set atomically and retain it for cache expiry. */
+  setImages(images: ImageSet | undefined): void;
   /** Release the underlying core immediately (or once active renders settle). Idempotent. */
   dispose(): void;
 }

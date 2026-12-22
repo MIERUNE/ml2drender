@@ -17,6 +17,9 @@ import {
 } from '../../ml2drender/src/api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
 import type { StyleEdit } from '../../ml2drender/src/snapshot.ts';
+import { syncImages, type ImageSet } from '../../ml2drender/src/images.ts';
+
+export type { MapImage } from '../../ml2drender/src/images.ts';
 
 export type {
   MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
@@ -51,6 +54,7 @@ interface NativeRenderer {
   setFeatureStates(json: string | null): void;
   syncFeatureStates?(base: number, json: string): number;
   setStyle(style: string): void;
+  syncImages(base: number, json: string, data: Uint8Array): number;
   applyLayerEdits(json: string): void;
   setKeepBuckets(keep: boolean): void;
   /** Drop tiles (all, or all but one overzoom vector parent per source) and layer buckets. */
@@ -99,6 +103,7 @@ const binding = load();
 /** The core in the addon, one render at a time. */
 class NativeBackend implements Backend {
   #style: string;
+  #images?: ImageSet;
   snapshot: StyleSnapshot;
   #disposed = false;
   readonly #loadResource: NonNullable<InitOptions['loadResource']>;
@@ -187,8 +192,7 @@ class NativeBackend implements Backend {
       this.#core.lastGlobalState = undefined;
       forgetFeatureState(this.#core.native);
     } else {
-      const native = new binding.Renderer(json);
-      if (this.#ttlMs === 0 || this.#tiles !== 'lru') native.setKeepBuckets(false);
+      const native = this.#createNative(json);
       this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now, lastGlobalState: null };
     }
     this.#style = json;
@@ -200,6 +204,12 @@ class NativeBackend implements Backend {
     native.applyLayerEdits(json);
     const edits = this.snapshot.record(json, captured);
     if (edits.some(e => e.type === 'remove-source')) forgetFeatureState(native);
+  }
+
+  setImages(images: ImageSet | undefined): void {
+    const native = this.#acquire();
+    syncImages(native, images, (base, json, data) => native.syncImages(base, json, data));
+    this.#images = images;
   }
 
   dispose(): void {
@@ -282,16 +292,22 @@ class NativeBackend implements Backend {
     }
   }
 
-  /** The current core, replaced once older than the cache TTL. With a TTL of 0, each render gets its own. */
-  #acquire(): NativeRenderer {
-    const now = performance.now();
-    if (this.#core && now - this.#core.createdAt < this.#ttlMs) return this.#core.native;
-    const native = new binding.Renderer(this.#style);
+  #createNative(style: string): NativeRenderer {
+    const native = new binding.Renderer(style);
     if (this.#queryable) native.enableFeatureQueries();
     if (this.#ttlMs === 0 || this.#tiles !== 'lru') {
       // A core that discards buckets after each render drops them as soon as they are drawn.
       native.setKeepBuckets(false);
     }
+    if (this.#images) syncImages(native, this.#images, (base, json, data) => native.syncImages(base, json, data));
+    return native;
+  }
+
+  /** The current core, replaced once older than the cache TTL. With a TTL of 0, each render gets its own. */
+  #acquire(): NativeRenderer {
+    const now = performance.now();
+    if (this.#core && now - this.#core.createdAt < this.#ttlMs) return this.#core.native;
+    const native = this.#createNative(this.#style);
     const editsJson = this.snapshot.replay;
     if (editsJson) native.applyLayerEdits(editsJson);
     this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now, lastGlobalState: null };

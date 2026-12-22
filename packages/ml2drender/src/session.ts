@@ -4,6 +4,7 @@ import {
   serializeStylePatch, styleJson,
 } from './api.ts';
 import { capture, planEdits } from './snapshot.ts';
+import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
 import { disabled, FrameQuery, type FeatureQueryOptions, type FeatureQueryResult, type QueryGeometry } from './query.ts';
 import { type MapOverlay, OverlayError, composeState, composeStyle, validateOverlays } from './overlays.ts';
 
@@ -12,6 +13,9 @@ export interface MapSnapshot {
   style: StyleSpecification;
   /** Independently scoped fragments, in drawing order at each base layer anchor. */
   overlays?: readonly MapOverlay[];
+  /** Icons and patterns shared with overlays. A runtime image takes precedence
+   * over a same-name sprite. Omitting it restores the sprite. */
+  images?: Readonly<Record<string, MapImage>>;
   view: View;
   globalState?: Record<string, unknown>;
   featureState?: readonly FeatureState[];
@@ -75,7 +79,7 @@ export interface PresentedMapStore {
 export interface MapSession {
   /** Observe the displayed frame independently of redraw requests and in-flight updates. */
   readonly presented: PresentedMapStore;
-  /** Capture JSON inputs now. A different submission supersedes any unpublished one. */
+  /** Capture inputs including image bytes now. A different submission supersedes any unpublished one. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
   /** Notify the host on publication and progressive resource arrival. Returns an unsubscribe function. */
   subscribe(invalidate: () => void): () => void;
@@ -125,12 +129,14 @@ function compose(input: MapSnapshot, previous?: Composition): Composition {
 }
 
 interface Pending extends Composition {
+  images?: ImageSet;
   view: CoreView;
   promise: Promise<SubmitOutcome>;
   resolve: (outcome: SubmitOutcome) => void;
 }
 
 interface Applied extends Composition {
+  images?: ImageSet;
   backend: Backend;
   revision: number;
   view: CoreView;
@@ -208,10 +214,12 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       path = 'snapshot';
       const overlays = Array.isArray(next.overlays) && !next.overlays.length ? undefined : next.overlays;
       const input = capture({ style, overlays, view, globalState, featureState }, current?.input, immutable) as MapSnapshot;
-      if (pending && capture(input, pending.input) === pending.input) return pending.promise;
+      path = 'images';
+      const images = captureImages(next.images, current?.images, immutable);
+      if (pending && equalImages(images, pending.images) && capture(input, pending.input) === pending.input) return pending.promise;
       // Returning to A while B is pending must also cancel B.
       cancel('superseded');
-      if (current && input === current.input) {
+      if (current && input === current.input && images === current.images) {
         return Promise.resolve({ status: 'unchanged', revision: current.revision, diagnostics: current.diagnostics });
       }
       path = 'view';
@@ -222,7 +230,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       const composed = compose(input, current);
       let resolve!: Pending['resolve'];
       const promise = new Promise<SubmitOutcome>(settle => { resolve = settle; });
-      pending = { ...composed, view: camera, promise, resolve };
+      pending = { ...composed, images, view: camera, promise, resolve };
       schedule();
       return promise;
     } catch (error) {
@@ -242,6 +250,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
     const previous = current;
     let request = pending;
     let staged: Backend | undefined;
+    let path = 'style';
     try {
       if (!request) return;
       const style = request.style;
@@ -251,8 +260,12 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       // Keep the old backend until validation of the candidate succeeds.
       // Capture shares an unchanged style. A view or state change needs no edit,
       // so a later draw can share downloads with one still waiting on I/O.
-      const reusable = style === base && previous?.backend.concurrentDraws;
-      if (!previous || (previous.draws && !reusable) || (previous.loading && (
+      const sameImages = request.images === previous?.images;
+      const reusable = style === base && sameImages && previous?.backend.concurrentDraws;
+      // A style write and an image patch can each fail. Stage a combined
+      // change, and replay overrides when replacing the underlying sprite.
+      const stageImages = style !== base && (!sameImages || (request.images && base?.sprite !== style.sprite));
+      if (!previous || stageImages || (previous.draws && !reusable) || (previous.loading && (
         base?.sources !== style.sources || base.sprite !== style.sprite || base.glyphs !== style.glyphs
       ))) {
         staged = await initialize(base ?? style, () => {
@@ -264,7 +277,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
         }
         request = pending;
       }
-      const { input, style: next, view, state, diagnostics } = request;
+      const { input, style: next, view, state, images, diagnostics } = request;
       const backend = staged ?? previous!.backend;
       // No await between choosing the latest candidate, mutating the
       // backend and publishing its matching view and state.
@@ -286,10 +299,14 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
           backend.setStyle(styleJson(next), new StyleSnapshot(next));
         }
       }
+      if (images !== (staged ? undefined : previous!.images)) {
+        path = 'images';
+        backend.setImages(images);
+      }
       const revision = (previous?.revision ?? 0) + 1;
       retireBefore(Infinity);
       current = {
-        input, style: next, view, state, diagnostics, backend, revision, controller: new AbortController(),
+        input, style: next, view, state, images, diagnostics, backend, revision, controller: new AbortController(),
         draws: 0, loading: !staged && !!previous?.loading,
       };
       pending = undefined;
@@ -298,7 +315,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       staged?.dispose();
       if (request && request === pending) {
         pending = undefined;
-        request.resolve(rejected('style', error));
+        request.resolve(rejected(path, error));
       }
       return;
     } finally {
