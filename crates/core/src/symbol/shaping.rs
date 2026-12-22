@@ -128,10 +128,22 @@ struct Ctx<'a> {
 }
 
 /// A line of text: characters and the section of each.
-#[derive(Clone)]
 struct Tagged {
     chars: Vec<char>,
     section: Vec<usize>,
+}
+
+impl Tagged {
+    fn trim(&mut self) {
+        let end = self.chars.iter().rposition(|&c| !unicode::is_whitespace(c)).map_or(0, |i| i + 1);
+        self.chars.truncate(end);
+        self.section.truncate(end);
+        let start = self.chars.iter().take_while(|&&c| unicode::is_whitespace(c)).count();
+        if start > 0 {
+            self.chars.drain(..start);
+            self.section.drain(..start);
+        }
+    }
 }
 
 impl Section<'_> {
@@ -576,18 +588,20 @@ pub fn shape_text(
             Some("center") => 0.5,
             _ => 1.0,
         };
-        let (kind, chars): (SectionKind, Vec<char>) = match &s.image {
+        let kind = match &s.image {
             Some(img) if !img.name.is_empty() => {
                 // Each image takes a private-use code point.
                 let c = char::from_u32(image_cp).unwrap_or('\u{e000}');
                 image_cp += 1;
-                (SectionKind::Image { image: images.get(&img.name) }, vec![c])
+                input.chars.push(c);
+                SectionKind::Image { image: images.get(&img.name) }
             }
             Some(_) => continue,
             None => {
                 let stack = s.font_stack.as_deref().unwrap_or(default_font_stack);
                 let font = glyphs.stack(stack);
-                let mut chars = Vec::with_capacity(s.text.len());
+                let chars = &mut input.chars;
+                chars.reserve(s.text.len());
                 // The alef of a lam-alef ligature the font lacks, held back until the marks of the lam
                 // (the bare ones after the ligature) are out.
                 let mut alef = None;
@@ -612,7 +626,7 @@ pub fn shape_text(
                     }
                 }
                 chars.extend(alef);
-                (SectionKind::Text { font }, chars)
+                SectionKind::Text { font }
             }
         };
         let scale =
@@ -626,21 +640,11 @@ pub fn shape_text(
             #[cfg(feature = "font-faces")]
             local: None,
         });
-        input.section.extend(std::iter::repeat_n(ctx.sections.len() - 1, chars.len()));
-        if input.chars.is_empty() {
-            input.chars = chars;
-        } else {
-            input.chars.extend(chars);
-        }
+        input.section.resize(input.chars.len(), ctx.sections.len() - 1);
     }
-    let start = input.chars.iter().position(|&c| !unicode::is_whitespace(c)).unwrap_or(input.chars.len());
-    let end = input.chars.iter().rposition(|&c| !unicode::is_whitespace(c)).map_or(start, |i| i + 1);
-    if start == end {
+    input.trim();
+    if input.chars.is_empty() {
         return None;
-    }
-    if start > 0 || end < input.chars.len() {
-        input.chars = input.chars[start..end].to_vec();
-        input.section = input.section[start..end].to_vec();
     }
     #[cfg(feature = "font-faces")]
     let local = faces.map(|faces| {
@@ -732,15 +736,7 @@ fn shape_lines(
     let justify = justification(text_justify);
     let size_factor = ONE_EM / layout_text_size_this_zoom;
     for mut line in lines {
-        // trim()
-        while line.chars.first().is_some_and(|&c| unicode::is_whitespace(c)) {
-            line.chars.remove(0);
-            line.section.remove(0);
-        }
-        while line.chars.last().is_some_and(|&c| unicode::is_whitespace(c)) {
-            line.chars.pop();
-            line.section.pop();
-        }
+        line.trim();
         let line_max_scale = line.section.iter().map(|&s| ctx.sections[s].scale).fold(0.0, f64::max);
         let mut positioned = PositionedLine::default();
         let mut image_offset: f64 = 0.0;
@@ -901,7 +897,7 @@ fn upright_in_run(c: char) -> bool {
 /// `determineLineVerticals` (line labels): which characters stand upright, replacing
 /// punctuation surrounded by upright characters with its vertical form.
 fn line_verticals(line: &mut Tagged, sections: &[Section]) -> Vec<bool> {
-    let cps = line.chars.clone();
+    let cps = &line.chars;
     let mut verticals: Vec<bool> = cps.iter().map(|&c| unicode::has_upright_vertical_orientation(c)).collect();
     let is_image = |i: usize| matches!(sections[line.section[i]].kind, SectionKind::Image { .. });
     let run_char = |v: &[bool], i: usize| !v[i] && !unicode::is_whitespace(cps[i]) && !is_image(i);
@@ -927,15 +923,15 @@ fn line_verticals(line: &mut Tagged, sections: &[Section]) -> Vec<bool> {
         start = end + 1;
     }
     // verticalizeSurroundedPunctuation
-    for i in 0..cps.len() {
+    for (i, c) in line.chars.iter_mut().enumerate() {
         if verticals[i] {
             continue;
         }
-        let Some(v) = unicode::verticalized(line.chars[i]) else { continue };
-        if (i == 0 || verticals[i - 1]) && (i == cps.len() - 1 || verticals[i + 1]) {
+        let Some(v) = unicode::verticalized(*c) else { continue };
+        if (i == 0 || verticals[i - 1]) && (i == verticals.len() - 1 || verticals[i + 1]) {
             verticals[i] = true;
             if !sections[line.section[i]].has_alternate() {
-                line.chars[i] = v;
+                *c = v;
             }
         }
     }
@@ -1348,6 +1344,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(line_glyph_counts(&latin), vec![5, 6]);
+    }
+
+    #[test]
+    fn trim_keeps_characters_and_sections_aligned() {
+        let mut line = Tagged { chars: "\u{feff}  A東 \t".chars().collect(), section: vec![0, 0, 1, 1, 2, 2, 3] };
+        line.trim();
+        assert_eq!(line.chars, ['A', '東']);
+        assert_eq!(line.section, [1, 2]);
     }
 
     #[test]
