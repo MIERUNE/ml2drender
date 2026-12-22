@@ -1,7 +1,7 @@
 # Render quality limits
 
 Full runs also check [render-coverage.txt](../../crates/cli/tests/render-coverage.txt).
-The common list covers 1,471 upstream comparisons at GL JS `e99b5ba` and 11
+The common list covers 1,473 upstream comparisons at GL JS `e99b5ba` and 11
 projected snapshots. Builds with `font-faces` also require the four IDs from
 [font-faces.json](../../crates/cli/tests/font-faces.json).
 For six cases already on the common list, these builds apply

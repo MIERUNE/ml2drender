@@ -774,7 +774,9 @@ fn render(
     let edits = style["metadata"]["test"]["operations"].as_array().is_some_and(|ops| {
         ops.iter().any(|op| {
             op[0].as_str().is_some_and(|name| {
-                LAYER_OPERATIONS.contains(&name) || name == "setStyle" || structure::is_operation(name)
+                LAYER_OPERATIONS.contains(&name)
+                    || matches!(name, "setStyle" | "pauseTiles")
+                    || structure::is_operation(name)
             })
         })
     });
@@ -917,6 +919,12 @@ fn apply_operations(
     for (index, op) in ops.iter().enumerate() {
         let Some(name) = op.get(0).and_then(Value::as_str) else { continue };
         match name {
+            "pauseTiles" => {
+                let id = op[1].as_str().ok_or("missing source ID")?;
+                if !r.pause_geojson_tiles(id) {
+                    return Err(format!("cannot pause GeoJSON tiles for {id}"));
+                }
+            }
             "addImage" => {
                 let file = structure::image_path(op).ok_or("invalid image name or path")?;
                 let bytes = fs::read(suite.assets.join(file)).map_err(|e| e.to_string())?;
@@ -1139,18 +1147,31 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
         }
     }
     // Synchronous resource loading settles an idle wait before the next draw.
-    // Deterministic symbol-fade timelines (`fadeDuration` + timed `wait`) use `render_frame_ms`;
-    // keep raster cross-fade zoom-out timelines (`raster-fade-duration`) out of timed replay.
+    // Symbol and raster fades advance together on the render_frame_ms clock.
     let has_timed_wait = ops.clone().any(|op| op[0] == "wait" && op.get(1).and_then(Value::as_f64).is_some());
+    // The initial draw loads the source. Only camera changes and waits can
+    // follow the pause, so the retained source cannot be replaced or edited.
+    if ops.clone().any(|op| op[0] == "pauseTiles") {
+        let mut sequence = ops.clone();
+        let pause = sequence.next()?;
+        if pause[0] != "pauseTiles"
+            || pause.get(2).is_some()
+            || !pause[1].as_str().is_some_and(|id| style["sources"][id]["type"] == "geojson")
+            || has_timed_wait
+            || t.get("fadeDuration").is_some_and(|v| v.as_f64() != Some(0.))
+            || !sequence
+                .all(|op| op[0].as_str().is_some_and(|name| name == "wait" || CAMERA_OPERATIONS.contains(&name)))
+        {
+            return Some("pauseTiles requires a GeoJSON source and untimed camera replay".into());
+        }
+    }
     let has_untimed_edit = ops.clone().any(|op| {
         op[0].as_str().is_some_and(|name| matches!(name, "addImage" | "removeImage") || structure::is_operation(name))
     });
-    let has_raster_fade = style["layers"].as_array().into_iter().flatten().any(|l| {
-        l["type"] == "raster" && l["paint"].get("raster-fade-duration").and_then(Value::as_f64).is_some_and(|d| d > 0.0)
-    });
-    let static_replay = !(has_timed_wait && (has_raster_fade || has_untimed_edit))
+    let static_replay = !(has_timed_wait && has_untimed_edit)
         && t.get("fadeDuration").is_none_or(|d| d.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0))
         && ops.clone().all(|op| match op[0].as_str() {
+            Some("pauseTiles") => true,
             Some("idle") => op.get(1).is_none(),
             Some("wait") => {
                 op.get(1).is_none()
@@ -1181,7 +1202,7 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
             && !(static_replay
                 && (CAMERA_OPERATIONS.contains(op)
                     || LAYER_OPERATIONS.contains(op)
-                    || *op == "setStyle"
+                    || matches!(*op, "setStyle" | "pauseTiles")
                     || structure::is_operation(op)))
     }) {
         return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
@@ -1670,6 +1691,37 @@ mod tests {
             style["metadata"]["test"]["operations"][5] = op;
             assert!(exclusion(&rules, &style).is_some());
         }
+    }
+
+    #[test]
+    fn paused_geojson_keeps_the_filter_zoom_but_paint_uses_the_camera() {
+        let mut style = json!({"version":8,"sources":{"g":{"type":"geojson","data":{
+            "type":"Polygon","coordinates":[[[-10,-10],[-10,10],[10,10],[10,-10],[-10,-10]]]
+        }}},"layers":[{"id":"land","type":"fill","source":"g","filter":["<",["zoom"],1],
+            "paint":{"fill-color":"green","fill-antialias":false,
+                     "fill-opacity":["interpolate",["linear"],["zoom"],0,0,2,1]}}],
+            "metadata":{"test":{"operations":[["pauseTiles","g"],["setZoom",2],["wait"]]}}});
+        let view = View { tiled: false, width: 64, height: 64, ..View::tile(0, 0, 0, 512) };
+        let draw = |style: &Value| {
+            assert_eq!(exclusion(&json!({}), style), None);
+            render(style, view, None, None, &empty_suite(), Path::new("pause")).unwrap()
+        };
+        let paused = draw(&style);
+        assert!(paused.as_chunks::<4>().0.iter().all(|c| *c == [0, 128, 0, 255]));
+        style["metadata"]["test"]["operations"] = json!([["setZoom", 2], ["wait"]]);
+        assert!(draw(&style).iter().all(|&v| v == 0));
+        for ops in [
+            json!([["pauseTiles", "missing"], ["setZoom", 2]]),
+            json!([["pauseTiles", "g"], ["wait", 0]]),
+            json!([["pauseTiles", "g"], ["setStyle", {}]]),
+            json!([["setZoom", 1], ["pauseTiles", "g"]]),
+        ] {
+            style["metadata"]["test"]["operations"] = ops;
+            assert!(exclusion(&json!({}), &style).is_some());
+        }
+        style["metadata"]["test"]["operations"] = json!([["pauseTiles", "g"], ["setZoom", 2]]);
+        style["sources"]["g"]["type"] = json!("vector");
+        assert!(exclusion(&json!({}), &style).is_some());
     }
 
     #[test]

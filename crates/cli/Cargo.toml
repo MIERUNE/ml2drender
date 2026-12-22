@@ -13,7 +13,7 @@ path = "src/main.rs"
 font-faces = ["ml2drender/font-faces"]
 
 [dependencies]
-ml2drender = { path = "../core" }
+ml2drender = { path = "../core", features = ["render-tests"] }
 serde_json.workspace = true
 serde = { version = "1", features = ["derive"] }
 png = "0.18"

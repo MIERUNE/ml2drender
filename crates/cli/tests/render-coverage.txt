@@ -834,6 +834,7 @@ real-world/norway
 real-world/sanfrancisco
 real-world/uruguay
 regressions/mapbox-gl-js#2305
+regressions/mapbox-gl-js#2467
 regressions/mapbox-gl-js#2523
 regressions/mapbox-gl-js#2533
 regressions/mapbox-gl-js#2534
@@ -904,6 +905,7 @@ regressions/mapbox-gl-js#7271
 regressions/mapbox-gl-js#7302
 regressions/mapbox-gl-js#8026
 regressions/mapbox-gl-js#8273
+regressions/mapbox-gl-js#8817
 regressions/mapbox-gl-js#9009
 regressions/mapbox-gl-js#9518
 regressions/mapbox-gl-native#10849
