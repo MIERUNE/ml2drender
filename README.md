@@ -203,6 +203,45 @@ await update({ style, view, globalState: { selectedId } });
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
 
+#### Control a Web Mercator camera
+
+`fitMercatorBounds` and `transformMercatorView` return new views in both packages.
+They run synchronously, even before the first submission. Keep the accepted view in
+your application state and submit it with the other map inputs.
+
+```ts
+import { fitMercatorBounds, transformMercatorView, type ReadonlyView } from '@ml2drender/wasm';
+
+const initial = fitMercatorBounds([139.68, 35.63, 139.82, 35.74], {
+  width: 800, height: 480, padding: { left: 240, right: 20, top: 20, bottom: 20 }, maxZoom: 16,
+});
+
+// Capture the accepted view and pointer position once on pointer down.
+function startDrag(view: ReadonlyView, from: readonly [number, number]) {
+  return (to: readonly [number, number]) => transformMercatorView(view, { from, to });
+}
+const drag = startDrag(initial, [400, 240]);
+const proposed = drag([436, 248]);
+
+// Keep the location under the cursor fixed during zoom and rotation.
+const zoomed = transformMercatorView(initial, {
+  from: [520, 220], zoom: Math.min(initial.zoom + 1, 16), bearing: 30,
+});
+```
+
+Use CSS pixels from the top left. For a pinch, pass the initial and current
+midpoints as `from` and `to` together with the target zoom and bearing.
+All samples in one drag use the same starting view, so a delayed React commit
+can skip intermediate samples. Restart the drag from the current pointer and
+accepted view after an external change. A rejected proposal has no side effects.
+
+Bounds use `[west, south, east, north]`. A west value greater than east
+crosses the antimeridian. Longitudes can stay outside ±180° to keep the
+chosen world copy. Padding reserves space inside the viewport. The separate
+`margin` option adds coverage outside it. The renderer limits zoom to −2
+through 22 and constrains the center near the poles, which can shift the
+anchor or limit the achievable fit. Both helpers assume flat Web Mercator.
+
 #### Read the displayed map
 
 Use `session.presented` for clicks and markers. It changes after a successful synchronous

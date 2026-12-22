@@ -1,5 +1,5 @@
 import {
-  type Backend, type CoreState, type CoreView, type FeatureState, type RenderedImage,
+  type Backend, type CoreState, type CoreView, type FeatureState, type ReadonlyView, type RenderedImage,
   type ScreenCamera, type StyleSpecification, type View, StyleSnapshot, coreState, coreView, renderedImage,
   serializeLayerEdits, styleJson,
 } from './api.ts';
@@ -51,7 +51,7 @@ export interface PresentedMap {
   readonly revision: number;
   readonly sequence: number;
   /** The requested view with defaults filled in. Queries include the renderer's camera constraints. */
-  readonly view: Readonly<Required<Omit<View, 'center'>>> & { readonly center: readonly [lng: number, lat: number] };
+  readonly view: Required<ReadonlyView>;
   /** Degrees to CSS pixels from the top left. Offscreen points are valid. Hidden globe points return null. */
   project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
   /** CSS pixels to degrees. Returns null where the projection has no inverse. */
@@ -188,7 +188,13 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
     if (disposed) return Promise.resolve({ status: 'disposed' });
     let path = 'snapshot';
     try {
-      const { style, view, globalState, featureState } = next;
+      const { style, globalState, featureState } = next;
+      // A gesture can start from presented.view, which has explicit defaults.
+      // Normalize before comparing both pending and applied snapshots.
+      path = 'view';
+      const { center, zoom, width, height, bearing = 0, pixelRatio = 1, margin = 0 } = next.view;
+      const view = { center, zoom, width, height, bearing, pixelRatio, margin };
+      path = 'snapshot';
       const overlays = Array.isArray(next.overlays) && !next.overlays.length ? undefined : next.overlays;
       const input = capture({ style, overlays, view, globalState, featureState }, current?.input, immutable) as MapSnapshot;
       if (pending && capture(input, pending.input) === pending.input) return pending.promise;

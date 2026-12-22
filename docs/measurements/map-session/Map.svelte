@@ -12,8 +12,9 @@
     filter[2] = id;
   }
 
-  export function pan(lng) {
+  export function pan([lng, lat]) {
     center[0] = lng;
+    center[1] = lat;
   }
 
   $effect(() => {

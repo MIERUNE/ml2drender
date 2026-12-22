@@ -7,10 +7,12 @@ import { readFileSync } from 'node:fs';
 import { mock } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { createMapSession, type LayerEdit, MapRenderer } from '../src/index.ts';
+import { createMapSession, fitMercatorBounds, type LayerEdit, MapRenderer, transformMercatorView } from '../src/index.ts';
+import { checkCamera } from './camera.ts';
 import { checkSession } from './session.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+await checkCamera(createMapSession({ wasm }), transformMercatorView, fitMercatorBounds);
 await checkSession(options => createMapSession({ ...options, wasm }));
 
 // A stationary pointer follows presentation even when only the resources changed.

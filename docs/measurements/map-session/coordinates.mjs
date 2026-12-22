@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import { createRequire, registerHooks } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { createMapSession as createWasm } from '../../../packages/ml2drender/src/index.ts';
-import { createMapSession as createNative } from '../../../packages/ml2drender-node/src/index.ts';
+import * as wasmApi from '../../../packages/ml2drender/src/index.ts';
+import * as nodeApi from '../../../packages/ml2drender-node/src/index.ts';
 import { symbolResources } from '../../../packages/ml2drender/tests/symbol-resources.ts';
 
 if (!process.argv[2]) throw new Error('Pass a path to a MapLibre GL JS checkout');
@@ -28,6 +28,9 @@ const { resize, setZoom, setCenter, setBearing } = await source('camera/camera_u
 const { projectCamera } = await source('camera/project_camera');
 const { getCameraMath } = await source('camera/camera_math_factory');
 const { LngLat } = await source('geo/lng_lat');
+const { getCameraMotions } = await source('camera/camera_motions_factory');
+const { getCameraSolver } = await source('camera/camera_solver_factory');
+const { LngLatBounds } = await source('geo/lng_lat_bounds');
 const { polygonIntersectsBufferedPoint, polygonIntersectsMultiPolygon, polygonIntersectsBufferedMultiLine } =
   await source('util/intersection_tests');
 const { offsetLine, translate } = await source('style/query_utils');
@@ -36,10 +39,63 @@ const { default: Point } = createRequire(root)('@mapbox/point-geometry');
 const { GeoJSONVT } = createRequire(root)('@maplibre/geojson-vt');
 hooks.deregister();
 
+function compareControls(backend, { fitMercatorBounds, transformMercatorView }) {
+  const context = createCameraContext({ projection: 'mercator' });
+  const solver = getCameraSolver(context);
+  const motions = getCameraMotions(context);
+  const width = 720, height = 480;
+  const viewport = { width, height, pixelRatio: 1.5, margin: 11 };
+  const initial = createCameraViewState({ minZoom: -2, maxZoom: 22, minPitch: 0, maxPitch: 85, renderWorldCopies: true });
+  const base = resize(initial, context, width, height);
+  let transforms = 0, fits = 0, maxCenterError = 0, maxZoomError = 0;
+  function compare(actual, expected) {
+    // An unwrapped center stays in its world copy when crossing 180 degrees.
+    const [lng, lat] = actual.center;
+    const delta = lng - expected.center.lng;
+    maxCenterError = Math.max(maxCenterError, Math.abs(delta - 360 * Math.round(delta / 360)), Math.abs(lat - expected.center.lat));
+    maxZoomError = Math.max(maxZoomError, Math.abs(actual.zoom - expected.zoom));
+  }
+  for (const [center, zoom] of [[[0, 0], 3], [[139.75, 35.68], 5.25], [[179.75, -20], 6.5]]) {
+    for (const bearing of [0, -49, 90, 163]) {
+      const view = { ...viewport, center, zoom, bearing };
+      const start = setBearing(setCenter(setZoom(base, context, zoom), context, new LngLat(...center)), bearing);
+      const camera = projectCamera(start, context);
+      for (const from of [[360, 240], [100, 110], [595.75, 269.25]]) {
+        const anchor = getCameraMath(camera).screenPointToLocation(camera, context.worldCoordinateHelper, new Point(...from));
+        for (const to of [from, [320.25, 192.5]]) {
+          for (const [dz, db] of [[0, 0], [1.25, 0], [0, 37], [-0.5, -73]]) {
+            const change = { from, to, zoom: zoom + dz, bearing: bearing + db };
+            const target = setBearing(setZoom(start, context, change.zoom), change.bearing);
+            compare(transformMercatorView(view, change), solver.setLocationAtPoint(target, context, anchor, new Point(...to)));
+            transforms++;
+          }
+        }
+      }
+    }
+  }
+  const zero = { top: 0, right: 0, bottom: 0, left: 0 };
+  for (const bounds of [[135, 32, 141, 37], [-20, -45, 5, 0], [170, -10, -175, 10], [120, 30, 120, 30]]) {
+    const box = LngLatBounds.convert(bounds).adjustAntiMeridian();
+    for (const bearing of [0, 37, 90, -122]) {
+      for (const padding of [zero, { top: 12, right: 22, bottom: 64, left: 140 }]) {
+        for (const maxZoom of [4, 22]) {
+          const expected = motions.cameraForBoxAndBearing({ offset: [0, 0], maxZoom }, padding, zero, box, bearing, base, context);
+          compare(fitMercatorBounds(bounds, { ...viewport, bearing, padding, maxZoom }), expected);
+          fits++;
+        }
+      }
+    }
+  }
+  console.log({ backend, transforms, fits, maxCenterError, maxZoomError });
+  assert.ok(maxCenterError < 1e-7 && maxZoomError < 1e-9);
+}
+
 const wasm = await WebAssembly.compile(readFileSync(new URL(
   '../../../packages/ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url,
 )));
-for (const [backend, create] of [['wasm', createWasm], ['node', createNative]]) {
+for (const [backend, api] of [['wasm', wasmApi], ['node', nodeApi]]) {
+  compareControls(backend, api);
+  const create = api.createMapSession;
   const loadResource = await symbolResources(create({ wasm }));
   const session = create({ wasm, queryable: true, loadResource });
   for (const projection of ['mercator', 'globe']) {
