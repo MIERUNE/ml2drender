@@ -7,9 +7,11 @@ import { readFileSync } from 'node:fs';
 import { mock } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { type LayerEdit, MapRenderer } from '../src/index.ts';
+import { createMapSession, type LayerEdit, MapRenderer } from '../src/index.ts';
+import { checkSession } from './session.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+await checkSession(options => createMapSession({ ...options, wasm }));
 
 const polygonStyle: StyleSpecification = {
   version: 8,
@@ -33,6 +35,89 @@ const centerPixel = (data: Uint8ClampedArray, size: number) => {
   return [data[o], data[o + 1], data[o + 2], data[o + 3]];
 };
 const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 64 };
+
+// Watch the actual Wasm boundary, including submissions during initialization.
+{
+  const ready = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const instantiate = WebAssembly.instantiate;
+  const calls: string[] = [];
+  const clock: number[] = [];
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+    started.resolve();
+    await ready.promise;
+    const { exports } = await instantiate(module);
+    const wrapped = { ...exports };
+    for (const [name, fn] of Object.entries(exports)) {
+      if (typeof fn !== 'function') continue;
+      wrapped[name] = (...args: number[]) => {
+        calls.push(name);
+        if (name === 'renderer_render_frame_ms') clock.push(args[2]);
+        return fn(...args);
+      };
+    }
+    return { exports: wrapped };
+  });
+  const session = createMapSession({ wasm });
+  try {
+    const first = session.submit({ style: polygonStyle, view });
+    await started.promise;
+    const latest = { style: polygonStyle, view: { ...view, zoom: 2 } };
+    const replacement = session.submit(latest);
+    assert.equal((await first).status, 'superseded');
+    ready.resolve();
+    assert.equal((await replacement).status, 'applied');
+    assert.equal(spy.mock.callCount(), 1);
+    await session.render(42);
+    assert.deepEqual(clock, [42]);
+    calls.length = 0;
+    for (let i = 0; i < 100; i++) await session.submit(structuredClone(latest));
+    await session.submit({ ...latest, view, globalState: { active: true } });
+    assert.deepEqual(calls, []);
+    const style = structuredClone(polygonStyle);
+    style.layers[1].paint = { 'fill-color': '#00ff00', 'fill-opacity': 0.5 };
+    await session.submit({ style, view });
+    assert.equal(calls.filter(name => name === 'renderer_apply_layer_edits').length, 1);
+    style.layers.reverse();
+    await session.submit({ style, view });
+    assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
+  } finally {
+    ready.resolve();
+    session.dispose();
+    spy.mock.restore();
+  }
+}
+
+// A preview waits for notification. A replacement must stop listening to the
+// old download, including when both source definitions use the same URL.
+{
+  const old = Promise.withResolvers<null>();
+  const latest = Promise.withResolvers<null>();
+  let loads = 0;
+  let notifications = 0;
+  const session = createMapSession({
+    wasm, progressive: true, loadResource: () => ++loads === 1 ? old.promise : latest.promise,
+  });
+  session.subscribe(() => { notifications++; });
+  const style = (maxzoom: number): StyleSpecification => ({
+    ...polygonStyle, sources: { s: { type: 'geojson', data: 'polygon', maxzoom } },
+  });
+  await session.submit({ style: style(14), view });
+  const preview = await session.render(0);
+  assert.ok(preview?.image.isLoading && !preview.needsRedraw);
+  await session.submit({ style: style(15), view });
+  assert.ok((await session.render(1))?.image.isLoading);
+  assert.equal(loads, 2);
+  old.reject(new Error('obsolete'));
+  await nextTurn();
+  assert.equal(notifications, 2);
+  latest.resolve(null);
+  await nextTurn();
+  assert.equal(notifications, 3);
+  assert.equal((await session.render(2))?.image.isLoading, false);
+  session.dispose();
+}
+console.log('ok: session routing, host clock and progressive resource ownership');
 
 // 1. Dynamic layer edits (paint, layout, filter, zoom-range, atomic rollback, ttlMs: 0 replay, toStyle sync).
 {
