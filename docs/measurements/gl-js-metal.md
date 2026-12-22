@@ -48,8 +48,20 @@ drawing rules are unchanged.
 The native renderer's pixelmatch difference from Metal falls from 7 to 0.
 With the correction, native and WASI SIMD both have 216 pixels with some RGBA
 difference from Metal. Metal itself differs from the upstream image by 18
-pixels. The remaining upstream differences are at the corners of debug boxes
-and along the globe edge.
+pixels. With `b98c084` merged, both native and WASI SIMD report 18 shared
+mismatches and zero positions unique to either renderer. At all 18 positions
+the two RGBA values match exactly. Seven corners receive a second blue blend
+in the upstream image and seven receive none. At the remaining four pixels
+(x = 9 or 246, y = 110 or 145, origin at top left), the renderer and Metal
+have opaque white where upstream has a transparent globe edge. None of the
+18 positions is on the glyphs.
+
+To check this, compare the red pixels in the upstream `diff.png` with the
+same positions in `actual.png` and the captured `metal.png`. Keep the original
+16-pixel allowance. The result is specific to this capture and renderer.
+An equal count alone can hide different locations. In the same run on
+`projection/globe/background-pattern`, both images had 80 mismatches
+against upstream, of which only 75 were shared.
 
 To repeat the comparison, use the fixture ID above in the capture and render
 commands below.
@@ -89,8 +101,10 @@ succeed.
 With `ML2D_METAL_DIR` set, `summary.md` in `target/test-report/render` (native)
 or `target/test-report/wasm/render` (WASI) gains a **GL JS / Metal** section.
 Each row shows the Pixelmatch count against the selected upstream image, the
-count against Metal, the full-frame HyAB RMSE against Metal, the RGBA count, and
-GL JS on Metal against the same upstream image. A count of zero can still hide
+count against Metal, the full-frame HyAB RMSE against Metal, the RGBA count,
+GL JS on Metal against the same upstream image and the intersection of the two
+upstream mismatch masks (`shared_upstream_px` in `metal.json`). Pixelmatch
+applies antialiasing detection to each pair independently. A count of zero can still hide
 small color changes or antialiased edges, which the RGBA count and HyAB include.
 `metal.json` holds the capture metadata and numbers. `metal/<fixture ID>/` holds
 `actual.png`, the capture as `expected.png`, `diff.png` and `hyab.png`. The
