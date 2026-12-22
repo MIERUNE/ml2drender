@@ -364,7 +364,9 @@ fn subdivide(
         crs.resize(initial, [f64::INFINITY; 2]);
     }
     let mut checked = CheckedEdges::default();
-    checked.reset(triangles.len());
+    if max > PROJECTED_SEGMENT {
+        checked.reset(triangles.len());
+    }
     let projected = |i: usize, points: &[[f64; 2]], cache: &mut Vec<[f64; 2]>| -> [f64; 2] {
         if i >= cache.len() {
             cache.resize(i + 1, [f64::INFINITY; 2]);
@@ -390,10 +392,9 @@ fn subdivide(
             }
         }
         let mut long = |a: usize, b: usize, points: &[[f64; 2]]| {
-            let key = (a.min(b), a.max(b));
-            if mids.contains_key(&key) {
-                return true;
-            }
+            // Shared edges have the same length in both directions. Only the
+            // adaptive interval can need a cached bend decision. The midpoint
+            // itself is shared by mids.entry below for every split.
             let (p, q) = (points[start + a], points[start + b]);
             let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
             if d2 > max * max {
@@ -401,6 +402,9 @@ fn subdivide(
             }
             if d2 <= PROJECTED_SEGMENT * PROJECTED_SEGMENT {
                 return false;
+            }
+            if mids.contains_key(&(a.min(b), a.max(b))) {
+                return true;
             }
             checked.test(a, b, || {
                 let pa = projected(a, points, crs);
@@ -4022,6 +4026,28 @@ mod tests {
         let center = [side / 2.; 2];
         assert_eq!(bent.iter().filter(|p| **p == center).count(), 1);
         assert!(curved.as_chunks::<3>().0.iter().all(|t| !t.contains(&0) || !t.contains(&2)));
+    }
+
+    #[test]
+    fn fixed_step_splits_a_shared_diagonal_once_and_preserves_the_boundary() {
+        let side = PROJECTED_SEGMENT;
+        let mut points = vec![[0., 0.], [side, 0.], [side, side], [0., side]];
+        let (triangles, intact) = subdivide(
+            &mut points,
+            0,
+            &[0, 1, 2, 0, 2, 3],
+            side,
+            f64::INFINITY,
+            0.,
+            |_| panic!("length alone determines every split"),
+            None,
+            &mut Vec::new(),
+            &[[0, 1], [1, 2], [2, 3], [3, 0]],
+        );
+        assert!(intact);
+        assert_eq!(&points[4..], &[[side / 2.; 2]]);
+        assert_eq!(triangles.len(), 12);
+        assert!(triangles.as_chunks::<3>().0.iter().all(|t| t.contains(&4) && !(t.contains(&0) && t.contains(&2))));
     }
 
     #[test]

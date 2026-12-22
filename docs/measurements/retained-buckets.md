@@ -12,6 +12,12 @@ A later pattern or triangle fallback may have to triangulate the polygon
 once more, then it caches the indices. Projected meshes keep their existing
 triangulation. The tile cache limits and output reservation are unchanged.
 
+For projected fills, subdivision now checks the edge length before
+looking up its midpoint. Above the maximum step both triangles must split
+the edge. Below that limit an edge at or below the minimum step stays
+whole. Only intermediate lengths need a cached decision. Splits still
+share their midpoint, so the adjoining triangles use the same vertex.
+
 ## Results
 
 Compared with `1387a0c` using Node 26.13.0, macOS arm64, Rust 1.100.1 and
@@ -41,8 +47,22 @@ starting at z14.
 
 Peak memory decreased in 29 cases and stayed flat in one. All 11,560 pairs
 of RGBA buffers matched byte for byte. At 512 CSS pixels, DPR 1, default
-order, the median paired change in CPU time was −0.2% for Bright and +0.4%
-for Basic over nine runs. Neither change reached the 1% benchmark threshold.
+order, the median paired change in CPU time was −1.5% for Bright and +1.2%
+for Basic over nine runs. The benchmark classified both as inconclusive.
+
+## Globe fill construction
+
+The first revision (`3de3b8f`) exceeded the CI time threshold twice in
+`globe translucent fills z1` (+14.2% and +18.2%). This case rebuilds tiles
+on a warm renderer. Local timing was less conclusive, so the follow-up
+targets redundant edge lookups during mesh construction.
+
+With the three builds interleaved over 65 rounds, the revised code took
+2.7 ms versus 3.8 ms on `1387a0c` and 3.9 ms on `3de3b8f`. The median
+paired change was −29.6% against the base and −31.5% against the first
+revision. The revised code was faster in all 65 pairs against each.
+The reuse case changed by −0.3% against the base. All compared images
+matched. Peak linear memory stayed at 6.5 MiB for this four-case run.
 
 ## Reproduction
 
@@ -56,6 +76,14 @@ installed.
 node scripts/bench.ts "main=.:$base" "compact=.:$candidate" \
   --paired --thread-cpu --samples 9 --retry-samples 0 --filter '340 XYZ' --report-only
 node scripts/compare-wasm.ts "$base" "$candidate"
+```
+
+For the Globe comparison, also build `3de3b8f` and set `first` to that Wasm file.
+
+```sh
+node scripts/bench.ts "base=.:$base" "pre=.:$first" "new=.:$candidate" \
+  --paired --thread-cpu --samples 65 --retry-samples 0 --report-only \
+  --filter 'globe translucent fills z1|globe world pole'
 ```
 
 For the other rows, set `tileSize`, `pixelRatio` and `margin` in `grid` in
