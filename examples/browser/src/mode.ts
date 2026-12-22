@@ -14,10 +14,15 @@ export function isGlobeProjection(projection: StyleSpecification['projection'] |
   return Array.isArray(type) && JSON.stringify(type).includes('vertical-perspective');
 }
 
-/** Style passed to the ml2drender worker for the chosen mode (forces `globe` in globe mode). */
+/** Globe mode previews the atmosphere without changing the style in the editor. */
 export function workerStyleForMode(style: StyleSpecification, mode: RenderMode): StyleSpecification {
   if (mode !== 'globe') return style;
-  return isGlobeProjection(style.projection) ? style : { ...style, projection: { type: 'globe' } };
+  return {
+    ...style,
+    projection: mapProjectionForMode(mode, style, undefined),
+    // The renderer fades scattering with camera altitude. Keep explicit values, including zero.
+    sky: { 'atmosphere-blend': 0.8, ...style.sky },
+  };
 }
 
 /**
