@@ -214,10 +214,11 @@ const pyramid = (maxZoom: number) => {
 // A single `view` is drawn by a renderer that already drew it once outside the samples and drops its
 // tiles after every render (cache.tiles 'none'): each sample fetches and decodes the tiles and builds
 // buckets and labels again, while the compiled style, sprites and glyphs stay, as in a long-lived
-// renderer that moves to new tiles. `cold` times a new renderer's first render instead.
+// renderer that moves to new tiles. `keepParent` also retains one decoded overzoom parent per
+// source, so the next draw can slice a tile during needs(). `cold` times a new renderer's first render.
 // With `then`, prime one renderer with `view` before timing. With `series`, include setup once and
 // render `tiles` XYZ tiles (--tiles N overrides it).
-type Case = {name: string; style: string; crs?: object} & (
+type Case = {name: string; style: string; crs?: object; keepParent?: boolean} & (
   {view: View; then?: View[]; cold?: boolean; series?: never; tiles?: never}
   | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never; cold?: never}
 );
@@ -239,6 +240,11 @@ const cases: Case[] = tileCount ? [
   {name: 'bright z15', style: 'bright', view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
   {name: 'bright z16.5 bearing 17°', style: 'bright', view: {center: berlin, zoom: 16.5, bearing: 17, width: 1024, height: 1024}},
   {name: 'basic z15', style: 'basic', view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
+  // A zero TTL drops the whole renderer, including any retained parent.
+  ...(zeroTtl ? [] : [
+    {name: 'bright z16.5 bearing 17°, parent', style: 'bright', keepParent: true, view: {center: berlin, zoom: 16.5, bearing: 17, width: 1280, height: 720}},
+    {name: 'basic z15, parent', style: 'basic', keepParent: true, view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
+  ]),
   // With and without bucket construction, on the same dense geometry as the full style.
   ...['fill', 'line'].flatMap((style) => {
     const view = {center: berlin, zoom: 15, width: 1024, height: 1024};
@@ -445,7 +451,7 @@ for (const c of selected) {
           continue;
         }
         const init = now();
-        const cache = warm ? {ttlMs: Infinity, tiles: 'none' as const} : {ttlMs: zeroTtl ? 0 : Infinity};
+        const cache = warm ? {ttlMs: Infinity, tiles: c.keepParent ? 'parent' : 'none'} : {ttlMs: zeroTtl ? 0 : Infinity};
         const renderer = await run.v.api.MapRenderer.init(styles[c.style], {wasm: run.v.module, cache});
         const elapsed = now() - init;
         run.renderer = renderer;
@@ -590,7 +596,7 @@ ${sections.filter(([, , rows]) => rows.length > 2)
 
 Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources and reuses the WASM instance (ttlMs = 0). " : ""}${tileCount
   ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. Time per tile includes initialization and the first render.`
-  : 'After two warmups, each run measures a render of new tiles on a renderer that has drawn the view once and drops its tiles after each render (compiled style, sprites and glyphs stay); cold start measures a new renderer\'s first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 9 runs after one warmup); their time per tile includes initialization.'}
+  : 'After two warmups, each run measures a render of new tiles on a renderer that has drawn the view once and drops its tiles after each render (compiled style, sprites and glyphs stay). Parent cases keep one overzoom parent per source. Cold start measures a new renderer\'s first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 9 runs after one warmup); their time per tile includes initialization.'}
 
 Times are per render in ms. ${paired ? 'Changes use the median of paired time ratios (faster runs / total). XYZ runs alternate per tile. ' : ''}${retrySamples ? `Inconclusive regressions above ${(threshold * 100).toFixed(0)}% re-run ${retrySamples} extra rounds before failing. ` : ''}Peak WASM memory gate: ${(memoryThreshold * 100).toFixed(0)}% (>= 1 MiB). ${legend} RGBA compares the first run against ${base.name}. Node ${process.version}.`);
 if (caseMemoryRegressions.length) {
