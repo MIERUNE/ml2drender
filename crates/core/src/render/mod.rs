@@ -624,8 +624,30 @@ impl SourceFeatureStates {
 
 pub(crate) type FeatureStates = HashMap<String, SourceFeatureStates>;
 
+/// How SDF text edges are antialiased.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextQuality {
+    /// GL JS's edge width, for matching its render tests.
+    #[default]
+    GlJs,
+    /// A narrower edge closer to exact glyph coverage. See
+    /// docs/measurements/text-quality.md.
+    Sharp,
+}
+
+impl TextQuality {
+    /// Half-width of the edge ramp in SDF units at 24 px and a pixel ratio of 1.
+    pub(crate) fn edge_gamma(self) -> f32 {
+        match self {
+            Self::GlJs => 0.105,
+            Self::Sharp => 0.08,
+        }
+    }
+}
+
 pub struct Ctx<'a> {
     pub transform: &'a Transform,
+    pub text_quality: TextQuality,
     #[cfg(feature = "font-faces")]
     pub script_check: &'a dyn Fn(&str) -> bool,
     pub images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>,
@@ -1395,6 +1417,7 @@ impl<'a> Ctx<'a> {
     pub fn new(transform: &'a Transform, images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>) -> Self {
         Self {
             transform,
+            text_quality: TextQuality::GlJs,
             images,
             #[cfg(feature = "font-faces")]
             script_check: &crate::symbol::is_supported_script,

@@ -715,6 +715,8 @@ fn new_renderer(
     let mut r = Renderer::from_style(&compile_style(style)?, view);
     if let Some(p) = projected {
         r.set_projected_view(p).map_err(|e| e.to_string())?;
+        // Our own views have no GL JS reference.
+        r.set_text_quality(ml2drender::TextQuality::Sharp);
     } else {
         let t = &style["metadata"]["test"];
         r.set_cross_source_collisions(t["crossSourceCollisions"].as_bool().unwrap_or(true));
