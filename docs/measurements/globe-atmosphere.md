@@ -83,6 +83,91 @@ eleven cases. In the ten native diagnostic PNG pairs emitted during the
 experiment, the largest change from dense sampling was one step in RGB
 and zero in alpha.
 
+## Reusing scattering between frames
+
+The costliest part of a sample is integrating along the view and sun
+rays. Its inputs are the camera position, focal length, sun direction
+and pixel coordinates relative to the frame center. A pan in longitude
+with a viewport light can leave all of these unchanged. A map light
+usually rotates during the same pan.
+
+Cache the unscaled integral and ground intersection at sampled pixel
+locations. Always choose spans using the current blend and destination
+alpha, then composite over the current map. An opacity or blend change
+can request additional samples in any order. The first active draw
+allocates the index. At most 524,288 pixel indices (1 MiB) and 65,534
+distinct hits (up to 1.25 MiB of storage) are retained per compiled sky.
+The index covers the middle rows on larger targets. Uncached rays use
+the same integration path. On the night side a light path can already
+have zero transmission in all three channels in f32. The remaining sun
+samples for that view point can then be skipped.
+
+### GL JS fixtures with the cache
+
+Measured against `6c6f655` on macOS arm64, Rust 1.100.1 and Node 26.13.0.
+This measurement predates the style VM update in #249. The cache now
+initializes in `Atmosphere::new` with the precompiled sky and light.
+Sum the eleven atmosphere cases per run and take the median over ten
+pairs, alternating execution order. Savings are the median of the
+within-pair percentage changes. The native runner can process four
+cases concurrently. These numbers include the map layers and can vary
+with other work on the machine.
+
+| Target | Pass | Before (ms) | After (ms) | Saved | Faster pairs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Native | First | 118.85 | 114.81 | 4.1% | 6/10 |
+| Native | Reuse | 112.81 | 44.43 | 59.3% | 10/10 |
+| WASI SIMD | First | 400.89 | 331.42 | −5.7% | 5/10 |
+| WASI SIMD | Reuse | 433.47 | 163.22 | 64.2% | 10/10 |
+
+First draws populate the cache. WASI first draws were faster in only
+five pairs. The median paired change was 5.7% slower even though the
+two independent time medians decreased. Repeat draws were faster in
+every pair on both targets. With `gzip -6 -cn` the WASI CLI grew by
+1,302 bytes (1,560,598 to 1,561,900).
+
+Full runs on each target produced byte-identical `results.json` and
+`hyab.json` before and after the change. All 1,476 repeat renders
+matched, including 11 projected snapshots. The GL JS suite retained
+1,450 passes, 15 known failures and 401 skips. No limits changed.
+
+### Camera trace
+
+Run the same [example](../../crates/core/examples/atmosphere_cpu.rs)
+in both checkouts, copying the file into the baseline first.
+
+```sh
+cargo run --locked --release -p ml2drender --example atmosphere_cpu > trace.csv
+```
+
+The trace uses a solid background at 512 × 512, zoom 1, with no network,
+tiles or symbols. The large case uses 1024 × 512 at zoom 4. Frame zero
+is the first draw. Subsequent frames move by two degrees per step in
+the pan cases, or alternate the global blend between 0.5 and 0.8 in
+the blend case. Compare the hash for every case and frame. Take the
+median of frames 1 through 9 in each process, then the median across
+processes. The clock measures thread CPU time on macOS and Linux and
+wall time elsewhere. View and state updates and hashing are outside
+`render_us`.
+
+All 80 frame hashes matched across ten alternating pairs against
+`6c6f655`. The table shows milliseconds per draw on Apple Silicon.
+The first draw is frame zero of the fixed-view case. Savings are
+the median of the ten paired percentage changes. Pan times include
+drawing the globe at its new position.
+
+| Native trace | Before (ms) | After (ms) | Saved |
+| --- | ---: | ---: | ---: |
+| No atmosphere | 0.025 | 0.026 | −4.0% |
+| First draw | 7.025 | 6.017 | 15.0% |
+| Fixed view | 5.975 | 0.344 | 94.3% |
+| Longitude, viewport light | 6.479 | 0.897 | 86.3% |
+| Longitude, map light | 6.460 | 5.904 | 9.3% |
+| Latitude, viewport light | 6.774 | 6.024 | 11.7% |
+| Alternating blend | 5.876 | 0.346 | 94.1% |
+| Background opacity 0.75 | 13.380 | 0.683 | 94.9% |
+| Large, fixed view | 19.142 | 3.253 | 82.8% |
+
 ## Browser module
 
 On the original `5b59216` base the default `ml2drender-wasm` build grew from 4,078,171 to 4,094,124 bytes.
