@@ -13,7 +13,7 @@ use crate::{
     style::Layer,
     symbol::placement::QueryBox,
 };
-use serde_json::json;
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use std::rc::Rc;
 
 // Opt in before decoding. A query can read attributes unused by any style expression.
@@ -71,6 +71,40 @@ struct Record {
     id: Option<FeatureId>,
     feature: ex::Feature,
     shapes: std::ops::Range<usize>,
+}
+
+// Serialize each match directly into the response. A viewport query can
+// return every record, including all its attributes and coordinates.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueryHit<'a> {
+    layer: &'a str,
+    layer_type: &'static str,
+    source: &'a str,
+    #[serde(serialize_with = "serialize_properties")]
+    properties: &'a ex::Properties,
+    occurrence: (u8, u8, u32, u32, usize),
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_layer: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    geometry: Option<Geometry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<J>,
+}
+
+fn serialize_properties<S: Serializer>(properties: &ex::Properties, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(properties.to_object().iter().map(|(k, v)| (k.as_ref(), v.to_json())))
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", content = "coordinates")]
+enum Geometry {
+    Point(Point),
+    MultiPoint(Vec<Point>),
+    LineString(Vec<Point>),
+    MultiLineString(Vec<Vec<Point>>),
+    Polygon(Vec<Vec<Point>>),
+    MultiPolygon(Vec<Vec<Vec<Point>>>),
 }
 
 struct Circle {
@@ -210,7 +244,7 @@ impl FeatureIndex {
         }
     }
 
-    pub(crate) fn finish_feature(&mut self, tf: &TileFeatures, f: &mut BucketFeature) {
+    pub(crate) fn finish_feature(&mut self, tf: &TileFeatures, f: &BucketFeature) {
         let start = self.records.last().map_or(0, |r| r.shapes.end);
         let shapes = start..self.shapes.len();
         if shapes.is_empty() {
@@ -233,28 +267,28 @@ impl FeatureIndex {
                 }
             }
         }
-        // The temporary draw bucket is finished with this feature. Move its
-        // tile coordinates and shared properties into the index.
-        let mut feature = std::mem::take(&mut f.feature);
+        // Keep the original tile geometry for matching records, before paint
+        // offsets, line merging or corner rounding. The index outlives the tile.
+        let mut feature = f.feature.clone();
+        if feature.geometry().is_none() {
+            feature = feature.with_geometry(tf.scaled_geometry(f.index));
+        }
         // As in GL JS, the MVT query filter sees the wire ID even when
         // the returned feature uses a promoted ID for feature-state.
         if self.layers.last().is_some_and(|layer| layer.source_layer.is_some()) {
             feature.id = tf.layer.features[f.index].id.as_ref().map(FeatureId::to_value);
         }
-        if feature.geometry().is_none() {
-            feature = feature.with_geometry(std::mem::take(&mut f.geometry));
-        }
         self.records.push(Record {
             layer: self.layers.len() - 1,
             tile: tf.tile,
             index: f.index,
-            id: f.id.take(),
+            id: f.id.clone(),
             feature,
             shapes,
         });
     }
 
-    fn geometry(&self, record: &Record) -> Option<J> {
+    fn geometry(&self, record: &Record) -> Option<Geometry> {
         let paths = record.feature.geometry()?;
         let tile = record.tile.canonical;
         let n = (1u64 << tile.z) as f64;
@@ -267,64 +301,61 @@ impl FeatureIndex {
                 [360. * x - 180., crate::tile::mercator_lat(y)]
             }
         };
-        if record.feature.geometry_type == Some(ex::GeometryType::Polygon) {
-            let mut polygons: Vec<Vec<Vec<_>>> = crate::render::classify_ring_indices(paths, usize::MAX)
-                .into_iter()
-                .map(|polygon| polygon.into_iter().map(|i| paths[i].iter().map(to_coords).collect()).collect())
-                .collect();
-            return Some(if polygons.len() == 1 {
-                json!({"type":"Polygon", "coordinates":polygons.pop().unwrap()})
-            } else {
-                json!({"type":"MultiPolygon", "coordinates":polygons})
-            });
-        }
-        if record.feature.geometry_type == Some(ex::GeometryType::LineString) {
-            let mut lines: Vec<Vec<_>> = paths.iter().map(|path| path.iter().map(to_coords).collect()).collect();
-            return Some(if lines.len() == 1 {
-                json!({"type":"LineString", "coordinates":lines.pop().unwrap()})
-            } else {
-                json!({"type":"MultiLineString", "coordinates":lines})
-            });
-        }
-        if record.feature.geometry_type != Some(ex::GeometryType::Point) {
-            return None;
-        }
-        let coords: Vec<_> = paths.iter().flatten().map(to_coords).collect();
-        Some(match coords.as_slice() {
-            [p] => json!({"type":"Point", "coordinates":p}),
-            _ => json!({"type":"MultiPoint", "coordinates":coords}),
+        let line = |path: &Vec<Point>| path.iter().map(to_coords).collect();
+        Some(match record.feature.geometry_type? {
+            ex::GeometryType::Polygon => {
+                let polygons = crate::render::classify_ring_indices(paths, usize::MAX);
+                let polygon = |rings: &Vec<usize>| rings.iter().map(|&i| line(&paths[i])).collect();
+                match polygons.as_slice() {
+                    [rings] => Geometry::Polygon(polygon(rings)),
+                    _ => Geometry::MultiPolygon(polygons.iter().map(polygon).collect()),
+                }
+            }
+            ex::GeometryType::LineString => match paths {
+                [path] => Geometry::LineString(line(path)),
+                _ => Geometry::MultiLineString(paths.iter().map(line).collect()),
+            },
+            ex::GeometryType::Point => {
+                let mut points = paths.iter().flatten().map(to_coords).peekable();
+                match points.next() {
+                    Some(p) if points.peek().is_none() => Geometry::Point(p),
+                    first => Geometry::MultiPoint(first.into_iter().chain(points).collect()),
+                }
+            }
+            _ => return None,
         })
     }
 
-    fn candidates(&self, bounds: Bounds) -> Vec<usize> {
+    fn candidates(&self, bounds: Bounds) -> impl DoubleEndedIterator<Item = usize> {
         let [x0, y0, x1, y1] = cells(bounds);
+        // A full scan is already in paint order and needs no ID buffer.
+        let mut all = 0..0;
+        let mut ids = Vec::new();
         if u64::from(x1 - x0 + 1) * u64::from(y1 - y0 + 1) >= self.cells.len() as u64 {
-            return (0..self.records.len()).collect();
-        }
-        let mut ids = self.large.clone();
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                if let Some(cell) = self.cells.get(&(x, y)) {
-                    ids.extend_from_slice(cell);
+            all = 0..self.records.len();
+        } else {
+            ids.extend_from_slice(&self.large);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    if let Some(cell) = self.cells.get(&(x, y)) {
+                        ids.extend_from_slice(cell);
+                    }
                 }
             }
+            ids.sort_unstable();
+            ids.dedup();
         }
-        ids.sort_unstable();
-        ids.dedup();
-        ids
+        all.chain(ids)
     }
 
     /// Query a CSS rectangle `bounds: [left, top, right, bottom]` with optional
     /// `layers` and a style `filter`. A point is a zero-area rectangle.
     pub fn query_json(&self, request: &str) -> Result<String, Error> {
-        let q: J = serde_json::from_str(request).map_err(|e| Error::Style(e.to_string()))?;
-        let [x0, y0, x1, y1]: Bounds = serde_json::from_value(q["bounds"].clone())
-            .map_err(|_| Error::Style("expected four finite query bounds".into()))?;
-        let layers = q
-            .get("layers")
-            .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
-            .transpose()
-            .map_err(|e| Error::Style(e.to_string()))?;
+        let json_error = |e: serde_json::Error| Error::Style(e.to_string());
+        let q: J = serde_json::from_str(request).map_err(json_error)?;
+        let [x0, y0, x1, y1] =
+            Bounds::deserialize(&q["bounds"]).map_err(|_| Error::Style("expected four finite query bounds".into()))?;
+        let layers = q.get("layers").map(Vec::<&str>::deserialize).transpose().map_err(json_error)?;
         let filter = q
             .get("filter")
             .map(|spec| ex::compile_filter(spec, None))
@@ -343,11 +374,13 @@ impl FeatureIndex {
         let y = |p: f64| t + p.clamp(0., h) * (b - t) / h;
         let bounds = [x(x0), y(y0), x(x1), y(y1)];
         let mut seen = HashSet::default();
-        let mut hits = Vec::new();
-        for id in self.candidates(bounds).into_iter().rev() {
+        let mut output = Vec::new();
+        let mut serializer = serde_json::Serializer::new(&mut output);
+        let mut hits = serializer.serialize_seq(None).map_err(json_error)?;
+        for id in self.candidates(bounds).rev() {
             let record = &self.records[id];
             let layer = &self.layers[record.layer];
-            if layers.as_ref().is_some_and(|ids| !ids.contains(&layer.id))
+            if layers.as_ref().is_some_and(|ids| !ids.contains(&layer.id.as_str()))
                 || !self.shapes[record.shapes.clone()].iter().any(|shape| shape.intersects(self, bounds))
             {
                 continue;
@@ -364,32 +397,23 @@ impl FeatureIndex {
                     continue;
                 }
             }
-            let properties = record
-                .feature
-                .properties
-                .to_object()
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_json()))
-                .collect::<serde_json::Map<_, _>>();
             let t = tile.canonical;
-            let mut hit = json!({
-                "layer": layer.id, "layerType": layer.kind, "source": layer.source, "properties": properties,
-                "occurrence": [tile.overscaled_z,t.z,t.x,t.y,record.index],
-            });
-            if let Some(name) = &layer.source_layer {
-                hit["sourceLayer"] = json!(name);
-            }
-            if let Some(geometry) = self.geometry(record) {
-                hit["geometry"] = geometry;
-            }
-            if let Some(id) = &record.id {
-                hit["id"] = match id {
-                    FeatureId::Mvt(n) if *n > (1 << 53) - 1 => json!(n.to_string()),
+            hits.serialize_element(&QueryHit {
+                layer: &layer.id,
+                layer_type: layer.kind,
+                source: &layer.source,
+                properties: &record.feature.properties,
+                occurrence: (tile.overscaled_z, t.z, t.x, t.y, record.index),
+                source_layer: layer.source_layer.as_deref(),
+                geometry: self.geometry(record),
+                id: record.id.as_ref().map(|id| match id {
+                    FeatureId::Mvt(n) if *n > (1 << 53) - 1 => J::String(n.to_string()),
                     _ => id.to_value().to_json(),
-                };
-            }
-            hits.push(hit);
+                }),
+            })
+            .map_err(json_error)?;
         }
-        Ok(J::Array(hits).to_string())
+        hits.end().map_err(json_error)?;
+        Ok(String::from_utf8(output).expect("JSON is UTF-8"))
     }
 }

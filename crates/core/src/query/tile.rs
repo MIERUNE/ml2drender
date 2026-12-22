@@ -1,5 +1,5 @@
-//! Tile ownership and original geometry shared by line and fill queries.
-use super::{Bounds, BucketFeature, FeatureIndex, TileFeatures};
+//! Tile ownership and clipping for line and fill queries.
+use super::{Bounds, FeatureIndex};
 use crate::render::raster::Mask;
 
 pub(super) fn overlaps(a: Bounds, b: Bounds) -> bool {
@@ -9,18 +9,6 @@ pub(super) fn overlaps(a: Bounds, b: Bounds) -> bool {
 impl FeatureIndex {
     pub(crate) fn begin_tile(&mut self, mask: &Mask) {
         self.masks.push(mask.clone());
-    }
-
-    pub(crate) fn finish_cached_feature(&mut self, tile: &TileFeatures, f: &BucketFeature) {
-        if self.records.last().map_or(0, |r| r.shapes.end) == self.shapes.len() {
-            return;
-        }
-        // Filters and GeoJSON use the original tile geometry, before paint offsets or rounding.
-        let mut owned = f.clone();
-        if owned.feature.geometry().is_none() {
-            owned.geometry = tile.scaled_geometry(f.index);
-        }
-        self.finish_feature(tile, &mut owned);
     }
 
     pub(super) fn intersects_tile(

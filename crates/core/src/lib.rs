@@ -4228,7 +4228,7 @@ mod tests {
             let labels = plan.labels.values().next().unwrap();
             assert_eq!(labels.len(), 1);
             assert_eq!(labels[0].text.as_ref().unwrap().formatted.sections[0].text, "A");
-            assert!(labels[0].f.geometry.is_empty());
+            assert!(labels[0].geometry.is_empty());
         }
         // The response belongs to the old view. Only the glyphs can survive the switch.
         r.set_view(View { center: [-45., 40.], ..view });
