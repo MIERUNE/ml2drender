@@ -191,6 +191,53 @@ this check and 16.8 ms after it. Each figure is the best of five renders
 after the glyph and font requests failed. The outputs of all 1,866 render
 cases were unchanged.
 
+### Decoding files in parts
+
+`Renderer::provide_part(url, part, total)` accepts a file in ordered parts.
+Calling `provide(url, None)` ends an interrupted transfer. A full response
+through `provide` also discards the partial buffer for that URL. A later
+request for the same resource starts at byte zero.
+For a declared font, untransformed WOFF2 tables, including every CFF font,
+pass through the streaming brotli decoder straight into the final sfnt.
+Only the header and table directory, at most 1,968 bytes, are buffered.
+Transformed `glyf` and plain sfnt files are collected and decoded at the end
+as before. The JS package recognizes WOFF2 by the `wOF2` signature in the
+response and copies files larger than 1 MiB into WASM in 1 MiB parts.
+All other responses use a single `provide` call. Splitting a GeoJSON file
+would keep a transfer buffer alongside the copy reassembled by the core.
+
+The 16 MiB Noto Serif CJK fixture shows the effect of streaming.
+
+| Measurement | Whole file | 1 MiB parts |
+| --- | ---: | ---: |
+| Native peak heap while loading and drawing | 44.77 MiB | 29.78 MiB |
+| Native live heap after drawing | 24.59 MiB | 24.59 MiB |
+| Wasm linear memory after the first view | 49.50 MiB | 34.56 MiB |
+
+The remaining peak is the 23.4 MiB decoded sfnt, which the outlines need,
+about 5.4 MiB of brotli decoder state and one part. The images were
+identical. First-view times stayed within run-to-run variation (222–233 ms
+before, 218–229 ms after, three runs each).
+
+The native column uses a counting global allocator around
+`Renderer::provide` or `provide_part` and the first render of a
+one-label style. It excludes the host's own copy of the file and counts a
+renderer-owned copy of each input, as the WASM bindings make one. The
+WASM column is `memory.buffer.byteLength` after `renderTile` of the same style
+through `MapRenderer` with a `font-faces` module. `scripts/test-font-faces.ts`
+reports the same 34.56 MiB for both vertical cases. A unit test decodes every
+WOFF2 fixture, its decoded sfnt and an untransformed re-encoding in parts as
+small as one byte and compares them with whole-file decoding, including
+truncated, extended and over-limit input.
+
+As a control, I compared the JS wrapper at `3187518` with WOFF2-only
+chunking, using the same default Wasm module and fresh renderers under
+Node 26.13 on macOS arm64. A single GeoJSON point padded with whitespace
+to 8 MiB used 10.56 MiB with chunking and 9.50 MiB
+with one copy. For a 1,416,794-byte collection of 8,000 points the peaks
+were 15.06 and 14.69 MiB. The GL JS `tiles/osm/1-0-0.pbf` fixture stayed
+at 7.25 MiB. In each pair the first render produced identical RGBA.
+
 ### Default Wasm build and repeated draws
 
 The Bright view at z16.5 and 17° bearing reached 167 Wasm pages (10.4 MiB)

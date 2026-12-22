@@ -334,10 +334,20 @@ export interface CoreBox {
   tiled: boolean;
 }
 
-/** Serialized per-render state overrides (`null` restores defaults / clears). */
+/** Direct renders own JSON strings. Sessions have already captured immutable inputs. */
 export interface CoreState {
   globalState: string | null;
-  featureState: string | null;
+  featureState: string | readonly FeatureState[] | null;
+}
+
+/** A session captures the camera together with the pixels, before backend reuse. */
+export interface FrameOptions {
+  nowMs?: number;
+}
+
+export interface ScreenCamera {
+  project(lng: number, lat: number): [x: number, y: number] | null;
+  unproject(x: number, y: number): [lng: number, lat: number] | null;
 }
 
 /** Result of one backend render, with its own per-frame progressive/fade status. */
@@ -345,14 +355,17 @@ export interface RenderResult {
   bytes: Uint8Array<ArrayBuffer>;
   isLoading: boolean;
   isFading: boolean;
+  camera?: ScreenCamera;
 }
 
 /** What a package runs the core on. Its errors reach the caller as they are. */
 export interface Backend {
+  /** Validate a local overlay before structural changes reach the renderer. */
+  validateOverlay(json: string): void;
   /** The initial declarations and successful edits for this style. */
   readonly snapshot: StyleSnapshot;
   /** The view's RGBA pixels, after loading the resources it needs. */
-  render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, nowMs?: number): Promise<RenderResult>;
+  render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult>;
   /** `source`'s data in the box (see `ProjectedRenderer.getTile`), after loading the resources it needs. */
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>>;
   /** PNG, WebP, or JPEG of `quality` (an integer in 1..=100) of RGBA pixels. */
@@ -367,6 +380,8 @@ export interface Backend {
   forward(projjson: string, lng: number, lat: number): [x: number, y: number];
   /** CRS `[x, y]` to `[lng, lat]` (degrees) in `projjson`; `null` where the inverse has no point. Throws for an unsupported CRS. */
   inverse(projjson: string, x: number, y: number): [lng: number, lat: number] | null;
+  /** A draw waiting on resources does not delay a later draw on the same backend. */
+  readonly concurrentDraws?: boolean;
   /** Direct callers share the native renderer's queue. A session owns its idle backend exclusively. */
   enqueueWrite?(write: () => void): Promise<void>;
   /** Apply synchronously so a session can publish the revision in the same turn. */
@@ -504,15 +519,14 @@ function marginArg(value = 0): number {
   return margin;
 }
 
-export function coreState(options?: Pick<RenderOptions, 'globalState'> & { featureState?: readonly FeatureState[] }): CoreState {
-  let globalState: string | null = null;
+type StateInput = Pick<RenderOptions, 'globalState'> & { featureState?: readonly FeatureState[] };
+
+export function validateState(options?: StateInput): void {
   if (options?.globalState !== undefined) {
     if (options.globalState === null || typeof options.globalState !== 'object' || Array.isArray(options.globalState)) {
       throw new TypeError('globalState must be an object');
     }
-    globalState = JSON.stringify(options.globalState);
   }
-  let featureState: string | null = null;
   if (options?.featureState !== undefined) {
     if (!Array.isArray(options.featureState)) {
       throw new TypeError('featureState must be an array');
@@ -534,9 +548,16 @@ export function coreState(options?: Pick<RenderOptions, 'globalState'> & { featu
         throw new TypeError('featureState.state must be an object');
       }
     }
-    featureState = JSON.stringify(options.featureState);
   }
-  return { globalState, featureState };
+}
+
+export function coreState(options?: StateInput, mode: 'direct' | 'captured' = 'direct'): CoreState {
+  validateState(options);
+  return {
+    globalState: options?.globalState === undefined ? null : JSON.stringify(options.globalState),
+    featureState: options?.featureState === undefined ? null
+      : mode === 'captured' ? options.featureState : JSON.stringify(options.featureState),
+  };
 }
 
 function nonnegative(value: number, name: string): number {
@@ -808,13 +829,13 @@ export abstract class BaseMapRenderer {
     };
   }
 
-  #draw(view: CoreView | CoreBox, state: CoreState, signal?: AbortSignal): Promise<RenderedImage> {
-    return draw(this.#backend, view, state, signal);
+  async #draw(view: CoreView | CoreBox, state: CoreState, signal?: AbortSignal): Promise<RenderedImage> {
+    return renderedImage(this.#backend, view, await this.#backend.render(view, state, signal));
   }
 }
 
-export async function draw(backend: Backend, view: CoreView | CoreBox, state: CoreState, signal?: AbortSignal, nowMs?: number): Promise<RenderedImage> {
-  const { bytes, isLoading, isFading } = await backend.render(view, state, signal, nowMs);
+export function renderedImage(backend: Backend, view: CoreView | CoreBox, result: RenderResult): RenderedImage {
+  const { bytes, isLoading, isFading } = result;
   const width = Math.round(view.width * view.pixelRatio);
   const height = Math.round(view.height * view.pixelRatio);
   const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -840,7 +861,7 @@ export function cloneStyleForProjection(style: StyleSpecification): StyleSpecifi
     return structuredClone(style);
   }
   let stripped = false;
-  const sources: Record<string, SourceSpecification> = {};
+  const sources: Record<string, SourceSpecification> = Object.create(null);
   for (const [id, source] of Object.entries(style.sources)) {
     if (source && source.type === 'geojson' && typeof source.data !== 'string') {
       sources[id] = { ...source, data: { type: 'FeatureCollection', features: [] } };

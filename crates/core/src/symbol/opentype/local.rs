@@ -298,4 +298,39 @@ mod tests {
         assert!(r.needs().is_empty());
         assert!(r.render().unwrap().as_chunks::<4>().0.iter().any(|p| p[3] > 0));
     }
+
+    #[test]
+    fn text_quality_narrows_the_edge_and_switches_back() {
+        // A horizontal distance ramp so the edge width decides partial coverage.
+        let ramp: Vec<u8> = (0..28 * 28).map(|i| ((i % 28) * 255 / 27) as u8).collect();
+        let mut atlas = LocalGlyphs::default();
+        atlas.insert("Test", "दे", metrics(), &ramp).unwrap();
+        for globe in [false, true] {
+            let mut spec = spec("दे");
+            if globe {
+                spec["projection"] = json!({"type":"globe"});
+                spec["layers"][0]["layout"]["text-pitch-alignment"] = json!("map");
+                spec["sources"]["p"]["data"]["features"][0]["geometry"]["coordinates"] = json!([24, 12]);
+            }
+            let style = CompiledStyle::compile_with_local_glyphs(&spec.to_string(), &atlas).unwrap();
+            let view = View { zoom: 0., tiled: false, ..View::tile(0, 0, 0, 128) };
+            let mut r = Renderer::from_style(&style, view);
+            assert_eq!(r.projected.is_some(), globe);
+            assert!(r.needs().is_empty());
+            // Distance from fully transparent or opaque, summed over the image.
+            let partial =
+                |img: &[u8]| img.as_chunks::<4>().0.iter().map(|p| u32::from(p[3].min(255 - p[3]))).sum::<u32>();
+            let gljs = r.render().unwrap();
+            r.set_text_quality(crate::TextQuality::Sharp);
+            let sharp = r.render().unwrap();
+            assert!(
+                partial(&sharp) < partial(&gljs),
+                "globe={globe}, sharp={}, gljs={}",
+                partial(&sharp),
+                partial(&gljs)
+            );
+            r.set_text_quality(crate::TextQuality::GlJs);
+            assert_eq!(r.render().unwrap(), gljs);
+        }
+    }
 }

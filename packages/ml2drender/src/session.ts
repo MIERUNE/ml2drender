@@ -1,12 +1,16 @@
 import {
   type Backend, type CoreState, type CoreView, type FeatureState, type RenderedImage,
-  type StyleSpecification, type View, StyleSnapshot, coreState, coreView, draw, serializeLayerEdits, styleJson,
+  type ScreenCamera, type StyleSpecification, type View, StyleSnapshot, coreState, coreView, renderedImage,
+  serializeLayerEdits, styleJson,
 } from './api.ts';
 import { capture, planEdits } from './snapshot.ts';
+import { type MapOverlay, OverlayError, composeState, composeStyle, validateOverlays } from './overlays.ts';
 
 /** One complete declaration. Omitted overrides cease to apply. */
 export interface MapSnapshot {
   style: StyleSpecification;
+  /** Independently scoped fragments, in drawing order at each base layer anchor. */
+  overlays?: readonly MapOverlay[];
   view: View;
   globalState?: Record<string, unknown>;
   featureState?: readonly FeatureState[];
@@ -39,15 +43,37 @@ export interface MapFrame {
   readonly needsRedraw: boolean;
 }
 
+/** Coordinates and identity of the last frame the host displayed. */
+export interface PresentedMap {
+  readonly revision: number;
+  readonly sequence: number;
+  /** The requested view with defaults filled in. Queries include the renderer's camera constraints. */
+  readonly view: Readonly<Required<Omit<View, 'center'>>> & { readonly center: readonly [lng: number, lat: number] };
+  /** Degrees to CSS pixels from the top left. Offscreen points are valid. Hidden globe points return null. */
+  project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
+  /** CSS pixels to degrees. Returns null where the projection has no inverse. */
+  unproject(point: readonly [x: number, y: number]): [lng: number, lat: number] | null;
+}
+
+/** A Svelte readable store, also usable with React's useSyncExternalStore. */
+export interface PresentedMapStore {
+  /** Stable by reference until a successful presentation. Empty before the first one and after disposal. */
+  getSnapshot(): PresentedMap | undefined;
+  /** Deliver the current value synchronously, then each display change. */
+  subscribe(listener: (map: PresentedMap | undefined) => void): () => void;
+}
+
 /** One application-controlled map. Creating it does not start a draw or fetch tiles. */
 export interface MapSession {
+  /** Observe the displayed frame independently of redraw requests and in-flight updates. */
+  readonly presented: PresentedMapStore;
   /** Capture JSON inputs now. A different submission supersedes any unpublished one. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
   /** Notify the host on publication and progressive resource arrival. Returns an unsubscribe function. */
   subscribe(invalidate: () => void): () => void;
   /** Draw the applied revision. Supply nondecreasing milliseconds for reproducible Wasm fades. */
   render(nowMs?: number): Promise<MapFrame | undefined>;
-  /** Draw only a current frame newer than the last one presented by this session. */
+  /** Draw a current, newer frame synchronously. Publish coordinates only after draw returns successfully. */
   present(frame: MapFrame, draw: (image: RenderedImage) => void): boolean;
   /** Cancel pending work, detach subscribers and release the renderer. Safe to repeat. */
   dispose(): void;
@@ -55,27 +81,59 @@ export interface MapSession {
 
 type Initialize = (style: StyleSpecification, invalidate: () => void) => Promise<Backend>;
 
-interface Pending {
+interface Composition {
   input: MapSnapshot;
-  view: CoreView;
+  style: StyleSpecification;
   state: CoreState;
+  diagnostics: readonly SessionDiagnostic[];
+}
+
+function compose(input: MapSnapshot, previous?: Composition): Composition {
+  if (input.overlays !== undefined && !Array.isArray(input.overlays)) {
+    throw new OverlayError('overlays', 'Expected an array of overlays');
+  }
+  const before = previous?.input;
+  const overlays = input.overlays ?? [];
+  const old = before?.overlays ?? [];
+  const sameScopes = overlays.length === old.length && overlays.every((o, i) => o?.scope === old[i].scope);
+  const sameStyle = before?.style === input.style && sameScopes
+    && overlays.every((o, i) => o.style === old[i].style && o.beforeId === old[i].beforeId);
+  const sameState = before && before.globalState === input.globalState && before.featureState === input.featureState
+    && sameScopes && overlays.every((o, i) => o.globalState === old[i].globalState && o.featureState === old[i].featureState);
+  const { style, diagnostics } = previous && sameStyle ? previous : composeStyle(input, previous?.style);
+  const state = previous && sameState ? previous.state : coreState(composeState(input), 'captured');
+  return { input, style, state, diagnostics };
+}
+
+interface Pending extends Composition {
+  view: CoreView;
   promise: Promise<SubmitOutcome>;
   resolve: (outcome: SubmitOutcome) => void;
 }
 
-interface Applied {
-  input: MapSnapshot;
+interface Applied extends Composition {
   backend: Backend;
   revision: number;
   view: CoreView;
-  state: CoreState;
   controller: AbortController;
   draws: number;
   loading: boolean;
 }
 
 function rejected(path: string, error: unknown): SubmitOutcome {
+  if (error instanceof OverlayError) path = error.path;
   return { status: 'rejected', diagnostics: [{ path, message: error instanceof Error ? error.message : String(error) }] };
+}
+
+function presentation({ revision, sequence }: MapFrame, input: CoreView, camera: ScreenCamera): PresentedMap {
+  const { lng, lat, width, height, zoom, bearing, pixelRatio, margin } = input;
+  const center = Object.freeze([lng, lat] as const);
+  const view = Object.freeze({ center, width, height, zoom, bearing, pixelRatio, margin });
+  return Object.freeze<PresentedMap>({
+    revision, sequence, view,
+    project: ([lng, lat]) => camera.project(lng, lat),
+    unproject: ([x, y]) => camera.unproject(x, y),
+  });
 }
 
 export function createSession(initialize: Initialize, options: SnapshotOptions): MapSession {
@@ -85,14 +143,19 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
   let disposed = false;
   let scheduled = false;
   let sequence = 0;
-  let presented = 0;
+  let displayed: PresentedMap | undefined;
+  let presenting = false;
   let lastTime = -Infinity;
-  const frames = new WeakSet<MapFrame>();
+  const frames = new WeakMap<MapFrame, ScreenCamera>();
+  // Draws of older revisions on the current backend. Cancel them only after a
+  // newer draw has joined their downloads.
+  let superseded: AbortController[] = [];
   const listeners = new Set<() => void>();
+  const observers = new Set<() => void>();
 
-  function invalidate() {
-    for (const notify of [...listeners]) {
-      if (listeners.has(notify)) notify();
+  function notifyAll(subscriptions: Set<() => void>) {
+    for (const notify of [...subscriptions]) {
+      if (subscriptions.has(notify)) notify();
     }
   }
 
@@ -106,23 +169,23 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
     let path = 'snapshot';
     try {
       const { style, view, globalState, featureState } = next;
-      const input = capture({ style, view, globalState, featureState }, current?.input, immutable) as MapSnapshot;
+      const overlays = Array.isArray(next.overlays) && !next.overlays.length ? undefined : next.overlays;
+      const input = capture({ style, overlays, view, globalState, featureState }, current?.input, immutable) as MapSnapshot;
       if (pending && capture(input, pending.input) === pending.input) return pending.promise;
       // Returning to A while B is pending must also cancel B.
       cancel('superseded');
       if (current && input === current.input) {
-        return Promise.resolve({ status: 'unchanged', revision: current.revision, diagnostics: [] });
+        return Promise.resolve({ status: 'unchanged', revision: current.revision, diagnostics: current.diagnostics });
       }
       path = 'view';
       const camera = coreView(input.view, false);
-      path = 'state';
-      const state = current && input.globalState === current.input.globalState
-        && input.featureState === current.input.featureState ? current.state : coreState(input);
       path = 'style';
       if (!Array.isArray(input.style?.layers)) throw new TypeError('Style must contain a layers array');
+      path = 'state';
+      const composed = compose(input, current);
       let resolve!: Pending['resolve'];
       const promise = new Promise<SubmitOutcome>(settle => { resolve = settle; });
-      pending = { input, view: camera, state, promise, resolve };
+      pending = { ...composed, view: camera, promise, resolve };
       schedule();
       return promise;
     } catch (error) {
@@ -144,16 +207,19 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
     let staged: Backend | undefined;
     try {
       if (!request) return;
-      const style = request.input.style;
-      const base = previous?.input.style;
+      const style = request.style;
+      const base = previous?.style;
       // A native draw can be blocked on arbitrary user I/O. A progressive
       // download can also outlive its source, even if the new URL is identical.
       // Keep the old backend until validation of the candidate succeeds.
-      if (!previous || previous.draws || (previous.loading && (
+      // Capture shares an unchanged style. A view or state change needs no edit,
+      // so a later draw can share downloads with one still waiting on I/O.
+      const reusable = style === base && previous?.backend.concurrentDraws;
+      if (!previous || (previous.draws && !reusable) || (previous.loading && (
         base?.sources !== style.sources || base.sprite !== style.sprite || base.glyphs !== style.glyphs
       ))) {
         staged = await initialize(base ?? style, () => {
-          if (current?.backend === staged) invalidate();
+          if (current?.backend === staged) notifyAll(listeners);
         });
         if (!pending) {
           staged.dispose();
@@ -161,24 +227,33 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
         }
         request = pending;
       }
-      const { input, view, state } = request;
+      const { input, style: next, view, state, diagnostics } = request;
       const backend = staged ?? previous!.backend;
       // No await between choosing the latest candidate, mutating the
       // backend and publishing its matching view and state.
-      const edits = base ? planEdits(base, input.style) : (input.style === style ? [] : null);
+      const edits = base ? planEdits(base, next) : (next === style ? [] : null);
+      const checkFragments = next !== base && (!edits?.length || diagnostics.length > 0);
+      if (checkFragments) validateOverlays(backend, input, previous?.input);
       if (edits === null) {
-        backend.setStyle(styleJson(input.style), new StyleSnapshot(input.style));
+        backend.setStyle(styleJson(next), new StyleSnapshot(next));
       } else if (edits.length || staged) {
         // init() is lazy. Even an empty batch validates a fresh core without fetching resources.
-        backend.editLayers(serializeLayerEdits(edits));
+        try {
+          backend.editLayers(serializeLayerEdits(edits));
+        } catch (error) {
+          // Attribute a failed fast edit to its local fragment without
+          // validating whole overlays on every successful paint change.
+          if (!checkFragments) validateOverlays(backend, input, previous?.input);
+          throw error;
+        }
       }
       const revision = (previous?.revision ?? 0) + 1;
       current = {
-        input, view, state, backend, revision, controller: new AbortController(),
+        input, style: next, view, state, diagnostics, backend, revision, controller: new AbortController(),
         draws: 0, loading: !staged && !!previous?.loading,
       };
       pending = undefined;
-      request.resolve({ status: 'applied', revision, diagnostics: [] });
+      request.resolve({ status: 'applied', revision, diagnostics });
     } catch (error) {
       staged?.dispose();
       if (request && request === pending) {
@@ -190,9 +265,20 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       scheduled = false;
       if (pending) schedule();
     }
-    previous?.controller.abort();
-    if (previous && previous.backend !== current?.backend) previous.backend.dispose();
-    invalidate();
+    if (previous && previous.backend === current?.backend) {
+      superseded.push(previous.controller);
+    } else if (previous) {
+      abortSuperseded();
+      previous.controller.abort();
+      previous.backend.dispose();
+    }
+    notifyAll(listeners);
+  }
+
+  function abortSuperseded() {
+    const controllers = superseded;
+    superseded = [];
+    for (const controller of controllers) controller.abort();
   }
 
   async function render(nowMs?: number): Promise<MapFrame | undefined> {
@@ -205,11 +291,16 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
     const ticket = ++sequence;
     active.draws++;
     try {
-      const image = await draw(active.backend, active.view, active.state, active.controller.signal, nowMs);
+      // The backend requests resources before its first await.
+      const drawing = active.backend.render(active.view, active.state, active.controller.signal, { nowMs });
+      if (active === current) abortSuperseded();
+      const result = await drawing;
       if (active !== current) return undefined;
+      if (!result.camera) throw new Error('Expected a style camera');
+      const image = renderedImage(active.backend, active.view, result);
       active.loading = image.isLoading;
       const frame = Object.freeze({ revision: active.revision, sequence: ticket, image, needsRedraw: image.isFading });
-      frames.add(frame);
+      frames.set(frame, result.camera);
       return frame;
     } catch (error) {
       if (active !== current) return undefined;
@@ -222,16 +313,39 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
   return {
     submit,
     render,
+    presented: Object.freeze<PresentedMapStore>({
+      getSnapshot: () => displayed,
+      subscribe(listener) {
+        const notify = () => listener(displayed);
+        if (!disposed) observers.add(notify);
+        try {
+          notify();
+        } catch (error) {
+          observers.delete(notify);
+          throw error;
+        }
+        return () => { observers.delete(notify); };
+      },
+    }),
     subscribe(notify) {
       const subscription = () => notify();
       if (!disposed) listeners.add(subscription);
       return () => { listeners.delete(subscription); };
     },
     present(frame, draw) {
-      if (!frames.has(frame) || current?.revision !== frame.revision || frame.sequence <= presented) return false;
-      presented = frame.sequence;
-      draw(frame.image);
-      return true;
+      const camera = frames.get(frame);
+      if (!camera || presenting || current?.revision !== frame.revision) return false;
+      if (displayed && frame.sequence <= displayed.sequence) return false;
+      presenting = true;
+      try {
+        draw(frame.image);
+        if (disposed) return false;
+        displayed = presentation(frame, current.view, camera);
+        notifyAll(observers);
+        return true;
+      } finally {
+        presenting = false;
+      }
     },
     dispose() {
       if (disposed) return;
@@ -241,8 +355,17 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       cancel('disposed');
       const active = current;
       current = undefined;
+      abortSuperseded();
       active?.controller.abort();
       active?.backend.dispose();
+      try {
+        if (displayed) {
+          displayed = undefined;
+          notifyAll(observers);
+        }
+      } finally {
+        observers.clear();
+      }
     },
   };
 }

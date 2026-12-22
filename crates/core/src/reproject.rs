@@ -564,8 +564,9 @@ impl Warp {
         self.south_pole
     }
 
-    /// Globe / vertical-perspective warp for a MapLibre `View` at `globeness` in `(0, 1]`.
-    pub fn new_globe(view: &View, globeness: f64) -> (Warp, Option<View>) {
+    // The analytic projection also serves pointer and marker queries without
+    // building or retaining the render mesh.
+    pub(crate) fn globe_projection(view: &View, globeness: f64) -> (Projection, f64, f64, f64) {
         let zoom = view.zoom.max(tile::MIN_ZOOM);
         let world_size = 512.0 * 2f64.powf(zoom);
         // `planetScaleAtLatitude`: cosine clamped at Web Mercator's latitude limit.
@@ -574,6 +575,13 @@ impl Warp {
         // GL JS default FOV `atan(3/4)` => `0.5 / tan(fov / 2) = 1.5`.
         let dist_px = 1.5 * view.height as f64;
         let proj = Projection::globe(view.center, radius_px, dist_px, world_size, globeness);
+        (proj, radius_px, dist_px, planet_scale)
+    }
+
+    /// Globe / vertical-perspective warp for a MapLibre `View` at `globeness` in `(0, 1]`.
+    pub fn new_globe(view: &View, globeness: f64) -> (Warp, Option<View>) {
+        let zoom = view.zoom.max(tile::MIN_ZOOM);
+        let (proj, radius_px, dist_px, planet_scale) = Self::globe_projection(view, globeness);
         let (hw, hh) = (view.width as f64 / 2.0, view.height as f64 / 2.0);
         let bbox = [-hw, -hh, hw, hh];
         let crs_key = {

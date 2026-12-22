@@ -100,13 +100,16 @@ and pixel coordinates relative to the frame center. A pan in longitude
 with a viewport light can leave all of these unchanged. A map light
 usually rotates during the same pan.
 
-Cache the unscaled integral and ground intersection at sampled pixel
+The sparse cache stores the unscaled integral and ground intersection at sampled pixel
 locations. Always choose spans using the current blend and destination
 alpha, then composite over the current map. An opacity or blend change
 can request additional samples in any order. The initial implementation
 measured below retained up to 1 MiB of indices and 1.25 MiB of colors.
 The [current cache](globe-motion.md) caps their combined size at 1 MiB per
-sky and covers central rows on large targets. One-shot renderers skip it.
+sky and covers central rows on large targets. Large opaque ground views
+can use [RGB endpoints](globe-motion.md#reusing-opaque-ground-spans)
+under the same budget while the effective blend stays fixed.
+One-shot renderers skip both caches.
 Uncached rays use the same integration path. On the night side a light path can already
 have zero transmission in all three channels in f32. The remaining sun
 samples for that view point can then be skipped.

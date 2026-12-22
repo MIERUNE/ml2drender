@@ -268,6 +268,18 @@ impl Glyphs {
         }
     }
 
+    #[cfg(feature = "font-faces")]
+    pub fn pending_font(&self, url: &str) -> bool {
+        self.faces.as_ref().is_some_and(|faces| faces.pending(url).is_some())
+    }
+
+    #[cfg(feature = "font-faces")]
+    pub fn provide_font_part(&mut self, url: &str, part: &[u8], last: bool) {
+        if let Some(faces) = self.faces.as_mut() {
+            faces.provide_part(url, part, last);
+        }
+    }
+
     pub fn range_url(&self, stack: &str, range: u32) -> Option<String> {
         let begin = range * 256;
         Some(self.url.as_ref()?.replace("{fontstack}", stack).replace("{range}", &format!("{begin}-{}", begin + 255)))

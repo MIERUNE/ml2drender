@@ -1,31 +1,72 @@
 # MapSession verification
 
 Tested on macOS arm64 with Node.js 26.13.0 and Rust 1.100.1, 2026-12-22.
-The implementation covers the style, view and state subset of
+The implementation covers style, view, state and [displayed coordinates](../../interactive-map-api.md) from
 [ADR 0002](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md).
-Scoped overlays, runtime images and gesture handling remain outside the session.
+The session also composes scoped overlays. Runtime images and gesture handling remain outside the session.
 
 ## Package checks
+
+The [feature-state probe](feature-state.md) separates submission from drawing.
+It compares transfer sizes and rendered pixels for direct and scoped selections.
 
 The [shared tests](../../../packages/ml2drender/tests/session.ts) exercise both backends.
 With red applied, submitting blue and red without awaiting blue yields
 `superseded` and `unchanged`. Pixels stay red. An invalid batch preserves
 the earlier frame and view. An unresolved download cannot delay a replacement.
 A late failure from the earlier draw produces no frame.
+With cache TTL zero the tests change projection through global state. They
+verify the projected point against a red circle in the actual RGBA buffer,
+check hidden globe coordinates, retry a throwing draw, and keep saved camera
+queries usable after renderer disposal.
 
 The [Wasm tests](../../../packages/ml2drender/tests/ergonomics.ts) count calls
 through the module exports. They check one initializer for overlapping
 submissions, zero calls for 100 equal inputs and a view/state update,
 one batch for two paint changes, and full replacement on layer reorder.
-They also check clock forwarding and a replacement source with the same URL.
+They also check clock forwarding and a replacement source with the same URL,
+and that a camera change during a draw shares its download on the same renderer.
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm build:wasm
 pnpm build:native
+cargo test --release --locked -p ml2drender --lib screen::tests
 pnpm --filter @ml2drender/wasm test
 pnpm test:node
 pnpm test:parity
+```
+
+## Camera updates during a draw
+
+[camera.mjs](camera.mjs) submits a new zoom every 16 ms for 120 updates while
+the host draws back to back. Liberty from
+`https://tiles.openfreemap.org/styles/liberty` (SHA-256 `40824546…eee2a`)
+renders 1024×768 at Tokyo with `cache: { ttlMs: Infinity, tiles: 'lru' }`.
+`LATENCY` delays the first load of each URL. Later loads of a URL return the
+cached bytes at once. "Repeated loads" counts `loadResource` calls after the
+first for each URL. All 120 submissions settled as `applied` in every run.
+
+| Draw mode | Latency | Before: instances / repeated loads | After: instances / repeated loads |
+| --- | ---: | ---: | ---: |
+| Default | 0 ms | 1 / 285 | 0 / 125 |
+| Default | 100 ms | 26 / 2,599 | 0 / 125 |
+| Default | 300 ms | 54 / 3,144 | 0 / 125 |
+| Progressive | 300 ms | 1 / 124 | 0 / 121 |
+
+Before, a view or state update while a draw waited on I/O staged a new Wasm
+instance, and its draw downloaded every resource again. Now an unchanged style
+keeps the Wasm backend, whose draws can overlap. The older draw is cancelled
+only after the newer draw has joined its downloads. The native backend draws
+one at a time, so a draw blocked on I/O would delay the next one. It still
+stages a replacement. The longest gap between presented frames stays about the
+same (642 ms against 662 ms at 300 ms), because default draws still wait for
+new tiles. "Before" is `6497f4d`.
+
+```sh
+mkdir -p "$CACHE"
+LATENCY=300 node docs/measurements/map-session/camera.mjs "$PWD" "$STYLE" "$CACHE"
+PROGRESSIVE=1 LATENCY=300 node docs/measurements/map-session/camera.mjs "$PWD" "$STYLE" "$CACHE"
 ```
 
 ## Frameworks
@@ -35,7 +76,10 @@ a [Svelte 5 component](Map.svelte) in jsdom. The React cleanup disposes the
 first session. Recreating equivalent inputs 100 times causes no additional
 notifications. Two writes into a Svelte filter array before the first
 publication produce one applied snapshot with the final value. Both tests
-check center pixels on the live Wasm renderer and disposal on unmount.
+check center pixels and disposal on unmount. A marker reads the displayed
+camera through React's `useSyncExternalStore` or Svelte's `$presented`.
+Moving the center east by four CSS pixels leaves the marker at (8, 8)
+until presentation. It then moves to (4, 8) without another submission.
 The framework dependencies are local to this optional check.
 
 ```sh
@@ -43,7 +87,36 @@ D=docs/measurements/map-session
 npm install --prefix "$D" --no-save --package-lock=false --ignore-scripts \
   react@19.3.1 react-dom@19.3.1 svelte@5.60.2 jsdom@31.0.1
 node --conditions=browser "$D/frameworks.mjs"
+node --conditions=browser "$D/frameworks.mjs" --native
 ```
+
+## Coordinate comparison
+
+[coordinates.mjs](coordinates.mjs) loads the camera math behind `Map.project`
+and `Map.unproject` from a checkout of
+[MapLibre GL JS 6.23.0](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/ui/map.ts#L2180).
+Pass a checkout of that revision with its JS dependencies installed.
+Build both bindings as above, then run from the renderer root.
+
+```sh
+node docs/measurements/map-session/coordinates.mjs "$GL_JS"
+```
+
+Each projection uses nine positions near each of three centers at zooms
+0, 5.25 and 9.5, with bearings 90°, 37° and −58°. The viewport is 256 × 192
+CSS pixels at 1.5× with a 5 px margin. The forward error is the Euclidean
+distance in CSS pixels. Inverse queries use the GL JS point as input and
+measure the larger absolute error in longitude or latitude.
+
+| Projection | Points per binding | Max forward error, Wasm / Node (px) | Max inverse error, Wasm / Node (°) |
+| --- | ---: | ---: | ---: |
+| Mercator | 27 | 1.71e-11 / 1.71e-11 | 2.54e-12 / 2.53e-12 |
+| Globe | 27 | 1.05e-11 / 1.05e-11 | 4.83e-13 / 4.83e-13 |
+
+The check fails at 1e-6 px or 1e-7 degrees. It samples visible points on
+zero-pitch cameras. It does not compare horizon behavior, camera constraints,
+the projection transition or GL JS rendering. Rust checks the transition at
+zoom 11.5 against the actual output transform with rounded device dimensions.
 
 ## Equal submissions
 
@@ -71,3 +144,57 @@ Run after building Wasm.
 (cd "$ASSETS" && shasum -a 256 -c "$VM/docs/measurements/layer-edits/styles.sha256")
 node docs/measurements/map-session/updates.mjs "$VM" "$ASSETS"
 ```
+
+## Scoped overlays
+
+The overlay runs use the same layer and source names in the base and the
+fragment, with only the overlay filter reacting to changes. They repeat
+the mount, equality, pixel and cleanup checks on Wasm and Node.
+
+After installing the optional dependencies under [Frameworks](#frameworks), run
+
+```sh
+D=docs/measurements/map-session
+node --conditions=browser "$D/frameworks.mjs" --overlays
+node --conditions=browser "$D/frameworks.mjs" --overlays --native
+```
+
+The shared TypeScript session composes one document for the renderer. This
+keeps label collision, layer ordering and the existing atomic edit batch in
+one renderer. The app supplies ordinary Style Spec IDs. The session encodes
+scope and ID as a tuple and escapes the reserved prefix on base IDs. It
+qualifies local `ref`, layer sources, feature-state sources, state defaults,
+overrides and literal `global-state` keys. Source data, expression literals,
+match labels and sprite names stay unchanged. Image expressions still use
+the base sprite. Supporting scoped runtime images will require scope-aware
+lookup after evaluating computed names.
+
+Rust validates a fragment before structural publication. The session
+suspends a layer with an undeclared source and its referring children.
+Successful active paint and filter changes use the existing edit validator.
+The [Wasm call checks](../../../packages/ml2drender/tests/ergonomics.ts)
+observe zero calls on 100 fresh equal submissions and a view/state change,
+then one edit batch for two paint changes. The
+[shared overlay tests](../../../packages/ml2drender/tests/overlays.ts)
+cover colliding names, local state, failed edits, anchor removal and recovery,
+and a late resource from the first base in A → B → A.
+
+Use the same `VM` and `ASSETS` as above. [overlays.mjs](overlays.mjs)
+moves the local point layer, source and state into one overlay and checks
+three frames byte for byte against freshly rendered flat styles. With
+immutable inputs it then alternates radius and filter for 12 warm-ups and
+100 timed updates. Times run from submission through settlement, excluding
+input construction, drawing and resource I/O.
+
+```sh
+node docs/measurements/map-session/overlays.mjs "$VM" "$ASSETS"
+```
+
+| Base style | p50 µs | p95 µs |
+| --- | ---: | ---: |
+| Liberty | 127.1 | 1628.7 |
+| Americana | 182.0 | 742.3 |
+
+These are observations from one local run on the machine above. The base
+layer mappings are cached by captured object identity. The session still
+walks the layer order when a fragment's declarations change.

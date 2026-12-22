@@ -1,0 +1,214 @@
+import {
+  type Backend, type FeatureState, type StyleSpecification,
+  cloneStyleForProjection, validateState,
+} from './api.ts';
+import type { MapSnapshot, SessionDiagnostic } from './session.ts';
+import { capture } from './snapshot.ts';
+
+/** An independently owned Style Spec fragment. All IDs and state keys are local. */
+export interface MapOverlay {
+  /** Stable nonempty identity, unique in this snapshot. */
+  scope: string;
+  style: Pick<StyleSpecification, 'sources' | 'layers' | 'state'>;
+  /** A layer ID in the base style. Append while the anchor is absent. */
+  beforeId?: string;
+  globalState?: Record<string, unknown>;
+  featureState?: readonly FeatureState[];
+}
+
+export class OverlayError extends Error {
+  readonly path: string;
+  constructor(path: string, message: string) {
+    super(message);
+    this.path = path;
+  }
+}
+
+// A tuple cannot collide with a separator in a user ID. Escape the same
+// prefix on the base, including references to currently undeclared keys.
+function name(scope: string, id: string): string {
+  if (!scope) return id.startsWith('@') ? '@' + id : id;
+  return '@' + JSON.stringify([scope, id]);
+}
+
+// Only expression-bearing fields enter here. Keep literal data, match
+// labels, geographic objects, sprite names and feature property keys intact.
+function expressions<T>(value: T, scope: string): T {
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const [op, key] = value;
+    if (op === 'literal' || op === 'within' || op === 'distance') return value;
+    if (op === 'global-state' && value.length === 2 && typeof key === 'string') {
+      const scoped = name(scope, key);
+      return scoped === key ? value : [op, scoped] as T;
+    }
+    let copy: unknown[] | undefined;
+    for (let i = 0; i < value.length; i++) {
+      if (op === 'match' && i >= 2 && i % 2 === 0 && i < value.length - 1) continue;
+      const item = expressions(value[i], scope);
+      if (item !== value[i]) (copy ??= value.slice())[i] = item;
+    }
+    return (copy ?? value) as T;
+  }
+  let copy: Record<string, unknown> | undefined;
+  for (const [key, field] of Object.entries(value)) {
+    const item = expressions(field, scope);
+    if (item !== field) (copy ??= Object.assign(Object.create(null), value))[key] = item;
+  }
+  return (copy ?? value) as T;
+}
+
+type Layer = StyleSpecification['layers'][number];
+
+// Captured layer objects are immutable and private to the session. Changing
+// one overlay must not walk all the expressions of the underlying map again.
+const baseLayers = new WeakMap<Layer, Layer>();
+
+function scopedLayer(layer: Layer, scope: string): Layer {
+  const cached = !scope && baseLayers.get(layer);
+  if (cached) return cached;
+  const mapped: Record<string, unknown> = { ...layer, id: name(scope, layer.id) };
+  for (const key of ['source', 'ref'] as const) {
+    const id = mapped[key];
+    if (typeof id === 'string') mapped[key] = name(scope, id);
+  }
+  for (const key of ['layout', 'paint', 'filter']) {
+    if (key in mapped) mapped[key] = expressions(mapped[key], scope);
+  }
+  if (!scope) baseLayers.set(layer, mapped as Layer);
+  return mapped as Layer;
+}
+
+function append<T>(target: Record<string, T>, scope: string, fields?: Record<string, T>) {
+  for (const [key, value] of Object.entries(fields ?? {})) target[name(scope, key)] = value;
+}
+
+// Retain the original source objects, especially large inline GeoJSON.
+function reuse<T>(next: Record<string, T>, old?: Record<string, T>) {
+  const keys = Object.keys(next);
+  return old && keys.length === Object.keys(old).length && keys.every(key => next[key] === old[key]) ? old : next;
+}
+
+export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) {
+  const { style: base, overlays } = input;
+  if (!overlays?.length) return { style: base, diagnostics: Object.freeze([]) };
+  const sources: StyleSpecification['sources'] = Object.create(null);
+  const state: NonNullable<StyleSpecification['state']> = Object.create(null);
+  append(sources, '', base.sources);
+  append(state, '', base.state);
+  const diagnostics: SessionDiagnostic[] = [];
+  const anchors = new Set(base.layers.map(layer => layer.id));
+  const groups = new Map<string | undefined, Layer[]>();
+  const scopes = new Set<string>();
+  for (const [index, overlay] of overlays.entries()) {
+    const path = `overlays[${index}]`;
+    if (!overlay || typeof overlay.scope !== 'string' || !overlay.scope || scopes.has(overlay.scope)) {
+      throw new OverlayError(path + '.scope', 'Expected a unique, nonempty overlay scope');
+    }
+    const { scope, style, beforeId } = overlay;
+    scopes.add(scope);
+    if (!style || !Array.isArray(style.layers) || !style.sources || typeof style.sources !== 'object' || Array.isArray(style.sources)) {
+      throw new OverlayError(path + '.style', 'Expected sources and a layers array');
+    }
+    if (beforeId !== undefined && typeof beforeId !== 'string') {
+      throw new OverlayError(path + '.beforeId', 'Expected a base layer ID');
+    }
+    append(sources, scope, style.sources);
+    append(state, scope, style.state);
+    const anchor = beforeId !== undefined && anchors.has(beforeId) ? beforeId : undefined;
+    const group = groups.get(anchor) ?? [];
+    groups.set(anchor, group);
+    const byId = new Map<string, Layer>();
+    for (const [i, layer] of style.layers.entries()) {
+      if (!layer || typeof layer.id !== 'string' || byId.has(layer.id)) {
+        throw new OverlayError(`${path}.style.layers[${i}].id`, 'Expected a unique layer ID within the scope');
+      }
+      byId.set(layer.id, layer);
+    }
+    for (const [i, layer] of style.layers.entries()) {
+      const parent = 'ref' in layer && typeof layer.ref === 'string' ? byId.get(layer.ref) : layer;
+      if (parent && parent.type !== 'background' && 'source' in parent && typeof parent.source === 'string'
+        && !Object.hasOwn(style.sources, parent.source)) {
+        diagnostics.push(Object.freeze({
+          path: `${path}.style.layers[${i}].${parent === layer ? 'source' : 'ref'}`,
+          message: `Layer "${layer.id}" is waiting for source "${parent.source}" in scope "${scope}"`,
+        }));
+        continue;
+      }
+      group.push(scopedLayer(layer, scope));
+    }
+  }
+
+  const layers: Layer[] = [];
+  function insert(group?: Layer[]) {
+    if (!group) return;
+    for (const layer of group) {
+      const old = previous?.layers[layers.length];
+      layers.push(old?.id === layer.id ? capture(layer, old) as Layer : layer);
+    }
+  }
+  for (const layer of base.layers) {
+    insert(groups.get(layer.id));
+    layers.push(scopedLayer(layer, ''));
+  }
+  insert(groups.get(undefined));
+  const old = previous ?? base;
+  const style: StyleSpecification = {
+    ...base, sources: reuse(sources, old.sources), layers,
+  };
+  if (base.state || Object.keys(state).length) style.state = reuse(state, old.state);
+  if (base.projection) style.projection = expressions(base.projection, '');
+  if (base.sky) style.sky = expressions(base.sky, '');
+  if (base.light) style.light = expressions(base.light, '');
+  if (base.terrain?.source?.startsWith('@')) style.terrain = { ...base.terrain, source: name('', base.terrain.source) };
+  return { style, diagnostics: Object.freeze(diagnostics) };
+}
+
+// Reuse the scoped entry while a captured feature stays in the same fragment.
+// Captures are private to the session and may be shared across revisions.
+const scopedFeatures = new WeakMap<FeatureState, { scope: string; entry: FeatureState }>();
+
+function scopedFeature(scope: string, entry: FeatureState) {
+  if (!scope && !entry.source.startsWith('@')) return entry;
+  const cached = scopedFeatures.get(entry);
+  if (cached?.scope === scope) return cached.entry;
+  const mapped = { ...entry, source: name(scope, entry.source) };
+  scopedFeatures.set(entry, { scope, entry: mapped });
+  return mapped;
+}
+
+export function composeState(input: MapSnapshot) {
+  if (!input.overlays?.length) return input;
+  const globalState: Record<string, unknown> = Object.create(null);
+  const featureState: FeatureState[] = [];
+  function add(scope: string, fragment: MapSnapshot | MapOverlay) {
+    validateState(fragment);
+    append(globalState, scope, fragment.globalState);
+    for (const entry of fragment.featureState ?? []) {
+      featureState.push(scopedFeature(scope, entry));
+    }
+  }
+  add('', input);
+  for (const [index, overlay] of input.overlays.entries()) {
+    try {
+      add(overlay.scope, overlay);
+    } catch (error) {
+      throw new OverlayError(`overlays[${index}]`, (error as Error).message);
+    }
+  }
+  return { globalState, featureState };
+}
+
+// The ordinary renderer accepts lenient full styles. Check overlay declarations
+// separately before a replacement, or when an inactive layer evades edit validation.
+export function validateOverlays(backend: Backend, next: MapSnapshot, previous?: MapSnapshot) {
+  for (const [index, overlay] of (next.overlays ?? []).entries()) {
+    if (previous?.overlays?.[index]?.style === overlay.style) continue;
+    try {
+      const { sources, layers, state } = overlay.style;
+      backend.validateOverlay(JSON.stringify(cloneStyleForProjection({ version: 8, sources, layers, state })));
+    } catch (error) {
+      throw new OverlayError(`overlays[${index}].style`, (error as Error).message);
+    }
+  }
+}

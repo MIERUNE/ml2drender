@@ -188,6 +188,10 @@ await update({ style, view, globalState: { selectedId } });
   Omitted state overrides are cleared. An invalid update leaves the previous revision available.
   Equal inputs return `unchanged`. A newer input supersedes a pending submission, even when returning
   to the currently applied value. Equal pending submissions share a promise.
+- Keep passing the complete `featureState` array. On a warm renderer a session can send just
+  the changed features. Omitting a property clears that override and omitting a feature clears
+  its state. [Transfer measurements](docs/measurements/map-session/feature-state.md) cover both packages.
+- Include [scoped overlays](#keep-an-overlay-across-base-style-changes) to keep application layers across base changes.
 - The session batches paint, layout, filter and zoom edits. Structural changes and edits to a style
   with legacy `ref` layers use the full document. An update during an outstanding draw may start
   a new renderer so the old download cannot block publication.
@@ -199,7 +203,37 @@ await update({ style, view, globalState: { selectedId } });
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
 
-See the [React and Svelte checks](docs/measurements/map-session/README.md) for lifecycle examples.
+#### Read the displayed map
+
+Use `session.presented` for clicks and markers. It changes after a successful synchronous
+`present(frame, draw)`. A new submission or a finished render can leave the old map on screen.
+The store returns `undefined` before the first presentation and after disposal.
+
+```ts
+const { getSnapshot, subscribe } = session.presented;
+const stop = subscribe(map => {
+  // Called immediately and after each display change. Hide the marker if there is no point.
+  const point = map?.project([139.767, 35.681]);
+  marker.hidden = !point;
+  if (point) marker.style.transform = `translate(${point[0]}px, ${point[1]}px)`;
+});
+
+function locationAt(x: number, y: number) {
+  return getSnapshot()?.unproject([x, y]);
+}
+// Call stop() in component cleanup.
+```
+
+Coordinates are CSS pixels from the top left of the displayed image. Size the image's CSS box
+to `view.width` × `view.height`. The camera accounts for pixel ratio, cropped margin, bearing,
+zoom limits and the style's evaluated projection. Mercator preserves explicit longitude wraps.
+An offscreen position can have valid coordinates. Hidden globe points and pixels beyond the globe
+return `null`. The explicit CRS API on `ProjectedRenderer` uses CRS units instead.
+
+React can read `useSyncExternalStore(subscribe, getSnapshot)`. In Svelte, bind
+`const presented = session.presented` and read `$presented` in markup.
+See the [React and Svelte checks](docs/measurements/map-session/README.md) and the
+[interactive map design and GL JS feature roadmap](docs/interactive-map-api.md).
 
 ### Updating a style
 
@@ -207,6 +241,48 @@ Use `await renderer.editLayers(edits)` to apply paint, layout, filter and zoom c
 If validation fails, the entire batch is rejected. Changes survive cache expiry on both backends.
 When the renderer needs a new core, it restores the latest values in at most one batch.
 Use `await renderer.setStyle(style)` to replace the style and start from its declarations.
+
+### Keep an overlay across base style changes
+
+Give each fragment a stable, nonempty `scope`. The base and every overlay may reuse the
+same source, layer and feature IDs, and the same global state keys.
+
+```ts
+import { createMapSession, type MapOverlay } from '@ml2drender/wasm';
+
+const session = createMapSession();
+const pins: MapOverlay = {
+  scope: 'search',
+  beforeId: 'road-labels',
+  style: {
+    sources: { points: { type: 'geojson', data: {
+      type: 'Feature', id: 42, properties: {},
+      geometry: { type: 'Point', coordinates: [139.767, 35.681] },
+    } } },
+    state: { color: { default: '#0077bb' } },
+    layers: [{
+      id: 'dots', source: 'points', type: 'circle',
+      paint: { 'circle-color': ['case', ['boolean', ['feature-state', 'selected'], false],
+        '#ff5522', ['global-state', 'color']] },
+    }],
+  },
+  featureState: [{ source: 'points', id: 42, state: { selected: true } }],
+};
+
+await session.submit({ style, view, overlays: [pins] });
+await session.submit({ style: nightStyle, view, overlays: [pins] });
+await session.submit({ style: nightStyle, view }); // Remove the overlay and its state.
+```
+
+- `beforeId` names a base layer. Fragments at the same anchor follow array order.
+  A missing anchor moves the fragment to the end until the anchor returns.
+- A layer can refer only to local sources and local `ref` parents. A missing local
+  source suspends its layers with diagnostics. Supplying the source activates them.
+  Duplicate scopes, duplicate local layer IDs and invalid overlay expressions reject the update.
+- Top-level overrides affect the base. Each overlay has its own `globalState` and
+  `featureState`. Omitting a global override restores the local default.
+  All fragments use the base projection, glyphs and sprites. Session overlays do not yet
+  accept runtime image registrations.
 
 ### Rendering methods
 
@@ -410,6 +486,8 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 | GL JS render tests, default build (1471 applicable) | 1456 pass / 15 fail (99.0%) |
 | GL JS render tests with `font-faces` (1475 applicable) | 1462 pass / 13 fail (99.1%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
+
+GL JS render tests use GL JS's text edge width. Projected view snapshots have no GL JS reference and use the sharper `TextQuality::Sharp` (Rust `Renderer::set_text_quality`). See the [text edge measurements](docs/measurements/text-quality.md).
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 

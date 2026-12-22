@@ -100,7 +100,11 @@ pub fn draw_symbol_layer(
     let res = Resolved::for_view(layer, ctx, &first.tile);
     let constant_or = |name: crate::expression::style::Paint, default: f64| {
         let p = layer.paint(name);
-        if p.is_feature_constant() { num(&ctx.paint(layer, name, None, &first.tile)) } else { default }
+        if !ctx.has_paint_transition(layer.index) && p.is_feature_constant() {
+            num(&ctx.paint(layer, name, None, &first.tile))
+        } else {
+            default
+        }
     };
     let compare = tile_draw_order(ctx.transform);
     let mut order: Vec<usize> = (0..buckets.len()).collect();
@@ -506,6 +510,7 @@ fn rotate(v: P, a: f64) -> P {
 #[allow(clippy::large_enum_variant)]
 enum PassPaintKind<'a, 'env> {
     Fixed([Value; 5]),
+    Direct { layer: &'a Layer, keys: [crate::expression::style::Paint; 5] },
     Scan { layer: &'a Layer, scan: crate::expression::plan::PropertyScan<'env>, needs_state: bool },
 }
 
@@ -548,7 +553,9 @@ impl<'a: 'env, 'env> PassPaint<'a, 'env> {
             )
         };
         let props = keys.map(|k| layer.paint(k));
-        if props.iter().all(|p| p.is_feature_constant()) {
+        if ctx.has_paint_transition(layer.index) {
+            Self { halo_const: None, kind: PassPaintKind::Direct { layer, keys } }
+        } else if props.iter().all(|p| p.is_feature_constant()) {
             let fixed = props.map(|p| ctx.eval(p, None, &bucket.tile, ctx.transform.zoom));
             let halo_const = Some(num(&fixed[3]));
             Self { halo_const, kind: PassPaintKind::Fixed(fixed) }
@@ -585,8 +592,13 @@ fn paint_for(
 ) -> Paint {
     let feature = &bucket.features[sym.feature];
     let override_color = if is_text { feature.text_colors.get(section).copied().flatten() } else { None };
+    let direct;
     let row: &[Value] = match &mut pass.kind {
         PassPaintKind::Fixed(fixed) => fixed,
+        PassPaintKind::Direct { layer, keys } => {
+            direct = keys.map(|k| ctx.paint(layer, k, Some(&feature.f), &bucket.tile));
+            &direct
+        }
         PassPaintKind::Scan { layer, scan, needs_state } => {
             let state = needs_state.then(|| ctx.feature_state(layer, &feature.f)).flatten();
             scan.evaluate_with_state(&feature.f.feature, state)
@@ -1243,7 +1255,9 @@ fn draw_symbol(
         size *= (0.5 + 0.5 * distance_ratio).clamp(0.0, 4.0);
     }
     let font_scale = if m.is_text { size / 24.0 } else { size };
-    let gamma_base = 0.105 / dpr as f32;
+    let edge = if m.is_text { ctx.text_quality.edge_gamma() } else { 0.105 };
+    // The globe shader scales this width by each pixel's depth.
+    let gamma_base = edge / dpr as f32;
     let fs = font_scale as f32;
     let globe_pitched = globe_warp.filter(|_| pitch_with_map);
     let uniform_sincos = match item.positions {
