@@ -303,7 +303,7 @@
     "projection/globe/collision-icon-text-translate-map": {
       "max_diff_pixels": 21,
       "max_hyab_rmse": 0.005771,
-      "reason": "Collision debug boxes at viewport-translated icon edges."
+      "reason": "GL JS on Metal matches the renderer and differs at the same 21 pixels from the upstream collision debug image."
     },
     "projection/globe/collision-text-point-pole-to-pole": {
       "max_diff_pixels": 27,
@@ -313,12 +313,12 @@
     "projection/globe/icon-text-translate-viewport": {
       "max_diff_pixels": 22,
       "max_hyab_rmse": 0.008385,
-      "reason": "Viewport translation near icon sampling boundaries."
+      "reason": "Viewport translation near icon sampling boundaries. GL JS on Metal matches the renderer and differs at the same 22 pixels from upstream."
     },
     "regressions/mapbox-gl-js#5740": {
       "max_diff_pixels": 4,
       "max_hyab_rmse": 0.052383,
-      "reason": "fill-pattern cross-fade edge residual after zooming from 0 to 1.1."
+      "reason": "After zooming from 0 to 1.1 and waiting 1000 ms, GL JS on Metal and the renderer differ from upstream at the same four pixels on the left edge."
     },
     "regressions/mapbox-gl-native#11729": {
       "max_diff_pixels": 606,

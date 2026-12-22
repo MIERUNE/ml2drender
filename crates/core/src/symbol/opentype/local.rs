@@ -94,6 +94,23 @@ impl LocalFont {
         Some(Self { face, scale: Default::default() })
     }
 
+    /// Rasterize unhinted outlines on a quarter-texel vertical grid. Useful
+    /// for canvas-style fallbacks that preserve fractional stem positions.
+    /// This changes the ink mask, never the shaped advances.
+    #[must_use]
+    pub fn with_unhinted_outlines(mut self) -> Self {
+        self.face.host_rasterizer().hints = None;
+        self
+    }
+
+    /// Thicken a regular face when the requested heavier weight is missing.
+    /// Apply a 0.03 em stroke and increase edge coverage without changing advances.
+    #[must_use]
+    pub fn with_synthetic_bold(mut self) -> Self {
+        self.face.host_rasterizer().synthetic_bold = true;
+        self
+    }
+
     /// Whether the font maps every code point of `text` to a glyph.
     pub fn covers(&self, text: &str) -> bool {
         text.chars().all(|c| self.face.covers(c as u32))
@@ -277,6 +294,32 @@ mod tests {
         r.provide("declared.ttf", None);
         assert!(r.needs().is_empty());
         assert!(r.render().unwrap().as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn host_rasterization_preserves_advances_and_default_masks() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/render/assets/fonts/arimo/files/arimo-latin-400-normal.woff2");
+        let bytes = std::fs::read(path).unwrap();
+        let font = || LocalFont::new(&bytes).unwrap();
+        let draw = |face: LocalFont| {
+            let mut glyphs = LocalGlyphs::default();
+            assert_eq!(glyphs.insert_from_font("Host", "e", &face), Ok(true));
+            glyphs.lookup("Host", "e").unwrap()
+        };
+        let normal = draw(font());
+        let unhinted = draw(font().with_unhinted_outlines());
+        let bold = draw(font().with_synthetic_bold());
+        assert_eq!(normal.metrics.advance, unhinted.metrics.advance);
+        assert_eq!(normal.metrics.advance, bold.metrics.advance);
+        assert_ne!(normal.bitmap, unhinted.bitmap);
+        let ink = |g: &Glyph| g.bitmap.iter().filter(|&&p| p >= 192).count();
+        assert!(ink(&bold) > ink(&normal));
+        assert_eq!(normal.bitmap, draw(font()).bitmap);
+        assert_eq!(
+            draw(font().with_synthetic_bold().with_unhinted_outlines()).bitmap,
+            draw(font().with_unhinted_outlines().with_synthetic_bold()).bitmap
+        );
     }
 
     #[test]

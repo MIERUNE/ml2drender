@@ -1,4 +1,4 @@
-"""Install the Noto subsets served by GL JS as local://fonts/ in render tests."""
+"""Install the GL JS font subsets and the local fallback faces used by the CLI."""
 import hashlib
 import io
 import subprocess
@@ -15,25 +15,51 @@ PACKAGES = [
 ]
 
 
+# Arimo is metrically compatible with Arial. Only the local glyph host uses it.
+ARIMO = ("arimo", "5.2.6", "0f67c9d031d88c9cf49928aab5de07532904691675a3484cc72160f3f4009c37cd8996a93c35ca69f9515f8643bb2c70908fe88b327dc999307412fbe4c167a1", ("latin",))
+
+
+# Host fallback only. Keep the Noto 2.001 outlines used for the Linux
+# comparison independent of the declared WOFF2 faces in the GL JS styles.
+NOTO_REV = "20bc5918912503bc1537a407a694738c33c048aa"  # v20201206-phase3
+LOCAL_NOTO = {
+    "LICENSE":
+        "89013c1965ebf40bffa4c7eb74554a5f390a1992d0c33d34f38a6a6c9648d2d5e663a8e51fa8426fdf2c6c2fff5bb8dedf08e282829659a6b4a950dff7835ec0",
+    "hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Regular.ttf":
+        "c141de23851e0838280aa32639b0f26f5220f5e687e5ffaddbd81a08c5d9046a313969731b7853d29f70426ffad1c28e4c84661985db70ac6a5b9eab1bc61d4d",
+    "hinted/ttf/NotoSansKhmer/NotoSansKhmer-Regular.ttf":
+        "7a26b70c981c581b3c4332a0b36228dd719c0d6d3bd069253a74f80dcbdf9fa38042eda49cdd1251a810556850a636ab336092945cd8e582e7f9a213d240f2fb",
+}
+
+
+def fetch(url, digest):
+    data = subprocess.check_output(["curl", "-fsSL", "--retry", "3", url])
+    if hashlib.sha512(data).hexdigest() != digest:
+        raise SystemExit(f"Unexpected checksum for {url}")
+    return data
+
+
+def save(path, contents):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.read_bytes() == contents:
+        return
+    with path.open("xb") as dst:
+        dst.write(contents)
+
+
 def install(dest):
-    for script, version, digest in PACKAGES:
-        name = f"noto-sans-{script}"
+    noto = [(f"noto-sans-{s}", v, digest, (s, "latin") if s == "hebrew" else (s,)) for s, v, digest in PACKAGES]
+    for name, version, digest, subsets in [*noto, ARIMO]:
         url = f"https://registry.npmjs.org/@fontsource/{name}/-/{name}-{version}.tgz"
-        data = subprocess.check_output(["curl", "-fsSL", "--retry", "3", url])
-        if hashlib.sha512(data).hexdigest() != digest:
-            raise SystemExit(f"Unexpected {name} checksum")
-        subsets = (script, "latin") if script == "hebrew" else (script,)
+        data = fetch(url, digest)
         files = ["LICENSE"] + [f"files/{name}-{lang}-400-normal.woff2" for lang in subsets]
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
             for file in files:
-                path = dest / name / file
-                path.parent.mkdir(parents=True, exist_ok=True)
                 with archive.extractfile(f"package/{file}") as src:
-                    contents = src.read()
-                if path.exists() and path.read_bytes() == contents:
-                    continue
-                with path.open("xb") as dst:
-                    dst.write(contents)
+                    save(dest / name / file, src.read())
+    for file, digest in LOCAL_NOTO.items():
+        url = f"https://raw.githubusercontent.com/notofonts/noto-fonts/{NOTO_REV}/{file}"
+        save(dest / "local-noto" / Path(file).name, fetch(url, digest))
 
 
 if __name__ == "__main__":

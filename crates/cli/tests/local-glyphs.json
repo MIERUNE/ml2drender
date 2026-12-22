@@ -5,13 +5,15 @@
       "text": ["भा", "र", "त"]
     },
     "Open Sans Regular,Arial Unicode MS Regular": {
-      "fonts": ["fonts/noto-sans-hebrew/files/noto-sans-hebrew-latin-400-normal.woff2"],
+      "fonts": ["fonts/arimo/files/arimo-latin-400-normal.woff2"],
+      "unhinted": true,
       "text": ["A", "B", "e", "t", "x"]
     },
     "Open Sans Semibold,Arial Unicode MS Bold": {
+      "synthetic_bold": true,
       "fonts": [
-        "fonts/noto-sans-devanagari/files/noto-sans-devanagari-devanagari-400-normal.woff2",
-        "fonts/noto-sans-khmer/files/noto-sans-khmer-khmer-400-normal.woff2"
+        "fonts/local-noto/NotoSansDevanagari-Regular.ttf",
+        "fonts/local-noto/NotoSansKhmer-Regular.ttf"
       ],
       "text": ["दे", "व", "ना", "ग", "री", "តី", "រ", "វិ", "ថី", "ព្រះ", "ស៊ី", "សុ", "វ", "ត្តិ"]
     }

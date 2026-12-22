@@ -419,6 +419,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
         }
     }
 
+    let upstream_count = results.len();
     let projected = run_projected(filter, &suite, out_dir, &mut results);
 
     let mut md = format!(
@@ -466,7 +467,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
     let quality = suite.quality.lock().unwrap();
     fs::write(out_dir.join("hyab.json"), json!({"levels": pixelmatch::LEVELS,"cases": *quality}).to_string()).unwrap();
     invalid |= !quality::report(&suite.policy, &results, &quality, filter, &mut md);
-    metal::report(suite.metal, out_dir, &mut md);
+    metal::report(suite.metal, out_dir, &results[..upstream_count], &mut md);
     print!("{md}");
     fs::write(out_dir.join("summary.md"), &md).unwrap();
     fs::write(out_dir.join("results.json"), serde_json::to_string_pretty(&results).unwrap()).unwrap();

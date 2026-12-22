@@ -579,14 +579,14 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 | Suite | Result |
 |---|---|
 | GL JS render tests, default build (1471 applicable) | 1456 pass / 15 fail (99.0%) |
-| GL JS render tests with `font-faces` (1475 applicable) | 1462 pass / 13 fail (99.1%) |
+| GL JS render tests with `font-faces` (1475 applicable) | 1466 pass / 9 fail (99.4%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 GL JS render tests use GL JS's text edge width. Projected view snapshots have no GL JS reference and use the sharper `TextQuality::Sharp` (Rust `Renderer::set_text_quality`). See the [text edge measurements](docs/measurements/text-quality.md).
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 
-If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` adds the Noto subsets used by the font tests.
+If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` installs the Noto and Arimo files used by the font tests.
 
 The runner replays untimed camera, state, inline style, paint, layout, filter and
 layer zoom range updates on one renderer. It can also replay changes to
@@ -601,9 +601,10 @@ for other accepted sequences and remaining exclusions.
 The [fixture runner](docs/measurements/static-fixtures.md) also covers unpitched Mercator roll,
 static PNG-backed canvases and a single play/pause update.
 
+The `font-faces` runner passes all six [local glyph cases](docs/measurements/host-glyphs.md#local-fonts-in-ci) with fonts rasterized in Rust. Across the nine upstream failures, [a GL JS comparison on Metal](docs/measurements/gl-js-metal.md#checking-the-remaining-nine-cases) found zero pixelmatch differences in eight cases. The upstream results still count all nine failures.
+
 With `font-faces`, the 391 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
-- Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari. The `font-faces` runner substitutes [Noto glyphs drawn in Rust](docs/measurements/host-glyphs.md#glyphs-drawn-from-noto-in-ci), which bring 2 of 6 such cases within tolerance.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
 - Locale-sensitive collation, and `number-format` in locales other than en-US.
 - Sub-pixel rounding of the GPU the reference images were drawn with (SwiftShader snaps vertices to 1/16 px). It moves a pixel row or texel in a few tests.
