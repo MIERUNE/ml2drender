@@ -334,8 +334,8 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1465 applicable) | 1450 pass / 15 fail (99.0%) |
-| GL JS render tests with `font-faces` (1469 applicable) | 1454 pass / 15 fail (99.0%) |
+| GL JS render tests, default build (1471 applicable) | 1456 pass / 15 fail (99.0%) |
+| GL JS render tests with `font-faces` (1475 applicable) | 1460 pass / 15 fail (99.0%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
@@ -348,12 +348,14 @@ layers, sources and local PNG images. The runner draws the initial view
 before live edits. An idle wait settles pending resource loads. Before the
 first frame, an empty map can load a local style or add a source and its
 matching layer. A single PNG can also be supplied with density and SDF options.
-See [runtime edit coverage](docs/measurements/live-layer-edits.md) for
-accepted sequences and remaining exclusions.
+The CLI can also sample a batch of [timed color and translation changes](docs/measurements/timed-paint.md)
+at the fixture's requested times. See [runtime edit coverage](docs/measurements/live-layer-edits.md)
+for other accepted sequences and remaining exclusions.
 
-The [static fixture runner](docs/measurements/static-fixtures.md) covers unpitched Mercator roll and PNG-backed canvases under the conditions described there.
+The [fixture runner](docs/measurements/static-fixtures.md) also covers unpitched Mercator roll,
+static PNG-backed canvases and a single play/pause update.
 
-With `font-faces`, the 397 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
+With `font-faces`, the 391 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
 
 - Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.

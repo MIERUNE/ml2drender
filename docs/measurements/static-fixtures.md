@@ -9,8 +9,9 @@ camera and source APIs are unchanged.
   only for static views whose layers do not read the original bearing.
 - The [GL JS harness](https://github.com/maplibre/maplibre-gl-js/blob/e99b5baab06c25354812490f9565ebd97b0dd8cf/test/integration/render/render.test.ts)
   draws the fixture PNG into a canvas at its natural size. Use the existing
-  image quad with the same coordinates and raster paint. Canvas playback,
-  updates, nonlocal URLs and mismatched IDs stay out of scope.
+  image quad with the same coordinates and raster paint. Nonlocal URLs and
+  mismatched IDs stay out of scope. A later change covers a single update
+  as described below.
 
 | GL JS suite | Pass | Known failure | Skip |
 | --- | ---: | ---: | ---: |
@@ -30,6 +31,30 @@ pixelmatch differences. All thirteen meet the upstream thresholds.
 (`71051fbcf805b09e` native, `b9ceee812d699d54` Wasm). Both differ from
 the reference by three pixels with HyAB RMSE 0.0313893. The new case uses
 the same three-pixel and 0.03139 limits. Existing limits are unchanged.
+
+## Pausing a PNG-backed canvas
+
+The CLI recognizes an untimed wait followed by one `updateFakeCanvas` on a
+matching local canvas with `animate: false` and raster fading disabled.
+The canvas must belong to a single source.
+GL JS draws a PNG while playing, pauses and draws another PNG while paused.
+[`CanvasSource.pause`](https://github.com/maplibre/maplibre-gl-js/blob/e99b5baab06c25354812490f9565ebd97b0dd8cf/src/source/canvas_source.ts)
+uploads the playing frame. The next draw updates that texture only if the
+second PNG resized the canvas. The CLI reads both PNG dimensions, draws the
+initial image and replaces the image URL via the existing inline style
+replay on the same renderer. This is a fixture adapter for local files.
+
+For `canvas/update`, both PNGs are 960 × 540. The playing frame matches
+the GL JS reference exactly. Keeping the initial image or displaying the
+post-pause frame instead changes 2,312 of the 4,096 pixels on WASI.
+The fixture uses the default quality limits. The test
+`canvas_pause_keeps_the_playing_frame_unless_the_canvas_resizes` covers
+both size branches and invalid paths.
+
+After the [five timed paint cases](timed-paint.md), this case brings
+native and WASI SIMD from 1,455 to 1,456 passes.
+Native with `font-faces` goes from 1,459 to 1,460. All retain the same
+15 failures and 11 passing projection snapshots.
 
 ## Reproduction
 
