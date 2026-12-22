@@ -152,6 +152,29 @@ console.log('ok: dynamic layer edits, rollback, toStyle sync, and ttlMs=0 replay
     assert.deepEqual(new Set(restored[0]), new Set(accepted));
     await r.setStyle(polygonStyle);
     assert.deepEqual(await expire(), []);
+
+    // A reset differs from the child's inherited declaration even when the
+    // child's own JSON omits the key. Restoring the inherited value is a no-op.
+    await r.setStyle({
+      ...polygonStyle,
+      layers: [
+        { id: 'parent', type: 'fill', source: 's', minzoom: 4, maxzoom: 8, layout: { visibility: 'none' } },
+        { id: 'child', ref: 'parent', paint: { 'fill-color': '#00ff00' } },
+      ],
+    } as unknown as StyleSpecification);
+    const resets: LayerEdit[] = [
+      { type: 'layout', id: 'child', property: 'visibility', value: null },
+      { type: 'zoom-range', id: 'child', min: null, max: null },
+    ];
+    await r.editLayers(resets);
+    assert.deepEqual(await expire(), [resets]);
+    assert.deepEqual(centerPixel((await r.renderView(view)).data, 64), [0, 255, 0, 255]);
+    const projected = r.projected({ name: 'eqc', projjson: {} }).toStyle({ tiles: () => 'tile' });
+    assert.equal(projected.layers[0].layout?.visibility, 'none');
+    assert.equal(projected.layers[1].layout?.visibility, undefined);
+    await r.setLayoutProperty('child', 'visibility', 'none');
+    await r.setLayerZoomRange('child', 4, 8);
+    assert.deepEqual(await expire(), []);
   } finally {
     clock.mock.restore();
     r.dispose();

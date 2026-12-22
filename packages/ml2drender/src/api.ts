@@ -240,7 +240,7 @@ export interface ProjectedRenderer {
    * `getTile`, whose URL templates (`{z}/{x}/{y}` of the CRS's grid) `tiles` gives for each source: vector and
    * GeoJSON sources become vector sources (layers of a GeoJSON source read the layer named after it), raster and
    * image sources raster sources, raster-dem sources terrarium ones, all of 512 px tiles. Layers of other sources
-   * (video) are left out. The style is the one given to `init`.
+   * (video) are left out. The style includes successful edits since `init` or the last `setStyle`.
    */
   toStyle(options: { tiles: (source: string) => string }): StyleSpecification;
 }
@@ -594,10 +594,27 @@ function applyEditsToStyleSnapshot(style: StyleSpecification, edits: Iterable<La
   }
 }
 
-// LayerEditor freezes inherited fields when it loads the style. In particular,
-// clearing an inherited value can be significant even if the child has no local key.
+// Match LayerEditor: freeze direct references before applying any edits.
+// Only the fields present on the original parent override the child. Paint is local.
+function resolveLayerRefs(layers: LayerSpecification[]): LayerSpecification[] {
+  if (!layers.some(layer => 'ref' in layer)) return layers;
+  const byId = new Map(layers.map(layer => [layer.id, layer]));
+  const inherited = new Set(['type', 'source', 'source-layer', 'filter', 'layout', 'minzoom', 'maxzoom']);
+  return layers.map(layer => {
+    if (!('ref' in layer) || typeof layer.ref !== 'string') return layer;
+    const parent = byId.get(layer.ref);
+    if (!parent || 'ref' in parent) return layer;
+    const resolved: Record<string, unknown> = { ...layer };
+    delete resolved.ref;
+    for (const [key, value] of Object.entries(parent)) {
+      if (inherited.has(key)) resolved[key] = value;
+    }
+    // toStyle edits layout objects in place. A child must own its copy.
+    return structuredClone(resolved) as LayerSpecification;
+  });
+}
+
 function restoresOriginal(layer: LayerSpecification, edit: LayerEdit): boolean {
-  if ('ref' in layer) return false;
   if (edit.type === 'zoom-range') {
     return (layer.minzoom ?? null) === edit.min && (layer.maxzoom ?? null) === edit.max;
   }
@@ -625,7 +642,7 @@ export class StyleSnapshot {
    * so later mutations of caller-owned arrays cannot affect either snapshot. */
   record(json: string): void {
     if (json === '[]') return;
-    this.#layers ??= new Map(this.#base.layers.map(layer => [layer.id, layer]));
+    this.#layers ??= new Map(resolveLayerRefs(this.#base.layers).map(layer => [layer.id, layer]));
     for (const edit of JSON.parse(json) as LayerEdit[]) {
       const key = JSON.stringify([edit.id, edit.type, 'property' in edit ? edit.property : null]);
       const layer = this.#layers.get(edit.id);
@@ -833,7 +850,7 @@ export function projectedStyle(style: StyleSpecification, name: string, tiles: (
     else if (source.type === 'raster' || source.type === 'image') sources[id] = { type: 'raster', tileSize: 512, ...common };
     else if (source.type === 'raster-dem') sources[id] = { type: 'raster-dem', tileSize: 512, encoding: 'terrarium', ...common };
   }
-  const layers = style.layers.flatMap((layer): LayerSpecification[] => {
+  const layers = resolveLayerRefs(style.layers).flatMap((layer): LayerSpecification[] => {
     if (!('source' in layer) || typeof layer.source !== 'string') return [layer];
     if (!sources[layer.source]) return [];
     return [style.sources[layer.source].type === 'geojson' ? { ...layer, 'source-layer': layer.source } as LayerSpecification : layer];
