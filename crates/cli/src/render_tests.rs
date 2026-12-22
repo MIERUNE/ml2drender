@@ -4,7 +4,6 @@
 mod local;
 mod metal;
 mod structure;
-mod transitions;
 
 use crate::{Tally, find_files, pixelmatch, quality, read_json};
 use ml2drender::expression;
@@ -368,9 +367,6 @@ pub fn run(root: &Path, filter: Option<&str>) {
         } else {
             static_fixture(&mut style);
         }
-        if let Some(samples) = transitions::sample(&style) {
-            style["metadata"]["test"]["operations"] = Value::Array(samples);
-        }
         let image = initial_image(&mut style);
         let mut layer_types: BTreeSet<String> = style["layers"]
             .as_array()
@@ -715,6 +711,8 @@ fn new_renderer(
     let mut r = Renderer::from_style(&compile_style(style)?, view);
     if let Some(p) = projected {
         r.set_projected_view(p).map_err(|e| e.to_string())?;
+        // Our own views have no GL JS reference.
+        r.set_text_quality(ml2drender::TextQuality::Sharp);
     } else {
         let t = &style["metadata"]["test"];
         r.set_cross_source_collisions(t["crossSourceCollisions"].as_bool().unwrap_or(true));
@@ -739,6 +737,7 @@ fn final_paint_style(style: &Value) -> Option<Value> {
     };
     if !ops.iter().any(|op| op[0] == "setPaintProperty")
         || !ops.iter().all(|op| op[0] == "setPaintProperty" || op[0] == "wait")
+        || ops.iter().any(|op| op[0] == "wait" && op.get(1).and_then(Value::as_f64).is_some())
     {
         return None;
     }
@@ -1143,9 +1142,7 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
     // keep raster cross-fade zoom-out timelines (`raster-fade-duration`) out of timed replay.
     let has_timed_wait = ops.clone().any(|op| op[0] == "wait" && op.get(1).and_then(Value::as_f64).is_some());
     let has_untimed_edit = ops.clone().any(|op| {
-        op[0].as_str().is_some_and(|name| {
-            matches!(name, "addImage" | "removeImage" | "setPaintProperty") || structure::is_operation(name)
-        })
+        op[0].as_str().is_some_and(|name| matches!(name, "addImage" | "removeImage") || structure::is_operation(name))
     });
     let has_raster_fade = style["layers"].as_array().into_iter().flatten().any(|l| {
         l["type"] == "raster" && l["paint"].get("raster-fade-duration").and_then(Value::as_f64).is_some_and(|d| d > 0.0)
@@ -1167,11 +1164,7 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
                     && op.get(4).is_none()
                     && op[2].as_str().is_some_and(|k| rule("layout_properties", k).is_none())
             }
-            Some("setPaintProperty") => {
-                op.get(3).is_some()
-                    && op.get(4).is_none()
-                    && op[2].as_str().is_some_and(|key| !key.ends_with("-transition"))
-            }
+            Some("setPaintProperty") => op.get(3).is_some() && op.get(4).is_none(),
             Some("setLayerZoomRange") => op.get(3).is_some() && op.get(4).is_none(),
             Some("setFilter") => op.get(2).is_some() && op.get(3).is_none(),
             Some("addImage") => structure::image_path(op).is_some(),
@@ -1364,8 +1357,8 @@ mod tests {
         let mut style = json!({"version":8,"sources":{"g":{"type":"geojson","data":{
             "type":"Polygon","coordinates":[[[-10,-10],[-10,10],[10,10],[10,-10],[-10,-10]]]
         }}},"layers":[{"id":"f","type":"fill","source":"g","paint":{"fill-color":"red"}}]});
-        let draw =
-            |s: &Value| render(s, View::tile(0, 0, 0, 512), None, None, &empty_suite(), Path::new("outline")).unwrap();
+        let view = View { tiled: false, ..View::tile(0, 0, 0, 512) };
+        let draw = |s: &Value| render(s, view, None, None, &empty_suite(), Path::new("outline")).unwrap();
         let initial = draw(&style);
         let mut end = style.clone();
         end["layers"][0]["paint"]["fill-outline-color"] = json!("blue");
@@ -1375,7 +1368,6 @@ mod tests {
             style["metadata"] = json!({"test":{"operations":[
                 ["wait"], ["setPaintProperty","f","fill-outline-color","blue"], ["wait",0], ["wait",ms]
             ]}});
-            style["metadata"]["test"]["operations"] = Value::Array(transitions::sample(&style).unwrap());
             assert!(draw(&style) == *expected, "wrong outline at {ms} ms");
         }
     }
@@ -1662,13 +1654,15 @@ mod tests {
         assert_eq!(exclusion(&rules, &style), None);
         style["metadata"]["test"]["operations"][5] = json!(["wait", "idle"]);
         assert_eq!(exclusion(&rules, &style), None);
+        style["metadata"]["test"]["operations"][5] =
+            json!(["setPaintProperty", "a", "fill-opacity-transition", {"duration":100}]);
+        assert_eq!(exclusion(&rules, &style), None);
         for op in [
             json!(["wait", -1]),
             json!(["wait", 100, {}]),
             json!(["wait", "render"]),
             json!(["wait", "idle", 100]),
             json!(["setPaintProperty", "a", "fill-opacity", 0, {}]),
-            json!(["setPaintProperty", "a", "fill-opacity-transition", {"duration":100}]),
             json!(["setFilter", "a", null, {}]),
             json!(["setLayoutProperty", "a", "symbol-height-offset", 5]),
         ] {

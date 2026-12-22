@@ -976,7 +976,8 @@ pub fn draw_line(
         Paint::LineBlur,
         Paint::LineColor,
     ];
-    let shared_paint = keys.iter().all(|&key| layer.paint(key).is_feature_constant());
+    let transitioning = ctx.has_paint_transition(layer.index);
+    let shared_paint = !transitioning && keys.iter().all(|&key| layer.paint(key).is_feature_constant());
     let shared_layout = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
         .iter()
         .all(|&name| layer.layout(name).is_feature_constant());
@@ -1185,7 +1186,7 @@ pub fn draw_line(
         }
 
         // Start on the first drawable tile and reuse the scan at this paint zoom.
-        if !shared_paint && scan.is_none() {
+        if !shared_paint && !transitioning && scan.is_none() {
             let plan = layer.line_plan.get_or_init(|| Box::new(layer.property_plan(keys)));
             needs_state = plan.dependencies().contains(crate::expression::analysis::Dependencies::FEATURE_STATE);
             scan = Some(plan.scan(&env));
@@ -1207,6 +1208,8 @@ pub fn draw_line(
                 let f = &bucket.features[fl.feature_index()];
                 let values = if shared.is_some() {
                     shared
+                } else if transitioning {
+                    paint(Some(f))
                 } else {
                     let scan = scan.as_mut().expect("line scan initialized");
                     let state = scan_states
@@ -1271,6 +1274,8 @@ pub fn draw_line(
             let f = &bucket.features[fl.feature_index()];
             let values = if shared.is_some() {
                 shared
+            } else if transitioning {
+                paint(Some(f))
             } else {
                 let scan = scan.as_mut().expect("line scan initialized");
                 let state = scan_states
