@@ -7,7 +7,6 @@ use super::bidi;
 use super::glyphs::{BORDER, FontStack, Glyph, Glyphs, Metrics};
 use super::unicode;
 use crate::expression::value::Formatted;
-use crate::hash::HashMap;
 use crate::sprite::StyleImage;
 use std::rc::Rc;
 
@@ -510,7 +509,7 @@ fn faces_for<'a>(text: &Formatted, glyphs: &'a Glyphs, default_font_stack: &str)
 pub fn shape_text(
     text: &Formatted,
     glyphs: &Glyphs,
-    images: &HashMap<String, Rc<StyleImage>>,
+    images: &crate::sprite::ImageMap,
     default_font_stack: &str,
     max_width: f64,
     line_height: f64,
@@ -1057,7 +1056,7 @@ mod tests {
                 shape_text(
                     text,
                     &glyphs,
-                    &HashMap::default(),
+                    &crate::sprite::ImageMap::default(),
                     "f",
                     120.,
                     28.8,
@@ -1093,7 +1092,7 @@ mod tests {
         shape_text(
             &text,
             &glyphs(),
-            &HashMap::default(),
+            &crate::sprite::ImageMap::default(),
             "f",
             f64::INFINITY,
             ONE_EM * 1.2,
@@ -1120,7 +1119,7 @@ mod tests {
         let shaping = shape_text(
             &text,
             &glyphs,
-            &HashMap::default(),
+            &crate::sprite::ImageMap::default(),
             "f",
             f64::INFINITY,
             ONE_EM * 1.2,
@@ -1178,7 +1177,7 @@ mod tests {
 
     fn img_sec(name: &str, available: bool, valign: Option<&str>) -> crate::expression::value::FormattedSection {
         let mut s = Formatted::from(String::new()).sections.pop().unwrap();
-        s.image = Some(std::sync::Arc::new(crate::expression::value::ResolvedImage { name: name.into(), available }));
+        s.image = Some(std::sync::Arc::new(crate::expression::value::ResolvedImage::new(name, available)));
         s.vertical_align = valign.map(str::to_owned);
         s
     }
@@ -1190,7 +1189,7 @@ mod tests {
     #[test]
     fn shape_text_returns_none_for_null_empty_whitespace_and_missing() {
         let g = latin_cjk_glyphs();
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let run = |fmt: &Formatted| {
             shape_text(
                 fmt,
@@ -1209,21 +1208,21 @@ mod tests {
                 24.0,
             )
         };
-        assert!(run(&Formatted { sections: vec![] }).is_none());
+        assert!(run(&Formatted::new(vec![])).is_none());
         assert!(run(&Formatted::from(String::new())).is_none());
         assert!(run(&Formatted::from("   ".to_owned())).is_none());
         assert!(run(&Formatted::from("\n\n\t ".to_owned())).is_none());
         // Code points absent from the font stack yield no positioned glyphs.
         assert!(run(&Formatted::from("\u{2603}\u{2604}".to_owned())).is_none());
         // Empty or unresolved image section yields None.
-        assert!(run(&Formatted { sections: vec![img_sec("", false, None)] }).is_none());
-        assert!(run(&Formatted { sections: vec![img_sec("missing", false, None)] }).is_none());
+        assert!(run(&Formatted::new(vec![img_sec("", false, None)])).is_none());
+        assert!(run(&Formatted::new(vec![img_sec("missing", false, None)])).is_none());
     }
 
     #[test]
     fn shape_text_breaks_before_opening_bracket() {
         let g = latin_cjk_glyphs();
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         // "Hello(World)" = 12 chars * 10 = 120 > max_width 80 -> breaks before '(' into "Hello" (5) and "(World)" (7).
         let s = shape_text(
             &Formatted::from("Hello(World)".to_owned()),
@@ -1288,7 +1287,7 @@ mod tests {
     #[test]
     fn shape_text_prefers_zero_width_space_over_ideographic_breaks() {
         let g = latin_cjk_glyphs();
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         // 8 CJK chars (width 192), max_width 120:
         // Without ZWSP -> balanced 4 + 4 split ("北海道札" / "幌市中央").
         let plain = shape_text(
@@ -1354,7 +1353,7 @@ mod tests {
     #[test]
     fn shape_text_linebreak_and_newlines_in_middle() {
         let g = latin_cjk_glyphs();
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let lh = ONE_EM * 1.2;
         let run = |text: &str, max_width: f64, anchor: &str, justify: &str| {
             shape_text(
@@ -1408,7 +1407,7 @@ mod tests {
     #[test]
     fn shape_text_inline_images_horizontal_and_vertical() {
         let g = latin_cjk_glyphs();
-        let mut images = HashMap::default();
+        let mut images = crate::sprite::ImageMap::default();
         // Display size: [20, 16] at 2x (40x32 px) and tall [16, 36] at 1x.
         images.insert("wide".into(), make_image(40, 32, 2.0));
         images.insert("tall".into(), make_image(16, 36, 1.0));
@@ -1417,7 +1416,7 @@ mod tests {
         // Tall image height 36 > ONE_EM (24) expands line_offset by 12 and total height to lh + 12.
         let lh = ONE_EM * 1.2;
         let horiz = shape_text(
-            &Formatted { sections: vec![text_sec("A"), img_sec("tall", true, Some("center")), text_sec("B")] },
+            &Formatted::new(vec![text_sec("A"), img_sec("tall", true, Some("center")), text_sec("B")]),
             &g,
             &images,
             "f",
@@ -1444,9 +1443,11 @@ mod tests {
 
         // Wrapping breaks after an inline image when exceeding max_width.
         let wrapped = shape_text(
-            &Formatted {
-                sections: vec![img_sec("wide", true, None), img_sec("wide", true, None), img_sec("wide", true, None)],
-            },
+            &Formatted::new(vec![
+                img_sec("wide", true, None),
+                img_sec("wide", true, None),
+                img_sec("wide", true, None),
+            ]),
             &g,
             &images,
             "f",
@@ -1466,7 +1467,7 @@ mod tests {
 
         // Vertical writing mode with CJK + non-square image ("wide": display size [20, 16]).
         let vert = shape_text(
-            &Formatted { sections: vec![text_sec("東"), img_sec("wide", true, None), text_sec("京")] },
+            &Formatted::new(vec![text_sec("東"), img_sec("wide", true, None), text_sec("京")]),
             &g,
             &images,
             "f",

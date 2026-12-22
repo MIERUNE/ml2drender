@@ -18,7 +18,7 @@ use crate::expression::{js::round as js_round, value::Formatted};
 use crate::hash::HashMap;
 use crate::mvt::GeomType;
 use crate::render::{BucketFeature, Ctx, EXTENT, TileFeatures, num, num2};
-use crate::style::{Layer, PropValue};
+use crate::style::{Layer, PropertyValue};
 use crate::tile::RenderTile;
 
 const SIZE_PACK_FACTOR: f64 = 128.0;
@@ -48,7 +48,7 @@ pub enum SizeData {
 }
 
 impl SizeData {
-    fn new(p: &PropValue, tile_zoom: f64, ctx: &Ctx) -> SizeData {
+    fn new(p: &PropertyValue, tile_zoom: f64, ctx: &Ctx) -> SizeData {
         let crate::expression::analysis::ZoomCurve { kind, stops, interpolation: interp, .. } = p.curve();
         let eval = |z: f64| num(&p.evaluate(&ctx.eval_context(z)));
         match kind {
@@ -445,7 +445,8 @@ impl Resolved {
 pub fn overlap_mode(layer: &Layer, ctx: &Ctx, tile: &RenderTile, kind: &str) -> &'static str {
     use crate::expression::style::Layout as K;
     let key = if kind == "text" { K::TextOverlap } else { K::IconOverlap };
-    let lookup = |name: &str| ctx.images.contains_key(name);
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
     let eval_ctx =
         ctx.eval_context(tile.overscaled_z as f64).with_canonical(Ctx::canonical(tile)).with_image_lookup(&lookup);
     layer.layout_properties().overlap_mode(key, &eval_ctx).unwrap_or("never")
@@ -482,7 +483,7 @@ struct LabelStyle {
 fn value_to_formatted(v: Value) -> Arc<Formatted> {
     match v {
         Value::Formatted(t) => t,
-        Value::Null => Arc::new(Formatted { sections: vec![] }),
+        Value::Null => Arc::new(Formatted::new(vec![])),
         v => Arc::new(Formatted::from(v.to_js_string())),
     }
 }
@@ -490,7 +491,7 @@ fn value_to_formatted(v: Value) -> Arc<Formatted> {
 fn value_ref_to_formatted(v: &Value) -> Arc<Formatted> {
     match v {
         Value::Formatted(t) => Arc::clone(t),
-        Value::Null => Arc::new(Formatted { sections: vec![] }),
+        Value::Null => Arc::new(Formatted::new(vec![])),
         v => Arc::new(Formatted::from(v.to_js_string())),
     }
 }
@@ -623,7 +624,8 @@ fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyl
     if features.is_empty() {
         return Vec::new();
     }
-    let lookup = |name: &str| ctx.images.contains_key(name);
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(tf.tile.overscaled_z as f64).with_image_lookup(&lookup);
     let mut text_scan = if style.has_text && style.text_field.is_none() {
         let plan = layer
@@ -729,7 +731,7 @@ pub fn glyph_dependencies(
 // Resolve feature-independent inputs once, at the zoom used by each consumer.
 enum LayoutInput<'a> {
     Shared(Value),
-    Dynamic(&'a PropValue, f64),
+    Dynamic(&'a PropertyValue, f64),
 }
 
 impl LayoutInput<'_> {
@@ -742,8 +744,8 @@ impl LayoutInput<'_> {
 }
 
 struct LayoutInputs<'a> {
-    text: &'a PropValue,
-    icon: &'a PropValue,
+    text: &'a PropertyValue,
+    icon: &'a PropertyValue,
     text_size: LayoutInput<'a>,
     text_line_height: LayoutInput<'a>,
     text_letter_spacing: LayoutInput<'a>,
@@ -1570,7 +1572,7 @@ impl Builder<'_> {
     fn packed_size(
         &self,
         data: &SizeData,
-        prop: &PropValue,
+        prop: &PropertyValue,
         f: &BucketFeature,
         tile: &RenderTile,
         zoom: f64,
@@ -1955,7 +1957,7 @@ mod tests {
         use serde_json::json;
         let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
         let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let points = crate::mvt::Layer {
             name: "poi".into(),
@@ -2009,7 +2011,7 @@ mod tests {
         }));
         let tile = RenderTile { overscaled_z: 14, wrap: 0, canonical: TileId { z: 12, x: 0, y: 0 } };
         let transform = Transform::new([0., 0.], 14.5, 0., 512., 512., 1.);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let inputs = LayoutInputs::new(&style.layers[0], &ctx, &tile);
         let mut f = BucketFeature {
@@ -2035,7 +2037,7 @@ mod tests {
         use serde_json::json;
         let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
         let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let points = crate::mvt::Layer {
             name: "poi".into(),
@@ -2122,7 +2124,7 @@ mod tests {
         };
         let tile = RenderTile { overscaled_z: 14, wrap: 0, canonical: TileId { z: 14, x: 0, y: 0 } };
         let transform = Transform::new([0., 0.], 14.0, 0., 512., 512., 1.);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let mask = crate::render::raster::Mask::empty();
         let tf = TileFeatures { tile, mask: &mask, layer: &layer_mvt, buckets: None };

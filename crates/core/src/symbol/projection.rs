@@ -468,7 +468,6 @@ fn keep_longest_visible(path: &mut Vec<P>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::HashMap;
     use crate::symbol::glyphs::{Glyph, Metrics};
     use crate::symbol::layout::{PlacedSymbol, Quad, QuadArena, QuadSlice, SizeData, SymbolBucket};
     use crate::symbol::shaping::Tex;
@@ -539,7 +538,7 @@ mod tests {
             crate::View { center: [0., 60.], zoom: 1.6, width: 512, height: 512, ..crate::View::tile(0, 0, 0, 512) };
         let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
         let transform = Transform::new(view.center, view.zoom, 0., 512., 512., 1.).reprojected(Rc::new(warp));
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let tile = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 0, y: 0 } };
         let mut bucket = line_bucket(tile, &[[1000., 4096.], [7000., 4096.]]);
@@ -580,7 +579,7 @@ mod tests {
             crate::View { center: [0., 0.], zoom: 0.5, width: 512, height: 512, ..crate::View::tile(0, 0, 0, 512) };
         let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
         let transform = Transform::new(view.center, view.zoom, 0., 512., 512., 1.).reprojected(Rc::new(warp));
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
         let mut bucket = line_bucket(tile, &[[4096., 4096.], [8192., 4096.]]);
@@ -655,7 +654,7 @@ mod tests {
         let s = EXTENT / 512.0;
         let to_tile = |p: P| [p[0] * s, p[1] * s];
         let transform = Transform::new([0.0, 0.0], 0.0, 0.0, 512.0, 512.0, 1.0);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
 
         // Right-angle polyline with a duplicated corner vertex at (10, 5):

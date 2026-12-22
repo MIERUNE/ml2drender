@@ -6,7 +6,7 @@ use crate::expression as ex;
 use crate::hash::HashMap;
 use crate::render::raster::LayerBlend;
 use crate::transition::{PartialTransition, TransitionTiming};
-pub use ex::PropValue;
+pub use ex::PropertyValue;
 use serde_json::Value as J;
 use std::rc::Rc;
 
@@ -135,7 +135,7 @@ pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
 }
 
 impl Style {
-    pub fn script_check(&self) -> &dyn Fn(&str) -> bool {
+    pub fn script_check(&self) -> &(dyn Fn(&str) -> bool + Sync) {
         #[cfg(feature = "font-faces")]
         if let Some(faces) = &self.font_faces {
             return &*faces.supported_script;
@@ -195,7 +195,7 @@ impl Style {
         let projection_state_keys = projection
             .as_ref()
             .and_then(|root| root.get(ex::style::Projection::Type))
-            .map(PropValue::global_state_keys)
+            .map(PropertyValue::global_state_keys)
             .unwrap_or_default();
         Style {
             sprites,

@@ -231,7 +231,7 @@ impl GeoJsonConfig {
         }
     }
 
-    fn build(&self, mut data: J, check: &dyn Fn(&str) -> bool) -> geojson::GeoJsonIndex {
+    fn build(&self, mut data: J, check: &(dyn Fn(&str) -> bool + Sync)) -> geojson::GeoJsonIndex {
         if let Some(filter) = self.filter.as_deref() {
             filter_geojson(&mut data, filter, check);
         }
@@ -820,7 +820,7 @@ fn tilejson_from(json: &J, overrides: &TileJsonOverrides) -> TileJson {
 
 /// The source `filter`: features of a FeatureCollection are kept where it evaluates to true
 /// (at zoom 0, against the GeoJSON properties and id).
-fn filter_geojson(data: &mut J, e: &expression::Expression, check: &dyn Fn(&str) -> bool) {
+fn filter_geojson(data: &mut J, e: &expression::Expression, check: &(dyn Fn(&str) -> bool + Sync)) {
     if data["type"] != "FeatureCollection" {
         return;
     }
@@ -831,11 +831,7 @@ fn filter_geojson(data: &mut J, e: &expression::Expression, check: &dyn Fn(&str)
             _ => Default::default(),
         };
         let id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
-        let parts = expression::FeatureParts {
-            properties: &properties,
-            geometry_type: None,
-            id: id.as_ref().map(expression::PropertyRef::from),
-        };
+        let parts = expression::FeatureParts::new(&properties).with_id(id.as_ref().map(expression::PropertyRef::from));
         let ctx = expression::EvalContext::default().with_feature_parts(parts).with_supported_script(check);
         matches!(scan.evaluate(&ctx), expression::Value::Bool(true))
     };

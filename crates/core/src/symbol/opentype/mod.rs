@@ -14,7 +14,7 @@ use super::glyphs::{Dependencies, Glyph};
 use crate::hash::{HashMap, IndexMap};
 use raster::Face;
 use serde_json::Value;
-use std::{cell::RefCell, collections::BTreeSet, ops::RangeInclusive, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, ops::RangeInclusive, rc::Rc, sync::Arc};
 use swash::scale::ScaleContext;
 
 const EM: f32 = 48.;
@@ -66,8 +66,8 @@ fn parse_range(s: &str) -> Option<RangeInclusive<u32>> {
 
 pub(crate) struct FontFaces {
     local: Option<LocalGlyphs>,
-    declarations: Rc<Declarations>,
-    pub supported_script: Box<dyn Fn(&str) -> bool>,
+    declarations: Arc<Declarations>,
+    pub supported_script: Arc<dyn Fn(&str) -> bool + Send + Sync>,
 }
 
 impl FontFaces {
@@ -100,9 +100,9 @@ impl FontFaces {
         }
         // Evaluate this before fetching. A filter can be the only reason to
         // discover the font in the first place. The expression has no font stack.
-        let declarations = Rc::new(result);
+        let declarations = Arc::new(result);
         let available = declarations.clone();
-        let supported_script = Box::new(move |text: &str| {
+        let supported_script = Arc::new(move |text: &str| {
             text.is_ascii()
                 || text.chars().all(|c| {
                     super::unicode::pbf_supports(c)
@@ -210,7 +210,7 @@ fn covers_form(cp: u32, covers: impl Fn(u32) -> bool) -> bool {
 
 pub(crate) struct Faces {
     local: Option<LocalGlyphs>,
-    declarations: Rc<Declarations>,
+    declarations: Arc<Declarations>,
     files: Vec<File>,
     /// Files arriving in parts, by URL index.
     streams: crate::hash::HashMap<usize, decode::Stream>,
@@ -227,7 +227,7 @@ impl Faces {
         }
         let next = &style.declarations;
         // Each declaration refers to a file by its position in the URL table.
-        Rc::ptr_eq(&self.declarations, next)
+        Arc::ptr_eq(&self.declarations, next)
             || (self.declarations.urls.keys().eq(next.urls.keys()) && self.declarations.families == next.families)
     }
 
