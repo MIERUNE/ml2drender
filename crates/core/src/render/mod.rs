@@ -668,6 +668,7 @@ pub struct Ctx<'a> {
     smooth_tiles: RefCell<HashMap<RenderTile, (TileSmooth, Option<TileScreenQuad>)>>,
     /// Inputs required by all layers sharing each layout group's buckets.
     bucket_inputs: &'a [BucketInputs],
+    queryable: bool,
     /// Active paint transitions at the current animation timestamp, if any.
     paint_transitions: Option<&'a crate::transition::PaintTransitions>,
 }
@@ -1375,7 +1376,8 @@ impl FillBucket {
         // Buckets outlive the build, often for many renders. Drop the growth slack, and the
         // features themselves when drawing reads only constants from the first one.
         let (mut features, mut groups, mut polygons) = (features, groups, polygons);
-        if !ctx.keeps_bucket_features(layer)
+        if !ctx.queryable
+            && !ctx.keeps_bucket_features(layer)
             && let Some(&(first, _)) = groups.first()
         {
             features.swap(0, first);
@@ -1432,12 +1434,14 @@ impl<'a> Ctx<'a> {
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
             bucket_inputs: &[],
+            queryable: false,
             paint_transitions: None,
         }
     }
 
-    pub(crate) fn with_bucket_inputs(mut self, groups: &'a [BucketInputs]) -> Self {
+    pub(crate) fn with_bucket_inputs(mut self, groups: &'a [BucketInputs], queryable: bool) -> Self {
         self.bucket_inputs = groups;
+        self.queryable = queryable;
         self
     }
 
@@ -2227,7 +2231,18 @@ fn extend_screen(
     }
 }
 
-pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], pass: Pass) -> bool {
+pub fn draw_fill(
+    target: &mut Target,
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    pass: Pass,
+    mut index: Option<&mut crate::FeatureIndex>,
+) -> bool {
+    // Capture in style order, including the outline pass of an opaque fill.
+    if let Some(index) = &mut index {
+        index.begin_layer(layer, target.clip);
+    }
     let transitioning = ctx.has_paint_transition(layer.index);
     let has_outline_color = !ctx
         .is_paint_transition_unset(layer.index, crate::expression::style::Paint::FillOutlineColor)
@@ -2316,6 +2331,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         };
         let bucket = tf.bucket_keyed(key, || FillBucket::new(layer, ctx, tf, meters));
         let Some((first, _)) = bucket.groups.first() else { continue };
+        if let Some(index) = &mut index {
+            index.begin_fill_tile(tf.mask);
+        }
         let mut outline = bucket.outline.borrow_mut();
         let mut triangles_buf = bucket.triangles.borrow_mut();
         let mut edge_cache = ctx.transform.is_projected().then(|| bucket.edge_cache.borrow_mut());
@@ -2349,7 +2367,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         let mut projected = Vec::new();
         let reuse = ctx.transform.is_projected() && antialias && pass == Pass::All;
         let shared = [(*first, 0..bucket.polygons.len())];
-        let groups = if shared_paint { &shared[..] } else { &bucket.groups };
+        let groups = if shared_paint && index.is_none() { &shared[..] } else { &bucket.groups };
         if !shared_paint && !transitioning && fill_scan.is_none() {
             use ex::style::Paint;
             let keys: &[Paint] = if has_outline_color {
@@ -2466,7 +2484,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 let outline_size = matches!(outline_paint, FillPaint::Pattern { .. }).then_some(size);
                 outlines.push((polygons.clone(), outline_paint, outline_size));
             }
-            if opacity < 0.01 || pass == Pass::Translucent {
+            let skip_interior = opacity < 0.01 || pass == Pass::Translucent;
+            if skip_interior && index.is_none() {
                 continue;
             }
             for poly_idx in polygons.clone() {
@@ -2545,6 +2564,14 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(active_screen, target.clip) {
                     continue;
                 }
+                if let Some(index) = &mut index
+                    && !ctx.transform.is_projected()
+                {
+                    index.fill_rings(active_screen, ring_lens);
+                    if skip_interior {
+                        continue;
+                    }
+                }
                 macro_rules! opaque_run {
                     ($px:expr) => {{
                         |y, x0, x1| {
@@ -2580,7 +2607,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     }};
                 }
                 // Row by row over the whole polygon instead of triangle by triangle.
-                let scanned = if let FillPaint::Color(c) = paint {
+                let scanned = if !skip_interior && let FillPaint::Color(c) = paint {
                     let boundary = if let Some(range) = globe_outline {
                         Some(&outline[range])
                     } else if !ctx.transform.is_projected() || is_smooth_poly {
@@ -2598,13 +2625,26 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                         None
                     };
                     boundary.is_some_and(|boundary| {
-                        scan.runs(rect.unwrap_or(target.clip), active_screen, boundary, mirrored, |y, x0, x1, count| {
-                            if let Some(px) = opaque {
-                                opaque_run!(px)(y, x0, x1);
-                            } else {
-                                target.blend_run(rect.is_none().then_some(tf.mask), y, x0..x1, c, count);
-                            }
-                        })
+                        let scanned = scan.runs(
+                            rect.unwrap_or(target.clip),
+                            active_screen,
+                            boundary,
+                            mirrored,
+                            |y, x0, x1, count| {
+                                if let Some(px) = opaque {
+                                    opaque_run!(px)(y, x0, x1);
+                                } else {
+                                    target.blend_run(rect.is_none().then_some(tf.mask), y, x0..x1, c, count);
+                                }
+                            },
+                        );
+                        if let Some(index) = &mut index
+                            && scanned
+                            && ctx.transform.is_projected()
+                        {
+                            index.fill_boundary(active_screen, boundary);
+                        }
+                        scanned
                     })
                 } else {
                     false
@@ -2629,6 +2669,14 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     );
                 }
                 let mut draw_tri = |p: [[f64; 2]; 3], v: [[f32; 2]; 3]| {
+                    if let Some(index) = &mut index
+                        && ctx.transform.is_projected()
+                    {
+                        index.fill_triangle(p);
+                    }
+                    if skip_interior {
+                        return;
+                    }
                     if let Some(px) = opaque {
                         let Some(setup) = raster::Setup::new(rect.unwrap_or(target.clip), p) else { return };
                         setup.runs(opaque_run!(px));
@@ -2765,6 +2813,9 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                         }
                     }
                 }
+            }
+            if let Some(index) = &mut index {
+                index.finish_fill(tf, f);
             }
         }
         drop(triangles_buf);

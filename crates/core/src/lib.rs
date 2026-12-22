@@ -273,7 +273,7 @@ enum TileData {
 struct LayerRequirements {
     max_zoom: f64,
     keys: PropertyKeys,
-    circles: bool,
+    queryable: bool,
 }
 
 struct Source {
@@ -1076,14 +1076,14 @@ impl CompiledStyle {
                     .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
                     .map(|l| l.max_zoom())
                     .fold(f64::NEG_INFINITY, f64::max);
-                let circles = layers.iter().any(|l| l.layer_type() == &LayerType::Circle);
+                let queryable = layers.iter().any(|l| matches!(l.layer_type(), LayerType::Circle | LayerType::Fill));
                 let mut keys = PropertyKeys::for_layers(layers);
                 // Promotion and the cluster fallback read keys outside expressions.
                 if let (PropertyKeys::Known(keys), Some(id)) = (&mut keys, promote) {
                     keys.extend([id.to_owned(), "cluster".into(), "cluster_id".into()]);
                 }
                 Rc::make_mut(&mut src.requirements)
-                    .insert(name.to_owned(), LayerRequirements { max_zoom, keys, circles });
+                    .insert(name.to_owned(), LayerRequirements { max_zoom, keys, queryable });
             }
         }
         Ok(Self { style: Rc::new(style), sources })
@@ -2355,7 +2355,7 @@ impl Renderer {
             ctx
         };
         ctx.with_state(self.global_state.as_ref(), Some(&self.feature_states))
-            .with_bucket_inputs(&self.bucket_inputs)
+            .with_bucket_inputs(&self.bucket_inputs, self.queries_enabled)
             .with_paint_transitions((!self.paint_transitions.is_empty()).then_some(&self.paint_transitions))
     }
 
@@ -3216,6 +3216,7 @@ impl Renderer {
                         lctx,
                         tiles,
                         if opaque_drawn[i] { render::Pass::Translucent } else { render::Pass::All },
+                        index.as_deref_mut(),
                     );
                 }
                 LayerType::Line => {
@@ -3466,7 +3467,7 @@ impl Renderer {
                         };
                         let resolved = frame.get(self, name, src);
                         self.with_tiles(resolved, ctx, src, layer, (target.w, target.h, target.clip), |tiles| {
-                            render::draw_fill(target, layer, ctx, tiles, render::Pass::Opaque)
+                            render::draw_fill(target, layer, ctx, tiles, render::Pass::Opaque, None)
                         })
                     }
                     _ => false,

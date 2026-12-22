@@ -1,4 +1,6 @@
 //! Immutable picking data, detached from the renderer and the tile cache.
+mod fill;
+
 use crate::{
     Error, HashMap, J, LayerRequirements, PropertyKeys, RenderTile, Renderer, ScreenCamera,
     expression::{self as ex, analysis::Dependencies as D},
@@ -12,17 +14,17 @@ use std::rc::Rc;
 
 // Opt in before decoding. A query can read attributes unused by any style expression.
 pub(super) fn retain_properties(reqs: &mut Rc<HashMap<String, LayerRequirements>>) -> bool {
-    if !reqs.values().any(|r| r.circles && r.keys != PropertyKeys::All) {
+    if !reqs.values().any(|r| r.queryable && r.keys != PropertyKeys::All) {
         return false;
     }
-    for req in Rc::make_mut(reqs).values_mut().filter(|r| r.circles) {
+    for req in Rc::make_mut(reqs).values_mut().filter(|r| r.queryable) {
         req.keys = PropertyKeys::All;
     }
     true
 }
 
 impl Renderer {
-    /// Collect circle hits on subsequent style-camera draws. Call before `needs`.
+    /// Collect circle and fill hits on subsequent style-camera draws. Call before `needs`.
     pub fn enable_feature_queries(&mut self) {
         if self.queries_enabled {
             return;
@@ -30,12 +32,13 @@ impl Renderer {
         self.queries_enabled = true;
         self.invalidate_frame();
         for src in self.sources.values_mut() {
+            // Existing constant-paint fill buckets can lack individual feature IDs.
+            src.buckets.get_mut().clear();
             if !src.all_layers && retain_properties(&mut src.requirements) {
                 src.tiles.clear();
                 src.other_density.clear();
                 src.vector_layers.get_mut().clear();
                 src.slice_last_used.get_mut().clear();
-                src.buckets.get_mut().clear();
                 *self.glyph_plan.get_mut() = None;
             }
         }
@@ -51,6 +54,7 @@ type Bounds = [f64; 4];
 
 struct LayerInfo {
     id: String,
+    kind: &'static str,
     source: String,
     source_layer: Option<String>,
 }
@@ -68,6 +72,27 @@ struct Circle {
     center: [f64; 2],
     radius: f64,
     grid: Option<Box<CircleGrid>>,
+}
+
+enum Shape {
+    Circle(Circle),
+    Fill(fill::Polygon),
+}
+
+impl Shape {
+    fn bounds(&self) -> Bounds {
+        match self {
+            Self::Circle(Circle { center: [x, y], radius: r, .. }) => [x - r, y - r, x + r, y + r],
+            Self::Fill(polygon) => polygon.bounds,
+        }
+    }
+
+    fn intersects(&self, index: &FeatureIndex, bounds: Bounds) -> bool {
+        match self {
+            Self::Circle(circle) => circle.intersects(bounds),
+            Self::Fill(polygon) => polygon.intersects(index, bounds),
+        }
+    }
 }
 
 impl Circle {
@@ -114,7 +139,7 @@ fn intersects_triangle(p: [[f64; 2]; 3], uv: [[f32; 2]; 3], bounds: Bounds) -> b
     })
 }
 
-/// A single draw's circle geometry in output device pixels, in paint order.
+/// A single draw's geometry in output device pixels, in paint order.
 /// Only matching attributes cross the host boundary.
 #[derive(Default)]
 pub struct FeatureIndex {
@@ -123,7 +148,8 @@ pub struct FeatureIndex {
     clip: Bounds,
     layers: Vec<LayerInfo>,
     records: Vec<Record>,
-    circles: Vec<Circle>,
+    shapes: Vec<Shape>,
+    fills: fill::Fills,
     cells: HashMap<(u32, u32), Vec<usize>>,
     large: Vec<usize>,
 }
@@ -143,6 +169,11 @@ impl FeatureIndex {
         self.clip = clip.map(|v| v as f64);
         self.layers.push(LayerInfo {
             id: layer.id().to_owned(),
+            kind: match layer.layer_type() {
+                crate::LayerType::Fill => "fill",
+                crate::LayerType::Circle => "circle",
+                _ => unreachable!("unsupported query layer"),
+            },
             source: layer.source().unwrap_or_default().to_owned(),
             source_layer: layer.source_layer().map(String::from),
         });
@@ -151,7 +182,7 @@ impl FeatureIndex {
     pub(crate) fn circle(&mut self, center: [f64; 2], radius: f64) {
         let circle = Circle { center, radius, grid: None };
         if radius > 0. && radius.is_finite() && circle.intersects(self.clip) {
-            self.circles.push(circle);
+            self.shapes.push(Shape::Circle(circle));
         }
     }
 
@@ -160,23 +191,21 @@ impl FeatureIndex {
             grid.iter().flatten().flatten().map(|p| (p[0] - center[0]).hypot(p[1] - center[1])).fold(0., f64::max);
         let circle = Circle { center, radius, grid: Some(Box::new(grid)) };
         if radius > 0. && circle.intersects(self.clip) {
-            self.circles.push(circle);
+            self.shapes.push(Shape::Circle(circle));
         }
     }
 
     pub(crate) fn finish_feature(&mut self, tf: &TileFeatures, f: &mut BucketFeature) {
         let start = self.records.last().map_or(0, |r| r.shapes.end);
-        let shapes = start..self.circles.len();
+        let shapes = start..self.shapes.len();
         if shapes.is_empty() {
             return;
         }
         let id = self.records.len();
         // Cap cell references even for very large strokes and multipoints.
         let mut remaining = 64;
-        for c in &self.circles[shapes.clone()] {
-            let [x, y] = c.center;
-            let r = c.radius;
-            let [x0, y0, x1, y1] = cells([x - r, y - r, x + r, y + r]);
+        for shape in &self.shapes[shapes.clone()] {
+            let [x0, y0, x1, y1] = cells(shape.bounds());
             let count = (1 + u64::from(x1 - x0)).saturating_mul(1 + u64::from(y1 - y0));
             if count > remaining {
                 self.large.push(id);
@@ -210,27 +239,34 @@ impl FeatureIndex {
         });
     }
 
-    fn point_geometry(&self, record: &Record) -> Option<J> {
+    fn geometry(&self, record: &Record) -> Option<J> {
+        let paths = record.feature.geometry()?;
+        let tile = record.tile.canonical;
+        let n = (1u64 << tile.z) as f64;
+        let to_coords = |p: &[f64; 2]| {
+            let x = (tile.x as f64 + p[0] / crate::render::EXTENT) / n;
+            let y = (tile.y as f64 + p[1] / crate::render::EXTENT) / n;
+            if self.identity {
+                [180. * x - 90., 90. - 180. * y]
+            } else {
+                [360. * x - 180., crate::tile::mercator_lat(y)]
+            }
+        };
+        if record.feature.geometry_type == Some(ex::GeometryType::Polygon) {
+            let mut polygons: Vec<Vec<Vec<_>>> = crate::render::classify_ring_indices(paths, usize::MAX)
+                .into_iter()
+                .map(|polygon| polygon.into_iter().map(|i| paths[i].iter().map(to_coords).collect()).collect())
+                .collect();
+            return Some(if polygons.len() == 1 {
+                json!({"type":"Polygon", "coordinates":polygons.pop().unwrap()})
+            } else {
+                json!({"type":"MultiPolygon", "coordinates":polygons})
+            });
+        }
         if record.feature.geometry_type != Some(ex::GeometryType::Point) {
             return None;
         }
-        let tile = record.tile.canonical;
-        let n = (1u64 << tile.z) as f64;
-        let coords: Vec<_> = record
-            .feature
-            .geometry()?
-            .iter()
-            .flatten()
-            .map(|p| {
-                let x = (tile.x as f64 + p[0] / crate::render::EXTENT) / n;
-                let y = (tile.y as f64 + p[1] / crate::render::EXTENT) / n;
-                if self.identity {
-                    [180. * x - 90., 90. - 180. * y]
-                } else {
-                    [360. * x - 180., crate::tile::mercator_lat(y)]
-                }
-            })
-            .collect();
+        let coords: Vec<_> = paths.iter().flatten().map(to_coords).collect();
         Some(match coords.as_slice() {
             [p] => json!({"type":"Point", "coordinates":p}),
             _ => json!({"type":"MultiPoint", "coordinates":coords}),
@@ -289,7 +325,7 @@ impl FeatureIndex {
             let record = &self.records[id];
             let layer = &self.layers[record.layer];
             if layers.as_ref().is_some_and(|ids| !ids.contains(&layer.id))
-                || !self.circles[record.shapes.clone()].iter().any(|c| c.intersects(bounds))
+                || !self.shapes[record.shapes.clone()].iter().any(|shape| shape.intersects(self, bounds))
             {
                 continue;
             }
@@ -314,13 +350,13 @@ impl FeatureIndex {
                 .collect::<serde_json::Map<_, _>>();
             let t = tile.canonical;
             let mut hit = json!({
-                "layer": layer.id, "source": layer.source, "properties": properties,
+                "layer": layer.id, "layerType": layer.kind, "source": layer.source, "properties": properties,
                 "occurrence": [tile.overscaled_z,t.z,t.x,t.y,record.index],
             });
             if let Some(name) = &layer.source_layer {
                 hit["sourceLayer"] = json!(name);
             }
-            if let Some(geometry) = self.point_geometry(record) {
+            if let Some(geometry) = self.geometry(record) {
                 hit["geometry"] = geometry;
             }
             if let Some(id) = &record.id {

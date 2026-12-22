@@ -27,8 +27,9 @@ const { resize, setZoom, setCenter, setBearing } = await source('camera/camera_u
 const { projectCamera } = await source('camera/project_camera');
 const { getCameraMath } = await source('camera/camera_math_factory');
 const { LngLat } = await source('geo/lng_lat');
-const { polygonIntersectsBufferedPoint } = await source('util/intersection_tests');
+const { polygonIntersectsBufferedPoint, polygonIntersectsMultiPolygon } = await source('util/intersection_tests');
 const { default: Point } = createRequire(root)('@mapbox/point-geometry');
+const { GeoJSONVT } = createRequire(root)('@maplibre/geojson-vt');
 hooks.deregister();
 
 const wasm = await WebAssembly.compile(readFileSync(new URL(
@@ -90,5 +91,37 @@ for (const [backend, session] of [['wasm', createWasm({ wasm, queryable: true })
     }
   }
   console.log({ backend, queries });
+  // The vertices are exact multiples of a tile unit at zoom 0, including
+  // vertices on the query grid. A hole exercises both directions of containment.
+  const rings = [
+    [[38, 42], [38, 86], [90, 86], [90, 42], [38, 42]],
+    [[54, 56], [74, 56], [74, 72], [54, 72], [54, 56]],
+  ];
+  const toLngLat = ([x, y]) => [(x - 64) * 360 / 512, Math.atan(Math.sinh((64 - y) * 2 * Math.PI / 512)) * 180 / Math.PI];
+  const coordinates = rings.map(ring => ring.map(toLngLat));
+  // GL JS evaluates fills in tile coordinates after the tiler winds the rings.
+  const data = { type: 'Polygon', coordinates };
+  const tile = new GeoJSONVT(data, { extent: 8192 }).getTile(0, 0, 0);
+  const area = tile.features[0].geometry.map(ring => ring.map(([x, y]) => new Point(x, y)));
+  const inTile = (x, y) => new Point(4096 + 16 * (x - 64), 4096 + 16 * (y - 64));
+  const fill = {
+    version: 8, sources: { g: { type: 'geojson', data } },
+    layers: [{ id: 'area', source: 'g', type: 'fill', paint: { 'fill-antialias': false } }],
+  };
+  assert.equal((await session.submit({ style: fill, view: { ...view, zoom: 0 } })).status, 'applied');
+  assert.ok(session.present(await session.render(0), () => {}));
+  const areas = session.presented.getSnapshot().queryRenderedFeatures;
+  let fillQueries = 0;
+  for (let x = 32; x <= 96; x += 2) for (let y = 36; y <= 92; y += 2) {
+    for (const box of [false, true]) {
+      const p = inTile(x, y);
+      const polygon = box ? [p, inTile(x + 6, y), inTile(x + 6, y + 4), inTile(x, y + 4), p] : [p];
+      const expected = polygonIntersectsMultiPolygon(polygon, area);
+      const geometry = box ? [[x + 6, y + 4], [x, y]] : [x, y];
+      assert.equal(areas(geometry).features.length, Number(expected), JSON.stringify({ backend, geometry }));
+      fillQueries++;
+    }
+  }
+  console.log({ backend, fillQueries });
   session.dispose();
 }

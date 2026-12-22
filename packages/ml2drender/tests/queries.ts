@@ -24,6 +24,7 @@ async function render(session: MapSession, input: MapSnapshot) {
 }
 
 export async function checkQueries(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  await checkFills(create);
   const session = create({ queryable: true, cache: { ttlMs: 0 } });
   const first = await render(session, {
     view, style: dots('base'), overlays: [{
@@ -146,4 +147,100 @@ export async function checkQueries(create: (options?: InitOptions & SnapshotOpti
   assert.equal(fraction.queryRenderedFeatures([cx + 6.05, cy]).features.length, 0);
   sorted.dispose();
   console.log('ok: displayed circle queries, scope, state, sorting, filters, wrap, failure and expiry');
+}
+
+async function checkFills(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  const picking = create({ queryable: true });
+  const plain = create();
+  const camera = { ...view, zoom: 0, margin: 11, pixelRatio: 1.5 };
+  const ll = (x: number, y: number): [number, number] => [
+    (x - 64) * 360 / 512, Math.atan(Math.sinh((64 - y) * 2 * Math.PI / 512)) * 180 / Math.PI,
+  ];
+  const rect = (l: number, t: number, r: number, b: number) => [ll(l, t), ll(l, b), ll(r, b), ll(r, t), ll(l, t)];
+  const source: StyleSpecification['sources'][string] = { type: 'geojson', data: { type: 'FeatureCollection', features: [
+    { type: 'Feature', id: 1, properties: { rank: 2, label: 'park' }, geometry: {
+      type: 'Polygon', coordinates: [rect(30, 30, 98, 98), rect(48, 48, 80, 80).reverse()],
+    } },
+    { type: 'Feature', id: 2, properties: { rank: 1 }, geometry: { type: 'Polygon', coordinates: [rect(36, 36, 46, 46)] } },
+    { type: 'Feature', id: 3, properties: { rank: 0 }, geometry: {
+      type: 'MultiPolygon', coordinates: [[rect(10, 54, 20, 74)], [rect(108, 54, 118, 74)]],
+    } },
+  ] } };
+  const area = {
+    id: 'land', source: 'g', type: 'fill' as const,
+    layout: { 'fill-sort-key': ['get', 'rank'] as ['get', string] },
+    paint: { 'fill-color': 'red', 'fill-antialias': false },
+  };
+  const style: StyleSpecification = { version: 8, sources: { g: source }, layers: [area] };
+
+  // Query collection must preserve pixels, also on warm cached draws.
+  async function present(input: MapSnapshot) {
+    const frame = await render(picking, input);
+    const reference = await render(plain, input);
+    assert.deepEqual(frame.image.data, reference.image.data);
+    assert.ok(picking.present(frame, () => {}));
+    return { map: picking.presented.getSnapshot()!, pixels: frame.image.data };
+  }
+  const { map: flat } = await present({ style, view: camera });
+  const q = flat.queryRenderedFeatures;
+  assert.equal(q(center).features.length, 0);
+  assert.equal(q([[50, 50], [78, 78]]).features.length, 0);
+  assert.deepEqual(q([[24, 62], [104, 66]]).features.map(h => h.id), [1]); // Edges cross, every corner outside.
+  assert.deepEqual(q([41, 41]).features.map(h => h.id), [1, 2]); // Constant paint still has two distinct features.
+  const park = q([30, 30], { filter: ['==', ['get', 'label'], 'park'] }).features[0];
+  assert.equal(park.layer.type, 'fill');
+  assert.equal(park.geometry?.type, 'Polygon');
+  assert.equal(park.geometry.coordinates.length, 2);
+  assert.equal(q([98, 98]).features.length, 0);
+  assert.equal(q([15, 64]).features[0].geometry?.type, 'MultiPolygon');
+  assert.deepEqual(q().features.map(h => h.id), [1, 2, 3]);
+  assert.deepEqual(q([[122, 80], [6, 52]]).features.map(h => h.id), [1, 3]);
+
+  const globe: StyleSpecification = { ...style, projection: { type: 'globe' } };
+  for (const rotatedStyle of [style, globe]) {
+    const { map } = await present({ view: { ...camera, bearing: 32 }, style: rotatedStyle });
+    assert.equal(map.queryRenderedFeatures(center).features.length, 0);
+    assert.deepEqual(map.queryRenderedFeatures(map.project(ll(41, 41))!).features.map(h => h.id), [1, 2]);
+    assert.equal(map.queryRenderedFeatures([[62, 62], [66, 66]]).features.length, 0);
+    assert.equal(map.queryRenderedFeatures().features.length, 3);
+  }
+  assert.throws(() => q(center), /expired/);
+
+  // Opaque fills have a separate pass. Keep style order relative to circles
+  // and retain local IDs on a translated, transparent overlay.
+  const overlay = { scope: 'selection', style: { sources: { g: source }, layers: [
+    { ...area, paint: { 'fill-translate': [16, 0] as [number, number], 'fill-opacity': 0 } },
+  ] } };
+  const { map: mixed } = await present({ view: camera, overlays: [overlay], style: {
+    ...style, sources: { g: source, point: { type: 'geojson', data: { type: 'Point', coordinates: ll(57, 41) } } },
+    layers: [
+      area, { id: 'dot', source: 'point', type: 'circle' },
+      { ...area, id: 'hidden', layout: { visibility: 'none' } },
+    ],
+  } });
+  const hits = mixed.queryRenderedFeatures([57, 41]).features;
+  assert.deepEqual(hits.map(f => [f.scope, f.layer.type, f.id]), [
+    ['selection', 'fill', 1], ['selection', 'fill', 2], [undefined, 'circle', undefined], [undefined, 'fill', 1],
+  ]);
+  assert.deepEqual(hits[0].geometry, park.geometry);
+  assert.equal(mixed.queryRenderedFeatures([41, 41], { layers: [{ scope: 'selection', id: 'land' }] }).features.length, 0);
+  assert.equal(mixed.queryRenderedFeatures([57, 41], { layers: ['land'] }).features.length, 1);
+
+  // Opaque fills without antialiasing let us check pixel centers against the
+  // rasterizer. Include clipped triangles near the horizon and rotated tiles.
+  const views = [[0, 0, 0], [24, 0, 0], [0, 68, 0], [32, 72, 0], [60, 82, 0.5], [30, 0, 2.25], [37, -30, 2.5]];
+  for (const mapStyle of [style, globe]) for (const [bearing, lon, zoom] of views) {
+    const { map, pixels } = await present({
+      style: mapStyle, view: { ...camera, center: [lon, 0], width: 192, height: 160, bearing, zoom, pixelRatio: 1 },
+    });
+    const hit = map.queryRenderedFeatures;
+    for (let y = 0; y < 160; y += 2) for (let x = 0; x < 192; x += 2) {
+      const visible = pixels[(y * 192 + x) * 4 + 3] !== 0;
+      const picked = hit([x + 0.5, y + 0.5]).features.length > 0;
+      if (picked !== visible) assert.fail(JSON.stringify({ projection: mapStyle.projection, bearing, lon, zoom, x, y, visible }));
+    }
+  }
+  picking.dispose();
+  plain.dispose();
+  console.log('ok: fill queries, holes, multipolygons, mixed order, translation and unchanged pixels');
 }
