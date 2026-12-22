@@ -1,9 +1,11 @@
 //! Runs maplibre-gl-js render tests (fixtures/render) and reports pass rates.
 
+mod flat;
 #[cfg(feature = "font-faces")]
 mod local;
 mod metal;
 mod structure;
+mod video;
 
 use crate::{Tally, find_files, pixelmatch, quality, read_json};
 use ml2drender::expression;
@@ -166,6 +168,7 @@ fn static_fixture(style: &mut Value) {
         style["bearing"] = json!(style["bearing"].as_f64().unwrap_or(0.) + roll);
         style.as_object_mut().unwrap().remove("roll");
     }
+    video::use_still_frame(style);
     // The harness draws this PNG at its natural size into a canvas. For
     // a static frame both sources use the same image quad and raster paint.
     let canvas = &style["metadata"]["test"]["addFakeCanvas"];
@@ -366,6 +369,10 @@ pub fn run(root: &Path, filter: Option<&str>) {
             style = updated;
         } else {
             static_fixture(&mut style);
+        }
+        flat::use_converted_tiles(&mut style);
+        if let Some(next) = flat::null_island(&style) {
+            style["metadata"]["test"]["operations"] = json!([["setStyle", next], ["wait"]]);
         }
         let image = initial_image(&mut style);
         let mut layer_types: BTreeSet<String> = style["layers"]
@@ -774,7 +781,9 @@ fn render(
     let edits = style["metadata"]["test"]["operations"].as_array().is_some_and(|ops| {
         ops.iter().any(|op| {
             op[0].as_str().is_some_and(|name| {
-                LAYER_OPERATIONS.contains(&name) || name == "setStyle" || structure::is_operation(name)
+                LAYER_OPERATIONS.contains(&name)
+                    || matches!(name, "setStyle" | "pauseTiles")
+                    || structure::is_operation(name)
             })
         })
     });
@@ -786,8 +795,15 @@ fn render(
     }
     let final_clock = apply_operations(&mut r, style, view, suite)?;
     load_resources(&mut r, suite)?;
+    let borders = flat::borders(style);
     let render_final = |r: &mut Renderer| match final_clock {
         Some((now_ms, fade_ms)) => r.render_frame_ms(0, Some(now_ms), fade_ms).map(|(rgba, _)| rgba),
+        None if style["metadata"]["test"]["antialias"] == true => flat::multisample(r, style, view.pixel_ratio),
+        None if style["metadata"]["test"]["showOverdrawInspector"] == true => r.render_overdraw(),
+        None if let Some(borders) = &borders => r.render().map(|mut rgba| {
+            borders.draw(&mut rgba, &suite.assets);
+            rgba
+        }),
         None => r.render(),
     };
     let Some(reuse) = &suite.reuse else {
@@ -857,8 +873,25 @@ fn load_resources(r: &mut Renderer, suite: &Suite) -> Result<(), String> {
                 r.provide(&res.url, Some(&bytes));
                 continue;
             }
+            if video::local_webm(&res.url) {
+                let file = local_path(&res.url, &suite.assets).unwrap();
+                let bytes = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+                let frame = video::first_frame(&bytes).ok_or_else(|| format!("unsupported WebM frame: {}", res.url))?;
+                r.provide(&res.url, Some(&frame));
+                continue;
+            }
             // The upstream test server answers 204 (empty body) for these, 404 otherwise.
-            let bytes = if res.url.contains("/sparse204/1-") {
+            let bytes = if let Some(original) = flat::original_tile(&res.url) {
+                if local_path(&original, &suite.assets).is_some_and(|p| p.is_file()) {
+                    let path = local_path(&res.url, &suite.assets).unwrap();
+                    Some(
+                        fs::read(&path)
+                            .map_err(|e| format!("{}: {e} (run node scripts/prepare-mlt.mjs)", path.display()))?,
+                    )
+                } else {
+                    None
+                }
+            } else if res.url.contains("/sparse204/1-") {
                 Some(vec![])
             } else {
                 local_path(&res.url, &suite.assets).and_then(|p| fs::read(p).ok())
@@ -917,6 +950,12 @@ fn apply_operations(
     for (index, op) in ops.iter().enumerate() {
         let Some(name) = op.get(0).and_then(Value::as_str) else { continue };
         match name {
+            "pauseTiles" => {
+                let id = op[1].as_str().ok_or("missing source ID")?;
+                if !r.pause_geojson_tiles(id) {
+                    return Err(format!("cannot pause GeoJSON tiles for {id}"));
+                }
+            }
             "addImage" => {
                 let file = structure::image_path(op).ok_or("invalid image name or path")?;
                 let bytes = fs::read(suite.assets.join(file)).map_err(|e| e.to_string())?;
@@ -1139,18 +1178,31 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
         }
     }
     // Synchronous resource loading settles an idle wait before the next draw.
-    // Deterministic symbol-fade timelines (`fadeDuration` + timed `wait`) use `render_frame_ms`;
-    // keep raster cross-fade zoom-out timelines (`raster-fade-duration`) out of timed replay.
+    // Symbol and raster fades advance together on the render_frame_ms clock.
     let has_timed_wait = ops.clone().any(|op| op[0] == "wait" && op.get(1).and_then(Value::as_f64).is_some());
+    // The initial draw loads the source. Only camera changes and waits can
+    // follow the pause, so the retained source cannot be replaced or edited.
+    if ops.clone().any(|op| op[0] == "pauseTiles") {
+        let mut sequence = ops.clone();
+        let pause = sequence.next()?;
+        if pause[0] != "pauseTiles"
+            || pause.get(2).is_some()
+            || !pause[1].as_str().is_some_and(|id| style["sources"][id]["type"] == "geojson")
+            || has_timed_wait
+            || t.get("fadeDuration").is_some_and(|v| v.as_f64() != Some(0.))
+            || !sequence
+                .all(|op| op[0].as_str().is_some_and(|name| name == "wait" || CAMERA_OPERATIONS.contains(&name)))
+        {
+            return Some("pauseTiles requires a GeoJSON source and untimed camera replay".into());
+        }
+    }
     let has_untimed_edit = ops.clone().any(|op| {
         op[0].as_str().is_some_and(|name| matches!(name, "addImage" | "removeImage") || structure::is_operation(name))
     });
-    let has_raster_fade = style["layers"].as_array().into_iter().flatten().any(|l| {
-        l["type"] == "raster" && l["paint"].get("raster-fade-duration").and_then(Value::as_f64).is_some_and(|d| d > 0.0)
-    });
-    let static_replay = !(has_timed_wait && (has_raster_fade || has_untimed_edit))
+    let static_replay = !(has_timed_wait && has_untimed_edit)
         && t.get("fadeDuration").is_none_or(|d| d.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0))
         && ops.clone().all(|op| match op[0].as_str() {
+            Some("pauseTiles") => true,
             Some("idle") => op.get(1).is_none(),
             Some("wait") => {
                 op.get(1).is_none()
@@ -1181,7 +1233,7 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
             && !(static_replay
                 && (CAMERA_OPERATIONS.contains(op)
                     || LAYER_OPERATIONS.contains(op)
-                    || *op == "setStyle"
+                    || matches!(*op, "setStyle" | "pauseTiles")
                     || structure::is_operation(op)))
     }) {
         return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
@@ -1189,7 +1241,13 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
     if let Some(reason) = ops.filter(|o| o[0] == "setStyle").find_map(|o| style_exclusion(ex, &o[1])) {
         return Some(reason);
     }
-    t.as_object().into_iter().flat_map(|o| o.keys()).find_map(|k| rule("test_options", k))
+    t.as_object()
+        .into_iter()
+        .flat_map(|o| o.keys())
+        .filter(|k| !(k.as_str() == "antialias" && flat::can_multisample(style)))
+        .filter(|k| !(k.as_str() == "debug" && flat::borders(style).is_some()))
+        .filter(|k| !(k.as_str() == "showOverdrawInspector" && flat::can_count_fragments(style)))
+        .find_map(|k| rule("test_options", k))
 }
 
 /// Mismatched pixel count between two same-sized PNGs.
@@ -1670,6 +1728,37 @@ mod tests {
             style["metadata"]["test"]["operations"][5] = op;
             assert!(exclusion(&rules, &style).is_some());
         }
+    }
+
+    #[test]
+    fn paused_geojson_keeps_the_filter_zoom_but_paint_uses_the_camera() {
+        let mut style = json!({"version":8,"sources":{"g":{"type":"geojson","data":{
+            "type":"Polygon","coordinates":[[[-10,-10],[-10,10],[10,10],[10,-10],[-10,-10]]]
+        }}},"layers":[{"id":"land","type":"fill","source":"g","filter":["<",["zoom"],1],
+            "paint":{"fill-color":"green","fill-antialias":false,
+                     "fill-opacity":["interpolate",["linear"],["zoom"],0,0,2,1]}}],
+            "metadata":{"test":{"operations":[["pauseTiles","g"],["setZoom",2],["wait"]]}}});
+        let view = View { tiled: false, width: 64, height: 64, ..View::tile(0, 0, 0, 512) };
+        let draw = |style: &Value| {
+            assert_eq!(exclusion(&json!({}), style), None);
+            render(style, view, None, None, &empty_suite(), Path::new("pause")).unwrap()
+        };
+        let paused = draw(&style);
+        assert!(paused.as_chunks::<4>().0.iter().all(|c| *c == [0, 128, 0, 255]));
+        style["metadata"]["test"]["operations"] = json!([["setZoom", 2], ["wait"]]);
+        assert!(draw(&style).iter().all(|&v| v == 0));
+        for ops in [
+            json!([["pauseTiles", "missing"], ["setZoom", 2]]),
+            json!([["pauseTiles", "g"], ["wait", 0]]),
+            json!([["pauseTiles", "g"], ["setStyle", {}]]),
+            json!([["setZoom", 1], ["pauseTiles", "g"]]),
+        ] {
+            style["metadata"]["test"]["operations"] = ops;
+            assert!(exclusion(&json!({}), &style).is_some());
+        }
+        style["metadata"]["test"]["operations"] = json!([["pauseTiles", "g"], ["setZoom", 2]]);
+        style["sources"]["g"]["type"] = json!("vector");
+        assert!(exclusion(&json!({}), &style).is_some());
     }
 
     #[test]

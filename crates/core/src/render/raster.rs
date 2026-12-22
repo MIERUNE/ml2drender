@@ -111,6 +111,8 @@ impl BitSet {
 
 /// Premultiplied RGBA8 framebuffer, row-major, top row first.
 pub struct Target {
+    #[cfg(feature = "render-tests")]
+    pub(crate) overdraw: bool,
     pub w: usize,
     pub h: usize,
     pub px: Vec<[u8; 4]>,
@@ -146,7 +148,84 @@ impl Target {
     pub(crate) fn from_pixels(w: usize, h: usize, px: Vec<[u8; 4]>) -> Target {
         debug_assert_eq!(px.len(), w * h);
         let memo = ([0; 4], [0; 4], blend_pixel([0; 4], [0.0; 4]));
-        Target { w, h, px, opaque: BitSet::default(), occ: Vec::new(), layer: 0, cull: false, clip: [0, 0, w, h], memo }
+        Target {
+            #[cfg(feature = "render-tests")]
+            overdraw: false,
+            w,
+            h,
+            px,
+            opaque: BitSet::default(),
+            occ: Vec::new(),
+            layer: 0,
+            cull: false,
+            clip: [0, 0, w, h],
+            memo,
+        }
+    }
+
+    #[inline]
+    pub(super) fn counting_fragments(&self) -> bool {
+        #[cfg(feature = "render-tests")]
+        {
+            self.overdraw
+        }
+        #[cfg(not(feature = "render-tests"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "render-tests")]
+    pub(crate) fn inspector(w: usize, h: usize) -> Self {
+        // The single visible background layer contributes the first fragment.
+        Self { overdraw: true, ..Self::cleared(w, h, [32, 32, 32, 255]) }
+    }
+
+    /// GL JS's inspector adds 1/8 to each channel for every fragment,
+    /// including the transparent parts of a line's antialiasing fringe.
+    #[cfg(feature = "render-tests")]
+    pub(super) fn count_triangle(&mut self, mask: &Mask, tri: [[f64; 2]; 3]) {
+        // WebGL clips in homogeneous coordinates before snapping to a
+        // subpixel grid. In this flat view w is constant, so clip in screen
+        // space. Rounding an offscreen endpoint first changes the slope.
+        let mut polygon = Vec::from(tri);
+        let mut clipped = Vec::with_capacity(7);
+        for (axis, bound, lower) in [(0, 0., true), (0, self.w as f64, false), (1, 0., true), (1, self.h as f64, false)]
+        {
+            let Some(mut prev) = polygon.last().copied() else { return };
+            let inside = |p: [f64; 2]| if lower { p[axis] >= bound } else { p[axis] <= bound };
+            if polygon.iter().copied().all(inside) {
+                continue;
+            }
+            for &p in &polygon {
+                if inside(prev) != inside(p) {
+                    let t = (bound - prev[axis]) / (p[axis] - prev[axis]);
+                    clipped.push(std::array::from_fn(|i| prev[i] + t * (p[i] - prev[i])));
+                }
+                if inside(p) {
+                    clipped.push(p);
+                }
+                prev = p;
+            }
+            std::mem::swap(&mut polygon, &mut clipped);
+            clipped.clear();
+        }
+        for p in &mut polygon {
+            *p = p.map(|v| (v * 16.).round_ties_even() / 16.);
+        }
+        for i in 2..polygon.len() {
+            if let Some(setup) = Setup::new(self.clip, [polygon[0], polygon[i - 1], polygon[i]]) {
+                setup.runs(|y, x0, x1| {
+                    for x in x0..x1 {
+                        if mask.get(x, y) {
+                            let pixel = &mut self.px[y * self.w + x];
+                            let level = pixel[0].saturating_add(32);
+                            *pixel = [level, level, level, 255];
+                        }
+                    }
+                });
+            }
+        }
     }
 
     /// `gl.blendFunc(ONE, ONE_MINUS_SRC_ALPHA)` into a unorm8 target.
@@ -1634,6 +1713,22 @@ mod tests {
                 let mut dst = Target::cleared(1, 1, backdrop);
                 dst.composite(&Target::cleared(1, 1, pixel), opacity, mode);
                 assert_eq!(dst.px[0], backdrop, "{mode:?} at {opacity}");
+            }
+        }
+    }
+
+    #[cfg(feature = "render-tests")]
+    #[test]
+    fn inspector_clips_masks_and_saturates() {
+        let mask = Mask::from_quad(4, 2, [[0., 0.], [2., 0.], [2., 2.], [0., 2.]]);
+        let mut t = Target::inspector(4, 2);
+        let tri = [[-2., -2.], [9., -2.], [-2., 9.]];
+        for count in 1..=10 {
+            t.count_triangle(&mask, tri);
+            let level = ((count + 1) * 32).min(255) as u8;
+            for row in t.px.as_chunks::<4>().0 {
+                assert_eq!(&row[..2], &[[level, level, level, 255]; 2]);
+                assert_eq!(&row[2..], &[[32, 32, 32, 255]; 2]);
             }
         }
     }
