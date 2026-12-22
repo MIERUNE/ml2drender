@@ -1,6 +1,6 @@
 # Interactive maps with React and Svelte
 
-**Status** Proposed roadmap. Both bindings expose presented coordinates, scoped overlays and queries for circles, fills, lines and placed symbols.
+**Status** Proposed roadmap. Both bindings expose presented coordinates, controlled Mercator camera helpers, scoped overlays and queries for circles, fills, lines and placed symbols.
 
 The goal is to support the workflows of [MapLibre GL JS](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/)
 through an API that a React or Svelte component can own. The baseline is
@@ -24,7 +24,7 @@ a server without a DOM, GPU, or live map widget.
 | Declare persistent state | Submit one complete `MapSnapshot` after a committed UI update. Omitting a previously supplied override clears it. | The app owns style, scoped overlays, view, global and feature state. Runtime images are planned. |
 | Ask for a redraw | `session.subscribe(invalidate)` signals an applied change or resource arrival. The host schedules `render(nowMs)` and observes `needsRedraw`. | The host owns time and scheduling. The core reports needs and consumes responses. |
 | Read what is visible | `session.presented` exposes the last successful synchronous presentation. Its revision identifies the declaration and its sequence identifies the frame within the session. | The session publishes immutable coordinates and an optional index of displayed circles, fills, lines and placed symbols. |
-| Perform an action | A controller should translate gestures and commands such as `fitBounds` and `flyTo` into proposed views. | The app accepts, modifies or rejects an intent. Interruptions cancel motion by identity. Replaying state must never restart a command. |
+| Perform an action | `transformMercatorView` and `fitMercatorBounds` calculate proposed views from gesture samples and geographic bounds. | The app accepts, modifies or rejects an intent. Interruptions cancel motion by identity. Replaying state must never restart a command. |
 | Observe progress and errors | Submission outcomes, frame loading and fade flags exist. Per-resource progress, idle events and typed failures are planned. | A host loader handles I/O and cancellation. Report only results that still belong to the request. |
 
 Keep framework dependencies in adapters. The shared TypeScript session captures
@@ -97,7 +97,7 @@ decision about the rendering model or host platform.
 | P0 · delivered | [Project](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#project) a marker, [unproject](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#unproject) a click | `presented.getSnapshot()` and `presented.subscribe` work with style-driven flat, identity and zero-pitch globe views. | Keep the [camera and component comparisons](measurements/map-session/README.md) passing on both packages. |
 | P0 | Add, remove, move and inspect layers and sources across `setStyle` | Complete styles, atomic layer edits, scoped overlays and state overrides work. Structural changes replace the document. | Preserve selection and declared order across base A → B → A, including delayed resources and missing anchors. |
 | P0 · partial | [Query rendered features](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#queryrenderedfeatures) for hover, selection and layer events | Circles, fills, lines and placed symbols support CSS points, boxes and viewport, scoped layers, feature filters and frame identity. Tests cover collisions, fades, line widths and offsets, holes, tile seams and mixed draw order. | Check ordering and tile fragments across layer types against full GL JS maps. |
-| P0 | Controlled pan, zoom, rotation, bounds and camera animation | `view` controls center, zoom, bearing, size and pixel ratio. The browser demo delegates input to GL JS. | Drag, interrupt inertia with an external view, resize, then fit bounds with padding. No feedback loop or stale motion. Compare input-to-display p50/p95 with direct camera control. |
+| P0 · partial | Controlled pan, zoom, rotation, bounds and camera animation | Both packages compute flat Mercator views from pointer positions, target zoom and bearing, or padded bounds. The app commits its choice. | Interrupt inertia with an external view, resize, then fit bounds. Test stale motion callbacks, the globe and identity projections. |
 | P0 | Add, update and remove runtime images | Rust accepts registered images. Session snapshots cannot yet declare them. | Replace a same-name icon during a style swap. Delayed bytes from the old request cannot replace the new image. Check pixel ratio, SDF, fallbacks and computed image names. |
 | P1 | [Query source features](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#querysourcefeatures), update GeoJSON and inspect clusters | Sources render. Replacing inline data uses a style update. | Distinguish loaded tiles from visible features. Compare [ID-based edits](https://maplibre.org/maplibre-gl-js/docs/API/classes/GeoJSONSource/#updatedata) with full replacement. Check children, leaves, expansion zoom and unaffected tile reuse. |
 | P1 | Style transitions, events, loading, custom resource protocols and export | Wasm has progressive frames, an explicit clock and symbol fades. Node renders static frames. Both allow custom loaders and image encoding. | Replay interrupted transitions at fixed times. Test retry, abort, idle, style replacement, and an export of a known revision while a newer one is loading. |
@@ -194,6 +194,14 @@ feature ID is a separate opt-in operation. Source queries should identify
 the loaded tile set independently of placement and paint visibility.
 
 ### Controlled camera and time
+
+The [Mercator helpers](../README.md#control-a-web-mercator-camera) are pure
+TypeScript. They accept CSS points and account for independently rounded
+bitmap dimensions. The application can pass a frozen `presented.view` or
+its own accepted view. A transform preserves the chosen longitude wrap.
+The session compares explicit and omitted camera defaults equally, including
+while a submission is pending. A zero-distance drag on a displayed view
+therefore preserves the revision. See the [input and presentation measurements](measurements/map-session/README.md#controlled-drag).
 
 A gesture proposes a view. Render only an accepted view. The host may
 constrain or reject a proposal synchronously in a shared store before
