@@ -79,6 +79,12 @@ pub fn unproject(projjson: String, x: f64, y: f64) -> Result<Option<Vec<f64>>> {
     Ok(projection.inverse([x, y]).map(|ll| ll.to_vec()))
 }
 
+/// Check an overlay against its own layer, source and state declarations.
+#[napi]
+pub fn validate_overlay(style: String) -> Result<()> {
+    ml2drender::CompiledStyle::validate_overlay(&style).map_err(error)
+}
+
 fn error(e: ml2drender::Error) -> Error {
     Error::from_reason(e.to_string())
 }

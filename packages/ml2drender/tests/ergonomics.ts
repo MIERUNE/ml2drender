@@ -73,7 +73,7 @@ const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 6
     calls.length = 0;
     for (let i = 0; i < 100; i++) await session.submit(structuredClone(latest));
     await session.submit({ ...latest, view, globalState: { active: true } });
-    assert.deepEqual(calls, []);
+    assert.equal(calls.length, 0);
     const style = structuredClone(polygonStyle);
     style.layers[1].paint = { 'fill-color': '#00ff00', 'fill-opacity': 0.5 };
     await session.submit({ style, view });
@@ -81,6 +81,21 @@ const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 6
     style.layers.reverse();
     await session.submit({ style, view });
     assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
+
+    const overlay = { scope: 'selection', style: structuredClone(polygonStyle) };
+    const input = { style: polygonStyle, view, overlays: [overlay] };
+    calls.length = 0;
+    assert.equal((await session.submit(input)).status, 'applied');
+    assert.equal(calls.filter(name => name === 'validate_overlay').length, 1);
+    calls.length = 0;
+    for (let i = 0; i < 100; i++) assert.equal((await session.submit(structuredClone(input))).status, 'unchanged');
+    const moved = { ...input, view: latest.view, overlays: [{ ...overlay, globalState: { enabled: true } }] };
+    assert.equal((await session.submit(moved)).status, 'applied');
+    assert.equal(calls.length, 0);
+    overlay.style.layers[1].paint = { 'fill-color': 'green', 'fill-opacity': 0.75 };
+    assert.equal((await session.submit(moved)).status, 'applied');
+    assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
+      ['renderer_apply_layer_edits']);
   } finally {
     ready.resolve();
     session.dispose();

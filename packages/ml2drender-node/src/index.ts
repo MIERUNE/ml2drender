@@ -20,6 +20,7 @@ export type {
   MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
 } from '../../ml2drender/src/session.ts';
 export { projectedStyle } from '../../ml2drender/src/api.ts';
+export type { MapOverlay } from '../../ml2drender/src/overlays.ts';
 
 export type {
   Crs, FeatureState, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer,
@@ -53,6 +54,7 @@ interface NativeRenderer {
 
 interface Binding {
   Renderer: new (style: string) => NativeRenderer;
+  validateOverlay(style: string): void;
   /** Box (4 numbers), height over width, CRS units per CSS pixel at zoom 0. */
   tileMatrix(projjson: string, grid: string, z: number, x: number, y: number): number[];
   project(projjson: string, lng: number, lat: number): number[];
@@ -155,6 +157,10 @@ class NativeBackend implements Backend {
     });
     this.#queue = result.catch(() => {});
     return result;
+  }
+
+  validateOverlay(json: string): void {
+    binding.validateOverlay(json);
   }
 
   setStyle(json: string, snapshot: StyleSnapshot): void {

@@ -41,16 +41,20 @@ function create(immutable = false) {
   sessions.push(session);
   return session;
 }
+const overlays = process.argv.includes('--overlays');
+// Only the overlay reads the reactive filter when both scopes use the same IDs.
+const sources = { g: { type: 'geojson', data: {
+  type: 'Feature', id: 1, properties: {}, geometry: { type: 'Point', coordinates: [0, 0] },
+} } };
+const layers = filter => [{ id: 'points', type: 'circle', source: 'g', filter, paint: { 'circle-color': '#ff0000' } }];
 const submitted = promise => { commits.push(promise); };
 const snapshot = (filter, center = [0, 0]) => ({
   view: { center, zoom: 2, width: 16, height: 16 },
   style: {
     version: 8,
-    sources: { g: { type: 'geojson', data: {
-      type: 'Feature', id: 1, properties: {}, geometry: { type: 'Point', coordinates: [0, 0] },
-    } } },
-    layers: [{ id: 'points', type: 'circle', source: 'g', filter, paint: { 'circle-color': '#ff0000' } }],
+    sources, layers: layers(overlays ? false : filter),
   },
+  overlays: overlays ? [{ scope: 'points', style: { sources, layers: layers(filter) } }] : undefined,
 });
 async function checkPixel(session, visible) {
   const frame = await session.render(0);

@@ -891,6 +891,19 @@ enum PromoteId {
 }
 
 impl CompiledStyle {
+    /// Check a session overlay in its own namespace before mixing it with the
+    /// base. The session suspends layers waiting for a local source. All other
+    /// errors, including invalid expressions on suspended layers, reject it.
+    pub fn validate_overlay(style_json: &str) -> Result<(), Error> {
+        use expression::style::{DiagnosticCode, Severity, validate};
+        let document: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
+        let errors: Vec<_> = validate(&document)
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error && d.code != DiagnosticCode::UnknownSource)
+            .collect();
+        if errors.is_empty() { Ok(()) } else { Err(Error::StyleDiagnostics(errors.into())) }
+    }
+
     /// Compile the style once without fetching any resources.
     pub fn compile(style_json: &str) -> Result<Self, Error> {
         Self::compile_using(style_json, style::Style::parse)
