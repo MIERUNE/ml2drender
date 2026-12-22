@@ -1808,7 +1808,7 @@ impl<'a> Ctx<'a> {
                 let env = self.eval_environment(display).with_filter_zoom(zoom);
                 batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
             });
-            result.features(batch.slot())
+            result.features_for(batch)
         });
         if let Some(indices) = matched {
             for &index in indices {
