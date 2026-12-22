@@ -5,6 +5,7 @@ use super::{BucketFeature, Ctx, EXTENT, TileFeatures, color, num};
 use crate::expression::{Value, style::Paint};
 use crate::mvt::GeomType;
 use crate::style::Layer;
+use std::ops::Range;
 
 const EXTRUDE_SCALE: f64 = 63.0;
 const COS_HALF_SHARP_CORNER: f64 = 0.7933533402912352; // cos(75° / 2)
@@ -57,15 +58,24 @@ struct LineSlice<'a> {
     line_scales: &'a [f64],
 }
 
+fn path_ranges(starts: &[u32], len: usize) -> impl Iterator<Item = Range<usize>> + Clone + '_ {
+    starts.iter().enumerate().map(move |(i, &start)| {
+        let end = starts.get(i + 1).map_or(len, |&next| next as usize);
+        start as usize..end
+    })
+}
+
 impl<'a> LineSlice<'a> {
+    fn paths(self) -> impl Iterator<Item = &'a [Vertex]> + 'a {
+        path_ranges(self.line_starts, self.vertices.len()).map(move |range| &self.vertices[range])
+    }
+
     /// A fan at a round join can advance the same side repeatedly. Replay
     /// each strip in emission order and reset both sides between paths.
     fn triangles(self) -> impl Iterator<Item = [usize; 3]> + 'a {
-        self.line_starts.iter().enumerate().flat_map(move |(k, &start)| {
-            let start = start as usize;
-            let end = self.line_starts.get(k + 1).map_or(self.vertices.len(), |&s| s as usize);
+        path_ranges(self.line_starts, self.vertices.len()).flat_map(move |range| {
             let mut sides = [None; 2];
-            (start..end).filter_map(move |i| {
+            range.filter_map(move |i| {
                 let [left, right] = sides;
                 sides[self.vertices[i].up as usize] = Some(i);
                 Some([left?, i, right?])
@@ -191,17 +201,8 @@ impl Builder {
         round_limit: f64,
         overscaling: f64,
     ) {
-        let mut len = vertices.len();
-        while len >= 2 && vertices[len - 1] == vertices[len - 2] {
-            len -= 1;
-        }
-        let mut first = 0;
-        while first < len.saturating_sub(1) && vertices[first] == vertices[first + 1] {
-            first += 1;
-        }
-        if len < first + if is_polygon { 3 } else { 2 } {
-            return;
-        }
+        let Some(vertices) = trim_path(vertices, is_polygon) else { return };
+        let len = vertices.len();
         self.line_starts
             .push(u32::try_from(self.vertices.len() - self.vertex_base).expect("too many line vertices in feature"));
         self.distance = 0.0;
@@ -228,15 +229,12 @@ impl Builder {
         let mut next_normal: Option<P> = None;
         if is_polygon {
             current = Some(vertices[len - 2]);
-            next_normal = Some(perp(unit(sub(vertices[first], vertices[len - 2]))));
+            next_normal = Some(perp(unit(sub(vertices[0], vertices[len - 2]))));
         }
         let mut prev: Option<P> = None;
-        for i in first..len {
-            let next_vertex = if i == len - 1 {
-                if is_polygon { Some(vertices[first + 1]) } else { None }
-            } else {
-                Some(vertices[i + 1])
-            };
+        for i in 0..len {
+            let next_vertex =
+                if i == len - 1 { if is_polygon { Some(vertices[1]) } else { None } } else { Some(vertices[i + 1]) };
             if next_vertex.is_some_and(|n| n == vertices[i]) {
                 continue;
             }
@@ -269,7 +267,7 @@ impl Builder {
             let fallback = ((miter_length - OFFSET_FALLBACK_START) / (OFFSET_FALLBACK_END - OFFSET_FALLBACK_START))
                 .clamp(0.0, 1.0);
 
-            if is_sharp && i > first {
+            if is_sharp && i > 0 {
                 let pv = prev_vertex.unwrap();
                 let l = dist(cur, pv);
                 if l > 2.0 * sharp_corner_offset {
@@ -424,38 +422,52 @@ fn offset_near_join(normal: P, offset_normal: P) -> P {
     add(along, normal)
 }
 
+// Layout needs to know whether a line is dashed before we know whether the tile has any lines.
+struct DashEntry {
+    lengths: Vec<f64>,
+    round: bool,
+    texture: std::cell::OnceCell<Dash>,
+}
+
+impl DashEntry {
+    fn texture(&self) -> &Dash {
+        self.texture.get_or_init(|| make_dash(&self.lengths, self.round))
+    }
+}
+
 /// One line-atlas entry (`LineAtlas.addDash`): a signed-distance row (or 2n+1 rows for
 /// round caps) of `LINE_ATLAS_WIDTH` texels, values offset by 128.
 pub(super) struct Dash {
-    rows: Vec<Vec<u8>>,
+    rows: Vec<[u8; LINE_ATLAS_WIDTH]>,
     n: usize,
     full: bool,
     /// Sum of the dasharray, in line widths.
     length: f64,
 }
 
-struct Range {
+struct DashRange {
     left: f64,
     right: f64,
     is_dash: bool,
     zero_length: bool,
 }
 
-fn dash_ranges(dasharray: &[f64], stretch: f64) -> Vec<Range> {
+fn dash_ranges(dasharray: &[f64], stretch: f64) -> Vec<DashRange> {
     let odd = dasharray.len() % 2 == 1;
-    let mut ranges = vec![Range {
+    let mut ranges = Vec::with_capacity(dasharray.len());
+    ranges.push(DashRange {
         left: if odd { -dasharray[dasharray.len() - 1] * stretch } else { 0.0 },
         right: dasharray[0] * stretch,
         is_dash: true,
         zero_length: dasharray[0] == 0.0,
-    }];
+    });
     let mut current = dasharray[0];
     let mut is_dash = true;
     for &d in &dasharray[1..] {
         is_dash = !is_dash;
         let left = current * stretch;
         current += d;
-        ranges.push(Range { left, right: current * stretch, is_dash, zero_length: d == 0.0 });
+        ranges.push(DashRange { left, right: current * stretch, is_dash, zero_length: d == 0.0 });
     }
     ranges
 }
@@ -464,7 +476,7 @@ fn make_dash(dasharray: &[f64], round: bool) -> Dash {
     let n = if round { 7 } else { 0 };
     let length: f64 = dasharray.iter().sum();
     let w = LINE_ATLAS_WIDTH;
-    let mut rows = vec![vec![0u8; w]; 2 * n + 1];
+    let mut rows = vec![[0u8; LINE_ATLAS_WIDTH]; 2 * n + 1];
     if length != 0.0 && !dasharray.is_empty() {
         let stretch = w as f64 / length;
         let mut ranges = dash_ranges(dasharray, stretch);
@@ -473,6 +485,7 @@ fn make_dash(dasharray: &[f64], round: bool) -> Dash {
             let half = stretch / 2.0;
             for y in -(n as i64)..=n as i64 {
                 let row = &mut rows[(n as i64 + y) as usize];
+                let dist_middle = y as f64 / n as f64 * (half + 1.0);
                 let mut ci = 0;
                 for (x, out) in row.iter_mut().enumerate() {
                     let x = x as f64;
@@ -481,7 +494,6 @@ fn make_dash(dasharray: &[f64], round: bool) -> Dash {
                     }
                     let r = &ranges[ci];
                     let min_dist = (x - r.left).abs().min((x - r.right).abs());
-                    let dist_middle = y as f64 / n as f64 * (half + 1.0);
                     let sd = if r.is_dash {
                         let edge = half - dist_middle.abs();
                         (min_dist * min_dist + edge * edge).sqrt()
@@ -492,16 +504,15 @@ fn make_dash(dasharray: &[f64], round: bool) -> Dash {
                 }
             }
         } else {
-            let mut i = ranges.len();
-            while i > 0 {
-                i -= 1;
-                if ranges[i].zero_length {
-                    ranges.remove(i);
-                } else if i + 1 < ranges.len() && ranges[i + 1].is_dash == ranges[i].is_dash {
-                    ranges[i + 1].left = ranges[i].left;
-                    ranges.remove(i);
+            // Merge adjacent runs exposed by removing zero-length dashes or gaps.
+            ranges.retain(|r| !r.zero_length);
+            ranges.dedup_by(|next, prev| {
+                if next.is_dash != prev.is_dash {
+                    return false;
                 }
-            }
+                prev.right = next.right;
+                true
+            });
             if let (Some(first), Some(last)) = (ranges.first(), ranges.last())
                 && first.is_dash == last.is_dash
             {
@@ -615,6 +626,7 @@ impl Gradient {
 
 const POLYGON_FLAG: u32 = 1 << 31;
 
+/// Ranges within a bucket, in raw points or tessellated vertices and their path starts.
 #[derive(Clone, Copy)]
 struct FeatureLines {
     feature: u32,
@@ -625,27 +637,18 @@ struct FeatureLines {
 }
 
 impl FeatureLines {
-    #[inline]
-    fn feature_index(self) -> usize {
-        (self.feature & !POLYGON_FLAG) as usize
+    fn new(index: usize, polygon: bool, vertices: Range<usize>, lines: Range<usize>) -> Self {
+        let index = u32::try_from(index).expect("too many line features");
+        assert!(index & POLYGON_FLAG == 0, "too many line features");
+        Self {
+            feature: index | if polygon { POLYGON_FLAG } else { 0 },
+            vertices_start: u32::try_from(vertices.start).expect("too many line vertices"),
+            vertices_end: u32::try_from(vertices.end).expect("too many line vertices"),
+            lines_start: u32::try_from(lines.start).expect("too many line paths"),
+            lines_end: u32::try_from(lines.end).expect("too many line paths"),
+        }
     }
 
-    #[inline]
-    fn is_polygon(self) -> bool {
-        (self.feature & POLYGON_FLAG) != 0
-    }
-}
-
-#[derive(Clone, Copy)]
-struct FeatureRawLines {
-    feature: u32,
-    points_start: u32,
-    points_end: u32,
-    paths_start: u32,
-    paths_end: u32,
-}
-
-impl FeatureRawLines {
     #[inline]
     fn feature_index(self) -> usize {
         (self.feature & !POLYGON_FLAG) as usize
@@ -660,19 +663,16 @@ impl FeatureRawLines {
 #[derive(Default)]
 struct RawLines {
     points: Vec<[f64; 2]>,
-    /// Start index of each path relative to its feature's `points_start`.
+    /// Start index of each path relative to its feature's first point.
     path_starts: Vec<u32>,
-    lines: Vec<FeatureRawLines>,
+    lines: Vec<FeatureLines>,
 }
 
 impl RawLines {
-    fn paths(&self, fl: FeatureRawLines) -> impl Iterator<Item = &[P]> + Clone {
-        let points = &self.points[fl.points_start as usize..fl.points_end as usize];
-        let starts = &self.path_starts[fl.paths_start as usize..fl.paths_end as usize];
-        starts.iter().enumerate().map(move |(i, &start)| {
-            let end = starts.get(i + 1).map_or(points.len(), |&next| next as usize);
-            &points[start as usize..end]
-        })
+    fn paths(&self, fl: FeatureLines) -> impl Iterator<Item = &[P]> + Clone {
+        let points = &self.points[fl.vertices_start as usize..fl.vertices_end as usize];
+        let starts = &self.path_starts[fl.lines_start as usize..fl.lines_end as usize];
+        path_ranges(starts, points.len()).map(move |range| &points[range])
     }
 }
 
@@ -690,6 +690,23 @@ struct TessellatedLines {
 }
 
 impl TessellatedLines {
+    fn from_builder(mut b: Builder, mut lines: Vec<FeatureLines>) -> Self {
+        // The bucket outlives this render. Drop the growth slack once for the whole tile.
+        b.vertices.shrink_to_fit();
+        b.line_starts.shrink_to_fit();
+        b.line_scales.shrink_to_fit();
+        b.clips.shrink_to_fit();
+        lines.shrink_to_fit();
+        Self {
+            vertices: b.vertices,
+            line_starts: b.line_starts,
+            line_scales: b.line_scales,
+            lines,
+            clips: b.clips,
+            max_line_length: b.max_line_length,
+        }
+    }
+
     fn slice(&self, fl: FeatureLines) -> LineSlice<'_> {
         LineSlice {
             vertices: &self.vertices[fl.vertices_start as usize..fl.vertices_end as usize],
@@ -707,9 +724,8 @@ enum LineGeom {
     Tessellated(TessellatedLines),
 }
 
-/// Trim leading/trailing duplicate vertices identically to `Builder::add_line` and
-/// return the valid sub-slice if it has enough vertices to form a line or polygon.
-fn trim_raw_path(vertices: &[P], is_polygon: bool) -> Option<&[P]> {
+/// Raw and tessellated paths ignore duplicate endpoints and degenerate lines.
+fn trim_path(vertices: &[P], is_polygon: bool) -> Option<&[P]> {
     let mut len = vertices.len();
     while len >= 2 && vertices[len - 1] == vertices[len - 2] {
         len -= 1;
@@ -777,29 +793,16 @@ impl LineBucket {
                 b.add_line(path, fl.is_polygon(), join_str, cap_str, miter, round, self.overscaling);
             }
             if b.vertices.len() > vertices_start {
-                lines.push(FeatureLines {
-                    feature: fl.feature,
-                    vertices_start: u32::try_from(vertices_start).expect("too many line vertices"),
-                    vertices_end: u32::try_from(b.vertices.len()).expect("too many line vertices"),
-                    lines_start: u32::try_from(lines_start).expect("too many line paths"),
-                    lines_end: u32::try_from(b.line_starts.len()).expect("too many line paths"),
-                });
+                lines.push(FeatureLines::new(
+                    fl.feature_index(),
+                    fl.is_polygon(),
+                    vertices_start..b.vertices.len(),
+                    lines_start..b.line_starts.len(),
+                ));
             }
         }
         drop(raw);
-        b.vertices.shrink_to_fit();
-        b.line_starts.shrink_to_fit();
-        b.line_scales.shrink_to_fit();
-        b.clips.shrink_to_fit();
-        lines.shrink_to_fit();
-        *geom = LineGeom::Tessellated(TessellatedLines {
-            vertices: b.vertices,
-            line_starts: b.line_starts,
-            line_scales: b.line_scales,
-            lines,
-            clips: b.clips,
-            max_line_length: b.max_line_length,
-        });
+        *geom = LineGeom::Tessellated(TessellatedLines::from_builder(b, lines));
     }
 
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, prefer_raw: bool) -> Self {
@@ -829,7 +832,7 @@ impl LineBucket {
                 let paths_start = raw.path_starts.len();
                 paths.load(ctx, tf, f);
                 for line in paths.iter() {
-                    if let Some(trimmed) = trim_raw_path(line, is_polygon) {
+                    if let Some(trimmed) = trim_path(line, is_polygon) {
                         raw.path_starts.push(
                             u32::try_from(raw.points.len() - points_start).expect("too many line points in feature"),
                         );
@@ -837,28 +840,15 @@ impl LineBucket {
                     }
                 }
                 if raw.points.len() > points_start {
-                    let idx = u32::try_from(i).expect("too many line features");
-                    assert!(idx & POLYGON_FLAG == 0, "too many line features");
-                    let feature = idx | if is_polygon { POLYGON_FLAG } else { 0 };
-                    raw.lines.push(FeatureRawLines {
-                        feature,
-                        points_start: u32::try_from(points_start).expect("too many line points"),
-                        points_end: u32::try_from(raw.points.len()).expect("too many line points"),
-                        paths_start: u32::try_from(paths_start).expect("too many line paths"),
-                        paths_end: u32::try_from(raw.path_starts.len()).expect("too many line paths"),
-                    });
+                    raw.lines.push(FeatureLines::new(
+                        i,
+                        is_polygon,
+                        points_start..raw.points.len(),
+                        paths_start..raw.path_starts.len(),
+                    ));
                 }
             }
-            if !ctx.keeps_bucket_features(layer)
-                && let Some(first) = raw.lines.first().map(|fl| fl.feature_index())
-            {
-                features.swap(0, first);
-                features.truncate(1);
-                for fl in &mut raw.lines {
-                    fl.feature &= POLYGON_FLAG;
-                }
-            }
-            features.shrink_to_fit();
+            compact_features(&mut features, &mut raw.lines, ctx.keeps_bucket_features(layer));
             raw.points.shrink_to_fit();
             raw.path_starts.shrink_to_fit();
             raw.lines.shrink_to_fit();
@@ -909,46 +899,18 @@ impl LineBucket {
                 );
             }
             if b.vertices.len() > vertices_start {
-                let idx = u32::try_from(i).expect("too many line features");
-                assert!(idx & POLYGON_FLAG == 0, "too many line features");
-                let feature = idx | if f.ty == GeomType::Polygon { POLYGON_FLAG } else { 0 };
-                lines.push(FeatureLines {
-                    feature,
-                    vertices_start: u32::try_from(vertices_start).expect("too many line vertices"),
-                    vertices_end: u32::try_from(b.vertices.len()).expect("too many line vertices"),
-                    lines_start: u32::try_from(lines_start).expect("too many line paths"),
-                    lines_end: u32::try_from(b.line_starts.len()).expect("too many line paths"),
-                });
+                lines.push(FeatureLines::new(
+                    i,
+                    f.ty == GeomType::Polygon,
+                    vertices_start..b.vertices.len(),
+                    lines_start..b.line_starts.len(),
+                ));
             }
         }
-        // The bucket outlives this render; drop the growth slack once for the whole tile.
-        // Drawing reads only constants from one feature when the layout group's paint is
-        // feature-independent (see `BucketInputs`).
-        if !ctx.keeps_bucket_features(layer)
-            && let Some(first) = lines.first().map(|fl| fl.feature_index())
-        {
-            features.swap(0, first);
-            features.truncate(1);
-            for fl in &mut lines {
-                fl.feature &= POLYGON_FLAG;
-            }
-        }
-        features.shrink_to_fit();
-        b.vertices.shrink_to_fit();
-        b.line_starts.shrink_to_fit();
-        b.line_scales.shrink_to_fit();
-        b.clips.shrink_to_fit();
-        lines.shrink_to_fit();
+        compact_features(&mut features, &mut lines, ctx.keeps_bucket_features(layer));
         Self {
             features,
-            geom: std::cell::RefCell::new(LineGeom::Tessellated(TessellatedLines {
-                vertices: b.vertices,
-                line_starts: b.line_starts,
-                line_scales: b.line_scales,
-                lines,
-                clips: b.clips,
-                max_line_length: b.max_line_length,
-            })),
+            geom: std::cell::RefCell::new(LineGeom::Tessellated(TessellatedLines::from_builder(b, lines))),
             overscaling,
         }
     }
@@ -1035,10 +997,8 @@ impl LineBucket {
                 for &fl in &tess.lines {
                     let f = &self.features[fl.feature_index()];
                     let (radius, offset) = dimensions(f);
-                    let slice = tess.slice(fl);
-                    for (i, &start) in slice.line_starts.iter().enumerate() {
-                        let end = slice.line_starts.get(i + 1).map_or(slice.vertices.len(), |&s| s as usize);
-                        let path = slice.vertices[start as usize..end].iter().filter(|v| v.source_point).map(|v| v.pos);
+                    for vertices in tess.slice(fl).paths() {
+                        let path = vertices.iter().filter(|v| v.source_point).map(|v| v.pos);
                         index.line_path(offset_path(path, offset).map(project), radius);
                     }
                     index.finish_cached_feature(tf, f);
@@ -1046,6 +1006,21 @@ impl LineBucket {
             }
         }
     }
+}
+
+// Feature-independent paint reads only one feature for the whole layout group.
+fn compact_features(features: &mut Vec<BucketFeature>, lines: &mut [FeatureLines], keep_all: bool) {
+    if lines.is_empty() {
+        features.clear();
+    } else if !keep_all {
+        let first = lines[0];
+        features.swap(0, first.feature_index());
+        features.truncate(1);
+        for fl in lines {
+            fl.feature &= POLYGON_FLAG;
+        }
+    }
+    features.shrink_to_fit();
 }
 
 const MIN_OPACITY: f64 = 0.01;
@@ -1089,9 +1064,13 @@ pub fn draw_line(
     let shared_dash = dash.is_feature_constant();
     let floor_zoom = ctx.transform.zoom.floor();
     let is_mercator = ctx.transform.warp().is_none();
-    let is_non_globe_projected = ctx.transform.warp().is_some_and(|w| !w.is_globe() && w.bounded_aspect());
+    let projected = ctx.transform.warp().filter(|w| !w.is_globe());
+    let bounded_projection = projected.is_some_and(|w| w.bounded_aspect());
     let can_thin_base = !has_gradient && !has_pattern && dpr > 0.0 && dpr.is_finite();
     let can_thin_layer = can_thin_base && is_mercator;
+    let key = super::BucketKey::geometry(layer, ctx);
+    let mut seg_scratch = super::line_segment::Scratch::default();
+    let mut vertex_scratch = VertexScratch::default();
     for tf in tiles {
         let (tile_clip, tile_row_mask) = match tf.mask.rectangle_clip(target.clip) {
             Some(clip) => (clip, None),
@@ -1102,17 +1081,16 @@ pub fn draw_line(
         }
         // An empty layout stays empty until its bucket is invalidated. Skip
         // translation, paint, dash textures and thin-line setup on that tile.
-        let key = super::BucketKey::geometry(layer, ctx);
         let cached = tf.cached_bucket::<LineBucket>(key);
         if cached.as_deref().is_some_and(LineBucket::is_empty) {
             continue;
         }
-        let tile_smooth = is_non_globe_projected && ctx.smooth_tile(&tf.tile);
+        let tile_smooth = bounded_projection && ctx.smooth_tile(&tf.tile);
         let tile_quad = if tile_smooth { ctx.tile_screen_quad(&tf.tile) } else { None };
         let tr = ctx.translate(layer, "line", &tf.tile);
         let can_thin_tile = can_thin_layer || (can_thin_base && tile_quad.is_some() && tr == [0.0, 0.0]);
         // Layout lives in the bucket. Paint can change at fractional zooms even when the bucket is reused.
-        let paint = |f| {
+        let paint = |f: Option<&BucketFeature>| {
             let p = |name| ctx.paint(layer, name, f, &tf.tile);
             let opacity = num(&p(crate::expression::style::Paint::LineOpacity));
             if opacity < MIN_OPACITY {
@@ -1133,7 +1111,7 @@ pub fn draw_line(
             continue;
         }
         // Patterns take over the whole layer. Dashes use the integer camera zoom.
-        let dash_index = |dashes: &mut Vec<(Vec<f64>, bool, Dash)>, f: Option<&BucketFeature>| {
+        let dash_index = |dashes: &mut Vec<DashEntry>, f: Option<&BucketFeature>| {
             let Value::Array(a) = ctx.eval_paint(layer, dash, f, &tf.tile, floor_zoom) else {
                 return None;
             };
@@ -1143,14 +1121,15 @@ pub fn draw_line(
             // A non-data-driven dasharray uses the layer's cap only if that is constant too.
             let round = (!shared_dash || layer.layout(crate::expression::style::Layout::LineCap).is_feature_constant())
                 && ctx.layout(layer, crate::expression::style::Layout::LineCap, f, &tf.tile).as_str() == Some("round");
-            let d: Vec<f64> = a.iter().map(num).collect();
-            Some(dashes.iter().position(|(k, r, _)| *k == d && *r == round).unwrap_or_else(|| {
-                let texture = make_dash(&d, round);
-                dashes.push((d, round, texture));
+            let found = dashes.iter().position(|d| {
+                d.round == round && d.lengths.len() == a.len() && d.lengths.iter().copied().eq(a.iter().map(num))
+            });
+            Some(found.unwrap_or_else(|| {
+                dashes.push(DashEntry { lengths: a.iter().map(num).collect(), round, texture: Default::default() });
                 dashes.len() - 1
             }))
         };
-        // Resolve the texture once for a feature-independent dash (including solid lines).
+        // Resolve the index once for a feature-independent dash (including solid lines).
         let tile_dash = if has_pattern { Some(None) } else { shared_dash.then(|| dash_index(&mut dashes, None)) };
         let thin_layout_for = |feature: Option<&BucketFeature>| {
             let l = |name| ctx.layout(layer, name, feature, &tf.tile);
@@ -1225,7 +1204,6 @@ pub fn draw_line(
 
         // Fast path: every feature in this tile shares one thin solid painter.
         if let (Some(painter), Some(affine)) = (shared_thin_painter.as_ref(), tile_affine) {
-            let mut seg_scratch = super::line_segment::Scratch::default();
             match &*bucket.geom.borrow() {
                 LineGeom::Raw(raw) => {
                     for &fl in &raw.lines {
@@ -1245,11 +1223,9 @@ pub fn draw_line(
                     for &fl in &tess.lines {
                         let slice = tess.slice(fl);
                         let is_polygon = fl.is_polygon();
-                        for (k, &start) in slice.line_starts.iter().enumerate() {
-                            let start = start as usize;
-                            let end = slice.line_starts.get(k + 1).map_or(slice.vertices.len(), |&s| s as usize);
+                        for path in slice.paths() {
                             seg_scratch.clear_pts();
-                            for v in &slice.vertices[start..end] {
+                            for v in path {
                                 if v.source_point {
                                     let sp = affine.apply(v.pos);
                                     if sp[0].is_finite() && sp[1].is_finite() {
@@ -1269,7 +1245,6 @@ pub fn draw_line(
         if let (Some(painter), Some(q)) = (shared_thin_painter.as_ref(), quad_thin)
             && let LineGeom::Raw(raw) = &*bucket.geom.borrow()
         {
-            let mut seg_scratch = super::line_segment::Scratch::default();
             for &fl in &raw.lines {
                 if !painter.draw_quad_raw_feature(
                     target,
@@ -1298,6 +1273,29 @@ pub fn draw_line(
             scan.set_tile(Ctx::canonical(&tf.tile));
         }
         let scan_states = needs_state.then_some(layer_states).flatten();
+        let mut feature_paint = |f: &BucketFeature| {
+            if shared.is_some() {
+                return shared;
+            }
+            if transitioning {
+                return paint(Some(f));
+            }
+            let scan = scan.as_mut().expect("line scan initialized");
+            let state = scan_states
+                .and_then(|states| f.id.as_ref().and_then(|id| states.get(id.state_key().as_ref())))
+                .map(std::sync::Arc::as_ref);
+            let row = scan.evaluate_with_state(&f.feature, state);
+            let opacity = num(&row[0]);
+            let values = if opacity < MIN_OPACITY {
+                None
+            } else {
+                let [width, gap, offset, blur] = [1, 2, 3, 4].map(|i| num(&row[i]));
+                Some(LinePaint { opacity, width, gap, offset, blur, c: color(&row[5], opacity) })
+            };
+            #[cfg(test)]
+            assert_eq!(values, paint(Some(f)), "{}", layer.id());
+            values
+        };
 
         // Fast path for data-driven paint on a `Raw` bucket: stay raw if every feature is thin/zero.
         if let (Some(affine), Some(thin_layout)) = (tile_affine, shared_thin_layout)
@@ -1305,31 +1303,10 @@ pub fn draw_line(
         {
             let geom = bucket.geom.borrow();
             let LineGeom::Raw(raw) = &*geom else { unreachable!() };
-            let mut seg_scratch = super::line_segment::Scratch::default();
             let mut all_handled = true;
             for (li, &fl) in raw.lines.iter().enumerate() {
                 let f = &bucket.features[fl.feature_index()];
-                let values = if shared.is_some() {
-                    shared
-                } else if transitioning {
-                    paint(Some(f))
-                } else {
-                    let scan = scan.as_mut().expect("line scan initialized");
-                    let state = scan_states
-                        .and_then(|states| f.id.as_ref().and_then(|id| states.get(id.state_key().as_ref())))
-                        .map(std::sync::Arc::as_ref);
-                    let row = scan.evaluate_with_state(&f.feature, state);
-                    let [opacity, width, gap, offset, blur] = [0, 1, 2, 3, 4].map(|i| num(&row[i]));
-                    let values = if opacity < MIN_OPACITY {
-                        None
-                    } else {
-                        Some(LinePaint { opacity, width, gap, offset, blur, c: color(&row[5], opacity) })
-                    };
-                    #[cfg(test)]
-                    assert_eq!(values, paint(Some(f)), "{}", layer.id());
-                    values
-                };
-                let Some(values) = values else { continue };
+                let Some(values) = feature_paint(f) else { continue };
                 if values.width == 0.0 {
                     continue;
                 }
@@ -1372,30 +1349,13 @@ pub fn draw_line(
         });
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         let line_mask = solid_line_mask(tf.mask, target.clip);
-        let mut seg_scratch = super::line_segment::Scratch::default();
+        let rotations = std::cell::LazyCell::new(|| ctx.rotations(&tf.tile));
         for &fl in &tess.lines[fallback_from..] {
             let f = &bucket.features[fl.feature_index()];
-            let values = if shared.is_some() {
-                shared
-            } else if transitioning {
-                paint(Some(f))
-            } else {
-                let scan = scan.as_mut().expect("line scan initialized");
-                let state = scan_states
-                    .and_then(|states| f.id.as_ref().and_then(|id| states.get(id.state_key().as_ref())))
-                    .map(std::sync::Arc::as_ref);
-                let row = scan.evaluate_with_state(&f.feature, state);
-                let [opacity, width, gap, offset, blur] = [0, 1, 2, 3, 4].map(|i| num(&row[i]));
-                let values = if opacity < MIN_OPACITY {
-                    None
-                } else {
-                    Some(LinePaint { opacity, width, gap, offset, blur, c: color(&row[5], opacity) })
-                };
-                #[cfg(test)]
-                assert_eq!(values, paint(Some(f)), "{}", layer.id());
-                values
-            };
-            let Some(values) = values else { continue };
+            let Some(values) = feature_paint(f) else { continue };
+            if values.width == 0.0 {
+                continue;
+            }
             let index = tile_dash.unwrap_or_else(|| dash_index(&mut dashes, Some(f)));
             if let Some(affine) = tile_affine
                 && (index.is_none() || values.width * dpr <= 3.0)
@@ -1405,7 +1365,7 @@ pub fn draw_line(
             {
                 // Keep the tessellated distances for the atlas, including tile-edge restarts.
                 let dash = index.and_then(|i| {
-                    let texture = &dashes[i].2;
+                    let texture = dashes[i].texture();
                     let width = dash_width(ctx, layer, f, tf, floor_zoom, values.width);
                     let gamma = (1.0 / dpr / texture.length) as f32;
                     (!texture.is_solid(gamma, width as f32)).then_some(super::line_segment::DashPaint {
@@ -1415,11 +1375,10 @@ pub fn draw_line(
                     })
                 });
                 let slice = tess.slice(fl);
-                for (k, &start) in slice.line_starts.iter().enumerate() {
-                    let end = slice.line_starts.get(k + 1).map_or(slice.vertices.len(), |&s| s as usize);
+                for path in slice.paths() {
                     seg_scratch.clear_pts();
                     let mut previous = None;
-                    for v in &slice.vertices[start as usize..end] {
+                    for v in path {
                         // Dashes need the strip distances, including coincident restarts.
                         if dash.is_none() && !v.source_point {
                             continue;
@@ -1444,6 +1403,7 @@ pub fn draw_line(
             }
             draw_feature(
                 target,
+                &mut vertex_scratch,
                 layer,
                 ctx,
                 tf,
@@ -1451,7 +1411,7 @@ pub fn draw_line(
                 line_mask,
                 f,
                 values,
-                index.map(|i| &dashes[i].2),
+                index.map(|i| dashes[i].texture()),
                 tileratio,
                 tess.slice(fl),
                 &to_world,
@@ -1459,6 +1419,7 @@ pub fn draw_line(
                 dpr,
                 gradient.as_ref(),
                 has_pattern,
+                projected.map(|_| rotations.as_ref()),
                 tile_smooth,
                 tile_quad,
             );
@@ -1501,9 +1462,22 @@ fn dash_width(ctx: &Ctx, layer: &Layer, f: &BucketFeature, tf: &TileFeatures, fl
     if w > 0.0 { w } else { width }
 }
 
+/// Buffers reused across the tessellated features of one layer.
+#[derive(Default)]
+struct VertexScratch {
+    screen: Vec<P>,
+    extruded_x: Vec<f32>,
+    // Tile position, projected position and distance along the projected line in device pixels.
+    points: Vec<(P, P, f64)>,
+    starts: Vec<usize>,
+    point_of: Vec<u32>,
+    broken: Vec<bool>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_feature(
     target: &mut Target,
+    scratch: &mut VertexScratch,
     layer: &Layer,
     ctx: &Ctx,
     tf: &TileFeatures,
@@ -1518,13 +1492,11 @@ fn draw_feature(
     dpr: f64,
     gradient: Option<&Gradient>,
     has_pattern: bool,
+    rotations: Option<&super::RotationGrid>,
     tile_smooth: bool,
     tile_quad: Option<super::TileScreenQuad>,
 ) {
     let LinePaint { opacity, width, gap, offset, blur, c } = paint;
-    if width == 0.0 {
-        return;
-    }
     let floor_zoom = ctx.transform.zoom.floor();
     let pattern = if has_pattern {
         let prop = layer.paint(crate::expression::style::Paint::LinePattern);
@@ -1550,16 +1522,9 @@ fn draw_feature(
         gapwidth + halfwidth * if gapwidth > 0.0 { 2.0 } else { 1.0 } + if halfwidth == 0.0 { 0.0 } else { aa };
     let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
     let clip_antimeridian = globe_warp.is_some() && tf.tile.canonical.z == 0;
-    let rotations = (ctx.transform.is_projected() && globe_warp.is_none()).then(|| ctx.rotations(&tf.tile));
     // Vertices come in pairs on the same point: its projection and rotation.
     type Frame = (P, (f64, f64));
     let mut frame: Option<(P, Frame)> = None;
-    // Projected: each line's points (tile position, screen position, distance along the projected
-    // line in device pixels), for dashes and patterns to repeat evenly on the output (`linesofar` is
-    // along the line in tile units), and each vertex's point.
-    let mut points: Vec<(P, P, f64)> = Vec::new();
-    let mut starts: Vec<usize> = Vec::new();
-    let mut point_of: Vec<u32> = Vec::new();
     // Choose the vertex loop once per line so the Mercator path has no
     // projected-distance bookkeeping or per-vertex rotation lookup.
     let extrude = |v: &Vertex| {
@@ -1637,50 +1602,44 @@ fn draw_feature(
     let all_near = rotations.is_some() && tile_smooth && b.vertices.iter().all(|v| near_tile(v.pos));
     let needs_along = rotations.is_some() && scale_x != 0.0;
     let needs_broken = rotations.is_some() && !all_near;
-    let mut extruded_x: Vec<f32> = Vec::new();
-    let screen: Vec<P> = if let Some(rotations) = &rotations {
+    let VertexScratch { screen, extruded_x, points, starts, point_of, broken } = scratch;
+    screen.clear();
+    if let Some(rotations) = rotations {
         let project_pt = |pos: [f64; 2], w: [f64; 2]| match tile_quad {
             Some(q) if near_tile(pos) => q.eval(pos),
             _ => ctx.transform.world_to_screen(w),
         };
         if !needs_along && !needs_broken {
-            b.vertices
-                .iter()
-                .map(|v| {
+            screen.extend(b.vertices.iter().map(|v| {
+                let (w, ox, oy) = extrude(v);
+                let (c, (sin, cos)) = match frame {
+                    Some((p, f)) if p == v.pos => f,
+                    _ => {
+                        let f = (project_pt(v.pos, w), rotations.at(v.pos));
+                        frame = Some((v.pos, f));
+                        f
+                    }
+                };
+                let (ox, oy) = (ox + tr[0], oy + tr[1]);
+                [c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]
+            }));
+        } else {
+            // Track projected distance for dashes and patterns. Adjacent paths can share an endpoint.
+            points.clear();
+            starts.clear();
+            point_of.clear();
+            screen.reserve(b.vertices.len());
+            point_of.reserve(b.vertices.len());
+            for path in b.paths() {
+                frame = None;
+                for v in path {
                     let (w, ox, oy) = extrude(v);
                     let (c, (sin, cos)) = match frame {
                         Some((p, f)) if p == v.pos => f,
                         _ => {
                             let f = (project_pt(v.pos, w), rotations.at(v.pos));
-                            frame = Some((v.pos, f));
-                            f
-                        }
-                    };
-                    let (ox, oy) = (ox + tr[0], oy + tr[1]);
-                    [c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]
-                })
-                .collect()
-        } else {
-            let mut line_starts = b.line_starts.iter().peekable();
-            b.vertices
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    let (w, ox, oy) = extrude(v);
-                    // Projected: the point is projected and the width extruded in screen pixels.
-                    // Vertices run along each line from its start (which may be the previous line's end).
-                    // (Lines that added no vertices start at the same index as the next.)
-                    let mut line_start = false;
-                    while line_starts.next_if(|&&s| s as usize <= i).is_some() {
-                        line_start = true;
-                    }
-                    let (c, (sin, cos)) = match frame {
-                        Some((p, f)) if p == v.pos && !line_start => f,
-                        _ => {
-                            let f = (project_pt(v.pos, w), rotations.at(v.pos));
-                            frame = Some((v.pos, f));
                             let d = match points.last() {
-                                Some(&(_, prev, d)) if !line_start => {
+                                Some(&(_, prev, d)) if frame.is_some() => {
                                     // Steps to or from a point off the map (not drawn) add nothing.
                                     let step = ((f.0[0] - prev[0]).powi(2) + (f.0[1] - prev[1]).powi(2)).sqrt();
                                     d + if step.is_finite() { step } else { 0.0 }
@@ -1690,15 +1649,16 @@ fn draw_feature(
                                     0.0
                                 }
                             };
+                            frame = Some((v.pos, f));
                             points.push((v.pos, f.0, d));
                             f
                         }
                     };
                     point_of.push(points.len() as u32 - 1);
                     let (ox, oy) = (ox + tr[0], oy + tr[1]);
-                    [c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]
-                })
-                .collect()
+                    screen.push([c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]);
+                }
+            }
         }
     } else if let Some(warp) = globe_warp {
         // Globe: extrude in world space scaled by `projectLineThickness(tileY)` and project onto
@@ -1708,48 +1668,39 @@ fn draw_feature(
         let ws = ctx.transform.world_size;
         let tile_px = ctx.tile_px(&tf.tile);
         if clip_antimeridian {
+            extruded_x.clear();
             extruded_x.reserve(b.vertices.len());
         }
         let cos_lut = super::dem::mercator_cos_lat_lut();
-        b.vertices
-            .iter()
-            .map(|v| {
-                let (w, ox, oy) = extrude(v);
-                let my = (w[1] / ws).clamp(0.0, 1.0);
-                let cos_lat = super::dem::mercator_cos_lat_with(cos_lut, my) as f64;
-                let adj = (1.0 - g) + g * (planet_scale / cos_lat.max(1e-6));
-                let dx = ox * adj + tr[0];
-                let dy = oy * adj + tr[1];
-                if clip_antimeridian {
-                    extruded_x.push((v.pos[0] + dx * super::EXTENT / tile_px) as f32);
-                }
-                [w[0] + dx, w[1] + dy]
-            })
-            .collect::<Vec<P>>()
+        screen.extend(b.vertices.iter().map(|v| {
+            let (w, ox, oy) = extrude(v);
+            let my = (w[1] / ws).clamp(0.0, 1.0);
+            let cos_lat = super::dem::mercator_cos_lat_with(cos_lut, my) as f64;
+            let adj = (1.0 - g) + g * (planet_scale / cos_lat.max(1e-6));
+            let dx = ox * adj + tr[0];
+            let dy = oy * adj + tr[1];
+            if clip_antimeridian {
+                extruded_x.push((v.pos[0] + dx * super::EXTENT / tile_px) as f32);
+            }
+            [w[0] + dx, w[1] + dy]
+        }));
+        ctx.transform.world_to_screen_batch(screen);
     } else {
-        b.vertices
-            .iter()
-            .map(|v| {
-                let (w, ox, oy) = extrude(v);
-                ctx.transform.world_to_screen([w[0] + ox + tr[0], w[1] + oy + tr[1]])
-            })
-            .collect()
-    };
-    let mut screen = screen;
-    if rotations.is_none() && globe_warp.is_some() {
-        // The globe branch above leaves world points: project them together.
-        ctx.transform.world_to_screen_batch(&mut screen);
+        screen.extend(b.vertices.iter().map(|v| {
+            let (w, ox, oy) = extrude(v);
+            ctx.transform.world_to_screen([w[0] + ox + tr[0], w[1] + oy + tr[1]])
+        }));
     }
     // In Mercator the extruded, translated vertices bound the whole strip.
     // Keep the existing smooth-tile restriction for projected views.
     if (!ctx.transform.is_projected() || all_near)
-        && super::outside_clip_padded(&screen, target.clip, 1.0 + blur2 as f64)
+        && super::outside_clip_padded(screen, target.clip, 1.0 + blur2 as f64)
     {
         return;
     }
     // Projected: the distance on the output, in pixels of the integer zoom like `linesofar * tileratio`.
     let along = needs_along.then(|| {
-        edge_anchored(&points, &starts, scale_x / tileratio / dpr / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)))
+        edge_anchored(points, starts, scale_x / tileratio / dpr / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)))
     });
     // Dashes are measured along the offset line, longer or shorter than the line at its turns
     // (`a_offset_distance`): the dash texture x to subtract per vertex. `offset / u_ratio` is the
@@ -1765,23 +1716,12 @@ fn draw_feature(
     });
     let opacity_f = opacity as f32;
     // Projected: segments across a singularity of the projection are left out (see `bent`).
-    let broken: Vec<bool> = if needs_broken {
-        points
-            .windows(2)
-            .map(|w| {
-                super::bent(
-                    |q| ctx.transform.world_to_screen(to_world(q)),
-                    w[0].0,
-                    w[1].0,
-                    w[0].1,
-                    w[1].1,
-                    super::BENT_MIN,
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    broken.clear();
+    if needs_broken {
+        broken.extend(points.windows(2).map(|w| {
+            super::bent(|q| ctx.transform.world_to_screen(to_world(q)), w[0].0, w[1].0, w[0].1, w[1].1, super::BENT_MIN)
+        }));
+    }
     // Solid lines use a SIMD kernel, for single triangles and for pairs making up a quad.
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let solid = (dash.is_none() && pattern.is_none() && gradient.is_none())
@@ -1898,7 +1838,7 @@ fn draw_feature(
             // Only (round, up) are read: the other varyings are left out.
             let vary = vary.map(|v| [v[0], v[1]]);
             if let Some((pt, ptri, pvary)) = pending
-                && let Some(q) = raster::convex_quad(pt, t, &screen)
+                && let Some(q) = raster::convex_quad(pt, t, screen)
             {
                 pending = None;
                 draw_quad(target, s, q, (ptri, pvary), (tri, vary));
@@ -2220,11 +2160,10 @@ impl ThinLine<'_> {
 fn thin_points(b: LineSlice<'_>, project: impl Fn(P) -> P) -> Option<(Vec<(P, f64, f64)>, Vec<(usize, usize)>)> {
     let mut paths = Vec::new();
     let mut pts: Vec<(P, f64, f64)> = Vec::with_capacity(b.vertices.len() / 2);
-    for (pi, &start) in b.line_starts.iter().enumerate() {
-        let end = b.line_starts.get(pi + 1).map_or(b.vertices.len(), |&s| s as usize);
+    for path in b.paths() {
         let first = pts.len();
         let mut last: Option<P> = None;
-        for v in &b.vertices[start as usize..end] {
+        for v in path {
             if last == Some(v.pos) {
                 // Long lines restart `linesofar` with another vertex pair at the same point:
                 // the next segment starts from the last distance given there.
@@ -2255,13 +2194,11 @@ fn thin_points(b: LineSlice<'_>, project: impl Fn(P) -> P) -> Option<(Vec<(P, f6
 /// reach along it; the vertices of a join share a position and add nothing.
 fn offset_distances(b: LineSlice<'_>, scaled: bool) -> Vec<f64> {
     let mut out = Vec::with_capacity(b.vertices.len());
-    for (k, &start) in b.line_starts.iter().enumerate() {
-        let start = start as usize;
-        let end = b.line_starts.get(k + 1).map_or(b.vertices.len(), |&s| s as usize);
+    for (k, path) in b.paths().enumerate() {
         let scale = if scaled { b.line_scales[k] } else { 1.0 };
         let mut d = 0.0;
         let mut prev: Option<(P, P)> = None;
-        for v in &b.vertices[start..end] {
+        for v in path {
             let side = if v.up { -1.0 } else { 1.0 };
             let o = v.offset.map(|o| side * o as f64 / EXTRUDE_SCALE);
             if let Some((p, po)) = prev {
@@ -2573,6 +2510,39 @@ mod tests {
     }
 
     #[test]
+    fn projected_dashes_restart_between_paths_and_features() {
+        let a = vec![[0, 4096], [3200, 4096]];
+        let b = vec![[3200, 4096], [8192, 4096]];
+        let c = vec![[0, 5200], [4096, 5400], [8192, 5200]];
+        let (_, roads, transform, tile) = projected_line_fixture(vec![a.clone(), b.clone()]);
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version":8, "sources":{"s":{"type":"vector"}},
+            "layers":[{"id":"l","type":"line","source":"s","source-layer":"roads",
+                "paint":{"line-width":5,"line-dasharray":[2,1]}}]
+        }));
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let mask = raster::Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
+        let draw = |target: &mut Target, roads: &crate::mvt::Layer| {
+            let tiles = [TileFeatures { tile, layer: roads, mask: &mask, buckets: None }];
+            draw_line(target, &style.layers[0], &ctx, &tiles, 9, 22., false, false, None);
+        };
+        let mut combined = roads.clone();
+        let mut single = roads;
+        single.features[0].geometry = crate::mvt::Geometry::from_paths(vec![c.clone()]);
+        combined.features.push(single.features[0].clone());
+        let mut actual = Target::new(512, 512);
+        draw(&mut actual, &combined);
+        let mut expected = Target::new(512, 512);
+        for path in [a, b, c] {
+            single.features[0].geometry = crate::mvt::Geometry::from_paths(vec![path]);
+            draw(&mut expected, &single);
+        }
+        assert!(expected.px.iter().any(|p| p[3] != 0));
+        assert!(actual.px == expected.px);
+    }
+
+    #[test]
     fn projected_multipath_fallback_blends_only_once() {
         let (style, roads, transform, tile) =
             projected_line_fixture(vec![vec![[0, 4096], [8192, 4096]], vec![[0, 8192], [8192, 8192]]]);
@@ -2618,7 +2588,7 @@ mod tests {
                     id: None,
                     ty: GeomType::LineString,
                     properties: crate::expression::Properties::Object(Default::default()),
-                    geometry: crate::mvt::Geometry::from_paths(vec![vec![[0, 0], [1000, 0]]]),
+                    geometry: crate::mvt::Geometry::from_paths(vec![vec![[0, 0], [0, 0], [1000, 0], [1000, 0]]]),
                 },
                 crate::mvt::Feature {
                     id: None,
@@ -2697,6 +2667,14 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn zero_length_gaps_and_dashes_coalesce_adjacent_runs() {
+        let dash = make_dash(&[1., 0., 2., 1., 0., 2.], false);
+        let merged = make_dash(&[3., 3.], false);
+        assert_eq!(dash.length, merged.length);
+        assert_eq!(dash.rows, merged.rows);
+    }
+
     #[test]
     fn gapless_dash_requires_full_coverage() {
         let dash = make_dash(&[2.0, 0.0], false);
