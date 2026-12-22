@@ -1,5 +1,5 @@
 //! Deterministic paint property transitions driven by explicit frame timestamps.
-use crate::expression::{self as ex, PropValue, Value, style::Paint};
+use crate::expression::{self as ex, PropertyValue, Value, style::Paint};
 use crate::hash::{HashMap, HashSet};
 use serde_json::Value as J;
 
@@ -80,9 +80,9 @@ pub fn is_transitionable(key: Paint) -> bool {
 
 #[derive(Clone)]
 enum FromValue {
-    Prop(PropValue),
+    Prop(PropertyValue),
     Unset,
-    Chained { prev: Box<ActiveTransition>, target: PropValue, frozen_ms: Option<f64> },
+    Chained { prev: Box<ActiveTransition>, target: PropertyValue, frozen_ms: Option<f64> },
 }
 
 #[derive(Clone)]
@@ -138,7 +138,7 @@ impl ActiveTransition {
         })
     }
 
-    fn eval_from(&self, now_ms: f64, eval: &impl Fn(&PropValue) -> Value) -> Value {
+    fn eval_from(&self, now_ms: f64, eval: &impl Fn(&PropertyValue) -> Value) -> Value {
         match &self.from {
             FromValue::Prop(prop) => eval(prop),
             FromValue::Unset => Value::Null,
@@ -146,7 +146,7 @@ impl ActiveTransition {
         }
     }
 
-    pub(crate) fn evaluate(&self, now_ms: f64, to: &PropValue, eval: &impl Fn(&PropValue) -> Value) -> Value {
+    pub(crate) fn evaluate(&self, now_ms: f64, to: &PropertyValue, eval: &impl Fn(&PropertyValue) -> Value) -> Value {
         if self.involves_unset() {
             return if self.is_complete(now_ms) { eval(to) } else { Value::Null };
         }
@@ -248,7 +248,7 @@ impl PaintTransitions {
         &mut self,
         layer_index: usize,
         key: Paint,
-        old_prop: Option<PropValue>,
+        old_prop: Option<PropertyValue>,
         target_unset: bool,
         timing: TransitionTiming,
     ) {

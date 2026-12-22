@@ -386,7 +386,8 @@ fn draw_pass(
             .into_iter()
             .all(|out| items.iter().any(|i| i.outgoing == out && i.opacity > 0. && i.opacity < 1.)))
     .then(|| SymbolFades::new(target.w, target.h, is_text || buckets.iter().any(|b| b.sdf_icons)));
-    let lookup = |name: &str| ctx.images.contains_key(name);
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
     let mut pass = PassPaint::new(layer, is_text, ctx, &buckets[0], &env);
     let halo_const = pass.halo_const;

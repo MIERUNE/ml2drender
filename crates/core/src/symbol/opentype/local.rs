@@ -5,13 +5,15 @@ use crate::hash::HashMap;
 use crate::symbol::glyphs::{FontStack, Glyph, Metrics};
 use crate::symbol::{shaping, unicode};
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Default)]
 struct Atlas {
     stacks: HashMap<String, HashMap<String, Rc<Glyph>>>,
     // is-supported-script has no font stack. Index whole clusters, not
     // individual marks that happen to be part of another cluster.
-    clusters: std::collections::BTreeSet<String>,
+    // Shared with the style's is-supported-script check.
+    clusters: Arc<std::collections::BTreeSet<String>>,
 }
 
 /// A host's pre-rasterized glyphs keyed by font stack and grapheme.
@@ -50,7 +52,7 @@ impl LocalGlyphs {
     fn put(&mut self, stack: &str, text: &str, glyph: Glyph) {
         let atlas = Rc::make_mut(&mut self.0);
         if !unicode::is_supported_script(text) {
-            atlas.clusters.insert(text.to_owned());
+            Arc::make_mut(&mut atlas.clusters).insert(text.to_owned());
         }
         atlas.stacks.entry(stack.to_owned()).or_default().insert(text.to_owned(), Rc::new(glyph));
     }
@@ -105,12 +107,12 @@ impl FontFaces {
         }
         let original = style.font_faces.take();
         let declarations = original.as_ref().map(|f| f.declarations.clone()).unwrap_or_default();
-        let atlas = glyphs.clone();
-        let supported_script = Box::new(move |text: &str| {
-            let supports = |s: &str| {
-                original.as_ref().map_or_else(|| unicode::is_supported_script(s), |f| (f.supported_script)(s))
-            };
-            supports(text) || shaping::clusters(text).into_iter().all(|s| supports(s) || atlas.0.clusters.contains(s))
+        let clusters = Arc::clone(&glyphs.0.clusters);
+        let fallback = original.as_ref().map(|f| Arc::clone(&f.supported_script));
+        let supported_script = Arc::new(move |text: &str| {
+            let supports =
+                |s: &str| fallback.as_ref().map_or_else(|| unicode::is_supported_script(s), |check| check(s));
+            supports(text) || shaping::clusters(text).into_iter().all(|s| supports(s) || clusters.contains(s))
         });
         style.font_faces = Some(Rc::new(Self { declarations, supported_script, local: Some(glyphs.clone()) }));
     }

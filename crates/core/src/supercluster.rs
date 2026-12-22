@@ -208,7 +208,7 @@ fn eval(
     props: &crate::expression::Properties,
     accumulated: Option<Value>,
 ) -> Value {
-    let parts = crate::expression::FeatureParts { properties: props, geometry_type: None, id: None };
+    let parts = crate::expression::FeatureParts::new(props);
     let mut ctx =
         EvalContext::default().with_feature_parts(parts).with_supported_script(&crate::symbol::is_supported_script);
     ctx.accumulated = accumulated;
