@@ -12,10 +12,21 @@ export type {
   RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from './api.ts';
 
+/** A horizontal GL JS-style SDF at 48 px/em with six texels of padding.
+ * Metrics use a 24 px em and exclude the padding. */
+export interface LocalGlyph {
+  stack: string;
+  text: string;
+  metrics: { width: number; height: number; left: number; top: number; advance: number };
+  data: Uint8Array;
+}
+
 /** Options of `MapRenderer.init`. */
 export interface InitOptions extends CommonInitOptions {
   /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers. */
   wasm?: WebAssembly.Module;
+  /** Snapshot local graphemes at init. Requires a font-faces build. */
+  localGlyphs?: readonly LocalGlyph[];
   /** Fade text and icons between sequential non-tiled views over this many milliseconds.
    * Default: 0 (static). Requires a positive cache TTL. Render again while isFading is true. */
   symbolFadeDuration?: number;
@@ -36,6 +47,8 @@ interface WasmExports {
   out_len(): number;
   clear_out?(): void;
   style_compile(ptr: number, len: number): number;
+  style_compile_with_local_glyphs?(ptr: number, len: number, glyphs: number, size: number): number;
+  renderer_set_compiled_style?(handle: number, style: number): number;
   style_free(handle: number): void;
   renderer_from_style(style: number, ...view: ViewArgs): number;
   renderer_new(stylePtr: number, styleLen: number, ...view: ViewArgs): number;
@@ -145,37 +158,73 @@ function withBytes<T>(w: WasmExports, bytes: Uint8Array, call: (ptr: number, len
   }
 }
 
-// Shared renderers have no retained resources. Only their compiled styles can
-// survive a render. Keys are the exact JSON snapshots, including property order.
-const STYLE_LIMIT = 4;
-const styles = new WeakMap<WasmExports, Map<string, number>>();
+// Each local font snapshot has its own cache key. Never share the result of
+// is-supported-script or a label bucket between two different font tables.
+interface LocalStyle { json: string; glyphs: Uint8Array; key: symbol }
 
-function compileHandle(w: WasmExports, json: string): number {
-  const handle = withBytes(w, encoder.encode(json), (ptr, len) => w.style_compile(ptr, len));
+function isLocalStyle(style: string | Uint8Array | LocalStyle): style is LocalStyle {
+  return typeof style !== 'string' && 'glyphs' in style;
+}
+
+function packGlyphs(glyphs: readonly LocalGlyph[]): Uint8Array {
+  const records = glyphs.map(g => ({stack: encoder.encode(g.stack), text: encoder.encode(g.text), glyph: g}));
+  const total = records.reduce((n, {stack, text, glyph}) => n + 52 + stack.length + text.length + glyph.data.length, 0);
+  if (total > 0xffffffff) throw new RangeError('Local glyph table is too large');
+  const bytes = new Uint8Array(total);
+  const view = new DataView(bytes.buffer);
+  let offset = 0;
+  for (const {stack, text, glyph: {metrics: m, data}} of records) {
+    for (const size of [stack.length, text.length, data.length]) {
+      view.setUint32(offset, size, true);
+      offset += 4;
+    }
+    for (const metric of [m.width, m.height, m.left, m.top, m.advance]) {
+      view.setFloat64(offset, metric, true);
+      offset += 8;
+    }
+    for (const field of [stack, text, data]) {
+      bytes.set(field, offset);
+      offset += field.length;
+    }
+  }
+  return bytes;
+}
+
+// Shared renderers have no retained resources. Only their compiled styles can
+// survive a render. Ordinary styles use the exact JSON snapshot as the key.
+const STYLE_LIMIT = 4;
+const styles = new WeakMap<WasmExports, Map<string | symbol, number>>();
+
+function compileHandle(w: WasmExports, style: string | Uint8Array | LocalStyle): number {
+  const handle = isLocalStyle(style)
+    ? withBytes(w, encoder.encode(style.json), (ptr, len) =>
+        withBytes(w, style.glyphs, (p, n) => w.style_compile_with_local_glyphs!(ptr, len, p, n)))
+    : withBytes(w, typeof style === 'string' ? encoder.encode(style) : style, (ptr, len) => w.style_compile(ptr, len));
   if (!handle) throw new Error(decoder.decode(output(w)));
   return handle;
 }
 
 // Look up the handle immediately before renderer_from_style, with no await in
 // between. A MapRenderer can outlive any number of evictions.
-function cachedStyle(w: WasmExports, json: string): number {
+function cachedStyle(w: WasmExports, style: string | LocalStyle): number {
+  const id = typeof style === 'string' ? style : style.key;
   let cache = styles.get(w);
   if (!cache) {
     cache = new Map();
     styles.set(w, cache);
   }
-  let handle = cache.get(json);
+  let handle = cache.get(id);
   if (handle !== undefined) {
-    cache.delete(json);
+    cache.delete(id);
   } else {
     if (cache.size >= STYLE_LIMIT) {
       const [key, old] = cache.entries().next().value!;
       cache.delete(key);
       w.style_free(old);
     }
-    handle = compileHandle(w, json);
+    handle = compileHandle(w, style);
   }
-  cache.set(json, handle);
+  cache.set(id, handle);
   return handle;
 }
 
@@ -237,8 +286,8 @@ class WasmBackend implements Backend {
   private readonly module: WebAssembly.Module | undefined;
   private readonly instance: Promise<WasmExports>;
   private readonly wasm: WasmExports;
-  /** JSON text with `reuseStyle` (compiled once per instance), else its bytes. */
-  private style: string | Uint8Array;
+  /** JSON, its bytes, or an isolated snapshot including host glyphs. */
+  private style: string | Uint8Array | LocalStyle;
   private readonly reuseStyle: boolean;
   /** Validated layer edit JSON batches replayed if a new core is instantiated later. */
   private edits: string[] = [];
@@ -251,7 +300,7 @@ class WasmBackend implements Backend {
     module: WebAssembly.Module | undefined,
     instance: Promise<WasmExports>,
     wasm: WasmExports,
-    style: string | Uint8Array,
+    style: string | Uint8Array | LocalStyle,
     reuseStyle: boolean,
     loadResource: NonNullable<InitOptions['loadResource']>,
     ttlMs: number,
@@ -357,27 +406,33 @@ class WasmBackend implements Backend {
   async setStyle(json: string): Promise<void> {
     this.guardWasm(() => {
       const w = this.wasm;
-      const bytes = encoder.encode(json);
+      const next = isLocalStyle(this.style) ? {json, glyphs: this.style.glyphs, key: Symbol()} : encoder.encode(json);
       const now = performance.now();
       const live = this.core && !this.core.retired && this.core.active === 0
         && (this.ttlMs === 0 ? this.core.uses < OVERLAP_RENDERS : now - this.core.createdAt < this.ttlMs)
         ? this.core : undefined;
-      if (live) {
-        if (!this.withBytes(bytes, (ptr, len) => w.renderer_set_style(live.handle, ptr, len))) {
+      if (live && next instanceof Uint8Array) {
+        if (!this.withBytes(next, (ptr, len) => w.renderer_set_style(live.handle, ptr, len))) {
           throw new Error(decoder.decode(this.output()));
         }
       } else {
         // Validate atomically before replacing the snapshot or retiring a busy core.
-        const handle = this.withBytes(bytes, (ptr, len) => w.style_compile(ptr, len));
-        if (!handle) throw new Error(decoder.decode(this.output()));
-        w.style_free(handle);
-        if (this.core) {
+        const handle = compileHandle(w, next);
+        try {
+          if (live && !w.renderer_set_compiled_style!(live.handle, handle)) {
+            throw new Error(decoder.decode(this.output()));
+          }
+        } finally {
+          if (!brokenInstances.has(w)) w.style_free(handle);
+        }
+        if (!live && this.core) {
           this.core.retired = true;
           if (this.core.active === 0) w.renderer_free(this.core.handle);
           this.core = undefined;
         }
       }
-      this.style = this.reuseStyle ? json : bytes;
+      this.releaseGlyphStyle();
+      this.style = this.reuseStyle && next instanceof Uint8Array ? json : next;
       this.edits = [];
     });
   }
@@ -418,9 +473,24 @@ class WasmBackend implements Backend {
     });
   }
 
+  // Local handles are unique to this snapshot. No other renderer can hit
+  // them once the JSON changes or this instance is disposed.
+  private releaseGlyphStyle(): void {
+    if (!isLocalStyle(this.style)) return;
+    const cache = styles.get(this.wasm);
+    if (!cache) return;
+    const id = cache.get(this.style.key);
+    if (id !== undefined) {
+      cache.delete(this.style.key);
+      if (!brokenInstances.has(this.wasm)) this.wasm.style_free(id);
+    }
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.releaseGlyphStyle();
+    this.style = '';
     const abort = new DOMException('Renderer has been disposed.', 'AbortError');
     if (this.core) {
       for (const entry of this.core.pending.values()) entry.controller.abort(abort);
@@ -631,9 +701,20 @@ class WasmBackend implements Backend {
   }
 
   private instantiateHandle(args: ViewArgs): number {
-    const handle = typeof this.style === 'string'
-      ? this.wasm.renderer_from_style(cachedStyle(this.wasm, this.style), ...args)
-      : this.withBytes(this.style, (ptr, len) => this.wasm.renderer_new(ptr, len, ...args));
+    const style = this.style;
+    let handle: number;
+    if (style instanceof Uint8Array) {
+      handle = this.withBytes(style, (ptr, len) => this.wasm.renderer_new(ptr, len, ...args));
+    } else if (this.reuseStyle) {
+      handle = this.wasm.renderer_from_style(cachedStyle(this.wasm, style), ...args);
+    } else {
+      const id = compileHandle(this.wasm, style);
+      try {
+        handle = this.wasm.renderer_from_style(id, ...args);
+      } finally {
+        if (!brokenInstances.has(this.wasm)) this.wasm.style_free(id);
+      }
+    }
     if (!handle) throw new Error(decoder.decode(this.output()));
     if (this.ttlMs === 0 || this.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
     for (const editsJson of this.edits) {
@@ -731,10 +812,16 @@ export class MapRenderer extends BaseMapRenderer {
     const loadResource = options.loadResource ?? fetchResource;
     const prepared = styleJson(style);
     const reuseStyle = !!options.cache?.reuseStyle;
-    const input = reuseStyle ? prepared : encoder.encode(prepared);
+    const input = options.localGlyphs?.length
+      ? {json: prepared, glyphs: packGlyphs(options.localGlyphs), key: Symbol()}
+      : reuseStyle ? prepared : encoder.encode(prepared);
     const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
+    const wasm = await instance;
+    if (isLocalStyle(input) && (!wasm.style_compile_with_local_glyphs || !wasm.renderer_set_compiled_style)) {
+      throw new Error('Local glyphs require a WASM build with font-faces');
+    }
     const backend = new WasmBackend(
-      options.wasm, instance, await instance, input, reuseStyle, loadResource, ttlMs, tiles, duration,
+      options.wasm, instance, wasm, input, reuseStyle, loadResource, ttlMs, tiles, duration,
       options.onInvalidate, options.onError,
     );
     return new MapRenderer(backend, cloneStyleForProjection(style));

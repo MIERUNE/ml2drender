@@ -36,6 +36,8 @@ mod trig;
 #[cfg(test)]
 mod vector_tests;
 pub use projection::Projection;
+#[cfg(feature = "font-faces")]
+pub use symbol::{glyphs::Metrics as LocalGlyphMetrics, opentype::LocalGlyphs};
 pub mod reproject;
 
 use hash::HashMap;
@@ -857,6 +859,21 @@ enum PromoteId {
 impl CompiledStyle {
     /// Compile the style once without fetching any resources.
     pub fn compile(style_json: &str) -> Result<Self, Error> {
+        Self::compile_using(style_json, style::Style::parse)
+    }
+
+    /// Snapshot host glyphs before running inline source filters. A change of
+    /// host or font set needs a new compiled style. No font data is global.
+    #[cfg(feature = "font-faces")]
+    pub fn compile_with_local_glyphs(style_json: &str, glyphs: &LocalGlyphs) -> Result<Self, Error> {
+        Self::compile_using(style_json, |json| {
+            let mut style = style::Style::parse(json);
+            symbol::opentype::FontFaces::attach(&mut style, glyphs);
+            style
+        })
+    }
+
+    fn compile_using(style_json: &str, parse: impl FnOnce(J) -> style::Style) -> Result<Self, Error> {
         let mut json: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
         let mut sources = HashMap::default();
         let mut promote_ids: HashMap<String, PromoteId> = HashMap::default();
@@ -870,7 +887,7 @@ impl CompiledStyle {
         // Inline GeoJSON filters can consult the style's font declarations.
         // Otherwise release the source JSON before allocating the layer plans.
         #[cfg(feature = "font-faces")]
-        let mut style = style::Style::parse(json);
+        let mut style = parse(json);
         #[cfg(feature = "font-faces")]
         let script_check = style.script_check();
         #[cfg(not(feature = "font-faces"))]
@@ -926,7 +943,7 @@ impl CompiledStyle {
             sources.insert(id, CompiledSource { ty, dem_factors, data, requirements: Default::default() });
         }
         #[cfg(not(feature = "font-faces"))]
-        let mut style = style::Style::parse(json);
+        let mut style = parse(json);
         let mut consumers = HashMap::default();
         for layer in &mut style.layers {
             let spec = &layer.spec;

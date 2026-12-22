@@ -2,6 +2,8 @@
 //! supplies bytes through the same URL protocol used for glyph ranges.
 mod decode;
 mod light;
+mod local;
+pub use local::LocalGlyphs;
 mod raster;
 mod sdf;
 
@@ -61,6 +63,7 @@ fn parse_range(s: &str) -> Option<RangeInclusive<u32>> {
 }
 
 pub(crate) struct FontFaces {
+    local: Option<LocalGlyphs>,
     declarations: Rc<Declarations>,
     pub supported_script: Box<dyn Fn(&str) -> bool>,
 }
@@ -104,7 +107,7 @@ impl FontFaces {
                         || available.families.values().flatten().any(|decl| decl.includes(c as u32))
                 })
         });
-        Some(Self { declarations, supported_script })
+        Some(Self { declarations, supported_script, local: None })
     }
 }
 
@@ -204,6 +207,7 @@ fn covers_form(cp: u32, covers: impl Fn(u32) -> bool) -> bool {
 }
 
 pub(crate) struct Faces {
+    local: Option<LocalGlyphs>,
     declarations: Rc<Declarations>,
     files: Vec<File>,
     remaining: usize,
@@ -212,6 +216,11 @@ pub(crate) struct Faces {
 
 impl Faces {
     pub(super) fn matches(&self, style: &FontFaces) -> bool {
+        match (&self.local, &style.local) {
+            (None, None) => {}
+            (Some(a), Some(b)) if a.same(b) => {}
+            _ => return false,
+        }
         let next = &style.declarations;
         // Each declaration refers to a file by its position in the URL table.
         Rc::ptr_eq(&self.declarations, next)
@@ -221,6 +230,7 @@ impl Faces {
     pub fn new(style: &FontFaces) -> Self {
         let declarations = &style.declarations;
         Self {
+            local: style.local.clone(),
             files: (0..declarations.urls.len()).map(|_| File::Pending).collect(),
             declarations: declarations.clone(),
             remaining: TOTAL_FONT_BYTES,
@@ -249,9 +259,14 @@ impl Faces {
         self.candidates(stack, c as u32).any(|id| matches!(self.files[id], File::Ready(_)))
     }
 
+    pub(super) fn has_declarations(&self) -> bool {
+        !self.declarations.urls.is_empty()
+    }
+
     /// Whether a face of the stack is declared for any character of the text.
     pub fn declares(&self, stack: &str, text: &str) -> bool {
-        self.stack(stack).any(|decl| text.chars().any(|c| covers_form(c as u32, |cp| decl.includes(cp))))
+        self.has_declarations()
+            && self.stack(stack).any(|decl| text.chars().any(|c| covers_form(c as u32, |cp| decl.includes(cp))))
     }
 
     /// Include each selected file once and only ask PBF for uncovered text.
