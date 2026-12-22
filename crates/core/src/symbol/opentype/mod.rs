@@ -3,7 +3,7 @@
 mod decode;
 mod light;
 mod local;
-pub use local::LocalGlyphs;
+pub use local::{LocalFont, LocalGlyphs};
 mod raster;
 mod sdf;
 
