@@ -93,6 +93,38 @@ fn fill_queries_rebuild_constant_paint_buckets_on_opt_in() {
 }
 
 #[test]
+fn fill_queries_follow_the_drawn_translation_during_a_transition() {
+    let data = json!({"type":"Polygon","coordinates":[[[-3,-3],[3,-3],[3,3],[-3,3],[-3,-3]]]});
+    let style = json!({
+        "version": 8,
+        "sources": {"s": {"type": "geojson", "data": data}},
+        "layers": [{"id": "area", "type": "fill", "source": "s", "paint": {
+            "fill-translate": [0, 0], "fill-translate-transition": {"duration": 1000}
+        }}]
+    });
+    let view = View { tiled: false, ..View::tile(0, 0, 0, 512) };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.enable_feature_queries();
+    r.render().unwrap();
+    r.apply_layer_edits([LayerEdit::Paint { id: "area", property: "fill-translate", value: json!([32, 0]) }]).unwrap();
+    let mut frames = Vec::new();
+    for now in [0., 500., 1000.] {
+        let (pixels, pending) = r.render_frame_ms(0, Some(now), 0.).unwrap();
+        assert_eq!(pending, now < 1000.);
+        frames.push((pixels, r.take_feature_index().unwrap()));
+    }
+    // Each detached index keeps its own translation after the transition settles.
+    for ((pixels, index), center) in frames.iter().zip([256, 272, 288]) {
+        for x in [256, 272, 288] {
+            let request = json!({"bounds":[x,256,x,256]});
+            let hits: Vec<J> = serde_json::from_str(&index.query_json(&request.to_string()).unwrap()).unwrap();
+            assert_eq!(hits.len(), usize::from(x == center), "center={center}, x={x}");
+            assert_eq!(pixels[(256 * 512 + x) * 4 + 3] > 0, x == center);
+        }
+    }
+}
+
+#[test]
 fn fill_queries_clip_buffered_geometry_to_the_owning_tile() {
     let style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
         "layers":[{"id":"area","type":"fill","source":"s","source-layer":"p","paint":{"fill-antialias":false}}]});

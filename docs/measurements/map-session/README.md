@@ -36,6 +36,9 @@ Seven views each in Mercator and globe give 107,520 checks per binding, includin
 rotated tiles and polygons crossing the horizon. Rust tests enable picking after
 an ordinary draw and check buffered vector tiles. A point near the seam matches
 one tile while a box across the seam returns both fragments.
+For a 32 px `fill-translate` transition over one second, Rust keeps the indexes
+from 0, 500 and 1,000 ms. After the transition ends, each index must still match
+the pixels from its own frame at offsets 0, 16 and 32 px respectively.
 
 The [Wasm tests](../../../packages/ml2drender/tests/ergonomics.ts) count calls
 through the module exports. They check one initializer for overlapping
