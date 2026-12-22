@@ -1,5 +1,7 @@
 //! Runs maplibre-gl-js render tests (fixtures/render) and reports pass rates.
 
+#[cfg(feature = "font-faces")]
+mod local;
 mod metal;
 mod structure;
 
@@ -636,6 +638,17 @@ fn projected_one(
     Ok((hash, Some(format!("{n} pixels differ from the snapshot (UPDATE_SNAPSHOTS=1 to accept)"))))
 }
 
+fn compile_style(style: &Value) -> Result<ml2drender::CompiledStyle, String> {
+    #[cfg(feature = "font-faces")]
+    {
+        local::compile(&style.to_string())
+    }
+    #[cfg(not(feature = "font-faces"))]
+    {
+        ml2drender::CompiledStyle::compile(&style.to_string()).map_err(|e| e.to_string())
+    }
+}
+
 fn new_renderer(
     style: &Value,
     view: View,
@@ -643,7 +656,7 @@ fn new_renderer(
     image: Option<&InitialImage>,
     suite: &Suite,
 ) -> Result<Renderer, String> {
-    let mut r = Renderer::new(&style.to_string(), view).map_err(|e| e.to_string())?;
+    let mut r = Renderer::from_style(&compile_style(style)?, view);
     if let Some(p) = projected {
         r.set_projected_view(p).map_err(|e| e.to_string())?;
     } else {
@@ -860,11 +873,11 @@ fn apply_operations(
             "addLayer" | "removeLayer" | "addSource" | "removeSource" => {
                 let next = document.as_mut().ok_or("missing style for structural edit")?;
                 structure::apply(next, op)?;
-                r.set_style(&next.to_string()).map_err(|e| e.to_string())?;
+                r.set_compiled_style(&compile_style(next)?);
             }
             "setStyle" => {
                 let next = op.get(1).filter(|v| v.is_object()).ok_or_else(|| format!("invalid setStyle: {op}"))?;
-                r.set_style(&next.to_string()).map_err(|e| e.to_string())?;
+                r.set_compiled_style(&compile_style(next)?);
                 zoom_ranges = layer_zoom_ranges(next);
             }
             name if LAYER_OPERATIONS.contains(&name) => {

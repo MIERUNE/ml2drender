@@ -175,6 +175,11 @@ pub(super) struct FontStack {
 }
 
 impl FontStack {
+    #[cfg(feature = "font-faces")]
+    pub(super) fn range_failed(&self, range: u32) -> bool {
+        self.ranges.get(&range).is_some_and(|r| r.failed)
+    }
+
     pub fn get(&self, c: char) -> Option<&Rc<Glyph>> {
         self.glyphs.get(&(c as u32))
     }
@@ -247,7 +252,9 @@ impl Glyphs {
 
     pub fn requests(&self, deps: &Dependencies, _urls: &mut BTreeSet<String>) -> Vec<(String, RangeNeed)> {
         #[cfg(feature = "font-faces")]
-        if let Some(faces) = &self.faces {
+        if let Some(faces) = &self.faces
+            && faces.has_declarations()
+        {
             let remaining = faces.requests(deps, _urls);
             return if self.url.is_some() { self.needs(&remaining) } else { Vec::new() };
         }
