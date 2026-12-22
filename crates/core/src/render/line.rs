@@ -1740,7 +1740,11 @@ fn draw_feature(
         // The globe branch above leaves world points: project them together.
         ctx.transform.world_to_screen_batch(&mut screen);
     }
-    if all_near && super::outside_clip_padded(&screen, target.clip, 1.0 + blur2 as f64) {
+    // In Mercator the extruded, translated vertices bound the whole strip.
+    // Keep the existing smooth-tile restriction for projected views.
+    if (!ctx.transform.is_projected() || all_near)
+        && super::outside_clip_padded(&screen, target.clip, 1.0 + blur2 as f64)
+    {
         return;
     }
     // Projected: the distance on the output, in pixels of the integer zoom like `linesofar * tileratio`.
@@ -2704,6 +2708,35 @@ mod tests {
         assert!(!make_dash(&[2.0, 1.0], false).is_solid(gamma, 4.0));
         assert!(!make_dash(&[2.0, 0.0], true).is_solid(gamma, 4.0));
         assert!(!make_dash(&[0.0, 0.0], false).is_solid(gamma, 4.0));
+    }
+
+    #[test]
+    fn offscreen_endpoints_and_centerlines_can_still_cover_the_view() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+
+        // Keep both widths above the thin-line threshold to exercise the triangle path.
+        let visible = |line: [[i32; 2]; 2], width: i32, shift: i32| {
+            let style = json!({
+                "version": 8,
+                "sources": {"g": {"type": "geojson", "data": {
+                    "type": "Feature", "properties": {},
+                    "geometry": {"type": "LineString", "coordinates": line}
+                }}},
+                "layers": [{"id": "road", "source": "g", "type": "line", "paint": {
+                    "line-width": width, "line-translate": [shift, 0]
+                }}]
+            });
+            let view = View { width: 64, height: 64, tiled: false, ..View::tile(0, 0, 0, 512) };
+            let mut renderer = Renderer::new(&style.to_string(), view).unwrap();
+            renderer.render().unwrap().as_chunks::<4>().0.iter().any(|p| p[3] != 0)
+        };
+        assert!(visible([[-60, 0], [60, 0]], 10, 0));
+        // 28 degrees east is about eight pixels beyond the right edge.
+        let east = [[28, -10], [28, 10]];
+        assert!(!visible(east, 10, 0));
+        assert!(visible(east, 20, 0));
+        assert!(visible(east, 10, -12));
     }
 
     #[test]
