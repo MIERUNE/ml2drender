@@ -3557,11 +3557,7 @@ impl Renderer {
             Some((rf, now_ms)) => rf.resolve_fades(layer_index, &resolved, src, params.fade_duration, now_ms),
             None => HashMap::default(),
         };
-        let tiles: Vec<RenderTile> = resolved.iter().map(|r| r.0).collect();
-        // Same-zoom tiles abut and are drawn without stencil; mixed zooms (fallback parents) are
-        // clipped so that the higher zoom wins.
-        let mixed = tiles.iter().any(|t| t.canonical.z != tiles[0].canonical.z);
-        let masks = if mixed { Some(ctx.masks(&tiles, w, h)) } else { None };
+        let masks = ctx.raster_masks(&resolved, w, h);
         let mut drawn = false;
         for (i, (rt, data_id)) in resolved.iter().enumerate() {
             if let Some(Some(TileData::Raster(tex))) = src.tiles.get(data_id) {
@@ -3577,12 +3573,8 @@ impl Renderer {
         drawn
     }
 
-    /// Hillshade / color-relief: each drawn DEM tile takes its 2px border from the drawn tiles
-    /// around it (MapLibre's `backfillDEM` over the renderable tiles), then is drawn.
-    /// The DEMs of the `resolved` tiles of `src`, with their borders filled from their neighbors
-    /// (`backfillDEM`).
+    /// Fill each resolved DEM tile's 2px border from its neighbors (MapLibre's `backfillDEM`).
     fn backfilled_dems(&self, src: &Source, resolved: &[(RenderTile, TileId)]) -> Vec<Option<render::dem::Dem>> {
-        let tiles: Vec<RenderTile> = resolved.iter().map(|r| r.0).collect();
         let raw: Vec<Option<&Rc<render::dem::Dem>>> = resolved
             .iter()
             .map(|(_, id)| match src.tiles.get(id) {
@@ -3590,14 +3582,14 @@ impl Renderer {
                 _ => None,
             })
             .collect();
-        tiles
+        resolved
             .iter()
             .enumerate()
-            .map(|(i, t)| {
+            .map(|(i, (t, _))| {
                 let mut dem = (**raw[i]?).clone();
                 let n = 1i64 << t.canonical.z;
                 let world_x = |t: &RenderTile| t.wrap as i64 * n + t.canonical.x as i64;
-                for (j, u) in tiles.iter().enumerate() {
+                for (j, (u, _)) in resolved.iter().enumerate() {
                     let (dx, dy) = (world_x(u) - world_x(t), u.canonical.y as i64 - t.canonical.y as i64);
                     let neighbor = u.overscaled_z == t.overscaled_z
                         && u.canonical.z == t.canonical.z
@@ -3668,15 +3660,13 @@ impl Renderer {
         };
         let ramp = (layer.layer_type() == &LayerType::ColorRelief).then(|| render::dem::ColorRamp::new(layer, ctx));
         let resolved = self.resolve(src).0;
-        let tiles: Vec<RenderTile> = resolved.iter().map(|r| r.0).collect();
         // The resolved tiles of a source are fixed for one render, so the source id keys them.
         let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || {
             self.backfilled_dems(src, &resolved).into_iter().map(|d| d.map(render::dem::DemTile::new)).collect()
         });
-        let mixed = tiles.iter().any(|t| t.canonical.z != tiles[0].canonical.z);
-        let masks = if mixed { Some(ctx.masks(&tiles, w, h)) } else { None };
+        let masks = ctx.raster_masks(&resolved, w, h);
         let mut drawn = false;
-        for (i, t) in tiles.iter().enumerate() {
+        for (i, (t, _)) in resolved.iter().enumerate() {
             let Some(dem) = &dems[i] else { continue };
             drawn = true;
             let mask = masks.as_ref().map(|m| &m[i]);

@@ -1533,7 +1533,7 @@ fn draw_feature(
         } else {
             ctx.eval_paint(layer, prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
         };
-        match super::pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) {
+        match super::pattern::image_name(&v).and_then(|n| ctx.images.get(n)) {
             Some(img) => Some(img),
             None => return,
         }
