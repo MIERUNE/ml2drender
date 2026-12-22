@@ -1,0 +1,49 @@
+# Check @ml2drender/testing against software WebGL. It reads internals of MapLibre GL JS, so it also
+# runs every week on the newest release.
+name: Testing package
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testing-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: rustup toolchain install # rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fixtures
+          key: fixtures-${{ hashFiles('scripts/fetch-fixtures.sh', 'scripts/fetch-font-faces.py') }}
+      - run: test -d fixtures/render || pnpm fixtures
+      - run: pnpm install --frozen-lockfile
+      - name: Use the newest GL JS
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: pnpm --filter @ml2drender/testing update --latest maplibre-gl
+      - run: pnpm build:wasm
+      - run: pnpm --filter @ml2drender/testing exec playwright install --with-deps chromium-headless-shell
+      - run: pnpm test:testing
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testing-report
+          path: packages/ml2drender-testing/playwright-report

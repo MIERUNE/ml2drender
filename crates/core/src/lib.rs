@@ -636,6 +636,7 @@ pub struct Renderer {
     view: View,
     /// MapLibre map option `maxZoom` (default 22).
     max_zoom: f64,
+    zoom_levels_to_overscale: Option<u8>,
     /// MapLibre map option `crossSourceCollisions` (default true).
     cross_source_collisions: bool,
     /// Draw collision boxes and circles over symbol layers (`showCollisionBoxes`).
@@ -1055,6 +1056,7 @@ impl Renderer {
             clock: 0,
             view,
             max_zoom: 22.0,
+            zoom_levels_to_overscale: Some(ZOOM_LEVELS_TO_OVERSCALE),
             cross_source_collisions: true,
             collision_debug: false,
             projected: None,
@@ -1215,6 +1217,13 @@ impl Renderer {
             self.apply_style_projection(view);
             return;
         }
+        self.rebuild_transform();
+    }
+
+    /// MapLibre's `zoomLevelsToOverscale` map option (default 4). `None` draws the whole overzoomed
+    /// tile, as GL JS 5 does.
+    pub fn set_zoom_levels_to_overscale(&mut self, levels: Option<u8>) {
+        self.zoom_levels_to_overscale = levels;
         self.rebuild_transform();
     }
 
@@ -1890,13 +1899,13 @@ impl Renderer {
         if z < minzoom as i32 {
             return vec![];
         }
-        // MapLibre's default `zoomLevelsToOverscale` (4) below the map maxZoom (22): vector
-        // tiles up to that zoom are sliced out of the source's maxzoom tile.
-        let maxzoom = if src.ty == "vector" {
-            maxzoom
-                .max((self.max_zoom as i32 - ZOOM_LEVELS_TO_OVERSCALE as i32).clamp(0, tile::MAX_TILE_ZOOM as i32) as u8)
-        } else {
-            maxzoom
+        // MapLibre's `zoomLevelsToOverscale` (4 by default) below the map maxZoom (22 by default):
+        // vector tiles up to that zoom are sliced out of the source's maxzoom tile.
+        let maxzoom = match self.zoom_levels_to_overscale {
+            Some(levels) if src.ty == "vector" => {
+                maxzoom.max((self.max_zoom as i32 - levels as i32).clamp(0, tile::MAX_TILE_ZOOM as i32) as u8)
+            }
+            _ => maxzoom,
         };
         // A raster tile is drawn with its own texture (clamped at its edges) on the pixels whose center
         // its quad covers, moved by the rasters' pixel alignment (`aligned_offset`). The margin is
