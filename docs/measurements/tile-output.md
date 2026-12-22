@@ -61,3 +61,22 @@ tile returned by `grid` in `scripts/bench.ts`. For reverse order, call
 `tiles.reverse()` after building the array in `pyramid`. To trace output addresses,
 read `out_ptr()` immediately after each `renderer_render` call and before
 the JS wrapper clears the output. A Wasm page is 64 KiB.
+
+### Checking allocation order
+
+Run the optional grids to reproduce three of the peaks above without editing
+the script. This compares the pixels of all 428 tiles and reports the first
+tile that reached each peak, counting from one. Use a single sample to
+inspect memory. Time comparisons need repeated samples.
+
+```sh
+node scripts/bench.ts main=../main candidate=. --tile-grids --paired --pixels --samples 1 --report-only
+```
+
+All three cases output 1024 × 1024 pixels. Basic starts with four 1024 CSS
+pixel tiles at z14. Bright traverses z14–16 at 512 CSS pixels with DPR 2
+and a 64 CSS pixel margin. The last case uses the same display settings
+for Basic and visits the full z14–17 grid in reverse, including the order
+within each zoom. Check each peak separately. A change can shift a memory
+increase to a later tile or a different style while the overall peak falls.
+The default CI benchmark skips these grids.
