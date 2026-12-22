@@ -231,7 +231,7 @@ CRSs are given as PROJJSON (`GeographicCRS` or `ProjectedCRS`, or a `BoundCRS` o
 
 The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts. Each host runs the same loop: ask the renderer what it `needs`, fetch it, `provide` the bytes, repeat until nothing is needed, then `render`.
 
-- **Browser tests of MapLibre GL JS apps:** [`@ml2drender/testing`](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-testing#readme) runs Playwright and Vitest tests without WebGL, and paints the map with ml2drender. Not published yet.
+- **Browser tests of MapLibre GL JS apps:** [`@ml2drender/testing`](https://github.com/MIERUNE/ml2drender/tree/main/packages/ml2drender-testing#readme) runs Playwright and Vitest tests without WebGL, and paints the map with ml2drender. Not published yet.
 - **Node.js (Node-API):** [`@ml2drender/node`](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme), from [`crates/napi`](https://github.com/Kanahiro/ml2drender/tree/main/crates/napi).
 - **Python:** [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), from [`crates/python`](https://github.com/Kanahiro/ml2drender/tree/main/crates/python) (PyO3, abi3).
 - **Swift (iOS / macOS, experimental):** the [Swift package](#installation) (`Package.swift` at the root, with the XCFramework attached to the release), from [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (a C ABI over the core).
