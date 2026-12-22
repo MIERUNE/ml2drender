@@ -36,6 +36,24 @@ GPUs. Snapping inline image quads made `text-field/formatted-images` match
 upstream exactly, but it moved the output 7 px away from Metal, so that change
 was not adopted.
 
+## Globe text near the poles (2026-12-22)
+
+For `projection/globe/collision-text-point-pole-to-pole`, the GL JS 6.22.0
+capture at `e99b5ba` used Chrome 159.0.8154.113 on the same M4 Pro with ANGLE
+Metal. Against `81568e1`, correcting texture coordinates and SDF smoothing for
+perspective reduces the upstream difference from 27 to 18 pixels. The fixture
+allows 16, so this remains a known failure. The anchor visibility and debug box
+drawing rules are unchanged.
+
+The native renderer's pixelmatch difference from Metal falls from 7 to 0.
+With the correction, native and WASI SIMD both have 216 pixels with some RGBA
+difference from Metal. Metal itself differs from the upstream image by 18
+pixels. The remaining upstream differences are at the corners of debug boxes
+and along the globe edge.
+
+To repeat the comparison, use the fixture ID above in the capture and render
+commands below.
+
 ## Making captures
 
 Use a clean local GL JS checkout at the commit listed in `fixtures/VERSION`,

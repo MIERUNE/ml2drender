@@ -287,7 +287,7 @@ impl Projection {
         self.p.out(match &self.method {
             Method::Globe(g) if g.globeness >= 0.9999 => {
                 let (sinphi, cosphi) = Self::globe_lat_sin_cos(y, cache);
-                return g.forward_pure_row(self.p.globe_lam(lng), sinphi, cosphi);
+                return g.forward_pure_row(self.p.globe_lam(lng), sinphi, cosphi).0;
             }
             Method::Laea(l) if l.pole == 0.0 => l.world_row(lam.fast_sin_cos(), y, cache),
             Method::Aea(a) => a.world_row((a.n * lam).fast_sin_cos(), y, cache),
@@ -416,6 +416,18 @@ impl Projection {
         let (_, gw, _) = g.forward_vp(lam, phi);
         let w = g.dist * (1.0 - g.globeness) + gw * g.globeness;
         if w > 1e-12 { g.dist / w } else { 1.0 }
+    }
+
+    /// Project a map-aligned symbol corner and keep the camera distance divided by clip w.
+    pub(crate) fn globe_symbol_vertex(&self, lng: f64, y: f64, cache: &LatitudeCache) -> ([f64; 2], f64) {
+        if let Method::Globe(g) = &self.method
+            && g.globeness >= 0.9999
+        {
+            let (sinphi, cosphi) = Self::globe_lat_sin_cos(y, cache);
+            return g.forward_pure_row(self.p.globe_lam(lng), sinphi, cosphi);
+        }
+        // The transition blends Mercator and globe clip coordinates.
+        (self.project_world_row(lng, y, cache), self.globe_perspective_scale(lng, crate::tile::mercator_lat(y)))
     }
 
     /// For a `Globe` projection: `(dist_ratio, in_front_of_horizon, cos_lat)` at Mercator `(lng, y)`
@@ -1738,11 +1750,11 @@ impl Globe {
     }
 
     #[inline]
-    fn forward_pure_row(&self, lam: f64, sinphi: f64, cosphi: f64) -> [f64; 2] {
+    fn forward_pure_row(&self, lam: f64, sinphi: f64, cosphi: f64) -> ([f64; 2], f64) {
         let (sinlam, coslam) = lam.fast_sin_cos();
         let z = sinphi * self.sinph0 + cosphi * self.cosph0 * coslam;
         if z < self.horizon_z - 1e-12 {
-            return [f64::NAN; 2];
+            return ([f64::NAN; 2], 0.);
         }
         let one_minus_z = if z > 0.9999 {
             let s_dphi = (0.5 * (sinphi.asin() - self.phi_0)).sin();
@@ -1754,7 +1766,7 @@ impl Globe {
         let x = self.radius * cosphi * sinlam;
         let y = self.radius * (sinphi * self.cosph0 - cosphi * self.sinph0 * coslam);
         let s = self.dist / (self.dist + self.radius * one_minus_z);
-        [x * s, y * s]
+        ([x * s, y * s], s)
     }
 
     /// `forward_pure_row` of two points from their Mercator y (world = 1), or `None` where a lane

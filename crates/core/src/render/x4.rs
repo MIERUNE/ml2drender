@@ -206,7 +206,7 @@ pub fn clamp01(x: v128, k: &K) -> v128 {
     v128_bitselect(k.one, x, f32x4_gt(x, k.one))
 }
 
-/// `raster::smoothstep(e0, e1, x)` per lane, with `e0` and `e1 - e0` splatted.
+/// `raster::smoothstep(e0, e1, x)` per lane.
 pub struct Smoothstep {
     e0: v128,
     d: v128,
@@ -218,6 +218,15 @@ impl Smoothstep {
     pub fn new(e0: f32, e1: f32) -> Smoothstep {
         let f = |x: f32| f32x4_splat(std::hint::black_box(x));
         Smoothstep { e0: f(e0), d: f(e1 - e0), two: f(2.0), three: f(3.0) }
+    }
+
+    /// Perspective can give each pixel a different smoothing width. Compute
+    /// both endpoints before subtracting to match scalar f32 rounding.
+    #[inline]
+    pub fn varying(center: v128, radius: v128) -> Smoothstep {
+        let e0 = f32x4_sub(center, radius);
+        let d = f32x4_sub(f32x4_add(center, radius), e0);
+        Smoothstep { e0, d, two: f32x4_splat(2.0), three: f32x4_splat(3.0) }
     }
 
     #[inline]
