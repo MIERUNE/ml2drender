@@ -689,8 +689,8 @@ pub struct Renderer {
     projected: Option<ActiveProjection>,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
     keep_buckets: bool,
-    // Armed by a low-memory trim, filled on the next needs(), consumed
-    // by one draw. A subsequent trim cancels an outstanding reservation.
+    // Armed by a low-memory trim or a move along a tile grid. Filled by
+    // needs() and consumed by one draw.
     output_space: Option<std::cell::OnceCell<FrameSpace>>,
     last_frame_used_depth: bool,
     /// Set by `set_export_source`: the source `needs` and `export_tile` are about.
@@ -1355,6 +1355,15 @@ impl Renderer {
         if view.width != self.view.width || view.height != self.view.height || view.pixel_ratio != self.view.pixel_ratio
         {
             self.output_space = None;
+        } else if self.keep_buckets {
+            // A tile grid repeats the output size. Arm a lazy reservation for
+            // the next draw. Keep any capacity already reserved for another
+            // request on this grid.
+            if tiled && view.tiled && self.projected.is_none() {
+                self.output_space.get_or_insert_default();
+            } else {
+                self.output_space = None;
+            }
         }
         self.sync_pixel_ratio(view.pixel_ratio);
         self.clock += 1;
@@ -2292,7 +2301,9 @@ impl Renderer {
         if self.active_warp().is_some_and(|w| w.is_empty()) {
             return (vec![], false);
         }
-        self.reserve_output();
+        if !self.keep_buckets {
+            self.reserve_output();
+        }
         let mut out: BTreeSet<String> = match self.export {
             Some(_) => BTreeSet::new(),
             None => self.sprites.needs().into_iter().collect(),
@@ -2322,6 +2333,11 @@ impl Renderer {
             }
         }
         let only_fonts = out.is_empty();
+        // Wait for source data on a cached grid, then claim the previous
+        // image's space before glyph planning slices a parent and splits it.
+        if self.keep_buckets && only_fonts {
+            self.reserve_output();
+        }
         let glyphs = if self.export.is_some() { vec![] } else { self.glyph_needs(&mut out) };
         let glyph_only = only_fonts && (!out.is_empty() || !glyphs.is_empty());
         out.extend(glyphs.iter().map(|(url, _)| url.clone()));
@@ -4392,6 +4408,60 @@ mod tests {
             .1
             .unwrap();
         assert_eq!(unsliced[0].features[0].geometry.to_vec(), vec![vec![[3072, 3072]]]);
+    }
+
+    #[test]
+    fn cached_tiles_reserve_one_output_across_requests() {
+        let style = r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["/s/{z}/{x}/{y}"],"maxzoom":2}},"layers":[
+            {"type":"background","id":"base","paint":{"background-color":"red"}},
+            {"type":"background","id":"top","minzoom":1,"paint":{"background-color":"blue"}},
+            {"type":"line","id":"l","source":"s","source-layer":"lines"}
+        ]}"#;
+        let tile = |x| View { pixel_ratio: 2.0, ..View::tile(4, x, 5, 128) };
+        let mut r = Renderer::new(style, tile(0)).unwrap();
+        let supply = |r: &mut Renderer| {
+            let needs = r.needs();
+            assert!(!needs.is_empty());
+            for need in needs {
+                r.provide(&need.url, Some(&[]));
+            }
+            assert!(r.needs().is_empty());
+        };
+        supply(&mut r);
+        assert!(r.output_space.is_none());
+        drop(r.render().unwrap());
+        assert!(r.output_space.is_none());
+
+        r.set_view(tile(1));
+        assert!(r.output_space.as_ref().unwrap().get().is_none());
+        assert!(r.needs().is_empty());
+        let space = r.output_space.as_ref().unwrap().get().unwrap();
+        assert_eq!(space.pixels.capacity(), 256 * 256);
+        assert_eq!(space.depth.capacity(), 256 * 256);
+        let ptr = space.pixels.as_ptr().cast::<u8>();
+        // Another request moves the camera before the first tile draws.
+        r.set_view(tile(2));
+        assert!(r.needs().is_empty());
+        let pixels = r.render().unwrap();
+        assert_eq!(pixels.as_ptr(), ptr);
+        assert_eq!(pixels.len(), 256 * 256 * 4);
+        assert!(pixels.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 255, 255]));
+        assert!(r.output_space.is_none());
+
+        r.set_view(tile(3));
+        assert!(r.needs().is_empty());
+        r.set_view(View { tiled: false, ..tile(3) });
+        assert!(r.output_space.is_none());
+        r.set_view(tile(4));
+        assert!(r.output_space.is_none());
+        r.set_view(tile(5));
+        let needs = r.needs();
+        assert!(!needs.is_empty());
+        assert!(r.output_space.as_ref().unwrap().get().is_none());
+        supply(&mut r);
+        r.set_view(View { pixel_ratio: 1.0, ..tile(5) });
+        assert!(r.output_space.is_none());
+        assert_eq!(r.render().unwrap().len(), 128 * 128 * 4);
     }
 
     #[test]
