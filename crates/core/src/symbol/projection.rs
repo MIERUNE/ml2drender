@@ -109,7 +109,7 @@ impl<'a> LineProjector<'a> {
         if let Some(p) = cache.projections.get(&i) {
             return *p;
         }
-        let p = self.project(self.bucket.line_vertices[i].0);
+        let p = self.project(self.bucket.line_vertex(i));
         cache.projections.insert(i, p);
         p
     }
@@ -202,7 +202,7 @@ impl<'a> LineProjector<'a> {
         else {
             return false;
         };
-        let v = |i: usize| self.bucket.line_vertices[i].0;
+        let v = |i: usize| self.bucket.line_vertex(i);
         let (a, b, c) = (v(prev_index), v(index), v(next_index));
         let (din, dout) = (sub(b, a), sub(c, b));
         din[0] * dout[1] - din[1] * dout[0] == 0.0 && din[0] * dout[0] + din[1] * dout[1] < 0.0
@@ -369,7 +369,7 @@ impl<'a> LineProjector<'a> {
             if keep_upright && !flip {
                 let a = self.screen_of(self.project(sym_anchor(sym)));
                 let i = sym.line_start + sym.segment.unwrap_or(0) + 1;
-                let b = self.screen_of(self.project(self.bucket.line_vertices[i].0));
+                let b = self.screen_of(self.project(self.bucket.line_vertex(i)));
                 if let Some(c) = orientation_change(a, b) {
                     return Err(c);
                 }
@@ -469,7 +469,7 @@ fn keep_longest_visible(path: &mut Vec<P>) {
 mod tests {
     use super::*;
     use crate::symbol::glyphs::{Glyph, Metrics};
-    use crate::symbol::layout::{PlacedSymbol, Quad, QuadArena, QuadSlice, SizeData, SymbolBucket};
+    use crate::symbol::layout::{PlacedSymbol, Quad, QuadArena, QuadSlice, SizeData, SymbolBucket, to_i16};
     use crate::symbol::shaping::Tex;
     use crate::tile::{RenderTile, TileId, Transform};
     use std::rc::Rc;
@@ -506,7 +506,7 @@ mod tests {
             text: vec![],
             icon: vec![],
             quads: QuadArena::default(),
-            line_vertices: line.iter().map(|&p| (p, 0.)).collect(),
+            line_vertices: line.iter().map(|p| p.map(to_i16)).collect(),
             text_size: SizeData::Constant(24.),
             icon_size: SizeData::Constant(1.),
             sdf_icons: false,
@@ -607,7 +607,7 @@ mod tests {
             text: Vec::new(),
             icon: Vec::new(),
             quads: QuadArena::default(),
-            line_vertices: vertices.into_iter().map(|p| (p, 0.0)).collect(),
+            line_vertices: vertices.into_iter().map(|p| p.map(to_i16)).collect(),
             text_size: SizeData::Constant(24.0),
             icon_size: SizeData::Constant(1.0),
             sdf_icons: false,
