@@ -972,17 +972,29 @@ fn draw_globe_mesh_tiled<'a>(
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let (s4, k_simd) = (simd::Shade::new(params, neutral), super::x4::K::new());
 
+    // Track the written span of each row, including halo rows used by mip selection.
+    let mut spans = [(inner_w, 0usize); BAND + 2];
     for (b_idx, bin) in band_bins.iter().enumerate() {
         let band_y0 = b_idx * BAND;
         let band_y1 = (band_y0 + BAND).min(inner_h);
         let buf_y0 = band_y0.saturating_sub(1);
         let buf_y1 = (band_y1 + 1).min(inner_h);
-        let active_len = (buf_y1 - buf_y0) * inner_w;
-        band[..active_len].fill([f64::NAN; 2]);
-        rasterize_globe_band(&verts, grid_n, bin, inner_w, buf_y0, buf_y1, &mut band[..active_len]);
+        // Clear only previously written pixels. Holes between spans must stay NaN.
+        for (row, span) in band.chunks_exact_mut(inner_w).zip(&mut spans) {
+            let (lo, hi) = *span;
+            if lo < hi {
+                row[lo..hi].fill([f64::NAN; 2]);
+                *span = (inner_w, 0);
+            }
+        }
+        rasterize_globe_band(&verts, grid_n, bin, inner_w, buf_y0..buf_y1, &mut band, &mut spans);
 
         for row in band_y0..band_y1 {
             let local = row - buf_y0;
+            let (lo, hi) = spans[local];
+            if lo >= hi {
+                continue;
+            }
             let curr_row = &band[local * inner_w..(local + 1) * inner_w];
             let prev_row = if row > 0 { &band[(local - 1) * inner_w..local * inner_w] } else { &[] };
             let next_row = if row + 1 < inner_h { &band[(local + 1) * inner_w..(local + 2) * inner_w] } else { &[] };
@@ -1018,7 +1030,30 @@ fn draw_globe_mesh_tiled<'a>(
                         }
                     }
                 };
-                for (col, &p) in curr_row.iter().enumerate() {
+                let mut cursor = lo;
+                while cursor < hi {
+                    let col = cursor;
+                    if run_len == 0
+                        && has_next
+                        && col + 4 <= hi
+                        && let Some((z, tx, ty, tex)) = last_tile
+                        && single_zoom == Some(z)
+                        && let Some((u, v)) = globe_base_run(
+                            curr_row[col..col + 4].try_into().unwrap(),
+                            next_row[col..col + 4].try_into().unwrap(),
+                            z,
+                            tx,
+                            ty,
+                            tex.size(),
+                            params.mag,
+                        )
+                    {
+                        flush(dst, col, 4, tex.level_from_rho2(params.mag, Filter::Linear, 0.), u, v);
+                        cursor += 4;
+                        continue;
+                    }
+                    cursor += 1;
+                    let p = curr_row[col];
                     if !p[0].is_finite() {
                         continue;
                     }
@@ -1036,7 +1071,7 @@ fn draw_globe_mesh_tiled<'a>(
                         globe_pixel_rho2(row, col, inner_w, p, prev_row, curr_row, next_row, has_next, scale, tex);
                     let lvl = tex.level_from_rho2(params.mag, Filter::Linear, rho2);
                     let same_lvl = run_lvl.is_some_and(|cur| std::ptr::eq(cur.0, lvl.0) && cur.1 == lvl.1);
-                    if run_len > 0 && (!same_lvl || run_start + run_len != col || run_len == 4) {
+                    if run_len > 0 && (!same_lvl || run_start + run_len != col) {
                         flush(dst, run_start, run_len, run_lvl.unwrap(), us, vs);
                         run_len = 0;
                     }
@@ -1047,6 +1082,10 @@ fn draw_globe_mesh_tiled<'a>(
                     us[run_len] = (fx - tx as f64).clamp(0.0, 1.0) as f32;
                     vs[run_len] = (fy - ty as f64).clamp(0.0, 1.0) as f32;
                     run_len += 1;
+                    if run_len == 4 {
+                        flush(dst, run_start, 4, lvl, us, vs);
+                        run_len = 0;
+                    }
                 }
                 if run_len > 0 {
                     flush(dst, run_start, run_len, run_lvl.unwrap(), us, vs);
@@ -1054,7 +1093,7 @@ fn draw_globe_mesh_tiled<'a>(
             }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             {
-                for (col, &p) in curr_row.iter().enumerate() {
+                for (col, &p) in curr_row.iter().enumerate().take(hi).skip(lo) {
                     if !p[0].is_finite() {
                         continue;
                     }
@@ -1079,6 +1118,49 @@ fn draw_globe_mesh_tiled<'a>(
             }
         }
     }
+}
+
+// The square-tile sampler takes the smaller derivative on each axis.
+// Each horizontal pair shares one bound. The neighbor below bounds the
+// vertical derivative. A failed bound leaves the exact mip choice to the caller.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn globe_base_run(
+    row: &[[f64; 2]; 4],
+    below: &[[f64; 2]; 4],
+    z: u8,
+    tx: u32,
+    ty: u32,
+    size: (usize, usize),
+    mag: Filter,
+) -> Option<([f32; 4], [f32; 4])> {
+    if size.0 != size.1 {
+        return None;
+    }
+    let scale = (1u32 << z) as f64;
+    let s = scale * size.0 as f64;
+    let limit = if mag == Filter::Linear { 2.0 } else { 1.0 };
+    let close = |a: [f64; 2], b: [f64; 2]| {
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        (dx * dx + dy * dy) * (s * s) <= limit
+    };
+    if !close(row[0], row[1]) || !close(row[2], row[3]) {
+        return None;
+    }
+    let mut u = [0.; 4];
+    let mut v = [0.; 4];
+    for i in 0..4 {
+        let [x, y] = row[i];
+        let a = x * scale - tx as f64;
+        let b = y * scale - ty as f64;
+        if !(0.0..1.0).contains(&a) || !(0.0..1.0).contains(&b) || y > 1.0 - 1e-12 || !close(row[i], below[i]) {
+            return None;
+        }
+        u[i] = a as f32;
+        v[i] = b as f32;
+    }
+    Some((u, v))
 }
 
 #[inline(always)]
@@ -1247,10 +1329,11 @@ fn rasterize_globe_band(
     grid_n: usize,
     bin: &[u32],
     inner_w: usize,
-    buf_y0: usize,
-    buf_y1: usize,
+    rows: std::ops::Range<usize>,
     band: &mut [[f64; 2]],
+    spans: &mut [(usize, usize)],
 ) {
+    let (buf_y0, buf_y1) = (rows.start, rows.end);
     let cols = grid_n + 1;
     let inv_n = 1.0 / grid_n as f64;
     let band_min = buf_y0 as f64;
@@ -1334,6 +1417,9 @@ fn rasterize_globe_band(
             let mut q = q0 + q_dy * yc + q_dx * xc;
             let mut uq = uq0 + uq_dy * yc + uq_dx * xc;
             let mut vq = vq0 + vq_dy * yc + vq_dx * xc;
+            let (lo, hi) = &mut spans[y - buf_y0];
+            *lo = (*lo).min(x0);
+            *hi = (*hi).max(x1);
             let row_base = (y - buf_y0) * inner_w;
             for slot in &mut band[row_base + x0..row_base + x1] {
                 let inv_q = 1.0 / q;
@@ -1365,6 +1451,43 @@ fn mip_lambda(p: [P; 3], v: [[f32; 3]; 3], tw: f64, th: f64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn globe_band_spans_enclose_written_pixels_including_halo_rows() {
+        let verts = [[2., 10., 1., 1.], [6., 10., 1., 1.], [2., 14., 1., 1.], [6., 14., 1., 1.]];
+        let mut band = [[f64::NAN; 2]; 8 * 5];
+        let mut spans = [(8, 0); 5];
+        rasterize_globe_band(&verts, 1, &[0], 8, 10..15, &mut band, &mut spans);
+        assert_eq!(spans, [(2, 6), (2, 5), (2, 4), (2, 3), (8, 0)]);
+        for (row, (lo, hi)) in band.as_chunks::<8>().0.iter().zip(spans) {
+            for (x, p) in row.iter().enumerate() {
+                assert_eq!(p[0].is_finite(), (lo..hi).contains(&x));
+            }
+        }
+    }
+
+    #[test]
+    fn globe_base_run_respects_tile_and_filter_boundaries() {
+        let row = |step: f64| std::array::from_fn(|i| [0.75 + i as f64 * step / 512., 0.25]);
+        let size = (256, 256);
+        let r = row(1.);
+        let (u, v) = globe_base_run(&r, &r, 1, 1, 0, size, Filter::Nearest).unwrap();
+        assert_eq!(u, [0.5, 0.5 + 1. / 256., 0.5 + 2. / 256., 0.5 + 3. / 256.]);
+        assert_eq!(v, [0.5; 4]);
+        let wide = row(1.25);
+        assert!(globe_base_run(&wide, &wide, 1, 1, 0, size, Filter::Nearest).is_none());
+        assert!(globe_base_run(&wide, &wide, 1, 1, 0, size, Filter::Linear).is_some());
+        let minified = row(1.5);
+        assert!(globe_base_run(&minified, &minified, 1, 1, 0, size, Filter::Linear).is_none());
+        assert!(globe_base_run(&r, &r, 1, 1, 0, (256, 128), Filter::Linear).is_none());
+        let seam = r.map(|[x, y]| [x - 0.25 - 3. / 512., y]);
+        assert!(globe_base_run(&seam, &seam, 1, 0, 0, size, Filter::Linear).is_none());
+        for y in [f64::NAN, 0.25 + 2. / 512.] {
+            let mut below = r;
+            below[3][1] = y;
+            assert!(globe_base_run(&r, &below, 1, 1, 0, size, Filter::Linear).is_none());
+        }
+    }
 
     #[test]
     fn neutral_raster_preserves_shader_rounding() {
