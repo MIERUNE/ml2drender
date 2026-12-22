@@ -87,9 +87,12 @@ interface Installed {
   handlers: Map<string, ProtocolHandler>;
 }
 
-/** The latest `install`, which decides about new maps. */
-let current: Installed | undefined;
-let unpatch: (() => void) | undefined;
+/**
+ * The latest `install` decides about new maps. The page can hold two copies of this module (Vite
+ * bundles the one a test imports, but not the one of a setup file), so they share this.
+ */
+const shared = ((globalThis as { [key: symbol]: unknown })[Symbol.for('@ml2drender/testing')] ??= {}) as
+  { current?: Installed; unpatch?: () => void };
 
 /**
  * Take over every map the page creates from now on. Call it before the app creates one.
@@ -99,20 +102,20 @@ let unpatch: (() => void) | undefined;
  */
 export function install({ mode = 'settled', wasm, protocols = [] }: InstallOptions = {}): () => void {
   if (mode === 'settled' && !wasm) throw new TypeError(`${ERROR_PREFIX}the 'settled' mode needs the URL of renderer.wasm`);
-  const previous = current;
+  const previous = shared.current;
   let compiled: Promise<WebAssembly.Module> | undefined;
   const handlers = new Map(previous?.handlers);
-  current = { mode, handlers, compile: () => compiled ??= WebAssembly.compileStreaming(fetch(wasm!)) };
-  unpatch ??= patch();
+  shared.current = { mode, handlers, compile: () => compiled ??= WebAssembly.compileStreaming(fetch(wasm!)) };
+  shared.unpatch ??= patch();
   const unwatch = protocols.map((scheme) =>
     watch(scheme, (_, value) => { if (typeof value === 'function') handlers.set(scheme, value as ProtocolHandler); }));
 
   return () => {
     for (const stop of unwatch) stop();
-    current = previous;
-    if (!current) {
-      unpatch?.();
-      unpatch = undefined;
+    shared.current = previous;
+    if (!previous) {
+      shared.unpatch?.();
+      shared.unpatch = undefined;
     }
   };
 }
@@ -146,6 +149,7 @@ function patch(): () => void {
   HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, attributes?: unknown) {
     const known = type === 'webgl2' && taken.get(this);
     if (known) return known;
+    const { current } = shared;
     if (!current || current.mode === 'webgl' || !type.startsWith('webgl') || !this.classList.contains('maplibregl-canvas')) {
       return getContext.call(this, type, attributes);
     }
@@ -232,7 +236,7 @@ function nullContext(canvas: HTMLCanvasElement, attributes: unknown): object {
 const GLYPHS = 'ml2drender-glyphs://';
 /** Set on the canvas after painting. Resizing a canvas clears it and resets this, even if the size stays the same. */
 const PAINTED = 'copy';
-/** Ends the URLs of a source whose tiles were refreshed, so that the renderer asks for them again. */
+/** Ends the URLs of a source with new content, so that the renderer asks for them again. */
 const REFRESH = '#ml2drender-refresh-';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -250,7 +254,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
   /** Requests on their way, and those among them that the current view waits for. */
   const requested = new Set<string>();
   const needed = new Set<string>();
-  /** How often the app has refreshed the tiles of a source. */
+  /** How often a source got new content under the same URLs. */
   const refreshes = new Map<string, number>();
   /** Images that came with the style's sprite. */
   const spriteImages = new Set<string>();
@@ -285,11 +289,24 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     if (hasState(feature)) stateful.set(JSON.stringify([feature.source, feature.sourceLayer, feature.id]), { ...feature });
     return setFeatureState.call(this, feature, state);
   };
+
+  const refresh = (source: string) => refreshes.set(source, (refreshes.get(source) ?? 0) + 1);
   const refreshTiles = map.refreshTiles;
   map.refreshTiles = function (source, tiles) {
     refreshTiles.call(this, source, tiles);
-    refreshes.set(source, (refreshes.get(source) ?? 0) + 1);
+    refresh(source);
   };
+  // A tiled source announces its metadata once, and again after `setTiles` or `setUrl`.
+  const announced = new WeakSet<object>();
+  map.on('sourcedata', ({ sourceId, sourceDataType }) => {
+    const source = map.getSource(sourceId);
+    if (sourceDataType !== 'metadata' || !source || !['vector', 'raster', 'raster-dem'].includes(source.type)) return;
+    if (announced.has(source)) refresh(sourceId);
+    announced.add(source);
+  });
+  // An image source can get a new image without a new URL.
+  const sourceImages = new Map<string, CanvasImageSource>();
+  const sourceImage = (id: string) => (map.getSource(id) as { image?: CanvasImageSource } | undefined)?.image;
 
   // Nothing is painted while the camera moves, so nothing is worth waiting for either.
   const loaded = map.loaded;
@@ -298,10 +315,16 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
   /** The style as the renderer gets it. */
   const rendererStyle = (style: StyleSpecification): string => {
     const sources: Record<string, object> = { ...style.sources };
+    for (const [id, { type }] of Object.entries(style.sources)) {
+      const image = type === 'image' && sourceImage(id);
+      if (!image) continue;
+      if (sourceImages.has(id) && sourceImages.get(id) !== image) refresh(id);
+      sourceImages.set(id, image);
+    }
     for (const [id, count] of refreshes) {
       const source = sources[id] as { url?: string; tiles?: string[] } | undefined;
       if (!source) continue;
-      const refreshed = (url: string) => `${url}${REFRESH}${count}`;
+      const refreshed = (url: string) => `${url}${REFRESH}${count}-${encodeURIComponent(id)}`;
       sources[id] = { ...source, ...source.url && { url: refreshed(source.url) }, ...source.tiles && { tiles: source.tiles.map(refreshed) } };
     }
     return JSON.stringify({ ...style, sources, glyphs: `${GLYPHS}{fontstack}/{range}` });
@@ -339,6 +362,10 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     }
     for (const [id, image] of images) {
       if (sentImages.has(id)) continue;
+      if (spriteImages.has(id)) {
+        failUnsupported(`The replaced sprite image '${id}'`);
+        continue;
+      }
       const { data, version = 0, pixelRatio, sdf, stretchX, stretchY, content, textFitWidth, textFitHeight } = image;
       const options = { pixelRatio, sdf, stretchX, stretchY, content, textFitWidth, textFitHeight };
       withText(w, id, (n, nl) => withBytes(w, data.data, (d, dl) => withText(w, JSON.stringify(options), (o, ol) =>
@@ -380,12 +407,22 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     return changed;
   };
 
+  /** What `url` stands for in the style: the URL there, and the image source it belongs to. */
+  const resolve = (url: string, style: StyleSpecification) => {
+    const [address, mark] = url.split(REFRESH);
+    const refreshed = mark && decodeURIComponent(mark.slice(mark.indexOf('-') + 1));
+    const image = Object.entries(style.sources).find(([id, source]) =>
+      source.type === 'image' && source.url === address && (!refreshed || id === refreshed))?.[0];
+    return { address, image };
+  };
+
   const load = async (w: Wasm, url: string, style: StyleSpecification) => {
     requested.add(url);
     let data: Uint8Array | undefined;
     try {
-      const address = url.replace(/#ml2drender-refresh-\d+$/, '');
-      data = url.startsWith(GLYPHS) ? await loadGlyphs(url, style) : await loadResource(address, resourceType(address, style));
+      const { address, image } = resolve(url, style);
+      data = url.startsWith(GLYPHS) ? await loadGlyphs(url, style)
+        : image && await encodeImage(sourceImage(image)) || await loadResource(address, resourceType(address, style));
     } catch {
       // GL JS reports its own failed request for the same resource, and draws the map without it.
     }
@@ -458,6 +495,9 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
       const { images } = map.style.imageManager;
       for (const [id, image] of Object.entries(images)) if ('spriteData' in image) spriteImages.add(id);
       for (const id of spriteImages) if (!images[id]) failUnsupported(`The removed sprite image '${id}'`);
+      const combined = Object.values(map.style.glyphManager.entries).flatMap(({ glyphs }) => clusters(glyphs));
+      const text = combined.length && visibleTexts(map).find((text) => combined.some((cluster) => text.includes(cluster)));
+      if (text) failUnsupported(`The label ${JSON.stringify(text)}, whose characters combine into one shape,`);
     }
     if (!pending) return;
 
@@ -466,8 +506,9 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
       needed.clear();
       for (const url of decoder.decode(output(w)).split('\n')) {
         needed.add(url);
-        // GL JS has all its glyphs once it has loaded.
-        if (!requested.has(url) && (settled || !url.startsWith(GLYPHS))) void load(w, url, style);
+        // These come from GL JS, which has them once it has loaded.
+        const late = url.startsWith(GLYPHS) || resolve(url, style).image !== undefined;
+        if (!requested.has(url) && (settled || !late)) void load(w, url, style);
       }
       return;
     }
@@ -525,10 +566,6 @@ function unsupported(map: GLMap & Internals, style: StyleSpecification): string[
 
   // The field of view changes the size of a globe, but not of a flat map that is not pitched.
   if (projection !== undefined && projection !== 'mercator' && Math.abs(map.getVerticalFieldOfView() - DEFAULT_FOV) > 1e-3) found.push('A globe with setVerticalFieldOfView');
-  for (const { glyphs } of Object.values(map.style.glyphManager.entries)) {
-    const text = clusters(glyphs)[0];
-    if (text) found.push(`The text '${text}', whose characters combine into one shape,`);
-  }
 
   const sources = new Set<string>();
   const visible = new Set<string>();
@@ -581,13 +618,29 @@ function singleGlyphs(cache: object): GLGlyph[] {
   });
 }
 
-/** Texts that GL JS 6 draws as one shape, such as Devanagari and Thai syllables. Those with a single composed character are fine. */
+/** Texts that GL JS 6 has drawn as one shape, such as Devanagari and Thai syllables. */
 function clusters(cache: object): string[] {
   return Object.entries(cache).flatMap(([key, value]): string[] => {
     if (!value) return [];
     if (!('bitmap' in value)) return key === 'default' ? clusters(value) : [];
-    return key !== String((value as GLGlyph).id) && [...key.normalize('NFC')].length > 1 ? [key] : [];
+    return key !== String((value as GLGlyph).id) && [...key].length > 1 ? [key] : [];
   });
+}
+
+/** The labels on the map. GL JS evaluates the layout of the features it returns. */
+function visibleTexts(map: GLMap): string[] {
+  return map.queryRenderedFeatures().flatMap(({ layer }) =>
+    layer.type === 'symbol' && layer.layout?.['text-field'] ? [String(layer.layout['text-field'])] : []);
+}
+
+/** The pixels of a loaded image as PNG, or nothing if the browser does not allow reading them. */
+async function encodeImage(image: CanvasImageSource | undefined): Promise<Uint8Array | undefined> {
+  if (!image) return undefined;
+  const { width, height } = image as { width: number; height: number };
+  const canvas = new OffscreenCanvas(width, height);
+  canvas.getContext('2d')!.drawImage(image, 0, 0);
+  const blob = await canvas.convertToBlob().catch(() => undefined);
+  return blob && new Uint8Array(await blob.arrayBuffer());
 }
 
 /** A glyph range file (PBF). Glyphs that GL JS drew itself have twice the resolution, which the format does not hold. */

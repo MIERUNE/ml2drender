@@ -65,9 +65,9 @@ restore();
 - a pitched or rolled map, terrain, and `fill-extrusion` and custom layers (deck.gl, three.js)
 - canvas and video sources, MLT tiles, and sources added with `addSourceType`
 - `font-faces`, `symbol-height-offset`, projections added with `addProjection`, and `crossSourceCollisions: false`
-- images drawn with WebGL, and sprite images changed with `updateImage` or `removeImage`
+- images drawn with WebGL, and sprite images that the app updates, replaces or removes
 - a globe with `setVerticalFieldOfView`
-- on GL JS 6, text whose characters combine into one shape, such as Hindi and Thai
+- on GL JS 6, labels whose characters combine into one shape, such as Hindi, Thai, and letters with a separate accent character
 
 Use WebGL for those tests. Keep a few tests on WebGL in any case: with this package, nothing checks that your map draws in WebGL.
 
@@ -78,6 +78,7 @@ Use WebGL for those tests. Keep a few tests on WebGL in any case: with this pack
 - **Animations** are not painted. The canvas keeps the last settled picture while the map moves. If the map moves from the start, `load` fires with a blank canvas.
 - **Requests**: `settled` fetches the style's tiles, sprites and other sources a second time, apart from fonts. This matters for tests that count requests or answer each one once. It does not refetch tiles that expire, only those the app refreshes with `refreshTiles`.
 - **Characters drawn with local fonts**, such as Japanese by default, are slightly softer than in WebGL.
+- **Line breaks** written as `\r\n` add an empty line to labels on GL JS 5.
 - **Debug overlays** (`showTileBoundaries`, `showCollisionBoxes`) are not painted.
 - **Custom protocols** need their names, because the app's handlers are not visible from outside: `test.use({ mapProtocols: ['pmtiles'] })`, or `install({ protocols: ['pmtiles'] })` before the app calls `addProtocol`.
 - **Content Security Policy**: the page must allow `'wasm-unsafe-eval'` and requests to its own origin.
