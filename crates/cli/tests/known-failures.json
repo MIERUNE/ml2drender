@@ -4,6 +4,11 @@
     "max_hyab_rmse": 0.005
   },
   "overrides": {
+    "video/default": {"max_diff_pixels": 5, "max_hyab_rmse": 0.003660, "reason": "The first VP8 keyframe decoded through WebP has five pixel differences after raster sampling."},
+    "mlt/render-layers/render-building": {"max_diff_pixels": 1, "max_hyab_rmse": 0.005049, "reason": "One building edge pixel at (57, 122) on the converted MLT tile."},
+    "mlt/render-layers/render-landcover": {"max_diff_pixels": 8, "max_hyab_rmse": 0.011120, "reason": "Eight fill edge pixels. Tessellated and untessellated MLT inputs produce the same RGBA."},
+    "mlt/render-layers/render-landcover-untessellated": {"max_diff_pixels": 8, "max_hyab_rmse": 0.011120, "reason": "Same eight fill edge pixels as the tessellated MLT tile."},
+    "mlt/render-layers/render-water": {"max_diff_pixels": 1, "max_hyab_rmse": 0.004428, "reason": "One water fill pixel at (241, 133). The debug tile boundary matches."},
     "fill-rounded-corner-distance/set-at-runtime": {"max_diff_pixels": 8, "reason": "Paint replay matches a fresh render of the final style."},
     "regressions/mapbox-gl-js#2534": {"max_diff_pixels": 17, "max_hyab_rmse": 0.009356, "reason": "Paint replay matches a fresh render of the final style."},
     "regressions/mapbox-gl-js#5953": {"max_hyab_rmse": 0.023175, "reason": "Paint replay matches a fresh render of the final style."},

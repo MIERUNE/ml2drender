@@ -6,6 +6,10 @@
   "engines": {
     "node": ">=26.12.1"
   },
+  "devDependencies": {
+    "@maplibre/mlt": "1.3.0",
+    "@maplibre/vt-pbf": "4.3.2"
+  },
   "scripts": {
     "fixtures": "sh scripts/fetch-fixtures.sh",
     "build": "cargo build --release",
@@ -18,8 +22,8 @@
     "test:node": "pnpm --filter @ml2drender/node test",
     "test:parity": "node packages/ml2drender-node/tests/parity.ts",
     "test:python": "uv run --project crates/python --reinstall-package ml2drender python -m unittest discover crates/python/tests",
-    "test:render": "cargo run --release -p ml2drender-cli -- render-tests",
-    "test:render:wasm": "cargo build --locked -p ml2drender-cli --profile wasm --target wasm32-wasip1 && node scripts/render-wasm.ts",
+    "test:render": "node scripts/prepare-mlt.mjs && cargo run --release -p ml2drender-cli -- render-tests",
+    "test:render:wasm": "node scripts/prepare-mlt.mjs && cargo build --locked -p ml2drender-cli --profile wasm --target wasm32-wasip1 && node scripts/render-wasm.ts",
     "test:libm4": "node scripts/check-libm4.ts",
     "bench": "node scripts/bench.ts",
     "bench:continuous": "node scripts/bench-continuous.ts",

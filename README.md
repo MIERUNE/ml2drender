@@ -651,8 +651,8 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1471 applicable) | 1456 pass / 15 fail (99.0%) |
-| GL JS render tests with `font-faces` (1475 applicable) | 1466 pass / 9 fail (99.4%) |
+| GL JS render tests, default build (1489 applicable) | 1474 pass / 15 fail (99.0%) |
+| GL JS render tests with `font-faces` (1493 applicable) | 1484 pass / 9 fail (99.4%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
 GL JS render tests use GL JS's text edge width. Projected view snapshots have no GL JS reference and use the sharper `TextQuality::Sharp` (Rust `Renderer::set_text_quality`). See the [text edge measurements](docs/measurements/text-quality.md).
@@ -667,16 +667,27 @@ layers, sources and local PNG images. The runner draws the initial view
 before live edits. An idle wait settles pending resource loads. Before the
 first frame, an empty map can load a local style or add a source and its
 matching layer. A single PNG can also be supplied with density and SDF options.
+The runner can [keep tiles across zoom changes](docs/measurements/retained-tiles.md)
+for paused GeoJSON sources and timed raster fades.
 The CLI can also sample a batch of [timed color and translation changes](docs/measurements/timed-paint.md)
 at the fixture's requested times. See [runtime edit coverage](docs/measurements/live-layer-edits.md)
 for other accepted sequences and remaining exclusions.
 
 The [fixture runner](docs/measurements/static-fixtures.md) also covers unpitched Mercator roll,
 static PNG-backed canvases and a single play/pause update.
+The [flat render tests](docs/measurements/flat-render-tests.md) include the first VP8
+video frame, the NullIsland point, selected MSAA and overdraw scenes, and local
+MLT tiles converted to MVT by the test host. The pnpm render commands prepare
+those tiles automatically. Before running the CLI directly, run
+`node scripts/prepare-mlt.mjs` after installing dependencies and fetching fixtures.
 
 The `font-faces` runner passes all six [local glyph cases](docs/measurements/host-glyphs.md#local-fonts-in-ci) with fonts rasterized in Rust. Across the nine upstream failures, [a GL JS comparison on Metal](docs/measurements/gl-js-metal.md#checking-the-remaining-nine-cases) found zero pixelmatch differences in eight cases. The upstream results still count all nine failures.
 
-With `font-faces`, the 391 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
+With `font-faces`, 373 cases are skipped. The first exclusion reason is 3D-related
+for 363 cases. The other ten depend on [GL JS host behavior](docs/measurements/flat-render-tests.md#permanent-exclusions)
+and are permanently out of scope for pixel comparison.
+
+Known gaps include the following.
 
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
 - Locale-sensitive collation, and `number-format` in locales other than en-US.

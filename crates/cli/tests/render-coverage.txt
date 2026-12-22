@@ -58,6 +58,7 @@ circle-radius/global-state-with-get
 circle-radius/literal
 circle-radius/property-function
 circle-radius/zoom-and-property-function
+circle-sort-key/data-driven
 circle-stroke-color/default
 circle-stroke-color/function
 circle-stroke-color/literal
@@ -191,6 +192,8 @@ combinations/symbol-translucent--hillshade-translucent
 combinations/symbol-translucent--line-translucent
 combinations/symbol-translucent--raster-translucent
 combinations/symbol-translucent--symbol-translucent
+custom-layer-js/depth
+custom-layer-js/null-island
 debug/collision
 debug/collision-icon-text-line-translate
 debug/collision-icon-text-point-translate
@@ -202,6 +205,7 @@ debug/collision-lines-simple-words
 debug/collision-overscaled
 debug/collision-variable-anchor/base
 debug/collision-variable-anchor/rotated
+debug/overdraw
 distance/paint-text
 empty/empty
 extent/1024-circle
@@ -241,6 +245,7 @@ fill-layer-blend/lighten
 fill-layer-blend/luminosity
 fill-layer-blend/multiply
 fill-layer-blend/no-features
+fill-layer-blend/overdraw-inspector
 fill-layer-blend/overlap
 fill-layer-blend/overlay
 fill-layer-blend/plus-lighter
@@ -249,6 +254,7 @@ fill-layer-blend/screen
 fill-layer-blend/soft-light
 fill-layer-blend/translucent-backdrop
 fill-layer-blend/under-opaque-fill
+fill-layer-blend/under-opaque-fill-antialiased
 fill-layer-opacity/default
 fill-layer-opacity/fill-antialias-false
 fill-layer-opacity/fill-color
@@ -702,6 +708,13 @@ line-width/very-overscaled
 line-width/zero-width
 line-width/zero-width-function
 linear-filter-opacity-edge/literal
+mlt/render-layers/render-building
+mlt/render-layers/render-housenr
+mlt/render-layers/render-labels
+mlt/render-layers/render-landcover
+mlt/render-layers/render-landcover-untessellated
+mlt/render-layers/render-roads
+mlt/render-layers/render-water
 overscale
 pixel-ratio/veryhigh
 projected/aeqd-world
@@ -806,6 +819,7 @@ raster-layer-blend/lighten
 raster-layer-blend/multiply
 raster-layer-blend/saturation
 raster-layer-blend/soft-light
+raster-layer-blend/under-opaque-fill-antialiased
 raster-loading/missing
 raster-masking/overlapping
 raster-masking/overlapping-vector
@@ -834,6 +848,7 @@ real-world/norway
 real-world/sanfrancisco
 real-world/uruguay
 regressions/mapbox-gl-js#2305
+regressions/mapbox-gl-js#2467
 regressions/mapbox-gl-js#2523
 regressions/mapbox-gl-js#2533
 regressions/mapbox-gl-js#2534
@@ -902,8 +917,10 @@ regressions/mapbox-gl-js#7066
 regressions/mapbox-gl-js#7172
 regressions/mapbox-gl-js#7271
 regressions/mapbox-gl-js#7302
+regressions/mapbox-gl-js#7708
 regressions/mapbox-gl-js#8026
 regressions/mapbox-gl-js#8273
+regressions/mapbox-gl-js#8817
 regressions/mapbox-gl-js#9009
 regressions/mapbox-gl-js#9518
 regressions/mapbox-gl-native#10849
@@ -1434,6 +1451,7 @@ text-writing-mode/point_label/mixed-multiline-vertical-horizontal-mode-icon-text
 tilejson-bounds/default
 tilejson-bounds/overwrite-bounds
 tms/tms
+video/default
 visibility/background/none
 visibility/background/visible
 visibility/circle/none

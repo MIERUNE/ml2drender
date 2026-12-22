@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+# Test harness access to a fixed GeoJSON tile cover.
+render-tests = []
 font-faces = [
     "dep:harfrust", "dep:skrifa", "dep:swash", "dep:woff2-patched", "dep:brotli-decompressor",
     "dep:unicode-segmentation", "dep:unicode-properties", "dep:icu_segmenter",
