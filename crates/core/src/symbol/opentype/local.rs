@@ -24,14 +24,7 @@ impl LocalGlyphs {
     /// at 48 px per em with six texels of padding on each side. Positions
     /// use the same baseline as GL JS StyleGlyph. Reject inconsistent data.
     pub fn insert(&mut self, stack: &str, text: &str, metrics: Metrics, sdf: &[u8]) -> Result<(), &'static str> {
-        if stack.trim().is_empty()
-            || text.is_empty()
-            || text.len() > 256
-            || text.chars().any(char::is_control)
-            || shaping::clusters(text).len() != 1
-        {
-            return Err("expected a font stack and a single grapheme");
-        }
+        check_key(stack, text)?;
         let side = |x: f64| (0.0..=250.0).contains(&x) && (2. * x).fract() == 0.;
         if !side(metrics.width)
             || !side(metrics.height)
@@ -41,12 +34,25 @@ impl LocalGlyphs {
             return Err("invalid local glyph metrics or bitmap length");
         }
         let glyph = Glyph::local(sdf, metrics).ok_or("invalid local glyph bitmap")?;
+        self.put(stack, text, glyph);
+        Ok(())
+    }
+
+    /// Rasterize one grapheme from `font` in Rust instead of taking a host
+    /// bitmap. The layout matches [`Self::insert`]. Returns `Ok(false)` when
+    /// the font lacks a glyph for any part of the grapheme.
+    pub fn insert_from_font(&mut self, stack: &str, text: &str, font: &LocalFont) -> Result<bool, &'static str> {
+        check_key(stack, text)?;
+        let glyph = font.face.draw(&mut font.scale.borrow_mut(), text, false);
+        Ok(glyph.map(|g| self.put(stack, text, g)).is_some())
+    }
+
+    fn put(&mut self, stack: &str, text: &str, glyph: Glyph) {
         let atlas = Rc::make_mut(&mut self.0);
         if !unicode::is_supported_script(text) {
             atlas.clusters.insert(text.to_owned());
         }
         atlas.stacks.entry(stack.to_owned()).or_default().insert(text.to_owned(), Rc::new(glyph));
-        Ok(())
     }
 
     pub(super) fn has_stack(&self, stack: &str) -> bool {
@@ -59,6 +65,36 @@ impl LocalGlyphs {
 
     pub(super) fn lookup(&self, stack: &str, text: &str) -> Option<Rc<Glyph>> {
         self.0.stacks.get(stack)?.get(text).cloned()
+    }
+}
+
+fn check_key(stack: &str, text: &str) -> Result<(), &'static str> {
+    if stack.trim().is_empty()
+        || text.is_empty()
+        || text.len() > 256
+        || text.chars().any(char::is_control)
+        || shaping::clusters(text).len() != 1
+    {
+        return Err("expected a font stack and a single grapheme");
+    }
+    Ok(())
+}
+
+/// A decoded OpenType, TrueType or WOFF2 font for [`LocalGlyphs::insert_from_font`].
+pub struct LocalFont {
+    face: super::raster::Face,
+    scale: std::cell::RefCell<swash::scale::ScaleContext>,
+}
+
+impl LocalFont {
+    pub fn new(bytes: &[u8]) -> Option<Self> {
+        let face = super::raster::Face::new(super::decode::sfnt(bytes, super::MAX_FONT_BYTES)?)?;
+        Some(Self { face, scale: Default::default() })
+    }
+
+    /// Whether the font maps every code point of `text` to a glyph.
+    pub fn covers(&self, text: &str) -> bool {
+        text.chars().all(|c| self.face.covers(c as u32))
     }
 }
 
@@ -237,6 +273,28 @@ mod tests {
         let (pending, _) = r.render_frame(0, None).unwrap();
         assert!(pending.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
         r.provide("declared.ttf", None);
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap().as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn rust_rasterized_glyphs_use_the_host_layout() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../fixtures/render/assets/fonts/noto-sans-devanagari/files/noto-sans-devanagari-devanagari-400-normal.woff2",
+        );
+        let font = LocalFont::new(&std::fs::read(path).unwrap()).unwrap();
+        assert!(LocalFont::new(b"not a font").is_none());
+        assert!(font.covers("दे") && !font.covers("A"));
+        let mut atlas = LocalGlyphs::default();
+        assert!(atlas.insert_from_font("Test", "AB", &font).is_err());
+        assert_eq!(atlas.insert_from_font("Test", "A", &font), Ok(false));
+        assert_eq!(atlas.insert_from_font("Test", "दे", &font), Ok(true));
+        let glyph = atlas.lookup("Test", "दे").unwrap();
+        // Same bitmap and metrics as a declared font face draws for this cluster.
+        let drawn = font.face.draw(&mut Default::default(), "दे", false).unwrap();
+        assert!(glyph.double && glyph.bitmap == drawn.bitmap && glyph.metrics == drawn.metrics);
+        let style = CompiledStyle::compile_with_local_glyphs(&spec("दे").to_string(), &atlas).unwrap();
+        let mut r = Renderer::from_style(&style, View::tile(0, 0, 0, 128));
         assert!(r.needs().is_empty());
         assert!(r.render().unwrap().as_chunks::<4>().0.iter().any(|p| p[3] > 0));
     }
