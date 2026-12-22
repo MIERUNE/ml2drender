@@ -4,7 +4,9 @@ import {
   fetchResource, type InitOptions as CommonInitOptions, type LayerEdit, type RenderResult, styleJson, StyleSnapshot,
   throwIfAborted, type TileRetention,
 } from './api.ts';
+import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 
+export type { MapFrame, MapSession, MapSnapshot, SessionDiagnostic, SnapshotOptions, SubmitOutcome } from './session.ts';
 export { projectedStyle } from './api.ts';
 
 export type {
@@ -327,7 +329,7 @@ class WasmBackend implements Backend {
     this.onError = onError;
   }
 
-  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal): Promise<RenderResult> {
+  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, nowMs?: number): Promise<RenderResult> {
     let fading = false;
     let loading = false;
     const bytes = await this.run(
@@ -340,9 +342,9 @@ class WasmBackend implements Backend {
         this.isLoading = isLoading;
       },
       (handle, oldest) => {
-        const result = (this.onInvalidate || this.fadeDuration) && !view.tiled
-          ? this.wasm.renderer_render_frame_ms?.(handle, oldest, performance.now(), this.fadeDuration)
-            ?? this.wasm.renderer_render_frame(handle, oldest, this.fadeDuration ? performance.now() / this.fadeDuration : NaN)
+        const result = (this.onInvalidate || this.fadeDuration || nowMs !== undefined) && !view.tiled
+          ? this.wasm.renderer_render_frame_ms?.(handle, oldest, nowMs ?? performance.now(), this.fadeDuration)
+            ?? this.wasm.renderer_render_frame(handle, oldest, this.fadeDuration ? (nowMs ?? performance.now()) / this.fadeDuration : NaN)
           : this.wasm.renderer_render(handle, oldest);
         fading = result === 2;
         this.isFading = fading;
@@ -408,7 +410,7 @@ class WasmBackend implements Backend {
     });
   }
 
-  async setStyle(json: string, snapshot: StyleSnapshot): Promise<void> {
+  setStyle(json: string, snapshot: StyleSnapshot): void {
     this.guardWasm(() => {
       const w = this.wasm;
       const next = isLocalStyle(this.style) ? {json, glyphs: this.style.glyphs, key: Symbol()} : encoder.encode(json);
@@ -443,7 +445,7 @@ class WasmBackend implements Backend {
     });
   }
 
-  async editLayers(json: string): Promise<void> {
+  editLayers(json: string): void {
     this.guardWasm(() => {
       const w = this.wasm;
       const bytes = encoder.encode(json);
@@ -845,30 +847,43 @@ export class MapRenderer extends BaseMapRenderer {
 
   /** Snapshot a style object and load the renderer. Resource URLs are passed to `loadResource` as written. */
   static async init(style: StyleSpecification, options: InitOptions = {}): Promise<MapRenderer> {
-    const ttlMs = cacheTtl(options);
-    const tiles = cacheTiles(options);
-    if (options.onInvalidate && (!ttlMs || tiles !== 'lru')) {
-      throw new RangeError('onInvalidate requires a positive cache.ttlMs and LRU tile retention');
-    }
-    const duration = options.symbolFadeDuration ?? 0;
-    if (!Number.isFinite(duration) || duration < 0) throw new RangeError('symbolFadeDuration must be finite and non-negative');
-    if (duration && !ttlMs) throw new RangeError('symbolFadeDuration requires a positive cache.ttlMs');
-    const loadResource = options.loadResource ?? fetchResource;
-    const prepared = styleJson(style);
-    const snapshot = new StyleSnapshot(style);
-    const reuseStyle = !!options.cache?.reuseStyle;
-    const input = options.localGlyphs?.length
-      ? {json: prepared, glyphs: packGlyphs(options.localGlyphs), key: Symbol()}
-      : reuseStyle ? prepared : encoder.encode(prepared);
-    const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
-    const wasm = await instance;
-    if (isLocalStyle(input) && (!wasm.style_compile_with_local_glyphs || !wasm.renderer_set_compiled_style)) {
-      throw new Error('Local glyphs require a WASM build with font-faces');
-    }
-    const backend = new WasmBackend(
-      options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration,
-      options.onInvalidate, options.onError,
-    );
-    return new MapRenderer(backend);
+    return new MapRenderer(await createBackend(style, options));
   }
+}
+
+async function createBackend(style: StyleSpecification, options: InitOptions): Promise<WasmBackend> {
+  const ttlMs = cacheTtl(options);
+  const tiles = cacheTiles(options);
+  if (options.onInvalidate && (!ttlMs || tiles !== 'lru')) {
+    throw new RangeError('onInvalidate requires a positive cache.ttlMs and LRU tile retention');
+  }
+  const duration = options.symbolFadeDuration ?? 0;
+  if (!Number.isFinite(duration) || duration < 0) throw new RangeError('symbolFadeDuration must be finite and non-negative');
+  if (duration && !ttlMs) throw new RangeError('symbolFadeDuration requires a positive cache.ttlMs');
+  const loadResource = options.loadResource ?? fetchResource;
+  const prepared = styleJson(style);
+  const snapshot = new StyleSnapshot(style);
+  const reuseStyle = !!options.cache?.reuseStyle;
+  const input = options.localGlyphs?.length
+    ? {json: prepared, glyphs: packGlyphs(options.localGlyphs), key: Symbol()}
+    : reuseStyle ? prepared : encoder.encode(prepared);
+  const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
+  const wasm = await instance;
+  if (isLocalStyle(input) && (!wasm.style_compile_with_local_glyphs || !wasm.renderer_set_compiled_style)) {
+    throw new Error('Local glyphs require a WASM build with font-faces');
+  }
+  return new WasmBackend(
+    options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration,
+    options.onInvalidate, options.onError,
+  );
+}
+
+/** A progressive session publishes a preview and notifies subscribers when resources arrive. */
+export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & SnapshotOptions & { progressive?: boolean };
+
+/** Create a declarative map session. Submissions can start before Wasm finishes loading. */
+export function createMapSession(options: SessionOptions = {}): MapSession {
+  return createSession((style, invalidate) => createBackend(style, {
+    ...options, onInvalidate: options.progressive ? invalidate : undefined,
+  }), options);
 }

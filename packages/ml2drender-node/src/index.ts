@@ -14,7 +14,9 @@ import {
   fetchResource, type InitOptions, type RenderResult, styleJson, StyleSnapshot, throwIfAborted,
   type TileRetention,
 } from '../../ml2drender/src/api.ts';
+import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
 
+export type { MapFrame, MapSession, MapSnapshot, SessionDiagnostic, SnapshotOptions, SubmitOutcome } from '../../ml2drender/src/session.ts';
 export { projectedStyle } from '../../ml2drender/src/api.ts';
 
 export type {
@@ -138,35 +140,32 @@ class NativeBackend implements Backend {
     return result ? [result[0], result[1]] : null;
   }
 
-  setStyle(json: string, snapshot: StyleSnapshot): Promise<void> {
+  enqueueWrite(write: () => void): Promise<void> {
     this.#assertUsable();
     const result = this.#queue.then(() => {
       this.#assertUsable();
-      const now = performance.now();
-      if (this.#core && now - this.#core.createdAt < this.#ttlMs) {
-        this.#core.native.setStyle(json);
-      } else {
-        const native = new binding.Renderer(json);
-        if (this.#ttlMs === 0 || this.#tiles !== 'lru') native.setKeepBuckets(false);
-        this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now };
-      }
-      this.#style = json;
-      this.snapshot = snapshot;
+      write();
     });
     this.#queue = result.catch(() => {});
     return result;
   }
 
-  editLayers(json: string): Promise<void> {
-    this.#assertUsable();
-    const result = this.#queue.then(() => {
-      this.#assertUsable();
-      const native = this.#acquire();
-      native.applyLayerEdits(json);
-      this.snapshot.record(json);
-    });
-    this.#queue = result.catch(() => {});
-    return result;
+  setStyle(json: string, snapshot: StyleSnapshot): void {
+    const now = performance.now();
+    if (this.#core && now - this.#core.createdAt < this.#ttlMs) {
+      this.#core.native.setStyle(json);
+    } else {
+      const native = new binding.Renderer(json);
+      if (this.#ttlMs === 0 || this.#tiles !== 'lru') native.setKeepBuckets(false);
+      this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now };
+    }
+    this.#style = json;
+    this.snapshot = snapshot;
+  }
+
+  editLayers(json: string): void {
+    this.#acquire().applyLayerEdits(json);
+    this.snapshot.record(json);
   }
 
   dispose(): void {
@@ -270,8 +269,19 @@ class NativeBackend implements Backend {
 export class MapRenderer extends BaseMapRenderer {
   /** Snapshot a style object and load the renderer. Resource URLs are passed to `loadResource` as written. */
   static async init(style: StyleSpecification, options: InitOptions = {}): Promise<MapRenderer> {
-    const ttlMs = cacheTtl(options);
-    const backend = new NativeBackend(styleJson(style), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options));
-    return new MapRenderer(backend);
+    return new MapRenderer(createBackend(style, options));
   }
 }
+
+function createBackend(style: StyleSpecification, options: InitOptions) {
+  const ttlMs = cacheTtl(options);
+  return new NativeBackend(styleJson(style), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options));
+}
+
+/** Create a declarative map session. The first submission initializes the renderer. */
+export function createMapSession(options: SessionOptions = {}): MapSession {
+  return createSession(async style => createBackend(style, options), options);
+}
+
+/** Options for a declarative native map session. */
+export type SessionOptions = InitOptions & SnapshotOptions;

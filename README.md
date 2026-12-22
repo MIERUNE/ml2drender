@@ -139,6 +139,68 @@ const limit = pLimit(2); // one limit for every renderer of the module
 const image = await limit(() => renderer.renderTile({ z, x, y }));
 ```
 
+### Declarative map sessions
+
+Use `createMapSession()` from either JavaScript package when the application owns the map state.
+Submit one complete snapshot per UI update. A session captures JSON values immediately,
+including nested changes on reactive proxies. The first submission starts initialization.
+
+```ts
+import { createMapSession, type MapSnapshot } from '@ml2drender/wasm';
+
+const session = createMapSession({ progressive: true });
+const context = canvas.getContext('2d')!;
+let scheduled = false;
+let dirty = false;
+
+function invalidate() {
+  dirty = true;
+  if (scheduled) return;
+  scheduled = true;
+  requestAnimationFrame(async now => {
+    dirty = false;
+    try {
+      const frame = await session.render(now);
+      if (frame) session.present(frame, image => {
+        context.putImageData(new ImageData(image.data, image.width, image.height), 0, 0);
+        if (frame.needsRedraw) invalidate();
+      });
+    } catch (error) {
+      console.error(error);
+    } finally {
+      scheduled = false;
+      if (dirty) invalidate();
+    }
+  });
+}
+
+const unsubscribe = session.subscribe(invalidate);
+async function update(next: MapSnapshot) {
+  const result = await session.submit(next);
+  if (result.status === 'rejected') console.error(result.diagnostics);
+}
+
+await update({ style, view, globalState: { selectedId } });
+// In component cleanup, call unsubscribe() and session.dispose().
+```
+
+- `submit({ style, view, globalState, featureState })` publishes one revision, independently of tile loading.
+  Omitted state overrides are cleared. An invalid update leaves the previous revision available.
+  Equal inputs return `unchanged`. A newer input supersedes a pending submission, even when returning
+  to the currently applied value. Equal pending submissions share a promise.
+- The session batches paint, layout, filter and zoom edits. Structural changes and edits to a style
+  with legacy `ref` layers use the full document. An update during an outstanding draw may start
+  a new renderer so the old download cannot block publication.
+- `render(nowMs?)` returns a frame or `undefined` before publication, after disposal or when overtaken.
+  `present` returns false for another session's frame, an old revision or an already presented sequence.
+  Pass nondecreasing milliseconds to control Wasm fades. Native renders are static.
+- Wasm's `progressive: true` uses the same cache requirements as `onInvalidate`. Subscribe to redraw
+  as resources arrive. Only `needsRedraw` requests a follow-up animation frame.
+- With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
+  and array when using this option. Leave it off for in-place changes.
+
+See the [React and Svelte checks](docs/measurements/map-session/README.md) for lifecycle examples.
+
 ### Updating a style
 
 Use `await renderer.editLayers(edits)` to apply paint, layout, filter and zoom changes together.

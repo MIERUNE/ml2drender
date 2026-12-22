@@ -352,7 +352,7 @@ export interface Backend {
   /** The initial declarations and successful edits for this style. */
   readonly snapshot: StyleSnapshot;
   /** The view's RGBA pixels, after loading the resources it needs. */
-  render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal): Promise<RenderResult>;
+  render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, nowMs?: number): Promise<RenderResult>;
   /** `source`'s data in the box (see `ProjectedRenderer.getTile`), after loading the resources it needs. */
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>>;
   /** PNG, WebP, or JPEG of `quality` (an integer in 1..=100) of RGBA pixels. */
@@ -367,10 +367,12 @@ export interface Backend {
   forward(projjson: string, lng: number, lat: number): [x: number, y: number];
   /** CRS `[x, y]` to `[lng, lat]` (degrees) in `projjson`; `null` where the inverse has no point. Throws for an unsupported CRS. */
   inverse(projjson: string, x: number, y: number): [lng: number, lat: number] | null;
-  /** Replace the style while retaining compatible decoded resources. */
-  setStyle(styleJson: string, snapshot: StyleSnapshot): Promise<void>;
+  /** Direct callers share the native renderer's queue. A session owns its idle backend exclusively. */
+  enqueueWrite?(write: () => void): Promise<void>;
+  /** Apply synchronously so a session can publish the revision in the same turn. */
+  setStyle(styleJson: string, snapshot: StyleSnapshot): void;
   /** Apply a serialized JSON array of layer edits atomically. */
-  editLayers(editsJson: string): Promise<void>;
+  editLayers(editsJson: string): void;
   /** Release the underlying core immediately (or once active renders settle). Idempotent. */
   dispose(): void;
 }
@@ -421,7 +423,7 @@ export function styleJson(style: StyleSpecification): string {
   return JSON.stringify(style);
 }
 
-function coreView(view: View, tiled: boolean): CoreView {
+export function coreView(view: View, tiled: boolean): CoreView {
   const [lng, lat] = view.center;
   const bearing = view.bearing ?? 0;
   for (const [name, value] of Object.entries({ lng, lat, zoom: view.zoom, bearing })) {
@@ -502,7 +504,7 @@ function marginArg(value = 0): number {
   return margin;
 }
 
-function coreState(options?: RenderOptions): CoreState {
+export function coreState(options?: Pick<RenderOptions, 'globalState'> & { featureState?: readonly FeatureState[] }): CoreState {
   let globalState: string | null = null;
   if (options?.globalState !== undefined) {
     if (options.globalState === null || typeof options.globalState !== 'object' || Array.isArray(options.globalState)) {
@@ -542,7 +544,7 @@ function nonnegative(value: number, name: string): number {
   return value;
 }
 
-function serializeLayerEdits(edits: readonly LayerEdit[]): string {
+export function serializeLayerEdits(edits: readonly LayerEdit[]): string {
   if (!Array.isArray(edits)) throw new TypeError('edits must be an array');
   const normalized = edits.map((edit) => {
     if (!edit || typeof edit !== 'object' || Array.isArray(edit)) {
@@ -692,7 +694,8 @@ export abstract class BaseMapRenderer {
    */
   async setStyle(style: StyleSpecification): Promise<void> {
     const json = styleJson(style);
-    await this.#backend.setStyle(json, new StyleSnapshot(style));
+    const snapshot = new StyleSnapshot(style);
+    await this.#write(() => this.#backend.setStyle(json, snapshot));
   }
 
   /**
@@ -701,7 +704,11 @@ export abstract class BaseMapRenderer {
    */
   async editLayers(edits: readonly LayerEdit[]): Promise<void> {
     const json = serializeLayerEdits(edits);
-    await this.#backend.editLayers(json);
+    await this.#write(() => this.#backend.editLayers(json));
+  }
+
+  #write(write: () => void): void | Promise<void> {
+    return this.#backend.enqueueWrite ? this.#backend.enqueueWrite(write) : write();
   }
 
   /** Set a layer paint property (`null` restores the default). */
@@ -801,22 +808,25 @@ export abstract class BaseMapRenderer {
     };
   }
 
-  async #draw(view: CoreView | CoreBox, state: CoreState, signal?: AbortSignal): Promise<RenderedImage> {
-    const backend = this.#backend;
-    const { bytes, isLoading, isFading } = await backend.render(view, state, signal);
-    const width = Math.round(view.width * view.pixelRatio);
-    const height = Math.round(view.height * view.pixelRatio);
-    const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    return {
-      width, height, data, isLoading, isFading,
-      toPng: async () => backend.encode(bytes, width, height, 'png'),
-      toWebp: async () => backend.encode(bytes, width, height, 'webp'),
-      toJpeg: async (quality) => {
-        if (!Number.isFinite(quality)) throw new RangeError('quality must be finite');
-        return backend.encode(bytes, width, height, { quality: Math.min(100, Math.max(1, Math.round(quality))) });
-      },
-    };
+  #draw(view: CoreView | CoreBox, state: CoreState, signal?: AbortSignal): Promise<RenderedImage> {
+    return draw(this.#backend, view, state, signal);
   }
+}
+
+export async function draw(backend: Backend, view: CoreView | CoreBox, state: CoreState, signal?: AbortSignal, nowMs?: number): Promise<RenderedImage> {
+  const { bytes, isLoading, isFading } = await backend.render(view, state, signal, nowMs);
+  const width = Math.round(view.width * view.pixelRatio);
+  const height = Math.round(view.height * view.pixelRatio);
+  const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    width, height, data, isLoading, isFading,
+    toPng: async () => backend.encode(bytes, width, height, 'png'),
+    toWebp: async () => backend.encode(bytes, width, height, 'webp'),
+    toJpeg: async (quality) => {
+      if (!Number.isFinite(quality)) throw new RangeError('quality must be finite');
+      return backend.encode(bytes, width, height, { quality: Math.min(100, Math.max(1, Math.round(quality))) });
+    },
+  };
 }
 
 /**
