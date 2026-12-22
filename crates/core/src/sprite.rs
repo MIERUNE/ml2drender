@@ -4,7 +4,7 @@
 use crate::hash::HashMap;
 use crate::image::{Image, Texture};
 use serde_json::Value as J;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 pub struct StyleImage {
@@ -79,8 +79,18 @@ struct Source {
 
 #[derive(Default)]
 pub struct Sprites {
+    current: SheetSet,
+    // A response can arrive while another view owns the camera. There
+    // are only two URL variants, regardless of the exact pixel ratio.
+    other: Option<Box<SheetSet>>,
+    // After trim, the last sheet can be discarded until a draw needs it.
+    idle: Cell<bool>,
+}
+
+#[derive(Default)]
+struct SheetSet {
     sources: Vec<Source>,
-    pub images: HashMap<String, Rc<StyleImage>>,
+    images: HashMap<String, Rc<StyleImage>>,
 }
 
 /// `normalizeSpriteURL`: append `@2x` and the extension to the path, before any query.
@@ -99,8 +109,59 @@ pub struct SpriteSpec {
 
 impl Sprites {
     pub fn new(specs: &[SpriteSpec], pixel_ratio: f64) -> Sprites {
+        Self { current: SheetSet::new(specs, pixel_ratio), other: None, idle: Cell::new(false) }
+    }
+
+    pub fn switch_density(&mut self, specs: &[SpriteSpec], pixel_ratio: f64) {
+        if self.idle.replace(false) {
+            // A serial draw at a new density need not hold both sheets
+            // while decoding the next PNG.
+            self.current.sources = SheetSet::new(specs, pixel_ratio).sources;
+            self.current.images.retain(|_, image| image.runtime);
+            return;
+        }
+        let other = self.other.get_or_insert_with(|| {
+            let mut set = SheetSet::new(specs, pixel_ratio);
+            for (name, image) in &self.current.images {
+                if image.runtime {
+                    set.images.insert(name.clone(), Rc::clone(image));
+                }
+            }
+            Box::new(set)
+        });
+        std::mem::swap(&mut self.current, other);
+    }
+
+    pub fn trim(&mut self) {
+        self.other = None;
+        self.idle.set(true);
+    }
+
+    pub fn images(&self) -> &HashMap<String, Rc<StyleImage>> {
+        &self.current.images
+    }
+
+    pub fn needs(&self) -> Vec<String> {
+        // Even a ready sheet may be needed while a draw awaits other URLs.
+        self.idle.set(false);
+        self.current.needs()
+    }
+
+    /// Return whether the current view acquired any new images.
+    pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) -> bool {
+        let count = self.current.images.len();
+        self.current.provide(url, bytes);
+        if let Some(other) = &mut self.other {
+            other.provide(url, bytes);
+        }
+        self.current.images.len() != count
+    }
+}
+
+impl SheetSet {
+    fn new(specs: &[SpriteSpec], pixel_ratio: f64) -> Self {
         let format = if pixel_ratio > 1.0 { "@2x" } else { "" };
-        Sprites {
+        Self {
             sources: specs
                 .iter()
                 .filter(|s| !s.url.is_empty())
@@ -116,12 +177,7 @@ impl Sprites {
         }
     }
 
-    pub(crate) fn reload(&mut self, specs: &[SpriteSpec], pixel_ratio: f64) {
-        self.sources = Self::new(specs, pixel_ratio).sources;
-        self.images.retain(|_, image| image.runtime);
-    }
-
-    pub fn needs(&self) -> Vec<String> {
+    fn needs(&self) -> Vec<String> {
         let mut out = Vec::new();
         for s in &self.sources {
             if s.json.is_none() {
@@ -134,7 +190,7 @@ impl Sprites {
         out
     }
 
-    pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
+    fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
         let mut changed = false;
         for s in &mut self.sources {
             if s.json.is_none() && s.json_url == url {
@@ -150,7 +206,10 @@ impl Sprites {
             return;
         }
         for s in &mut self.sources {
-            let (Some(Some(json)), Some(Some(sheet))) = (&s.json, &s.png) else { continue };
+            // Once both responses have arrived, release the parts even if
+            // one failed. Some(None) records completion for this density.
+            let (Some(index), Some(image)) = (&mut s.json, &mut s.png) else { continue };
+            let (Some(json), Some(sheet)) = (index.take(), image.take()) else { continue };
             for (name, e) in json.as_object().into_iter().flatten() {
                 let key = if s.id == "default" { name.clone() } else { format!("{}:{name}", s.id) };
                 if self.images.contains_key(&key) {
@@ -179,7 +238,7 @@ impl Sprites {
                         w,
                         h,
                         runtime: false,
-                        sheet: Rc::clone(sheet),
+                        sheet: Rc::clone(&sheet),
                         origin,
                         pattern: OnceCell::new(),
                         icon: OnceCell::new(),
@@ -191,10 +250,6 @@ impl Sprites {
                     }),
                 );
             }
-            // Drop the parsed index JSON and extra sheet handle once unpacked; `Some(None)` keeps
-            // `needs()` and `provide()` from requesting or unpacking this source again.
-            s.json = Some(None);
-            s.png = Some(None);
         }
     }
 }
@@ -207,13 +262,19 @@ impl crate::Renderer {
         if name.is_empty() || !pixel_ratio.is_finite() || pixel_ratio <= 0.0 {
             return Err(crate::Error::Style("expected an image name and a positive pixel ratio".into()));
         }
-        if self.sprites.images.contains_key(name) {
+        if self.sprites.current.images.contains_key(name)
+            || self.sprites.other.as_ref().is_some_and(|other| other.images.contains_key(name))
+        {
             return Err(crate::Error::Style(format!("image {name:?} already exists")));
         }
         let image = Image::decode(bytes)
             .filter(|image| image.w > 0 && image.h > 0)
             .ok_or_else(|| crate::Error::Style(format!("cannot decode image {name:?}")))?;
-        self.sprites.images.insert(name.into(), StyleImage::standalone(image, pixel_ratio, sdf));
+        let image = StyleImage::standalone(image, pixel_ratio, sdf);
+        if let Some(other) = &mut self.sprites.other {
+            other.images.insert(name.into(), Rc::clone(&image));
+        }
+        self.sprites.current.images.insert(name.into(), image);
         self.images_changed();
         Ok(())
     }
@@ -221,10 +282,13 @@ impl crate::Renderer {
     /// Remove an image previously registered with [\`Self::add_image\`].
     /// Images loaded from a sprite sheet belong to the style.
     pub fn remove_image(&mut self, name: &str) -> Result<(), crate::Error> {
-        if !self.sprites.images.get(name).is_some_and(|im| im.runtime) {
+        if !self.sprites.current.images.get(name).is_some_and(|im| im.runtime) {
             return Err(crate::Error::Style(format!("no registered image {name:?}")));
         }
-        self.sprites.images.remove(name);
+        self.sprites.current.images.remove(name);
+        if let Some(other) = &mut self.sprites.other {
+            other.images.remove(name);
+        }
         self.images_changed();
         Ok(())
     }
@@ -243,6 +307,72 @@ impl crate::Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleaved_sprite_parts_resolve_in_the_density_that_requested_them() {
+        use crate::{Renderer, View, encode_png};
+        let style = r#"{"version":8,"sprite":"/s","sources":{},"layers":[{"id":"b","type":"background","paint":{"background-pattern":"p"}}]}"#;
+        let lo = View::tile(0, 0, 0, 32);
+        let hi = View { pixel_ratio: 2., ..lo };
+        let mut r = Renderer::new(style, lo).unwrap();
+        assert_eq!(r.needs().len(), 2);
+        r.provide("/s.json", Some(br#"{"p":{"x":0,"y":0,"width":4,"height":4}}"#));
+        r.set_view(hi);
+        assert_eq!(r.needs().len(), 2);
+        // Finish the first sheet and start the second while viewing the latter.
+        r.provide("/s.png", Some(&encode_png(&[255, 0, 0, 255].repeat(16), 4, 4).unwrap()));
+        r.provide("/s@2x.png", Some(&encode_png(&[0, 0, 255, 255].repeat(64), 8, 8).unwrap()));
+        assert_eq!(r.needs().len(), 1);
+        r.set_view(lo);
+        r.provide("/s@2x.json", Some(br#"{"p":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":2}}"#));
+        for view in [lo, hi, lo, hi] {
+            r.set_view(view);
+            assert!(r.needs().is_empty());
+            let color = if view == lo { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+            assert!(r.render().unwrap().as_chunks::<4>().0.iter().all(|p| *p == color));
+        }
+        r.trim_tiles(false);
+        assert!(r.needs().is_empty());
+        r.set_view(lo);
+        assert_eq!(r.needs().len(), 2);
+        // The high-density draw may still be in progress.
+        r.set_view(hi);
+        assert!(r.needs().is_empty());
+        let sheet = Rc::downgrade(&r.sprites.images()["p"].sheet);
+        r.trim_tiles(false);
+        r.set_view(lo);
+        // No high-density draw since trim. Free its PNG before decoding the next.
+        assert!(sheet.upgrade().is_none());
+        assert_eq!(r.needs().len(), 2);
+    }
+
+    #[test]
+    fn a_missing_sprite_part_settles_only_its_own_density() {
+        use crate::{Renderer, View, encode_png};
+        let style = r#"{"version":8,"sprite":"/s","sources":{},"layers":[]}"#;
+        let lo = View::tile(0, 0, 0, 32);
+        let hi = View { pixel_ratio: 1.25, ..lo };
+        let mut r = Renderer::new(style, hi).unwrap();
+        let png = encode_png(&[255, 0, 0, 255].repeat(16), 4, 4).unwrap();
+        assert_eq!(r.needs().len(), 2);
+        r.set_view(lo);
+        r.provide("/s@2x.png", Some(&png));
+        r.provide("/s@2x.json", None);
+        assert_eq!(r.needs().len(), 2);
+        r.provide("/s.json", Some(br#"{"standard":{"width":4,"height":4}}"#));
+        r.provide("/s.png", Some(&png));
+        r.set_view(hi);
+        assert!(r.needs().is_empty());
+        assert!(r.sprites.images().is_empty());
+        assert!(matches!(r.sprites.current.sources[0].png, Some(None)));
+        r.set_style(style).unwrap();
+        r.set_view(lo);
+        assert!(r.needs().is_empty());
+        assert!(r.sprites.images().contains_key("standard"));
+        r.set_style(&style.replace("/s", "/new")).unwrap();
+        r.set_view(hi);
+        assert_eq!(r.needs().len(), 2);
+    }
 
     #[test]
     fn live_images_handle_removal_replacement_and_density_changes() {
@@ -273,7 +403,16 @@ mod tests {
         r.set_view(view);
         r.provide("/s@2x.json", None);
         r.provide("/s@2x.png", None);
+        assert!(r.add_image("sheet", &blue, 1., false).is_err());
         assert_eq!(&r.render().unwrap()[..4], &[0, 0, 255, 255]);
+        r.remove_image("p").unwrap();
+        r.add_image("again", &blue, 1., false).unwrap();
+        view.pixel_ratio = 1.;
+        r.set_view(view);
+        assert!(r.needs().is_empty());
+        assert_eq!(r.render().unwrap(), empty);
+        r.remove_image("again").unwrap();
+        assert!(r.sprites.images().contains_key("sheet"));
     }
 
     #[test]

@@ -121,6 +121,8 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `cache.reuseStyle` | `false` | `@ml2drender/wasm` only. Keep the compiled style across resource expiration. With `ttlMs: 0`, renderers using the same WASM module share up to four exact JSON snapshots and their compiled styles, including inline GeoJSON indexes. Fetched resources still expire normally. |
 | `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. A zero TTL always releases fetched resources. |
 
+Overlapping views can use different pixel ratios. The renderer loads the regular sprite sheet for ratios up to 1 and the `@2x` sheet for higher ratios. With `'lru'` it can keep both sheets if both are used. With `'parent'` or `'none'` it keeps only the active density after the last draw finishes.
+
 For vector sources with `sparse: true`, a missing tile triggers a search for the nearest available ancestor, up to 10 zoom levels above the requested tile and no lower than `minzoom`. The renderer clips the ancestor to the requested tile. A successful empty response ends the search.
 
 For vector sources with `promoteId`, filters, sort keys and symbol text and icon selection use the original MVT ID. Paint expressions use the promoted ID.
