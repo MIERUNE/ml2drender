@@ -1055,9 +1055,7 @@ pub fn draw_line(
         .iter()
         .all(|&name| layer.layout(name).is_feature_constant());
     let env = ctx.eval_environment(ctx.transform.zoom);
-    let layer_states = ctx.layer_feature_states(layer);
     let mut scan = None;
-    let mut needs_state = false;
     // Dash textures by dasharray and cap (MapLibre's LineAtlas).
     let mut dashes = Vec::new();
     let dash = layer.paint(crate::expression::style::Paint::LineDasharray);
@@ -1266,13 +1264,11 @@ pub fn draw_line(
         // Start on the first drawable tile and reuse the scan at this paint zoom.
         if !shared_paint && !transitioning && scan.is_none() {
             let plan = layer.line_plan.get_or_init(|| Box::new(layer.property_plan(keys)));
-            needs_state = plan.dependencies().contains(crate::expression::analysis::Dependencies::FEATURE_STATE);
-            scan = Some(plan.scan(&env));
+            scan = Some(super::PaintScan::new(ctx, layer, plan, &env));
         }
         if let Some(scan) = &mut scan {
             scan.set_tile(Ctx::canonical(&tf.tile));
         }
-        let scan_states = needs_state.then_some(layer_states).flatten();
         let mut feature_paint = |f: &BucketFeature| {
             if shared.is_some() {
                 return shared;
@@ -1281,10 +1277,7 @@ pub fn draw_line(
                 return paint(Some(f));
             }
             let scan = scan.as_mut().expect("line scan initialized");
-            let state = scan_states
-                .and_then(|states| f.id.as_ref().and_then(|id| states.get(id.state_key().as_ref())))
-                .map(std::sync::Arc::as_ref);
-            let row = scan.evaluate_with_state(&f.feature, state);
+            let row = scan.evaluate(f);
             let opacity = num(&row[0]);
             let values = if opacity < MIN_OPACITY {
                 None

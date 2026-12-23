@@ -51,6 +51,7 @@ struct Item {
 }
 
 /// Fragment paint of a symbol (per feature/section).
+#[derive(Clone, Copy)]
 struct Paint {
     fill: Rgba,
     halo: Rgba,
@@ -184,8 +185,8 @@ fn draw_pass(
         let projector = LineProjector::new_with_pitch(ctx, bucket, translation, pitch_with_map && along_line);
         let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
         let text_size = &bucket.text_size;
-        // Symbol index → (instance, whether this symbol is the one drawn for it).
-        let mut owner: Vec<Option<(usize, bool)>> = vec![None; symbols.len()];
+        // Keep only visible owners. One-based indices leave zero for a hidden symbol.
+        let mut owner = vec![0usize; symbols.len()];
         for (ii, inst) in bucket.instances.iter().enumerate() {
             let p = &placements[bi][ii];
             let horizontal_hidden = p.orientation == Some(WritingMode::Vertical);
@@ -203,18 +204,20 @@ fn draw_pass(
                 let in_use = |s: usize| !has_variable || matches!(used, Some(None)) || used == Some(Some(s));
                 for s in inst.text.iter().flatten() {
                     let visible = p.text && !horizontal_hidden && in_use(*s);
-                    owner[*s] = Some((ii, visible || owner[*s].is_some_and(|o| o.1)));
+                    if visible || owner[*s] != 0 {
+                        owner[*s] = ii + 1;
+                    }
                 }
                 if let Some(s) = inst.vertical_text {
-                    owner[s] = Some((ii, p.text && !vertical_hidden && in_use(s)));
+                    owner[s] = if p.text && !vertical_hidden && in_use(s) { ii + 1 } else { 0 };
                 }
             } else {
                 let use_horizontal = !(has_icon_text_fit && inst.vertical_icon.is_some() && horizontal_hidden);
                 if let Some(s) = inst.icon {
-                    owner[s] = Some((ii, p.icon && use_horizontal));
+                    owner[s] = if p.icon && use_horizontal { ii + 1 } else { 0 };
                 }
                 if let Some(s) = inst.vertical_icon {
-                    owner[s] = Some((ii, p.icon && !use_horizontal));
+                    owner[s] = if p.icon && !use_horizontal { ii + 1 } else { 0 };
                 }
             }
         }
@@ -228,7 +231,7 @@ fn draw_pass(
             // omits its margin. A long label can still reach into the output.
             let buf = 256.0 / t.pixel_ratio + placement_margin;
             for (si, sym) in symbols.iter().enumerate() {
-                let visible = owner[si].is_some_and(|o| o.1);
+                let visible = owner[si] != 0;
                 if !visible || (sym.writing_mode == WritingMode::Vertical && !use_vertical) {
                     continue;
                 }
@@ -253,30 +256,21 @@ fn draw_pass(
                 }
             }
         }
-        let symbol_order: Vec<usize> = if bucket.sort_features_by_y {
-            let mut v = Vec::new();
-            for ii in super::placement::sorted_symbol_indexes(bucket, map_angle) {
-                let inst = &bucket.instances[ii];
-                if is_text {
-                    for (k, s) in inst.text.iter().enumerate() {
-                        if let Some(s) = s
-                            && !inst.text[..k].contains(&Some(*s))
-                        {
-                            v.push(*s);
-                        }
-                    }
-                    v.extend(inst.vertical_text);
-                } else {
-                    v.extend(inst.icon);
-                    v.extend(inst.vertical_icon);
-                }
-            }
-            v
-        } else {
-            (0..symbols.len()).collect()
-        };
-        for si in symbol_order {
-            let Some((ii, true)) = owner[si] else { continue };
+        let sorted = bucket.sort_features_by_y.then(|| super::placement::sorted_symbol_indexes(bucket, map_angle));
+        let natural = if sorted.is_some() { 0..0 } else { 0..symbols.len() };
+        let ordered = sorted.iter().flat_map(|order| order.iter()).flat_map(|&ii| {
+            let inst = &bucket.instances[ii];
+            let indices = if is_text {
+                // Several justifications may point to the same horizontal symbol.
+                let [a, b, c] = inst.text;
+                [a, b.filter(|_| b != a), c.filter(|_| c != a && c != b), inst.vertical_text]
+            } else {
+                [inst.icon, inst.vertical_icon, None, None]
+            };
+            indices.into_iter().flatten()
+        });
+        for si in natural.chain(ordered) {
+            let Some(ii) = owner[si].checked_sub(1) else { continue };
             let sym = &symbols[si];
             let inst = &bucket.instances[ii];
             let placement = &placements[bi][ii];
@@ -452,6 +446,9 @@ fn draw_pass(
             pass.set_tile(Ctx::canonical(&bucket.tile));
             let mode = Mode { halo: has_halo, plain: true, is_text, filter };
             for m in mode.passes(glyph_overlap || bucket.has_cursive_text) {
+                // The pass fixes paint, gamma and mode. Scale and fade opacity
+                // can still vary between adjacent symbols.
+                let mut fixed_params = None;
                 for item in &items[i..j] {
                     if survey && (item.opacity <= 0. || item.opacity >= 1.) {
                         continue;
@@ -462,6 +459,7 @@ fn draw_pass(
                         target,
                         fades.as_mut(),
                         &mut pass,
+                        &mut fixed_params,
                         ctx,
                         bucket,
                         sym,
@@ -513,9 +511,9 @@ fn rotate(v: P, a: f64) -> P {
 /// to each symbol and apply formatted text overrides per section.
 #[allow(clippy::large_enum_variant)]
 enum PassPaintKind<'a, 'env> {
-    Fixed([Value; 5]),
+    Fixed(Paint),
     Direct { layer: &'a Layer, keys: [crate::expression::style::Paint; 5] },
-    Scan { layer: &'a Layer, scan: crate::expression::plan::PropertyScan<'env>, needs_state: bool },
+    Scan(crate::render::PaintScan<'env>),
 }
 
 struct PassPaint<'a, 'env> {
@@ -527,11 +525,10 @@ impl<'a: 'env, 'env> PassPaint<'a, 'env> {
     fn new(
         layer: &'a Layer,
         is_text: bool,
-        ctx: &Ctx,
+        ctx: &Ctx<'env>,
         bucket: &SymbolBucket,
         env: &crate::expression::Environment<'env>,
     ) -> Self {
-        use crate::expression::analysis::Dependencies;
         use crate::expression::style::Paint as PaintKey;
         let (slot, keys) = if is_text {
             (
@@ -562,25 +559,18 @@ impl<'a: 'env, 'env> PassPaint<'a, 'env> {
         } else if props.iter().all(|p| p.is_feature_constant()) {
             let fixed = props.map(|p| ctx.eval(p, None, &bucket.tile, ctx.transform.zoom));
             let halo_const = Some(num(&fixed[3]));
-            Self { halo_const, kind: PassPaintKind::Fixed(fixed) }
+            Self { halo_const, kind: PassPaintKind::Fixed(Paint::from_row(&fixed)) }
         } else {
             let halo_const = props[3]
                 .is_feature_constant()
                 .then(|| num(&ctx.eval(props[3], None, &bucket.tile, ctx.transform.zoom)));
             let plan = slot.get_or_init(|| Box::new(layer.property_plan(keys)));
-            Self {
-                halo_const,
-                kind: PassPaintKind::Scan {
-                    layer,
-                    scan: plan.scan(env),
-                    needs_state: plan.dependencies().contains(Dependencies::FEATURE_STATE),
-                },
-            }
+            Self { halo_const, kind: PassPaintKind::Scan(crate::render::PaintScan::new(ctx, layer, plan, env)) }
         }
     }
 
     fn set_tile(&mut self, tile: crate::expression::CanonicalTileId) {
-        if let PassPaintKind::Scan { scan, .. } = &mut self.kind {
+        if let PassPaintKind::Scan(scan) = &mut self.kind {
             scan.set_tile(tile);
         }
     }
@@ -595,29 +585,28 @@ fn paint_for(
     is_text: bool,
 ) -> Paint {
     let feature = &bucket.features[sym.feature];
-    let override_color = if is_text { feature.text_colors.get(section).copied().flatten() } else { None };
-    let direct;
-    let row: &[Value] = match &mut pass.kind {
-        PassPaintKind::Fixed(fixed) => fixed,
+    let mut paint = match &mut pass.kind {
+        PassPaintKind::Fixed(fixed) => *fixed,
         PassPaintKind::Direct { layer, keys } => {
-            direct = keys.map(|k| ctx.paint(layer, k, Some(&feature.f), &bucket.tile));
-            &direct
+            Paint::from_row(&keys.map(|k| ctx.paint(layer, k, Some(&feature.f), &bucket.tile)))
         }
-        PassPaintKind::Scan { layer, scan, needs_state } => {
-            let state = needs_state.then(|| ctx.feature_state(layer, &feature.f)).flatten();
-            scan.evaluate_with_state(&feature.f.feature, state)
+        PassPaintKind::Scan(scan) => Paint::from_row(scan.evaluate(&feature.f)),
+    };
+    if is_text && let Some(Some(c)) = feature.text_colors.get(section) {
+        paint.fill = crate::render::rgba_from_color(c, 1.0);
+    }
+    paint
+}
+
+impl Paint {
+    fn from_row(row: &[Value]) -> Self {
+        Self {
+            fill: color(&row[0], 1.0),
+            halo: color(&row[1], 1.0),
+            opacity: num(&row[2]) as f32,
+            halo_width: num(&row[3]) as f32,
+            halo_blur: num(&row[4]) as f32,
         }
-    };
-    let fill = match override_color {
-        Some(c) => crate::render::rgba_from_color(&c, 1.0),
-        None => color(&row[0], 1.0),
-    };
-    Paint {
-        fill,
-        halo: color(&row[1], 1.0),
-        opacity: num(&row[2]) as f32,
-        halo_width: num(&row[3]) as f32,
-        halo_blur: num(&row[4]) as f32,
     }
 }
 
@@ -1251,6 +1240,7 @@ fn draw_symbol(
     target: &mut Target,
     mut fades: Option<&mut SymbolFades>,
     pass: &mut PassPaint<'_, '_>,
+    fixed_params: &mut Option<([u32; 2], SdfParams)>,
     ctx: &Ctx,
     bucket: &SymbolBucket,
     sym: &PlacedSymbol,
@@ -1298,17 +1288,33 @@ fn draw_symbol(
         }
         _ => None,
     };
+    let shared = if let PassPaintKind::Fixed(paint) = &pass.kind
+        && (!m.is_text || bucket.features[sym.feature].text_colors.is_empty())
+    {
+        let key = [fs.to_bits(), item.opacity.to_bits()];
+        if fixed_params.as_ref().is_none_or(|(k, _)| *k != key) {
+            *fixed_params = Some((key, SdfParams::new(paint, item.opacity, gamma_base, fs, m)));
+        }
+        Some((*paint, &fixed_params.as_ref().unwrap().1))
+    } else {
+        None
+    };
     let mut paint_cache: Option<(usize, Paint, SdfParams)> = None;
     let patches = bucket.quads.patches(sym.quads);
     for (qi, q) in bucket.quads(sym).iter().enumerate() {
         let Some((pos, glyph_angle)) = item.positions.get(qi) else { continue };
-        let section = q.section as usize;
-        if paint_cache.as_ref().is_none_or(|c| c.0 != section) {
-            let paint = paint_for(pass, ctx, bucket, sym, section, m.is_text);
-            let sdf_params = SdfParams::new(&paint, item.opacity, gamma_base, fs, m);
-            paint_cache = Some((section, paint, sdf_params));
-        }
-        let (_, paint, params) = paint_cache.as_ref().unwrap();
+        let (paint, params) = if let Some((paint, params)) = &shared {
+            (paint, *params)
+        } else {
+            let section = q.section as usize;
+            if paint_cache.as_ref().is_none_or(|c| c.0 != section) {
+                let paint = paint_for(pass, ctx, bucket, sym, section, m.is_text);
+                let sdf_params = SdfParams::new(&paint, item.opacity, gamma_base, fs, m);
+                paint_cache = Some((section, paint, sdf_params));
+            }
+            let (_, paint, params) = paint_cache.as_ref().unwrap();
+            (paint, params)
+        };
         // Keep the style cutoff, but even a small placement weight matters
         // when its counterpart is already fading out over the same pixels.
         if paint.opacity < 0.1 || item.opacity == 0. {

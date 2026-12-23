@@ -322,7 +322,7 @@ pub struct SymbolFeature {
     /// Temporary layout paths. Adjacent line labels may merge them.
     pub geometry: Vec<Vec<P>>,
     pub text: Option<FeatureText>,
-    pub icon: Option<String>,
+    icon: Option<FeatureIcon>,
     pub sort_key: Option<f64>,
 }
 
@@ -362,11 +362,7 @@ impl BucketSymbol {
             }
             None => (Box::default(), Box::default(), None),
         };
-        let icon_hash = feature.icon.map(|icon| {
-            let mut hash = FxHasher::default();
-            icon.hash(&mut hash);
-            hash.finish()
-        });
+        let icon_hash = feature.icon.map(|icon| icon.hash);
         Self { f: feature.f, text, text_colors, text_hash, icon_hash, sort_key: feature.sort_key }
     }
 }
@@ -396,6 +392,9 @@ pub struct SymbolBucket {
     pub tile_pixel_ratio: f64,
     pub can_overlap: bool,
     pub sort_features_by_y: bool,
+    // Anchors and feature indices are immutable after layout. Retain just the
+    // last bearing, shared by placement, both draw passes and hit testing.
+    pub(super) viewport_order: std::cell::RefCell<Option<(u64, Rc<[usize]>)>>,
     /// `text-writing-mode` (point placement) includes vertical.
     pub allow_vertical_placement: bool,
     /// `text-writing-mode` in order (point placement).
@@ -571,42 +570,21 @@ impl LabelStyle {
 }
 
 /// The text of a feature (`text-field` with tokens and `text-transform`), if the layer has text.
-fn feature_text(
-    layer: &Layer,
-    ctx: &Ctx,
-    tile: &RenderTile,
-    style: &LabelStyle,
-    f: &BucketFeature,
-    text_scan: &mut Option<crate::expression::plan::PropertyScan<'_>>,
-) -> Option<FeatureText> {
+fn feature_text(style: &LabelStyle, f: &BucketFeature, row: &[Value]) -> Option<FeatureText> {
     if !style.has_text {
         return None;
     }
-    let font_stack = match &style.font {
-        Some(stack) => Rc::clone(stack),
-        None => font_stack(&ctx.layout(layer, crate::expression::style::Layout::TextFont, Some(f), tile)),
-    };
+    // Only dynamic properties occupy a slot, in the order requested by prepare_labels.
+    let mut values = row.iter();
     let mut text = match &style.text_field {
         Some(template) => Arc::clone(template),
-        None => {
-            let scan = text_scan.as_mut().expect("text-field scan initialized");
-            let row = scan.evaluate(&f.feature);
-            #[cfg(test)]
-            assert_eq!(
-                row[0].to_json(),
-                ctx.layout(layer, crate::expression::style::Layout::TextField, Some(f), tile).to_json()
-            );
-            value_to_formatted(&row[0])
-        }
+        None => value_to_formatted(values.next().expect("text-field")),
     };
-    let feature_transform;
-    let transform = match &style.transform {
-        Some(transform) => transform,
-        None => {
-            feature_transform = ctx.layout(layer, crate::expression::style::Layout::TextTransform, Some(f), tile);
-            &feature_transform
-        }
+    let font_stack = match &style.font {
+        Some(stack) => Rc::clone(stack),
+        None => font_stack(values.next().expect("text-font")),
     };
+    let transform = style.transform.as_ref().unwrap_or_else(|| values.next().expect("text-transform"));
     let case_transform = matches!(transform.as_str(), Some("uppercase" | "lowercase"));
     let needs_arabic = || text.sections.iter().any(|s| !s.text.is_ascii() && s.text.chars().any(unicode::is_arabic));
     if style.text_tokens || case_transform || needs_arabic() {
@@ -630,14 +608,67 @@ fn feature_text(
     Some(FeatureText { formatted: text, font_stack })
 }
 
-fn feature_icon(layer: &Layer, ctx: &Ctx, tile: &RenderTile, icon_tokens: bool, f: &BucketFeature) -> Option<String> {
-    let name = match ctx.layout(layer, crate::expression::style::Layout::IconImage, Some(f), tile) {
-        Value::ResolvedImage(i) => i.name.clone(),
-        Value::String(s) if icon_tokens => resolve_tokens(&f.feature.properties, &s),
-        Value::String(s) => s.to_string(),
-        _ => return None,
-    };
-    (!name.is_empty()).then_some(name)
+// Keep the name hash even for missing images. Fade matching and line clipping
+// distinguish a named icon from an empty icon-image.
+#[derive(Clone)]
+struct FeatureIcon {
+    hash: u64,
+    image: Option<Rc<crate::sprite::StyleImage>>,
+}
+
+impl FeatureIcon {
+    fn resolve(ctx: &Ctx, name: &str) -> Option<Self> {
+        if name.is_empty() {
+            return None;
+        }
+        let mut hash = FxHasher::default();
+        name.hash(&mut hash);
+        Some(Self { hash: hash.finish(), image: ctx.images.get(name).cloned() })
+    }
+
+    fn from_value(ctx: &Ctx, value: &Value) -> Option<Self> {
+        match value {
+            Value::ResolvedImage(i) => Self::resolve(ctx, &i.name),
+            Value::String(s) => Self::resolve(ctx, s),
+            _ => None,
+        }
+    }
+}
+
+// The VM sees a literal token template as feature-independent. Only the
+// renderer expands its fields, so share the template but not the result.
+enum IconInput<'a> {
+    Shared(Option<FeatureIcon>),
+    Template(Arc<str>),
+    Dynamic(&'a PropertyValue),
+}
+
+impl<'a> IconInput<'a> {
+    fn new(layer: &'a Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
+        let key = crate::expression::style::Layout::IconImage;
+        let prop = layer.layout(key);
+        if !prop.is_feature_constant() {
+            return Self::Dynamic(prop);
+        }
+        let value = ctx.eval(prop, None, tile, tile.overscaled_z as f64);
+        if let Value::String(s) = &value
+            && s.contains('{')
+            && layer.layout_properties().resolves_tokens(key)
+        {
+            return Self::Template(Arc::clone(s));
+        }
+        Self::Shared(FeatureIcon::from_value(ctx, &value))
+    }
+
+    fn get(&self, ctx: &Ctx, tile: &RenderTile, f: &BucketFeature) -> Option<FeatureIcon> {
+        match self {
+            Self::Shared(icon) => icon.clone(),
+            Self::Template(s) => FeatureIcon::resolve(ctx, &resolve_tokens(&f.feature.properties, s)),
+            Self::Dynamic(prop) => {
+                FeatureIcon::from_value(ctx, &ctx.eval(prop, Some(f), tile, tile.overscaled_z as f64))
+            }
+        }
+    }
 }
 
 /// Glyph-only previews may still need the same filtered labels on the next
@@ -658,10 +689,18 @@ fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyl
     let names = ctx.images.names();
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(tf.tile.overscaled_z as f64).with_image_lookup(&lookup);
-    let mut text_scan = if style.has_text && style.text_field.is_none() {
-        let plan = layer
-            .text_field_plan
-            .get_or_init(|| Box::new(layer.property_plan([crate::expression::style::Layout::TextField])));
+    use crate::expression::style::Layout;
+    let dynamic = || {
+        [
+            style.text_field.is_none().then_some(Layout::TextField),
+            style.font.is_none().then_some(Layout::TextFont),
+            style.transform.is_none().then_some(Layout::TextTransform),
+        ]
+        .into_iter()
+        .flatten()
+    };
+    let mut text_scan = if style.has_text && dynamic().next().is_some() {
+        let plan = layer.text_field_plan.get_or_init(|| Box::new(layer.property_plan(dynamic())));
         let mut scan = plan.scan(&env);
         scan.set_tile(Ctx::canonical(&tf.tile));
         Some(scan)
@@ -671,7 +710,12 @@ fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyl
     features
         .into_iter()
         .map(|f| {
-            let text = feature_text(layer, ctx, &tf.tile, style, &f, &mut text_scan);
+            let row = text_scan.as_mut().map_or(&[][..], |scan| scan.evaluate(&f.feature));
+            #[cfg(test)]
+            for (key, value) in dynamic().zip(row) {
+                assert_eq!(value.to_json(), ctx.layout(layer, key, Some(&f), &tf.tile).to_json());
+            }
+            let text = feature_text(style, &f, row);
             SymbolFeature { f, geometry: Vec::new(), text, icon: None, sort_key: None }
         })
         .collect()
@@ -786,6 +830,7 @@ struct LayoutInputs<'a> {
     text_justify: LayoutInput<'a>,
     text_max_width: LayoutInput<'a>,
     icon_offset: LayoutInput<'a>,
+    icon_anchor: LayoutInput<'a>,
     symbol_spacing: LayoutInput<'a>,
     text_padding: LayoutInput<'a>,
     icon_padding: LayoutInput<'a>,
@@ -822,6 +867,7 @@ impl<'a> LayoutInputs<'a> {
             text_justify: bind(crate::expression::style::Layout::TextJustify, zoom),
             text_max_width: bind(crate::expression::style::Layout::TextMaxWidth, zoom),
             icon_offset: bind(crate::expression::style::Layout::IconOffset, zoom),
+            icon_anchor: bind(crate::expression::style::Layout::IconAnchor, zoom),
             symbol_spacing: bind(crate::expression::style::Layout::SymbolSpacing, zoom),
             text_padding: bind(crate::expression::style::Layout::TextPadding, zoom),
             icon_padding: bind(crate::expression::style::Layout::IconPadding, zoom),
@@ -924,6 +970,7 @@ impl Builder<'_> {
             sort_key_ranges: Vec::new(),
             tile_pixel_ratio,
             can_overlap,
+            viewport_order: Default::default(),
             sort_features_by_y: by_y && can_overlap,
             allow_vertical_placement: false,
             writing_modes: Vec::new(),
@@ -989,15 +1036,25 @@ impl Builder<'_> {
         prepared: Option<Vec<SymbolFeature>>,
     ) -> Vec<SymbolFeature> {
         let tile = tf.tile;
-        let icon_image = crate::expression::style::Layout::IconImage;
-        let has_icon = !self.layer.layout(icon_image).is_constant() || {
-            let icon = self.lay(icon_image, None, &tile);
-            matches!(icon, Value::ResolvedImage(_)) || icon.as_str().is_some_and(|s| !s.is_empty())
-        };
+        let icons = IconInput::new(self.layer, self.ctx, &tile);
         let point = res.placement == "point";
         let sort_prop = res.sort_by_key.then(|| self.layer.layout(crate::expression::style::Layout::SymbolSortKey));
-        let icon_tokens = has_icon && self.layer.layout_properties().resolves_tokens(icon_image);
         let mut features = prepared.unwrap_or_else(|| self.prepare_labels(tf));
+        use crate::expression::style::Layout;
+        let names = self.ctx.images.names();
+        let lookup = |name: &str| names.contains(name);
+        let mut icon_scan = if !features.is_empty() && matches!(icons, IconInput::Dynamic(_)) && res.sort_by_key {
+            let plan = self
+                .layer
+                .icon_sort_plan
+                .get_or_init(|| Box::new(self.layer.property_plan([Layout::IconImage, Layout::SymbolSortKey])));
+            let env = self.ctx.eval_environment(tile.overscaled_z as f64).with_image_lookup(&lookup);
+            let mut scan = plan.scan(&env);
+            scan.set_tile(Ctx::canonical(&tile));
+            Some(scan)
+        } else {
+            None
+        };
         features.retain_mut(|label| {
             let f = &mut label.f;
             label.geometry = tf.scaled_geometry(f.index);
@@ -1012,11 +1069,21 @@ impl Builder<'_> {
             if let Some(FeatureText { formatted: t, .. }) = text {
                 bucket.has_cursive_text |= t.sections.iter().any(|s| !super::unicode::allows_letter_spacing(&s.text));
             }
-            let icon = if has_icon { feature_icon(self.layer, self.ctx, &tile, icon_tokens, f) } else { None };
+            let (icon, sort_key) = if let Some(scan) = &mut icon_scan {
+                let row = scan.evaluate(&f.feature);
+                #[cfg(test)]
+                for (key, value) in [Layout::IconImage, Layout::SymbolSortKey].into_iter().zip(row) {
+                    assert_eq!(value.to_json(), self.ctx.layout(self.layer, key, Some(f), &tile).to_json());
+                }
+                (FeatureIcon::from_value(self.ctx, &row[0]), Some(num(&row[1])))
+            } else {
+                let icon = icons.get(self.ctx, &tile, f);
+                let sort_key = sort_prop.map(|p| num(&self.ctx.eval(p, Some(f), &tile, tile.overscaled_z as f64)));
+                (icon, sort_key)
+            };
             if text.is_none() && icon.is_none() {
                 return false;
             }
-            let sort_key = sort_prop.map(|p| num(&self.ctx.eval(p, Some(f), &tile, tile.overscaled_z as f64)));
             self.layer.promote_bucket_id(&mut f.feature);
             if self.layer.promote_id.is_some() {
                 f.id = f.feature.id.clone().map(crate::mvt::FeatureId::from);
@@ -1197,22 +1264,17 @@ impl Builder<'_> {
         }
 
         let mut shaped_icon = None;
-        if let Some(img) = feature.icon.as_ref().and_then(|n| self.ctx.images.get(n)) {
+        if let Some(img) = feature.icon.as_ref().and_then(|icon| icon.image.as_ref()) {
             let offset = num2(&get(&inputs.icon_offset));
-            shaped_icon = Some(shaping::shape_icon(
-                img.clone(),
-                offset,
-                self.lay(crate::expression::style::Layout::IconAnchor, Some(f), &tile).as_str().unwrap_or("center"),
-            ));
+            shaped_icon =
+                Some(shaping::shape_icon(img.clone(), offset, get(&inputs.icon_anchor).as_str().unwrap_or("center")));
             if sdf_icons.is_none() {
                 *sdf_icons = Some(img.sdf);
             }
             // `icon-rotate`.constantOr(1) at the tile zoom.
-            let rotate = self.layer.layout(crate::expression::style::Layout::IconRotate);
-            let rotate = if rotate.is_feature_constant() {
-                num(&self.lay(crate::expression::style::Layout::IconRotate, None, &tile))
-            } else {
-                1.0
+            let rotate = match &inputs.icon_rotate {
+                LayoutInput::Shared(value) => num(value),
+                LayoutInput::Dynamic(..) => 1.0,
             };
             if img.pixel_ratio != self.ctx.transform.pixel_ratio || rotate != 0.0 {
                 bucket.icons_need_linear = true;
@@ -2006,9 +2068,9 @@ mod tests {
                 let labels = prepare_labels(layer, &ctx, &tf, &style);
                 let label = &labels[0];
                 assert!(label.text.is_none());
-                let icon_tokens =
-                    layer.layout_properties().resolves_tokens(crate::expression::style::Layout::IconImage);
-                assert_eq!(feature_icon(layer, &ctx, &tile, icon_tokens, &label.f).as_deref(), Some("station"));
+                let icon = IconInput::new(layer, &ctx, &tile).get(&ctx, &tile, &label.f).unwrap();
+                assert_eq!(icon.hash, FeatureIcon::resolve(&ctx, "station").unwrap().hash);
+                assert!(icon.image.is_none());
             }
         }
     }
@@ -2095,6 +2157,77 @@ mod tests {
         assert_eq!(a[0].corners, again[0].corners);
         assert_ne!(bucket.text[0].feature, bucket.text[1].feature);
         assert_ne!(bucket.text[0].anchor, bucket.text[1].anchor);
+    }
+
+    #[test]
+    fn dynamic_symbol_scans_keep_label_fields_and_sort_keys_together() {
+        use serde_json::json;
+        let doc = crate::style::Style::parse(json!({
+            "version":8, "sources":{"s":{"type":"vector"}},
+            "layers":[{"id":"pins","type":"symbol","source":"s","source-layer":"poi","layout":{
+                "text-field":["get","name"],
+                "text-font":["case",["==",["get","rank"],1],["literal",["One"]],["literal",["Two"]]],
+                "text-transform":["case",["==",["get","rank"],1],"uppercase","lowercase"],
+                "icon-image":["image",["concat","pin-",["get","name"]]],
+                "symbol-sort-key":["get","rank"]
+            }}]
+        }));
+        let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
+        let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let points = crate::mvt::Layer {
+            name: "poi".into(),
+            extent: 4096,
+            features: [(2, "East"), (1, "West")]
+                .map(|(rank, name)| crate::mvt::Feature {
+                    id: None,
+                    ty: GeomType::Point,
+                    properties: Properties::Object(Arc::new(
+                        [("rank".into(), Value::Number(rank as f64)), ("name".into(), Value::from(name))]
+                            .into_iter()
+                            .collect(),
+                    )),
+                    geometry: crate::mvt::Geometry::Point([rank * 1024, 2048]),
+                })
+                .into(),
+        };
+        let tf = TileFeatures { tile, layer: &points, mask: &crate::render::raster::Mask::empty(), buckets: None };
+        let glyphs = Glyphs::default();
+        let builder = Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled: true };
+        let labels = builder.prepare_labels(&tf);
+        for (label, (stack, text)) in labels.iter().zip([("Two", "east"), ("One", "WEST")]) {
+            let label = label.text.as_ref().unwrap();
+            assert_eq!(label.font_stack.as_ref(), stack);
+            assert_eq!(label.formatted.sections[0].text, text);
+        }
+        let bucket = builder.build(&tf, Some(labels));
+        assert_eq!(bucket.features.len(), 2);
+        for (feature, (rank, name)) in bucket.features.iter().zip([(1., "pin-West"), (2., "pin-East")]) {
+            assert_eq!(feature.sort_key, Some(rank));
+            assert_eq!(feature.icon_hash, Some(FeatureIcon::resolve(&ctx, name).unwrap().hash));
+        }
+    }
+
+    #[test]
+    fn viewport_order_reuses_one_bearing_and_preserves_source_ties() {
+        use crate::symbol::placement::sorted_symbol_indexes;
+        let points = [[512, 2048], [1536, 2048], [2560, 1024]].map(|xy| crate::mvt::Feature {
+            id: None,
+            ty: GeomType::Point,
+            properties: Properties::Object(Default::default()),
+            geometry: crate::mvt::Geometry::Point(xy),
+        });
+        let bucket = label_bucket("point", points.into(), serde_json::json!(0));
+        let first = sorted_symbol_indexes(&bucket, 0.);
+        assert_eq!(&*first, &[2, 1, 0]);
+        assert!(Rc::ptr_eq(&first, &sorted_symbol_indexes(&bucket, 0.)));
+        let rotated = sorted_symbol_indexes(&bucket, std::f64::consts::FRAC_PI_2);
+        assert_eq!(&*rotated, &[0, 1, 2]);
+        assert!(Rc::ptr_eq(&rotated, &sorted_symbol_indexes(&bucket, std::f64::consts::FRAC_PI_2)));
+        let returned = sorted_symbol_indexes(&bucket, 0.);
+        assert_eq!(first, returned);
+        assert!(!Rc::ptr_eq(&first, &returned));
     }
 
     fn label_bucket(placement: &str, features: Vec<crate::mvt::Feature>, angle: serde_json::Value) -> SymbolBucket {

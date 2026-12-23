@@ -609,7 +609,7 @@ dependencies = [
 [[package]]
 name = "ml-style-vm"
 version = "0.1.0"
-source = "git+https://github.com/MIERUNE/ml-style-vm.git?rev=9736dc99e43b0d2bf1e4d6d808f6546b28b2ef03#9736dc99e43b0d2bf1e4d6d808f6546b28b2ef03"
+source = "git+https://github.com/MIERUNE/ml-style-vm.git?rev=92af9b29feb67d4b7a36698aa488234ce6d51363#92af9b29feb67d4b7a36698aa488234ce6d51363"
 dependencies = [
  "crc32fast",
  "foldhash",
