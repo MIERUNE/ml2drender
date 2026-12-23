@@ -1,6 +1,6 @@
 # Continuous camera replay
 
-The original checks use the Berlin camera in `examples/browser/replay/trajectory.ts`.
+All three checks use the Berlin camera in `examples/browser/replay/trajectory.ts`.
 Each phase starts at the intersection of four z14 tiles and moves in both
 directions. Zoom spans 14.1 to 16.4 and rotation reaches ±60°. The nominal
 interval is 1/60 s. Build once with `pnpm install --frozen-lockfile` and
@@ -14,31 +14,6 @@ two icons stay in frame at all 36 positions. The animated renderer has a
 180 ms fade clock and must match a fresh still renderer at every sample.
 A second test delays sprite delivery during a pan, checks the partial
 frame and half fade, then compares the settled frame at the new camera.
-
-The line-icon tests use a separate synthetic GeoJSON road. Zooming between
-3.9999 and 4 changes the spacing of the projected anchors. The start frame
-uses the previous placement at the destination camera. A fresh static
-renderer provides the endpoint. Both must contain shared, entering and
-leaving pixels. At 50, 100 and 150 ms of a 200 ms fade, pixels with alpha
-at least 240 at both endpoints must stay at or above 210. Pixels only
-covered at one endpoint must follow the fade within 16 alpha levels
-(the opaque endpoint can be as low as 240). After settling, including
-after a series of 30 ms reversals, every channel must match the fresh render.
-
-| Setup | Before #173, dim pixels at 50 ms into zoom-in | 7b389bd | GL JS 6.23.0 |
-| --- | ---: | ---: | ---: |
-| DPR 1, bearing 0° | 150 | 0 | 0 |
-| DPR 2, bearing 27° | 406 | 0 | 0 |
-
-The negative control used a 93cc891 WASM module. For the manual GL JS
-comparison, use the same road, camera and layer with a 10×10 opaque
-square from addImage. Use setNow, jumpTo and a 200 ms fade. Alternate
-low/high/low/high/low at 500 ms intervals, sample the last round trip
-every 50 ms through 400 ms with readPixels on a transparent canvas.
-No shared pixels dipped below 210 in either direction in that run.
-The shared masks can differ between renderers. Placement commits in GL JS
-can lag a camera jump, so CI checks the WASM transition independently
-and does not require identical intermediate frames.
 
 For a WebGL reference, run `pnpm --filter demo-browser dev` and open
 `/replay/` on the displayed server. Left is MapLibre GL JS and right is
