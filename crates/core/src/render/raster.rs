@@ -794,6 +794,14 @@ impl Mask {
         rows.into_iter().map(|r| Mask { w, h, coverage: Coverage::Rows(r) }).collect()
     }
 
+    /// An area `[x0, y0, x1, y1)` containing every covered pixel, found without a scan.
+    pub fn outer_bounds(&self) -> [usize; 4] {
+        match &self.coverage {
+            Coverage::Rectangle { x, y } => [x[0], y[0], x[1], y[1]],
+            _ => [0, 0, self.w, self.h],
+        }
+    }
+
     /// The covered portion of `x0..x1` on this scanline. Masks with holes
     /// can have multiple intervals and require individual pixel tests.
     pub fn clip_run(&self, y: usize, x0: usize, x1: usize) -> Option<Range<usize>> {

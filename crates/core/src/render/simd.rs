@@ -58,6 +58,46 @@ pub(super) fn blend<S: Simd>(simd: S, dest: &mut [[u8; 4]; 4], color: [f32x4<S>;
     *dest = res.to_array().map(u32::to_le_bytes);
 }
 
+#[cfg(any(
+    test,
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
+))]
+/// Blend a row of a solid line from the distance across it, matching the scalar loop bit for bit:
+/// `across` advances by repeated addition. Channels of `c` must be in 0..=1.
+#[inline(always)]
+pub(super) fn thin_run<S: Simd>(
+    simd: S,
+    pixels: &mut [[u8; 4]],
+    [mut across, step, inv_k]: [f64; 3],
+    [inset, outset, blur]: [f32; 3],
+    c: [f32; 4],
+) {
+    let [inset, outset, blur] = [inset, outset, blur].map(|v| f32x4::splat(simd, v));
+    let color = c.map(|v| f32x4::splat(simd, v));
+    let all = f32x4::splat(simd, 0.0).simd_eq(f32x4::splat(simd, 0.0));
+    let mut group = |dest: &mut [[u8; 4]; 4]| {
+        let distance: [f32; 4] = std::array::from_fn(|_| {
+            let d = (across.abs() * inv_k) as f32;
+            across += step;
+            d
+        });
+        let d = f32x4::from_slice(simd, &distance);
+        let alpha = clamp01(simd, (d - inset).min_precise(outset - d) / blur);
+        blend(simd, dest, color.map(|v| v * alpha), all);
+    };
+    let (groups, tail) = pixels.as_chunks_mut::<4>();
+    for dest in groups {
+        group(dest);
+    }
+    if !tail.is_empty() {
+        let mut dest = [[0; 4]; 4];
+        dest[..tail.len()].copy_from_slice(tail);
+        group(&mut dest);
+        tail.copy_from_slice(&dest[..tail.len()]);
+    }
+}
+
 /// Round nonnegative channels half up, saturating to the RGBA8 range.
 #[inline(always)]
 fn round_bytes<S: Simd>(simd: S, value: f32x4<S>) -> u32x4<S> {
