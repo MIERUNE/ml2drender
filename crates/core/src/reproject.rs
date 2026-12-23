@@ -898,22 +898,15 @@ impl Warp {
                         continue;
                     }
                 }
-                let any = xs.iter().any(|v| v.is_finite())
-                    || (warp.globe && {
-                        let r = warp.proj.globe_disk_radius_px() * warp.pixel_ratio;
-                        let (cx, cy) = (warp.full_size[0] as f64 / 2.0, warp.full_size[1] as f64 / 2.0);
-                        let (gx0, gx1) = ((i * GRID) as f64, ((i + 1) * GRID) as f64);
-                        let (gy0, gy1) = ((j * GRID) as f64, ((j + 1) * GRID) as f64);
-                        let dx = cx.clamp(gx0, gx1) - cx;
-                        let dy = cy.clamp(gy0, gy1) - cy;
-                        dx * dx + dy * dy <= (r + 1.0) * (r + 1.0)
-                    });
-                if !any {
+                if !xs.iter().any(|v| v.is_finite()) && !warp.cell_touches_globe(i, j) {
                     all_valid = false;
                     continue;
                 }
+                // This cell either failed the interpolation test or has a NaN
+                // corner. Every pixel in it takes world_row's exact path.
                 for y in y_lo..=y_hi {
-                    for n in warp.world_row(y, x_lo, x_hi + 1) {
+                    for x in x_lo..=x_hi {
+                        let n = warp.exact_pixel(k, x, y);
                         if !n[0].is_finite() {
                             all_valid = false;
                             continue;
@@ -1336,8 +1329,10 @@ impl Warp {
             // Rounding the device dimensions can give the two axes different scales.
             // The inner disk must lie inside both the analytic and the mesh outline.
             let inside = (radius * sx.min(sy)).min(limb.as_ref().map_or(f64::INFINITY, |l| l.inner.sqrt()));
-            // Keep every cell that could straddle the limb on the original interpolation path.
-            let guard = 2. * GRID as f64 + 1.;
+            // Four finite corners put the whole cell in the convex analytic disk.
+            // Other cells use exact pixel centers if they touch the globe. Inside
+            // both disks these are always visible. Pad one pixel for rounding.
+            let guard = 1.;
             let inner = (inside.min(radius * self.pixel_ratio) - guard).max(0.);
             let outer = radius * sx.max(sy) + guard;
             let mut runs = Vec::with_capacity(h);
@@ -1381,6 +1376,12 @@ impl Warp {
         })
     }
 
+    // Full-frame coordinates keep the same keys after without_margin.
+    #[inline]
+    fn exact_pixel(&self, k: usize, x: usize, y: usize) -> [f64; 2] {
+        self.exact.get(k, self.nodes.len(), x, y, || self.merc(x as f64 + 0.5, y as f64 + 0.5))
+    }
+
     fn world_row(&self, y: usize, left: usize, right: usize) -> impl Iterator<Item = [f64; 2]> + '_ {
         let gy = (y as f64 + 0.5) / GRID as f64;
         let (j, fy) = (gy as usize, gy.fract());
@@ -1406,8 +1407,7 @@ impl Warp {
                 if m[0].is_finite() && linear_ok {
                     m
                 } else if any {
-                    // Full-frame coordinates keep the same keys after without_margin.
-                    self.exact.get(k, self.nodes.len(), x, y, || self.merc(x as f64 + 0.5, y as f64 + 0.5))
+                    self.exact_pixel(k, x, y)
                 } else {
                     [f64::NAN; 2]
                 }
@@ -2546,13 +2546,23 @@ mod tests {
 
     #[test]
     fn globe_background_runs_match_pixel_world_for_both_margin_views() {
-        for (latitude, zoom, ratio) in [(0., 0., 1.), (78., -0.5, 1.5), (-25., 1., 2.)] {
+        // Include fractional device sizes, a cropped limb, both mesh
+        // resolutions and the analytic disk at higher zooms.
+        for (latitude, zoom, ratio, width, height, bearing) in [
+            (0., 0., 1., 267, 205, 31.),
+            (78., -0.5, 1.5, 267, 205, 31.),
+            (-25., 1., 2., 267, 205, 31.),
+            (0., 1.31, 1.25, 531, 211, 0.),
+            (-63., 0.25, 0.8, 401, 247, 79.),
+            (16., 3., 1., 731, 227, 125.),
+            (0., 4., 1., 831, 113, 90.),
+        ] {
             let view = View {
                 center: [-175., latitude],
                 zoom,
-                bearing: 31.,
-                width: 267,
-                height: 205,
+                bearing,
+                width,
+                height,
                 pixel_ratio: ratio,
                 margin: 17,
                 tiled: false,
@@ -2567,7 +2577,7 @@ mod tests {
                     assert!(actual[run.clone()].iter().all(|p| !*p));
                     actual[run.clone()].fill(true);
                 }
-                assert!(expected == actual);
+                assert!(expected == actual, "latitude {latitude}, zoom {zoom}, DPR {ratio}, size {:?}", warp.size);
             }
             assert!(std::ptr::eq(small.globe_coverage(), full.without_margin().globe_coverage()));
         }
