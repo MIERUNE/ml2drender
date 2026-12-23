@@ -267,7 +267,7 @@ impl Style {
             self.next_layer += 1;
             layer.paint_transitions = Layer::transitions(additions[spec.id()].1);
             if let (Some(id), Some(name)) = (spec.source(), spec.source_layer()) {
-                layer.promote_id = self.promote_ids.get(id).map(|p| p.for_layer(name));
+                layer.promote_id = self.promote_ids.get(id).map(|p| crate::promoted_key(p, name));
             }
             let slot = self.layers.len();
             destination[slot] = i;

@@ -384,6 +384,9 @@ fn added_geojson_sources_use_loader_filter_and_cluster_options() {
         json!({"type":"vector","tiles":[false]}),
         json!({"type":"raster","url":1}),
         json!({"type":"image","coordinates":[]}),
+        json!({"type":"video","urls":["movie"],"coordinates":[[0,1],[1,1],[1,0],[0,0]]}),
+        json!({"type":"custom"}),
+        json!({"type":"geojson","data":"test://points","cluster":true,"clusterProperties":{"bad":["+",["get"]]}}),
         json!({"type":"geojson","data":"test://points","filter":["=="]}),
     ] {
         assert!(r.apply_layer_edits_json(&patch(0, json!([remote, add("bad", invalid)]))).is_err());
@@ -424,4 +427,45 @@ fn added_geojson_sources_use_loader_filter_and_cluster_options() {
     ))
     .unwrap();
     assert!(!r.sources.contains_key("remote") && !r.sources.contains_key("cluster"));
+}
+
+#[test]
+fn staged_and_initial_vector_sources_agree_on_promotion_and_tile_overrides() {
+    let layer = json!({"id":"roads","type":"line","source":"v","source-layer":"roads"});
+    for (promote, expected) in
+        [(json!({"roads":"fid"}), Some("fid")), (json!({"towns":"id"}), Some("undefined")), (json!(""), None)]
+    {
+        let source = json!({"type":"vector","url":"test://tilejson","tiles":["test://inline/{z}/{x}/{y}"],
+                            "maxzoom":3.75,"promoteId":promote});
+        let style = json!({"version":8,"sources":{"v":source},"layers":[layer]});
+        let view = View::tile(4, 2, 2, 512);
+        let mut direct = Renderer::new(&style.to_string(), view).unwrap();
+        let mut edited = Renderer::new(r#"{"version":8,"sources":{},"layers":[]}"#, view).unwrap();
+        edited
+            .apply_layer_edits_json(&patch(
+                0,
+                json!([
+                    {"type":"add-layer","id":"roads","layer":layer},
+                    {"type":"add-source","id":"v","source":source}
+                ]),
+            ))
+            .unwrap();
+        for r in [&mut direct, &mut edited] {
+            assert_eq!(r.style.layers[0].promote_id.as_deref(), expected);
+            assert_eq!(r.needs()[0].url, "test://tilejson");
+            r.provide("test://tilejson", Some(br#"{"tiles":["remote"],"maxzoom":12,"scheme":"tms"}"#));
+            assert_eq!(r.needs()[0].url, "test://inline/3/1/6");
+        }
+        assert_eq!(direct.needs(), edited.needs());
+    }
+}
+
+#[test]
+fn malformed_promote_map_keeps_valid_entries_only_for_lenient_styles() {
+    let source = json!({"type":"vector","tiles":["tile"],"promoteId":{"towns":"code","other":1}});
+    let layer = json!({"id":"towns","type":"circle","source":"v","source-layer":"towns"});
+    let doc = json!({"version":8,"sources":{"v":source},"layers":[layer]});
+    let r = Renderer::new(&doc.to_string(), view()).unwrap();
+    assert_eq!(r.style.layers[0].promote_id.as_deref(), Some("code"));
+    assert!(matches!(r.stage_source("v", source), Err(crate::Error::StyleDiagnostics(_))));
 }

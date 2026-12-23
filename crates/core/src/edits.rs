@@ -62,31 +62,23 @@ impl Source {
 }
 
 impl Renderer {
-    fn stage_source(&self, id: &str, source: J) -> Result<(&'static str, Source, Option<crate::PromoteId>), Error> {
-        use crate::expression::style::{Severity, validate};
-        let ty = match source["type"].as_str() {
-            Some("geojson") if source["data"].is_string() || crate::geojson::valid_update(&source["data"]) => "geojson",
-            Some("vector") => "vector",
-            Some("raster") => "raster",
-            Some("raster-dem") => "raster-dem",
-            Some("image") => "image",
-            _ => return Err(Error::Style(format!("invalid or unsupported source {id:?}"))),
-        };
-        // Source options (including filters and cluster reducers) are absent
-        // from the editor metadata. Validate only this declaration, moving
-        // the payload through the temporary document without cloning it.
-        let mut doc = serde_json::json!({"version":8,"sources":{},"layers":[]});
-        doc["sources"][id] = source;
-        let errors: Vec<_> = validate(&doc).into_iter().filter(|d| d.severity == Severity::Error).collect();
-        if !errors.is_empty() {
-            return Err(Error::StyleDiagnostics(errors.into()));
+    fn stage_source<'a>(
+        &self,
+        id: &'a str,
+        source: J,
+    ) -> Result<(LayerEdit<'a>, Source, Option<crate::PromoteId>), Error> {
+        let invalid = || Error::Style(format!("invalid or unsupported source {id:?}"));
+        // The VM validates declarations and compiles expressions. Geometry
+        // validation stays with the renderer, before it builds a local index.
+        if source["type"] == "geojson" && !source["data"].is_string() && !crate::geojson::valid_update(&source["data"])
+        {
+            return Err(invalid());
         }
-        let (def, promote) = crate::CompiledSource::parse(
-            doc["sources"][id].take(),
-            self.style.identity_proj,
-            self.style.script_check(),
-        );
-        Ok((ty, Source::from_compiled(def), promote))
+        let parsed = crate::VmSource::parse(id, source).map_err(Error::StyleDiagnostics)?;
+        let edit = LayerEdit::add_source(id, &parsed).ok_or_else(invalid)?;
+        let (def, promote) =
+            crate::CompiledSource::from_source(parsed, self.style.identity_proj, self.style.script_check());
+        Ok((edit, Source::from_compiled(def), promote))
     }
 
     fn stage_source_data(&self, id: &str, data: J) -> Result<Rc<crate::geojson::GeoJsonIndex>, Error> {
@@ -601,13 +593,12 @@ impl Renderer {
                         return Err(Error::Style(format!("duplicate source {id:?}")));
                     }
                     let source = source.unwrap_or(J::Null);
-                    let line_metrics = source["lineMetrics"] == true;
-                    let (source_type, staged, promote) = self.stage_source(id, source)?;
+                    let (edit, staged, promote) = self.stage_source(id, source)?;
                     if let Some(promote) = promote {
                         promotions.insert(id, promote);
                     }
                     sources.insert(id, Some(staged));
-                    LayerEdit::AddSource { id, source_type, line_metrics }
+                    edit
                 }
                 "remove-source" if revision.is_some() => {
                     if updates.contains_key(id)
@@ -703,7 +694,7 @@ impl Renderer {
                         && let Some(Some(source)) = sources.get_mut(id)
                         && source.ty == "vector"
                     {
-                        layer.promote_id = style.promote_ids.get(id).map(|p| p.for_layer(name));
+                        layer.promote_id = style.promote_ids.get(id).map(|p| crate::promoted_key(p, name));
                         source.include_layer_inputs(layer, self.queries_enabled);
                     }
                 }
