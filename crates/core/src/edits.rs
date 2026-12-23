@@ -125,15 +125,7 @@ impl Renderer {
     /// after the batch for any newly required attributes or glyphs.
     pub fn apply_layer_edits<'a>(&mut self, edits: impl IntoIterator<Item = LayerEdit<'a>>) -> Result<(), Error> {
         let edits: Vec<LayerEdit<'a>> = edits.into_iter().collect();
-        if edits.iter().any(|edit| {
-            matches!(
-                edit,
-                LayerEdit::AddGeoJsonSource { .. }
-                    | LayerEdit::RemoveGeoJsonSource { .. }
-                    | LayerEdit::AddSource { .. }
-                    | LayerEdit::RemoveSource { .. }
-            )
-        }) {
+        if edits.iter().any(|edit| matches!(edit, LayerEdit::AddSource { .. } | LayerEdit::RemoveSource { .. })) {
             return Err(Error::Style("source changes require a renderer patch with a payload".into()));
         }
         self.apply_declarations(&edits)
@@ -153,7 +145,7 @@ impl Renderer {
         let editor = style.editor.as_mut().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
         let changes = editor.apply_edits(edits.iter().cloned()).map_err(Error::StyleDiagnostics)?;
         let membership = !changes.inserted.is_empty() || !changes.removed.is_empty();
-        let moved = membership || !changes.previous_indices.is_empty();
+        let moved = changes.order_changed();
         let mut dirty = HashMap::default();
         let mut sources = HashSet::default();
         let mut filter_dirty = changes.inserted.clone();
@@ -610,7 +602,7 @@ impl Renderer {
                     sources.insert(id, None);
                     promotions.remove(id);
                     retired.insert(id);
-                    LayerEdit::RemoveSource { id }
+                    LayerEdit::remove_source(id)
                 }
                 "update-source-data" if revision.is_some() => {
                     if sources.contains_key(id) || feature_updates.contains_key(id) || updates.contains_key(id) {
