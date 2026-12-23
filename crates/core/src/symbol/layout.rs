@@ -392,6 +392,9 @@ pub struct SymbolBucket {
     pub tile_pixel_ratio: f64,
     pub can_overlap: bool,
     pub sort_features_by_y: bool,
+    // Anchors and feature indices are immutable after layout. Retain just the
+    // last bearing, shared by placement, both draw passes and hit testing.
+    pub(super) viewport_order: std::cell::RefCell<Option<(u64, Rc<[usize]>)>>,
     /// `text-writing-mode` (point placement) includes vertical.
     pub allow_vertical_placement: bool,
     /// `text-writing-mode` in order (point placement).
@@ -975,6 +978,7 @@ impl Builder<'_> {
             sort_key_ranges: Vec::new(),
             tile_pixel_ratio,
             can_overlap,
+            viewport_order: Default::default(),
             sort_features_by_y: by_y && can_overlap,
             allow_vertical_placement: false,
             writing_modes: Vec::new(),
@@ -2136,6 +2140,27 @@ mod tests {
         assert_eq!(a[0].corners, again[0].corners);
         assert_ne!(bucket.text[0].feature, bucket.text[1].feature);
         assert_ne!(bucket.text[0].anchor, bucket.text[1].anchor);
+    }
+
+    #[test]
+    fn viewport_order_reuses_one_bearing_and_preserves_source_ties() {
+        use crate::symbol::placement::sorted_symbol_indexes;
+        let points = [[512, 2048], [1536, 2048], [2560, 1024]].map(|xy| crate::mvt::Feature {
+            id: None,
+            ty: GeomType::Point,
+            properties: Properties::Object(Default::default()),
+            geometry: crate::mvt::Geometry::Point(xy),
+        });
+        let bucket = label_bucket("point", points.into(), serde_json::json!(0));
+        let first = sorted_symbol_indexes(&bucket, 0.);
+        assert_eq!(&*first, &[2, 1, 0]);
+        assert!(Rc::ptr_eq(&first, &sorted_symbol_indexes(&bucket, 0.)));
+        let rotated = sorted_symbol_indexes(&bucket, std::f64::consts::FRAC_PI_2);
+        assert_eq!(&*rotated, &[0, 1, 2]);
+        assert!(Rc::ptr_eq(&rotated, &sorted_symbol_indexes(&bucket, std::f64::consts::FRAC_PI_2)));
+        let returned = sorted_symbol_indexes(&bucket, 0.);
+        assert_eq!(first, returned);
+        assert!(!Rc::ptr_eq(&first, &returned));
     }
 
     fn label_bucket(placement: &str, features: Vec<crate::mvt::Feature>, angle: serde_json::Value) -> SymbolBucket {

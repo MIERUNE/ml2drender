@@ -620,7 +620,7 @@ struct BucketPlacer<'a> {
     owned: &'a OwnedTiles,
     tiled: bool,
     /// `symbol-z-order: viewport-y`: the bucket's instances in placement order, sorted once.
-    viewport_y: Option<std::cell::OnceCell<Vec<usize>>>,
+    viewport_y: Option<std::cell::OnceCell<Rc<[usize]>>>,
     text_optional: bool,
     icon_optional: bool,
     text_mode: Overlap,
@@ -705,15 +705,12 @@ impl<'a> BucketPlacer<'a> {
 
     /// Instances of the part `start..end` in placement order.
     fn order(&self, start: usize, end: usize) -> impl Iterator<Item = usize> + '_ {
-        let sorted = self.viewport_y.as_ref().map(|cell| {
-            cell.get_or_init(|| {
-                let mut v = sorted_symbol_indexes(self.bucket, self.ctx.transform.bearing_rad);
-                v.reverse();
-                v
-            })
-        });
+        let sorted = self
+            .viewport_y
+            .as_ref()
+            .map(|cell| cell.get_or_init(|| sorted_symbol_indexes(self.bucket, self.ctx.transform.bearing_rad)));
         let range = if sorted.is_some() { 0..0 } else { start..end };
-        sorted.into_iter().flatten().copied().chain(range)
+        sorted.into_iter().flat_map(|v| v.iter().rev().copied()).chain(range)
     }
 
     /// A tile view: an anchor in the buffer of this tile whose own tile is placed too.
@@ -1141,17 +1138,26 @@ impl<'a> BucketPlacer<'a> {
 }
 
 /// `getSortedSymbolIndexes`: by rotated anchor y, then feature index (descending).
-pub fn sorted_symbol_indexes(bucket: &SymbolBucket, angle: f64) -> Vec<usize> {
+pub fn sorted_symbol_indexes(bucket: &SymbolBucket, angle: f64) -> Rc<[usize]> {
+    let key = angle.to_bits();
+    if let Some((bearing, order)) = bucket.viewport_order.borrow().as_ref()
+        && *bearing == key
+    {
+        return Rc::clone(order);
+    }
     let (sin, cos) = angle.sin_cos();
     let ys: Vec<i64> = bucket
         .instances
         .iter()
         .map(|s| crate::expression::js::round(sin * s.anchor[0] + cos * s.anchor[1]) as i64)
         .collect();
-    let mut idx: Vec<usize> = (0..bucket.instances.len()).collect();
+    let mut order: Rc<[usize]> = (0..bucket.instances.len()).collect();
     let source_index = |i: usize| bucket.features[bucket.instances[i].feature].f.index;
-    idx.sort_by(|&a, &b| ys[a].cmp(&ys[b]).then_with(|| source_index(b).cmp(&source_index(a))));
-    idx
+    Rc::get_mut(&mut order)
+        .unwrap()
+        .sort_by(|&a, &b| ys[a].cmp(&ys[b]).then_with(|| source_index(b).cmp(&source_index(a))));
+    bucket.viewport_order.replace(Some((key, Rc::clone(&order))));
+    order
 }
 
 /// `placeCollisionCircles` at pitch 0: circles along the label's path on screen. Returns the
@@ -1284,6 +1290,7 @@ mod tests {
             sort_key_ranges: vec![],
             tile_pixel_ratio: 1.,
             can_overlap: false,
+            viewport_order: Default::default(),
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: vec![],
@@ -1402,6 +1409,7 @@ mod tests {
             sort_key_ranges: Vec::new(),
             tile_pixel_ratio: EXTENT / 512.0,
             can_overlap: false,
+            viewport_order: Default::default(),
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: Vec::new(),

@@ -74,7 +74,7 @@ impl FeatureIndex {
             let mut rank = Vec::new();
             if bucket.sort_features_by_y {
                 rank.resize(bucket.instances.len(), 0);
-                for (n, i) in sorted_symbol_indexes(bucket, ctx.transform.bearing_rad).into_iter().enumerate() {
+                for (n, i) in sorted_symbol_indexes(bucket, ctx.transform.bearing_rad).iter().copied().enumerate() {
                     rank[i] = n;
                 }
             }

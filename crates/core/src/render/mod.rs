@@ -628,6 +628,39 @@ impl SourceFeatureStates {
 
 pub(crate) type FeatureStates = HashMap<String, SourceFeatureStates>;
 
+/// Bind a paint plan to one layer and frame. State changes between frames,
+/// but the source and source-layer lookup is identical for every row.
+pub(crate) struct PaintScan<'a> {
+    scan: ex::plan::PropertyScan<'a>,
+    states: Option<&'a HashMap<String, std::sync::Arc<ex::Object>>>,
+}
+
+impl<'a> PaintScan<'a> {
+    pub(crate) fn new(
+        ctx: &Ctx<'a>,
+        layer: &Layer,
+        plan: &'a ex::plan::PropertyPlan,
+        env: &ex::Environment<'a>,
+    ) -> Self {
+        let states = if plan.dependencies().contains(ex::analysis::Dependencies::FEATURE_STATE) {
+            ctx.layer_feature_states(layer)
+        } else {
+            None
+        };
+        Self { scan: plan.scan(env), states }
+    }
+
+    pub(crate) fn set_tile(&mut self, tile: ex::CanonicalTileId) {
+        self.scan.set_tile(tile);
+    }
+
+    pub(crate) fn evaluate(&mut self, f: &BucketFeature) -> &[Value] {
+        let state =
+            self.states.and_then(|map| map.get(f.id.as_ref()?.state_key().as_ref())).map(std::sync::Arc::as_ref);
+        self.scan.evaluate_with_state(&f.feature, state)
+    }
+}
+
 /// How SDF text edges are antialiased.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextQuality {
@@ -2414,7 +2447,6 @@ pub fn draw_fill(
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut fill_scan = None;
-    let mut fill_needs_state = false;
     let mut scan = raster::Scan::default();
     let mut outline_edges = Vec::new();
     let mut earcut: Option<earcut::Earcut<f64>> = None;
@@ -2499,8 +2531,7 @@ pub fn draw_fill(
                 &[Paint::FillOpacity, Paint::FillColor]
             };
             let plan = layer.fill_plan.get_or_init(|| Box::new(layer.property_plan(keys.iter().copied())));
-            fill_needs_state = plan.dependencies().contains(ex::analysis::Dependencies::FEATURE_STATE);
-            fill_scan = Some(plan.scan(&env));
+            fill_scan = Some(PaintScan::new(ctx, layer, plan, &env));
         }
         if let Some(scan) = &mut fill_scan {
             scan.set_tile(Ctx::canonical(&tf.tile));
@@ -2508,8 +2539,7 @@ pub fn draw_fill(
         for (i, polygons) in groups {
             let f = &bucket.features[*i];
             let (opacity, fill_color, tint_color, outline_color) = if let Some(scan) = fill_scan.as_mut() {
-                let state = fill_needs_state.then(|| ctx.feature_state(layer, f)).flatten();
-                let row = scan.evaluate_with_state(&f.feature, state);
+                let row = scan.evaluate(f);
                 let opacity = num(&row[0]);
                 let fill_color = color(&row[1], opacity);
                 let tint_color = has_pattern.then(|| color(&row[1], 1.0));
@@ -3185,7 +3215,6 @@ pub fn draw_circle(
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut scan = None;
-    let mut needs_state = false;
     let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
     let pitch_with_map = globe_warp.is_some()
         && ctx.paint(layer, crate::expression::style::Paint::CirclePitchAlignment, None, &dummy_tile()).as_str()
@@ -3304,13 +3333,12 @@ pub fn draw_circle(
         let tr = ctx.translate(layer, "circle", &tf.tile);
         if !transitioning && shared.is_none() && scan.is_none() {
             let plan = layer.circle_plan.get_or_init(|| Box::new(layer.property_plan(KEYS)));
-            needs_state = plan.dependencies().contains(ex::analysis::Dependencies::FEATURE_STATE);
-            scan = Some(plan.scan(&env));
+            scan = Some(PaintScan::new(ctx, layer, plan, &env));
         }
         if let Some(scan) = &mut scan {
             scan.set_tile(Ctx::canonical(&tf.tile));
         }
-        let eval_paint = |scan: &mut Option<ex::plan::PropertyScan<'_>>, f: &BucketFeature| {
+        let eval_paint = |scan: &mut Option<PaintScan<'_>>, f: &BucketFeature| {
             if let Some(p) = shared {
                 p
             } else if transitioning {
@@ -3318,8 +3346,7 @@ pub fn draw_circle(
                 paint_from(&row)
             } else {
                 let scan = scan.as_mut().expect("circle scan initialized");
-                let state = needs_state.then(|| ctx.feature_state(layer, f)).flatten();
-                paint_from(scan.evaluate_with_state(&f.feature, state))
+                paint_from(scan.evaluate(f))
             }
         };
         if sort_tiles {
