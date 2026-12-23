@@ -89,6 +89,15 @@ pub struct LocalFont {
 }
 
 impl LocalFont {
+    /// GL JS fixture host only. A last-resort face retains the missing glyph's advance.
+    #[cfg(feature = "render-tests")]
+    #[doc(hidden)]
+    pub fn fixture_face(mut self, scale: f32, bold: bool, last_resort: bool) -> Self {
+        assert!((0.5..=1.).contains(&scale));
+        self.face.fixture = Some(super::raster::FixtureRaster { scale, bold, last_resort });
+        self
+    }
+
     pub fn new(bytes: &[u8]) -> Option<Self> {
         let face = super::raster::Face::new(super::decode::sfnt(bytes, super::MAX_FONT_BYTES)?)?;
         Some(Self { face, scale: Default::default() })
