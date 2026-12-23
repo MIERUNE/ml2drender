@@ -12,10 +12,10 @@ fn gmod(x: f32, y: f32) -> f32 {
 }
 
 /// Name of the image a pattern property evaluated to.
-pub fn image_name(v: &Value) -> Option<String> {
+pub fn image_name(v: &Value) -> Option<&str> {
     match v {
-        Value::ResolvedImage(i) => Some(i.name.clone()),
-        Value::String(s) if !s.is_empty() => Some(s.to_string()),
+        Value::ResolvedImage(i) => Some(&i.name),
+        Value::String(s) if !s.is_empty() => Some(s),
         _ => None,
     }
 }

@@ -79,8 +79,48 @@ pub fn unproject(projjson: String, x: f64, y: f64) -> Result<Option<Vec<f64>>> {
     Ok(projection.inverse([x, y]).map(|ll| ll.to_vec()))
 }
 
+/// Check an overlay against its own layer, source and state declarations.
+#[napi]
+pub fn validate_overlay(style: String) -> Result<()> {
+    ml2drender::CompiledStyle::validate_overlay(&style).map_err(error)
+}
+
 fn error(e: ml2drender::Error) -> Error {
     Error::from_reason(e.to_string())
+}
+
+/// Small value copy. Point queries never need to wait for a render on the thread pool.
+#[napi]
+pub struct ScreenCamera(ml2drender::ScreenCamera);
+
+#[napi]
+impl ScreenCamera {
+    #[napi]
+    pub fn project(&self, lng: f64, lat: f64) -> Option<Vec<f64>> {
+        self.0.project([lng, lat]).map(|p| p.to_vec())
+    }
+
+    #[napi]
+    pub fn unproject(&self, x: f64, y: f64) -> Option<Vec<f64>> {
+        self.0.unproject([x, y]).map(|p| p.to_vec())
+    }
+}
+
+/// Independent of the renderer's mutex, including while the next frame draws.
+#[napi]
+pub struct FeatureIndex(Option<Box<ml2drender::FeatureIndex>>);
+
+#[napi]
+impl FeatureIndex {
+    #[napi]
+    pub fn query(&self, request: String) -> Result<String> {
+        self.0.as_ref().ok_or_else(|| Error::from_reason("Feature index expired"))?.query_json(&request).map_err(error)
+    }
+
+    #[napi]
+    pub fn dispose(&mut self) {
+        self.0 = None;
+    }
 }
 
 /// A renderer that moves between threads as a whole.
@@ -126,6 +166,21 @@ impl Renderer {
         with(&self.inner, |r| r.set_view(view.into()))
     }
 
+    #[napi]
+    pub fn screen_camera(&self) -> Result<Option<ScreenCamera>> {
+        with(&self.inner, |r| r.screen_camera().map(ScreenCamera))
+    }
+
+    #[napi]
+    pub fn enable_feature_queries(&self) -> Result<()> {
+        with(&self.inner, |r| r.enable_feature_queries())
+    }
+
+    #[napi]
+    pub fn take_feature_index(&self) -> Result<FeatureIndex> {
+        with(&self.inner, |r| FeatureIndex(r.take_feature_index()))
+    }
+
     /// Draw a box of a CRS instead of a Mercator camera. Fails for a CRS the core does not support.
     #[napi]
     pub fn set_projected_view(&self, view: ProjectedView) -> Result<()> {
@@ -153,6 +208,18 @@ impl Renderer {
     #[napi]
     pub fn set_feature_states(&self, json: Option<String>) -> Result<()> {
         with(&self.inner, |r| r.set_feature_states_json(json.as_deref()))?.map_err(error)
+    }
+
+    /// Replace or patch feature states against a revision of this renderer.
+    #[napi]
+    pub fn sync_feature_states(&self, base: u32, json: String) -> Result<u32> {
+        with(&self.inner, |r| r.sync_feature_states_json(base, &json))?.map_err(error)
+    }
+
+    /// Apply image metadata and its concatenated bytes as one update.
+    #[napi]
+    pub fn sync_images(&self, base: u32, json: String, data: Uint8Array) -> Result<u32> {
+        with(&self.inner, |r| r.sync_images_json(base, &json, &data))?.map_err(error)
     }
 
     /// Replace the style while keeping compatible fetched resources.

@@ -4,6 +4,11 @@
     "max_hyab_rmse": 0.005
   },
   "overrides": {
+    "video/default": {"max_diff_pixels": 5, "max_hyab_rmse": 0.003660, "reason": "The first VP8 keyframe decoded through WebP has five pixel differences after raster sampling."},
+    "mlt/render-layers/render-building": {"max_diff_pixels": 1, "max_hyab_rmse": 0.005049, "reason": "One building edge pixel at (57, 122) on the converted MLT tile."},
+    "mlt/render-layers/render-landcover": {"max_diff_pixels": 8, "max_hyab_rmse": 0.011120, "reason": "Eight fill edge pixels. Tessellated and untessellated MLT inputs produce the same RGBA."},
+    "mlt/render-layers/render-landcover-untessellated": {"max_diff_pixels": 8, "max_hyab_rmse": 0.011120, "reason": "Same eight fill edge pixels as the tessellated MLT tile."},
+    "mlt/render-layers/render-water": {"max_diff_pixels": 1, "max_hyab_rmse": 0.004428, "reason": "One water fill pixel at (241, 133). The debug tile boundary matches."},
     "fill-rounded-corner-distance/set-at-runtime": {"max_diff_pixels": 8, "reason": "Paint replay matches a fresh render of the final style."},
     "regressions/mapbox-gl-js#2534": {"max_diff_pixels": 17, "max_hyab_rmse": 0.009356, "reason": "Paint replay matches a fresh render of the final style."},
     "regressions/mapbox-gl-js#5953": {"max_hyab_rmse": 0.023175, "reason": "Paint replay matches a fresh render of the final style."},
@@ -198,7 +203,7 @@
     "projection/globe/background": {"max_diff_pixels": 8},
     "projection/globe/background-opacity": {"max_diff_pixels": 5, "max_hyab_rmse": 0.005458},
     "projection/globe/circle-planet": {"max_diff_pixels": 5, "max_hyab_rmse": 0.009508},
-    "projection/globe/collision-text-line-pole-to-pole": {"max_diff_pixels": 8, "max_hyab_rmse": 0.005104},
+    "projection/globe/collision-text-line-pole-to-pole": {"max_diff_pixels": 8},
     "projection/globe/collision-text-variable-anchor/rotated": {"max_diff_pixels": 2},
     "projection/globe/fill-planet-pole": {"max_diff_pixels": 23, "max_hyab_rmse": 0.015036},
     "projection/globe/fill-planet-pole-top": {"max_diff_pixels": 20, "max_hyab_rmse": 0.014737},
@@ -215,11 +220,11 @@
     "projection/globe/raster-planet": {"max_diff_pixels": 15},
     "projection/globe/raster-pole": {"max_diff_pixels": 50, "max_hyab_rmse": 0.005521},
     "projection/globe/raster-warped": {"max_diff_pixels": 2, "max_hyab_rmse": 0.007405},
-    "projection/globe/text-always-overlap-occluded/line": {"max_diff_pixels": 6, "max_hyab_rmse": 0.006805},
+    "projection/globe/text-always-overlap-occluded/line": {"max_diff_pixels": 6, "max_hyab_rmse": 0.006108},
     "projection/globe/text-always-overlap-occluded/point": {"max_diff_pixels": 6, "max_hyab_rmse": 0.006107},
     "projection/globe/text-always-overlap-occluded/point-icon": {"max_diff_pixels": 3, "max_hyab_rmse": 0.011487},
     "projection/globe/text-always-overlap-occluded/point-variable-anchor": {"max_diff_pixels": 4, "max_hyab_rmse": 0.00526},
-    "projection/globe/text-point-pole-to-pole": {"max_diff_pixels": 15, "max_hyab_rmse": 0.0092},
+    "projection/globe/text-point-pole-to-pole": {"max_diff_pixels": 8, "max_hyab_rmse": 0.007398},
     "projection/globe/text-variable-anchor/rotated": {"max_diff_pixels": 2},
     "projection/identity/bounds": {"max_hyab_rmse": 0.014095},
     "projection/identity/geojson": {"max_diff_pixels": 2, "max_hyab_rmse": 0.01275},
@@ -303,22 +308,22 @@
     "projection/globe/collision-icon-text-translate-map": {
       "max_diff_pixels": 21,
       "max_hyab_rmse": 0.005771,
-      "reason": "Collision debug boxes at viewport-translated icon edges."
+      "reason": "GL JS on Metal matches the renderer and differs at the same 21 pixels from the upstream collision debug image."
     },
     "projection/globe/collision-text-point-pole-to-pole": {
-      "max_diff_pixels": 27,
-      "max_hyab_rmse": 0.007185,
-      "reason": "GL debug box corner-rule differences (14 px), globe horizon edge pixels (4 px), and minor polar glyph subpixel differences (9 px)."
+      "max_diff_pixels": 18,
+      "max_hyab_rmse": 0.00509,
+      "reason": "Debug box corners (14 px) and the globe edge (4 px) differ from the upstream image. Pixelmatch finds no differences against GL JS on Metal."
     },
     "projection/globe/icon-text-translate-viewport": {
       "max_diff_pixels": 22,
       "max_hyab_rmse": 0.008385,
-      "reason": "Viewport translation near icon sampling boundaries."
+      "reason": "Viewport translation near icon sampling boundaries. GL JS on Metal matches the renderer and differs at the same 22 pixels from upstream."
     },
     "regressions/mapbox-gl-js#5740": {
       "max_diff_pixels": 4,
       "max_hyab_rmse": 0.052383,
-      "reason": "fill-pattern cross-fade edge residual after zooming from 0 to 1.1."
+      "reason": "After zooming from 0 to 1.1 and waiting 1000 ms, GL JS on Metal and the renderer differ from upstream at the same four pixels on the left edge."
     },
     "regressions/mapbox-gl-native#11729": {
       "max_diff_pixels": 606,

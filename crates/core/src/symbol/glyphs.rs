@@ -183,6 +183,22 @@ impl FontStack {
     pub fn get(&self, c: char) -> Option<&Rc<Glyph>> {
         self.glyphs.get(&(c as u32))
     }
+
+    /// Ask for the original letters only once a presentation form is known to be missing.
+    fn fallback_letters(&self, cps: &BTreeSet<u32>) -> BTreeSet<u32> {
+        let mut fallback = BTreeSet::new();
+        for &cp in cps.range(0xFB50..=0xFEFF) {
+            let missing = self
+                .ranges
+                .get(&(cp / 256))
+                .is_some_and(|r| r.failed || (r.looked_up.contains(&cp) && !self.glyphs.contains_key(&cp)));
+            if missing && let Some((a, b)) = char::from_u32(cp).and_then(super::arabic::unshaped) {
+                fallback.insert(a as u32);
+                fallback.extend(b.map(|c| c as u32));
+            }
+        }
+        fallback
+    }
 }
 
 #[derive(Default)]
@@ -191,6 +207,9 @@ pub struct Glyphs {
     stacks: HashMap<String, FontStack>,
     #[cfg(feature = "font-faces")]
     pub(super) faces: Option<Box<super::opentype::Faces>>,
+    /// Carried over to faces created by later style updates.
+    #[cfg_attr(not(feature = "font-faces"), allow(dead_code))]
+    linear_sdf: bool,
 }
 
 /// The code points of text by font stack.
@@ -231,8 +250,24 @@ impl Glyphs {
         match &style.font_faces {
             None => self.faces = None,
             Some(decl) if self.faces.as_ref().is_some_and(|faces| faces.matches(decl)) => {}
-            Some(decl) => self.faces = Some(Box::new(super::opentype::Faces::new(decl))),
+            Some(decl) => {
+                let mut faces = super::opentype::Faces::new(decl);
+                faces.set_linear(self.linear_sdf);
+                self.faces = Some(Box::new(faces));
+            }
         }
+    }
+
+    /// Encode glyphs drawn from declared fonts with linear coverage. Returns
+    /// whether glyphs already drawn were dropped.
+    pub(crate) fn set_linear_sdf(&mut self, linear: bool) -> bool {
+        self.linear_sdf = linear;
+        #[cfg(feature = "font-faces")]
+        if let Some(faces) = self.faces.as_mut() {
+            faces.set_linear(linear);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn has_faces(&self) -> bool {
@@ -268,6 +303,18 @@ impl Glyphs {
         }
     }
 
+    #[cfg(feature = "font-faces")]
+    pub fn pending_font(&self, url: &str) -> bool {
+        self.faces.as_ref().is_some_and(|faces| faces.pending(url).is_some())
+    }
+
+    #[cfg(feature = "font-faces")]
+    pub fn provide_font_part(&mut self, url: &str, part: &[u8], last: bool) {
+        if let Some(faces) = self.faces.as_mut() {
+            faces.provide_part(url, part, last);
+        }
+    }
+
     pub fn range_url(&self, stack: &str, range: u32) -> Option<String> {
         let begin = range * 256;
         Some(self.url.as_ref()?.replace("{fontstack}", stack).replace("{range}", &format!("{begin}-{}", begin + 255)))
@@ -275,42 +322,19 @@ impl Glyphs {
 
     /// URLs of the ranges with code points in `deps` not looked up yet.
     pub fn needs(&self, deps: &Dependencies) -> Vec<(String, RangeNeed)> {
-        // A presentation form its range turned out not to have is drawn as the letters it stands for
-        // (`shape_text`), which are only asked for then, so fonts that have the forms fetch nothing more.
-        let mut fallback = Dependencies::new();
-        for (stack, cps) in deps {
-            let Some(font) = self.stacks.get(stack) else { continue };
-            for &cp in cps.range(0xFB50..=0xFEFF) {
-                let missing = font
-                    .ranges
-                    .get(&(cp / 256))
-                    .is_some_and(|r| r.failed || (r.looked_up.contains(&cp) && !font.glyphs.contains_key(&cp)));
-                if let Some((a, b)) = char::from_u32(cp).filter(|_| missing).and_then(super::arabic::unshaped) {
-                    let to = fallback.entry(stack.clone()).or_default();
-                    to.extend(std::iter::once(a).chain(b).map(|c| c as u32));
-                }
-            }
-        }
-        let merged;
-        let deps = if fallback.is_empty() {
-            deps
-        } else {
-            let mut all = deps.clone();
-            for (stack, cps) in fallback {
-                all.entry(stack).or_default().extend(cps);
-            }
-            merged = all;
-            &merged
-        };
         let mut out: Vec<(String, RangeNeed)> = Vec::new();
+        if self.url.is_none() {
+            return out;
+        }
         for (stack, cps) in deps {
             let font = self.stacks.get(stack);
-            for &cp in cps {
+            let fallback = font.map(|f| f.fallback_letters(cps)).unwrap_or_default();
+            // The sorted union keeps each range adjacent without copying the original dependencies.
+            for &cp in cps.union(&fallback) {
                 let range = cp / 256;
                 if font.and_then(|f| f.ranges.get(&range)).is_some_and(|r| r.failed || r.looked_up.contains(&cp)) {
                     continue;
                 }
-                // `deps` is sorted, so a range's code points are adjacent.
                 match out.last_mut() {
                     Some((_, ((name, n), wanted))) if name == stack && *n == range => {
                         wanted.insert(cp);
@@ -420,6 +444,21 @@ mod tests {
         assert_eq!(needs.len(), 1);
         assert_eq!(needs[0].0, "f/1536-1791.pbf");
         assert_eq!(needs[0].1.1, BTreeSet::from([0x064E]));
+    }
+
+    #[test]
+    fn missing_ligature_merges_with_its_stacks_requested_letters() {
+        let mut glyphs = Glyphs::new(Some("{fontstack}/{range}"));
+        // Lam-alef is unavailable in A. B still needs to try the presentation form.
+        glyphs.provide(("A".into(), 0xfe), &BTreeSet::from([0xfefb]), None);
+        let deps = Dependencies::from([
+            ("A".into(), BTreeSet::from([0x0627, 0x0645, 0xfefb])),
+            ("B".into(), BTreeSet::from([0xfefb])),
+        ]);
+        let requests = glyphs.needs(&deps);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1, (("A".into(), 6), BTreeSet::from([0x0627, 0x0644, 0x0645])));
+        assert_eq!(requests[1].1, (("B".into(), 0xfe), BTreeSet::from([0xfefb])));
     }
 
     #[test]

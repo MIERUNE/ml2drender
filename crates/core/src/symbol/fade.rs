@@ -2,7 +2,7 @@
 //! Placement still decides collisions independently of fading symbols.
 use super::{
     layout::SymbolBucket,
-    placement::{CollisionDebug, InstancePlacement},
+    placement::{CollisionDebug, InstancePlacement, QueryBoxes},
 };
 use crate::{
     hash::{FxHasher, HashMap},
@@ -41,13 +41,14 @@ fn key(bucket: &SymbolBucket, index: usize, scale: f64) -> (i64, i64, u64) {
     let x = (tile.x as f64 + inst.anchor[0] / EXTENT) * size + bucket.tile.wrap as f64 * scale;
     let y = (tile.y as f64 + inst.anchor[1] / EXTENT) * size;
     let mut hash = FxHasher::default();
-    if let Some(sym) = inst.text.iter().flatten().next().or(inst.vertical_text.as_ref())
-        && let Some(text_hash) = bucket.features[bucket.text[*sym].feature].text_hash
+    let feature = &bucket.features[inst.feature];
+    if (inst.text.iter().any(Option::is_some) || inst.vertical_text.is_some())
+        && let Some(text_hash) = feature.text_hash
     {
         text_hash.hash(&mut hash);
     }
-    if let Some(sym) = inst.icon.or(inst.vertical_icon) {
-        bucket.features[bucket.icon[sym].feature].icon_hash.hash(&mut hash);
+    if inst.icon.or(inst.vertical_icon).is_some() {
+        feature.icon_hash.hash(&mut hash);
     }
     (x.round() as i64, y.round() as i64, hash.finish())
 }
@@ -79,6 +80,8 @@ pub struct Placed {
     pub leaders: Vec<Option<usize>>,
     pub placements: Vec<Placements>,
     pub debug: Vec<DebugPlacements>,
+    /// Current placement only, shared across stationary fade frames.
+    pub queries: Option<Rc<[Vec<QueryBoxes>]>>,
 }
 
 impl Fades {
@@ -90,7 +93,7 @@ impl Fades {
     }
 
     pub fn update(&mut self, time: f64, zoom: f64, style: &crate::style::Style, placed: &mut Placed) {
-        let Placed { layers, leaders, placements, debug } = placed;
+        let Placed { layers, leaders, placements, debug, .. } = placed;
         let previous = self.last.replace(time);
         let elapsed = (time - previous.unwrap_or(time)).clamp(0., 1.) as f32;
         let scale = 512. * zoom.floor().exp2();

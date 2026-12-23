@@ -7,11 +7,72 @@ import { readFileSync } from 'node:fs';
 import { mock } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { createMapSession, type LayerEdit, MapRenderer } from '../src/index.ts';
+import { createMapSession, createMercatorMotion, fitMercatorBounds, type LayerEdit, MapRenderer, transformMercatorView } from '../src/index.ts';
+import { checkCamera } from './camera.ts';
 import { checkSession } from './session.ts';
+import { symbolResources } from './symbol-resources.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+await checkCamera(createMapSession({ wasm }), transformMercatorView, fitMercatorBounds, createMercatorMotion);
 await checkSession(options => createMapSession({ ...options, wasm }));
+
+// A stationary pointer follows presentation even when only the resources changed.
+{
+  const data = Promise.withResolvers<Uint8Array>();
+  const session = createMapSession({ wasm, progressive: true, queryable: true, loadResource: () => data.promise });
+  await session.submit({
+    view: { center: [0, 0], width: 64, height: 64, zoom: 1 },
+    style: { version: 8, sources: { g: { type: 'geojson', data: 'test://points' } },
+      layers: [{ id: 'points', type: 'circle', source: 'g' }] },
+  });
+  const hover: number[] = [];
+  session.presented.subscribe(map => { if (map) hover.push(map.queryRenderedFeatures([32, 32]).features.length); });
+  const preview = await session.render(0);
+  assert.ok(preview?.image.isLoading && session.present(preview, () => {}));
+  const shown = session.presented.getSnapshot()!;
+  data.resolve(new TextEncoder().encode(JSON.stringify({ type: 'Point', coordinates: [0, 0] })));
+  await nextTurn();
+  const settled = await session.render(1);
+  assert.ok(settled && !settled.image.isLoading && settled.revision === preview.revision);
+  assert.deepEqual(hover, [0]);
+  assert.equal(shown.queryRenderedFeatures().features.length, 0);
+  assert.ok(session.present(settled, () => {}));
+  assert.deepEqual(hover, [0, 1]);
+  assert.equal(session.presented.getSnapshot()!.queryRenderedFeatures().sequence, settled.sequence);
+  assert.throws(() => shown.queryRenderedFeatures(), /expired/);
+  session.dispose();
+}
+
+// A camera change during a draw shares its download on the same renderer.
+// The native backend draws one at a time, so it stages a replacement instead.
+{
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let loads = 0;
+  const point = { type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [0, 0] } };
+  const moving = createMapSession({
+    wasm, loadResource: async () => { loads++; await gate; return new TextEncoder().encode(JSON.stringify(point)); },
+  });
+  const style: StyleSpecification = {
+    version: 8,
+    sources: { g: { type: 'geojson', data: 'test://shared' } },
+    layers: [{ id: 'point', type: 'circle', source: 'g', paint: { 'circle-color': '#ff0000' } }],
+  };
+  const camera = { center: [0, 0] as [number, number], width: 16, height: 16, zoom: 2 };
+  assert.equal((await moving.submit({ style, view: camera })).status, 'applied');
+  const superseded = moving.render();
+  assert.equal(loads, 1);
+  assert.equal((await moving.submit({ style, view: { ...camera, zoom: 3 } })).status, 'applied');
+  const latest = moving.render();
+  release();
+  assert.equal(await superseded, undefined);
+  const frame = await latest;
+  assert.equal(frame?.revision, 2);
+  assert.equal(loads, 1);
+  assert.deepEqual([...frame.image.data.subarray((16 * 8 + 8) * 4, (16 * 8 + 8) * 4 + 4)], [255, 0, 0, 255]);
+  moving.dispose();
+  console.log('ok: a camera change joins the download of an outstanding draw');
+}
 
 const polygonStyle: StyleSpecification = {
   version: 8,
@@ -36,6 +97,61 @@ const centerPixel = (data: Uint8ClampedArray, size: number) => {
 };
 const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 64 };
 
+// Count the actual transfers, including the retry after a stale feature state revision.
+for (const legacy of [false, true]) {
+  const instantiate = WebAssembly.instantiate;
+  const calls: [number, number][] = [];
+  let stale = false;
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+    const { exports } = await instantiate(module);
+    const wrapped = { ...exports };
+    if (legacy) delete wrapped.renderer_sync_feature_states;
+    for (const name of ['renderer_sync_feature_states', 'renderer_set_feature_states']) {
+      const fn = wrapped[name];
+      if (typeof fn !== 'function') continue;
+      wrapped[name] = (...args: number[]) => {
+        const base = args.length === 4 ? args[1] : 0;
+        calls.push([base, args.at(-1)!]);
+        if (base && stale) return 0;
+        return fn(...args);
+      };
+    }
+    return { exports: wrapped };
+  });
+  const session = createMapSession({ wasm, immutable: true });
+  try {
+    const featureState = Array.from({ length: 1000 }, (_, id) => ({ source: 's', id, state: { selected: true } }));
+    const changed = featureState.with(42, { source: 's', id: 42, state: { selected: false } });
+    const bytes = (entries: unknown) => Buffer.byteLength(JSON.stringify(entries));
+    const draw = async (values: typeof featureState) => {
+      calls.length = 0;
+      await session.submit({ style: polygonStyle, view, featureState: values });
+      assert.equal(calls.length, 0);
+      await session.render();
+      return calls.slice();
+    };
+    assert.deepEqual(await draw(featureState), [[0, bytes(featureState)]]);
+    assert.deepEqual(await draw(featureState), []);
+    const updates = await draw(changed);
+    if (legacy) {
+      assert.deepEqual(updates, [[0, bytes(changed)]]);
+    } else {
+      assert.equal(updates.length, 1);
+      assert.ok(updates[0][0] > 0);
+      assert.equal(updates[0][1], bytes([changed[42]]));
+      stale = true;
+      const retry = await draw(featureState);
+      assert.equal(retry.length, 2);
+      assert.ok(retry[0][0] > 0);
+      assert.deepEqual(retry[1], [0, bytes(featureState)]);
+      assert.deepEqual(await draw(featureState.toReversed()), []);
+    }
+  } finally {
+    session.dispose();
+    spy.mock.restore();
+  }
+}
+
 // Watch the actual Wasm boundary, including submissions during initialization.
 {
   const ready = Promise.withResolvers<void>();
@@ -43,6 +159,8 @@ const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 6
   const instantiate = WebAssembly.instantiate;
   const calls: string[] = [];
   const clock: number[] = [];
+  const imageWrites: { full: boolean; bytes: number }[] = [];
+  let staleImages = false;
   const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
     started.resolve();
     await ready.promise;
@@ -53,6 +171,10 @@ const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 6
       wrapped[name] = (...args: number[]) => {
         calls.push(name);
         if (name === 'renderer_render_frame_ms') clock.push(args[2]);
+        if (name === 'renderer_sync_images') {
+          imageWrites.push({ full: args[1] === 0, bytes: args[5] });
+          if (staleImages && args[1]) return 0;
+        }
         return fn(...args);
       };
     }
@@ -70,10 +192,11 @@ const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 6
     assert.equal(spy.mock.callCount(), 1);
     await session.render(42);
     assert.deepEqual(clock, [42]);
+    assert.ok(!calls.some(name => name.includes('feature_index') || name === 'renderer_enable_feature_queries'));
     calls.length = 0;
     for (let i = 0; i < 100; i++) await session.submit(structuredClone(latest));
     await session.submit({ ...latest, view, globalState: { active: true } });
-    assert.deepEqual(calls, []);
+    assert.equal(calls.length, 0);
     const style = structuredClone(polygonStyle);
     style.layers[1].paint = { 'fill-color': '#00ff00', 'fill-opacity': 0.5 };
     await session.submit({ style, view });
@@ -81,11 +204,105 @@ const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 6
     style.layers.reverse();
     await session.submit({ style, view });
     assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
+
+    const overlay = { scope: 'selection', style: structuredClone(polygonStyle) };
+    const input = { style: polygonStyle, view, overlays: [overlay] };
+    calls.length = 0;
+    assert.equal((await session.submit(input)).status, 'applied');
+    assert.equal(calls.filter(name => name === 'validate_overlay').length, 1);
+    calls.length = 0;
+    for (let i = 0; i < 100; i++) assert.equal((await session.submit(structuredClone(input))).status, 'unchanged');
+    const moved = { ...input, view: latest.view, overlays: [{ ...overlay, globalState: { enabled: true } }] };
+    assert.equal((await session.submit(moved)).status, 'applied');
+    assert.equal(calls.length, 0);
+    overlay.style.layers[1].paint = { 'fill-color': 'green', 'fill-opacity': 0.75 };
+    assert.equal((await session.submit(moved)).status, 'applied');
+    assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
+      ['renderer_apply_layer_edits']);
+
+    // The initial upload and a stale retry use the full set. Equal declarations
+    // and camera changes send nothing. Deletion sends no pixel data.
+    const icon = (n: number) => ({ width: n, height: n, data: new Uint8Array(n * n * 4) });
+    const images = { large: icon(16), small: icon(2) };
+    assert.equal((await session.submit({ ...moved, images })).status, 'applied');
+    calls.length = 0;
+    for (let i = 0; i < 100; i++) {
+      assert.equal((await session.submit(structuredClone({ ...moved, images }))).status, 'unchanged');
+    }
+    const base = { ...moved, view };
+    assert.equal((await session.submit({ ...base, images })).status, 'applied');
+    assert.equal(calls.length, 0);
+    images.small.data[0] = 1;
+    assert.equal((await session.submit({ ...base, images })).status, 'applied');
+    staleImages = true;
+    images.small.data[0] = 2;
+    assert.equal((await session.submit({ ...base, images })).status, 'applied');
+    staleImages = false;
+    assert.equal((await session.submit({ ...base, images: { large: images.large } })).status, 'applied');
+    assert.deepEqual(imageWrites, [
+      { full: true, bytes: 1040 }, { full: false, bytes: 16 },
+      { full: false, bytes: 16 }, { full: true, bytes: 1040 },
+      { full: false, bytes: 0 },
+    ]);
+    assert.deepEqual(calls.filter(name => name.startsWith('renderer_')), Array(4).fill('renderer_sync_images'));
+
+    // Retire the underlying Wasm indexes even while the host retains every frame.
+    calls.length = 0;
+    const picking = createMapSession({ wasm, queryable: true });
+    const indexes = () => calls.filter(name => name === 'renderer_take_feature_index').length
+      - calls.filter(name => name === 'feature_index_free').length;
+    await picking.submit({ style, view });
+    const a = await picking.render();
+    const b = await picking.render();
+    const c = await picking.render();
+    assert.ok(a && b && c && picking.present(a, () => {}));
+    assert.throws(() => picking.present(c, () => { throw new Error('draw'); }), /draw/);
+    assert.equal(indexes(), 3);
+    assert.ok(picking.present(c, () => {}));
+    assert.equal(indexes(), 1);
+    const d = await picking.render();
+    assert.equal(indexes(), 2);
+    await picking.submit({ style, view: latest.view });
+    assert.equal(indexes(), 1);
+    assert.equal(picking.present(d!, () => assert.fail()), false);
+    assert.equal(picking.present(b, () => assert.fail()), false);
+    picking.dispose();
+    assert.equal(indexes(), 0);
   } finally {
     ready.resolve();
     session.dispose();
     spy.mock.restore();
   }
+}
+
+// The sheet may arrive after a preview and an image-only submission.
+// Removing the override reveals the cached entry without a new download.
+{
+  const load = await symbolResources(createMapSession({ wasm }));
+  const wait = Promise.withResolvers<void>();
+  let downloads = 0;
+  const session = createMapSession({
+    wasm, progressive: true,
+    loadResource: async url => { downloads++; await wait.promise; return load(url); },
+  });
+  const style: StyleSpecification = { version: 8, sprite: 'sheet', sources: {}, layers: [
+    { type: 'background', id: 'pattern', paint: { 'background-pattern': 'square' } },
+  ] };
+  const blue = [0, 0, 255, 255];
+  const square = { width: 8, height: 8, data: Uint8Array.from(Array(64).fill(blue).flat()) };
+  assert.equal((await session.submit({ style, view })).status, 'applied');
+  assert.ok((await session.render())?.image.isLoading);
+  assert.equal((await session.submit({ style, view, images: { square } })).status, 'applied');
+  assert.deepEqual(centerPixel((await session.render())!.image.data, 64), blue);
+  wait.resolve();
+  await nextTurn();
+  const ready = await session.render();
+  assert.ok(ready && !ready.image.isLoading);
+  assert.deepEqual(centerPixel(ready.image.data, 64), blue);
+  assert.equal((await session.submit({ style, view })).status, 'applied');
+  assert.deepEqual(centerPixel((await session.render())!.image.data, 64), [255, 0, 0, 255]);
+  assert.equal(downloads, 2);
+  session.dispose();
 }
 
 // A preview waits for notification. A replacement must stop listening to the
@@ -677,3 +894,63 @@ console.log('ok: layer edits suppress only obsolete progressive glyph errors');
   r.dispose();
 }
 console.log('ok: ProjectedRenderer.project and unproject');
+
+// 7. Skip redundant globalState WASM crossings when unchanged across renders.
+{
+  const stateStyle: StyleSpecification = {
+    version: 8,
+    state: { tint: { default: '#ff0000' } },
+    sources: {
+      s: {
+        type: 'geojson',
+        data: {
+          type: 'Feature',
+          id: 1,
+          properties: {},
+          geometry: { type: 'Polygon', coordinates: [[[-40, -40], [40, -40], [40, 40], [-40, 40], [-40, -40]]] },
+        },
+      },
+    },
+    layers: [{
+      id: 'fill',
+      type: 'fill',
+      source: 's',
+      paint: { 'fill-color': ['global-state', 'tint'] },
+    }],
+  };
+  let globalCalls = 0;
+  const instantiate = WebAssembly.instantiate;
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+    const { exports } = await instantiate(module);
+    const setGlobal = exports.renderer_set_global_state as (h: number, p: number, l: number) => number;
+    return { exports: {
+      ...exports,
+      renderer_set_global_state(h: number, p: number, l: number) { globalCalls++; return setGlobal(h, p, l); },
+    } };
+  });
+  const r = await MapRenderer.init(stateStyle, { wasm, cache: { ttlMs: Infinity } })
+    .finally(() => spy.mock.restore());
+  try {
+    // Default null state makes zero globalState crossings.
+    assert.deepEqual(centerPixel((await r.renderView(view)).data, 64), [255, 0, 0, 255]);
+    assert.equal(globalCalls, 0);
+
+    // Fresh equal globalState objects across sequential renders cross WASM once.
+    assert.deepEqual(centerPixel((await r.renderView(view, { globalState: { tint: '#00ff00' } })).data, 64), [0, 255, 0, 255]);
+    assert.deepEqual(centerPixel((await r.renderView(view, { globalState: { tint: '#00ff00' } })).data, 64), [0, 255, 0, 255]);
+    assert.equal(globalCalls, 1);
+
+    // Replacing the style clears the cached marker so the next render re-syncs cleanly.
+    await r.setStyle(structuredClone(stateStyle));
+    assert.deepEqual(centerPixel((await r.renderView(view, { globalState: { tint: '#00ff00' } })).data, 64), [0, 255, 0, 255]);
+    assert.equal(globalCalls, 2);
+
+    // Clearing back to defaults sends null once and skips repeats.
+    assert.deepEqual(centerPixel((await r.renderView(view)).data, 64), [255, 0, 0, 255]);
+    assert.deepEqual(centerPixel((await r.renderView(view)).data, 64), [255, 0, 0, 255]);
+    assert.equal(globalCalls, 3);
+  } finally {
+    r.dispose();
+  }
+}
+console.log('ok: unchanged globalState skips redundant WASM crossings');

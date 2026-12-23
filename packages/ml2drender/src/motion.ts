@@ -1,0 +1,186 @@
+import { mercatorLat, mercatorY, type ReadonlyView, type View } from './api.ts';
+import { clampZoom, constrainY, transformMercatorView, worldSize } from './camera.ts';
+
+/** Target camera fields. Omitted fields retain their visible starting values. */
+export interface MercatorMotionOptions {
+  /** Longitude and latitude in degrees. Travel to the nearest world copy. */
+  center?: readonly [lng: number, lat: number];
+  /** Target zoom, clamped to -2 through 22. */
+  zoom?: number;
+  /** Target bearing in degrees, reached along the shorter arc. */
+  bearing?: number;
+  /** Override the duration in milliseconds. Zero jumps to the target. */
+  durationMs?: number;
+}
+
+/** A proposal for the application to accept, constrain or discard. */
+export interface MercatorSample {
+  readonly view: View;
+  /** The last sample. No further frames are needed for this command. */
+  readonly done: boolean;
+  /** Recheck after asynchronous work, before committing a delayed proposal. */
+  isCurrent(): boolean;
+}
+
+/** One animation on the caller's clock. */
+export interface MercatorAnimation {
+  readonly durationMs: number;
+  /** Return undefined after cancellation, replacement, completion or for an older timestamp. */
+  sample(nowMs: number): MercatorSample | undefined;
+  /** Cancel only this command. Safe to call from a previous effect's cleanup. */
+  cancel(): void;
+}
+
+/** One owner for interruptible flat Web Mercator animations. */
+export interface MercatorMotion {
+  /** Ease to a target over 500 ms by default. */
+  easeTo(start: ReadonlyView, target: MercatorMotionOptions, nowMs: number): MercatorAnimation;
+  /** Fly to a target, varying zoom and duration with distance. */
+  flyTo(start: ReadonlyView, target: MercatorMotionOptions, nowMs: number): MercatorAnimation;
+  /** Continue a released drag. Velocity is pointer movement in CSS pixels per second, right and down positive. */
+  panInertia(start: ReadonlyView, velocity: readonly [vx: number, vy: number], nowMs: number): MercatorAnimation;
+  /** Invalidate the current command and any pending samples, e.g. on resize or an external view change. */
+  cancel(): void;
+}
+
+/** Start each command from the host's accepted view. Starting a new one
+ * interrupts the previous one. No timers, renderer or session are required. */
+export function createMercatorMotion(): MercatorMotion {
+  let active: symbol | undefined;
+  function begin(startMs: number, durationMs: number, at: (t: number) => View): MercatorAnimation {
+    if (!Number.isFinite(startMs) || !Number.isFinite(durationMs) || durationMs < 0) {
+      throw new RangeError('Expected a finite start time and finite non-negative durationMs');
+    }
+    const id = Symbol();
+    active = id;
+    let latest = -Infinity;
+    let done = false;
+    return {
+      durationMs,
+      sample(nowMs) {
+        if (active !== id || done) return undefined;
+        if (!Number.isFinite(nowMs)) throw new RangeError('Expected a finite nowMs');
+        if (nowMs < latest) return undefined;
+        const end = durationMs === 0 || nowMs >= startMs + durationMs;
+        const view = at(end ? 1 : Math.max(0, (nowMs - startMs) / durationMs));
+        latest = nowMs;
+        done = end;
+        return { view, done, isCurrent: () => active === id && latest === nowMs };
+      },
+      cancel() { if (active === id) active = undefined; },
+    };
+  }
+
+  function move(view: ReadonlyView, target: MercatorMotionOptions, now: number, fly: boolean) {
+    const start = transformMercatorView(view, {});
+    const { center: [lng, lat], zoom, bearing = 0, width, height } = start;
+    // A presented view retains the requested latitude. For a zoom in place,
+    // anchor to the center the user actually sees at the starting zoom.
+    const startY = mercatorY(lat);
+    const y = constrainY(startY, height, worldSize(zoom));
+    const visibleLat = y === startY ? lat : mercatorLat(y);
+    const { center: [endLng, endLat] = [lng, visibleLat], zoom: z = zoom, bearing: angle = bearing } = target;
+    if (![endLng, endLat, z, angle].every(Number.isFinite)) throw new RangeError('Expected finite camera targets');
+    const endZoom = clampZoom(z);
+    const delta = shortest(endLng - lng), turn = shortest(angle - bearing);
+    const targetY = endLat === visibleLat ? y : mercatorY(endLat);
+    const endY = constrainY(targetY, height, worldSize(endZoom));
+    const finalLng = delta === endLng - lng ? endLng : lng + delta;
+    const finalLat = endY === targetY ? endLat : mercatorLat(endY);
+    const distance = Math.hypot(delta / 360, endY - y) * worldSize(zoom);
+    const arc = fly ? flight(zoom, endZoom, distance, width, height) : undefined;
+    const speed = 2 ** Math.max(-1, Math.min(1, endZoom - zoom));
+    return begin(now, target.durationMs ?? arc?.durationMs ?? 500, t => {
+      if (t === 0) return { ...start, center: [lng, lat] };
+      // Preserve exact endpoints so a final declaration compares equal.
+      if (t === 1) {
+        const result: View = { ...start, center: [finalLng, finalLat], zoom: endZoom };
+        if (turn) result.bearing = turn === angle - bearing ? angle : bearing + turn;
+        return result;
+      }
+      const k = ease(t, false);
+      const { fraction, level } = arc?.at(k) ??
+        { fraction: k * speed ** (1 - k), level: zoom + k * (endZoom - zoom) };
+      const nextY = constrainY(y + (endY - y) * fraction, height, worldSize(level));
+      const latitude = nextY === y ? visibleLat : mercatorLat(nextY);
+      const result: View = { ...start, center: [lng + delta * fraction, latitude], zoom: level };
+      if (turn) result.bearing = bearing + k * turn;
+      return result;
+    });
+  }
+
+  return {
+    easeTo: (view, target, now) => move(view, target, now, false),
+    flyTo: (view, target, now) => move(view, target, now, true),
+    panInertia(view, [vx, vy], now) {
+      const start = transformMercatorView(view, {});
+      const velocity = Math.hypot(vx, vy);
+      if (!Number.isFinite(velocity)) throw new RangeError('Expected a finite pan velocity');
+      // GL JS drag pan defaults. A constant deceleration determines the
+      // stopping time and distance, then the pointer eases over that distance.
+      const speed = Math.min(velocity * 0.3, 1400);
+      const seconds = speed / (2500 * 0.3);
+      const distance = speed * seconds / 2;
+      return begin(now, seconds * 1000, t => {
+        const scale = velocity ? distance * ease(t, true) / velocity : 0;
+        return transformMercatorView(start, { from: [0, 0], to: [vx * scale, vy * scale] });
+      });
+    },
+    cancel() { active = undefined; },
+  };
+}
+
+function shortest(degrees: number) {
+  if (!Number.isFinite(degrees)) throw new RangeError('Camera movement exceeds the coordinate range');
+  const d = degrees % 360;
+  return d > 180 ? d - 360 : d < -180 ? d + 360 : d;
+}
+
+// Invert the x coordinate of the CSS cubic Bézier. Camera moves use
+// "ease", released pans use (0, 0, 0.3, 1).
+function ease(t: number, pan: boolean) {
+  if (t <= 0 || t >= 1) return t;
+  const x1 = pan ? 0 : 0.25, x2 = pan ? 0.3 : 0.25;
+  const a = 1 + 3 * (x1 - x2), b = 3 * (x2 - 2 * x1), c = 3 * x1;
+  let u = t, low = 0, high = 1;
+  for (let i = 0; i < 24; i++) {
+    const error = ((a * u + b) * u + c) * u - t;
+    if (Math.abs(error) < 1e-6) break;
+    if (error < 0) low = u;
+    else high = u;
+    const next = u - error / ((3 * a * u + 2 * b) * u + c);
+    u = next > low && next < high ? next : (low + high) / 2;
+  }
+  return u * u * (3 - 2 * u) + (pan ? 0 : 0.3 * u * (1 - u) ** 2);
+}
+
+// Van Wijk & Nuij's smooth zoom and pan, with distances in initial
+// screen spans. asinh and the sinh difference identity avoid subtracting
+// nearly equal quantities on long flights or almost stationary zooms.
+function flight(start: number, end: number, pixels: number, width: number, height: number) {
+  const span = Math.max(width, height);
+  const distance = pixels / span;
+  const minZoom = Math.min(start, end, clampZoom(Math.log2(height / 512)));
+  const rho = Math.min(1.42, Math.sqrt(2 * 2 ** (start - minZoom) / distance));
+  const rate = 1.2; // GL JS default speed, in curve units per second.
+  if (pixels < 2e-6) {
+    if (start === end) return undefined;
+    return {
+      durationMs: 1000 * Math.LN2 * Math.abs(end - start) / (rho * rate),
+      at: (k: number) => ({ fraction: k, level: start + k * (end - start) }),
+    };
+  }
+  const d = rho * rho * distance;
+  const w = 2 ** (start - end);
+  const r0 = -Math.asinh((w * w - 1 + d * d) / (2 * d));
+  const r1 = -Math.asinh((w * w - 1 - d * d) / (2 * d * w));
+  return {
+    durationMs: 1000 * (r1 - r0) / (rho * rate),
+    at(k: number) {
+      const s = k * (r1 - r0);
+      const scale = Math.cosh(r0 + s);
+      const level = clampZoom(start + Math.log2(scale / Math.cosh(r0)));
+      return { fraction: Math.sinh(s) / (d * scale), level };
+    },
+  };
+}

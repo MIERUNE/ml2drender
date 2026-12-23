@@ -32,20 +32,35 @@ pub(super) struct Metal {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Row {
-    Measured { upstream_px: usize, metal_px: usize, metal_rmse: f64, rgba_px: usize, metal_vs_upstream_px: usize },
-    Unavailable { error: &'static str },
+    Measured {
+        upstream_px: usize,
+        metal_px: usize,
+        metal_rmse: f64,
+        rgba_px: usize,
+        metal_vs_upstream_px: usize,
+        shared_upstream_px: usize,
+    },
+    Unavailable {
+        error: &'static str,
+    },
 }
 
 impl Row {
     fn measure([w, h]: [usize; 2], actual: &[u8], metal: &[u8], upstream: (usize, &[u8]), threshold: f64) -> Self {
         let metrics = pixelmatch::measure(actual, metal, w, h, threshold);
         let rgba_px = actual.as_chunks::<4>().0.iter().zip(metal.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        let (metal_vs_upstream_px, shared_upstream_px) = if upstream.0 == 0 {
+            (pixelmatch::count(metal, upstream.1, w, h, threshold), 0)
+        } else {
+            pixelmatch::count_overlap(actual, metal, upstream.1, w, h, threshold)
+        };
         Self::Measured {
             upstream_px: upstream.0,
             metal_px: metrics.mismatches,
             metal_rmse: metrics.rmse(w * h),
             rgba_px,
-            metal_vs_upstream_px: pixelmatch::count(metal, upstream.1, w, h, threshold),
+            metal_vs_upstream_px,
+            shared_upstream_px,
         }
     }
 }
@@ -94,7 +109,7 @@ impl Metal {
         self.rows.lock().unwrap().insert(id.to_owned(), row);
     }
 
-    fn report(self, md: &mut String) -> serde_json::Value {
+    fn report(self, upstream: &[serde_json::Value], md: &mut String) -> serde_json::Value {
         let mut rows = self.rows.into_inner().unwrap();
         if !self.manifest.cases.is_empty() {
             write!(
@@ -103,22 +118,50 @@ impl Metal {
                 self.manifest.version, self.manifest.chrome, self.manifest.renderer
             )
             .unwrap();
-            md.push_str("Pixelmatch uses the fixture threshold. Both upstream columns use the same official image selected by the runner. RGBA counts every changed pixel, including antialiasing.\n\n");
-            md.push_str("| Fixture | vs upstream (px) | vs Metal (px) | Metal HyAB RMSE | Metal RGBA (px) | Metal vs upstream (px) |\n|---|---:|---:|---:|---:|---:|\n");
+            md.push_str("Pixelmatch uses the fixture threshold. Shared counts positions where both the renderer and Metal differ from the same upstream image. RGBA counts every changed pixel, including antialiasing.\n\n");
+            md.push_str("| Fixture | vs upstream (px) | vs Metal (px) | Metal HyAB RMSE | Metal RGBA (px) | Metal vs upstream (px) | Shared (px) |\n|---|---:|---:|---:|---:|---:|---:|\n");
             for id in &self.manifest.cases {
                 let row = rows.entry(id.clone()).or_insert(Row::Unavailable { error: "No rendered comparison" });
                 match row {
-                    Row::Measured { upstream_px, metal_px, metal_rmse, rgba_px, metal_vs_upstream_px } => writeln!(
+                    Row::Measured { upstream_px, metal_px, metal_rmse, rgba_px, metal_vs_upstream_px, shared_upstream_px } => writeln!(
                         md,
-                        "| `{id}` | {upstream_px} | {metal_px} | {metal_rmse:.6} | {rgba_px} | {metal_vs_upstream_px} |"
+                        "| `{id}` | {upstream_px} | {metal_px} | {metal_rmse:.6} | {rgba_px} | {metal_vs_upstream_px} | {shared_upstream_px} |"
                     )
                     .unwrap(),
-                    Row::Unavailable { error } => writeln!(md, "| `{id}` | — | {error} | — | — | — |").unwrap(),
+                    Row::Unavailable { error } => writeln!(md, "| `{id}` | — | {error} | — | — | — | — |").unwrap(),
                 }
             }
         }
-        json!({"capture": self.manifest, "cases": rows})
+        let failures = failure_groups(upstream, &rows, md);
+        json!({"capture": self.manifest, "cases": rows, "upstream_failures": failures})
     }
+}
+
+/// Use the final GL JS verdict. A nonzero difference can still be within
+/// the fixture allowance. The optional capture cannot change that verdict.
+fn failure_groups(upstream: &[serde_json::Value], rows: &BTreeMap<String, Row>, md: &mut String) -> serde_json::Value {
+    let (mut matched, mut differed, mut unavailable) = (Vec::new(), Vec::new(), Vec::new());
+    for result in upstream.iter().filter(|r| r["status"] == "fail") {
+        let id = result["id"].as_str().unwrap();
+        match rows.get(id) {
+            Some(Row::Measured { metal_px: 0, .. }) => matched.push(id),
+            Some(Row::Measured { .. }) => differed.push(id),
+            Some(Row::Unavailable { .. }) | None => unavailable.push(id),
+        }
+    }
+    if !matched.is_empty() || !differed.is_empty() {
+        md.push_str("\n#### Upstream failures by Metal comparison\n\n");
+        for (label, ids) in [
+            ("Zero pixelmatch differences", &matched),
+            ("Different from Metal", &differed),
+            ("No comparison", &unavailable),
+        ] {
+            if !ids.is_empty() {
+                writeln!(md, "- {label} ({}) — `{}`", ids.len(), ids.join("`, `")).unwrap();
+            }
+        }
+    }
+    json!({"matched_metal": matched, "differed_from_metal": differed, "not_compared": unavailable})
 }
 
 impl Manifest {
@@ -133,10 +176,15 @@ impl Manifest {
     }
 }
 
-pub(super) fn report(metal: Option<Result<Metal, String>>, out: &Path, md: &mut String) {
+pub(super) fn report(
+    metal: Option<Result<Metal, String>>,
+    out: &Path,
+    upstream: &[serde_json::Value],
+    md: &mut String,
+) {
     let Some(metal) = metal else { return };
     let data = match metal {
-        Ok(metal) => metal.report(md),
+        Ok(metal) => metal.report(upstream, md),
         Err(error) => {
             writeln!(md, "\n### GL JS / Metal · diagnostic only\n\nUnavailable. {error}").unwrap();
             json!({"error": error})
@@ -194,7 +242,7 @@ mod tests {
             let mut md = String::from("Render results");
             let metal = Metal::load(dir, root, root, None);
             assert!(metal.is_none());
-            report(metal, root, &mut md);
+            report(metal, root, &[], &mut md);
             assert_eq!(md, "Render results");
             assert!(fs::read_dir(root).unwrap().next().is_none());
         }
@@ -209,7 +257,7 @@ mod tests {
             }
             let mut md = String::new();
             let metal = Metal::load(Some(root.clone()), root, root, None);
-            report(metal, root, &mut md);
+            report(metal, root, &[], &mut md);
             let data = read_json(&root.join("metal.json"));
             let error = data["error"].as_str().unwrap();
             assert!(error.starts_with(prefix), "{error}");
@@ -232,11 +280,39 @@ mod tests {
         for id in ids {
             metal.compare(id, [2, 1], &pixels, (0, &pixels), 0.1285);
         }
-        let rows = &metal.report(&mut String::new())["cases"];
+        let rows = &metal.report(&[], &mut String::new())["cases"];
         assert_eq!(rows["missing"]["error"], "Missing or invalid PNG");
         assert_eq!(rows["invalid"]["error"], "Missing or invalid PNG");
         assert_eq!(rows["wrong-size"]["error"], "Image dimensions differ");
         assert_eq!(rows["valid"]["metal_px"], 0);
+    }
+
+    #[test]
+    fn group_only_failed_upstream_cases_using_current_captures() {
+        let black = [0, 0, 0, 255];
+        let white = [255; 4];
+        let matched = || Row::measure([1, 1], &black, &black, (1, &white), 0.1285);
+        let rows = BTreeMap::from([
+            ("allowed".into(), matched()),
+            ("same".into(), matched()),
+            ("different".into(), Row::measure([1, 1], &black, &white, (1, &white), 0.1285)),
+            ("broken".into(), Row::Unavailable { error: "Invalid PNG" }),
+        ]);
+        let results = [
+            json!({"id": "allowed", "status": "pass"}),
+            json!({"id": "skipped", "status": "skip"}),
+            json!({"id": "same", "status": "fail"}),
+            json!({"id": "different", "status": "fail"}),
+            json!({"id": "broken", "status": "fail"}),
+            json!({"id": "absent", "status": "fail"}),
+        ];
+        let mut md = String::new();
+        let groups = failure_groups(&results, &rows, &mut md);
+        assert_eq!(groups["matched_metal"], json!(["same"]));
+        assert_eq!(groups["differed_from_metal"], json!(["different"]));
+        assert_eq!(groups["not_compared"], json!(["broken", "absent"]));
+        assert!(md.contains("Zero pixelmatch differences (1)"));
+        assert!(!md.contains("allowed") && !md.contains("skipped"));
     }
 
     #[test]
@@ -245,7 +321,7 @@ mod tests {
         let metal = load_cases(root, &["line/skipped", "fill/other"], Some("skip"));
         metal.compare("fill/other", [1, 1], &[255; 4], (0, &[255; 4]), 0.1285);
         let mut md = String::new();
-        report(Some(Ok(metal)), root, &mut md);
+        report(Some(Ok(metal)), root, &[], &mut md);
         let data = read_json(&root.join("metal.json"));
         assert_eq!(data["capture"]["cases"], json!(["line/skipped"]));
         assert_eq!(data["cases"], json!({"line/skipped": {"error": "No rendered comparison"}}));
@@ -264,6 +340,25 @@ mod tests {
     }
 
     #[test]
+    fn equal_counts_do_not_imply_equal_mismatch_positions() {
+        let black = [0, 0, 0, 255];
+        let white = [255; 4];
+        let upstream = [white; 4];
+        let actual = [black, black, white, white];
+        let metal = [white, black, black, white];
+        let row = json!(Row::measure(
+            [4, 1],
+            actual.as_flattened(),
+            metal.as_flattened(),
+            (2, upstream.as_flattened()),
+            0.1285,
+        ));
+        assert_eq!(row["upstream_px"], 2);
+        assert_eq!(row["metal_vs_upstream_px"], 2);
+        assert_eq!(row["shared_upstream_px"], 1);
+    }
+
+    #[test]
     fn matching_metal_does_not_erase_a_one_pixel_upstream_mismatch() {
         let black = [0, 0, 0, 255];
         let white = [255; 4];
@@ -271,6 +366,7 @@ mod tests {
         assert_eq!(row["upstream_px"], 1);
         assert_eq!(row["metal_px"], 0);
         assert_eq!(row["metal_vs_upstream_px"], 1);
+        assert_eq!(row["shared_upstream_px"], 1);
         assert_eq!(row["rgba_px"], 0);
         assert_eq!(row["metal_rmse"], 0.0);
     }

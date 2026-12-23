@@ -3,14 +3,18 @@
 #[cfg(test)]
 mod filter;
 use crate::expression as ex;
+use crate::hash::HashMap;
 use crate::render::raster::LayerBlend;
-pub use ex::PropValue;
+use crate::transition::{PartialTransition, TransitionTiming};
+pub use ex::PropertyValue;
 use serde_json::Value as J;
 use std::rc::Rc;
 
 pub struct Layer {
+    pub index: usize,
     pub blend: Option<LayerBlend>,
     pub promote_id: Option<String>,
+    pub paint_transitions: HashMap<ex::style::Paint, PartialTransition>,
     // Compile after filtering finds drawable features. Layers sharing layout can have different paint.
     pub line_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
     pub fill_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
@@ -26,14 +30,19 @@ impl Clone for Layer {
     // Detach a renderer from a shared CompiledStyle on the first successful edit.
     // Compiled expressions and filter batches are shared, plans are filled lazily.
     fn clone(&self) -> Self {
-        let mut layer = Self::with_metadata(self.spec.clone(), self.filter_batch.clone(), self.blend);
+        let mut layer = Self::with_metadata(self.index, self.spec.clone(), self.filter_batch.clone(), self.blend);
         layer.promote_id = self.promote_id.clone();
+        layer.paint_transitions = self.paint_transitions.clone();
         layer
     }
 }
 
 impl Layer {
-    pub(crate) fn prepare(spec: ex::style::Layer, filter_batch: Option<Rc<ex::plan::FilterGroup>>) -> Self {
+    pub(crate) fn prepare(
+        index: usize,
+        spec: ex::style::Layer,
+        filter_batch: Option<Rc<ex::plan::FilterGroup>>,
+    ) -> Self {
         // The opaque pass checks even hidden layers for a shader blend.
         let blend = match spec.layer_type().layer_blend_key() {
             None => Some(LayerBlend::Normal),
@@ -42,17 +51,20 @@ impl Layer {
                 .constant_value()
                 .map(|v| v.as_str().and_then(LayerBlend::parse).unwrap_or(LayerBlend::Normal)),
         };
-        Self::with_metadata(spec, filter_batch, blend)
+        Self::with_metadata(index, spec, filter_batch, blend)
     }
 
     fn with_metadata(
+        index: usize,
         spec: ex::style::Layer,
         filter_batch: Option<Rc<ex::plan::FilterGroup>>,
         blend: Option<LayerBlend>,
     ) -> Self {
         Self {
+            index,
             blend,
             promote_id: None,
+            paint_transitions: HashMap::default(),
             line_plan: Default::default(),
             fill_plan: Default::default(),
             circle_plan: Default::default(),
@@ -110,6 +122,8 @@ pub struct Style {
     pub(crate) atmosphere: Option<Rc<crate::render::atmosphere::Atmosphere>>,
     /// Global state keys read by `projection.type`.
     pub projection_state_keys: std::collections::BTreeSet<String>,
+    /// Root `transition` defaults (`{ duration: 300, delay: 0 }` when omitted).
+    pub transition: TransitionTiming,
 }
 
 pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
@@ -121,7 +135,7 @@ pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
 }
 
 impl Style {
-    pub fn script_check(&self) -> &dyn Fn(&str) -> bool {
+    pub fn script_check(&self) -> &(dyn Fn(&str) -> bool + Sync) {
         #[cfg(feature = "font-faces")]
         if let Some(faces) = &self.font_faces {
             return &*faces.supported_script;
@@ -134,6 +148,30 @@ impl Style {
         let font_faces = crate::symbol::opentype::FontFaces::parse(&json["font-faces"]).map(Rc::new);
         // The compiled sky also contains defaults. Only an explicit blend opts in.
         let has_atmosphere = json.pointer("/sky/atmosphere-blend").is_some();
+        let transition = TransitionTiming::from_root(json.get("transition"));
+        let layer_transitions: Vec<HashMap<ex::style::Paint, PartialTransition>> = json
+            .get("layers")
+            .and_then(J::as_array)
+            .map(|layers| {
+                layers
+                    .iter()
+                    .map(|raw| {
+                        let mut map = HashMap::default();
+                        if let Some(paint) = raw.get("paint").and_then(J::as_object) {
+                            for (k, v) in paint {
+                                if let Some(base) = k.strip_suffix("-transition")
+                                    && let Some(key) = <ex::style::Paint as ex::style::Key>::from_name(base)
+                                    && let Some(tr) = PartialTransition::parse(v)
+                                {
+                                    map.insert(key, tr);
+                                }
+                            }
+                        }
+                        map
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         // Keep lenient rendering of malformed styles without exposing ambiguous edits.
         let (parsed, editor) = ex::style::Style::parse_lenient_with_editor(json);
         let parts = parsed.into_parts();
@@ -141,7 +179,10 @@ impl Style {
             .sky
             .filter(|_| has_atmosphere)
             .map(|sky| Rc::new(crate::render::atmosphere::Atmosphere::new(sky, parts.light)));
-        let (layers, symbols) = Self::prepare_layers(&parts.layers);
+        let (mut layers, symbols) = Self::prepare_layers(&parts.layers);
+        for (layer, transitions) in layers.iter_mut().zip(layer_transitions) {
+            layer.paint_transitions = transitions;
+        }
         let state_readers = layers.iter().enumerate().filter_map(|(i, layer)| state_reader(i, layer)).collect();
         let sprites = parts
             .sprites
@@ -154,7 +195,7 @@ impl Style {
         let projection_state_keys = projection
             .as_ref()
             .and_then(|root| root.get(ex::style::Projection::Type))
-            .map(PropValue::global_state_keys)
+            .map(PropertyValue::global_state_keys)
             .unwrap_or_default();
         Style {
             sprites,
@@ -168,6 +209,7 @@ impl Style {
             projection_state_keys,
             atmosphere,
             editor,
+            transition,
         }
     }
 
@@ -189,11 +231,11 @@ impl Style {
         let mut layers: Vec<Layer> = Vec::with_capacity(compiled.len());
         let filter_groups = compiled.filter_groups();
         let mut symbols = Vec::new();
-        for (spec, filter_batch) in compiled.iter().cloned().zip(filter_groups) {
+        for (index, (spec, filter_batch)) in compiled.iter().cloned().zip(filter_groups).enumerate() {
             if spec.layer_type() == &ex::style::LayerType::Symbol {
-                symbols.push((layers.len(), spec.layout_zoom_group_index()));
+                symbols.push((index, spec.layout_zoom_group_index()));
             }
-            layers.push(Layer::prepare(spec, filter_batch.map(Rc::new)));
+            layers.push(Layer::prepare(index, spec, filter_batch.map(Rc::new)));
         }
         (layers, symbols)
     }

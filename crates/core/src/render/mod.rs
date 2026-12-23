@@ -25,7 +25,7 @@ pub(crate) mod x4;
 use crate::expression::{self as ex, CanonicalTileId, Value};
 use crate::hash::HashMap;
 use crate::mvt::{self, GeomType};
-use crate::style::{Layer, PropValue};
+use crate::style::{Layer, PropertyValue};
 use crate::tile::{RenderTile, Transform};
 use raster::{Mask, Rgba, Target};
 use std::cell::RefCell;
@@ -364,7 +364,9 @@ fn subdivide(
         crs.resize(initial, [f64::INFINITY; 2]);
     }
     let mut checked = CheckedEdges::default();
-    checked.reset(triangles.len());
+    if max > PROJECTED_SEGMENT {
+        checked.reset(triangles.len());
+    }
     let projected = |i: usize, points: &[[f64; 2]], cache: &mut Vec<[f64; 2]>| -> [f64; 2] {
         if i >= cache.len() {
             cache.resize(i + 1, [f64::INFINITY; 2]);
@@ -390,10 +392,9 @@ fn subdivide(
             }
         }
         let mut long = |a: usize, b: usize, points: &[[f64; 2]]| {
-            let key = (a.min(b), a.max(b));
-            if mids.contains_key(&key) {
-                return true;
-            }
+            // Shared edges have the same length in both directions. Only the
+            // adaptive interval can need a cached bend decision. The midpoint
+            // itself is shared by mids.entry below for every split.
             let (p, q) = (points[start + a], points[start + b]);
             let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
             if d2 > max * max {
@@ -401,6 +402,9 @@ fn subdivide(
             }
             if d2 <= PROJECTED_SEGMENT * PROJECTED_SEGMENT {
                 return false;
+            }
+            if mids.contains_key(&(a.min(b), a.max(b))) {
+                return true;
             }
             checked.test(a, b, || {
                 let pa = projected(a, points, crs);
@@ -624,18 +628,48 @@ impl SourceFeatureStates {
 
 pub(crate) type FeatureStates = HashMap<String, SourceFeatureStates>;
 
+/// How SDF text edges are antialiased.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextQuality {
+    /// GL JS's edge width, for matching its render tests.
+    #[default]
+    GlJs,
+    /// A narrower edge closer to exact glyph coverage. Glyphs drawn from
+    /// declared fonts also keep their coverage linear instead of thickening
+    /// it like TinySDF.
+    Sharp,
+}
+
+impl TextQuality {
+    /// Half-width of the edge ramp in SDF units at 24 px and a pixel ratio of 1.
+    pub(crate) fn edge_gamma(self) -> f32 {
+        match self {
+            Self::GlJs => 0.105,
+            Self::Sharp => 0.08,
+        }
+    }
+
+    pub(crate) fn linear_sdf(self) -> bool {
+        self == Self::Sharp
+    }
+}
+
+// Group by target dimensions (and clip) so cache hits can borrow the ordered tile slice.
+type TileCache<K, T> = RefCell<HashMap<K, HashMap<Vec<RenderTile>, Rc<Vec<T>>>>>;
+
 pub struct Ctx<'a> {
     pub transform: &'a Transform,
+    pub text_quality: TextQuality,
     #[cfg(feature = "font-faces")]
-    pub script_check: &'a dyn Fn(&str) -> bool,
-    pub images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>,
+    pub script_check: &'a (dyn Fn(&str) -> bool + Sync),
+    pub images: &'a crate::sprite::ImageMap,
     global_state: Option<&'a ex::GlobalState>,
     feature_states: Option<&'a FeatureStates>,
     // A context borrows one immutable transform and lives for one render. Keeping the
     // cache here avoids stale masks after a camera clamp or a change in resolved tiles.
-    masks: RefCell<HashMap<(usize, usize, Vec<RenderTile>), Rc<Vec<Mask>>>>,
+    masks: TileCache<(usize, usize), Mask>,
     /// `tiles_inside` by masks and area.
-    tiles_inside: RefCell<HashMap<(usize, usize, Vec<RenderTile>, [usize; 4]), Rc<Vec<bool>>>>,
+    tiles_inside: TileCache<(usize, usize, [usize; 4]), bool>,
     /// Backfilled DEM tiles by source id, aligned with the source's resolved tiles.
     dems: RefCell<HashMap<String, Rc<Vec<Option<dem::DemTile>>>>>,
     /// `rotations` by tile.
@@ -646,6 +680,9 @@ pub struct Ctx<'a> {
     smooth_tiles: RefCell<HashMap<RenderTile, (TileSmooth, Option<TileScreenQuad>)>>,
     /// Inputs required by all layers sharing each layout group's buckets.
     bucket_inputs: &'a [BucketInputs],
+    queryable: bool,
+    /// Active paint transitions at the current animation timestamp, if any.
+    paint_transitions: Option<&'a crate::transition::PaintTransitions>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -774,6 +811,18 @@ pub struct TileFeatures<'a> {
 }
 
 impl TileFeatures<'_> {
+    /// Circle and heatmap layers draw each vertex once in its owning tile.
+    /// Round before testing ownership, just as for the full scaled geometry.
+    fn points_in_tile(&self, index: usize) -> impl Iterator<Item = [f64; 2]> {
+        let scale = EXTENT / self.layer.extent as f64;
+        self.layer.features[index]
+            .geometry
+            .points()
+            .iter()
+            .map(move |p| scale_point(p, scale))
+            .filter(|[x, y]| (0.0..EXTENT).contains(x) && (0.0..EXTENT).contains(y))
+    }
+
     pub(crate) fn scaled_geometry(&self, index: usize) -> Vec<Vec<[f64; 2]>> {
         let scale = EXTENT / self.layer.extent as f64;
         self.layer.features[index]
@@ -1038,6 +1087,35 @@ impl FillPolygon {
         outside_clip_padded(&[[l, t], [r, t], [r, b], [l, b]].map(to_screen), clip, pad)
     }
 
+    fn triangulate<'a>(
+        points: &[[f64; 2]],
+        ring_lens: &[usize],
+        earcut: &mut Option<earcut::Earcut<f64>>,
+        holes: &mut Vec<usize>,
+        indices: &'a mut Vec<usize>,
+    ) -> &'a [usize] {
+        if ring_lens.len() == 1 {
+            let m = points.len() - usize::from(points.len() >= 2 && points.first() == points.last());
+            if m < 3 {
+                return &[];
+            }
+            if m == 3 {
+                return &[0, 1, 2];
+            }
+        }
+        holes.clear();
+        let mut offset = 0;
+        for (k, &len) in ring_lens.iter().enumerate() {
+            if k != 0 {
+                holes.push(offset);
+            }
+            offset += len;
+        }
+        indices.clear();
+        earcut.get_or_insert_with(earcut::Earcut::new).earcut_slice(points, holes, indices);
+        indices
+    }
+
     /// Ensure this polygon's triangulation is populated in `storage`.
     fn ensure_triangles<'a>(
         &self,
@@ -1050,31 +1128,7 @@ impl FillPolygon {
     ) -> &'a [usize] {
         let range = self.triangles.get_or_init(|| {
             let start = storage.len();
-            if ring_lens.len() == 1 {
-                let m = if points.len() >= 2 && points[0] == points[points.len() - 1] {
-                    points.len() - 1
-                } else {
-                    points.len()
-                };
-                if m < 3 {
-                    return start..start;
-                }
-                if m == 3 {
-                    storage.extend_from_slice(&[0, 1, 2]);
-                    return start..storage.len();
-                }
-            }
-            holes.clear();
-            let mut offset = 0;
-            for (k, &len) in ring_lens.iter().enumerate() {
-                if k != 0 {
-                    holes.push(offset);
-                }
-                offset += len;
-            }
-            indices.clear();
-            earcut.get_or_insert_with(earcut::Earcut::new).earcut_slice(points, holes, indices);
-            storage.extend_from_slice(indices);
+            storage.extend_from_slice(Self::triangulate(points, ring_lens, earcut, holes, indices));
             start..storage.len()
         });
         &storage[range.clone()]
@@ -1109,11 +1163,24 @@ impl FillPolygon {
                     return start..storage.len();
                 }
             }
-            let tris = self.ensure_triangles(points, ring_lens, triangles_storage, earcut, holes, indices);
-            if tris.len() <= 3 {
-                return start..start;
+            // A solid scan reuses the outline. Keep Mercator indices in scratch
+            // until a pattern or triangle fallback actually needs them.
+            if let Some(range) = self.triangles.get() {
+                let tris = &triangles_storage[range.clone()];
+                if tris.len() > 3 {
+                    triangle_outline(points, tris, storage, edges);
+                }
+            } else {
+                let tris = Self::triangulate(points, ring_lens, earcut, holes, indices);
+                if tris.len() > 3 {
+                    triangle_outline(points, tris, storage, edges);
+                }
+                if start == storage.len() {
+                    let base = triangles_storage.len();
+                    triangles_storage.extend_from_slice(tris);
+                    let _ = self.triangles.set(base..triangles_storage.len());
+                }
             }
-            triangle_outline(points, tris, storage, edges);
             start..storage.len()
         });
         (!range.is_empty()).then(|| &storage[range.clone()])
@@ -1145,7 +1212,7 @@ impl FillBucket {
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Self {
         let mut rounding = (meters > 0.)
             .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
-        let features = ctx.filtered_features(layer, tf, Some("fill-sort-key"), false);
+        let features = ctx.bucket_features(layer, tf, Some("fill-sort-key"));
         let mut rings = BucketPaths::default();
         let mut earcut: Option<earcut::Earcut<f64>> = None;
         let mut holes = Vec::new();
@@ -1378,23 +1445,23 @@ impl FillBucket {
     }
 }
 
-/// A feature ready for bucket building: geometry in EXTENT (8192) units.
+/// Feature metadata for bucket building. Only spatial expressions need owned geometry here.
 #[derive(Clone)]
 pub struct BucketFeature {
     pub feature: ex::Feature,
     /// Original feature ID (preserving 64-bit MVT integers and exact promoted strings) for `feature-state`.
     pub id: Option<mvt::FeatureId>,
     pub ty: GeomType,
-    pub geometry: Vec<Vec<[f64; 2]>>,
     pub sort_key: f64,
     /// Index of the feature in its source layer.
     pub index: usize,
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(transform: &'a Transform, images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>) -> Self {
+    pub fn new(transform: &'a Transform, images: &'a crate::sprite::ImageMap) -> Self {
         Self {
             transform,
+            text_quality: TextQuality::GlJs,
             images,
             #[cfg(feature = "font-faces")]
             script_check: &crate::symbol::is_supported_script,
@@ -1407,18 +1474,41 @@ impl<'a> Ctx<'a> {
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
             bucket_inputs: &[],
+            queryable: false,
+            paint_transitions: None,
         }
     }
 
-    pub(crate) fn with_bucket_inputs(mut self, groups: &'a [BucketInputs]) -> Self {
+    pub(crate) fn with_bucket_inputs(mut self, groups: &'a [BucketInputs], queryable: bool) -> Self {
         self.bucket_inputs = groups;
+        self.queryable = queryable;
         self
+    }
+
+    pub(crate) fn with_paint_transitions(
+        mut self,
+        paint_transitions: Option<&'a crate::transition::PaintTransitions>,
+    ) -> Self {
+        self.paint_transitions = paint_transitions;
+        self
+    }
+
+    pub(crate) fn has_paint_transition(&self, layer_index: usize) -> bool {
+        self.paint_transitions.is_some_and(|pt| pt.has_layer(layer_index))
+    }
+
+    pub(crate) fn has_paint_transition_key(&self, layer_index: usize, key: ex::style::Paint) -> bool {
+        self.paint_transitions.is_some_and(|pt| pt.get(layer_index, key).is_some())
+    }
+
+    pub(crate) fn is_paint_transition_unset(&self, layer_index: usize, key: ex::style::Paint) -> bool {
+        self.paint_transitions.is_some_and(|pt| pt.is_unset(layer_index, key))
     }
 
     /// Whether buckets of the layer's layout group need every feature at draw time.
     /// Without the table (tests and one-off contexts), keep them all.
     pub(crate) fn keeps_bucket_features(&self, layer: &Layer) -> bool {
-        self.bucket_inputs.get(layer.layout_group_index()).is_none_or(BucketInputs::per_feature)
+        self.queryable || self.bucket_inputs.get(layer.layout_group_index()).is_none_or(BucketInputs::per_feature)
     }
 
     pub(crate) fn with_state(
@@ -1687,48 +1777,65 @@ impl<'a> Ctx<'a> {
     /// A tile owns its quad except where a higher-zoom child covers it. The whole
     /// ordered tile set matters: layers can share masks only for the same coverage.
     pub fn masks(&self, tiles: &[RenderTile], w: usize, h: usize) -> Rc<Vec<Mask>> {
-        let key = (w, h, tiles.to_vec());
-        if let Some(cached) = self.masks.borrow().get(&key) {
+        let mut cache = self.masks.borrow_mut();
+        let by_tiles = cache.entry((w, h)).or_default();
+        if let Some(cached) = by_tiles.get(tiles) {
             return Rc::clone(cached);
         }
-        if let Some(world) = self.transform.warp().filter(|p| p.size == [w, h]) {
-            let masks = Rc::new(projected_masks(tiles, w, h, world, self.transform.central_x()));
-            self.masks.borrow_mut().insert(key, Rc::clone(&masks));
-            return masks;
-        }
-        let quads: Vec<Mask> = tiles.iter().map(|t| self.tile_mask(t, w, h)).collect();
-        let masks = Rc::new(
-            tiles
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    let mut m = quads[i].clone();
-                    for (j, u) in tiles.iter().enumerate() {
-                        if u.canonical.z > t.canonical.z
-                            && u.wrap == t.wrap
-                            && u.canonical.parent_at(t.canonical.z) == t.canonical
-                        {
-                            m.subtract(&quads[j]);
-                        }
-                    }
-                    m
-                })
-                .collect(),
-        );
-        self.masks.borrow_mut().insert(key, Rc::clone(&masks));
+        let masks = Rc::new(match self.transform.warp().filter(|p| p.size == [w, h]) {
+            Some(world) => projected_masks(tiles, w, h, world, self.transform.central_x()),
+            None => self.quad_masks(tiles, w, h),
+        });
+        by_tiles.insert(tiles.to_vec(), Rc::clone(&masks));
         masks
+    }
+
+    fn quad_masks(&self, tiles: &[RenderTile], w: usize, h: usize) -> Vec<Mask> {
+        let quads: Vec<Mask> = tiles.iter().map(|t| self.tile_mask(t, w, h)).collect();
+        if tiles.array_windows().all(|[a, b]| a.canonical.z == b.canonical.z) {
+            return quads;
+        }
+        // Subtract the original child quads even when a child has children of its own.
+        let mut masks = quads.clone();
+        for (t, mask) in tiles.iter().zip(&mut masks) {
+            for (u, child) in tiles.iter().zip(&quads) {
+                if u.canonical.z > t.canonical.z
+                    && u.wrap == t.wrap
+                    && u.canonical.parent_at(t.canonical.z) == t.canonical
+                {
+                    mask.subtract(child);
+                }
+            }
+        }
+        masks
+    }
+
+    /// Raster and DEM tiles at one zoom abut. Only fallback parents need clipping.
+    pub fn raster_masks(
+        &self,
+        resolved: &[(RenderTile, crate::tile::TileId)],
+        w: usize,
+        h: usize,
+    ) -> Option<Rc<Vec<Mask>>> {
+        let zoom = resolved.first()?.0.canonical.z;
+        if resolved.iter().all(|(tile, _)| tile.canonical.z == zoom) {
+            return None;
+        }
+        let tiles: Vec<_> = resolved.iter().map(|&(tile, _)| tile).collect();
+        Some(self.masks(&tiles, w, h))
     }
 
     /// Whether each tile's mask (`masks`) has a pixel in the area `inside`. A tile with none cannot
     /// change a pixel there in the layers clipped to the masks (fill, line), e.g. a tile read only
     /// for the labels of a margin.
     pub fn tiles_inside(&self, tiles: &[RenderTile], w: usize, h: usize, inside: [usize; 4]) -> Rc<Vec<bool>> {
-        let key = (w, h, tiles.to_vec(), inside);
-        if let Some(cached) = self.tiles_inside.borrow().get(&key) {
+        let mut cache = self.tiles_inside.borrow_mut();
+        let by_tiles = cache.entry((w, h, inside)).or_default();
+        if let Some(cached) = by_tiles.get(tiles) {
             return Rc::clone(cached);
         }
         let found = Rc::new(self.masks(tiles, w, h).iter().map(|m| m.has_pixel_inside(inside)).collect::<Vec<_>>());
-        self.tiles_inside.borrow_mut().insert(key, Rc::clone(&found));
+        by_tiles.insert(tiles.to_vec(), Rc::clone(&found));
         found
     }
 
@@ -1736,20 +1843,9 @@ impl<'a> Ctx<'a> {
         CanonicalTileId { z: tile.canonical.z, x: tile.canonical.x, y: tile.canonical.y }
     }
 
-    /// Filter and prepare a tile layer's features (MapLibre `populate`): geometry scaled to
-    /// EXTENT, filter evaluated at the tile's zoom, sorted by `sort_key_prop` if set.
+    /// Filter at the tile's zoom and sort by `sort_key_prop` if set.
+    /// Each bucket reads the selected geometry in the form it needs.
     pub fn bucket_features(&self, layer: &Layer, tf: &TileFeatures, sort_key_prop: Option<&str>) -> Vec<BucketFeature> {
-        self.filtered_features(layer, tf, sort_key_prop, true)
-    }
-
-    /// `bucket_features`, with empty `BucketFeature::geometry` unless `with_geometry`.
-    pub fn filtered_features(
-        &self,
-        layer: &Layer,
-        tf: &TileFeatures,
-        sort_key_prop: Option<&str>,
-        with_geometry: bool,
-    ) -> Vec<BucketFeature> {
         if tf.layer.features.is_empty() {
             return Vec::new();
         }
@@ -1770,16 +1866,12 @@ impl<'a> Ctx<'a> {
             .map_or_else(|| layer.needs_geometry(), |g| g.geometry_readers != 0);
         let mut prepare = |index: usize, accepted: bool| {
             let f = &tf.layer.features[index];
-            let scale_geometry = || tf.scaled_geometry(index);
-            // Most filters only inspect properties. Avoid allocating and transforming
-            // geometry for rejected features; geometry expressions still see EXTENT units.
-            let geometry = needs_geometry.then(scale_geometry);
             let mut id = f.id.clone();
             let mut feature = ex::Feature::new(f.properties.clone());
             feature.id = id.as_ref().map(mvt::FeatureId::to_value);
             feature.geometry_type = Some(geometry_type(f.ty));
-            if let Some(g) = &geometry {
-                feature = feature.with_geometry(g.clone());
+            if needs_geometry {
+                feature = feature.with_geometry(tf.scaled_geometry(index));
             }
             if !accepted && let Some(filter) = filter {
                 let ctx = self.eval_context(zoom).with_feature(&feature).with_canonical(canonical);
@@ -1787,7 +1879,6 @@ impl<'a> Ctx<'a> {
                     return;
                 }
             }
-            let geometry = if with_geometry { geometry.unwrap_or_else(scale_geometry) } else { Vec::new() };
             let sort_key = match sort_prop {
                 Some(p) => num(&p.evaluate(&self.eval_context(zoom).with_feature(&feature).with_canonical(canonical))),
                 None => 0.0,
@@ -1799,7 +1890,7 @@ impl<'a> Ctx<'a> {
                     id = feature.id.clone().map(mvt::FeatureId::from);
                 }
             }
-            out.push(BucketFeature { feature, id, ty: f.ty, geometry, sort_key, index });
+            out.push(BucketFeature { feature, id, ty: f.ty, sort_key, index });
         };
         let mut cache = self.filter_matches.borrow_mut();
         let matched = layer.filter_batch.as_ref().map(|batch| {
@@ -1808,7 +1899,7 @@ impl<'a> Ctx<'a> {
                 let env = self.eval_environment(display).with_filter_zoom(zoom);
                 batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
             });
-            result.features(batch.slot())
+            result.features_for(batch)
         });
         if let Some(indices) = matched {
             for &index in indices {
@@ -1833,18 +1924,31 @@ impl<'a> Ctx<'a> {
         f: Option<&BucketFeature>,
         tile: &RenderTile,
     ) -> Value {
-        self.eval_paint(layer, layer.paint(name), f, tile, self.transform.zoom)
+        let resolved = name.resolve();
+        let (prop, key) = match resolved {
+            Ok(key) => (layer.paint(key), Some(key)),
+            Err(raw) => (layer.paint(raw), <ex::style::Paint as ex::style::Key>::from_name(raw)),
+        };
+        if let Some(transitions) = self.paint_transitions
+            && let Some(key) = key
+            && let Some(active) = transitions.get(layer.index, key)
+        {
+            return active
+                .evaluate(transitions.now_ms(), prop, &|p| self.eval_paint(layer, p, f, tile, self.transform.zoom));
+        }
+        self.eval_paint(layer, prop, f, tile, self.transform.zoom)
     }
 
     pub(crate) fn eval_paint(
         &self,
         layer: &Layer,
-        p: &PropValue,
+        p: &PropertyValue,
         f: Option<&BucketFeature>,
         tile: &RenderTile,
         zoom: f64,
     ) -> Value {
-        let lookup = |name: &str| self.images.contains_key(name);
+        let names = self.images.names();
+        let lookup = |name: &str| names.contains(name);
         let mut input = self.eval_context(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
         if let Some(f) = f {
             input.set_feature(Some(&f.feature));
@@ -1867,8 +1971,9 @@ impl<'a> Ctx<'a> {
         self.eval(layer.layout(name), f, tile, tile.overscaled_z as f64)
     }
 
-    pub(crate) fn eval(&self, p: &PropValue, f: Option<&BucketFeature>, tile: &RenderTile, zoom: f64) -> Value {
-        let lookup = |name: &str| self.images.contains_key(name);
+    pub(crate) fn eval(&self, p: &PropertyValue, f: Option<&BucketFeature>, tile: &RenderTile, zoom: f64) -> Value {
+        let names = self.images.names();
+        let lookup = |name: &str| names.contains(name);
         let mut input = self.eval_context(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
         input.set_feature(f.map(|f| &f.feature));
         p.evaluate(&input)
@@ -1887,7 +1992,7 @@ impl<'a> Ctx<'a> {
             _ => return [0.0, 0.0],
         };
         let zoom = self.transform.zoom;
-        let t = num2(&self.eval_paint(layer, layer.paint(translate), None, tile, zoom));
+        let t = num2(&self.paint(layer, translate, None, tile));
         let anchor = self.eval_paint(layer, layer.paint(anchor), None, tile, zoom);
         if anchor.as_str() == Some("viewport") {
             // Screen-aligned: undo the map rotation.
@@ -1974,7 +2079,7 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
     // MapLibre skips the layer.
     let image = if layer.paint_properties().is_set(crate::expression::style::Paint::BackgroundPattern) {
         let v = ctx.eval(layer.paint(crate::expression::style::Paint::BackgroundPattern), None, &tile, t.zoom.floor());
-        match pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) {
+        match pattern::image_name(&v).and_then(|n| ctx.images.get(n)) {
             Some(img) => Some(img),
             None => return false,
         }
@@ -2106,6 +2211,7 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
 
 /// How a fill feature is painted: plain color, or an image pattern (optionally SDF, tinted
 /// with the fill color).
+#[derive(Clone, Copy)]
 enum FillPaint<'a> {
     Color(Rgba),
     Pattern { img: &'a crate::sprite::StyleImage, tint: Rgba, opacity: f32 },
@@ -2150,7 +2256,6 @@ fn outside_clip_padded(screen: &[[f64; 2]], [left, top, right, bottom]: [usize; 
         || (y > b && screen.iter().all(|p| p[1] > b))
 }
 
-/// Returns whether anything was drawn in `Pass::Opaque`.
 /// Appends the screen positions of `points`. Warped views project them together
 /// (see `Transform::world_to_screen_batch`); Mercator maps each point directly.
 fn extend_screen(
@@ -2169,8 +2274,104 @@ fn extend_screen(
     }
 }
 
-pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], pass: Pass) -> bool {
-    let has_outline_color = layer.paint_properties().is_set(crate::expression::style::Paint::FillOutlineColor);
+/// The interior and outline must cull the same polygons in the same order when
+/// the outline borrows projected ring vertices from the interior pass.
+struct FillProjection<'a> {
+    transform: &'a Transform,
+    smoothness: TileSmooth,
+    quad: Option<TileScreenQuad>,
+    flat_pad: f64,
+    clip_z0: bool,
+    pure_globe_untranslated: bool,
+}
+
+impl<'a> FillProjection<'a> {
+    fn new(ctx: &Ctx<'a>, tile: &RenderTile, tr: [f64; 2]) -> Self {
+        let transform = ctx.transform;
+        let warp = transform.warp();
+        let untranslated = tr == [0.0, 0.0];
+        let globe = warp.filter(|w| w.is_globe());
+        let clip_z0 = globe.is_some() && tile.canonical.z == 0;
+        let (smoothness, quad) = if untranslated && !clip_z0 && warp.is_some_and(|w| w.bounded_aspect()) {
+            ctx.tile_smooth_entry(tile)
+        } else {
+            (TileSmooth::Rough, None)
+        };
+        let flat_pad = if smoothness == TileSmooth::Flat {
+            let overzoom = 2f64.powf((transform.zoom - tile.overscaled_z as f64).max(0.0));
+            1.0 + overzoom * transform.pixel_ratio * BEND_PX
+        } else {
+            1.0
+        };
+        Self {
+            transform,
+            smoothness,
+            quad,
+            flat_pad,
+            clip_z0,
+            pure_globe_untranslated: untranslated && globe.is_some_and(|w| w.globeness() >= 0.9999),
+        }
+    }
+
+    /// The tile's approximation is valid only within its sampled buffer.
+    fn is_smooth(&self, polygon: &FillPolygon) -> bool {
+        self.smoothness != TileSmooth::Rough
+            && !polygon.edge
+            && f64::from(polygon.bounds[0]) >= -SMOOTH_BUFFER
+            && f64::from(polygon.bounds[1]) >= -SMOOTH_BUFFER
+            && f64::from(polygon.bounds[2]) <= EXTENT + SMOOTH_BUFFER
+            && f64::from(polygon.bounds[3]) <= EXTENT + SMOOTH_BUFFER
+    }
+
+    fn off_screen(
+        &self,
+        polygon: &FillPolygon,
+        smooth: bool,
+        to_screen: &impl Fn([f64; 2]) -> [f64; 2],
+        clip: [usize; 4],
+    ) -> bool {
+        if !self.transform.is_projected() {
+            return polygon.off_screen(to_screen, clip, self.transform.bearing_rad == 0.);
+        }
+        if !smooth || self.smoothness != TileSmooth::Flat {
+            return false;
+        }
+        match &self.quad {
+            Some(q) => polygon.off_screen_padded(&|p| q.eval(p), clip, self.flat_pad),
+            None => polygon.off_screen_padded(to_screen, clip, self.flat_pad),
+        }
+    }
+}
+
+/// Per-tile inputs retained until every interior has been drawn.
+struct PreparedOutlines<'a, F> {
+    mask: &'a Mask,
+    bucket: Rc<FillBucket>,
+    outlines: Vec<(std::ops::Range<usize>, FillPaint<'a>, Option<[f32; 2]>)>,
+    projected: Vec<[f64; 2]>,
+    projection: FillProjection<'a>,
+    to_world: F,
+    pattern: Option<pattern::TilePattern>,
+}
+
+/// Returns whether anything was drawn in `Pass::Opaque`.
+pub fn draw_fill(
+    target: &mut Target,
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    pass: Pass,
+    mut index: Option<&mut crate::FeatureIndex>,
+) -> bool {
+    // Capture in style order, including the outline pass of an opaque fill.
+    if let Some(index) = &mut index {
+        index.begin_layer(layer, target.clip);
+    }
+    let transitioning = ctx.has_paint_transition(layer.index);
+    let has_outline_color = !ctx
+        .is_paint_transition_unset(layer.index, crate::expression::style::Paint::FillOutlineColor)
+        && (layer.paint_properties().is_set(crate::expression::style::Paint::FillOutlineColor)
+            || ctx.has_paint_transition_key(layer.index, crate::expression::style::Paint::FillOutlineColor));
     let has_pattern = layer.paint_properties().is_set(crate::expression::style::Paint::FillPattern);
     let constant_opaque = !has_pattern
         && layer.paint(crate::expression::style::Paint::FillColor).is_constant()
@@ -2193,24 +2394,15 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let mut covered = raster::BitSet::zeroed(if outline_hidden && pass == Pass::All { target.w * target.h } else { 0 });
     let pattern_prop = layer.paint(crate::expression::style::Paint::FillPattern);
     // Shared layouts can have different paint, so combine groups only at draw time.
-    let shared_paint = !has_pattern
+    let shared_paint = !transitioning
+        && !has_pattern
         && layer.paint(crate::expression::style::Paint::FillColor).is_feature_constant()
         && layer.paint(crate::expression::style::Paint::FillOpacity).is_feature_constant()
         && (!has_outline_color || layer.paint(crate::expression::style::Paint::FillOutlineColor).is_feature_constant());
-    // Per tile: its bucket and the features to outline (polygon range, outline paint,
-    // and the fill pattern's size if any). The edges are computed again in the outline pass:
-    // holding them meanwhile took more memory than the buckets.
+    // Holding all edges until the outline pass took more memory than the buckets.
     let mut prepared = Vec::new();
-    // Tile point → translated world pixel; `world_to_screen` of it is the screen position.
-    let world_of = |tf: &TileFeatures| {
-        let to_world = ctx.tile_to_world(&tf.tile);
-        let tr = ctx.translate(layer, "fill", &tf.tile);
-        move |p: [f64; 2]| {
-            let w = to_world(p);
-            [w[0] + tr[0], w[1] + tr[1]]
-        }
-    };
-    let lookup = |name: &str| ctx.images.contains_key(name);
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut fill_scan = None;
     let mut fill_needs_state = false;
@@ -2225,11 +2417,11 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
     let mut pole_edges: Vec<(usize, usize, bool)> = Vec::new();
     let mut vary = Vec::new();
     let vary_of = |vary: &mut Vec<[f32; 2]>,
-                   tp: &pattern::TilePattern,
+                   tp: Option<&pattern::TilePattern>,
                    size: Option<[f32; 2]>,
                    points: &[[f64; 2]],
                    screen: &[[f64; 2]]| {
-        if let Some(size) = size {
+        if let Some((tp, size)) = tp.zip(size) {
             vary.clear();
             vary.extend(points.iter().zip(screen).map(|(p, s)| tp.pos(size, *p, *s)));
         }
@@ -2253,14 +2445,21 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         };
         let bucket = tf.bucket_keyed(key, || FillBucket::new(layer, ctx, tf, meters));
         let Some((first, _)) = bucket.groups.first() else { continue };
+        if let Some(index) = &mut index {
+            index.begin_tile(tf.mask);
+        }
         let mut outline = bucket.outline.borrow_mut();
         let mut triangles_buf = bucket.triangles.borrow_mut();
         let mut edge_cache = ctx.transform.is_projected().then(|| bucket.edge_cache.borrow_mut());
-        let to_world = world_of(tf);
+        let tr = ctx.translate(layer, "fill", &tf.tile);
+        let projection = FillProjection::new(ctx, &tf.tile, tr);
+        let world = ctx.tile_to_world(&tf.tile);
+        let to_world = move |p| {
+            let w = world(p);
+            [w[0] + tr[0], w[1] + tr[1]]
+        };
         let to_screen = |p: [f64; 2]| ctx.transform.world_to_screen(to_world(p));
-        let (pure_globe_untranslated, tr_key) = if let Some(warp) = ctx.transform.warp() {
-            let tr = ctx.translate(layer, "fill", &tf.tile);
-            let tr_key = [(tr[0] / ctx.transform.world_size).to_bits(), (tr[1] / ctx.transform.world_size).to_bits()];
+        let tr_key = if let Some(warp) = ctx.transform.warp() {
             let sk = warp.screen_key();
             if let Some(cache) = edge_cache.as_mut()
                 && cache.screen_key != sk
@@ -2269,25 +2468,25 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 cache.elements = 0;
                 cache.screen_key = sk;
             }
-            (tr == [0.0, 0.0] && warp.is_globe() && warp.globeness() >= 0.9999, tr_key)
+            tr.map(|v| (v / ctx.transform.world_size).to_bits())
         } else {
-            (false, [0; 2])
+            [0; 2]
         };
-        let mirrored = if pure_globe_untranslated {
+        let mirrored = if projection.pure_globe_untranslated {
             false
         } else {
             let [o, x, y] = [[0.0, 0.0], [EXTENT, 0.0], [0.0, EXTENT]].map(&to_screen);
             (x[0] - o[0]) * (y[1] - o[1]) - (x[1] - o[1]) * (y[0] - o[0]) < 0.0
         };
-        let tp = pattern::TilePattern::new(ctx, &tf.tile);
+        let tp = has_pattern.then(|| pattern::TilePattern::new(ctx, &tf.tile));
         let mut outlines = Vec::new();
         // In the combined pass the outline visits the same rings in fill order.
         // Edge polygons are retriangulated on screen and cannot share those vertices.
         let mut projected = Vec::new();
         let reuse = ctx.transform.is_projected() && antialias && pass == Pass::All;
         let shared = [(*first, 0..bucket.polygons.len())];
-        let groups = if shared_paint { &shared[..] } else { &bucket.groups };
-        if !shared_paint && fill_scan.is_none() {
+        let groups = if shared_paint && index.is_none() { &shared[..] } else { &bucket.groups };
+        if !shared_paint && !transitioning && fill_scan.is_none() {
             use ex::style::Paint;
             let keys: &[Paint] = if has_outline_color {
                 &[Paint::FillOpacity, Paint::FillColor, Paint::FillOutlineColor]
@@ -2301,25 +2500,6 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         if let Some(scan) = &mut fill_scan {
             scan.set_tile(Ctx::canonical(&tf.tile));
         }
-        let tile_warp = ctx.transform.warp();
-        let tile_bounded = tile_warp.is_some_and(|w| w.bounded_aspect());
-        let no_translate = ctx.translate(layer, "fill", &tf.tile) == [0.0, 0.0];
-        let tile_smooth = tile_bounded && no_translate && ctx.smooth_tile(&tf.tile);
-        let tile_flat = tile_smooth && ctx.flat_tile(&tf.tile);
-        let tile_quad = if tile_smooth { ctx.tile_screen_quad(&tf.tile) } else { None };
-        let flat_pad = if tile_flat {
-            let overzoom = 2f64.powf((ctx.transform.zoom - tf.tile.overscaled_z as f64).max(0.0));
-            1.0 + overzoom * ctx.transform.pixel_ratio * BEND_PX
-        } else {
-            1.0
-        };
-        let poly_near = |polygon: &FillPolygon| {
-            f64::from(polygon.bounds[0]) >= -SMOOTH_BUFFER
-                && f64::from(polygon.bounds[1]) >= -SMOOTH_BUFFER
-                && f64::from(polygon.bounds[2]) <= EXTENT + SMOOTH_BUFFER
-                && f64::from(polygon.bounds[3]) <= EXTENT + SMOOTH_BUFFER
-        };
-        let clip_z0_tile = tile_warp.is_some_and(|w| w.is_globe()) && tf.tile.canonical.z == 0;
         for (i, polygons) in groups {
             let f = &bucket.features[*i];
             let (opacity, fill_color, tint_color, outline_color) = if let Some(scan) = fill_scan.as_mut() {
@@ -2372,7 +2552,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 } else {
                     ctx.eval_paint(layer, pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
                 };
-                let Some(img) = pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) else { continue };
+                let Some(img) = pattern::image_name(&v).and_then(|n| ctx.images.get(n)) else { continue };
                 FillPaint::Pattern { img, tint: tint_color.unwrap(), opacity: opacity as f32 }
             } else {
                 FillPaint::Color(fill_color)
@@ -2383,53 +2563,38 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 FillPaint::Color(c) => raster::opaque_pixel(c),
                 FillPaint::Pattern { .. } => None,
             };
-            let size = match &paint {
-                FillPaint::Pattern { img, .. } => pattern::display_size(img),
-                FillPaint::Color(_) => [1.0, 1.0],
-            };
-            let outline_paint = if let Some(c) = outline_color {
-                FillPaint::Color(c)
-            } else {
-                match &paint {
-                    FillPaint::Color(c) => FillPaint::Color(*c),
-                    FillPaint::Pattern { img, tint, opacity } => {
-                        FillPaint::Pattern { img, tint: *tint, opacity: *opacity }
-                    }
-                }
-            };
             // Only patterns read the varying (outlines too: theirs is a color or this pattern).
-            let pattern_size = matches!(paint, FillPaint::Pattern { .. }).then_some(size);
+            let pattern_size = match paint {
+                FillPaint::Pattern { img, .. } => Some(pattern::display_size(img)),
+                FillPaint::Color(_) => None,
+            };
             if antialias && opacity >= 0.01 {
-                let outline_size = matches!(outline_paint, FillPaint::Pattern { .. }).then_some(size);
+                let (outline_paint, outline_size) = match outline_color {
+                    Some(c) => (FillPaint::Color(c), None),
+                    None => (paint, pattern_size),
+                };
                 outlines.push((polygons.clone(), outline_paint, outline_size));
             }
-            if opacity < 0.01 || pass == Pass::Translucent {
+            let skip_interior = opacity < 0.01 || pass == Pass::Translucent;
+            if skip_interior && index.is_none() {
                 continue;
             }
             for poly_idx in polygons.clone() {
                 let polygon = &bucket.polygons[poly_idx];
-                let is_smooth_poly = tile_smooth && !polygon.edge && !clip_z0_tile && poly_near(polygon);
-                let is_flat_poly = tile_flat && is_smooth_poly;
-                if tile_warp.is_none() && polygon.off_screen(&to_screen, target.clip, ctx.transform.bearing_rad == 0.) {
+                let is_smooth_poly = projection.is_smooth(polygon);
+                if projection.off_screen(polygon, is_smooth_poly, &to_screen, target.clip) {
                     continue;
-                }
-                if is_flat_poly {
-                    let off = match tile_quad {
-                        Some(q) => polygon.off_screen_padded(&|p| q.eval(p), target.clip, flat_pad),
-                        None => polygon.off_screen_padded(&to_screen, target.clip, flat_pad),
-                    };
-                    if off {
-                        continue;
-                    }
                 }
                 let points = &bucket.points[polygon.points.clone()];
                 let ring_lens = &bucket.ring_lens[polygon.ring_lens.clone()];
-                let globe_outline =
-                    if pure_globe_untranslated && polygon.ring_outline && matches!(paint, FillPaint::Color(_)) {
-                        polygon.outline.get().cloned()
-                    } else {
-                        None
-                    };
+                let globe_outline = if projection.pure_globe_untranslated
+                    && polygon.ring_outline
+                    && matches!(paint, FillPaint::Color(_))
+                {
+                    polygon.outline.get().cloned()
+                } else {
+                    None
+                };
                 let mut ring_only = 0usize;
                 let mut owned_edge: Option<EdgeMesh> = None;
                 let (active_screen, edge_tris): (&[[f64; 2]], Option<&[usize]>) =
@@ -2438,7 +2603,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                             let edge_key = (poly_idx, tf.tile.wrap, tr_key);
                             let cache = edge_cache.as_mut().unwrap();
                             if !cache.entries.contains_key(&edge_key) {
-                                let mesh = edge_triangles(ctx, layer, tf, warp, points, ring_lens);
+                                let mesh = edge_triangles(ctx, &to_world, tf, warp, points, ring_lens);
                                 let cost = mesh.0.len() + mesh.1.len();
                                 if cache.elements + cost <= EDGE_CACHE_MAX_ELEMENTS {
                                     cache.elements += cost;
@@ -2464,7 +2629,7 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                             } else {
                                 points
                             };
-                            if let Some(q) = tile_quad
+                            if let Some(q) = &projection.quad
                                 && is_smooth_poly
                             {
                                 screen.extend(pts.iter().map(|&p| q.eval(p)));
@@ -2481,6 +2646,14 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     };
                 if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(active_screen, target.clip) {
                     continue;
+                }
+                if let Some(index) = &mut index
+                    && !ctx.transform.is_projected()
+                {
+                    index.fill_rings(active_screen, ring_lens);
+                    if skip_interior {
+                        continue;
+                    }
                 }
                 macro_rules! opaque_run {
                     ($px:expr) => {{
@@ -2517,7 +2690,10 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     }};
                 }
                 // Row by row over the whole polygon instead of triangle by triangle.
-                let scanned = if let FillPaint::Color(c) = paint {
+                let scanned = if !skip_interior
+                    && !target.counting_fragments()
+                    && let FillPaint::Color(c) = paint
+                {
                     let boundary = if let Some(range) = globe_outline {
                         Some(&outline[range])
                     } else if !ctx.transform.is_projected() || is_smooth_poly {
@@ -2535,13 +2711,26 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                         None
                     };
                     boundary.is_some_and(|boundary| {
-                        scan.runs(rect.unwrap_or(target.clip), active_screen, boundary, mirrored, |y, x0, x1, count| {
-                            if let Some(px) = opaque {
-                                opaque_run!(px)(y, x0, x1);
-                            } else {
-                                target.blend_run(rect.is_none().then_some(tf.mask), y, x0..x1, c, count);
-                            }
-                        })
+                        let scanned = scan.runs(
+                            rect.unwrap_or(target.clip),
+                            active_screen,
+                            boundary,
+                            mirrored,
+                            |y, x0, x1, count| {
+                                if let Some(px) = opaque {
+                                    opaque_run!(px)(y, x0, x1);
+                                } else {
+                                    target.blend_run(rect.is_none().then_some(tf.mask), y, x0..x1, c, count);
+                                }
+                            },
+                        );
+                        if let Some(index) = &mut index
+                            && scanned
+                            && ctx.transform.is_projected()
+                        {
+                            index.fill_boundary(active_screen, boundary);
+                        }
+                        scanned
                     })
                 } else {
                     false
@@ -2559,13 +2748,26 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                 if !scanned {
                     vary_of(
                         &mut vary,
-                        &tp,
+                        tp.as_ref(),
                         pattern_size,
                         if polygon.edge { active_screen } else { points },
                         active_screen,
                     );
                 }
                 let mut draw_tri = |p: [[f64; 2]; 3], v: [[f32; 2]; 3]| {
+                    if let Some(index) = &mut index
+                        && ctx.transform.is_projected()
+                    {
+                        index.fill_triangle(p);
+                    }
+                    if skip_interior {
+                        return;
+                    }
+                    #[cfg(feature = "render-tests")]
+                    if target.counting_fragments() {
+                        target.count_triangle(tf.mask, p);
+                        return;
+                    }
                     if let Some(px) = opaque {
                         let Some(setup) = raster::Setup::new(rect.unwrap_or(target.clip), p) else { return };
                         setup.runs(opaque_run!(px));
@@ -2597,11 +2799,11 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                             &mut earcut_indices,
                         ),
                     };
-                    let clip_z0 = clip_z0_tile && !polygon.edge;
+                    let clip_z0 = projection.clip_z0 && !polygon.edge;
                     let check_bent = ctx.transform.is_projected()
                         && !polygon.edge
                         && !is_smooth_poly
-                        && (!pure_globe_untranslated || clip_z0);
+                        && (!projection.pure_globe_untranslated || clip_z0);
                     if check_bent {
                         checked.reset(triangles.len());
                     }
@@ -2661,8 +2863,8 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                                 return;
                             }
                             let p = [sa, sb, pole];
-                            let v = match pattern_size {
-                                Some(sz) => [tp.pos(sz, a, sa), tp.pos(sz, b, sb), tp.pos(sz, a, pole)],
+                            let v = match tp.as_ref().zip(pattern_size) {
+                                Some((tp, sz)) => [tp.pos(sz, a, sa), tp.pos(sz, b, sb), tp.pos(sz, a, pole)],
                                 None => [[0.0; 2]; 3],
                             };
                             draw_tri(p, v);
@@ -2703,12 +2905,23 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                     }
                 }
             }
+            if let Some(index) = &mut index {
+                index.finish_feature(tf, f);
+            }
         }
         drop(triangles_buf);
         drop(edge_cache);
         drop(outline);
         if !outlines.is_empty() {
-            prepared.push((tf, bucket, outlines, projected));
+            prepared.push(PreparedOutlines {
+                mask: tf.mask,
+                bucket,
+                outlines,
+                projected,
+                projection,
+                to_world,
+                pattern: tp,
+            });
         }
     }
     // Outlines are drawn after all fills (MapLibre's separate outline pass). Reading `occ`
@@ -2722,77 +2935,47 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
         (true, _) => occ[i] < layer_index || !cull && occ[i] != layer_index,
         _ => true,
     };
-    for (tf, bucket, outlines, projected) in prepared {
-        let rect = tf.mask.rectangle_clip(target.clip);
+    for PreparedOutlines { mask, bucket, outlines, projected, projection, to_world, pattern } in prepared {
+        let rect = mask.rectangle_clip(target.clip);
         let clip_rect = rect.unwrap_or(target.clip);
-        let outline_mask = rect.is_none().then_some(tf.mask);
+        let outline_mask = rect.is_none().then_some(mask);
         let mut cache = projected.as_slice();
-        let to_world = world_of(tf);
         let to_screen = |p: [f64; 2]| ctx.transform.world_to_screen(to_world(p));
-        let tp = pattern::TilePattern::new(ctx, &tf.tile);
-        let tile_warp = ctx.transform.warp();
-        let tile_bounded = tile_warp.is_some_and(|w| w.bounded_aspect());
-        let no_translate = ctx.translate(layer, "fill", &tf.tile) == [0.0, 0.0];
-        let tile_smooth = tile_bounded && no_translate && ctx.smooth_tile(&tf.tile);
-        let tile_flat = tile_smooth && ctx.flat_tile(&tf.tile);
-        let tile_quad = if tile_smooth { ctx.tile_screen_quad(&tf.tile) } else { None };
-        let flat_pad = if tile_flat {
-            let overzoom = 2f64.powf((ctx.transform.zoom - tf.tile.overscaled_z as f64).max(0.0));
-            1.0 + overzoom * ctx.transform.pixel_ratio * BEND_PX
-        } else {
-            1.0
-        };
-        let clip_z0 = tile_warp.is_some_and(|w| w.is_globe()) && tf.tile.canonical.z == 0;
-        let poly_near = |polygon: &FillPolygon| {
-            f64::from(polygon.bounds[0]) >= -SMOOTH_BUFFER
-                && f64::from(polygon.bounds[1]) >= -SMOOTH_BUFFER
-                && f64::from(polygon.bounds[2]) <= EXTENT + SMOOTH_BUFFER
-                && f64::from(polygon.bounds[3]) <= EXTENT + SMOOTH_BUFFER
-        };
+        let clip_z0 = projection.clip_z0;
         for (range, paint, pattern_size) in outlines {
             let solid_blender = match paint {
                 FillPaint::Color(color) => Some(line_segment::Blender::new(color)),
                 FillPaint::Pattern { .. } => None,
             };
             for polygon in &bucket.polygons[range] {
-                let is_smooth_poly = tile_smooth && !polygon.edge && !clip_z0 && poly_near(polygon);
-                let is_flat_poly = tile_flat && is_smooth_poly;
-                if tile_warp.is_none() && polygon.off_screen(&to_screen, target.clip, ctx.transform.bearing_rad == 0.) {
+                let is_smooth_poly = projection.is_smooth(polygon);
+                if projection.off_screen(polygon, is_smooth_poly, &to_screen, target.clip) {
                     continue;
-                }
-                if is_flat_poly {
-                    let off = match tile_quad {
-                        Some(q) => polygon.off_screen_padded(&|p| q.eval(p), target.clip, flat_pad),
-                        None => polygon.off_screen_padded(&to_screen, target.clip, flat_pad),
-                    };
-                    if off {
-                        continue;
-                    }
                 }
                 let points = &bucket.points[polygon.points.clone()];
                 let rings = &bucket.ring_lens[polygon.ring_lens.clone()];
                 // Subdivision appends vertices used only by interior triangles.
-                let points = if ctx.transform.is_projected() { &points[..rings.iter().sum()] } else { points };
-                screen.clear();
-                let count: usize = bucket.ring_lens[polygon.ring_lens.clone()].iter().sum();
-                if !polygon.edge && !cache.is_empty() {
-                    screen.extend_from_slice(&cache[..count]);
-                    cache = &cache[count..];
-                } else if let Some(q) = tile_quad
-                    && is_smooth_poly
-                {
-                    screen.extend(points[..count].iter().map(|&p| q.eval(p)));
+                let points = &points[..rings.iter().sum()];
+                let screen = if !polygon.edge && !cache.is_empty() {
+                    let (ring, rest) = cache.split_at(points.len());
+                    cache = rest;
+                    ring
                 } else {
-                    extend_screen(&mut screen, ctx.transform, &points[..count], &to_world, to_screen);
-                }
-                if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(&screen, target.clip) {
+                    screen.clear();
+                    if let Some(q) = &projection.quad
+                        && is_smooth_poly
+                    {
+                        screen.extend(points.iter().map(|&p| q.eval(p)));
+                    } else {
+                        extend_screen(&mut screen, ctx.transform, points, &to_world, to_screen);
+                    }
+                    screen.as_slice()
+                };
+                if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(screen, target.clip) {
                     continue;
                 }
-                vary_of(&mut vary, &tp, pattern_size, points, &screen);
-                let pure_globe_outline = !polygon.edge
-                    && !clip_z0
-                    && no_translate
-                    && tile_warp.is_some_and(|w| w.is_globe() && w.globeness() >= 0.9999);
+                vary_of(&mut vary, pattern.as_ref(), pattern_size, points, screen);
+                let pure_globe_outline = !polygon.edge && !clip_z0 && projection.pure_globe_untranslated;
                 let mut start = 0;
                 for &len in rings {
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
@@ -2854,18 +3037,12 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
                             continue;
                         }
                         let none = [[0.0; 2]; 2];
-                        raster::line(
-                            target,
-                            &|x, y| tf.mask.get(x, y) && visible(y * w + x),
-                            sa,
-                            sb,
-                            &mut |dist, t| {
-                                let alpha = 1.0 - raster::smoothstep(0.0, 1.0, dist as f32);
-                                let t = t as f32;
-                                let v = [va[0] + (vb[0] - va[0]) * t, va[1] + (vb[1] - va[1]) * t];
-                                Some(paint.shade(v, &none).map(|c| c * alpha))
-                            },
-                        );
+                        raster::line(target, &|x, y| mask.get(x, y) && visible(y * w + x), sa, sb, &mut |dist, t| {
+                            let alpha = 1.0 - raster::smoothstep(0.0, 1.0, dist as f32);
+                            let t = t as f32;
+                            let v = [va[0] + (vb[0] - va[0]) * t, va[1] + (vb[1] - va[1]) * t];
+                            Some(paint.shade(v, &none).map(|c| c * alpha))
+                        });
                     }
                     start += len;
                 }
@@ -2936,7 +3113,34 @@ pub(crate) fn dummy_tile() -> RenderTile {
 
 pub use line::draw_line;
 
-pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) {
+// A map-aligned circle on a globe uses the same subdivided tangent plane
+// for rasterization and picking. Omit any quad crossing the horizon.
+const CIRCLE_STEPS: usize = 4;
+pub(crate) type CircleGrid = [[Option<[f64; 2]>; CIRCLE_STEPS + 1]; CIRCLE_STEPS + 1];
+
+pub(crate) fn circle_triangles(grid: &CircleGrid) -> impl Iterator<Item = ([[f64; 2]; 3], [[f32; 2]; 3])> {
+    let coord = |i| -1. + 2. * i as f32 / CIRCLE_STEPS as f32;
+    (0..CIRCLE_STEPS).flat_map(move |y| {
+        (0..CIRCLE_STEPS)
+            .filter_map(move |x| {
+                let (a, b, c, d) = (grid[y][x]?, grid[y][x + 1]?, grid[y + 1][x + 1]?, grid[y + 1][x]?);
+                let (u, v, s, t) = (coord(x), coord(y), coord(x + 1), coord(y + 1));
+                Some([([a, b, c], [[u, v], [s, v], [s, t]]), ([a, c, d], [[u, v], [s, t], [u, t]])])
+            })
+            .flatten()
+    })
+}
+
+pub fn draw_circle(
+    target: &mut Target,
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    mut index: Option<&mut crate::FeatureIndex>,
+) {
+    if let Some(index) = &mut index {
+        index.begin_layer(layer, target.clip);
+    }
     use ex::style::Paint;
     const KEYS: [Paint; 7] = [
         Paint::CircleRadius,
@@ -2965,13 +3169,15 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
     let dpr = ctx.transform.pixel_ratio;
     let sort_tiles =
         tiles.len() > 1 && !layer.layout(crate::expression::style::Layout::CircleSortKey).is_feature_constant();
-    let shared_paint = KEYS.iter().all(|&k| layer.paint(k).is_feature_constant());
+    let transitioning = ctx.has_paint_transition(layer.index);
+    let shared_paint = !transitioning && KEYS.iter().all(|&k| layer.paint(k).is_feature_constant());
     let shared = shared_paint.then(|| {
         let dummy = dummy_tile();
         let row = KEYS.map(|k| ctx.eval(layer.paint(k), None, &dummy, ctx.transform.zoom));
         paint_from(&row)
     });
-    let lookup = |name: &str| ctx.images.contains_key(name);
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut scan = None;
     let mut needs_state = false;
@@ -2982,11 +3188,12 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
     let scale_with_map = globe_warp.is_some()
         && ctx.paint(layer, crate::expression::style::Paint::CirclePitchScale, None, &dummy_tile()).as_str()
             != Some("viewport");
-    let draw_feature = |target: &mut Target,
-                        to_world: &dyn Fn([f64; 2]) -> [f64; 2],
-                        tr: [f64; 2],
-                        f: &BucketFeature,
-                        p: CirclePaint| {
+    let mut draw_feature = |target: &mut Target,
+                            tf: &TileFeatures,
+                            to_world: &dyn Fn([f64; 2]) -> [f64; 2],
+                            tr: [f64; 2],
+                            f: &BucketFeature,
+                            p: CirclePaint| {
         let CirclePaint { radius, blur, stroke_width, fill, stroke } = p;
         let base_size = (radius + stroke_width) as f64 * dpr;
         let aa_blur = -(1.0 / dpr as f32 / (radius + stroke_width)).max(blur);
@@ -2995,11 +3202,8 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         let interior = interior.iter().any(|&x| x >= 0.5 / 255.0).then_some(interior);
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         let circle4 = x4::Circle::new(fill, stroke, radius, stroke_width, aa_blur, interior);
-        for pt in f.geometry.iter().flatten() {
-            if pt[0] < 0.0 || pt[0] >= EXTENT || pt[1] < 0.0 || pt[1] >= EXTENT {
-                continue;
-            }
-            let w = to_world(*pt);
+        for pt in tf.points_in_tile(f.index) {
+            let w = to_world(pt);
             let Some(c) = ctx.transform.on_map(w) else {
                 continue;
             };
@@ -3039,7 +3243,7 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                 if !scale_with_map {
                     angle_scale /= persp;
                 }
-                const N: usize = 4;
+                const N: usize = CIRCLE_STEPS;
                 let mut grid = [[None; N + 1]; N + 1];
                 for gy in 0..=N {
                     let ey = -1.0 + 2.0 * gy as f64 / N as f64;
@@ -3048,33 +3252,11 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                         grid[gy][gx] = warp.globe_rotate_to_screen(m, ex * angle_scale, ey * angle_scale);
                     }
                 }
-                for gy in 0..N {
-                    let (ey0, ey1) =
-                        ((-1.0 + 2.0 * gy as f64 / N as f64) as f32, (-1.0 + 2.0 * (gy + 1) as f64 / N as f64) as f32);
-                    for gx in 0..N {
-                        let (ex0, ex1) = (
-                            (-1.0 + 2.0 * gx as f64 / N as f64) as f32,
-                            (-1.0 + 2.0 * (gx + 1) as f64 / N as f64) as f32,
-                        );
-                        if let (Some(p00), Some(p10), Some(p11), Some(p01)) =
-                            (grid[gy][gx], grid[gy][gx + 1], grid[gy + 1][gx + 1], grid[gy + 1][gx])
-                        {
-                            raster::triangle(
-                                target,
-                                None,
-                                [p00, p10, p11],
-                                [[ex0, ey0], [ex1, ey0], [ex1, ey1]],
-                                &mut shade,
-                            );
-                            raster::triangle(
-                                target,
-                                None,
-                                [p00, p11, p01],
-                                [[ex0, ey0], [ex1, ey1], [ex0, ey1]],
-                                &mut shade,
-                            );
-                        }
-                    }
+                for (p, uv) in circle_triangles(&grid) {
+                    raster::triangle(target, None, p, uv, &mut shade);
+                }
+                if let Some(index) = &mut index {
+                    index.globe_circle(c, grid);
                 }
                 continue;
             }
@@ -3085,6 +3267,9 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                 }
                 _ => base_size,
             };
+            if let Some(index) = &mut index {
+                index.circle(c, size);
+            }
             let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
             let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
             let v = q.map(|e| [e[0] as f32, e[1] as f32]);
@@ -3100,6 +3285,9 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                 raster::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade);
             }
         }
+        if let Some(index) = &mut index {
+            index.finish_feature(tf, f);
+        }
     };
     let mut batches = Vec::new();
     for tf in tiles {
@@ -3109,7 +3297,7 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         }
         let to_world = ctx.tile_to_world(&tf.tile);
         let tr = ctx.translate(layer, "circle", &tf.tile);
-        if shared.is_none() && scan.is_none() {
+        if !transitioning && shared.is_none() && scan.is_none() {
             let plan = layer.circle_plan.get_or_init(|| Box::new(layer.property_plan(KEYS)));
             needs_state = plan.dependencies().contains(ex::analysis::Dependencies::FEATURE_STATE);
             scan = Some(plan.scan(&env));
@@ -3120,6 +3308,9 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         let eval_paint = |scan: &mut Option<ex::plan::PropertyScan<'_>>, f: &BucketFeature| {
             if let Some(p) = shared {
                 p
+            } else if transitioning {
+                let row = KEYS.map(|k| ctx.paint(layer, k, Some(f), &tf.tile));
+                paint_from(&row)
             } else {
                 let scan = scan.as_mut().expect("circle scan initialized");
                 let state = needs_state.then(|| ctx.feature_state(layer, f)).flatten();
@@ -3128,11 +3319,11 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
         };
         if sort_tiles {
             let paints: Vec<CirclePaint> = features.iter().map(|f| eval_paint(&mut scan, f)).collect();
-            batches.push((to_world, tr, features, paints));
+            batches.push((tf, to_world, tr, features, paints));
         } else {
             for f in &features {
                 let p = eval_paint(&mut scan, f);
-                draw_feature(target, &to_world, tr, f, p);
+                draw_feature(target, tf, &to_world, tr, f, p);
             }
         }
     }
@@ -3140,20 +3331,20 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
     // Each tile is already sorted. Stable sorting equal-key runs preserves
     // tile order on ties and keeps the paint bindings with their source tile.
     let mut runs = Vec::new();
-    for (to_world, tr, features, paints) in &batches {
+    for (tf, to_world, tr, features, paints) in &batches {
         let mut offset = 0;
         for run in features.chunk_by(|a, b| a.sort_key == b.sort_key) {
             let end = offset + run.len();
-            runs.push((to_world, *tr, run, &paints[offset..end]));
+            runs.push((*tf, to_world, *tr, run, &paints[offset..end]));
             offset = end;
         }
     }
-    runs.sort_by(|(_, _, a, _), (_, _, b, _)| {
+    runs.sort_by(|(_, _, _, a, _), (_, _, _, b, _)| {
         a[0].sort_key.partial_cmp(&b[0].sort_key).unwrap_or(std::cmp::Ordering::Equal)
     });
-    for (to_world, tr, run, paints) in runs {
+    for (tf, to_world, tr, run, paints) in runs {
         for (f, &p) in run.iter().zip(paints) {
-            draw_feature(target, to_world, tr, f, p);
+            draw_feature(target, tf, to_world, tr, f, p);
         }
     }
 }
@@ -3191,14 +3382,12 @@ fn clip_tri_x(tri: [[f64; 2]; 3], vary: [[f32; 2]; 3], lo: f64, hi: f64) -> Vec<
 /// triangles.
 fn edge_triangles(
     ctx: &Ctx,
-    layer: &Layer,
+    to_world: impl Fn([f64; 2]) -> [f64; 2],
     tf: &TileFeatures,
     warp: &crate::reproject::Warp,
     points: &[[f64; 2]],
     ring_lens: &[usize],
 ) -> (Vec<[f64; 2]>, Vec<usize>) {
-    let to_world = ctx.tile_to_world(&tf.tile);
-    let tr = ctx.translate(layer, "fill", &tf.tile);
     let ws = ctx.transform.world_size;
     let mut start = 0;
     let mut rings: Vec<Vec<[f64; 2]>> = ring_lens
@@ -3206,12 +3395,7 @@ fn edge_triangles(
         .map(|&len| {
             let ring = &points[start..start + len];
             start += len;
-            ring.iter()
-                .map(|&p| {
-                    let w = to_world(p);
-                    [(w[0] + tr[0]) / ws, (w[1] + tr[1]) / ws]
-                })
-                .collect()
+            ring.iter().map(|&p| to_world(p).map(|v| v / ws)).collect()
         })
         .collect();
     let (lo, hi) = (tf.tile.wrap as f64, tf.tile.wrap as f64 + 1.0);
@@ -3364,6 +3548,49 @@ mod tests {
             let [l, t, r, b] = FillPolygon::bounds_of(&[[-x, -x], [x, x]]).map(f64::from);
             assert!(l <= -x && t <= -x && r >= x && b >= x);
         }
+    }
+
+    #[test]
+    fn fill_outline_defers_persistent_triangles_until_a_pattern_needs_them() {
+        let points = [[0., 0.], [8., 0.], [8., 4.], [4., 4.], [4., 8.], [0., 8.]];
+        let rings = [points.len()];
+        let polygon = FillPolygon {
+            points: 0..points.len(),
+            ring_lens: 0..1,
+            triangles: Default::default(),
+            outline: Default::default(),
+            bounds: FillPolygon::bounds_of(&points),
+            edge: false,
+            ring_outline: false,
+        };
+        let mut outline = Vec::new();
+        let mut triangles = vec![9, 10, 11];
+        let (mut earcut, mut holes, mut indices, mut edges) = (None, vec![], vec![], vec![]);
+        for _ in 0..2 {
+            let boundary = polygon.boundary_lazy(
+                &points,
+                &rings,
+                &mut outline,
+                &mut triangles,
+                &mut earcut,
+                &mut holes,
+                &mut indices,
+                &mut edges,
+            );
+            assert_eq!(boundary.unwrap().len(), 6);
+            assert!(polygon.triangles.get().is_none());
+            assert_eq!(triangles, [9, 10, 11]);
+        }
+        let expected = indices.clone();
+        assert_eq!(expected.len(), 12);
+        indices.clear();
+        for _ in 0..2 {
+            let actual =
+                polygon.ensure_triangles(&points, &rings, &mut triangles, &mut earcut, &mut holes, &mut indices);
+            assert_eq!(actual, expected);
+            assert_eq!(triangles.len(), 15);
+        }
+        assert_eq!(outline.len(), 6);
     }
 
     #[test]
@@ -3582,6 +3809,28 @@ mod tests {
     }
 
     #[test]
+    fn point_layers_round_before_clipping_and_keep_source_order() {
+        let layer = mvt::Layer {
+            name: "dots".into(),
+            extent: 32768,
+            features: vec![mvt::Feature {
+                id: None,
+                ty: GeomType::Point,
+                properties: Default::default(),
+                geometry: mvt::Geometry::from_paths(vec![
+                    vec![[-1, 4], [-2, 4], [32766, 0]],
+                    vec![],
+                    vec![[32765, 5], [0, 32768], [4, 8]],
+                ]),
+            }],
+        };
+        let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &layer, buckets: None };
+        assert!(tf.points_in_tile(0).eq([[0., 1.], [8191., 1.], [1., 2.]]));
+        // A query still returns the original feature, including its buffered points.
+        assert_eq!(tf.scaled_geometry(0).iter().flatten().count(), 6);
+    }
+
+    #[test]
     fn packed_paths_are_shared_only_after_filtering() {
         use crate::mvt::Geometry;
         use serde_json::json;
@@ -3590,7 +3839,7 @@ mod tests {
             {"id":"second","source":"s","type":"circle","filter":["has","class"]}
         ]}));
         let transform = Transform::new([0., 0.], 0., 0., 32., 32., 1.);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let features = ["road", "park"]
             .into_iter()
@@ -3615,20 +3864,22 @@ mod tests {
         };
         let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer, buckets: None };
         assert_eq!((cached(0), cached(1)), (None, None));
-        let selected = ctx.filtered_features(&style.layers[0], &tf, None, false);
+        let selected = ctx.bucket_features(&style.layers[0], &tf, None);
+        assert_eq!(selected.len(), 1);
         let mut paths = BucketPaths::default();
         paths.load(&ctx, &tf, &selected[0]);
         assert_eq!(paths.points, [[4., 6.], [8., 10.]]);
         assert_eq!(paths.offsets, [0, 1, 2]);
         assert_eq!((cached(0), cached(1)), (None, None));
-        let first = ctx.bucket_features(&style.layers[0], &tf, None);
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].geometry[0][0], [4., 6.]);
+        assert!(tf.points_in_tile(selected[0].index).eq([[4., 6.], [8., 10.]]));
         let original = cached(0).unwrap();
         paths.load(&ctx, &tf, &selected[0]);
-        assert!(paths.iter().eq(first[0].geometry.iter().map(Vec::as_slice)));
+        assert!(paths.iter().eq(tf.scaled_geometry(selected[0].index).iter().map(Vec::as_slice)));
         assert!(cached(1).is_none());
-        assert_eq!(ctx.bucket_features(&style.layers[1], &tf, None).len(), 2);
+        let second = ctx.bucket_features(&style.layers[1], &tf, None);
+        assert_eq!(second.len(), 2);
+        assert!(cached(1).is_none());
+        assert_eq!(second.iter().flat_map(|f| tf.points_in_tile(f.index)).count(), 4);
         assert_eq!(cached(0), Some(original));
         assert!(cached(1).is_some());
     }
@@ -3718,7 +3969,7 @@ mod tests {
         let view = crate::View { zoom: 5., ..crate::View::tile(0, 0, 0, 512) };
         let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
         let transform = Transform::new([0., 0.], 5., 0., 512., 512., 1.).reprojected(Rc::new(warp));
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let tile = |x| RenderTile { canonical: TileId { z: 5, x, y: 16 }, overscaled_z: 5, wrap: 0 };
         let warp = transform.warp().unwrap();
@@ -3828,6 +4079,28 @@ mod tests {
         let center = [side / 2.; 2];
         assert_eq!(bent.iter().filter(|p| **p == center).count(), 1);
         assert!(curved.as_chunks::<3>().0.iter().all(|t| !t.contains(&0) || !t.contains(&2)));
+    }
+
+    #[test]
+    fn fixed_step_splits_a_shared_diagonal_once_and_preserves_the_boundary() {
+        let side = PROJECTED_SEGMENT;
+        let mut points = vec![[0., 0.], [side, 0.], [side, side], [0., side]];
+        let (triangles, intact) = subdivide(
+            &mut points,
+            0,
+            &[0, 1, 2, 0, 2, 3],
+            side,
+            f64::INFINITY,
+            0.,
+            |_| panic!("length alone determines every split"),
+            None,
+            &mut Vec::new(),
+            &[[0, 1], [1, 2], [2, 3], [3, 0]],
+        );
+        assert!(intact);
+        assert_eq!(&points[4..], &[[side / 2.; 2]]);
+        assert_eq!(triangles.len(), 12);
+        assert!(triangles.as_chunks::<3>().0.iter().all(|t| t.contains(&4) && !(t.contains(&0) && t.contains(&2))));
     }
 
     #[test]
@@ -4031,9 +4304,7 @@ mod tests {
             .map(|i| {
                 // A resolved image cannot be encoded in the batch input frame.
                 let lanes = match i {
-                    0 | 32 | 63 => {
-                        Value::ResolvedImage(Arc::new(ex::value::ResolvedImage { name: "x".into(), available: true }))
-                    }
+                    0 | 32 | 63 => Value::ResolvedImage(Arc::new(ex::value::ResolvedImage::new("x", true))),
                     31 | 33 | 64 | 66 => Value::Number(2.),
                     _ => Value::Number(1.),
                 };
@@ -4059,7 +4330,7 @@ mod tests {
             {"id":"one","source":"s","type":"circle","filter":["==",["id"],1]}
         ]}));
         let transform = Transform::new([0., 0.], 0., 0., 32., 32., 1.);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let layer = mvt::Layer {
             name: "points".into(),
@@ -4084,7 +4355,7 @@ mod tests {
         let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &layer, buckets: None };
         let first = ctx.bucket_features(&style.layers[0], &tf, Some("circle-sort-key"));
         assert_eq!(first.iter().map(|f| f.index).collect::<Vec<_>>(), [1, 0]);
-        assert_eq!(first[0].geometry[0][0], [2., 0.]);
+        assert!(tf.points_in_tile(first[0].index).eq([[2., 0.]]));
         // A failed number guard in the first filter must not suppress the second filter.
         assert_eq!(ctx.bucket_features(&style.layers[1], &tf, None).len(), 5);
         let by_id = ctx.bucket_features(&style.layers[2], &tf, None);
@@ -4122,7 +4393,7 @@ mod tests {
             .collect();
         let mut style = crate::style::Style::parse(json!({"version": 8, "layers": layers}));
         let transform = Transform::new([0.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let mut properties: Vec<_> = [
             json!({"kind": -0.0, "rank": 2}),
@@ -4183,7 +4454,7 @@ mod tests {
     #[test]
     fn masks_share_coverage_without_reusing_parent_only_or_wrapped_masks() {
         let transform = Transform::new([0.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let parent = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
         let child = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 1, y: 1 } };
@@ -4213,8 +4484,26 @@ mod tests {
     }
 
     #[test]
+    fn mask_cache_distinguishes_tile_order_and_clip() {
+        let transform = Transform::new([0., 0.], 1., 0., 32., 32., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let left = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 0, y: 0 } };
+        let right = RenderTile { overscaled_z: 2, canonical: TileId { x: 1, ..left.canonical }, ..left };
+        let tiles = [left, right];
+        let clip = [0, 0, 16, 16];
+        let visible = ctx.tiles_inside(&tiles, 32, 32, clip);
+        assert_eq!(*visible, [true, false]);
+        assert!(Rc::ptr_eq(&visible, &ctx.tiles_inside(&tiles, 32, 32, clip)));
+        assert_eq!(*ctx.tiles_inside(&tiles, 32, 32, [16, 0, 32, 16]), [false, true]);
+        assert_eq!(*ctx.tiles_inside(&[right, left], 32, 32, clip), [false, true]);
+        assert!(ctx.masks(&[], 32, 32).is_empty());
+        assert!(ctx.raster_masks(&tiles.map(|t| (t, t.canonical)), 32, 32).is_none());
+    }
+
+    #[test]
     fn new_render_context_reprojects_the_same_tile_set() {
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let tile = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 1, y: 1 } };
         let first = Transform::new([0.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
         let second = Transform::new([30.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);

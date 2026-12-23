@@ -5,13 +5,15 @@ use crate::hash::HashMap;
 use crate::symbol::glyphs::{FontStack, Glyph, Metrics};
 use crate::symbol::{shaping, unicode};
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Default)]
 struct Atlas {
     stacks: HashMap<String, HashMap<String, Rc<Glyph>>>,
     // is-supported-script has no font stack. Index whole clusters, not
     // individual marks that happen to be part of another cluster.
-    clusters: std::collections::BTreeSet<String>,
+    // Shared with the style's is-supported-script check.
+    clusters: Arc<std::collections::BTreeSet<String>>,
 }
 
 /// A host's pre-rasterized glyphs keyed by font stack and grapheme.
@@ -24,14 +26,7 @@ impl LocalGlyphs {
     /// at 48 px per em with six texels of padding on each side. Positions
     /// use the same baseline as GL JS StyleGlyph. Reject inconsistent data.
     pub fn insert(&mut self, stack: &str, text: &str, metrics: Metrics, sdf: &[u8]) -> Result<(), &'static str> {
-        if stack.trim().is_empty()
-            || text.is_empty()
-            || text.len() > 256
-            || text.chars().any(char::is_control)
-            || shaping::clusters(text).len() != 1
-        {
-            return Err("expected a font stack and a single grapheme");
-        }
+        check_key(stack, text)?;
         let side = |x: f64| (0.0..=250.0).contains(&x) && (2. * x).fract() == 0.;
         if !side(metrics.width)
             || !side(metrics.height)
@@ -41,12 +36,25 @@ impl LocalGlyphs {
             return Err("invalid local glyph metrics or bitmap length");
         }
         let glyph = Glyph::local(sdf, metrics).ok_or("invalid local glyph bitmap")?;
+        self.put(stack, text, glyph);
+        Ok(())
+    }
+
+    /// Rasterize one grapheme from `font` in Rust instead of taking a host
+    /// bitmap. The layout matches [`Self::insert`]. Returns `Ok(false)` when
+    /// the font lacks a glyph for any part of the grapheme.
+    pub fn insert_from_font(&mut self, stack: &str, text: &str, font: &LocalFont) -> Result<bool, &'static str> {
+        check_key(stack, text)?;
+        let glyph = font.face.draw(&mut font.scale.borrow_mut(), text, false, false);
+        Ok(glyph.map(|g| self.put(stack, text, g)).is_some())
+    }
+
+    fn put(&mut self, stack: &str, text: &str, glyph: Glyph) {
         let atlas = Rc::make_mut(&mut self.0);
         if !unicode::is_supported_script(text) {
-            atlas.clusters.insert(text.to_owned());
+            Arc::make_mut(&mut atlas.clusters).insert(text.to_owned());
         }
         atlas.stacks.entry(stack.to_owned()).or_default().insert(text.to_owned(), Rc::new(glyph));
-        Ok(())
     }
 
     pub(super) fn has_stack(&self, stack: &str) -> bool {
@@ -62,6 +70,53 @@ impl LocalGlyphs {
     }
 }
 
+fn check_key(stack: &str, text: &str) -> Result<(), &'static str> {
+    if stack.trim().is_empty()
+        || text.is_empty()
+        || text.len() > 256
+        || text.chars().any(char::is_control)
+        || shaping::clusters(text).len() != 1
+    {
+        return Err("expected a font stack and a single grapheme");
+    }
+    Ok(())
+}
+
+/// A decoded OpenType, TrueType or WOFF2 font for [`LocalGlyphs::insert_from_font`].
+pub struct LocalFont {
+    face: super::raster::Face,
+    scale: std::cell::RefCell<swash::scale::ScaleContext>,
+}
+
+impl LocalFont {
+    pub fn new(bytes: &[u8]) -> Option<Self> {
+        let face = super::raster::Face::new(super::decode::sfnt(bytes, super::MAX_FONT_BYTES)?)?;
+        Some(Self { face, scale: Default::default() })
+    }
+
+    /// Rasterize unhinted outlines on a quarter-texel vertical grid. Useful
+    /// for canvas-style fallbacks that preserve fractional stem positions.
+    /// This changes the ink mask, never the shaped advances.
+    #[must_use]
+    pub fn with_unhinted_outlines(mut self) -> Self {
+        self.face.host_rasterizer().hints = None;
+        self
+    }
+
+    /// Thicken a regular face when the requested heavier weight is missing.
+    /// Apply a 0.03 em stroke and increase edge coverage without changing advances.
+    #[must_use]
+    pub fn with_synthetic_bold(mut self) -> Self {
+        self.face.host_rasterizer().synthetic_bold = true;
+        self
+    }
+
+    /// Whether the font maps every code point of `text` to a glyph.
+    pub fn covers(&self, text: &str) -> bool {
+        text.chars().all(|c| self.face.covers(c as u32))
+    }
+}
+
 impl FontFaces {
     pub(crate) fn attach(style: &mut crate::style::Style, glyphs: &LocalGlyphs) {
         if glyphs.0.stacks.is_empty() {
@@ -69,12 +124,12 @@ impl FontFaces {
         }
         let original = style.font_faces.take();
         let declarations = original.as_ref().map(|f| f.declarations.clone()).unwrap_or_default();
-        let atlas = glyphs.clone();
-        let supported_script = Box::new(move |text: &str| {
-            let supports = |s: &str| {
-                original.as_ref().map_or_else(|| unicode::is_supported_script(s), |f| (f.supported_script)(s))
-            };
-            supports(text) || shaping::clusters(text).into_iter().all(|s| supports(s) || atlas.0.clusters.contains(s))
+        let clusters = Arc::clone(&glyphs.0.clusters);
+        let fallback = original.as_ref().map(|f| Arc::clone(&f.supported_script));
+        let supported_script = Arc::new(move |text: &str| {
+            let supports =
+                |s: &str| fallback.as_ref().map_or_else(|| unicode::is_supported_script(s), |check| check(s));
+            supports(text) || shaping::clusters(text).into_iter().all(|s| supports(s) || clusters.contains(s))
         });
         style.font_faces = Some(Rc::new(Self { declarations, supported_script, local: Some(glyphs.clone()) }));
     }
@@ -239,5 +294,88 @@ mod tests {
         r.provide("declared.ttf", None);
         assert!(r.needs().is_empty());
         assert!(r.render().unwrap().as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn host_rasterization_preserves_advances_and_default_masks() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/render/assets/fonts/arimo/files/arimo-latin-400-normal.woff2");
+        let bytes = std::fs::read(path).unwrap();
+        let font = || LocalFont::new(&bytes).unwrap();
+        let draw = |face: LocalFont| {
+            let mut glyphs = LocalGlyphs::default();
+            assert_eq!(glyphs.insert_from_font("Host", "e", &face), Ok(true));
+            glyphs.lookup("Host", "e").unwrap()
+        };
+        let normal = draw(font());
+        let unhinted = draw(font().with_unhinted_outlines());
+        let bold = draw(font().with_synthetic_bold());
+        assert_eq!(normal.metrics.advance, unhinted.metrics.advance);
+        assert_eq!(normal.metrics.advance, bold.metrics.advance);
+        assert_ne!(normal.bitmap, unhinted.bitmap);
+        let ink = |g: &Glyph| g.bitmap.iter().filter(|&&p| p >= 192).count();
+        assert!(ink(&bold) > ink(&normal));
+        assert_eq!(normal.bitmap, draw(font()).bitmap);
+        assert_eq!(
+            draw(font().with_synthetic_bold().with_unhinted_outlines()).bitmap,
+            draw(font().with_unhinted_outlines().with_synthetic_bold()).bitmap
+        );
+    }
+
+    #[test]
+    fn rust_rasterized_glyphs_use_the_host_layout() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../fixtures/render/assets/fonts/noto-sans-devanagari/files/noto-sans-devanagari-devanagari-400-normal.woff2",
+        );
+        let font = LocalFont::new(&std::fs::read(path).unwrap()).unwrap();
+        assert!(LocalFont::new(b"not a font").is_none());
+        assert!(font.covers("दे") && !font.covers("A"));
+        let mut atlas = LocalGlyphs::default();
+        assert!(atlas.insert_from_font("Test", "AB", &font).is_err());
+        assert_eq!(atlas.insert_from_font("Test", "A", &font), Ok(false));
+        assert_eq!(atlas.insert_from_font("Test", "दे", &font), Ok(true));
+        let glyph = atlas.lookup("Test", "दे").unwrap();
+        // Same bitmap and metrics as a declared font face draws for this cluster.
+        let drawn = font.face.draw(&mut Default::default(), "दे", false, false).unwrap();
+        assert!(glyph.double && glyph.bitmap == drawn.bitmap && glyph.metrics == drawn.metrics);
+        let style = CompiledStyle::compile_with_local_glyphs(&spec("दे").to_string(), &atlas).unwrap();
+        let mut r = Renderer::from_style(&style, View::tile(0, 0, 0, 128));
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap().as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn text_quality_narrows_the_edge_and_switches_back() {
+        // A horizontal distance ramp so the edge width decides partial coverage.
+        let ramp: Vec<u8> = (0..28 * 28).map(|i| ((i % 28) * 255 / 27) as u8).collect();
+        let mut atlas = LocalGlyphs::default();
+        atlas.insert("Test", "दे", metrics(), &ramp).unwrap();
+        for globe in [false, true] {
+            let mut spec = spec("दे");
+            if globe {
+                spec["projection"] = json!({"type":"globe"});
+                spec["layers"][0]["layout"]["text-pitch-alignment"] = json!("map");
+                spec["sources"]["p"]["data"]["features"][0]["geometry"]["coordinates"] = json!([24, 12]);
+            }
+            let style = CompiledStyle::compile_with_local_glyphs(&spec.to_string(), &atlas).unwrap();
+            let view = View { zoom: 0., tiled: false, ..View::tile(0, 0, 0, 128) };
+            let mut r = Renderer::from_style(&style, view);
+            assert_eq!(r.projected.is_some(), globe);
+            assert!(r.needs().is_empty());
+            // Distance from fully transparent or opaque, summed over the image.
+            let partial =
+                |img: &[u8]| img.as_chunks::<4>().0.iter().map(|p| u32::from(p[3].min(255 - p[3]))).sum::<u32>();
+            let gljs = r.render().unwrap();
+            r.set_text_quality(crate::TextQuality::Sharp);
+            let sharp = r.render().unwrap();
+            assert!(
+                partial(&sharp) < partial(&gljs),
+                "globe={globe}, sharp={}, gljs={}",
+                partial(&sharp),
+                partial(&gljs)
+            );
+            r.set_text_quality(crate::TextQuality::GlJs);
+            assert_eq!(r.render().unwrap(), gljs);
+        }
     }
 }

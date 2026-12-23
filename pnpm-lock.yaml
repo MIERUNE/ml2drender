@@ -164,7 +164,14 @@ settings:
 
 importers:
 
-  .: {}
+  .:
+    devDependencies:
+      '@maplibre/mlt':
+        specifier: 1.3.0
+        version: 1.3.0
+      '@maplibre/vt-pbf':
+        specifier: 4.3.2
+        version: 4.3.2
 
   examples/browser:
     dependencies:

@@ -109,7 +109,7 @@ impl<'a> LineProjector<'a> {
         if let Some(p) = cache.projections.get(&i) {
             return *p;
         }
-        let p = self.project(self.bucket.line_vertices[i].0);
+        let p = self.project(self.bucket.line_vertex(i));
         cache.projections.insert(i, p);
         p
     }
@@ -202,7 +202,7 @@ impl<'a> LineProjector<'a> {
         else {
             return false;
         };
-        let v = |i: usize| self.bucket.line_vertices[i].0;
+        let v = |i: usize| self.bucket.line_vertex(i);
         let (a, b, c) = (v(prev_index), v(index), v(next_index));
         let (din, dout) = (sub(b, a), sub(c, b));
         din[0] * dout[1] - din[1] * dout[0] == 0.0 && din[0] * dout[0] + din[1] * dout[1] < 0.0
@@ -369,7 +369,7 @@ impl<'a> LineProjector<'a> {
             if keep_upright && !flip {
                 let a = self.screen_of(self.project(sym_anchor(sym)));
                 let i = sym.line_start + sym.segment.unwrap_or(0) + 1;
-                let b = self.screen_of(self.project(self.bucket.line_vertices[i].0));
+                let b = self.screen_of(self.project(self.bucket.line_vertex(i)));
                 if let Some(c) = orientation_change(a, b) {
                     return Err(c);
                 }
@@ -468,9 +468,8 @@ fn keep_longest_visible(path: &mut Vec<P>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::HashMap;
     use crate::symbol::glyphs::{Glyph, Metrics};
-    use crate::symbol::layout::{PlacedSymbol, Quad, QuadArena, QuadSlice, SizeData, SymbolBucket};
+    use crate::symbol::layout::{PlacedSymbol, Quad, QuadArena, QuadSlice, SizeData, SymbolBucket, to_i16};
     use crate::symbol::shaping::Tex;
     use crate::tile::{RenderTile, TileId, Transform};
     use std::rc::Rc;
@@ -495,17 +494,7 @@ mod tests {
             double: false,
             metrics: Metrics { width: 0., height: 0., left: 0., top: 0., advance: 0. },
         });
-        Quad {
-            corners: [[0; 2]; 4],
-            tex: Tex::Glyph(glyph),
-            rect: [0.; 4],
-            pixel_offset_tl: [0; 2],
-            pixel_offset_br: [0; 2],
-            min_font_scale: [0; 2],
-            glyph_offset_x: offset_x as f32,
-            section: 0,
-            is_sdf: true,
-        }
+        Quad { corners: [[0; 2]; 4], tex: Tex::Glyph(glyph), glyph_offset_x: offset_x as f32, section: 0 }
     }
 
     fn line_bucket(tile: RenderTile, line: &[[f64; 2]]) -> SymbolBucket {
@@ -517,7 +506,7 @@ mod tests {
             text: vec![],
             icon: vec![],
             quads: QuadArena::default(),
-            line_vertices: line.iter().map(|&p| (p, 0.)).collect(),
+            line_vertices: line.iter().map(|p| p.map(to_i16)).collect(),
             text_size: SizeData::Constant(24.),
             icon_size: SizeData::Constant(1.),
             sdf_icons: false,
@@ -539,11 +528,11 @@ mod tests {
             crate::View { center: [0., 60.], zoom: 1.6, width: 512, height: 512, ..crate::View::tile(0, 0, 0, 512) };
         let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
         let transform = Transform::new(view.center, view.zoom, 0., 512., 512., 1.).reprojected(Rc::new(warp));
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let tile = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 0, y: 0 } };
         let mut bucket = line_bucket(tile, &[[1000., 4096.], [7000., 4096.]]);
-        let quads = bucket.quads.push_from(2, |q| {
+        let quads = bucket.quads.push_from(2, |q, _| {
             q.push(dummy_quad(-60.));
             q.push(dummy_quad(60.));
         });
@@ -580,12 +569,12 @@ mod tests {
             crate::View { center: [0., 0.], zoom: 0.5, width: 512, height: 512, ..crate::View::tile(0, 0, 0, 512) };
         let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
         let transform = Transform::new(view.center, view.zoom, 0., 512., 512., 1.).reprojected(Rc::new(warp));
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
         let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
         let mut bucket = line_bucket(tile, &[[4096., 4096.], [8192., 4096.]]);
         // Anchor near the eastern limb: left end stays visible while right end crosses behind the horizon.
-        let quads = bucket.quads.push_from(2, |q| {
+        let quads = bucket.quads.push_from(2, |q, _| {
             q.push(dummy_quad(-60.));
             q.push(dummy_quad(60.));
         });
@@ -618,7 +607,7 @@ mod tests {
             text: Vec::new(),
             icon: Vec::new(),
             quads: QuadArena::default(),
-            line_vertices: vertices.into_iter().map(|p| (p, 0.0)).collect(),
+            line_vertices: vertices.into_iter().map(|p| p.map(to_i16)).collect(),
             text_size: SizeData::Constant(24.0),
             icon_size: SizeData::Constant(1.0),
             sdf_icons: false,
@@ -655,7 +644,7 @@ mod tests {
         let s = EXTENT / 512.0;
         let to_tile = |p: P| [p[0] * s, p[1] * s];
         let transform = Transform::new([0.0, 0.0], 0.0, 0.0, 512.0, 512.0, 1.0);
-        let images = HashMap::default();
+        let images = crate::sprite::ImageMap::default();
         let ctx = Ctx::new(&transform, &images);
 
         // Right-angle polyline with a duplicated corner vertex at (10, 5):

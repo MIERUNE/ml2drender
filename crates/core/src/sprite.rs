@@ -1,7 +1,7 @@
 //! Sprites (style `sprite`): JSON index + sheet image, `@2x` for pixel ratios above 1.
 //! Images of sprite `id` are registered as `id:name`, except for the `default` sprite.
 
-use crate::hash::HashMap;
+use crate::hash::{HashMap, HashSet};
 use crate::image::{Image, Texture};
 use serde_json::Value as J;
 use std::cell::{Cell, OnceCell};
@@ -104,7 +104,53 @@ pub struct Sprites {
 #[derive(Default)]
 struct SheetSet {
     sources: Vec<Source>,
+    images: ImageMap,
+    // Keep a hidden sheet entry per density so removing an override is synchronous.
+    shadowed: HashMap<String, Rc<StyleImage>>,
+}
+
+/// Images by name. The names are also kept on their own: `StyleImage` is not `Sync`,
+/// and expression image lookups must be.
+#[derive(Default)]
+pub struct ImageMap {
     images: HashMap<String, Rc<StyleImage>>,
+    names: HashSet<String>,
+}
+
+impl std::ops::Deref for ImageMap {
+    type Target = HashMap<String, Rc<StyleImage>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.images
+    }
+}
+
+impl ImageMap {
+    /// Image names, shareable with `image` and `coalesce` lookups.
+    pub fn names(&self) -> &HashSet<String> {
+        &self.names
+    }
+
+    pub fn insert(&mut self, name: String, image: Rc<StyleImage>) {
+        self.names.insert(name.clone());
+        self.images.insert(name, image);
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        self.names.remove(name);
+        self.images.remove(name);
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&String, &Rc<StyleImage>) -> bool) {
+        let names = &mut self.names;
+        self.images.retain(|name, image| {
+            let kept = keep(name, image);
+            if !kept {
+                names.remove(name);
+            }
+            kept
+        });
+    }
 }
 
 /// `normalizeSpriteURL`: append `@2x` and the extension to the path, before any query.
@@ -132,11 +178,12 @@ impl Sprites {
             // while decoding the next PNG.
             self.current.sources = SheetSet::new(specs, pixel_ratio).sources;
             self.current.images.retain(|_, image| image.runtime);
+            self.current.shadowed.clear();
             return;
         }
         let other = self.other.get_or_insert_with(|| {
             let mut set = SheetSet::new(specs, pixel_ratio);
-            for (name, image) in &self.current.images {
+            for (name, image) in self.current.images.iter() {
                 if image.runtime {
                     set.images.insert(name.clone(), Rc::clone(image));
                 }
@@ -146,12 +193,27 @@ impl Sprites {
         std::mem::swap(&mut self.current, other);
     }
 
+    fn set_runtime(&mut self, name: &str, image: Option<Rc<StyleImage>>) {
+        for set in std::iter::once(&mut self.current).chain(self.other.as_deref_mut()) {
+            if let Some(image) = &image {
+                if let Some(sheet) = set.images.get(name).filter(|im| !im.runtime) {
+                    set.shadowed.insert(name.into(), Rc::clone(sheet));
+                }
+                set.images.insert(name.into(), Rc::clone(image));
+            } else if let Some(sheet) = set.shadowed.remove(name) {
+                set.images.insert(name.into(), sheet);
+            } else if set.images.get(name).is_some_and(|im| im.runtime) {
+                set.images.remove(name);
+            }
+        }
+    }
+
     pub fn trim(&mut self) {
         self.other = None;
         self.idle.set(true);
     }
 
-    pub fn images(&self) -> &HashMap<String, Rc<StyleImage>> {
+    pub fn images(&self) -> &ImageMap {
         &self.current.images
     }
 
@@ -187,7 +249,8 @@ impl SheetSet {
                     png: None,
                 })
                 .collect(),
-            images: HashMap::default(),
+            images: ImageMap::default(),
+            shadowed: HashMap::default(),
         }
     }
 
@@ -226,16 +289,23 @@ impl SheetSet {
             let (Some(json), Some(sheet)) = (index.take(), image.take()) else { continue };
             for (name, e) in json.as_object().into_iter().flatten() {
                 let key = if s.id == "default" { name.clone() } else { format!("{}:{name}", s.id) };
-                if self.images.contains_key(&key) {
-                    continue;
-                }
+                let hidden = match self.images.get(&key) {
+                    None => false,
+                    Some(image) if image.runtime && !self.shadowed.contains_key(&key) => true,
+                    Some(_) => continue,
+                };
                 let n = |k: &str| e[k].as_f64().filter(|n| n.fract() == 0.0).unwrap_or(0.0) as usize;
                 let (w, h) = (n("width"), n("height"));
                 let origin = [n("x"), n("y")];
                 if w == 0 || h == 0 || w > sheet.w.saturating_sub(origin[0]) || h > sheet.h.saturating_sub(origin[1]) {
                     continue;
                 }
-                self.images.insert(key, StyleImage::new(Rc::clone(&sheet), origin, [w, h], e, false));
+                let entry = StyleImage::new(Rc::clone(&sheet), origin, [w, h], e, false);
+                if hidden {
+                    self.shadowed.insert(key, entry);
+                } else {
+                    self.images.insert(key, entry);
+                }
             }
         }
     }
@@ -286,10 +356,7 @@ impl crate::Renderer {
     }
 
     fn insert_image(&mut self, name: &str, image: Rc<StyleImage>) {
-        if let Some(other) = &mut self.sprites.other {
-            other.images.insert(name.into(), Rc::clone(&image));
-        }
-        self.sprites.current.images.insert(name.into(), image);
+        self.sprites.set_runtime(name, Some(image));
         self.images_changed();
     }
 
@@ -299,15 +366,78 @@ impl crate::Renderer {
         if !self.sprites.current.images.get(name).is_some_and(|im| im.runtime) {
             return Err(crate::Error::Style(format!("no registered image {name:?}")));
         }
-        self.sprites.current.images.remove(name);
-        if let Some(other) = &mut self.sprites.other {
-            other.images.remove(name);
-        }
+        self.sprites.set_runtime(name, None);
         self.images_changed();
         Ok(())
     }
 
+    /// Atomically update runtime images. The JSON array contains pairs of
+    /// name and either null (remove) or `[byte length, size, pixel ratio, sdf]`.
+    /// Bytes follow entry order. Size is `[width, height]` for straight RGBA8
+    /// or null for an encoded PNG, JPEG or WebP. Runtime images take priority
+    /// over sprite sheets until removed, including sheets that arrive later.
+    /// A zero base replaces all runtime images. A stale nonzero base returns
+    /// zero without mutation so the caller can resend a complete snapshot.
+    pub fn sync_images_json(&mut self, base: u32, json: &str, mut data: &[u8]) -> Result<u32, crate::Error> {
+        use crate::Error::Style;
+        if base != 0 && base != self.image_revision {
+            return Ok(0);
+        }
+        type Entry = (String, Option<(usize, Option<[usize; 2]>, f64, bool)>);
+        let entries: Vec<Entry> =
+            serde_json::from_str(json).map_err(|e| Style(format!("invalid image updates: {e}")))?;
+        let mut updates = Vec::with_capacity(entries.len());
+        for (name, spec) in entries {
+            if name.is_empty() {
+                return Err(Style("expected a non-empty image name".into()));
+            }
+            let Some((len, size, ratio, sdf)) = spec else {
+                updates.push((name, None));
+                continue;
+            };
+            if !ratio.is_finite() || ratio <= 0.0 {
+                return Err(Style(format!("invalid pixel ratio for image {name:?}")));
+            }
+            let Some((bytes, rest)) = data.split_at_checked(len) else {
+                return Err(Style(format!("missing bytes for image {name:?}")));
+            };
+            data = rest;
+            let image = if let Some([w, h]) = size {
+                if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(len) {
+                    return Err(Style(format!("invalid RGBA size for image {name:?}")));
+                }
+                Image { w, h, data: bytes.to_vec() }
+            } else {
+                Image::decode(bytes)
+                    .filter(|image| image.w > 0 && image.h > 0)
+                    .ok_or_else(|| Style(format!("cannot decode image {name:?}")))?
+            };
+            updates.push((name, Some(StyleImage::standalone(image, ratio, sdf))));
+        }
+        if !data.is_empty() {
+            return Err(Style("unexpected trailing image bytes".into()));
+        }
+        // No mutation until every image can be installed.
+        if base == 0 {
+            let names: Vec<_> =
+                self.sprites.images().iter().filter(|(_, im)| im.runtime).map(|(n, _)| n.clone()).collect();
+            for name in names {
+                self.sprites.set_runtime(&name, None);
+            }
+        }
+        for (name, image) in updates {
+            self.sprites.set_runtime(&name, image);
+        }
+        self.images_changed();
+        Ok(self.image_revision)
+    }
+
+    pub(crate) fn advance_image_revision(&mut self) {
+        self.image_revision = self.image_revision % i32::MAX as u32 + 1;
+    }
+
     fn images_changed(&mut self) {
+        self.advance_image_revision();
         // Buckets can retain both resolved icons and features selected by image expressions.
         // Keep decoded source tiles. Rebuild derived data before the next frame.
         for src in self.sources.values_mut() {
@@ -321,6 +451,20 @@ impl crate::Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_map_names_follow_inserts_removals_and_retain() {
+        let mut map = ImageMap::default();
+        map.insert("a".into(), StyleImage::solid_for_test(1, 1, 1.));
+        map.insert("b".into(), StyleImage::solid_for_test(1, 1, 1.));
+        map.insert("c".into(), StyleImage::solid_for_test(1, 1, 1.));
+        map.remove("a");
+        map.retain(|name, _| name != "b");
+        let mut names: Vec<_> = map.names().iter().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["c"]);
+        assert_eq!(map.keys().collect::<Vec<_>>(), ["c"]);
+    }
 
     #[test]
     fn interleaved_sprite_parts_resolve_in_the_density_that_requested_them() {
@@ -427,6 +571,44 @@ mod tests {
         assert_eq!(r.render().unwrap(), empty);
         r.remove_image("again").unwrap();
         assert!(r.sprites.images().contains_key("sheet"));
+    }
+
+    #[test]
+    fn runtime_overrides_restore_each_density_and_reject_partial_batches() {
+        use crate::{Renderer, View, encode_png};
+        let style = r#"{"version":8,"sprite":"/s","sources":{},"layers":[]}"#;
+        let mut view = View::tile(0, 0, 0, 32);
+        let mut r = Renderer::new(style, view).unwrap();
+        let sheet = br#"{"pin":{"x":0,"y":0,"width":1,"height":1}}"#;
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let green = [0, 255, 0, 255];
+        let pixel = |r: &Renderer| r.sprites.images()["pin"].image().data;
+
+        // The 1x sheet arrives before the override. The 2x sheet arrives after.
+        r.provide("/s.json", Some(sheet));
+        r.provide("/s.png", Some(&encode_png(&red, 1, 1).unwrap()));
+        let set = r#"[["pin",[4,[1,1],2,true]]]"#;
+        let base = r.sync_images_json(0, set, &blue).unwrap();
+        assert_eq!(r.sync_images_json(base + 1, "[]", &[]).unwrap(), 0);
+        assert!(r.sprites.images()["pin"].sdf);
+        assert_eq!(r.sprites.images()["pin"].pixel_ratio, 2.);
+        view.pixel_ratio = 2.;
+        r.set_view(view);
+        r.provide("/s@2x.png", Some(&encode_png(&green, 1, 1).unwrap()));
+        r.provide("/s@2x.json", Some(sheet));
+        assert_eq!(pixel(&r), blue);
+        let bad = r#"[["pin",null],["other",[1,null,1,false]]]"#;
+        assert!(r.sync_images_json(base, bad, &[0]).is_err());
+        assert!(r.sync_images_json(0, set, &blue[..3]).is_err());
+        assert!(r.sync_images_json(base, set, &[0; 5]).is_err());
+        assert!(r.sync_images_json(base, r#"[["pin",[4,[2,1],1,false]]]"#, &red).is_err());
+        assert_eq!(pixel(&r), blue);
+        assert_ne!(r.sync_images_json(base, r#"[["pin",null]]"#, &[]).unwrap(), 0);
+        assert_eq!(pixel(&r), green);
+        view.pixel_ratio = 1.;
+        r.set_view(view);
+        assert_eq!(pixel(&r), red);
     }
 
     #[test]

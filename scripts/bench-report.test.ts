@@ -60,7 +60,7 @@ test('group styles by workload even when the synthetic case is expensive', () =>
   for (const style of ['bright', 'basic', 'satellite', 'dem', 'globe', 'americana', 'omt-liberty', 'omt-bright', 'omt-positron']) {
     assert.equal(workload(style), 'realistic');
   }
-  for (const style of ['fill', 'line', 'globe-fill', 'lengths', 'lines', 'lines32', 'labels', 'japanese', 'akihabara', 'icons']) {
+  for (const style of ['fill', 'line', 'globe-fill', 'lengths', 'lines', 'lines32', 'lineLabels', 'labels', 'uniqueLabels', 'japanese', 'akihabara', 'icons']) {
     assert.equal(workload(style), 'micro');
   }
   assert.throws(() => workload('new-style'), /Unclassified/);

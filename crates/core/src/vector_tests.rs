@@ -24,6 +24,357 @@ fn request(r: &Renderer) -> String {
 }
 
 #[test]
+fn symbol_queries_keep_original_tile_ids_and_unstyled_properties() {
+    let style = json!({
+        "version": 8, "sprite": "/sheet",
+        "sources": {"s": {"type": "vector", "tiles": ["/{z}/{x}/{y}"], "promoteId":"key"}},
+        "layers": [{"id":"icons","type":"symbol","source":"s","source-layer":"p","layout":{"icon-image":"dot"}}]
+    });
+    let data =
+        tile(mvt::GeomType::Point, vec![[2048, 2048]], &[("key", Value::from("poi")), ("name", Value::from("Park"))]);
+    let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+    r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+    r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+    r.provide(&request(&r), Some(&data));
+    let plain = r.render().unwrap();
+    r.enable_feature_queries();
+    r.provide(&request(&r), Some(&data));
+    assert_eq!(r.render().unwrap(), plain);
+    let index = r.take_feature_index().unwrap();
+    drop(r);
+    let request = json!({"bounds":[256,256,256,256],"filter":["==",["id"],7]});
+    let hits: Vec<J> = serde_json::from_str(&index.query_json(&request.to_string()).unwrap()).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], "poi");
+    assert_eq!(hits[0]["sourceLayer"], "p");
+    assert_eq!(hits[0]["properties"]["name"], "Park");
+    assert_eq!(hits[0]["geometry"], json!({"type":"Point","coordinates":[0.,0.]}));
+}
+
+#[test]
+fn symbol_queries_follow_current_placement_during_fades() {
+    let style = json!({
+        "version": 8, "sprite":"/sheet",
+        "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+        "layers":[{"id":"poi","type":"symbol","source":"s","minzoom":4,"layout":{"icon-image":"dot"}}]
+    });
+    let view = View { width: 128, height: 128, tiled: false, ..View::tile(0, 0, 0, 512) };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.enable_feature_queries();
+    r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+    r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+    let draw = |r: &mut Renderer, now, visible, hit| {
+        let (pixels, _) = r.render_frame_ms(0, Some(now), 100.).unwrap();
+        let index = r.take_feature_index().unwrap();
+        assert_eq!(pixels[(64 * 128 + 64) * 4 + 3] != 0, visible, "pixels at {now}");
+        assert_eq!(index.query_json(r#"{"bounds":[64,64,64,64]}"#).unwrap() != "[]", hit, "query at {now}");
+    };
+    draw(&mut r, 0., false, false);
+    r.set_view(View { zoom: 4., ..view });
+    draw(&mut r, 10., false, true);
+    draw(&mut r, 60., true, true);
+    draw(&mut r, 110., true, true);
+    r.set_view(view);
+    draw(&mut r, 120., true, false);
+    draw(&mut r, 170., true, false);
+    draw(&mut r, 230., false, false);
+}
+
+#[test]
+fn circle_queries_retain_unstyled_attributes_and_exact_ids_only_when_requested() {
+    let mut style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+        "layers":[{"id":"dots","type":"circle","source":"s","source-layer":"p"}]});
+    let data = mvt::encode(&[mvt::Layer {
+        name: "p".into(),
+        extent: 4096,
+        features: vec![mvt::Feature {
+            ty: mvt::GeomType::Point,
+            id: Some(mvt::FeatureId::Mvt(u64::MAX)),
+            geometry: mvt::Geometry::Point([2048, 2048]),
+            properties: Properties::Object(std::sync::Arc::new(
+                [("label".into(), Value::from("007"))].into_iter().collect(),
+            )),
+        }],
+    }]);
+    let mut renderer = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+    renderer.provide(&request(&renderer), Some(&data));
+    let pixels = renderer.render().unwrap();
+    assert!(renderer.take_feature_index().is_none());
+    renderer.enable_feature_queries();
+    renderer.provide(&request(&renderer), Some(&data));
+    assert_eq!(renderer.render().unwrap(), pixels);
+    let index = renderer.take_feature_index().unwrap();
+    assert!(renderer.take_feature_index().is_none());
+    style["sources"]["s"]["promoteId"] = json!("label");
+    renderer.set_style(&style.to_string()).unwrap();
+    assert!(renderer.needs().is_empty());
+    renderer.render().unwrap();
+    let promoted = renderer.take_feature_index().unwrap();
+    drop(renderer);
+    let query = |index: &FeatureIndex| {
+        let request = json!({"bounds":[256,256,256,256],"filter":["==",["get","label"],"007"]});
+        let hits: J = serde_json::from_str(&index.query_json(&request.to_string()).unwrap()).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["properties"], json!({"label":"007"}));
+        assert_eq!(hits[0]["sourceLayer"], "p");
+        assert_eq!(hits[0]["geometry"], json!({"type":"Point","coordinates":[0.0,0.0]}));
+        hits[0]["id"].clone()
+    };
+    assert_eq!(query(&index), u64::MAX.to_string());
+    assert_eq!(query(&promoted), "007");
+    let by_id = json!({"bounds":[256,256,256,256],"filter":["==",["id"],"007"]});
+    assert_eq!(promoted.query_json(&by_id.to_string()).unwrap(), "[]");
+}
+
+#[test]
+fn circle_queries_keep_buffered_points_without_drawing_them() {
+    let style = json!({
+        "version":8, "sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+        "layers":[{"id":"dots","type":"circle","source":"s","source-layer":"p"}]
+    });
+    let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+    r.enable_feature_queries();
+    let data = tile(mvt::GeomType::Point, vec![[2048, 2048], [4096, 2048]], &[]);
+    r.provide(&request(&r), Some(&data));
+    let rgba = r.render().unwrap();
+    let alpha = |x: usize| rgba[(256 * 512 + x) * 4 + 3];
+    assert!(alpha(256) > 0);
+    assert_eq!(alpha(511), 0);
+
+    let index = r.take_feature_index().unwrap();
+    drop(r);
+    let result = index.query_json(r#"{"bounds":[256,256,256,256]}"#).unwrap();
+    let hits: Vec<J> = serde_json::from_str(&result).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["geometry"], json!({"type":"MultiPoint","coordinates":[[0.,0.],[180.,0.]]}));
+    assert_eq!(index.query_json(r#"{"bounds":[511,256,511,256]}"#).unwrap(), "[]");
+}
+
+#[test]
+fn point_and_viewport_queries_preserve_paint_order_and_escaped_properties() {
+    let top = "駅 \"A\"";
+    let properties = json!({"name":"a\nb", "meta":{"labels":["東京", null, true]}});
+    let style = json!({
+        "version": 8,
+        "sources": {"s": {"type":"geojson","data":{
+            "type":"Feature","properties":properties,"geometry":{"type":"Point","coordinates":[0,0]}
+        }}},
+        "layers":[{"id":"base","type":"circle","source":"s"}, {"id":top,"type":"circle","source":"s"}]
+    });
+    let mut renderer = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+    renderer.enable_feature_queries();
+    renderer.render().unwrap();
+    let index = renderer.take_feature_index().unwrap();
+    // The circle crosses four cells. A point reads one cell, the viewport scans all records.
+    let point = index.query_json(r#"{"bounds":[256,256,256,256]}"#).unwrap();
+    let all = index.query_json(r#"{"bounds":[0,0,512,512]}"#).unwrap();
+    assert_eq!(point, all);
+    let hit = |layer: &str| {
+        json!({
+            "layer":layer, "layerType":"circle", "source":"s", "properties":properties,
+            "occurrence":[0,0,0,0,0], "geometry":{"type":"Point","coordinates":[0.0,0.0]}
+        })
+    };
+    assert_eq!(serde_json::from_str::<J>(&all).unwrap(), json!([hit(top), hit("base")]));
+    let filtered = json!({"bounds":[0,0,512,512], "layers":[top]});
+    let result = index.query_json(&filtered.to_string()).unwrap();
+    assert_eq!(serde_json::from_str::<J>(&result).unwrap(), json!([hit(top)]));
+}
+
+#[test]
+fn fill_queries_rebuild_constant_paint_buckets_on_opt_in() {
+    let square = |id, x| {
+        json!({"type":"Feature","id":id,"properties":{},"geometry":{"type":"Polygon",
+            "coordinates":[[[x,-10],[x+10,-10],[x+10,10],[x,10],[x,-10]]]}})
+    };
+    let style = json!({"version":8,"sources":{"s":{"type":"geojson","data":{
+        "type":"FeatureCollection","features":[square(1,-20), square(2,10)]}}},
+        "layers":[{"id":"area","type":"fill","source":"s"}]});
+    let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+    let pixels = r.render().unwrap();
+    assert!(r.take_feature_index().is_none());
+    r.enable_feature_queries();
+    assert_eq!(r.render().unwrap(), pixels);
+    let index = r.take_feature_index().unwrap();
+    for (x, id) in [(235, 1.), (277, 2.)] {
+        let request = json!({"bounds":[x,256,x,256]});
+        let hits: Vec<J> = serde_json::from_str(&index.query_json(&request.to_string()).unwrap()).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["id"].as_f64(), Some(id));
+    }
+}
+
+#[test]
+fn fill_queries_follow_the_drawn_translation_during_a_transition() {
+    let data = json!({"type":"Polygon","coordinates":[[[-3,-3],[3,-3],[3,3],[-3,3],[-3,-3]]]});
+    let style = json!({
+        "version": 8,
+        "sources": {"s": {"type": "geojson", "data": data}},
+        "layers": [{"id": "area", "type": "fill", "source": "s", "paint": {
+            "fill-translate": [0, 0], "fill-translate-transition": {"duration": 1000}
+        }}]
+    });
+    let view = View { tiled: false, ..View::tile(0, 0, 0, 512) };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.enable_feature_queries();
+    r.render().unwrap();
+    r.apply_layer_edits([LayerEdit::Paint { id: "area", property: "fill-translate", value: json!([32, 0]) }]).unwrap();
+    let mut frames = Vec::new();
+    for now in [0., 500., 1000.] {
+        let (pixels, pending) = r.render_frame_ms(0, Some(now), 0.).unwrap();
+        assert_eq!(pending, now < 1000.);
+        frames.push((pixels, r.take_feature_index().unwrap()));
+    }
+    // Each detached index keeps its own translation after the transition settles.
+    for ((pixels, index), center) in frames.iter().zip([256, 272, 288]) {
+        for x in [256, 272, 288] {
+            let request = json!({"bounds":[x,256,x,256]});
+            let hits: Vec<J> = serde_json::from_str(&index.query_json(&request.to_string()).unwrap()).unwrap();
+            assert_eq!(hits.len(), usize::from(x == center), "center={center}, x={x}");
+            assert_eq!(pixels[(256 * 512 + x) * 4 + 3] > 0, x == center);
+        }
+    }
+}
+
+#[test]
+fn fill_queries_clip_buffered_geometry_to_the_owning_tile() {
+    check_query_tile_ownership("fill", json!({"fill-antialias":false}), |x| {
+        (
+            mvt::GeomType::Polygon,
+            vec![[x - 256, 1792], [x + 256, 1792], [x + 256, 2304], [x - 256, 2304], [x - 256, 1792]],
+        )
+    });
+}
+
+#[test]
+fn line_queries_keep_both_sides_of_the_globe_antimeridian() {
+    let style = json!({
+        "version": 8, "projection": {"type": "globe"},
+        "sources": {"s": {"type": "geojson", "data": {"type":"LineString","coordinates":[[158,0],[185,0]]}}},
+        "layers": [{"id": "road", "type": "line", "source": "s", "paint": {"line-width": 4}}]
+    });
+    let view = View { center: [180., 0.], width: 192, height: 160, tiled: false, ..View::tile(0, 0, 0, 512) };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.enable_feature_queries();
+    for (lon, left, right) in [(180., 90, 100), (-180., 90, 100), (165., 110, 121)] {
+        r.set_view(View { center: [lon, 0.], ..view });
+        let pixels = r.render().unwrap();
+        let index = r.take_feature_index().unwrap();
+        for x in left..=right {
+            assert!(pixels[(80 * 192 + x) * 4 + 3] > 127);
+            let query = json!({"bounds":[x,80,x,80]});
+            let hits: Vec<J> = serde_json::from_str(&index.query_json(&query.to_string()).unwrap()).unwrap();
+            assert_eq!(hits.len(), 1, "lon={lon} x={x}");
+        }
+    }
+}
+
+#[test]
+fn line_queries_follow_animated_width_and_offset() {
+    let style = json!({
+        "version": 8, "transition": {"duration": 1000},
+        "sources": {"s": {"type": "geojson", "data": {"type":"LineString","coordinates":[[-20,0],[20,0]]}}},
+        "layers": [{"id": "road", "type": "line", "source": "s", "paint": {"line-width": 4, "line-offset": 0}}]
+    });
+    let view = View { tiled: false, ..View::tile(0, 0, 0, 512) };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.enable_feature_queries();
+    r.render().unwrap();
+    r.apply_layer_edits([
+        LayerEdit::Paint { id: "road", property: "line-width", value: json!(12) },
+        LayerEdit::Paint { id: "road", property: "line-offset", value: json!(16) },
+    ])
+    .unwrap();
+    for (now, offset, radius) in [(0., 0, 2), (500., 8, 4), (1000., 16, 6)] {
+        let (pixels, pending) = r.render_frame_ms(0, Some(now), 0.).unwrap();
+        assert_eq!(pending, now < 1000.);
+        let index = r.take_feature_index().unwrap();
+        for y in 248..280 {
+            let py = y as f64 + 0.5;
+            let expected = (py - (256 + offset) as f64).abs() < radius as f64;
+            let query = json!({"bounds":[256,py,256,py]});
+            assert_eq!(index.query_json(&query.to_string()).unwrap() != "[]", expected, "time={now} y={y}");
+            assert_eq!(pixels[(y * 512 + 256) * 4 + 3] >= 128, expected, "time={now} y={y}");
+        }
+    }
+}
+
+#[test]
+fn line_queries_clip_buffered_geometry_to_the_owning_tile() {
+    check_query_tile_ownership("line", json!({"line-width":16}), |x| {
+        (mvt::GeomType::LineString, vec![[x - 256, 2048], [x + 256, 2048]])
+    });
+}
+
+fn check_query_tile_ownership(kind: &str, paint: J, geometry: impl Fn(i32) -> (mvt::GeomType, Vec<[i32; 2]>)) {
+    let style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+        "layers":[{"id":"layer","type":kind,"source":"s","source-layer":"p","paint":paint}]});
+    // Both buffered fragments cover the same geometry across the tile boundary.
+    // A point selects one owner, while a box across the seam keeps both fragments.
+    let view = View {
+        width: 128,
+        height: 128,
+        zoom: 1.,
+        center: [0., crate::tile::mercator_lat(0.25)],
+        margin: 12,
+        pixel_ratio: 1.5,
+        tiled: false,
+        ..View::tile(0, 0, 0, 512)
+    };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.enable_feature_queries();
+    for need in r.needs() {
+        let (x, side) = match need.url.as_str() {
+            "/1/0/0" => (4096, "west"),
+            "/1/1/0" => (0, "east"),
+            _ => panic!("unexpected tile {}", need.url),
+        };
+        let (ty, path) = geometry(x);
+        let data = tile(ty, path, &[("side", Value::from(side))]);
+        r.provide(&need.url, Some(&data));
+    }
+    for bearing in [0., 32.] {
+        r.set_view(View { bearing, ..view });
+        let rgba = r.render().unwrap();
+        let index = r.take_feature_index().unwrap();
+        let query = |x0: f64, x1: f64| {
+            let request = json!({"bounds":[x0,64,x1,64]});
+            serde_json::from_str::<Vec<J>>(&index.query_json(&request.to_string()).unwrap()).unwrap()
+        };
+        for (x, side) in [(58., "west"), (70., "east")] {
+            let hits = query(x, x);
+            assert_eq!(hits.len(), 1, "{hits:?}");
+            assert_eq!(hits[0]["properties"]["side"], side);
+            assert_eq!(hits[0]["sourceLayer"], "p");
+            assert_eq!(hits[0]["layerType"], kind);
+            assert_eq!(rgba[(96 * 192 + (1.5 * x) as usize) * 4 + 3], 255);
+        }
+        assert_eq!(query(58., 70.).len(), 2);
+        assert_eq!(query(56., 58.).len(), 1);
+    }
+}
+
+#[test]
+fn query_keeps_matching_ids_from_distinct_tiles() {
+    let style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+        "layers":[{"id":"dots","type":"circle","source":"s","source-layer":"p"}]});
+    let view = View { width: 1024, height: 1024, zoom: 1., tiled: false, ..View::tile(0, 0, 0, 512) };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.enable_feature_queries();
+    let data = tile(mvt::GeomType::Point, vec![[2048, 2048]], &[]);
+    for need in r.needs() {
+        r.provide(&need.url, Some(&data));
+    }
+    r.render().unwrap();
+    let index = r.take_feature_index().unwrap();
+    let hits: Vec<J> = serde_json::from_str(&index.query_json(r#"{"bounds":[0,0,1024,1024]}"#).unwrap()).unwrap();
+    assert_eq!(hits.len(), 4);
+    assert!(hits.iter().all(|hit| hit["id"].as_f64() == Some(7.)), "{hits:?}");
+    let keys: BTreeSet<_> = hits.iter().map(|hit| hit["occurrence"].to_string()).collect();
+    assert_eq!(keys.len(), 4);
+}
+
+#[test]
 fn filters_and_sort_keys_use_wire_id_but_paint_uses_promoted_id() {
     for (promote, expected) in [
         (json!("fid"), json!(42)),

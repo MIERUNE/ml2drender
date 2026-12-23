@@ -609,7 +609,7 @@ dependencies = [
 [[package]]
 name = "ml-style-vm"
 version = "0.1.0"
-source = "git+https://github.com/MIERUNE/ml-style-vm.git?rev=23b1c987ca2b6172570499a8c20a6eb66f2c9276#23b1c987ca2b6172570499a8c20a6eb66f2c9276"
+source = "git+https://github.com/MIERUNE/ml-style-vm.git?rev=4b2e20f8cbb0d5e9a7e016d68ebd077f2412791e#4b2e20f8cbb0d5e9a7e016d68ebd077f2412791e"
 dependencies = [
  "crc32fast",
  "foldhash",
@@ -643,6 +643,7 @@ dependencies = [
  "ml-style-vm",
  "png",
  "proptest",
+ "serde",
  "serde_json",
  "skrifa",
  "swash",

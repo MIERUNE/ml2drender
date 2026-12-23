@@ -11,7 +11,7 @@
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> ml2drender draws 2D layers on flat maps and zero-pitch globes. A globe style can opt into [atmospheric scattering](docs/measurements/globe-atmosphere.md) with `sky.atmosphere-blend`. Terrain, camera pitch, fog and fill extrusions remain out of scope. Convert fill extrusions to fills to draw their footprints. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
+> ml2drender draws 2D layers on flat maps and zero-pitch globes. Terrain, camera pitch, fog and fill extrusions remain out of scope. Convert fill extrusions to fills to draw their footprints. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 
@@ -142,7 +142,7 @@ const image = await limit(() => renderer.renderTile({ z, x, y }));
 ### Declarative map sessions
 
 Use `createMapSession()` from either JavaScript package when the application owns the map state.
-Submit one complete snapshot per UI update. A session captures JSON values immediately,
+Submit one complete snapshot per UI update. A session captures JSON values and image bytes immediately,
 including nested changes on reactive proxies. The first submission starts initialization.
 
 ```ts
@@ -184,10 +184,14 @@ await update({ style, view, globalState: { selectedId } });
 // In component cleanup, call unsubscribe() and session.dispose().
 ```
 
-- `submit({ style, view, globalState, featureState })` publishes one revision, independently of tile loading.
+- `submit({ style, view, globalState, featureState, images })` publishes one revision, independently of tile loading.
   Omitted state overrides are cleared. An invalid update leaves the previous revision available.
   Equal inputs return `unchanged`. A newer input supersedes a pending submission, even when returning
   to the currently applied value. Equal pending submissions share a promise.
+- Keep passing the complete `featureState` array. On a warm renderer a session can send just
+  the changed features. Omitting a property clears that override and omitting a feature clears
+  its state.
+- Include [scoped overlays](#keep-an-overlay-across-base-style-changes) to keep application layers across base changes.
 - The session batches paint, layout, filter and zoom edits. Structural changes and edits to a style
   with legacy `ref` layers use the full document. An update during an outstanding draw may start
   a new renderer so the old download cannot block publication.
@@ -199,7 +203,198 @@ await update({ style, view, globalState: { selectedId } });
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
 
-See the [React and Svelte checks](docs/measurements/map-session/README.md) for lifecycle examples.
+#### Declare runtime images
+
+Pass a complete `images` record to the session in either package. Keys are the
+names used by icons, patterns and `image` expressions in the base and overlays.
+A runtime image wins over the same name in a sprite sheet, even if the sheet
+arrives later. Remove the key to reveal the sprite or a fallback expression.
+
+```ts
+import type { MapImage, MapSession, MapSnapshot } from '@ml2drender/wasm';
+
+async function updatePin(session: MapSession, map: MapSnapshot, png: Uint8Array) {
+  const pin: MapImage = { data: png, pixelRatio: 2 };
+  return session.submit({ ...map, images: { ...map.images, pin } });
+}
+```
+
+Use PNG, JPEG or WebP bytes without dimensions, or supply `width`, `height`
+and straight RGBA8 `data` together. Canvas `ImageData` with 8-bit channels
+has this shape. `pixelRatio` defaults to 1. Set `sdf: true` for a signed
+distance field icon. Invalid images reject the whole submission.
+
+Keep passing the record when changing styles. A warm session transfers only
+changed images and removals. Replacing the renderer restores the complete set.
+`submit` captures bytes synchronously. With `immutable: true`, replace the
+record and changed entries. In Svelte, replace a typed array when changing
+its contents so the reactive effect observes the assignment. If the host
+loads bytes asynchronously, discard obsolete responses before submitting.
+
+#### Control a Web Mercator camera
+
+`fitMercatorBounds` and `transformMercatorView` return new views in both packages.
+They run synchronously, even before the first submission. Keep the accepted view in
+your application state and submit it with the other map inputs.
+
+```ts
+import { fitMercatorBounds, transformMercatorView, type ReadonlyView } from '@ml2drender/wasm';
+
+const initial = fitMercatorBounds([139.68, 35.63, 139.82, 35.74], {
+  width: 800, height: 480, padding: { left: 240, right: 20, top: 20, bottom: 20 }, maxZoom: 16,
+});
+
+// Capture the accepted view and pointer position once on pointer down.
+function startDrag(view: ReadonlyView, from: readonly [number, number]) {
+  return (to: readonly [number, number]) => transformMercatorView(view, { from, to });
+}
+const drag = startDrag(initial, [400, 240]);
+const proposed = drag([436, 248]);
+
+// Keep the location under the cursor fixed during zoom and rotation.
+const zoomed = transformMercatorView(initial, {
+  from: [520, 220], zoom: Math.min(initial.zoom + 1, 16), bearing: 30,
+});
+```
+
+Use CSS pixels from the top left. For a pinch, pass the initial and current
+midpoints as `from` and `to` together with the target zoom and bearing.
+All samples in one drag use the same starting view, so a delayed React commit
+can skip intermediate samples. Restart the drag from the current pointer and
+accepted view after an external change. A rejected proposal has no side effects.
+
+Bounds use `[west, south, east, north]`. A west value greater than east
+crosses the antimeridian. Longitudes can stay outside ±180° to keep the
+chosen world copy. Padding reserves space inside the viewport. The separate
+`margin` option adds coverage outside it. The renderer limits zoom to −2
+through 22 and constrains the center near the poles, which can shift the
+anchor or limit the achievable fit. Both helpers assume flat Web Mercator.
+
+#### Animate a Web Mercator camera
+
+Keep one `createMercatorMotion()` per map. Start a command from the last
+accepted view in an event handler. Each call to `sample` uses the caller's
+clock and returns a proposed view. Commit it through the same store as a drag.
+
+```ts
+import { createMercatorMotion, type ReadonlyView, type View } from '@ml2drender/wasm';
+
+const motion = createMercatorMotion();
+
+function visit(view: ReadonlyView, accept: (view: View) => void) {
+  const flight = motion.flyTo(view, { center: [139.75, 35.68], zoom: 12 }, performance.now());
+  function tick(now: number) {
+    const next = flight.sample(now);
+    if (!next) return;
+    accept(next.view);
+    if (!next.done && next.isCurrent()) requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+  return flight.cancel;
+}
+```
+
+- `easeTo` takes the same arguments and defaults to 500 ms. `flyTo` computes
+  its duration from the path. Both take the shorter route across the
+  antimeridian and around north, keeping longitude and bearing continuous.
+  Set `durationMs: 0` and sample immediately for reduced motion.
+- On drag release, `motion.panInertia(view, [vx, vy], now)` accepts the
+  pointer velocity in CSS pixels per second, positive right and down.
+  The host measures velocity and can skip inertia.
+- A new command supersedes the previous one. Call `motion.cancel()` before
+  an external camera change, resize or fresh drag. A late tick then returns
+  `undefined`. Check `next.isCurrent()` before committing an asynchronous
+  decision. The cleanup returned by `visit` cancels only that flight.
+
+Both packages work with explicit timestamps, including offline rendering.
+Camera commands stay outside `MapSnapshot` so resubmitting state never
+restarts an animation.
+
+#### Read the displayed map
+
+Use `session.presented` for clicks and markers. It changes after a successful synchronous
+`present(frame, draw)`. A new submission or a finished render can leave the old map on screen.
+The store returns `undefined` before the first presentation and after disposal.
+
+```ts
+const { getSnapshot, subscribe } = session.presented;
+const stop = subscribe(map => {
+  // Called immediately and after each display change. Hide the marker if there is no point.
+  const point = map?.project([139.767, 35.681]);
+  marker.hidden = !point;
+  if (point) marker.style.transform = `translate(${point[0]}px, ${point[1]}px)`;
+});
+
+function locationAt(x: number, y: number) {
+  return getSnapshot()?.unproject([x, y]);
+}
+// Call stop() in component cleanup.
+```
+
+Coordinates are CSS pixels from the top left of the displayed image. Size the image's CSS box
+to `view.width` × `view.height`. The camera accounts for pixel ratio, cropped margin, bearing,
+zoom limits and the style's evaluated projection. Mercator preserves explicit longitude wraps.
+An offscreen position can have valid coordinates. Hidden globe points and pixels beyond the globe
+return `null`. The explicit CRS API on `ProjectedRenderer` uses CRS units instead.
+
+React can read `useSyncExternalStore(subscribe, getSnapshot)`. In Svelte, bind
+`const presented = session.presented` and read `$presented` in markup.
+
+#### Pick displayed features
+
+Set `queryable: true` when creating the session to enable `queryRenderedFeatures`.
+Wasm and Node support **circle, fill, line and symbol layers**. Pass a point or two opposite
+corners in the same CSS pixels as `project` and `unproject`. Omit the geometry
+to query the viewport.
+
+```ts
+const session = createMapSession({ queryable: true });
+// Submit, render and present as above. Read the current snapshot for each click.
+function pick(x: number, y: number) {
+  const map = session.presented.getSnapshot();
+  return map?.queryRenderedFeatures([x, y], {
+    layers: ['districts', 'roads', 'places', { scope: 'search', id: 'dots' }],
+  }).features[0];
+}
+
+const result = session.presented.getSnapshot()?.queryRenderedFeatures([[10, 20], [90, 80]], {
+  filter: ['==', ['get', 'kind'], 'station'],
+});
+```
+
+Results contain `revision`, `sequence` and `features` in topmost-first order. Each hit
+has a `key` for its occurrence in the result. Repeated world copies collapse, while
+different layers and tile fragments remain distinct. For selection use the optional
+`scope`, local `source`, optional `sourceLayer` and `id` together. Anonymous hits have
+no `id`. Query filters can use properties, IDs, geometry and tile zoom. MVT filters
+use the wire ID and the result uses the promoted ID when configured.
+
+Use `hit.layer.type` to distinguish circles, fills, lines and symbols. Picking accounts for circle
+radius and stroke, fill holes and paint translation. A box crossing a polygon
+edge can hit it even if all corners lie outside. A box inside a hole misses.
+Setting `fill-opacity` or `line-opacity` to zero keeps the geometry selectable.
+
+Lines use the GL JS query rule. The selectable area follows the offset and
+translated centerline with round ends and joins for every cap and join style.
+It includes the spaces between dashes and the gap in a double line. For example,
+a 6 px line can be picked less than 3 px beyond a butt cap. Exact tangency misses.
+
+Symbols use the padded collision boxes of placed icons and text, including
+the circles along a line label. A label hidden by a collision misses. An
+icon and its text return one feature per layer, even when a box covers both.
+During a fade, picking follows the current placement immediately. A new
+label can be picked as it fades in and a displaced label stops taking hits.
+
+The returned `geometry` uses tile precision before paint translation, offset or
+rounding. It can be a `Point`, `MultiPoint`, `LineString`, `MultiLineString`,
+`Polygon` or `MultiPolygon`. A polygon drawn with a line layer keeps its polygon
+geometry.
+
+Subscribe to `session.presented` to recompute hover at a stationary pointer. After
+replacement or disposal, a saved map can still project coordinates. Querying its
+expired feature index throws. A throwing draw leaves the previous index active.
+The default session skips indexing. Enabling it retains all attributes of vector
+source layers used by circles, fills, lines or symbols and records geometry for each outstanding frame.
 
 ### Updating a style
 
@@ -207,6 +402,48 @@ Use `await renderer.editLayers(edits)` to apply paint, layout, filter and zoom c
 If validation fails, the entire batch is rejected. Changes survive cache expiry on both backends.
 When the renderer needs a new core, it restores the latest values in at most one batch.
 Use `await renderer.setStyle(style)` to replace the style and start from its declarations.
+
+### Keep an overlay across base style changes
+
+Give each fragment a stable, nonempty `scope`. The base and every overlay may reuse the
+same source, layer and feature IDs, and the same global state keys.
+
+```ts
+import { createMapSession, type MapOverlay } from '@ml2drender/wasm';
+
+const session = createMapSession();
+const pins: MapOverlay = {
+  scope: 'search',
+  beforeId: 'road-labels',
+  style: {
+    sources: { points: { type: 'geojson', data: {
+      type: 'Feature', id: 42, properties: {},
+      geometry: { type: 'Point', coordinates: [139.767, 35.681] },
+    } } },
+    state: { color: { default: '#0077bb' } },
+    layers: [{
+      id: 'dots', source: 'points', type: 'circle',
+      paint: { 'circle-color': ['case', ['boolean', ['feature-state', 'selected'], false],
+        '#ff5522', ['global-state', 'color']] },
+    }],
+  },
+  featureState: [{ source: 'points', id: 42, state: { selected: true } }],
+};
+
+await session.submit({ style, view, overlays: [pins] });
+await session.submit({ style: nightStyle, view, overlays: [pins] });
+await session.submit({ style: nightStyle, view }); // Remove the overlay and its state.
+```
+
+- `beforeId` names a base layer. Fragments at the same anchor follow array order.
+  A missing anchor moves the fragment to the end until the anchor returns.
+- A layer can refer only to local sources and local `ref` parents. A missing local
+  source suspends its layers with diagnostics. Supplying the source activates them.
+  Duplicate scopes, duplicate local layer IDs and invalid overlay expressions reject the update.
+- Top-level overrides affect the base. Each overlay has its own `globalState` and
+  `featureState`. Omitting a global override restores the local default.
+  All fragments share the base projection, glyphs, sprites and
+  [runtime image names](#declare-runtime-images).
 
 ### Rendering methods
 
@@ -339,12 +576,44 @@ additional glyphs. Vector tiles initially keep only attributes the style uses. I
 a discarded attribute, the renderer requests that source's tiles again. The host can serve these
 requests from a byte cache. Edits take effect immediately without transitions.
 
+### Updating individual GeoJSON features in Rust
+
+For an inline GeoJSON `FeatureCollection` with stable, unique IDs, pass
+complete replacement features and the IDs to remove. For example, move
+vehicle 7 and remove vehicle 8 in one update.
+
+```rust
+let vehicle = serde_json::json!({
+    "type": "Feature", "id": 7, "properties": {"color": "blue"},
+    "geometry": {"type": "Point", "coordinates": [139.76, 35.68]}
+});
+renderer.update_geojson("vehicles", &[vehicle], &[serde_json::json!(8)])?;
+```
+
+Removals run first. Replacements keep their original drawing order. New IDs
+and IDs removed and reinserted in the same update go to the end. Feature
+state remains associated with its ID until cleared. IDs may be strings or
+safe integers. The string `"7"` and the number `7` name the same feature.
+The source can use `promoteId`. Clustering, source filters, generated IDs
+and URL data require rebuilding the source.
+
+The Rust method `apply_layer_edits_json` also accepts one
+`{"type":"update-geojson","id":"vehicles","remove":[8]}` entry per source
+alongside layer edits. Both `remove` and `upsert` are optional arrays.
+A rejected batch leaves the data and style unchanged. Check `needs()` again
+before rendering if a new feature may require glyphs or other resources.
+
 ### Changing images in Rust
 
 Use `renderer.add_image(name, bytes, pixel_ratio, sdf)?` to register a PNG, JPEG
 or WebP for patterns, icons and image expressions. Supply a new name and a finite,
 positive pixel ratio. To replace a registered image, call `renderer.remove_image(name)?`
 and register the new image. Removal is limited to images added by the caller.
+
+`renderer.sync_images_json(base, json, bytes)?` applies an atomic batch.
+Use base zero for a full replacement or the last returned revision for a patch.
+A zero result requests a fresh full replacement. The [method documentation](crates/core/src/sprite.rs)
+describes the metadata and binary payload.
 
 The renderer retains registered images when the pixel ratio changes or a replacement
 style uses the same sprite sources. Changing those sources clears the registrations.
@@ -359,8 +628,7 @@ renderer unchanged.
 
 Call `needs()` again after replacement. The renderer can reuse tiles with enough decoded
 attributes, resolved TileJSON, image textures, sprites and fonts. It rebuilds layer buckets
-and clears fades so that the first frame uses the replacement style. See the
-[inline style replacement tests](docs/measurements/set-style.md) for coverage.
+and clears fades so that the first frame uses the replacement style.
 
 ## Style fonts
 
@@ -391,15 +659,15 @@ cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profil
 
 For the JS package pass the compiled module to `MapRenderer.init(style, {wasm})`.
 Shaping runs per grapheme cluster. Full-run shaping, system font lookup and
-`localIdeographFontFamily` are outside this feature. See the
-[render results and resource limits](docs/measurements/font-faces.md).
+`localIdeographFontFamily` are outside this feature.
 
 Hosts that already rasterize text can also pass a snapshot of horizontal
 glyphs in the same `font-faces` build. In JS use
 `MapRenderer.init(style, {wasm, localGlyphs})` with an array of
 `{stack, text, metrics, data}` records. In Rust populate `LocalGlyphs` with
-`insert` and call `CompiledStyle::compile_with_local_glyphs`. Both interfaces
-copy the input. [Glyph format, selection and limits](docs/measurements/host-glyphs.md).
+`insert`, or draw entries from a font with `LocalFont` and `insert_from_font`,
+and call `CompiledStyle::compile_with_local_glyphs`. Both interfaces
+copy the input.
 
 ## Conformance
 
@@ -407,13 +675,15 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1471 applicable) | 1456 pass / 15 fail (99.0%) |
-| GL JS render tests with `font-faces` (1475 applicable) | 1460 pass / 15 fail (99.0%) |
+| GL JS render tests, default build (1489 applicable) | 1474 pass / 15 fail (99.0%) |
+| GL JS render tests with `font-faces` (1493 applicable) | 1484 pass / 9 fail (99.4%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
+
+GL JS render tests use GL JS's text edge width. Projected view snapshots have no GL JS reference and use the sharper `TextQuality::Sharp` (Rust `Renderer::set_text_quality`).
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 
-If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` adds the Noto subsets used by the font tests.
+If you already have the GL JS fixtures, `python3 scripts/fetch-real-world.py` adds the six real-world tile sets and `python3 scripts/fetch-font-faces.py` installs the Noto and Arimo files used by the font tests.
 
 The runner replays untimed camera, state, inline style, paint, layout, filter and
 layer zoom range updates on one renderer. It can also replay changes to
@@ -421,16 +691,15 @@ layers, sources and local PNG images. The runner draws the initial view
 before live edits. An idle wait settles pending resource loads. Before the
 first frame, an empty map can load a local style or add a source and its
 matching layer. A single PNG can also be supplied with density and SDF options.
-The CLI can also sample a batch of [timed color and translation changes](docs/measurements/timed-paint.md)
-at the fixture's requested times. See [runtime edit coverage](docs/measurements/live-layer-edits.md)
-for other accepted sequences and remaining exclusions.
 
-The [fixture runner](docs/measurements/static-fixtures.md) also covers unpitched Mercator roll,
-static PNG-backed canvases and a single play/pause update.
+The pnpm render commands prepare MLT tiles automatically. Before running the CLI
+directly, run
+`node scripts/prepare-mlt.mjs` after installing dependencies and fetching fixtures.
 
-With `font-faces`, the 391 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
+With `font-faces`, 373 cases are skipped, including 363 for 3D-related reasons.
 
-- Glyphs drawn with browser fonts (TinySDF), which GL JS also uses for complex scripts such as Devanagari.
+Known gaps include the following.
+
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
 - Locale-sensitive collation, and `number-format` in locales other than en-US.
 - Sub-pixel rounding of the GPU the reference images were drawn with (SwiftShader snaps vertices to 1/16 px). It moves a pixel row or texel in a few tests.
@@ -478,9 +747,7 @@ pnpm bench base=<dir> head=.   # compares WASM performance between two checkouts
 
 CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
 the same view twice on one renderer. A change in any RGBA byte fails the run,
-including for cases with a known difference from GL JS. For [paint
-replays](docs/measurements/layer-edits.md#live-paint-updates), it also compares the
-entire framebuffer with a fresh render of the final style. Add a case substring
+including for cases with a known difference from GL JS. Add a case substring
 to reproduce a failure, for example `ML2D_VERIFY_REUSE=1 pnpm test:render filter/bearing`.
 
 The `wasm-render` job runs the same Rust CLI and quality checks with SIMD
@@ -488,11 +755,6 @@ under Node's WASI runtime. It always checks renderer reuse. Run
 `pnpm test:render:wasm filter/bearing` for one case. The `wasm-render-report`
 artifact contains the reports and diagnostic images. The separate
 `pnpm test:parity` exercises the published JavaScript API.
-
-On a Mac, the native and WASI reports can also [compare fixtures with GL JS on
-Metal](docs/measurements/gl-js-metal.md). The captures are not checked in;
-set `ML2D_METAL_DIR` to a capture directory. The comparison is diagnostic and
-never changes a verdict.
 
 The `test-summary` artifact includes the per-case verdicts and hashes in
 `results.json` and the two render times in `reuse.json`. The times are wall

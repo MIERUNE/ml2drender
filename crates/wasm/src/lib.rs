@@ -7,7 +7,7 @@
 mod local;
 
 use ml2drender::{
-    CompiledStyle, Projection, Renderer, View,
+    CompiledStyle, Projection, Renderer, ScreenCamera, ScreenProjection, View,
     reproject::{ProjectedView, TileMatrixSet},
 };
 use std::cell::RefCell;
@@ -15,37 +15,84 @@ use std::cell::RefCell;
 thread_local! {
     // Handles are local to one instance and never recycled. Renderer::from_style
     // clones the Arcs it needs, so eviction cannot invalidate a live renderer.
-    static STYLES: RefCell<Styles> = const { RefCell::new(Styles { last: 0, entries: Vec::new() }) };
+    static STYLES: RefCell<Handles<CompiledStyle>> = const { RefCell::new(Handles::new()) };
+    static INDEXES: RefCell<Handles<Box<ml2drender::FeatureIndex>>> = const { RefCell::new(Handles::new()) };
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    /// The point `projection_forward` computed, or the numbers of `tile_matrix`, read via `xy_ptr`.
+    /// Numeric results of point, camera and tile matrix queries, read via `xy_ptr`.
     static XY: RefCell<[f64; 6]> = const { RefCell::new([0.0; 6]) };
 }
 
-struct Styles {
+struct Handles<T> {
     last: u32,
-    entries: Vec<(u32, CompiledStyle)>,
+    entries: Vec<(u32, T)>,
 }
 
-impl Styles {
-    fn insert(&mut self, style: CompiledStyle) -> u32 {
+impl<T> Handles<T> {
+    const fn new() -> Self {
+        Self { last: 0, entries: Vec::new() }
+    }
+
+    fn insert(&mut self, value: T) -> u32 {
         let Some(handle) = self.last.checked_add(1) else {
-            set_out(b"Style handles exhausted".to_vec());
+            set_out(b"Handles exhausted".to_vec());
             return 0;
         };
         self.last = handle;
-        self.entries.push((handle, style));
+        self.entries.push((handle, value));
         handle
+    }
+
+    fn free(&mut self, handle: u32) {
+        if let Some(i) = self.entries.iter().position(|(id, _)| *id == handle) {
+            self.entries.swap_remove(i);
+        }
     }
 }
 
 /// Release the style handle. Renderers created from it remain valid.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_free(handle: u32) {
-    STYLES.with_borrow_mut(|styles| {
-        if let Some(i) = styles.entries.iter().position(|(id, _)| *id == handle) {
-            styles.entries.swap_remove(i);
-        }
+    STYLES.with_borrow_mut(|styles| styles.free(handle));
+}
+
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_enable_feature_queries(r: *mut Renderer) {
+    unsafe { &mut *r }.enable_feature_queries();
+}
+
+/// Detach the index without disturbing the last render's RGBA output.
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_take_feature_index(r: *mut Renderer) -> u32 {
+    let Some(index) = unsafe { &mut *r }.take_feature_index() else { return 0 };
+    INDEXES.with_borrow_mut(|indexes| indexes.insert(index))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn feature_index_free(handle: u32) {
+    INDEXES.with_borrow_mut(|indexes| indexes.free(handle));
+}
+
+/// # Safety
+/// `ptr` and `len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn feature_index_query(handle: u32, ptr: *const u8, len: usize) -> u32 {
+    let request = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
+    let result = INDEXES.with_borrow(|indexes| {
+        let (_, index) = indexes
+            .entries
+            .iter()
+            .find(|(id, _)| *id == handle)
+            .ok_or_else(|| ml2drender::Error::Unsupported("feature index expired".into()))?;
+        index.query_json(&request)
     });
+    let ok = result.is_ok();
+    set_out(result.unwrap_or_else(|error| error.to_string()).into_bytes());
+    ok as u32
 }
 
 fn set_out(bytes: Vec<u8>) {
@@ -102,6 +149,22 @@ pub extern "C" fn alloc(len: usize) -> *mut u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
     drop(unsafe { Vec::from_raw_parts(ptr, 0, len) });
+}
+
+/// Check a session overlay before publishing the composed style.
+///
+/// # Safety
+/// `ptr` and `len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn validate_overlay(ptr: *const u8, len: usize) -> u32 {
+    let json = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
+    match CompiledStyle::validate_overlay(&json) {
+        Ok(()) => 1,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            0
+        }
+    }
 }
 
 /// Return a new instance-local style handle, or zero on error.
@@ -298,6 +361,23 @@ pub unsafe extern "C" fn renderer_provide(
     unsafe { &mut *r }.provide(&url, data);
 }
 
+/// One part of a resource of `total` bytes. See `Renderer::provide_part`.
+///
+/// # Safety
+/// `r` must be a live handle; pointers must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_provide_part(
+    r: *mut Renderer,
+    url_ptr: *const u8,
+    url_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+    total: usize,
+) {
+    let url = String::from_utf8_lossy(unsafe { bytes(url_ptr, url_len) });
+    unsafe { &mut *r }.provide_part(&url, unsafe { bytes(data_ptr, data_len) }, total);
+}
+
 /// Returns 1 with RGBA in the output buffer, or 0 with an error message. Keeps the tiles of
 /// tickets `oldest` and later (see `renderer_set_ticket`).
 ///
@@ -410,6 +490,22 @@ pub unsafe extern "C" fn renderer_set_feature_states(r: *mut Renderer, ptr: *con
     }
 }
 
+/// Returns the new feature state revision, zero for a stale base or -1 for invalid input.
+///
+/// # Safety
+/// `r` must be a live handle and `ptr`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_sync_feature_states(r: *mut Renderer, base: u32, ptr: *const u8, len: usize) -> i32 {
+    let json = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
+    match unsafe { &mut *r }.sync_feature_states_json(base, &json) {
+        Ok(revision) => revision as i32,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            -1
+        }
+    }
+}
+
 /// Replaces the style of a live renderer while keeping compatible fetched resources.
 /// Returns 1, or 0 with an error message in the output buffer.
 ///
@@ -424,6 +520,31 @@ pub unsafe extern "C" fn renderer_set_style(r: *mut Renderer, ptr: *const u8, le
         Err(e) => {
             set_out(e.to_string().into_bytes());
             0
+        }
+    }
+}
+
+/// Apply runtime image updates (see `Renderer::sync_images_json`).
+/// Returns the new revision, zero on a stale base or -1 on error.
+///
+/// # Safety
+/// `r` must be a live renderer. Both pointer and length pairs must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_sync_images(
+    r: *mut Renderer,
+    base: u32,
+    ptr: *const u8,
+    len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i32 {
+    let json = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
+    let data = unsafe { bytes(data_ptr, data_len) };
+    match unsafe { &mut *r }.sync_images_json(base, &json, data) {
+        Ok(revision) => revision as i32,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            -1
         }
     }
 }
@@ -595,6 +716,51 @@ pub extern "C" fn xy_ptr() -> *const f64 {
 fn set_xy(p: [f64; 2]) -> u32 {
     XY.with(|xy| xy.borrow_mut()[..2].copy_from_slice(&p));
     (p[0].is_finite() && p[1].is_finite()) as u32
+}
+
+/// The two values resolved by the renderer for the submitted view, at
+/// `xy_ptr`: clamped zoom and globe weight (0 for Mercator, -1 for identity).
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_screen_camera(r: *const Renderer) -> u32 {
+    let Some(camera) = (unsafe { &*r }).screen_camera() else { return 0 };
+    let weight = match camera.projection {
+        ScreenProjection::Identity => -1.0,
+        ScreenProjection::Mercator => 0.0,
+        ScreenProjection::Globe(weight) => weight,
+    };
+    set_xy([camera.view.zoom, weight])
+}
+
+/// Query a captured camera without keeping a renderer handle alive. The
+/// input and output use CSS pixels and degrees. Returns 0 outside the domain.
+#[unsafe(no_mangle)]
+pub extern "C" fn screen_point(
+    lng: f64,
+    lat: f64,
+    zoom: f64,
+    bearing: f64,
+    width: u32,
+    height: u32,
+    pixel_ratio: f64,
+    weight: f64,
+    inverse: u32,
+    x: f64,
+    y: f64,
+) -> u32 {
+    let view = View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio, margin: 0, tiled: false };
+    let projection = if weight < 0.0 {
+        ScreenProjection::Identity
+    } else if weight == 0.0 {
+        ScreenProjection::Mercator
+    } else {
+        ScreenProjection::Globe(weight)
+    };
+    let camera = ScreenCamera { view, projection };
+    let point = if inverse != 0 { camera.unproject([x, y]) } else { camera.project([x, y]) };
+    set_xy(point.unwrap_or([f64::NAN; 2]))
 }
 
 /// Degrees → CRS units at `xy_ptr`; returns 0 where the CRS has no point (e.g. the far side of a

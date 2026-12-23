@@ -17,7 +17,9 @@ export function workload(style: string): 'realistic' | 'micro' {
     case 'lengths':
     case 'lines':
     case 'lines32':
+    case 'lineLabels':
     case 'labels':
+    case 'uniqueLabels':
     case 'japanese':
     case 'akihabara':
     case 'icons':

@@ -76,6 +76,30 @@ pub fn count(a: &[u8], b: &[u8], width: usize, height: usize, threshold: f64) ->
     scan(a, b, width, height, threshold, |_, _, _| {})
 }
 
+/// Count the capture's mismatches against the selected reference and how
+/// many also occur in the renderer at the same coordinates. Run both AA
+/// checks independently because a pixel's neighborhood can affect the mark.
+pub fn count_overlap(
+    actual: &[u8],
+    capture: &[u8],
+    reference: &[u8],
+    width: usize,
+    height: usize,
+    threshold: f64,
+) -> (usize, usize) {
+    let mut marked = vec![false; reference.len() / 4];
+    scan(actual, reference, width, height, threshold, |i, _, mark| {
+        marked[i] = matches!(mark, Mark::Mismatch);
+    });
+    let mut shared = 0;
+    let total = scan(capture, reference, width, height, threshold, |i, _, mark| {
+        if marked[i] && matches!(mark, Mark::Mismatch) {
+            shared += 1;
+        }
+    });
+    (total, shared)
+}
+
 pub fn measure(a: &[u8], b: &[u8], width: usize, height: usize, threshold: f64) -> Metrics {
     let mut m = Metrics::default();
     m.mismatches = scan(a, b, width, height, threshold, |_, d, _| {

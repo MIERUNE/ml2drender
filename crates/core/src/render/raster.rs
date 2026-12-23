@@ -4,7 +4,7 @@
 //! exactly as in MapLibre (which renders without MSAA).
 
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Packed bitset (`Vec<u64>`), 8× smaller than `Vec<bool>`.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -111,6 +111,8 @@ impl BitSet {
 
 /// Premultiplied RGBA8 framebuffer, row-major, top row first.
 pub struct Target {
+    #[cfg(feature = "render-tests")]
+    pub(crate) overdraw: bool,
     pub w: usize,
     pub h: usize,
     pub px: Vec<[u8; 4]>,
@@ -146,7 +148,84 @@ impl Target {
     pub(crate) fn from_pixels(w: usize, h: usize, px: Vec<[u8; 4]>) -> Target {
         debug_assert_eq!(px.len(), w * h);
         let memo = ([0; 4], [0; 4], blend_pixel([0; 4], [0.0; 4]));
-        Target { w, h, px, opaque: BitSet::default(), occ: Vec::new(), layer: 0, cull: false, clip: [0, 0, w, h], memo }
+        Target {
+            #[cfg(feature = "render-tests")]
+            overdraw: false,
+            w,
+            h,
+            px,
+            opaque: BitSet::default(),
+            occ: Vec::new(),
+            layer: 0,
+            cull: false,
+            clip: [0, 0, w, h],
+            memo,
+        }
+    }
+
+    #[inline]
+    pub(super) fn counting_fragments(&self) -> bool {
+        #[cfg(feature = "render-tests")]
+        {
+            self.overdraw
+        }
+        #[cfg(not(feature = "render-tests"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "render-tests")]
+    pub(crate) fn inspector(w: usize, h: usize) -> Self {
+        // The single visible background layer contributes the first fragment.
+        Self { overdraw: true, ..Self::cleared(w, h, [32, 32, 32, 255]) }
+    }
+
+    /// GL JS's inspector adds 1/8 to each channel for every fragment,
+    /// including the transparent parts of a line's antialiasing fringe.
+    #[cfg(feature = "render-tests")]
+    pub(super) fn count_triangle(&mut self, mask: &Mask, tri: [[f64; 2]; 3]) {
+        // WebGL clips in homogeneous coordinates before snapping to a
+        // subpixel grid. In this flat view w is constant, so clip in screen
+        // space. Rounding an offscreen endpoint first changes the slope.
+        let mut polygon = Vec::from(tri);
+        let mut clipped = Vec::with_capacity(7);
+        for (axis, bound, lower) in [(0, 0., true), (0, self.w as f64, false), (1, 0., true), (1, self.h as f64, false)]
+        {
+            let Some(mut prev) = polygon.last().copied() else { return };
+            let inside = |p: [f64; 2]| if lower { p[axis] >= bound } else { p[axis] <= bound };
+            if polygon.iter().copied().all(inside) {
+                continue;
+            }
+            for &p in &polygon {
+                if inside(prev) != inside(p) {
+                    let t = (bound - prev[axis]) / (p[axis] - prev[axis]);
+                    clipped.push(std::array::from_fn(|i| prev[i] + t * (p[i] - prev[i])));
+                }
+                if inside(p) {
+                    clipped.push(p);
+                }
+                prev = p;
+            }
+            std::mem::swap(&mut polygon, &mut clipped);
+            clipped.clear();
+        }
+        for p in &mut polygon {
+            *p = p.map(|v| (v * 16.).round_ties_even() / 16.);
+        }
+        for i in 2..polygon.len() {
+            if let Some(setup) = Setup::new(self.clip, [polygon[0], polygon[i - 1], polygon[i]]) {
+                setup.runs(|y, x0, x1| {
+                    for x in x0..x1 {
+                        if mask.get(x, y) {
+                            let pixel = &mut self.px[y * self.w + x];
+                            let level = pixel[0].saturating_add(32);
+                            *pixel = [level, level, level, 255];
+                        }
+                    }
+                });
+            }
+        }
     }
 
     /// `gl.blendFunc(ONE, ONE_MINUS_SRC_ALPHA)` into a unorm8 target.
@@ -597,13 +676,14 @@ enum Coverage {
     Rows(Vec<Range<usize>>),
     Pixels(BitSet),
     /// The pixels whose entry in a row-major map shared by disjoint masks is this one's index.
-    Owner(Rc<Vec<u32>>, u32),
+    // Presented fill indexes can outlive the renderer and move to the host thread.
+    Owner(Arc<Vec<u32>>, u32),
 }
 
 impl Mask {
     /// Intersect rectangular coverage with the target clip once per tile.
     /// Other masks still require per-row or per-pixel coverage tests.
-    pub(super) fn rectangle_clip(&self, [left, top, right, bottom]: [usize; 4]) -> Option<[usize; 4]> {
+    pub(crate) fn rectangle_clip(&self, [left, top, right, bottom]: [usize; 4]) -> Option<[usize; 4]> {
         let Coverage::Rectangle { x, y } = &self.coverage else { return None };
         Some([left.max(x[0]), top.max(y[0]), right.min(x[1]), bottom.min(y[1])])
     }
@@ -622,8 +702,8 @@ impl Mask {
         visit: impl FnOnce(&mut dyn FnMut(usize, usize, usize, u32)),
     ) -> Vec<Mask> {
         let dense_masks = |pixels: Vec<u32>| {
-            let owners = Rc::new(pixels);
-            (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Rc::clone(&owners), i) }).collect()
+            let owners = Arc::new(pixels);
+            (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Arc::clone(&owners), i) }).collect()
         };
         if count.saturating_mul(size_of::<Range<usize>>()) >= w.saturating_mul(size_of::<u32>()) {
             let mut pixels = vec![u32::MAX; w * h];
@@ -676,8 +756,8 @@ impl Mask {
     #[cfg(test)]
     pub fn from_owners(w: usize, h: usize, count: usize, mut owners: impl Iterator<Item = u32>) -> Vec<Mask> {
         let dense = |pixels: Vec<u32>| {
-            let owners = Rc::new(pixels);
-            (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Rc::clone(&owners), i) }).collect()
+            let owners = Arc::new(pixels);
+            (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Arc::clone(&owners), i) }).collect()
         };
         // Projected tile borders can curve. Store row intervals only when
         // smaller than the shared pixel map and the coverage is contiguous.
@@ -995,6 +1075,10 @@ pub(super) fn edge_split(e: &Edge, y: usize, lo: usize, hi: usize) -> (usize, bo
 
 impl Setup<4> {
     /// A strictly convex quad with corners `q` in order around it (either way).
+    // Keep edge setup inside QuadSetup::new on Wasm. Perspective symbols
+    // add a second caller with three varyings, which can otherwise force
+    // the two-varying line path to copy the full edge setup per quad.
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
     pub(super) fn quad(clip: [usize; 4], q: [[f64; 2]; 4]) -> Option<Setup<4>> {
         let twice = (0..4).map(|i| q[i][0] * q[(i + 1) % 4][1] - q[(i + 1) % 4][0] * q[i][1]).sum::<f64>();
         if twice == 0.0 || !twice.is_finite() {
@@ -1629,6 +1713,22 @@ mod tests {
                 let mut dst = Target::cleared(1, 1, backdrop);
                 dst.composite(&Target::cleared(1, 1, pixel), opacity, mode);
                 assert_eq!(dst.px[0], backdrop, "{mode:?} at {opacity}");
+            }
+        }
+    }
+
+    #[cfg(feature = "render-tests")]
+    #[test]
+    fn inspector_clips_masks_and_saturates() {
+        let mask = Mask::from_quad(4, 2, [[0., 0.], [2., 0.], [2., 2.], [0., 2.]]);
+        let mut t = Target::inspector(4, 2);
+        let tri = [[-2., -2.], [9., -2.], [-2., 9.]];
+        for count in 1..=10 {
+            t.count_triangle(&mask, tri);
+            let level = ((count + 1) * 32).min(255) as u8;
+            for row in t.px.as_chunks::<4>().0 {
+                assert_eq!(&row[..2], &[[level, level, level, 255]; 2]);
+                assert_eq!(&row[2..], &[[32, 32, 32, 255]; 2]);
             }
         }
     }

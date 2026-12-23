@@ -499,6 +499,11 @@ impl Warp {
         (dist_ratio, !(in_meridian && in_front), corr)
     }
 
+    pub(crate) fn globe_symbol_vertex(&self, p: [f64; 2]) -> ([f64; 2], f32) {
+        let (crs, scale) = self.proj.globe_symbol_vertex(p[0] * 360.0 - 180.0, p[1], &self.rows);
+        (self.crs_to_screen(crs), scale as f32)
+    }
+
     /// Project a pure-globe Mercator point `p` (world = 1) to output device pixels and report
     /// whether it is visible (`in_domain`), computing both in a single cached pass.
     pub fn globe_pure_project_screen(&self, p: [f64; 2]) -> ([f64; 2], bool) {
@@ -559,8 +564,9 @@ impl Warp {
         self.south_pole
     }
 
-    /// Globe / vertical-perspective warp for a MapLibre `View` at `globeness` in `(0, 1]`.
-    pub fn new_globe(view: &View, globeness: f64) -> (Warp, Option<View>) {
+    // The analytic projection also serves pointer and marker queries without
+    // building or retaining the render mesh.
+    pub(crate) fn globe_projection(view: &View, globeness: f64) -> (Projection, f64, f64, f64) {
         let zoom = view.zoom.max(tile::MIN_ZOOM);
         let world_size = 512.0 * 2f64.powf(zoom);
         // `planetScaleAtLatitude`: cosine clamped at Web Mercator's latitude limit.
@@ -569,6 +575,13 @@ impl Warp {
         // GL JS default FOV `atan(3/4)` => `0.5 / tan(fov / 2) = 1.5`.
         let dist_px = 1.5 * view.height as f64;
         let proj = Projection::globe(view.center, radius_px, dist_px, world_size, globeness);
+        (proj, radius_px, dist_px, planet_scale)
+    }
+
+    /// Globe / vertical-perspective warp for a MapLibre `View` at `globeness` in `(0, 1]`.
+    pub fn new_globe(view: &View, globeness: f64) -> (Warp, Option<View>) {
+        let zoom = view.zoom.max(tile::MIN_ZOOM);
+        let (proj, radius_px, dist_px, planet_scale) = Self::globe_projection(view, globeness);
         let (hw, hh) = (view.width as f64 / 2.0, view.height as f64 / 2.0);
         let bbox = [-hw, -hh, hw, hh];
         let crs_key = {
@@ -1415,7 +1428,7 @@ impl Warp {
         segment: f64,
         extent: f64,
         buffer: f64,
-    ) -> Vec<Vec<[i32; 2]>> {
+    ) -> mvt::FlatPaths {
         let m = self.margin as f64;
         let scale = [extent / (self.size[0] as f64 - 2.0 * m), extent / (self.size[1] as f64 - 2.0 * m)];
         let mut projected = self.project_screen(ty, geom, crate::render::Split::Even(segment));
@@ -1427,7 +1440,7 @@ impl Warp {
         for axis in 0..2 {
             clip_if_needed(&mut projected, ty, -buffer, extent + buffer, axis);
         }
-        projected.iter().map(|r| r.iter().map(|p| [p[0].round() as i32, p[1].round() as i32]).collect()).collect()
+        projected.iter().map(|r| r.iter().map(|p| [p[0].round() as i32, p[1].round() as i32])).collect()
     }
 
     /// `project` in output device pixels (margins included), unclipped.
@@ -1961,7 +1974,7 @@ struct Run {
 
 /// Keep the original buffers only when clipping would also preserve the path structure.
 /// The clipper drops empty paths, splits multipoints and closes open polygon rings.
-fn clip_if_needed(paths: &mut Vec<Vec<[f64; 2]>>, ty: mvt::GeomType, lo: f64, hi: f64, axis: usize) {
+pub(super) fn clip_if_needed(paths: &mut Vec<Vec<[f64; 2]>>, ty: mvt::GeomType, lo: f64, hi: f64, axis: usize) {
     let unchanged = paths.iter().all(|path| {
         let normalized = match ty {
             mvt::GeomType::Point => path.len() == 1,
@@ -2249,7 +2262,7 @@ mod tests {
             r.windows(2).map(|w| w[0][0] as i64 * w[1][1] as i64 - w[1][0] as i64 * w[0][1] as i64).sum::<i64>() / 2
         };
         // The disk (radius ~2084 extent units, π r² ≈ 13.6M) but for the polar caps past 85°.
-        let total: i64 = rings.iter().map(|r| area(r)).sum();
+        let total: i64 = rings.iter().map(area).sum();
         assert!(total > 13_000_000, "{total}: {:?}", rings.iter().map(|r| (r.len(), area(r))).collect::<Vec<_>>());
     }
 
@@ -2280,11 +2293,11 @@ mod tests {
         };
         let total: i64 = [0.0, 180.0]
             .iter()
-            .flat_map(|&w| {
+            .map(|&w| {
                 let ring = vec![m(w, 85.0), m(w + 180.0, 85.0), m(w + 180.0, -3.0), m(w, -3.0), m(w, 85.0)];
-                warp.project(mvt::GeomType::Polygon, vec![ring], 1.0 / 64.0, 4096.0, 128.0)
+                let rings = warp.project(mvt::GeomType::Polygon, vec![ring], 1.0 / 64.0, 4096.0, 128.0);
+                rings.iter().map(area).sum::<i64>()
             })
-            .map(|r| area(&r))
             .sum();
         let full = 4352 * 4352;
         assert!((total - full).abs() < full / 100, "{total} of {full}");
@@ -2948,6 +2961,13 @@ mod tests {
                     let p = [mx, my];
                     let (dr, occ, corr) = warp.globe_perspective_info(p);
                     let ref_dr = warp.globe_perspective_scale(p);
+                    let (vertex, inv_depth) = warp.globe_symbol_vertex(p);
+                    let screen = warp.world_to_screen(p);
+                    assert_eq!(vertex.map(f64::is_finite), screen.map(f64::is_finite));
+                    if screen[0].is_finite() {
+                        assert_eq!(vertex, screen);
+                        assert!((inv_depth as f64 - ref_dr).abs() < 1e-6);
+                    }
                     let ref_occ = warp.on_map(p).is_none();
                     let ref_corr = warp.globe_pitched_correction(p);
                     assert!((dr - ref_dr).abs() < 1e-11, "dr mismatch at {p:?}: {dr} vs {ref_dr}");

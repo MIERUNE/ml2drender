@@ -8,33 +8,52 @@
  * @module
  */
 import { createRequire } from 'node:module';
+import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/feature-state.ts';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
   fetchResource, type InitOptions, type RenderResult, styleJson, StyleSnapshot, throwIfAborted,
-  type TileRetention,
+  type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention,
 } from '../../ml2drender/src/api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
+import { syncImages, type ImageSet } from '../../ml2drender/src/images.ts';
 
-export type { MapFrame, MapSession, MapSnapshot, SessionDiagnostic, SnapshotOptions, SubmitOutcome } from '../../ml2drender/src/session.ts';
+export type { MapImage } from '../../ml2drender/src/images.ts';
+
+export type {
+  MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
+} from '../../ml2drender/src/session.ts';
 export { projectedStyle } from '../../ml2drender/src/api.ts';
+export {
+  fitMercatorBounds, transformMercatorView, type MercatorFitOptions, type MercatorTransform,
+} from '../../ml2drender/src/camera.ts';
+export {
+  createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
+} from '../../ml2drender/src/motion.ts';
+export type { MapOverlay } from '../../ml2drender/src/overlays.ts';
+export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from '../../ml2drender/src/query.ts';
 
 export type {
   Crs, FeatureState, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer,
-  QuadTileMatrixSet, RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet,
+  QuadTileMatrixSet, ReadonlyView, RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet,
   TileRetention, View,
 } from '../../ml2drender/src/api.ts';
 
 /** The addon's sans-IO renderer. Calls on one renderer must not overlap. */
 interface NativeRenderer {
   setView(view: CoreView): void;
+  screenCamera(): ScreenCamera | null;
+  enableFeatureQueries(): void;
+  takeFeatureIndex(): FeatureIndex;
   /** Throws for a CRS the renderer does not support. */
   setProjectedView(view: CoreBox): void;
   /** The source `exportTile` returns; null for none. */
   setExportSource(source: string | null): void;
   setGlobalState(json: string | null): void;
   setFeatureStates(json: string | null): void;
+  syncFeatureStates?(base: number, json: string): number;
   setStyle(style: string): void;
+  syncImages(base: number, json: string, data: Uint8Array): number;
   applyLayerEdits(json: string): void;
   setKeepBuckets(keep: boolean): void;
   /** Drop tiles (all, or all but one overzoom vector parent per source) and layer buckets. */
@@ -50,6 +69,7 @@ interface NativeRenderer {
 
 interface Binding {
   Renderer: new (style: string) => NativeRenderer;
+  validateOverlay(style: string): void;
   /** Box (4 numbers), height over width, CRS units per CSS pixel at zoom 0. */
   tileMatrix(projjson: string, grid: string, z: number, x: number, y: number): number[];
   project(projjson: string, lng: number, lat: number): number[];
@@ -82,28 +102,38 @@ const binding = load();
 /** The core in the addon, one render at a time. */
 class NativeBackend implements Backend {
   #style: string;
+  #images?: ImageSet;
   snapshot: StyleSnapshot;
   #disposed = false;
   readonly #loadResource: NonNullable<InitOptions['loadResource']>;
   readonly #ttlMs: number;
   readonly #tiles: TileRetention;
+  readonly #queryable: boolean;
   /** The reused core (none with a TTL of 0). */
-  #core: { native: NativeRenderer; createdAt: number } | undefined;
+  #core: { native: NativeRenderer; createdAt: number; lastGlobalState?: string | null } | undefined;
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention) {
+  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, queryable: boolean) {
     this.#style = style;
     this.snapshot = snapshot;
     this.#loadResource = loadResource;
     this.#ttlMs = ttlMs;
     this.#tiles = tiles;
+    this.#queryable = queryable;
   }
 
-  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal): Promise<RenderResult> {
+  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
+    let camera: ScreenCamera | undefined;
+    let index: FeatureIndex | undefined;
     const bytes = await this.#enqueue(
-      view, null, state ?? { globalState: null, featureState: null }, signal, (native) => native.render(0),
+      view, null, state ?? { globalState: null, featureState: null }, signal, async (native) => {
+        if (frame) camera = native.screenCamera() ?? undefined;
+        const pixels = await native.render(0);
+        if (this.#queryable) index = native.takeFeatureIndex();
+        return pixels;
+      },
     );
-    return { bytes, isLoading: false, isFading: false };
+    return { bytes, isLoading: false, isFading: false, camera, index };
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
@@ -150,14 +180,19 @@ class NativeBackend implements Backend {
     return result;
   }
 
+  validateOverlay(json: string): void {
+    binding.validateOverlay(json);
+  }
+
   setStyle(json: string, snapshot: StyleSnapshot): void {
     const now = performance.now();
     if (this.#core && now - this.#core.createdAt < this.#ttlMs) {
       this.#core.native.setStyle(json);
+      this.#core.lastGlobalState = undefined;
+      forgetFeatureState(this.#core.native);
     } else {
-      const native = new binding.Renderer(json);
-      if (this.#ttlMs === 0 || this.#tiles !== 'lru') native.setKeepBuckets(false);
-      this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now };
+      const native = this.#createNative(json);
+      this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now, lastGlobalState: null };
     }
     this.#style = json;
     this.snapshot = snapshot;
@@ -166,6 +201,12 @@ class NativeBackend implements Backend {
   editLayers(json: string): void {
     this.#acquire().applyLayerEdits(json);
     this.snapshot.record(json);
+  }
+
+  setImages(images: ImageSet | undefined): void {
+    const native = this.#acquire();
+    syncImages(native, images, (base, json, data) => native.syncImages(base, json, data));
+    this.#images = images;
   }
 
   dispose(): void {
@@ -208,8 +249,16 @@ class NativeBackend implements Backend {
       if ('projjson' in view) native.setProjectedView(view);
       else native.setView(view);
       if (state !== undefined) {
-        native.setGlobalState(state.globalState);
-        native.setFeatureStates(state.featureState);
+        const tracked = this.#core?.native === native ? this.#core : undefined;
+        if (!tracked || tracked.lastGlobalState !== state.globalState) {
+          native.setGlobalState(state.globalState);
+          if (tracked) tracked.lastGlobalState = state.globalState;
+        }
+        syncFeatureState(native, state.featureState, (base, json) => {
+          if (native.syncFeatureStates) return native.syncFeatureStates(base, json);
+          native.setFeatureStates(json || null);
+          return 0;
+        });
       }
       native.setExportSource(source);
       for (let round = 0; ; round++) {
@@ -240,18 +289,25 @@ class NativeBackend implements Backend {
     }
   }
 
-  /** The current core, replaced once older than the cache TTL. With a TTL of 0, each render gets its own. */
-  #acquire(): NativeRenderer {
-    const now = performance.now();
-    if (this.#core && now - this.#core.createdAt < this.#ttlMs) return this.#core.native;
-    const native = new binding.Renderer(this.#style);
+  #createNative(style: string): NativeRenderer {
+    const native = new binding.Renderer(style);
+    if (this.#queryable) native.enableFeatureQueries();
     if (this.#ttlMs === 0 || this.#tiles !== 'lru') {
       // A core that discards buckets after each render drops them as soon as they are drawn.
       native.setKeepBuckets(false);
     }
+    if (this.#images) syncImages(native, this.#images, (base, json, data) => native.syncImages(base, json, data));
+    return native;
+  }
+
+  /** The current core, replaced once older than the cache TTL. With a TTL of 0, each render gets its own. */
+  #acquire(): NativeRenderer {
+    const now = performance.now();
+    if (this.#core && now - this.#core.createdAt < this.#ttlMs) return this.#core.native;
+    const native = this.#createNative(this.#style);
     const editsJson = this.snapshot.replay;
     if (editsJson) native.applyLayerEdits(editsJson);
-    this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now };
+    this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now, lastGlobalState: null };
     return native;
   }
 }
@@ -273,14 +329,15 @@ export class MapRenderer extends BaseMapRenderer {
   }
 }
 
-function createBackend(style: StyleSpecification, options: InitOptions) {
+function createBackend(style: StyleSpecification, options: InitOptions, queryable = false) {
   const ttlMs = cacheTtl(options);
-  return new NativeBackend(styleJson(style), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options));
+  return new NativeBackend(styleJson(style), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), queryable);
 }
 
 /** Create a declarative map session. The first submission initializes the renderer. */
 export function createMapSession(options: SessionOptions = {}): MapSession {
-  return createSession(async style => createBackend(style, options), options);
+  const { queryable } = options;
+  return createSession(async style => createBackend(style, options, queryable), options);
 }
 
 /** Options for a declarative native map session. */

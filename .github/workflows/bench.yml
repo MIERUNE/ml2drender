@@ -22,12 +22,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check out the PR base
+        with:
+          fetch-depth: 2
+      - name: Check out the base of the proposed merge
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          git fetch --no-tags --depth 1 origin "$BASE"
-          git worktree add --detach ../base FETCH_HEAD
+          # The base branch can advance between the event and the test merge.
+          test "$(git rev-parse HEAD^2)" = "$PR_HEAD"
+          git worktree add --detach ../base HEAD^1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:

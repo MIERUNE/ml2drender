@@ -2,6 +2,7 @@
 // `MapRenderer` extend with `init`. One file, so that the two packages cannot drift apart; each runs the core on
 // its own `Backend` (WASM, or the Node-API addon).
 import type { LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
+import type { ImageSet } from './images.ts';
 
 /** A camera, of Web Mercator (`MapRenderer.renderView`) or of a CRS (`ProjectedRenderer.renderView`). */
 export interface View {
@@ -20,6 +21,9 @@ export interface View {
   /** Non-negative integer CSS pixels of extra coverage, cropped from the output. Default: 0. */
   margin?: number;
 }
+
+/** A view whose fields and center tuple can both be read from an immutable snapshot. */
+export type ReadonlyView = Readonly<Omit<View, 'center'>> & { readonly center: readonly [lng: number, lat: number] };
 
 /** An XYZ tile of the Web Mercator grid (`tileSize` CSS pixels square). */
 export interface Tile {
@@ -334,10 +338,26 @@ export interface CoreBox {
   tiled: boolean;
 }
 
-/** Serialized per-render state overrides (`null` restores defaults / clears). */
+/** Direct renders own JSON strings. Sessions have already captured immutable inputs. */
 export interface CoreState {
   globalState: string | null;
-  featureState: string | null;
+  featureState: string | readonly FeatureState[] | null;
+}
+
+/** A session captures the camera together with the pixels, before backend reuse. */
+export interface FrameOptions {
+  nowMs?: number;
+}
+
+export interface ScreenCamera {
+  project(lng: number, lat: number): [x: number, y: number] | null;
+  unproject(x: number, y: number): [lng: number, lat: number] | null;
+}
+
+/** Detached from the live renderer. The session owns it until retirement. */
+export interface FeatureIndex {
+  query(request: string): string;
+  dispose(): void;
 }
 
 /** Result of one backend render, with its own per-frame progressive/fade status. */
@@ -345,14 +365,18 @@ export interface RenderResult {
   bytes: Uint8Array<ArrayBuffer>;
   isLoading: boolean;
   isFading: boolean;
+  camera?: ScreenCamera;
+  index?: FeatureIndex;
 }
 
 /** What a package runs the core on. Its errors reach the caller as they are. */
 export interface Backend {
+  /** Validate a local overlay before structural changes reach the renderer. */
+  validateOverlay(json: string): void;
   /** The initial declarations and successful edits for this style. */
   readonly snapshot: StyleSnapshot;
   /** The view's RGBA pixels, after loading the resources it needs. */
-  render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, nowMs?: number): Promise<RenderResult>;
+  render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult>;
   /** `source`'s data in the box (see `ProjectedRenderer.getTile`), after loading the resources it needs. */
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>>;
   /** PNG, WebP, or JPEG of `quality` (an integer in 1..=100) of RGBA pixels. */
@@ -367,12 +391,16 @@ export interface Backend {
   forward(projjson: string, lng: number, lat: number): [x: number, y: number];
   /** CRS `[x, y]` to `[lng, lat]` (degrees) in `projjson`; `null` where the inverse has no point. Throws for an unsupported CRS. */
   inverse(projjson: string, x: number, y: number): [lng: number, lat: number] | null;
+  /** A draw waiting on resources does not delay a later draw on the same backend. */
+  readonly concurrentDraws?: boolean;
   /** Direct callers share the native renderer's queue. A session owns its idle backend exclusively. */
   enqueueWrite?(write: () => void): Promise<void>;
   /** Apply synchronously so a session can publish the revision in the same turn. */
   setStyle(styleJson: string, snapshot: StyleSnapshot): void;
   /** Apply a serialized JSON array of layer edits atomically. */
   editLayers(editsJson: string): void;
+  /** Apply a session's captured image set atomically and retain it for cache expiry. */
+  setImages(images: ImageSet | undefined): void;
   /** Release the underlying core immediately (or once active renders settle). Idempotent. */
   dispose(): void;
 }
@@ -423,7 +451,7 @@ export function styleJson(style: StyleSpecification): string {
   return JSON.stringify(style);
 }
 
-export function coreView(view: View, tiled: boolean): CoreView {
+export function coreView(view: ReadonlyView, tiled: boolean): CoreView {
   const [lng, lat] = view.center;
   const bearing = view.bearing ?? 0;
   for (const [name, value] of Object.entries({ lng, lat, zoom: view.zoom, bearing })) {
@@ -458,7 +486,7 @@ function tileView({ z, x, y, tileSize = 256, pixelRatio, margin }: Tile): View {
   if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= n || y >= n) throw new RangeError('x and y must be integers in 0..2^z');
   if (!Number.isInteger(tileSize) || tileSize < 1) throw new RangeError('tileSize must be a positive integer');
   return {
-    center: [((x + 0.5) / n) * 360 - 180, Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 0.5)) / n))) * 180 / Math.PI],
+    center: [((x + 0.5) / n) * 360 - 180, mercatorLat((y + 0.5) / n)],
     // MapLibre's zoom puts the world in 512 CSS pixels at zoom 0.
     zoom: z + Math.log2(tileSize / 512),
     width: tileSize,
@@ -470,18 +498,25 @@ function tileView({ z, x, y, tileSize = 256, pixelRatio, margin }: Tile): View {
 
 const MAX_LAT = 85.0511287798066;
 
+// Web Mercator y in world units (0 at the north edge, 1 at the south edge).
+export function mercatorY(latitude: number): number {
+  const lat = Math.max(-MAX_LAT, Math.min(MAX_LAT, latitude));
+  return (1 - Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360)) / Math.PI) / 2;
+}
+
+export function mercatorLat(y: number): number {
+  return Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180 / Math.PI;
+}
+
 function fitLngLat({ bbox: [west, south, east, north], size, pixelRatio, margin }: LngLatBox): View {
   if (east < west) east += 360;
-  [south, north] = [south, north].map((lat) => Math.max(-MAX_LAT, Math.min(MAX_LAT, lat)));
-  if (!(east > west && north > south)) throw new RangeError('bbox must be [west, south, east, north] with a non-empty area');
-  // Web Mercator y in world units (0 at the north edge, 1 at the south edge).
-  const my = (lat: number) => (1 - Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360)) / Math.PI) / 2;
-  const [y0, y1] = [my(north), my(south)];
+  const [y0, y1] = [mercatorY(north), mercatorY(south)];
+  if (!(east > west && y1 > y0)) throw new RangeError('bbox must be [west, south, east, north] with a non-empty area');
   const [dx, dy] = [(east - west) / 360, y1 - y0];
   const [width, height, scale] = fitSize(dx, dy, size);
   const lng = (west + east) / 2;
   return {
-    center: [lng > 180 ? lng - 360 : lng, Math.atan(Math.sinh(Math.PI * (1 - (y0 + y1)))) * 180 / Math.PI],
+    center: [lng > 180 ? lng - 360 : lng, mercatorLat((y0 + y1) / 2)],
     // `scale` is CSS pixels per world.
     zoom: Math.log2(scale / 512),
     width,
@@ -504,15 +539,14 @@ function marginArg(value = 0): number {
   return margin;
 }
 
-export function coreState(options?: Pick<RenderOptions, 'globalState'> & { featureState?: readonly FeatureState[] }): CoreState {
-  let globalState: string | null = null;
+type StateInput = Pick<RenderOptions, 'globalState'> & { featureState?: readonly FeatureState[] };
+
+export function validateState(options?: StateInput): void {
   if (options?.globalState !== undefined) {
     if (options.globalState === null || typeof options.globalState !== 'object' || Array.isArray(options.globalState)) {
       throw new TypeError('globalState must be an object');
     }
-    globalState = JSON.stringify(options.globalState);
   }
-  let featureState: string | null = null;
   if (options?.featureState !== undefined) {
     if (!Array.isArray(options.featureState)) {
       throw new TypeError('featureState must be an array');
@@ -534,9 +568,16 @@ export function coreState(options?: Pick<RenderOptions, 'globalState'> & { featu
         throw new TypeError('featureState.state must be an object');
       }
     }
-    featureState = JSON.stringify(options.featureState);
   }
-  return { globalState, featureState };
+}
+
+export function coreState(options?: StateInput, mode: 'direct' | 'captured' = 'direct'): CoreState {
+  validateState(options);
+  return {
+    globalState: options?.globalState === undefined ? null : JSON.stringify(options.globalState),
+    featureState: options?.featureState === undefined ? null
+      : mode === 'captured' ? options.featureState : JSON.stringify(options.featureState),
+  };
 }
 
 function nonnegative(value: number, name: string): number {
@@ -808,13 +849,13 @@ export abstract class BaseMapRenderer {
     };
   }
 
-  #draw(view: CoreView | CoreBox, state: CoreState, signal?: AbortSignal): Promise<RenderedImage> {
-    return draw(this.#backend, view, state, signal);
+  async #draw(view: CoreView | CoreBox, state: CoreState, signal?: AbortSignal): Promise<RenderedImage> {
+    return renderedImage(this.#backend, view, await this.#backend.render(view, state, signal));
   }
 }
 
-export async function draw(backend: Backend, view: CoreView | CoreBox, state: CoreState, signal?: AbortSignal, nowMs?: number): Promise<RenderedImage> {
-  const { bytes, isLoading, isFading } = await backend.render(view, state, signal, nowMs);
+export function renderedImage(backend: Backend, view: CoreView | CoreBox, result: RenderResult): RenderedImage {
+  const { bytes, isLoading, isFading } = result;
   const width = Math.round(view.width * view.pixelRatio);
   const height = Math.round(view.height * view.pixelRatio);
   const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -840,7 +881,7 @@ export function cloneStyleForProjection(style: StyleSpecification): StyleSpecifi
     return structuredClone(style);
   }
   let stripped = false;
-  const sources: Record<string, SourceSpecification> = {};
+  const sources: Record<string, SourceSpecification> = Object.create(null);
   for (const [id, source] of Object.entries(style.sources)) {
     if (source && source.type === 'geojson' && typeof source.data !== 'string') {
       sources[id] = { ...source, data: { type: 'FeatureCollection', features: [] } };

@@ -1,17 +1,29 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
+import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
   abortReason, type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
   fetchResource, type InitOptions as CommonInitOptions, type LayerEdit, type RenderResult, styleJson, StyleSnapshot,
-  throwIfAborted, type TileRetention,
+  type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
+import { syncImages, type ImageSet } from './images.ts';
 
-export type { MapFrame, MapSession, MapSnapshot, SessionDiagnostic, SnapshotOptions, SubmitOutcome } from './session.ts';
+export type { MapImage } from './images.ts';
+
+export type {
+  MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
+} from './session.ts';
 export { projectedStyle } from './api.ts';
+export { fitMercatorBounds, transformMercatorView, type MercatorFitOptions, type MercatorTransform } from './camera.ts';
+export {
+  createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
+} from './motion.ts';
+export type { MapOverlay } from './overlays.ts';
+export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
 
 export type {
   Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
-  RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
+  ReadonlyView, RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from './api.ts';
 
 /** A horizontal GL JS-style SDF at 48 px/em with six texels of padding.
@@ -52,26 +64,37 @@ interface WasmExports {
   out_len(): number;
   clear_out?(): void;
   style_compile(ptr: number, len: number): number;
+  validate_overlay(ptr: number, len: number): number;
   style_compile_with_local_glyphs?(ptr: number, len: number, glyphs: number, size: number): number;
   renderer_set_compiled_style?(handle: number, style: number): number;
   style_free(handle: number): void;
   renderer_from_style(style: number, ...view: ViewArgs): number;
   renderer_new(stylePtr: number, styleLen: number, ...view: ViewArgs): number;
   renderer_set_view(handle: number, ...view: ViewArgs): void;
+  renderer_screen_camera(handle: number): number;
+  renderer_enable_feature_queries(handle: number): void;
+  renderer_take_feature_index(handle: number): number;
+  feature_index_query(index: number, ptr: number, len: number): number;
+  feature_index_free(index: number): void;
+  screen_point(lng: number, lat: number, zoom: number, bearing: number, width: number, height: number,
+    pixelRatio: number, weight: number, inverse: number, x: number, y: number): number;
   renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
   renderer_set_ticket(handle: number, ticket: number): void;
   renderer_trim_tiles(handle: number, keepParent: number): void;
   renderer_set_keep_buckets(handle: number, keep: number): void;
   renderer_needs(handle: number): number;
   renderer_provide(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, found: number): void;
+  renderer_provide_part?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, total: number): void;
   renderer_render_frame(handle: number, oldest: number, time: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
   renderer_render(handle: number, oldest: number): number;
   renderer_set_export_source(handle: number, ptr: number, len: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
   renderer_set_feature_states(handle: number, ptr: number, len: number): number;
+  renderer_sync_feature_states?(handle: number, base: number, ptr: number, len: number): number;
   renderer_set_style(handle: number, ptr: number, len: number): number;
   renderer_apply_layer_edits(handle: number, ptr: number, len: number): number;
+  renderer_sync_images(handle: number, base: number, ptr: number, len: number, dataPtr: number, dataLen: number): number;
   renderer_export_tile(handle: number, oldest: number): number;
   encode_png(ptr: number, len: number, width: number, height: number): number;
   encode_webp(ptr: number, len: number, width: number, height: number): number;
@@ -98,6 +121,7 @@ interface Core {
   backgroundErrors?: Map<string, unknown>;
   uses: number;
   pending: Requests;
+  lastGlobalState?: string | null;
 }
 
 interface PendingRequest {
@@ -143,12 +167,23 @@ async function loadWasm(module: WebAssembly.Module | undefined): Promise<WasmExp
   return instance.exports as unknown as WasmExports;
 }
 
-/** Copied output buffer of the last call. */
-function output(w: WasmExports): Uint8Array<ArrayBuffer> {
-  const bytes = new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice();
-  w.clear_out?.();
-  return bytes;
+// Consume the view synchronously, before another Wasm call can replace it.
+function withOutput<T>(w: WasmExports, read: (view: Uint8Array<ArrayBuffer>) => T): T {
+  try {
+    return read(new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()));
+  } finally {
+    w.clear_out?.();
+  }
 }
+
+function outputText(w: WasmExports): string {
+  return withOutput(w, bytes => decoder.decode(bytes));
+}
+
+// Only the WOFF2 decoder can consume parts directly. Other formats would
+// keep both the transfer buffer and a reassembled copy in WASM memory.
+const PART_BYTES = 1 << 20;
+const WOFF2_SIGNATURE = 0x774f4632; // wOF2
 
 function withBytes<T>(w: WasmExports, bytes: Uint8Array, call: (ptr: number, len: number) => T): T {
   const ptr = w.alloc(bytes.length);
@@ -206,7 +241,7 @@ function compileHandle(w: WasmExports, style: string | Uint8Array | LocalStyle):
     ? withBytes(w, encoder.encode(style.json), (ptr, len) =>
         withBytes(w, style.glyphs, (p, n) => w.style_compile_with_local_glyphs!(ptr, len, p, n)))
     : withBytes(w, typeof style === 'string' ? encoder.encode(style) : style, (ptr, len) => w.style_compile(ptr, len));
-  if (!handle) throw new Error(decoder.decode(output(w)));
+  if (!handle) throw new Error(outputText(w));
   return handle;
 }
 
@@ -271,8 +306,42 @@ function viewArgs(view: CoreView | CoreBox): ViewArgs {
   return [view.lng, view.lat, view.zoom, view.bearing, view.width, view.height, view.pixelRatio, view.margin, tiled];
 }
 
+// Retain only the numeric view and stateless Wasm functions. The renderer
+// handle can expire immediately after this render, even with the frame on screen.
+function screenCamera(w: WasmExports, handle: number, view: CoreView): ScreenCamera {
+  if (!w.renderer_screen_camera(handle)) throw new Error('Expected a style camera');
+  const [zoom, weight] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
+  const { lng, lat, bearing, width, height, pixelRatio } = view;
+  function point(inverse: number, x: number, y: number): [number, number] | null {
+    if (brokenInstances.has(w)) throw new Error('The renderer crashed earlier');
+    if (!w.screen_point(lng, lat, zoom, bearing, width, height, pixelRatio, weight, inverse, x, y)) return null;
+    const pair = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
+    return [pair[0], pair[1]];
+  }
+  return { project: (lng, lat) => point(0, lng, lat), unproject: (x, y) => point(1, x, y) };
+}
+
+function takeFeatureIndex(w: WasmExports, handle: number): FeatureIndex {
+  const index = w.renderer_take_feature_index(handle);
+  if (!index) throw new Error('Expected a feature index');
+  return {
+    query(request) {
+      if (brokenInstances.has(w)) throw new Error('The renderer crashed earlier');
+      const ok = withBytes(w, encoder.encode(request), (ptr, len) => w.feature_index_query(index, ptr, len));
+      const response = outputText(w);
+      if (!ok) throw new Error(response);
+      return response;
+    },
+    dispose() {
+      if (!brokenInstances.has(w)) w.feature_index_free(index);
+    },
+  };
+}
+
 /** The core in WASM, with resources fetched once for overlapping renders. */
 class WasmBackend implements Backend {
+  /** Each draw waits on its own downloads, which overlapping draws share. */
+  readonly concurrentDraws = true;
   /** The core accepting new renders. */
   private core?: Core;
   /** A trap (Rust panic or out of memory) left the WASM instance in an unknown state. */
@@ -295,11 +364,13 @@ class WasmBackend implements Backend {
   /** JSON, its bytes, or an isolated snapshot including host glyphs. */
   private style: string | Uint8Array | LocalStyle;
   private readonly reuseStyle: boolean;
+  private images?: ImageSet;
   snapshot: StyleSnapshot;
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
   private readonly ttlMs: number;
   private readonly tiles: TileRetention;
   private readonly fadeDuration: number;
+  private readonly queryable: boolean;
 
   constructor(
     module: WebAssembly.Module | undefined,
@@ -312,6 +383,7 @@ class WasmBackend implements Backend {
     ttlMs: number,
     tiles: TileRetention,
     fadeDuration: number,
+    queryable: boolean,
     onInvalidate?: () => void,
     onError?: (error: unknown) => void,
   ) {
@@ -325,11 +397,15 @@ class WasmBackend implements Backend {
     this.ttlMs = ttlMs;
     this.tiles = tiles;
     this.fadeDuration = fadeDuration;
+    this.queryable = queryable;
     this.onInvalidate = onInvalidate;
     this.onError = onError;
   }
 
-  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, nowMs?: number): Promise<RenderResult> {
+  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
+    const nowMs = frame?.nowMs;
+    let camera: ScreenCamera | undefined;
+    let index: FeatureIndex | undefined;
     let fading = false;
     let loading = false;
     const bytes = await this.run(
@@ -348,10 +424,12 @@ class WasmBackend implements Backend {
           : this.wasm.renderer_render(handle, oldest);
         fading = result === 2;
         this.isFading = fading;
+        if (result && frame && !('projjson' in view)) camera = screenCamera(this.wasm, handle, view);
+        if (result && this.queryable) index = takeFeatureIndex(this.wasm, handle);
         return result;
       },
     );
-    return { bytes, isLoading: loading, isFading: fading };
+    return { bytes, isLoading: loading, isFading: fading, camera, index };
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
@@ -364,8 +442,8 @@ class WasmBackend implements Backend {
       const ok = this.withBytes(rgba, (ptr, len) => format === 'png'
         ? w.encode_png(ptr, len, width, height)
         : format === 'webp' ? w.encode_webp(ptr, len, width, height) : w.encode_jpeg(ptr, len, width, height, format.quality));
-      if (!ok) throw new Error(decoder.decode(this.output()));
-      return this.output();
+      if (!ok) throw new Error(outputText(this.wasm));
+      return withOutput(this.wasm, bytes => bytes.slice());
     });
   }
 
@@ -374,7 +452,7 @@ class WasmBackend implements Backend {
       const w = this.wasm;
       const ok = this.withBytes(encoder.encode(projjson), (pp, pl) =>
         this.withBytes(encoder.encode(grid), (gp, gl) => w.tile_matrix(pp, pl, gp, gl, z, x, y)));
-      if (!ok) throw new RangeError(decoder.decode(this.output()));
+      if (!ok) throw new RangeError(outputText(this.wasm));
       const [minX, minY, maxX, maxY, aspect, unit] = new Float64Array(w.memory.buffer, w.xy_ptr(), 6);
       return { bbox: [minX, minY, maxX, maxY] as CoreBox['bbox'], aspect, unit };
     });
@@ -384,7 +462,7 @@ class WasmBackend implements Backend {
     return this.guardWasm(() => {
       const w = this.wasm;
       const handle = this.withBytes(encoder.encode(projjson), (ptr, len) => w.projection_new(ptr, len));
-      if (!handle) throw new Error(decoder.decode(this.output()));
+      if (!handle) throw new Error(outputText(this.wasm));
       try {
         w.projection_forward(handle, lng, lat);
         const [x, y] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
@@ -399,13 +477,21 @@ class WasmBackend implements Backend {
     return this.guardWasm(() => {
       const w = this.wasm;
       const handle = this.withBytes(encoder.encode(projjson), (ptr, len) => w.projection_new(ptr, len));
-      if (!handle) throw new Error(decoder.decode(this.output()));
+      if (!handle) throw new Error(outputText(this.wasm));
       try {
         if (!w.projection_inverse(handle, x, y)) return null;
         const [lng, lat] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
         return [lng, lat] as [lng: number, lat: number];
       } finally {
         if (!brokenInstances.has(w)) w.projection_free(handle);
+      }
+    });
+  }
+
+  validateOverlay(json: string): void {
+    this.guardWasm(() => {
+      if (!this.withBytes(encoder.encode(json), (ptr, len) => this.wasm.validate_overlay(ptr, len))) {
+        throw new Error(outputText(this.wasm));
       }
     });
   }
@@ -420,14 +506,14 @@ class WasmBackend implements Backend {
         ? this.core : undefined;
       if (live && next instanceof Uint8Array) {
         if (!this.withBytes(next, (ptr, len) => w.renderer_set_style(live.handle, ptr, len))) {
-          throw new Error(decoder.decode(this.output()));
+          throw new Error(outputText(this.wasm));
         }
       } else {
         // Validate atomically before replacing the snapshot or retiring a busy core.
         const handle = compileHandle(w, next);
         try {
           if (live && !w.renderer_set_compiled_style!(live.handle, handle)) {
-            throw new Error(decoder.decode(this.output()));
+            throw new Error(outputText(this.wasm));
           }
         } finally {
           if (!brokenInstances.has(w)) w.style_free(handle);
@@ -438,7 +524,11 @@ class WasmBackend implements Backend {
           this.core = undefined;
         }
       }
-      if (live) this.refreshNotifications(live);
+      if (live) {
+        live.lastGlobalState = undefined;
+        forgetFeatureState(live);
+        this.refreshNotifications(live);
+      }
       this.releaseGlyphStyle();
       this.style = this.reuseStyle && next instanceof Uint8Array ? json : next;
       this.snapshot = snapshot;
@@ -455,18 +545,19 @@ class WasmBackend implements Backend {
         ? this.core : undefined;
       if (live) {
         if (!this.withBytes(bytes, (ptr, len) => w.renderer_apply_layer_edits(live.handle, ptr, len))) {
-          throw new Error(decoder.decode(this.output()));
+          throw new Error(outputText(this.wasm));
         }
       } else {
         // Validate on a fresh core (with prior edits replayed) so invalid edits fail atomically.
-        const handle = this.instantiateHandle([0, 0, 0, 0, 256, 256, 1, 0, 0]);
+        const core = this.createCore([0, 0, 0, 0, 256, 256, 1, 0, 0], now, new Map());
+        const { handle } = core;
         let keep = false;
         try {
           if (!this.withBytes(bytes, (ptr, len) => w.renderer_apply_layer_edits(handle, ptr, len))) {
-            throw new Error(decoder.decode(this.output()));
+            throw new Error(outputText(this.wasm));
           }
           if (this.ttlMs > 0 && !this.core) {
-            this.core = { handle, createdAt: now, active: 0, retired: false, uses: 0, pending: new Map() };
+            this.core = core;
             keep = true;
           } else if (this.core) {
             this.core.retired = true;
@@ -482,6 +573,28 @@ class WasmBackend implements Backend {
     });
   }
 
+  setImages(images: ImageSet | undefined): void {
+    this.guardWasm(() => {
+      const core = this.acquire([0, 0, 0, 0, 256, 256, 1, 0, 0]);
+      try {
+        this.writeImages(core, images);
+        this.images = images;
+        this.refreshNotifications(core);
+      } finally {
+        if (!brokenInstances.has(this.wasm)) this.release(core);
+      }
+    });
+  }
+
+  private writeImages(core: Core, images?: ImageSet): void {
+    syncImages(core, images, (base, json, data) => {
+      const result = this.withBytes(encoder.encode(json), (ptr, len) => this.withBytes(data,
+        (bytes, size) => this.wasm.renderer_sync_images(core.handle, base, ptr, len, bytes, size)));
+      if (result < 0) throw new Error(outputText(this.wasm));
+      return result;
+    });
+  }
+
   private refreshNotifications(core: Core, edits?: readonly LayerEdit[]): void {
     if (!core.subscriptions?.size && !core.backgroundErrors?.size) return;
     // Scalar paint updates cannot change visibility or glyphs. Expressions
@@ -492,7 +605,7 @@ class WasmBackend implements Backend {
 
     // Rebuild URL mappings before in-flight downloads can finish. The next
     // frame starts any new requests. A shared URL keeps its subscription.
-    const needed = new Set(this.wasm.renderer_needs(core.handle) ? decoder.decode(this.output()).split('\n') : []);
+    const needed = new Set(this.wasm.renderer_needs(core.handle) ? outputText(this.wasm).split('\n') : []);
     for (const sub of core.subscriptions?.values() ?? []) sub.needed = needed.has(sub.url);
     if (core.backgroundErrors) {
       for (const url of core.backgroundErrors.keys()) if (!needed.has(url)) core.backgroundErrors.delete(url);
@@ -559,18 +672,25 @@ class WasmBackend implements Backend {
     const { bbox, bearing, width, height, pixelRatio, margin, tiled } = view;
     const ok = this.withBytes(encoder.encode(view.projjson), (ptr, len) =>
       this.wasm.renderer_set_projected_view(handle, ptr, len, ...bbox, bearing, width, height, pixelRatio, margin, Number(tiled)));
-    if (!ok) throw new Error(decoder.decode(this.output()));
+    if (!ok) throw new Error(outputText(this.wasm));
   }
 
-  private setState(handle: number, state: CoreState) {
-    const globalBytes = state.globalState !== null ? encoder.encode(state.globalState) : new Uint8Array();
-    if (!this.withBytes(globalBytes, (ptr, len) => this.wasm.renderer_set_global_state(handle, ptr, len))) {
-      throw new Error(decoder.decode(this.output()));
+  private setState(core: Core, state: CoreState) {
+    const { handle } = core;
+    if (core.lastGlobalState !== state.globalState) {
+      const globalBytes = state.globalState !== null ? encoder.encode(state.globalState) : new Uint8Array();
+      if (!this.withBytes(globalBytes, (ptr, len) => this.wasm.renderer_set_global_state(handle, ptr, len))) {
+        throw new Error(outputText(this.wasm));
+      }
+      core.lastGlobalState = state.globalState;
     }
-    const featureBytes = state.featureState !== null ? encoder.encode(state.featureState) : new Uint8Array();
-    if (!this.withBytes(featureBytes, (ptr, len) => this.wasm.renderer_set_feature_states(handle, ptr, len))) {
-      throw new Error(decoder.decode(this.output()));
-    }
+    syncFeatureState(core, state.featureState, (base, json) => {
+      const result = this.withBytes(encoder.encode(json), (ptr, len) =>
+        this.wasm.renderer_sync_feature_states?.(handle, base, ptr, len)
+        ?? (this.wasm.renderer_set_feature_states(handle, ptr, len) ? 0 : -1));
+      if (result < 0) throw new Error(outputText(this.wasm));
+      return result;
+    });
   }
 
   /** The fetch loop of `view` for the export source `source` (empty: none), then `finish(handle, oldest)`'s output. */
@@ -620,16 +740,16 @@ class WasmBackend implements Backend {
         throwIfAborted(signal);
         this.assertUsable();
         this.setView(core.handle, view);
-        if (state !== undefined) this.setState(core.handle, state);
+        if (state !== undefined) this.setState(core, state);
         if (!this.withBytes(source, (ptr, len) => w.renderer_set_export_source(core.handle, ptr, len))) {
-          throw new Error(decoder.decode(this.output()));
+          throw new Error(outputText(this.wasm));
         }
         w.renderer_set_ticket(core.handle, ticket);
         const count = w.renderer_needs(core.handle);
         if (!source.length) onLoading?.(!!notify && count > 0);
         if (count === 0) break;
         if (round >= 32) throw new Error('Resource requests did not settle');
-        const urls = decoder.decode(this.output()).split('\n');
+        const urls = outputText(this.wasm).split('\n');
         if (notify) {
           const subscriptions = core.subscriptions ??= new Map();
           for (const url of urls) {
@@ -661,9 +781,9 @@ class WasmBackend implements Backend {
       this.assertUsable();
       // Tickets increase, so the first in the set is the oldest in progress.
       const oldest = this.tickets.values().next().value!;
-      if (!finish(core.handle, oldest)) throw new Error(decoder.decode(this.output()));
+      if (!finish(core.handle, oldest)) throw new Error(outputText(this.wasm));
       // Own the bytes before another render can overwrite or grow WASM memory.
-      return this.output();
+      return withOutput(this.wasm, bytes => bytes.slice());
     } catch (error) {
       // Mark the instance before release tries to trim tiles or free the core.
       if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
@@ -690,15 +810,30 @@ class WasmBackend implements Backend {
       created.request = this.loadResource(url, controller.signal).then((bytes) => {
         // A custom loader may resolve even after its last waiter cancelled.
         if (controller.signal.aborted || brokenInstances.has(w) || this.disposed) return;
-        withBytes(w, encoder.encode(url), (urlPtr, urlLen) =>
+        // A sibling request may have failed and released this core.
+        const live = [...waiters].filter(([target]) => !(target.active === 0 && target.retired));
+        withBytes(w, encoder.encode(url), (urlPtr, urlLen) => {
+          const providePart = w.renderer_provide_part;
+          if (bytes && bytes.length > PART_BYTES && providePart &&
+              new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0) === WOFF2_SIGNATURE) {
+            // Inspect the response itself. A custom loader may use any URL.
+            for (let at = 0; at < bytes.length; at += PART_BYTES) {
+              withBytes(w, bytes.subarray(at, at + PART_BYTES), (dataPtr, dataLen) => {
+                for (const [target, latest] of live) {
+                  w.renderer_set_ticket(target.handle, latest);
+                  providePart.call(w, target.handle, urlPtr, urlLen, dataPtr, dataLen, bytes.length);
+                }
+              });
+            }
+            return;
+          }
           withBytes(w, bytes ?? new Uint8Array(), (dataPtr, dataLen) => {
-            for (const [target, latest] of waiters) {
-              // A sibling request may have failed and released this core.
-              if (target.active === 0 && target.retired) continue;
+            for (const [target, latest] of live) {
               w.renderer_set_ticket(target.handle, latest);
               w.renderer_provide(target.handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1);
             }
-          }));
+          });
+        });
       }).finally(() => {
         if (core.pending.get(url) === created) core.pending.delete(url);
       });
@@ -745,7 +880,7 @@ class WasmBackend implements Backend {
     });
   }
 
-  private instantiateHandle(args: ViewArgs): number {
+  private createCore(args: ViewArgs, createdAt: number, pending: Requests): Core {
     const style = this.style;
     let handle: number;
     if (style instanceof Uint8Array) {
@@ -760,17 +895,21 @@ class WasmBackend implements Backend {
         if (!brokenInstances.has(this.wasm)) this.wasm.style_free(id);
       }
     }
-    if (!handle) throw new Error(decoder.decode(this.output()));
+    if (!handle) throw new Error(outputText(this.wasm));
+    if (this.queryable) this.wasm.renderer_enable_feature_queries(handle);
     if (this.ttlMs === 0 || this.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
-    const editsJson = this.snapshot.replay;
-    if (editsJson) {
-      if (!this.withBytes(encoder.encode(editsJson), (ptr, len) => this.wasm.renderer_apply_layer_edits(handle, ptr, len))) {
-        const message = decoder.decode(this.output());
-        if (!brokenInstances.has(this.wasm)) this.wasm.renderer_free(handle);
-        throw new Error(message);
+    try {
+      const editsJson = this.snapshot.replay;
+      if (editsJson && !this.withBytes(encoder.encode(editsJson), (ptr, len) => this.wasm.renderer_apply_layer_edits(handle, ptr, len))) {
+        throw new Error(outputText(this.wasm));
       }
+      const core = { handle, createdAt, active: 0, retired: false, uses: 0, pending, lastGlobalState: null };
+      if (this.images) this.writeImages(core, this.images);
+      return core;
+    } catch (error) {
+      if (!brokenInstances.has(this.wasm)) this.wasm.renderer_free(handle);
+      throw error;
     }
-    return handle;
   }
 
   /**
@@ -788,10 +927,9 @@ class WasmBackend implements Backend {
     }
     let core = this.core;
     if (!core) {
-      const handle = this.instantiateHandle(args);
       // Expiring a positive TTL starts a new generation of requests. Zero-TTL
       // batches may still share downloads with an earlier, active batch.
-      core = { handle, createdAt: now, active: 0, retired: false, uses: 0, pending: zero ? this.pending : new Map() };
+      core = this.createCore(args, now, zero ? this.pending : new Map());
       this.core = core;
     }
     core.active++;
@@ -808,10 +946,6 @@ class WasmBackend implements Backend {
     }
     if (core.retired) this.wasm.renderer_free(core.handle);
     else if (this.tiles !== 'lru') this.wasm.renderer_trim_tiles(core.handle, this.tiles === 'parent' ? 1 : 0);
-  }
-
-  private output(): Uint8Array<ArrayBuffer> {
-    return output(this.wasm);
   }
 
   private withBytes<T>(bytes: Uint8Array, call: (ptr: number, len: number) => T): T {
@@ -851,7 +985,7 @@ export class MapRenderer extends BaseMapRenderer {
   }
 }
 
-async function createBackend(style: StyleSpecification, options: InitOptions): Promise<WasmBackend> {
+async function createBackend(style: StyleSpecification, options: InitOptions, queryable = false): Promise<WasmBackend> {
   const ttlMs = cacheTtl(options);
   const tiles = cacheTiles(options);
   if (options.onInvalidate && (!ttlMs || tiles !== 'lru')) {
@@ -869,11 +1003,14 @@ async function createBackend(style: StyleSpecification, options: InitOptions): P
     : reuseStyle ? prepared : encoder.encode(prepared);
   const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
   const wasm = await instance;
+  if (queryable && !wasm.renderer_enable_feature_queries) {
+    throw new Error('This WASM build does not support rendered feature queries');
+  }
   if (isLocalStyle(input) && (!wasm.style_compile_with_local_glyphs || !wasm.renderer_set_compiled_style)) {
     throw new Error('Local glyphs require a WASM build with font-faces');
   }
   return new WasmBackend(
-    options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration,
+    options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
     options.onInvalidate, options.onError,
   );
 }
@@ -883,7 +1020,8 @@ export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & Sna
 
 /** Create a declarative map session. Submissions can start before Wasm finishes loading. */
 export function createMapSession(options: SessionOptions = {}): MapSession {
+  const { queryable } = options;
   return createSession((style, invalidate) => createBackend(style, {
     ...options, onInvalidate: options.progressive ? invalidate : undefined,
-  }), options);
+  }, queryable), options);
 }

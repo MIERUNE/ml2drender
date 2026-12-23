@@ -1,0 +1,114 @@
+//! Hit the collision geometry accepted by placement, including ignored-grid entries.
+use super::{Bounds, Ctx, FeatureIndex, Point, QueryBox, Rc, Shape, TileFeatures, fill::crosses, tile::overlaps};
+use crate::{
+    RenderTile, mvt,
+    render::raster::Mask,
+    symbol::{
+        draw::{screen_scale, tile_draw_order},
+        layout::{BucketSymbol, SymbolBucket},
+        placement::{QueryBoxes, sorted_symbol_indexes},
+    },
+};
+
+impl QueryBox {
+    pub(super) fn intersects(&self, query: Bounds) -> bool {
+        if !overlaps(self.bounds, query) {
+            return false;
+        }
+        let [l, t, r, b] = self.bounds;
+        let [x0, y0, x1, y1] = query;
+        // GridIndex first rejects the empty corners of line-label circles.
+        // Normalize each axis separately for rounded output dimensions.
+        if self.circle {
+            let x = (l + r) * 0.5;
+            let y = (t + b) * 0.5;
+            let dx = (x - x.clamp(x0, x1)) / (x - l);
+            let dy = (y - y.clamp(y0, y1)) / (y - t);
+            if dx * dx + dy * dy > 1. {
+                return false;
+            }
+        }
+        // queryRenderedSymbols uses an open four-corner ring for the box
+        // and a closed ring for the query. Edge direction matters at tangencies.
+        let contains = |[l, t, r, b]: Bounds, [x, y]: Point| l <= x && x < r && t <= y && y < b;
+        if x0 == x1 && y0 == y1 {
+            return contains(self.bounds, [x0, y0]);
+        }
+        let corners = [[l, t], [r, t], [r, b], [l, b]];
+        let ring = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
+        corners.iter().any(|&p| contains(query, p))
+            || ring.iter().any(|&p| contains(self.bounds, p))
+            || ring.windows(2).any(|p| corners.windows(2).any(|q| crosses(p[0], p[1], q[0], q[1])))
+    }
+}
+
+struct Hit<'a> {
+    tile: RenderTile,
+    layer: &'a mvt::Layer,
+    feature: &'a BucketSymbol,
+    rank: usize,
+    shape: QueryBox,
+}
+
+impl FeatureIndex {
+    pub(crate) fn symbols<'a>(
+        &mut self,
+        ctx: &Ctx,
+        (width, height): (usize, usize),
+        buckets: &[Rc<SymbolBucket>],
+        boxes: &[QueryBoxes],
+        source: impl Fn(usize) -> Option<&'a mvt::Layer>,
+    ) {
+        let [sx, sy] = screen_scale(ctx.transform, width, height);
+        let x = |v: f64| width as f64 * 0.5 + v * sx;
+        let y = |v: f64| height as f64 * 0.5 + v * sy;
+        // Only current buckets have boxes. Fades can append old buckets for drawing.
+        let compare = tile_draw_order(ctx.transform);
+        let mut order: Vec<_> = (0..boxes.len()).filter(|&i| !boxes[i].is_empty()).collect();
+        order.sort_by(|&a, &b| compare(&buckets[a].tile, &buckets[b].tile));
+        let mut hits = Vec::new();
+        let mut by_key = false;
+        for bi in order {
+            let bucket = &buckets[bi];
+            let Some(layer) = source(bi) else { continue };
+            let mut rank = Vec::new();
+            if bucket.sort_features_by_y {
+                rank.resize(bucket.instances.len(), 0);
+                for (n, i) in sorted_symbol_indexes(bucket, ctx.transform.bearing_rad).into_iter().enumerate() {
+                    rank[i] = n;
+                }
+            }
+            let start = hits.len();
+            for &(i, mut hit) in &boxes[bi] {
+                let [l, t, r, b] = hit.bounds;
+                hit.bounds = [x(l), y(t), x(r), y(b)];
+                let [l, t, r, b] = hit.bounds;
+                if l < r && t < b && overlaps(hit.bounds, self.clip) {
+                    let feature = &bucket.features[bucket.instances[i].feature];
+                    by_key |= bucket.can_overlap && feature.sort_key.is_some();
+                    hits.push(Hit {
+                        tile: bucket.tile,
+                        layer,
+                        feature,
+                        rank: rank.get(i).copied().unwrap_or(i),
+                        shape: hit,
+                    });
+                }
+            }
+            hits[start..].sort_unstable_by_key(|h| h.rank);
+        }
+        if by_key {
+            let key = |h: &Hit| h.feature.sort_key.unwrap_or_default();
+            hits.sort_by(|a, b| key(a).total_cmp(&key(b)));
+        }
+        // One record covers the icon, text and any repeated anchors. Return
+        // the original tile feature even when layout merged adjacent lines.
+        let mask = Mask::empty();
+        for group in hits.chunk_by(|a, b| a.tile == b.tile && a.feature.f.index == b.feature.f.index) {
+            let Hit { tile, layer, feature, .. } = group[0];
+            let tf = TileFeatures { tile, layer, mask: &mask, buckets: None };
+            self.shapes.extend(group.iter().map(|h| Shape::Symbol(h.shape)));
+            self.finish_feature(&tf, &feature.f);
+        }
+    }
+}
