@@ -743,6 +743,17 @@ pnpm build:docs        # API reference (TypeDoc) → target/docs/
 pnpm bench base=<dir> head=.   # compares WASM performance between two checkouts
 ```
 
+The default WASM benchmark includes the six GL JS real-world maps. Run just
+these cases with `pnpm bench base=../base head=. --filter real-world --paired --thread-cpu`.
+The default view benchmark retains styles, sprites and glyphs and reloads tiles.
+It uses the same glyph substitutions as the other street benchmarks.
+
+`node scripts/compare-wasm.ts before.wasm after.wasm` compares RGBA between
+two builds. It replays untimed camera and state updates on one renderer per
+build and compares each wait, including intermediate views. Use
+`--filter 'real-world/|feature-state/|zoom-history/'` to narrow the run.
+The GL JS reference images are checked separately by `pnpm test:render`.
+
 CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
 the same view twice on one renderer. A change in any RGBA byte fails the run,
 including for cases with a known difference from GL JS. Add a case substring

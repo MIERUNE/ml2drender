@@ -4,6 +4,7 @@
 import {readFileSync, readdirSync, realpathSync} from 'node:fs';
 import {join, relative, resolve, sep} from 'node:path';
 import {MapRenderer} from '../packages/ml2drender/src/index.ts';
+import {renderFixture, worldTile} from './render-fixtures.ts';
 import {rgbaDiff} from './rgba-diff.ts';
 
 const args = process.argv.slice(2);
@@ -31,12 +32,13 @@ if (files.length !== 2) {
 const tests = join(fixtures, 'tests');
 const assets = realpathSync(join(fixtures, 'assets'));
 const remote = realpathSync(join(fixtures, 'remote'));
-const noopOperations = new Set(['wait', 'idle', 'sleep', 'redraw']);
 const modules = await Promise.all(files.map((f) => WebAssembly.compile(readFileSync(f))));
 
 // Both renderers receive the same local resources. Missing fixture assets are 404s.
 globalThis.fetch = async (input: RequestInfo | URL) => {
   const url = input instanceof Request ? input.url : String(input);
+  const tile = worldTile(fixtures, url);
+  if (tile) return tile;
   for (const [prefix, directory] of [['local://', assets], ['http://localhost:2900/', assets], ['https://', remote]]) {
     if (!url.startsWith(prefix)) continue;
     try {
@@ -60,13 +62,10 @@ for (const file of styles) {
   const path = join(file.parentPath, file.name);
   const id = relative(tests, file.parentPath).replaceAll(sep, '/');
   if (filter && !filter.test(id)) continue;
-  const style = JSON.parse(readFileSync(path, 'utf8'));
-  const options = style.metadata?.test ?? {};
-  if (style.pitch || options.operations?.some(([op]: [string]) => !noopOperations.has(op))) continue;
-  const view = {
-    center: style.center ?? [0, 0], zoom: style.zoom ?? 0, bearing: style.bearing ?? 0,
-    width: options.width ?? 512, height: options.height ?? 512, pixelRatio: options.pixelRatio ?? 1,
-  };
+  const fixture = renderFixture(fixtures, path);
+  if (!fixture) continue;
+  const {style, frames} = fixture;
+  const view = frames.at(-1)!.view;
   const run = async (kind: keyof typeof counts, [name, changes, paint]: Variant) => {
     const candidate = structuredClone(style);
     if (paint) {
@@ -74,31 +73,33 @@ for (const file of styles) {
         if (layer.type === kind) layer.paint = {...layer.paint, ...paint};
       }
     }
-    const render = async (wasm: WebAssembly.Module) => {
-      const renderer = await MapRenderer.init(structuredClone(candidate), {wasm});
-      const image = await renderer.renderView({...view, ...changes});
-      return Buffer.from(image.data);
-    };
+    let step = 0;
     try {
-      const a = await render(modules[0]);
-      const b = await render(modules[1]);
-      const {changed, maxRgba, maxPremul} = rgbaDiff(a, b);
-      if (!changed) {
-        counts[kind]++;
-        return;
+      const [base, head] = await Promise.all(modules.map(wasm =>
+        MapRenderer.init(structuredClone(candidate), {wasm})));
+      for (const frame of frames) {
+        step++;
+        const camera = {...frame.view, ...changes};
+        const a = Buffer.from((await base.renderView(camera, frame.options)).data);
+        const b = Buffer.from((await head.renderView(camera, frame.options)).data);
+        const {changed, maxRgba, maxPremul} = rgbaDiff(a, b);
+        if (!changed) {
+          counts[kind]++;
+          continue;
+        }
+        differences[kind]++;
+        changedPixels += changed;
+        worstRgba = Math.max(worstRgba, maxRgba);
+        worst = Math.max(worst, maxPremul);
+        if (!allowDiff) {
+          throw new Error(`RGBA mismatch (${changed} px, maxPremul=${maxPremul}, maxRgba=${maxRgba})`);
+        }
+        console.log(`diff ${id} (${name}, frame ${step}): ${changed} px, maxPremul=${maxPremul}, maxRgba=${maxRgba}`);
+        if (maxPremul > 2) throw new Error(`premultiplied channel difference ${maxPremul}`);
       }
-      differences[kind]++;
-      changedPixels += changed;
-      worstRgba = Math.max(worstRgba, maxRgba);
-      worst = Math.max(worst, maxPremul);
-      if (!allowDiff) {
-        throw new Error(`RGBA mismatch (${changed} px, maxPremul=${maxPremul}, maxRgba=${maxRgba})`);
-      }
-      console.log(`diff ${id} (${name}): ${changed} px, maxPremul=${maxPremul}, maxRgba=${maxRgba}`);
-      if (maxPremul > 2) throw new Error(`premultiplied channel difference ${maxPremul}`);
     } catch (e) {
       failures++;
-      console.error(id, name, (e as Error).message);
+      console.error(id, name, {step}, (e as Error).message);
     }
   };
   await run('standard', ['original', {}]);

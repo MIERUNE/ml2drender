@@ -1,5 +1,6 @@
 // Classify the workload by what the style exercises, regardless of runtime or viewport size.
 export function workload(style: string): 'realistic' | 'micro' {
+  if (style.startsWith('real-world/')) return 'realistic';
   switch (style) {
     case 'bright':
     case 'basic':

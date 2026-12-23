@@ -25,10 +25,12 @@ import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {change, legend, median, memoryChange, memoryRegressed, needsRetry, pairedChanges, workload} from './bench-report.ts';
 import {shift, tokyoNames, tokyoView} from './bench-labels.ts';
+import {renderFixture, worldTile} from './render-fixtures.ts';
 import {rgbaDiff} from './rgba-diff.ts';
 
 const root = resolve(import.meta.dirname, '..');
-const assets = join(root, 'fixtures/render/assets');
+const fixtures = join(root, 'fixtures/render');
+const assets = join(fixtures, 'assets');
 // Local comparisons can opt out of the regression gate.
 const args = process.argv.slice(2);
 const reportOnly = args.includes('--report-only');
@@ -376,6 +378,19 @@ if (omt) {
     }
   }
 }
+// Use the same local styles, cameras and vector tiles as the upstream GL JS maps.
+// Keep tile-only suites limited to their selected grids.
+if (!omt && !tokyoMvt && cases.some(c => c.view)) {
+  for (const region of ['bangkok', 'chicago', 'nepal', 'norway', 'sanfrancisco', 'uruguay']) {
+    const name = 'real-world/' + region;
+    if (!filter.test(name)) continue;
+    const fixture = renderFixture(fixtures, join(fixtures, 'tests', name, 'style.json'));
+    if (!fixture || fixture.frames.length !== 1) throw new Error('Expected one view for ' + name);
+    styles[name] = fixture.style;
+    cases.push({name, style: name, view: fixture.frames[0].view});
+  }
+}
+
 const selected = cases.filter((c) => filter.test(c.name));
 if (!selected.length) throw new Error(`No benchmark cases match ${filter}`);
 
@@ -393,6 +408,8 @@ const tokyoTile = tokyoMvt ? readFileSync(tokyoMvt) : undefined;
 const japaneseGlyphs = new Map<string, Buffer<ArrayBuffer> | null>();
 globalThis.fetch = async (input: RequestInfo | URL) => {
   const url = input instanceof Request ? input.url : String(input);
+  const world = worldTile(fixtures, url);
+  if (world) return world;
   if (tokyoTile && url.startsWith('local://tokyo/')) {
     if (url !== 'local://tokyo/14/14553/6450.mvt') throw new Error('Unexpected Tokyo tile ' + url);
     return new Response(tokyoTile);
