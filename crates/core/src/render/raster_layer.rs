@@ -1038,17 +1038,16 @@ fn draw_globe_mesh_tiled<'a>(
                         && col + 4 <= hi
                         && let Some((z, tx, ty, tex)) = last_tile
                         && single_zoom == Some(z)
-                        && let Some((u, v)) = globe_base_run(
+                        && let Some((u, v, rho2)) = globe_texture_run(
                             curr_row[col..col + 4].try_into().unwrap(),
                             next_row[col..col + 4].try_into().unwrap(),
-                            z,
-                            tx,
-                            ty,
+                            prev_row.get(col..col + 4).map(|r| r.try_into().unwrap()),
+                            (z, tx, ty),
                             tex.size(),
                             params.mag,
                         )
                     {
-                        flush(dst, col, 4, tex.level_from_rho2(params.mag, Filter::Linear, 0.), u, v);
+                        flush(dst, col, 4, tex.level_from_rho2(params.mag, Filter::Linear, rho2), u, v);
                         cursor += 4;
                         continue;
                     }
@@ -1120,30 +1119,60 @@ fn draw_globe_mesh_tiled<'a>(
     }
 }
 
-// The square-tile sampler takes the smaller derivative on each axis.
-// Each horizontal pair shares one bound. The neighbor below bounds the
-// vertical derivative. A failed bound leaves the exact mip choice to the caller.
+// Return a representative rho² only when all four samples agree on the
+// level and filter. Try the base level before consulting the row above.
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
-fn globe_base_run(
-    row: &[[f64; 2]; 4],
-    below: &[[f64; 2]; 4],
-    z: u8,
-    tx: u32,
-    ty: u32,
+fn globe_texture_run(
+    row: &[P; 4],
+    below: &[P; 4],
+    above: Option<&[P; 4]>,
+    tile: (u8, u32, u32),
     size: (usize, usize),
     mag: Filter,
-) -> Option<([f32; 4], [f32; 4])> {
+) -> Option<([f32; 4], [f32; 4], f64)> {
     if size.0 != size.1 {
         return None;
     }
-    let scale = (1u32 << z) as f64;
+    let scale = (1u32 << tile.0) as f64;
     let s = scale * size.0 as f64;
-    let limit = if mag == Filter::Linear { 2.0 } else { 1.0 };
-    let close = |a: [f64; 2], b: [f64; 2]| {
+    let ss = s * s;
+    let bound = |limit| globe_bounded_uv(row, below, (scale, tile.1, tile.2), ss, limit);
+    if let Some((u, v)) = bound(if mag == Filter::Linear { 2. } else { 1. }) {
+        return Some((u, v, 0.));
+    }
+    // Mip 1 covers (2, 8]. Both vertical differences must exceed 2
+    // after longitude wrapping. Polar pixels always use the base level.
+    let above = above?;
+    let (u, v) = bound(8.)?;
+    for i in 0..4 {
+        let y = row[i][1];
+        if y <= 1e-9
+            || y >= 1. - 1e-8
+            || !(diff_norm2(row[i], below[i]) * ss > 2. && diff_norm2(above[i], row[i]) * ss > 2.)
+        {
+            return None;
+        }
+    }
+    Some((u, v, 8.))
+}
+
+// The square-tile sampler takes the smaller derivative on each axis.
+// Each horizontal pair and the neighbor below give upper bounds, since
+// wrapping a longitude can only shorten the distance.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn globe_bounded_uv(
+    row: &[P; 4],
+    below: &[P; 4],
+    (scale, tx, ty): (f64, u32, u32),
+    ss: f64,
+    limit: f64,
+) -> Option<([f32; 4], [f32; 4])> {
+    let close = |a: P, b: P| {
         let dx = a[0] - b[0];
         let dy = a[1] - b[1];
-        (dx * dx + dy * dy) * (s * s) <= limit
+        (dx * dx + dy * dy) * ss <= limit
     };
     if !close(row[0], row[1]) || !close(row[2], row[3]) {
         return None;
@@ -1471,22 +1500,64 @@ mod tests {
         let row = |step: f64| std::array::from_fn(|i| [0.75 + i as f64 * step / 512., 0.25]);
         let size = (256, 256);
         let r = row(1.);
-        let (u, v) = globe_base_run(&r, &r, 1, 1, 0, size, Filter::Nearest).unwrap();
+        let tile = (1, 1, 0);
+        let (u, v, rho2) = globe_texture_run(&r, &r, None, tile, size, Filter::Nearest).unwrap();
+        assert_eq!(rho2, 0.);
         assert_eq!(u, [0.5, 0.5 + 1. / 256., 0.5 + 2. / 256., 0.5 + 3. / 256.]);
         assert_eq!(v, [0.5; 4]);
         let wide = row(1.25);
-        assert!(globe_base_run(&wide, &wide, 1, 1, 0, size, Filter::Nearest).is_none());
-        assert!(globe_base_run(&wide, &wide, 1, 1, 0, size, Filter::Linear).is_some());
+        assert!(globe_texture_run(&wide, &wide, None, tile, size, Filter::Nearest).is_none());
+        assert!(globe_texture_run(&wide, &wide, None, tile, size, Filter::Linear).is_some());
         let minified = row(1.5);
-        assert!(globe_base_run(&minified, &minified, 1, 1, 0, size, Filter::Linear).is_none());
-        assert!(globe_base_run(&r, &r, 1, 1, 0, (256, 128), Filter::Linear).is_none());
+        assert!(globe_texture_run(&minified, &minified, None, tile, size, Filter::Linear).is_none());
+        assert!(globe_texture_run(&r, &r, None, tile, (256, 128), Filter::Linear).is_none());
         let seam = r.map(|[x, y]| [x - 0.25 - 3. / 512., y]);
-        assert!(globe_base_run(&seam, &seam, 1, 0, 0, size, Filter::Linear).is_none());
+        assert!(globe_texture_run(&seam, &seam, None, (1, 0, 0), size, Filter::Linear).is_none());
         for y in [f64::NAN, 0.25 + 2. / 512.] {
             let mut below = r;
             below[3][1] = y;
-            assert!(globe_base_run(&r, &below, 1, 1, 0, size, Filter::Linear).is_none());
+            assert!(globe_texture_run(&r, &below, None, tile, size, Filter::Linear).is_none());
         }
+    }
+
+    #[test]
+    fn globe_mip_run_matches_per_pixel_selection() {
+        let img = crate::image::Image { w: 16, h: 16, data: vec![128; 16 * 16 * 4] };
+        let tex = Texture::new(&img, true);
+        let row: [P; 4] = std::array::from_fn(|i| [0.25 + i as f64 / 16., 0.5]);
+        let shift = |d: f64| row.map(|[x, y]| [x + d / 16., y + d / 16.]);
+        let (above, below) = (shift(-1.5), shift(2.));
+        for mag in [Filter::Nearest, Filter::Linear] {
+            let (u, v, rho2) = globe_texture_run(&row, &below, Some(&above), (0, 0, 0), tex.size(), mag).unwrap();
+            let (level, filter) = tex.level_from_rho2(mag, Filter::Linear, rho2);
+            for (i, &p) in row.iter().enumerate() {
+                let exact = globe_pixel_rho2(1, i, 4, p, &above, &row, &below, true, 1., &tex);
+                let (expected, f) = tex.level_from_rho2(mag, Filter::Linear, exact);
+                assert!(std::ptr::eq(level, expected) && filter == f);
+                assert_eq!([u[i], v[i]], p.map(|x| x as f32));
+            }
+        }
+        // rho² = 8 is included. A single lane at 2 or above 8, a hole,
+        // a polar sample or an antimeridian shortcut invalidates the proof.
+        let run = |r: &[P; 4], a: &[P; 4], b: &[P; 4]| {
+            globe_texture_run(r, b, Some(a), (0, 0, 0), tex.size(), Filter::Linear)
+        };
+        assert!(globe_texture_run(&row, &below, None, (0, 0, 0), tex.size(), Filter::Linear).is_none());
+        for i in 0..4 {
+            let mut near = above;
+            near[i] = shift(-1.)[i];
+            assert!(run(&row, &near, &below).is_none());
+            let mut far = below;
+            far[i] = shift(2.01)[i];
+            assert!(run(&row, &above, &far).is_none());
+            let mut hole = below;
+            hole[i] = [f64::NAN; 2];
+            assert!(run(&row, &above, &hole).is_none());
+        }
+        let pole = row.map(|[x, _]| [x, 0.]);
+        assert!(run(&pole, &above, &pole.map(|[x, _]| [x, 0.125])).is_none());
+        let wrap = row.map(|[x, y]| [x + 1., y]);
+        assert!(run(&row, &wrap, &below).is_none());
     }
 
     #[test]
