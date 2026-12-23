@@ -1091,6 +1091,12 @@ pub fn draw_line(
         if cached.as_deref().is_some_and(LineBucket::is_empty) {
             continue;
         }
+        // The group's filter pass may already show that no feature matches. Do not start one here:
+        // a transparent layer below never needs it.
+        if cached.is_none() && ctx.known_empty(layer, tf) {
+            tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, true));
+            continue;
+        }
         let tile_smooth = bounded_projection && ctx.smooth_tile(&tf.tile);
         let tile_quad = if tile_smooth { ctx.tile_screen_quad(&tf.tile) } else { None };
         let tr = ctx.translate(layer, "line", &tf.tile);
@@ -2635,6 +2641,49 @@ mod tests {
         assert!(target.px[m[1] as usize * 512 + m[0] as usize][3] > 0);
         assert!(((a[1] + b[1]) * 0.5 - m[1]).abs() > super::super::BEND_PX);
         assert!(raw.points.contains(&[4096., 4096.]));
+    }
+
+    #[test]
+    fn known_empty_lines_skip_setup_without_starting_a_filter_pass() {
+        let (_, mut roads, transform, tile) = projected_line_fixture(vec![vec![[0, 4096], [8192, 4096]]]);
+        let class = crate::expression::Value::from_json(&serde_json::json!({"class":"road"}));
+        let crate::expression::Value::Object(class) = class else { unreachable!() };
+        roads.features[0].properties = crate::expression::Properties::Object(class);
+        let layer = |id: &str, class: &str, opacity: f64| {
+            serde_json::json!({"id":id,"type":"line","source":"s","source-layer":"roads",
+                "filter":["==",["get","class"],class],"paint":{"line-width":2,"line-opacity":opacity}})
+        };
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version":8, "sources":{"s":{"type":"vector"}},
+            "layers":[layer("rail", "rail", 0.), layer("road", "road", 1.), layer("path", "path", 1.)]
+        }));
+        let [rail, road, path] = &style.layers[..] else { unreachable!() };
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let buckets = Default::default();
+        let mask = raster::Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
+        let tf = TileFeatures { tile, layer: &roads, mask: &mask, buckets: Some(&buckets) };
+        let mut target = Target::new(512, 512);
+        let mut draw =
+            |layer| draw_line(&mut target, layer, &ctx, std::slice::from_ref(&tf), 9, 22., false, false, None);
+        let cached = |layer| tf.cached_geometry::<LineBucket>(layer, &ctx, 0.0, false);
+
+        // Nothing is known yet, and a transparent layer does not find out.
+        draw(rail);
+        assert!(ctx.filter_matches.borrow().is_empty());
+        assert!(!ctx.known_empty(rail, &tf) && cached(rail).is_none());
+
+        // One pass answers for the whole group.
+        draw(road);
+        assert_eq!(ctx.filter_matches.borrow().len(), 1);
+        assert!(!ctx.known_empty(road, &tf) && !cached(road).unwrap().is_empty());
+        assert!(ctx.known_empty(rail, &tf) && ctx.known_empty(path, &tf));
+
+        // An empty bucket for the transparent layer shows that it returned before reading paint.
+        draw(rail);
+        draw(path);
+        assert!(cached(rail).unwrap().is_empty() && cached(path).unwrap().is_empty());
+        assert_eq!(ctx.filter_matches.borrow().len(), 1);
     }
 
     #[test]
