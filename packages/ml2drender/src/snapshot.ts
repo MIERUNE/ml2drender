@@ -25,14 +25,14 @@ function captureField(value: unknown, base: unknown, immutable?: WeakMap<object,
 function captureObject(value: object, base: unknown, immutable?: WeakMap<object, unknown>, identity?: 'id' | 'scope'): unknown {
   if (Array.isArray(value)) {
     const previous = Array.isArray(base) ? base : undefined;
-    let byId: Map<string, unknown> | undefined;
+    let byId: Map<string | number, unknown> | undefined;
     let copy: unknown[] | undefined = previous?.length === value.length ? undefined : [];
     for (let i = 0; i < value.length; i++) {
       const raw = value[i] ?? null;
       let old = previous?.[i];
       if (identity && previous && raw && typeof raw === 'object') {
         const id = raw[identity];
-        if (typeof id === 'string' && id !== old?.[identity]) {
+        if ((typeof id === 'string' || typeof id === 'number') && id !== old?.[identity]) {
           byId ??= new Map(previous.map(item => [item?.[identity], item]));
           old = byId.get(id);
         }
@@ -52,7 +52,7 @@ function captureObject(value: object, base: unknown, immutable?: WeakMap<object,
   for (const key of keys) {
     const field = (value as Fields)[key];
     if (field === undefined) continue;
-    const identity = key === 'layers' ? 'id' : key === 'overlays' ? 'scope' : undefined;
+    const identity = key === 'layers' || key === 'features' ? 'id' : key === 'overlays' ? 'scope' : undefined;
     const item = captureField(field, previous?.[key], immutable, identity);
     result[key] = item;
     count++;
@@ -71,12 +71,14 @@ function sameExcept(a: Fields, b: Fields, except: Set<string>): boolean {
 }
 
 export type LayerMove = { type: 'move-layer'; id: string; before: string | null };
-export type SourceUpdate = { type: 'update-source-data'; id: string; data: object };
+type FeatureDiff = { upsert: object[]; remove: string[] };
+// The wire patch is relative to the current core. Replay needs the complete capture.
+export type SourceUpdate = { type: 'update-source-data'; id: string; data: object; diff?: FeatureDiff };
 export type StateEdit = { type: 'set-state-default'; key: string; value: unknown }
   | { type: 'remove-state-declaration'; key: string };
 type Layer = StyleSpecification['layers'][number];
 type Source = StyleSpecification['sources'][string];
-export type SourceAdd = { type: 'add-source'; id: string; source: Extract<Source, { type: 'geojson' }> };
+export type SourceAdd = { type: 'add-source'; id: string; source: Extract<Source, { type: 'geojson' | 'vector' | 'raster' | 'raster-dem' | 'image' }> };
 type SourceChange = SourceAdd | { type: 'remove-source'; id: string } | SourceUpdate;
 type LayerChange = LayerMove | { type: 'remove-layer'; id: string }
   | { type: 'add-layer'; id: string; layer: Layer; before: string | null };
@@ -101,12 +103,76 @@ function planDefaults(before: StyleSpecification['state'], after: StyleSpecifica
   return updates;
 }
 
-// Keep URL loading, clustering and compiled source expressions on the full path.
-function simpleInline(source: Source): source is SourceAdd['source'] {
-  return source?.type === 'geojson' && !!source.data && typeof source.data === 'object'
-    && !Array.isArray(source.data) && Object.keys(source).every(k => k === 'type' || k === 'data'
-      || (k === 'promoteId' && typeof source.promoteId === 'string')
-      || ((k === 'generateId' || k === 'lineMetrics') && typeof source[k] === 'boolean'));
+function canStage(source: Source): source is SourceAdd['source'] {
+  return source?.type === 'vector' || source?.type === 'raster' || source?.type === 'raster-dem'
+    || source?.type === 'image' || source?.type === 'geojson';
+}
+
+const featureField = new Set(['features']);
+
+function collectionFields(data: unknown): Fields | undefined {
+  if (data && typeof data === 'object' && 'type' in data && data.type === 'FeatureCollection') return data as Fields;
+}
+
+function featureDiff(old: object, source: Extract<Source, { type: 'geojson' }>): FeatureDiff | undefined {
+  if (source.cluster || source.generateId || source.filter !== undefined
+    || (source.promoteId !== undefined && typeof source.promoteId !== 'string')) return;
+  const before = collectionFields(old);
+  const after = collectionFields(source.data);
+  if (!before || !after || !sameExcept(before, after, featureField)) return;
+  const a = before.features, b = after.features;
+  if (!Array.isArray(a) || !Array.isArray(b)) return;
+
+  // Dense updates cost more to convert row by row than rebuilding the index.
+  // Keep small edits incremental even for tiny collections.
+  const limit = Math.max(8, b.length / 4);
+  if (Math.abs(a.length - b.length) > limit) return;
+
+  // Match the Rust row table and feature state. Numeric 7 aliases string "7".
+  const promote = source.promoteId;
+  function key(feature: Fields): string | undefined {
+    if (feature?.type !== 'Feature') return;
+    const id = promote === undefined ? feature.id : (feature.properties as Fields | null)?.[promote];
+    if (typeof id === 'string' || Number.isSafeInteger(id)) return String(id);
+  }
+  // Avoid allocating the ID table when most rows moved on the map.
+  // Do not count rows that only shifted after a deletion.
+  if (a.length === b.length && b.length > limit) {
+    let changed = 0;
+    for (let i = 0; i < b.length; i++) {
+      if (a[i] !== b[i] && key(a[i]) === key(b[i]) && ++changed > limit) return;
+    }
+  }
+  const positions = new Map<string, number>();
+  for (let i = 0; i < a.length; i++) {
+    const id = key(a[i]);
+    if (id === undefined || positions.has(id)) return;
+    positions.set(id, i);
+  }
+  // Replacements stay in place and new rows append. An insertion among
+  // surviving rows or a reorder would change painting and query order.
+  let last = -1;
+  const upsert: object[] = [];
+  for (let i = 0; i < b.length; i++) {
+    const feature = b[i];
+    const id = key(feature);
+    if (id === undefined) return;
+    const pos = positions.get(id);
+    if (pos === undefined) {
+      last = a.length;
+      upsert.push(feature);
+    } else {
+      if (pos <= last) return;
+      last = pos;
+      // A removal can shift features keyed by a promoted property.
+      if (feature !== a[pos] && (pos === i || capture(feature, a[pos]) !== a[pos])) upsert.push(feature);
+    }
+    if (upsert.length > limit) return;
+    positions.set(id, -1); // A second occurrence fails the order check.
+  }
+  const remove: string[] = [];
+  for (const [id, pos] of positions) if (pos >= 0) remove.push(id);
+  if (upsert.length + remove.length <= limit) return { upsert, remove };
 }
 
 function planSources(before: StyleSpecification['sources'], after: StyleSpecification['sources']): SourceChange[] | null {
@@ -115,12 +181,12 @@ function planSources(before: StyleSpecification['sources'], after: StyleSpecific
   const updates: SourceChange[] = [];
   for (const [id, source] of Object.entries(before)) {
     if (Object.hasOwn(after, id)) continue;
-    if (!id || !simpleInline(source)) return null;
+    if (!id || !canStage(source)) return null;
     updates.push({ type: 'remove-source', id });
   }
   for (const [id, source] of Object.entries(after)) {
     if (!Object.hasOwn(before, id)) {
-      if (!id || !simpleInline(source)) return null;
+      if (!id || !canStage(source)) return null;
       updates.push({ type: 'add-source', id, source });
       continue;
     }
@@ -132,7 +198,10 @@ function planSources(before: StyleSpecification['sources'], after: StyleSpecific
     if (!source.data || typeof source.data !== 'object' || Array.isArray(source.data)) {
       throw new TypeError(`Expected GeoJSON data for source "${id}"`);
     }
-    updates.push({ type: 'update-source-data', id, data: source.data });
+    const diff = featureDiff(old.data, source);
+    const update: SourceUpdate = { type: 'update-source-data', id, data: source.data };
+    if (diff) update.diff = diff;
+    updates.push(update);
   }
   return updates;
 }

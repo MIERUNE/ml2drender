@@ -4,6 +4,7 @@
 //! Minimal use: `Renderer::new(style, View::tile(z, x, y, 512))` → one XYZ tile image.
 
 use expression::analysis::PropertyKeys;
+use expression::source::{DemEncoding, GeoJsonOptions, PromoteId, Source as VmSource, TiledSource};
 use expression::style::LayerType;
 pub use expression::style::{Diagnostic, LayerEdit, Layout, Paint, PropertyName};
 /// MapLibre style expressions, compilation and evaluation.
@@ -153,44 +154,24 @@ struct TileJson {
     tms: bool,
     bounds: Option<[f64; 4]>,
     tile_size: f64,
-    /// raster-dem `encoding`.
-    encoding: Option<String>,
+    encoding: DemEncoding,
 }
 
-#[derive(Clone, Default, PartialEq)]
-struct TileJsonOverrides {
-    tiles: Option<Vec<String>>,
-    sparse: Option<bool>,
-    minzoom: Option<u8>,
-    maxzoom: Option<u8>,
-    tms: Option<bool>,
-    bounds: Option<Option<[f64; 4]>>,
-    tile_size: Option<f64>,
-    encoding: Option<Option<String>>,
-}
-
-impl TileJsonOverrides {
-    fn from_json(src: &J) -> Self {
-        let field = |k: &str| src.get(k).filter(|v| !v.is_null());
+impl TileJson {
+    // The VM resolves style overrides. Integer zoom bounds and density
+    // variants belong to the renderer's tile grid.
+    fn resolve(source: &TiledSource, doc: Option<&J>) -> Self {
+        let meta = source.tile_json(doc);
         Self {
-            tiles: field("tiles").map(|v| {
-                v.as_array()
-                    .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
-                    .unwrap_or_default()
-            }),
-            sparse: field("sparse").map(|v| v.as_bool().unwrap_or(false)),
-            minzoom: field("minzoom").map(|v| v.as_f64().filter(|n| n.is_finite()).unwrap_or(0.0) as u8),
-            maxzoom: field("maxzoom").map(|v| {
-                v.as_f64().filter(|n| n.is_finite()).unwrap_or(22.0).clamp(0.0, tile::MAX_TILE_ZOOM as f64) as u8
-            }),
-            tms: field("scheme").map(|v| v.as_str() == Some("tms")),
-            bounds: field("bounds").map(|v| {
-                v.as_array().and_then(|b| {
-                    Some([b.first()?.as_f64()?, b.get(1)?.as_f64()?, b.get(2)?.as_f64()?, b.get(3)?.as_f64()?])
-                })
-            }),
-            tile_size: field("tileSize").map(|v| v.as_f64().filter(|&n| n.is_finite() && n >= 1.0).unwrap_or(512.0)),
-            encoding: field("encoding").map(|v| v.as_str().map(String::from)),
+            encoding: meta.dem_encoding(),
+            uses_ratio: meta.tiles.iter().any(|url| url.contains("{ratio}")),
+            tiles: meta.tiles,
+            minzoom: meta.min_zoom as u8,
+            maxzoom: meta.max_zoom.clamp(0.0, tile::MAX_TILE_ZOOM as f64) as u8,
+            tile_size: if meta.tile_size >= 1.0 { meta.tile_size } else { 512.0 },
+            tms: meta.tms,
+            sparse: meta.sparse,
+            bounds: meta.bounds,
         }
     }
 }
@@ -202,10 +183,7 @@ struct GeoJsonConfig {
 }
 
 impl GeoJsonConfig {
-    /// Source options and expressions come from the style VM, which follows GL JS. Only the
-    /// conversion to tile units and the layer-keyed `promoteId` are handled here.
-    fn from_json(src: &J, identity: bool) -> Self {
-        let o = expression::source::GeoJsonOptions::from_json(src);
+    fn from_options(o: GeoJsonOptions, identity: bool) -> Self {
         let scale = geojson::EXTENT / 512.0;
         let cluster = o.cluster.map(|c| supercluster::Options {
             max_zoom: c.max_zoom,
@@ -245,7 +223,7 @@ impl GeoJsonConfig {
 
 #[derive(Clone)]
 enum PendingConfig {
-    TileJson(Box<TileJsonOverrides>),
+    TileJson(Rc<TiledSource>),
     GeoJson(Box<GeoJsonConfig>),
 }
 
@@ -293,7 +271,7 @@ struct Source {
     data: Data,
     /// Original `(url, overrides)` when the source started as a remote TileJSON document,
     /// retained after resolution so `set_style` can recognize unchanged remote TileJSON sources.
-    tilejson_origin: Option<(String, Box<TileJsonOverrides>)>,
+    tilejson_origin: Option<(String, Rc<TiledSource>)>,
     /// Decoded tiles; `None` when the host could not fetch (or decode) it.
     tiles: HashMap<TileId, Option<TileData>>,
     /// Other density of a {ratio} source. Both variants age with the same tile ID.
@@ -878,45 +856,6 @@ impl<'a> FeatureStateEntry<'a> {
     }
 }
 
-fn tilejson_from(json: &J, overrides: &TileJsonOverrides) -> TileJson {
-    let tiles: Vec<String> = overrides.tiles.clone().unwrap_or_else(|| {
-        json.get("tiles")
-            .and_then(J::as_array)
-            .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
-            .unwrap_or_default()
-    });
-    TileJson {
-        sparse: overrides.sparse.unwrap_or_else(|| json.get("sparse").and_then(J::as_bool).unwrap_or(false)),
-        uses_ratio: tiles.iter().any(|url| url.contains("{ratio}")),
-        tiles,
-        minzoom: overrides
-            .minzoom
-            .unwrap_or_else(|| json.get("minzoom").and_then(J::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0) as u8),
-        maxzoom: overrides.maxzoom.unwrap_or_else(|| {
-            json.get("maxzoom")
-                .and_then(J::as_f64)
-                .filter(|v| v.is_finite())
-                .unwrap_or(22.0)
-                .clamp(0.0, tile::MAX_TILE_ZOOM as f64) as u8
-        }),
-        tms: overrides.tms.unwrap_or_else(|| json.get("scheme").and_then(J::as_str) == Some("tms")),
-        bounds: overrides.bounds.unwrap_or_else(|| {
-            json.get("bounds").and_then(J::as_array).and_then(|b| {
-                Some([b.first()?.as_f64()?, b.get(1)?.as_f64()?, b.get(2)?.as_f64()?, b.get(3)?.as_f64()?])
-            })
-        }),
-        // Like MapLibre's `loadTileJSON`, `tileSize` and `encoding` may come from the TileJSON
-        // too (the style's source options win).
-        tile_size: overrides.tile_size.unwrap_or_else(|| {
-            json.get("tileSize").and_then(J::as_f64).filter(|&v| v.is_finite() && v >= 1.0).unwrap_or(512.0)
-        }),
-        encoding: overrides
-            .encoding
-            .clone()
-            .unwrap_or_else(|| json.get("encoding").and_then(J::as_str).map(String::from)),
-    }
-}
-
 /// The source `filter`: features of a FeatureCollection are kept where it evaluates to true
 /// (at zoom 0, against the GeoJSON properties and id).
 fn filter_geojson(data: &mut J, e: &expression::Expression, check: &(dyn Fn(&str) -> bool + Sync)) {
@@ -942,12 +881,11 @@ fn filter_geojson(data: &mut J, e: &expression::Expression, check: &(dyn Fn(&str
 
 #[cfg(test)]
 fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
-    GeoJsonConfig::from_json(src, false).build(data.clone(), &crate::symbol::is_supported_script, true)
-}
-
-fn dem_factors_from(src: &J) -> [f64; 4] {
-    let f = |k: &str, d: f64| src[k].as_f64().unwrap_or(d);
-    [f("redFactor", 1.0), f("greenFactor", 1.0), f("blueFactor", 1.0), f("baseShift", 0.0)]
+    GeoJsonConfig::from_options(GeoJsonOptions::from_json(src), false).build(
+        data.clone(),
+        &crate::symbol::is_supported_script,
+        true,
+    )
 }
 
 /// `getCoordinatesCenterTileID`: the tile an image source is drawn in, and its corners in
@@ -1039,19 +977,52 @@ struct CompiledSource {
     requirements: Rc<HashMap<String, LayerRequirements>>,
 }
 
-#[derive(Clone)]
-enum PromoteId {
-    Single(String),
-    ByLayer(HashMap<String, String>),
+// A missing entry in a layer map reads the property named "undefined".
+fn promoted_key(promote: &PromoteId, name: &str) -> String {
+    promote.property_for_layer(name).unwrap_or("undefined").to_owned()
 }
 
-impl PromoteId {
-    fn for_layer(&self, name: &str) -> String {
-        match self {
-            Self::Single(key) => key.clone(),
-            // GL JS reads the property named "undefined" for a missing entry.
-            Self::ByLayer(map) => map.get(name).cloned().unwrap_or_else(|| "undefined".to_owned()),
-        }
+impl CompiledSource {
+    fn tiled(ty: &str, mut source: TiledSource) -> (Self, Option<PromoteId>) {
+        let promote = source.promote_id.take().filter(|p| !matches!(p, PromoteId::Property(key) if key.is_empty()));
+        let dem_factors = source.dem_factors;
+        let data = match source.url.take() {
+            // Even with inline templates, the TileJSON can supply other fields.
+            Some(url) if !url.is_empty() => Data::Pending(url, PendingConfig::TileJson(Rc::new(source))),
+            _ => Data::Tiled(TileJson::resolve(&source, None)),
+        };
+        (Self { ty: ty.into(), dem_factors, data, requirements: Default::default() }, promote)
+    }
+
+    fn from_source(
+        source: VmSource,
+        identity_proj: bool,
+        script_check: &(dyn Fn(&str) -> bool + Sync),
+    ) -> (Self, Option<PromoteId>) {
+        let (ty, data) = match source {
+            VmSource::Vector(src) => return Self::tiled("vector", src),
+            VmSource::Raster(src) => return Self::tiled("raster", src),
+            VmSource::RasterDem(src) => return Self::tiled("raster-dem", src),
+            VmSource::GeoJson(src) => {
+                let config = GeoJsonConfig::from_options(src.options, identity_proj);
+                let data = match src.data {
+                    J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
+                    data => Data::GeoJson {
+                        index: Rc::new(config.build(data, script_check, true)),
+                        inline: Some(Rc::new(config)),
+                    },
+                };
+                ("geojson".into(), data)
+            }
+            VmSource::Image(src) => {
+                let url = src.url.unwrap_or_default();
+                let texture = url.is_empty().then_some(None);
+                ("image".into(), Data::Image { url, coordinates: src.coordinates, texture })
+            }
+            VmSource::Unsupported(kind) => (kind, Data::Failed),
+            _ => (String::new(), Data::Failed),
+        };
+        (Self { ty, dem_factors: [1., 1., 1., 0.], data, requirements: Default::default() }, None)
     }
 }
 
@@ -1120,57 +1091,18 @@ impl CompiledStyle {
         #[cfg(not(feature = "font-faces"))]
         let script_check = &crate::symbol::is_supported_script;
         for (id, mut src) in sources_json {
-            let inline = src.as_object_mut().and_then(|o| o.shift_remove("data")).unwrap_or(J::Null);
-            let ty = src["type"].as_str().unwrap_or("").to_string();
-            let dem_factors = dem_factors_from(&src);
-            if ty == "vector" {
-                match &src["promoteId"] {
-                    J::String(key) if !key.is_empty() => {
-                        promote_ids.insert(id.clone(), PromoteId::Single(key.clone()));
-                    }
-                    J::Object(map) => {
-                        let by_layer =
-                            map.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect();
-                        promote_ids.insert(id.clone(), PromoteId::ByLayer(by_layer));
-                    }
-                    _ => {}
-                }
+            // Full styles are lenient. Keep valid entries of a mixed promoteId
+            // map here, while standalone source edits reject invalid entries.
+            if src["type"] == "vector"
+                && let Some(J::Object(map)) = src.get_mut("promoteId")
+            {
+                map.retain(|_, v| v.is_string());
             }
-            let data = match ty.as_str() {
-                // Like MapLibre, a TileJSON `url` is fetched even when the style also lists
-                // `tiles`; the style's fields then override the document's.
-                "vector" | "raster" | "raster-dem" => match src["url"].as_str() {
-                    Some(url) if !url.is_empty() => Data::Pending(
-                        url.to_string(),
-                        PendingConfig::TileJson(Box::new(TileJsonOverrides::from_json(&src))),
-                    ),
-                    _ => Data::Tiled(tilejson_from(&src, &TileJsonOverrides::default())),
-                },
-                "geojson" => {
-                    let config = GeoJsonConfig::from_json(&src, identity_proj);
-                    match inline {
-                        J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
-                        data => Data::GeoJson {
-                            index: Rc::new(config.build(data, script_check, true)),
-                            inline: Some(Rc::new(config)),
-                        },
-                    }
-                }
-                "image" => {
-                    let c = |i: usize| {
-                        [
-                            src["coordinates"][i][0].as_f64().unwrap_or(0.0),
-                            src["coordinates"][i][1].as_f64().unwrap_or(0.0),
-                        ]
-                    };
-                    // An image source without a `url` starts empty: there is nothing to fetch.
-                    let url = src["url"].as_str().unwrap_or("").to_string();
-                    let texture = url.is_empty().then_some(None);
-                    Data::Image { url, coordinates: [c(0), c(1), c(2), c(3)], texture }
-                }
-                _ => Data::Failed,
-            };
-            sources.insert(id, CompiledSource { ty, dem_factors, data, requirements: Default::default() });
+            let (source, promote) = CompiledSource::from_source(VmSource::from_json(src), identity_proj, script_check);
+            if let Some(promote) = promote {
+                promote_ids.insert(id.clone(), promote);
+            }
+            sources.insert(id, source);
         }
         #[cfg(not(feature = "font-faces"))]
         let mut style = parse(json);
@@ -1181,7 +1113,7 @@ impl CompiledStyle {
                 && let Some(src) = sources.get(id)
                 && src.ty == "vector"
             {
-                layer.promote_id = promote_ids.get(id).map(|p| p.for_layer(name));
+                layer.promote_id = promote_ids.get(id).map(|p| promoted_key(p, name));
                 consumers.entry((id, name)).or_insert_with(|| (layer.promote_id.as_deref(), Vec::new())).1.push(spec);
             }
         }
@@ -2869,7 +2801,9 @@ impl Renderer {
                             index: Rc::new(cfg.build(doc, self.style.script_check(), false)),
                             inline: None,
                         },
-                        (Some(doc), PendingConfig::TileJson(overrides)) => Data::Tiled(tilejson_from(&doc, overrides)),
+                        (Some(doc), PendingConfig::TileJson(overrides)) => {
+                            Data::Tiled(TileJson::resolve(overrides, Some(&doc)))
+                        }
                         (None, _) => Data::Failed,
                     };
                 }
@@ -2897,13 +2831,7 @@ impl Renderer {
                             )))),
                             ("raster", Some(b)) => image::Texture::decode_tile(b).map(|t| TileData::Raster(Rc::new(t))),
                             ("raster-dem", Some(b)) => image::Image::decode(b)
-                                .and_then(|i| {
-                                    render::dem::Dem::new(
-                                        &i,
-                                        tj.encoding.as_deref().unwrap_or("mapbox"),
-                                        src.dem_factors,
-                                    )
-                                })
+                                .and_then(|i| render::dem::Dem::new(&i, tj.encoding.as_str(), src.dem_factors))
                                 .map(|d| TileData::Dem(Rc::new(d))),
                             ("vector", None) if tj.sparse => None,
                             _ if raster => None,
@@ -5191,14 +5119,11 @@ mod tests {
     fn tilejson_tile_size_and_encoding() {
         // The TileJSON may carry `tileSize`/`encoding` (e.g. terrarium DEMs); the style wins.
         let tj = serde_json::json!({"tiles": ["t/{z}/{x}/{y}.webp"], "tileSize": 512, "encoding": "terrarium"});
-        let from_tilejson =
-            tilejson_from(&tj, &TileJsonOverrides::from_json(&serde_json::json!({"type": "raster-dem", "url": "x"})));
-        assert_eq!((from_tilejson.tile_size, from_tilejson.encoding.as_deref()), (512.0, Some("terrarium")));
-        let overridden = tilejson_from(
-            &tj,
-            &TileJsonOverrides::from_json(&serde_json::json!({"tileSize": 256, "encoding": "mapbox"})),
-        );
-        assert_eq!((overridden.tile_size, overridden.encoding.as_deref()), (256.0, Some("mapbox")));
+        let resolve = |src| TileJson::resolve(VmSource::from_json(src).tiled().unwrap(), Some(&tj));
+        let from_tilejson = resolve(serde_json::json!({"type": "raster-dem", "url": "x"}));
+        assert_eq!((from_tilejson.tile_size, from_tilejson.encoding), (512.0, DemEncoding::Terrarium));
+        let overridden = resolve(serde_json::json!({"type":"raster-dem", "tileSize": 256, "encoding": "mapbox"}));
+        assert_eq!((overridden.tile_size, overridden.encoding), (256.0, DemEncoding::Mapbox));
     }
 
     #[test]
@@ -9189,12 +9114,11 @@ mod tests {
 
         // Sub-pixel tileSize falls back to 512 px; z=30 with 256 px tiles on the antimeridian stays
         // clamped to MAX_TILE_ZOOM (30) and covers 4 tiles across both sides of the antimeridian.
-        let bad_size =
-            tilejson_from(&serde_json::json!({"tiles": ["/{z}/{x}/{y}"], "tileSize": 0.5}), &Default::default());
-        assert_eq!(bad_size.tile_size, 512.0);
-        let zero_size =
-            tilejson_from(&serde_json::json!({"tiles": ["/{z}/{x}/{y}"], "tileSize": 0}), &Default::default());
-        assert_eq!(zero_size.tile_size, 512.0);
+        for size in [0.0, 0.5] {
+            let src =
+                VmSource::from_json(serde_json::json!({"type":"vector","tiles":["/{z}/{x}/{y}"], "tileSize":size}));
+            assert_eq!(TileJson::resolve(src.tiled().unwrap(), None).tile_size, 512.0);
+        }
 
         let tiled_style = r#"{
             "version": 8,
