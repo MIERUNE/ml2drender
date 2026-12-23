@@ -2,49 +2,7 @@
 use crate::expression::{self as ex, GlobalState, PropertyValue, Value, style::Paint};
 use crate::hash::{HashMap, HashSet};
 use crate::style::{Layer, Style};
-use serde_json::Value as J;
-
-/// Resolved transition timing in milliseconds (MapLibre spec default: 300 ms duration, 0 ms delay).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TransitionTiming {
-    pub duration: f64,
-    pub delay: f64,
-}
-
-impl Default for TransitionTiming {
-    fn default() -> Self {
-        Self { duration: 300.0, delay: 0.0 }
-    }
-}
-
-impl TransitionTiming {
-    pub fn from_root(value: Option<&J>) -> Self {
-        let mut timing = Self::default();
-        if let Some(partial) = value.and_then(PartialTransition::parse) {
-            timing = partial.resolve(timing);
-        }
-        timing
-    }
-}
-
-/// Optional per-property `<paint>-transition` override (`{ duration?, delay? }`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PartialTransition {
-    pub duration: Option<f64>,
-    pub delay: Option<f64>,
-}
-
-impl PartialTransition {
-    pub fn parse(value: &J) -> Option<Self> {
-        let obj = value.as_object()?;
-        let field = |name: &str| obj.get(name).and_then(J::as_f64).filter(|v| v.is_finite() && *v >= 0.0);
-        Some(Self { duration: field("duration"), delay: field("delay") })
-    }
-
-    pub fn resolve(self, base: TransitionTiming) -> TransitionTiming {
-        TransitionTiming { duration: self.duration.unwrap_or(base.duration), delay: self.delay.unwrap_or(base.delay) }
-    }
-}
+use ex::style::Transition;
 
 /// Whether a paint property supports linear interpolation across timed transitions.
 pub fn is_transitionable(key: Paint) -> bool {
@@ -343,7 +301,7 @@ impl PaintTransitions {
         key: Paint,
         old_prop: Option<Prior>,
         target_unset: bool,
-        timing: TransitionTiming,
+        timing: Transition,
     ) {
         if timing.duration <= 0.0 && timing.delay <= 0.0 {
             if self.active.remove(&(layer_index, key)).is_some() {
@@ -401,7 +359,7 @@ pub(crate) struct PaintChange {
     key: Paint,
     from: Option<Prior>,
     target_unset: bool,
-    timing: TransitionTiming,
+    timing: Transition,
 }
 
 impl PaintChange {
@@ -409,9 +367,11 @@ impl PaintChange {
         // GL JS keeps an unset `fill-outline-color` tied to `fill-color` until `now > end`.
         let unset = |spec: &ex::style::Layer| key == Paint::FillOutlineColor && !spec.paint_properties().is_set(key);
         let timing = if layer.paint(key).is_feature_constant() {
-            layer.paint_transitions.get(&key).copied().unwrap_or_default().resolve(style.transition)
+            layer.paint_transition(key).unwrap_or_default().resolve(style.transition)
         } else {
-            TransitionTiming { duration: 0.0, delay: 0.0 }
+            let mut immediate = Transition::default();
+            immediate.duration = 0.0;
+            immediate
         };
         Self {
             layer: layer.index,
@@ -506,6 +466,36 @@ pub(crate) fn state_changes(
 mod tests {
     use crate::{LayerEdit, Renderer, View};
     use serde_json::json;
+
+    #[test]
+    fn timing_only_edits_round_trip_to_inherited_timing() {
+        let style = json!({"version":8,"transition":{"delay":100,"duration":200},"sources":{},
+            "layers":[{"type":"background","id":"bg","paint":{"background-color":"black","background-color-transition":{"duration":400}}}]});
+        let mut r = Renderer::new(&style.to_string(), VIEW).unwrap();
+        let timing = |r: &Renderer| {
+            let t =
+                r.style.layers[0].paint_transition("background-color").unwrap_or_default().resolve(r.style.transition);
+            (t.delay, t.duration)
+        };
+        assert_eq!(timing(&r), (100., 400.));
+        r.apply_layer_edits([LayerEdit::paint("bg", "background-color-transition", json!({"delay":50}))]).unwrap();
+        assert_eq!(timing(&r), (50., 200.));
+        assert!(
+            r.apply_layer_edits([LayerEdit::paint("bg", "background-color-transition", json!({"duration":-1}))])
+                .is_err()
+        );
+        assert_eq!(timing(&r), (50., 200.));
+        r.apply_layer_edits([LayerEdit::paint("bg", "background-color-transition", json!(null))]).unwrap();
+        assert_eq!(timing(&r), (100., 200.));
+        assert!(r.style.layers[0].paint_transition("background-color").is_none());
+        r.render().unwrap();
+        r.apply_layer_edits([LayerEdit::paint("bg", "background-color", json!("white"))]).unwrap();
+        let mut pixel = |ms| r.render_frame_ms(0, Some(ms), 0.).unwrap().0[0];
+        assert_eq!(pixel(0.), 0);
+        assert_eq!(pixel(100.), 0);
+        assert_eq!(pixel(200.), 128);
+        assert_eq!(pixel(300.), 255);
+    }
 
     #[test]
     fn background_color_transition_interpolates_and_settles() {

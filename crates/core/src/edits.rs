@@ -4,7 +4,7 @@ use super::{
     expression::style::Key,
     hash::{HashMap, HashSet},
     style,
-    transition::{self, PaintChange, PartialTransition, is_transitionable},
+    transition::{self, PaintChange, is_transitionable},
 };
 use std::rc::Rc;
 
@@ -149,7 +149,6 @@ impl Renderer {
         let mut dirty = HashMap::default();
         let mut sources = HashSet::default();
         let mut filter_dirty = changes.inserted.clone();
-        let mut last_add = HashMap::default();
         if moved {
             let mut retired = HashSet::default();
             let mut retired_filters = HashSet::default();
@@ -167,14 +166,7 @@ impl Renderer {
                 }
             }
             self.paint_transitions.remove_layers(&retired);
-            if !changes.inserted.is_empty() {
-                for (pos, edit) in edits.iter().enumerate() {
-                    if let LayerEdit::AddLayer { layer, .. } = edit {
-                        last_add.insert(layer["id"].as_str().unwrap(), (pos, layer));
-                    }
-                }
-            }
-            let destination = style.prepare_order(&changes, &last_add);
+            let destination = style.prepare_order(&changes);
             if let Some(fades) = &mut self.raster_fades {
                 fades.reorder(&destination, style.editor.as_ref().unwrap().layers().len());
             }
@@ -186,32 +178,21 @@ impl Renderer {
             }
         }
         let editor = style.editor.as_ref().unwrap();
-        // Apply per-property `*-transition` updates even when no paint values changed.
-        let mut transition_edits = false;
+        // The VM stores timing overrides on the edited layer. Only edits to
+        // a paint value on a surviving layer can start a new transition.
         let mut paint_targets: Vec<(usize, Paint)> = Vec::new();
-        let mut pending_transitions: Vec<(usize, Paint, Option<PartialTransition>)> = Vec::new();
-        for (pos, edit) in edits.iter().enumerate() {
-            if let LayerEdit::Paint { id, property, value } = edit
-                && last_add.get(id).is_none_or(|&(add, _)| pos > add)
+        for edit in edits {
+            if let LayerEdit::Paint { id, property, .. } = edit
                 && let Some(i) = editor.layer_index(id)
+                && changes.previous_index(i).is_some()
+                && let Some(key) = Paint::from_name(property)
+                && is_transitionable(key)
+                && !paint_targets.contains(&(i, key))
             {
-                if let Some(base) = property.strip_suffix("-transition") {
-                    if let Some(key) = Paint::from_name(base) {
-                        let parsed = (!value.is_null()).then(|| PartialTransition::parse(value)).flatten();
-                        pending_transitions.push((i, key, parsed));
-                        transition_edits = true;
-                    }
-                } else if let Some(key) = Paint::from_name(property)
-                    && !last_add.contains_key(id)
-                    && is_transitionable(key)
-                    && !paint_targets.contains(&(i, key))
-                {
-                    paint_targets.push((i, key));
-                }
+                paint_targets.push((i, key));
             }
         }
         if changes.edited.is_empty()
-            && !transition_edits
             && !moved
             && changes.changed_defaults.is_empty()
             && changes.added_sources.is_empty()
@@ -315,7 +296,6 @@ impl Renderer {
             }
             if edited {
                 let promote_id = layer.promote_id.take();
-                let paint_transitions = std::mem::take(&mut layer.paint_transitions);
                 let filter_batch = if paint_only {
                     layer.filter_batch.take()
                 } else {
@@ -326,7 +306,6 @@ impl Renderer {
                 *layer = style::Layer::prepare(layer.index, spec.clone(), filter_batch);
                 layer.filter_id = filter_id;
                 layer.promote_id = promote_id;
-                layer.paint_transitions = paint_transitions;
             } else {
                 // Peers keep their compiled plans. Only the group indices changed.
                 layer.spec = spec.clone();
@@ -340,16 +319,6 @@ impl Renderer {
                     || layer.layout_zoom_group_index() != spec.layout_zoom_group_index()
                 {
                     layer.spec = spec.clone();
-                }
-            }
-        }
-        for (i, key, parsed) in pending_transitions {
-            match parsed {
-                Some(tr) => {
-                    style.layers[i].paint_transitions.insert(key, tr);
-                }
-                None => {
-                    style.layers[i].paint_transitions.remove(&key);
                 }
             }
         }

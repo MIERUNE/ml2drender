@@ -868,9 +868,9 @@ fn filter_geojson(data: &mut J, e: &expression::Expression, check: &(dyn Fn(&str
             expression::Value::Object(o) => expression::Properties::Object(o),
             _ => Default::default(),
         };
-        let id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
-        let parts = expression::FeatureParts::new(&properties).with_id(id.as_ref().map(expression::PropertyRef::from));
-        let ctx = expression::EvalContext::default().with_feature_parts(parts).with_supported_script(check);
+        let mut feature = expression::Feature::new(properties);
+        feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
+        let ctx = expression::EvalContext::new(&feature).with_supported_script(check);
         matches!(scan.evaluate(&ctx), expression::Value::Bool(true))
     };
     // Preserve source order. Indexing assigns generateId from the filtered positions.
@@ -5010,13 +5010,17 @@ mod tests {
         });
         let mut source = serde_json::json!({
             "type": "geojson", "filter": ["==", ["get", "keep"], true],
-            "cluster": true, "clusterProperties": {"total": ["+", ["get", "amount"]]}
+            "cluster": true, "clusterProperties": {
+                "total": ["+", ["get", "amount"]],
+                "peak": ["max", ["get", "amount"]]
+            }
         });
         let clustered = geojson_index(&data, &source).tile(0, 0, 0);
         assert_eq!(clustered.features.len(), 1);
         let props = &clustered.features[0].properties;
         assert_eq!(props.get("point_count").and_then(|v| v.as_f64()), Some(2.0));
         assert_eq!(props.get("total").and_then(|v| v.as_f64()), Some(8.0));
+        assert_eq!(props.get("peak").and_then(|v| v.as_f64()), Some(5.0));
         // Source filtering also applies when clustering is disabled.
         source["cluster"] = J::Bool(false);
         let unclustered = geojson_index(&data, &source).tile(0, 0, 0);
