@@ -192,9 +192,8 @@ await update({ style, view, globalState: { selectedId } });
   the changed features. Omitting a property clears that override and omitting a feature clears
   its state.
 - Include [scoped overlays](#keep-an-overlay-across-base-style-changes) to keep application layers across base changes.
-- The session batches paint, layout, filter and zoom edits. Structural changes and edits to a style
-  with legacy `ref` layers use the full document. An update during an outstanding draw may start
-  a new renderer so the old download cannot block publication.
+- The session batches layer edits, reordering and source additions or removals. Submit dependent layers and their sources together. Supported sources include vector, raster, raster-dem, image and GeoJSON. Changes to existing source options and structural changes involving legacy `ref` layers can require the full document. An update during an outstanding draw may start a new renderer so the old download cannot block publication.
+- Keep submitting complete inline GeoJSON `FeatureCollection` objects. For sparse changes the session sends only removed IDs and changed or appended features. Give each feature a unique string or safe integer `id`, or use a string `promoteId` property. Numeric `7` and string `"7"` identify the same row. Keep surviving features in order and append new ones at the end. The session replaces the source data for ambiguous IDs, reordering, middle insertions, dense changes, filtering, clustering or generated IDs. Snapshot comparison still scans the array. A new renderer replays the latest complete data.
 - `render(nowMs?)` returns a frame or `undefined` before publication, after disposal or when overtaken.
   `present` returns false for another session's frame, an old revision or an already presented sequence.
   Pass nondecreasing milliseconds to control Wasm fades and paint transitions. Native renders are static.

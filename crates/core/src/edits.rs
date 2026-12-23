@@ -62,29 +62,23 @@ impl Source {
 }
 
 impl Renderer {
-    // Only inline sources with local options can be staged without a new resource lifecycle.
-    fn stage_inline_source(&self, id: &str, mut source: J) -> Result<Source, Error> {
-        let invalid = || Error::Style(format!("invalid inline GeoJSON source {id:?}"));
-        let data = source.as_object_mut().and_then(|s| s.shift_remove("data")).ok_or_else(invalid)?;
-        if source["type"] != "geojson"
-            || !crate::geojson::valid_update(&data)
-            || source.as_object().unwrap().iter().any(|(key, value)| match key.as_str() {
-                "type" => false,
-                "lineMetrics" | "generateId" => !value.is_boolean(),
-                "promoteId" => !value.is_string(),
-                _ => true,
-            })
+    fn stage_source<'a>(
+        &self,
+        id: &'a str,
+        source: J,
+    ) -> Result<(LayerEdit<'a>, Source, Option<crate::PromoteId>), Error> {
+        let invalid = || Error::Style(format!("invalid or unsupported source {id:?}"));
+        // The VM validates declarations and compiles expressions. Geometry
+        // validation stays with the renderer, before it builds a local index.
+        if source["type"] == "geojson" && !source["data"].is_string() && !crate::geojson::valid_update(&source["data"])
         {
             return Err(invalid());
         }
-        let config = crate::GeoJsonConfig::from_json(&source, self.style.identity_proj);
-        let index = Rc::new(config.build(data, self.style.script_check(), true));
-        Ok(Source::from_compiled(crate::CompiledSource {
-            ty: "geojson".into(),
-            dem_factors: crate::dem_factors_from(&source),
-            data: crate::Data::GeoJson { index, inline: Some(Rc::new(config)) },
-            requirements: Default::default(),
-        }))
+        let parsed = crate::VmSource::parse(id, source).map_err(Error::StyleDiagnostics)?;
+        let edit = LayerEdit::add_source(id, &parsed).ok_or_else(invalid)?;
+        let (def, promote) =
+            crate::CompiledSource::from_source(parsed, self.style.identity_proj, self.style.script_check());
+        Ok((edit, Source::from_compiled(def), promote))
     }
 
     fn stage_source_data(&self, id: &str, data: J) -> Result<Rc<crate::geojson::GeoJsonIndex>, Error> {
@@ -131,10 +125,7 @@ impl Renderer {
     /// after the batch for any newly required attributes or glyphs.
     pub fn apply_layer_edits<'a>(&mut self, edits: impl IntoIterator<Item = LayerEdit<'a>>) -> Result<(), Error> {
         let edits: Vec<LayerEdit<'a>> = edits.into_iter().collect();
-        if edits
-            .iter()
-            .any(|edit| matches!(edit, LayerEdit::AddGeoJsonSource { .. } | LayerEdit::RemoveGeoJsonSource { .. }))
-        {
+        if edits.iter().any(|edit| matches!(edit, LayerEdit::AddSource { .. } | LayerEdit::RemoveSource { .. })) {
             return Err(Error::Style("source changes require a renderer patch with a payload".into()));
         }
         self.apply_declarations(&edits)
@@ -154,7 +145,7 @@ impl Renderer {
         let editor = style.editor.as_mut().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
         let changes = editor.apply_edits(edits.iter().cloned()).map_err(Error::StyleDiagnostics)?;
         let membership = !changes.inserted.is_empty() || !changes.removed.is_empty();
-        let moved = membership || !changes.previous_indices.is_empty();
+        let moved = changes.order_changed();
         let mut dirty = HashMap::default();
         let mut sources = HashSet::default();
         let mut filter_dirty = changes.inserted.clone();
@@ -515,9 +506,9 @@ impl Renderer {
     ///
     /// Each entry is an object with `"type"` set to `"paint"`, `"layout"`, `"filter"`,
     /// `"zoom-range"`, or `"move-layer"` (optional string `before`).
-    /// Unrevisioned arrays also accept one `"update-geojson"` per source.
+    /// Both forms accept one `"update-geojson"` per source.
     /// Session patches also accept add-layer (layer and optional before), remove-layer,
-    /// add-source (inline GeoJSON) and remove-source.
+    /// add-source (GeoJSON, tile or image sources) and remove-source.
     /// A session patch may also contain `"update-source-data"` with an existing
     /// inline GeoJSON source `id` and a replacement `data` object.
     /// `"set-state-default"` requires a `key` and a literal `value` (including
@@ -545,6 +536,7 @@ impl Renderer {
         let mut updates = HashMap::default();
         let mut feature_updates = HashMap::default();
         let mut sources: HashMap<&str, Option<Source>> = HashMap::default();
+        let mut promotions = HashMap::default();
         let mut retired = HashSet::default();
         for (index, item) in items.iter_mut().enumerate() {
             let obj = item
@@ -577,13 +569,20 @@ impl Renderer {
                 .and_then(J::as_str)
                 .ok_or_else(|| Error::Style(format!("layer edit[{index}] missing string 'id'")))?;
             let edit = match kind {
-                "update-geojson" if revision.is_none() => {
+                "update-geojson" => {
+                    if sources.contains_key(id) || updates.contains_key(id) {
+                        return Err(Error::Style("conflicting source edits".into()));
+                    }
                     let list = |name: &str| match obj.get(name) {
                         None => Ok(&[][..]),
                         Some(J::Array(values)) => Ok(values.as_slice()),
                         _ => Err(Error::Style(format!("Expected an array for {name}"))),
                     };
-                    let update = self.prepare_geojson(id, list("upsert")?, list("remove")?)?;
+                    let upsert = list("upsert")?;
+                    if revision.is_some() && !upsert.iter().all(crate::geojson::valid_update) {
+                        return Err(Error::Style(format!("invalid GeoJSON data for source {id:?}")));
+                    }
+                    let update = self.prepare_geojson(id, upsert, list("remove")?)?;
                     if feature_updates.insert(id, update).is_some() {
                         return Err(Error::Style(format!("More than one GeoJSON update for {id:?}")));
                     }
@@ -591,28 +590,33 @@ impl Renderer {
                 }
                 "add-source" if revision.is_some() => {
                     if updates.contains_key(id)
+                        || feature_updates.contains_key(id)
                         || sources.get(id).map_or_else(|| self.sources.contains_key(id), Option::is_some)
                     {
                         return Err(Error::Style(format!("duplicate source {id:?}")));
                     }
                     let source = source.unwrap_or(J::Null);
-                    let line_metrics = source["lineMetrics"] == true;
-                    sources.insert(id, Some(self.stage_inline_source(id, source)?));
-                    LayerEdit::AddGeoJsonSource { id, line_metrics }
+                    let (edit, staged, promote) = self.stage_source(id, source)?;
+                    if let Some(promote) = promote {
+                        promotions.insert(id, promote);
+                    }
+                    sources.insert(id, Some(staged));
+                    edit
                 }
                 "remove-source" if revision.is_some() => {
-                    let inline = sources.get(id).map_or_else(|| self.sources.get(id), Option::as_ref);
                     if updates.contains_key(id)
-                        || !matches!(inline.map(|s| &s.data), Some(crate::Data::GeoJson { inline: Some(_), .. }))
+                        || feature_updates.contains_key(id)
+                        || !sources.get(id).map_or_else(|| self.sources.contains_key(id), Option::is_some)
                     {
-                        return Err(Error::Style(format!("expected an existing inline GeoJSON source {id:?}")));
+                        return Err(Error::Style(format!("expected an existing source {id:?}")));
                     }
                     sources.insert(id, None);
+                    promotions.remove(id);
                     retired.insert(id);
-                    LayerEdit::RemoveGeoJsonSource { id }
+                    LayerEdit::remove_source(id)
                 }
                 "update-source-data" if revision.is_some() => {
-                    if sources.contains_key(id) {
+                    if sources.contains_key(id) || feature_updates.contains_key(id) || updates.contains_key(id) {
                         return Err(Error::Style("conflicting source edits".into()));
                     }
                     let replacement = self.stage_source_data(id, data.unwrap_or(J::Null))?;
@@ -675,6 +679,28 @@ impl Renderer {
             }
             if !retired.is_empty() {
                 self.advance_feature_state();
+            }
+            // The editor validated the final graph. Bind promoted IDs and decoder
+            // inputs to the new generation, including layers added in this batch.
+            let style = Rc::make_mut(&mut self.style);
+            for id in &retired {
+                if style.promote_ids.contains_key(*id) {
+                    Rc::make_mut(&mut style.promote_ids).remove(*id);
+                }
+            }
+            for (id, promote) in promotions {
+                Rc::make_mut(&mut style.promote_ids).insert(id.to_owned(), promote);
+            }
+            if sources.values().flatten().any(|s| s.ty == "vector") {
+                for layer in &mut style.layers {
+                    if let (Some(id), Some(name)) = (layer.source(), layer.source_layer())
+                        && let Some(Some(source)) = sources.get_mut(id)
+                        && source.ty == "vector"
+                    {
+                        layer.promote_id = style.promote_ids.get(id).map(|p| crate::promoted_key(p, name));
+                        source.include_layer_inputs(layer, self.queries_enabled);
+                    }
+                }
             }
             for (id, next) in sources {
                 if let Some(source) = next {
@@ -789,6 +815,39 @@ mod tests {
             assert_eq!(ids, if remove.is_empty() { [1, 2, 3] } else { [1, 3, 2] });
             assert_eq!(actual[inside..inside + 4], if remove.is_empty() { [0, 255, 0, 255] } else { [0, 0, 255, 255] });
         }
+    }
+
+    #[test]
+    fn revisioned_feature_patches_are_atomic_and_cannot_mix_data_generations() {
+        let mut doc = patch_style(vec![point(1, 0., "red"), point(2, 25., "blue")]);
+        let view = View::tile(0, 0, 0, 128);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let original = r.render().unwrap();
+        let patch = |edits: J| json!({"baseRevision":0,"revision":1,"edits":edits}).to_string();
+        let update = json!({"type":"update-geojson","id":"s","remove":["2"],"upsert":[point(1,30.,"blue")]});
+        for conflict in [
+            update.clone(),
+            json!({"type":"update-source-data","id":"s","data":doc["sources"]["s"]["data"]}),
+            json!({"type":"remove-source","id":"s"}),
+            json!({"type":"paint","id":"points","property":"circle-radius","value":-1}),
+        ] {
+            for edits in [json!([update, conflict]), json!([conflict, update])] {
+                assert!(r.apply_layer_edits_json(&patch(edits)).is_err());
+                assert_eq!(r.style_revision, 0);
+                assert!(r.render().unwrap() == original);
+            }
+        }
+        let malformed = json!({"type":"Feature","id":1,"geometry":{"type":"LineString","coordinates":[[0]]}});
+        assert!(
+            r.apply_layer_edits_json(&patch(json!([{"type":"update-geojson","id":"s","upsert":[malformed]}]))).is_err()
+        );
+        let valid = patch(json!([update, {"type":"paint","id":"points","property":"circle-radius","value":5}]));
+        r.apply_layer_edits_json(&valid).unwrap();
+        assert!(r.apply_layer_edits_json(&valid).is_err());
+        doc["sources"]["s"]["data"]["features"] = update["upsert"].clone();
+        doc["layers"][1]["paint"]["circle-radius"] = json!(5);
+        assert_eq!(r.style_revision, 1);
+        assert!(r.render().unwrap() == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
     }
 
     #[test]
