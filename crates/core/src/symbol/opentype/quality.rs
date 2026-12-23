@@ -1,5 +1,5 @@
 //! Measurement: how close SDF text gets to exact vector coverage at each size.
-//! See docs/measurements/text-quality.md.
+//!
 //! Run with `cargo test --release -p ml2drender --features font-faces glyph_quality -- --ignored --nocapture`.
 use swash::scale::ScaleContext;
 use swash::zeno::Vector;
