@@ -1,4 +1,5 @@
-// Offline Americana replay. See docs/measurements/wasm-lines/README.md for the snapshot and timing protocol.
+// Offline Americana replay. The line profile documents the snapshot and timing protocol.
+// https://github.com/MIERUNE/ml-style-vm/blob/e0bc28d6b3b167bd502457133d285201385f6e69/docs/render/measurements/wasm-lines/README.md
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';

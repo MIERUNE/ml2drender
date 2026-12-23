@@ -636,7 +636,9 @@ pub enum TextQuality {
     GlJs,
     /// A narrower edge closer to exact glyph coverage. Glyphs drawn from
     /// declared fonts also keep their coverage linear instead of thickening
-    /// it like TinySDF. See docs/measurements/text-quality.md.
+    /// it like TinySDF. See the [text edge measurements][edges].
+    ///
+    /// [edges]: https://github.com/MIERUNE/ml-style-vm/blob/e0bc28d6b3b167bd502457133d285201385f6e69/docs/render/measurements/text-quality.md
     Sharp,
 }
 

@@ -10,7 +10,8 @@ use swash::{
 // A synthetic weight needs more ink at partially covered edges. Apply
 // the same curve once to the complete cluster so overlaps between marks
 // and their base glyph do not receive a second increase in coverage.
-// See docs/measurements/host-glyphs.md for the calibration.
+// The host glyph measurements describe the calibration.
+// https://github.com/MIERUNE/ml-style-vm/blob/e0bc28d6b3b167bd502457133d285201385f6e69/docs/render/measurements/host-glyphs.md
 fn bold_coverage(alpha: &mut [u8]) {
     static TABLE: std::sync::LazyLock<[u8; 256]> = std::sync::LazyLock::new(|| {
         std::array::from_fn(|a| {
