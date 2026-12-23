@@ -365,7 +365,8 @@ if (omt) {
   }
 }
 // Use the same local styles, cameras and vector tiles as the upstream GL JS maps.
-if (!tileCount && !omt && !tokyoMvt) {
+// Keep tile-only suites limited to their selected grids.
+if (!omt && !tokyoMvt && cases.some(c => c.view)) {
   for (const region of ['bangkok', 'chicago', 'nepal', 'norway', 'sanfrancisco', 'uruguay']) {
     const name = 'real-world/' + region;
     if (!filter.test(name)) continue;
