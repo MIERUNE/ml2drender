@@ -963,6 +963,9 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
         let s = params.simd.as_ref().unwrap();
         let max_x = u32x4_splat(g.bw as u32 + 2);
         let du_f = du as f32;
+        let step = f32x4_splat(du_f);
+        let mut start = u_start as f32;
+        let first = sdf_advance4(&mut start, du_f);
         let all_ones = u32x4_splat(u32::MAX);
         let layer_v = u32x4_splat(target.layer as u32);
         for y in y0..y1 {
@@ -974,10 +977,9 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
             let row0 = &g.bitmap[yi * stride..(yi + 1) * stride];
             let row1 = &g.bitmap[(yi + 1) * stride..(yi + 2) * stride];
             let row_base = y * w;
-            let mut tx = u_start as f32;
+            let mut u = first;
             let mut x = x0;
             while x < x1 && row_base + x + 4 <= target.px.len() {
-                let u = sdf_advance4(&mut tx, du_f);
                 let i = row_base + x;
                 let n = (x1 - x).min(4) as u32;
                 let mut keep = if n == 4 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
@@ -1010,8 +1012,12 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
                         shade_and_blend_sdf4::<MODE>(target, i, dist255, keep, params, s, k);
                     }
                 }
+                // Advance each lane like the scalar loop. Four rounded additions
+                // preserve the sample positions without repacking lanes per block.
+                u = f32x4_add(f32x4_add(f32x4_add(f32x4_add(u, step), step), step), step);
                 x += 4;
             }
+            let mut tx = f32x4_extract_lane::<0>(u);
             for x in x..x1 {
                 let position = tx;
                 tx += du_f;
