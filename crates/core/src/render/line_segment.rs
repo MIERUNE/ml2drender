@@ -244,6 +244,7 @@ struct SegPaint {
     outset_sq: f32,
     inner_r: f32,
     inv_blur: f32,
+    c255: [f32; 4],
     opaque_px: Option<[u8; 4]>,
     blender: Blender,
     clip: [usize; 4],
@@ -265,6 +266,7 @@ impl PathPainter {
             outset_sq: (outset_px * outset_px) as f32,
             inner_r: (outset_px - blur_px) as f32,
             inv_blur: (1.0 / blur_px) as f32,
+            c255: c.map(|v| v * 255.0),
             opaque_px: raster::opaque_pixel(c),
             blender: Blender::new(c),
             clip,
@@ -727,7 +729,6 @@ fn rasterize_segment<const CULL: bool>(
     let mut cx_mid = if steep { a[0] + (y0 as f64 + 0.5 - a[1]) * slope_x } else { 0.0 };
     let p_step = nx as f32;
     let u_step = ux as f32;
-    let flat_both = matches!(start.shape, EndShape::Flat) && matches!(end.shape, EndShape::Flat);
 
     for y in y0..=y1 {
         let cy = y as f64 + 0.5;
@@ -779,15 +780,8 @@ fn rasterize_segment<const CULL: bool>(
         let row_base = yu * w;
         let start_idx = row_base + rx0;
         let end_idx = row_base + rx1;
-        let row_px = &mut target.px[start_idx..end_idx];
-        let row_occ: &[u8] = if CULL { &target.occ[start_idx..end_idx] } else { &[] };
         let cx0 = rx0 as f64 + 0.5;
         let perp0 = ((cx0 - a[0]) * nx + (cy - a[1]) * ny) as f32;
-
-        if flat_both && pattern.is_none() {
-            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, yu, perp0, p_step, paint);
-            continue;
-        }
 
         // Check whether this row actually reaches past a non-flat endpoint.
         let aa0 = ((cx0 - a[0]) * ux + (cy - a[1]) * uy) as f32;
@@ -796,7 +790,27 @@ fn rasterize_segment<const CULL: bool>(
         let need_start = !matches!(start.shape, EndShape::Flat) && (aa0 < 0.0 || aa0 + span_dx < 0.0);
         let need_end = !matches!(end.shape, EndShape::Flat) && (ab0 > 0.0 || ab0 + span_dx > 0.0);
 
-        if !need_start && !need_end && pattern.is_none() {
+        let body = !need_start && !need_end && pattern.is_none();
+        #[cfg(any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            target_arch = "x86_64",
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+        ))]
+        if body && !CULL && px_mask.is_none() {
+            let len = rx1 - rx0;
+            // The last pixels of the target may leave no room for a whole group.
+            if let Some(px) = target.px.get_mut(start_idx..start_idx + len.next_multiple_of(4)) {
+                let band = [outset_f, inner_r, inv_blur];
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    super::simd::body_run(simd, px, len, [perp0, p_step], band, paint.c255, paint.blender.ca)
+                });
+                continue;
+            }
+        }
+
+        let row_px = &mut target.px[start_idx..end_idx];
+        let row_occ: &[u8] = if CULL { &target.occ[start_idx..end_idx] } else { &[] };
+        if body {
             shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, yu, perp0, p_step, paint);
             continue;
         }
@@ -947,6 +961,59 @@ mod tests {
         painter.draw_path(&mut t, None, false, &mut scratch, None);
         let max_a = t.px.iter().map(|p| p[3]).max().unwrap();
         assert_eq!(max_a, 128, "translucent join double-blended: max alpha = {max_a}");
+    }
+
+    #[test]
+    fn grouped_body_rows_match_the_scalar_loop() {
+        let (w, h) = (37, 9);
+        let mut target = Target::new(w, h);
+        for (i, px) in target.px.iter_mut().enumerate() {
+            *px = std::array::from_fn(|k| (i * 37 + k * 91) as u8);
+        }
+        let layout = ThinLayout { cap: Cap::Butt, join: Join::Miter, miter_limit: 2.0, round_limit: 1.05 };
+        // The second channel of the last color exceeds its alpha and saturates.
+        for c in [[0.2, 0.5, 0.8, 1.0], [0.1, 0.3, 0.2, 0.4], [0.0; 4], [0.2, 1.0, 0.1, 0.3]] {
+            for (outset, blur) in [(0.7, 1.0), (1.5, 1.0), (2.5, 0.4)] {
+                let paint = PathPainter::new([0, 0, w, h], layout, c, outset, blur).paint;
+                for len in 1..=13 {
+                    for step in [0.0, 1.0, -0.37, 0.06] {
+                        for perp in [-2.5, -1.0, 0.0, 0.3, 1.49, 3.0] {
+                            let mut expected = target.px.clone();
+                            let row = &mut expected[5..5 + len];
+                            shade_body_span::<false>(row, &[], 0, None, 0, 0, perp, step, &paint);
+                            let mut actual = target.px.clone();
+                            let row = &mut actual[5..5 + len.next_multiple_of(4)];
+                            let band = [paint.outset_f, paint.inner_r, paint.inv_blur];
+                            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                                crate::render::simd::body_run(
+                                    simd, row, len, [perp, step], band, paint.c255, paint.blender.ca,
+                                )
+                            });
+                            assert_eq!(actual, expected, "{c:?} {outset} {blur} len={len} step={step} perp={perp}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn body_rows_at_the_end_of_the_target_match_a_larger_one() {
+        let layout = ThinLayout { cap: Cap::Butt, join: Join::Miter, miter_limit: 2.0, round_limit: 1.05 };
+        let draw = |h: usize| {
+            let mut t = Target::new(21, h);
+            let painter = PathPainter::new([0, 0, 21, 10], layout, [0.1, 0.3, 0.2, 0.4], 1.5, 1.0);
+            for x in [16.0, 18.5, 20.0, 21.0] {
+                let mut scratch = Scratch::default();
+                scratch.pts.extend_from_slice(&[[x - 2.0, -3.0], [x, 14.0]]);
+                painter.draw_path(&mut t, None, false, &mut scratch, None);
+            }
+            t.px.truncate(21 * 10);
+            t.px
+        };
+        let pixels = draw(10);
+        assert_ne!(pixels[21 * 10 - 1], [0; 4]);
+        assert_eq!(pixels, draw(12));
     }
 
     #[test]

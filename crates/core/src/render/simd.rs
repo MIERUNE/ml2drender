@@ -98,6 +98,54 @@ pub(super) fn thin_run<S: Simd>(
     }
 }
 
+#[cfg(any(
+    test,
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
+))]
+/// Blend the first `len` pixels of a solid line row, matching `line_segment::Blender` bit for bit.
+/// Most rows hold one to four pixels, so the last group is masked instead of finished one by one:
+/// `pixels` must reach the next multiple of four, and pixels past `len` keep their values.
+/// `perp` is the signed distance across the line and advances by repeated addition.
+#[inline(always)]
+pub(super) fn body_run<S: Simd>(
+    simd: S,
+    pixels: &mut [[u8; 4]],
+    len: usize,
+    [mut perp, step]: [f32; 2],
+    [outset, inner, inv_blur]: [f32; 3],
+    c255: [f32; 4],
+    ca: f32,
+) {
+    let [outset, inner, inv_blur, ca] = [outset, inner, inv_blur, ca].map(|v| f32x4::splat(simd, v));
+    let c255 = c255.map(|v| f32x4::splat(simd, v));
+    let one = f32x4::splat(simd, 1.0);
+    let lanes = u32x4::from_slice(simd, &[0, 1, 2, 3]);
+    for (i, dest) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let distance: [f32; 4] = std::array::from_fn(|_| {
+            let d = perp.abs();
+            perp += step;
+            d
+        });
+        let d = f32x4::from_slice(simd, &distance);
+        let keep = d.simd_lt(outset) & lanes.simd_lt(u32x4::splat(simd, (len - i * 4) as u32));
+        if !keep.any_true() {
+            continue;
+        }
+        let ramp = (outset - d) * inv_blur;
+        let alpha = (d.simd_le(inner) | ramp.simd_gt(one)).select(one, ramp);
+        let inv = one - ca * alpha;
+        let old = u32x4::from_slice(simd, &dest.map(u32::from_le_bytes));
+        let mut out = u32x4::splat(simd, 0);
+        for (channel, src) in c255.into_iter().enumerate() {
+            let shift = (channel * 8) as u32;
+            let dst = ((old >> shift) & u32x4::splat(simd, 255)).to_float::<f32x4<S>>();
+            out |= round_bytes(simd, src * alpha + dst * inv) << shift;
+        }
+        *dest = keep.select(out, old).to_array().map(u32::to_le_bytes);
+    }
+}
+
 /// Round nonnegative channels half up, saturating to the RGBA8 range.
 #[inline(always)]
 fn round_bytes<S: Simd>(simd: S, value: f32x4<S>) -> u32x4<S> {
