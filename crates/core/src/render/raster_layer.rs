@@ -1038,14 +1038,8 @@ fn draw_globe_mesh_tiled<'a>(
                         && col + 4 <= hi
                         && let Some((z, tx, ty, tex)) = last_tile
                         && single_zoom == Some(z)
-                        && let Some((u, v, rho2)) = globe_texture_run(
-                            curr_row[col..col + 4].try_into().unwrap(),
-                            next_row[col..col + 4].try_into().unwrap(),
-                            prev_row.get(col..col + 4).map(|r| r.try_into().unwrap()),
-                            (z, tx, ty),
-                            tex.size(),
-                            params.mag,
-                        )
+                        && let Some((u, v, rho2)) =
+                            globe_texture_run(curr_row, next_row, prev_row, col, (z, tx, ty), tex.size(), params.mag)
                     {
                         flush(dst, col, 4, tex.level_from_rho2(params.mag, Filter::Linear, rho2), u, v);
                         cursor += 4;
@@ -1124,9 +1118,10 @@ fn draw_globe_mesh_tiled<'a>(
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn globe_texture_run(
-    row: &[P; 4],
-    below: &[P; 4],
-    above: Option<&[P; 4]>,
+    pixels: &[P],
+    below: &[P],
+    above: &[P],
+    col: usize,
     tile: (u8, u32, u32),
     size: (usize, usize),
     mag: Filter,
@@ -1134,6 +1129,8 @@ fn globe_texture_run(
     if size.0 != size.1 {
         return None;
     }
+    let row: &[P; 4] = pixels[col..col + 4].try_into().unwrap();
+    let below: &[P; 4] = below[col..col + 4].try_into().unwrap();
     let scale = (1u32 << tile.0) as f64;
     let s = scale * size.0 as f64;
     let ss = s * s;
@@ -1141,20 +1138,32 @@ fn globe_texture_run(
     if let Some((u, v)) = bound(if mag == Filter::Linear { 2. } else { 1. }) {
         return Some((u, v, 0.));
     }
-    // Mip 1 covers (2, 8]. Both vertical differences must exceed 2
-    // after longitude wrapping. Polar pixels always use the base level.
-    let above = above?;
-    let (u, v) = bound(8.)?;
-    for i in 0..4 {
-        let y = row[i][1];
-        if y <= 1e-9
-            || y >= 1. - 1e-8
-            || !(diff_norm2(row[i], below[i]) * ss > 2. && diff_norm2(above[i], row[i]) * ss > 2.)
-        {
+    // The first pixel suggests a mip. Check the upper bound for all
+    // four pixels, then prove the strict lower bound on either axis.
+    let above = above.get(col..col + 4)?;
+    let first = diff_norm2(row[0], below[0]).max(diff_norm2(row[0], row[1])) * ss;
+    let limit = if first <= 8. {
+        8.
+    } else if first <= 32. {
+        32.
+    } else {
+        128.
+    };
+    let (u, v) = bound(limit)?;
+    let lower = limit * 0.25;
+    if row.iter().any(|p| p[1] <= 1e-9 || p[1] >= 1. - 1e-8) {
+        return None;
+    }
+    // On each axis the sampler uses the shorter of the two wrapped
+    // distances. Four pixels share five horizontal differences.
+    let far = |a, b| diff_norm2(a, b) * ss > lower;
+    if !(0..4).all(|i| far(row[i], below[i]) && far(above[i], row[i])) {
+        let span = pixels.get(col.checked_sub(1)?..col + 5)?;
+        if !span.windows(2).all(|pair| far(pair[0], pair[1])) {
             return None;
         }
     }
-    Some((u, v, 8.))
+    Some((u, v, limit))
 }
 
 // The square-tile sampler takes the smaller derivative on each axis.
@@ -1497,26 +1506,26 @@ mod tests {
 
     #[test]
     fn globe_base_run_respects_tile_and_filter_boundaries() {
-        let row = |step: f64| std::array::from_fn(|i| [0.75 + i as f64 * step / 512., 0.25]);
+        let row = |step: f64| -> [P; 4] { std::array::from_fn(|i| [0.75 + i as f64 * step / 512., 0.25]) };
         let size = (256, 256);
         let r = row(1.);
         let tile = (1, 1, 0);
-        let (u, v, rho2) = globe_texture_run(&r, &r, None, tile, size, Filter::Nearest).unwrap();
+        let (u, v, rho2) = globe_texture_run(&r, &r, &[], 0, tile, size, Filter::Nearest).unwrap();
         assert_eq!(rho2, 0.);
         assert_eq!(u, [0.5, 0.5 + 1. / 256., 0.5 + 2. / 256., 0.5 + 3. / 256.]);
         assert_eq!(v, [0.5; 4]);
         let wide = row(1.25);
-        assert!(globe_texture_run(&wide, &wide, None, tile, size, Filter::Nearest).is_none());
-        assert!(globe_texture_run(&wide, &wide, None, tile, size, Filter::Linear).is_some());
+        assert!(globe_texture_run(&wide, &wide, &[], 0, tile, size, Filter::Nearest).is_none());
+        assert!(globe_texture_run(&wide, &wide, &[], 0, tile, size, Filter::Linear).is_some());
         let minified = row(1.5);
-        assert!(globe_texture_run(&minified, &minified, None, tile, size, Filter::Linear).is_none());
-        assert!(globe_texture_run(&r, &r, None, tile, (256, 128), Filter::Linear).is_none());
+        assert!(globe_texture_run(&minified, &minified, &[], 0, tile, size, Filter::Linear).is_none());
+        assert!(globe_texture_run(&r, &r, &[], 0, tile, (256, 128), Filter::Linear).is_none());
         let seam = r.map(|[x, y]| [x - 0.25 - 3. / 512., y]);
-        assert!(globe_texture_run(&seam, &seam, None, (1, 0, 0), size, Filter::Linear).is_none());
+        assert!(globe_texture_run(&seam, &seam, &[], 0, (1, 0, 0), size, Filter::Linear).is_none());
         for y in [f64::NAN, 0.25 + 2. / 512.] {
             let mut below = r;
             below[3][1] = y;
-            assert!(globe_texture_run(&r, &below, None, tile, size, Filter::Linear).is_none());
+            assert!(globe_texture_run(&r, &below, &[], 0, tile, size, Filter::Linear).is_none());
         }
     }
 
@@ -1528,7 +1537,7 @@ mod tests {
         let shift = |d: f64| row.map(|[x, y]| [x + d / 16., y + d / 16.]);
         let (above, below) = (shift(-1.5), shift(2.));
         for mag in [Filter::Nearest, Filter::Linear] {
-            let (u, v, rho2) = globe_texture_run(&row, &below, Some(&above), (0, 0, 0), tex.size(), mag).unwrap();
+            let (u, v, rho2) = globe_texture_run(&row, &below, &above, 0, (0, 0, 0), tex.size(), mag).unwrap();
             let (level, filter) = tex.level_from_rho2(mag, Filter::Linear, rho2);
             for (i, &p) in row.iter().enumerate() {
                 let exact = globe_pixel_rho2(1, i, 4, p, &above, &row, &below, true, 1., &tex);
@@ -1539,10 +1548,9 @@ mod tests {
         }
         // rho² = 8 is included. A single lane at 2 or above 8, a hole,
         // a polar sample or an antimeridian shortcut invalidates the proof.
-        let run = |r: &[P; 4], a: &[P; 4], b: &[P; 4]| {
-            globe_texture_run(r, b, Some(a), (0, 0, 0), tex.size(), Filter::Linear)
-        };
-        assert!(globe_texture_run(&row, &below, None, (0, 0, 0), tex.size(), Filter::Linear).is_none());
+        let run =
+            |r: &[P; 4], a: &[P; 4], b: &[P; 4]| globe_texture_run(r, b, a, 0, (0, 0, 0), tex.size(), Filter::Linear);
+        assert!(globe_texture_run(&row, &below, &[], 0, (0, 0, 0), tex.size(), Filter::Linear).is_none());
         for i in 0..4 {
             let mut near = above;
             near[i] = shift(-1.)[i];
@@ -1558,6 +1566,38 @@ mod tests {
         assert!(run(&pole, &above, &pole.map(|[x, _]| [x, 0.125])).is_none());
         let wrap = row.map(|[x, y]| [x + 1., y]);
         assert!(run(&row, &wrap, &below).is_none());
+    }
+
+    #[test]
+    fn globe_reduced_levels_use_both_neighbors_on_the_minifying_axis() {
+        let img = crate::image::Image { w: 128, h: 128, data: vec![128; 128 * 128 * 4] };
+        let tex = Texture::new(&img, true);
+        let run = |row: &[P], above: &[P], below: &[P]| {
+            globe_texture_run(row, below, above, 1, (0, 0, 0), tex.size(), Filter::Nearest)
+        };
+        // Diagonal differences put rho² exactly at each inclusive upper bound.
+        for step in [2., 4., 8.] {
+            let d = step / 128.;
+            let row: [P; 6] = std::array::from_fn(|i| [0.25 + i as f64 * d; 2]);
+            let flat = [row[0]; 6];
+            let up = [[0.25 - d; 2]; 6];
+            let down = [[0.25 + d; 2]; 6];
+            for (r, a, b) in [(&row, &row, &row), (&flat, &up, &down)] {
+                let (_, _, rho2) = run(r, a, b).unwrap();
+                assert_eq!(rho2, 2. * step * step);
+                for i in 1..=4 {
+                    assert_eq!(globe_pixel_rho2(1, i, 6, r[i], a, r, b, true, 1., &tex), rho2);
+                }
+            }
+            // A shorter side outside the run can change one end's level.
+            for (i, j) in [(0, 1), (5, 4)] {
+                let mut mixed = row;
+                mixed[i] = [(row[i][0] + row[j][0]) * 0.5; 2];
+                assert!(run(&mixed, &row, &row).is_none());
+                mixed[i] = [f64::NAN; 2];
+                assert!(run(&mixed, &row, &row).is_none());
+            }
+        }
     }
 
     #[test]
