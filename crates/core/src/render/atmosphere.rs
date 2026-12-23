@@ -668,6 +668,24 @@ fn in_deep_shadow(p: Vec3, sun: Vec3) -> bool {
     dot(p, sun) < -SHADOW_PATH / 2. && (EARTH * EARTH..=AIR * AIR).contains(&dot(p, p))
 }
 
+fn opaque_solar_midpoint(p: Vec3, sun: Vec3, step: f32) -> bool {
+    // Use the same rounded position as the second solar sample. At least
+    // 4 km underground it contributes >= 500,000 * exp(4000/1200) to
+    // the Mie depth, well above the 5e6 cutoff in the solar loop.
+    if step < 500_000. {
+        return false;
+    }
+    let middle = along(p, sun, step * 0.5 + step);
+    dot(middle, middle) <= (EARTH - 4_000.).powi(2)
+}
+
+fn scattering_alpha(depth: f32, brightest: f32) -> f32 {
+    // 1 - exp(-depth / 2.2) <= depth / 2.2 for nonnegative depth.
+    // Leave room for f32 rounding even close to zero. Only skip the
+    // power when the brightest channel already determines alpha.
+    if brightest > depth * 0.5 + 1e-4 { brightest } else { brightest.max(1. - (-depth).exp().powf(1. / 2.2)) }
+}
+
 // Integrate through the visible atmosphere. Five midpoint samples along the
 // camera ray each use three samples toward the sun to estimate optical depth.
 fn integrate(camera: Vec3, ray: Vec3, sun: Vec3, table: &[[f32; 2]]) -> Sample {
@@ -701,9 +719,7 @@ fn integrate(camera: Vec3, ray: Vec3, sun: Vec3, table: &[[f32; 2]]) -> Sample {
         depth[1] += dm;
         let light_step = interval(p, sun, AIR)?[1] / SUN_STEPS as f32;
         // A partially lit ray still accumulates view depth through shadow.
-        // The actual path length can rule out this sample even when the
-        // cheaper bound above could not rule out the whole ray.
-        if light_step > SHADOW_PATH / SUN_STEPS as f32 && dot(p, p) <= AIR * AIR && dr.is_finite() && dm.is_finite() {
+        if opaque_solar_midpoint(p, sun, light_step) && dr.is_finite() && dm.is_finite() {
             continue;
         }
         let mut light_time = light_step * 0.5;
@@ -731,12 +747,12 @@ fn integrate(camera: Vec3, ray: Vec3, sun: Vec3, table: &[[f32; 2]]) -> Sample {
     let mie = 2. * phase * (1. - G * G) / ((1. + G * G - 2. * G * mu).powf(1.5) * (2. + G * G));
     let depth = dot(RAYLEIGH, RAYLEIGH).sqrt() * dot(molecular, molecular).sqrt() + MIE * dot(aerosol, aerosol).sqrt();
     let mut out = [0.; 4];
-    out[3] = 1. - (-depth).exp().powf(1. / 2.2);
     for i in 0..3 {
         let radiance = 22. * (phase * RAYLEIGH[i] * molecular[i] + mie * MIE * aerosol[i]);
         out[i] = (1. - (-radiance).exp()).powf(1. / 2.2);
         out[3] = out[3].max(out[i]);
     }
+    out[3] = scattering_alpha(depth, out[3]);
     Some((out, surface.is_some()))
 }
 
@@ -813,6 +829,37 @@ mod tests {
     }
 
     #[test]
+    fn scattering_alpha_matches_the_full_expression_at_the_cutoff() {
+        for depth in [0.0_f32, 1e-8, 1e-5, 0.005, 0.125, 0.7, 1.99, 2., 10., 100.] {
+            let alpha = 1. - (-depth).exp().powf(1. / 2.2);
+            let bound = depth * 0.5 + 1e-4;
+            for brightest in [0., alpha, bound.next_down(), bound, bound.next_up(), 1.] {
+                if brightest <= 1. {
+                    assert_eq!(scattering_alpha(depth, brightest).to_bits(), alpha.max(brightest).to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shorter_solar_paths_can_still_be_opaque() {
+        let p = [0., 0., EARTH + 50_000.];
+        let z = -900_000. / p[2];
+        let sun = [(1. - z * z).sqrt(), 0., z];
+        let d = interval(p, sun, AIR).unwrap()[1];
+        assert!(d < SHADOW_PATH);
+        let step = d / SUN_STEPS as f32;
+        assert!(opaque_solar_midpoint(p, sun, step));
+        let middle = along(p, sun, step * 0.5 + step);
+        let [_, m] = density(&[], middle, step);
+        assert!(m >= 5e6);
+        assert_eq!((-MIE * m).exp(), 0.);
+        let up = [0., 0., 1.];
+        assert!(!opaque_solar_midpoint(p, up, 500_000.));
+        assert!(!opaque_solar_midpoint(p, [0., 0., -1.], 500_000_f32.next_down()));
+    }
+
+    #[test]
     fn shadow_bounds_imply_zero_transmission_at_the_middle_solar_sample() {
         for radius in [EARTH, EARTH + 50_000., AIR] {
             let p = [0., 0., radius];
@@ -826,6 +873,7 @@ mod tests {
                 }
                 if d > SHADOW_PATH {
                     let step = d / SUN_STEPS as f32;
+                    assert!(opaque_solar_midpoint(p, sun, step));
                     let middle = along(p, sun, step * 0.5 + step);
                     let [_, m] = density(&[], middle, step);
                     assert!(m >= 5e6);
