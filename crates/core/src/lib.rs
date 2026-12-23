@@ -231,11 +231,15 @@ impl GeoJsonConfig {
         }
     }
 
-    fn build(&self, mut data: J, check: &(dyn Fn(&str) -> bool + Sync)) -> geojson::GeoJsonIndex {
+    fn build(&self, mut data: J, check: &(dyn Fn(&str) -> bool + Sync), inline: bool) -> geojson::GeoJsonIndex {
         if let Some(filter) = self.filter.as_deref() {
             filter_geojson(&mut data, filter, check);
         }
-        geojson::GeoJsonIndex::new(&data, self.options.clone())
+        let mut index = geojson::GeoJsonIndex::new(&data, self.options.clone());
+        if inline && self.filter.is_none() {
+            index.enable_updates(&data);
+        }
+        index
     }
 }
 
@@ -917,7 +921,7 @@ fn filter_geojson(data: &mut J, e: &expression::Expression, check: &(dyn Fn(&str
 
 #[cfg(test)]
 fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
-    GeoJsonConfig::from_json(src, false).build(data.clone(), &crate::symbol::is_supported_script)
+    GeoJsonConfig::from_json(src, false).build(data.clone(), &crate::symbol::is_supported_script, true)
 }
 
 fn dem_factors_from(src: &J) -> [f64; 4] {
@@ -1099,7 +1103,7 @@ impl CompiledStyle {
                     let config = GeoJsonConfig::from_json(&src, identity_proj);
                     match inline {
                         J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
-                        data => Data::GeoJson(Rc::new(config.build(data, script_check))),
+                        data => Data::GeoJson(Rc::new(config.build(data, script_check, true))),
                     }
                 }
                 "image" => {
@@ -2744,7 +2748,7 @@ impl Renderer {
                     let doc = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok());
                     src.data = match (doc, config) {
                         (Some(doc), PendingConfig::GeoJson(cfg)) => {
-                            Data::GeoJson(Rc::new(cfg.build(doc, self.style.script_check())))
+                            Data::GeoJson(Rc::new(cfg.build(doc, self.style.script_check(), false)))
                         }
                         (Some(doc), PendingConfig::TileJson(overrides)) => Data::Tiled(tilejson_from(&doc, overrides)),
                         (None, _) => Data::Failed,

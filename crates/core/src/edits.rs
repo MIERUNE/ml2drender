@@ -1,6 +1,6 @@
 //! Layer edits use the same renderer and resource loop as the initial draw.
 use super::{
-    Error, J, LayerEdit, LayerType, Layout, Paint, PropertyKeys, PropertyName, Renderer, Source,
+    Data, Error, J, LayerEdit, LayerType, Layout, Paint, PropertyKeys, PropertyName, Renderer, Source,
     expression::style::Key,
     hash::{HashMap, HashSet},
     style,
@@ -257,14 +257,44 @@ impl Renderer {
         self.apply_layer_edits([LayerEdit::ZoomRange { id, min, max }])
     }
 
+    /// Update an inline GeoJSON FeatureCollection with stable string or safe integer IDs.
+    /// Remove IDs first, replace existing features in place, then append new IDs in input order.
+    /// Feature state stays attached to IDs until explicitly cleared or the source is retired.
+    pub fn update_geojson(&mut self, id: &str, upsert: &[J], remove: &[J]) -> Result<(), Error> {
+        let update = self.prepare_geojson(id, upsert, remove)?;
+        self.commit_geojson(id, update);
+        Ok(())
+    }
+
+    fn prepare_geojson(&self, id: &str, upsert: &[J], remove: &[J]) -> Result<super::geojson::Update, Error> {
+        let Some(Data::GeoJson(index)) = self.sources.get(id).map(|s| &s.data) else {
+            return Err(Error::Style(format!("Expected an inline GeoJSON source {id:?}")));
+        };
+        index.prepare_update(upsert, remove)
+    }
+
+    fn commit_geojson(&mut self, id: &str, update: super::geojson::Update) {
+        let source = self.sources.get_mut(id).unwrap();
+        let Data::GeoJson(index) = &mut source.data else { unreachable!() };
+        let dirty = Rc::make_mut(index).commit_update(update);
+        source.vector_layers.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
+        source.buckets.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
+        self.glyph_urls.get_mut().clear();
+        *self.glyph_plan.get_mut() = None;
+        // Refresh placement and pixels but retain cross-tile matching and
+        // independent raster transitions during a stream of point updates.
+        self.invalidate_frame();
+    }
+
     /// Parse a JSON array of layer edits and apply them atomically.
     ///
     /// Each entry is an object with `"type"` set to `"paint"`, `"layout"`, `"filter"`,
-    /// or `"zoom-range"`.
+    /// `"zoom-range"` or `"update-geojson"`. Supply at most one update per source.
     pub fn apply_layer_edits_json(&mut self, json: &str) -> Result<(), Error> {
         let root: J = serde_json::from_str(json).map_err(|e| Error::Style(format!("invalid layer edits JSON: {e}")))?;
         let items = root.as_array().ok_or_else(|| Error::Style("layer edits must be a JSON array".into()))?;
         let mut edits = Vec::with_capacity(items.len());
+        let mut updates = HashMap::default();
         for (index, item) in items.iter().enumerate() {
             let obj =
                 item.as_object().ok_or_else(|| Error::Style(format!("layer edit[{index}] must be a JSON object")))?;
@@ -277,6 +307,18 @@ impl Renderer {
                 .and_then(J::as_str)
                 .ok_or_else(|| Error::Style(format!("layer edit[{index}] missing string 'id'")))?;
             let edit = match kind {
+                "update-geojson" => {
+                    let list = |name: &str| match obj.get(name) {
+                        None => Ok(&[][..]),
+                        Some(J::Array(values)) => Ok(values.as_slice()),
+                        _ => Err(Error::Style(format!("Expected an array for {name}"))),
+                    };
+                    let update = self.prepare_geojson(id, list("upsert")?, list("remove")?)?;
+                    if updates.insert(id, update).is_some() {
+                        return Err(Error::Style(format!("More than one GeoJSON update for {id:?}")));
+                    }
+                    continue;
+                }
                 "paint" | "layout" => {
                     let property = obj
                         .get("property")
@@ -305,7 +347,17 @@ impl Renderer {
             };
             edits.push(edit);
         }
-        self.apply_layer_edits(edits)
+        if updates.is_empty() {
+            return self.apply_layer_edits(edits);
+        }
+        // Validate and apply the style before installing any prepared data.
+        if !edits.is_empty() {
+            self.apply_layer_edits(edits)?;
+        }
+        for (id, update) in updates {
+            self.commit_geojson(id, update);
+        }
+        Ok(())
     }
 }
 
@@ -314,6 +366,154 @@ mod tests {
     use super::*;
     use crate::{CompiledStyle, View};
     use serde_json::json;
+
+    fn patch_style(features: Vec<J>) -> J {
+        json!({"version":8,"sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":features}}},
+            "layers":[{"id":"areas","type":"fill","source":"s","paint":{"fill-color":"orange"}},
+                {"id":"points","type":"circle","source":"s","paint":{"circle-color":["get","color"],"circle-radius":9}}]})
+    }
+
+    fn point(id: i32, x: f64, color: &str) -> J {
+        json!({"type":"Feature","id":id,"properties":{"color":color},"geometry":{"type":"Point","coordinates":[x,20]}})
+    }
+
+    #[test]
+    fn geojson_updates_invalidate_old_and_new_tiles_only_and_keep_shared_styles_immutable() {
+        use crate::tile::TileId;
+        let polygon = json!({"type":"Feature","id":2,"properties":{},"geometry":{"type":"Polygon",
+            "coordinates":[[[105,15],[120,15],[120,25],[105,25],[105,15]]]}});
+        let mut doc = patch_style(vec![point(1, -112.5, "red"), polygon]);
+        let compiled = CompiledStyle::compile(&doc.to_string()).unwrap();
+        let view = |x| View::tile(3, x, 3, 512);
+        let id = |x| TileId { z: 3, x, y: 3 };
+        let mut r = Renderer::from_style(&compiled, view(1));
+        let first = r.render().unwrap();
+        for x in [3, 6] {
+            r.set_view(view(x));
+            r.render().unwrap();
+        }
+        let unchanged = r.sources["s"].vector_layers.borrow()[&(id(6), id(6), false)].clone();
+        let mesh = r.sources["s"].buckets.borrow().iter().find(|((_, t, _), _)| *t == id(6)).unwrap().1.clone();
+        r.set_feature_states_json(Some(r#"[{"source":"s","id":1,"state":{"visible":true}}]"#)).unwrap();
+        let rev = r.feature_state_revision;
+        let replacement = point(1, -22.5, "blue");
+        r.update_geojson("s", std::slice::from_ref(&replacement), &[]).unwrap();
+        doc["sources"]["s"]["data"]["features"][0] = replacement;
+        assert_eq!(rev, r.feature_state_revision);
+        assert!(r.feature_states.contains_key("s"));
+        assert!(Rc::ptr_eq(&r.style, &compiled.style));
+        let src = &r.sources["s"];
+        for x in [1, 3] {
+            assert!(!src.vector_layers.borrow().contains_key(&(id(x), id(x), false)));
+        }
+        assert!(Rc::ptr_eq(&unchanged, &src.vector_layers.borrow()[&(id(6), id(6), false)]));
+        assert!(src.buckets.borrow().values().any(|v| Rc::ptr_eq(&mesh, v)));
+        for x in [1, 3, 6] {
+            r.set_view(view(x));
+            let image = r.render().unwrap();
+            if x == 1 {
+                assert!(image != first);
+            }
+            assert!(image == Renderer::new(&doc.to_string(), view(x)).unwrap().render().unwrap());
+        }
+        assert!(first == Renderer::from_style(&compiled, view(1)).render().unwrap());
+    }
+
+    #[test]
+    fn geojson_empty_geometries_keep_their_slot_until_removal_and_reinsertion() {
+        let mut hidden = point(2, 0., "blue");
+        hidden["geometry"] = J::Null;
+        let mut doc = patch_style(vec![point(1, 0., "red"), hidden, point(3, 0., "lime")]);
+        let view = View::tile(0, 0, 0, 512);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let original = r.render().unwrap();
+        let inside = original.as_chunks::<4>().0.iter().position(|&pixel| pixel == [0, 255, 0, 255]).unwrap() * 4;
+        for remove in [vec![], vec![json!("2")]] {
+            let blue = point(2, 0., "blue");
+            r.update_geojson("s", std::slice::from_ref(&blue), &remove).unwrap();
+            let rows = doc["sources"]["s"]["data"]["features"].as_array_mut().unwrap();
+            if remove.is_empty() {
+                rows[1] = blue;
+            } else {
+                rows.remove(1);
+                rows.push(blue);
+            }
+            let actual = r.render().unwrap();
+            assert!(actual == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+            let Data::GeoJson(index) = &r.sources["s"].data else { panic!() };
+            let ids: Vec<_> =
+                index.tile(0, 0, 0).features.iter().map(|f| f.id.as_ref().unwrap().wire_id().unwrap()).collect();
+            assert_eq!(ids, if remove.is_empty() { [1, 2, 3] } else { [1, 3, 2] });
+            assert_eq!(actual[inside..inside + 4], if remove.is_empty() { [0, 255, 0, 255] } else { [0, 0, 255, 255] });
+        }
+    }
+
+    #[test]
+    fn geojson_batch_rejection_preserves_data_and_style() {
+        let mut doc = patch_style(vec![point(1, 0., "red")]);
+        let view = View::tile(0, 0, 0, 256);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let first = r.render().unwrap();
+        let paint = json!({"type":"paint","id":"points","property":"circle-color","value":"blue"});
+        let update = json!({"type":"update-geojson","id":"s","remove":[1]});
+        for batch in [
+            json!([update, {"type":"paint","id":"unknown","property":"circle-color","value":"red"}]),
+            json!([paint, {"type":"update-geojson","id":"s","upsert":[{"type":"Feature","geometry":null}]}]),
+            json!([paint, {"type":"update-geojson","id":"s","remove":[false]}]),
+            json!([update, update]),
+            json!([paint, {"type":"update-geojson","id":"s","upsert":[{"type":"Feature","id":1,"geometry":{}}]}]),
+        ] {
+            assert!(r.apply_layer_edits_json(&batch.to_string()).is_err());
+            assert!(first == r.render().unwrap());
+        }
+        r.apply_layer_edits_json(
+            &json!([paint,{"type":"update-geojson","id":"s","upsert":[point(1,30.,"red")]}]).to_string(),
+        )
+        .unwrap();
+        doc["layers"][1]["paint"]["circle-color"] = json!("blue");
+        doc["sources"]["s"]["data"]["features"][0] = point(1, 30., "red");
+        let changed = r.render().unwrap();
+        assert!(changed != first);
+        assert!(changed == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+    }
+
+    #[test]
+    fn geojson_promoted_ids_and_wrapped_fragments_match_rebuilding_the_collection() {
+        let mut doc = patch_style(vec![point(1, 178., "red"), point(2, -179., "blue")]);
+        doc["sources"]["s"]["promoteId"] = json!("color");
+        let mut r = Renderer::new(&doc.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        let multi = json!({"type":"Feature","properties":{"color":"red"},"geometry":{"type":"GeometryCollection",
+            "geometries":[{"type":"MultiPoint","coordinates":[[-179,20],[178,20]]},{"type":"Point","coordinates":[-175,20]}]}});
+        let green = point(1, 179., "green");
+        r.update_geojson("s", &[multi.clone(), green.clone()], &[json!("blue")]).unwrap();
+        doc["sources"]["s"]["data"]["features"] = json!([multi, green]);
+        for view in [View::tile(0, 0, 0, 256), View::tile(3, 0, 3, 512), View::tile(3, 7, 3, 512)] {
+            r.set_view(view);
+            assert!(r.render().unwrap() == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+        }
+        let mut duplicate = point(3, 178., "green");
+        assert!(r.update_geojson("s", &[green, duplicate.clone()], &[]).is_err());
+        duplicate["properties"] = json!({});
+        assert!(r.update_geojson("s", &[duplicate], &[]).is_err());
+    }
+
+    #[test]
+    fn geojson_computed_membership_and_ambiguous_ids_require_replacement() {
+        let mut duplicate = point(2, 0., "blue");
+        duplicate["id"] = json!("1");
+        for extra in [
+            json!({"cluster":true}),
+            json!({"generateId":true}),
+            json!({"filter":["has","color"]}),
+            json!({"data":"test://points"}),
+            json!({"data":{"type":"FeatureCollection","features":[point(1,0.,"red"),duplicate]}}),
+        ] {
+            let mut doc = patch_style(vec![point(1, 0., "red")]);
+            doc["sources"]["s"].as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let mut r = Renderer::new(&doc.to_string(), View::tile(0, 0, 0, 32)).unwrap();
+            assert!(r.update_geojson("s", &[], &[json!(1)]).is_err());
+        }
+    }
 
     fn example() -> J {
         json!({"version":8,"sources":{"s":{"type":"geojson","data":{

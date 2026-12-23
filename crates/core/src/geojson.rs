@@ -5,7 +5,11 @@ use crate::expression::{Object, Properties, Value};
 use crate::mvt::{Feature, GeomType, Geometry, Layer};
 use serde_json::Value as J;
 use std::borrow::Cow;
+use std::rc::Rc;
 use std::sync::Arc;
+
+mod updates;
+pub(super) use updates::Update;
 
 pub const EXTENT: f64 = 8192.0;
 pub const CLIP_START: &str = "geojsonvt_clip_start";
@@ -32,6 +36,8 @@ enum Geom {
 
 #[derive(Debug, Clone)]
 struct GFeature {
+    // Several geometries and wrapped copies can share one collection position.
+    row: usize,
     id: Option<Value>,
     geom: Geom,
     props: Arc<Object>,
@@ -58,10 +64,16 @@ pub struct Options {
     pub identity: bool,
 }
 
+type Parts = [Vec<GFeature>; 3];
+
+#[derive(Clone)]
 pub struct GeoJsonIndex {
-    features: Vec<GFeature>,
+    features: Rc<Parts>,
     options: Options,
-    cluster: Option<crate::supercluster::ClusterIndex>,
+    cluster: Option<Rc<crate::supercluster::ClusterIndex>>,
+    // Only features with no center-world geometry need a separately retained ID.
+    hidden: Option<Rc<Vec<(usize, String)>>>,
+    edits: Option<Box<updates::Rows>>,
 }
 
 fn project_x(lng: f64) -> f64 {
@@ -179,34 +191,14 @@ impl GeoJsonIndex {
             Some(_) => add(&J::Null, data, 0),
             None => {}
         }
-        // World copies for features crossing the antimeridian (geojson-vt `wrap`).
-        if !options.identity {
-            let b = options.buffer / EXTENT;
-            let copies = |start, end, dx| {
-                features
-                    .iter()
-                    .filter_map(|f| clip(f, start, end, Axis::X))
-                    .map(|f| shift(f.into_owned(), dx))
-                    .collect::<Vec<_>>()
-            };
-            let mut left = copies(-1.0 - b, b, 1.0);
-            let right = copies(1.0 - b, 2.0 + b, -1.0);
-            if !left.is_empty() || !right.is_empty() {
-                left.extend(features.into_iter().filter_map(|f| match clip(&f, -b, 1.0 + b, Axis::X)? {
-                    Cow::Borrowed(_) => Some(f),
-                    Cow::Owned(clipped) => Some(clipped),
-                }));
-                left.extend(right);
-                features = left;
-            }
-        }
+        let mut features = wrap(features, &options);
         // Clustering only takes the points; other geometries are dropped. Only the positions inside
         // the world: `getTile` looks across the antimeridian by itself, so a world copy would be
         // counted twice (geojson-vt `isClustered`).
         let cluster = options.cluster.take().map(|o| {
             // The cluster index serves all future tiles, including unclustered leaves.
             let mut points = Vec::new();
-            for f in std::mem::take(&mut features) {
+            for f in std::mem::take(&mut features).into_iter().flatten() {
                 let Geom::Points(ps) = f.geom else { continue };
                 for [x, y, _] in ps {
                     if (0.0..1.0).contains(&x) {
@@ -218,9 +210,9 @@ impl GeoJsonIndex {
                     }
                 }
             }
-            crate::supercluster::ClusterIndex::new(points, o)
+            Rc::new(crate::supercluster::ClusterIndex::new(points, o))
         });
-        GeoJsonIndex { features, options, cluster }
+        GeoJsonIndex { features: Rc::new(features), options, cluster, hidden: None, edits: None }
     }
 
     pub fn maxzoom(&self) -> u8 {
@@ -242,6 +234,13 @@ impl GeoJsonIndex {
             }
             return layer;
         }
+        match &self.edits {
+            None => self.tile_features(z, x, y, self.features.iter().flatten()),
+            Some(rows) => self.tile_features(z, x, y, rows.features(&self.features)),
+        }
+    }
+
+    fn tile_features<'a>(&self, z: u8, x: u32, y: u32, input: impl Iterator<Item = &'a GFeature>) -> Layer {
         let z2 = (1u64 << z.min(crate::tile::MAX_TILE_ZOOM)) as f64;
         let b = self.options.buffer / EXTENT;
         let (x0, x1) = ((x as f64 - b) / z2, (x as f64 + 1.0 + b) / z2);
@@ -265,7 +264,7 @@ impl GeoJsonIndex {
             }
         };
         let mut features = Vec::new();
-        for source in &self.features {
+        for source in input {
             let Some(horizontal) = clip(source, x0, x1, Axis::X) else { continue };
             let Some(f) = clip(&horizontal, y0, y1, Axis::Y) else { continue };
             let (ty, geometry) = match &f.geom {
@@ -366,7 +365,7 @@ fn convert_feature(out: &mut Vec<GFeature>, f: &J, geometry: &J, index: usize, s
     };
     // All members of a GeometryCollection share the parent feature's properties and ID.
     convert_geometry(geometry, sq_tolerance, o, 0, &mut |geom| {
-        out.push(with_bbox(id.clone(), geom, Arc::clone(&props)));
+        out.push(with_bbox(index, id.clone(), geom, Arc::clone(&props)));
     });
 }
 
@@ -416,7 +415,7 @@ fn convert_geometry(geometry: &J, sq_tolerance: f64, o: &Options, depth: usize, 
     emit(geom);
 }
 
-fn with_bbox(id: Option<Value>, geom: Geom, props: Arc<Object>) -> GFeature {
+fn with_bbox(row: usize, id: Option<Value>, geom: Geom, props: Arc<Object>) -> GFeature {
     let (mut min_x, mut max_x, mut min_y, mut max_y) =
         (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     let mut upd = |p: &[f64; 3]| {
@@ -430,7 +429,34 @@ fn with_bbox(id: Option<Value>, geom: Geom, props: Arc<Object>) -> GFeature {
         Geom::Lines(ls) => ls.iter().flat_map(|l| &l.points).for_each(&mut upd),
         Geom::Polygons(ps) => ps.iter().flatten().flat_map(|l| &l.points).for_each(&mut upd),
     }
-    GFeature { id, geom, props, min_x, max_x, min_y, max_y }
+    GFeature { row, id, geom, props, min_x, max_x, min_y, max_y }
+}
+
+// Keep the three world copies in drawing order when substituting a single row.
+fn wrap(features: Vec<GFeature>, options: &Options) -> Parts {
+    if !options.identity {
+        let b = options.buffer / EXTENT;
+        let copies = |start, end, dx| {
+            features
+                .iter()
+                .filter_map(|f| clip(f, start, end, Axis::X))
+                .map(|f| shift(f.into_owned(), dx))
+                .collect::<Vec<_>>()
+        };
+        let left = copies(-1.0 - b, b, 1.0);
+        let right = copies(1.0 - b, 2.0 + b, -1.0);
+        if !left.is_empty() || !right.is_empty() {
+            let center = features
+                .into_iter()
+                .filter_map(|f| match clip(&f, -b, 1.0 + b, Axis::X)? {
+                    Cow::Borrowed(_) => Some(f),
+                    Cow::Owned(clipped) => Some(clipped),
+                })
+                .collect();
+            return [left, center, right];
+        }
+    }
+    [Vec::new(), features, Vec::new()]
 }
 
 fn shift(mut f: GFeature, dx: f64) -> GFeature {
@@ -488,7 +514,7 @@ fn clip(f: &GFeature, start: f64, end: f64, axis: Axis) -> Option<Cow<'_, GFeatu
         Geom::Lines(l) => l.is_empty(),
         Geom::Polygons(p) => p.is_empty(),
     };
-    (!empty).then(|| Cow::Owned(with_bbox(f.id.clone(), geom, f.props.clone())))
+    (!empty).then(|| Cow::Owned(with_bbox(f.row, f.id.clone(), geom, f.props.clone())))
 }
 
 fn clip_line(g: &Slice, out: &mut Vec<Slice>, start: f64, end: f64, axis: Axis, is_polygon: bool) {
@@ -585,7 +611,7 @@ mod tests {
         for feature in &tile.features {
             assert_eq!(feature.id.as_ref().unwrap().wire_id(), Some(42));
             let Properties::Object(props) = &feature.properties else { panic!() };
-            assert!(Arc::ptr_eq(props, &index.features[0].props));
+            assert!(Arc::ptr_eq(props, &index.features[1][0].props));
         }
     }
 
@@ -611,7 +637,7 @@ mod tests {
         assert!(matches!(tile.features[2].geometry, Geometry::Point([-23, 4096])));
 
         let index = geojson_index(&data, &json!({"cluster":true,"generateId":true}));
-        assert!(index.features.is_empty());
+        assert!(index.features.iter().all(Vec::is_empty));
         let tile = index.tile(0, 0, 0);
         let ids: Vec<_> = tile.features.iter().map(|f| f.id.as_ref().unwrap().wire_id().unwrap()).collect();
         assert_eq!(ids, [0, 1, 1, 0]);
