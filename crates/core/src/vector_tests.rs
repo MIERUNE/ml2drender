@@ -127,6 +127,61 @@ fn circle_queries_retain_unstyled_attributes_and_exact_ids_only_when_requested()
 }
 
 #[test]
+fn circle_queries_keep_buffered_points_without_drawing_them() {
+    let style = json!({
+        "version":8, "sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+        "layers":[{"id":"dots","type":"circle","source":"s","source-layer":"p"}]
+    });
+    let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+    r.enable_feature_queries();
+    let data = tile(mvt::GeomType::Point, vec![[2048, 2048], [4096, 2048]], &[]);
+    r.provide(&request(&r), Some(&data));
+    let rgba = r.render().unwrap();
+    let alpha = |x: usize| rgba[(256 * 512 + x) * 4 + 3];
+    assert!(alpha(256) > 0);
+    assert_eq!(alpha(511), 0);
+
+    let index = r.take_feature_index().unwrap();
+    drop(r);
+    let result = index.query_json(r#"{"bounds":[256,256,256,256]}"#).unwrap();
+    let hits: Vec<J> = serde_json::from_str(&result).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["geometry"], json!({"type":"MultiPoint","coordinates":[[0.,0.],[180.,0.]]}));
+    assert_eq!(index.query_json(r#"{"bounds":[511,256,511,256]}"#).unwrap(), "[]");
+}
+
+#[test]
+fn point_and_viewport_queries_preserve_paint_order_and_escaped_properties() {
+    let top = "駅 \"A\"";
+    let properties = json!({"name":"a\nb", "meta":{"labels":["東京", null, true]}});
+    let style = json!({
+        "version": 8,
+        "sources": {"s": {"type":"geojson","data":{
+            "type":"Feature","properties":properties,"geometry":{"type":"Point","coordinates":[0,0]}
+        }}},
+        "layers":[{"id":"base","type":"circle","source":"s"}, {"id":top,"type":"circle","source":"s"}]
+    });
+    let mut renderer = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+    renderer.enable_feature_queries();
+    renderer.render().unwrap();
+    let index = renderer.take_feature_index().unwrap();
+    // The circle crosses four cells. A point reads one cell, the viewport scans all records.
+    let point = index.query_json(r#"{"bounds":[256,256,256,256]}"#).unwrap();
+    let all = index.query_json(r#"{"bounds":[0,0,512,512]}"#).unwrap();
+    assert_eq!(point, all);
+    let hit = |layer: &str| {
+        json!({
+            "layer":layer, "layerType":"circle", "source":"s", "properties":properties,
+            "occurrence":[0,0,0,0,0], "geometry":{"type":"Point","coordinates":[0.0,0.0]}
+        })
+    };
+    assert_eq!(serde_json::from_str::<J>(&all).unwrap(), json!([hit(top), hit("base")]));
+    let filtered = json!({"bounds":[0,0,512,512], "layers":[top]});
+    let result = index.query_json(&filtered.to_string()).unwrap();
+    assert_eq!(serde_json::from_str::<J>(&result).unwrap(), json!([hit(top)]));
+}
+
+#[test]
 fn fill_queries_rebuild_constant_paint_buckets_on_opt_in() {
     let square = |id, x| {
         json!({"type":"Feature","id":id,"properties":{},"geometry":{"type":"Polygon",

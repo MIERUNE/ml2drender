@@ -11,7 +11,7 @@
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> ml2drender draws 2D layers on flat maps and zero-pitch globes. A globe style can opt into [atmospheric scattering](docs/measurements/globe-atmosphere.md) with `sky.atmosphere-blend`. Terrain, camera pitch, fog and fill extrusions remain out of scope. Convert fill extrusions to fills to draw their footprints. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
+> ml2drender draws 2D layers on flat maps and zero-pitch globes. Terrain, camera pitch, fog and fill extrusions remain out of scope. Convert fill extrusions to fills to draw their footprints. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 
@@ -190,7 +190,7 @@ await update({ style, view, globalState: { selectedId } });
   to the currently applied value. Equal pending submissions share a promise.
 - Keep passing the complete `featureState` array. On a warm renderer a session can send just
   the changed features. Omitting a property clears that override and omitting a feature clears
-  its state. [Transfer measurements](docs/measurements/map-session/feature-state.md) cover both packages.
+  its state.
 - Include [scoped overlays](#keep-an-overlay-across-base-style-changes) to keep application layers across base changes.
 - The session batches paint, layout, filter and zoom edits. Structural changes and edits to a style
   with legacy `ref` layers use the full document. An update during an outstanding draw may start
@@ -339,8 +339,6 @@ return `null`. The explicit CRS API on `ProjectedRenderer` uses CRS units instea
 
 React can read `useSyncExternalStore(subscribe, getSnapshot)`. In Svelte, bind
 `const presented = session.presented` and read `$presented` in markup.
-See the [React and Svelte checks](docs/measurements/map-session/README.md) and the
-[interactive map design and GL JS feature roadmap](docs/interactive-map-api.md).
 
 #### Pick displayed features
 
@@ -577,6 +575,33 @@ additional glyphs. Vector tiles initially keep only attributes the style uses. I
 a discarded attribute, the renderer requests that source's tiles again. The host can serve these
 requests from a byte cache. Edits take effect immediately without transitions.
 
+### Updating individual GeoJSON features in Rust
+
+For an inline GeoJSON `FeatureCollection` with stable, unique IDs, pass
+complete replacement features and the IDs to remove. For example, move
+vehicle 7 and remove vehicle 8 in one update.
+
+```rust
+let vehicle = serde_json::json!({
+    "type": "Feature", "id": 7, "properties": {"color": "blue"},
+    "geometry": {"type": "Point", "coordinates": [139.76, 35.68]}
+});
+renderer.update_geojson("vehicles", &[vehicle], &[serde_json::json!(8)])?;
+```
+
+Removals run first. Replacements keep their original drawing order. New IDs
+and IDs removed and reinserted in the same update go to the end. Feature
+state remains associated with its ID until cleared. IDs may be strings or
+safe integers. The string `"7"` and the number `7` name the same feature.
+The source can use `promoteId`. Clustering, source filters, generated IDs
+and URL data require rebuilding the source.
+
+The Rust method `apply_layer_edits_json` also accepts one
+`{"type":"update-geojson","id":"vehicles","remove":[8]}` entry per source
+alongside layer edits. Both `remove` and `upsert` are optional arrays.
+A rejected batch leaves the data and style unchanged. Check `needs()` again
+before rendering if a new feature may require glyphs or other resources.
+
 ### Changing images in Rust
 
 Use `renderer.add_image(name, bytes, pixel_ratio, sdf)?` to register a PNG, JPEG
@@ -602,8 +627,7 @@ renderer unchanged.
 
 Call `needs()` again after replacement. The renderer can reuse tiles with enough decoded
 attributes, resolved TileJSON, image textures, sprites and fonts. It rebuilds layer buckets
-and clears fades so that the first frame uses the replacement style. See the
-[inline style replacement tests](docs/measurements/set-style.md) for coverage.
+and clears fades so that the first frame uses the replacement style.
 
 ## Style fonts
 
@@ -634,8 +658,7 @@ cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profil
 
 For the JS package pass the compiled module to `MapRenderer.init(style, {wasm})`.
 Shaping runs per grapheme cluster. Full-run shaping, system font lookup and
-`localIdeographFontFamily` are outside this feature. See the
-[render results and resource limits](docs/measurements/font-faces.md).
+`localIdeographFontFamily` are outside this feature.
 
 Hosts that already rasterize text can also pass a snapshot of horizontal
 glyphs in the same `font-faces` build. In JS use
@@ -643,7 +666,7 @@ glyphs in the same `font-faces` build. In JS use
 `{stack, text, metrics, data}` records. In Rust populate `LocalGlyphs` with
 `insert`, or draw entries from a font with `LocalFont` and `insert_from_font`,
 and call `CompiledStyle::compile_with_local_glyphs`. Both interfaces
-copy the input. [Glyph format, selection and limits](docs/measurements/host-glyphs.md).
+copy the input.
 
 ## Conformance
 
@@ -651,11 +674,11 @@ The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tre
 
 | Suite | Result |
 |---|---|
-| GL JS render tests, default build (1471 applicable) | 1456 pass / 15 fail (99.0%) |
-| GL JS render tests with `font-faces` (1475 applicable) | 1466 pass / 9 fail (99.4%) |
+| GL JS render tests, default build (1489 applicable) | 1474 pass / 15 fail (99.0%) |
+| GL JS render tests with `font-faces` (1493 applicable) | 1484 pass / 9 fail (99.4%) |
 | Projected view snapshots | 11 pass / 0 fail (100%) |
 
-GL JS render tests use GL JS's text edge width. Projected view snapshots have no GL JS reference and use the sharper `TextQuality::Sharp` (Rust `Renderer::set_text_quality`). See the [text edge measurements](docs/measurements/text-quality.md).
+GL JS render tests use GL JS's text edge width. Projected view snapshots have no GL JS reference and use the sharper `TextQuality::Sharp` (Rust `Renderer::set_text_quality`).
 
 [ml-style-vm](https://github.com/MIERUNE/ml-style-vm) runs the MapLibre Style Spec expression tests.
 
@@ -667,16 +690,14 @@ layers, sources and local PNG images. The runner draws the initial view
 before live edits. An idle wait settles pending resource loads. Before the
 first frame, an empty map can load a local style or add a source and its
 matching layer. A single PNG can also be supplied with density and SDF options.
-The CLI can also sample a batch of [timed color and translation changes](docs/measurements/timed-paint.md)
-at the fixture's requested times. See [runtime edit coverage](docs/measurements/live-layer-edits.md)
-for other accepted sequences and remaining exclusions.
 
-The [fixture runner](docs/measurements/static-fixtures.md) also covers unpitched Mercator roll,
-static PNG-backed canvases and a single play/pause update.
+The pnpm render commands prepare MLT tiles automatically. Before running the CLI
+directly, run
+`node scripts/prepare-mlt.mjs` after installing dependencies and fetching fixtures.
 
-The `font-faces` runner passes all six [local glyph cases](docs/measurements/host-glyphs.md#local-fonts-in-ci) with fonts rasterized in Rust. Across the nine upstream failures, [a GL JS comparison on Metal](docs/measurements/gl-js-metal.md#checking-the-remaining-nine-cases) found zero pixelmatch differences in eight cases. The upstream results still count all nine failures.
+With `font-faces`, 373 cases are skipped, including 363 for 3D-related reasons.
 
-With `font-faces`, the 391 skipped cases include 3D views, timed camera transitions, debug overlays other than collision boxes, and other runtime style edits. Known gaps include the following.
+Known gaps include the following.
 
 - History-dependent placement (`prevAnchor`, CrossTileSymbolIndex). Single still images cannot reproduce it.
 - Locale-sensitive collation, and `number-format` in locales other than en-US.
@@ -724,9 +745,7 @@ pnpm bench base=<dir> head=.   # compares WASM performance between two checkouts
 
 CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
 the same view twice on one renderer. A change in any RGBA byte fails the run,
-including for cases with a known difference from GL JS. For [paint
-replays](docs/measurements/layer-edits.md#live-paint-updates), it also compares the
-entire framebuffer with a fresh render of the final style. Add a case substring
+including for cases with a known difference from GL JS. Add a case substring
 to reproduce a failure, for example `ML2D_VERIFY_REUSE=1 pnpm test:render filter/bearing`.
 
 The `wasm-render` job runs the same Rust CLI and quality checks with SIMD
@@ -734,11 +753,6 @@ under Node's WASI runtime. It always checks renderer reuse. Run
 `pnpm test:render:wasm filter/bearing` for one case. The `wasm-render-report`
 artifact contains the reports and diagnostic images. The separate
 `pnpm test:parity` exercises the published JavaScript API.
-
-On a Mac, the native and WASI reports can also [compare fixtures with GL JS on
-Metal](docs/measurements/gl-js-metal.md). The captures are not checked in;
-set `ML2D_METAL_DIR` to a capture directory. The comparison is diagnostic and
-never changes a verdict.
 
 The `test-summary` artifact includes the per-case verdicts and hashes in
 `results.json` and the two render times in `reuse.json`. The times are wall

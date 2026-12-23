@@ -5,6 +5,7 @@
 use super::dem::ramp_texel;
 use super::raster::{self, BitSet, Rgba, Target};
 use super::{Ctx, EXTENT, TileFeatures, num};
+use crate::expression::style::Paint;
 use crate::style::Layer;
 
 const GAUSS_COEF: f32 = 0.398_942_3;
@@ -22,7 +23,7 @@ fn f16(x: f32) -> f32 {
 
 /// The `heatmap-color` ramp: 256 texels over `heatmap-density` 0..1 (`renderColorRamp`).
 fn color_ramp(layer: &Layer, ctx: &Ctx) -> Vec<[u8; 4]> {
-    let prop = layer.paint(crate::expression::style::Paint::HeatmapColor);
+    let prop = layer.paint(Paint::HeatmapColor);
     (0..256)
         .map(|i| {
             let g = ctx.eval_context(ctx.transform.zoom).with_heatmap_density(i as f64 / 255.0);
@@ -40,11 +41,11 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
     let t = ctx.transform;
     let dummy = super::dummy_tile();
     let mut out = vec![[0.0; 4]; target.w * target.h];
-    let opacity = num(&ctx.paint(layer, crate::expression::style::Paint::HeatmapOpacity, None, &dummy)) as f32;
+    let opacity = num(&ctx.paint(layer, Paint::HeatmapOpacity, None, &dummy)) as f32;
     if opacity == 0.0 {
         return out;
     }
-    let intensity = num(&ctx.paint(layer, crate::expression::style::Paint::HeatmapIntensity, None, &dummy)) as f32;
+    let intensity = num(&ctx.paint(layer, Paint::HeatmapIntensity, None, &dummy)) as f32;
     // The offscreen framebuffer is a quarter of the canvas (sizes truncated like GLsizei).
     let (w4, h4) = (target.w / 4, target.h / 4);
     if w4 == 0 || h4 == 0 {
@@ -53,33 +54,42 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
     let (sx, sy) = (w4 as f64 / target.w as f64, h4 as f64 / target.h as f64);
     let mut density = vec![0f32; w4 * h4];
     let globe_warp = t.warp().filter(|w| w.is_globe());
+    // A transition can still depend on a feature through the previous value.
+    let shared = |key| !ctx.has_paint_transition_key(layer.index, key) && layer.paint(key).is_feature_constant();
+    let shared_weight = shared(Paint::HeatmapWeight);
+    let shared_radius = shared(Paint::HeatmapRadius);
     // On a globe, all world-wrap copies of a canonical tile map onto the same sphere; splat each once.
     let mut seen_tiles = crate::hash::HashSet::default();
     for tf in tiles {
         if globe_warp.is_some() && !seen_tiles.insert(tf.tile.canonical) {
             continue;
         }
+        let features = ctx.bucket_features(layer, tf, None);
+        if features.is_empty() {
+            continue;
+        }
         let to_world = ctx.tile_to_world(&tf.tile);
         let extrude_scale = EXTENT / ctx.tile_px(&tf.tile);
-        for f in ctx.bucket_features(layer, tf, None) {
-            let weight =
-                num(&ctx.paint(layer, crate::expression::style::Paint::HeatmapWeight, Some(&f), &tf.tile)) as f32;
-            let radius =
-                num(&ctx.paint(layer, crate::expression::style::Paint::HeatmapRadius, Some(&f), &tf.tile)) as f32;
+        let kernel = |f| {
+            let weight = num(&ctx.paint(layer, Paint::HeatmapWeight, f, &tf.tile)) as f32;
             // Kernel extent where it falls to `ZERO`, in units of the radius.
             let s = (-2.0 * (ZERO / weight / intensity / GAUSS_COEF).ln()).sqrt() / 3.0;
+            (s, weight * intensity * GAUSS_COEF)
+        };
+        let radius = |f| num(&ctx.paint(layer, Paint::HeatmapRadius, f, &tf.tile)) as f32;
+        let tile_kernel = shared_weight.then(|| kernel(None));
+        let tile_radius = shared_radius.then(|| radius(None));
+        for f in &features {
+            let (s, val0) = tile_kernel.unwrap_or_else(|| kernel(Some(f)));
             if !s.is_finite() {
                 continue;
             }
-            let val0 = weight * intensity * GAUSS_COEF;
-            for p in f.geometry.iter().flatten() {
-                if p[0] < 0.0 || p[0] >= EXTENT || p[1] < 0.0 || p[1] >= EXTENT {
-                    continue;
-                }
+            let radius = tile_radius.unwrap_or_else(|| radius(Some(f)));
+            for p in tf.points_in_tile(f.index) {
                 if let Some(warp) = globe_warp {
                     // GL JS `heatmap.vertex.glsl` (`GLOBE`) + `CircleBucket` (`granularity = 3`: `[0, 2, 5, 7]/7*2-1`),
                     // clipped in clip space against the globe horizon plane (`clip_d >= 0`).
-                    let wp = to_world(*p);
+                    let wp = to_world(p);
                     let m = [wp[0] / t.world_size, wp[1] / t.world_size];
                     let angle_scale = (radius * s) as f64 / warp.globe_radius_px().max(1e-6);
                     const EXTRUDES: [f64; 4] = [-1.0, -3.0 / 7.0, 3.0 / 7.0, 1.0];
@@ -152,7 +162,7 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
                 let corners = [[-1.0f32, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]];
                 // Projected: the kernel is extruded in screen pixels around the projected point.
                 let center = match t.is_projected() {
-                    true => match t.on_map(to_world(*p)) {
+                    true => match t.on_map(to_world(p)) {
                         Some(c) => Some(c),
                         None => continue,
                     },
@@ -189,8 +199,6 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
     }
     // `heatmap_texture`: upsample the density (LINEAR, clamp) and look up the ramp.
     let ramp = color_ramp(layer, ctx);
-    let texel =
-        |x: i64, y: i64| density[(y.clamp(0, h4 as i64 - 1) as usize) * w4 + x.clamp(0, w4 as i64 - 1) as usize];
     let ramp_at = |u: f32| -> Rgba {
         let tx = u * 256.0 - 0.5;
         let i0 = tx.floor();
@@ -199,22 +207,29 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
         let (a, b) = (c(i0 as i64), c(i0 as i64 + 1));
         std::array::from_fn(|k| a[k] * (1.0 - f) + b[k] * f)
     };
+    let sample_axis = |p: usize, size: usize, texels: usize| {
+        let u = (p as f32 + 0.5) / size as f32 * texels as f32 - 0.5;
+        let i = u.floor() as i64;
+        let clamp = |x: i64| x.clamp(0, texels as i64 - 1) as usize;
+        (clamp(i), clamp(i + 1), u - u.floor())
+    };
+    // Empty regions can be colored by a custom ramp.
+    let color = |d| ramp_at(d).map(|v| v * opacity);
+    let empty = color(0.);
+    let row = |y: usize| &density[y * w4..(y + 1) * w4];
     let mut globe_pixels = globe_warp.filter(|w| w.size == [target.w, target.h]).map(|w| w.pixel_world());
     for y in 0..target.h {
+        let (y0, y1, fy) = sample_axis(y, target.h, h4);
+        let (a, b) = (row(y0), row(y1));
         for x in 0..target.w {
             if let Some(gp) = globe_pixels.as_mut()
                 && !gp.next().unwrap()[0].is_finite()
             {
                 continue;
             }
-            let u = (x as f32 + 0.5) / target.w as f32 * w4 as f32 - 0.5;
-            let v = (y as f32 + 0.5) / target.h as f32 * h4 as f32 - 0.5;
-            let (x0, y0) = (u.floor(), v.floor());
-            let (fx, fy) = (u - x0, v - y0);
-            let (x0, y0) = (x0 as i64, y0 as i64);
-            let d = (texel(x0, y0) * (1.0 - fx) + texel(x0 + 1, y0) * fx) * (1.0 - fy)
-                + (texel(x0, y0 + 1) * (1.0 - fx) + texel(x0 + 1, y0 + 1) * fx) * fy;
-            out[y * target.w + x] = ramp_at(d).map(|v| v * opacity);
+            let (x0, x1, fx) = sample_axis(x, target.w, w4);
+            let d = (a[x0] * (1.0 - fx) + a[x1] * fx) * (1.0 - fy) + (b[x0] * (1.0 - fx) + b[x1] * fx) * fy;
+            out[y * target.w + x] = if d == 0. { empty } else { color(d) };
         }
     }
     out
@@ -261,6 +276,38 @@ pub fn reapply(target: &mut Target, heatmaps: &[Vec<Rgba>]) {
 #[cfg(test)]
 mod tests {
     use super::f16;
+
+    #[test]
+    fn shared_kernel_matches_feature_paint_and_keeps_the_zero_density_color() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+
+        let mut style = json!({
+            "version": 8,
+            "sources": {"s": {"type": "geojson", "data": {
+                "type": "Feature", "properties": {"w": 2, "r": 16},
+                "geometry": {"type": "MultiPoint", "coordinates": [[-15, 0], [15, 0]]}
+            }}},
+            "layers": [{"id":"heat","type":"heatmap","source":"s","paint":{
+                "heatmap-color":["interpolate",["linear"],["heatmap-density"],0,"red",1,"blue"],
+                "heatmap-weight":2, "heatmap-radius":16
+            }}]
+        });
+        let view = View { width: 129, height: 131, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let draw = |s: &serde_json::Value| Renderer::new(&s.to_string(), view).unwrap().render().unwrap();
+        let reference = draw(&style);
+        assert_eq!(&reference[..4], &[255, 0, 0, 255]);
+        assert!(reference.as_chunks::<4>().0.iter().any(|p| p[2] > 0));
+        for (name, key) in [("heatmap-weight", "w"), ("heatmap-radius", "r")] {
+            let mut dynamic = style.clone();
+            dynamic["layers"][0]["paint"][name] = json!(["get", key]);
+            assert!(draw(&dynamic) == reference);
+            dynamic["sources"]["s"]["data"]["properties"][key] = json!(0);
+            assert!(draw(&dynamic) != reference);
+        }
+        style["layers"][0]["paint"]["heatmap-weight"] = json!(0);
+        assert!(draw(&style).as_chunks::<4>().0.iter().all(|&p| p == [255, 0, 0, 255]));
+    }
 
     #[test]
     fn half_float_rounding() {

@@ -108,7 +108,7 @@ impl FeatureIndex {
             let Hit { tile, layer, feature, .. } = group[0];
             let tf = TileFeatures { tile, layer, mask: &mask, buckets: None };
             self.shapes.extend(group.iter().map(|h| Shape::Symbol(h.shape)));
-            self.finish_cached_feature(&tf, &feature.f);
+            self.finish_feature(&tf, &feature.f);
         }
     }
 }

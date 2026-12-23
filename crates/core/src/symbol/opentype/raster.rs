@@ -10,7 +10,6 @@ use swash::{
 // A synthetic weight needs more ink at partially covered edges. Apply
 // the same curve once to the complete cluster so overlaps between marks
 // and their base glyph do not receive a second increase in coverage.
-// See docs/measurements/host-glyphs.md for the calibration.
 fn bold_coverage(alpha: &mut [u8]) {
     static TABLE: std::sync::LazyLock<[u8; 256]> = std::sync::LazyLock::new(|| {
         std::array::from_fn(|a| {
@@ -65,7 +64,7 @@ impl Face {
         ShaperFont::new(&self.font).nominal_glyph(cp).is_some_and(|id| id.to_u32() != 0)
     }
 
-    pub fn draw(&self, ctx: &mut ScaleContext, text: &str, vertical: bool) -> Option<Glyph> {
+    pub fn draw(&self, ctx: &mut ScaleContext, text: &str, vertical: bool, linear: bool) -> Option<Glyph> {
         let shaper = ShaperFont::new(&self.font);
         let mut buffer = Buffer::new();
         let c = text.chars().next()?;
@@ -159,7 +158,7 @@ impl Face {
             top: top as f64 / 2. - 27.5,
             advance: x / 2.,
         };
-        Glyph::local(&sdf::encode(&alpha, w, h), metrics)
+        Glyph::local(&sdf::encode(&alpha, w, h, linear), metrics)
     }
 }
 

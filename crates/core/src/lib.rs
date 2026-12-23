@@ -231,11 +231,15 @@ impl GeoJsonConfig {
         }
     }
 
-    fn build(&self, mut data: J, check: &(dyn Fn(&str) -> bool + Sync)) -> geojson::GeoJsonIndex {
+    fn build(&self, mut data: J, check: &(dyn Fn(&str) -> bool + Sync), inline: bool) -> geojson::GeoJsonIndex {
         if let Some(filter) = self.filter.as_deref() {
             filter_geojson(&mut data, filter, check);
         }
-        geojson::GeoJsonIndex::new(&data, self.options.clone())
+        let mut index = geojson::GeoJsonIndex::new(&data, self.options.clone());
+        if inline && self.filter.is_none() {
+            index.enable_updates(&data);
+        }
+        index
     }
 }
 
@@ -282,6 +286,8 @@ struct LayerRequirements {
 }
 
 struct Source {
+    #[cfg(feature = "render-tests")]
+    paused_cover: Option<Vec<RenderTile>>,
     ty: String,
     dem_factors: [f64; 4],
     data: Data,
@@ -328,6 +334,8 @@ impl Source {
             _ => None,
         };
         Self {
+            #[cfg(feature = "render-tests")]
+            paused_cover: None,
             ty: def.ty,
             dem_factors: def.dem_factors,
             data: def.data,
@@ -355,6 +363,8 @@ impl Source {
             def.ty != "vector" || old.all_layers || requirements_cover(&old.requirements, &def.requirements);
         match (old.data, def.data) {
             (Data::Tiled(old_tj), Data::Tiled(new_tj)) if old.tilejson_origin.is_none() && old_tj == new_tj => Self {
+                #[cfg(feature = "render-tests")]
+                paused_cover: None,
                 ty: def.ty,
                 dem_factors: def.dem_factors,
                 data: Data::Tiled(new_tj),
@@ -372,6 +382,8 @@ impl Source {
                 if old.tilejson_origin.as_ref().is_some_and(|(u, ov)| *u == new_url && *ov == new_ov) =>
             {
                 Self {
+                    #[cfg(feature = "render-tests")]
+                    paused_cover: None,
                     ty: def.ty,
                     dem_factors: def.dem_factors,
                     data: old_data,
@@ -399,6 +411,8 @@ impl Source {
                     vector_layers: Default::default(),
                     buckets: Default::default(),
                     last_used: Default::default(),
+                    #[cfg(feature = "render-tests")]
+                    paused_cover: None,
                     slice_last_used: Default::default(),
                     all_layers: false,
                     requirements: def.requirements,
@@ -526,10 +540,24 @@ struct ActiveRasterFade {
     end_ms: f64,
 }
 
+struct DepartingRaster {
+    tile: RenderTile,
+    parent: TileId,
+    started_ms: f64,
+}
+
+#[derive(Default)]
+struct RasterHistory {
+    /// Only the previous draw can supply outgoing tiles. A cached tile may
+    /// belong to an unrelated view, or to a different copy of the world.
+    visible: hash::HashSet<(TileId, i32)>,
+    departing: Vec<DepartingRaster>,
+    drawn: bool,
+}
+
 #[derive(Default)]
 struct RasterFades {
-    /// Tiles that have already been rendered in each raster layer (`layer_index -> tiles`).
-    rendered: HashMap<usize, hash::HashSet<TileId>>,
+    rendered: HashMap<usize, RasterHistory>,
     /// Active child-over-parent crossfades (`(layer_index, child_tile) -> fade`).
     active: HashMap<(usize, TileId), ActiveRasterFade>,
     /// Whether any raster tile drawn in the current frame is still fading (`t < 1.0`).
@@ -554,10 +582,11 @@ impl RasterFades {
     fn resolve_fades(
         &mut self,
         layer: usize,
-        resolved: &[(RenderTile, TileId)],
+        resolved: &mut Vec<(RenderTile, TileId)>,
         src: &Source,
         duration_ms: f64,
         now_ms: f64,
+        clock: u64,
     ) -> HashMap<TileId, (TileId, Rc<image::Texture>, f32)> {
         let min_z = match &src.data {
             Data::Tiled(tj) => tj.minzoom,
@@ -565,14 +594,16 @@ impl RasterFades {
         };
         let duration_ok = duration_ms.is_finite() && duration_ms > 0.0;
         let mut out: HashMap<TileId, (TileId, Rc<image::Texture>, f32)> = HashMap::default();
-        let mut drawn_ids: Vec<TileId> = Vec::with_capacity(resolved.len());
-        let rendered_prev = self.rendered.get(&layer);
+        let history = self.rendered.entry(layer).or_default();
+        history.drawn = true;
+        let mut visible = hash::HashSet::default();
+        visible.reserve(resolved.len());
 
-        for &(_, data_id) in resolved {
+        for &(tile, data_id) in resolved.iter() {
             if !matches!(src.tiles.get(&data_id), Some(Some(TileData::Raster(_)))) {
                 continue;
             }
-            drawn_ids.push(data_id);
+            visible.insert((data_id, tile.wrap));
             if out.contains_key(&data_id) {
                 continue;
             }
@@ -592,45 +623,87 @@ impl RasterFades {
                 }
                 continue;
             }
-            let already_rendered = rendered_prev.is_some_and(|set| set.contains(&data_id));
-            if already_rendered {
+            if history.visible.contains(&(data_id, tile.wrap)) {
                 continue;
             }
-            if let Some(prev_set) = rendered_prev
-                && let Some((parent_id, parent_tex)) = (min_z..data_id.z).rev().find_map(|z| {
-                    let p = data_id.parent_at(z);
-                    if !prev_set.contains(&p) {
-                        return None;
-                    }
-                    match src.tiles.get(&p) {
-                        Some(Some(TileData::Raster(tex))) => Some((p, Rc::clone(tex))),
-                        _ => None,
-                    }
-                })
-            {
+            if let Some((parent_id, parent_tex)) = (min_z..data_id.z).rev().find_map(|z| {
+                let p = data_id.parent_at(z);
+                if !history.visible.contains(&(p, tile.wrap)) {
+                    return None;
+                }
+                match src.tiles.get(&p) {
+                    Some(Some(TileData::Raster(tex))) => Some((p, Rc::clone(tex))),
+                    _ => None,
+                }
+            }) {
+                // A reversal starts at the current mixture, even if a child
+                // comes back before it has finished fading out.
+                let started_ms = history
+                    .departing
+                    .iter()
+                    .find(|d| d.tile.canonical == data_id && d.tile.wrap == tile.wrap && d.parent == parent_id)
+                    .map_or(now_ms, |d| reverse_fade(d.started_ms, now_ms, duration_ms));
+                if now_ms >= started_ms + duration_ms {
+                    continue;
+                }
                 self.active.insert(
                     key,
                     ActiveRasterFade {
                         parent_id,
                         parent_tex: Rc::clone(&parent_tex),
-                        started_ms: now_ms,
-                        end_ms: now_ms + duration_ms,
+                        started_ms,
+                        end_ms: started_ms + duration_ms,
                     },
                 );
                 self.pending = true;
-                out.insert(data_id, (parent_id, parent_tex, 0.0));
+                out.insert(data_id, (parent_id, parent_tex, ((now_ms - started_ms) / duration_ms) as f32));
             }
         }
 
-        if !drawn_ids.is_empty() {
-            self.rendered.entry(layer).or_default().extend(drawn_ids);
+        // Zooming out keeps the finer quad as the base of the blend. The
+        // existing mixed-zoom masks let the parent fill uncovered regions.
+        if duration_ok {
+            for &(child, wrap) in history.visible.difference(&visible) {
+                let parent = (child.z.saturating_sub(2)..child.z)
+                    .rev()
+                    .map(|z| child.parent_at(z))
+                    .find(|&p| visible.contains(&(p, wrap)) && !out.contains_key(&p));
+                let Some(parent) = parent else { continue };
+                let started_ms = self
+                    .active
+                    .remove(&(layer, child))
+                    .filter(|f| f.parent_id == parent)
+                    .map_or(now_ms, |f| reverse_fade(f.started_ms, now_ms, duration_ms));
+                let tile = RenderTile { canonical: child, overscaled_z: child.z, wrap };
+                history.departing.push(DepartingRaster { tile, parent, started_ms });
+            }
         }
+        history.departing.retain(|d| {
+            let child = d.tile.canonical;
+            if !duration_ok
+                || !visible.contains(&(d.parent, d.tile.wrap))
+                || visible.contains(&(child, d.tile.wrap))
+                || now_ms >= d.started_ms + duration_ms
+                || !matches!(src.tiles.get(&child), Some(Some(TileData::Raster(_))))
+            {
+                return false;
+            }
+            let Some(Some(TileData::Raster(tex))) = src.tiles.get(&d.parent) else { return false };
+            let weight = (1. - (now_ms - d.started_ms) / duration_ms).clamp(0., 1.);
+            stamp(&mut src.last_used.borrow_mut(), child, clock);
+            resolved.push((d.tile, child));
+            out.insert(child, (d.parent, Rc::clone(tex), weight as f32));
+            self.pending = true;
+            true
+        });
+        history.visible = visible;
         out
     }
 
     fn prune(&mut self, now_ms: f64, style: &style::Style, sources: &HashMap<String, Source>) {
         self.active.retain(|&(layer, id), fade| {
             now_ms < fade.end_ms
+                && self.rendered.get(&layer).is_some_and(|history| history.drawn)
                 && style
                     .layers
                     .get(layer)
@@ -638,14 +711,18 @@ impl RasterFades {
                     .and_then(|s| sources.get(s))
                     .is_some_and(|src| src.tiles.contains_key(&id))
         });
-        self.rendered.retain(|&layer, ids| {
+        self.rendered.retain(|&layer, history| {
             let Some(src) = style.layers.get(layer).and_then(|l| l.source()).and_then(|s| sources.get(s)) else {
                 return false;
             };
-            ids.retain(|id| src.tiles.contains_key(id));
-            !ids.is_empty()
+            history.visible.retain(|(id, _)| src.tiles.contains_key(id));
+            std::mem::take(&mut history.drawn) && !history.visible.is_empty()
         });
     }
+}
+
+fn reverse_fade(started_ms: f64, now_ms: f64, duration_ms: f64) -> f64 {
+    now_ms - (duration_ms - (now_ms - started_ms)).clamp(0., duration_ms)
 }
 
 #[derive(Default)]
@@ -865,7 +942,7 @@ fn filter_geojson(data: &mut J, e: &expression::Expression, check: &(dyn Fn(&str
 
 #[cfg(test)]
 fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
-    GeoJsonConfig::from_json(src, false).build(data.clone(), &crate::symbol::is_supported_script)
+    GeoJsonConfig::from_json(src, false).build(data.clone(), &crate::symbol::is_supported_script, true)
 }
 
 fn dem_factors_from(src: &J) -> [f64; 4] {
@@ -1074,7 +1151,7 @@ impl CompiledStyle {
                     match inline {
                         J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
                         data => Data::GeoJson {
-                            index: Rc::new(config.build(data, script_check)),
+                            index: Rc::new(config.build(data, script_check, true)),
                             inline: Some(Rc::new(config)),
                         },
                     }
@@ -2065,9 +2142,20 @@ impl Renderer {
 
     /// Edge antialiasing of SDF text. The default matches GL JS.
     pub fn set_text_quality(&mut self, quality: TextQuality) {
-        if self.text_quality != quality {
-            self.invalidate_frame();
-            self.text_quality = quality;
+        if self.text_quality == quality {
+            return;
+        }
+        self.invalidate_frame();
+        self.text_quality = quality;
+        // Glyphs drawn from declared fonts change, and symbol buckets hold them.
+        if self.glyphs.set_linear_sdf(quality.linear_sdf()) {
+            *self.glyph_plan.get_mut() = None;
+            for source in self.sources.values_mut() {
+                for buckets in source.buckets.get_mut().values() {
+                    buckets.borrow_mut().retain(|key, _| !matches!(key, render::BucketKey::Symbol { .. }));
+                }
+                source.buckets.get_mut().retain(|_, buckets| !buckets.borrow().is_empty());
+            }
         }
     }
 
@@ -2084,8 +2172,25 @@ impl Renderer {
             .collect()
     }
 
+    /// Freeze a loaded GeoJSON source's tile IDs for GL JS render tests.
+    /// Preserve the original bucket zoom and world copies as the camera moves.
+    #[cfg(feature = "render-tests")]
+    pub fn pause_geojson_tiles(&mut self, id: &str) -> bool {
+        let Some(src) = self.sources.get(id) else { return false };
+        if !matches!(src.data, Data::GeoJson { .. }) || !self.used_sources().contains(id) {
+            return false;
+        }
+        let tiles = self.covering(src);
+        self.sources.get_mut(id).unwrap().paused_cover = Some(tiles);
+        true
+    }
+
     /// Ideal tiles of a tiled source for the current view (MapLibre `coveringTiles`).
     fn covering(&self, src: &Source) -> Vec<RenderTile> {
+        #[cfg(feature = "render-tests")]
+        if let Some(tiles) = &src.paused_cover {
+            return tiles.clone();
+        }
         let (tile_size, minzoom, maxzoom, bounds) = match &src.data {
             Data::Tiled(tj) => (tj.tile_size, tj.minzoom, tj.maxzoom, tj.bounds),
             Data::GeoJson { index: g, .. } => (512.0, 0, g.maxzoom(), None),
@@ -2690,9 +2795,10 @@ impl Renderer {
                     changed = true;
                     let doc = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok());
                     src.data = match (doc, config) {
-                        (Some(doc), PendingConfig::GeoJson(cfg)) => {
-                            Data::GeoJson { index: Rc::new(cfg.build(doc, self.style.script_check())), inline: None }
-                        }
+                        (Some(doc), PendingConfig::GeoJson(cfg)) => Data::GeoJson {
+                            index: Rc::new(cfg.build(doc, self.style.script_check(), false)),
+                            inline: None,
+                        },
                         (Some(doc), PendingConfig::TileJson(overrides)) => Data::Tiled(tilejson_from(&doc, overrides)),
                         (None, _) => Data::Failed,
                     };
@@ -2771,6 +2877,51 @@ impl Renderer {
         self.render_retaining(self.clock)
     }
 
+    /// Test-only overdraw inspector for static Mercator fills and lines above
+    /// one opaque background. GL JS disables offscreen layer blending here.
+    #[cfg(feature = "render-tests")]
+    pub fn render_overdraw(&self) -> Result<Vec<u8>, Error> {
+        if !self.needs().is_empty() {
+            return Err(Error::NotReady);
+        }
+        let t = &self.transform;
+        let (w, h) = ((t.width * t.pixel_ratio).round() as usize, (t.height * t.pixel_ratio).round() as usize);
+        let ctx = self.ctx();
+        let eval = self.eval_context(t.zoom);
+        let mut layers = self.style.layers.iter().filter(|l| !l.is_hidden(&eval));
+        if self.active_warp().is_some()
+            || self.view.margin != 0
+            || !layers.next().is_some_and(|l| l.layer_type() == &LayerType::Background)
+        {
+            return Err(Error::Unsupported("overdraw view or background".into()));
+        }
+        let mut target = render::raster::Target::inspector(w, h);
+        let mut frame = FrameTiles::default();
+        for layer in layers {
+            let source = layer.source().and_then(|name| Some((name, self.sources.get(name)?)));
+            let Some((name, src)) = source else { return Err(Error::Unsupported("overdraw source".into())) };
+            let resolved = frame.get(self, name, src);
+            self.with_tiles(resolved, &ctx, src, layer, (w, h, target.clip), |tiles| {
+                match layer.layer_type() {
+                    LayerType::Fill => {
+                        render::draw_fill(&mut target, layer, &ctx, tiles, render::Pass::All, None);
+                    }
+                    LayerType::Line => {
+                        let maxzoom = match &src.data {
+                            Data::Tiled(tj) => tj.maxzoom,
+                            Data::GeoJson { index, .. } => index.maxzoom(),
+                            _ => return Err(Error::Unsupported("overdraw line source".into())),
+                        };
+                        render::draw_line(&mut target, layer, &ctx, tiles, maxzoom, self.max_zoom, false, false, None);
+                    }
+                    _ => return Err(Error::Unsupported("overdraw layer".into())),
+                }
+                Ok(())
+            })?;
+        }
+        Ok(target.px.into_flattened())
+    }
+
     /// `render`, keeping the cached tiles needed by tickets `oldest` and later (see `set_ticket`);
     /// 0 is `render`.
     pub fn render_retaining(&mut self, oldest: u64) -> Result<Vec<u8>, Error> {
@@ -2780,7 +2931,7 @@ impl Renderer {
         self.fades = None;
         self.raster_fades = None;
         self.paint_transitions.clear();
-        self.render_inner(oldest, None, None)
+        self.render_inner(Some(oldest), None, None)
     }
 
     /// Render successive camera views with symbol fades. Supply a monotonic timestamp
@@ -2847,8 +2998,12 @@ impl Renderer {
         let mut fades = self.fades.take();
         let animation = symbol_time.map(|t| (fades.get_or_insert_with(Default::default).as_mut(), t));
         let mut raster_fades = self.raster_fades.take();
+        // The new cover alone doesn't include departing rasters. As with
+        // previews, let the draw stamp the tiles it still uses before eviction.
+        let defer_eviction =
+            self.preview || (now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| !rf.rendered.is_empty()));
         let raster_animation = now_ms.map(|t| (raster_fades.get_or_insert_with(Default::default).as_mut(), t));
-        let result = self.render_inner(oldest, animation, raster_animation);
+        let result = self.render_inner((!defer_eviction).then_some(oldest), animation, raster_animation);
         let raster_pending = now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| rf.pending);
         if let Some(f) = &mut fades {
             if glyph_wait && !raster_pending && !paint_pending && result.is_ok() {
@@ -2861,7 +3016,7 @@ impl Renderer {
                 f.invalidate_frame();
             }
         }
-        if self.preview {
+        if defer_eviction {
             self.preview = false;
             self.glyph_preview = false;
             self.evict(oldest.min(self.clock));
@@ -2880,7 +3035,7 @@ impl Renderer {
 
     fn render_inner(
         &mut self,
-        oldest: u64,
+        evict_before: Option<u64>,
         animation: Option<(&mut symbol::fade::Fades, f64)>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
     ) -> Result<Vec<u8>, Error> {
@@ -2897,8 +3052,7 @@ impl Renderer {
             self.feature_index = index;
             return Ok(vec![0; len]);
         }
-        // Preview resolution stamps fallback tiles during drawing.
-        if !self.preview {
+        if let Some(oldest) = evict_before {
             self.evict(oldest);
         }
         let t = &self.transform;
@@ -3143,9 +3297,11 @@ impl Renderer {
             if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster)
                 && matches!(src.data, Data::Tiled(_))
             {
-                let resolved = self.resolve(src).0;
+                let mut resolved = self.resolve(src).0;
                 let fades = match &mut raster_animation {
-                    Some((rf, now_ms)) => rf.resolve_fades(i, &resolved, src, params.fade_duration, *now_ms),
+                    Some((rf, now_ms)) => {
+                        rf.resolve_fades(i, &mut resolved, src, params.fade_duration, *now_ms, self.clock)
+                    }
                     None => HashMap::default(),
                 };
                 let fade_refs: HashMap<TileId, render::raster_layer::ParentFade<'_>> = fades
@@ -3600,9 +3756,11 @@ impl Renderer {
             }
             return true;
         }
-        let resolved = self.resolve(src).0;
+        let mut resolved = self.resolve(src).0;
         let fades = match raster_animation {
-            Some((rf, now_ms)) => rf.resolve_fades(layer_index, &resolved, src, params.fade_duration, now_ms),
+            Some((rf, now_ms)) => {
+                rf.resolve_fades(layer_index, &mut resolved, src, params.fade_duration, now_ms, self.clock)
+            }
             None => HashMap::default(),
         };
         let masks = ctx.raster_masks(&resolved, w, h);
@@ -4275,7 +4433,7 @@ mod tests {
             let labels = plan.labels.values().next().unwrap();
             assert_eq!(labels.len(), 1);
             assert_eq!(labels[0].text.as_ref().unwrap().formatted.sections[0].text, "A");
-            assert!(labels[0].f.geometry.is_empty());
+            assert!(labels[0].geometry.is_empty());
         }
         // The response belongs to the old view. Only the glyphs can survive the switch.
         r.set_view(View { center: [-45., 40.], ..view });
@@ -9033,6 +9191,102 @@ mod tests {
             if symbol_fade_duration == 0.0 {
                 assert!(r.fades.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn raster_zoom_out_reverses_smoothly_and_settles() {
+        let (style, red, blue, view) = raster_fade_fixture(Some(400.));
+        let mut r = Renderer::new(&style, View { zoom: 1., ..view }).unwrap();
+        let sample = |r: &mut Renderer, ms| {
+            let (pixels, pending) = r.render_frame_ms(0, Some(ms), 0.).unwrap();
+            (pixels.as_chunks::<4>().0[64 * 128 + 64], pending)
+        };
+        r.needs();
+        r.provide("/tile/1/0/0", Some(&blue));
+        assert_eq!(sample(&mut r, 0.), ([0, 0, 255, 255], false));
+        r.set_view(view);
+        assert_eq!(sample(&mut r, 100.), ([0, 0, 255, 255], false));
+        r.provide("/tile/0/0/0", Some(&red));
+        assert_eq!(sample(&mut r, 200.), ([0, 0, 255, 255], true));
+        r.set_view(View { zoom: 1., ..view });
+        assert_eq!(sample(&mut r, 200.), ([0, 0, 255, 255], false));
+        r.set_view(view);
+        assert_eq!(sample(&mut r, 200.), ([0, 0, 255, 255], true));
+        assert_eq!(sample(&mut r, 300.), ([64, 0, 191, 255], true));
+        r.set_view(View { zoom: 1., ..view });
+        assert_eq!(sample(&mut r, 300.), ([64, 0, 191, 255], true));
+        assert_eq!(sample(&mut r, 400.), ([0, 0, 255, 255], false));
+        r.set_view(view);
+        assert_eq!(sample(&mut r, 500.), ([0, 0, 255, 255], true));
+        let mid = sample(&mut r, 700.);
+        assert_eq!(mid, ([128, 0, 128, 255], true));
+        assert_eq!(sample(&mut r, 700.), mid);
+        assert_eq!(sample(&mut r, 900.), ([255, 0, 0, 255], false));
+        assert_eq!(sample(&mut r, 901.), ([255, 0, 0, 255], false));
+        assert!(r.raster_fades.as_ref().unwrap().rendered[&0].departing.is_empty());
+        r.set_view(View { zoom: 1., ..view });
+        assert_eq!(sample(&mut r, 1000.), ([255, 0, 0, 255], true));
+        assert_eq!(sample(&mut r, 1100.), ([191, 0, 64, 255], true));
+        r.set_view(view);
+        assert_eq!(sample(&mut r, 1100.), ([191, 0, 64, 255], true));
+        assert_eq!(sample(&mut r, 1200.), ([255, 0, 0, 255], false));
+    }
+
+    #[test]
+    fn raster_zoom_out_does_not_fade_a_child_from_an_old_pan() {
+        let (style, red, blue, view) = raster_fade_fixture(Some(400.));
+        let mut r = Renderer::new(&style, View { zoom: 1., ..view }).unwrap();
+        r.needs();
+        r.provide("/tile/1/0/0", Some(&blue));
+        r.render_frame_ms(0, Some(0.), 0.).unwrap();
+        r.set_view(View { center: [90., 60.], zoom: 1., ..view });
+        r.needs();
+        r.provide("/tile/1/1/0", Some(&blue));
+        r.render_frame_ms(0, Some(10.), 0.).unwrap();
+        r.set_view(View { center: [0., 60.], ..view });
+        r.needs();
+        r.provide("/tile/0/0/0", Some(&red));
+        let (pixels, pending) = r.render_frame_ms(0, Some(20.), 0.).unwrap();
+        assert!(pending);
+        let row = &pixels.as_chunks::<4>().0[64 * 128..65 * 128];
+        assert!(row[..64].iter().all(|p| *p == [255, 0, 0, 255]));
+        assert!(row[64..].iter().all(|p| *p == [0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn raster_zoom_out_does_not_evict_children_before_the_fade() {
+        let (style, red, blue, view) = raster_fade_fixture(Some(400.));
+        let mut style: serde_json::Value = serde_json::from_str(&style).unwrap();
+        style["sources"]["r"]["maxzoom"] = serde_json::json!(4);
+        let view = View { width: 1280, height: 1280, center: [0., 0.], pixel_ratio: 0.25, ..view };
+        for depth in [1., 2.] {
+            let mut r = Renderer::new(&style.to_string(), View { zoom: 2. + depth, ..view }).unwrap();
+            let children = r.needs();
+            assert!(children.len() > MAX_CACHED_TILES);
+            for resource in children {
+                r.provide(&resource.url, Some(&blue));
+            }
+            let (start, _) = r.render_frame_ms(0, Some(0.), 0.).unwrap();
+            r.set_view(View { zoom: 2., ..view });
+            for resource in r.needs() {
+                r.provide(&resource.url, Some(&red));
+            }
+            let (first, pending) = r.render_frame_ms(0, Some(100.), 0.).unwrap();
+            assert!(pending);
+            let center = |pixels: &[u8]| pixels.as_chunks::<4>().0[160 * 320 + 160];
+            assert_eq!(center(&start), [0, 0, 255, 255]);
+            assert_eq!(center(&first), center(&start));
+            // All 16 previously visible tiles cover the middle of the new
+            // view, including corners that would be evicted first.
+            for y in [128, 191] {
+                for x in [128, 191] {
+                    assert_eq!(first.as_chunks::<4>().0[y * 320 + x], [0, 0, 255, 255]);
+                }
+            }
+            let (end, pending) = r.render_frame_ms(0, Some(500.), 0.).unwrap();
+            assert!(!pending);
+            assert_eq!(center(&end), [255, 0, 0, 255]);
         }
     }
 

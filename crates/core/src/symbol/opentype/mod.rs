@@ -168,7 +168,7 @@ impl Cache {
         }
     }
 
-    fn glyph(&mut self, face: &Face, id: usize, text: &str, normal: Option<&Glyph>) -> Option<Rc<Glyph>> {
+    fn glyph(&mut self, face: &Face, id: usize, text: &str, normal: Option<&Glyph>, linear: bool) -> Option<Rc<Glyph>> {
         let vertical = normal.is_some();
         if let Some(entry) = self.entries.get_mut(&Lookup(id, text, vertical)) {
             entry.referenced = true;
@@ -177,7 +177,7 @@ impl Cache {
         // Compare to the exact glyph selected for this cluster, even when
         // the caller retains the only remaining reference to it.
         let glyph = face
-            .draw(&mut self.scale, text, vertical)
+            .draw(&mut self.scale, text, vertical, linear)
             .filter(|g| normal.is_none_or(|n| g.metrics != n.metrics || g.bitmap != n.bitmap))
             .map(Rc::new);
         let entry = CachedGlyph { glyph: glyph.clone(), referenced: false };
@@ -216,6 +216,8 @@ pub(crate) struct Faces {
     streams: crate::hash::HashMap<usize, decode::Stream>,
     remaining: usize,
     cache: RefCell<Cache>,
+    /// Encode declared-font glyphs with linear coverage (`TextQuality::Sharp`).
+    linear: bool,
 }
 
 impl Faces {
@@ -240,6 +242,16 @@ impl Faces {
             declarations: declarations.clone(),
             remaining: TOTAL_FONT_BYTES,
             cache: RefCell::default(),
+            linear: false,
+        }
+    }
+
+    /// Switch the SDF encoding of declared-font glyphs. Drawn glyphs are
+    /// dropped; buckets that hold them must be rebuilt by the caller.
+    pub fn set_linear(&mut self, linear: bool) {
+        if self.linear != linear {
+            self.linear = linear;
+            *self.cache.get_mut() = Cache::default();
         }
     }
 
@@ -343,9 +355,12 @@ impl Faces {
         // every mark. Try other loaded faces before splitting the cluster.
         for id in self.candidates(stack, cp as u32) {
             let File::Ready(face) = &self.files[id] else { continue };
-            let Some(normal) = cache.glyph(face, id, text, None) else { continue };
-            let alternate =
-                if vertical && text.len() == cp.len_utf8() { cache.glyph(face, id, text, Some(&normal)) } else { None };
+            let Some(normal) = cache.glyph(face, id, text, None, self.linear) else { continue };
+            let alternate = if vertical && text.len() == cp.len_utf8() {
+                cache.glyph(face, id, text, Some(&normal), self.linear)
+            } else {
+                None
+            };
             return Some(Variants { normal, alternate });
         }
         None
@@ -431,6 +446,39 @@ mod tests {
         r.provide_part("/cjk", &font[..10], 5);
         assert!(r.needs().is_empty());
         assert!(r.render().unwrap() != whole);
+    }
+
+    #[test]
+    fn text_quality_redraws_declared_glyphs() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/render/assets");
+        let font = std::fs::read(root.join("font/NotoSerifCJKjp-Regular.woff2")).unwrap();
+        let mut spec = style();
+        spec["font-faces"] = json!({"Primary":"/cjk"});
+        spec["sources"]["a"] = json!({"type":"geojson","data":"/points"});
+        let points = json!({"type":"Feature","properties":{"name":"東京"},
+            "geometry":{"type":"Point","coordinates":[0,0]}})
+        .to_string();
+        let load = |quality| {
+            let mut r = Renderer::new(&spec.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+            r.set_text_quality(quality);
+            while !r.needs().is_empty() {
+                for url in urls(&r) {
+                    r.provide(&url, Some(if url == "/cjk" { &font[..] } else { points.as_bytes() }));
+                }
+            }
+            r
+        };
+        let ink = |img: &[u8]| img.as_chunks::<4>().0.iter().map(|p| u32::from(p[3])).sum::<u32>();
+        let mut r = load(crate::TextQuality::GlJs);
+        let gljs = r.render().unwrap();
+        // Buckets laid out with GL JS glyphs must not survive the switch.
+        r.set_text_quality(crate::TextQuality::Sharp);
+        let sharp = r.render().unwrap();
+        assert!(sharp == load(crate::TextQuality::Sharp).render().unwrap());
+        // Linear coverage does not thicken strokes.
+        assert!(ink(&sharp) < ink(&gljs), "{} {}", ink(&sharp), ink(&gljs));
+        r.set_text_quality(crate::TextQuality::GlJs);
+        assert!(r.render().unwrap() == gljs);
     }
 
     #[test]
@@ -551,9 +599,9 @@ mod tests {
         let bytes = std::fs::read(path).unwrap();
         let face = Face::new(decode::sfnt(&bytes, MAX_FONT_BYTES).unwrap()).unwrap();
         let mut cache = Cache::default();
-        let normal = cache.glyph(&face, 0, "A", None).unwrap();
-        let _other = cache.glyph(&face, 0, "B", None).unwrap();
-        assert!(Rc::ptr_eq(&normal, &cache.glyph(&face, 0, "A", None).unwrap()));
+        let normal = cache.glyph(&face, 0, "A", None, false).unwrap();
+        let _other = cache.glyph(&face, 0, "B", None, false).unwrap();
+        assert!(Rc::ptr_eq(&normal, &cache.glyph(&face, 0, "A", None, false).unwrap()));
         // The repeated A gets a second chance, then even it is evicted.
         cache.evict();
         assert!(cache.entries.contains_key(&Lookup(0, "A", false)));
@@ -561,7 +609,7 @@ mod tests {
         cache.evict();
         assert!(cache.entries.is_empty());
         assert_eq!(cache.bytes, 0);
-        assert!(cache.glyph(&face, 0, "A", Some(&normal)).is_none());
+        assert!(cache.glyph(&face, 0, "A", Some(&normal), false).is_none());
         assert_eq!(cache.bytes, 0);
     }
 

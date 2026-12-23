@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+# Test harness access to a fixed GeoJSON tile cover.
+render-tests = []
 font-faces = [
     "dep:harfrust", "dep:skrifa", "dep:swash", "dep:woff2-patched", "dep:brotli-decompressor",
     "dep:unicode-segmentation", "dep:unicode-properties", "dep:icu_segmenter",
@@ -22,6 +24,7 @@ unicode-properties = { version = "0.1.4", default-features = false, features = [
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
 ml2drender-style = { package = "ml-style-vm", git = "https://github.com/MIERUNE/ml-style-vm.git", rev = "35d717371f2fa7efc62532dce88deb51cd685f2e" }
 serde_json.workspace = true
+serde = { version = "1", features = ["derive"] }
 indexmap = "2"
 unicode-normalization = "0.1"
 unicode-bidi = "0.3"

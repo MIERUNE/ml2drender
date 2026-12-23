@@ -2,7 +2,9 @@
 //! evaluation, shaping, anchors, quads and collision boxes for one tile of one layer.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -27,7 +29,7 @@ const MAX_PACKED_SIZE: f64 = 255.0 * SIZE_PACK_FACTOR;
 const BASELINE_OFFSET: f64 = 7.0;
 
 #[inline]
-fn to_i16(v: f64) -> i16 {
+pub(super) fn to_i16(v: f64) -> i16 {
     if !v.is_finite() {
         return 0;
     }
@@ -317,6 +319,8 @@ pub struct SymbolInstance {
 #[derive(Clone)]
 pub struct SymbolFeature {
     pub f: BucketFeature,
+    /// Temporary layout paths. Adjacent line labels may merge them.
+    pub geometry: Vec<Vec<P>>,
     pub text: Option<FeatureText>,
     pub icon: Option<String>,
     pub sort_key: Option<f64>,
@@ -337,8 +341,7 @@ pub struct BucketSymbol {
 }
 
 impl BucketSymbol {
-    fn from_feature(mut feature: SymbolFeature, tiled: bool) -> Self {
-        feature.f.geometry = Vec::new();
+    fn from_feature(feature: SymbolFeature, tiled: bool) -> Self {
         let (text, text_colors, text_hash) = match feature.text {
             Some(FeatureText { formatted: t, .. }) => {
                 let mut hash = FxHasher::default();
@@ -378,8 +381,8 @@ pub struct SymbolBucket {
     pub icon: Vec<PlacedSymbol>,
     /// Shared arena holding all text and icon quads for this bucket.
     pub quads: QuadArena,
-    /// Line vertices (Int16 x, y, distance from anchor) for line labels.
-    pub line_vertices: Vec<(P, f64)>,
+    /// Tile coordinates shared by all anchors on a line. Distances are measured after projection.
+    pub line_vertices: Vec<[i16; 2]>,
     pub text_size: SizeData,
     pub icon_size: SizeData,
     pub sdf_icons: bool,
@@ -400,6 +403,17 @@ pub struct SymbolBucket {
 }
 
 impl SymbolBucket {
+    fn push_line(&mut self, line: &[P]) -> Range<usize> {
+        let start = self.line_vertices.len();
+        self.line_vertices.extend(line.iter().map(|p| p.map(to_i16)));
+        start..self.line_vertices.len()
+    }
+
+    #[inline]
+    pub(super) fn line_vertex(&self, index: usize) -> P {
+        self.line_vertices[index].map(f64::from)
+    }
+
     #[inline]
     pub fn quads(&self, sym: &PlacedSymbol) -> &[Quad] {
         self.quads.slice(sym.quads)
@@ -637,7 +651,7 @@ pub struct GlyphPlan {
 
 /// Delay geometry, icon lookup and sorting until the bucket is built.
 fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyle) -> Vec<SymbolFeature> {
-    let features = ctx.filtered_features(layer, tf, None, false);
+    let features = ctx.bucket_features(layer, tf, None);
     if features.is_empty() {
         return Vec::new();
     }
@@ -658,7 +672,7 @@ fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyl
         .into_iter()
         .map(|f| {
             let text = feature_text(layer, ctx, &tf.tile, style, &f, &mut text_scan);
-            SymbolFeature { f, text, icon: None, sort_key: None }
+            SymbolFeature { f, geometry: Vec::new(), text, icon: None, sort_key: None }
         })
         .collect()
 }
@@ -986,8 +1000,12 @@ impl Builder<'_> {
         let mut features = prepared.unwrap_or_else(|| self.prepare_labels(tf));
         features.retain_mut(|label| {
             let f = &mut label.f;
-            f.geometry = tf.scaled_geometry(f.index);
-            if point && !self.tiled && f.ty == GeomType::Point && f.geometry.iter().flatten().all(|p| is_outside(*p)) {
+            label.geometry = tf.scaled_geometry(f.index);
+            if point
+                && !self.tiled
+                && f.ty == GeomType::Point
+                && label.geometry.iter().flatten().all(|p| is_outside(*p))
+            {
                 return false;
             }
             let text = &label.text;
@@ -1013,9 +1031,9 @@ impl Builder<'_> {
                     [only] => Cow::Borrowed(only.text.as_str()),
                     many => Cow::Owned(many.iter().map(|s| s.text.as_str()).collect::<String>()),
                 });
-                (text, &mut s.f.geometry)
+                (text, &mut s.geometry)
             }));
-            features.retain(|s| !s.f.geometry.is_empty());
+            features.retain(|s| !s.geometry.is_empty());
         }
         if res.sort_by_key {
             features.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
@@ -1031,7 +1049,7 @@ impl Builder<'_> {
         fi: usize,
         res: &Resolved,
         inputs: &'a LayoutInputs,
-        shaping_cache: Option<&mut HashMap<&'a str, Option<Rc<Shaping>>>>,
+        shaping_cache: Option<&mut HashMap<&'a str, Option<Rc<HorizontalLabel>>>>,
         compare_text: &mut HashMap<String, Vec<P>>,
         sdf_icons: &mut Option<bool>,
         overscaling: f64,
@@ -1045,7 +1063,7 @@ impl Builder<'_> {
             && feature.icon.is_none()
             && feature.text.as_ref().is_none_or(|t| t.formatted.sections.iter().all(|s| s.image.is_none()))
         {
-            let clipped = anchors::clip_line(&f.geometry, 0.0, 0.0, EXTENT, EXTENT);
+            let clipped = anchors::clip_line(&feature.geometry, 0.0, 0.0, EXTENT, EXTENT);
             if clipped.is_empty() {
                 return;
             }
@@ -1059,7 +1077,8 @@ impl Builder<'_> {
         let along_line = res.text_along_line();
 
         // (justification, shaping) in insertion order.
-        let mut horizontal: Vec<(&'static str, Rc<Shaping>)> = Vec::new();
+        let mut horizontal: Vec<(&'static str, Rc<HorizontalLabel>)> = Vec::new();
+        let mut fixed_label = None;
         let mut vertical: Option<Shaping> = None;
         let keep_upright = inputs.keep_upright;
         let mut text_offset = [0.0, 0.0];
@@ -1140,7 +1159,7 @@ impl Builder<'_> {
                         horizontal.push((j, first));
                     } else if let Some(s) = shape("center", j) {
                         single_line = s.lines.len() == 1;
-                        horizontal.push((j, Rc::new(s)));
+                        horizontal.push((j, HorizontalLabel::new(s)));
                     }
                 }
                 vertical = point_vertical();
@@ -1148,7 +1167,7 @@ impl Builder<'_> {
                 if justify == "auto" {
                     justify = shaping::anchor_justification(text_anchor);
                 }
-                let build = || shape(text_anchor, justify).map(Rc::new);
+                let build = || shape(text_anchor, justify).map(HorizontalLabel::new);
                 let shaped = if let Some(cache) = shaping_cache
                     && !can_vertical
                     && spacing == base_spacing
@@ -1157,7 +1176,12 @@ impl Builder<'_> {
                     && s.scale.is_none()
                     && s.font_stack.is_none()
                 {
-                    cache.entry(&s.text).or_insert_with(build).clone()
+                    let entry = cache.entry(&s.text).or_insert_with(build);
+                    let shaped = entry.clone();
+                    if matches!(inputs.text_rotate, LayoutInput::Shared(_)) {
+                        fixed_label = entry.as_mut();
+                    }
+                    shaped
                 } else {
                     build()
                 };
@@ -1194,7 +1218,7 @@ impl Builder<'_> {
                 bucket.icons_need_linear = true;
             }
         }
-        if let Some(s) = horizontal.first().map(|h| h.1.as_ref()).or(vertical.as_ref()) {
+        if let Some(s) = horizontal.first().map(|h| &h.1.shaping).or(vertical.as_ref()) {
             bucket.icons_in_text |= s.icons_in_text;
         }
         if horizontal.is_empty() && vertical.is_none() && shaped_icon.is_none() {
@@ -1232,7 +1256,7 @@ impl Builder<'_> {
             if let Some((_, text)) = horizontal.first() {
                 shaped_icon = Some(shaping::fit_icon_to_text(
                     icon,
-                    text.as_ref(),
+                    &text.shaping,
                     fit,
                     padding,
                     icon_offset,
@@ -1241,7 +1265,7 @@ impl Builder<'_> {
                 ));
             }
         }
-        let default_shaping = horizontal.first().map(|h| h.1.as_ref());
+        let default_shaping = horizontal.first().map(|h| &h.1.shaping);
         // Anchors along lines measure the vertical shaping when there is one.
         let anchor_shaping = vertical.as_ref().or(default_shaping);
         let label_length = shaped_label_length(anchor_shaping, shaped_icon.as_ref());
@@ -1266,13 +1290,14 @@ impl Builder<'_> {
             has_icon_text_fit: fit != "none",
             variable: &variable,
         };
-        let add = |bucket: &mut SymbolBucket, line: &[P], anchor: Anchor| {
-            if !self.tiled && is_outside([anchor.x, anchor.y]) {
-                return;
+        let visible = |a: &Anchor| self.tiled || !is_outside([a.x, a.y]);
+        let add_point = |bucket: &mut SymbolBucket, [x, y]: P| {
+            let anchor = Anchor { x, y, segment: None };
+            if visible(&anchor) {
+                self.add_symbol(bucket, feature, anchor, 0..0, &ctx);
             }
-            self.add_symbol(bucket, feature, anchor, line, &ctx);
         };
-        let geometry = &f.geometry;
+        let geometry = &feature.geometry;
         let ty = f.ty;
         match res.placement.as_str() {
             "line" => {
@@ -1288,6 +1313,8 @@ impl Builder<'_> {
                         overscaling,
                         EXTENT,
                     );
+                    // Don't retain lines for which every candidate is rejected.
+                    let mut span = None;
                     for anchor in found {
                         let too_close = match default_shaping {
                             Some(s) => {
@@ -1307,8 +1334,9 @@ impl Builder<'_> {
                             }
                             None => false,
                         };
-                        if !too_close {
-                            add(bucket, &line, anchor);
+                        if !too_close && visible(&anchor) {
+                            let range = span.get_or_insert_with(|| bucket.push_line(&line));
+                            self.add_symbol(bucket, feature, anchor, range.clone(), &ctx);
                         }
                     }
                 }
@@ -1317,32 +1345,41 @@ impl Builder<'_> {
                 for line in geometry.iter().filter(|l| l.len() > 1) {
                     if let Some(anchor) =
                         anchors::center_anchor(line, text_max_angle, window, label_length * text_max_box_scale)
+                        && visible(&anchor)
                     {
-                        add(bucket, line, anchor);
+                        let range = bucket.push_line(line);
+                        self.add_symbol(bucket, feature, anchor, range, &ctx);
                     }
                 }
             }
             _ if ty == GeomType::Polygon => {
                 for polygon in crate::render::classify_rings(geometry, 0) {
                     let poi = anchors::pole_of_inaccessibility(&polygon, 16.0);
-                    let mut ring = polygon[0].clone();
-                    if ring.len() >= 2 && ring.first() != ring.last() {
-                        ring.push(ring[0]);
-                    }
-                    add(bucket, &ring, Anchor { x: poi[0], y: poi[1], segment: None });
+                    add_point(bucket, poi);
                 }
             }
             _ if ty == GeomType::LineString => {
                 for line in geometry.iter().filter(|l| l.len() >= 2) {
-                    add(bucket, line, Anchor { x: line[0][0], y: line[0][1], segment: None });
+                    add_point(bucket, line[0]);
                 }
             }
             _ if ty == GeomType::Point => {
                 for p in geometry.iter().flatten() {
-                    add(bucket, std::slice::from_ref(p), Anchor { x: p[0], y: p[1], segment: None });
+                    add_point(bucket, *p);
                 }
             }
             _ => {}
+        }
+
+        // Only the cache still owns the label. Once a fixed rotation has produced
+        // quads, later placements need the bounds and line count but no glyph runs.
+        drop(horizontal);
+        if let Some(label) = fixed_label.and_then(Rc::get_mut)
+            && label.quads.get().is_some_and(|(angle, _)| angle.is_finite())
+        {
+            for line in &mut label.shaping.lines {
+                line.glyphs = Vec::new();
+            }
         }
     }
 
@@ -1396,7 +1433,7 @@ impl Builder<'_> {
         bucket: &mut SymbolBucket,
         feature: &SymbolFeature,
         anchor: Anchor,
-        line: &[P],
+        line: Range<usize>,
         c: &AddSymbol,
     ) {
         let tile = bucket.tile;
@@ -1406,7 +1443,6 @@ impl Builder<'_> {
         let icon_rotate = num(&c.inputs.icon_rotate.get(self.ctx, &tile, f));
         let text_size = self.packed_size(&bucket.text_size, c.inputs.text, f, &tile, zoom);
         let icon_size = self.packed_size(&bucket.icon_size, c.inputs.icon, f, &tile, zoom);
-        let (line_start, line_length) = add_line_vertices(bucket, &anchor, line);
         let allow_vertical = bucket.allow_vertical_placement;
         let mut circle_diameter: Option<f64> = None;
         let mut vertical_text_box = None;
@@ -1439,8 +1475,8 @@ impl Builder<'_> {
             quads,
             size,
             line_offset,
-            line_start,
-            line_length,
+            line_start: line.start,
+            line_length: line.len(),
             segment: anchor.segment,
             writing_mode,
             feature: c.fi,
@@ -1476,8 +1512,8 @@ impl Builder<'_> {
 
         let horizontal_mode = if c.vertical.is_some() { WritingMode::Horizontal } else { WritingMode::HorizontalOnly };
         let mut text_circle = None;
-        for (j, shaping) in c.horizontal {
-            let shaping = shaping.as_ref();
+        for (j, label) in c.horizontal {
+            let shaping = &label.shaping;
             if text_box.is_none() && text_circle.is_none() {
                 let mut d = None;
                 text_box = collision_box(
@@ -1492,8 +1528,21 @@ impl Builder<'_> {
                 text_circle = Some(d);
             }
             let single = shaping.lines.len() == 1;
-            let quads =
-                glyph_quads(&mut bucket.quads, shaping, c.text_offset, c.text_along_line, text_rotate, allow_vertical);
+            let quads = match label.quads.get() {
+                Some((angle, slice)) if angle == text_rotate => slice,
+                _ => {
+                    let slice = glyph_quads(
+                        &mut bucket.quads,
+                        shaping,
+                        c.text_offset,
+                        c.text_along_line,
+                        text_rotate,
+                        allow_vertical,
+                    );
+                    label.quads.set(Some((text_rotate, slice)));
+                    slice
+                }
+            };
             num_glyph_vertices += quads.len() * 4;
             bucket.text.push(symbol(quads, text_size, c.text_offset, horizontal_mode));
             let idx = bucket.text.len() - 1;
@@ -1573,9 +1622,23 @@ impl Builder<'_> {
     }
 }
 
+/// Lives only during layout of a single bucket. The shaping cache already accounts for
+/// text offsets and the bucket fixes line alignment and vertical placement. Rotation
+/// can still vary by feature, so reuse the last slice only while its angle matches.
+struct HorizontalLabel {
+    shaping: Shaping,
+    quads: Cell<Option<(f64, QuadSlice)>>,
+}
+
+impl HorizontalLabel {
+    fn new(shaping: Shaping) -> Rc<Self> {
+        Rc::new(Self { shaping, quads: Cell::new(None) })
+    }
+}
+
 struct AddSymbol<'a> {
     fi: usize,
-    horizontal: &'a [(&'static str, Rc<Shaping>)],
+    horizontal: &'a [(&'static str, Rc<HorizontalLabel>)],
     vertical: Option<&'a Shaping>,
     shaped_icon: Option<&'a PositionedIcon>,
     vertical_icon: Option<&'a PositionedIcon>,
@@ -1635,33 +1698,6 @@ pub fn evaluate_variable_offset(anchor: &str, offset: P) -> P {
         }
     }
     [x, y]
-}
-
-/// `addToLineVertexArray`: the line with Int16 coordinates and distances from the anchor.
-fn add_line_vertices(bucket: &mut SymbolBucket, anchor: &Anchor, line: &[P]) -> (usize, usize) {
-    let start = bucket.line_vertices.len();
-    if let Some(seg) = anchor.segment {
-        let a = [anchor.x, anchor.y];
-        let mut dists = vec![0.0; line.len()];
-        let mut forward = anchors::dist(a, line[seg + 1]);
-        for i in seg + 1..line.len() {
-            dists[i] = forward;
-            if i < line.len() - 1 {
-                forward += anchors::dist(line[i + 1], line[i]);
-            }
-        }
-        let mut backward = anchors::dist(a, line[seg]);
-        for i in (0..=seg).rev() {
-            dists[i] = backward;
-            if i > 0 {
-                backward += anchors::dist(line[i - 1], line[i]);
-            }
-        }
-        for (p, d) in line.iter().zip(dists) {
-            bucket.line_vertices.push(([int16(p[0]), int16(p[1])], int16(d)));
-        }
-    }
-    (start, bucket.line_vertices.len() - start)
 }
 
 enum CollisionShape<'a> {
@@ -1995,7 +2031,6 @@ mod tests {
             feature: Feature::new(Properties::Object(Default::default())),
             id: None,
             ty: GeomType::Point,
-            geometry: Vec::new(),
             sort_key: 0.,
             index: 0,
         };
@@ -2007,6 +2042,82 @@ mod tests {
             f.feature.id = Some(Value::Number(angle));
             assert_eq!(num(&inputs.text_rotate.get(&ctx, &tile, &f)), angle);
         }
+    }
+
+    #[test]
+    fn repeated_line_labels_share_vertices_but_keep_their_anchors() {
+        use crate::mvt::{Feature, Geometry};
+        let line = |y| Feature {
+            id: None,
+            ty: GeomType::LineString,
+            properties: Properties::Object(Default::default()),
+            geometry: Geometry::from_paths(vec![vec![[0, y], [2048, y], [4096, y]]]),
+        };
+        let bucket = label_bucket("line", vec![line(1024), line(3072)], serde_json::json!(0));
+        let quads = bucket.quads(&bucket.text[0]);
+        assert_eq!(quads.len(), 1);
+        assert!(bucket.text.iter().all(|s| std::ptr::eq(bucket.quads(s), quads)));
+        assert_eq!(
+            bucket.line_vertices,
+            [[0, 2048], [4096, 2048], [8192, 2048], [0, 6144], [4096, 6144], [8192, 6144]]
+        );
+        for (feature, start) in [(0, 0), (1, 3)] {
+            let labels: Vec<_> = bucket.text.iter().filter(|s| s.feature == feature).collect();
+            assert!(labels.len() > 1);
+            assert_ne!(labels[0].anchor, labels[1].anchor);
+            assert!(labels.iter().all(|s| (s.line_start, s.line_length) == (start, 3)));
+            assert!(labels.iter().any(|s| s.segment == Some(0)));
+            assert!(labels.iter().any(|s| s.segment == Some(1)));
+        }
+    }
+
+    #[test]
+    fn repeated_text_shares_only_quads_with_matching_rotation() {
+        let points = [0., 0., 45., 0.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, angle)| crate::mvt::Feature {
+                id: None,
+                ty: GeomType::Point,
+                properties: Properties::Object(std::sync::Arc::new(
+                    [("angle".into(), Value::Number(angle))].into_iter().collect(),
+                )),
+                geometry: crate::mvt::Geometry::Point([512 + 1024 * i as i32, 2048]),
+            })
+            .collect();
+        let bucket = label_bucket("point", points, serde_json::json!(["get", "angle"]));
+        assert!(bucket.line_vertices.is_empty());
+        assert_eq!(bucket.text.len(), 4);
+        let [a, b, rotated, again] = [0, 1, 2, 3].map(|i| bucket.quads(&bucket.text[i]));
+        assert_eq!(a.len(), 1);
+        assert!(std::ptr::eq(a, b));
+        assert_ne!(a[0].corners, rotated[0].corners);
+        assert_eq!(a[0].corners, again[0].corners);
+        assert_ne!(bucket.text[0].feature, bucket.text[1].feature);
+        assert_ne!(bucket.text[0].anchor, bucket.text[1].anchor);
+    }
+
+    fn label_bucket(placement: &str, features: Vec<crate::mvt::Feature>, angle: serde_json::Value) -> SymbolBucket {
+        let doc = crate::style::Style::parse(serde_json::json!({
+            "version":8, "sources":{"s":{"type":"vector"}},
+            "layers":[{"id":"l", "type":"symbol", "source":"s", "source-layer":"names", "layout":{
+                "text-field":"A", "text-font":["Test"], "text-rotate":angle,
+                "symbol-placement":placement, "symbol-spacing":64
+            }}]
+        }));
+        let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
+        let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let mut glyphs = Glyphs::default();
+        glyphs.insert(
+            "Test",
+            'A',
+            super::super::glyphs::Metrics { width: 10., height: 14., left: 0., top: 12., advance: 11. },
+        );
+        let layer = crate::mvt::Layer { name: "names".into(), extent: 4096, features };
+        let tf = TileFeatures { tile, layer: &layer, mask: &crate::render::raster::Mask::empty(), buckets: None };
+        Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled: false }.build(&tf, None)
     }
 
     #[test]
@@ -2049,8 +2160,7 @@ mod tests {
             let bucket = Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled }.build(&tf, None);
             assert_eq!(bucket.features.len(), 1);
             let stored = &bucket.features[0];
-            assert!(stored.f.geometry.is_empty());
-            assert_eq!(stored.f.geometry.capacity(), 0);
+            assert!(stored.f.feature.geometry().is_none());
             assert_eq!(stored.sort_key, Some(7.0));
             assert!(stored.text_hash.is_some());
             assert!(stored.icon_hash.is_some());

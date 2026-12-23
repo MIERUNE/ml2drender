@@ -1,5 +1,5 @@
 {
-  "_doc": "Render tests out of scope (CLAUDE.md §2). A test is skipped if any rule matches. The first matching reason is reported. The runner also checks pitch, roll, projections and runtime operations. Static Mercator views can combine roll with bearing unless a layer reads bearing. Local PNG-backed canvases use the image source path for static frames or a single play/pause update without raster fading. The runner accepts static waits, deterministic symbol fades and timed paint transitions via render_frame_ms (excluding raster-fade-duration and timed structural edits), and supported state, camera, inline setStyle, paint, layout, filter and layer zoom range edits. Empty maps can load a local style or add a source with its layer before the first frame. A single addImage before drawing can use a one-image sprite. Untimed edits can also add and remove local PNG images, sources and layers.",
+  "_doc": "Render tests out of scope (CLAUDE.md §2). A test is skipped if any rule matches. The first matching reason is reported. The runner also checks pitch, roll, projections and runtime operations. Static Mercator views can combine roll with bearing unless a layer reads bearing. Local PNG-backed canvases use the image source path for static frames or a single play/pause update without raster fading. The runner accepts static waits, deterministic symbol and raster fades and timed paint transitions via render_frame_ms. Timed structural edits remain excluded. The runner also supports state, camera, inline setStyle, paint, layout, filter and layer zoom range edits. An initial pauseTiles may freeze a GeoJSON source for untimed camera moves. Empty maps can load a local style or add a source with its layer before the first frame. A single addImage before drawing can use a one-image sprite. Untimed edits can also add and remove local PNG images, sources and layers.",
   "layer_types": {
     "fill-extrusion": "3D layer"
   },
@@ -7,11 +7,11 @@
     "symbol-height-offset": "3D symbol altitude"
   },
   "source_types": {
-    "video": "video source (browser only)",
+    "video": "only a static local VP8 keyframe is supported",
     "canvas": "canvas source (browser only)"
   },
   "source_encodings": {
-    "mlt": "MLT tile encoding; only MVT in scope"
+    "mlt": "no host conversion for this MLT source"
   },
   "style_properties": {
     "terrain": "terrain",
@@ -19,11 +19,11 @@
     "font-faces": "requires the font-faces feature"
   },
   "test_options": {
-    "debug": "debug overlay",
-    "showOverdrawInspector": "debug overlay",
+    "debug": "tile labels or unsupported tile grid",
+    "showOverdrawInspector": "unsupported overdraw shader or view",
     "showPadding": "debug overlay",
     "localIdeographFontFamily": "browser-side local font rendering",
     "addFakeCanvas": "canvas source (browser only)",
-    "antialias": "MSAA canvas; rendered like GL without MSAA"
+    "antialias": "MSAA outside static hard fill edges over an opaque background"
   }
 }
