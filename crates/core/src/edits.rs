@@ -4,7 +4,7 @@ use super::{
     expression::style::Key,
     hash::{HashMap, HashSet},
     style,
-    transition::{PartialTransition, is_transitionable},
+    transition::{self, PaintChange, PartialTransition, is_transitionable},
 };
 use std::rc::Rc;
 
@@ -233,6 +233,24 @@ impl Renderer {
             }
         }
 
+        // A default hidden by a runtime override does not change what is drawn.
+        let mut default_targets = Vec::new();
+        if self.paint_transitions.clocked() {
+            let hidden = |key: &str| {
+                self.global_state.as_ref().and_then(|s| s.values().get(key)).is_some_and(|value| !value.is_null())
+            };
+            let visible: Vec<&str> =
+                changes.changed_defaults.iter().map(String::as_str).filter(|key| !hidden(key)).collect();
+            for &i in changes.edited.iter().filter(|&&i| !visible.is_empty() && changes.previous_index(i).is_some()) {
+                default_targets.extend(transition::state_keys(&style.layers[i], &visible).map(|key| (i, key)));
+            }
+            for &target in &default_targets {
+                if !paint_targets.contains(&target) {
+                    paint_targets.push(target);
+                }
+            }
+        }
+
         let mut old_specs: HashMap<usize, crate::expression::style::Layer> = HashMap::default();
         for &(i, _) in &paint_targets {
             old_specs.entry(i).or_insert_with(|| style.layers[i].spec.clone());
@@ -335,24 +353,12 @@ impl Renderer {
                 }
             }
         }
-        let base_transition = style.transition;
         for (i, key) in paint_targets {
             if let Some(old_spec) = old_specs.get(&i)
-                && changes.paint_edited.binary_search(&i).is_ok()
+                && (changes.paint_edited.binary_search(&i).is_ok() || default_targets.contains(&(i, key)))
             {
-                let timing = if !style.layers[i].paint(key).is_feature_constant() {
-                    crate::transition::TransitionTiming { duration: 0.0, delay: 0.0 }
-                } else {
-                    style.layers[i].paint_transitions.get(&key).copied().unwrap_or_default().resolve(base_transition)
-                };
-                // GL JS keeps an unset `fill-outline-color` tied to `fill-color` until `now > end`.
-                let old_prop = if key == Paint::FillOutlineColor && !old_spec.paint_properties().is_set(key) {
-                    None
-                } else {
-                    Some(old_spec.paint(key).clone())
-                };
-                let target_unset = key == Paint::FillOutlineColor && !style.layers[i].paint_properties().is_set(key);
-                self.paint_transitions.record(style.layers[i].index, key, old_prop, target_unset, timing);
+                let change = PaintChange::new(style, &style.layers[i], old_spec, key);
+                self.paint_transitions.record_change(change);
             }
         }
         if !filter_dirty.is_empty() {

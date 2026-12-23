@@ -1,6 +1,7 @@
 //! Deterministic paint property transitions driven by explicit frame timestamps.
-use crate::expression::{self as ex, PropertyValue, Value, style::Paint};
+use crate::expression::{self as ex, GlobalState, PropertyValue, Value, style::Paint};
 use crate::hash::{HashMap, HashSet};
+use crate::style::{Layer, Style};
 use serde_json::Value as J;
 
 /// Resolved transition timing in milliseconds (MapLibre spec default: 300 ms duration, 0 ms delay).
@@ -78,11 +79,38 @@ pub fn is_transitionable(key: Paint) -> bool {
     )
 }
 
+/// A replaced value. `state` holds the `global-state` overrides it was last drawn with, if they
+/// have changed since.
+#[derive(Clone)]
+pub(crate) struct Prior {
+    prop: PropertyValue,
+    state: Option<GlobalState>,
+}
+
+impl From<PropertyValue> for Prior {
+    fn from(prop: PropertyValue) -> Self {
+        Self { prop, state: None }
+    }
+}
+
+impl Prior {
+    fn retain_state(&mut self, changed: &[&str], state: &GlobalState) {
+        if self.state.is_none() && reads_state(&self.prop, changed) {
+            self.state = Some(state.clone());
+        }
+    }
+}
+
+fn reads_state(prop: &PropertyValue, changed: &[&str]) -> bool {
+    let keys = prop.global_state_keys();
+    changed.iter().any(|&key| keys.contains(key))
+}
+
 #[derive(Clone)]
 enum FromValue {
-    Prop(PropertyValue),
+    Prop(Prior),
     Unset,
-    Chained { prev: Box<ActiveTransition>, target: PropertyValue, frozen_ms: Option<f64> },
+    Chained { prev: Box<ActiveTransition>, target: Prior, frozen_ms: Option<f64> },
 }
 
 #[derive(Clone)]
@@ -138,27 +166,56 @@ impl ActiveTransition {
         })
     }
 
-    fn eval_from(&self, now_ms: f64, eval: &impl Fn(&PropertyValue) -> Value) -> Value {
-        match &self.from {
-            FromValue::Prop(prop) => eval(prop),
-            FromValue::Unset => Value::Null,
-            FromValue::Chained { prev, target, frozen_ms } => prev.evaluate(frozen_ms.unwrap_or(now_ms), target, eval),
+    fn retain_state(&mut self, changed: &[&str], state: &GlobalState) {
+        match &mut self.from {
+            FromValue::Prop(prior) => prior.retain_state(changed, state),
+            FromValue::Unset => {}
+            FromValue::Chained { prev, target, .. } => {
+                target.retain_state(changed, state);
+                prev.retain_state(changed, state);
+            }
         }
     }
 
-    pub(crate) fn evaluate(&self, now_ms: f64, to: &PropertyValue, eval: &impl Fn(&PropertyValue) -> Value) -> Value {
+    fn eval_from(&self, now_ms: f64, eval: &impl Fn(&PropertyValue, Option<&GlobalState>) -> Value) -> Value {
+        match &self.from {
+            FromValue::Prop(prior) => eval(&prior.prop, prior.state.as_ref()),
+            FromValue::Unset => Value::Null,
+            FromValue::Chained { prev, target, frozen_ms } => {
+                prev.evaluate_to(frozen_ms.unwrap_or(now_ms), &target.prop, target.state.as_ref(), eval)
+            }
+        }
+    }
+
+    /// `eval` receives the `global-state` overrides to use in place of the current ones, if any.
+    pub(crate) fn evaluate(
+        &self,
+        now_ms: f64,
+        to: &PropertyValue,
+        eval: &impl Fn(&PropertyValue, Option<&GlobalState>) -> Value,
+    ) -> Value {
+        self.evaluate_to(now_ms, to, None, eval)
+    }
+
+    fn evaluate_to(
+        &self,
+        now_ms: f64,
+        to: &PropertyValue,
+        state: Option<&GlobalState>,
+        eval: &impl Fn(&PropertyValue, Option<&GlobalState>) -> Value,
+    ) -> Value {
         if self.involves_unset() {
-            return if self.is_complete(now_ms) { eval(to) } else { Value::Null };
+            return if self.is_complete(now_ms) { eval(to, state) } else { Value::Null };
         }
         let t = self.fraction(now_ms);
         if t >= 1.0 {
-            return eval(to);
+            return eval(to, state);
         }
         if t <= 0.0 {
             return self.eval_from(now_ms, eval);
         }
         let from = self.eval_from(now_ms, eval);
-        let target = eval(to);
+        let target = eval(to, state);
         interpolate_value(from, target, t)
     }
 }
@@ -216,6 +273,9 @@ pub(crate) struct PaintTransitions {
     active: HashMap<(usize, Paint), ActiveTransition>,
     layers: HashSet<usize>,
     now_ms: f64,
+    // Whether the last frame followed a clock. Otherwise a changed style or state has no
+    // animated frame to continue from.
+    clocked: bool,
 }
 
 impl PaintTransitions {
@@ -227,7 +287,13 @@ impl PaintTransitions {
         self.now_ms
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub(crate) fn clocked(&self) -> bool {
+        self.clocked
+    }
+
+    /// Drop every transition for a frame without a clock.
+    pub(crate) fn settle(&mut self) {
+        self.clocked = false;
         self.active.clear();
         self.layers.clear();
     }
@@ -237,6 +303,26 @@ impl PaintTransitions {
             self.active.retain(|(i, _), _| !removed.contains(i));
             self.rebuild_layers();
         }
+    }
+
+    /// Move transitions to the layers of a replacement style. Layers without an entry lose theirs.
+    pub(crate) fn remap(&mut self, layers: &HashMap<usize, usize>) {
+        self.active = std::mem::take(&mut self.active)
+            .into_iter()
+            .filter_map(|((i, key), active)| Some(((*layers.get(&i)?, key), active)))
+            .collect();
+        self.rebuild_layers();
+    }
+
+    /// Keep the overrides in effect before a change for the values being replaced.
+    pub(crate) fn retain_state(&mut self, changed: &[&str], state: &GlobalState) {
+        for active in self.active.values_mut() {
+            active.retain_state(changed, state);
+        }
+    }
+
+    pub(crate) fn record_change(&mut self, change: PaintChange) {
+        self.record(change.layer, change.key, change.from, change.target_unset, change.timing);
     }
 
     pub(crate) fn has_layer(&self, layer_index: usize) -> bool {
@@ -255,7 +341,7 @@ impl PaintTransitions {
         &mut self,
         layer_index: usize,
         key: Paint,
-        old_prop: Option<PropertyValue>,
+        old_prop: Option<Prior>,
         target_unset: bool,
         timing: TransitionTiming,
     ) {
@@ -283,6 +369,7 @@ impl PaintTransitions {
     /// Anchor unstarted transitions to `now_ms` and drop any transitions that have settled.
     pub(crate) fn advance(&mut self, now_ms: f64) {
         self.now_ms = now_ms;
+        self.clocked = true;
         if self.active.is_empty() {
             return;
         }
@@ -306,6 +393,113 @@ impl PaintTransitions {
             self.layers.insert(layer_index);
         }
     }
+}
+
+/// A changed paint value of the current style, ready for [`PaintTransitions::record_change`].
+pub(crate) struct PaintChange {
+    layer: usize,
+    key: Paint,
+    from: Option<Prior>,
+    target_unset: bool,
+    timing: TransitionTiming,
+}
+
+impl PaintChange {
+    pub(crate) fn new(style: &Style, layer: &Layer, old: &ex::style::Layer, key: Paint) -> Self {
+        // GL JS keeps an unset `fill-outline-color` tied to `fill-color` until `now > end`.
+        let unset = |spec: &ex::style::Layer| key == Paint::FillOutlineColor && !spec.paint_properties().is_set(key);
+        let timing = if layer.paint(key).is_feature_constant() {
+            layer.paint_transitions.get(&key).copied().unwrap_or_default().resolve(style.transition)
+        } else {
+            TransitionTiming { duration: 0.0, delay: 0.0 }
+        };
+        Self {
+            layer: layer.index,
+            key,
+            from: (!unset(old)).then(|| old.paint(key).clone().into()),
+            target_unset: unset(layer),
+            timing,
+        }
+    }
+}
+
+/// Transitionable paint properties declared by either layer.
+pub(crate) fn declared_keys(a: &ex::style::Layer, b: Option<&ex::style::Layer>) -> Vec<Paint> {
+    let mut keys = Vec::new();
+    for (name, _) in std::iter::once(a).chain(b).flat_map(|layer| layer.paint_properties().declarations()) {
+        if let Some(key) = <Paint as ex::style::Key>::from_name(name)
+            && is_transitionable(key)
+            && !keys.contains(&key)
+        {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// Transitionable paint properties of `layer` reading one of the `changed` state keys.
+pub(crate) fn state_keys<'a>(layer: &'a ex::style::Layer, changed: &'a [&str]) -> impl Iterator<Item = Paint> + 'a {
+    declared_keys(layer, None).into_iter().filter(|&key| reads_state(layer.paint(key), changed))
+}
+
+/// Paint differences between layers sharing an ID, type and source, as applied by GL JS
+/// `setStyle`. Other layers start with their declared paint. Also returns the matching indices.
+pub(crate) fn style_changes(
+    old: &Style,
+    new: &Style,
+    ctx: &ex::EvalContext,
+) -> (HashMap<usize, usize>, Vec<PaintChange>) {
+    let previous: HashMap<&str, &Layer> = old.layers.iter().map(|layer| (layer.id(), layer)).collect();
+    let mut indices = HashMap::default();
+    let mut changes = Vec::new();
+    for layer in &new.layers {
+        let Some(&before) = previous.get(layer.id()) else { continue };
+        if before.layer_type() != layer.layer_type()
+            || before.source() != layer.source()
+            || before.source_layer() != layer.source_layer()
+        {
+            continue;
+        }
+        indices.insert(before.index, layer.index);
+        for key in declared_keys(before, Some(layer)) {
+            let (a, b) = (before.paint(key), layer.paint(key));
+            let same = before.paint_properties().is_set(key) == layer.paint_properties().is_set(key)
+                || key != Paint::FillOutlineColor;
+            if same
+                && a.is_feature_constant()
+                && b.is_feature_constant()
+                && a.evaluate(ctx).structural_eq(&b.evaluate(ctx))
+            {
+                continue;
+            }
+            changes.push(PaintChange::new(new, layer, before, key));
+        }
+    }
+    (indices, changes)
+}
+
+/// Paint values of `layer` that differ between two sets of `global-state` overrides.
+pub(crate) fn state_changes(
+    style: &Style,
+    layer: &Layer,
+    changed: &[&str],
+    prior: &GlobalState,
+    before: &ex::EvalContext,
+    after: &ex::EvalContext,
+) -> Vec<PaintChange> {
+    state_keys(layer, changed)
+        .filter(|&key| {
+            let prop = layer.paint(key);
+            !prop.is_feature_constant() || !prop.evaluate(before).structural_eq(&prop.evaluate(after))
+        })
+        .map(|key| {
+            let mut change = PaintChange::new(style, layer, layer, key);
+            if let Some(from) = &mut change.from {
+                from.state = Some(prior.clone());
+            }
+            change
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -440,5 +634,115 @@ mod tests {
         let (snap, pending) = r.render_frame_ms(0, Some(1300.0), 0.0).unwrap();
         assert!(!pending);
         assert_eq!(&snap[..4], &[0, 255, 0, 255]);
+    }
+
+    const VIEW: View =
+        View { center: [0., 0.], zoom: 0., bearing: 0., width: 4, height: 4, pixel_ratio: 1., margin: 0, tiled: false };
+
+    /// The first pixel and whether another frame is due.
+    fn frame(r: &mut Renderer, now_ms: f64) -> ([u8; 4], bool) {
+        let (rgba, pending) = r.render_frame_ms(0, Some(now_ms), 0.0).unwrap();
+        (rgba[..4].try_into().unwrap(), pending)
+    }
+
+    fn background(color: serde_json::Value) -> serde_json::Value {
+        json!({
+            "version": 8, "transition": {"duration": 1000}, "sources": {},
+            "layers": [{"id": "bg", "type": "background", "paint": {"background-color": color}}]
+        })
+    }
+
+    #[test]
+    fn style_replacement_transitions_matching_layers() {
+        let red = background(json!("red"));
+        let mut white = background(json!("white"));
+        // Another layer comes first, so the index of `bg` changes too.
+        white["sources"]["v"] = json!({"type": "vector", "tiles": ["/{z}/{x}/{y}"]});
+        white["layers"].as_array_mut().unwrap().insert(0, json!({"id": "below", "type": "background"}));
+        let mut r = Renderer::new(&red.to_string(), VIEW).unwrap();
+        assert_eq!(frame(&mut r, 0.0), ([255, 0, 0, 255], false));
+        r.set_style(&white.to_string()).unwrap();
+        assert_eq!(frame(&mut r, 0.0), ([255, 0, 0, 255], true));
+        assert_eq!(frame(&mut r, 500.0), ([255, 128, 128, 255], true));
+
+        // An unrelated replacement leaves the running transition alone.
+        white["layers"].as_array_mut().unwrap().remove(0);
+        r.set_style(&white.to_string()).unwrap();
+        assert_eq!(frame(&mut r, 500.0), ([255, 128, 128, 255], true));
+        assert_eq!(frame(&mut r, 1000.0), ([255; 4], false));
+
+        // A layer with a new identity starts with its declared paint.
+        let mut renamed = red.clone();
+        renamed["layers"][0]["id"] = json!("other");
+        r.set_style(&renamed.to_string()).unwrap();
+        assert_eq!(frame(&mut r, 1000.0), ([255, 0, 0, 255], false));
+
+        // So does any style after a frame without a clock, including edits not drawn yet.
+        r.render().unwrap();
+        r.set_paint_property("other", "background-color", json!("lime")).unwrap();
+        r.set_style(&background(json!("blue")).to_string()).unwrap();
+        assert_eq!(frame(&mut r, 1000.0), ([0, 0, 255, 255], false));
+    }
+
+    #[test]
+    fn global_state_changes_transition_from_the_previous_overrides() {
+        let mut style = background(json!(["global-state", "color"]));
+        style["state"] = json!({"color": {"default": "red"}, "unused": {"default": 0}});
+        let mut r = Renderer::new(&style.to_string(), VIEW).unwrap();
+        // Overrides set before the first frame are not a visible change.
+        r.set_global_state_json(Some(r#"{"color":"red","unused":1}"#)).unwrap();
+        assert_eq!(frame(&mut r, 0.0), ([255, 0, 0, 255], false));
+        r.set_global_state_json(Some(r#"{"color":"red","unused":2}"#)).unwrap();
+        assert_eq!(frame(&mut r, 0.0), ([255, 0, 0, 255], false));
+
+        r.set_global_state_json(Some(r#"{"color":"white"}"#)).unwrap();
+        assert_eq!(frame(&mut r, 0.0), ([255, 0, 0, 255], true));
+        assert_eq!(frame(&mut r, 500.0), ([255, 128, 128, 255], true));
+
+        // Changing the state again continues from the color on screen.
+        r.set_global_state_json(Some(r#"{"color":"blue"}"#)).unwrap();
+        assert_eq!(frame(&mut r, 500.0), ([255, 128, 128, 255], true));
+        let (middle, pending) = frame(&mut r, 1000.0);
+        assert!(pending && middle[0].abs_diff(128) <= 1 && middle[1].abs_diff(64) <= 1 && middle[2].abs_diff(191) <= 1);
+
+        // A style replacement keeps it running.
+        style["name"] = json!("renamed");
+        r.set_style(&style.to_string()).unwrap();
+        assert_eq!(frame(&mut r, 1000.0), (middle, true));
+        assert_eq!(frame(&mut r, 1500.0), ([0, 0, 255, 255], false));
+
+        // Restoring the default animates back. A static render settles.
+        r.set_global_state(None);
+        assert_eq!(frame(&mut r, 1500.0), ([0, 0, 255, 255], true));
+        assert_eq!(&r.render().unwrap()[..4], &[255, 0, 0, 255]);
+        assert_eq!(frame(&mut r, 1600.0), ([255, 0, 0, 255], false));
+    }
+
+    #[test]
+    fn state_changes_keep_the_start_of_a_paint_transition() {
+        let mut style = background(json!(["global-state", "color"]));
+        style["state"] = json!({"color": {"default": "red"}});
+        let mut r = Renderer::new(&style.to_string(), VIEW).unwrap();
+        frame(&mut r, 0.0);
+        r.set_paint_property("bg", "background-color", json!("white")).unwrap();
+        assert_eq!(frame(&mut r, 0.0), ([255, 0, 0, 255], true));
+        r.set_global_state_json(Some(r#"{"color":"blue"}"#)).unwrap();
+        assert_eq!(frame(&mut r, 500.0), ([255, 128, 128, 255], true));
+    }
+
+    #[test]
+    fn state_default_edits_transition_unless_overridden() {
+        let mut style = background(json!(["global-state", "color"]));
+        style["state"] = json!({"color": {"default": "red"}});
+        let edit = |color: &str| LayerEdit::set_state_default("color", json!(color));
+        let mut r = Renderer::new(&style.to_string(), VIEW).unwrap();
+        frame(&mut r, 0.0);
+        r.apply_layer_edits([edit("white")]).unwrap();
+        assert_eq!(frame(&mut r, 0.0), ([255, 0, 0, 255], true));
+        assert_eq!(frame(&mut r, 500.0), ([255, 128, 128, 255], true));
+        assert_eq!(frame(&mut r, 1000.0), ([255; 4], false));
+        r.set_global_state_json(Some(r#"{"color":"white"}"#)).unwrap();
+        r.apply_layer_edits([edit("blue")]).unwrap();
+        assert_eq!(frame(&mut r, 1000.0), ([255; 4], false));
     }
 }

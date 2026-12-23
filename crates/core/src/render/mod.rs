@@ -2084,8 +2084,9 @@ impl<'a> Ctx<'a> {
             && let Some(key) = key
             && let Some(active) = transitions.get(layer.index, key)
         {
-            return active
-                .evaluate(transitions.now_ms(), prop, &|p| self.eval_paint(layer, p, f, tile, self.transform.zoom));
+            return active.evaluate(transitions.now_ms(), prop, &|p, state| {
+                self.eval_paint_with(layer, p, f, tile, self.transform.zoom, state)
+            });
         }
         self.eval_paint(layer, prop, f, tile, self.transform.zoom)
     }
@@ -2098,9 +2099,25 @@ impl<'a> Ctx<'a> {
         tile: &RenderTile,
         zoom: f64,
     ) -> Value {
+        self.eval_paint_with(layer, p, f, tile, zoom, None)
+    }
+
+    /// `state` replaces the current `global-state` overrides, for a value being transitioned from.
+    fn eval_paint_with(
+        &self,
+        layer: &Layer,
+        p: &PropertyValue,
+        f: Option<&BucketFeature>,
+        tile: &RenderTile,
+        zoom: f64,
+        state: Option<&ex::GlobalState>,
+    ) -> Value {
         let names = self.images.names();
         let lookup = |name: &str| names.contains(name);
         let mut input = self.eval_context(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
+        if let Some(state) = state {
+            input.set_global_state(state.clone());
+        }
         if let Some(f) = f {
             input.set_feature(Some(&f.feature));
             if p.dependencies().contains(ex::analysis::Dependencies::FEATURE_STATE)
