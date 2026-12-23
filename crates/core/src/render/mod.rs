@@ -1983,6 +1983,17 @@ impl<'a> Ctx<'a> {
         CanonicalTileId { z: tile.canonical.z, x: tile.canonical.x, y: tile.canonical.y }
     }
 
+    /// Whether a filter pass already run for the layer's group selected no feature of the tile.
+    /// Never runs the pass itself.
+    pub(crate) fn known_empty(&self, layer: &Layer, tf: &TileFeatures) -> bool {
+        layer.filter_batch.as_ref().is_some_and(|batch| {
+            self.filter_matches
+                .borrow()
+                .get(&(layer.filter_id, tf.tile))
+                .is_some_and(|m| m.features_for(batch).is_empty())
+        })
+    }
+
     /// Filter at the tile's zoom and sort by `sort_key_prop` if set.
     /// Each bucket reads the selected geometry in the form it needs.
     pub fn bucket_features(&self, layer: &Layer, tf: &TileFeatures, sort_key_prop: Option<&str>) -> Vec<BucketFeature> {
