@@ -1350,10 +1350,23 @@ mod tests {
     }
 
     #[test]
-    fn atmosphere_requires_an_explicit_blend_even_with_sky_defaults() {
-        let style = |sky| crate::style::Style::parse(json!({"version":8,"sky":sky,"sources":{},"layers":[]}));
-        assert!(style(json!({})).atmosphere.is_none());
-        assert!(style(json!({"atmosphere-blend":0})).atmosphere.is_some());
+    fn a_sky_without_a_blend_draws_the_default_atmosphere() {
+        let draw = |sky: Option<serde_json::Value>| {
+            let mut style = json!({"version":8,"sources":{},"projection":{"type":"globe"},
+                "light":{"anchor":"viewport","position":[1.5,90,180]},
+                "layers":[{"id":"bg","type":"background","paint":{"background-color":"gray"}}]});
+            if let Some(sky) = sky {
+                style["sky"] = sky;
+            }
+            let view = View { tiled: false, ..View::tile(0, 0, 0, 64) };
+            Renderer::new(&style.to_string(), view).unwrap().render().unwrap()
+        };
+        let default = draw(Some(json!({"atmosphere-blend":0.8})));
+        let hidden = draw(None);
+        assert!(default != hidden);
+        assert!(draw(Some(json!({}))) == default);
+        assert!(draw(Some(json!({"sky-color":"red"}))) == default);
+        assert!(draw(Some(json!({"atmosphere-blend":0}))) == hidden);
     }
 
     #[test]

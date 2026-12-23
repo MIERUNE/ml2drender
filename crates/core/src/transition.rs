@@ -839,12 +839,16 @@ mod tests {
     const GLOBE: View = View { width: 64, height: 64, ..VIEW };
 
     fn globe(sky: serde_json::Value, polar: f64) -> serde_json::Value {
-        json!({
+        let mut style = json!({
             "version": 8, "transition": {"duration": 1000}, "sources": {}, "projection": {"type": "globe"},
             "state": {"blend": {"default": 0.2}},
             "sky": sky, "light": {"anchor": "viewport", "position": [1.5, 90, polar]},
             "layers": [{"id": "bg", "type": "background", "paint": {"background-color": "#123"}}]
-        })
+        });
+        if style["sky"].is_null() {
+            style.as_object_mut().unwrap().remove("sky");
+        }
+        style
     }
 
     fn still(style: &serde_json::Value) -> Vec<u8> {
@@ -867,8 +871,8 @@ mod tests {
             // from, halfway, to
             (globe(blend(0.2), 180.), globe(blend(0.6), 180.), globe(blend(1.0), 180.)),
             (globe(blend(1.0), 100.), globe(blend(1.0), 140.), globe(blend(1.0), 180.)),
-            (globe(json!({}), 180.), globe(blend(0.5), 180.), globe(blend(1.0), 180.)),
-            (globe(blend(1.0), 180.), globe(blend(0.5), 180.), globe(json!({}), 180.)),
+            (globe(json!(null), 180.), globe(blend(0.5), 180.), globe(blend(1.0), 180.)),
+            (globe(blend(1.0), 180.), globe(blend(0.5), 180.), globe(json!(null), 180.)),
         ];
         for (i, (from, middle, to)) in cases.iter().enumerate() {
             assert!(still(from) != still(to), "{i}");
