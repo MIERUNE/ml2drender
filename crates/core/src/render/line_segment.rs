@@ -674,6 +674,87 @@ fn shade_body_span<const CULL: bool>(
     }
 }
 
+/// Shade the pixels `span` of the target, a run of a segment's body on row `yu` from `rx0`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn shade_body<const CULL: bool>(
+    target: &mut Target,
+    span: std::ops::Range<usize>,
+    px_mask: Option<&Mask>,
+    rx0: usize,
+    yu: usize,
+    perp: f32,
+    p_step: f32,
+    paint: &SegPaint,
+) {
+    // Only the end of the image has no room for the last group.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if !CULL
+        && px_mask.is_none()
+        && let Some(px) = target.px.get_mut(span.start..span.start + span.len().next_multiple_of(4))
+    {
+        shade_body_x4(px, span.len(), perp, p_step, paint);
+        return;
+    }
+    let row_occ: &[u8] = if CULL { &target.occ[span.clone()] } else { &[] };
+    shade_body_span::<CULL>(&mut target.px[span], row_occ, target.layer, px_mask, rx0, yu, perp, p_step, paint);
+}
+
+/// `shade_body_span` without a mask or culling, four pixels at a time and bit for bit the same.
+/// Rows of a thin line hold about four pixels, so a partial group goes through the vectors too:
+/// `px` is `len` pixels padded to whole groups, and the padding keeps its values.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn shade_body_x4(px: &mut [[u8; 4]], len: usize, mut perp: f32, p_step: f32, paint: &SegPaint) {
+    use core::arch::wasm32::*;
+    let Blender { c255, bias, ca } = paint.blender;
+    let one = f32x4_splat(1.0);
+    for (i, group) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        // Step like the scalar loop, so that rounding accumulates the same way.
+        let p1 = perp + p_step;
+        let p2 = p1 + p_step;
+        let p3 = p2 + p_step;
+        let dist = f32x4_abs(f32x4(perp, p1, p2, p3));
+        perp = p3 + p_step;
+        let inside = i32x4_gt(i32x4_splat((len - i * 4) as i32), i32x4(0, 1, 2, 3));
+        let keep = v128_and(f32x4_lt(dist, f32x4_splat(paint.outset_f)), inside);
+        if !v128_any_true(keep) {
+            continue;
+        }
+        let ramp = f32x4_mul(f32x4_sub(f32x4_splat(paint.outset_f), dist), f32x4_splat(paint.inv_blur));
+        let alpha = v128_bitselect(one, f32x4_pmin(one, ramp), f32x4_le(dist, f32x4_splat(paint.inner_r)));
+        let inv = f32x4_sub(one, f32x4_mul(f32x4_splat(ca), alpha));
+        let old = {
+            let [a, b, c, d] = group.map(u32::from_ne_bytes);
+            u32x4(a, b, c, d)
+        };
+        // `Blender::blend` of one pixel, whose channels are the lanes of `dst`.
+        let blend = |dst: v128, alpha: v128, inv: v128| {
+            let v = f32x4_add(f32x4_mul(c255, alpha), f32x4_mul(f32x4_convert_u32x4(dst), inv));
+            i32x4_trunc_sat_f32x4(f32x4_add(v, bias))
+        };
+        macro_rules! pixel {
+            ($dst:expr, $lane:literal) => {
+                blend(
+                    $dst,
+                    i32x4_shuffle::<$lane, $lane, $lane, $lane>(alpha, alpha),
+                    i32x4_shuffle::<$lane, $lane, $lane, $lane>(inv, inv),
+                )
+            };
+        }
+        let (lo, hi) = (u16x8_extend_low_u8x16(old), u16x8_extend_high_u8x16(old));
+        let ab = u16x8_narrow_i32x4(pixel!(u32x4_extend_low_u16x8(lo), 0), pixel!(u32x4_extend_high_u16x8(lo), 1));
+        let cd = u16x8_narrow_i32x4(pixel!(u32x4_extend_low_u16x8(hi), 2), pixel!(u32x4_extend_high_u16x8(hi), 3));
+        let new = v128_bitselect(u8x16_narrow_i16x8(ab, cd), old, keep);
+        *group = [
+            u32x4_extract_lane::<0>(new).to_ne_bytes(),
+            u32x4_extract_lane::<1>(new).to_ne_bytes(),
+            u32x4_extract_lane::<2>(new).to_ne_bytes(),
+            u32x4_extract_lane::<3>(new).to_ne_bytes(),
+        ];
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize_segment<const CULL: bool>(
     target: &mut Target,
@@ -779,13 +860,11 @@ fn rasterize_segment<const CULL: bool>(
         let row_base = yu * w;
         let start_idx = row_base + rx0;
         let end_idx = row_base + rx1;
-        let row_px = &mut target.px[start_idx..end_idx];
-        let row_occ: &[u8] = if CULL { &target.occ[start_idx..end_idx] } else { &[] };
         let cx0 = rx0 as f64 + 0.5;
         let perp0 = ((cx0 - a[0]) * nx + (cy - a[1]) * ny) as f32;
 
         if flat_both && pattern.is_none() {
-            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, yu, perp0, p_step, paint);
+            shade_body::<CULL>(target, start_idx..end_idx, px_mask, rx0, yu, perp0, p_step, paint);
             continue;
         }
 
@@ -797,10 +876,12 @@ fn rasterize_segment<const CULL: bool>(
         let need_end = !matches!(end.shape, EndShape::Flat) && (ab0 > 0.0 || ab0 + span_dx > 0.0);
 
         if !need_start && !need_end && pattern.is_none() {
-            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, yu, perp0, p_step, paint);
+            shade_body::<CULL>(target, start_idx..end_idx, px_mask, rx0, yu, perp0, p_step, paint);
             continue;
         }
 
+        let row_px = &mut target.px[start_idx..end_idx];
+        let row_occ: &[u8] = if CULL { &target.occ[start_idx..end_idx] } else { &[] };
         let mut perp = perp0;
         let mut along_a = aa0;
         let mut along_b = ab0;
