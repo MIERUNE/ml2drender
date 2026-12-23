@@ -175,8 +175,6 @@ impl Style {
     pub fn parse(json: J) -> Self {
         #[cfg(feature = "font-faces")]
         let font_faces = crate::symbol::opentype::FontFaces::parse(&json["font-faces"]).map(Rc::new);
-        // The compiled sky also contains defaults. Only an explicit blend opts in.
-        let has_atmosphere = json.pointer("/sky/atmosphere-blend").is_some();
         let transition = TransitionTiming::from_root(json.get("transition"));
         let atmosphere_timing = ["/sky/atmosphere-blend-transition", "/light/position-transition"]
             .map(|path| json.pointer(path).and_then(PartialTransition::parse).unwrap_or_default());
@@ -190,7 +188,6 @@ impl Style {
         let parts = parsed.into_parts();
         let atmosphere = parts
             .sky
-            .filter(|_| has_atmosphere)
             .map(|sky| Rc::new(crate::render::atmosphere::Atmosphere::new(sky, parts.light, atmosphere_timing)));
         let (mut layers, symbols) = Self::prepare_layers(&parts.layers);
         for (layer, transitions) in layers.iter_mut().zip(layer_transitions) {
