@@ -197,7 +197,10 @@ await update({ style, view, globalState: { selectedId } });
   a new renderer so the old download cannot block publication.
 - `render(nowMs?)` returns a frame or `undefined` before publication, after disposal or when overtaken.
   `present` returns false for another session's frame, an old revision or an already presented sequence.
-  Pass nondecreasing milliseconds to control Wasm fades. Native renders are static.
+  Pass nondecreasing milliseconds to control Wasm fades and paint transitions. Native renders are static.
+- Changed paint follows the style's `transition` settings, including changes from `globalState` and those
+  submitted with other style changes. A layer whose ID, type or source changes starts with its new paint,
+  as does an update that starts a new renderer.
 - Wasm's `progressive: true` uses the same cache requirements as `onInvalidate`. Subscribe to redraw
   as resources arrive. Only `needsRedraw` requests a follow-up animation frame.
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
@@ -573,7 +576,8 @@ lower end and exclusive at the upper end. Pass `None` to remove a bound (unlike 
 check `needs()` and supply missing resources before rendering. Changing `text-field` can require
 additional glyphs. Vector tiles initially keep only attributes the style uses. If an edit needs
 a discarded attribute, the renderer requests that source's tiles again. The host can serve these
-requests from a byte cache. Edits take effect immediately without transitions.
+requests from a byte cache. Edits take effect immediately in `render()`. Frames from `render_frame_ms` with a
+clock follow the style's paint transitions.
 
 ### Updating individual GeoJSON features in Rust
 
@@ -627,7 +631,9 @@ renderer unchanged.
 
 Call `needs()` again after replacement. The renderer can reuse tiles with enough decoded
 attributes, resolved TileJSON, image textures, sprites and fonts. It rebuilds layer buckets
-and clears fades so that the first frame uses the replacement style.
+and clears fades so that the first frame uses the replacement style. If the last frame came from
+`render_frame_ms` with a clock, layers that keep their ID, type and source transition to their new paint,
+as with `set_global_state`.
 
 ## Style fonts
 

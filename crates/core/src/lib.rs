@@ -1420,7 +1420,16 @@ impl Renderer {
         self.requested.get_mut().clear();
         self.fades = None;
         self.raster_fades = None;
-        self.paint_transitions.clear();
+        if self.paint_transitions.clocked() {
+            let ctx = self.eval_context(self.transform.zoom);
+            let (layers, changes) = transition::style_changes(&self.style, &compiled.style, &ctx);
+            self.paint_transitions.remap(&layers);
+            for change in changes {
+                self.paint_transitions.record_change(change);
+            }
+        } else {
+            self.paint_transitions.settle();
+        }
         self.style = compiled.style.clone();
         self.style_revision = 0;
         self.bucket_inputs = render::bucket_inputs(&self.style.layers);
@@ -1633,6 +1642,20 @@ impl Renderer {
             invalidated_layouts.into_iter().map(|(s, ls)| (s.to_owned(), ls)).collect();
         let invalidated_rounded: Vec<(String, hash::HashSet<usize>)> =
             invalidated_rounded.into_iter().map(|(s, ls)| (s.to_owned(), ls)).collect();
+        if self.paint_transitions.clocked() {
+            let prior = self.global_state.clone().unwrap_or_default();
+            let before = self.eval_context(self.transform.zoom);
+            let after = before.clone().with_global_state(state.clone().unwrap_or_default());
+            let changes: Vec<_> = (self.style.state_readers.iter())
+                .flat_map(|&(i, _)| {
+                    transition::state_changes(&self.style, &self.style.layers[i], &changed, &prior, &before, &after)
+                })
+                .collect();
+            self.paint_transitions.retain_state(&changed, &prior);
+            for change in changes {
+                self.paint_transitions.record_change(change);
+            }
+        }
         self.invalidate_frame();
         self.global_state = state;
         if update_projection {
@@ -2692,7 +2715,10 @@ impl Renderer {
         let p = layer.paint(key);
         let eval_ctx = self.eval_context(self.transform.zoom);
         let value = match self.paint_transitions.get(layer.index, key) {
-            Some(active) => active.evaluate(self.paint_transitions.now_ms(), p, &|prop| prop.evaluate(&eval_ctx)),
+            Some(active) => active.evaluate(self.paint_transitions.now_ms(), p, &|prop, state| match state {
+                Some(state) => prop.evaluate(&eval_ctx.clone().with_global_state(state.clone())),
+                None => prop.evaluate(&eval_ctx),
+            }),
             None => p.evaluate(&eval_ctx),
         };
         let opacity = render::num(&value);
@@ -2999,7 +3025,7 @@ impl Renderer {
         }
         self.fades = None;
         self.raster_fades = None;
-        self.paint_transitions.clear();
+        self.paint_transitions.settle();
         self.render_inner(Some(oldest), None, None)
     }
 
@@ -3061,7 +3087,7 @@ impl Renderer {
         }
         match now_ms {
             Some(ms) => self.paint_transitions.advance(ms),
-            None => self.paint_transitions.clear(),
+            None => self.paint_transitions.settle(),
         }
         let paint_pending = now_ms.is_some() && !self.paint_transitions.is_empty();
         let mut fades = self.fades.take();

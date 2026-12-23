@@ -10,11 +10,13 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { createMapSession, createMercatorMotion, fitMercatorBounds, type LayerEdit, MapRenderer, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from './camera.ts';
 import { checkSession } from './session.ts';
+import { checkTransitions } from './transitions.ts';
 import { symbolResources } from './symbol-resources.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 await checkCamera(createMapSession({ wasm }), transformMercatorView, fitMercatorBounds, createMercatorMotion);
 await checkSession(options => createMapSession({ ...options, wasm }));
+await checkTransitions(options => createMapSession({ ...options, wasm }));
 
 // A stationary pointer follows presentation even when only the resources changed.
 {
