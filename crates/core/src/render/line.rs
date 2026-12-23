@@ -745,6 +745,13 @@ struct LineBucket {
     features: Vec<BucketFeature>,
     geom: std::cell::RefCell<LineGeom>,
     overscaling: f64,
+    bounds: [f64; 4],
+}
+
+impl super::GeometryBucket for LineBucket {
+    fn bounds(&self) -> [f64; 4] {
+        self.bounds
+    }
 }
 
 #[cfg(test)]
@@ -852,7 +859,8 @@ impl LineBucket {
             raw.points.shrink_to_fit();
             raw.path_starts.shrink_to_fit();
             raw.lines.shrink_to_fit();
-            return Self { features, geom: std::cell::RefCell::new(LineGeom::Raw(raw)), overscaling };
+            let bounds = super::point_bounds(raw.points.iter());
+            return Self { features, geom: std::cell::RefCell::new(LineGeom::Raw(raw)), overscaling, bounds };
         }
 
         let layout = |f| {
@@ -910,6 +918,7 @@ impl LineBucket {
         compact_features(&mut features, &mut lines, ctx.keeps_bucket_features(layer));
         Self {
             features,
+            bounds: super::point_bounds(b.vertices.iter().map(|v| &v.pos)),
             geom: std::cell::RefCell::new(LineGeom::Tessellated(TessellatedLines::from_builder(b, lines))),
             overscaling,
         }
@@ -1066,7 +1075,6 @@ pub fn draw_line(
     let bounded_projection = projected.is_some_and(|w| w.bounded_aspect());
     let can_thin_base = !target.counting_fragments() && !has_gradient && !has_pattern && dpr > 0.0 && dpr.is_finite();
     let can_thin_layer = can_thin_base && is_mercator;
-    let key = super::BucketKey::geometry(layer, ctx);
     let mut seg_scratch = super::line_segment::Scratch::default();
     let mut vertex_scratch = VertexScratch::default();
     for tf in tiles {
@@ -1079,7 +1087,7 @@ pub fn draw_line(
         }
         // An empty layout stays empty until its bucket is invalidated. Skip
         // translation, paint, dash textures and thin-line setup on that tile.
-        let cached = tf.cached_bucket::<LineBucket>(key);
+        let cached = tf.cached_geometry::<LineBucket>(layer, ctx, 0.0, false);
         if cached.as_deref().is_some_and(LineBucket::is_empty) {
             continue;
         }
@@ -1176,7 +1184,7 @@ pub fn draw_line(
         let bucket = match cached {
             Some(bucket) => bucket,
             None => {
-                let bucket = tf.store_bucket(key, LineBucket::new(layer, ctx, tf, prefer_raw));
+                let bucket = tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, prefer_raw));
                 if bucket.is_empty() {
                     continue;
                 }

@@ -1439,6 +1439,7 @@ impl Renderer {
         if next.is_some() {
             self.output_space = None;
         }
+        let shares = matches!(&next, Some(ActiveProjection::Globe { warp, .. }) if warp.globeness() == 1.0);
         // A globe CRS includes the camera center and radius. During fractional
         // zooms the same tiles can stay visible indefinitely, so tile eviction
         // alone cannot bound the number of projected meshes on each tile.
@@ -1452,6 +1453,7 @@ impl Renderer {
                         BucketKey::Geometry { crs, .. } | BucketKey::RoundedFill { crs, .. } => {
                             *crs != Some(warp.crs_key)
                         }
+                        BucketKey::Globe { .. } => shares,
                         BucketKey::Symbol { .. } => true,
                     });
                 }
@@ -3552,6 +3554,9 @@ impl Renderer {
                 for buckets in src.buckets.borrow().values() {
                     let mut cache = buckets.borrow_mut();
                     cache.remove(&key);
+                    cache.retain(
+                        |k, _| !matches!(k, render::BucketKey::Globe {layout,..} if *layout == layer.bucket_id),
+                    );
                     if rounded {
                         cache.retain(|k, _| !matches!(k, render::BucketKey::RoundedFill {layout,..} if *layout == layer.bucket_id));
                     }
@@ -8892,7 +8897,7 @@ mod tests {
             for buckets in r.sources["g"].buckets.borrow().values() {
                 for (key, bucket) in buckets.borrow().iter() {
                     count[match key {
-                        BucketKey::Geometry { .. } => 0,
+                        BucketKey::Geometry { .. } | BucketKey::Globe { .. } => 0,
                         BucketKey::RoundedFill { .. } => 1,
                         BucketKey::Symbol { .. } => {
                             let first = symbol.get_or_insert_with(|| Rc::clone(bucket));
@@ -8904,6 +8909,72 @@ mod tests {
             }
             assert_eq!(count, [2, 1, 1], "zoom {}", camera.zoom);
         }
+    }
+
+    #[test]
+    fn globe_cameras_share_buckets_inside_the_horizon() {
+        use render::BucketKey;
+        // Large and small shapes in every part of the world, some with holes.
+        let mut features = Vec::new();
+        for (i, lng) in (-180..180).step_by(30).enumerate() {
+            for (j, lat) in (-80..80).step_by(20).enumerate() {
+                let ring = |inset: f64| {
+                    let (w, s) = (lng as f64 + inset, lat as f64 + inset);
+                    let (e, n) = (lng as f64 + 27. - inset, lat as f64 + 17. - inset);
+                    serde_json::json!([[w, s], [e, s + 1.], [e - 2., n], [w + 3., n - 1.], [w, s]])
+                };
+                let rings = if (i + j) % 2 == 0 { vec![ring(0.), ring(5.)] } else { vec![ring(1.)] };
+                features.push(serde_json::json!({"type": "Feature", "properties": {},
+                    "geometry": {"type": "Polygon", "coordinates": rings}}));
+            }
+        }
+        let style = serde_json::json!({
+            "version": 8, "projection": {"type": "globe"},
+            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": features}}},
+            "layers": [
+                {"id": "fill", "type": "fill", "source": "g",
+                 "paint": {"fill-color": "#36a", "fill-opacity": 0.6, "fill-outline-color": "#123"}},
+                {"id": "line", "type": "line", "source": "g", "paint": {"line-color": "#c42", "line-width": 3}}
+            ]
+        })
+        .to_string();
+        let view = |zoom, lng, lat, bearing| View {
+            zoom,
+            center: [lng, lat],
+            bearing,
+            width: 240,
+            height: 240,
+            tiled: false,
+            ..View::tile(0, 0, 0, 512)
+        };
+        let shared = |r: &Renderer| {
+            let cache = r.sources["g"].buckets.borrow();
+            cache.values().any(|b| b.borrow().keys().any(|k| matches!(k, BucketKey::Globe { .. })))
+        };
+        let mut r = Renderer::new(&style, view(4., 10., 20., 0.)).unwrap();
+        let mut reused = 0;
+        // Pan and zoom so that tiles move toward, across and away from the horizon.
+        for i in 0..60 {
+            let t = i as f64;
+            let camera = match i % 3 {
+                0 => view(5. + (t * 0.1).sin(), 10. + t * 0.1, 20. + t * 0.1, 0.),
+                1 => view(2.2 + (t * 0.3).sin(), 10. + t * 3., 60. - t * 2., t * 7.),
+                _ => view(3.1, 170. + t * 0.5, -50. + t, 0.),
+            };
+            r.set_view(camera);
+            cache_profile::record(|c| c.hits = 0);
+            assert!(r.needs().is_empty());
+            let pixels = r.render().unwrap();
+            // Every camera here differs, so any cached bucket was shared.
+            cache_profile::record(|c| reused += c.hits);
+            let mut fresh = Renderer::new(&style, camera).unwrap();
+            assert!(fresh.needs().is_empty());
+            assert!(pixels == fresh.render().unwrap(), "camera {i}");
+        }
+        assert!(reused > 0 && shared(&r));
+        // Mercator cannot use them, so they are released with the globe.
+        r.set_view(view(13., 10., 20., 0.));
+        assert!(!shared(&r));
     }
 
     #[test]
