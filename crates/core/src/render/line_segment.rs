@@ -470,7 +470,13 @@ impl PathPainter {
                 let length = (b[0] - a[0]) * u[0] + (b[1] - a[1]) * u[1];
                 (d, from, (to - from) / length, length)
             });
-            rasterize_segment::<CULL>(target, mask, &self.paint, a, b, u, start, end, pattern);
+            // Opaque lines with a wide core store most pixels without blending, which one at a time is faster.
+            let thin = self.paint.opaque_px.is_none() || self.paint.inner_r < 1.0;
+            if GROUPED_ROWS && !CULL && pattern.is_none() && thin {
+                rasterize_segment::<false, true>(target, mask, &self.paint, a, b, u, start, end, None);
+            } else {
+                rasterize_segment::<CULL, false>(target, mask, &self.paint, a, b, u, start, end, pattern);
+            }
             start = next;
         }
     }
@@ -676,8 +682,17 @@ fn shade_body_span<const CULL: bool>(
     }
 }
 
+/// Whether `simd::body_run` is available.
+const GROUPED_ROWS: bool = cfg!(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    target_arch = "x86_64",
+    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+));
+
+/// `GROUPED` blends solid rows four pixels at a time. It is a separate instance because having both
+/// loops in one function slows down the scalar one.
 #[allow(clippy::too_many_arguments)]
-fn rasterize_segment<const CULL: bool>(
+fn rasterize_segment<const CULL: bool, const GROUPED: bool>(
     target: &mut Target,
     mask: Option<&Mask>,
     paint: &SegPaint,
@@ -729,6 +744,7 @@ fn rasterize_segment<const CULL: bool>(
     let mut cx_mid = if steep { a[0] + (y0 as f64 + 0.5 - a[1]) * slope_x } else { 0.0 };
     let p_step = nx as f32;
     let u_step = ux as f32;
+    let flat_both = matches!(start.shape, EndShape::Flat) && matches!(end.shape, EndShape::Flat);
 
     for y in y0..=y1 {
         let cy = y as f64 + 0.5;
@@ -783,6 +799,13 @@ fn rasterize_segment<const CULL: bool>(
         let cx0 = rx0 as f64 + 0.5;
         let perp0 = ((cx0 - a[0]) * nx + (cy - a[1]) * ny) as f32;
 
+        if !GROUPED && flat_both && pattern.is_none() {
+            let row_occ: &[u8] = if CULL { &target.occ[start_idx..end_idx] } else { &[] };
+            let row_px = &mut target.px[start_idx..end_idx];
+            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, yu, perp0, p_step, paint);
+            continue;
+        }
+
         // Check whether this row actually reaches past a non-flat endpoint.
         let aa0 = ((cx0 - a[0]) * ux + (cy - a[1]) * uy) as f32;
         let ab0 = ((cx0 - b[0]) * ux + (cy - b[1]) * uy) as f32;
@@ -796,7 +819,7 @@ fn rasterize_segment<const CULL: bool>(
             target_arch = "x86_64",
             all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
         ))]
-        if body && !CULL && px_mask.is_none() {
+        if GROUPED && body && px_mask.is_none() {
             let len = rx1 - rx0;
             // The last pixels of the target may leave no room for a whole group.
             if let Some(px) = target.px.get_mut(start_idx..start_idx + len.next_multiple_of(4)) {
