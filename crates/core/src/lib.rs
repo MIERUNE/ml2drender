@@ -1055,6 +1055,65 @@ impl PromoteId {
     }
 }
 
+impl CompiledSource {
+    // Initial compilation and incremental additions must interpret the same
+    // TileJSON overrides, promoted IDs, projection and image coordinates.
+    fn parse(
+        mut src: J,
+        identity_proj: bool,
+        script_check: &(dyn Fn(&str) -> bool + Sync),
+    ) -> (Self, Option<PromoteId>) {
+        let mut promote = None;
+        let inline = src.as_object_mut().and_then(|o| o.shift_remove("data")).unwrap_or(J::Null);
+        let ty = src["type"].as_str().unwrap_or("").to_string();
+        let dem_factors = dem_factors_from(&src);
+        if ty == "vector" {
+            match &src["promoteId"] {
+                J::String(key) if !key.is_empty() => {
+                    promote = Some(PromoteId::Single(key.clone()));
+                }
+                J::Object(map) => {
+                    let by_layer = map.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect();
+                    promote = Some(PromoteId::ByLayer(by_layer));
+                }
+                _ => {}
+            }
+        }
+        let data = match ty.as_str() {
+            // Like MapLibre, a TileJSON `url` is fetched even when the style also lists
+            // `tiles`; the style's fields then override the document's.
+            "vector" | "raster" | "raster-dem" => match src["url"].as_str() {
+                Some(url) if !url.is_empty() => Data::Pending(
+                    url.to_string(),
+                    PendingConfig::TileJson(Box::new(TileJsonOverrides::from_json(&src))),
+                ),
+                _ => Data::Tiled(tilejson_from(&src, &TileJsonOverrides::default())),
+            },
+            "geojson" => {
+                let config = GeoJsonConfig::from_json(&src, identity_proj);
+                match inline {
+                    J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
+                    data => Data::GeoJson {
+                        index: Rc::new(config.build(data, script_check, true)),
+                        inline: Some(Rc::new(config)),
+                    },
+                }
+            }
+            "image" => {
+                let c = |i: usize| {
+                    [src["coordinates"][i][0].as_f64().unwrap_or(0.0), src["coordinates"][i][1].as_f64().unwrap_or(0.0)]
+                };
+                // An image source without a `url` starts empty: there is nothing to fetch.
+                let url = src["url"].as_str().unwrap_or("").to_string();
+                let texture = url.is_empty().then_some(None);
+                Data::Image { url, coordinates: [c(0), c(1), c(2), c(3)], texture }
+            }
+            _ => Data::Failed,
+        };
+        (Self { ty, dem_factors, data, requirements: Default::default() }, promote)
+    }
+}
+
 impl CompiledStyle {
     /// Check a session overlay in its own namespace before mixing it with the
     /// base. The session suspends layers waiting for a local source. All other
@@ -1119,58 +1178,12 @@ impl CompiledStyle {
         let script_check = style.script_check();
         #[cfg(not(feature = "font-faces"))]
         let script_check = &crate::symbol::is_supported_script;
-        for (id, mut src) in sources_json {
-            let inline = src.as_object_mut().and_then(|o| o.shift_remove("data")).unwrap_or(J::Null);
-            let ty = src["type"].as_str().unwrap_or("").to_string();
-            let dem_factors = dem_factors_from(&src);
-            if ty == "vector" {
-                match &src["promoteId"] {
-                    J::String(key) if !key.is_empty() => {
-                        promote_ids.insert(id.clone(), PromoteId::Single(key.clone()));
-                    }
-                    J::Object(map) => {
-                        let by_layer =
-                            map.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect();
-                        promote_ids.insert(id.clone(), PromoteId::ByLayer(by_layer));
-                    }
-                    _ => {}
-                }
+        for (id, src) in sources_json {
+            let (source, promote) = CompiledSource::parse(src, identity_proj, script_check);
+            if let Some(promote) = promote {
+                promote_ids.insert(id.clone(), promote);
             }
-            let data = match ty.as_str() {
-                // Like MapLibre, a TileJSON `url` is fetched even when the style also lists
-                // `tiles`; the style's fields then override the document's.
-                "vector" | "raster" | "raster-dem" => match src["url"].as_str() {
-                    Some(url) if !url.is_empty() => Data::Pending(
-                        url.to_string(),
-                        PendingConfig::TileJson(Box::new(TileJsonOverrides::from_json(&src))),
-                    ),
-                    _ => Data::Tiled(tilejson_from(&src, &TileJsonOverrides::default())),
-                },
-                "geojson" => {
-                    let config = GeoJsonConfig::from_json(&src, identity_proj);
-                    match inline {
-                        J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
-                        data => Data::GeoJson {
-                            index: Rc::new(config.build(data, script_check, true)),
-                            inline: Some(Rc::new(config)),
-                        },
-                    }
-                }
-                "image" => {
-                    let c = |i: usize| {
-                        [
-                            src["coordinates"][i][0].as_f64().unwrap_or(0.0),
-                            src["coordinates"][i][1].as_f64().unwrap_or(0.0),
-                        ]
-                    };
-                    // An image source without a `url` starts empty: there is nothing to fetch.
-                    let url = src["url"].as_str().unwrap_or("").to_string();
-                    let texture = url.is_empty().then_some(None);
-                    Data::Image { url, coordinates: [c(0), c(1), c(2), c(3)], texture }
-                }
-                _ => Data::Failed,
-            };
-            sources.insert(id, CompiledSource { ty, dem_factors, data, requirements: Default::default() });
+            sources.insert(id, source);
         }
         #[cfg(not(feature = "font-faces"))]
         let mut style = parse(json);
