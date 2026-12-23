@@ -6030,6 +6030,69 @@ mod tests {
     }
 
     #[test]
+    fn shared_icons_follow_sprite_updates_and_preserve_feature_templates() {
+        use serde_json::json;
+        let style = |icon: J| {
+            json!({
+                "version": 8,
+                "sources": {"s": {"type":"geojson", "data":{"type":"FeatureCollection", "features":[
+                    {"type":"Feature","properties":{"kind":"a"},"geometry":{"type":"Point","coordinates":[-45,0]}},
+                    {"type":"Feature","properties":{"kind":"b"},"geometry":{"type":"Point","coordinates":[45,0]}}
+                ]}}},
+                "layers":[{"id":"pins","source":"s","type":"symbol","layout":{"icon-image":icon}}]
+            })
+            .to_string()
+        };
+        let render = |icon| {
+            let mut r = Renderer::new(&style(icon), View::tile(0, 0, 0, 512)).unwrap();
+            let png = |color: [u8; 4]| encode_png(&color.repeat(64), 8, 8).unwrap();
+            r.add_image("pin-a", &png([255, 0, 0, 255]), 1., false).unwrap();
+            r.add_image("pin-b", &png([0, 0, 255, 255]), 1., false).unwrap();
+            r
+        };
+        let mut mixed = render(json!("pin-{kind}"));
+        let pixels = mixed.render().unwrap();
+        for (x, color) in [(192, [255, 0, 0, 255]), (320, [0, 0, 255, 255])] {
+            let offset = (256 * 512 + x) * 4;
+            assert_eq!(&pixels[offset..offset + 4], &color);
+        }
+        assert!(pixels == render(json!(["image", ["concat", "pin-", ["get", "kind"]]])).render().unwrap());
+        let mut fallback = render(json!(["coalesce", ["image", "pin-b"], ["image", "pin-a"]]));
+        let blue = fallback.render().unwrap();
+        assert!(blue == render(json!("pin-b")).render().unwrap());
+        fallback.remove_image("pin-b").unwrap();
+        let red = fallback.render().unwrap();
+        assert!(red != blue);
+        assert!(red == render(json!("pin-a")).render().unwrap());
+    }
+
+    #[test]
+    fn shared_symbol_paint_tracks_sdf_size_changes() {
+        use serde_json::json;
+        let render = |opacity: J| {
+            let style = json!({
+                "version": 8,
+                "sources": {"s": {"type":"geojson", "data":{"type":"FeatureCollection", "features":[
+                    {"type":"Feature","properties":{"size":1},"geometry":{"type":"Point","coordinates":[-45,0]}},
+                    {"type":"Feature","properties":{"size":2},"geometry":{"type":"Point","coordinates":[45,0]}}
+                ]}}},
+                "layers":[{"id":"pins","source":"s","type":"symbol",
+                    "layout":{"icon-image":"pin","icon-size":["get","size"]},
+                    "paint":{"icon-opacity":opacity,"icon-color":"red"}}]
+            });
+            let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+            // A distance close to the SDF edge gives different coverage at each size.
+            let png = encode_png(&[180; 8 * 8 * 4], 8, 8).unwrap();
+            r.add_image("pin", &png, 1., true).unwrap();
+            r.render().unwrap()
+        };
+        let pixels = render(json!(0.75));
+        let alpha = |x: usize| pixels[(256 * 512 + x) * 4 + 3];
+        assert_ne!(alpha(192), alpha(320));
+        assert!(pixels == render(json!(["case", ["has", "size"], 0.75, 0.5])));
+    }
+
+    #[test]
     fn icon_rotation_uses_fractional_display_zoom() {
         use serde_json::json;
         let render =

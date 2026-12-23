@@ -322,7 +322,7 @@ pub struct SymbolFeature {
     /// Temporary layout paths. Adjacent line labels may merge them.
     pub geometry: Vec<Vec<P>>,
     pub text: Option<FeatureText>,
-    pub icon: Option<String>,
+    icon: Option<FeatureIcon>,
     pub sort_key: Option<f64>,
 }
 
@@ -362,11 +362,7 @@ impl BucketSymbol {
             }
             None => (Box::default(), Box::default(), None),
         };
-        let icon_hash = feature.icon.map(|icon| {
-            let mut hash = FxHasher::default();
-            icon.hash(&mut hash);
-            hash.finish()
-        });
+        let icon_hash = feature.icon.map(|icon| icon.hash);
         Self { f: feature.f, text, text_colors, text_hash, icon_hash, sort_key: feature.sort_key }
     }
 }
@@ -630,14 +626,67 @@ fn feature_text(
     Some(FeatureText { formatted: text, font_stack })
 }
 
-fn feature_icon(layer: &Layer, ctx: &Ctx, tile: &RenderTile, icon_tokens: bool, f: &BucketFeature) -> Option<String> {
-    let name = match ctx.layout(layer, crate::expression::style::Layout::IconImage, Some(f), tile) {
-        Value::ResolvedImage(i) => i.name.clone(),
-        Value::String(s) if icon_tokens => resolve_tokens(&f.feature.properties, &s),
-        Value::String(s) => s.to_string(),
-        _ => return None,
-    };
-    (!name.is_empty()).then_some(name)
+// Keep the name hash even for missing images. Fade matching and line clipping
+// distinguish a named icon from an empty icon-image.
+#[derive(Clone)]
+struct FeatureIcon {
+    hash: u64,
+    image: Option<Rc<crate::sprite::StyleImage>>,
+}
+
+impl FeatureIcon {
+    fn resolve(ctx: &Ctx, name: &str) -> Option<Self> {
+        if name.is_empty() {
+            return None;
+        }
+        let mut hash = FxHasher::default();
+        name.hash(&mut hash);
+        Some(Self { hash: hash.finish(), image: ctx.images.get(name).cloned() })
+    }
+
+    fn from_value(ctx: &Ctx, value: &Value) -> Option<Self> {
+        match value {
+            Value::ResolvedImage(i) => Self::resolve(ctx, &i.name),
+            Value::String(s) => Self::resolve(ctx, s),
+            _ => None,
+        }
+    }
+}
+
+// The VM sees a literal token template as feature-independent. Only the
+// renderer expands its fields, so share the template but not the result.
+enum IconInput<'a> {
+    Shared(Option<FeatureIcon>),
+    Template(Arc<str>),
+    Dynamic(&'a PropertyValue),
+}
+
+impl<'a> IconInput<'a> {
+    fn new(layer: &'a Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
+        let key = crate::expression::style::Layout::IconImage;
+        let prop = layer.layout(key);
+        if !prop.is_feature_constant() {
+            return Self::Dynamic(prop);
+        }
+        let value = ctx.eval(prop, None, tile, tile.overscaled_z as f64);
+        if let Value::String(s) = &value
+            && s.contains('{')
+            && layer.layout_properties().resolves_tokens(key)
+        {
+            return Self::Template(Arc::clone(s));
+        }
+        Self::Shared(FeatureIcon::from_value(ctx, &value))
+    }
+
+    fn get(&self, ctx: &Ctx, tile: &RenderTile, f: &BucketFeature) -> Option<FeatureIcon> {
+        match self {
+            Self::Shared(icon) => icon.clone(),
+            Self::Template(s) => FeatureIcon::resolve(ctx, &resolve_tokens(&f.feature.properties, s)),
+            Self::Dynamic(prop) => {
+                FeatureIcon::from_value(ctx, &ctx.eval(prop, Some(f), tile, tile.overscaled_z as f64))
+            }
+        }
+    }
 }
 
 /// Glyph-only previews may still need the same filtered labels on the next
@@ -786,6 +835,7 @@ struct LayoutInputs<'a> {
     text_justify: LayoutInput<'a>,
     text_max_width: LayoutInput<'a>,
     icon_offset: LayoutInput<'a>,
+    icon_anchor: LayoutInput<'a>,
     symbol_spacing: LayoutInput<'a>,
     text_padding: LayoutInput<'a>,
     icon_padding: LayoutInput<'a>,
@@ -822,6 +872,7 @@ impl<'a> LayoutInputs<'a> {
             text_justify: bind(crate::expression::style::Layout::TextJustify, zoom),
             text_max_width: bind(crate::expression::style::Layout::TextMaxWidth, zoom),
             icon_offset: bind(crate::expression::style::Layout::IconOffset, zoom),
+            icon_anchor: bind(crate::expression::style::Layout::IconAnchor, zoom),
             symbol_spacing: bind(crate::expression::style::Layout::SymbolSpacing, zoom),
             text_padding: bind(crate::expression::style::Layout::TextPadding, zoom),
             icon_padding: bind(crate::expression::style::Layout::IconPadding, zoom),
@@ -989,14 +1040,9 @@ impl Builder<'_> {
         prepared: Option<Vec<SymbolFeature>>,
     ) -> Vec<SymbolFeature> {
         let tile = tf.tile;
-        let icon_image = crate::expression::style::Layout::IconImage;
-        let has_icon = !self.layer.layout(icon_image).is_constant() || {
-            let icon = self.lay(icon_image, None, &tile);
-            matches!(icon, Value::ResolvedImage(_)) || icon.as_str().is_some_and(|s| !s.is_empty())
-        };
+        let icons = IconInput::new(self.layer, self.ctx, &tile);
         let point = res.placement == "point";
         let sort_prop = res.sort_by_key.then(|| self.layer.layout(crate::expression::style::Layout::SymbolSortKey));
-        let icon_tokens = has_icon && self.layer.layout_properties().resolves_tokens(icon_image);
         let mut features = prepared.unwrap_or_else(|| self.prepare_labels(tf));
         features.retain_mut(|label| {
             let f = &mut label.f;
@@ -1012,7 +1058,7 @@ impl Builder<'_> {
             if let Some(FeatureText { formatted: t, .. }) = text {
                 bucket.has_cursive_text |= t.sections.iter().any(|s| !super::unicode::allows_letter_spacing(&s.text));
             }
-            let icon = if has_icon { feature_icon(self.layer, self.ctx, &tile, icon_tokens, f) } else { None };
+            let icon = icons.get(self.ctx, &tile, f);
             if text.is_none() && icon.is_none() {
                 return false;
             }
@@ -1197,22 +1243,17 @@ impl Builder<'_> {
         }
 
         let mut shaped_icon = None;
-        if let Some(img) = feature.icon.as_ref().and_then(|n| self.ctx.images.get(n)) {
+        if let Some(img) = feature.icon.as_ref().and_then(|icon| icon.image.as_ref()) {
             let offset = num2(&get(&inputs.icon_offset));
-            shaped_icon = Some(shaping::shape_icon(
-                img.clone(),
-                offset,
-                self.lay(crate::expression::style::Layout::IconAnchor, Some(f), &tile).as_str().unwrap_or("center"),
-            ));
+            shaped_icon =
+                Some(shaping::shape_icon(img.clone(), offset, get(&inputs.icon_anchor).as_str().unwrap_or("center")));
             if sdf_icons.is_none() {
                 *sdf_icons = Some(img.sdf);
             }
             // `icon-rotate`.constantOr(1) at the tile zoom.
-            let rotate = self.layer.layout(crate::expression::style::Layout::IconRotate);
-            let rotate = if rotate.is_feature_constant() {
-                num(&self.lay(crate::expression::style::Layout::IconRotate, None, &tile))
-            } else {
-                1.0
+            let rotate = match &inputs.icon_rotate {
+                LayoutInput::Shared(value) => num(value),
+                LayoutInput::Dynamic(..) => 1.0,
             };
             if img.pixel_ratio != self.ctx.transform.pixel_ratio || rotate != 0.0 {
                 bucket.icons_need_linear = true;
@@ -2006,9 +2047,9 @@ mod tests {
                 let labels = prepare_labels(layer, &ctx, &tf, &style);
                 let label = &labels[0];
                 assert!(label.text.is_none());
-                let icon_tokens =
-                    layer.layout_properties().resolves_tokens(crate::expression::style::Layout::IconImage);
-                assert_eq!(feature_icon(layer, &ctx, &tile, icon_tokens, &label.f).as_deref(), Some("station"));
+                let icon = IconInput::new(layer, &ctx, &tile).get(&ctx, &tile, &label.f).unwrap();
+                assert_eq!(icon.hash, FeatureIcon::resolve(&ctx, "station").unwrap().hash);
+                assert!(icon.image.is_none());
             }
         }
     }
