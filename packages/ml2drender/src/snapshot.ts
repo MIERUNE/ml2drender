@@ -110,14 +110,18 @@ function canStage(source: Source): source is SourceAdd['source'] {
 
 const featureField = new Set(['features']);
 
+function collectionFields(data: unknown): Fields | undefined {
+  if (data && typeof data === 'object' && 'type' in data && data.type === 'FeatureCollection') return data as Fields;
+}
+
 function featureDiff(old: object, source: Extract<Source, { type: 'geojson' }>): FeatureDiff | undefined {
-  const before = old as Fields;
-  const after = source.data as Fields;
-  const a = before.features, b = after.features;
   if (source.cluster || source.generateId || source.filter !== undefined
-    || (source.promoteId !== undefined && typeof source.promoteId !== 'string')
-    || before.type !== 'FeatureCollection' || !sameExcept(before, after, featureField)
-    || !Array.isArray(a) || !Array.isArray(b)) return;
+    || (source.promoteId !== undefined && typeof source.promoteId !== 'string')) return;
+  const before = collectionFields(old);
+  const after = collectionFields(source.data);
+  if (!before || !after || !sameExcept(before, after, featureField)) return;
+  const a = before.features, b = after.features;
+  if (!Array.isArray(a) || !Array.isArray(b)) return;
 
   // Dense updates cost more to convert row by row than rebuilding the index.
   // Keep small edits incremental even for tiny collections.
