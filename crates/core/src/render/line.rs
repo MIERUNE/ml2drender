@@ -1935,11 +1935,12 @@ impl ThinLine<'_> {
             }
             debug_assert_eq!(ends.len() - first, e - s);
         }
+        let solid = raster::opaque_pixel(self.c);
         for &(s, e) in &paths {
             for i in s..e - 1 {
                 let (a, _, la) = pts[i];
                 let (bp, lb, _) = pts[i + 1];
-                self.segment(target, mask, a, bp, la, lb, [ends[i], ends[i + 1]], k, r);
+                self.segment(target, mask, a, bp, la, lb, [ends[i], ends[i + 1]], k, r, solid);
             }
         }
         true
@@ -2015,6 +2016,7 @@ impl ThinLine<'_> {
         [start, finish]: [End; 2],
         k: f64,
         r: f64,
+        solid: Option<[u8; 4]>,
     ) {
         let d = sub(b, a);
         let len = mag(d);
@@ -2085,6 +2087,11 @@ impl ThinLine<'_> {
             let (lo, hi) = (0.5 - sdfgamma / floorwidth, 0.5 + sdfgamma / floorwidth);
             (dash, lo, hi, scale_x, (lb - la) / len, dash.n as f32)
         });
+        let plain = !round0 && !round1 && dash.is_none() && !t.cull;
+        let coverage = |dist: f64| {
+            let dd = (dist * inv_k) as f32;
+            ((dd - (inset_f - blur2)).min(outset_f - dd) / blur2).clamp(0.0, 1.0)
+        };
         let up_scale = inv_k / self.outset;
         for y in y0..=y1 {
             let cy = y as f64 + 0.5;
@@ -2124,6 +2131,25 @@ impl ThinLine<'_> {
             let mut along = rx * u[0] + ry * u[1];
             let mut across = rx * n[0] + ry * n[1];
             let row = yu * t.w;
+            // The run has already been clipped. Only distance across the line
+            // varies here. Skip the per-pixel blend cache for the AA fringe.
+            if plain && exact {
+                for px in &mut t.px[row + x0..row + x1] {
+                    let alpha = coverage(across.abs());
+                    across += n[0];
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    if alpha == 1.0
+                        && let Some(color) = solid
+                    {
+                        *px = color;
+                    } else {
+                        *px = raster::blend_pixel(*px, self.c.map(|v| v * alpha));
+                    }
+                }
+                continue;
+            }
             for x in x0..x1 {
                 let (al, ac) = (along, across);
                 along += u[0];
@@ -2138,8 +2164,7 @@ impl ThinLine<'_> {
                 } else {
                     ac.abs()
                 };
-                let dd = (dist * inv_k) as f32;
-                let mut alpha = ((dd - (inset_f - blur2)).min(outset_f - dd) / blur2).clamp(0.0, 1.0);
+                let mut alpha = coverage(dist);
                 if alpha <= 0.0 {
                     continue;
                 }
@@ -2366,6 +2391,39 @@ mod tests {
         assert!(pts.iter().any(|p| p.1 > 16000.0 && p.2 == 0.0), "{pts:?}");
         // Every segment runs forward from the distance it leaves its start with.
         assert!(pts.windows(2).all(|w| w[1].1 > w[0].2), "{pts:?}");
+    }
+
+    #[test]
+    fn thin_solid_spans_match_per_pixel_depth_path() {
+        let mask = raster::Mask::from_quad(64, 32, [[3., 2.], [58., 2.], [58., 30.], [3., 30.]]);
+        let background = [22, 91, 45, 128];
+        for c in [[0.25, 0.5, 0.75, 1.], [0.15, 0.24, 0.06, 0.35]] {
+            for blur2 in [1., 1.3, 2.25] {
+                let line = ThinLine {
+                    outset: 2.,
+                    inset: 0.,
+                    blur2,
+                    c,
+                    cap_round: false,
+                    polygon: false,
+                    join: Join::Miter(5.),
+                    dash: None,
+                };
+                let draw = |cull| {
+                    let mut t = Target::cleared(64, 32, background);
+                    // A depth test that always passes forces the general pixel loop.
+                    t.cull = cull;
+                    t.occ = vec![0; t.px.len()];
+                    for (a, b) in [([-5., 8.5], [70., 8.5]), ([61., 11.5], [0., 24.25]), ([26.75, -3.], [28.5, 35.])] {
+                        line.segment(&mut t, &mask, a, b, 0., 1., [End::Butt; 2], 1., 2., raster::opaque_pixel(c));
+                    }
+                    t.px
+                };
+                let pixels = draw(false);
+                assert!(pixels.iter().any(|&px| px != background));
+                assert_eq!(pixels, draw(true));
+            }
+        }
     }
 
     #[test]
