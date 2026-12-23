@@ -636,7 +636,7 @@ pub enum TextQuality {
     GlJs,
     /// A narrower edge closer to exact glyph coverage. Glyphs drawn from
     /// declared fonts also keep their coverage linear instead of thickening
-    /// it like TinySDF. See docs/measurements/text-quality.md.
+    /// it like TinySDF.
     Sharp,
 }
 
