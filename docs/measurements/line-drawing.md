@@ -49,3 +49,7 @@ node scripts/bench.ts previous=../previous head=. --paired --thread-cpu --sample
 
 For the native comparison run `ML2D_VERIFY_REUSE=1 cargo run --release --locked -p ml2drender-cli -- render-tests`
 in each checkout and compare `target/test-report/render/results.json`.
+
+For a historical breakdown of short spans, SIMD lane occupancy and
+the cost of reusing strip vertices, see the [Americana Wasm line
+profile](wasm-lines/README.md).
