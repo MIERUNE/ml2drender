@@ -1,8 +1,10 @@
 //! Deterministic paint property transitions driven by explicit frame timestamps.
 use crate::expression::{self as ex, GlobalState, PropertyValue, Value, style::Paint};
 use crate::hash::{HashMap, HashSet};
+use crate::render::atmosphere::Atmosphere;
 use crate::style::{Layer, Style};
 use serde_json::Value as J;
+use std::rc::Rc;
 
 /// Resolved transition timing in milliseconds (MapLibre spec default: 300 ms duration, 0 ms delay).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,7 +103,7 @@ impl Prior {
     }
 }
 
-fn reads_state(prop: &PropertyValue, changed: &[&str]) -> bool {
+pub(crate) fn reads_state(prop: &PropertyValue, changed: &[&str]) -> bool {
     let keys = prop.global_state_keys();
     changed.iter().any(|&key| keys.contains(key))
 }
@@ -128,6 +130,22 @@ fn ease_cubic_in_out(t: f64) -> f64 {
 }
 
 impl ActiveTransition {
+    /// Continue from `prev` or start at `old`. Without a duration or delay the new value applies at once.
+    fn chain(prev: Option<Self>, old: Option<Prior>, target_unset: bool, timing: TransitionTiming) -> Option<Self> {
+        if timing.duration <= 0.0 && timing.delay <= 0.0 {
+            return None;
+        }
+        let from = match (prev, old) {
+            (Some(prev), Some(prior)) if !prev.involves_unset() => {
+                FromValue::Chained { prev: Box::new(prev), target: prior, frozen_ms: None }
+            }
+            (Some(prev), _) if prev.involves_unset() => FromValue::Unset,
+            (_, Some(prior)) => FromValue::Prop(prior),
+            (_, None) => FromValue::Unset,
+        };
+        Some(Self { from, target_unset, duration: timing.duration, delay: timing.delay, start_ms: None })
+    }
+
     pub(crate) fn involves_unset(&self) -> bool {
         self.target_unset || matches!(self.from, FromValue::Unset)
     }
@@ -267,11 +285,27 @@ fn interpolate_value(from: Value, to: Value, t: f64) -> Value {
     }
 }
 
-/// Active per-layer paint transitions managed by `Renderer`.
+/// Root properties of the globe atmosphere that transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AtmosphereKey {
+    /// `sky.atmosphere-blend`
+    Blend,
+    /// `light.position`, in spherical coordinates as in GL JS
+    Sun,
+}
+
+impl AtmosphereKey {
+    pub(crate) const ALL: [Self; 2] = [Self::Blend, Self::Sun];
+}
+
+/// Active per-layer paint and atmosphere transitions managed by `Renderer`.
 #[derive(Default)]
 pub(crate) struct PaintTransitions {
     active: HashMap<(usize, Paint), ActiveTransition>,
     layers: HashSet<usize>,
+    atmosphere: [Option<ActiveTransition>; 2],
+    // The atmosphere of a replaced style without a successor, until it has faded out.
+    departing: Option<Rc<Atmosphere>>,
     now_ms: f64,
     // Whether the last frame followed a clock. Otherwise a changed style or state has no
     // animated frame to continue from.
@@ -280,7 +314,7 @@ pub(crate) struct PaintTransitions {
 
 impl PaintTransitions {
     pub(crate) fn is_empty(&self) -> bool {
-        self.active.is_empty()
+        self.active.is_empty() && self.atmosphere.iter().all(Option::is_none)
     }
 
     pub(crate) fn now_ms(&self) -> f64 {
@@ -294,6 +328,8 @@ impl PaintTransitions {
     /// Drop every transition for a frame without a clock.
     pub(crate) fn settle(&mut self) {
         self.clocked = false;
+        self.atmosphere = Default::default();
+        self.departing = None;
         self.active.clear();
         self.layers.clear();
     }
@@ -316,8 +352,62 @@ impl PaintTransitions {
 
     /// Keep the overrides in effect before a change for the values being replaced.
     pub(crate) fn retain_state(&mut self, changed: &[&str], state: &GlobalState) {
-        for active in self.active.values_mut() {
+        for active in self.active.values_mut().chain(self.atmosphere.iter_mut().flatten()) {
             active.retain_state(changed, state);
+        }
+    }
+
+    pub(crate) fn departing_atmosphere(&self) -> Option<&Rc<Atmosphere>> {
+        self.departing.as_ref()
+    }
+
+    pub(crate) fn evaluate_atmosphere(&self, key: AtmosphereKey, to: &PropertyValue, ctx: &ex::EvalContext) -> Value {
+        let eval = |prop: &PropertyValue, state: Option<&GlobalState>| match state {
+            Some(state) => prop.evaluate(&ctx.clone().with_global_state(state.clone())),
+            None => prop.evaluate(ctx),
+        };
+        match &self.atmosphere[key as usize] {
+            Some(active) => active.evaluate(self.now_ms, to, &eval),
+            None => eval(to, None),
+        }
+    }
+
+    /// Transition from the atmosphere of `old` to that of `new`. `unchanged` compares two values as drawn.
+    /// `prior` holds the overrides `old` was drawn with, if they differ from now on.
+    pub(crate) fn replace_atmosphere(
+        &mut self,
+        old: Option<&Rc<Atmosphere>>,
+        new: Option<&Rc<Atmosphere>>,
+        base: TransitionTiming,
+        prior: Option<&GlobalState>,
+        unchanged: impl Fn(&PropertyValue, &PropertyValue) -> bool,
+    ) {
+        if old.is_none() && new.is_none() {
+            return;
+        }
+        for key in AtmosphereKey::ALL {
+            // GL JS replaces a missing sky by one with a blend of zero. The sun of a missing
+            // atmosphere is not visible, so it takes its new position at once.
+            let value = |sky: Option<&Rc<Atmosphere>>| match (sky, key) {
+                (Some(sky), _) => Some(sky.property(key)),
+                (None, AtmosphereKey::Blend) => Some(Value::Number(0.0).into()),
+                (None, AtmosphereKey::Sun) => None,
+            };
+            let (Some(from), Some(to)) = (value(old), value(new)) else { continue };
+            if unchanged(&from, &to) {
+                continue;
+            }
+            let timing = new.map_or(base, |sky| sky.timing(key).resolve(base));
+            let from = Prior { prop: from, state: prior.cloned() };
+            let slot = &mut self.atmosphere[key as usize];
+            *slot = ActiveTransition::chain(slot.take(), Some(from), false, timing);
+        }
+        if new.is_some() {
+            self.departing = None;
+        } else if let Some(old) = old
+            && self.atmosphere[AtmosphereKey::Blend as usize].is_some()
+        {
+            self.departing = Some(old.clone());
         }
     }
 
@@ -345,31 +435,31 @@ impl PaintTransitions {
         target_unset: bool,
         timing: TransitionTiming,
     ) {
-        if timing.duration <= 0.0 && timing.delay <= 0.0 {
-            if self.active.remove(&(layer_index, key)).is_some() {
-                self.rebuild_layers();
-            }
-            return;
+        let prev = self.active.remove(&(layer_index, key));
+        let stopped = prev.is_some();
+        if let Some(active) = ActiveTransition::chain(prev, old_prop, target_unset, timing) {
+            self.active.insert((layer_index, key), active);
+            self.layers.insert(layer_index);
+        } else if stopped {
+            self.rebuild_layers();
         }
-        let from = match (self.active.remove(&(layer_index, key)), old_prop) {
-            (Some(prev), Some(prop)) if !prev.involves_unset() => {
-                FromValue::Chained { prev: Box::new(prev), target: prop, frozen_ms: None }
-            }
-            (Some(prev), _) if prev.involves_unset() => FromValue::Unset,
-            (_, Some(prop)) => FromValue::Prop(prop),
-            (_, None) => FromValue::Unset,
-        };
-        self.active.insert(
-            (layer_index, key),
-            ActiveTransition { from, target_unset, duration: timing.duration, delay: timing.delay, start_ms: None },
-        );
-        self.layers.insert(layer_index);
     }
 
     /// Anchor unstarted transitions to `now_ms` and drop any transitions that have settled.
     pub(crate) fn advance(&mut self, now_ms: f64) {
         self.now_ms = now_ms;
         self.clocked = true;
+        for slot in &mut self.atmosphere {
+            if let Some(active) = slot {
+                active.start_at(now_ms);
+                if active.is_complete(now_ms) {
+                    *slot = None;
+                }
+            }
+        }
+        if self.atmosphere[AtmosphereKey::Blend as usize].is_none() {
+            self.departing = None;
+        }
         if self.active.is_empty() {
             return;
         }
@@ -744,5 +834,69 @@ mod tests {
         r.set_global_state_json(Some(r#"{"color":"white"}"#)).unwrap();
         r.apply_layer_edits([edit("blue")]).unwrap();
         assert_eq!(frame(&mut r, 1000.0), ([255; 4], false));
+    }
+
+    const GLOBE: View = View { width: 64, height: 64, ..VIEW };
+
+    fn globe(sky: serde_json::Value, polar: f64) -> serde_json::Value {
+        json!({
+            "version": 8, "transition": {"duration": 1000}, "sources": {}, "projection": {"type": "globe"},
+            "state": {"blend": {"default": 0.2}},
+            "sky": sky, "light": {"anchor": "viewport", "position": [1.5, 90, polar]},
+            "layers": [{"id": "bg", "type": "background", "paint": {"background-color": "#123"}}]
+        })
+    }
+
+    fn still(style: &serde_json::Value) -> Vec<u8> {
+        Renderer::new(&style.to_string(), GLOBE).unwrap().render().unwrap()
+    }
+
+    /// Draw at 0 and halfway, then settle.
+    fn sky_frames(r: &mut Renderer, start: f64) -> [Vec<u8>; 3] {
+        [(0.0, true), (500.0, true), (1000.0, false)].map(|(t, pending)| {
+            let (rgba, more) = r.render_frame_ms(0, Some(start + t), 0.0).unwrap();
+            assert_eq!(more, pending, "{start} + {t}");
+            rgba
+        })
+    }
+
+    #[test]
+    fn atmosphere_blend_and_sun_transition_with_the_style() {
+        let blend = |v: f64| json!({"atmosphere-blend": v});
+        let cases = [
+            // from, halfway, to
+            (globe(blend(0.2), 180.), globe(blend(0.6), 180.), globe(blend(1.0), 180.)),
+            (globe(blend(1.0), 100.), globe(blend(1.0), 140.), globe(blend(1.0), 180.)),
+            (globe(json!({}), 180.), globe(blend(0.5), 180.), globe(blend(1.0), 180.)),
+            (globe(blend(1.0), 180.), globe(blend(0.5), 180.), globe(json!({}), 180.)),
+        ];
+        for (i, (from, middle, to)) in cases.iter().enumerate() {
+            assert!(still(from) != still(to), "{i}");
+            let mut r = Renderer::new(&from.to_string(), GLOBE).unwrap();
+            assert!(r.render_frame_ms(0, Some(0.0), 0.0).unwrap() == (still(from), false), "{i}");
+            r.set_style(&to.to_string()).unwrap();
+            assert!(sky_frames(&mut r, 0.0) == [still(from), still(middle), still(to)], "{i}");
+            assert!(r.paint_transitions.departing_atmosphere().is_none());
+        }
+    }
+
+    #[test]
+    fn atmosphere_transitions_follow_state_and_their_own_timing() {
+        let sky = json!({"atmosphere-blend": ["global-state", "blend"]});
+        let mut style = globe(sky, 180.);
+        let mut r = Renderer::new(&style.to_string(), GLOBE).unwrap();
+        r.render_frame_ms(0, Some(0.0), 0.0).unwrap();
+        let at = |v: f64| still(&globe(json!({"atmosphere-blend": v}), 180.));
+        assert!(at(0.2) != at(0.6) && at(0.6) != at(1.0));
+        r.set_global_state_json(Some(r#"{"blend":1.0}"#)).unwrap();
+        assert!(sky_frames(&mut r, 0.0) == [at(0.2), at(0.6), at(1.0)]);
+        r.set_global_state(None);
+        assert!(sky_frames(&mut r, 1000.0) == [at(1.0), at(0.6), at(0.2)]);
+        r.apply_layer_edits([LayerEdit::set_state_default("blend", 1.0)]).unwrap();
+        assert!(sky_frames(&mut r, 2000.0) == [at(0.2), at(0.6), at(1.0)]);
+
+        style["sky"] = json!({"atmosphere-blend": 0.2, "atmosphere-blend-transition": {"duration": 0}});
+        r.set_style(&style.to_string()).unwrap();
+        assert!(r.render_frame_ms(0, Some(3000.0), 0.0).unwrap() == (at(0.2), false));
     }
 }

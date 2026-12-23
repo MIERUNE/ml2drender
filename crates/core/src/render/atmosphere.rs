@@ -2,7 +2,8 @@
 //! GL JS's draw_sky.ts and atmosphere.fragment.glsl (wwwtyro/glsl-atmosphere).
 use super::raster::{BitSet, Target};
 use crate::expression::style::{Light, RootProperties, Sky};
-use crate::expression::{Environment, Value};
+use crate::expression::{Environment, EvalContext, PropertyValue, Value};
+use crate::transition::{AtmosphereKey, PaintTransitions, PartialTransition};
 use crate::{View, reproject::Warp};
 use std::cell::RefCell;
 use std::f32::consts::PI;
@@ -11,6 +12,8 @@ use std::sync::{Arc, Mutex, Weak};
 pub(crate) struct Atmosphere {
     sky: RootProperties<Sky>,
     light: Option<RootProperties<Light>>,
+    // By AtmosphereKey.
+    timing: [PartialTransition; 2],
     rays: RefCell<RayCache>,
 }
 
@@ -27,19 +30,34 @@ impl Atmosphere {
         if sky.is_none() && light.is_none() {
             return None;
         }
-        Some(Self::new(sky.unwrap_or_else(|| self.sky.clone()), light.or_else(|| self.light.clone())))
+        Some(Self::new(sky.unwrap_or_else(|| self.sky.clone()), light.or_else(|| self.light.clone()), self.timing))
     }
 
-    pub fn new(sky: RootProperties<Sky>, light: Option<RootProperties<Light>>) -> Self {
-        Self { sky, light, rays: RefCell::default() }
+    pub fn new(sky: RootProperties<Sky>, light: Option<RootProperties<Light>>, timing: [PartialTransition; 2]) -> Self {
+        Self { sky, light, timing, rays: RefCell::default() }
     }
 
-    fn sun(&self, view: &View, env: &Environment<'_>) -> Vec3 {
+    pub(crate) fn timing(&self, key: AtmosphereKey) -> PartialTransition {
+        self.timing[key as usize]
+    }
+
+    pub(crate) fn property(&self, key: AtmosphereKey) -> PropertyValue {
+        let (value, default) = match key {
+            AtmosphereKey::Blend => (self.sky.get(Sky::AtmosphereBlend), Value::Number(0.)),
+            AtmosphereKey::Sun => (
+                self.light.as_ref().and_then(|light| light.get(Light::Position)),
+                Value::Array([1.15, 210., 30.].map(Value::Number).into()),
+            ),
+        };
+        value.cloned().unwrap_or_else(|| default.into())
+    }
+
+    fn sun(&self, view: &View, env: &Environment<'_>, position: &Value) -> Vec3 {
         // The normalized sun direction is independent of the light distance.
         let property = |k| self.light.as_ref()?.evaluate(k, env);
-        let [azimuth, polar] = match property(Light::Position) {
-            Some(Value::NumberArray(p)) if p.len() == 3 => [p[1], p[2]],
-            Some(Value::Array(p)) if p.len() == 3 => [p[1].as_f64().unwrap_or(210.), p[2].as_f64().unwrap_or(30.)],
+        let [azimuth, polar] = match position {
+            Value::NumberArray(p) if p.len() == 3 => [p[1], p[2]],
+            Value::Array(p) if p.len() == 3 => [p[1].as_f64().unwrap_or(210.), p[2].as_f64().unwrap_or(30.)],
             _ => [210., 30.],
         };
         let (sa, ca) = (azimuth + 90.).to_radians().sin_cos();
@@ -56,8 +74,21 @@ impl Atmosphere {
         [x as f32, y as f32, z as f32]
     }
 
-    pub fn draw(&self, target: &mut Target, view: &View, warp: &Warp, env: &Environment<'_>, retain: bool) {
-        let Some(Value::Number(blend)) = self.sky.evaluate(Sky::AtmosphereBlend, env) else { return };
+    /// `departing` fades out an atmosphere the current style no longer has.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &self,
+        target: &mut Target,
+        view: &View,
+        warp: &Warp,
+        env: &Environment<'_>,
+        transitions: &PaintTransitions,
+        departing: bool,
+        retain: bool,
+    ) {
+        let ctx = EvalContext::from(env);
+        let to = if departing { Value::Number(0.).into() } else { self.property(AtmosphereKey::Blend) };
+        let Value::Number(blend) = transitions.evaluate_atmosphere(AtmosphereKey::Blend, &to, &ctx) else { return };
         let radius = warp.globe_radius_px();
         let distance = 1.5 * view.height as f64;
         // Altitude in atmosphere heights. GL JS fades in between 1 and 10.
@@ -70,7 +101,8 @@ impl Atmosphere {
             }
             return;
         }
-        let sun = self.sun(view, env);
+        let position = transitions.evaluate_atmosphere(AtmosphereKey::Sun, &self.property(AtmosphereKey::Sun), &ctx);
+        let sun = self.sun(view, env, &position);
         let camera = [0., 0., (radius + distance) as f32 * EARTH / radius as f32];
         let focal = (distance * view.pixel_ratio) as f32;
         let mut cache = retain.then(|| self.rays.borrow_mut());
@@ -1333,7 +1365,7 @@ mod tests {
                 "light":{"anchor":anchor,"position":[1.5,90,90]}}))
             .atmosphere
             .unwrap();
-            let sun = sky.sun(&view, &env);
+            let sun = sky.sun(&view, &env, &sky.property(AtmosphereKey::Sun).evaluate(&EvalContext::from(&env)));
             assert!(sun.into_iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{anchor} {sun:?}");
         }
     }

@@ -1420,16 +1420,23 @@ impl Renderer {
         self.requested.get_mut().clear();
         self.fades = None;
         self.raster_fades = None;
-        if self.paint_transitions.clocked() {
+        let mut transitions = std::mem::take(&mut self.paint_transitions);
+        if transitions.clocked() {
             let ctx = self.eval_context(self.transform.zoom);
             let (layers, changes) = transition::style_changes(&self.style, &compiled.style, &ctx);
-            self.paint_transitions.remap(&layers);
+            transitions.remap(&layers);
             for change in changes {
-                self.paint_transitions.record_change(change);
+                transitions.record_change(change);
             }
+            let previous = self.style.atmosphere.as_ref();
+            let next = compiled.style.atmosphere.as_ref();
+            transitions.replace_atmosphere(previous, next, compiled.style.transition, None, |a, b| {
+                a.evaluate(&ctx).structural_eq(&b.evaluate(&ctx))
+            });
         } else {
-            self.paint_transitions.settle();
+            transitions.settle();
         }
+        self.paint_transitions = transitions;
         self.style = compiled.style.clone();
         self.style_revision = 0;
         self.bucket_inputs = render::bucket_inputs(&self.style.layers);
@@ -1642,20 +1649,24 @@ impl Renderer {
             invalidated_layouts.into_iter().map(|(s, ls)| (s.to_owned(), ls)).collect();
         let invalidated_rounded: Vec<(String, hash::HashSet<usize>)> =
             invalidated_rounded.into_iter().map(|(s, ls)| (s.to_owned(), ls)).collect();
-        if self.paint_transitions.clocked() {
+        let mut transitions = std::mem::take(&mut self.paint_transitions);
+        if transitions.clocked() {
             let prior = self.global_state.clone().unwrap_or_default();
             let before = self.eval_context(self.transform.zoom);
             let after = before.clone().with_global_state(state.clone().unwrap_or_default());
-            let changes: Vec<_> = (self.style.state_readers.iter())
-                .flat_map(|&(i, _)| {
-                    transition::state_changes(&self.style, &self.style.layers[i], &changed, &prior, &before, &after)
-                })
-                .collect();
-            self.paint_transitions.retain_state(&changed, &prior);
-            for change in changes {
-                self.paint_transitions.record_change(change);
+            transitions.retain_state(&changed, &prior);
+            for &(i, _) in &self.style.state_readers {
+                let layer = &self.style.layers[i];
+                for change in transition::state_changes(&self.style, layer, &changed, &prior, &before, &after) {
+                    transitions.record_change(change);
+                }
             }
+            let sky = self.style.atmosphere.as_ref();
+            transitions.replace_atmosphere(sky, sky, self.style.transition, Some(&prior), |prop, _| {
+                !transition::reads_state(prop, &changed) || prop.evaluate(&before).structural_eq(&prop.evaluate(&after))
+            });
         }
+        self.paint_transitions = transitions;
         self.invalidate_frame();
         self.global_state = state;
         if update_projection {
@@ -3604,13 +3615,14 @@ impl Renderer {
                     wp.apply_boundary_aa(o);
                 }
                 if let (Some(atmosphere), Some(ActiveProjection::Globe { view, .. })) =
-                    (&self.style.atmosphere, &self.projected)
+                    (self.style.atmosphere.as_ref().or(self.paint_transitions.departing_atmosphere()), &self.projected)
                 {
                     let mut env = expression::Environment::at_zoom(t.zoom);
                     if let Some(state) = &self.global_state {
                         env = env.with_global_state(state.clone());
                     }
-                    atmosphere.draw(o, view, wp, &env, self.keep_buckets);
+                    let departing = self.style.atmosphere.is_none();
+                    atmosphere.draw(o, view, wp, &env, &self.paint_transitions, departing, self.keep_buckets);
                 }
             }
             _ => render::heatmap::reapply(&mut target, &heatmaps),

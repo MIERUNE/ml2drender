@@ -201,6 +201,8 @@ await update({ style, view, globalState: { selectedId } });
 - Changed paint follows the style's `transition` settings, including changes from `globalState` and those
   submitted with other style changes. A layer whose ID, type or source changes starts with its new paint,
   as does an update that starts a new renderer.
+  The globe's `atmosphere-blend` and the light position transition the same way. Feature state applies at once,
+  as in MapLibre GL JS.
 - Wasm's `progressive: true` uses the same cache requirements as `onInvalidate`. Subscribe to redraw
   as resources arrive. Only `needsRedraw` requests a follow-up animation frame.
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
