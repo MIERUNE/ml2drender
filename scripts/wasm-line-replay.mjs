@@ -1,4 +1,4 @@
-// Offline Americana replay. See docs/measurements/wasm-lines/README.md for the snapshot and timing protocol.
+// Offline Americana replay.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
