@@ -923,6 +923,8 @@ pub struct Builder<'a> {
     /// A tile view (`View::tiled`): keep anchors in the tile's buffer (the view is one tile of a grid, and
     /// labels crossing its border are placed from the buffer the same way in both tiles).
     pub tiled: bool,
+    /// Every glyph of the labels was looked up, so their shaping can serve later tiles.
+    pub reuse_shaping: bool,
 }
 
 impl Builder<'_> {
@@ -1146,7 +1148,7 @@ impl Builder<'_> {
         // (justification, shaping) in insertion order.
         let mut horizontal: Vec<(&'static str, Rc<HorizontalLabel>)> = Vec::new();
         let mut fixed_label = None;
-        let mut vertical: Option<Shaping> = None;
+        let mut vertical: Option<Rc<Shaping>> = None;
         let keep_upright = inputs.keep_upright;
         let mut text_offset = [0.0, 0.0];
         let variable = self.variable_anchor_offset(f, &tile);
@@ -1173,7 +1175,7 @@ impl Builder<'_> {
             let mut justify = if along_line { "center" } else { justification.as_str().unwrap_or("center") };
             let max_width =
                 if res.placement == "point" { num(&get(&inputs.text_max_width)) * ONE_EM } else { f64::INFINITY };
-            let shape_mode = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
+            let shape_new = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
                 shaping::shape_text(
                     text,
                     self.glyphs,
@@ -1190,6 +1192,24 @@ impl Builder<'_> {
                     layout_text_size,
                     layout_text_size_this_zoom,
                 )
+            };
+            let plain = match text.sections.as_slice() {
+                [s] if self.reuse_shaping && s.image.is_none() && s.scale.is_none() => Some(s),
+                _ => None,
+            };
+            let shape_mode = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
+                let shape = || shape_new(anchor, justify, mode, allow_vertical);
+                let Some(section) = plain else { return shape().map(Rc::new) };
+                let font = section.font_stack.as_deref().unwrap_or(font_stack);
+                let key = shaping::ShapeKey {
+                    font,
+                    anchor,
+                    justify,
+                    numbers: [max_width, line_height, spacing, text_offset[0], text_offset[1]].map(f64::to_bits),
+                    vertical: mode == WritingMode::Vertical,
+                    allow_vertical,
+                };
+                self.glyphs.shaped.get(key, &section.text, shape)
             };
             let shape = |anchor: &str, justify: &str| shape_mode(anchor, justify, WritingMode::Horizontal, false);
             let can_vertical = (bucket.allow_vertical_placement || (along_line && keep_upright))
@@ -1280,7 +1300,7 @@ impl Builder<'_> {
                 bucket.icons_need_linear = true;
             }
         }
-        if let Some(s) = horizontal.first().map(|h| &h.1.shaping).or(vertical.as_ref()) {
+        if let Some(s) = horizontal.first().map(|h| &*h.1.shaping).or(vertical.as_deref()) {
             bucket.icons_in_text |= s.icons_in_text;
         }
         if horizontal.is_empty() && vertical.is_none() && shaped_icon.is_none() {
@@ -1327,16 +1347,16 @@ impl Builder<'_> {
                 ));
             }
         }
-        let default_shaping = horizontal.first().map(|h| &h.1.shaping);
+        let default_shaping = horizontal.first().map(|h| &*h.1.shaping);
         // Anchors along lines measure the vertical shaping when there is one.
-        let anchor_shaping = vertical.as_ref().or(default_shaping);
+        let anchor_shaping = vertical.as_deref().or(default_shaping);
         let label_length = shaped_label_length(anchor_shaping, shaped_icon.as_ref());
         let window = if anchor_shaping.is_some() { 3.0 / 5.0 * 24.0 * text_max_box_scale } else { 0.0 };
 
         let ctx = AddSymbol {
             fi,
             horizontal: &horizontal,
-            vertical: vertical.as_ref(),
+            vertical: vertical.as_deref(),
             shaped_icon: shaped_icon.as_ref(),
             vertical_icon: vertical_icon.as_ref(),
             text_box_scale,
@@ -1438,8 +1458,9 @@ impl Builder<'_> {
         drop(horizontal);
         if let Some(label) = fixed_label.and_then(Rc::get_mut)
             && label.quads.get().is_some_and(|(angle, _)| angle.is_finite())
+            && let Some(shaping) = Rc::get_mut(&mut label.shaping)
         {
-            for line in &mut label.shaping.lines {
+            for line in &mut shaping.lines {
                 line.glyphs = Vec::new();
             }
         }
@@ -1688,12 +1709,12 @@ impl Builder<'_> {
 /// text offsets and the bucket fixes line alignment and vertical placement. Rotation
 /// can still vary by feature, so reuse the last slice only while its angle matches.
 struct HorizontalLabel {
-    shaping: Shaping,
+    shaping: Rc<Shaping>,
     quads: Cell<Option<(f64, QuadSlice)>>,
 }
 
 impl HorizontalLabel {
-    fn new(shaping: Shaping) -> Rc<Self> {
+    fn new(shaping: Rc<Shaping>) -> Rc<Self> {
         Rc::new(Self { shaping, quads: Cell::new(None) })
     }
 }
@@ -2194,7 +2215,7 @@ mod tests {
         };
         let tf = TileFeatures { tile, layer: &points, mask: &crate::render::raster::Mask::empty(), buckets: None };
         let glyphs = Glyphs::default();
-        let builder = Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled: true };
+        let builder = Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled: true, reuse_shaping: true };
         let labels = builder.prepare_labels(&tf);
         for (label, (stack, text)) in labels.iter().zip([("Two", "east"), ("One", "WEST")]) {
             let label = label.text.as_ref().unwrap();
@@ -2250,7 +2271,85 @@ mod tests {
         );
         let layer = crate::mvt::Layer { name: "names".into(), extent: 4096, features };
         let tf = TileFeatures { tile, layer: &layer, mask: &crate::render::raster::Mask::empty(), buckets: None };
-        Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled: false }.build(&tf, None)
+        Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled: false, reuse_shaping: true }
+            .build(&tf, None)
+    }
+
+    #[test]
+    fn labels_reuse_shaping_only_for_the_same_font_inputs_and_loaded_glyphs() {
+        use serde_json::json;
+        let metrics = |advance| super::super::glyphs::Metrics { width: 10., height: 14., left: 0., top: 12., advance };
+        let style = |url: &str, font: &str, spacing: f64, size: serde_json::Value| {
+            crate::style::Style::parse(json!({
+                "version":8, "glyphs":url, "sources":{"s":{"type":"vector"}},
+                "layers":[{"id":"l", "type":"symbol", "source":"s", "source-layer":"names", "layout":{
+                    "text-field":["get","name"], "text-font":[font], "text-letter-spacing":spacing, "text-size":size
+                }}]
+            }))
+        };
+        let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let point = |name: &str, at: i32| crate::mvt::Feature {
+            id: None,
+            ty: GeomType::Point,
+            properties: Properties::Object(std::sync::Arc::new(
+                [("name".into(), Value::String(name.into())), ("size".into(), Value::Number(at as f64 / 100.))]
+                    .into_iter()
+                    .collect(),
+            )),
+            geometry: crate::mvt::Geometry::Point([at, at]),
+        };
+        let build = |glyphs: &Glyphs, style: &crate::style::Style, reuse_shaping, names: &[&str]| {
+            let features = names.iter().zip(1..).map(|(n, i)| point(n, i * 1000)).collect();
+            let layer = crate::mvt::Layer { name: "names".into(), extent: 4096, features };
+            let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
+            let tf = TileFeatures { tile, layer: &layer, mask: &crate::render::raster::Mask::empty(), buckets: None };
+            let bucket =
+                Builder { layer: &style.layers[0], ctx: &ctx, glyphs, tiled: false, reuse_shaping }.build(&tf, None);
+            let boxes: Vec<_> = bucket.instances.iter().map(|s| format!("{:?}", s.text_box)).collect();
+            (boxes, bucket.text.len())
+        };
+        let size = json!(16);
+        let plain = style("a/{fontstack}/{range}", "Test", 0., size.clone());
+        let mut glyphs = Glyphs::from_style(&plain);
+        glyphs.insert("Test", 'A', metrics(11.));
+        glyphs.insert("Wide", 'A', metrics(23.));
+
+        // Glyphs may still arrive, so nothing is kept.
+        let first = build(&glyphs, &plain, false, &["AA", "AA"]);
+        assert_eq!((first.0.len(), glyphs.shaped.stats().1), (2, 0));
+
+        // Two buckets of the same text keep one shaping and lay out alike.
+        assert_eq!(build(&glyphs, &plain, true, &["AA", "AA"]), first);
+        assert_eq!(build(&glyphs, &plain, true, &["AA", "AA"]), first);
+        assert_eq!((glyphs.shaped.stats().0, glyphs.shaped.stats().1), (1, 1));
+
+        // Another font or spacing gets its own, equal to a layout without the cache.
+        for (font, spacing) in [("Wide", 0.), ("Test", 0.5)] {
+            let other = style("a/{fontstack}/{range}", font, spacing, size.clone());
+            let expected = build(&glyphs, &other, false, &["AA", "AA"]);
+            assert_ne!(expected, first);
+            assert_eq!(build(&glyphs, &other, true, &["AA", "AA"]), expected);
+        }
+        assert_eq!(build(&glyphs, &plain, true, &["AA", "AA"]), first);
+        assert_eq!(glyphs.shaped.stats().0, 3);
+
+        // Text size scales a finished label.
+        let sized = style("a/{fontstack}/{range}", "Test", 0., json!(["get", "size"]));
+        let expected = build(&glyphs, &sized, false, &["AA", "AA", "AA"]);
+        assert_eq!(build(&glyphs, &sized, true, &["AA", "AA", "AA"]), expected);
+        assert_eq!(glyphs.shaped.stats().0, 3);
+
+        // A style with the same glyphs keeps the labels. Other glyphs replace them.
+        glyphs.update_style(&sized);
+        assert_eq!(glyphs.shaped.stats().1, 3);
+        let moved = style("b/{fontstack}/{range}", "Test", 0., size);
+        glyphs.update_style(&moved);
+        assert_eq!(glyphs.shaped.stats(), (0, 0, 0));
+        glyphs.insert("Test", 'A', metrics(17.));
+        assert_eq!(build(&glyphs, &moved, true, &["AA", "AA"]), build(&glyphs, &moved, false, &["AA", "AA"]));
+        assert_ne!(build(&glyphs, &moved, true, &["AA", "AA"]), first);
     }
 
     #[test]
@@ -2290,7 +2389,8 @@ mod tests {
         }));
         let glyphs = Glyphs::default();
         for tiled in [false, true] {
-            let bucket = Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled }.build(&tf, None);
+            let bucket = Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled, reuse_shaping: true }
+                .build(&tf, None);
             assert_eq!(bucket.features.len(), 1);
             let stored = &bucket.features[0];
             assert!(stored.f.feature.geometry().is_none());

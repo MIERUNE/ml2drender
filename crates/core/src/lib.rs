@@ -3642,7 +3642,13 @@ impl Renderer {
             }
             leaders[group] = Some(symbol_layers.len());
             let tiled = self.tiled();
-            let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, tiled };
+            let builder = symbol::layout::Builder {
+                layer,
+                ctx,
+                glyphs: &self.glyphs,
+                tiled,
+                reuse_shaping: glyphs_resolved && !self.glyphs.has_faces(),
+            };
             let mut buckets = Vec::new();
             // A bearing filter changes bucket membership as the camera turns. Avoid
             // caching a stale selection or accumulating one bucket per angle.

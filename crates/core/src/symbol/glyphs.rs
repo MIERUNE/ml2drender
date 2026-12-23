@@ -210,6 +210,8 @@ pub struct Glyphs {
     /// Carried over to faces created by later style updates.
     #[cfg_attr(not(feature = "font-faces"), allow(dead_code))]
     linear_sdf: bool,
+    /// Labels shaped for earlier tiles from the glyphs of `stacks`.
+    pub(super) shaped: super::shaping::Shaped,
 }
 
 /// The code points of text by font stack.
@@ -245,6 +247,7 @@ impl Glyphs {
         if self.url != style.glyphs {
             self.url.clone_from(&style.glyphs);
             self.stacks.clear();
+            self.shaped.clear();
         }
         #[cfg(feature = "font-faces")]
         match &style.font_faces {
