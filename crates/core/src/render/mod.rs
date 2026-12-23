@@ -822,9 +822,38 @@ impl TileScreenQuad {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum BucketKey {
-    Geometry { layout: usize, crs: Option<u64> },
-    RoundedFill { layout: usize, crs: Option<u64>, meters: u64 },
-    Symbol { layout: usize, wrap: i32, pixel_ratio: u64, tiled: bool },
+    Geometry {
+        layout: usize,
+        crs: Option<u64>,
+    },
+    /// Geometry every pure globe camera builds alike while it is well inside the horizon
+    /// (`Ctx::globe_bucket_fits`). Smooth tiles subdivide fills less.
+    Globe {
+        layout: usize,
+        smooth: bool,
+    },
+    RoundedFill {
+        layout: usize,
+        crs: Option<u64>,
+        meters: u64,
+    },
+    Symbol {
+        layout: usize,
+        wrap: i32,
+        pixel_ratio: u64,
+        tiled: bool,
+    },
+}
+
+/// A fill or line bucket with the bounds of its vertices, in tile units: [left, top, right, bottom].
+pub(crate) trait GeometryBucket: 'static {
+    fn bounds(&self) -> [f64; 4];
+}
+
+fn point_bounds<'a>(points: impl Iterator<Item = &'a [f64; 2]>) -> [f64; 4] {
+    points.fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |[l, t, r, b], &[x, y]| {
+        [l.min(x), t.min(y), r.max(x), b.max(y)]
+    })
 }
 
 impl BucketKey {
@@ -834,7 +863,10 @@ impl BucketKey {
 
     pub(crate) fn layout_group(&self) -> usize {
         match *self {
-            Self::Geometry { layout, .. } | Self::RoundedFill { layout, .. } | Self::Symbol { layout, .. } => layout,
+            Self::Geometry { layout, .. }
+            | Self::Globe { layout, .. }
+            | Self::RoundedFill { layout, .. }
+            | Self::Symbol { layout, .. } => layout,
         }
     }
 }
@@ -878,6 +910,25 @@ impl TileFeatures<'_> {
     /// the tile and key, including the layout group and any CRS dependency.
     pub fn bucket_keyed<T: 'static>(&self, key: BucketKey, build: impl FnOnce() -> T) -> Rc<T> {
         self.cached_bucket(key).unwrap_or_else(|| self.store_bucket(key, build()))
+    }
+
+    /// The layer's geometry for this camera, if cached. `step` is the longest edge whose bend the
+    /// build checks, in tile units (see `Ctx::globe_bucket_fits`).
+    fn cached_geometry<T: GeometryBucket>(&self, layer: &Layer, ctx: &Ctx, step: f64, smooth: bool) -> Option<Rc<T>> {
+        if ctx.shares_globe_buckets(&self.tile)
+            && let Some(bucket) = self.cached_bucket::<T>(BucketKey::Globe { layout: layer.bucket_id, smooth })
+            && ctx.globe_bucket_fits(&self.tile, bucket.bounds(), step)
+        {
+            return Some(bucket);
+        }
+        self.cached_bucket(BucketKey::geometry(layer, ctx))
+    }
+
+    fn store_geometry<T: GeometryBucket>(&self, layer: &Layer, ctx: &Ctx, step: f64, smooth: bool, bucket: T) -> Rc<T> {
+        let shared = ctx.shares_globe_buckets(&self.tile) && ctx.globe_bucket_fits(&self.tile, bucket.bounds(), step);
+        let key =
+            if shared { BucketKey::Globe { layout: layer.bucket_id, smooth } } else { BucketKey::geometry(layer, ctx) };
+        self.store_bucket(key, bucket)
     }
 
     fn cached_bucket<T: 'static>(&self, key: BucketKey) -> Option<Rc<T>> {
@@ -949,6 +1000,7 @@ struct EdgeCache {
 
 /// A fill layer's polygons in one tile, triangulated (lazily on Mercator).
 struct FillBucket {
+    bounds: [f64; 4],
     features: Vec<BucketFeature>,
     groups: Vec<(usize, std::ops::Range<usize>)>,
     polygons: Vec<FillPolygon>,
@@ -1250,6 +1302,12 @@ impl FillPolygon {
     }
 }
 
+impl GeometryBucket for FillBucket {
+    fn bounds(&self) -> [f64; 4] {
+        self.bounds
+    }
+}
+
 impl FillBucket {
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Self {
         let mut rounding = (meters > 0.)
@@ -1364,7 +1422,7 @@ impl FillBucket {
                     // diagonal), and the triangles inside need be no finer than elsewhere.
                     let step = match *split {
                         Split::Even(step) => step,
-                        Split::Grid { cell, .. } => (cell * 1.5).max(ctx.adaptive_step(&tf.tile)),
+                        Split::Grid { .. } => ctx.globe_fill_step(&tf.tile),
                     };
                     let near = |p: &[f64; 2]| p.iter().all(|v| (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(v));
                     let step2 = step * step;
@@ -1478,6 +1536,7 @@ impl FillBucket {
             features,
             groups,
             polygons,
+            bounds: point_bounds(points.iter()),
             points,
             ring_lens,
             triangles: RefCell::new(triangles),
@@ -1793,6 +1852,45 @@ impl<'a> Ctx<'a> {
         } else {
             PROJECTED_SEGMENT
         }
+    }
+
+    /// The longest triangle edge (tile units) `subdivide` leaves in a globe tile's fills.
+    fn globe_fill_step(&self, tile: &RenderTile) -> f64 {
+        (Granularity::Fill.cell(tile.canonical.z) * 1.5).max(self.adaptive_step(tile))
+    }
+
+    fn shares_globe_buckets(&self, tile: &RenderTile) -> bool {
+        tile.canonical.z > 0 && self.transform.warp().is_some_and(|w| w.is_globe() && w.globeness() == 1.0)
+    }
+
+    /// Whether a globe bucket with these vertex bounds (tile units) is the same for every camera
+    /// that passes this test. Projection affects a bucket only where geometry meets the horizon or
+    /// an edge of up to `step` bends, and neither happens within `globe_safe_radius_sq`.
+    ///
+    /// The bounds are within that spherical cap if their corners are. Away from the camera's
+    /// meridian the distance only grows, up to half a turn. Along a meridian its cosine is a
+    /// sinusoid of latitude, which is concave between two latitudes where it is positive.
+    fn globe_bucket_fits(&self, tile: &RenderTile, [left, top, right, bottom]: [f64; 4], step: f64) -> bool {
+        if left > right {
+            return true;
+        }
+        let Some((warp, center)) = self.transform.warp().and_then(|w| Some((w, w.central_x()?))) else { return false };
+        let n = (1u64 << tile.canonical.z) as f64;
+        let step = step / (EXTENT * n);
+        let safe_r2 = warp.globe_safe_radius_sq(step);
+        let (x, y) = (tile.canonical.x as f64, tile.canonical.y as f64);
+        let shift = (center - (x + 0.5) / n).round();
+        let xs = [left, right].map(|v| (x + v / EXTENT) / n + shift);
+        let ys = [top, bottom].map(|v| (y + v / EXTENT) / n);
+        step <= 0.125
+            && xs.iter().all(|x| (x - center).abs() <= 0.5)
+            && ys.iter().all(|y| (0.0..=1.0).contains(y))
+            && xs.iter().all(|&x| {
+                ys.iter().all(|&y| {
+                    let p = warp.world_to_crs([x, y]);
+                    p[0] * p[0] + p[1] * p[1] < safe_r2
+                })
+            })
     }
 
     fn tile_projector(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> impl Fn([f64; 2]) -> [f64; 2] + use<'a> {
@@ -2475,12 +2573,19 @@ pub fn draw_fill(
         let rect = tf.mask.rectangle_clip(target.clip);
         // Unlike other fill paint, rounding changes the shared mesh.
         let meters = rounding.map_or(0., |p| num(&ctx.eval(p, None, &tf.tile, tf.tile.overscaled_z as f64)));
-        let key = if meters > 0. {
-            BucketKey::RoundedFill { layout: layer.bucket_id, crs: ctx.transform.crs_key(), meters: meters.to_bits() }
+        let bucket = if meters > 0. {
+            let crs = ctx.transform.crs_key();
+            let key = BucketKey::RoundedFill { layout: layer.bucket_id, crs, meters: meters.to_bits() };
+            tf.bucket_keyed(key, || FillBucket::new(layer, ctx, tf, meters))
         } else {
-            BucketKey::geometry(layer, ctx)
+            let (step, smooth) = if ctx.shares_globe_buckets(&tf.tile) {
+                (ctx.globe_fill_step(&tf.tile), ctx.smooth_tile(&tf.tile))
+            } else {
+                (0.0, false)
+            };
+            tf.cached_geometry(layer, ctx, step, smooth)
+                .unwrap_or_else(|| tf.store_geometry(layer, ctx, step, smooth, FillBucket::new(layer, ctx, tf, 0.0)))
         };
-        let bucket = tf.bucket_keyed(key, || FillBucket::new(layer, ctx, tf, meters));
         let Some((first, _)) = bucket.groups.first() else { continue };
         if let Some(index) = &mut index {
             index.begin_tile(tf.mask);
