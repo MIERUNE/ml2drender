@@ -609,6 +609,9 @@ function normalizeEdits(edits: readonly StyleEdit[], session: boolean) {
     if (typeof edit.id !== 'string' || !edit.id) {
       throw new TypeError('layer edit id must be a non-empty string');
     }
+    if (session && edit.type === 'update-source-data' && edit.diff) {
+      return { type: 'update-geojson', id: edit.id, ...edit.diff };
+    }
     if (session && (edit.type === 'move-layer' || edit.type === 'update-source-data'
       || edit.type === 'add-layer' || edit.type === 'remove-layer'
       || edit.type === 'add-source' || edit.type === 'remove-source')) return edit;
@@ -733,17 +736,18 @@ export class StyleSnapshot {
           this.#addedSources.delete(edit.id);
         } else {
           this.#addedSources.set(edit.id, edit);
-          const value = { ...edit.source, data: { type: 'FeatureCollection', features: [] } };
+          const value = edit.source.type === 'geojson' && typeof edit.source.data !== 'string'
+            ? { ...edit.source, data: { type: 'FeatureCollection', features: [] } } : edit.source;
           Object.defineProperty(sources, edit.id, { value, writable: true, enumerable: true, configurable: true });
         }
         continue;
       }
       if (edit.type === 'update-source-data') {
         const added = this.#addedSources.get(edit.id);
-        if (added) {
-          const data = edit.data as SourceAdd['source']['data'];
+        if (added?.source.type === 'geojson') {
+          const data = edit.data as typeof added.source.data;
           this.#addedSources.set(edit.id, { ...added, source: { ...added.source, data } });
-        } else this.#sources.set(edit.id, edit);
+        } else this.#sources.set(edit.id, { type: edit.type, id: edit.id, data: edit.data });
         continue;
       }
       if (edit.type === 'move-layer' || edit.type === 'add-layer' || edit.type === 'remove-layer') {

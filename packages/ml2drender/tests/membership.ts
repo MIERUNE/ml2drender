@@ -65,15 +65,6 @@ function checkReplay() {
   }
   assert.deepEqual(order, target);
   assert.equal(planStructure(order, [layer('a'), layer('a')]), null);
-  for (const source of [
-    { type: 'geojson', data: 'test://url' },
-    { ...base.sources.points, cluster: true },
-    { type: 'vector', tiles: ['test://tile'] },
-  ]) {
-    const full = { ...base, sources: { points: source } } as StyleSpecification;
-    assert.equal(planEdits(empty, full), null);
-    assert.equal(planEdits(full, empty), null);
-  }
 }
 
 type CreateSession = (options?: InitOptions & SnapshotOptions) => MapSession;
@@ -110,10 +101,46 @@ async function checkPathAndMarker(create: CreateSession) {
   }
 }
 
+async function checkTileSources(create: CreateSession, ttlMs: number) {
+  const loadResource = await symbolResources(create());
+  const session = create({ cache: { ttlMs }, loadResource });
+  const raster: StyleSpecification = {
+    version: 8, sources: { photo: { type: 'raster', tiles: ['test://{z}/{x}/{y}.png'] } },
+    layers: [{ id: 'photo', type: 'raster', source: 'photo', paint: { 'raster-fade-duration': 0 } }],
+  };
+  const mounted = capture(raster, empty) as StyleSpecification;
+  assert.deepEqual(planEdits(empty, mounted)?.map(e => e.type), ['add-source', 'add-layer']);
+  assert.deepEqual(planEdits(mounted, empty)?.map(e => e.type), ['remove-source', 'remove-layer']);
+  try {
+    for (const style of [empty, raster, empty, raster]) {
+      const result = await session.submit({ style, view });
+      assert.equal(result.status, 'applied', JSON.stringify(result));
+      const frame = await session.render();
+      assert.ok(frame);
+      const i = (32 * 64 + 32) * 4;
+      assert.deepEqual([...frame.image.data.slice(i, i + 4)], style === empty ? [0, 0, 0, 0] : [255, 0, 0, 255]);
+    }
+  } finally {
+    session.dispose();
+  }
+}
+
 export async function checkMembership(create: CreateSession) {
   checkReplay();
   await checkPathAndMarker(create);
+  for (const source of [
+    { type: 'geojson', data: 'test://url' },
+    { ...dots(1, 'red').sources.points, cluster: true },
+    { type: 'vector', url: 'test://metadata' },
+    { type: 'raster-dem', tiles: ['test://tile'] },
+    { type: 'image', url: 'test://photo', coordinates: [[0,1],[1,1],[1,0],[0,0]] },
+  ]) {
+    const full = { ...empty, sources: { added: source } } as StyleSpecification;
+    assert.deepEqual(planEdits(empty, full), [{ type: 'add-source', id: 'added', source }]);
+    assert.deepEqual(planEdits(full, empty), [{ type: 'remove-source', id: 'added' }]);
+  }
   for (const ttlMs of [Infinity, 0]) {
+    await checkTileSources(create, ttlMs);
     const session = create({ cache: { ttlMs }, immutable: true, queryable: true });
     const base = dots(1, 'red');
     const bare = { view, style: base };
