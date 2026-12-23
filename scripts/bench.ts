@@ -13,6 +13,7 @@
 // Long runs, including initialization once per series: pnpm bench main=../main head=. --tiles 1024 --samples 3
 // Repeat selected cases and report paired differences: pnpm bench main=../main head=. --filter 'raster|hillshade' --paired
 // Compare pixel values on every tile of the first series: --tiles 1024 --paired --pixels
+// Exercise larger outputs, margins and reverse traversal: --tile-grids --paired --pixels --samples 1 --report-only
 // Additional check on a busy machine: --thread-cpu measures CPU time on Node's main thread.
 // Offline OpenFreeMap snapshot (styles/*.json and cache/<URL with / replaced by %2F>): --omt <dir>
 // Optional styles/americana.json (adapted to the snapshot): --omt <dir> --tiles 1 --filter americana --paired --pixels
@@ -24,10 +25,12 @@ import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {change, legend, median, memoryChange, memoryRegressed, needsRetry, pairedChanges, workload} from './bench-report.ts';
 import {shift, tokyoNames, tokyoView} from './bench-labels.ts';
+import {renderFixture, worldTile} from './render-fixtures.ts';
 import {rgbaDiff} from './rgba-diff.ts';
 
 const root = resolve(import.meta.dirname, '..');
-const assets = join(root, 'fixtures/render/assets');
+const fixtures = join(root, 'fixtures/render');
+const assets = join(fixtures, 'assets');
 // Local comparisons can opt out of the regression gate.
 const args = process.argv.slice(2);
 const reportOnly = args.includes('--report-only');
@@ -53,17 +56,21 @@ const option = (name: string, fallback: string) => {
 const filter = new RegExp(option('filter', ''));
 const tileCount = Number(option('tiles', '0'));
 if (!Number.isSafeInteger(tileCount) || tileCount < 0) throw new Error('--tiles must be a nonnegative integer');
-if (pixels && !(paired && tileCount)) throw new Error('--pixels requires --paired and --tiles N');
-const warmups = tileCount ? 0 : 2;
-const samples = Number(option('samples', tileCount ? '3' : '15'));
+const tileGrids = args.includes('--tile-grids');
+if (tileGrids) args.splice(args.indexOf('--tile-grids'), 1);
+const seriesOnly = tileCount > 0 || tileGrids;
+if (pixels && !(paired && seriesOnly)) throw new Error('--pixels requires --paired and either --tiles N or --tile-grids');
+const warmups = seriesOnly ? 0 : 2;
+const samples = Number(option('samples', seriesOnly ? '3' : '15'));
 if (!Number.isSafeInteger(samples) || samples <= 0) throw new Error('--samples must be a positive integer');
-const retrySamples = Number(option('retry-samples', paired && !tileCount ? String(samples) : '0'));
+const retrySamples = Number(option('retry-samples', paired && !seriesOnly ? String(samples) : '0'));
 if (!Number.isSafeInteger(retrySamples) || retrySamples < 0) throw new Error('--retry-samples must be a nonnegative integer');
 const threshold = Number(option('threshold', '0.1'));
 const memoryThreshold = Number(option('memory-threshold', '0.1'));
 const pngDir = option('png', '');
 const omt = option('omt', '');
 const tokyoMvt = option('tokyo-mvt', '');
+if (tileGrids && (tileCount || omt || tokyoMvt)) throw new Error('--tile-grids uses fixed fixture grids and cannot be combined with --tiles, --omt or --tokyo-mvt');
 if (tokyoMvt && (omt || tileCount)) throw new Error('--tokyo-mvt requires view benchmarks without --omt');
 const variants = args.map((arg) => {
   const [name, spec] = arg.split('=');
@@ -71,10 +78,10 @@ const variants = args.map((arg) => {
   const ts = existsSync(join(dir, 'packages/ml2drender/src/core/renderer.ts'));
   return {name, dir: resolve(dir), wasm: ts ? undefined : resolve(wasm ?? join(dir, 'target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm'))};
 });
-if (variants.length < 2) throw new Error('usage: node scripts/bench.ts base=<checkout>[:<wasm>] head=<checkout>[:<wasm>] [--samples N] [--retry-samples N] [--tiles N] [--threshold R] [--memory-threshold R] [--png dir] [--filter regex] [--paired] [--pixels] [--thread-cpu] [--zero-ttl] [--omt dir | --tokyo-mvt file]');
+if (variants.length < 2) throw new Error('usage: node scripts/bench.ts base=<checkout>[:<wasm>] head=<checkout>[:<wasm>] [--samples N] [--retry-samples N] [--tiles N | --tile-grids] [--threshold R] [--memory-threshold R] [--png dir] [--filter regex] [--paired] [--pixels] [--thread-cpu] [--zero-ttl] [--omt dir | --tokyo-mvt file]');
 
 interface View {center: [number, number]; zoom: number; bearing?: number; width: number; height: number; pixelRatio?: number; margin?: number}
-interface Tile {z: number; x: number; y: number; tileSize: number}
+interface Tile {z: number; x: number; y: number; tileSize: number; pixelRatio?: number; margin?: number}
 // Base checkouts may predate RenderedImage.toPng() (synchronous before 0.8) and renderView().
 interface Image {data: Uint8ClampedArray; toPng?(): Uint8Array | Promise<Uint8Array>}
 interface Renderer {
@@ -231,8 +238,10 @@ const grid = (z: number) => (i: number): Tile => {
   return {z, x: 8802 * scale + i % width, y: 5374 * scale + Math.floor(i / width) % width, tileSize: 512};
 };
 // Every XYZ tile over the fixture from z14 to `maxZoom`, shallow zooms first: 4, 16, 64, ... tiles.
-const pyramid = (maxZoom: number) => {
+const pyramid = (maxZoom: number, options?: Partial<Pick<Tile, 'tileSize' | 'pixelRatio' | 'margin'>>, reverse = false) => {
   const tiles = Array.from({length: maxZoom - 13}, (_, i) => Array.from({length: 4 ** (i + 1)}, (_, j) => grid(14 + i)(j))).flat();
+  if (reverse) tiles.reverse();
+  if (options) for (const tile of tiles) Object.assign(tile, options);
   return {series: (i: number) => tiles[i % tiles.length], tiles: tiles.length};
 };
 // A single `view` is drawn by a renderer that already drew it once outside the samples and drops its
@@ -250,7 +259,14 @@ const countOf = (c: Case) => tileCount || c.tiles || 0;
 const iconView: View = {center: berlin, zoom: 14, width: 1024, height: 1024};
 const globePoleView: View = {center: [0, 90], zoom: -0.5, width: 512, height: 512};
 const globeFillView: View = {center: [0, 0], zoom: 1, width: 256, height: 256};
-const cases: Case[] = tileCount ? [
+// Each grid produces 1024 × 1024 pixels per tile. Cover different source
+// zooms and allocation orders without lengthening the regular CI benchmark.
+const padded = {pixelRatio: 2, margin: 64};
+const cases: Case[] = tileGrids ? [
+  {name: 'basic z14, 4 XYZ, 1024 px', style: 'basic', ...pyramid(14, {tileSize: 1024})},
+  {name: 'bright z14–16, 84 XYZ, 512 px @2x, margin 64', style: 'bright', ...pyramid(16, padded)},
+  {name: 'basic z17–14, 340 XYZ in reverse, 512 px @2x, margin 64', style: 'basic', ...pyramid(17, padded, true)},
+] : tileCount ? [
   {name: 'bright z18, 32×32 XYZ', style: 'bright', series: grid(18)},
   {name: 'GeoJSON lines, 8 layers, 2×2 XYZ (reuse)', style: 'lines', series: grid(14)},
 ] : [
@@ -362,6 +378,19 @@ if (omt) {
     }
   }
 }
+// Use the same local styles, cameras and vector tiles as the upstream GL JS maps.
+// Keep tile-only suites limited to their selected grids.
+if (!omt && !tokyoMvt && cases.some(c => c.view)) {
+  for (const region of ['bangkok', 'chicago', 'nepal', 'norway', 'sanfrancisco', 'uruguay']) {
+    const name = 'real-world/' + region;
+    if (!filter.test(name)) continue;
+    const fixture = renderFixture(fixtures, join(fixtures, 'tests', name, 'style.json'));
+    if (!fixture || fixture.frames.length !== 1) throw new Error('Expected one view for ' + name);
+    styles[name] = fixture.style;
+    cases.push({name, style: name, view: fixture.frames[0].view});
+  }
+}
+
 const selected = cases.filter((c) => filter.test(c.name));
 if (!selected.length) throw new Error(`No benchmark cases match ${filter}`);
 
@@ -379,6 +408,8 @@ const tokyoTile = tokyoMvt ? readFileSync(tokyoMvt) : undefined;
 const japaneseGlyphs = new Map<string, Buffer<ArrayBuffer> | null>();
 globalThis.fetch = async (input: RequestInfo | URL) => {
   const url = input instanceof Request ? input.url : String(input);
+  const world = worldTile(fixtures, url);
+  if (world) return world;
   if (tokyoTile && url.startsWith('local://tokyo/')) {
     if (url !== 'local://tokyo/14/14553/6450.mvt') throw new Error('Unexpected Tokyo tile ' + url);
     return new Response(tokyoTile);
@@ -427,7 +458,14 @@ const spread = (xs: number[]) => {
   const s = [...xs].sort((a, b) => a - b);
   return (s[Math.floor(s.length * 0.75)] - s[Math.floor(s.length * 0.25)]) / median(xs);
 };
-const mib = (bytes: number) => `${(bytes / 2 ** 20).toFixed(1)} MiB`;
+// A Wasm page is 0.0625 MiB. Keep single-page changes visible in the grid report.
+const mib = (bytes: number) => `${(bytes / 2 ** 20).toFixed(tileGrids ? 4 : 1)} MiB`;
+// The Wasm instance moved to the renderer's backend in 0.8.
+function wasmBytes(renderer: Renderer): number {
+  type Instance = {wasm?: {memory: WebAssembly.Memory}};
+  const owner = renderer as unknown as Instance & {backend?: Instance};
+  return (owner.backend?.wasm ?? owner.wasm)?.memory.buffer.byteLength ?? 0;
+}
 
 const base = loaded[0];
 // Changes of the last variant against each earlier one, nearest first.
@@ -454,11 +492,11 @@ for (const c of selected) {
     rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | Skipped (projected views unavailable)${' |'.repeat(against.length + 2)}`);
     continue;
   }
-  const runs = loaded.map((v) => ({v, renderer: undefined as Renderer | undefined, times: [] as number[], first: [] as number[], peak: 0, hash: '',
+  const runs = loaded.map((v) => ({v, renderer: undefined as Renderer | undefined, times: [] as number[], first: [] as number[], peak: 0, peakTile: '-', hash: '',
     changed: 0, maxRgba: 0, maxPremul: 0}));
   // Series in the default run take longer per sample: fewer samples and one warmup.
-  const caseSamples = c.series && !tileCount ? Math.min(samples, 9) : samples;
-  const caseWarmups = c.series ? (tileCount ? 0 : 1) : warmups;
+  const caseSamples = c.series && !seriesOnly ? Math.min(samples, 9) : samples;
+  const caseWarmups = c.series && !seriesOnly ? 1 : warmups;
   const caseRetry = c.series ? Math.min(retrySamples, 6) : retrySamples;
   const tiles = countOf(c);
   // See `Case`. With --zero-ttl every draw starts fresh anyway.
@@ -497,6 +535,14 @@ for (const c of selected) {
             const start = now();
             const image = await trial.renderer.renderTile(xyz);
             trial.elapsed += now() - start;
+            if (tileGrids) {
+              if (image.data.byteLength !== 1024 * 1024 * 4) throw new Error(`Unexpected RGBA size in ${c.name}`);
+              const bytes = wasmBytes(trial.renderer);
+              if (bytes > trial.run.peak) {
+                trial.run.peak = bytes;
+                trial.run.peakTile = `${j + 1} (${xyz.z}/${xyz.x}/${xyz.y})`;
+              }
+            }
             if (j === 0 && i >= caseWarmups) trial.run.first.push(trial.elapsed);
             trial.hash?.update(image.data);
             if (buffers) buffers[index] = image.data;
@@ -532,11 +578,7 @@ for (const c of selected) {
       }
       for (const {run, renderer, hash} of trials) {
         if (hash) run.hash = hash.digest('hex');
-        // The WASM instance: in the renderer's backend since 0.8, in the renderer itself before.
-        type Instance = {wasm?: {memory: WebAssembly.Memory}};
-        const owner = renderer as unknown as Instance & {backend?: Instance};
-        const wasm = owner.backend?.wasm ?? owner.wasm;
-        run.peak = Math.max(run.peak, wasm?.memory.buffer.byteLength ?? 0);
+        if (!tileGrids) run.peak = Math.max(run.peak, wasmBytes(renderer));
       }
     }
   };
@@ -594,6 +636,7 @@ for (const c of selected) {
     rows.push(`| Time to first tile including initialization | ${runs.map((r) => `${median(r.first).toFixed(1)} ms`).join(' | ')}${tail}`);
     rows.push(`| ${tiles} tiles total | ${medians.map((m) => `${(m * tiles).toFixed(1)} ms`).join(' | ')}${tail}`);
     rows.push(`| Peak WASM memory | ${runs.map((r) => r.peak ? mib(r.peak) : '-').join(' | ')}${tail}`);
+    if (tileGrids) rows.push(`| First tile at peak (z/x/y) | ${runs.map((r) => r.peakTile).join(' | ')}${tail}`);
   }
 }
 if (omt) {
@@ -620,7 +663,9 @@ console.log(`## Benchmark${runtime}: ${loaded[last].name} vs ${against.map((i) =
 ${sections.filter(([, , rows]) => rows.length > 2)
   .map(([title, description, rows]) => [`### ${title}`, description, rows.join('\n')].filter(Boolean).join('\n\n')).join('\n\n')}
 
-Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources and reuses the WASM instance (ttlMs = 0). " : ""}${tileCount
+Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources and reuses the WASM instance (ttlMs = 0). " : ""}${tileGrids
+  ? 'Each run visits one fixed grid with one renderer. Time per tile includes initialization and the first render.'
+  : tileCount
   ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. Time per tile includes initialization and the first render.`
   : 'After two warmups, each run measures a render of new tiles on a renderer that has drawn the view once and drops its tiles after each render (compiled style, sprites and glyphs stay). Parent cases keep one overzoom parent per source. Cold start measures a new renderer\'s first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 9 runs after one warmup); their time per tile includes initialization.'}
 

@@ -73,6 +73,13 @@ impl Atmosphere {
         let sun = self.sun(view, env);
         let camera = [0., 0., (radius + distance) as f32 * EARTH / radius as f32];
         let focal = (distance * view.pixel_ratio) as f32;
+        let mut cache = retain.then(|| self.rays.borrow_mut());
+        RayCache::draw(cache.as_deref_mut(), target, camera, focal, sun, blend);
+    }
+}
+
+impl RayCache {
+    fn draw(shared: Option<&mut Self>, target: &mut Target, camera: Vec3, focal: f32, sun: Vec3, blend: f32) {
         let [x0, y0, x1, y1] = target.clip;
         if x0 >= x1 || y0 >= y1 {
             return;
@@ -86,7 +93,6 @@ impl Atmosphere {
         // Don't scan for opacity or populate an endpoint cache during sustained
         // camera or sun changes. A horizontal pan with a fixed viewport light
         // can keep exactly the same rays across frames.
-        let mut shared = retain.then(|| self.rays.borrow_mut());
         let use_chords = shared.as_ref().is_some_and(|rays| {
             (!rays.moving || rays.key.as_ref() == Some(&key)) && key.prefer_chords(target, per_row)
         });
@@ -94,11 +100,16 @@ impl Atmosphere {
         // spans in the sparse cache, where an uncached row is also valid.
         let radius2 = if use_chords { f64::INFINITY } else { air_radius_squared(camera[2], focal) };
         let max_blocks = if use_chords { MAX_ENDPOINTS } else { MAX_BLOCKS };
-        let rows = if retain { (y1 - y0).min(max_blocks / per_row) } else { 0 };
-        let first = y0 + (y1 - y0 - rows) / 2;
+        // Chords store the result for one opaque row. Only sparse spans
+        // can accept different subdivision requests from the opposite row.
+        let paired = !use_chords && key.can_pair_rows();
+        let end_y = if paired { target.h.div_ceil(2) } else { y1 };
+        let height = end_y - y0;
+        let rows = if shared.is_some() { height.min(max_blocks / per_row) } else { 0 };
+        let first = if paired { end_y - rows } else { y0 + (height - rows) / 2 };
         // One-shot renderers can share a sky with a retained renderer.
         let mut bypass = Sparse::default();
-        let (storage, table) = match shared.as_deref_mut() {
+        let (storage, table) = match shared {
             Some(rays) => {
                 if use_chords {
                     rays.prepare_chords(key, rows * per_row, blend);
@@ -118,11 +129,13 @@ impl Atmosphere {
         // Keep sequential access when no rows can be gained. Otherwise
         // pack from the middle out until blocks.next() runs out.
         let cy = target.h as f64 * 0.5 - 0.5;
-        let pack = rows != 0 && rows < y1 - y0 && radius2 < f64::from(cx).powi(2) + cy * cy;
+        let pack = rows != 0 && rows < height && radius2 < f64::from(cx).powi(2) + cy * cy;
         let center = y0 + (y1 - y0) / 2;
-        for i in 0..y1 - y0 {
+        for i in 0..height {
             let y = if !pack {
                 y0 + i
+            } else if paired {
+                end_y - 1 - i
             } else if i % 2 == 0 {
                 center + i / 2
             } else {
@@ -133,7 +146,13 @@ impl Atmosphere {
             let cached = if pack { blocks.len() != 0 } else { (first..first + rows).contains(&y) };
             let mut next_block = || if cached { blocks.next() } else { None };
             let ray = |x: usize| integrate(camera, normalize([x as f32 - cx, dy, -focal]), sun, table);
-            let row = &mut target.px[y * target.w..(y + 1) * target.w];
+            let (top, bottom) = target.px.split_at_mut((y + 1) * target.w);
+            let row = &mut top[y * target.w..];
+            let reflected = target.h - 1 - y;
+            let mut opposite = (paired && y < reflected).then(|| {
+                let start = (reflected - y - 1) * target.w;
+                &mut bottom[start..start + target.w]
+            });
             if cached && let Some(chords) = &mut chords {
                 let mut offset = (y - first) * per_row;
                 for range in [x0..mid, mid..x1] {
@@ -169,26 +188,19 @@ impl Atmosphere {
                     }
                     let mut sample = samples.span(block, ray, blend);
                     let right = sample(end);
-                    // No subspan of a translucent ground run can use opaque
-                    // interpolation. Walk it once without recursive bisection.
-                    let pixels = &mut row[x..end];
-                    if pixels[0][3] != 255
-                        && let (Some((rgba, true)), Some((_, true))) = (left, right)
-                        && pixels[1..].iter().all(|p| p[3] != 255)
-                    {
-                        screen(&mut pixels[0], rgba);
-                        for (i, pixel) in pixels.iter_mut().enumerate().skip(1) {
-                            if let Some((rgba, _)) = sample(x + i) {
-                                screen(pixel, rgba);
-                            }
-                        }
-                    } else {
-                        draw_span(pixels, x, left, right, &mut sample);
+                    // Both rows use the same endpoints and sample cache. Coverage
+                    // can differ, so split and composite each span independently.
+                    shade_span(&mut row[x..end], x, left, right, &mut sample);
+                    if let Some(other) = &mut opposite {
+                        shade_span(&mut other[x..end], x, left, right, &mut sample);
                     }
                     left = right;
                 }
                 if let Some((rgba, _)) = left {
                     screen(&mut row[last], rgba);
+                    if let Some(other) = &mut opposite {
+                        screen(&mut other[last], rgba);
+                    }
                 }
             }
         }
@@ -250,6 +262,32 @@ const MAX_ENDPOINTS: usize = CACHE_BYTES / (64 * size_of::<Vec3>() + size_of::<u
 type DensityTable = Vec<[f32; 2]>;
 
 impl RayKey {
+    fn can_pair_rows(&self) -> bool {
+        let [w, h] = self.size;
+        if self.clip[1] + self.clip[3] != h {
+            return false;
+        }
+        // Reflecting the view ray about y = 0 preserves all sphere
+        // intersections and optical depths for a sun in the xz plane.
+        if self.sun[1] == 0. {
+            return true;
+        }
+
+        // sin(pi) from an exactly horizontal light can leave a tiny y.
+        // Only share when that term rounds away in every f32 operation.
+        // Even width keeps x off the axis. In the bounds below, nonzero
+        // |ray.x| and |ray.y| exceed 1/65536. View midpoints are at least
+        // 1e6 m along the ray, so |p.x * sun.x| > 7 m and |p.y| > 15 m.
+        // The y term in dot() and displacement along the sun ray are
+        // then below half an ulp. See the derivation in globe-atmosphere.md.
+        w.is_multiple_of(2)
+            && w.max(h) <= 16384
+            && self.focal <= 24576.
+            && (8e6..=8e7).contains(&self.camera[2])
+            && self.sun[1].abs() <= 2e-16
+            && self.sun[0].abs() >= 0.5
+    }
+
     // Large opaque ground views can exhaust the ray cache even when every
     // span passes the midpoint test. Leave the limb and transparent sky to
     // the sparse cache, which also tracks misses and the two silhouettes.
@@ -567,6 +605,24 @@ fn rgb([r, g, b, _]: [f32; 4]) -> Vec3 {
     [r, g, b]
 }
 
+fn shade_span(pixels: &mut [[u8; 4]], x: usize, left: Sample, right: Sample, sample: &mut impl FnMut(usize) -> Sample) {
+    // No subspan of a translucent ground run can use opaque
+    // interpolation. Walk it once without recursive bisection.
+    if pixels[0][3] != 255
+        && let (Some((rgba, true)), Some((_, true))) = (left, right)
+        && pixels[1..].iter().all(|p| p[3] != 255)
+    {
+        screen(&mut pixels[0], rgba);
+        for (i, pixel) in pixels.iter_mut().enumerate().skip(1) {
+            if let Some((rgba, _)) = sample(x + i) {
+                screen(pixel, rgba);
+            }
+        }
+    } else {
+        draw_span(pixels, x, left, right, sample);
+    }
+}
+
 // Draw [x, x + len), sharing the right endpoint with the next span. Check the
 // midpoint against the chord in premultiplied RGBA, down to individual pixels
 // at a silhouette. At most four splits for the 16 input intervals.
@@ -677,6 +733,24 @@ fn in_deep_shadow(p: Vec3, sun: Vec3) -> bool {
     dot(p, sun) < -SHADOW_PATH / 2. && (EARTH * EARTH..=AIR * AIR).contains(&dot(p, p))
 }
 
+fn opaque_solar_midpoint(p: Vec3, sun: Vec3, step: f32) -> bool {
+    // Use the same rounded position as the second solar sample. At least
+    // 4 km underground it contributes >= 500,000 * exp(4000/1200) to
+    // the Mie depth, well above the 5e6 cutoff in the solar loop.
+    if step < 500_000. {
+        return false;
+    }
+    let middle = along(p, sun, step * 0.5 + step);
+    dot(middle, middle) <= (EARTH - 4_000.).powi(2)
+}
+
+fn scattering_alpha(depth: f32, brightest: f32) -> f32 {
+    // 1 - exp(-depth / 2.2) <= depth / 2.2 for nonnegative depth.
+    // Leave room for f32 rounding even close to zero. Only skip the
+    // power when the brightest channel already determines alpha.
+    if brightest > depth * 0.5 + 1e-4 { brightest } else { brightest.max(1. - (-depth).exp().powf(1. / 2.2)) }
+}
+
 // Integrate through the visible atmosphere. Five midpoint samples along the
 // camera ray each use three samples toward the sun to estimate optical depth.
 fn integrate(camera: Vec3, ray: Vec3, sun: Vec3, table: &[[f32; 2]]) -> Sample {
@@ -710,9 +784,7 @@ fn integrate(camera: Vec3, ray: Vec3, sun: Vec3, table: &[[f32; 2]]) -> Sample {
         depth[1] += dm;
         let light_step = interval(p, sun, AIR)?[1] / SUN_STEPS as f32;
         // A partially lit ray still accumulates view depth through shadow.
-        // The actual path length can rule out this sample even when the
-        // cheaper bound above could not rule out the whole ray.
-        if light_step > SHADOW_PATH / SUN_STEPS as f32 && dot(p, p) <= AIR * AIR && dr.is_finite() && dm.is_finite() {
+        if opaque_solar_midpoint(p, sun, light_step) && dr.is_finite() && dm.is_finite() {
             continue;
         }
         let mut light_time = light_step * 0.5;
@@ -740,12 +812,12 @@ fn integrate(camera: Vec3, ray: Vec3, sun: Vec3, table: &[[f32; 2]]) -> Sample {
     let mie = 2. * phase * (1. - G * G) / ((1. + G * G - 2. * G * mu).powf(1.5) * (2. + G * G));
     let depth = dot(RAYLEIGH, RAYLEIGH).sqrt() * dot(molecular, molecular).sqrt() + MIE * dot(aerosol, aerosol).sqrt();
     let mut out = [0.; 4];
-    out[3] = 1. - (-depth).exp().powf(1. / 2.2);
     for i in 0..3 {
         let radiance = 22. * (phase * RAYLEIGH[i] * molecular[i] + mie * MIE * aerosol[i]);
         out[i] = (1. - (-radiance).exp()).powf(1. / 2.2);
         out[3] = out[3].max(out[i]);
     }
+    out[3] = scattering_alpha(depth, out[3]);
     Some((out, surface.is_some()))
 }
 
@@ -822,6 +894,37 @@ mod tests {
     }
 
     #[test]
+    fn scattering_alpha_matches_the_full_expression_at_the_cutoff() {
+        for depth in [0.0_f32, 1e-8, 1e-5, 0.005, 0.125, 0.7, 1.99, 2., 10., 100.] {
+            let alpha = 1. - (-depth).exp().powf(1. / 2.2);
+            let bound = depth * 0.5 + 1e-4;
+            for brightest in [0., alpha, bound.next_down(), bound, bound.next_up(), 1.] {
+                if brightest <= 1. {
+                    assert_eq!(scattering_alpha(depth, brightest).to_bits(), alpha.max(brightest).to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shorter_solar_paths_can_still_be_opaque() {
+        let p = [0., 0., EARTH + 50_000.];
+        let z = -900_000. / p[2];
+        let sun = [(1. - z * z).sqrt(), 0., z];
+        let d = interval(p, sun, AIR).unwrap()[1];
+        assert!(d < SHADOW_PATH);
+        let step = d / SUN_STEPS as f32;
+        assert!(opaque_solar_midpoint(p, sun, step));
+        let middle = along(p, sun, step * 0.5 + step);
+        let [_, m] = density(&[], middle, step);
+        assert!(m >= 5e6);
+        assert_eq!((-MIE * m).exp(), 0.);
+        let up = [0., 0., 1.];
+        assert!(!opaque_solar_midpoint(p, up, 500_000.));
+        assert!(!opaque_solar_midpoint(p, [0., 0., -1.], 500_000_f32.next_down()));
+    }
+
+    #[test]
     fn shadow_bounds_imply_zero_transmission_at_the_middle_solar_sample() {
         for radius in [EARTH, EARTH + 50_000., AIR] {
             let p = [0., 0., radius];
@@ -835,6 +938,7 @@ mod tests {
                 }
                 if d > SHADOW_PATH {
                     let step = d / SUN_STEPS as f32;
+                    assert!(opaque_solar_midpoint(p, sun, step));
                     let middle = along(p, sun, step * 0.5 + step);
                     let [_, m] = density(&[], middle, step);
                     assert!(m >= 5e6);
@@ -895,6 +999,65 @@ mod tests {
 
     fn key(focal: f32) -> RayKey {
         RayKey { camera: [0., 0., 8e6], sun: [0., 0., 1.], focal, size: [512, 512], clip: [0, 0, 512, 512] }
+    }
+
+    #[test]
+    fn row_pairing_requires_symmetric_clip_and_light() {
+        let mut k = key(768.);
+        k.sun = [1., 0., 0.];
+        assert!(k.can_pair_rows());
+        k.sun[1] = -(core::f64::consts::PI.sin() as f32);
+        assert!(k.can_pair_rows());
+        assert!(!RayKey { clip: [0, 1, 512, 512], ..k }.can_pair_rows());
+        assert!(!RayKey { size: [513, 512], ..k }.can_pair_rows());
+        assert!(!RayKey { sun: [1., 1e-8, 0.], ..k }.can_pair_rows());
+        assert!(!RayKey { sun: [0., 1e-16, 1.], ..k }.can_pair_rows());
+        assert!(!RayKey { camera: [0., 0., AIR + 1.], ..k }.can_pair_rows());
+        assert!(!RayKey { camera: [0., 0., 9e7], ..k }.can_pair_rows());
+        assert!(!RayKey { focal: 25000., ..k }.can_pair_rows());
+    }
+
+    #[test]
+    fn reflected_rays_preserve_all_four_components_at_rounding_bounds() {
+        for z in [8e6, 30e6, 8e7] {
+            for sun in [[0.5, 2e-16, 0.8660254], [-0.5, -2e-16, -0.8660254], [1., -2e-16, 0.]] {
+                for x in [0.5, -0.5, 1000.5, -3000.5, 8191.5] {
+                    for y in [0.5, 1., 70.5, 1900.5, 8191.5] {
+                        let scatter = |dy| {
+                            integrate([0., 0., z], normalize([x, dy, -24576.]), sun, &[])
+                                .map(|(rgba, ground)| (rgba.map(f32::to_bits), ground))
+                        };
+                        assert_eq!(scatter(y), scatter(-y));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paired_rows_match_separate_clips_with_different_coverage() {
+        let camera = [0., 0., 20e6];
+        for (w, h, sun) in [(98, 80, [1., -1.2246469e-16, 0.]), (99, 79, [1., 0., 0.])] {
+            let mut cache = RayCache::default();
+            for (blend, flip) in [(1., false), (0.35, true), (1., false)] {
+                let mut paired = Target::new(w, h);
+                paired.clip = [2, 2, w - 2, h - 2];
+                for (i, pixel) in paired.px.iter_mut().enumerate() {
+                    let (x, y) = (i % w, i / w);
+                    let alpha = if (y < h / 2) ^ flip || x % 3 == 0 { 255 } else { 96 };
+                    *pixel = [x as u8 / 2, y as u8, 20, alpha];
+                }
+                // Two asymmetrical clips force independent integration.
+                let mut separate = Target::from_pixels(w, h, paired.px.clone());
+                for (lo, hi) in [(2, h / 2), (h / 2, h - 2)] {
+                    separate.clip = [2, lo, w - 2, hi];
+                    RayCache::draw(None, &mut separate, camera, 120., sun, blend);
+                }
+                RayCache::draw(Some(&mut cache), &mut paired, camera, 120., sun, blend);
+                assert!(cache.key.as_ref().unwrap().can_pair_rows());
+                assert!(paired.px == separate.px);
+            }
+        }
     }
 
     #[test]

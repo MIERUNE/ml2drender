@@ -40,6 +40,15 @@ pub(super) struct Face {
     font: Font,
     key: swash::CacheKey,
     light: Option<light::Rasterizer>,
+    #[cfg(feature = "render-tests")]
+    pub fixture: Option<FixtureRaster>,
+}
+
+#[cfg(feature = "render-tests")]
+pub(super) struct FixtureRaster {
+    pub scale: f32,
+    pub bold: bool,
+    pub last_resort: bool,
 }
 
 impl Face {
@@ -53,7 +62,14 @@ impl Face {
         let key = swash::FontRef::from_index(&bytes, 0)?.key;
         // CFF, or TrueType the autohinter rejects, uses the swash outline path.
         let light = if bytes.starts_with(b"OTTO") { None } else { light::Rasterizer::new(&bytes) };
-        Some(Self { bytes, font, key, light })
+        Some(Self {
+            bytes,
+            font,
+            key,
+            light,
+            #[cfg(feature = "render-tests")]
+            fixture: None,
+        })
     }
 
     pub fn host_rasterizer(&mut self) -> &mut light::Rasterizer {
@@ -81,7 +97,12 @@ impl Face {
         if buffer.glyph_infos().len() > 64 {
             return None;
         }
-        let scale = EM as f64 / f64::from(self.font.units_per_em());
+        #[cfg(feature = "render-tests")]
+        let (em, bold, last_resort) =
+            self.fixture.as_ref().map_or((EM, false, false), |f| (EM * f.scale, f.bold, f.last_resort));
+        #[cfg(not(feature = "render-tests"))]
+        let (em, bold, last_resort) = (EM, false, false);
+        let scale = em as f64 / f64::from(self.font.units_per_em());
         let mut layers = Vec::new();
         let (mut x, mut y) = (0., 0.);
         let mut left = i64::MAX;
@@ -90,7 +111,7 @@ impl Face {
         let mut bottom = i64::MAX;
         for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
             let id = u16::try_from(info.glyph_id).ok()?;
-            if id == 0 {
+            if id == 0 && !last_resort {
                 return None;
             }
             // Snap only the raster origin. Retain the fractional advances of the shaped run.
@@ -102,13 +123,22 @@ impl Face {
                 return None;
             }
             let offset = Vector::new(dx.fract() as f32, 0.);
-            let image = if let Some(light) = &self.light {
+            let image = if let Some(light) = &self.light
+                && !bold
+                && em == EM
+            {
                 light.raster(&self.bytes, id, offset)?
             } else {
                 let font = swash::FontRef { data: &self.bytes, offset: 0, key: self.key };
-                let outline = ctx.builder(font).size(EM).hint(true).build().scale_outline(id)?;
+                let mut outline = ctx.builder(font).size(em).hint(true).build().scale_outline(id)?;
                 if outline.is_empty() {
                     continue;
+                }
+                if bold {
+                    // Center a 1/32 em stroke without changing the shaped advance.
+                    let s = em / 64.;
+                    outline.embolden(s, s);
+                    outline.transform(&swash::zeno::Transform::translation(-s, -s));
                 }
                 light::swash_mask(&outline, offset)?
             };

@@ -13,7 +13,7 @@ impl Image {
     /// PNG, JPEG or WebP, by magic bytes.
     pub fn decode(bytes: &[u8]) -> Option<Image> {
         if bytes.starts_with(b"\x89PNG") {
-            decode_png(bytes)
+            decode_png(png_reader(bytes)?)
         } else if bytes.starts_with(&[0xff, 0xd8]) {
             decode_jpeg(bytes)
         } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
@@ -97,10 +97,13 @@ fn decode_webp(bytes: &[u8]) -> Option<Image> {
     Some(Image { w: w as usize, h: h as usize, data })
 }
 
-fn decode_png(bytes: &[u8]) -> Option<Image> {
+fn png_reader(bytes: &[u8]) -> Option<png::Reader<std::io::Cursor<&[u8]>>> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = dec.read_info().ok()?;
+    dec.read_info().ok()
+}
+
+fn decode_png(mut reader: png::Reader<std::io::Cursor<&[u8]>>) -> Option<Image> {
     let mut buf = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     buf.truncate(info.buffer_size());
@@ -134,6 +137,34 @@ pub enum Filter {
 }
 
 impl Texture {
+    /// Decode a raster tile directly into its first mip level when opaque.
+    pub(crate) fn decode_tile(bytes: &[u8]) -> Option<Self> {
+        let img = if bytes.starts_with(b"\x89PNG") {
+            let mut reader = png_reader(bytes)?;
+            // Check the expanded frame. A PNG with a transparent RGB key
+            // (tRNS) decodes to RGBA and still needs premultiplication.
+            if reader.output_color_type() == (png::ColorType::Rgb, png::BitDepth::Eight) {
+                let n = reader.output_buffer_size()? / 3;
+                let mut px = Vec::new();
+                px.try_reserve_exact(n).ok()?;
+                px.resize(n, [0; 4]);
+                let info = reader.next_frame(px.as_flattened_mut()).ok()?;
+                px.truncate(info.buffer_size() / 3);
+                // Expand from the end so writes cannot touch unread triples.
+                for i in (0..px.len()).rev() {
+                    let rgb = &px.as_flattened()[3 * i..][..3];
+                    px[i] = [rgb[0], rgb[1], rgb[2], 255];
+                }
+                drop(reader);
+                return Some(Self::from_level(Level { w: info.width as usize, h: info.height as usize, px }, true));
+            }
+            decode_png(reader)?
+        } else {
+            Image::decode(bytes)?
+        };
+        Some(Self::new(&img, true))
+    }
+
     /// `premultiplyAlpha` (rounded) on upload; `mipmaps` like `gl.generateMipmap` (box filter).
     pub fn new(img: &Image, mipmaps: bool) -> Texture {
         let px = img
@@ -147,16 +178,31 @@ impl Texture {
                 [m(p[0]), m(p[1]), m(p[2]), p[3]]
             })
             .collect();
-        let mut levels = vec![Level { w: img.w.max(1), h: img.h.max(1), px }];
+        Self::from_level(Level { w: img.w.max(1), h: img.h.max(1), px }, mipmaps)
+    }
+
+    fn from_level(base: Level, mipmaps: bool) -> Self {
+        let mut levels = vec![base];
         while mipmaps && levels.last().is_some_and(|l| l.w > 1 || l.h > 1) {
             let l = levels.last().unwrap();
             let (w, h) = ((l.w / 2).max(1), (l.h / 2).max(1));
             let mut px = Vec::with_capacity(w * h);
             for y in 0..h {
+                let row = |y: usize| &l.px[y * l.w..(y + 1) * l.w];
+                let a = row(y * 2);
+                let b = row((y * 2 + 1).min(l.h - 1));
                 for x in 0..w {
-                    let get = |dx: usize, dy: usize| l.px[(y * 2 + dy).min(l.h - 1) * l.w + (x * 2 + dx).min(l.w - 1)];
-                    let s = [get(0, 0), get(1, 0), get(0, 1), get(1, 1)];
-                    px.push(std::array::from_fn(|k| ((s.iter().map(|p| p[k] as u32).sum::<u32>() + 2) / 4) as u8));
+                    let i = x * 2;
+                    let j = (i + 1).min(l.w - 1);
+                    let pixels = [a[i], a[j], b[i], b[j]].map(u32::from_ne_bytes);
+                    // Sum alternate bytes in independent 16-bit lanes. Four
+                    // samples plus the rounding bias fit in ten bits.
+                    let average = |shift: u32| {
+                        const MASK: u32 = 0x00ff_00ff;
+                        let sum: u32 = pixels.iter().map(|p| (p >> shift) & MASK).sum();
+                        ((sum + 0x0002_0002) >> 2) & MASK
+                    };
+                    px.push((average(0) | (average(8) << 8)).to_ne_bytes());
                 }
             }
             levels.push(Level { w, h, px });
@@ -261,6 +307,78 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn png_tile(color: png::ColorType, depth: png::BitDepth, trns: Option<&[u8]>, pixels: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 5, 3);
+            encoder.set_color(color);
+            encoder.set_depth(depth);
+            if color == png::ColorType::Indexed {
+                encoder.set_palette([12, 34, 56, 78, 90, 123].as_slice());
+            }
+            if let Some(key) = trns {
+                encoder.set_trns(key);
+            }
+            encoder.write_header().unwrap().write_image_data(pixels).unwrap();
+        }
+        bytes
+    }
+
+    #[test]
+    fn decoded_raster_matches_upload_at_every_mip_level() {
+        use png::BitDepth::{Eight, Sixteen};
+        use png::ColorType::{Grayscale, GrayscaleAlpha, Indexed, Rgb, Rgba};
+        let rgb: Vec<u8> = (0..45).map(|i| (i * 73) as u8).collect();
+        let key = [0, rgb[0], 0, rgb[1], 0, rgb[2]];
+        for bytes in [
+            png_tile(Rgb, Eight, None, &rgb),
+            png_tile(Rgb, Eight, Some(&key), &rgb),
+            png_tile(Rgb, Sixteen, None, &rgb.repeat(2)),
+            png_tile(Rgba, Eight, None, &rgb.repeat(2)[..60]),
+            png_tile(Indexed, Eight, None, &[0, 1, 1, 0, 1].repeat(3)),
+            png_tile(Indexed, Eight, Some(&[0, 128]), &[0, 1, 1, 0, 1].repeat(3)),
+            png_tile(Grayscale, Eight, None, &rgb[..15]),
+            png_tile(GrayscaleAlpha, Eight, None, &rgb[..30]),
+        ] {
+            let expected = Texture::new(&Image::decode(&bytes).unwrap(), true);
+            let actual = Texture::decode_tile(&bytes).unwrap();
+            assert_eq!(expected.levels.len(), actual.levels.len());
+            for (a, b) in expected.levels.iter().zip(&actual.levels) {
+                assert_eq!((a.w, a.h), (b.w, b.h));
+                assert_eq!(a.px, b.px);
+            }
+        }
+        let keyed = Texture::decode_tile(&png_tile(Rgb, Eight, Some(&key), &rgb)).unwrap();
+        assert_eq!(keyed.levels[0].px[0], [0; 4]);
+        assert_eq!(keyed.levels[0].px[1], [rgb[3], rgb[4], rgb[5], 255]);
+        let tile = png_tile(Rgb, Eight, None, &rgb);
+        assert!(Texture::decode_tile(&tile[..tile.len() / 2]).is_none());
+        assert!(Texture::decode_tile(b"\x89PNG").is_none());
+    }
+
+    #[test]
+    fn mipmaps_round_each_channel_independently() {
+        for (w, h) in [(1, 17), (19, 1), (2, 2), (9, 7), (64, 64)] {
+            let px = (0..w * h).map(|i| [(i * 131) as u8, 255, (i * 31 + i / w) as u8, (i * 73) as u8]).collect();
+            let texture = Texture::from_level(Level { w, h, px }, true);
+            for pair in texture.levels.windows(2) {
+                let (src, dst) = (&pair[0], &pair[1]);
+                assert_eq!((dst.w, dst.h), ((src.w / 2).max(1), (src.h / 2).max(1)));
+                for y in 0..dst.h {
+                    for x in 0..dst.w {
+                        let get = |dx: usize, dy: usize| {
+                            src.px[(y * 2 + dy).min(src.h - 1) * src.w + (x * 2 + dx).min(src.w - 1)]
+                        };
+                        let s = [get(0, 0), get(1, 0), get(0, 1), get(1, 1)];
+                        let expected =
+                            std::array::from_fn(|k| ((s.iter().map(|p| p[k] as u32).sum::<u32>() + 2) / 4) as u8);
+                        assert_eq!(dst.px[y * dst.w + x], expected);
+                    }
+                }
+            }
+        }
+    }
 
     /// Decodes whatever files `MLR_DECODE_FILES` (comma-separated) points at.
     #[test]

@@ -57,7 +57,7 @@ test('WASM peak memory regression check requires both relative and absolute grow
 });
 
 test('group styles by workload even when the synthetic case is expensive', () => {
-  for (const style of ['bright', 'basic', 'satellite', 'dem', 'globe', 'americana', 'omt-liberty', 'omt-bright', 'omt-positron']) {
+  for (const style of ['bright', 'basic', 'satellite', 'dem', 'globe', 'americana', 'omt-liberty', 'omt-bright', 'omt-positron', 'real-world/nepal']) {
     assert.equal(workload(style), 'realistic');
   }
   for (const style of ['fill', 'line', 'globe-fill', 'lengths', 'lines', 'lines32', 'lineLabels', 'labels', 'uniqueLabels', 'japanese', 'akihabara', 'icons']) {

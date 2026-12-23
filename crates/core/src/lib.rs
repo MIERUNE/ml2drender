@@ -301,7 +301,7 @@ struct Source {
     /// GeoJSON tiles and overzoom slices shared by glyph discovery and all style layers.
     /// Include the data tile so fallback parents cannot share the wrong slice, and whether the
     /// slice keeps a whole tile of buffer for points (a tile view, see `View::tiled`).
-    vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, bool), Rc<Vec<mvt::Layer>>>>,
+    vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, bool), VectorLayers>>,
     /// Layer buckets by (data tile, canonical tile, overscaled zoom), kept across views.
     buckets: std::cell::RefCell<HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>>,
     /// The latest `Renderer::clock` each data tile (GeoJSON: canonical tile) was needed or
@@ -1208,7 +1208,61 @@ impl CompiledStyle {
     }
 }
 
-type TileLayers = (RenderTile, Option<Rc<Vec<mvt::Layer>>>, Rc<render::TileBuckets>);
+type TileLayers = (RenderTile, Option<VectorLayers>, Rc<render::TileBuckets>);
+
+#[derive(Clone)]
+enum VectorLayers {
+    Ready(Rc<Vec<mvt::Layer>>),
+    Overzoom(Rc<Overzoom>),
+}
+
+// Keep the parent's order, including duplicate names. Only slice a layer after
+// the caller has applied its tile mask. Export iterates every retained layer.
+struct Overzoom {
+    parent: Rc<Vec<mvt::Layer>>,
+    data: TileId,
+    tile: TileId,
+    points: bool,
+    layers: Vec<(usize, std::cell::OnceCell<mvt::Layer>)>,
+}
+
+impl Overzoom {
+    fn layer<'a>(&self, (index, cell): &'a (usize, std::cell::OnceCell<mvt::Layer>)) -> &'a mvt::Layer {
+        cell.get_or_init(|| mvt::slice_layer(&self.parent[*index], self.data, self.tile, self.points))
+    }
+}
+
+impl VectorLayers {
+    fn named(&self, name: &str) -> Option<&mvt::Layer> {
+        match self {
+            Self::Ready(ls) => ls.iter().find(|l| l.name == name),
+            Self::Overzoom(s) => s.layers.iter().find(|(i, _)| s.parent[*i].name == name).map(|entry| s.layer(entry)),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &mvt::Layer> {
+        let mut i = 0;
+        std::iter::from_fn(move || {
+            let layer = match self {
+                Self::Ready(ls) => ls.get(i)?,
+                Self::Overzoom(s) => s.layer(s.layers.get(i)?),
+            };
+            i += 1;
+            Some(layer)
+        })
+    }
+}
+
+#[cfg(test)]
+impl VectorLayers {
+    fn shares_storage(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ready(a), Self::Ready(b)) => Rc::ptr_eq(a, b),
+            (Self::Overzoom(a), Self::Overzoom(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
 
 // Source coverage and fallback parents stay fixed during one render or glyph query.
 // Keep the bucket handles shared so layers still see insertions and evictions in draw order.
@@ -2559,7 +2613,7 @@ impl Renderer {
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
             for (rt, tl, buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
-                let Some(l) = self.source_layer(src, layer, tl.as_deref()) else { continue };
+                let Some(l) = self.source_layer(src, layer, tl.as_ref()) else { continue };
                 // Layout reads the tile zoom and immutable style/feature inputs. A complete
                 // frame records which layer finished glyph lookup (including failed ranges).
                 // Export can build a bucket without requesting glyphs, so a hit alone is insufficient.
@@ -2623,7 +2677,7 @@ impl Renderer {
             .map(|(_, ((rt, tl, buckets), mask))| render::TileFeatures {
                 tile: *rt,
                 mask,
-                layer: self.source_layer(src, layer, tl.as_deref()).unwrap_or(&empty),
+                layer: self.source_layer(src, layer, tl.as_ref()).unwrap_or(&empty),
                 buckets: Some(buckets),
             })
             .collect();
@@ -2658,14 +2712,21 @@ impl Renderer {
             .into_iter()
             .map(|(rt, data_id)| {
                 let layers = match &src.data {
-                    Data::GeoJson { index: g, .. } => Some(Rc::clone(
+                    Data::GeoJson { index: g, .. } => Some(
                         src.vector_layers
                             .borrow_mut()
                             .entry((rt.canonical, rt.canonical, false))
-                            .or_insert_with(|| Rc::new(vec![g.tile(rt.canonical.z, rt.canonical.x, rt.canonical.y)])),
-                    )),
+                            .or_insert_with(|| {
+                                VectorLayers::Ready(Rc::new(vec![g.tile(
+                                    rt.canonical.z,
+                                    rt.canonical.x,
+                                    rt.canonical.y,
+                                )]))
+                            })
+                            .clone(),
+                    ),
                     Data::Tiled(tj) => match src.tiles.get(&data_id).cloned().flatten() {
-                        Some(TileData::Vector(ls)) if data_id == rt.canonical => Some(ls),
+                        Some(TileData::Vector(ls)) if data_id == rt.canonical => Some(VectorLayers::Ready(ls)),
                         Some(TileData::Vector(ls)) => {
                             let slice = || {
                                 // Later views reuse this slice. Its canonical zoom is
@@ -2678,15 +2739,22 @@ impl Renderer {
                                             .get(&l.name)
                                             .is_some_and(|req| req.max_zoom + offset < f64::from(rt.canonical.z))
                                 };
-                                Rc::new(
-                                    ls.iter()
-                                        .filter(keep)
-                                        .map(|l| mvt::slice_layer(l, data_id, rt.canonical, points))
-                                        .collect(),
-                                )
+                                let layers = ls
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, l)| keep(l))
+                                    .map(|(i, _)| (i, Default::default()))
+                                    .collect();
+                                VectorLayers::Overzoom(Rc::new(Overzoom {
+                                    parent: ls,
+                                    data: data_id,
+                                    tile: rt.canonical,
+                                    points,
+                                    layers,
+                                }))
                             };
                             let key = (data_id, rt.canonical, points);
-                            Some(Rc::clone(src.vector_layers.borrow_mut().entry(key).or_insert_with(slice)))
+                            Some(src.vector_layers.borrow_mut().entry(key).or_insert_with(slice).clone())
                         }
                         _ => None,
                     },
@@ -2711,12 +2779,12 @@ impl Renderer {
         &self,
         src: &Source,
         layer: &style::Layer,
-        layers: Option<&'a Vec<mvt::Layer>>,
+        layers: Option<&'a VectorLayers>,
     ) -> Option<&'a mvt::Layer> {
         let ls = layers?;
         match &src.data {
-            Data::GeoJson { .. } => ls.first(),
-            _ => ls.iter().find(|l| Some(l.name.as_str()) == layer.source_layer()),
+            Data::GeoJson { .. } => ls.iter().next(),
+            _ => ls.named(layer.source_layer()?),
         }
     }
 
@@ -2825,8 +2893,7 @@ impl Renderer {
                                 &image::Image { w: 1, h: 1, data: vec![0; 4] },
                                 true,
                             )))),
-                            ("raster", Some(b)) => image::Image::decode(b)
-                                .map(|i| TileData::Raster(Rc::new(image::Texture::new(&i, true)))),
+                            ("raster", Some(b)) => image::Texture::decode_tile(b).map(|t| TileData::Raster(Rc::new(t))),
                             ("raster-dem", Some(b)) => image::Image::decode(b)
                                 .and_then(|i| {
                                     render::dem::Dem::new(
@@ -3393,7 +3460,7 @@ impl Renderer {
                         index.symbols(lctx, (lw, lh), &placed.layers[i].1, boxes, |bi| {
                             let (tile, layers, _) = resolved.layers.get(bi)?;
                             debug_assert_eq!(*tile, placed.layers[i].1[bi].tile);
-                            self.source_layer(src, layer, layers.as_deref())
+                            self.source_layer(src, layer, layers.as_ref())
                         });
                     }
                 }
@@ -3578,7 +3645,7 @@ impl Renderer {
                 layer.filter().is_some_and(|f| f.dependencies().contains(expression::analysis::Dependencies::BEARING));
             for (rt, tl, tile_buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
-                let l = self.source_layer(src, layer, tl.as_deref()).unwrap_or(&empty);
+                let l = self.source_layer(src, layer, tl.as_ref()).unwrap_or(&empty);
                 let key = self.symbol_key(layer, rt);
                 // Use completed symbols but never insert incomplete layouts
                 // into the cache shared by glyph-only previews.
@@ -4569,7 +4636,17 @@ mod tests {
                 .unwrap()
                 .1
                 .unwrap();
-            slice.iter().map(|l| l.name.clone()).collect::<Vec<_>>()
+            let VectorLayers::Overzoom(cache) = &slice else { panic!() };
+            let initialized = || cache.layers.iter().filter(|(_, cell)| cell.get().is_some()).count();
+            assert_eq!(initialized(), 0);
+            assert!(slice.named("missing").is_none());
+            assert_eq!(initialized(), 0);
+            let roads = slice.named("roads").unwrap();
+            assert!(std::ptr::eq(roads, slice.named("roads").unwrap()));
+            assert_eq!(initialized(), 1);
+            let names = slice.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+            assert_eq!(initialized(), names.len());
+            names
         };
         assert_eq!(layers(512, false), ["roads"]);
         assert_eq!(layers(256, false), ["land", "roads"]);
@@ -4606,16 +4683,16 @@ mod tests {
                 .unwrap()
         };
         let a = layers("a", child);
-        assert!(Rc::ptr_eq(&a, &layers("a", child)));
-        assert_eq!(a[0].features[0].geometry.to_vec(), vec![vec![[4096, 4096]]]);
+        assert!(a.shares_storage(&layers("a", child)));
+        assert_eq!(a.iter().next().unwrap().features[0].geometry.to_vec(), vec![vec![[4096, 4096]]]);
         let b = layers("b", child);
-        assert!(!Rc::ptr_eq(&a, &b));
-        assert_eq!(b[0].features[0].geometry.to_vec(), vec![vec![[2048, 4096]]]);
+        assert!(!a.shares_storage(&b));
+        assert_eq!(b.iter().next().unwrap().features[0].geometry.to_vec(), vec![vec![[2048, 4096]]]);
 
         // A sibling uses the same parent but needs its own clipping and coordinates.
         let sibling = layers("a", TileId { z: 2, x: 0, y: 1 });
-        assert!(!Rc::ptr_eq(&a, &sibling));
-        assert!(sibling[0].features.is_empty());
+        assert!(!a.shares_storage(&sibling));
+        assert!(sibling.iter().next().unwrap().features.is_empty());
 
         // Once zoom is clamped to the source zoom, use the original decoded tile.
         renderer.set_max_zoom(1.0);
@@ -4626,7 +4703,7 @@ mod tests {
             .unwrap()
             .1
             .unwrap();
-        assert_eq!(unsliced[0].features[0].geometry.to_vec(), vec![vec![[3072, 3072]]]);
+        assert_eq!(unsliced.iter().next().unwrap().features[0].geometry.to_vec(), vec![vec![[3072, 3072]]]);
     }
 
     #[test]
@@ -6286,7 +6363,7 @@ mod tests {
             }
             let tiles = r.tile_layers(&r.sources["s"]);
             let (_, Some(layers), _) = &tiles[0] else { panic!() };
-            assert_eq!(layers.len(), if export { 3 } else { 2 });
+            assert_eq!(layers.iter().count(), if export { 3 } else { 2 });
             for layer in layers.iter() {
                 let props = &layer.features[0].properties;
                 assert_eq!(props.get("unused").is_some(), export || layer.name != "p");

@@ -401,9 +401,9 @@ fn filters_and_sort_keys_use_wire_id_but_paint_uses_promoted_id() {
         let source = &r.sources["s"];
         let tiles = r.tile_layers(source);
         let (rt, Some(layers), _) = &tiles[0] else { panic!() };
-        assert_eq!(layers[0].features[0].id.as_ref().unwrap().wire_id(), Some(7));
-        let tf =
-            render::TileFeatures { tile: *rt, mask: &render::raster::Mask::empty(), layer: &layers[0], buckets: None };
+        let layer = layers.iter().next().unwrap();
+        assert_eq!(layer.features[0].id.as_ref().unwrap().wire_id(), Some(7));
+        let tf = render::TileFeatures { tile: *rt, mask: &render::raster::Mask::empty(), layer, buckets: None };
         assert_eq!(r.ctx().bucket_features(&r.style.layers[0], &tf, Some("circle-sort-key"))[0].sort_key, 7.);
     }
 }
@@ -428,7 +428,10 @@ fn sparse_parent_is_sliced_to_the_child_and_keeps_cluster_attributes() {
     assert_eq!(rgba.as_chunks::<4>().0[256 * 512 + 256], [0, 255, 0, 255]);
     let tiles = r.tile_layers(&r.sources["s"]);
     assert_eq!(tiles[0].0.canonical, TileId { z: 4, x: 2, y: 2 });
-    assert_eq!(tiles[0].1.as_ref().unwrap()[0].features[0].geometry.to_vec(), vec![vec![[4096, 4096]]]);
+    assert_eq!(
+        tiles[0].1.as_ref().unwrap().iter().next().unwrap().features[0].geometry.to_vec(),
+        vec![vec![[4096, 4096]]]
+    );
 }
 
 #[test]

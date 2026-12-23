@@ -738,7 +738,7 @@ mod tests {
         for x in [1, 3] {
             assert!(!src.vector_layers.borrow().contains_key(&(id(x), id(x), false)));
         }
-        assert!(Rc::ptr_eq(&unchanged, &src.vector_layers.borrow()[&(id(6), id(6), false)]));
+        assert!(unchanged.shares_storage(&src.vector_layers.borrow()[&(id(6), id(6), false)]));
         assert!(src.buckets.borrow().values().any(|v| Rc::ptr_eq(&mesh, v)));
         for x in [1, 3, 6] {
             r.set_view(view(x));
