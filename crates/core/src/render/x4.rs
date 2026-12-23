@@ -388,14 +388,34 @@ pub fn sample_pixels(src: (&[[u8; 4]], usize, usize, crate::image::Filter), u: v
     std::array::from_fn(|c| f32x4_mul(raw[c], k.inv255))
 }
 
+/// Match Texture::sample_level by normalizing each icon texel before interpolation.
+#[inline]
+pub fn sample_icon((l, filter): (&crate::image::Level, crate::image::Filter), u: v128, v: v128, k: &K) -> [v128; 4] {
+    sample_channels::<4, true>((&l.px, l.w, l.h, filter), u, v, k)
+}
+
 /// Sample the first `C` channels of an RGBA8 buffer in `0..=255.0` float scale.
 #[inline]
 pub fn sample_pixels_raw<const C: usize>(
+    src: (&[[u8; 4]], usize, usize, crate::image::Filter),
+    u: v128,
+    v: v128,
+    k: &K,
+) -> [v128; C] {
+    sample_channels::<C, false>(src, u, v, k)
+}
+
+#[inline]
+fn sample_channels<const C: usize, const NORMALIZE: bool>(
     (px, w, h, filter): (&[[u8; 4]], usize, usize, crate::image::Filter),
     u: v128,
     v: v128,
     k: &K,
 ) -> [v128; C] {
+    let unpack = |pixel| {
+        let raw = k.channels_raw::<C>(pixel);
+        if NORMALIZE { raw.map(|c| f32x4_div(c, f32x4_splat(255.0))) } else { raw }
+    };
     let (wf, hf) = (f32x4_splat(w as f32), f32x4_splat(h as f32));
     let (tx, ty) = (f32x4_mul(u, wf), f32x4_mul(v, hf));
     let int = |t: v128, size: v128| i32x4_trunc_sat_f32x4(f32x4_pmin(f32x4_pmax(t, f32x4_splat(-1.0)), size));
@@ -415,7 +435,7 @@ pub fn sample_pixels_raw<const C: usize>(
         crate::image::Filter::Nearest => {
             let cxi = cl(int(f32x4_floor(tx), wf), wmax);
             let ryi = i32x4_mul(cl(int(f32x4_floor(ty), hf), hmax), wi);
-            k.channels_raw::<C>(gather_idx(i32x4_add(ryi, cxi)))
+            unpack(gather_idx(i32x4_add(ryi, cxi)))
         }
         crate::image::Filter::Linear => {
             let (x, y) = (f32x4_sub(tx, k.half), f32x4_sub(ty, k.half));
@@ -464,12 +484,7 @@ pub fn sample_pixels_raw<const C: usize>(
                     gather_idx(i32x4_add(ryj, cxj)),
                 )
             };
-            let (t00, t10, t01, t11) = (
-                k.channels_raw::<C>(g00),
-                k.channels_raw::<C>(g10),
-                k.channels_raw::<C>(g01),
-                k.channels_raw::<C>(g11),
-            );
+            let (t00, t10, t01, t11) = (unpack(g00), unpack(g10), unpack(g01), unpack(g11));
             let (gx, gy) = (f32x4_sub(k.one, fx), f32x4_sub(k.one, fy));
             std::array::from_fn(|c| {
                 let top = f32x4_add(f32x4_mul(t00[c], gx), f32x4_mul(t10[c], fx));
