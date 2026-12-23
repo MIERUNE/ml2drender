@@ -286,8 +286,12 @@ impl Projection {
         let lam = self.p.lam(lng);
         self.p.out(match &self.method {
             Method::Globe(g) if g.globeness >= 0.9999 => {
+                let lam = self.p.globe_lam(lng);
+                if g.definitely_hidden(lam, y) {
+                    return [f64::NAN; 2];
+                }
                 let (sinphi, cosphi) = Self::globe_lat_sin_cos(y, cache);
-                return g.forward_pure_row(self.p.globe_lam(lng), sinphi, cosphi).0;
+                return g.forward_pure_row(lam, sinphi, cosphi).0;
             }
             Method::Laea(l) if l.pole == 0.0 => l.world_row(lam.fast_sin_cos(), y, cache),
             Method::Aea(a) => a.world_row((a.n * lam).fast_sin_cos(), y, cache),
@@ -1720,12 +1724,17 @@ pub struct Globe {
     h_over_r: f64,
     /// Horizon clipping threshold `1 / P = radius / (radius + dist)`.
     horizon_z: f64,
+    /// Upper bound on the absolute wrapped longitude of a visible point.
+    max_visible_lam: f64,
     world_size: f64,
     center_my: f64,
     globeness: f64,
 }
 
 impl Globe {
+    // Leave the exact horizon test (tolerance 1e-12) a wide rounding margin.
+    const HORIZON_PAD: f64 = 1e-9;
+
     // GL JS halves subdivisions per tile down to 32. Across the world this gives
     // 128 cells through z2 and 256 at z3. Bound the cost at higher zooms, where
     // the horizon may span several tile LODs and a uniform mesh is less useful.
@@ -1745,8 +1754,35 @@ impl Globe {
         let (sinph0, cosph0) = phi_0.fast_sin_cos();
         let h_over_r = dist / radius;
         let horizon_z = 1.0 / (1.0 + h_over_r);
+        // For fixed longitude, z is at most the length of the vector
+        // (sin(phi_0), cos(phi_0) max(cos(lam), 0)). Solve for the last
+        // possible visible meridian when both poles are hidden.
+        let h = horizon_z - Self::HORIZON_PAD;
+        let max_visible_lam = if h > sinph0.abs() { ((h * h - sinph0 * sinph0).sqrt() / cosph0).acos() } else { PI };
         let center_my = crate::tile::mercator_y(lat_0.clamp(-crate::tile::MAX_LAT, crate::tile::MAX_LAT));
-        Self { lat_0, phi_0, sinph0, cosph0, radius, dist, h_over_r, horizon_z, world_size, center_my, globeness }
+        Self {
+            lat_0,
+            phi_0,
+            sinph0,
+            cosph0,
+            radius,
+            dist,
+            h_over_r,
+            horizon_z,
+            max_visible_lam,
+            world_size,
+            center_my,
+            globeness,
+        }
+    }
+
+    #[inline]
+    fn definitely_hidden(&self, lam: f64, y: f64) -> bool {
+        // Even with a pole in view, z <= sin(phi) sin(phi_0) on the
+        // far half. Since sin(phi) = tanh(u), this is at most
+        // max(0, u sin(phi_0)), with u = π(1 − 2y).
+        let h = self.horizon_z - Self::HORIZON_PAD;
+        lam.abs() > self.max_visible_lam || (lam.abs() >= FRAC_PI_2 && h > 0. && (1. - 2. * y) * PI * self.sinph0 < h)
     }
 
     #[inline]
@@ -3751,6 +3787,34 @@ mod tests {
             for [x, y] in points {
                 assert!(y.is_finite());
                 assert_eq!(x, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn globe_visibility_bounds_keep_every_visible_row() {
+        let cache = LatitudeCache::default();
+        for lat in [-90., -63., -19.3, 0., 19.3, 63., 90.] {
+            for radius in [1e-8, 200., 630., 4096., 1e12] {
+                let projection = Projection::globe([179., lat], radius, 630., 2048., 1.);
+                let Method::Globe(g) = &projection.method else { unreachable!() };
+                let limit = g.max_visible_lam.to_degrees();
+                for delta in [0., limit - 1e-7, limit, limit + 1e-7, 89.9999, 90., 90.0001, 135., 180., 360.] {
+                    for lng in [179. + delta, 179. - delta, delta - 181.] {
+                        let lam = projection.p.globe_lam(lng);
+                        for j in -1..=129 {
+                            let y = j as f64 / 128.;
+                            let (sin, cos) = Projection::globe_lat_sin_cos(y, &cache);
+                            let exact = g.forward_pure_row(lam, sin, cos).0;
+                            let actual = projection.project_world_row(lng, y, &cache);
+                            assert_eq!(
+                                actual.map(f64::to_bits),
+                                exact.map(f64::to_bits),
+                                "lat={lat} lng={lng} y={y} r={radius}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
