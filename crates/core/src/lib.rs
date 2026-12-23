@@ -2776,8 +2776,7 @@ impl Renderer {
                                 &image::Image { w: 1, h: 1, data: vec![0; 4] },
                                 true,
                             )))),
-                            ("raster", Some(b)) => image::Image::decode(b)
-                                .map(|i| TileData::Raster(Rc::new(image::Texture::new(&i, true)))),
+                            ("raster", Some(b)) => image::Texture::decode_tile(b).map(|t| TileData::Raster(Rc::new(t))),
                             ("raster-dem", Some(b)) => image::Image::decode(b)
                                 .and_then(|i| {
                                     render::dem::Dem::new(

@@ -278,19 +278,24 @@ struct ExactCell {
 }
 
 impl ExactPixels {
-    fn get(&self, key: usize, nodes: usize, x: usize, y: usize, compute: impl FnOnce() -> [f64; 2]) -> [f64; 2] {
+    fn cell(&self, key: usize, nodes: usize) -> Option<&ExactCell> {
         let slots = self.slots.get_or_init(|| (0..nodes.min(MAX_EXACT_SLOTS)).map(|_| OnceCell::new()).collect());
-        let Some(slot) = slots.get(key % MAX_EXACT_SLOTS) else {
-            return compute();
-        };
-        let cell = match slot.get() {
+        let slot = slots.get(key % MAX_EXACT_SLOTS)?;
+        Some(match slot.get() {
             Some(cell) if cell.key == key => cell,
             None if self.count.get() < MAX_EXACT_CELLS => slot.get_or_init(|| {
                 self.count.set(self.count.get() + 1);
                 Box::new(ExactCell { key, ..Default::default() })
             }),
-            _ => return compute(),
-        };
+            _ => return None,
+        })
+    }
+}
+
+impl ExactCell {
+    #[inline]
+    fn sample(cell: Option<&Self>, x: usize, y: usize, compute: impl FnOnce() -> [f64; 2]) -> [f64; 2] {
+        let Some(cell) = cell else { return compute() };
         // A NaN outside the projection is also a reusable answer.
         let bit = 1 << ((y % GRID) * GRID + x % GRID);
         let point = &cell.points[y % GRID][x % GRID];
@@ -832,6 +837,7 @@ impl Warp {
         } else {
             [None, None]
         };
+        let half_rows = warp.globe && globeness == 1. && bearing == 0. && warp.proj.center()[0].abs() <= 360.;
         let near_pole = |x_lo: usize, x_hi: usize, y_lo: usize, y_hi: usize| -> bool {
             let pad = GRID as f64;
             globe_poles.into_iter().flatten().any(|[px, py]| {
@@ -898,22 +904,33 @@ impl Warp {
                         continue;
                     }
                 }
-                let any = xs.iter().any(|v| v.is_finite())
-                    || (warp.globe && {
-                        let r = warp.proj.globe_disk_radius_px() * warp.pixel_ratio;
-                        let (cx, cy) = (warp.full_size[0] as f64 / 2.0, warp.full_size[1] as f64 / 2.0);
-                        let (gx0, gx1) = ((i * GRID) as f64, ((i + 1) * GRID) as f64);
-                        let (gy0, gy1) = ((j * GRID) as f64, ((j + 1) * GRID) as f64);
-                        let dx = cx.clamp(gx0, gx1) - cx;
-                        let dy = cy.clamp(gy0, gy1) - cy;
-                        dx * dx + dy * dy <= (r + 1.0) * (r + 1.0)
-                    });
-                if !any {
+                if !xs.iter().any(|v| v.is_finite()) && !warp.cell_touches_globe(i, j) {
                     all_valid = false;
                     continue;
                 }
+                // This cell either failed the interpolation test or has a NaN
+                // corner. Every pixel in it takes world_row's exact path.
+                let cell = warp.exact.cell(k, warp.nodes.len());
+                let sample = |x, y| ExactCell::sample(cell, x, y, || warp.merc(x as f64 + 0.5, y as f64 + 0.5));
+                // On a north-up globe, inverse_vp's s increases with |a| at fixed b.
+                // sin(latitude) is affine in s. Longitude relative to the center is
+                // atan2(a, (P/s - 1) cos(phi0) - b sin(phi0)). Its second argument
+                // decreases with |a| and stays positive inside a quarter turn.
+                // Thus both coordinates are monotone on this half-row. Leave room
+                // for rounding at the bounds and the quarter turn. The limb mask
+                // may still hide pixels, so only skip once all_valid is settled.
+                let monotone = half_rows && !all_valid && (x_lo as f64 >= cx || (x_hi as f64) < cx);
                 for y in y_lo..=y_hi {
-                    for n in warp.world_row(y, x_lo, x_hi + 1) {
+                    if monotone {
+                        let inside = |[x, y]: [f64; 2]| {
+                            (x - ref_x).abs() < 0.24 && x0 + 1e-8 < x && x < x1 - 1e-8 && y0 + 1e-8 < y && y < y1 - 1e-8
+                        };
+                        if inside(sample(x_lo, y)) && inside(sample(x_hi, y)) {
+                            continue;
+                        }
+                    }
+                    for x in x_lo..=x_hi {
+                        let n = sample(x, y);
                         if !n[0].is_finite() {
                             all_valid = false;
                             continue;
@@ -1231,12 +1248,12 @@ impl Warp {
                         }
                     }
                 } else {
+                    let sample = self.cell_sampler(i, row_cell);
                     for j in 0..rows {
                         let mut run_start = x;
                         let mut run_id = u32::MAX;
-                        let mut cur = x;
-                        for m in self.world_row(fy + j, x + o, right + o) {
-                            let id = lookup(m);
+                        for cur in x..right {
+                            let id = lookup(sample(cur + o, fy + j));
                             if id != run_id {
                                 if run_id != u32::MAX && cur > run_start {
                                     emit(y + j, run_start, cur, run_id);
@@ -1244,10 +1261,9 @@ impl Warp {
                                 run_start = cur;
                                 run_id = id;
                             }
-                            cur += 1;
                         }
-                        if run_id != u32::MAX && cur > run_start {
-                            emit(y + j, run_start, cur, run_id);
+                        if run_id != u32::MAX && right > run_start {
+                            emit(y + j, run_start, right, run_id);
                         }
                     }
                 }
@@ -1336,8 +1352,10 @@ impl Warp {
             // Rounding the device dimensions can give the two axes different scales.
             // The inner disk must lie inside both the analytic and the mesh outline.
             let inside = (radius * sx.min(sy)).min(limb.as_ref().map_or(f64::INFINITY, |l| l.inner.sqrt()));
-            // Keep every cell that could straddle the limb on the original interpolation path.
-            let guard = 2. * GRID as f64 + 1.;
+            // Four finite corners put the whole cell in the convex analytic disk.
+            // Other cells use exact pixel centers if they touch the globe. Inside
+            // both disks these are always visible. Pad one pixel for rounding.
+            let guard = 1.;
             let inner = (inside.min(radius * self.pixel_ratio) - guard).max(0.);
             let outer = radius * sx.max(sy) + guard;
             let mut runs = Vec::with_capacity(h);
@@ -1381,37 +1399,49 @@ impl Warp {
         })
     }
 
-    fn world_row(&self, y: usize, left: usize, right: usize) -> impl Iterator<Item = [f64; 2]> + '_ {
-        let gy = (y as f64 + 0.5) / GRID as f64;
-        let (j, fy) = (gy as usize, gy.fract());
-        (left / GRID..right.div_ceil(GRID)).flat_map(move |i| {
-            let k = j * self.cols + i;
-            let [a, b, c, d] = if self.is_empty() {
-                [[f64::NAN; 2]; 4]
+    // Prepare one mesh cell for either a single row or a whole strip of
+    // tile owners. Cropped views use the original frame's pixel coordinates.
+    fn cell_sampler(&self, i: usize, j: usize) -> impl Fn(usize, usize) -> [f64; 2] + '_ {
+        let k = j * self.cols + i;
+        let [a, b, c, d] = if self.is_empty() {
+            [[f64::NAN; 2]; 4]
+        } else {
+            [self.nodes[k], self.nodes[k + 1], self.nodes[k + self.cols], self.nodes[k + self.cols + 1]]
+        };
+        let xs = [a[0], b[0], c[0], d[0]];
+        let ys = [a[1], b[1], c[1], d[1]];
+        let span = |v: [f64; 4]| v.into_iter().fold(f64::MIN, f64::max) - v.into_iter().fold(f64::MAX, f64::min);
+        let linear = xs.iter().all(|v| v.is_finite())
+            && if self.globe {
+                ys.iter().all(|&v| (0.02..=0.98).contains(&v)) && span(xs) <= 0.015 && span(ys) <= 0.015
             } else {
-                [self.nodes[k], self.nodes[k + 1], self.nodes[k + self.cols], self.nodes[k + self.cols + 1]]
+                span(xs) <= 0.5
             };
-            let xs = [a[0], b[0], c[0], d[0]];
-            let ys = [a[1], b[1], c[1], d[1]];
-            let span = xs.iter().fold(f64::MIN, |s, &v| s.max(v)) - xs.iter().fold(f64::MAX, |s, &v| s.min(v));
-            let yspan = ys.iter().fold(f64::MIN, |s, &v| s.max(v)) - ys.iter().fold(f64::MAX, |s, &v| s.min(v));
-            let polar = self.globe && ys.iter().any(|&v| v < 0.02 || v > 0.98);
-            let any = xs.iter().any(|v| v.is_finite()) || self.cell_touches_globe(i, j);
-            let linear_ok = if self.globe { !polar && span <= 0.015 && yspan <= 0.015 } else { span <= 0.5 };
-            ((i * GRID).max(left)..((i + 1) * GRID).min(right)).map(move |x| {
+        let any = xs.iter().any(|v| v.is_finite()) || self.cell_touches_globe(i, j);
+        let cell = if !linear && any { self.exact.cell(k, self.nodes.len()) } else { None };
+        move |x, y| {
+            if linear {
                 let fx = ((x as f64 + 0.5) / GRID as f64).fract();
+                let fy = ((y as f64 + 0.5) / GRID as f64).fract();
                 let lerp =
                     |q: usize| (a[q] * (1.0 - fx) + b[q] * fx) * (1.0 - fy) + (c[q] * (1.0 - fx) + d[q] * fx) * fy;
                 let m = [lerp(0), lerp(1)];
-                if m[0].is_finite() && linear_ok {
-                    m
-                } else if any {
-                    // Full-frame coordinates keep the same keys after without_margin.
-                    self.exact.get(k, self.nodes.len(), x, y, || self.merc(x as f64 + 0.5, y as f64 + 0.5))
-                } else {
-                    [f64::NAN; 2]
+                if m[0].is_finite() {
+                    return m;
                 }
-            })
+            }
+            if any {
+                ExactCell::sample(cell, x, y, || self.merc(x as f64 + 0.5, y as f64 + 0.5))
+            } else {
+                [f64::NAN; 2]
+            }
+        }
+    }
+
+    fn world_row(&self, y: usize, left: usize, right: usize) -> impl Iterator<Item = [f64; 2]> + '_ {
+        (left / GRID..right.div_ceil(GRID)).flat_map(move |i| {
+            let sample = self.cell_sampler(i, y / GRID);
+            ((i * GRID).max(left)..((i + 1) * GRID).min(right)).map(move |x| sample(x, y))
         })
     }
 
@@ -2527,7 +2557,7 @@ mod tests {
     fn exact_pixels_reuse_invalid_results_and_bound_storage() {
         let cache = ExactPixels::default();
         let nodes = MAX_EXACT_SLOTS + 1;
-        let get = |key, x, y, value| cache.get(key, nodes, x, y, || [value, 0.0])[0];
+        let get = |key, x, y, value| ExactCell::sample(cache.cell(key, nodes), x, y, || [value, 0.0])[0];
         assert!(get(0, 0, 0, f64::NAN).is_nan());
         assert!(get(0, 0, 0, 1.).is_nan());
         assert_eq!(get(0, GRID - 1, GRID - 1, 2.), 2.);
@@ -2546,13 +2576,23 @@ mod tests {
 
     #[test]
     fn globe_background_runs_match_pixel_world_for_both_margin_views() {
-        for (latitude, zoom, ratio) in [(0., 0., 1.), (78., -0.5, 1.5), (-25., 1., 2.)] {
+        // Include fractional device sizes, a cropped limb, both mesh
+        // resolutions and the analytic disk at higher zooms.
+        for (latitude, zoom, ratio, width, height, bearing) in [
+            (0., 0., 1., 267, 205, 31.),
+            (78., -0.5, 1.5, 267, 205, 31.),
+            (-25., 1., 2., 267, 205, 31.),
+            (0., 1.31, 1.25, 531, 211, 0.),
+            (-63., 0.25, 0.8, 401, 247, 79.),
+            (16., 3., 1., 731, 227, 125.),
+            (0., 4., 1., 831, 113, 90.),
+        ] {
             let view = View {
                 center: [-175., latitude],
                 zoom,
-                bearing: 31.,
-                width: 267,
-                height: 205,
+                bearing,
+                width,
+                height,
                 pixel_ratio: ratio,
                 margin: 17,
                 tiled: false,
@@ -2567,7 +2607,7 @@ mod tests {
                     assert!(actual[run.clone()].iter().all(|p| !*p));
                     actual[run.clone()].fill(true);
                 }
-                assert!(expected == actual);
+                assert!(expected == actual, "latitude {latitude}, zoom {zoom}, DPR {ratio}, size {:?}", warp.size);
             }
             assert!(std::ptr::eq(small.globe_coverage(), full.without_margin().globe_coverage()));
         }
@@ -2795,7 +2835,26 @@ mod tests {
                 1.0,
             ),
         ];
-        for (warp, merc) in cases {
+        // North-up rows near the limb, poles and longitude cut. A fractional
+        // pixel ratio and non-grid margin also exercise partial mesh cells.
+        let north_up = [([36.5, 19.3], 1.31), ([179.95, 0.], 0.7), ([-179.9, -38.], 0.85), ([15., 70.], -0.5)].map(
+            |(center, zoom)| {
+                Warp::new_globe(
+                    &View {
+                        center,
+                        zoom,
+                        bearing: 0.,
+                        width: 357,
+                        height: 191,
+                        pixel_ratio: 1.5,
+                        margin: 7,
+                        tiled: false,
+                    },
+                    1.,
+                )
+            },
+        );
+        for (warp, merc) in cases.into_iter().chain(north_up) {
             let m = merc.unwrap();
             let (sin, cos) = (-m.bearing.to_radians()).sin_cos();
             let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
