@@ -1936,11 +1936,12 @@ impl ThinLine<'_> {
             }
             debug_assert_eq!(ends.len() - first, e - s);
         }
+        let solid = raster::opaque_pixel(self.c);
         for &(s, e) in &paths {
             for i in s..e - 1 {
                 let (a, _, la) = pts[i];
                 let (bp, lb, _) = pts[i + 1];
-                self.segment(target, mask, a, bp, la, lb, [ends[i], ends[i + 1]], k, r);
+                self.segment(target, mask, a, bp, la, lb, [ends[i], ends[i + 1]], k, r, solid);
             }
         }
         true
@@ -2016,6 +2017,7 @@ impl ThinLine<'_> {
         [start, finish]: [End; 2],
         k: f64,
         r: f64,
+        solid: Option<[u8; 4]>,
     ) {
         let d = sub(b, a);
         let len = mag(d);
@@ -2042,7 +2044,13 @@ impl ThinLine<'_> {
         let ymax = corners.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
         let y0 = ((ymin - 0.5).ceil().max(cy0 as f64)) as i64;
         let y1 = ((ymax - 0.5).floor().min(cy1 as f64 - 1.0)) as i64;
-        if y0 > y1 {
+        // Rows of a segment beside the target or tile would all come out empty. The extra pixel
+        // covers rounding where the edges are intersected with a row.
+        let [mx0, my0, mx1, my1] = mask.outer_bounds();
+        let (y0, y1) = (y0.max(my0 as i64), y1.min(my1 as i64 - 1));
+        let xmin = corners.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        let xmax = corners.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+        if y0 > y1 || xmax + 1.0 < cx0.max(mx0) as f64 || xmin - 1.0 > cx1.min(mx1) as f64 {
             return;
         }
         let (outset_f, inset_f, blur2) = (self.outset as f32, self.inset as f32, self.blur2);
@@ -2086,6 +2094,12 @@ impl ThinLine<'_> {
             let (lo, hi) = (0.5 - sdfgamma / floorwidth, 0.5 + sdfgamma / floorwidth);
             (dash, lo, hi, scale_x, (lb - la) / len, dash.n as f32)
         });
+        let plain = !round0 && !round1 && dash.is_none() && !t.cull;
+        let coverage = |dist: f64| {
+            let dd = (dist * inv_k) as f32;
+            ((dd - (inset_f - blur2)).min(outset_f - dd) / blur2).clamp(0.0, 1.0)
+        };
+        let unit_color = self.c.iter().all(|v| (0.0..=1.0).contains(v));
         let up_scale = inv_k / self.outset;
         for y in y0..=y1 {
             let cy = y as f64 + 0.5;
@@ -2125,6 +2139,38 @@ impl ThinLine<'_> {
             let mut along = rx * u[0] + ry * u[1];
             let mut across = rx * n[0] + ry * n[1];
             let row = yu * t.w;
+            // The run has already been clipped. Only distance across the line
+            // varies here. Skip the per-pixel blend cache for the AA fringe.
+            if plain && exact {
+                #[cfg(any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    target_arch = "x86_64",
+                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                ))]
+                if unit_color {
+                    let px = &mut t.px[row + x0..row + x1];
+                    let band = [inset_f - blur2, outset_f, blur2];
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                        super::simd::thin_run(simd, px, [across, n[0], inv_k], band, self.c)
+                    });
+                    continue;
+                }
+                for px in &mut t.px[row + x0..row + x1] {
+                    let alpha = coverage(across.abs());
+                    across += n[0];
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    if alpha == 1.0
+                        && let Some(color) = solid
+                    {
+                        *px = color;
+                    } else {
+                        *px = raster::blend_pixel(*px, self.c.map(|v| v * alpha));
+                    }
+                }
+                continue;
+            }
             for x in x0..x1 {
                 let (al, ac) = (along, across);
                 along += u[0];
@@ -2139,8 +2185,7 @@ impl ThinLine<'_> {
                 } else {
                     ac.abs()
                 };
-                let dd = (dist * inv_k) as f32;
-                let mut alpha = ((dd - (inset_f - blur2)).min(outset_f - dd) / blur2).clamp(0.0, 1.0);
+                let mut alpha = coverage(dist);
                 if alpha <= 0.0 {
                     continue;
                 }
@@ -2367,6 +2412,82 @@ mod tests {
         assert!(pts.iter().any(|p| p.1 > 16000.0 && p.2 == 0.0), "{pts:?}");
         // Every segment runs forward from the distance it leaves its start with.
         assert!(pts.windows(2).all(|w| w[1].1 > w[0].2), "{pts:?}");
+    }
+
+    #[test]
+    fn thin_solid_spans_match_per_pixel_depth_path() {
+        let mask = raster::Mask::from_quad(64, 32, [[3., 2.], [58., 2.], [58., 30.], [3., 30.]]);
+        let background = [22, 91, 45, 128];
+        for c in [[0.25, 0.5, 0.75, 1.], [0.15, 0.24, 0.06, 0.35]] {
+            for blur2 in [1., 1.3, 2.25] {
+                let line = ThinLine {
+                    outset: 2.,
+                    inset: 0.,
+                    blur2,
+                    c,
+                    cap_round: false,
+                    polygon: false,
+                    join: Join::Miter(5.),
+                    dash: None,
+                };
+                let draw = |cull| {
+                    let mut t = Target::cleared(64, 32, background);
+                    // A depth test that always passes forces the general pixel loop.
+                    t.cull = cull;
+                    t.occ = vec![0; t.px.len()];
+                    for (a, b) in [([-5., 8.5], [70., 8.5]), ([61., 11.5], [0., 24.25]), ([26.75, -3.], [28.5, 35.])] {
+                        line.segment(&mut t, &mask, a, b, 0., 1., [End::Butt; 2], 1., 2., raster::opaque_pixel(c));
+                    }
+                    t.px
+                };
+                let pixels = draw(false);
+                assert!(pixels.iter().any(|&px| px != background));
+                assert_eq!(pixels, draw(true));
+            }
+        }
+    }
+
+    #[test]
+    fn thin_segments_beside_a_tile_only_lose_pixels_outside_it() {
+        let background = [22, 91, 45, 128];
+        let quad = |x0: f64, y0: f64, x1: f64, y1: f64| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let whole = raster::Mask::from_quad(48, 40, quad(0., 0., 48., 40.));
+        let tile = raster::Mask::from_quad(48, 40, quad(13., 11., 34., 29.));
+        assert_eq!(tile.outer_bounds(), [13, 11, 34, 29]);
+        let line = ThinLine {
+            outset: 2.,
+            inset: 0.,
+            blur2: 1.,
+            c: [0.15, 0.24, 0.06, 0.35],
+            cap_round: false,
+            polygon: false,
+            join: Join::Miter(5.),
+            dash: None,
+        };
+        let draw = |mask, a, b, end| {
+            let mut t = Target::cleared(48, 40, background);
+            line.segment(&mut t, mask, a, b, 0., 1., [end; 2], 1., 2., None);
+            t.px
+        };
+        let mut touched = 0;
+        for end in [End::Butt, End::RoundCap] {
+            for i in 0..240 {
+                // Slide segments of several slopes across every edge in quarter pixels.
+                let s = i as f64 * 0.25 - 6.;
+                for d in [[0., 9.], [9., 0.], [7., 5.], [-6., 8.], [9., 0.01]] {
+                    for a in [[s, 15.], [20., s]] {
+                        let b = [a[0] + d[0], a[1] + d[1]];
+                        let (full, clipped) = (draw(&whole, a, b, end), draw(&tile, a, b, end));
+                        for (k, (&f, &c)) in full.iter().zip(&clipped).enumerate() {
+                            let inside = tile.get(k % 48, k / 48);
+                            assert_eq!(c, if inside { f } else { background }, "{a:?} {b:?} at {k}");
+                            touched += usize::from(c != background);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(touched > 0);
     }
 
     #[test]
