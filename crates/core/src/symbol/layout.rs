@@ -570,42 +570,21 @@ impl LabelStyle {
 }
 
 /// The text of a feature (`text-field` with tokens and `text-transform`), if the layer has text.
-fn feature_text(
-    layer: &Layer,
-    ctx: &Ctx,
-    tile: &RenderTile,
-    style: &LabelStyle,
-    f: &BucketFeature,
-    text_scan: &mut Option<crate::expression::plan::PropertyScan<'_>>,
-) -> Option<FeatureText> {
+fn feature_text(style: &LabelStyle, f: &BucketFeature, row: &[Value]) -> Option<FeatureText> {
     if !style.has_text {
         return None;
     }
-    let font_stack = match &style.font {
-        Some(stack) => Rc::clone(stack),
-        None => font_stack(&ctx.layout(layer, crate::expression::style::Layout::TextFont, Some(f), tile)),
-    };
+    // Only dynamic properties occupy a slot, in the order requested by prepare_labels.
+    let mut values = row.iter();
     let mut text = match &style.text_field {
         Some(template) => Arc::clone(template),
-        None => {
-            let scan = text_scan.as_mut().expect("text-field scan initialized");
-            let row = scan.evaluate(&f.feature);
-            #[cfg(test)]
-            assert_eq!(
-                row[0].to_json(),
-                ctx.layout(layer, crate::expression::style::Layout::TextField, Some(f), tile).to_json()
-            );
-            value_to_formatted(&row[0])
-        }
+        None => value_to_formatted(values.next().expect("text-field")),
     };
-    let feature_transform;
-    let transform = match &style.transform {
-        Some(transform) => transform,
-        None => {
-            feature_transform = ctx.layout(layer, crate::expression::style::Layout::TextTransform, Some(f), tile);
-            &feature_transform
-        }
+    let font_stack = match &style.font {
+        Some(stack) => Rc::clone(stack),
+        None => font_stack(values.next().expect("text-font")),
     };
+    let transform = style.transform.as_ref().unwrap_or_else(|| values.next().expect("text-transform"));
     let case_transform = matches!(transform.as_str(), Some("uppercase" | "lowercase"));
     let needs_arabic = || text.sections.iter().any(|s| !s.text.is_ascii() && s.text.chars().any(unicode::is_arabic));
     if style.text_tokens || case_transform || needs_arabic() {
@@ -710,10 +689,18 @@ fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyl
     let names = ctx.images.names();
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(tf.tile.overscaled_z as f64).with_image_lookup(&lookup);
-    let mut text_scan = if style.has_text && style.text_field.is_none() {
-        let plan = layer
-            .text_field_plan
-            .get_or_init(|| Box::new(layer.property_plan([crate::expression::style::Layout::TextField])));
+    use crate::expression::style::Layout;
+    let dynamic = || {
+        [
+            style.text_field.is_none().then_some(Layout::TextField),
+            style.font.is_none().then_some(Layout::TextFont),
+            style.transform.is_none().then_some(Layout::TextTransform),
+        ]
+        .into_iter()
+        .flatten()
+    };
+    let mut text_scan = if style.has_text && dynamic().next().is_some() {
+        let plan = layer.text_field_plan.get_or_init(|| Box::new(layer.property_plan(dynamic())));
         let mut scan = plan.scan(&env);
         scan.set_tile(Ctx::canonical(&tf.tile));
         Some(scan)
@@ -723,7 +710,12 @@ fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyl
     features
         .into_iter()
         .map(|f| {
-            let text = feature_text(layer, ctx, &tf.tile, style, &f, &mut text_scan);
+            let row = text_scan.as_mut().map_or(&[][..], |scan| scan.evaluate(&f.feature));
+            #[cfg(test)]
+            for (key, value) in dynamic().zip(row) {
+                assert_eq!(value.to_json(), ctx.layout(layer, key, Some(&f), &tf.tile).to_json());
+            }
+            let text = feature_text(style, &f, row);
             SymbolFeature { f, geometry: Vec::new(), text, icon: None, sort_key: None }
         })
         .collect()
@@ -1048,6 +1040,21 @@ impl Builder<'_> {
         let point = res.placement == "point";
         let sort_prop = res.sort_by_key.then(|| self.layer.layout(crate::expression::style::Layout::SymbolSortKey));
         let mut features = prepared.unwrap_or_else(|| self.prepare_labels(tf));
+        use crate::expression::style::Layout;
+        let names = self.ctx.images.names();
+        let lookup = |name: &str| names.contains(name);
+        let mut icon_scan = if !features.is_empty() && matches!(icons, IconInput::Dynamic(_)) && res.sort_by_key {
+            let plan = self
+                .layer
+                .icon_sort_plan
+                .get_or_init(|| Box::new(self.layer.property_plan([Layout::IconImage, Layout::SymbolSortKey])));
+            let env = self.ctx.eval_environment(tile.overscaled_z as f64).with_image_lookup(&lookup);
+            let mut scan = plan.scan(&env);
+            scan.set_tile(Ctx::canonical(&tile));
+            Some(scan)
+        } else {
+            None
+        };
         features.retain_mut(|label| {
             let f = &mut label.f;
             label.geometry = tf.scaled_geometry(f.index);
@@ -1062,11 +1069,21 @@ impl Builder<'_> {
             if let Some(FeatureText { formatted: t, .. }) = text {
                 bucket.has_cursive_text |= t.sections.iter().any(|s| !super::unicode::allows_letter_spacing(&s.text));
             }
-            let icon = icons.get(self.ctx, &tile, f);
+            let (icon, sort_key) = if let Some(scan) = &mut icon_scan {
+                let row = scan.evaluate(&f.feature);
+                #[cfg(test)]
+                for (key, value) in [Layout::IconImage, Layout::SymbolSortKey].into_iter().zip(row) {
+                    assert_eq!(value.to_json(), self.ctx.layout(self.layer, key, Some(f), &tile).to_json());
+                }
+                (FeatureIcon::from_value(self.ctx, &row[0]), Some(num(&row[1])))
+            } else {
+                let icon = icons.get(self.ctx, &tile, f);
+                let sort_key = sort_prop.map(|p| num(&self.ctx.eval(p, Some(f), &tile, tile.overscaled_z as f64)));
+                (icon, sort_key)
+            };
             if text.is_none() && icon.is_none() {
                 return false;
             }
-            let sort_key = sort_prop.map(|p| num(&self.ctx.eval(p, Some(f), &tile, tile.overscaled_z as f64)));
             self.layer.promote_bucket_id(&mut f.feature);
             if self.layer.promote_id.is_some() {
                 f.id = f.feature.id.clone().map(crate::mvt::FeatureId::from);
@@ -2140,6 +2157,56 @@ mod tests {
         assert_eq!(a[0].corners, again[0].corners);
         assert_ne!(bucket.text[0].feature, bucket.text[1].feature);
         assert_ne!(bucket.text[0].anchor, bucket.text[1].anchor);
+    }
+
+    #[test]
+    fn dynamic_symbol_scans_keep_label_fields_and_sort_keys_together() {
+        use serde_json::json;
+        let doc = crate::style::Style::parse(json!({
+            "version":8, "sources":{"s":{"type":"vector"}},
+            "layers":[{"id":"pins","type":"symbol","source":"s","source-layer":"poi","layout":{
+                "text-field":["get","name"],
+                "text-font":["case",["==",["get","rank"],1],["literal",["One"]],["literal",["Two"]]],
+                "text-transform":["case",["==",["get","rank"],1],"uppercase","lowercase"],
+                "icon-image":["image",["concat","pin-",["get","name"]]],
+                "symbol-sort-key":["get","rank"]
+            }}]
+        }));
+        let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
+        let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let points = crate::mvt::Layer {
+            name: "poi".into(),
+            extent: 4096,
+            features: [(2, "East"), (1, "West")]
+                .map(|(rank, name)| crate::mvt::Feature {
+                    id: None,
+                    ty: GeomType::Point,
+                    properties: Properties::Object(Arc::new(
+                        [("rank".into(), Value::Number(rank as f64)), ("name".into(), Value::from(name))]
+                            .into_iter()
+                            .collect(),
+                    )),
+                    geometry: crate::mvt::Geometry::Point([rank * 1024, 2048]),
+                })
+                .into(),
+        };
+        let tf = TileFeatures { tile, layer: &points, mask: &crate::render::raster::Mask::empty(), buckets: None };
+        let glyphs = Glyphs::default();
+        let builder = Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled: true };
+        let labels = builder.prepare_labels(&tf);
+        for (label, (stack, text)) in labels.iter().zip([("Two", "east"), ("One", "WEST")]) {
+            let label = label.text.as_ref().unwrap();
+            assert_eq!(label.font_stack.as_ref(), stack);
+            assert_eq!(label.formatted.sections[0].text, text);
+        }
+        let bucket = builder.build(&tf, Some(labels));
+        assert_eq!(bucket.features.len(), 2);
+        for (feature, (rank, name)) in bucket.features.iter().zip([(1., "pin-West"), (2., "pin-East")]) {
+            assert_eq!(feature.sort_key, Some(rank));
+            assert_eq!(feature.icon_hash, Some(FeatureIcon::resolve(&ctx, name).unwrap().hash));
+        }
     }
 
     #[test]
