@@ -69,7 +69,7 @@ impl Layer {
             None => Some(LayerBlend::Normal),
             Some(key) => spec
                 .paint(key)
-                .constant_value()
+                .input_independent_value()
                 .map(|v| v.as_str().and_then(LayerBlend::parse).unwrap_or(LayerBlend::Normal)),
         };
         Self::with_metadata(index, spec, filter_batch, blend)
