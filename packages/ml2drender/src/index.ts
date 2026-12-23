@@ -2,10 +2,11 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
   abortReason, type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
-  fetchResource, type InitOptions as CommonInitOptions, type LayerEdit, type RenderResult, styleJson, StyleSnapshot,
+  fetchResource, type InitOptions as CommonInitOptions, type RenderResult, styleJson, StyleSnapshot,
   type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
+import type { StyleEdit } from './snapshot.ts';
 import { syncImages, type ImageSet } from './images.ts';
 
 export type { MapImage } from './images.ts';
@@ -535,7 +536,7 @@ class WasmBackend implements Backend {
     });
   }
 
-  editLayers(json: string): void {
+  editLayers(json: string, captured?: readonly StyleEdit[]): void {
     this.guardWasm(() => {
       const w = this.wasm;
       const bytes = encoder.encode(json);
@@ -568,8 +569,13 @@ class WasmBackend implements Backend {
           if (!keep && !brokenInstances.has(w)) w.renderer_free(handle);
         }
       }
-      const edits = this.snapshot.record(json);
-      if (live) this.refreshNotifications(live, edits);
+      const edits = this.snapshot.record(json, captured);
+      if (live) {
+        // A deleted generation loses its selection even if the next draw
+        // presents exactly the same snapshot of feature state.
+        if (edits.some(e => e.type === 'remove-source')) forgetFeatureState(live);
+        this.refreshNotifications(live, edits);
+      }
     });
   }
 
@@ -595,7 +601,7 @@ class WasmBackend implements Backend {
     });
   }
 
-  private refreshNotifications(core: Core, edits?: readonly LayerEdit[]): void {
+  private refreshNotifications(core: Core, edits?: readonly StyleEdit[]): void {
     if (!core.subscriptions?.size && !core.backgroundErrors?.size) return;
     // Scalar paint updates cannot change visibility or glyphs. Expressions
     // and legacy functions may require new vector tile attributes.

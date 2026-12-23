@@ -232,6 +232,13 @@ impl PaintTransitions {
         self.layers.clear();
     }
 
+    pub(crate) fn remove_layers(&mut self, removed: &HashSet<usize>) {
+        if removed.iter().any(|i| self.layers.contains(i)) {
+            self.active.retain(|(i, _), _| !removed.contains(i));
+            self.rebuild_layers();
+        }
+    }
+
     pub(crate) fn has_layer(&self, layer_index: usize) -> bool {
         self.layers.contains(&layer_index)
     }

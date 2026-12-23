@@ -78,6 +78,25 @@ export async function checkImages(create: (options?: InitOptions & SnapshotOptio
     await apply();
     await check(session, empty);
 
+    // Stage a membership change together with image decoding. Rejecting
+    // either part must leave the displayed scoped symbol and its hit intact.
+    const base: StyleSpecification = { version: 8, layers: [], sources: {} };
+    const overlay = { scope: 'pins', style };
+    const mounted = { style: base, view, overlays: [overlay], images: { square: square(blue) } };
+    await apply(undefined, base);
+    assert.equal((await session.submit(mounted)).status, 'applied');
+    await check(session, blue);
+    const prior = session.presented.getSnapshot();
+    const invalid = await session.submit({ style: base, view, images: { square: bad } });
+    assert.equal(invalid.status, 'rejected');
+    assert.equal(invalid.diagnostics[0].path, 'images');
+    assert.equal(session.presented.getSnapshot(), prior);
+    await check(session, blue);
+    await apply(mounted.images, base);
+    await check(session, empty);
+    assert.equal((await session.submit(mounted)).status, 'applied');
+    await check(session, blue);
+
     const sheet = { ...style, sprite: 'sheet' };
     await apply(undefined, sheet);
     await check(session, red);

@@ -1,7 +1,7 @@
 import {
   type Backend, type CoreState, type CoreView, type FeatureState, type ReadonlyView, type RenderedImage,
   type ScreenCamera, type StyleSpecification, type View, StyleSnapshot, coreState, coreView, renderedImage,
-  serializeLayerEdits, styleJson,
+  serializeStylePatch, styleJson,
 } from './api.ts';
 import { capture, planEdits } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
@@ -98,6 +98,17 @@ interface Composition {
   style: StyleSpecification;
   state: CoreState;
   diagnostics: readonly SessionDiagnostic[];
+}
+
+// Adding the first scope or removing the last one changes the encoding
+// of reserved base names. An encoded overlay can then match a raw base ID.
+function changesEscaping(before: MapSnapshot | undefined, next: MapSnapshot): boolean {
+  if (!before || !!before.overlays?.length === !!next.overlays?.length) return false;
+  const reserved = (id: string) => id.startsWith('@');
+  return [before.style, next.style].some(style =>
+    style.layers.some(l => typeof l.id === 'string' && reserved(l.id))
+    || Object.keys(style.sources ?? {}).some(reserved)
+    || Object.keys(style.state ?? {}).some(reserved));
 }
 
 function compose(input: MapSnapshot, previous?: Composition): Composition {
@@ -270,7 +281,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       const backend = staged ?? previous!.backend;
       // No await between choosing the latest candidate, mutating the
       // backend and publishing its matching view and state.
-      const edits = base ? planEdits(base, next) : (next === style ? [] : null);
+      const edits = changesEscaping(previous?.input, input) ? null
+        : base ? planEdits(base, next) : (next === style ? [] : null);
       const checkFragments = next !== base && (!edits?.length || diagnostics.length > 0);
       if (checkFragments) validateOverlays(backend, input, previous?.input);
       if (edits === null) {
@@ -278,12 +290,13 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       } else if (edits.length || staged) {
         // init() is lazy. Even an empty batch validates a fresh core without fetching resources.
         try {
-          backend.editLayers(serializeLayerEdits(edits));
+          backend.editLayers(edits.length ? serializeStylePatch(edits, backend.snapshot.revision) : '[]', edits);
         } catch (error) {
           // Attribute a failed fast edit to its local fragment without
           // validating whole overlays on every successful paint change.
           if (!checkFragments) validateOverlays(backend, input, previous?.input);
-          throw error;
+          if (!(error instanceof Error) || error.message !== 'style error: stale style revision') throw error;
+          backend.setStyle(styleJson(next), new StyleSnapshot(next));
         }
       }
       if (images !== (staged ? undefined : previous!.images)) {

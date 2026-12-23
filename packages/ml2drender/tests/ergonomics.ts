@@ -159,6 +159,7 @@ for (const legacy of [false, true]) {
   const instantiate = WebAssembly.instantiate;
   const calls: string[] = [];
   const clock: number[] = [];
+  let stale = false;
   const imageWrites: { full: boolean; bytes: number }[] = [];
   let staleImages = false;
   const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
@@ -171,6 +172,15 @@ for (const legacy of [false, true]) {
       wrapped[name] = (...args: number[]) => {
         calls.push(name);
         if (name === 'renderer_render_frame_ms') clock.push(args[2]);
+        if (stale && name === 'renderer_apply_layer_edits') {
+          stale = false;
+          // Simulate a client with an older base, leaving the real Wasm core intact.
+          const bytes = new Uint8Array((exports.memory as WebAssembly.Memory).buffer, args[1], args[2]);
+          const patch = JSON.parse(new TextDecoder().decode(bytes));
+          assert.equal(patch.baseRevision, 2);
+          patch.baseRevision = 1;
+          bytes.set(new TextEncoder().encode(JSON.stringify(patch)));
+        }
         if (name === 'renderer_sync_images') {
           imageWrites.push({ full: args[1] === 0, bytes: args[5] });
           if (staleImages && args[1]) return 0;
@@ -203,13 +213,23 @@ for (const legacy of [false, true]) {
     assert.equal(calls.filter(name => name === 'renderer_apply_layer_edits').length, 1);
     style.layers.reverse();
     await session.submit({ style, view });
+    assert.equal(calls.filter(name => name === 'renderer_set_style').length, 0);
+    assert.equal(calls.filter(name => name === 'renderer_apply_layer_edits').length, 2);
+    stale = true;
+    style.layers.reverse();
+    assert.equal((await session.submit({ style, view })).status, 'applied');
+    assert.equal(stale, false);
     assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
+    assert.equal((await session.submit({ style, view })).status, 'unchanged');
 
     const overlay = { scope: 'selection', style: structuredClone(polygonStyle) };
     const input = { style: polygonStyle, view, overlays: [overlay] };
     calls.length = 0;
     assert.equal((await session.submit(input)).status, 'applied');
-    assert.equal(calls.filter(name => name === 'validate_overlay').length, 1);
+    assert.equal((await session.submit({ style: polygonStyle, view })).status, 'applied');
+    assert.equal((await session.submit(input)).status, 'applied');
+    assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
+      Array(3).fill('renderer_apply_layer_edits'));
     calls.length = 0;
     for (let i = 0; i < 100; i++) assert.equal((await session.submit(structuredClone(input))).status, 'unchanged');
     const moved = { ...input, view: latest.view, overlays: [{ ...overlay, globalState: { enabled: true } }] };
@@ -219,6 +239,33 @@ for (const legacy of [false, true]) {
     assert.equal((await session.submit(moved)).status, 'applied');
     assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
       ['renderer_apply_layer_edits']);
+
+    calls.length = 0;
+    Object.assign(overlay.style.sources.s, { data: { type: 'FeatureCollection', features: [] } });
+    assert.equal((await session.submit(moved)).status, 'applied');
+    assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
+      ['renderer_apply_layer_edits']);
+    calls.length = 0;
+    Object.assign(overlay.style.sources.s, { promoteId: 'key' });
+    assert.equal((await session.submit(moved)).status, 'applied');
+    assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
+
+    calls.length = 0;
+    for (const state of [{ active: { default: true } }, { active: { default: false } }, undefined]) {
+      overlay.style.state = state;
+      assert.equal((await session.submit(moved)).status, 'applied');
+    }
+    assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
+      Array(3).fill('renderer_apply_layer_edits'));
+
+    // When the first scope appears a raw base ID can be mistaken for
+    // the new scoped ID. Keep those ambiguous transitions on the full path.
+    const escaped = structuredClone(polygonStyle);
+    escaped.layers[0].id = '@["selection","bg"]';
+    await session.submit({ view, style: escaped });
+    calls.length = 0;
+    assert.equal((await session.submit({ view, style: escaped, overlays: [overlay] })).status, 'applied');
+    assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
 
     // The initial upload and a stale retry use the full set. Equal declarations
     // and camera changes send nothing. Deletion sends no pixel data.
@@ -333,6 +380,48 @@ for (const legacy of [false, true]) {
   assert.equal(notifications, 3);
   assert.equal((await session.render(2))?.image.isLoading, false);
   session.dispose();
+}
+// A late response must not fill the source after it became inline, even
+// if the next revision goes back to the same URL.
+{
+  const old = Promise.withResolvers<Uint8Array>();
+  const fresh = Promise.withResolvers<Uint8Array>();
+  let loads = 0;
+  const session = createMapSession({
+    wasm, progressive: true, loadResource: () => ++loads === 1 ? old.promise : fresh.promise,
+  });
+  const url: StyleSpecification = {
+    ...polygonStyle, sources: { s: { type: 'geojson', data: 'test://polygon' } },
+  };
+  const empty: StyleSpecification = {
+    ...polygonStyle, sources: { s: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } } },
+  };
+  const bytes = (style: StyleSpecification) => {
+    const source = style.sources.s;
+    assert.ok(source.type === 'geojson');
+    return new TextEncoder().encode(JSON.stringify(source.data));
+  };
+  try {
+    await session.submit({ style: url, view });
+    assert.ok((await session.render())?.image.isLoading);
+    await session.submit({ style: polygonStyle, view });
+    assert.deepEqual(centerPixel((await session.render())!.image.data, 64), [255, 0, 0, 255]);
+    await session.submit({ style: empty, view });
+    assert.deepEqual(centerPixel((await session.render())!.image.data, 64), [17, 34, 51, 255]);
+    await session.submit({ style: url, view });
+    assert.ok((await session.render())?.image.isLoading);
+    assert.equal(loads, 2);
+    old.resolve(bytes(polygonStyle));
+    await nextTurn();
+    assert.ok((await session.render())?.image.isLoading);
+    fresh.resolve(bytes(empty));
+    await nextTurn();
+    const frame = await session.render();
+    assert.ok(frame && !frame.image.isLoading);
+    assert.deepEqual(centerPixel(frame.image.data, 64), [17, 34, 51, 255]);
+  } finally {
+    session.dispose();
+  }
 }
 console.log('ok: session routing, host clock and progressive resource ownership');
 

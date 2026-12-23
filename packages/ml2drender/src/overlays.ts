@@ -146,10 +146,15 @@ export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) 
   }
 
   const layers: Layer[] = [];
+  let byId: Map<string, Layer> | undefined;
   function insert(group?: Layer[]) {
     if (!group) return;
     for (const layer of group) {
-      const old = previous?.layers[layers.length];
+      let old = previous?.layers[layers.length];
+      if (previous && old?.id !== layer.id) {
+        byId ??= new Map(previous.layers.map(l => [l.id, l]));
+        old = byId.get(layer.id);
+      }
       layers.push(old?.id === layer.id ? capture(layer, old) as Layer : layer);
     }
   }

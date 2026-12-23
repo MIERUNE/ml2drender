@@ -16,6 +16,12 @@ use crate::{
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use std::rc::Rc;
 
+// A new consumer must retain the same properties as a freshly compiled style.
+pub(super) fn supports_layer(ty: &crate::LayerType) -> bool {
+    use crate::LayerType;
+    matches!(ty, LayerType::Circle | LayerType::Fill | LayerType::Line | LayerType::Symbol)
+}
+
 // Opt in before decoding. A query can read attributes unused by any style expression.
 pub(super) fn retain_properties(reqs: &mut Rc<HashMap<String, LayerRequirements>>) -> bool {
     if !reqs.values().any(|r| r.queryable && r.keys != PropertyKeys::All) {

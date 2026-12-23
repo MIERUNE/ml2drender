@@ -142,6 +142,41 @@ fn position(v: &J) -> Option<[f64; 2]> {
     Some([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?])
 }
 
+/// Check the structure the tiler consumes before replacing a working source.
+/// The full style parser is lenient and can otherwise turn malformed data into
+/// an empty index. The patch has already passed serde_json's nesting limit.
+pub(crate) fn valid_update(data: &J) -> bool {
+    fn coordinates(value: &J, depth: u8) -> bool {
+        if depth == 0 {
+            return position(value).is_some();
+        }
+        value.as_array().is_some_and(|items| items.iter().all(|v| coordinates(v, depth - 1)))
+    }
+    fn geometry(g: &J) -> bool {
+        let depth = match g["type"].as_str() {
+            Some("Point") => 0,
+            Some("LineString" | "MultiPoint") => 1,
+            Some("Polygon" | "MultiLineString") => 2,
+            Some("MultiPolygon") => 3,
+            Some("GeometryCollection") => {
+                return g["geometries"].as_array().is_some_and(|items| items.iter().all(geometry));
+            }
+            _ => return false,
+        };
+        coordinates(&g["coordinates"], depth)
+    }
+    fn feature(f: &J) -> bool {
+        f["type"] == "Feature"
+            && (f["properties"].is_null() || f["properties"].is_object())
+            && f.get("geometry").is_some_and(|g| g.is_null() || geometry(g))
+    }
+    match data["type"].as_str() {
+        Some("FeatureCollection") => data["features"].as_array().is_some_and(|items| items.iter().all(feature)),
+        Some("Feature") => feature(data),
+        _ => geometry(data),
+    }
+}
+
 fn convert_line(ring: &J, sq_tolerance: f64, is_polygon: bool, identity: bool) -> Option<Slice> {
     let ring = ring.as_array()?;
     let mut points = Vec::with_capacity(ring.len());

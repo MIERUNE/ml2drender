@@ -2,6 +2,7 @@
 // `MapRenderer` extend with `init`. One file, so that the two packages cannot drift apart; each runs the core on
 // its own `Backend` (WASM, or the Node-API addon).
 import type { LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
+import { planStructure, type SourceAdd, type SourceUpdate, type StateEdit, type StyleEdit } from './snapshot.ts';
 import type { ImageSet } from './images.ts';
 
 /** A camera, of Web Mercator (`MapRenderer.renderView`) or of a CRS (`ProjectedRenderer.renderView`). */
@@ -397,8 +398,8 @@ export interface Backend {
   enqueueWrite?(write: () => void): Promise<void>;
   /** Apply synchronously so a session can publish the revision in the same turn. */
   setStyle(styleJson: string, snapshot: StyleSnapshot): void;
-  /** Apply a serialized JSON array of layer edits atomically. */
-  editLayers(editsJson: string): void;
+  /** Apply a direct edit array or a revisioned session patch atomically. */
+  editLayers(editsJson: string, captured?: readonly StyleEdit[]): void;
   /** Apply a session's captured image set atomically and retain it for cache expiry. */
   setImages(images: ImageSet | undefined): void;
   /** Release the underlying core immediately (or once active renders settle). Idempotent. */
@@ -586,14 +587,31 @@ function nonnegative(value: number, name: string): number {
 }
 
 export function serializeLayerEdits(edits: readonly LayerEdit[]): string {
+  return JSON.stringify(normalizeEdits(edits, false));
+}
+
+export function serializeStylePatch(edits: readonly StyleEdit[], baseRevision: number): string {
+  return JSON.stringify({ baseRevision, revision: baseRevision + 1, edits: normalizeEdits(edits, true) });
+}
+
+function normalizeEdits(edits: readonly StyleEdit[], session: boolean) {
   if (!Array.isArray(edits)) throw new TypeError('edits must be an array');
-  const normalized = edits.map((edit) => {
+  return edits.map((edit) => {
     if (!edit || typeof edit !== 'object' || Array.isArray(edit)) {
       throw new TypeError('each layer edit must be an object');
+    }
+    if (edit.type === 'set-state-default' || edit.type === 'remove-state-declaration') {
+      if (!session || typeof edit.key !== 'string' || (edit.type === 'set-state-default' && edit.value === undefined)) {
+        throw new TypeError('Invalid state declaration edit');
+      }
+      return edit;
     }
     if (typeof edit.id !== 'string' || !edit.id) {
       throw new TypeError('layer edit id must be a non-empty string');
     }
+    if (session && (edit.type === 'move-layer' || edit.type === 'update-source-data'
+      || edit.type === 'add-layer' || edit.type === 'remove-layer'
+      || edit.type === 'add-source' || edit.type === 'remove-source')) return edit;
     if (edit.type === 'paint' || edit.type === 'layout') {
       if (typeof edit.property !== 'string' || !edit.property) {
         throw new TypeError(`${edit.type} edit property must be a non-empty string`);
@@ -613,7 +631,6 @@ export function serializeLayerEdits(edits: readonly LayerEdit[]): string {
     }
     throw new TypeError(`unknown layer edit type: ${String((edit as { type?: unknown }).type)}`);
   });
-  return JSON.stringify(normalized);
 }
 
 function applyEditsToStyleSnapshot(style: StyleSpecification, edits: Iterable<LayerEdit>): void {
@@ -674,21 +691,81 @@ function restoresOriginal(layer: LayerSpecification, edit: LayerEdit): boolean {
 export class StyleSnapshot {
   readonly #base: StyleSpecification;
   readonly #edits = new Map<string, LayerEdit>();
+  readonly #sources = new Map<string, SourceUpdate>();
+  readonly #inserted = new Set<string>();
+  readonly #addedSources = new Map<string, SourceAdd>();
+  #originalSources?: Set<string>;
+  readonly #defaults = new Map<string, StateEdit>();
   #layers?: Map<string, LayerSpecification>;
   #replay?: string;
+  #originalOrder?: string[];
+  #revision = 0;
+
+  get revision(): number { return this.#revision; }
 
   constructor(style: StyleSpecification) {
     this.#base = cloneStyleForProjection(style);
   }
 
-  /** Record and return the accepted batch. Use the submitted JSON so later
-   * mutations of caller-owned arrays cannot affect either snapshot. */
-  record(json: string): readonly LayerEdit[] {
+  /** Sessions own immutable captures, so a large data update needs no second
+   * JSON parse. For caller-owned direct edits use the submitted JSON. */
+  record(json: string, captured?: readonly StyleEdit[]): readonly StyleEdit[] {
     if (json === '[]') return [];
-    const edits = JSON.parse(json) as LayerEdit[];
-    this.#layers ??= new Map(resolveLayerRefs(this.#base.layers).map(layer => [layer.id, layer]));
+    const patch = captured ? { revision: this.#revision + 1, edits: captured }
+      : JSON.parse(json) as LayerEdit[] | { revision: number; edits: StyleEdit[] };
+    const edits = Array.isArray(patch) ? patch : patch.edits;
+    if (!Array.isArray(patch)) this.#revision = patch.revision;
     for (const edit of edits) {
+      if (edit.type === 'set-state-default' || edit.type === 'remove-state-declaration') {
+        const original = this.#base.state;
+        const declared = original && Object.hasOwn(original, edit.key);
+        // Keys introduced and later removed need no tombstone on a fresh core.
+        if (edit.type === 'remove-state-declaration' && !declared) this.#defaults.delete(edit.key);
+        else this.#defaults.set(edit.key, edit);
+        continue;
+      }
+      if (edit.type === 'add-source' || edit.type === 'remove-source') {
+        const sources = this.#base.sources;
+        this.#originalSources ??= new Set(Object.keys(sources));
+        this.#sources.delete(edit.id);
+        if (edit.type === 'remove-source') {
+          delete sources[edit.id];
+          this.#addedSources.delete(edit.id);
+        } else {
+          this.#addedSources.set(edit.id, edit);
+          const value = { ...edit.source, data: { type: 'FeatureCollection', features: [] } };
+          Object.defineProperty(sources, edit.id, { value, writable: true, enumerable: true, configurable: true });
+        }
+        continue;
+      }
+      if (edit.type === 'update-source-data') {
+        const added = this.#addedSources.get(edit.id);
+        if (added) {
+          const data = edit.data as SourceAdd['source']['data'];
+          this.#addedSources.set(edit.id, { ...added, source: { ...added.source, data } });
+        } else this.#sources.set(edit.id, edit);
+        continue;
+      }
+      if (edit.type === 'move-layer' || edit.type === 'add-layer' || edit.type === 'remove-layer') {
+        const layers = this.#base.layers;
+        this.#originalOrder ??= layers.map(layer => layer.id);
+        const layer = edit.type === 'add-layer' ? edit.layer : layers.splice(layers.findIndex(l => l.id === edit.id), 1)[0];
+        if (edit.type === 'remove-layer') {
+          this.#inserted.delete(edit.id);
+          this.#layers?.delete(edit.id);
+          for (const [key, old] of this.#edits) if (old.id === edit.id) this.#edits.delete(key);
+          continue;
+        }
+        if (edit.type === 'add-layer') {
+          this.#inserted.add(edit.id);
+          this.#layers?.set(edit.id, layer);
+        }
+        const at = edit.before === null ? layers.length : layers.findIndex(l => l.id === edit.before);
+        layers.splice(at, 0, layer);
+        continue;
+      }
       const key = JSON.stringify([edit.id, edit.type, 'property' in edit ? edit.property : null]);
+      this.#layers ??= new Map(resolveLayerRefs(this.#base.layers).map(layer => [layer.id, layer]));
       const layer = this.#layers.get(edit.id);
       if (layer && restoresOriginal(layer, edit)) this.#edits.delete(key);
       else this.#edits.set(key, edit);
@@ -699,12 +776,33 @@ export class StyleSnapshot {
 
   /** Serialize lazily. A zero-TTL renderer can reuse the same batch across draws. */
   get replay(): string | undefined {
-    if (!this.#edits.size) return undefined;
-    return this.#replay ??= JSON.stringify([...this.#edits.values()]);
+    if (this.#replay) return this.#replay;
+    if (!this.#revision && !this.#edits.size) return undefined;
+    const edits: StyleEdit[] = [];
+    for (const id of this.#originalSources ?? []) {
+      if (this.#addedSources.has(id) || !Object.hasOwn(this.#base.sources, id)) edits.push({ type: 'remove-source', id });
+    }
+    for (const edit of this.#addedSources.values()) edits.push(edit);
+    for (const edit of this.#sources.values()) edits.push(edit);
+    for (const edit of this.#defaults.values()) edits.push(edit);
+    if (this.#originalOrder) {
+      for (const edit of planStructure(this.#originalOrder, this.#base.layers, this.#inserted)!) edits.push(edit);
+    }
+    for (const edit of this.#edits.values()) edits.push(edit);
+    // A new handle starts at zero, including after a round trip to the base style.
+    return this.#replay = JSON.stringify(this.#revision ? { baseRevision: 0, revision: this.#revision, edits } : edits);
   }
 
   toStyle(name: string, tiles: (source: string) => string): StyleSpecification {
     const result = projectedStyle(this.#base, name, tiles);
+    if (this.#defaults.size) {
+      const state = Object.assign(Object.create(null), result.state);
+      for (const edit of this.#defaults.values()) {
+        if (edit.type === 'remove-state-declaration') delete state[edit.key];
+        else state[edit.key] = { default: structuredClone(edit.value) };
+      }
+      result.state = state;
+    }
     if (this.#edits.size) applyEditsToStyleSnapshot(result, this.#edits.values());
     return result;
   }

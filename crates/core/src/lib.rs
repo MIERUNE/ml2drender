@@ -255,7 +255,12 @@ enum Data {
     Pending(String, PendingConfig),
     Failed,
     Tiled(TileJson),
-    GeoJson(Rc<geojson::GeoJsonIndex>),
+    GeoJson {
+        index: Rc<geojson::GeoJsonIndex>,
+        // Retain the compiled filter and cluster options for inline replacements.
+        // URL-backed sources keep the existing request lifecycle.
+        inline: Option<Rc<GeoJsonConfig>>,
+    },
     /// Image source: URL, corner coordinates (tl, tr, br, bl) and the decoded image.
     Image {
         url: String,
@@ -560,6 +565,20 @@ struct RasterFades {
 }
 
 impl RasterFades {
+    // Raster fades use draw indices to look up their source in prune().
+    fn reorder(&mut self, destination: &[usize], len: usize) {
+        self.rendered = std::mem::take(&mut self.rendered)
+            .into_iter()
+            .filter_map(|(layer, ids)| (destination[layer] < len).then_some((destination[layer], ids)))
+            .collect();
+        self.active = std::mem::take(&mut self.active)
+            .into_iter()
+            .filter_map(|((layer, tile), fade)| {
+                (destination[layer] < len).then_some(((destination[layer], tile), fade))
+            })
+            .collect();
+    }
+
     fn resolve_fades(
         &mut self,
         layer: usize,
@@ -725,6 +744,8 @@ pub struct Renderer {
     fades: Option<Box<symbol::fade::Fades>>,
     raster_fades: Option<Box<RasterFades>>,
     paint_transitions: transition::PaintTransitions,
+    // A session patch names a style revision. View/state-only submissions do not advance it.
+    style_revision: u64,
     // Only true inside render_inner while the current view is missing resources.
     preview: bool,
     glyph_preview: bool,
@@ -743,7 +764,7 @@ pub struct Renderer {
     /// Resources arriving through `provide_part`.
     parts: HashMap<String, Partial>,
     /// `render::bucket_inputs` of the style.
-    bucket_inputs: Vec<render::BucketInputs>,
+    bucket_inputs: HashMap<usize, render::BucketInputs>,
     /// Prepared labels and code points by font stack. They depend on source data and camera, not
     /// on downloaded glyphs.
     glyph_plan: std::cell::RefCell<Option<symbol::layout::GlyphPlan>>,
@@ -1018,9 +1039,20 @@ struct CompiledSource {
     requirements: Rc<HashMap<String, LayerRequirements>>,
 }
 
+#[derive(Clone)]
 enum PromoteId {
     Single(String),
     ByLayer(HashMap<String, String>),
+}
+
+impl PromoteId {
+    fn for_layer(&self, name: &str) -> String {
+        match self {
+            Self::Single(key) => key.clone(),
+            // GL JS reads the property named "undefined" for a missing entry.
+            Self::ByLayer(map) => map.get(name).cloned().unwrap_or_else(|| "undefined".to_owned()),
+        }
+    }
 }
 
 impl CompiledStyle {
@@ -1064,6 +1096,21 @@ impl CompiledStyle {
             _ => Default::default(),
         };
         let identity_proj = json.get("projection").and_then(|p| p.get("type")).and_then(J::as_str) == Some("identity");
+        // The editor needs source types for future insertions, never the payloads.
+        if !sources_json.is_empty() {
+            json["sources"] = J::Object(
+                sources_json
+                    .iter()
+                    .filter(|(_, s)| !s.is_null())
+                    .map(|(id, s)| {
+                        (
+                            id.clone(),
+                            serde_json::json!({"type":s["type"].as_str(),"lineMetrics":s["lineMetrics"]==true}),
+                        )
+                    })
+                    .collect(),
+            );
+        }
         // Inline GeoJSON filters can consult the style's font declarations.
         // Otherwise release the source JSON before allocating the layer plans.
         #[cfg(feature = "font-faces")]
@@ -1103,7 +1150,10 @@ impl CompiledStyle {
                     let config = GeoJsonConfig::from_json(&src, identity_proj);
                     match inline {
                         J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
-                        data => Data::GeoJson(Rc::new(config.build(data, script_check, true))),
+                        data => Data::GeoJson {
+                            index: Rc::new(config.build(data, script_check, true)),
+                            inline: Some(Rc::new(config)),
+                        },
                     }
                 }
                 "image" => {
@@ -1131,15 +1181,7 @@ impl CompiledStyle {
                 && let Some(src) = sources.get(id)
                 && src.ty == "vector"
             {
-                // FeatureIndex.getId indexes the properties with an undefined key
-                // when the object has no entry for this source layer.
-                layer.promote_id = match promote_ids.get(id) {
-                    Some(PromoteId::Single(key)) => Some(key.clone()),
-                    Some(PromoteId::ByLayer(map)) => {
-                        Some(map.get(name).cloned().unwrap_or_else(|| "undefined".to_owned()))
-                    }
-                    None => None,
-                };
+                layer.promote_id = promote_ids.get(id).map(|p| p.for_layer(name));
                 consumers.entry((id, name)).or_insert_with(|| (layer.promote_id.as_deref(), Vec::new())).1.push(spec);
             }
         }
@@ -1150,9 +1192,7 @@ impl CompiledStyle {
                     .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
                     .map(|l| l.max_zoom())
                     .fold(f64::NEG_INFINITY, f64::max);
-                let queryable = layers.iter().any(|l| {
-                    matches!(l.layer_type(), LayerType::Circle | LayerType::Fill | LayerType::Line | LayerType::Symbol)
-                });
+                let queryable = layers.iter().any(|l| query::supports_layer(l.layer_type()));
                 let mut keys = PropertyKeys::for_layers(layers);
                 // Promotion and the cluster fallback read keys outside expressions.
                 if let (PropertyKeys::Known(keys), Some(id)) = (&mut keys, promote) {
@@ -1162,6 +1202,8 @@ impl CompiledStyle {
                     .insert(name.to_owned(), LayerRequirements { max_zoom, keys, queryable });
             }
         }
+        style.promote_ids = Rc::new(promote_ids);
+        style.identity_proj = identity_proj;
         Ok(Self { style: Rc::new(style), sources })
     }
 }
@@ -1284,6 +1326,7 @@ impl Renderer {
             fades: None,
             raster_fades: None,
             paint_transitions: Default::default(),
+            style_revision: 0,
             preview: false,
             glyph_preview: false,
             glyph_plan: Default::default(),
@@ -1379,6 +1422,7 @@ impl Renderer {
         self.raster_fades = None;
         self.paint_transitions.clear();
         self.style = compiled.style.clone();
+        self.style_revision = 0;
         self.bucket_inputs = render::bucket_inputs(&self.style.layers);
         match &self.projected {
             Some(ActiveProjection::Projected(..)) => self.rebuild_transform(),
@@ -1414,6 +1458,14 @@ impl Renderer {
             }
         }
         self.rebuild_transform();
+    }
+
+    fn refresh_style_projection(&mut self) {
+        match &self.projected {
+            Some(ActiveProjection::Projected(..)) => {}
+            Some(ActiveProjection::Globe { view, .. }) => self.apply_style_projection(*view),
+            None => self.apply_style_projection(self.view),
+        }
     }
 
     fn apply_style_projection(&mut self, view: View) {
@@ -1556,7 +1608,7 @@ impl Renderer {
             let is_symbol = *layer.layer_type() == LayerType::Symbol;
             if bucket_dirty {
                 if let Some(source) = layer.source() {
-                    invalidated_layouts.entry(source).or_default().insert(layer.layout_group_index());
+                    invalidated_layouts.entry(source).or_default().insert(layer.bucket_id);
                 }
                 if is_symbol {
                     clear_glyph_plan = true;
@@ -1569,7 +1621,7 @@ impl Renderer {
                 )
                 && let Some(source) = layer.source()
             {
-                invalidated_rounded.entry(source).or_default().insert(layer.layout_group_index());
+                invalidated_rounded.entry(source).or_default().insert(layer.bucket_id);
             }
             if visibility_dirty && is_symbol {
                 clear_glyph_plan = true;
@@ -1582,11 +1634,7 @@ impl Renderer {
         self.invalidate_frame();
         self.global_state = state;
         if update_projection {
-            match &self.projected {
-                Some(ActiveProjection::Projected(..)) => {}
-                Some(ActiveProjection::Globe { view, .. }) => self.apply_style_projection(*view),
-                None => self.apply_style_projection(self.view),
-            }
+            self.refresh_style_projection();
         }
         if clear_glyph_plan {
             *self.glyph_plan.get_mut() = None;
@@ -2183,7 +2231,7 @@ impl Renderer {
     #[cfg(feature = "render-tests")]
     pub fn pause_geojson_tiles(&mut self, id: &str) -> bool {
         let Some(src) = self.sources.get(id) else { return false };
-        if !matches!(src.data, Data::GeoJson(_)) || !self.used_sources().contains(id) {
+        if !matches!(src.data, Data::GeoJson { .. }) || !self.used_sources().contains(id) {
             return false;
         }
         let tiles = self.covering(src);
@@ -2199,7 +2247,7 @@ impl Renderer {
         }
         let (tile_size, minzoom, maxzoom, bounds) = match &src.data {
             Data::Tiled(tj) => (tj.tile_size, tj.minzoom, tj.maxzoom, tj.bounds),
-            Data::GeoJson(g) => (512.0, 0, g.maxzoom(), None),
+            Data::GeoJson { index: g, .. } => (512.0, 0, g.maxzoom(), None),
             _ => return vec![],
         };
         let raster = matches!(src.ty.as_str(), "raster" | "raster-dem");
@@ -2366,7 +2414,7 @@ impl Renderer {
         let mut last_used = src.last_used.borrow_mut();
         let Data::Tiled(tj) = &src.data else {
             let covering = self.covering(src);
-            if matches!(src.data, Data::GeoJson(_)) {
+            if matches!(src.data, Data::GeoJson { .. }) {
                 for t in &covering {
                     stamp(&mut last_used, t.canonical, self.clock);
                 }
@@ -2535,7 +2583,7 @@ impl Renderer {
 
     fn symbol_key(&self, layer: &style::Layer, tile: RenderTile) -> render::BucketKey {
         render::BucketKey::Symbol {
-            layout: layer.layout_group_index(),
+            layout: layer.bucket_id,
             wrap: tile.wrap,
             // Symbols use the output DPR even when the intermediate Mercator
             // picture is downscaled to bound raster memory.
@@ -2664,7 +2712,7 @@ impl Renderer {
             .into_iter()
             .map(|(rt, data_id)| {
                 let layers = match &src.data {
-                    Data::GeoJson(g) => Some(
+                    Data::GeoJson { index: g, .. } => Some(
                         src.vector_layers
                             .borrow_mut()
                             .entry((rt.canonical, rt.canonical, false))
@@ -2735,7 +2783,7 @@ impl Renderer {
     ) -> Option<&'a mvt::Layer> {
         let ls = layers?;
         match &src.data {
-            Data::GeoJson(_) => ls.iter().next(),
+            Data::GeoJson { .. } => ls.iter().next(),
             _ => ls.named(layer.source_layer()?),
         }
     }
@@ -2815,9 +2863,10 @@ impl Renderer {
                     changed = true;
                     let doc = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok());
                     src.data = match (doc, config) {
-                        (Some(doc), PendingConfig::GeoJson(cfg)) => {
-                            Data::GeoJson(Rc::new(cfg.build(doc, self.style.script_check(), false)))
-                        }
+                        (Some(doc), PendingConfig::GeoJson(cfg)) => Data::GeoJson {
+                            index: Rc::new(cfg.build(doc, self.style.script_check(), false)),
+                            inline: None,
+                        },
                         (Some(doc), PendingConfig::TileJson(overrides)) => Data::Tiled(tilejson_from(&doc, overrides)),
                         (None, _) => Data::Failed,
                     };
@@ -2927,7 +2976,7 @@ impl Renderer {
                     LayerType::Line => {
                         let maxzoom = match &src.data {
                             Data::Tiled(tj) => tj.maxzoom,
-                            Data::GeoJson(g) => g.maxzoom(),
+                            Data::GeoJson { index, .. } => index.maxzoom(),
                             _ => return Err(Error::Unsupported("overdraw line source".into())),
                         };
                         render::draw_line(&mut target, layer, &ctx, tiles, maxzoom, self.max_zoom, false, false, None);
@@ -3243,7 +3292,7 @@ impl Renderer {
                     && self.layer_opacity(layer) != Some(0.0)
                     && let Some(src) = layer.source()
                 {
-                    let entry = last_bucket_use.entry((src, layer.layout_group_index())).or_default();
+                    let entry = last_bucket_use.entry((src, layer.bucket_id)).or_default();
                     entry.0 = i;
                     entry.1 |= *layer.layer_type() == LayerType::Fill
                         && layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance);
@@ -3471,7 +3520,7 @@ impl Renderer {
                 LayerType::Line => {
                     let source_maxzoom = match &src.data {
                         Data::Tiled(tj) => tj.maxzoom,
-                        Data::GeoJson(g) => g.maxzoom(),
+                        Data::GeoJson { index: g, .. } => g.maxzoom(),
                         _ => 22,
                     };
                     let has_gradient = layer.paint_properties().is_set(crate::expression::style::Paint::LineGradient);
@@ -3496,8 +3545,7 @@ impl Renderer {
                 }
                 _ => {}
             });
-            if let Some(&(last, rounded)) =
-                last_bucket_use.get(&(layer.source().unwrap_or(""), layer.layout_group_index()))
+            if let Some(&(last, rounded)) = last_bucket_use.get(&(layer.source().unwrap_or(""), layer.bucket_id))
                 && last == i
             {
                 let key = render::BucketKey::geometry(layer, lctx);
@@ -3505,7 +3553,7 @@ impl Renderer {
                     let mut cache = buckets.borrow_mut();
                     cache.remove(&key);
                     if rounded {
-                        cache.retain(|k, _| !matches!(k, render::BucketKey::RoundedFill {layout,..} if *layout == layer.layout_group_index()));
+                        cache.retain(|k, _| !matches!(k, render::BucketKey::RoundedFill {layout,..} if *layout == layer.bucket_id));
                     }
                 }
             }
@@ -4066,7 +4114,7 @@ mod tests {
             ]}
         }}});
         let compiled = CompiledStyle::compile(&style.to_string()).unwrap();
-        let Data::GeoJson(index) = &compiled.sources["g"].data else { panic!() };
+        let Data::GeoJson { index, .. } = &compiled.sources["g"].data else { panic!() };
         let tile = index.tile(0, 0, 0);
         assert_eq!(tile.features.len(), 1);
         // Both points map to -1 and the reducer adds the 100 fallback: -1 + -1 + 100.
@@ -4967,7 +5015,7 @@ mod tests {
             if remote {
                 renderer.provide(url, Some(data.to_string().as_bytes()));
             }
-            let Data::GeoJson(index) = &renderer.sources["g"].data else { panic!() };
+            let Data::GeoJson { index, .. } = &renderer.sources["g"].data else { panic!() };
             let tile = index.tile(0, 0, 0);
             assert_eq!(tile.features.len(), 2);
             for (i, original) in [7., 4.].into_iter().enumerate() {
@@ -7066,7 +7114,7 @@ mod tests {
             "tolerance":0,"data":{"type":"LineString","coordinates":[[0,0],[0,0]]}}},
             "layers":[{"id":"l","type":"line","source":"g"}]}"#;
         let r = Renderer::new(style, View::tile(0, 0, 0, 64)).unwrap();
-        let Data::GeoJson(g) = &r.sources["g"].data else { unreachable!() };
+        let Data::GeoJson { index: g, .. } = &r.sources["g"].data else { unreachable!() };
         let tile = g.tile(0, 0, 0);
         for key in [geojson::CLIP_START, geojson::CLIP_END] {
             assert_eq!(tile.features[0].properties.get(key).unwrap().to_value().as_f64(), Some(0.0));
@@ -9357,6 +9405,28 @@ mod tests {
         assert!(r.render_frame_ms(0, Some(500.0), 0.0).unwrap().1);
 
         (r, style)
+    }
+
+    #[test]
+    fn moving_raster_preserves_its_crossfade() {
+        let (style, red, blue, view) = raster_fade_fixture(Some(300.0));
+        let mut doc: J = serde_json::from_str(&style).unwrap();
+        doc["layers"].as_array_mut().unwrap().push(serde_json::json!({
+            "id":"hidden", "type":"background", "layout":{"visibility":"none"}
+        }));
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        r.needs();
+        r.provide("/tile/0/0/0", Some(&red));
+        r.render_frame_ms(0, Some(0.0), 0.0).unwrap();
+        r.set_view(View { zoom: 1.0, ..view });
+        r.needs();
+        r.render_frame_ms(0, Some(500.0), 0.0).unwrap();
+        r.provide("/tile/1/0/0", Some(&blue));
+        assert!(r.render_frame_ms(0, Some(500.0), 0.0).unwrap().1);
+        let before = r.render_frame_ms(0, Some(600.0), 0.0).unwrap();
+        r.apply_layer_edits([LayerEdit::move_layer("r", None)]).unwrap();
+        assert!(r.raster_fades.as_ref().unwrap().active.keys().any(|(i, _)| *i == 1));
+        assert!(before == r.render_frame_ms(0, Some(600.0), 0.0).unwrap());
     }
 
     #[test]
