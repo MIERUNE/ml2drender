@@ -92,6 +92,127 @@ pub struct Shaping {
     pub verticalizable: bool,
 }
 
+/// Everything but the text that decides the shaping of a label without images. Text size only
+/// scales images, so labels of any size and zoom share their shaping.
+#[derive(Hash, PartialEq)]
+pub(super) struct ShapeKey<S> {
+    /// The section's font, or the default.
+    pub font: S,
+    pub anchor: S,
+    pub justify: S,
+    /// Bits of the width, line height, spacing and offset.
+    pub numbers: [u64; 5],
+    pub vertical: bool,
+    pub allow_vertical: bool,
+}
+
+impl ShapeKey<&str> {
+    fn to_owned(&self) -> ShapeKey<Box<str>> {
+        let Self { numbers, vertical, allow_vertical, .. } = *self;
+        let [font, anchor, justify] = [self.font, self.anchor, self.justify].map(Box::from);
+        ShapeKey { font, anchor, justify, numbers, vertical, allow_vertical }
+    }
+
+    fn matches(&self, k: &ShapeKey<Box<str>>) -> bool {
+        let ShapeKey { font, anchor, justify, numbers, vertical, allow_vertical } = k;
+        let (numbers, vertical, allow_vertical) = (*numbers, *vertical, *allow_vertical);
+        *self == ShapeKey { font, anchor, justify, numbers, vertical, allow_vertical }
+    }
+}
+
+/// Shaped labels by layout inputs and text. Neighboring tiles, and tiles cut from the same parent,
+/// repeat most labels. Shaping reads only glyph metrics, which stay as they are once loaded.
+#[derive(Default)]
+pub struct Shaped(std::cell::RefCell<ShapedTexts>);
+
+type Texts = crate::HashMap<String, Option<Rc<Shaping>>>;
+
+#[derive(Default)]
+struct ShapedTexts {
+    /// By hash of the key, to look up without copying its strings.
+    styles: crate::HashMap<u64, (ShapeKey<Box<str>>, Texts)>,
+    bytes: usize,
+    /// Labels stored and found since the cache last started over.
+    stored: usize,
+    found: usize,
+    /// Labels to shape without the cache, after it filled up with ones that did not repeat.
+    skip: usize,
+}
+
+impl Shaped {
+    /// Glyph bitmaps are shared with the font, so a label costs its positions and strings.
+    const MAX_BYTES: usize = 2 << 20;
+
+    pub(super) fn clear(&mut self) {
+        self.0 = Default::default();
+    }
+
+    pub(super) fn get(
+        &self,
+        key: ShapeKey<&str>,
+        text: &str,
+        shape: impl FnOnce() -> Option<Shaping>,
+    ) -> Option<Rc<Shaping>> {
+        use std::hash::BuildHasher;
+        let mut cache = self.0.borrow_mut();
+        let ShapedTexts { styles, bytes, stored, found, skip } = &mut *cache;
+        if *skip > 0 {
+            *skip -= 1;
+            return shape().map(Rc::new);
+        }
+        let hash = styles.hasher().hash_one(&key);
+        let known = styles.get(&hash);
+        if let Some((k, texts)) = known {
+            if !key.matches(k) {
+                return shape().map(Rc::new);
+            }
+            if let Some(shaped) = texts.get(text) {
+                *found += 1;
+                return shaped.clone();
+            }
+        }
+        let shaped = shape().map(Rc::new);
+        let mut added = Self::entry_bytes(text, shaped.as_deref());
+        if known.is_none() {
+            // The first label of a style also allocates a small table.
+            added += 2 * size_of::<(u64, ShapeKey<Box<str>>, Texts)>() + key.font.len() + 256;
+        }
+        if *bytes + added > Self::MAX_BYTES {
+            // Start over rather than track use: the tiles on screen fill it again in one pass.
+            // Storing unique labels costs more than shaping them, so then try only now and again.
+            let skip = if *found < *stored / 4 { *stored * 16 } else { 0 };
+            *cache = ShapedTexts { skip, ..Default::default() };
+            return shaped;
+        }
+        *bytes += added;
+        *stored += 1;
+        let (_, texts) = styles.entry(hash).or_insert_with(|| (key.to_owned(), Texts::default()));
+        texts.insert(text.to_string(), shaped.clone());
+        shaped
+    }
+
+    /// An upper estimate: a hash table that just grew has two slots or more per entry.
+    fn entry_bytes(text: &str, shaped: Option<&Shaping>) -> usize {
+        let slot = size_of::<(String, Option<Rc<Shaping>>)>() + 1;
+        let shaping = shaped.map_or(0, |s| {
+            let glyphs: usize = s.lines.iter().map(|l| l.glyphs.capacity()).sum();
+            2 * size_of::<usize>()
+                + size_of::<Shaping>()
+                + s.text.capacity()
+                + s.lines.capacity() * size_of::<PositionedLine>()
+                + glyphs * size_of::<PositionedGlyph>()
+        });
+        // Allocator headers and rounding of the four or so blocks.
+        slot * 16 / 7 + text.len() + shaping + 64
+    }
+
+    #[cfg(test)]
+    pub(super) fn stats(&self) -> (usize, usize, usize) {
+        let c = self.0.borrow();
+        (c.styles.len(), c.styles.values().map(|(_, t)| t.len()).sum(), c.bytes)
+    }
+}
+
 /// `getAnchorAlignment`: (horizontal, vertical) in 0..1.
 pub fn anchor_alignment(anchor: &str) -> (f64, f64) {
     let h = match anchor {
@@ -1031,6 +1152,49 @@ mod tests {
             glyphs.insert("f", c, Metrics { width, height: 10.0, left: 1.0, top: 0.0, advance });
         }
         glyphs
+    }
+
+    #[test]
+    fn shaped_labels_stay_within_the_budget() {
+        let cache = Shaped::default();
+        let shaping = |text: &str| Shaping {
+            lines: vec![PositionedLine { glyphs: Vec::with_capacity(16), line_offset: 0. }],
+            top: 0.,
+            bottom: 0.,
+            left: 0.,
+            right: 0.,
+            text: text.into(),
+            icons_in_text: false,
+            verticalizable: false,
+        };
+        let key = |n: u64| ShapeKey {
+            font: "Test",
+            anchor: "center",
+            justify: "center",
+            numbers: [n; 5],
+            vertical: false,
+            allow_vertical: false,
+        };
+        let mut most = 0;
+        for i in 0..10_000 {
+            let (text, n) = (format!("label {i}"), i % 5);
+            let made = cache.get(key(n), &text, || Some(shaping(&text))).unwrap();
+            assert_eq!(made.text, text);
+            let (styles, labels, bytes) = cache.stats();
+            assert!(styles <= 5 && bytes <= Shaped::MAX_BYTES);
+            most = most.max(labels);
+        }
+        // None repeated, so it soon stopped storing them.
+        assert!((100..5_000).contains(&most));
+        assert_eq!(cache.stats(), (0, 0, 0));
+        // It tries again later, and keeps a set of labels that does repeat.
+        for i in 0..200_000 {
+            let text = format!("label {}", i % 50);
+            cache.get(key(0), &text, || Some(shaping(&text)));
+        }
+        assert_eq!(cache.stats().1, 50);
+        cache.get(key(9), "kept", || None);
+        assert!(cache.get(key(9), "kept", || panic!("shaped twice")).is_none());
     }
 
     #[test]
