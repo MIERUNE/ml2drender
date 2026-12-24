@@ -144,15 +144,15 @@ impl Renderer {
         }
         let editor = style.editor.as_mut().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
         let changes = editor.apply_edits(edits.iter().cloned()).map_err(Error::StyleDiagnostics)?;
-        let membership = !changes.inserted.is_empty() || !changes.removed.is_empty();
+        let membership = !changes.inserted().is_empty() || !changes.removed().is_empty();
         let moved = changes.order_changed();
         let mut dirty = HashMap::default();
         let mut sources = HashSet::default();
-        let mut filter_dirty = changes.inserted.clone();
+        let mut filter_dirty = changes.inserted().to_vec();
         if moved {
             let mut retired = HashSet::default();
             let mut retired_filters = HashSet::default();
-            for &i in &changes.removed {
+            for &i in changes.removed() {
                 let layer = &style.layers[i];
                 retired.insert(layer.index);
                 if layer.filter_batch.is_some() {
@@ -192,17 +192,17 @@ impl Renderer {
                 paint_targets.push((i, key));
             }
         }
-        if changes.edited.is_empty()
+        if changes.edited().is_empty()
             && !moved
-            && changes.changed_defaults.is_empty()
-            && changes.added_sources.is_empty()
-            && changes.removed_sources.is_empty()
+            && changes.changed_defaults().is_empty()
+            && changes.added_sources().is_empty()
+            && changes.removed_sources().is_empty()
         {
             return Ok(());
         }
         let mut update_projection = false;
         let atmosphere = style.atmosphere.clone();
-        if !changes.changed_defaults.is_empty() {
+        if !changes.changed_defaults().is_empty() {
             // The revision must include defaults hidden by a runtime override.
             // Do not read or replace the override while updating these programs.
             let defaults = editor.state_defaults();
@@ -222,12 +222,12 @@ impl Renderer {
                 self.global_state.as_ref().and_then(|s| s.values().get(key)).is_some_and(|value| !value.is_null())
             };
             let visible: Vec<&str> =
-                changes.changed_defaults.iter().map(String::as_str).filter(|key| !hidden(key)).collect();
+                changes.changed_defaults().iter().map(String::as_str).filter(|key| !hidden(key)).collect();
             let next = style.atmosphere.as_ref();
             self.paint_transitions.replace_atmosphere(atmosphere.as_ref(), next, style.transition, None, |a, _| {
                 !transition::reads_state(a, &visible)
             });
-            for &i in changes.edited.iter().filter(|&&i| !visible.is_empty() && changes.previous_index(i).is_some()) {
+            for &i in changes.edited().iter().filter(|&&i| !visible.is_empty() && changes.previous_index(i).is_some()) {
                 default_targets.extend(transition::state_keys(&style.layers[i], &visible).map(|key| (i, key)));
             }
             for &target in &default_targets {
@@ -243,9 +243,9 @@ impl Renderer {
         }
 
         let regroup = membership
-            || !changes.filter_edited.is_empty()
-            || !changes.layout_edited.is_empty()
-            || !changes.zoom_edited.is_empty();
+            || !changes.filter_edited().is_empty()
+            || !changes.layout_edited().is_empty()
+            || !changes.zoom_edited().is_empty();
         // Only a surviving member with unchanged layout and filter can transfer a
         // cache ID. The VM resolves group membership by exact syntax.
         let mut buckets = Vec::new();
@@ -253,14 +253,14 @@ impl Renderer {
             buckets.resize(style.layers.len(), usize::MAX);
             for (i, (layer, spec)) in style.layers.iter().zip(editor.layers()).enumerate() {
                 if changes.previous_index(i).is_some()
-                    && changes.layout_edited.binary_search(&i).is_err()
-                    && changes.filter_edited.binary_search(&i).is_err()
+                    && changes.layout_edited().binary_search(&i).is_err()
+                    && changes.filter_edited().binary_search(&i).is_err()
                 {
                     buckets[spec.layout_group_index()] = layer.bucket_id;
                 }
             }
         }
-        let affected = if regroup { &changes.affected } else { &changes.edited };
+        let affected = if regroup { changes.affected() } else { changes.edited() };
         for &i in affected {
             let layer = &mut style.layers[i];
             let spec = &editor.layers()[i];
@@ -280,7 +280,7 @@ impl Renderer {
             let rounded = |layer: &crate::expression::style::Layer| {
                 layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance)
             };
-            let edited = changes.edited.binary_search(&i).is_ok();
+            let edited = changes.edited().binary_search(&i).is_ok();
             if !inserted && (edited || old != new) {
                 let inputs = self.bucket_inputs.get_mut(&old).unwrap();
                 let (before, force) = dirty.entry(old).or_insert((*inputs, false));
@@ -329,7 +329,7 @@ impl Renderer {
         }
         for (i, key) in paint_targets {
             if let Some(old_spec) = old_specs.get(&i)
-                && (changes.paint_edited.binary_search(&i).is_ok() || default_targets.contains(&(i, key)))
+                && (changes.paint_edited().binary_search(&i).is_ok() || default_targets.contains(&(i, key)))
             {
                 let change = PaintChange::new(style, &style.layers[i], old_spec, key);
                 self.paint_transitions.record_change(change);
@@ -344,7 +344,7 @@ impl Renderer {
                 style.layers[i].filter_batch = group.map(Rc::new);
             }
         }
-        for &i in &changes.edited {
+        for &i in changes.edited() {
             style.update_state_reader(i);
         }
 
@@ -358,7 +358,7 @@ impl Renderer {
             !before.empty() && (*force || !before.compatible(after))
         });
         let mut reset_symbols = moved;
-        for &i in changes.edited.iter().chain(&changes.inserted) {
+        for &i in changes.edited().iter().chain(changes.inserted()) {
             let layer = &style.layers[i];
             if !changes.is_paint_only(i) {
                 reset_symbols |= *layer.layer_type() == LayerType::Symbol;

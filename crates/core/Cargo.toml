@@ -22,7 +22,7 @@ woff2-patched = { version = "0.4", optional = true }
 unicode-segmentation = { version = "1.13", optional = true }
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"], optional = true }
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
-ml2drender-style = { package = "ml-style-vm", git = "https://github.com/MIERUNE/ml-style-vm.git", rev = "2b3b8846ad1a7e9bb9737a61586926786e2bb45a" }
+ml2drender-style = { package = "ml-style-vm", git = "https://github.com/MIERUNE/ml-style-vm.git", rev = "343c150db503c052217f9cef6de575383f43bf58" }
 serde_json.workspace = true
 serde = { version = "1", features = ["derive"] }
 indexmap = "2"
