@@ -204,6 +204,9 @@ await update({ style, view, globalState: { selectedId } });
   Feature state applies at once, as in MapLibre GL JS.
 - Wasm's `progressive: true` uses the same cache requirements as `onInvalidate`. Subscribe to redraw
   as resources arrive. Only `needsRedraw` requests a follow-up animation frame.
+  A failed download goes to the session's `onError` option (`console.error` by default). The session
+  keeps drawing what has loaded with `image.isLoading` set, and the next `render()` requests the
+  resource again. Return `null` from `loadResource` for a tile that does not exist.
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
 
