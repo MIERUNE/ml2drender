@@ -17,6 +17,12 @@ use serde_json::json;
 use std::borrow::Cow;
 use std::sync::Arc;
 
+/// `PROPTEST_CASES` scales every suite relative to the default of 256, keeping slow suites smaller.
+fn cases(default: u32) -> ProptestConfig {
+    let scale = std::env::var("PROPTEST_CASES").ok().and_then(|n| n.parse::<u32>().ok()).unwrap_or(256);
+    ProptestConfig { cases: (default * scale).div_ceil(256), ..Default::default() }
+}
+
 fn finite_coord() -> impl Strategy<Value = f64> {
     -16384.0f64..16384.0
 }
@@ -29,7 +35,7 @@ fn edge_coord() -> impl Strategy<Value = f64> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+    #![proptest_config(cases(128))]
 
     #[test]
     fn grid_crossings_ordered_finite_and_bounded(
@@ -573,7 +579,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(16))]
+    #![proptest_config(cases(16))]
 
     #[test]
     fn reused_renderer_matches_fresh_renders_across_random_camera_sequences(

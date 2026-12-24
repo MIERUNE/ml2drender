@@ -1,0 +1,32 @@
+# New advisories appear without a change here, so this also runs daily. ci.yml checks licenses, bans and sources.
+name: Advisories
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['**/Cargo.toml', Cargo.lock, deny.toml, .github/workflows/advisories.yml]
+  pull_request:
+    paths: ['**/Cargo.toml', Cargo.lock, deny.toml, .github/workflows/advisories.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisories-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        with:
+          tool: cargo-deny@0.22.3
+      - run: cargo deny --locked check advisories
