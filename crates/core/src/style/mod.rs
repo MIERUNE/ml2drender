@@ -157,15 +157,15 @@ impl Style {
     pub fn parse(json: J) -> Self {
         #[cfg(feature = "font-faces")]
         let font_faces = crate::symbol::opentype::FontFaces::parse(&json["font-faces"]).map(Rc::new);
-        // The compiled sky also contains defaults. Only an explicit blend opts in.
-        let has_atmosphere = json.pointer("/sky/atmosphere-blend").is_some();
+        // The style VM reads the transitions of layer paint, but not those of `sky` and `light`.
+        let atmosphere_timing = ["/sky/atmosphere-blend-transition", "/light/position-transition"]
+            .map(|path| json.pointer(path).map(crate::render::atmosphere::parse_timing).unwrap_or_default());
         // Keep lenient rendering of malformed styles without exposing ambiguous edits.
         let (parsed, editor) = ex::style::Style::parse_lenient_with_editor(json);
         let parts = parsed.into_parts();
         let atmosphere = parts
             .sky
-            .filter(|_| has_atmosphere)
-            .map(|sky| Rc::new(crate::render::atmosphere::Atmosphere::new(sky, parts.light)));
+            .map(|sky| Rc::new(crate::render::atmosphere::Atmosphere::new(sky, parts.light, atmosphere_timing)));
         let (layers, symbols) = Self::prepare_layers(&parts.layers);
         let transition = parts.transition.unwrap_or_default();
         let state_readers = layers.iter().enumerate().filter_map(|(i, layer)| state_reader(i, layer)).collect();

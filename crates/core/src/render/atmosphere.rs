@@ -1,8 +1,9 @@
 //! Zero-pitch globe atmosphere. The camera, light and optical constants follow
 //! GL JS's draw_sky.ts and atmosphere.fragment.glsl (wwwtyro/glsl-atmosphere).
 use super::raster::{BitSet, Target};
-use crate::expression::style::{Light, RootProperties, Sky};
-use crate::expression::{Environment, Value};
+use crate::expression::style::{Light, PaintTransition, RootProperties, Sky};
+use crate::expression::{Environment, EvalContext, PropertyValue, Value};
+use crate::transition::{AtmosphereKey, PaintTransitions};
 use crate::{View, reproject::Warp};
 use std::cell::RefCell;
 use std::f32::consts::PI;
@@ -11,6 +12,8 @@ use std::sync::{Arc, Mutex, Weak};
 pub(crate) struct Atmosphere {
     sky: RootProperties<Sky>,
     light: Option<RootProperties<Light>>,
+    // By AtmosphereKey.
+    timing: [PaintTransition; 2],
     rays: RefCell<RayCache>,
 }
 
@@ -20,6 +23,15 @@ const RAYLEIGH: [f32; 3] = [5.5e-6, 13e-6, 22.4e-6];
 const MIE: f32 = 21e-6;
 type Vec3 = [f32; 3];
 
+/// Parse a `<property>-transition` of `sky` or `light` as the style VM does for layer paint.
+pub(crate) fn parse_timing(value: &serde_json::Value) -> PaintTransition {
+    let field = |name| value.get(name).and_then(serde_json::Value::as_f64).filter(|v| v.is_finite() && *v >= 0.);
+    let mut timing = PaintTransition::default();
+    timing.duration = field("duration");
+    timing.delay = field("delay");
+    timing
+}
+
 impl Atmosphere {
     pub(crate) fn rebind_state_defaults(&self, defaults: &crate::expression::GlobalState) -> Option<Self> {
         let sky = self.sky.rebind_state_defaults(defaults);
@@ -27,19 +39,34 @@ impl Atmosphere {
         if sky.is_none() && light.is_none() {
             return None;
         }
-        Some(Self::new(sky.unwrap_or_else(|| self.sky.clone()), light.or_else(|| self.light.clone())))
+        Some(Self::new(sky.unwrap_or_else(|| self.sky.clone()), light.or_else(|| self.light.clone()), self.timing))
     }
 
-    pub fn new(sky: RootProperties<Sky>, light: Option<RootProperties<Light>>) -> Self {
-        Self { sky, light, rays: RefCell::default() }
+    pub fn new(sky: RootProperties<Sky>, light: Option<RootProperties<Light>>, timing: [PaintTransition; 2]) -> Self {
+        Self { sky, light, timing, rays: RefCell::default() }
     }
 
-    fn sun(&self, view: &View, env: &Environment<'_>) -> Vec3 {
+    pub(crate) fn timing(&self, key: AtmosphereKey) -> PaintTransition {
+        self.timing[key as usize]
+    }
+
+    pub(crate) fn property(&self, key: AtmosphereKey) -> PropertyValue {
+        let (value, default) = match key {
+            AtmosphereKey::Blend => (self.sky.get(Sky::AtmosphereBlend), Value::Number(0.)),
+            AtmosphereKey::Sun => (
+                self.light.as_ref().and_then(|light| light.get(Light::Position)),
+                Value::Array([1.15, 210., 30.].map(Value::Number).into()),
+            ),
+        };
+        value.cloned().unwrap_or_else(|| default.into())
+    }
+
+    fn sun(&self, view: &View, env: &Environment<'_>, position: &Value) -> Vec3 {
         // The normalized sun direction is independent of the light distance.
         let property = |k| self.light.as_ref()?.evaluate(k, env);
-        let [azimuth, polar] = match property(Light::Position) {
-            Some(Value::NumberArray(p)) if p.len() == 3 => [p[1], p[2]],
-            Some(Value::Array(p)) if p.len() == 3 => [p[1].as_f64().unwrap_or(210.), p[2].as_f64().unwrap_or(30.)],
+        let [azimuth, polar] = match position {
+            Value::NumberArray(p) if p.len() == 3 => [p[1], p[2]],
+            Value::Array(p) if p.len() == 3 => [p[1].as_f64().unwrap_or(210.), p[2].as_f64().unwrap_or(30.)],
             _ => [210., 30.],
         };
         let (sa, ca) = (azimuth + 90.).to_radians().sin_cos();
@@ -56,8 +83,21 @@ impl Atmosphere {
         [x as f32, y as f32, z as f32]
     }
 
-    pub fn draw(&self, target: &mut Target, view: &View, warp: &Warp, env: &Environment<'_>, retain: bool) {
-        let Some(Value::Number(blend)) = self.sky.evaluate(Sky::AtmosphereBlend, env) else { return };
+    /// `departing` fades out an atmosphere the current style no longer has.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &self,
+        target: &mut Target,
+        view: &View,
+        warp: &Warp,
+        env: &Environment<'_>,
+        transitions: &PaintTransitions,
+        departing: bool,
+        retain: bool,
+    ) {
+        let ctx = EvalContext::from(env);
+        let to = if departing { Value::Number(0.).into() } else { self.property(AtmosphereKey::Blend) };
+        let Value::Number(blend) = transitions.evaluate_atmosphere(AtmosphereKey::Blend, &to, &ctx) else { return };
         let radius = warp.globe_radius_px();
         let distance = 1.5 * view.height as f64;
         // Altitude in atmosphere heights. GL JS fades in between 1 and 10.
@@ -70,7 +110,8 @@ impl Atmosphere {
             }
             return;
         }
-        let sun = self.sun(view, env);
+        let position = transitions.evaluate_atmosphere(AtmosphereKey::Sun, &self.property(AtmosphereKey::Sun), &ctx);
+        let sun = self.sun(view, env, &position);
         let camera = [0., 0., (radius + distance) as f32 * EARTH / radius as f32];
         let focal = (distance * view.pixel_ratio) as f32;
         let mut cache = retain.then(|| self.rays.borrow_mut());
@@ -1318,10 +1359,23 @@ mod tests {
     }
 
     #[test]
-    fn atmosphere_requires_an_explicit_blend_even_with_sky_defaults() {
-        let style = |sky| crate::style::Style::parse(json!({"version":8,"sky":sky,"sources":{},"layers":[]}));
-        assert!(style(json!({})).atmosphere.is_none());
-        assert!(style(json!({"atmosphere-blend":0})).atmosphere.is_some());
+    fn a_sky_without_a_blend_draws_the_default_atmosphere() {
+        let draw = |sky: Option<serde_json::Value>| {
+            let mut style = json!({"version":8,"sources":{},"projection":{"type":"globe"},
+                "light":{"anchor":"viewport","position":[1.5,90,180]},
+                "layers":[{"id":"bg","type":"background","paint":{"background-color":"gray"}}]});
+            if let Some(sky) = sky {
+                style["sky"] = sky;
+            }
+            let view = View { tiled: false, ..View::tile(0, 0, 0, 64) };
+            Renderer::new(&style.to_string(), view).unwrap().render().unwrap()
+        };
+        let default = draw(Some(json!({"atmosphere-blend":0.8})));
+        let hidden = draw(None);
+        assert!(default != hidden);
+        assert!(draw(Some(json!({}))) == default);
+        assert!(draw(Some(json!({"sky-color":"red"}))) == default);
+        assert!(draw(Some(json!({"atmosphere-blend":0}))) == hidden);
     }
 
     #[test]
@@ -1333,7 +1387,7 @@ mod tests {
                 "light":{"anchor":anchor,"position":[1.5,90,90]}}))
             .atmosphere
             .unwrap();
-            let sun = sky.sun(&view, &env);
+            let sun = sky.sun(&view, &env, &sky.property(AtmosphereKey::Sun).evaluate(&EvalContext::from(&env)));
             assert!(sun.into_iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{anchor} {sun:?}");
         }
     }

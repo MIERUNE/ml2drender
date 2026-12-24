@@ -201,6 +201,7 @@ impl Renderer {
             return Ok(());
         }
         let mut update_projection = false;
+        let atmosphere = style.atmosphere.clone();
         if !changes.changed_defaults.is_empty() {
             // The revision must include defaults hidden by a runtime override.
             // Do not read or replace the override while updating these programs.
@@ -222,6 +223,10 @@ impl Renderer {
             };
             let visible: Vec<&str> =
                 changes.changed_defaults.iter().map(String::as_str).filter(|key| !hidden(key)).collect();
+            let next = style.atmosphere.as_ref();
+            self.paint_transitions.replace_atmosphere(atmosphere.as_ref(), next, style.transition, None, |a, _| {
+                !transition::reads_state(a, &visible)
+            });
             for &i in changes.edited.iter().filter(|&&i| !visible.is_empty() && changes.previous_index(i).is_some()) {
                 default_targets.extend(transition::state_keys(&style.layers[i], &visible).map(|key| (i, key)));
             }
