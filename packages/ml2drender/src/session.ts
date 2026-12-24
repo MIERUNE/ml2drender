@@ -6,7 +6,7 @@ import {
 import { capture, planEdits } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
 import { disabled, FrameQuery, type FeatureQueryOptions, type FeatureQueryResult, type QueryGeometry } from './query.ts';
-import { type MapOverlay, OverlayError, composeState, composeStyle, validateOverlays } from './overlays.ts';
+import { type MapOverlay, OverlayError, composeState, composeStyle, validateBase, validateOverlays } from './overlays.ts';
 
 /** One complete declaration. Omitted overrides cease to apply. */
 export interface MapSnapshot {
@@ -308,6 +308,11 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       const edits = changesEscaping(previous?.input, input) ? null
         : base ? planEdits(base, next) : (next === style ? [] : null);
       const checkFragments = next !== base && (!edits?.length || diagnostics.length > 0);
+      const checkBase = () => {
+        if (input.style !== previous?.input.style) validateBase(backend, input.style, previous?.input.style);
+      };
+      // Edits are checked as they apply. Anything else needs the whole declaration checked.
+      if (!edits?.length) checkBase();
       if (checkFragments) validateOverlays(backend, input, previous?.input);
       if (edits === null) {
         backend.setStyle(styleJson(next), new StyleSnapshot(next));
@@ -315,11 +320,12 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
         // init() is lazy. Even an empty batch validates a fresh core without fetching resources.
         try {
           backend.editLayers(edits.length ? serializeStylePatch(edits, backend.snapshot.revision) : '[]', edits);
-        } catch (error) {
-          // Attribute a failed fast edit to its local fragment without
-          // validating whole overlays on every successful paint change.
+        } catch {
+          // Edits also fail on a stale revision. Only the declaration itself may
+          // decide the outcome, so check it as a new session would.
+          // This also attributes the failure without validating it all on every paint change.
+          if (edits.length) checkBase();
           if (!checkFragments) validateOverlays(backend, input, previous?.input);
-          if (!(error instanceof Error) || error.message !== 'style error: stale style revision') throw error;
           backend.setStyle(styleJson(next), new StyleSnapshot(next));
         }
       }

@@ -85,6 +85,12 @@ pub fn validate_overlay(style: String) -> Result<()> {
     ml2drender::CompiledStyle::validate_overlay(&style).map_err(error)
 }
 
+/// Check a session's base style. Rendering alone tolerates invalid declarations.
+#[napi]
+pub fn validate_style(style: String) -> Result<()> {
+    ml2drender::CompiledStyle::validate(&style).map_err(error)
+}
+
 fn error(e: ml2drender::Error) -> Error {
     Error::from_reason(e.to_string())
 }

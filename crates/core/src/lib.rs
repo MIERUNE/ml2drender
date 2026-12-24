@@ -1055,13 +1055,30 @@ impl CompiledStyle {
     /// base. The session suspends layers waiting for a local source. All other
     /// errors, including invalid expressions on suspended layers, reject it.
     pub fn validate_overlay(style_json: &str) -> Result<(), Error> {
-        use expression::style::{DiagnosticCode, Severity, validate};
-        let document: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
-        let errors: Vec<_> = validate(&document)
-            .into_iter()
-            .filter(|d| d.severity == Severity::Error && d.code != DiagnosticCode::UnknownSource)
-            .collect();
-        if errors.is_empty() { Ok(()) } else { Err(Error::StyleDiagnostics(errors.into())) }
+        Self::check(style_json, |code| code != expression::style::DiagnosticCode::UnknownSource)
+    }
+
+    /// Reject every declaration that [`compile`](Self::compile) would skip or replace with a default.
+    /// Warnings do not reject the style.
+    pub fn validate(style_json: &str) -> Result<(), Error> {
+        Self::check(style_json, |_| true)
+    }
+
+    fn check(style_json: &str, rejects: impl Fn(expression::style::DiagnosticCode) -> bool) -> Result<(), Error> {
+        use expression::style::{Severity, validate};
+        let mut document: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
+        let errors: Vec<_> =
+            validate(&document).into_iter().filter(|d| d.severity == Severity::Error && rejects(d.code)).collect();
+        if !errors.is_empty() {
+            return Err(Error::StyleDiagnostics(errors.into()));
+        }
+        // Hold sources to the rules for adding one by an edit.
+        if let Some(J::Object(sources)) = document.get_mut("sources").map(J::take) {
+            for (id, source) in sources {
+                edits::check_source(&id, source)?;
+            }
+        }
+        Ok(())
     }
 
     /// Compile the style once without fetching any resources.
@@ -9593,6 +9610,30 @@ mod tests {
         r.apply_layer_edits([LayerEdit::move_layer("r", None)]).unwrap();
         assert!(r.raster_fades.as_ref().unwrap().active.keys().any(|(i, _)| *i == 1));
         assert!(before == r.render_frame_ms(0, Some(600.0), 0.0).unwrap());
+    }
+
+    #[test]
+    fn strict_validation_covers_what_compilation_tolerates() {
+        let style = |source: J, color: &str| {
+            serde_json::json!({
+                "version": 8, "sources": {"s": source},
+                "layers": [{"id": "dot", "type": "circle", "source": "s", "paint": {"circle-color": color}}],
+            })
+            .to_string()
+        };
+        let data = |coordinates: J| serde_json::json!({"type": "geojson", "data": {"type": "Point", "coordinates": coordinates}});
+        let point = data(serde_json::json!([0, 0]));
+        CompiledStyle::validate(&style(point.clone(), "red")).unwrap();
+        let bad = [
+            style(point.clone(), "nope"),
+            style(data(serde_json::json!([0])), "red"),
+            style(serde_json::json!({"type": "geojson"}), "red"),
+            style(point, "red").replace(r#""source":"s""#, r#""source":"missing""#),
+        ];
+        for json in bad {
+            assert!(CompiledStyle::validate(&json).is_err(), "{json}");
+            CompiledStyle::compile(&json).unwrap();
+        }
     }
 
     #[test]

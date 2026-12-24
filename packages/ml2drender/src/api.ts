@@ -374,6 +374,8 @@ export interface RenderResult {
 export interface Backend {
   /** Validate a local overlay before structural changes reach the renderer. */
   validateOverlay(json: string): void;
+  /** Reject a complete style with any invalid declaration. `setStyle` skips those. */
+  validateStyle(json: string): void;
   /** The initial declarations and successful edits for this style. */
   readonly snapshot: StyleSnapshot;
   /** The view's RGBA pixels, after loading the resources it needs. */

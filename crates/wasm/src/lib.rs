@@ -157,8 +157,20 @@ pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
 /// `ptr` and `len` must describe readable memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn validate_overlay(ptr: *const u8, len: usize) -> u32 {
-    let json = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
-    match CompiledStyle::validate_overlay(&json) {
+    checked(CompiledStyle::validate_overlay(&String::from_utf8_lossy(unsafe { bytes(ptr, len) })))
+}
+
+/// Check a session's base style before publishing it.
+///
+/// # Safety
+/// `ptr` and `len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn validate_style(ptr: *const u8, len: usize) -> u32 {
+    checked(CompiledStyle::validate(&String::from_utf8_lossy(unsafe { bytes(ptr, len) })))
+}
+
+fn checked(result: Result<(), ml2drender::Error>) -> u32 {
+    match result {
         Ok(()) => 1,
         Err(e) => {
             set_out(e.to_string().into_bytes());

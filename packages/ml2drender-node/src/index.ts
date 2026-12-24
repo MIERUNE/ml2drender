@@ -71,6 +71,7 @@ interface NativeRenderer {
 interface Binding {
   Renderer: new (style: string) => NativeRenderer;
   validateOverlay(style: string): void;
+  validateStyle(style: string): void;
   /** Box (4 numbers), height over width, CRS units per CSS pixel at zoom 0. */
   tileMatrix(projjson: string, grid: string, z: number, x: number, y: number): number[];
   project(projjson: string, lng: number, lat: number): number[];
@@ -183,6 +184,10 @@ class NativeBackend implements Backend {
 
   validateOverlay(json: string): void {
     binding.validateOverlay(json);
+  }
+
+  validateStyle(json: string): void {
+    binding.validateStyle(json);
   }
 
   setStyle(json: string, snapshot: StyleSnapshot): void {

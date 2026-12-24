@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { mock } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { createMapSession, createMercatorMotion, fitMercatorBounds, type LayerEdit, MapRenderer, type RenderedImage, transformMercatorView } from '../src/index.ts';
+import { createMapSession, createMercatorMotion, fitMercatorBounds, type InitOptions, type LayerEdit, MapRenderer, type RenderedImage, type SessionOptions, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from './camera.ts';
 import { checkSession } from './session.ts';
 import { checkTransitions } from './transitions.ts';
@@ -15,8 +15,10 @@ import { symbolResources } from './symbol-resources.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 await checkCamera(createMapSession({ wasm }), transformMercatorView, fitMercatorBounds, createMercatorMotion);
-await checkSession(options => createMapSession({ ...options, wasm }));
-await checkTransitions(options => createMapSession({ ...options, wasm }));
+// The shared checks compare complete frames with those of the native package.
+const complete = (options?: InitOptions) => createMapSession({ ...options, progressive: false, wasm });
+await checkSession(complete);
+await checkTransitions(complete);
 
 // A stationary pointer follows presentation even when only the resources changed.
 {
@@ -45,6 +47,32 @@ await checkTransitions(options => createMapSession({ ...options, wasm }));
   session.dispose();
 }
 
+// Sessions preview by default. Opting out, or a cache that cannot hold a preview, waits instead.
+{
+  const style: StyleSpecification = { version: 8, sources: { g: { type: 'geojson', data: 'test://points' } },
+    layers: [{ id: 'points', type: 'circle', source: 'g' }] };
+  const loaded = new TextEncoder().encode(JSON.stringify({ type: 'Point', coordinates: [0, 0] }));
+  const cases: [SessionOptions, boolean][] = [
+    [{}, true], [{ progressive: false }, false], [{ cache: { ttlMs: 0 } }, false], [{ cache: { tiles: 'none' } }, false],
+  ];
+  for (const [options, previews] of cases) {
+    const data = Promise.withResolvers<Uint8Array>();
+    const session = createMapSession({ ...options, wasm, loadResource: () => data.promise });
+    await session.submit({ style, view: { center: [0, 0], width: 16, height: 16, zoom: 1 } });
+    let frame: Awaited<ReturnType<typeof session.render>>;
+    const drawing = session.render(0).then(f => { frame = f; });
+    await nextTurn();
+    assert.equal(!!frame, previews);
+    data.resolve(loaded);
+    await drawing;
+    assert.equal(frame!.image.isLoading, previews);
+    session.dispose();
+  }
+  const refused = createMapSession({ wasm, progressive: true, cache: { ttlMs: 0 } });
+  assert.equal((await refused.submit({ style, view: { center: [0, 0], width: 16, height: 16, zoom: 1 } })).status, 'rejected');
+  refused.dispose();
+}
+
 // A camera change during a draw shares its download on the same renderer.
 // The native backend draws one at a time, so it stages a replacement instead.
 {
@@ -53,7 +81,7 @@ await checkTransitions(options => createMapSession({ ...options, wasm }));
   let loads = 0;
   const point = { type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [0, 0] } };
   const moving = createMapSession({
-    wasm, loadResource: async () => { loads++; await gate; return new TextEncoder().encode(JSON.stringify(point)); },
+    wasm, progressive: false, loadResource: async () => { loads++; await gate; return new TextEncoder().encode(JSON.stringify(point)); },
   });
   const style: StyleSpecification = {
     version: 8,

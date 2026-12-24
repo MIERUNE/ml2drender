@@ -194,10 +194,7 @@ function planSources(before: StyleSpecification['sources'], after: StyleSpecific
     if (source === old) continue;
     if (!id || source?.type !== 'geojson' || old?.type !== 'geojson'
       || !sameExcept(old, source, dataField) || !old.data || typeof old.data !== 'object'
-      || typeof source.data === 'string') return null;
-    if (!source.data || typeof source.data !== 'object' || Array.isArray(source.data)) {
-      throw new TypeError(`Expected GeoJSON data for source "${id}"`);
-    }
+      || !source.data || typeof source.data !== 'object' || Array.isArray(source.data)) return null;
     const diff = featureDiff(old.data, source);
     const update: SourceUpdate = { type: 'update-source-data', id, data: source.data };
     if (diff) update.diff = diff;
