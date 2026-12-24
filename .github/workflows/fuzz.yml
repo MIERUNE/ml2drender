@@ -1,0 +1,103 @@
+# Coverage-guided fuzzing of the resource decoders and the style compiler (libFuzzer), differential fuzzing of sessions,
+# and the property tests with more cases. ci.yml calls it with fixed seeds. The nightly run explores new inputs.
+name: Fuzz
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: '43 17 * * *'
+
+permissions:
+  contents: read
+
+env:
+  # github.event_name is the caller's event when ci.yml calls this workflow.
+  EXPLORE: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+
+jobs:
+  libfuzzer:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: resource
+            runs: 50000
+          - target: style
+            runs: 200000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install # rust-toolchain.toml
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      # The seeds.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fixtures
+          key: fixtures-${{ hashFiles('scripts/fetch-fixtures.sh', 'scripts/fetch-font-faces.py') }}
+      - run: test -d fixtures/render || sh scripts/fetch-fixtures.sh
+      - name: Install the libFuzzer runtime
+        run: |
+          if ! dpkg-query -L libclang-rt-18-dev >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libclang-rt-18-dev
+          fi
+          echo "LIBFUZZER=$(dpkg-query -L libclang-rt-18-dev | grep '/libclang_rt\.fuzzer-x86_64\.a$')" >> "$GITHUB_ENV"
+      - name: Fuzz
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+          RUNS: ${{ matrix.runs }}
+        run: |
+          if [ "$EXPLORE" = true ]; then
+            node scripts/fuzz.ts -max_total_time=1200
+          else
+            node scripts/fuzz.ts -seed=1 -runs="$RUNS"
+          fi
+      # Replay with: FUZZ_TARGET=<target> LIBFUZZER=<archive> node scripts/fuzz.ts <file>
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: |
+            target/fuzz/${{ matrix.target }}/crash-*
+            target/fuzz/${{ matrix.target }}/oom-*
+            target/fuzz/${{ matrix.target }}/timeout-*
+          if-no-files-found: ignore
+
+  properties:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install # rust-toolchain.toml
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Property tests
+        run: |
+          if [ "$EXPLORE" = true ]; then export PROPTEST_CASES=100000; else export PROPTEST_CASES=2048; fi
+          cargo test --release --locked -p ml2drender proptests
+      - run: pnpm build:wasm
+      # A failure prints the seed and the declarations.
+      - name: Compare long-lived sessions with new ones
+        run: |
+          if [ "$EXPLORE" = true ]; then export FUZZ_SEED="$GITHUB_RUN_NUMBER" FUZZ_STEPS=1000000; else export FUZZ_SEED=1 FUZZ_STEPS=30000; fi
+          node packages/ml2drender/tests/session-fuzz.ts
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proptest-regressions
+          path: '**/proptest-regressions'
+          if-no-files-found: ignore
