@@ -118,7 +118,8 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `symbolFadeDuration` | `0` | WASM only. Fade labels and icons between non-tiled views, in milliseconds. Use one persistent renderer per camera with a positive cache TTL. Draw sequentially and request another frame while `renderer.isFading` is true. The first view is settled. Rendering a tile or expiring the cache resets the history. |
 | `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
 | `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
-| `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. |
+| `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. A Wasm session, or a renderer with `onInvalidate`, keeps drawing expired tiles, images and source documents while it downloads them again. Its sprites and glyphs do not expire. |
+| `cache.clock` | `performance.now` | Current time in milliseconds, for resource ages and retry delays. It is separate from the `nowMs` of a render. Inject one to test expiration. |
 | `cache.reuseStyle` | `false` | `@ml2drender/wasm` only. Keep the compiled style across resource expiration. With `ttlMs: 0`, renderers using the same WASM module share up to four exact JSON snapshots and their compiled styles, including inline GeoJSON indexes. Fetched resources still expire normally. |
 | `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. A zero TTL always releases fetched resources. |
 
@@ -212,8 +213,11 @@ await update({ style, view, globalState: { selectedId } });
   resource, so a view that keeps changing overtakes each frame before it is ready, and paint changes at once
   unless you pass `nowMs`. This is also the default with a cache `onInvalidate` does not support. Native sessions always wait.
   A failed download goes to the session's `onError` option (`console.error` by default). The session
-  keeps drawing what has loaded with `image.isLoading` set, and the next `render()` requests the
-  resource again. Return `null` from `loadResource` for a tile that does not exist.
+  keeps drawing what has loaded with `image.isLoading` set. Later renders request the resource again,
+  at first after a second and then after a delay that doubles up to a minute. Return `null` from `loadResource` for a tile that does not exist.
+- When resources reach `cache.ttlMs`, a Wasm session keeps drawing them, downloads those in view again and notifies
+  subscribers as each one arrives. Transitions and fades continue. If a download fails, the old content stays.
+  The session sets no timers, so a map that nobody redraws does not check for new data.
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
 

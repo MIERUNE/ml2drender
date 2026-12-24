@@ -269,9 +269,13 @@ struct Source {
     ty: String,
     dem_factors: [f64; 4],
     data: Data,
-    /// Original `(url, overrides)` when the source started as a remote TileJSON document,
-    /// retained after resolution so `set_style` can recognize unchanged remote TileJSON sources.
-    tilejson_origin: Option<(String, Rc<TiledSource>)>,
+    /// The remote TileJSON or GeoJSON document this source started as. `set_style` recognizes
+    /// unchanged TileJSON sources by it, and `expire` requests it again.
+    origin: Option<(String, PendingConfig)>,
+    /// Whether the document at `origin`, or the image, has expired. It is used until replaced.
+    stale: bool,
+    /// Expired tiles, likewise used until replaced. May name tiles that are no longer kept.
+    stale_tiles: hash::HashSet<TileId>,
     /// Decoded tiles; `None` when the host could not fetch (or decode) it.
     tiles: HashMap<TileId, Option<TileData>>,
     /// Other density of a {ratio} source. Both variants age with the same tile ID.
@@ -307,8 +311,8 @@ fn requirements_cover(old: &HashMap<String, LayerRequirements>, new: &HashMap<St
 
 impl Source {
     fn from_compiled(def: CompiledSource) -> Self {
-        let tilejson_origin = match &def.data {
-            Data::Pending(url, PendingConfig::TileJson(ov)) => Some((url.clone(), ov.clone())),
+        let origin = match &def.data {
+            Data::Pending(url, config) => Some((url.clone(), config.clone())),
             _ => None,
         };
         Self {
@@ -317,7 +321,9 @@ impl Source {
             ty: def.ty,
             dem_factors: def.dem_factors,
             data: def.data,
-            tilejson_origin,
+            origin,
+            stale: false,
+            stale_tiles: Default::default(),
             requirements: def.requirements,
             tiles: HashMap::default(),
             other_density: HashMap::default(),
@@ -340,13 +346,15 @@ impl Source {
         let can_reuse_tiles =
             def.ty != "vector" || old.all_layers || requirements_cover(&old.requirements, &def.requirements);
         match (old.data, def.data) {
-            (Data::Tiled(old_tj), Data::Tiled(new_tj)) if old.tilejson_origin.is_none() && old_tj == new_tj => Self {
+            (Data::Tiled(old_tj), Data::Tiled(new_tj)) if old.origin.is_none() && old_tj == new_tj => Self {
                 #[cfg(feature = "render-tests")]
                 paused_cover: None,
                 ty: def.ty,
                 dem_factors: def.dem_factors,
                 data: Data::Tiled(new_tj),
-                tilejson_origin: None,
+                origin: None,
+                stale: false,
+                stale_tiles: old.stale_tiles,
                 tiles: if can_reuse_tiles { old.tiles } else { HashMap::default() },
                 other_density: if can_reuse_tiles { old.other_density } else { HashMap::default() },
                 vector_layers: Default::default(),
@@ -357,7 +365,9 @@ impl Source {
                 requirements: def.requirements,
             },
             (old_data @ Data::Tiled(_), Data::Pending(new_url, PendingConfig::TileJson(new_ov)))
-                if old.tilejson_origin.as_ref().is_some_and(|(u, ov)| *u == new_url && *ov == new_ov) =>
+                if old.origin.as_ref().is_some_and(|(u, config)| {
+                    *u == new_url && matches!(config, PendingConfig::TileJson(ov) if *ov == new_ov)
+                }) =>
             {
                 Self {
                     #[cfg(feature = "render-tests")]
@@ -365,7 +375,9 @@ impl Source {
                     ty: def.ty,
                     dem_factors: def.dem_factors,
                     data: old_data,
-                    tilejson_origin: old.tilejson_origin,
+                    origin: old.origin,
+                    stale: old.stale,
+                    stale_tiles: old.stale_tiles,
                     tiles: if can_reuse_tiles { old.tiles } else { HashMap::default() },
                     other_density: if can_reuse_tiles { old.other_density } else { HashMap::default() },
                     vector_layers: Default::default(),
@@ -383,7 +395,9 @@ impl Source {
                     ty: def.ty,
                     dem_factors: def.dem_factors,
                     data: Data::Image { url: new_url, coordinates, texture: Some(tex) },
-                    tilejson_origin: None,
+                    origin: None,
+                    stale: old.stale,
+                    stale_tiles: Default::default(),
                     tiles: HashMap::default(),
                     other_density: HashMap::default(),
                     vector_layers: Default::default(),
@@ -398,6 +412,46 @@ impl Source {
             }
             (_, new_data) => Self::from_compiled(CompiledSource { data: new_data, ..def }),
         }
+    }
+}
+
+impl PendingConfig {
+    /// The source data in a downloaded document. `None` means it is missing.
+    fn load(&self, bytes: Option<&[u8]>, check: &(dyn Fn(&str) -> bool + Sync)) -> Data {
+        let Some(doc) = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok()) else { return Data::Failed };
+        match self {
+            Self::GeoJson(config) => Data::GeoJson { index: Rc::new(config.build(doc, check, false)), inline: None },
+            Self::TileJson(overrides) => Data::Tiled(TileJson::resolve(overrides, Some(&doc))),
+        }
+    }
+}
+
+impl Source {
+    /// Replace the content of an expired document. Tiles stay in use if only their URLs changed.
+    fn refresh(&mut self, next: Data) {
+        self.stale = false;
+        if let (Data::Tiled(old), Data::Tiled(new)) = (&self.data, &next) {
+            if old == new {
+                return;
+            }
+            if *old == (TileJson { tiles: old.tiles.clone(), uses_ratio: old.uses_ratio, ..new.clone() }) {
+                self.expire_tiles();
+                self.data = next;
+                return;
+            }
+        }
+        self.data = next;
+        self.tiles.clear();
+        self.other_density.clear();
+        self.stale_tiles.clear();
+        self.vector_layers.get_mut().clear();
+        self.buckets.get_mut().clear();
+        self.last_used.get_mut().clear();
+        self.slice_last_used.get_mut().clear();
+    }
+
+    fn expire_tiles(&mut self) {
+        self.stale_tiles = self.tiles.keys().chain(self.other_density.keys()).copied().collect();
     }
 }
 
@@ -2495,6 +2549,64 @@ impl Renderer {
         self.frame_needs().0
     }
 
+    /// Mark every downloaded tile, image and source document as out of date. Renders keep using
+    /// them, so nothing disappears. `stale()` lists those to download again, and `provide()`
+    /// replaces them. Sprites and glyphs do not expire.
+    pub fn expire(&mut self) {
+        for src in self.sources.values_mut() {
+            src.stale = match &src.data {
+                Data::Pending(..) => false,
+                Data::Image { url, texture, .. } => !url.is_empty() && texture.is_some(),
+                _ => src.origin.is_some(),
+            };
+            src.expire_tiles();
+        }
+    }
+
+    /// Expired resources the current view uses. Unlike those of `needs()`, a render does not wait
+    /// for them. Tiles follow once their source document is up to date.
+    pub fn stale(&self) -> Vec<Resource> {
+        let mut out = BTreeSet::new();
+        if self.export.is_some() || self.active_warp().is_some_and(|w| w.is_empty()) {
+            return vec![];
+        }
+        for id in self.used_sources() {
+            let Some(src) = self.sources.get(id) else { continue };
+            if src.stale {
+                match (&src.data, &src.origin) {
+                    (Data::Image { url, .. }, _) | (_, Some((url, _))) => out.insert(url.clone()),
+                    _ => false,
+                };
+                continue;
+            }
+            let Data::Tiled(tj) = &src.data else { continue };
+            if src.stale_tiles.is_empty() || tj.tiles.is_empty() {
+                continue;
+            }
+            // Include tiles known to be missing, which are not drawn.
+            let covering = self.covering(src).into_iter().map(|t| Self::data_tile(tj, t.canonical));
+            let used: BTreeSet<_> = self.resolve(src).0.into_iter().map(|(_, id)| id).chain(covering).collect();
+            for t in used {
+                if src.stale_tiles.contains(&t) && src.tiles.contains_key(&t) {
+                    out.insert(self.request_tile(id, tj, t));
+                }
+            }
+        }
+        out.into_iter().map(|url| Resource { url }).collect()
+    }
+
+    /// The URL of a tile, recorded for `provide()`.
+    fn request_tile(&self, id: &str, tj: &TileJson, t: TileId) -> String {
+        let hidpi = tj.uses_ratio && self.view.pixel_ratio > 1.0;
+        let url = tile::tile_url(&tj.tiles, t, tj.tms, hidpi);
+        let mut requested = self.requested.borrow_mut();
+        let targets = requested.entry(url.clone()).or_default();
+        if !targets.iter().any(|(s, u, dense)| s == id && *u == t && *dense == hidpi) {
+            targets.push((id.to_string(), t, hidpi));
+        }
+        url
+    }
+
     // Slicing a cached parent or decoding a fresh tile can fragment the
     // space released by the previous RGBA image. Claim it first, without
     // clearing it until we know the background.
@@ -2543,14 +2655,7 @@ impl Renderer {
                 }
                 Data::Tiled(tj) if !tj.tiles.is_empty() => {
                     for t in self.resolve(src).1 {
-                        let hidpi = tj.uses_ratio && self.view.pixel_ratio > 1.0;
-                        let url = tile::tile_url(&tj.tiles, t, tj.tms, hidpi);
-                        let mut requested = self.requested.borrow_mut();
-                        let targets = requested.entry(url.clone()).or_default();
-                        if !targets.iter().any(|(s, u, dense)| s == id && *u == t && *dense == hidpi) {
-                            targets.push((id.to_string(), t, hidpi));
-                        }
-                        out.insert(url);
+                        out.insert(self.request_tile(id, tj, t));
                     }
                 }
                 Data::Image { url, texture: None, .. } if !url.is_empty() => {
@@ -2882,30 +2987,33 @@ impl Renderer {
         }
         let requested = self.requested.get_mut().remove(url).unwrap_or_default();
         for (id, src) in self.sources.iter_mut() {
+            if src.stale
+                && let Some((_, config)) = src.origin.as_ref().filter(|(u, _)| u == url)
+            {
+                let next = config.load(bytes, self.style.script_check());
+                src.refresh(next);
+                changed = true;
+                continue;
+            }
             match &mut src.data {
                 Data::Pending(u, config) if u == url => {
                     changed = true;
-                    let doc = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok());
-                    src.data = match (doc, config) {
-                        (Some(doc), PendingConfig::GeoJson(cfg)) => Data::GeoJson {
-                            index: Rc::new(cfg.build(doc, self.style.script_check(), false)),
-                            inline: None,
-                        },
-                        (Some(doc), PendingConfig::TileJson(overrides)) => {
-                            Data::Tiled(TileJson::resolve(overrides, Some(&doc)))
-                        }
-                        (None, _) => Data::Failed,
-                    };
+                    src.data = config.load(bytes, self.style.script_check());
                 }
                 Data::Tiled(tj) => {
                     for &(_, t, hidpi) in requested.iter().filter(|(s, _, _)| s == id) {
                         // Concurrent renders can switch density while the host fetches this URL.
-                        let tiles = if hidpi != (self.view.pixel_ratio > 1.0) && tj.uses_ratio {
-                            &mut src.other_density
+                        let (tiles, other) = if hidpi != (self.view.pixel_ratio > 1.0) && tj.uses_ratio {
+                            (&mut src.other_density, &mut src.tiles)
                         } else {
-                            &mut src.tiles
+                            (&mut src.tiles, &mut src.other_density)
                         };
-                        if tiles.contains_key(&t) {
+                        if src.stale_tiles.remove(&t) {
+                            // Drop what was built from the expired tile, in either density.
+                            other.remove(&t);
+                            src.vector_layers.get_mut().retain(|&(data, _, _), _| data != t);
+                            src.buckets.get_mut().retain(|&(data, _, _), _| data != t);
+                        } else if tiles.contains_key(&t) {
                             continue;
                         }
                         changed = true;
@@ -2942,8 +3050,9 @@ impl Renderer {
                         stamp(src.last_used.get_mut(), t, self.clock);
                     }
                 }
-                Data::Image { url: u, texture, .. } if u == url && texture.is_none() => {
+                Data::Image { url: u, texture, .. } if u == url && (texture.is_none() || src.stale) => {
                     changed = true;
+                    src.stale = false;
                     // Image sources are uploaded without mipmaps.
                     *texture =
                         Some(bytes.and_then(image::Image::decode).map(|i| Rc::new(image::Texture::new(&i, false))));

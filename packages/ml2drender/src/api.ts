@@ -290,6 +290,8 @@ export interface InitOptions {
    * (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time, each with its own).
    * The last render in each batch releases them.
    * Infinity never expires. Default: 5 minutes.
+   * A Wasm session, or a renderer with onInvalidate, keeps drawing expired tiles, images and source
+   * documents while it downloads them again, then asks for a redraw. Its sprites and glyphs do not expire.
    * With 0, a render also drops each layer bucket once drawn, which lowers its peak memory
    * (e.g. on Cloudflare Workers, whose 128 MB includes WASM memory, which never shrinks).
    * Fetched bytes are not cached: rely on the HTTP cache, or cache in `loadResource`.
@@ -311,6 +313,9 @@ export interface InitOptions {
      * the TTL expires. With ttlMs: 0 fetched resources are discarded, regardless of this setting.
      */
     tiles?: TileRetention;
+    /** Current time in milliseconds, for resource ages and retry delays. Must not decrease.
+     * Unrelated to a render's `nowMs`. Default: `performance.now`. */
+    clock?: () => number;
   };
 }
 
@@ -424,6 +429,11 @@ export function cacheTtl(options: InitOptions): number {
   const ttlMs = options.cache?.ttlMs ?? DEFAULT_TTL_MS;
   if (ttlMs !== Infinity) nonnegative(ttlMs, 'cache.ttlMs');
   return ttlMs;
+}
+
+/** `options.cache.clock` or its default. */
+export function cacheClock(options: InitOptions): () => number {
+  return options.cache?.clock ?? (() => performance.now());
 }
 
 /** Return the signal's abort reason, or a standard `AbortError` DOMException. */
