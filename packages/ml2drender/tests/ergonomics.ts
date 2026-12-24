@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { mock } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { createMapSession, createMercatorMotion, fitMercatorBounds, type LayerEdit, MapRenderer, transformMercatorView } from '../src/index.ts';
+import { createMapSession, createMercatorMotion, fitMercatorBounds, type LayerEdit, MapRenderer, type RenderedImage, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from './camera.ts';
 import { checkSession } from './session.ts';
 import { checkTransitions } from './transitions.ts';
@@ -423,6 +423,80 @@ for (const legacy of [false, true]) {
     assert.deepEqual(centerPixel(frame.image.data, 64), [17, 34, 51, 255]);
   } finally {
     session.dispose();
+  }
+}
+// A host that draws once per notification still shows every tile that loads
+// when another fails, whichever settles first. A failure must not cause a retry loop.
+{
+  const seed = createMapSession({ wasm });
+  const size = 256;
+  await seed.submit({
+    view: { center: [0, 0], width: size, height: size, zoom: 0 },
+    style: { version: 8, sources: {}, layers: [{ id: 'b', type: 'background', paint: { 'background-color': '#0000ff' } }] },
+  });
+  const tile = await (await seed.render())!.image.toPng();
+  seed.dispose();
+  for (const order of ['first', 'middle', 'last'] as const) {
+    for (const handled of [true, false]) {
+      const errors: unknown[] = [];
+      const log = mock.method(console, 'error', (error: unknown) => { errors.push(error); });
+      const requests = new Map<string, PromiseWithResolvers<Uint8Array>[]>();
+      const session = createMapSession({
+        wasm, progressive: true, onError: handled ? error => errors.push(error) : undefined,
+        loadResource: url => {
+          const request = Promise.withResolvers<Uint8Array>();
+          requests.set(url, [...requests.get(url) ?? [], request]);
+          return request.promise;
+        },
+      });
+      let dirty = false;
+      session.subscribe(() => { dirty = true; });
+      let shown: RenderedImage | undefined;
+      const flush = async () => {
+        for (let i = 0; i < 4; i++) await nextTurn();
+        while (dirty) {
+          dirty = false;
+          const frame = await session.render();
+          if (frame) session.present(frame, image => { shown = image; });
+        }
+      };
+      await session.submit({
+        view: { center: [0, 0], width: 64, height: 64, zoom: 1 },
+        style: { version: 8, sources: { t: { type: 'raster', tiles: ['t/{z}/{x}/{y}'], tileSize: size } },
+          layers: [{ id: 'r', type: 'raster', source: 't', paint: { 'raster-fade-duration': 0 } }] },
+      });
+      await flush();
+      const [bad, ...good] = [...requests.keys()].sort();
+      assert.equal(good.length, 3);
+      const failure = new Error('unavailable');
+      if (order === 'first') { requests.get(bad)![0].reject(failure); await flush(); }
+      for (const [i, url] of good.entries()) {
+        if (order === 'middle' && i === 1) requests.get(bad)![0].reject(failure);
+        requests.get(url)![0].resolve(tile);
+      }
+      await flush();
+      if (order === 'last') { requests.get(bad)![0].reject(failure); await flush(); }
+      const blue = () => [[16, 16], [48, 16], [16, 48], [48, 48]].map(([x, y]) => shown!.data[(y * 64 + x) * 4 + 2]);
+      assert.deepEqual(blue().sort((a, b) => a - b), [0, 255, 255, 255], order);
+      assert.deepEqual(errors, [failure], order);
+      assert.equal(log.mock.callCount(), handled ? 0 : 1);
+      assert.equal(shown!.isLoading, true);
+
+      // Any later draw retries once. A second failure stays quiet too.
+      await session.render();
+      const retry = requests.get(bad)!.at(-1)!;
+      assert.equal(requests.get(bad)!.length, 2);
+      retry.reject(failure);
+      await flush();
+      assert.equal(requests.get(bad)!.length, 2);
+      await session.render();
+      requests.get(bad)!.at(-1)!.resolve(tile);
+      await flush();
+      assert.deepEqual(blue(), [255, 255, 255, 255]);
+      assert.equal(shown!.isLoading, false);
+      session.dispose();
+      log.mock.restore();
+    }
   }
 }
 console.log('ok: session routing, host clock and progressive resource ownership');

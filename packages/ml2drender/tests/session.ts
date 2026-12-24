@@ -33,6 +33,8 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   await checkImages(create);
   await checkQueries(create);
   await checkPresentation(create({ cache: { ttlMs: 0 } }));
+  await checkRejections(create);
+  await checkSubscribers(create());
   const session = create();
   let notices = 0;
   const stop = session.subscribe(() => { notices++; });
@@ -313,4 +315,56 @@ async function checkPresentation(session: MapSession) {
   assert.deepEqual(first.project([22.5, 0]), [64, 32]);
   assert.deepEqual(second.project([22.5, 0]), point);
   console.log('ok: presented coordinates, projection state, CSS pixels, failed and nested draws, disposal');
+}
+
+/** The last valid submission wins, however the invalid ones after it are timed. */
+async function checkRejections(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  const green = background('#00ff00');
+  const badStyle = (opacity: number): MapSnapshot => ({ view, style: { ...blue.style, layers: [
+    { id: 'bg', type: 'background', paint: { 'background-color': '#0000ff', 'background-opacity': opacity } },
+  ] } });
+  const badView: MapSnapshot = { ...blue, view: { ...view, width: 0 } };
+  const statuses = async (submitted: ReturnType<MapSession['submit']>[]) => (await Promise.all(submitted)).map(r => r.status);
+  for (const bad of [badView, badStyle(-1)]) {
+    const session = create();
+    await session.submit(red);
+    assert.deepEqual(await statuses([session.submit(green), session.submit(bad)]), ['applied', 'rejected']);
+    assert.deepEqual(await pixel(session), [0, 255, 0, 255]);
+
+    // Skip several rejected styles. An older valid one stays superseded.
+    assert.deepEqual(await statuses([red, blue, bad, badStyle(-2)].map(session.submit)),
+      ['superseded', 'applied', 'rejected', 'rejected']);
+    assert.deepEqual(await pixel(session), [0, 0, 255, 255]);
+
+    // A valid submission, or a return to the applied one, still discards the rest.
+    assert.deepEqual(await statuses([green, badStyle(-1), red].map(session.submit)), ['superseded', 'superseded', 'applied']);
+    assert.deepEqual(await statuses([green, badStyle(-1), red].map(session.submit)), ['superseded', 'superseded', 'unchanged']);
+    assert.deepEqual(await pixel(session), [255, 0, 0, 255]);
+
+    // A rejected style can come with a valid view. Neither part applies.
+    const wide = { ...view, width: 32 };
+    assert.deepEqual(await statuses([{ ...green, view: wide }, { ...badStyle(-1), view }].map(session.submit)), ['applied', 'rejected']);
+    assert.equal((await session.render())!.image.width, 32);
+
+    const left = [green, badStyle(-1), blue].map(session.submit);
+    session.dispose();
+    assert.deepEqual(await statuses(left), ['disposed', 'disposed', 'disposed']);
+  }
+  console.log('ok: a rejected submission leaves the last valid one in force');
+}
+
+/** Every subscriber hears about a presentation even if an earlier one throws. */
+async function checkSubscribers(session: MapSession) {
+  await session.submit(red);
+  const seen: (number | undefined)[] = [];
+  let fail = false;
+  session.presented.subscribe(() => { if (fail) throw new Error('subscriber'); });
+  session.presented.subscribe(map => seen.push(map?.sequence));
+  const frame = (await session.render())!;
+  fail = true;
+  assert.throws(() => session.present(frame, () => {}), /subscriber/);
+  assert.deepEqual(seen, [undefined, frame.sequence]);
+  fail = false;
+  session.dispose();
+  console.log('ok: a throwing subscriber does not hide a presentation from the others');
 }

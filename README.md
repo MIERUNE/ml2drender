@@ -186,8 +186,9 @@ await update({ style, view, globalState: { selectedId } });
 
 - `submit({ style, view, globalState, featureState, images })` publishes one revision, independently of tile loading.
   Omitted state overrides are cleared. An invalid update leaves the previous revision available.
-  Equal inputs return `unchanged`. A newer input supersedes a pending submission, even when returning
-  to the currently applied value. Equal pending submissions share a promise.
+  Equal inputs return `unchanged`. A newer valid input supersedes a pending submission, even when returning
+  to the currently applied value. If the newer input is rejected, the last valid submission still applies.
+  Equal pending submissions share a promise.
 - Keep passing the complete `featureState` array. On a warm renderer a session can send just
   the changed features. Omitting a property clears that override and omitting a feature clears
   its state.
@@ -203,7 +204,11 @@ await update({ style, view, globalState: { selectedId } });
   The globe's `atmosphere-blend` (0.8 if `sky` omits it) and the light position transition the same way.
   Feature state applies at once, as in MapLibre GL JS.
 - Wasm's `progressive: true` uses the same cache requirements as `onInvalidate`. Subscribe to redraw
-  as resources arrive. Only `needsRedraw` requests a follow-up animation frame.
+  as resources arrive. Use it for an interactive map. Without it `render` waits for every resource, and
+  a view that keeps changing overtakes each frame before it is ready. Only `needsRedraw` requests a follow-up animation frame.
+  A failed download goes to the session's `onError` option (`console.error` by default). The session
+  keeps drawing what has loaded with `image.isLoading` set, and the next `render()` requests the
+  resource again. Return `null` from `loadResource` for a tile that does not exist.
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
 

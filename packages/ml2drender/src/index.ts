@@ -358,6 +358,8 @@ class WasmBackend implements Backend {
   isLoading = false;
   private readonly onInvalidate?: () => void;
   private readonly onError?: (error: unknown) => void;
+  /** Whether a failed download asks for a redraw, which requests it again. */
+  private readonly redrawOnError: boolean;
 
   private readonly module: WebAssembly.Module | undefined;
   private readonly instance: Promise<WasmExports>;
@@ -387,6 +389,7 @@ class WasmBackend implements Backend {
     queryable: boolean,
     onInvalidate?: () => void,
     onError?: (error: unknown) => void,
+    redrawOnError = true,
   ) {
     this.module = module;
     this.instance = instance;
@@ -401,6 +404,7 @@ class WasmBackend implements Backend {
     this.queryable = queryable;
     this.onInvalidate = onInvalidate;
     this.onError = onError;
+    this.redrawOnError = redrawOnError;
   }
 
   async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
@@ -769,14 +773,16 @@ class WasmBackend implements Backend {
             const subscription = { url, needed: true };
             subscriptions.set(request, subscription);
             const current = () => !this.disposed && !core.retired && subscription.needed;
+            let redraw = true;
             void request.catch(error => {
+              redraw = this.redrawOnError;
               if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
               if (!current()) return;
               if (this.onError) this.onError(error);
               else (core.backgroundErrors ??= new Map()).set(url, error);
             }).finally(() => {
               subscriptions.delete(request);
-              if (current()) notify();
+              if (redraw && current()) notify();
             });
           }
           break;
@@ -991,7 +997,9 @@ export class MapRenderer extends BaseMapRenderer {
   }
 }
 
-async function createBackend(style: StyleSpecification, options: InitOptions, queryable = false): Promise<WasmBackend> {
+async function createBackend(
+  style: StyleSpecification, options: InitOptions, queryable = false, redrawOnError = true,
+): Promise<WasmBackend> {
   const ttlMs = cacheTtl(options);
   const tiles = cacheTiles(options);
   if (options.onInvalidate && (!ttlMs || tiles !== 'lru')) {
@@ -1017,17 +1025,23 @@ async function createBackend(style: StyleSpecification, options: InitOptions, qu
   }
   return new WasmBackend(
     options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
-    options.onInvalidate, options.onError,
+    options.onInvalidate, options.onError, redrawOnError,
   );
 }
 
 /** A progressive session publishes a preview and notifies subscribers when resources arrive. */
-export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & SnapshotOptions & { progressive?: boolean };
+export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & SnapshotOptions & {
+  progressive?: boolean;
+  /** Receive a failed download in progressive mode. Defaults to `console.error`. The session keeps
+   * drawing the resources it has. The next render requests the failed one again. */
+  onError?: (error: unknown) => void;
+};
 
 /** Create a declarative map session. Submissions can start before Wasm finishes loading. */
 export function createMapSession(options: SessionOptions = {}): MapSession {
-  const { queryable } = options;
+  const { queryable, onError = (error: unknown) => console.error(error) } = options;
+  // A failure leaves the picture unchanged. Redrawing for it would retry in a loop.
   return createSession((style, invalidate) => createBackend(style, {
-    ...options, onInvalidate: options.progressive ? invalidate : undefined,
-  }, queryable), options);
+    ...options, onInvalidate: options.progressive ? invalidate : undefined, onError,
+  }, queryable, false), options);
 }
