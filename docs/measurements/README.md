@@ -1,0 +1,116 @@
+---
+type: Guide
+title: ml2drender reports and tools
+---
+
+# ml2drender reports and tools
+
+Start with [Interactive maps with React and Svelte](../issues/interactive-map-api.md) for the renderer API and its relationship to the style evaluator. These reports cover the [ml2drender source at b8b9f02](https://github.com/MIERUNE/ml2drender/tree/b8b9f02dd619a5f69e3ce8ae1738e495489f1db0) and the earlier revisions named in individual reports.
+
+See [VM integration](integration/README.md) for the renderer roadmap and frame measurements.
+
+For comparisons between VM revisions, see [renderer setup and replay scripts](integration/vm-replays/README.md).
+
+## Reproduce a measurement
+
+For reports that run tools inside a historical renderer checkout, copy `docs/measurements` into a worktree at the revision named in the report. For example, from the root of this repository, run
+
+```sh
+git worktree add --detach ../ml2drender-replay b8b9f02dd619a5f69e3ce8ae1738e495489f1db0
+mkdir -p ../ml2drender-replay/docs
+cp -Rn docs/measurements/. ../ml2drender-replay/docs/measurements/
+cd ../ml2drender-replay
+```
+
+Use the revisions, build options and fixtures listed in the report. Some experiments also require a local tile snapshot.
+
+The [integration studies](integration/README.md) use a separate ml-style-vm checkout for VM benchmarks. In those commands, `benches/`, `scripts/` and `docs/measurements/` refer to the VM repository unless the report specifies a renderer checkout. Commands that use `docs/render/integration/` run in the [historical VM checkout](https://github.com/MIERUNE/ml-style-vm/tree/833b0280710a728a5d7ed1e4e47be3052ca1dd3f/docs/render/integration).
+
+## Map sessions and runtime changes
+
+- [Reactive map updates and React and Svelte bindings](reactive-map/README.md)
+- [Style updates at the TypeScript session boundary](structural-edits/session.md)
+- [Inline GeoJSON submissions and frame timings](structural-edits/geojson-submit.md)
+- [MapSession verification](map-session/README.md)
+- [Feature state transfers in MapSession](map-session/feature-state.md)
+- [Unchanged feature state](feature-state-resend.md)
+- [Querying a displayed frame](feature-queries.md)
+- [Layer edit render coverage](layer-edits.md)
+- [Live layer, source and image render tests](live-layer-edits.md)
+- [Inline style replacement](set-style.md)
+- [Timed paint replay in the GL JS render tests](timed-paint.md)
+- [Updating one point in an inline GeoJSON source](geojson-updates.md)
+- [Rendering after the ml-style-vm update](ml-style-vm-d30f430.md)
+
+## Browser rendering and camera motion
+
+- [Sharing browser demo assets between workers](browser-assets.md)
+- [Browser demo startup in Web Mercator](browser-startup.md)
+- [Browser demo tile size and margin](browser-tiles.md)
+- [Tile edges in the browser demo](browser-tile-edges.md)
+- [Continuous camera replay](continuous-replay.md)
+- [Continuous symbol fades](continuous-fades.md)
+- [Stationary symbol fades](stationary-fades.md)
+- [Coverage during symbol transitions](icon-crossfade.md)
+- [Progressive glyph previews in a Chrome worker](progressive-glyph-previews.md)
+
+## Globe and projections
+
+- [Globe atmosphere at zero pitch](globe-atmosphere.md)
+- [Globe memory and moving views](globe-motion.md)
+- [Globe geometry during repeated zooms](globe-camera-cache.md)
+- [Globe horizon outline](globe-limb.md)
+- [Globe raster sampling on a projected tile mesh](globe-raster-mesh/README.md)
+- [Sampling tiled rasters on the Globe](globe-raster-runs.md)
+- [Globe fill redraw optimization](globe-redraw.md)
+- [Globe fill and line subdivision](globe-subdivision.md)
+- [Projected path refinement](adaptive-edges.md)
+- [Empty cells in projected tile masks](empty-projection-cells.md)
+- [Projected fill pruning and edge reuse](projected-fill-pruning.md)
+- [Wasm projection batches](wasm-projection-rows.md)
+
+## Tiles, sources and memory
+
+- [Cache replay](cache-replay.md)
+- [GeoJSON tiling and clustering](geojson-tiling.md)
+- [Output-sized Mercator framebuffers](mercator-margin.md)
+- [Projected MVT export](mvt-export.md)
+- [Overzoom geometry bounds](overzoom-bounds.md)
+- [Memory retained by symbol and fill buckets](retained-buckets.md)
+- [Keeping tiles across zoom changes](retained-tiles.md)
+- [Reserving output for a grid of cached tiles](tile-output.md)
+
+## Lines, fills, points and rasters
+
+- [Line drawing](line-drawing.md)
+- [Wasm SIMD line profile on Americana](wasm-lines/README.md)
+- [Clipping thin line segments](thin-line-clipping.md)
+- [Skipping offscreen Mercator lines](mercator-line-clipping.md)
+- [Empty line buckets](empty-line-buckets.md)
+- [Empty fill groups](fill-empty-groups.md)
+- [Skipping redundant fill work](fill-occlusion.md)
+- [Polygon scans for opaque fills](fill-polygon-scan.md)
+- [Translucent fill scans and polygon bounds](translucent-fill-bounds.md)
+- [Drawing circles and heatmaps](point-layers.md)
+- [Translucent raster shading and RGBA output](translucent-raster.md)
+
+## Labels, fonts and glyphs
+
+- [Style-declared OpenType fonts](font-faces.md)
+- [Host-provided glyphs](host-glyphs.md)
+- [Decoding SDF glyph ranges](glyph-pbf.md)
+- [Glyph discovery after a preview](glyph-preview.md)
+- [Japanese label benchmarks](japanese-labels.md)
+- [Short horizontal label shaping](single-line-shaping.md)
+- [Sharing line vertices and label quads](shared-symbol-geometry.md)
+- [Sharing layout inputs during symbol bucket construction](symbol-layout-inputs.md)
+- [Skipping transparent SDF fragments](sdf-coverage.md)
+- [Text edge quality](text-quality.md)
+
+## Render tests and image quality
+
+- [Render quality limits](render-quality.md)
+- [Flat GL JS render tests](flat-render-tests.md)
+- [Flat camera roll and PNG-backed Canvas fixtures](static-fixtures.md)
+- [Parallel GL JS render tests](parallel-render-tests.md)
+- [Comparing the renderer with MapLibre GL JS on Metal](gl-js-metal.md)

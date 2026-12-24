@@ -1,0 +1,42 @@
+--- a/crates/core/Cargo.toml
++++ b/crates/core/Cargo.toml
+@@ -29,5 +29,5 @@
+ fearless_simd = { version = "=1.3.0", default-features = false, features = ["std"] }
+
+-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
++[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ libc = "0.2"
+
+--- a/replay.mjs
++++ b/replay.mjs
+@@ -1,4 +1,5 @@
+ // The renderer receives fixture bytes exclusively from the local directory.
+-import {readFileSync} from 'node:fs';
++import {createInterface} from 'node:readline';
++import {readFileSync, writeFileSync} from 'node:fs';
+ import {join} from 'node:path';
+
+@@ -9,6 +10,9 @@
+ const string = (p, n) => Buffer.from(api.memory.buffer, p, n).toString();
+ const host = {
+-    now: () => performance.now(),
+-    log: (p, n) => console.log(string(p, n)),
++    now() {
++        const t = process.threadCpuUsage();
++        return (t.user + t.system) / 1000;
++    },
++    log: (p, n) => writeFileSync('out.bin', Buffer.from(api.memory.buffer, p, n), {flag: 'wx'}),
+     read(p, n, dest) {
+         const name = string(p, n);
+@@ -24,2 +28,4 @@
+ const api = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(binary)), {host}).exports;
+ api.probe_frames(+rounds);
++console.log('ready');
++for await (const n of createInterface({input:process.stdin})) console.log(api.replay(+n));
+--- a/crates/core/src/style/mod.rs
++++ b/crates/core/src/style/mod.rs
+@@ -6,3 +6,3 @@
+ use crate::render::raster::LayerBlend;
+-pub use ex::PropValue;
++pub use ex::PropertyValue as PropValue;
+ use serde_json::Value as J;

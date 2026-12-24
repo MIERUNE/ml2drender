@@ -745,6 +745,8 @@ The renderer does not imitate the GPU pipeline. It ports MapLibre's bucket build
 
 ## Development
 
+The [documentation index](docs/README.md) links to design proposals, rendering measurements, and scripts for reproducing map session and style integration experiments.
+
 ```sh
 pnpm install
 pnpm build:wasm        # WASM → packages/ml2drender/wasm/

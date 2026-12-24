@@ -1,0 +1,131 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index d37128f..4ebe8d0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,5 +1,5 @@
+ [workspace]
+-members = ["crates/core", "crates/cli", "crates/wasm", "crates/napi", "crates/python", "crates/apple"]
++members = ["crates/core"]
+ resolver = "3"
+
+ [workspace.package]
+diff --git a/crates/core/Cargo.toml b/crates/core/Cargo.toml
+index 7a9ab46..4538261 100644
+--- a/crates/core/Cargo.toml
++++ b/crates/core/Cargo.toml
+@@ -20,7 +20,7 @@ woff2-patched = { version = "0.4", optional = true }
+ unicode-segmentation = { version = "1.13", optional = true }
+ unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"], optional = true }
+ icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
+-ml2drender-style = { package = "ml-style-vm", git = "https://github.com/MIERUNE/ml-style-vm.git", rev = "4b2e20f8cbb0d5e9a7e016d68ebd077f2412791e" }
++ml2drender-style = { package = "ml-style-vm", path = "../../../vm", features = ["internal-testing"] }
+ serde_json.workspace = true
+ indexmap = "2"
+ unicode-normalization = "0.1"
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 44f2d25..28445ea 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -21,6 +21,7 @@ mod hash;
+ mod image;
+ mod mvt;
+ mod pbf;
++pub mod paint_probe;
+ mod projection;
+ #[cfg(all(test, not(target_arch = "wasm32")))]
+ mod proptests;
+diff --git a/crates/core/src/render/line.rs b/crates/core/src/render/line.rs
+index e87c26b..1666539 100644
+--- a/crates/core/src/render/line.rs
++++ b/crates/core/src/render/line.rs
+@@ -1082,6 +1082,9 @@ pub fn draw_line(
+     let env = ctx.eval_environment(ctx.transform.zoom);
+     let layer_states = ctx.layer_feature_states(layer);
+     let mut scan = None;
++    let (mode, capture) = crate::paint_probe::settings();
++    let mut typed = None;
++    let mut columns = crate::paint_probe::Columns::default();
+     let mut needs_state = false;
+     // Dash textures by dasharray and cap (MapLibre's LineAtlas).
+     let mut dashes = Vec::new();
+@@ -1289,10 +1292,15 @@ pub fn draw_line(
+         }
+
+         // Start on the first drawable tile and reuse the scan at this paint zoom.
+-        if !shared_paint && !transitioning && scan.is_none() {
++        if !shared_paint && !transitioning && scan.is_none() && typed.is_none() {
+             let plan = layer.line_plan.get_or_init(|| Box::new(layer.property_plan(keys)));
+             needs_state = plan.dependencies().contains(crate::expression::analysis::Dependencies::FEATURE_STATE);
+-            scan = Some(plan.scan(&env));
++            if mode == 0 {
++                scan = Some(plan.scan(&env));
++            } else {
++                assert!(!needs_state);
++                typed = Some(crate::expression::internal_testing::PaintScan::<1>::new(plan, &env));
++            }
+         }
+         if let Some(scan) = &mut scan {
+             scan.set_tile(Ctx::canonical(&tf.tile));
+@@ -1307,12 +1315,22 @@ pub fn draw_line(
+             let LineGeom::Raw(raw) = &*geom else { unreachable!() };
+             let mut seg_scratch = super::line_segment::Scratch::default();
+             let mut all_handled = true;
++            if let Some(t) = &mut typed {
++                columns.draw(t, mode, Ctx::canonical(&tf.tile), raw.lines.iter().map(|fl| &bucket.features[fl.feature_index()].feature));
++            }
+             for (li, &fl) in raw.lines.iter().enumerate() {
+                 let f = &bucket.features[fl.feature_index()];
+                 let values = if shared.is_some() {
+                     shared
+                 } else if transitioning {
+                     paint(Some(f))
++                } else if typed.is_some() {
++                    let (numbers, rgba) = columns.at(li);
++                    if capture { crate::paint_probe::record(fl.feature_index(), true, numbers, rgba); }
++                    let [opacity,width,gap,offset,blur]=numbers;
++                    if opacity < MIN_OPACITY { None } else {
++                        Some(LinePaint { opacity, width, gap, offset, blur, c: rgba.map(|v| (v * opacity) as f32) })
++                    }
+                 } else {
+                     let scan = scan.as_mut().expect("line scan initialized");
+                     let state = scan_states
+@@ -1320,6 +1338,7 @@ pub fn draw_line(
+                         .map(std::sync::Arc::as_ref);
+                     let row = scan.evaluate_with_state(&f.feature, state);
+                     let [opacity, width, gap, offset, blur] = [0, 1, 2, 3, 4].map(|i| num(&row[i]));
++                    if capture { crate::paint_probe::record(fl.feature_index(), true, [opacity,width,gap,offset,blur],row[5].as_color().unwrap().premultiplied_rgba()); }
+                     let values = if opacity < MIN_OPACITY {
+                         None
+                     } else {
+@@ -1373,12 +1392,22 @@ pub fn draw_line(
+         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+         let line_mask = solid_line_mask(tf.mask, target.clip);
+         let mut seg_scratch = super::line_segment::Scratch::default();
+-        for &fl in &tess.lines[fallback_from..] {
++        if let Some(t) = &mut typed {
++            columns.draw(t, mode, Ctx::canonical(&tf.tile), tess.lines[fallback_from..].iter().map(|fl| &bucket.features[fl.feature_index()].feature));
++        }
++        for (idx, &fl) in tess.lines[fallback_from..].iter().enumerate() {
+             let f = &bucket.features[fl.feature_index()];
+             let values = if shared.is_some() {
+                 shared
+             } else if transitioning {
+                 paint(Some(f))
++            } else if typed.is_some() {
++                let (numbers, rgba) = columns.at(idx);
++                if capture { crate::paint_probe::record(fl.feature_index(), false, numbers, rgba); }
++                let [opacity,width,gap,offset,blur]=numbers;
++                if opacity < MIN_OPACITY { None } else {
++                    Some(LinePaint { opacity, width, gap, offset, blur, c: rgba.map(|v| (v * opacity) as f32) })
++                }
+             } else {
+                 let scan = scan.as_mut().expect("line scan initialized");
+                 let state = scan_states
+@@ -1386,6 +1415,7 @@ pub fn draw_line(
+                     .map(std::sync::Arc::as_ref);
+                 let row = scan.evaluate_with_state(&f.feature, state);
+                 let [opacity, width, gap, offset, blur] = [0, 1, 2, 3, 4].map(|i| num(&row[i]));
++                if capture { crate::paint_probe::record(fl.feature_index(), false, [opacity,width,gap,offset,blur],row[5].as_color().unwrap().premultiplied_rgba()); }
+                 let values = if opacity < MIN_OPACITY {
+                     None
+                 } else {
