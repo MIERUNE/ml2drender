@@ -650,14 +650,10 @@ impl<'a> PaintScan<'a> {
         Self { scan: plan.scan(env), states }
     }
 
-    pub(crate) fn set_tile(&mut self, tile: ex::CanonicalTileId) {
-        self.scan.set_tile(tile);
-    }
-
     pub(crate) fn evaluate(&mut self, f: &BucketFeature) -> &[Value] {
         let state =
             self.states.and_then(|map| map.get(f.id.as_ref()?.state_key().as_ref())).map(std::sync::Arc::as_ref);
-        self.scan.evaluate_with_state(&f.feature, state)
+        f.properties(&mut self.scan, state)
     }
 }
 
@@ -750,6 +746,17 @@ pub(crate) struct BucketInputs {
 }
 
 impl BucketInputs {
+    // Spatial filters borrow the tile only during selection. Later property reads
+    // still need owned geometry for every member of the shared bucket.
+    fn retains_geometry(layer: &ex::style::Layer) -> bool {
+        layer.needs_geometry()
+            && layer
+                .layout_properties()
+                .values()
+                .chain(layer.paint_properties().values())
+                .any(ex::PropertyValue::needs_geometry)
+    }
+
     fn reads_features(layer: &ex::style::Layer) -> bool {
         match layer.layer_type() {
             ex::style::LayerType::Fill => FILL_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant()),
@@ -764,13 +771,13 @@ impl BucketInputs {
     pub(crate) fn add(&mut self, layer: &ex::style::Layer) {
         self.members += 1;
         self.feature_readers += usize::from(Self::reads_features(layer));
-        self.geometry_readers += usize::from(layer.needs_geometry());
+        self.geometry_readers += usize::from(Self::retains_geometry(layer));
     }
 
     pub(crate) fn remove(&mut self, layer: &ex::style::Layer) {
         self.members -= 1;
         self.feature_readers -= usize::from(Self::reads_features(layer));
-        self.geometry_readers -= usize::from(layer.needs_geometry());
+        self.geometry_readers -= usize::from(Self::retains_geometry(layer));
     }
 
     pub(crate) fn empty(&self) -> bool {
@@ -882,6 +889,70 @@ pub struct TileFeatures<'a> {
     pub layer: &'a mvt::Layer,
     /// Where `bucket_keyed` keeps its results; `None` builds them afresh.
     pub buckets: Option<&'a TileBuckets>,
+}
+
+fn geometry_type(ty: mvt::GeomType) -> ex::GeometryType {
+    match ty {
+        mvt::GeomType::Unknown => ex::GeometryType::Unknown,
+        mvt::GeomType::Point => ex::GeometryType::Point,
+        mvt::GeomType::LineString => ex::GeometryType::LineString,
+        mvt::GeomType::Polygon => ex::GeometryType::Polygon,
+    }
+}
+
+// A tile row is borrowed until a later paint or query needs it.
+#[derive(Clone)]
+pub(crate) struct HostShape<G> {
+    pub(crate) geometry: G,
+    pub(crate) ty: GeomType,
+    pub(crate) scale: f64,
+    pub(crate) tile: CanonicalTileId,
+}
+pub(crate) type StoredShape = HostShape<mvt::Geometry>;
+impl StoredShape {
+    pub(crate) fn input(&self) -> HostShape<&mvt::Geometry> {
+        HostShape { geometry: &self.geometry, ty: self.ty, scale: self.scale, tile: self.tile }
+    }
+}
+impl HostShape<&mvt::Geometry> {
+    pub(crate) fn paths(
+        &self,
+    ) -> impl ExactSizeIterator<Item = impl ExactSizeIterator<Item = [f64; 2]> + Clone + DoubleEndedIterator> {
+        let scale = self.scale;
+        self.geometry.iter().map(move |line| line.iter().map(move |p| scale_point(p, scale)))
+    }
+    pub(crate) fn store(&self) -> StoredShape {
+        let geometry = mvt::Geometry::Ready(self.geometry.iter().map(|l| l.iter().copied()).collect());
+        HostShape { geometry, ty: self.ty, scale: self.scale, tile: self.tile }
+    }
+}
+impl ex::spatial::SpatialEvaluator for HostShape<&mvt::Geometry> {
+    fn within(&self, _: usize, target: &ex::spatial::WithinTarget) -> Result<bool, ex::spatial::SpatialError> {
+        Ok(target.test(Some(geometry_type(self.ty)), self.tile, || self.paths()))
+    }
+    fn distance(&self, _: usize, target: &ex::spatial::DistanceTarget) -> Result<f64, ex::spatial::SpatialError> {
+        target.measure(Some(geometry_type(self.ty)), self.tile, self.paths())
+    }
+}
+impl BucketFeature {
+    pub(crate) fn properties<'b>(
+        &self,
+        scan: &'b mut ex::plan::PropertyScan,
+        state: Option<&ex::Object>,
+    ) -> &'b [Value] {
+        if let Some(g) = &self.spatial {
+            scan.evaluate_spatial(&self.feature, state, &ex::spatial::Row { index: self.index, host: &g.input() })
+        } else {
+            scan.evaluate_with_state(&self.feature, state)
+        }
+    }
+    fn property(&self, p: &PropertyValue, ctx: ex::EvalContext) -> Value {
+        if let Some(g) = &self.spatial {
+            p.evaluate_spatial(&ctx, &ex::spatial::Row { index: self.index, host: &g.input() })
+        } else {
+            p.evaluate(&ctx)
+        }
+    }
 }
 
 impl TileFeatures<'_> {
@@ -1549,6 +1620,7 @@ impl FillBucket {
 /// Feature metadata for bucket building. Only spatial expressions need owned geometry here.
 #[derive(Clone)]
 pub struct BucketFeature {
+    pub(crate) spatial: Option<Box<StoredShape>>,
     pub feature: ex::Feature,
     /// Original feature ID (preserving 64-bit MVT integers and exact promoted strings) for `feature-state`.
     pub id: Option<mvt::FeatureId>,
@@ -2005,34 +2077,29 @@ impl<'a> Ctx<'a> {
         let mut out = Vec::new();
         let filter = layer.filter().map(AsRef::as_ref);
         let sort_prop = sort_key_prop.map(|p| layer.layout(p)).filter(|p| !p.is_constant());
-        let geometry_type = |ty| match ty {
-            mvt::GeomType::Unknown => ex::GeometryType::Unknown,
-            mvt::GeomType::Point => ex::GeometryType::Point,
-            mvt::GeomType::LineString => ex::GeometryType::LineString,
-            mvt::GeomType::Polygon => ex::GeometryType::Polygon,
-        };
+        let scale = EXTENT / tf.layer.extent as f64;
         let needs_geometry = self
             .bucket_inputs
             .and_then(|b| b.get(&layer.bucket_id))
-            .map_or_else(|| layer.needs_geometry(), |g| g.geometry_readers != 0);
+            .map_or_else(|| BucketInputs::retains_geometry(layer), |g| g.geometry_readers != 0);
         let mut prepare = |index: usize, accepted: bool| {
             let f = &tf.layer.features[index];
             let mut id = f.id.clone();
             let mut feature = ex::Feature::new(f.properties.clone());
             feature.id = id.as_ref().map(mvt::FeatureId::to_value);
             feature.geometry_type = Some(geometry_type(f.ty));
-            if needs_geometry {
-                feature = feature.with_geometry(tf.scaled_geometry(index));
-            }
+            let input = HostShape { geometry: &f.geometry, ty: f.ty, scale, tile: canonical };
+            let row = ex::spatial::Row { index, host: &input };
             if !accepted && let Some(filter) = filter {
-                let ctx = self.eval_context(zoom).with_feature(&feature).with_canonical(canonical);
-                if !filter.evaluate(&ctx).is_truthy() {
+                let ctx = self.eval_context(zoom).with_feature(&feature);
+                if !filter.evaluate_spatial(&ctx, &row).is_truthy() {
                     return;
                 }
             }
+            let spatial = needs_geometry.then(|| Box::new(input.store()));
             let sort_key = match sort_prop {
-                Some(p) => num(&p.evaluate(&self.eval_context(zoom).with_feature(&feature).with_canonical(canonical))),
-                None => 0.0,
+                Some(p) => num(&p.evaluate_spatial(&self.eval_context(zoom).with_feature(&feature), &row)),
+                None => 0.,
             };
             // Symbols also resolve text, icons and their sort key with the wire ID.
             if layer.layer_type() != &ex::style::LayerType::Symbol {
@@ -2041,7 +2108,7 @@ impl<'a> Ctx<'a> {
                     id = feature.id.clone().map(mvt::FeatureId::from);
                 }
             }
-            out.push(BucketFeature { feature, id, ty: f.ty, sort_key, index });
+            out.push(BucketFeature { feature, id, ty: f.ty, sort_key, index, spatial });
         };
         let mut cache = self.filter_matches.borrow_mut();
         let matched = layer.filter_batch.as_ref().map(|batch| {
@@ -2108,13 +2175,13 @@ impl<'a> Ctx<'a> {
         layer: &Layer,
         p: &PropertyValue,
         f: Option<&BucketFeature>,
-        tile: &RenderTile,
+        _tile: &RenderTile,
         zoom: f64,
         state: Option<&ex::GlobalState>,
     ) -> Value {
         let names = self.images.names();
         let lookup = |name: &str| names.contains(name);
-        let mut input = self.eval_context(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
+        let mut input = self.eval_context(zoom).with_image_lookup(&lookup);
         if let Some(state) = state {
             input.set_global_state(state.clone());
         }
@@ -2126,7 +2193,7 @@ impl<'a> Ctx<'a> {
                 input.set_feature_state(state);
             }
         }
-        p.evaluate(&input)
+        if let Some(f) = f { f.property(p, input) } else { p.evaluate(&input) }
     }
 
     pub fn layout<'n>(
@@ -2139,12 +2206,12 @@ impl<'a> Ctx<'a> {
         self.eval(layer.layout(name), f, tile, tile.overscaled_z as f64)
     }
 
-    pub(crate) fn eval(&self, p: &PropertyValue, f: Option<&BucketFeature>, tile: &RenderTile, zoom: f64) -> Value {
+    pub(crate) fn eval(&self, p: &PropertyValue, f: Option<&BucketFeature>, _tile: &RenderTile, zoom: f64) -> Value {
         let names = self.images.names();
         let lookup = |name: &str| names.contains(name);
-        let mut input = self.eval_context(zoom).with_canonical(Self::canonical(tile)).with_image_lookup(&lookup);
+        let mut input = self.eval_context(zoom).with_image_lookup(&lookup);
         input.set_feature(f.map(|f| &f.feature));
-        p.evaluate(&input)
+        if let Some(f) = f { f.property(p, input) } else { p.evaluate(&input) }
     }
 
     /// `translatePosition` as a world-space (CSS px) offset.
@@ -2665,9 +2732,6 @@ pub fn draw_fill(
             };
             let plan = layer.fill_plan.get_or_init(|| Box::new(layer.property_plan(keys.iter().copied())));
             fill_scan = Some(PaintScan::new(ctx, layer, plan, &env));
-        }
-        if let Some(scan) = &mut fill_scan {
-            scan.set_tile(Ctx::canonical(&tf.tile));
         }
         for (i, polygons) in groups {
             let f = &bucket.features[*i];
@@ -3468,9 +3532,6 @@ pub fn draw_circle(
             let plan = layer.circle_plan.get_or_init(|| Box::new(layer.property_plan(KEYS)));
             scan = Some(PaintScan::new(ctx, layer, plan, &env));
         }
-        if let Some(scan) = &mut scan {
-            scan.set_tile(Ctx::canonical(&tf.tile));
-        }
         let eval_paint = |scan: &mut Option<PaintScan<'_>>, f: &BucketFeature| {
             if let Some(p) = shared {
                 p
@@ -3993,6 +4054,107 @@ mod tests {
         assert!(tf.points_in_tile(0).eq([[0., 1.], [8191., 1.], [1., 2.]]));
         // A query still returns the original feature, including its buffered points.
         assert_eq!(tf.scaled_geometry(0).iter().flatten().count(), 6);
+    }
+
+    #[test]
+    fn borrowed_spatial_paths_match_owned_lines_and_polygon_holes() {
+        use serde_json::json;
+        let tile = CanonicalTileId { z: 0, x: 0, y: 0 };
+        let within = ex::compile_expression(
+            &json!(["within",{"type":"Polygon","coordinates":[[[-5,-5],[5,-5],[5,5],[-5,5],[-5,-5]]]}]),
+            &json!({"type":"boolean"}),
+            None,
+        )
+        .unwrap();
+        let distance = ex::compile_expression(
+            &json!(["distance",{"type":"Point","coordinates":[0,0]}]),
+            &json!({"type":"number"}),
+            None,
+        )
+        .unwrap();
+        for (kind, paths, inside) in [
+            (
+                ex::GeometryType::LineString,
+                vec![vec![[1497, 1501], [1504, 1502]], vec![[1491, 1492], [1495, 1498]]],
+                true,
+            ),
+            (ex::GeometryType::LineString, vec![vec![[-1, 1500], [1502, 1500]]], false),
+            (
+                ex::GeometryType::Polygon,
+                vec![
+                    vec![[1470, 1470], [1530, 1470], [1530, 1530], [1470, 1530], [1470, 1470]],
+                    vec![[1490, 1490], [1490, 1510], [1510, 1510], [1510, 1490], [1490, 1490]],
+                ],
+                false,
+            ),
+        ] {
+            let scale = EXTENT / 3000.;
+            let mut bare = ex::Feature::default();
+            bare.geometry_type = Some(kind);
+            let geometry = mvt::Geometry::from_paths(paths);
+            let ty = if kind == ex::GeometryType::Polygon { GeomType::Polygon } else { GeomType::LineString };
+            let host = HostShape { geometry: &geometry, ty, scale, tile };
+            let stored = host.store();
+            let stored = stored.input();
+            for h in [&host, &stored] {
+                let row = ex::spatial::Row { host: h, index: 0 };
+                let ctx = ex::EvalContext::new(&bare);
+                assert_eq!(within.try_evaluate_spatial(&ctx, &row).unwrap().is_truthy(), inside);
+                assert!(distance.try_evaluate_spatial(&ctx, &row).unwrap().as_f64().unwrap() > 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn spatial_filters_borrow_paths_only_when_reached_and_retain_them_for_paint() {
+        use crate::mvt::Geometry;
+        use serde_json::json;
+        let inside = json!(["within",{"type":"Polygon","coordinates":[[[-5,-5],[5,-5],[5,5],[-5,5],[-5,-5]]]}]);
+        let distance = json!(["distance",{"type":"Point","coordinates":[0,0]}]);
+        let style = crate::style::Style::parse(json!({"layers":[
+            {"id":"a","source":"s","type":"circle","filter":["all",["has","keep"],inside]},
+            {"id":"b","source":"s","type":"circle","filter":["<",distance,10]},
+            {"id":"c","source":"s","type":"circle","filter":["all",["has","keep"],inside],
+             "paint":{"circle-radius":["case",inside,4,2]}}
+        ]}));
+        let transform = Transform::new([0., 0.], 0., 0., 32., 32., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let features = [json!({"keep":true}), json!({})]
+            .into_iter()
+            .enumerate()
+            .map(|(i, props)| {
+                let Value::Object(obj) = Value::from_json(&props) else { unreachable!() };
+                let x = if i == 0 { 2048 } else { 1024 };
+                mvt::Feature {
+                    id: None,
+                    ty: GeomType::Point,
+                    properties: ex::Properties::Object(obj),
+                    geometry: Geometry::from_paths(vec![vec![[x, 2048]], vec![[x + 1, 2048]]]),
+                }
+            })
+            .collect();
+        let bytes = mvt::encode(&[mvt::Layer { name: "p".into(), extent: 4096, features }]);
+        let layers = mvt::decode(&bytes, |_| true).unwrap();
+        let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &layers[0], buckets: None };
+        let Geometry::Packed(skipped) = &tf.layer.features[1].geometry else { unreachable!() };
+        let selected = ctx.bucket_features(&style.layers[0], &tf, None);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].index, 0);
+        assert!(selected[0].spatial.is_none());
+        assert!(skipped.cached().is_none());
+        let selected = ctx.bucket_features(&style.layers[1], &tf, None);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].index, 0);
+        assert!(selected[0].spatial.is_none());
+        let groups = bucket_inputs(&style.layers);
+        assert_eq!(style.layers[0].bucket_id, style.layers[2].bucket_id);
+        let ctx = ctx.with_bucket_inputs(&groups, false);
+        let selected = ctx.bucket_features(&style.layers[0], &tf, None);
+        assert_eq!(
+            selected[0].spatial.as_ref().unwrap().input().paths().map(|p| p.collect::<Vec<_>>()).collect::<Vec<_>>(),
+            tf.scaled_geometry(0)
+        );
     }
 
     #[test]

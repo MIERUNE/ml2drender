@@ -76,6 +76,7 @@ struct Record {
     index: usize,
     id: Option<FeatureId>,
     feature: ex::Feature,
+    shape: crate::render::StoredShape,
     shapes: std::ops::Range<usize>,
 }
 
@@ -276,9 +277,13 @@ impl FeatureIndex {
         // Keep the original tile geometry for matching records, before paint
         // offsets, line merging or corner rounding. The index outlives the tile.
         let mut feature = f.feature.clone();
-        if feature.geometry().is_none() {
-            feature = feature.with_geometry(tf.scaled_geometry(f.index));
+        let shape = crate::render::HostShape {
+            geometry: &tf.layer.features[f.index].geometry,
+            ty: f.ty,
+            scale: crate::render::EXTENT / tf.layer.extent as f64,
+            tile: Ctx::canonical(&tf.tile),
         }
+        .store();
         // As in GL JS, the MVT query filter sees the wire ID even when
         // the returned feature uses a promoted ID for feature-state.
         if self.layers.last().is_some_and(|layer| layer.source_layer.is_some()) {
@@ -290,12 +295,14 @@ impl FeatureIndex {
             index: f.index,
             id: f.id.clone(),
             feature,
+            shape,
             shapes,
         });
     }
 
     fn geometry(&self, record: &Record) -> Option<Geometry> {
-        let paths = record.feature.geometry()?;
+        let paths: Vec<Vec<Point>> = record.shape.input().paths().map(|p| p.collect()).collect();
+        let paths = paths.as_slice();
         let tile = record.tile.canonical;
         let n = (1u64 << tile.z) as f64;
         let to_coords = |p: &[f64; 2]| {
@@ -396,10 +403,10 @@ impl FeatureIndex {
                 continue;
             }
             if let Some(filter) = &filter {
-                let ctx = ex::EvalContext::at_zoom(tile.overscaled_z as f64)
-                    .with_feature(&record.feature)
-                    .with_canonical(Ctx::canonical(&tile));
-                if !filter.evaluate(&ctx).is_truthy() {
+                let host = record.shape.input();
+                let row = ex::spatial::Row { host: &host, index: record.index };
+                let ctx = ex::EvalContext::at_zoom(tile.overscaled_z as f64).with_feature(&record.feature);
+                if !filter.evaluate_spatial(&ctx, &row).is_truthy() {
                     continue;
                 }
             }
@@ -421,5 +428,39 @@ impl FeatureIndex {
         }
         hits.end().map_err(json_error)?;
         Ok(String::from_utf8(output).expect("JSON is UTF-8"))
+    }
+}
+
+#[cfg(test)]
+mod spatial_tests {
+    use crate::{Renderer, View};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn detached_query_uses_geometry_after_a_filter_only_bucket_is_gone() {
+        let within =
+            json!(["within", {"type":"Polygon","coordinates":[[[-60,-20],[60,-20],[60,20],[-60,20],[-60,-20]]]}]);
+        let style = json!({
+            "version":8,
+            "sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":
+                ([0,40,90].map(|lon|json!({"type":"Feature","id":lon,"properties":{},"geometry":{"type":"Point","coordinates":[lon,0]}})))
+            }}},
+            "layers":[{"id":"points","type":"circle","source":"s","filter":within}]
+        });
+        let index = {
+            let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+            r.enable_feature_queries();
+            assert!(r.needs().is_empty());
+            r.render().unwrap();
+            r.take_feature_index().unwrap()
+        };
+        let hits = |filter: Value| {
+            let request = json!({"bounds":[0,0,512,512],"filter":filter});
+            serde_json::from_str::<Vec<Value>>(&index.query_json(&request.to_string()).unwrap()).unwrap()
+        };
+        assert_eq!(hits(within).len(), 2);
+        let near = hits(json!(["<",["distance",{"type":"Point","coordinates":[0,0]}],1000]));
+        assert_eq!(near.len(), 1);
+        assert_eq!(near[0]["id"].as_f64(), Some(0.));
     }
 }

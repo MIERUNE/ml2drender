@@ -3633,7 +3633,7 @@ impl Renderer {
                 buckets.push(tf.bucket_keyed(key, || {
                     let prepared = labels.as_mut().and_then(|map| {
                         // Prepared features have no scaled geometry. Avoid cloning
-                        // the VM geometry of spatial filters or mutable export data.
+                        // retained spatial inputs or mutable export data.
                         if retain_labels && !dynamic && !src.all_layers && !layer.needs_geometry() {
                             let cached = map.entry((index, rt)).or_insert_with(|| builder.prepare_labels(&tf));
                             Some(cached.clone())

@@ -487,8 +487,7 @@ pub fn overlap_mode(layer: &Layer, ctx: &Ctx, tile: &RenderTile, kind: &str) -> 
     let key = if kind == "text" { K::TextOverlap } else { K::IconOverlap };
     let names = ctx.images.names();
     let lookup = |name: &str| names.contains(name);
-    let eval_ctx =
-        ctx.eval_context(tile.overscaled_z as f64).with_canonical(Ctx::canonical(tile)).with_image_lookup(&lookup);
+    let eval_ctx = ctx.eval_context(tile.overscaled_z as f64).with_image_lookup(&lookup);
     layer.layout_properties().overlap_mode(key, &eval_ctx).unwrap_or("never")
 }
 
@@ -701,8 +700,7 @@ fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyl
     };
     let mut text_scan = if style.has_text && dynamic().next().is_some() {
         let plan = layer.text_field_plan.get_or_init(|| Box::new(layer.property_plan(dynamic())));
-        let mut scan = plan.scan(&env);
-        scan.set_tile(Ctx::canonical(&tf.tile));
+        let scan = plan.scan(&env);
         Some(scan)
     } else {
         None
@@ -710,7 +708,7 @@ fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyl
     features
         .into_iter()
         .map(|f| {
-            let row = text_scan.as_mut().map_or(&[][..], |scan| scan.evaluate(&f.feature));
+            let row = text_scan.as_mut().map_or(&[][..], |scan| f.properties(scan, None));
             #[cfg(test)]
             for (key, value) in dynamic().zip(row) {
                 assert_eq!(value.to_json(), ctx.layout(layer, key, Some(&f), &tf.tile).to_json());
@@ -1051,8 +1049,7 @@ impl Builder<'_> {
                 .icon_sort_plan
                 .get_or_init(|| Box::new(self.layer.property_plan([Layout::IconImage, Layout::SymbolSortKey])));
             let env = self.ctx.eval_environment(tile.overscaled_z as f64).with_image_lookup(&lookup);
-            let mut scan = plan.scan(&env);
-            scan.set_tile(Ctx::canonical(&tile));
+            let scan = plan.scan(&env);
             Some(scan)
         } else {
             None
@@ -1072,7 +1069,7 @@ impl Builder<'_> {
                 bucket.has_cursive_text |= t.sections.iter().any(|s| !super::unicode::allows_letter_spacing(&s.text));
             }
             let (icon, sort_key) = if let Some(scan) = &mut icon_scan {
-                let row = scan.evaluate(&f.feature);
+                let row = f.properties(scan, None);
                 #[cfg(test)]
                 for (key, value) in [Layout::IconImage, Layout::SymbolSortKey].into_iter().zip(row) {
                     assert_eq!(value.to_json(), self.ctx.layout(self.layer, key, Some(f), &tile).to_json());
@@ -2111,6 +2108,7 @@ mod tests {
         let ctx = Ctx::new(&transform, &images);
         let inputs = LayoutInputs::new(&style.layers[0], &ctx, &tile);
         let mut f = BucketFeature {
+            spatial: None,
             feature: Feature::new(Properties::Object(Default::default())),
             id: None,
             ty: GeomType::Point,
@@ -2393,7 +2391,7 @@ mod tests {
                 .build(&tf, None);
             assert_eq!(bucket.features.len(), 1);
             let stored = &bucket.features[0];
-            assert!(stored.f.feature.geometry().is_none());
+            assert!(stored.f.spatial.is_none());
             assert_eq!(stored.sort_key, Some(7.0));
             assert!(stored.text_hash.is_some());
             assert!(stored.icon_hash.is_some());
