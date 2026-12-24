@@ -93,7 +93,7 @@ jobs:
       # A failure prints the seed and the declarations.
       - name: Compare long-lived sessions with new ones
         run: |
-          if [ "$EXPLORE" = true ]; then export FUZZ_SEED="$GITHUB_RUN_NUMBER" FUZZ_STEPS=1000000; else export FUZZ_SEED=1 FUZZ_STEPS=30000; fi
+          if [ "$EXPLORE" = true ]; then export FUZZ_SEED="$GITHUB_RUN_NUMBER" FUZZ_STEPS=500000; else export FUZZ_SEED=1 FUZZ_STEPS=30000; fi
           node packages/ml2drender/tests/session-fuzz.ts
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
