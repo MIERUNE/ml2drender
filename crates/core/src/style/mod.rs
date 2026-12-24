@@ -380,12 +380,22 @@ mod tests {
         let [a, b, c, d, e, f, g] = style.layers.as_slice() else { unreachable!() };
         let (a, b) = (a.filter_batch.as_ref().unwrap(), b.filter_batch.as_ref().unwrap());
         assert_eq!(a.index(), b.index());
-        assert_ne!(a.slot(), b.slot());
+        let rows = ["a", "b", "d"].map(|key| {
+            ex::Properties::Object(std::sync::Arc::new([(key.into(), ex::Value::Null)].into_iter().collect()))
+        });
+        let env = ex::Environment::default();
+        let roads = a.evaluate_many(&env, &rows, |p| (p, ex::GeometryType::LineString));
+        assert_eq!(roads.features_for(a), [0]);
+        assert_eq!(roads.features_for(b), [1]);
         assert_eq!(a.index(), f.filter_batch.as_ref().unwrap().index());
         assert_eq!(a.index(), g.filter_batch.as_ref().unwrap().index());
         assert_ne!(a.index(), c.filter_batch.as_ref().unwrap().index());
         assert_ne!(a.index(), d.filter_batch.as_ref().unwrap().index());
-        assert_eq!(d.filter_batch.as_ref().unwrap().slot(), e.filter_batch.as_ref().unwrap().slot());
+        let (d, e) = (d.filter_batch.as_ref().unwrap(), e.filter_batch.as_ref().unwrap());
+        assert_eq!(d.index(), e.index());
+        let water = d.evaluate_many(&env, &rows, |p| (p, ex::GeometryType::LineString));
+        assert_eq!(water.features_for(d), [2]);
+        assert_eq!(water.features_for(e), [2]);
     }
 
     #[test]
@@ -399,10 +409,19 @@ mod tests {
             })
             .collect();
         let style = Style::parse(serde_json::json!({"layers": layers}));
+        let rows: Vec<_> = (0..34)
+            .map(|i| {
+                ex::Properties::Object(std::sync::Arc::new(
+                    [(format!("field{i}").into(), ex::Value::Null)].into_iter().collect(),
+                ))
+            })
+            .collect();
+        let group = style.layers[0].filter_batch.as_ref().unwrap();
+        let hits = group.evaluate_many(&ex::Environment::default(), &rows, |p| (p, ex::GeometryType::Point));
         for (i, layer) in style.layers.iter().enumerate() {
             let batch = layer.filter_batch.as_ref().unwrap();
             assert_eq!(batch.index(), 0);
-            assert_eq!(batch.slot(), i);
+            assert_eq!(hits.features_for(batch), [i]);
         }
     }
 
@@ -422,9 +441,12 @@ mod tests {
             let hits = group.evaluate_many(&ex::Environment::at_zoom(zoom), std::slice::from_ref(&props), |p| {
                 (p, ex::GeometryType::Point)
             });
-            assert_eq!(hits.features(0).len(), usize::from(zoom < 10.));
-            assert_eq!(hits.features(1).len(), usize::from(zoom >= 10.));
-            assert_eq!(hits.features(2), [0]);
+            assert_eq!(hits.features_for(group).len(), usize::from(zoom < 10.));
+            assert_eq!(
+                hits.features_for(style.layers[1].filter_batch.as_ref().unwrap()).len(),
+                usize::from(zoom >= 10.)
+            );
+            assert_eq!(hits.features_for(style.layers[2].filter_batch.as_ref().unwrap()), [0]);
         }
         assert!(style.layers[3].filter_batch.is_none());
     }

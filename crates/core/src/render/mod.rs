@@ -4655,8 +4655,14 @@ mod tests {
         for len in [0, 1, 31, 32, 33, 64, 67] {
             let matches = selection
                 .evaluate_many(&ex::Environment::at_zoom(0.), &inputs[..len], |p| (p, ex::GeometryType::Point));
-            assert_eq!(matches.features(0), [31, 33, 64, 66].into_iter().filter(|&i| i < len).collect::<Vec<_>>());
-            assert_eq!(matches.features(1), (0..len).collect::<Vec<_>>());
+            assert_eq!(
+                matches.features_for(selection),
+                [31, 33, 64, 66].into_iter().filter(|&i| i < len).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                matches.features_for(style.layers[1].filter_batch.as_ref().unwrap()),
+                (0..len).collect::<Vec<_>>()
+            );
         }
     }
 
