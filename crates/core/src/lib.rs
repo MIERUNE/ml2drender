@@ -557,6 +557,30 @@ impl RasterFades {
             .collect();
     }
 
+    /// Follow layers kept by a replacement style. Drop history for tiles their sources no longer hold.
+    fn remap(&mut self, layers: &HashMap<usize, usize>, style: &style::Style, sources: &HashMap<String, Source>) {
+        let held = |layer: usize, id: &TileId| {
+            let source = style.layers.get(layer).and_then(|l| sources.get(l.source()?));
+            source.is_some_and(|s| matches!(s.tiles.get(id), Some(Some(TileData::Raster(_)))))
+        };
+        self.rendered = std::mem::take(&mut self.rendered)
+            .into_iter()
+            .filter_map(|(layer, mut history)| {
+                let layer = *layers.get(&layer)?;
+                history.visible.retain(|(id, _)| held(layer, id));
+                history.departing.retain(|d| held(layer, &d.tile.canonical) && held(layer, &d.parent));
+                Some((layer, history))
+            })
+            .collect();
+        self.active = std::mem::take(&mut self.active)
+            .into_iter()
+            .filter_map(|((layer, id), fade)| {
+                let layer = *layers.get(&layer)?;
+                held(layer, &id).then_some(((layer, id), fade))
+            })
+            .collect();
+    }
+
     fn resolve_fades(
         &mut self,
         layer: usize,
@@ -1351,12 +1375,15 @@ impl Renderer {
         *self.glyph_plan.get_mut() = None;
         self.requested.get_mut().clear();
         self.fades = None;
-        self.raster_fades = None;
+        let mut raster_fades = self.raster_fades.take();
         let mut transitions = std::mem::take(&mut self.paint_transitions);
         if transitions.clocked() {
             let ctx = self.eval_context(self.transform.zoom);
             let (layers, changes) = transition::style_changes(&self.style, &compiled.style, &ctx);
             transitions.remap(&layers);
+            if let Some(fades) = &mut raster_fades {
+                fades.remap(&layers, &compiled.style, &self.sources);
+            }
             for change in changes {
                 transitions.record_change(change);
             }
@@ -1367,8 +1394,10 @@ impl Renderer {
             });
         } else {
             transitions.settle();
+            raster_fades = None;
         }
         self.paint_transitions = transitions;
+        self.raster_fades = raster_fades;
         self.style = compiled.style.clone();
         self.style_revision = 0;
         self.bucket_inputs = render::bucket_inputs(&self.style.layers);
@@ -9567,14 +9596,53 @@ mod tests {
     }
 
     #[test]
-    fn set_style_resets_an_active_raster_fade_but_keeps_the_tiles() {
+    fn set_style_keeps_a_raster_fade_while_its_layer_and_tiles_remain() {
         let (mut r, style) = active_raster_fade();
-        r.set_style(&style).unwrap();
-        assert!(r.raster_fades.is_none());
-        assert!(r.needs().is_empty());
-        let (settled, pending) = r.render_frame_ms(0, Some(501.0), 0.0).unwrap();
+        let halfway = r.render_frame_ms(0, Some(650.0), 0.0).unwrap();
+        assert!(halfway.1);
+        let edit = |change: &dyn Fn(&mut J)| {
+            let mut doc: J = serde_json::from_str(&style).unwrap();
+            change(&mut doc);
+            doc.to_string()
+        };
+        let draw = |next: &str| {
+            let (mut r, _) = active_raster_fade();
+            r.set_style(next).unwrap();
+            r.needs();
+            r.render_frame_ms(0, Some(650.0), 0.0).unwrap()
+        };
+        let kept = [
+            style.clone(),
+            edit(&|doc| doc["name"] = "renamed".into()),
+            // The layer moves to another index.
+            edit(&|doc| {
+                let hidden = serde_json::json!({"id":"hidden", "type":"background", "layout":{"visibility":"none"}});
+                doc["layers"].as_array_mut().unwrap().insert(0, hidden);
+            }),
+        ];
+        for next in kept {
+            assert!(draw(&next) == halfway, "{next}");
+        }
+
+        // A new layer identity or new tiles must not blend with the old picture.
+        let renamed = edit(&|doc| {
+            for layer in doc["layers"].as_array_mut().unwrap() {
+                layer["id"] = format!("{}-next", layer["id"].as_str().unwrap()).into();
+            }
+        });
+        let (settled, pending) = draw(&renamed);
         assert!(!pending);
         assert_eq!(settled.as_chunks::<4>().0[64 * 128 + 64], [0, 0, 255, 255]);
+        let moved = edit(&|doc| {
+            for source in doc["sources"].as_object_mut().unwrap().values_mut() {
+                source["tiles"] = serde_json::json!(["/other/{z}/{x}/{y}"]);
+            }
+        });
+        let (mut r, _) = active_raster_fade();
+        r.set_style(&moved).unwrap();
+        assert!(!r.needs().is_empty());
+        let fades = r.raster_fades.as_ref().unwrap();
+        assert!(fades.active.is_empty() && fades.rendered.values().all(|h| h.visible.is_empty()));
     }
 
     #[test]
