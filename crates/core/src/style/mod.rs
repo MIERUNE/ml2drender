@@ -222,8 +222,8 @@ impl Style {
         use ex::style::LayerType;
         let editor = self.editor.as_ref().unwrap();
         let n = editor.layers().len();
-        let mut destination = vec![0; self.layers.len() + changes.inserted.len()];
-        for (i, &old) in changes.removed.iter().enumerate() {
+        let mut destination = vec![0; self.layers.len() + changes.inserted().len()];
+        for (i, &old) in changes.removed().iter().enumerate() {
             destination[old] = n + i;
         }
         for i in 0..n {
@@ -231,7 +231,7 @@ impl Style {
                 destination[old] = i;
             }
         }
-        for &i in &changes.inserted {
+        for &i in changes.inserted() {
             let spec = &editor.layers()[i];
             let mut layer = Layer::prepare(self.next_layer, spec.clone(), None);
             self.next_layer += 1;
