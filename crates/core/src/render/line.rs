@@ -1280,9 +1280,6 @@ pub fn draw_line(
             let plan = layer.line_plan.get_or_init(|| Box::new(layer.property_plan(keys)));
             scan = Some(super::PaintScan::new(ctx, layer, plan, &env));
         }
-        if let Some(scan) = &mut scan {
-            scan.set_tile(Ctx::canonical(&tf.tile));
-        }
         let mut feature_paint = |f: &BucketFeature| {
             if shared.is_some() {
                 return shared;

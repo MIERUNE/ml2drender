@@ -443,7 +443,7 @@ fn draw_pass(
             } else {
                 Filter::Nearest
             };
-            pass.set_tile(Ctx::canonical(&bucket.tile));
+
             let mode = Mode { halo: has_halo, plain: true, is_text, filter };
             for m in mode.passes(glyph_overlap || bucket.has_cursive_text) {
                 // The pass fixes paint, gamma and mode. Scale and fade opacity
@@ -566,12 +566,6 @@ impl<'a: 'env, 'env> PassPaint<'a, 'env> {
                 .then(|| num(&ctx.eval(props[3], None, &bucket.tile, ctx.transform.zoom)));
             let plan = slot.get_or_init(|| Box::new(layer.property_plan(keys)));
             Self { halo_const, kind: PassPaintKind::Scan(crate::render::PaintScan::new(ctx, layer, plan, env)) }
-        }
-    }
-
-    fn set_tile(&mut self, tile: crate::expression::CanonicalTileId) {
-        if let PassPaintKind::Scan(scan) = &mut self.kind {
-            scan.set_tile(tile);
         }
     }
 }
