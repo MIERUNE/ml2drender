@@ -736,7 +736,7 @@ const LINE_DRAW_PROPERTIES: [&str; 8] = [
 
 /// Any peer can populate a shared bucket first. A fill or line can discard
 /// all but its first feature only if every peer evaluates constant paint.
-/// Spatial expressions also need coordinates attached to the VM feature.
+/// Spatial paint and layout also need the bucket to retain coordinates.
 /// Count readers so editing one layer need not visit its unchanged peers.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct BucketInputs {
@@ -941,14 +941,21 @@ impl BucketFeature {
         state: Option<&ex::Object>,
     ) -> &'b [Value] {
         if let Some(g) = &self.spatial {
-            scan.evaluate_spatial(&self.feature, state, &ex::spatial::Row { index: self.index, host: &g.input() })
+            // A feature without a state entry has an explicitly empty state.
+            static EMPTY: std::sync::LazyLock<ex::Object> = std::sync::LazyLock::new(ex::Object::default);
+            scan.evaluate_spatial(
+                &self.feature,
+                Some(state.unwrap_or_else(|| &EMPTY)),
+                &ex::spatial::SpatialRow::new(self.index, &g.input()),
+            )
+            .expect("spatial row and feature state supplied")
         } else {
-            scan.evaluate_with_state(&self.feature, state)
+            scan.evaluate_with_state(&self.feature, state).expect("spatial paint retains bucket geometry")
         }
     }
     fn property(&self, p: &PropertyValue, ctx: ex::EvalContext) -> Value {
         if let Some(g) = &self.spatial {
-            p.evaluate_spatial(&ctx, &ex::spatial::Row { index: self.index, host: &g.input() })
+            p.evaluate_spatial(&ctx, &ex::spatial::SpatialRow::new(self.index, &g.input()))
         } else {
             p.evaluate(&ctx)
         }
@@ -2089,7 +2096,7 @@ impl<'a> Ctx<'a> {
             feature.id = id.as_ref().map(mvt::FeatureId::to_value);
             feature.geometry_type = Some(geometry_type(f.ty));
             let input = HostShape { geometry: &f.geometry, ty: f.ty, scale, tile: canonical };
-            let row = ex::spatial::Row { index, host: &input };
+            let row = ex::spatial::SpatialRow::new(index, &input);
             if !accepted && let Some(filter) = filter {
                 let ctx = self.eval_context(zoom).with_feature(&feature);
                 if !filter.evaluate_spatial(&ctx, &row).is_truthy() {
@@ -4097,7 +4104,7 @@ mod tests {
             let stored = host.store();
             let stored = stored.input();
             for h in [&host, &stored] {
-                let row = ex::spatial::Row { host: h, index: 0 };
+                let row = ex::spatial::SpatialRow::new(0, h);
                 let ctx = ex::EvalContext::new(&bare);
                 assert_eq!(within.try_evaluate_spatial(&ctx, &row).unwrap().is_truthy(), inside);
                 assert!(distance.try_evaluate_spatial(&ctx, &row).unwrap().as_f64().unwrap() > 0.);
@@ -4115,7 +4122,7 @@ mod tests {
             {"id":"a","source":"s","type":"circle","filter":["all",["has","keep"],inside]},
             {"id":"b","source":"s","type":"circle","filter":["<",distance,10]},
             {"id":"c","source":"s","type":"circle","filter":["all",["has","keep"],inside],
-             "paint":{"circle-radius":["case",inside,4,2]}}
+             "paint":{"circle-radius":["case",inside,["number",["feature-state","radius"],4],2]}}
         ]}));
         let transform = Transform::new([0., 0.], 0., 0., 32., 32., 1.);
         let images = crate::sprite::ImageMap::default();
@@ -4155,6 +4162,12 @@ mod tests {
             selected[0].spatial.as_ref().unwrap().input().paths().map(|p| p.collect::<Vec<_>>()).collect::<Vec<_>>(),
             tf.scaled_geometry(0)
         );
+        let plan = style.layers[2].property_plan([ex::style::Paint::CircleRadius]);
+        let mut scan = plan.scan(&ex::Environment::at_zoom(0.));
+        let state = ex::Object::from_iter([("radius".into(), Value::Number(9.))]);
+        for (input, radius) in [(None, 4.), (Some(&state), 9.), (None, 4.)] {
+            assert_eq!(selected[0].properties(&mut scan, input)[0].as_f64(), Some(radius));
+        }
     }
 
     #[test]

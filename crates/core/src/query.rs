@@ -404,7 +404,7 @@ impl FeatureIndex {
             }
             if let Some(filter) = &filter {
                 let host = record.shape.input();
-                let row = ex::spatial::Row { host: &host, index: record.index };
+                let row = ex::spatial::SpatialRow::new(record.index, &host);
                 let ctx = ex::EvalContext::at_zoom(tile.overscaled_z as f64).with_feature(&record.feature);
                 if !filter.evaluate_spatial(&ctx, &row).is_truthy() {
                     continue;

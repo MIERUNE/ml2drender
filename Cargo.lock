@@ -609,13 +609,14 @@ dependencies = [
 [[package]]
 name = "ml-style-vm"
 version = "0.1.0"
-source = "git+https://github.com/MIERUNE/ml-style-vm.git?rev=29170bfe3e9fd269613f4160a6400f4fc1ce5071#29170bfe3e9fd269613f4160a6400f4fc1ce5071"
+source = "git+https://github.com/MIERUNE/ml-style-vm.git?rev=3b99ce954dc9628da13919129c8db1de6963f8cc#3b99ce954dc9628da13919129c8db1de6963f8cc"
 dependencies = [
  "crc32fast",
  "foldhash",
  "hashbrown",
  "indexmap",
  "libm",
+ "serde_core",
  "serde_json",
  "spin",
  "unicode-normalization",
