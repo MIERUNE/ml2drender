@@ -2583,9 +2583,18 @@ impl Renderer {
             if src.stale_tiles.is_empty() || tj.tiles.is_empty() {
                 continue;
             }
-            // Include tiles known to be missing, which are not drawn.
-            let covering = self.covering(src).into_iter().map(|t| Self::data_tile(tj, t.canonical));
-            let used: BTreeSet<_> = self.resolve(src).0.into_iter().map(|(_, id)| id).chain(covering).collect();
+            // Also include tiles known to be missing, up to the ancestor drawn instead.
+            let mut used: BTreeSet<_> = self.resolve(src).0.into_iter().map(|(_, id)| id).collect();
+            for t in self.covering(src) {
+                let mut id = Self::data_tile(tj, t.canonical);
+                while let Some(None) = src.tiles.get(&id) {
+                    used.insert(id);
+                    if id.z <= tj.minzoom {
+                        break;
+                    }
+                    id = id.parent_at(id.z - 1);
+                }
+            }
             for t in used {
                 if src.stale_tiles.contains(&t) && src.tiles.contains_key(&t) {
                     out.insert(self.request_tile(id, tj, t));

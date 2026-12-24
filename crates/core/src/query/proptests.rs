@@ -1,0 +1,120 @@
+//! The grid only speeds up queries, and hits agree with the drawn pixels.
+
+use super::{Bounds, FeatureIndex};
+use crate::{Renderer, View, proptests::cases};
+use proptest::prelude::*;
+use serde_json::{Value as J, json};
+
+const SIZE: u32 = 256;
+
+fn geometry() -> impl Strategy<Value = J> {
+    let position = || (-190.0f64..190.0, -80.0f64..80.0).prop_map(|(x, y)| json!([x, y]));
+    let line = || prop::collection::vec(position(), 2..6);
+    prop_oneof![
+        position().prop_map(|p| json!({"type": "Point", "coordinates": p})),
+        line().prop_map(|p| json!({"type": "MultiPoint", "coordinates": p})),
+        line().prop_map(|p| json!({"type": "LineString", "coordinates": p})),
+        // A star-shaped ring never crosses itself. Fill and query disagree on crossings, as in GL JS.
+        (-150.0f64..150.0, -45.0f64..45.0, prop::collection::vec(1.0f64..35.0, 3..9)).prop_map(|(x, y, radii)| {
+            let step = std::f64::consts::TAU / radii.len() as f64;
+            let mut ring: Vec<_> = radii
+                .iter()
+                .enumerate()
+                .map(|(i, r)| json!([x + r * (i as f64 * step).cos(), y + r * (i as f64 * step).sin()]))
+                .collect();
+            ring.push(ring[0].clone());
+            json!({"type": "Polygon", "coordinates": [ring]})
+        }),
+    ]
+}
+
+fn draw(geometries: &[J], globe: bool, view: View, layers: J) -> (Vec<u8>, FeatureIndex) {
+    let features: Vec<J> = geometries
+        .iter()
+        .enumerate()
+        .map(|(i, g)| json!({"type": "Feature", "id": i, "properties": {}, "geometry": g}))
+        .collect();
+    let style = json!({
+        "version": 8, "projection": {"type": if globe { "globe" } else { "mercator" }},
+        "sources": {"s": {"type": "geojson", "data": {"type": "FeatureCollection", "features": features}}},
+        "layers": layers
+    });
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.enable_feature_queries();
+    assert!(r.needs().is_empty());
+    let pixels = r.render().unwrap();
+    (pixels, *r.take_feature_index().unwrap())
+}
+
+fn views() -> impl Strategy<Value = View> {
+    (-180.0f64..180.0, -60.0f64..60.0, 0.0f64..5.0, -180.0f64..180.0).prop_map(|(lng, lat, zoom, bearing)| View {
+        center: [lng, lat],
+        zoom,
+        bearing,
+        tiled: false,
+        ..View::tile(0, 0, 0, SIZE)
+    })
+}
+
+fn query(index: &FeatureIndex, bounds: Bounds) -> String {
+    index.query_json(&json!({"bounds": bounds}).to_string()).unwrap()
+}
+
+proptest! {
+    #![proptest_config(cases(64))]
+
+    #[test]
+    fn grid_queries_match_a_full_scan(
+        geometries in prop::collection::vec(geometry(), 1..12),
+        globe in any::<bool>(),
+        view in views(),
+        boxes in prop::collection::vec((-20.0f64..276.0, -20.0f64..276.0, 0.0f64..90.0, 0.0f64..90.0), 1..12),
+    ) {
+        let (_, mut index) = draw(&geometries, globe, view, json!([
+            {"id": "fill", "type": "fill", "source": "s"},
+            {"id": "line", "type": "line", "source": "s", "paint": {"line-width": 9, "line-offset": 5}},
+            {"id": "circle", "type": "circle", "source": "s", "paint": {"circle-radius": 40}}
+        ]));
+        let boxes: Vec<Bounds> = boxes.into_iter()
+            .flat_map(|(x, y, w, h)| [[x, y, x, y], [x, y, x + w, y + h]])
+            .collect();
+        let by_grid: Vec<String> = boxes.iter().map(|&b| query(&index, b)).collect();
+        // Without cells, every query scans all records.
+        index.cells.clear();
+        for (&bounds, hits) in boxes.iter().zip(&by_grid) {
+            prop_assert_eq!(hits, &query(&index, bounds), "{:?}", bounds);
+        }
+    }
+
+    #[test]
+    fn point_hits_match_the_drawn_pixels(
+        geometries in prop::collection::vec(geometry(), 1..5),
+        globe in any::<bool>(),
+        view in views(),
+        kind in prop::sample::select(vec!["fill", "line", "circle"]),
+        points in prop::collection::vec((1usize..255, 1usize..255), 64),
+    ) {
+        let paint = match kind {
+            "fill" => json!({"fill-antialias": false}),
+            "line" => json!({"line-width": 12}),
+            _ => json!({"circle-radius": 14}),
+        };
+        let filter = if kind == "fill" { json!(["==", ["geometry-type"], "Polygon"]) } else { json!(true) };
+        // Line hits ignore cap and join styles. Round ones draw the same area.
+        let layout = if kind == "line" { json!({"line-cap": "round", "line-join": "round"}) } else { json!({}) };
+        let (pixels, index) = draw(&geometries, globe, view, json!([{"id": "l", "type": kind, "source": "s", "filter": filter, "layout": layout, "paint": paint}]));
+        let alpha = |x: usize, y: usize| pixels[(y * SIZE as usize + x) * 4 + 3];
+        for (x, y) in points {
+            // Only pixels whose neighbors agree are clearly inside or outside.
+            let around: Vec<u8> = (y - 1..=y + 1).flat_map(|y| (x - 1..=x + 1).map(move |x| (x, y))).map(|(x, y)| alpha(x, y)).collect();
+            let [px, py] = [x as f64 + 0.5, y as f64 + 0.5];
+            let hit = query(&index, [px, py, px, py]) != "[]";
+            if around.iter().all(|&a| a == 255) {
+                prop_assert!(hit, "no hit on a drawn {} at {},{}", kind, x, y);
+            } else if around.iter().all(|&a| a == 0) && !(globe && kind == "line") {
+                // A globe narrows the drawn line toward its edge, but not the hit area.
+                prop_assert!(!hit, "a hit on nothing for {} at {},{}", kind, x, y);
+            }
+        }
+    }
+}

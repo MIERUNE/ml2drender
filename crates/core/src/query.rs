@@ -432,6 +432,9 @@ impl FeatureIndex {
 }
 
 #[cfg(test)]
+mod proptests;
+
+#[cfg(test)]
 mod spatial_tests {
     use crate::{Renderer, View};
     use serde_json::{Value, json};

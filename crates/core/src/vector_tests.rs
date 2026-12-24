@@ -17,6 +17,21 @@ fn tile(ty: mvt::GeomType, path: Vec<[i32; 2]>, props: &[(&str, Value)]) -> Vec<
     }])
 }
 
+/// One tile layer with a feature for each point.
+pub(crate) fn points(layer: &str, points: &[[i32; 2]]) -> Vec<u8> {
+    let feature = |(i, &p): (usize, &[i32; 2])| mvt::Feature {
+        ty: mvt::GeomType::Point,
+        id: Some(mvt::FeatureId::Mvt(i as u64)),
+        geometry: mvt::Geometry::from_paths(vec![vec![p]]),
+        properties: Properties::default(),
+    };
+    mvt::encode(&[mvt::Layer {
+        name: layer.into(),
+        extent: 4096,
+        features: points.iter().enumerate().map(feature).collect(),
+    }])
+}
+
 fn request(r: &Renderer) -> String {
     let needs = r.needs();
     assert_eq!(needs.len(), 1, "{needs:?}");
@@ -875,4 +890,23 @@ fn expired_tiles_follow_changes_in_availability() {
         r.provide(url, None);
     }
     assert_eq!(pixel(&mut r), [255, 0, 0, 255]);
+}
+
+/// A missing ancestor between the wanted tile and the one drawn can appear too.
+#[test]
+fn expired_missing_ancestors_are_requested_again() {
+    let style = json!({
+        "version": 8, "sources": {"r": {"type": "raster", "tiles": ["/{z}/{x}/{y}"], "tileSize": 64}},
+        "layers": [{"id": "r", "type": "raster", "source": "r"}]
+    });
+    let mut r = Renderer::new(&style.to_string(), View::tile(2, 0, 0, 64)).unwrap();
+    let png = |c: [u8; 4]| encode_png(&c.repeat(16), 4, 4).unwrap();
+    while let Some(need) = r.needs().first() {
+        r.provide(&need.url, (need.url == "/0/0/0").then(|| png([255, 0, 0, 255])).as_deref());
+    }
+    assert_eq!(r.render().unwrap()[..4], [255, 0, 0, 255]);
+    r.expire();
+    assert!(stale(&r).contains(&"/1/0/0".to_owned()));
+    r.provide("/1/0/0", Some(&png([0, 0, 255, 255])));
+    assert_eq!(r.render().unwrap()[..4], [0, 0, 255, 255]);
 }
