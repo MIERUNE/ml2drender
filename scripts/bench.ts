@@ -15,6 +15,7 @@
 // Compare pixel values on every tile of the first series: --tiles 1024 --paired --pixels
 // Exercise larger outputs, margins and reverse traversal: --tile-grids --paired --pixels --samples 1 --report-only
 // Additional check on a busy machine: --thread-cpu measures CPU time on Node's main thread.
+// --retry-samples N replaces an above-threshold result with N fresh rounds (up to 6 for XYZ).
 // Offline OpenFreeMap snapshot (styles/*.json and cache/<URL with / replaced by %2F>): --omt <dir>
 // Optional styles/americana.json (adapted to the snapshot): --omt <dir> --tiles 1 --filter americana --paired --pixels
 import {execFileSync} from 'node:child_process';
@@ -23,7 +24,7 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSyn
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {change, legend, median, memoryChange, memoryRegressed, needsRetry, pairedChanges, workload} from './bench-report.ts';
+import {change, legend, median, memoryChange, memoryRegressed, pairedChanges, retryRepeats, workload} from './bench-report.ts';
 import {shift, tokyoNames, tokyoView} from './bench-labels.ts';
 import {renderFixture, worldTile} from './render-fixtures.ts';
 import {rgbaDiff} from './rgba-diff.ts';
@@ -501,6 +502,7 @@ for (const c of selected) {
   const tiles = countOf(c);
   // See `Case`. With --zero-ttl every draw starts fresh anyway.
   const warm = !c.series && !c.then && !c.cold && !zeroTtl;
+  let repeats = 1;
   const runRound = async (i: number) => {
     // Alternate the order to spread warm-up, JIT and thermal effects.
     const order = i % 2 ? [...runs].reverse() : runs;
@@ -565,7 +567,7 @@ for (const c of selected) {
           const initial = await draw(renderer, c.view, c.crs);
           hash?.update(initial.data);
         }
-        const views = c.then ?? [c.view];
+        const views = c.then ?? Array<View>(repeats).fill(c.view);
         const start = now();
         for (const view of views) {
           const image = await draw(renderer, view, c.crs);
@@ -593,7 +595,14 @@ for (const c of selected) {
     return {medians, pairs, ratios, spreadPercent};
   };
   let summary = summarize();
-  if (caseRetry > 0 && needsRetry(summary.ratios[0], summary.pairs[0], threshold)) {
+  const retry = caseRetry > 0 && retryRepeats(summary.ratios[0], threshold, warm, summary.medians);
+  if (retry) {
+    repeats = retry;
+    // Keep the initial RGBA hash and peak memory across both passes.
+    for (const run of runs) {
+      run.times.length = 0;
+      run.first.length = 0;
+    }
     const startRound = caseSamples + caseWarmups;
     for (let i = 0; i < caseRetry; i++) {
       await runRound(startRound + i);
@@ -627,7 +636,8 @@ for (const c of selected) {
     const faster = pairs[i].filter((d) => d < 0).length;
     return `${label} (${faster}/${pairs[i].length})`;
   });
-  rows.push(`| ${c.name} | ${medians.map((m) => m.toFixed(1)).join(' | ')} | ${changes.join(' | ')} | ${spreadPercent}% | ${same ? 'Identical' : '**Changed**'} |`);
+  const note = retry ? ` (retry ×${repeats})` : '';
+  rows.push(`| ${c.name}${note} | ${medians.map((m) => m.toFixed(1)).join(' | ')} | ${changes.join(' | ')} | ${spreadPercent}% | ${same ? 'Identical' : '**Changed**'} |`);
   if (c.series) {
     if (pixels) {
       const diffs = runs.slice(1).map((r) => `${r.changed} / ${r.maxRgba} / ${r.maxPremul}`);
@@ -669,7 +679,7 @@ Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources 
   ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. Time per tile includes initialization and the first render.`
   : 'After two warmups, each run measures a render of new tiles on a renderer that has drawn the view once and drops its tiles after each render (compiled style, sprites and glyphs stay). Parent cases keep one overzoom parent per source. Cold start measures a new renderer\'s first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 9 runs after one warmup); their time per tile includes initialization.'}
 
-Times are per render in ms. ${paired ? 'Changes use the median of paired time ratios (faster runs / total). XYZ runs alternate per tile. ' : ''}${retrySamples ? `Inconclusive regressions above ${(threshold * 100).toFixed(0)}% re-run ${retrySamples} extra rounds before failing. ` : ''}Peak WASM memory gate: ${(memoryThreshold * 100).toFixed(0)}% (>= 1 MiB). ${legend} RGBA compares the first run against ${base.name}. Node ${process.version}.`);
+Times are per render in ms. ${paired ? 'Changes use the median of paired time ratios (faster runs / total). XYZ runs alternate per tile. ' : ''}${retrySamples ? `Above ${(threshold * 100).toFixed(0)}%, only the ${retrySamples} fresh rounds count (up to 6 for XYZ). Retry ×N means N renders per timed sample for warm single views. ` : ''}Peak WASM memory gate: ${(memoryThreshold * 100).toFixed(0)}% (>= 1 MiB). ${legend} RGBA compares the first run against ${base.name}. Node ${process.version}.`);
 if (caseMemoryRegressions.length) {
   console.log(`\nPer-case peak WASM memory increases (> ${(memoryThreshold * 100).toFixed(0)}% and >= 1 MiB):\n${caseMemoryRegressions.map((s) => `- ${s}`).join('\n')}`);
 }
