@@ -79,7 +79,8 @@ export interface PresentedMapStore {
 export interface MapSession {
   /** Observe the displayed frame independently of redraw requests and in-flight updates. */
   readonly presented: PresentedMapStore;
-  /** Capture inputs including image bytes now. A different submission supersedes any unpublished one. */
+  /** Capture inputs including image bytes now. A different valid submission supersedes any unpublished one.
+   * After a rejection the latest valid submission still applies. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
   /** Notify the host on publication and progressive resource arrival. Returns an unsubscribe function. */
   subscribe(invalidate: () => void): () => void;
@@ -133,6 +134,8 @@ interface Pending extends Composition {
   view: CoreView;
   promise: Promise<SubmitOutcome>;
   resolve: (outcome: SubmitOutcome) => void;
+  /** The previous submission, still unvalidated. It takes over if this one is rejected. */
+  fallback?: Pending;
 }
 
 interface Applied extends Composition {
@@ -191,14 +194,26 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
   const observers = new Set<() => void>();
 
   function notifyAll(subscriptions: Set<() => void>) {
+    // One failing subscriber must not hide the change from the others.
+    const errors: unknown[] = [];
     for (const notify of [...subscriptions]) {
-      if (subscriptions.has(notify)) notify();
+      try {
+        if (subscriptions.has(notify)) notify();
+      } catch (error) {
+        errors.push(error);
+      }
     }
+    if (errors.length) throw errors[0];
+  }
+
+  function settle(last: Pending | undefined, status: 'superseded' | 'disposed') {
+    for (let entry = last; entry; entry = entry.fallback) entry.resolve({ status });
   }
 
   function cancel(status: 'superseded' | 'disposed') {
-    pending?.resolve({ status });
+    const last = pending;
     pending = undefined;
+    settle(last, status);
   }
 
   function submit(next: MapSnapshot): Promise<SubmitOutcome> {
@@ -216,10 +231,13 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       const input = capture({ style, overlays, view, globalState, featureState }, current?.input, immutable) as MapSnapshot;
       path = 'images';
       const images = captureImages(next.images, current?.images, immutable);
-      if (pending && equalImages(images, pending.images) && capture(input, pending.input) === pending.input) return pending.promise;
-      // Returning to A while B is pending must also cancel B.
-      cancel('superseded');
+      const queued = pending?.input;
+      const repeated = queued && capture(input, queued) as MapSnapshot;
+      const sameImages = equalImages(images, pending?.images);
+      if (pending && sameImages && repeated === queued) return pending.promise;
       if (current && input === current.input && images === current.images) {
+        // Returning to A while B is pending must also cancel B.
+        cancel('superseded');
         return Promise.resolve({ status: 'unchanged', revision: current.revision, diagnostics: current.diagnostics });
       }
       path = 'view';
@@ -230,11 +248,17 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       const composed = compose(input, current);
       let resolve!: Pending['resolve'];
       const promise = new Promise<SubmitOutcome>(settle => { resolve = settle; });
-      pending = { ...composed, images, view: camera, promise, resolve };
+      // Only the style and images can still fail. Keep an unvalidated B as a fallback for C,
+      // unless both would pass or fail together. A long wait then holds one entry per style.
+      let fallback = pending;
+      if (fallback && sameImages && repeated!.style === queued!.style && repeated!.overlays === queued!.overlays) {
+        fallback.resolve({ status: 'superseded' });
+        fallback = fallback.fallback;
+      }
+      pending = { ...composed, images, view: camera, promise, resolve, fallback };
       schedule();
       return promise;
     } catch (error) {
-      cancel('superseded');
       return Promise.resolve(rejected(path, error));
     }
   }
@@ -311,10 +335,11 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       };
       pending = undefined;
       request.resolve({ status: 'applied', revision, diagnostics });
+      settle(request.fallback, 'superseded');
     } catch (error) {
       staged?.dispose();
       if (request && request === pending) {
-        pending = undefined;
+        pending = request.fallback;
         request.resolve(rejected(path, error));
       }
       return;
