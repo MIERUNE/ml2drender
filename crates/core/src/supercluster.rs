@@ -3,7 +3,7 @@
 //! the order of features in a tile and the order `clusterProperties` are reduced in.
 
 use crate::expression::js::{number_to_string as js_number_to_string, round as js_round};
-use crate::expression::{EvalContext, Object, Value};
+use crate::expression::{EvalContext, Feature as VmFeature, Object, Value};
 use crate::mvt::{Feature, GeomType, Layer};
 use std::sync::Arc;
 
@@ -216,18 +216,6 @@ pub struct ClusterIndex {
     cluster_props: Vec<Object>,
 }
 
-fn eval(
-    scan: &mut crate::expression::ExpressionScan<'_>,
-    props: &crate::expression::Properties,
-    accumulated: Option<Value>,
-) -> Value {
-    let parts = crate::expression::FeatureParts::new(props);
-    let mut ctx =
-        EvalContext::default().with_feature_parts(parts).with_supported_script(&crate::symbol::is_supported_script);
-    ctx.accumulated = accumulated;
-    scan.evaluate(&ctx)
-}
-
 impl ClusterIndex {
     pub fn new(points: Vec<Point>, options: Options) -> ClusterIndex {
         let max_zoom = options.max_zoom as usize;
@@ -271,12 +259,13 @@ impl ClusterIndex {
         if item.num > 1 {
             return self.cluster_props[item.prop as usize].clone();
         }
-        let props = crate::expression::Properties::Object(self.points[item.id as usize].props.clone());
+        let feature = VmFeature::from_properties(self.points[item.id as usize].props.clone());
+        let ctx = EvalContext::new(&feature).with_supported_script(&crate::symbol::is_supported_script);
         self.options
             .properties
             .iter()
             .zip(map_scans.iter_mut())
-            .map(|(p, scan)| (p.name.clone(), eval(scan, &props, None)))
+            .map(|(p, scan)| (p.name.clone(), scan.evaluate(&ctx)))
             .collect()
     }
 
@@ -322,12 +311,13 @@ impl ClusterIndex {
                             prop_index = self.cluster_props.len() as i64;
                             self.cluster_props.push(p);
                         }
-                        let other =
-                            crate::expression::Properties::Object(Arc::new(self.map(&tree.data[n], &mut map_scans)));
+                        let other = VmFeature::from_properties(self.map(&tree.data[n], &mut map_scans));
+                        let mut ctx =
+                            EvalContext::new(&other).with_supported_script(&crate::symbol::is_supported_script);
                         let acc = &mut self.cluster_props[prop_index as usize];
                         for (p, scan) in props_spec.iter().zip(reduce_scans.iter_mut()) {
-                            let v = eval(scan, &other, acc.get(&p.name).cloned());
-                            acc.insert(p.name.clone(), v);
+                            ctx.accumulated = acc.get(&p.name).cloned();
+                            acc.insert(p.name.clone(), scan.evaluate(&ctx));
                         }
                     }
                 }

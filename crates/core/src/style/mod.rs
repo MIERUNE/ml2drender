@@ -5,8 +5,8 @@ mod filter;
 use crate::expression as ex;
 use crate::hash::HashMap;
 use crate::render::raster::LayerBlend;
-use crate::transition::{PartialTransition, TransitionTiming};
 pub use ex::PropertyValue;
+use ex::style::Transition;
 use serde_json::Value as J;
 use std::rc::Rc;
 
@@ -17,7 +17,6 @@ pub struct Layer {
     pub filter_id: usize,
     pub blend: Option<LayerBlend>,
     pub promote_id: Option<String>,
-    pub paint_transitions: HashMap<ex::style::Paint, PartialTransition>,
     // Compile after filtering finds drawable features. Layers sharing layout can have different paint.
     pub line_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
     pub fill_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
@@ -38,27 +37,11 @@ impl Clone for Layer {
         layer.bucket_id = self.bucket_id;
         layer.filter_id = self.filter_id;
         layer.promote_id = self.promote_id.clone();
-        layer.paint_transitions = self.paint_transitions.clone();
         layer
     }
 }
 
 impl Layer {
-    pub(crate) fn transitions(raw: &J) -> HashMap<ex::style::Paint, PartialTransition> {
-        let mut map = HashMap::default();
-        if let Some(paint) = raw.get("paint").and_then(J::as_object) {
-            for (k, v) in paint {
-                if let Some(base) = k.strip_suffix("-transition")
-                    && let Some(key) = <ex::style::Paint as ex::style::Key>::from_name(base)
-                    && let Some(tr) = PartialTransition::parse(v)
-                {
-                    map.insert(key, tr);
-                }
-            }
-        }
-        map
-    }
-
     pub(crate) fn prepare(
         index: usize,
         spec: ex::style::Layer,
@@ -87,7 +70,6 @@ impl Layer {
             filter_id: filter_batch.as_ref().map_or(index, |group| group.index()),
             blend,
             promote_id: None,
-            paint_transitions: HashMap::default(),
             line_plan: Default::default(),
             fill_plan: Default::default(),
             circle_plan: Default::default(),
@@ -152,7 +134,7 @@ pub struct Style {
     /// Global state keys read by `projection.type`.
     pub projection_state_keys: std::collections::BTreeSet<String>,
     /// Root `transition` defaults (`{ duration: 300, delay: 0 }` when omitted).
-    pub transition: TransitionTiming,
+    pub transition: Transition,
 }
 
 pub fn blend_at(layer: &ex::style::Layer, ctx: &ex::EvalContext) -> LayerBlend {
@@ -177,12 +159,6 @@ impl Style {
         let font_faces = crate::symbol::opentype::FontFaces::parse(&json["font-faces"]).map(Rc::new);
         // The compiled sky also contains defaults. Only an explicit blend opts in.
         let has_atmosphere = json.pointer("/sky/atmosphere-blend").is_some();
-        let transition = TransitionTiming::from_root(json.get("transition"));
-        let layer_transitions: Vec<HashMap<ex::style::Paint, PartialTransition>> = json
-            .get("layers")
-            .and_then(J::as_array)
-            .map(|layers| layers.iter().map(Layer::transitions).collect())
-            .unwrap_or_default();
         // Keep lenient rendering of malformed styles without exposing ambiguous edits.
         let (parsed, editor) = ex::style::Style::parse_lenient_with_editor(json);
         let parts = parsed.into_parts();
@@ -190,10 +166,8 @@ impl Style {
             .sky
             .filter(|_| has_atmosphere)
             .map(|sky| Rc::new(crate::render::atmosphere::Atmosphere::new(sky, parts.light)));
-        let (mut layers, symbols) = Self::prepare_layers(&parts.layers);
-        for (layer, transitions) in layers.iter_mut().zip(layer_transitions) {
-            layer.paint_transitions = transitions;
-        }
+        let (layers, symbols) = Self::prepare_layers(&parts.layers);
+        let transition = parts.transition.unwrap_or_default();
         let state_readers = layers.iter().enumerate().filter_map(|(i, layer)| state_reader(i, layer)).collect();
         let sprites = parts
             .sprites
@@ -244,11 +218,7 @@ impl Style {
 
     // The editor has committed its permutation. Keep plans and stable slots with
     // their layers, and translate the small lists that address draw positions.
-    pub(crate) fn prepare_order(
-        &mut self,
-        changes: &ex::style::LayerChanges,
-        additions: &HashMap<&str, (usize, &J)>,
-    ) -> Vec<usize> {
+    pub(crate) fn prepare_order(&mut self, changes: &ex::style::LayerChanges) -> Vec<usize> {
         use ex::style::LayerType;
         let editor = self.editor.as_ref().unwrap();
         let n = editor.layers().len();
@@ -265,7 +235,6 @@ impl Style {
             let spec = &editor.layers()[i];
             let mut layer = Layer::prepare(self.next_layer, spec.clone(), None);
             self.next_layer += 1;
-            layer.paint_transitions = Layer::transitions(additions[spec.id()].1);
             if let (Some(id), Some(name)) = (spec.source(), spec.source_layer()) {
                 layer.promote_id = self.promote_ids.get(id).map(|p| crate::promoted_key(p, name));
             }
