@@ -453,6 +453,86 @@ for (const legacy of [false, true]) {
     session.dispose();
   }
 }
+// Expired resources stay on screen while they load again. Ages follow the injected clock, not `nowMs`.
+for (const progressive of [true, false]) {
+  let time = 0;
+  let color = 'red';
+  let fail = false;
+  let loads = 0;
+  let notices = 0;
+  const errors: unknown[] = [];
+  const point = () => new TextEncoder().encode(JSON.stringify({ type: 'Feature', properties: { color }, geometry: { type: 'Point', coordinates: [0, 0] } }));
+  const session = createMapSession({
+    wasm, progressive, cache: { ttlMs: 1000, clock: () => time }, onError: error => errors.push(error),
+    loadResource: async () => { loads++; if (fail) throw new Error('offline'); return point(); },
+  });
+  session.subscribe(() => { notices++; });
+  const input = (background: string): Parameters<typeof session.submit>[0] => ({
+    view: { center: [0, 0], width: 16, height: 16, zoom: 1 },
+    style: { version: 8, sources: { g: { type: 'geojson', data: 'test://point' } }, layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': background } },
+      { id: 'dot', type: 'circle', source: 'g', paint: { 'circle-color': ['get', 'color'], 'circle-radius': 4 } },
+    ] },
+  });
+  const settle = async () => { for (let i = 0; i < 4; i++) await nextTurn(); };
+  const draw = async (nowMs: number) => {
+    const { image } = (await session.render(nowMs))!;
+    assert.equal(image.isLoading, false);
+    return [centerPixel(image.data, 16), [...image.data.subarray(0, 4)]];
+  };
+  const red = [255, 0, 0, 255], blue = [0, 0, 255, 255], white = [255, 255, 255, 255];
+  await session.submit(input('white'));
+  await session.render(0);
+  await settle();
+  assert.deepEqual(await draw(0), [red, white]);
+  assert.equal(loads, 1);
+  // Hours of map time do not age the data.
+  assert.deepEqual(await draw(1e7), [red, white]);
+  assert.equal(loads, 1);
+
+  // Expire in the middle of a transition.
+  await session.submit(input('black'));
+  await draw(1e7);
+  color = 'blue';
+  time = 1000;
+  notices = 0;
+  const [dot, background] = await draw(1e7 + 150);
+  assert.deepEqual(dot, red);
+  assert.ok(background[0] > 0 && background[0] < 255, 'the transition continues');
+  assert.equal(loads, 2);
+  await settle();
+  assert.equal(notices, 1);
+  assert.deepEqual(await draw(1e7 + 150), [blue, background]);
+  assert.equal(loads, 2);
+
+  // A failed refresh keeps the picture. Retries wait longer each time.
+  fail = true;
+  let expected = 2;
+  for (const [at, requests] of [[2000, true], [2999, false], [3000, true], [4999, false], [5000, true]] as const) {
+    time = at;
+    await draw(1e7 + 500);
+    await settle();
+    if (requests) expected++;
+    assert.equal(loads, expected, `at ${at}`);
+    assert.equal(errors.length, expected - 2);
+  }
+  assert.equal(notices, 1);
+  fail = false;
+  color = 'red';
+  time = 9000;
+  assert.deepEqual((await draw(1e7 + 500))[0], blue);
+  await settle();
+  assert.equal(notices, 2);
+  assert.deepEqual((await draw(1e7 + 500))[0], red);
+
+  // A style change keeps an expired renderer too.
+  time = 20000;
+  await session.submit(input('white'));
+  assert.deepEqual((await draw(1e7 + 500))[0], red);
+  session.dispose();
+}
+console.log('ok: expired resources refresh in place');
+
 // A host that draws once per notification still shows every tile that loads
 // when another fails, whichever settles first. A failure must not cause a retry loop.
 {
@@ -469,8 +549,9 @@ for (const legacy of [false, true]) {
       const errors: unknown[] = [];
       const log = mock.method(console, 'error', (error: unknown) => { errors.push(error); });
       const requests = new Map<string, PromiseWithResolvers<Uint8Array>[]>();
+      let time = 0;
       const session = createMapSession({
-        wasm, progressive: true, onError: handled ? error => errors.push(error) : undefined,
+        wasm, progressive: true, cache: { clock: () => time }, onError: handled ? error => errors.push(error) : undefined,
         loadResource: url => {
           const request = Promise.withResolvers<Uint8Array>();
           requests.set(url, [...requests.get(url) ?? [], request]);
@@ -510,13 +591,17 @@ for (const legacy of [false, true]) {
       assert.equal(log.mock.callCount(), handled ? 0 : 1);
       assert.equal(shown!.isLoading, true);
 
-      // Any later draw retries once. A second failure stays quiet too.
+      // A draw retries once the delay is over. A second failure stays quiet too.
+      await session.render();
+      assert.equal(requests.get(bad)!.length, 1);
+      time = 1000;
       await session.render();
       const retry = requests.get(bad)!.at(-1)!;
       assert.equal(requests.get(bad)!.length, 2);
       retry.reject(failure);
       await flush();
       assert.equal(requests.get(bad)!.length, 2);
+      time = 3000;
       await session.render();
       requests.get(bad)!.at(-1)!.resolve(tile);
       await flush();

@@ -1,7 +1,7 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
-  abortReason, type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
+  abortReason, type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
   fetchResource, type InitOptions as CommonInitOptions, type RenderResult, styleJson, StyleSnapshot,
   type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
 } from './api.ts';
@@ -85,6 +85,8 @@ interface WasmExports {
   renderer_trim_tiles(handle: number, keepParent: number): void;
   renderer_set_keep_buckets(handle: number, keep: number): void;
   renderer_needs(handle: number): number;
+  renderer_expire(handle: number): void;
+  renderer_stale(handle: number): number;
   renderer_provide(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, found: number): void;
   renderer_provide_part?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, total: number): void;
   renderer_render_frame(handle: number, oldest: number, time: number): number;
@@ -121,6 +123,8 @@ interface Core {
   retired: boolean;
   subscriptions?: Map<Promise<void>, { url: string; needed: boolean }>;
   backgroundErrors?: Map<string, unknown>;
+  /** When to request a failed background download again. */
+  retries?: Map<string, { failures: number; at: number }>;
   uses: number;
   pending: Requests;
   lastGlobalState?: string | null;
@@ -136,6 +140,7 @@ interface PendingRequest {
 type Requests = Map<string, PendingRequest>;
 // Bound the lifetime of a zero-TTL core even under continuous traffic.
 const OVERLAP_RENDERS = 16;
+const MAX_RETRY_MS = 60_000;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -359,8 +364,9 @@ class WasmBackend implements Backend {
   isLoading = false;
   private readonly onInvalidate?: () => void;
   private readonly onError?: (error: unknown) => void;
-  /** Whether a failed download asks for a redraw, which requests it again. */
-  private readonly redrawOnError: boolean;
+  /** Set for a session. A failed download then neither asks for a redraw nor fails one. */
+  private readonly onArrival?: () => void;
+  private readonly clock: () => number;
 
   private readonly module: WebAssembly.Module | undefined;
   private readonly instance: Promise<WasmExports>;
@@ -388,9 +394,10 @@ class WasmBackend implements Backend {
     tiles: TileRetention,
     fadeDuration: number,
     queryable: boolean,
+    clock: () => number,
     onInvalidate?: () => void,
     onError?: (error: unknown) => void,
-    redrawOnError = true,
+    onArrival?: () => void,
   ) {
     this.module = module;
     this.instance = instance;
@@ -405,7 +412,8 @@ class WasmBackend implements Backend {
     this.queryable = queryable;
     this.onInvalidate = onInvalidate;
     this.onError = onError;
-    this.redrawOnError = redrawOnError;
+    this.onArrival = onArrival;
+    this.clock = clock;
   }
 
   async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
@@ -514,9 +522,7 @@ class WasmBackend implements Backend {
     this.guardWasm(() => {
       const w = this.wasm;
       const next = isLocalStyle(this.style) ? {json, glyphs: this.style.glyphs, key: Symbol()} : encoder.encode(json);
-      const now = performance.now();
-      const live = this.core && !this.core.retired && this.core.active === 0
-        && (this.ttlMs === 0 ? this.core.uses < OVERLAP_RENDERS : now - this.core.createdAt < this.ttlMs)
+      const live = this.core && !this.core.retired && this.core.active === 0 && !this.outdated(this.core)
         ? this.core : undefined;
       if (live && next instanceof Uint8Array) {
         if (!this.withBytes(next, (ptr, len) => w.renderer_set_style(live.handle, ptr, len))) {
@@ -553,9 +559,7 @@ class WasmBackend implements Backend {
     this.guardWasm(() => {
       const w = this.wasm;
       const bytes = encoder.encode(json);
-      const now = performance.now();
-      const live = this.core && !this.core.retired && this.core.active === 0
-        && (this.ttlMs === 0 ? this.core.uses < OVERLAP_RENDERS : now - this.core.createdAt < this.ttlMs)
+      const live = this.core && !this.core.retired && this.core.active === 0 && !this.outdated(this.core)
         ? this.core : undefined;
       if (live) {
         if (!this.withBytes(bytes, (ptr, len) => w.renderer_apply_layer_edits(live.handle, ptr, len))) {
@@ -563,7 +567,7 @@ class WasmBackend implements Backend {
         }
       } else {
         // Validate on a fresh core (with prior edits replayed) so invalid edits fail atomically.
-        const core = this.createCore([0, 0, 0, 0, 256, 256, 1, 0, 0], now, new Map());
+        const core = this.createCore([0, 0, 0, 0, 256, 256, 1, 0, 0], new Map());
         const { handle } = core;
         let keep = false;
         try {
@@ -625,6 +629,7 @@ class WasmBackend implements Backend {
     // Rebuild URL mappings before in-flight downloads can finish. The next
     // frame starts any new requests. A shared URL keeps its subscription.
     const needed = new Set(this.wasm.renderer_needs(core.handle) ? outputText(this.wasm).split('\n') : []);
+    if (this.wasm.renderer_stale(core.handle)) for (const url of outputText(this.wasm).split('\n')) needed.add(url);
     for (const sub of core.subscriptions?.values() ?? []) sub.needed = needed.has(sub.url);
     if (core.backgroundErrors) {
       for (const url of core.backgroundErrors.keys()) if (!needed.has(url)) core.backgroundErrors.delete(url);
@@ -770,36 +775,17 @@ class WasmBackend implements Backend {
         if (round >= 32) throw new Error('Resource requests did not settle');
         const urls = outputText(this.wasm).split('\n');
         if (notify) {
-          const subscriptions = core.subscriptions ??= new Map();
-          for (const url of urls) {
-            const request = this.fetch(core, url, ticket);
-            // Refresh the ticket every frame, but subscribe only once.
-            const existing = subscriptions.get(request);
-            if (existing) {
-              existing.needed = true;
-              continue;
-            }
-            const subscription = { url, needed: true };
-            subscriptions.set(request, subscription);
-            const current = () => !this.disposed && !core.retired && subscription.needed;
-            let redraw = true;
-            void request.catch(error => {
-              redraw = this.redrawOnError;
-              if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
-              if (!current()) return;
-              if (this.onError) this.onError(error);
-              else (core.backgroundErrors ??= new Map()).set(url, error);
-            }).finally(() => {
-              subscriptions.delete(request);
-              if (redraw && current()) notify();
-            });
-          }
+          for (const url of urls) this.follow(core, url, ticket, notify, !!this.onArrival);
           break;
         }
         await Promise.all(urls.map((url) => this.fetch(core, url, ticket, signal)));
       }
       throwIfAborted(signal);
       this.assertUsable();
+      const arrived = this.onArrival ?? this.onInvalidate;
+      if (arrived && !view.tiled && !source.length && w.renderer_stale(core.handle)) {
+        for (const url of outputText(w).split('\n')) this.follow(core, url, ticket, arrived, true);
+      }
       // Tickets increase, so the first in the set is the oldest in progress.
       const oldest = this.tickets.values().next().value!;
       if (!finish(core.handle, oldest)) throw new Error(outputText(this.wasm));
@@ -813,6 +799,46 @@ class WasmBackend implements Backend {
       this.tickets.delete(ticket);
       if (!brokenInstances.has(w)) this.release(core);
     }
+  }
+
+  /** Download in the background and notify. An optional download leaves the picture as it is
+   * when it fails, and later renders request it again after a growing delay. */
+  private follow(core: Core, url: string, ticket: number, notify: () => void, optional: boolean): void {
+    if (optional && this.clock() < (core.retries?.get(url)?.at ?? -Infinity)) return;
+    const subscriptions = core.subscriptions ??= new Map();
+    const request = this.fetch(core, url, ticket);
+    // Refresh the ticket every frame, but subscribe only once.
+    const existing = subscriptions.get(request);
+    if (existing) {
+      existing.needed = true;
+      return;
+    }
+    const subscription = { url, needed: true };
+    subscriptions.set(request, subscription);
+    const current = () => !this.disposed && !core.retired && subscription.needed;
+    let redraw = true;
+    void request.then(() => { core.retries?.delete(url); }, error => {
+      redraw = !optional;
+      if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(this.wasm);
+      if (this.disposed || core.retired) return;
+      if (optional) this.postpone(core, url);
+      if (!current()) return;
+      if (this.onError) this.onError(error);
+      else if (optional) console.error(error);
+      else (core.backgroundErrors ??= new Map()).set(url, error);
+    }).finally(() => {
+      subscriptions.delete(request);
+      if (redraw && current()) notify();
+    });
+  }
+
+  private postpone(core: Core, url: string): void {
+    const now = this.clock();
+    const retries = core.retries ??= new Map();
+    // Forget URLs that no render has asked for since.
+    for (const [key, { at }] of retries) if (now - at > MAX_RETRY_MS) retries.delete(key);
+    const failures = (retries.get(url)?.failures ?? 0) + 1;
+    retries.set(url, { failures, at: now + Math.min(MAX_RETRY_MS, 1000 * 2 ** (failures - 1)) });
   }
 
   // Share the download, but deliver it once per core with that core's newest ticket.
@@ -901,7 +927,7 @@ class WasmBackend implements Backend {
     });
   }
 
-  private createCore(args: ViewArgs, createdAt: number, pending: Requests): Core {
+  private createCore(args: ViewArgs, pending: Requests): Core {
     const style = this.style;
     let handle: number;
     if (style instanceof Uint8Array) {
@@ -924,7 +950,7 @@ class WasmBackend implements Backend {
       if (editsJson && !this.withBytes(encoder.encode(editsJson), (ptr, len) => this.wasm.renderer_apply_layer_edits(handle, ptr, len))) {
         throw new Error(outputText(this.wasm));
       }
-      const core = { handle, createdAt, active: 0, retired: false, uses: 0, pending, lastGlobalState: null };
+      const core = { handle, createdAt: this.clock(), active: 0, retired: false, uses: 0, pending, lastGlobalState: null };
       if (this.images) this.writeImages(core, this.images);
       return core;
     } catch (error) {
@@ -933,15 +959,33 @@ class WasmBackend implements Backend {
     }
   }
 
+  /** Whether renders keep an expired core and update its resources in the background. */
+  private get revalidates(): boolean {
+    return this.ttlMs > 0 && !!(this.onArrival ?? this.onInvalidate);
+  }
+
+  private expired(core: Core): boolean {
+    return this.clock() - core.createdAt >= this.ttlMs;
+  }
+
+  /** Whether the next render needs a new core. */
+  private outdated(core: Core): boolean {
+    if (this.ttlMs === 0) return core.uses >= OVERLAP_RENDERS;
+    return !this.revalidates && this.expired(core);
+  }
+
   /**
-   * The current WASM renderer, replaced once older than the cache TTL. With a TTL of 0, renders
+   * The current WASM renderer, replaced once older than the cache TTL. A host that takes
+   * notifications keeps it, with its transitions, and replaces the resources instead. With a TTL of 0, renders
    * that overlap share one (up to `OVERLAP_RENDERS`), freed when the last of them ends.
    */
   private acquire(args: ViewArgs): Core {
     this.assertUsable();
-    const now = performance.now();
-    const zero = this.ttlMs === 0;
-    if (this.core && (zero ? this.core.uses >= OVERLAP_RENDERS : now - this.core.createdAt >= this.ttlMs)) {
+    if (this.core && this.revalidates && this.expired(this.core)) {
+      this.wasm.renderer_expire(this.core.handle);
+      this.core.createdAt = this.clock();
+    }
+    if (this.core && this.outdated(this.core)) {
       this.core.retired = true;
       if (this.core.active === 0) this.wasm.renderer_free(this.core.handle);
       this.core = undefined;
@@ -950,7 +994,7 @@ class WasmBackend implements Backend {
     if (!core) {
       // Expiring a positive TTL starts a new generation of requests. Zero-TTL
       // batches may still share downloads with an earlier, active batch.
-      core = this.createCore(args, now, zero ? this.pending : new Map());
+      core = this.createCore(args, this.ttlMs === 0 ? this.pending : new Map());
       this.core = core;
     }
     core.active++;
@@ -1007,7 +1051,7 @@ export class MapRenderer extends BaseMapRenderer {
 }
 
 async function createBackend(
-  style: StyleSpecification, options: InitOptions, queryable = false, redrawOnError = true,
+  style: StyleSpecification, options: InitOptions, queryable = false, onArrival?: () => void,
 ): Promise<WasmBackend> {
   const ttlMs = cacheTtl(options);
   const tiles = cacheTiles(options);
@@ -1034,7 +1078,7 @@ async function createBackend(
   }
   return new WasmBackend(
     options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
-    options.onInvalidate, options.onError, redrawOnError,
+    cacheClock(options), options.onInvalidate, options.onError, onArrival,
   );
 }
 
@@ -1045,16 +1089,16 @@ export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & Sna
    * with the default cache, and to `false` with `cache.ttlMs: 0` or a `cache.tiles` other than `"lru"`. */
   progressive?: boolean;
   /** Receive a failed download in progressive mode. Defaults to `console.error`. The session keeps
-   * drawing the resources it has. The next render requests the failed one again. */
+   * drawing the resources it has. Later renders request the failed one again, at first after a
+   * second and then after a delay that doubles up to a minute. */
   onError?: (error: unknown) => void;
 };
 
 /** Create a declarative map session. Submissions can start before Wasm finishes loading. */
 export function createMapSession(options: SessionOptions = {}): MapSession {
   const { queryable, onError = (error: unknown) => console.error(error) } = options;
-  // A failure leaves the picture unchanged. Redrawing for it would retry in a loop.
   return createSession(async (style, invalidate) => {
     const progressive = options.progressive ?? (cacheTtl(options) > 0 && cacheTiles(options) === 'lru');
-    return createBackend(style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError }, queryable, false);
+    return createBackend(style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError }, queryable, invalidate);
   }, options);
 }

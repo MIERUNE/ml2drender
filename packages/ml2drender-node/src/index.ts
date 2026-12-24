@@ -11,7 +11,7 @@ import { createRequire } from 'node:module';
 import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/feature-state.ts';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheTiles, cacheTtl,
+  type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
   fetchResource, type InitOptions, type RenderResult, styleJson, StyleSnapshot, throwIfAborted,
   type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention,
 } from '../../ml2drender/src/api.ts';
@@ -109,17 +109,19 @@ class NativeBackend implements Backend {
   #disposed = false;
   readonly #loadResource: NonNullable<InitOptions['loadResource']>;
   readonly #ttlMs: number;
+  readonly #clock: () => number;
   readonly #tiles: TileRetention;
   readonly #queryable: boolean;
   /** The reused core (none with a TTL of 0). */
   #core: { native: NativeRenderer; createdAt: number; lastGlobalState?: string | null } | undefined;
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, queryable: boolean) {
+  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean) {
     this.#style = style;
     this.snapshot = snapshot;
     this.#loadResource = loadResource;
     this.#ttlMs = ttlMs;
+    this.#clock = clock;
     this.#tiles = tiles;
     this.#queryable = queryable;
   }
@@ -191,7 +193,7 @@ class NativeBackend implements Backend {
   }
 
   setStyle(json: string, snapshot: StyleSnapshot): void {
-    const now = performance.now();
+    const now = this.#clock();
     if (this.#core && now - this.#core.createdAt < this.#ttlMs) {
       this.#core.native.setStyle(json);
       this.#core.lastGlobalState = undefined;
@@ -310,7 +312,7 @@ class NativeBackend implements Backend {
 
   /** The current core, replaced once older than the cache TTL. With a TTL of 0, each render gets its own. */
   #acquire(): NativeRenderer {
-    const now = performance.now();
+    const now = this.#clock();
     if (this.#core && now - this.#core.createdAt < this.#ttlMs) return this.#core.native;
     const native = this.#createNative(this.#style);
     const editsJson = this.snapshot.replay;
@@ -339,7 +341,7 @@ export class MapRenderer extends BaseMapRenderer {
 
 function createBackend(style: StyleSpecification, options: InitOptions, queryable = false) {
   const ttlMs = cacheTtl(options);
-  return new NativeBackend(styleJson(style), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), queryable);
+  return new NativeBackend(styleJson(style), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable);
 }
 
 /** Create a declarative map session. The first submission initializes the renderer. */

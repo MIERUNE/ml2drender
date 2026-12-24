@@ -346,6 +346,27 @@ pub unsafe extern "C" fn renderer_needs(r: *mut Renderer) -> usize {
     needs.len()
 }
 
+/// Mark downloaded tiles, images and source documents as out of date, but keep drawing them.
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_expire(r: *mut Renderer) {
+    unsafe { &mut *r }.expire();
+}
+
+/// Like `renderer_needs`, for the expired resources of the current view.
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_stale(r: *mut Renderer) -> usize {
+    clear_out();
+    let stale = unsafe { &*r }.stale();
+    set_out(stale.iter().map(|n| n.url.as_str()).collect::<Vec<_>>().join("\n").into_bytes());
+    stale.len()
+}
+
 /// `found == 0` means the host could not fetch the URL.
 ///
 /// # Safety
