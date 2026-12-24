@@ -1,0 +1,65 @@
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -18,7 +18,7 @@
+ mod frame_bench;
+ pub(crate) mod geojson;
+ mod hash;
+-mod image;
++pub mod image;
+ mod mvt;
+ mod pbf;
+ mod projection;
+--- a/crates/core/src/image.rs
++++ b/crates/core/src/image.rs
+@@ -139,6 +139,12 @@
+ impl Texture {
+     /// Decode a raster tile directly into its first mip level when opaque.
+     pub(crate) fn decode_tile(bytes: &[u8]) -> Option<Self> {
++        if bytes.len() >= 12 && bytes.starts_with(b"RGBA") {
++            let w = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
++            let h = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
++            if w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? != bytes.len()-12 { return None; }
++            return Some(Self::bench_raw(w, h, &bytes[12..], true));
++        }
+         let img = if bytes.starts_with(b"\x89PNG") {
+             let mut reader = png_reader(bytes)?;
+             // Check the expanded frame. A PNG with a transparent RGB key
+@@ -167,9 +173,11 @@
+
+     /// `premultiplyAlpha` (rounded) on upload; `mipmaps` like `gl.generateMipmap` (box filter).
+     pub fn new(img: &Image, mipmaps: bool) -> Texture {
+-        let px = img
+-            .data
+-            .as_chunks::<4>()
++        Self::bench_raw(img.w, img.h, &img.data, mipmaps)
++    }
++
++    fn bench_raw(w: usize, h: usize, data: &[u8], mipmaps: bool) -> Texture {
++        let px = data.as_chunks::<4>()
+             .0
+             .iter()
+             .map(|p| {
+@@ -178,7 +186,7 @@
+                 [m(p[0]), m(p[1]), m(p[2]), p[3]]
+             })
+             .collect();
+-        Self::from_level(Level { w: img.w.max(1), h: img.h.max(1), px }, mipmaps)
++        Self::from_level(Level { w: w.max(1), h: h.max(1), px }, mipmaps)
+     }
+
+     fn from_level(base: Level, mipmaps: bool) -> Self {
+--- a/crates/wasm/src/lib.rs
++++ b/crates/wasm/src/lib.rs
+@@ -773,4 +773,12 @@
+     // The host has copied the last result. Release it before the next renderer allocates its style.
+     set_out(Vec::new());
+     drop(unsafe { Box::from_raw(r) });
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn bench_decode(ptr:*const u8, len:usize) -> u32 {
++    if let Some(img)=ml2drender::image::Image::decode(unsafe { bytes(ptr,len) }) {
++        set_out(img.data);
++        1
++    } else {0}
+ }

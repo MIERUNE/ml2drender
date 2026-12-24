@@ -1,0 +1,1020 @@
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index e54b94f..11267b4 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -1280,5 +1280,6 @@ impl Renderer {
+         let masks = ctx.masks(render_tiles, w, h);
+-        // A compact Mercator target still resolves tiles in the source margin.
+-        let skip_outside = matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
+-            && (inside != [0, 0, w, h] || (self.projected.is_none() && self.view.margin != 0));
++        // A compact target still resolves tiles in the source margin.
++        let has_margin = self.projected.as_ref().map_or(self.view.margin != 0, |(_, w)| w.margin != 0);
++        let skip_outside =
++            matches!(layer.layer_type(), LayerType::Fill | LayerType::Line) && (inside != [0, 0, w, h] || has_margin);
+         let tiles_inside = skip_outside.then(|| ctx.tiles_inside(render_tiles, w, h, inside));
+@@ -1476,7 +1477,12 @@ impl Renderer {
+         let warp = self.projected.as_ref().map(|(_, w)| Rc::clone(w));
++        let has_heatmap =
++            self.style.layers.iter().zip(&visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap);
+         // Resolve sources and place labels on the padded view. Only the drawing
+         // camera loses the margin. Heatmaps still need their surrounding samples.
+-        let compact = warp.is_none()
+-            && self.view.margin != 0
+-            && !self.style.layers.iter().zip(&visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap);
++        let compact = warp.is_none() && self.view.margin != 0 && !has_heatmap;
++        let compact_projected = warp.as_ref().is_some_and(|w| w.margin != 0) && !has_heatmap;
++        let draw_warp = match &warp {
++            Some(w) if compact_projected => Some(Rc::new(w.without_margin())),
++            other => other.clone(),
++        };
+         let inner_view = compact.then(|| {
+@@ -1504,10 +1510,14 @@ impl Renderer {
+         let ctx = render::Ctx::new(t, &self.sprites.images);
+-        let clear = self
+-            .style
+-            .layers
+-            .first()
+-            .filter(|l| warp.is_none() && visible[0] && l.layer_type() == &LayerType::Background)
+-            .and_then(|l| render::background_clear(l, &ctx, w, h));
++        let out_transform = draw_warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
++        let out_ctx = out_transform.as_ref().map(|ot| render::Ctx::new(ot, &self.sprites.images));
++        let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
++        let clear =
++            self.style.layers.first().filter(|l| visible[0] && l.layer_type() == &LayerType::Background).and_then(
++                |l| match &draw_warp {
++                    None => render::background_clear(l, &ctx, w, h),
++                    Some(dw) => render::background_clear(l, out_ctx, dw.size[0], dw.size[1]),
++                },
++            );
+         let mut target = if mercator_drawn {
+-            render::raster::Target::cleared(w, h, clear.unwrap_or_default())
++            render::raster::Target::cleared(w, h, if warp.is_none() { clear.unwrap_or_default() } else { [0; 4] })
+         } else {
+@@ -1522,13 +1532,23 @@ impl Renderer {
+         }
+-        let mut out = warp.as_ref().map(|w| {
+-            let mut o = render::raster::Target::new(w.size[0], w.size[1]);
+-            inner(&mut o, w.margin);
++        let mut out = draw_warp.as_ref().map(|dw| {
++            let mut o = render::raster::Target::cleared(dw.size[0], dw.size[1], clear.unwrap_or_default());
++            inner(&mut o, dw.margin);
+             o
+         });
+-        let out_transform = warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
+-        let out_ctx = out_transform.as_ref().map(|ot| render::Ctx::new(ot, &self.sprites.images));
+-        let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
+         let mut frame = FrameTiles::default();
+-        let placement_ctx = compact.then(|| self.ctx());
+-        let placement_margin = if compact { self.transform.margin() } else { 0.0 };
++        let placement_transform =
++            compact_projected.then(|| self.transform.reprojected(Rc::clone(warp.as_ref().unwrap())));
++        let placement_ctx = if compact {
++            Some(self.ctx())
++        } else {
++            placement_transform.as_ref().map(|pt| render::Ctx::new(pt, &self.sprites.images))
++        };
++        let placement_margin = if compact {
++            self.transform.margin()
++        } else if compact_projected {
++            let pw = warp.as_ref().unwrap();
++            pw.margin as f64 / pw.pixel_ratio
++        } else {
++            0.0
++        };
+         let (symbol_layers, leader_of, placements) =
+@@ -1539,6 +1559,12 @@ impl Renderer {
+         // Opaque pass, top-down (see `render::Pass`). Not for a projected view: the warp blends
+-        // neighboring pixels, so occluded ones must still be drawn.
+-        let opaque_drawn = match warp {
++        // neighboring pixels, and splitting fills into two passes would project outline rings twice.
++        let opaque_drawn = match &draw_warp {
+             None => self.opaque_pass(&mut target, &ctx, &visible, &mut frame, clear.is_some()),
+-            Some(_) => vec![false; self.style.layers.len()],
++            Some(_) => {
++                let mut drawn = vec![false; self.style.layers.len()];
++                if clear.is_some() {
++                    drawn[0] = true;
++                }
++                drawn
++            }
+         };
+@@ -1570,3 +1596,3 @@ impl Renderer {
+                 && self.layer_blend(layer) != render::raster::LayerBlend::Normal;
+-            if let (Some(wp), Some(o), true) = (&warp, &mut out, (direct || blended_raster) && warped_pending) {
++            if let (Some(wp), Some(o), true) = (&draw_warp, &mut out, (direct || blended_raster) && warped_pending) {
+                 wp.composite(&mut target, t, o);
+@@ -1574,4 +1600,4 @@ impl Renderer {
+             }
+-            warped_pending |= warp.is_some() && !direct;
+-            if let (Some(wp), Some(o), true) = (&warp, &mut out, blended_raster) {
++            warped_pending |= draw_warp.is_some() && !direct;
++            if let (Some(wp), Some(o), true) = (&draw_warp, &mut out, blended_raster) {
+                 // Drawn alone into the Mercator picture, warped, then blended into `out`.
+@@ -1695,3 +1721,3 @@ impl Renderer {
+         }
+-        match (&warp, &mut out) {
++        match (&draw_warp, &mut out) {
+             (Some(wp), Some(o)) => {
+@@ -1704,3 +1730,7 @@ impl Renderer {
+         }
+-        let (rgba, w, margin) = match (warp, out) {
++        let (rgba, w, margin) = match (draw_warp, out) {
++            (Some(warp), Some(out)) if clear.is_some() => {
++                debug_assert!(out.px.iter().all(|p| p[3] == 255));
++                (out.px.into_flattened(), warp.size[0], warp.margin)
++            }
+             (Some(warp), Some(out)) => (out.into_unpremultiplied(), warp.size[0], warp.margin),
+@@ -2866,2 +2896,66 @@ mod tests {
+
++    #[test]
++    fn projected_compact_margin_matches_zero_margin_with_bearing_and_data_driven_paint() {
++        let style = serde_json::json!({
++            "version": 8,
++            "sources": {
++                "g": {
++                    "type": "geojson",
++                    "data": {
++                        "type": "FeatureCollection",
++                        "features": [
++                            {
++                                "type": "Feature",
++                                "properties": {"c": "#cc4422", "o": 0.75},
++                                "geometry": {"type": "Polygon", "coordinates": [[[8.0, 48.0], [16.0, 48.0], [16.0, 54.0], [8.0, 54.0], [8.0, 48.0]]]}
++                            },
++                            {
++                                "type": "Feature",
++                                "properties": {"c": "#2266cc", "r": 6.0},
++                                "geometry": {"type": "Point", "coordinates": [12.0, 51.0]}
++                            }
++                        ]
++                    }
++                }
++            },
++            "layers": [
++                {"id": "bg", "type": "background", "paint": {"background-color": "#eef4f8"}},
++                {"id": "poly", "type": "fill", "source": "g", "filter": ["==", ["geometry-type"], "Polygon"],
++                    "paint": {"fill-color": ["get", "c"], "fill-opacity": ["get", "o"], "fill-outline-color": "#112233"}},
++                {"id": "pt", "type": "circle", "source": "g", "filter": ["==", ["geometry-type"], "Point"],
++                    "paint": {"circle-color": ["get", "c"], "circle-radius": ["get", "r"], "circle-stroke-width": 1.5}}
++            ]
++        })
++        .to_string();
++        let crs = test_crs::projected(
++            "Lambert Azimuthal Equal Area",
++            test_crs::WGS84,
++            &[
++                ("Latitude of natural origin", 52.0),
++                ("Longitude of natural origin", 10.0),
++                ("False easting", 4321000.0),
++                ("False northing", 3210000.0),
++            ],
++        );
++        let render = |margin| {
++            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 64)).unwrap();
++            r.set_projected_view(&reproject::ProjectedView {
++                projjson: crs.clone(),
++                bbox: [4_100_000.0, 2_800_000.0, 4_800_000.0, 3_500_000.0],
++                bearing: 17.0,
++                width: 63,
++                height: 63,
++                pixel_ratio: 1.5,
++                margin,
++                tiled: false,
++            })
++            .unwrap();
++            r.render().unwrap()
++        };
++        let zero = render(0);
++        let padded = render(13);
++        assert!(zero.iter().any(|&b| b != 0));
++        assert!(zero == padded);
++    }
++
+     #[test]
+diff --git a/crates/core/src/render/line.rs b/crates/core/src/render/line.rs
+index 9948110..7c342ca 100644
+--- a/crates/core/src/render/line.rs
++++ b/crates/core/src/render/line.rs
+@@ -84,2 +84,10 @@ fn quantize(v: f64) -> i8 {
+
++// Advance just the emitted side. A round join can advance the same side
++// repeatedly. Both paths must emit triangles in exactly the same order.
++fn advance_strip<T: Copy>(sides: &mut [Option<T>; 2], up: bool, vertex: T) -> Option<[T; 3]> {
++    let [left, right] = *sides;
++    sides[up as usize] = Some(vertex);
++    Some([left?, vertex, right?])
++}
++
+ impl Builder {
+@@ -91,7 +99,3 @@ impl Builder {
+             let mut sides = [None; 2];
+-            (start..end).filter_map(move |i| {
+-                let [left, right] = sides;
+-                sides[self.vertices[i].up as usize] = Some(i);
+-                Some([left?, i, right?])
+-            })
++            (start..end).filter_map(move |i| advance_strip(&mut sides, self.vertices[i].up, i))
+         })
+@@ -985,2 +989,40 @@ fn draw_feature(
+     };
++    // Solid strokes only interpolate round and side. Keep the last vertex
++    // on each side so a join fan can advance one side several times.
++    #[cfg(any(
++        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
++        target_arch = "x86_64"
++    ))]
++    if broken.is_empty()
++        && let Some(lp) = &solid
++    {
++        #[cfg(test)]
++        let mut expected = b.triangles();
++        for (k, &start) in b.line_starts.iter().enumerate() {
++            let end = b.line_starts.get(k + 1).copied().unwrap_or(b.vertices.len());
++            let mut sides = [None; 2];
++            for (v, &p) in b.vertices[start..end].iter().zip(&screen[start..end]) {
++                let flags = [if v.round { 1.0 } else { 0.0 }, if v.up { 1.0 } else { -1.0 }];
++                if let Some([(a, av), (mid, mv), (c, cv)]) = advance_strip(&mut sides, v.up, (p, flags)) {
++                    #[cfg(test)]
++                    {
++                        let indices = expected.next().unwrap();
++                        let positions = indices.map(|i| screen[i].map(f64::to_bits));
++                        assert_eq!([a, mid, c].map(|p| p.map(f64::to_bits)), positions);
++                        assert_eq!(
++                            [av, mv, cv],
++                            indices.map(|i| {
++                                let v = &b.vertices[i];
++                                [f32::from(v.round), if v.up { 1.0 } else { -1.0 }]
++                            })
++                        );
++                    }
++                    super::kernel::triangle_line(target, Some(tf.mask), [a, mid, c], [av, mv, cv], lp);
++                }
++            }
++        }
++        #[cfg(test)]
++        assert!(expected.next().is_none());
++        return;
++    }
+     for t in b.triangles() {
+diff --git a/crates/core/src/render/mod.rs b/crates/core/src/render/mod.rs
+index 74ccde1..eeb5ea8 100644
+--- a/crates/core/src/render/mod.rs
++++ b/crates/core/src/render/mod.rs
+@@ -762,5 +762,9 @@ fn covers_view(t: &Transform, w: usize, h: usize) -> bool {
+
+-/// Clear a Mercator target directly to a solid bottom background.
++/// Clear a target directly to a solid bottom background.
+ pub fn background_clear(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<[u8; 4]> {
+-    if layer.paint_properties().is_set("background-pattern") || !covers_view(ctx.transform, w, h) {
++    let covered = match ctx.transform.warp() {
++        Some(world) => world.all_valid,
++        None => covers_view(ctx.transform, w, h),
++    };
++    if layer.paint_properties().is_set("background-pattern") || !covered {
+         return None;
+@@ -798,5 +802,15 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
+         if let Some(world) = t.warp().filter(|p| p.size == [target.w, target.h]) {
+-            let mut pixels = world.pixel_world();
+-            for i in 0..target.w * target.h {
+-                if world.all_valid || pixels.next().unwrap()[0].is_finite() {
++            if world.all_valid {
++                match raster::opaque_pixel(c) {
++                    Some(px) => target.cover_run(0..target.w * target.h, px),
++                    None => (0..target.w * target.h).for_each(|i| {
++                        if target.visible(i) {
++                            target.blend(i, c);
++                        }
++                    }),
++                }
++                return true;
++            }
++            for (i, m) in world.pixel_world().enumerate() {
++                if m[0].is_finite() {
+                     if c[3] == 1.0 {
+@@ -952,2 +966,5 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
+     };
++    let lookup = |name: &str| ctx.images.contains_key(name);
++    let env = ex::Environment::at_zoom(ctx.transform.zoom).with_image_lookup(&lookup);
++    let mut fill_scan = None;
+     let mut screen = Vec::new();
+@@ -977,6 +994,48 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
+         let groups = if shared_paint { &shared[..] } else { &bucket.groups };
++        if !shared_paint && fill_scan.is_none() {
++            use ex::style::Paint;
++            let keys: &[Paint] = if has_outline_color {
++                &[Paint::FillOpacity, Paint::FillColor, Paint::FillOutlineColor]
++            } else {
++                &[Paint::FillOpacity, Paint::FillColor]
++            };
++            fill_scan = layer
++                .fill_plan
++                .get_or_init(|| layer.prepare_properties(keys.iter().copied()).map(Box::new))
++                .as_ref()
++                .map(|plan| plan.scan(&env));
++        }
++        if let Some(scan) = &mut fill_scan {
++            scan.set_tile(Ctx::canonical(&tf.tile));
++        }
+         for (i, polygons) in groups {
+             let f = &bucket.features[*i];
+-            let opacity = num(&ctx.paint(layer, "fill-opacity", Some(f), &tf.tile));
+-            let fill_color = color(&ctx.paint(layer, "fill-color", Some(f), &tf.tile), opacity);
++            let (opacity, fill_color, tint_color, outline_color) = if let Some(scan) = fill_scan.as_mut() {
++                let row = scan.evaluate(&f.feature);
++                let opacity = num(&row[0]);
++                let fill_color = color(&row[1], opacity);
++                let tint_color = has_pattern.then(|| color(&row[1], 1.0));
++                let outline_color = has_outline_color.then(|| color(&row[2], opacity));
++                #[cfg(test)]
++                {
++                    let expected_opacity = num(&ctx.paint(layer, "fill-opacity", Some(f), &tf.tile));
++                    assert_eq!(opacity, expected_opacity, "{}", layer.id());
++                    assert_eq!(fill_color, color(&ctx.paint(layer, "fill-color", Some(f), &tf.tile), expected_opacity));
++                    if has_outline_color {
++                        assert_eq!(
++                            outline_color,
++                            Some(color(&ctx.paint(layer, "fill-outline-color", Some(f), &tf.tile), expected_opacity))
++                        );
++                    }
++                }
++                (opacity, fill_color, tint_color, outline_color)
++            } else {
++                let opacity = num(&ctx.paint(layer, "fill-opacity", Some(f), &tf.tile));
++                let color_value = ctx.paint(layer, "fill-color", Some(f), &tf.tile);
++                let fill_color = color(&color_value, opacity);
++                let tint_color = has_pattern.then(|| color(&color_value, 1.0));
++                let outline_color = has_outline_color
++                    .then(|| color(&ctx.paint(layer, "fill-outline-color", Some(f), &tf.tile), opacity));
++                (opacity, fill_color, tint_color, outline_color)
++            };
+             let paint = if has_pattern {
+@@ -989,7 +1048,3 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
+                 let Some(img) = pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) else { continue };
+-                FillPaint::Pattern {
+-                    img,
+-                    tint: color(&ctx.paint(layer, "fill-color", Some(f), &tf.tile), 1.0),
+-                    opacity: opacity as f32,
+-                }
++                FillPaint::Pattern { img, tint: tint_color.unwrap(), opacity: opacity as f32 }
+             } else {
+@@ -1007,4 +1062,4 @@ pub fn draw_fill(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFea
+             };
+-            let outline_paint = if has_outline_color {
+-                FillPaint::Color(color(&ctx.paint(layer, "fill-outline-color", Some(f), &tf.tile), opacity))
++            let outline_paint = if let Some(c) = outline_color {
++                FillPaint::Color(c)
+             } else {
+@@ -1238,4 +1293,96 @@ pub use line::draw_line;
+ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) {
++    use ex::style::Paint;
++    const KEYS: [Paint; 7] = [
++        Paint::CircleRadius,
++        Paint::CircleBlur,
++        Paint::CircleStrokeWidth,
++        Paint::CircleColor,
++        Paint::CircleOpacity,
++        Paint::CircleStrokeColor,
++        Paint::CircleStrokeOpacity,
++    ];
++    #[derive(Clone, Copy)]
++    struct CirclePaint {
++        radius: f32,
++        blur: f32,
++        stroke_width: f32,
++        fill: Rgba,
++        stroke: Rgba,
++    }
++    let paint_from = |row: &[Value]| CirclePaint {
++        radius: num(&row[0]) as f32,
++        blur: num(&row[1]) as f32,
++        stroke_width: num(&row[2]) as f32,
++        fill: color(&row[3], num(&row[4])),
++        stroke: color(&row[5], num(&row[6])),
++    };
+     let dpr = ctx.transform.pixel_ratio;
+     let sort_tiles = tiles.len() > 1 && !layer.layout("circle-sort-key").is_feature_constant();
++    let shared_paint = KEYS.iter().all(|&k| layer.paint(k).is_feature_constant());
++    let shared = shared_paint.then(|| {
++        let dummy = dummy_tile();
++        let row = KEYS.map(|k| ctx.eval(layer.paint(k), None, &dummy, ctx.transform.zoom));
++        paint_from(&row)
++    });
++    let lookup = |name: &str| ctx.images.contains_key(name);
++    let env = ex::Environment::at_zoom(ctx.transform.zoom).with_image_lookup(&lookup);
++    let mut scan = None;
++    let draw_feature = |target: &mut Target,
++                        to_world: &dyn Fn([f64; 2]) -> [f64; 2],
++                        tr: [f64; 2],
++                        f: &BucketFeature,
++                        p: CirclePaint| {
++        let CirclePaint { radius, blur, stroke_width, fill, stroke } = p;
++        let size = (radius + stroke_width) as f64 * dpr;
++        let aa_blur = -(1.0 / dpr as f32 / (radius + stroke_width)).max(blur);
++        // The color where `opacity_t` is 1 and `color_t` 0 (see `shade`), with its visibility.
++        let interior: Rgba = std::array::from_fn(|k| 1.0 * (fill[k] + (stroke[k] - fill[k]) * 0.0));
++        let interior = interior.iter().any(|&x| x >= 0.5 / 255.0).then_some(interior);
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        let circle4 = x4::Circle::new(fill, stroke, radius, stroke_width, aa_blur, interior);
++        for pt in f.geometry.iter().flatten() {
++            if pt[0] < 0.0 || pt[0] >= EXTENT || pt[1] < 0.0 || pt[1] >= EXTENT {
++                continue;
++            }
++            let w = to_world(*pt);
++            let Some(c) = ctx.transform.on_map(w) else {
++                continue;
++            };
++            let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]) };
++            let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
++            let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
++            let v = q.map(|e| [e[0] as f32, e[1] as f32]);
++            let mut shade = |e: &[f32; 2]| {
++                let len2 = e[0] * e[0] + e[1] * e[1];
++                // Outside the unit circle `opacity_t` is 0 (`aa_blur` < 0), so nothing is drawn.
++                if len2 >= 1.0 {
++                    return None;
++                }
++                let len = len2.sqrt();
++                // `smoothstep(0, aa_blur, x)` is 1 for x <= aa_blur < 0: x / aa_blur >= 1.
++                if stroke_width < 0.01 && aa_blur.is_finite() && len - 1.0 <= aa_blur {
++                    return interior;
++                }
++                let opacity_t = raster::smoothstep(0.0, aa_blur, len - 1.0);
++                let color_t = if stroke_width < 0.01 {
++                    0.0
++                } else {
++                    raster::smoothstep(aa_blur, 0.0, len - radius / (radius + stroke_width))
++                };
++                let c: Rgba = std::array::from_fn(|k| opacity_t * (fill[k] + (stroke[k] - fill[k]) * color_t));
++                (c.iter().any(|&x| x >= 0.5 / 255.0)).then_some(c)
++            };
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            {
++                let mut shade4 = |e: &[core::arch::wasm32::v128; 2], k: &x4::K| circle4.shade(e, k);
++                x4::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade, &mut shade4);
++                x4::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade, &mut shade4);
++            }
++            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++            {
++                raster::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade);
++                raster::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade);
++            }
++        }
++    };
+     let mut batches = Vec::new();
+@@ -1248,78 +1395,20 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
+         let tr = ctx.translate(layer, "circle", &tf.tile);
+-        use ex::style::Paint;
+-        // Bind camera-only inputs once per tile. Keep the hot loop on numbers
+-        // and premultiplied colors even when just the radius varies by feature.
+-        let eval = move |prop: &PropValue, f: Option<&BucketFeature>| ctx.eval(prop, f, &tf.tile, ctx.transform.zoom);
+-        let number = |key: Paint| {
+-            let prop = layer.paint(key);
+-            let fixed = prop.is_feature_constant().then(|| num(&eval(prop, None)));
+-            move |f: &BucketFeature| fixed.unwrap_or_else(|| num(&eval(prop, Some(f))))
+-        };
+-        let tint = |key: Paint, alpha: Paint| {
+-            let (prop, opacity) = (layer.paint(key), layer.paint(alpha));
+-            let evaluate = move |f: Option<&BucketFeature>| color(&eval(prop, f), num(&eval(opacity, f)));
+-            let fixed = (prop.is_feature_constant() && opacity.is_feature_constant()).then(|| evaluate(None));
+-            move |f: &BucketFeature| fixed.unwrap_or_else(|| evaluate(Some(f)))
+-        };
+-        let radius = number(Paint::CircleRadius);
+-        let blur = number(Paint::CircleBlur);
+-        let stroke_width = number(Paint::CircleStrokeWidth);
+-        let fill = tint(Paint::CircleColor, Paint::CircleOpacity);
+-        let stroke = tint(Paint::CircleStrokeColor, Paint::CircleStrokeOpacity);
+-        let draw = move |target: &mut Target, f: &BucketFeature| {
+-            let radius = radius(f) as f32;
+-            let blur = blur(f) as f32;
+-            let stroke_width = stroke_width(f) as f32;
+-            let fill = fill(f);
+-            let stroke = stroke(f);
+-            let size = (radius + stroke_width) as f64 * dpr;
+-            let aa_blur = -(1.0 / dpr as f32 / (radius + stroke_width)).max(blur);
+-            // The color where `opacity_t` is 1 and `color_t` 0 (see `shade`), with its visibility.
+-            let interior: Rgba = std::array::from_fn(|k| 1.0 * (fill[k] + (stroke[k] - fill[k]) * 0.0));
+-            let interior = interior.iter().any(|&x| x >= 0.5 / 255.0).then_some(interior);
+-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+-            let circle4 = x4::Circle::new(fill, stroke, radius, stroke_width, aa_blur, interior);
+-            for pt in f.geometry.iter().flatten() {
+-                if pt[0] < 0.0 || pt[0] >= EXTENT || pt[1] < 0.0 || pt[1] >= EXTENT {
+-                    continue;
+-                }
+-                let w = to_world(*pt);
+-                let Some(c) = ctx.transform.on_map(w) else {
+-                    continue;
+-                };
+-                let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]) };
+-                let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+-                let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
+-                let v = q.map(|e| [e[0] as f32, e[1] as f32]);
+-                let mut shade = |e: &[f32; 2]| {
+-                    let len2 = e[0] * e[0] + e[1] * e[1];
+-                    // Outside the unit circle `opacity_t` is 0 (`aa_blur` < 0), so nothing is drawn.
+-                    if len2 >= 1.0 {
+-                        return None;
+-                    }
+-                    let len = len2.sqrt();
+-                    // `smoothstep(0, aa_blur, x)` is 1 for x <= aa_blur < 0: x / aa_blur >= 1.
+-                    if stroke_width < 0.01 && aa_blur.is_finite() && len - 1.0 <= aa_blur {
+-                        return interior;
+-                    }
+-                    let opacity_t = raster::smoothstep(0.0, aa_blur, len - 1.0);
+-                    let color_t = if stroke_width < 0.01 {
+-                        0.0
+-                    } else {
+-                        raster::smoothstep(aa_blur, 0.0, len - radius / (radius + stroke_width))
+-                    };
+-                    let c: Rgba = std::array::from_fn(|k| opacity_t * (fill[k] + (stroke[k] - fill[k]) * color_t));
+-                    (c.iter().any(|&x| x >= 0.5 / 255.0)).then_some(c)
+-                };
+-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+-                {
+-                    let mut shade4 = |e: &[core::arch::wasm32::v128; 2], k: &x4::K| circle4.shade(e, k);
+-                    x4::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade, &mut shade4);
+-                    x4::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade, &mut shade4);
+-                }
+-                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+-                {
+-                    raster::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade);
+-                    raster::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade);
+-                }
++        if shared.is_none() && scan.is_none() {
++            scan = layer
++                .circle_plan
++                .get_or_init(|| layer.prepare_properties(KEYS).map(Box::new))
++                .as_ref()
++                .map(|plan| plan.scan(&env));
++        }
++        if let Some(scan) = &mut scan {
++            scan.set_tile(Ctx::canonical(&tf.tile));
++        }
++        let eval_paint = |scan: &mut Option<ex::plan::PropertyScan<'_>>, f: &BucketFeature| {
++            if let Some(p) = shared {
++                p
++            } else if let Some(scan) = scan.as_mut() {
++                paint_from(scan.evaluate(&f.feature))
++            } else {
++                let row = KEYS.map(|k| ctx.eval(layer.paint(k), Some(f), &tf.tile, ctx.transform.zoom));
++                paint_from(&row)
+             }
+@@ -1327,6 +1416,8 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
+         if sort_tiles {
+-            batches.push((draw, features));
++            let paints: Vec<CirclePaint> = features.iter().map(|f| eval_paint(&mut scan, f)).collect();
++            batches.push((to_world, tr, features, paints));
+         } else {
+             for f in &features {
+-                draw(target, f);
++                let p = eval_paint(&mut scan, f);
++                draw_feature(target, &to_world, tr, f, p);
+             }
+@@ -1338,11 +1429,16 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
+     let mut runs = Vec::new();
+-    for (draw, features) in &batches {
++    for (to_world, tr, features, paints) in &batches {
++        let mut offset = 0;
+         for run in features.chunk_by(|a, b| a.sort_key == b.sort_key) {
+-            runs.push((draw, run));
++            let end = offset + run.len();
++            runs.push((to_world, *tr, run, &paints[offset..end]));
++            offset = end;
+         }
+     }
+-    runs.sort_by(|(_, a), (_, b)| a[0].sort_key.partial_cmp(&b[0].sort_key).unwrap_or(std::cmp::Ordering::Equal));
+-    for (draw, run) in runs {
+-        for f in run {
+-            draw(target, f);
++    runs.sort_by(|(_, _, a, _), (_, _, b, _)| {
++        a[0].sort_key.partial_cmp(&b[0].sort_key).unwrap_or(std::cmp::Ordering::Equal)
++    });
++    for (to_world, tr, run, paints) in runs {
++        for (f, &p) in run.iter().zip(paints) {
++            draw_feature(target, to_world, tr, f, p);
+         }
+diff --git a/crates/core/src/reproject.rs b/crates/core/src/reproject.rs
+index 97f0eda..2425ac8 100644
+--- a/crates/core/src/reproject.rs
++++ b/crates/core/src/reproject.rs
+@@ -248,2 +248,4 @@ const MAX_PICTURE_AREA: f64 = 16.0;
+
++use std::rc::Rc;
++
+ /// A projected view's mapping to and from the Web Mercator render.
+@@ -251,3 +253,3 @@ const MAX_PICTURE_AREA: f64 = 16.0;
+ pub struct Warp {
+-    proj: Projection,
++    proj: Rc<Projection>,
+     /// A hash of the CRS (its PROJJSON), for caches of what depends on the projection alone.
+@@ -260,2 +262,6 @@ pub struct Warp {
+     pub size: [usize; 2],
++    /// Full padded size in device pixels (`bbox`, `turn` and `nodes` use this grid).
++    full_size: [usize; 2],
++    /// Device pixel offset of `(0, 0)` within `full_size` when drawing an output-sized view.
++    offset: usize,
+     /// Rendered size in CSS pixels.
+@@ -266,3 +272,3 @@ pub struct Warp {
+     /// row-major; NaN outside the projection's domain. Empty when the whole view is outside.
+-    nodes: Vec<[f64; 2]>,
++    nodes: Rc<[[f64; 2]]>,
+     cols: usize,
+@@ -274,3 +280,3 @@ pub struct Warp {
+     pub all_valid: bool,
+-    rows: crate::projection::LatitudeCache,
++    rows: Rc<crate::projection::LatitudeCache>,
+     /// `inner_world_box`, computed once.
+@@ -320,3 +326,3 @@ impl Warp {
+         let mut warp = Warp {
+-            proj,
++            proj: Rc::new(proj),
+             crs_key: {
+@@ -330,5 +336,7 @@ impl Warp {
+             size,
++            full_size: size,
++            offset: 0,
+             css_size,
+             margin,
+-            nodes: Vec::new(),
++            nodes: Rc::from([]),
+             cols,
+@@ -337,3 +345,3 @@ impl Warp {
+             all_valid: false,
+-            rows: Default::default(),
++            rows: Rc::new(Default::default()),
+             inner: Default::default(),
+@@ -368,3 +376,3 @@ impl Warp {
+         // view, which has the view's bearing.
+-        warp.nodes = nodes;
++        warp.nodes = Rc::from(nodes);
+         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+@@ -404,2 +412,29 @@ impl Warp {
+
++    /// An output-sized view of this warp with the margin stripped, sharing the projection and
++    /// mesh nodes so every pixel inside the output gets the exact same coordinates.
++    pub fn without_margin(&self) -> Warp {
++        let m = self.margin;
++        let size = [self.size[0] - 2 * m, self.size[1] - 2 * m];
++        Warp {
++            proj: Rc::clone(&self.proj),
++            crs_key: self.crs_key,
++            bbox: self.bbox,
++            turn: self.turn,
++            size,
++            full_size: self.full_size,
++            offset: self.offset + m,
++            css_size: [size[0] as f64 / self.pixel_ratio, size[1] as f64 / self.pixel_ratio],
++            margin: 0,
++            nodes: Rc::clone(&self.nodes),
++            cols: self.cols,
++            reference_lng: self.reference_lng,
++            central_x: self.central_x,
++            all_valid: self.all_valid,
++            rows: Rc::clone(&self.rows),
++            inner: Default::default(),
++            pixel_ratio: self.pixel_ratio,
++            picture_ratio: self.picture_ratio,
++        }
++    }
++
+     /// A pixel position in the output at bearing 0 → in the output.
+@@ -407,3 +442,3 @@ impl Warp {
+         let Some((s, c)) = self.turn else { return p };
+-        let (hx, hy) = (self.size[0] as f64 / 2.0, self.size[1] as f64 / 2.0);
++        let (hx, hy) = (self.full_size[0] as f64 / 2.0, self.full_size[1] as f64 / 2.0);
+         let (dx, dy) = (p[0] - hx, p[1] - hy);
+@@ -415,3 +450,3 @@ impl Warp {
+         let Some((s, c)) = self.turn else { return p };
+-        let (hx, hy) = (self.size[0] as f64 / 2.0, self.size[1] as f64 / 2.0);
++        let (hx, hy) = (self.full_size[0] as f64 / 2.0, self.full_size[1] as f64 / 2.0);
+         let (dx, dy) = (p[0] - hx, p[1] - hy);
+@@ -429,4 +464,6 @@ impl Warp {
+         let b = self.bbox;
+-        self.proj
+-            .inverse([b[0] + x / self.size[0] as f64 * (b[2] - b[0]), b[3] - y / self.size[1] as f64 * (b[3] - b[1])])
++        self.proj.inverse([
++            b[0] + x / self.full_size[0] as f64 * (b[2] - b[0]),
++            b[3] - y / self.full_size[1] as f64 * (b[3] - b[1]),
++        ])
+     }
+@@ -490,6 +527,7 @@ impl Warp {
+         let b = self.bbox;
+-        let (ux, uy) = ((b[2] - b[0]) / self.size[0] as f64, (b[3] - b[1]) / self.size[1] as f64);
++        let (ux, uy) = ((b[2] - b[0]) / self.full_size[0] as f64, (b[3] - b[1]) / self.full_size[1] as f64);
+         // Of the output at bearing 0, whose pixel `q` is the output's `turned(q)`.
+         let origin = [b[0] / ux, -b[3] / uy];
+-        let [x, y] = self.unturned([0.0; 2]);
++        let o = self.offset as f64;
++        let [x, y] = self.unturned([o, o]);
+         ([origin[0] + x, origin[1] + y], self.turn)
+@@ -516,6 +554,8 @@ impl Warp {
+         let b = self.bbox;
+-        self.turned([
+-            (x - b[0]) / (b[2] - b[0]) * self.size[0] as f64,
+-            (b[3] - y) / (b[3] - b[1]) * self.size[1] as f64,
+-        ])
++        let [sx, sy] = self.turned([
++            (x - b[0]) / (b[2] - b[0]) * self.full_size[0] as f64,
++            (b[3] - y) / (b[3] - b[1]) * self.full_size[1] as f64,
++        ]);
++        let o = self.offset as f64;
++        [sx - o, sy - o]
+     }
+@@ -527,3 +567,4 @@ impl Warp {
+         let [w, h] = self.size;
+-        (0..h).flat_map(move |y| self.world_row(y, 0, w))
++        let o = self.offset;
++        (0..h).flat_map(move |y| self.world_row(y + o, o, o + w))
+     }
+@@ -534,12 +575,19 @@ impl Warp {
+         let [w, h] = self.size;
++        let o = self.offset;
+         let n = (1u64 << zoom) as f64;
+         let mut block = vec![0u32; w * GRID];
++        let mut band_start = 0usize;
++        let mut band_end = 0usize;
+         (0..w * h).map(move |idx| {
+-            let pos = idx % block.len();
+-            if pos == 0 {
+-                let y = idx / w;
+-                for i in 0..w.div_ceil(GRID) {
+-                    let k = (y / GRID) * self.cols + i;
+-                    let x = i * GRID;
+-                    let right = (x + GRID).min(w);
++            let y = idx / w;
++            if y >= band_end {
++                band_start = y;
++                let fy = y + o;
++                let rows = (GRID - fy % GRID).min(h - y);
++                band_end = y + rows;
++                let row_cell = fy / GRID;
++                for i in o / GRID..(o + w).div_ceil(GRID) {
++                    let k = row_cell * self.cols + i;
++                    let x = (i * GRID).saturating_sub(o);
++                    let right = ((i + 1) * GRID - o).min(w);
+                     let common = if self.is_empty() {
+@@ -572,3 +620,3 @@ impl Warp {
+                     };
+-                    for j in 0..GRID.min(h - y) {
++                    for j in 0..rows {
+                         let part = &mut block[j * w + x..j * w + right];
+@@ -577,3 +625,3 @@ impl Warp {
+                         } else {
+-                            for (slot, m) in part.iter_mut().zip(self.world_row(y + j, x, right)) {
++                            for (slot, m) in part.iter_mut().zip(self.world_row(fy + j, x + o, right + o)) {
+                                 *slot = lookup(m);
+@@ -584,3 +632,3 @@ impl Warp {
+             }
+-            block[pos]
++            block[(y - band_start) * w + idx % w]
+         })
+@@ -675,4 +723,4 @@ impl Warp {
+         let b = self.bbox;
+-        let tol =
+-            ((b[2] - b[0]) / self.size[0] as f64).min((b[3] - b[1]) / self.size[1] as f64) * crate::render::BEND_PX;
++        let tol = ((b[2] - b[0]) / self.full_size[0] as f64).min((b[3] - b[1]) / self.full_size[1] as f64)
++            * crate::render::BEND_PX;
+         // Output pixels, as `world_to_screen`.
+@@ -776,4 +824,8 @@ impl Warp {
+         let d = [angle.cos(), angle.sin()];
++        let o = self.offset as f64;
+         let at = |r: f64| [center[0] + d[0] * r, center[1] + d[1] * r];
+-        let on = |r: f64| self.projected_lnglat(at(r)[0], at(r)[1]).is_some();
++        let on = |r: f64| {
++            let p = at(r);
++            self.projected_lnglat(p[0] + o, p[1] + o).is_some()
++        };
+         let (mut lo, mut hi) = (0.0, 1.0);
+@@ -877,4 +929,4 @@ impl Warp {
+         // The output is at least a pixel wider and higher than its margins (`new`).
+-        let ([w, h], m) = (self.size, self.margin);
+-        (m..h - m).flat_map(move |y| (y * w + m..).zip(self.world_row(y, m, w - m)))
++        let ([w, h], m, o) = (self.size, self.margin, self.offset);
++        (m..h - m).flat_map(move |y| (y * w + m..).zip(self.world_row(y + o, o + m, o + w - m)))
+     }
+@@ -1433,2 +1485,75 @@ mod tests {
+     }
++
++    #[test]
++    fn without_margin_matches_cropped_padded_warp() {
++        let views = [
++            ProjectedView {
++                projjson: test_crs::projected(
++                    "Polar Stereographic (variant B)",
++                    test_crs::WGS84,
++                    &[("Latitude of standard parallel", 70.0), ("Longitude of origin", -45.0)],
++                ),
++                bbox: [0.0, -3e6, 2e6, -2e6],
++                bearing: 17.0,
++                width: 63,
++                height: 41,
++                pixel_ratio: 1.5,
++                margin: 13,
++                tiled: false,
++            },
++            ProjectedView {
++                projjson: test_crs::projected(
++                    "Orthographic",
++                    test_crs::WGS84,
++                    &[("Latitude of natural origin", 35.0), ("Longitude of natural origin", 139.0)],
++                ),
++                bbox: [-8e6, -8e6, 8e6, 8e6],
++                bearing: 23.0,
++                width: 48,
++                height: 48,
++                pixel_ratio: 1.0,
++                margin: 11,
++                tiled: false,
++            },
++        ];
++        for view in views {
++            let (padded, _) = Warp::new(&view).unwrap();
++            let compact = padded.without_margin();
++            let m = padded.margin;
++            assert_eq!(compact.size, [padded.size[0] - 2 * m, padded.size[1] - 2 * m]);
++            assert_eq!(compact.margin, 0);
++            let expected_world: Vec<[f64; 2]> = padded.inner_pixels().map(|(_, p)| p).collect();
++            let actual_world: Vec<[f64; 2]> = compact.pixel_world().collect();
++            assert_eq!(expected_world.len(), actual_world.len());
++            for (e, a) in expected_world.iter().zip(&actual_world) {
++                assert_eq!(e[0].to_bits(), a[0].to_bits());
++                assert_eq!(e[1].to_bits(), a[1].to_bits());
++            }
++            let owner = |p: [f64; 2]| {
++                if !p[0].is_finite() {
++                    u32::MAX
++                } else {
++                    (((p[0] * 16.0).floor() as i32 & 0xff) as u32) << 8 | (((p[1] * 16.0).floor() as i32 & 0xff) as u32)
++                }
++            };
++            let padded_owners: Vec<u32> = padded.owners(4, owner).collect();
++            let expected_owners: Vec<u32> = (m..padded.size[1] - m)
++                .flat_map(|y| {
++                    padded_owners[y * padded.size[0] + m..y * padded.size[0] + padded.size[0] - m].iter().copied()
++                })
++                .collect();
++            let actual_owners: Vec<u32> = compact.owners(4, owner).collect();
++            assert_eq!(actual_owners, expected_owners);
++            for p in [[0.5, 0.5], [0.42, 0.35], [0.88, 0.39]] {
++                let s0 = padded.world_to_screen(p);
++                let s1 = compact.world_to_screen(p);
++                if s0[0].is_finite() {
++                    assert_eq!((s0[0] - m as f64).to_bits(), s1[0].to_bits());
++                    assert_eq!((s0[1] - m as f64).to_bits(), s1[1].to_bits());
++                } else {
++                    assert!(!s1[0].is_finite());
++                }
++            }
++        }
++    }
+ }
+diff --git a/crates/core/src/style/mod.rs b/crates/core/src/style/mod.rs
+index dc55281..074c181 100644
+--- a/crates/core/src/style/mod.rs
++++ b/crates/core/src/style/mod.rs
+@@ -11,4 +11,8 @@ pub struct Layer {
+     pub blend: Option<LayerBlend>,
+-    // Compile after filtering finds drawable lines. Layers sharing layout can have different paint.
++    // Compile after filtering finds drawable features. Layers sharing layout can have different paint.
+     pub line_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
++    pub fill_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
++    pub circle_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
++    pub text_paint_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
++    pub icon_paint_plan: std::sync::OnceLock<Option<Box<ex::plan::PropertyPlan>>>,
+     pub spec: ex::style::Layer,
+@@ -56,3 +60,12 @@ impl Style {
+                 .then(|| blend_at(&spec, 0.0));
+-            layers.push(Layer { blend, line_plan: Default::default(), filter_batch, spec });
++            layers.push(Layer {
++                blend,
++                line_plan: Default::default(),
++                fill_plan: Default::default(),
++                circle_plan: Default::default(),
++                text_paint_plan: Default::default(),
++                icon_paint_plan: Default::default(),
++                filter_batch,
++                spec,
++            });
+         }
+diff --git a/crates/core/src/symbol/draw.rs b/crates/core/src/symbol/draw.rs
+index d049bdf..6856d59 100644
+--- a/crates/core/src/symbol/draw.rs
++++ b/crates/core/src/symbol/draw.rs
+@@ -285,3 +285,5 @@ fn draw_pass(
+     }
+-    let pass = PassPaint::new(layer, prefix, ctx, &buckets[0]);
++    let lookup = |name: &str| ctx.images.contains_key(name);
++    let env = crate::expression::Environment::at_zoom(t.zoom).with_image_lookup(&lookup);
++    let mut pass = PassPaint::new(layer, is_text, prefix, ctx, &buckets[0], &env);
+     let halo_const = pass.fixed[3].as_ref().map(num);
+@@ -324,2 +326,3 @@ fn draw_pass(
+         };
++        pass.set_tile(Ctx::canonical(&bucket.tile));
+         let mode = Mode { halo: has_halo, plain: true, is_text, filter };
+@@ -331,3 +334,3 @@ fn draw_pass(
+                     target,
+-                    &pass,
++                    &mut pass,
+                     ctx,
+@@ -372,9 +375,18 @@ fn rotate(v: P, a: f64) -> P {
+ /// to each symbol and apply formatted text overrides per section.
+-struct PassPaint<'a> {
++struct PassPaint<'a, 'env> {
+     props: [&'a PropValue; 5],
+     fixed: [Option<Value>; 5],
++    scan: Option<crate::expression::plan::PropertyScan<'env>>,
+ }
+
+-impl<'a> PassPaint<'a> {
+-    fn new(layer: &'a Layer, prefix: &str, ctx: &Ctx, bucket: &SymbolBucket) -> Self {
++impl<'a: 'env, 'env> PassPaint<'a, 'env> {
++    fn new(
++        layer: &'a Layer,
++        is_text: bool,
++        prefix: &str,
++        ctx: &Ctx,
++        bucket: &SymbolBucket,
++        env: &crate::expression::Environment<'env>,
++    ) -> Self {
++        use crate::expression::style::Paint as PaintKey;
+         let props = ["color", "halo-color", "opacity", "halo-width", "halo-blur"]
+@@ -382,3 +394,37 @@ impl<'a> PassPaint<'a> {
+         let fixed = props.map(|p| p.is_feature_constant().then(|| ctx.eval(p, None, &bucket.tile, ctx.transform.zoom)));
+-        Self { props, fixed }
++        let scan = if fixed.iter().all(Option::is_some) {
++            None
++        } else {
++            let (slot, keys) = if is_text {
++                (
++                    &layer.text_paint_plan,
++                    [
++                        PaintKey::TextColor,
++                        PaintKey::TextHaloColor,
++                        PaintKey::TextOpacity,
++                        PaintKey::TextHaloWidth,
++                        PaintKey::TextHaloBlur,
++                    ],
++                )
++            } else {
++                (
++                    &layer.icon_paint_plan,
++                    [
++                        PaintKey::IconColor,
++                        PaintKey::IconHaloColor,
++                        PaintKey::IconOpacity,
++                        PaintKey::IconHaloWidth,
++                        PaintKey::IconHaloBlur,
++                    ],
++                )
++            };
++            slot.get_or_init(|| layer.prepare_properties(keys).map(Box::new)).as_ref().map(|plan| plan.scan(env))
++        };
++        Self { props, fixed, scan }
++    }
++
++    fn set_tile(&mut self, tile: crate::expression::CanonicalTileId) {
++        if let Some(scan) = &mut self.scan {
++            scan.set_tile(tile);
++        }
+     }
+@@ -387,3 +433,3 @@ impl<'a> PassPaint<'a> {
+ fn paint_for(
+-    pass: &PassPaint,
++    pass: &mut PassPaint<'_, '_>,
+     ctx: &Ctx,
+@@ -395,2 +441,21 @@ fn paint_for(
+     let feature = &bucket.features[sym.feature];
++    let override_color = if is_text {
++        feature.text.as_ref().and_then(|t| t.sections.get(section)).and_then(|s| s.text_color)
++    } else {
++        None
++    };
++    if let Some(scan) = pass.scan.as_mut() {
++        let row = scan.evaluate(&feature.f.feature);
++        let fill = match override_color {
++            Some(c) => color(&Value::Color(c), 1.0),
++            None => color(&row[0], 1.0),
++        };
++        return Paint {
++            fill,
++            halo: color(&row[1], 1.0),
++            opacity: num(&row[2]) as f32,
++            halo_width: num(&row[3]) as f32,
++            halo_blur: num(&row[4]) as f32,
++        };
++    }
+     let p = |i: usize| match &pass.fixed[i] {
+@@ -400,7 +465,4 @@ fn paint_for(
+     let mut fill = p(0);
+-    if is_text {
+-        let override_color = feature.text.as_ref().and_then(|t| t.sections.get(section)).and_then(|s| s.text_color);
+-        if let Some(c) = override_color {
+-            fill = Cow::Owned(Value::Color(c));
+-        }
++    if let Some(c) = override_color {
++        fill = Cow::Owned(Value::Color(c));
+     }
+@@ -485,3 +547,3 @@ fn draw_symbol(
+     target: &mut Target,
+-    pass: &PassPaint,
++    pass: &mut PassPaint<'_, '_>,
+     ctx: &Ctx,

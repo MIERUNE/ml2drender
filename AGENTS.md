@@ -61,6 +61,10 @@ MapLibre style (style-spec JSON) を**タイルベースの2D表現に限って*
 - `crates/cli/tests/known-failures.json` — 現時点で通らない render テストの ID。ランナーはここにない失敗があれば exit 1(CI はこれで退行を検知する)。通るようになった ID は警告が出るので一覧から消す。
 - `fixtures/` — 上流テスト(gitignore)。`scripts/fetch-fixtures.sh` が固定コミットから取得し LICENSE を同梱する。上流のテストがネットワークから読むリソース(demotiles のグリフ)は `render/remote/<host>/` に置き、ランナーが `https://<host>/...` をそこへ読み替える。
 
+## 設計判断・課題・計測の記録
+
+`docs/decisions/`、`docs/issues/`、`docs/measurements/` の記録は、[Open Knowledge Format (OKF) の最新の公開仕様](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md)に従う。採用中の版は [docs/index.md](docs/index.md) の `okf_version` で確認する。新版の公開時は [docs/README.md](docs/README.md#maintaining-the-records) に沿って既存の記録も移行し、検証する。本文は1段落1行とし、表示上の折り返しはエディタに任せる。
+
 ## コマンド
 
 全体を pnpm で管理する(`package.json` の scripts が cargo を包む)。Rust は `rust-toolchain.toml`(1.100、clippy・rustfmt・wasm32 ターゲット)で固定し、`.cargo/config.toml` で公開7日未満のクレートを解決しない。rustfmt は `rustfmt.toml`(max_width 120)、clippy の許可は `Cargo.toml` の `[workspace.lints.clippy]`。Python は uv(`crates/python/.python-version`、`exclude-newer = "7 days"`)と Ruff。GitHub Actions の action は最新版のコミット SHA で固定し、行末にバージョンを書く。Node は `.node-version`(26, Active LTS)、pnpm は `packageManager` で固定。`pnpm-workspace.yaml` で `minimumReleaseAge: 10080`(公開7日未満の版は入れない)。JS は TypeScript のみ(`.js` を新規に作らない)。TypeScript は全パッケージで 6.0 に揃える(TS 7 は TypeDoc が使う JS API を持たないため)。

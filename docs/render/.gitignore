@@ -1,0 +1,3 @@
+# Local renderer investigations and traces stay out of Git by default.
+/*
+!/.gitignore

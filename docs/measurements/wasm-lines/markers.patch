@@ -1,0 +1,23 @@
+--- a/replay.mjs
++++ b/replay.mjs
+@@ -58,2 +58,5 @@
+
++function firstRender(w, r) { return w.renderer_render(r, 0); }
++function revisitRender(w, r) { return w.renderer_render(r, 0); }
++
+ function make(file) {
+@@ -75,3 +78,3 @@
+       free: () => w.renderer_free(r),
+-      frame(x, y) {
++      frame(x, y, visit) {
+         w.renderer_set_view(r, ...view(x, y));
+@@ -107,3 +110,3 @@
+         const t = now();
+-        const ok = w.renderer_render(r, 0);
++        const ok = visit < 0 ? w.renderer_render(r, 0) : visit ? revisitRender(w, r) : firstRender(w, r);
+         const render = now() - t;
+@@ -127,3 +130,3 @@
+         const results = [];
+-        for (const arm of [first, 1 - first]) results[arm] = pair[arm].frame(x + tile, y);
++        for (const arm of [first, 1 - first]) results[arm] = pair[arm].frame(x + tile, y, round < 0 ? -1 : pass);
+         const [a, b] = results;
