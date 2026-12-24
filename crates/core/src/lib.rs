@@ -868,9 +868,9 @@ fn filter_geojson(data: &mut J, e: &expression::Expression, check: &(dyn Fn(&str
             expression::Value::Object(o) => expression::Properties::Object(o),
             _ => Default::default(),
         };
-        let id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
-        let parts = expression::FeatureParts::new(&properties).with_id(id.as_ref().map(expression::PropertyRef::from));
-        let ctx = expression::EvalContext::default().with_feature_parts(parts).with_supported_script(check);
+        let mut feature = expression::Feature::new(properties);
+        feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
+        let ctx = expression::EvalContext::new(&feature).with_supported_script(check);
         matches!(scan.evaluate(&ctx), expression::Value::Bool(true))
     };
     // Preserve source order. Indexing assigns generateId from the filtered positions.
@@ -2250,8 +2250,15 @@ impl Renderer {
             let (w, h) = ((t.width * t.pixel_ratio).round(), (t.height * t.pixel_ratio).round());
             let off = t.aligned_offset();
             t.covering_tiles_of(z, [e, e, w - e, h - e], [-off[0], -off[1]])
-        } else {
+        } else if src.ty == "raster-dem" {
             t.covering_tiles(z)
+        } else {
+            // The view of one tile is computed from the longitude and latitude of its center, and its
+            // rounded edges often lie just inside a neighbor. Leave out what a millionth of a tile
+            // (under 1/1000 pixel) reaches: it shows nothing, but costs a tile to load and lay out.
+            let e = 1e-6 * t.world_size / (1u64 << z) as f64 * t.pixel_ratio;
+            let (w, h) = (t.width * t.pixel_ratio, t.height * t.pixel_ratio);
+            t.covering_tiles_of(z, [e, e, w - e, h - e], [0.0; 2])
         };
         // A projected view's rasters are drawn in the Mercator picture, and `composite` reads it within
         // a pixel (bilinearly) of the Mercator position of each output pixel: the tiles there, for the
@@ -5015,13 +5022,17 @@ mod tests {
         });
         let mut source = serde_json::json!({
             "type": "geojson", "filter": ["==", ["get", "keep"], true],
-            "cluster": true, "clusterProperties": {"total": ["+", ["get", "amount"]]}
+            "cluster": true, "clusterProperties": {
+                "total": ["+", ["get", "amount"]],
+                "peak": ["max", ["get", "amount"]]
+            }
         });
         let clustered = geojson_index(&data, &source).tile(0, 0, 0);
         assert_eq!(clustered.features.len(), 1);
         let props = &clustered.features[0].properties;
         assert_eq!(props.get("point_count").and_then(|v| v.as_f64()), Some(2.0));
         assert_eq!(props.get("total").and_then(|v| v.as_f64()), Some(8.0));
+        assert_eq!(props.get("peak").and_then(|v| v.as_f64()), Some(5.0));
         // Source filtering also applies when clustering is disabled.
         source["cluster"] = J::Bool(false);
         let unclustered = geojson_index(&data, &source).tile(0, 0, 0);
@@ -5716,6 +5727,30 @@ mod tests {
         }
         renderer.set_view(a);
         assert!(renderer.needs().is_empty());
+    }
+
+    #[test]
+    fn tile_view_needs_only_its_own_tile() {
+        // The edges of about two in five of these views round to just inside a neighboring row.
+        let style = r#"{"version":8,"sources":{"v":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":14}},
+            "layers":[{"id":"l","type":"line","source":"v","source-layer":"l"}]}"#;
+        for z in [5u8, 14, 16, 18] {
+            let n = 1u32 << z;
+            for i in 0..40 {
+                let (x, y) = (n / 3 + i % 4, n / 3 + i);
+                if y >= n {
+                    break;
+                }
+                for size in [256, 512] {
+                    let r = Renderer::new(style, View::tile(z, x, y, size)).unwrap();
+                    // A 256 px tile is a quarter of the 512 px tile one zoom level lower.
+                    let d = z - (z - u8::from(size == 256)).min(14);
+                    let own = format!("/{}/{}/{}", z - d, x >> d, y >> d);
+                    let needs: Vec<_> = r.needs().into_iter().map(|n| n.url).collect();
+                    assert_eq!(needs, [own], "{z}/{x}/{y} at {size}");
+                }
+            }
+        }
     }
 
     #[test]

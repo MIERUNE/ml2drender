@@ -1,9 +1,9 @@
 //! Zero-pitch globe atmosphere. The camera, light and optical constants follow
 //! GL JS's draw_sky.ts and atmosphere.fragment.glsl (wwwtyro/glsl-atmosphere).
 use super::raster::{BitSet, Target};
-use crate::expression::style::{Light, RootProperties, Sky};
+use crate::expression::style::{Light, PaintTransition, RootProperties, Sky};
 use crate::expression::{Environment, EvalContext, PropertyValue, Value};
-use crate::transition::{AtmosphereKey, PaintTransitions, PartialTransition};
+use crate::transition::{AtmosphereKey, PaintTransitions};
 use crate::{View, reproject::Warp};
 use std::cell::RefCell;
 use std::f32::consts::PI;
@@ -13,7 +13,7 @@ pub(crate) struct Atmosphere {
     sky: RootProperties<Sky>,
     light: Option<RootProperties<Light>>,
     // By AtmosphereKey.
-    timing: [PartialTransition; 2],
+    timing: [PaintTransition; 2],
     rays: RefCell<RayCache>,
 }
 
@@ -22,6 +22,15 @@ const AIR: f32 = EARTH + 100_000.;
 const RAYLEIGH: [f32; 3] = [5.5e-6, 13e-6, 22.4e-6];
 const MIE: f32 = 21e-6;
 type Vec3 = [f32; 3];
+
+/// Parse a `<property>-transition` of `sky` or `light` as the style VM does for layer paint.
+pub(crate) fn parse_timing(value: &serde_json::Value) -> PaintTransition {
+    let field = |name| value.get(name).and_then(serde_json::Value::as_f64).filter(|v| v.is_finite() && *v >= 0.);
+    let mut timing = PaintTransition::default();
+    timing.duration = field("duration");
+    timing.delay = field("delay");
+    timing
+}
 
 impl Atmosphere {
     pub(crate) fn rebind_state_defaults(&self, defaults: &crate::expression::GlobalState) -> Option<Self> {
@@ -33,11 +42,11 @@ impl Atmosphere {
         Some(Self::new(sky.unwrap_or_else(|| self.sky.clone()), light.or_else(|| self.light.clone()), self.timing))
     }
 
-    pub fn new(sky: RootProperties<Sky>, light: Option<RootProperties<Light>>, timing: [PartialTransition; 2]) -> Self {
+    pub fn new(sky: RootProperties<Sky>, light: Option<RootProperties<Light>>, timing: [PaintTransition; 2]) -> Self {
         Self { sky, light, timing, rays: RefCell::default() }
     }
 
-    pub(crate) fn timing(&self, key: AtmosphereKey) -> PartialTransition {
+    pub(crate) fn timing(&self, key: AtmosphereKey) -> PaintTransition {
         self.timing[key as usize]
     }
 
