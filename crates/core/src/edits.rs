@@ -61,21 +61,27 @@ impl Source {
     }
 }
 
+fn invalid_source(id: &str) -> Error {
+    Error::Style(format!("invalid or unsupported source {id:?}"))
+}
+
+/// The VM validates declarations and compiles expressions. Geometry
+/// validation stays with the renderer, before it builds a local index.
+pub(crate) fn check_source(id: &str, source: J) -> Result<crate::VmSource, Error> {
+    if source["type"] == "geojson" && !source["data"].is_string() && !crate::geojson::valid_update(&source["data"]) {
+        return Err(invalid_source(id));
+    }
+    crate::VmSource::parse(id, source).map_err(Error::StyleDiagnostics)
+}
+
 impl Renderer {
     fn stage_source<'a>(
         &self,
         id: &'a str,
         source: J,
     ) -> Result<(LayerEdit<'a>, Source, Option<crate::PromoteId>), Error> {
-        let invalid = || Error::Style(format!("invalid or unsupported source {id:?}"));
-        // The VM validates declarations and compiles expressions. Geometry
-        // validation stays with the renderer, before it builds a local index.
-        if source["type"] == "geojson" && !source["data"].is_string() && !crate::geojson::valid_update(&source["data"])
-        {
-            return Err(invalid());
-        }
-        let parsed = crate::VmSource::parse(id, source).map_err(Error::StyleDiagnostics)?;
-        let edit = LayerEdit::add_source(id, &parsed).ok_or_else(invalid)?;
+        let parsed = check_source(id, source)?;
+        let edit = LayerEdit::add_source(id, &parsed).ok_or_else(|| invalid_source(id))?;
         let (def, promote) =
             crate::CompiledSource::from_source(parsed, self.style.identity_proj, self.style.script_check());
         Ok((edit, Source::from_compiled(def), promote))

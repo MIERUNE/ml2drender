@@ -148,7 +148,7 @@ including nested changes on reactive proxies. The first submission starts initia
 ```ts
 import { createMapSession, type MapSnapshot } from '@ml2drender/wasm';
 
-const session = createMapSession({ progressive: true });
+const session = createMapSession();
 const context = canvas.getContext('2d')!;
 let scheduled = false;
 let dirty = false;
@@ -192,6 +192,9 @@ await update({ style, view, globalState: { selectedId } });
 - Keep passing the complete `featureState` array. On a warm renderer a session can send just
   the changed features. Omitting a property clears that override and omitting a feature clears
   its state.
+- The base style must be valid. A submission with an unknown property, a value out of range, a missing source
+  or malformed inline GeoJSON is `rejected`, whatever the session showed before. `MapRenderer` skips such
+  declarations instead.
 - Include [scoped overlays](#keep-an-overlay-across-base-style-changes) to keep application layers across base changes.
 - The session batches layer edits, reordering and source additions or removals. Submit dependent layers and their sources together. Supported sources include vector, raster, raster-dem, image and GeoJSON. Changes to existing source options and structural changes involving legacy `ref` layers can require the full document. An update during an outstanding draw may start a new renderer so the old download cannot block publication.
 - Keep submitting complete inline GeoJSON `FeatureCollection` objects. For sparse changes the session sends only removed IDs and changed or appended features. Give each feature a unique string or safe integer `id`, or use a string `promoteId` property. Numeric `7` and string `"7"` identify the same row. Keep surviving features in order and append new ones at the end. The session replaces the source data for ambiguous IDs, reordering, middle insertions, dense changes, filtering, clustering or generated IDs. Snapshot comparison still scans the array. A new renderer replays the latest complete data.
@@ -203,9 +206,11 @@ await update({ style, view, globalState: { selectedId } });
   as does an update that starts a new renderer.
   The globe's `atmosphere-blend` (0.8 if `sky` omits it) and the light position transition the same way.
   Feature state applies at once, as in MapLibre GL JS.
-- Wasm's `progressive: true` uses the same cache requirements as `onInvalidate`. Subscribe to redraw
-  as resources arrive. Use it for an interactive map. Without it `render` waits for every resource, and
-  a view that keeps changing overtakes each frame before it is ready. Only `needsRedraw` requests a follow-up animation frame.
+- A Wasm session draws what has loaded and notifies subscribers as more arrives. `image.isLoading` tells such
+  a frame from a complete one. Only `needsRedraw` requests a follow-up animation frame. Omitting `nowMs` uses the current time.
+  Pass `progressive: false` for a single complete picture, such as an export. `render` then waits for every
+  resource, so a view that keeps changing overtakes each frame before it is ready, and paint changes at once
+  unless you pass `nowMs`. This is also the default with a cache `onInvalidate` does not support. Native sessions always wait.
   A failed download goes to the session's `onError` option (`console.error` by default). The session
   keeps drawing what has loaded with `image.isLoading` set, and the next `render()` requests the
   resource again. Return `null` from `loadResource` for a tile that does not exist.

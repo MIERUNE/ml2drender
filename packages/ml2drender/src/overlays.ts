@@ -1,6 +1,6 @@
 import {
   type Backend, type FeatureState, type StyleSpecification,
-  cloneStyleForProjection, validateState,
+  validateState,
 } from './api.ts';
 import type { MapSnapshot, SessionDiagnostic } from './session.ts';
 import { capture } from './snapshot.ts';
@@ -210,6 +210,20 @@ export function composeState(input: MapSnapshot) {
   return { globalState, featureState };
 }
 
+// Inline data can be large. Leave out what a published revision already checked.
+function checkable(style: StyleSpecification, previous?: Pick<StyleSpecification, 'sources'>): string {
+  const checked = new Set<unknown>(Object.values(previous?.sources ?? {}));
+  const sources = style.sources && Object.fromEntries(Object.entries(style.sources).map(([id, source]) =>
+    [id, checked.has(source) && source.type === 'geojson' && typeof source.data !== 'string'
+      ? { ...source, data: { type: 'FeatureCollection', features: [] } } : source]));
+  return JSON.stringify({ ...style, sources });
+}
+
+/** Check the base in its own namespace, so that a diagnostic names the caller's IDs. */
+export function validateBase(backend: Backend, style: StyleSpecification, previous?: StyleSpecification) {
+  backend.validateStyle(checkable(style, previous));
+}
+
 // The ordinary renderer accepts lenient full styles. Check overlay declarations
 // separately before a replacement, or when an inactive layer evades edit validation.
 export function validateOverlays(backend: Backend, next: MapSnapshot, previous?: MapSnapshot) {
@@ -217,7 +231,7 @@ export function validateOverlays(backend: Backend, next: MapSnapshot, previous?:
     if (previous?.overlays?.[index]?.style === overlay.style) continue;
     try {
       const { sources, layers, state } = overlay.style;
-      backend.validateOverlay(JSON.stringify(cloneStyleForProjection({ version: 8, sources, layers, state })));
+      backend.validateOverlay(checkable({ version: 8, sources, layers, state }, previous?.overlays?.[index]?.style));
     } catch (error) {
       throw new OverlayError(`overlays[${index}].style`, (error as Error).message);
     }

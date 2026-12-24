@@ -34,6 +34,7 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   await checkQueries(create);
   await checkPresentation(create({ cache: { ttlMs: 0 } }));
   await checkRejections(create);
+  await checkValidation(create);
   await checkSubscribers(create());
   const session = create();
   let notices = 0;
@@ -351,6 +352,43 @@ async function checkRejections(create: (options?: InitOptions & SnapshotOptions)
     assert.deepEqual(await statuses(left), ['disposed', 'disposed', 'disposed']);
   }
   console.log('ok: a rejected submission leaves the last valid one in force');
+}
+
+/** Whether a declaration is valid never depends on what the session showed before. */
+async function checkValidation(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  const good = () => ({
+    version: 8,
+    sources: { a: { type: 'geojson', data: { type: 'Feature', id: 1, properties: {}, geometry: { type: 'Point', coordinates: [0, 0] } } } },
+    layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': '#ff0000' } },
+      { id: 'dot', type: 'circle', source: 'a', paint: { 'circle-color': '#0000ff' } },
+    ],
+  } as any);
+  const breaks: Record<string, (style: any) => void> = {
+    range: s => { s.layers[0].paint['background-opacity'] = -1; },
+    color: s => { s.layers[0].paint['background-color'] = 'nope'; },
+    operator: s => { s.layers[1].filter = ['nope']; },
+    property: s => { s.layers[1].paint['x-y'] = 1; },
+    source: s => { delete s.sources.a; },
+    duplicate: s => { s.layers[1].id = 'bg'; },
+    data: s => { delete s.sources.a.data; },
+    geometry: s => { s.sources.a.data.geometry.coordinates = [0]; },
+  };
+  const before = [[], [good()], [{ ...good(), name: 'other' }], [{ version: 8, sources: {}, layers: [] }]];
+  for (const [name, damage] of Object.entries(breaks)) {
+    const style = good();
+    damage(style);
+    for (const previous of before) {
+      const session = create();
+      for (const style of previous) assert.equal((await session.submit({ style, view })).status, 'applied');
+      assert.equal((await session.submit({ style, view })).status, 'rejected', name);
+      // The session recovers with the next valid declaration.
+      assert.match((await session.submit({ style: good(), view })).status, /applied|unchanged/);
+      assert.deepEqual(await pixel(session), [0, 0, 255, 255]);
+      session.dispose();
+    }
+  }
+  console.log('ok: validation does not depend on the session history');
 }
 
 /** Every subscriber hears about a presentation even if an earlier one throws. */

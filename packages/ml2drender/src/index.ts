@@ -66,6 +66,7 @@ interface WasmExports {
   clear_out?(): void;
   style_compile(ptr: number, len: number): number;
   validate_overlay(ptr: number, len: number): number;
+  validate_style(ptr: number, len: number): number;
   style_compile_with_local_glyphs?(ptr: number, len: number, glyphs: number, size: number): number;
   renderer_set_compiled_style?(handle: number, style: number): number;
   style_free(handle: number): void;
@@ -494,8 +495,16 @@ class WasmBackend implements Backend {
   }
 
   validateOverlay(json: string): void {
+    this.validate('validate_overlay', json);
+  }
+
+  validateStyle(json: string): void {
+    this.validate('validate_style', json);
+  }
+
+  private validate(check: 'validate_overlay' | 'validate_style', json: string): void {
     this.guardWasm(() => {
-      if (!this.withBytes(encoder.encode(json), (ptr, len) => this.wasm.validate_overlay(ptr, len))) {
+      if (!this.withBytes(encoder.encode(json), (ptr, len) => this.wasm[check](ptr, len))) {
         throw new Error(outputText(this.wasm));
       }
     });
@@ -1029,8 +1038,11 @@ async function createBackend(
   );
 }
 
-/** A progressive session publishes a preview and notifies subscribers when resources arrive. */
+/** Options for a declarative map session. */
 export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & SnapshotOptions & {
+  /** Draw what has loaded and notify subscribers when more arrives. Set it to `false` for a single
+   * complete picture, such as an export: `render()` then waits for every resource. Defaults to `true`
+   * with the default cache, and to `false` with `cache.ttlMs: 0` or a `cache.tiles` other than `"lru"`. */
   progressive?: boolean;
   /** Receive a failed download in progressive mode. Defaults to `console.error`. The session keeps
    * drawing the resources it has. The next render requests the failed one again. */
@@ -1041,7 +1053,8 @@ export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & Sna
 export function createMapSession(options: SessionOptions = {}): MapSession {
   const { queryable, onError = (error: unknown) => console.error(error) } = options;
   // A failure leaves the picture unchanged. Redrawing for it would retry in a loop.
-  return createSession((style, invalidate) => createBackend(style, {
-    ...options, onInvalidate: options.progressive ? invalidate : undefined, onError,
-  }, queryable, false), options);
+  return createSession(async (style, invalidate) => {
+    const progressive = options.progressive ?? (cacheTtl(options) > 0 && cacheTiles(options) === 'lru');
+    return createBackend(style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError }, queryable, false);
+  }, options);
 }
