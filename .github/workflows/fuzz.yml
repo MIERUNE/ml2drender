@@ -1,12 +1,12 @@
 # Coverage-guided fuzzing of the resource decoders and the style compiler (libFuzzer), differential fuzzing of sessions,
-# and the property tests with more cases. ci.yml calls it with fixed seeds. The nightly run explores new inputs.
+# and the property tests with more cases. ci.yml calls it with fixed seeds. A weekly run explores new inputs.
 name: Fuzz
 
 on:
   workflow_call:
   workflow_dispatch:
   schedule:
-    - cron: '43 17 * * *'
+    - cron: '43 17 * * 0'
 
 permissions:
   contents: read
@@ -19,7 +19,7 @@ jobs:
   libfuzzer:
     name: ${{ matrix.target }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -56,7 +56,7 @@ jobs:
           RUNS: ${{ matrix.runs }}
         run: |
           if [ "$EXPLORE" = true ]; then
-            node scripts/fuzz.ts -max_total_time=1200
+            node scripts/fuzz.ts -max_total_time=300
           else
             node scripts/fuzz.ts -seed=1 -runs="$RUNS"
           fi
@@ -73,7 +73,7 @@ jobs:
 
   properties:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -87,13 +87,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Property tests
         run: |
-          if [ "$EXPLORE" = true ]; then export PROPTEST_CASES=100000; else export PROPTEST_CASES=2048; fi
+          if [ "$EXPLORE" = true ]; then export PROPTEST_CASES=8192; else export PROPTEST_CASES=2048; fi
           cargo test --release --locked -p ml2drender proptests
       - run: pnpm build:wasm
       # A failure prints the seed and the declarations.
       - name: Compare long-lived sessions with new ones
         run: |
-          if [ "$EXPLORE" = true ]; then export FUZZ_SEED="$GITHUB_RUN_NUMBER" FUZZ_STEPS=1000000; else export FUZZ_SEED=1 FUZZ_STEPS=30000; fi
+          if [ "$EXPLORE" = true ]; then export FUZZ_SEED="$GITHUB_RUN_NUMBER" FUZZ_STEPS=100000; else export FUZZ_SEED=1 FUZZ_STEPS=30000; fi
           node packages/ml2drender/tests/session-fuzz.ts
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

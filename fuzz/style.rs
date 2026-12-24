@@ -6,7 +6,8 @@ use ml2drender::{CompiledStyle, Renderer, View};
 const SIZE: u32 = 32;
 
 fn draw(renderer: &mut Renderer) -> Vec<u8> {
-    for _ in 0..8 {
+    // A glyph URL without {range} serves one range a round, so allow one round for each range.
+    for _ in 0..1024 {
         let needs = renderer.needs();
         if needs.is_empty() {
             break;

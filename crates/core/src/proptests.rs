@@ -1,6 +1,9 @@
 //! Property-based tests (`proptest`) covering geometry/subdivision safety, MVT/PBF encoding and
 //! overzoom slicing, projection/Globe invariants, rasterizer equivalence, and stateful renderer
-//! cache reuse.
+//! cache reuse. Submodules cover renderers whose data or resources change.
+
+mod delivery;
+mod updates;
 
 use crate::expression::{Object, Properties, Value};
 use crate::geojson::{GeoJsonIndex, Options as GeoJsonOptions};
@@ -18,7 +21,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 /// `PROPTEST_CASES` scales every suite relative to the default of 256, keeping slow suites smaller.
-fn cases(default: u32) -> ProptestConfig {
+pub(crate) fn cases(default: u32) -> ProptestConfig {
     let scale = std::env::var("PROPTEST_CASES").ok().and_then(|n| n.parse::<u32>().ok()).unwrap_or(256);
     ProptestConfig { cases: (default * scale).div_ceil(256), ..Default::default() }
 }
