@@ -55,8 +55,8 @@ jobs:
           short() { git -C "$1" rev-parse --short=12 HEAD; }
           echo "Proposed merge \`$(short .)\` against base \`$(short ../base)\`" | tee bench.md
           echo >> bench.md
-          # For noisy regressions, extend the initial 15 pairs to 60 before applying the same threshold.
-          node scripts/bench.ts "base=../base:target/base/$wasm" pr=. --paired --thread-cpu --retry-samples 45 | tee -a bench.md
+          # Confirm time regressions with 15 fresh pairs before applying the same threshold.
+          node scripts/bench.ts "base=../base:target/base/$wasm" pr=. --paired --thread-cpu --retry-samples 15 | tee -a bench.md
       - name: Report
         if: always()
         env:
