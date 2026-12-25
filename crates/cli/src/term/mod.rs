@@ -431,6 +431,7 @@ fn run_once(
     let (cols, rows) = opts.size.unwrap_or_else(tty::query_terminal_size);
     let vp = Viewport::new(0, 0, cols, rows, opts.aspect.unwrap_or(0.5));
     let mut renderer = Renderer::new(style_json, camera.view(&vp)).map_err(|e| format!("renderer init: {e:?}"))?;
+    renderer.set_text_cells(Some(text_cells(&vp)));
     if backend != TermBackend::Rgba {
         renderer.enable_scene_capture();
     }
@@ -614,6 +615,7 @@ fn run_interactive(
 
     let mut renderer = Renderer::new(style_json, camera.view(&vp)).map_err(|e| format!("renderer init: {e:?}"))?;
     renderer.enable_feature_queries();
+    renderer.set_text_cells(Some(text_cells(&vp)));
     renderer.set_scene_capture(backend != TermBackend::Rgba);
 
     let (tx, rx) = mpsc::channel();
@@ -773,6 +775,7 @@ fn run_interactive(
                 term_cols = new_cols;
                 term_rows = new_rows;
                 vp = make_viewport(term_cols, term_rows, cell_aspect);
+                renderer.set_text_cells(Some(text_cells(&vp)));
                 has_prev = false;
                 dirty = true;
             }
@@ -987,6 +990,15 @@ fn run_interactive(
 fn make_viewport(cols: u16, rows: u16, cell_aspect: f64) -> Viewport {
     let pane_rows = if rows >= 2 { rows - 1 } else { rows };
     Viewport::new(0, 0, cols, pane_rows, cell_aspect)
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn text_cells(vp: &Viewport) -> ml2drender::TextCells {
+    let (w, h) = vp.render_size();
+    ml2drender::TextCells {
+        size: [f64::from(w) / f64::from(vp.cols), f64::from(h) / f64::from(vp.rows)],
+        measure: Box::new(scene_render::measure_text),
+    }
 }
 
 #[cfg(not(target_os = "wasi"))]
@@ -1547,6 +1559,7 @@ fn term_frame_bench() {
 
         // Measure full pipeline WITH scene capture (warm frames)
         let mut r = Renderer::new(&style_json, base_cam.view(&vp)).unwrap();
+        r.set_text_cells(Some(text_cells(&vp)));
         r.set_scene_capture(true);
         load_all(&mut r, &mut loader);
         let _ = r.render_frame_ms(0, None, 0.0).unwrap();
@@ -1627,5 +1640,209 @@ fn term_frame_bench() {
             sum_quant / n,
             sum_diff / n,
         );
+    }
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+mod cell_tests {
+    use super::*;
+    use ml2drender::{CellText, SceneItem};
+    use serde_json::json;
+
+    struct Shown {
+        cell: [usize; 2],
+        text: CellText,
+        grid: CellGrid,
+    }
+
+    /// Point features as (name, longitude, latitude).
+    fn points(items: &[(&str, f64, f64)]) -> Value {
+        let features: Vec<_> = items
+            .iter()
+            .map(|(name, x, y)| {
+                json!({"type":"Feature","properties":{"name":name},
+                       "geometry":{"type":"Point","coordinates":[x, y]}})
+            })
+            .collect();
+        json!({"type":"FeatureCollection","features":features})
+    }
+
+    fn style(data: Value, layout: Value) -> Value {
+        let mut all = json!({"text-field":["get","name"]});
+        all.as_object_mut().unwrap().extend(layout.as_object().unwrap().clone());
+        json!({"version":8,"glyphs":"https://example.org/{fontstack}/{range}.pbf",
+               "sources":{"s":{"type":"geojson","data":data}},
+               "layers":[{"id":"label","type":"symbol","source":"s","layout":all}]})
+    }
+
+    fn renderer(style: &Value, vp: &Viewport, zoom: f64) -> Renderer {
+        let mut r = Renderer::new(&style.to_string(), Camera::new([0., 0.], zoom, 0.).view(vp)).unwrap();
+        r.enable_feature_queries();
+        r.set_text_cells(Some(text_cells(vp)));
+        r.enable_scene_capture();
+        r
+    }
+
+    /// Draws, and checks that every cell of a label and no other cell picks its feature.
+    fn draw(r: &mut Renderer, vp: &Viewport) -> Vec<Shown> {
+        assert!(r.needs().is_empty(), "cell labels need no glyphs");
+        r.render().unwrap();
+        let index = r.take_feature_index().unwrap();
+        let scene = r.take_scene().unwrap();
+        let mut grid = CellGrid::new(vp.cols, vp.rows);
+        let count = scene_render::overlay_scene_labels(&scene, &mut grid, 0, 0, vp.cols, vp.rows, false);
+        let shown: Vec<_> = scene
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SceneItem::CellLabel { cell, text, .. } => {
+                    Some(Shown { cell: *cell, text: (**text).clone(), grid: grid.clone() })
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(count, shown.len(), "the terminal rejects nothing that core placed");
+        for row in 0..vp.rows {
+            for col in 0..vp.cols {
+                let at = |s: &&Shown, pad: usize| {
+                    let ([c, r], w, h) = (s.cell, s.text.width, s.text.lines.len());
+                    (c.saturating_sub(pad)..c + w + pad).contains(&usize::from(col))
+                        && (r..r + h).contains(&usize::from(row))
+                };
+                let owners: Vec<_> = shown.iter().filter(|s| at(s, 0)).collect();
+                assert!(owners.len() <= 1, "labels overlap at {col},{row}");
+                if !owners.is_empty() {
+                    assert_eq!(shown.iter().filter(|s| at(s, 1)).count(), 1, "no gap beside {col},{row}");
+                }
+                let bounds = vp.cell_bounds_px(col, row).unwrap();
+                let hits: Vec<Value> =
+                    serde_json::from_str(&index.query_json(&json!({"bounds":bounds}).to_string()).unwrap()).unwrap();
+                let names: Vec<_> = hits.iter().map(|h| h["properties"]["name"].as_str().unwrap()).collect();
+                let expected: Vec<String> = owners
+                    .iter()
+                    .map(|s| s.text.lines.iter().map(|l| l.0.replace(' ', "")).collect::<String>())
+                    .collect();
+                let names: Vec<_> = names.iter().map(|n| n.replace([' ', '\n', '\u{200b}'], "")).collect();
+                assert_eq!(names, expected, "picking at {col},{row}");
+            }
+        }
+        shown
+    }
+
+    fn lines(s: &Shown) -> Vec<&str> {
+        s.text.lines.iter().map(|l| l.0.as_str()).collect()
+    }
+
+    #[test]
+    fn wraps_with_the_shared_line_breaker() {
+        let vp = Viewport::new(0, 0, 60, 20, 0.5);
+        for (text, width, expected) in [
+            ("Shinjuku Gyoen National Garden", 10., vec!["Shinjuku Gyoen", "National Garden"]),
+            ("北海道札幌市中央", 5., vec!["北海道札", "幌市中央"]),
+            ("北海道\u{200b}札幌市中央", 5., vec!["北海道", "札幌市中央"]),
+            ("東京\n駅", 10., vec!["東京", "駅"]),
+            ("🇯🇵か\u{3099}👨‍👩‍👧", 1., vec!["🇯🇵か\u{3099}", "👨‍👩‍👧"]),
+        ] {
+            let s = style(points(&[(text, 0., 0.)]), json!({"text-max-width":width}));
+            let mut r = renderer(&s, &vp, 1.);
+            assert!(r.needs().is_empty());
+            r.render().unwrap();
+            let scene = r.take_scene().unwrap();
+            let SceneItem::CellLabel { text, .. } = &scene.items[0] else { panic!("no label") };
+            assert_eq!(text.lines.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn a_rejected_label_leaves_room_for_another_candidate() {
+        let vp = Viewport::new(0, 0, 60, 20, 0.5);
+        // The wide label comes last and loses to its neighbors.
+        let data = points(&[("A", -4., 0.), ("B", 4., 0.), ("LongLabel", 0., 0.)]);
+        let shown = draw(&mut renderer(&style(data.clone(), json!({})), &vp, 1.), &vp);
+        assert_eq!(shown.iter().map(lines).collect::<Vec<_>>(), [["A"], ["B"]]);
+        // With other anchors it fits above or below them.
+        let layout = json!({"text-variable-anchor":["center","top","bottom"],"text-radial-offset":1});
+        let shown = draw(&mut renderer(&style(data, layout), &vp, 1.), &vp);
+        assert_eq!(shown.len(), 3);
+        assert_ne!(shown[2].cell[1], shown[0].cell[1]);
+    }
+
+    #[test]
+    fn aligns_lines_to_the_placed_anchor() {
+        let vp = Viewport::new(0, 0, 60, 20, 0.5);
+        for (anchor, column) in [("left", 0), ("center", 2), ("right", 4)] {
+            let layout = json!({"text-variable-anchor":[anchor],"text-justify":"auto"});
+            let shown = draw(&mut renderer(&style(points(&[("abcdef\nxy", 0., 0.)]), layout), &vp, 1.), &vp);
+            let Shown { cell: [col, row], grid, .. } = &shown[0];
+            assert_eq!(grid.get((col + column) as u16, (row + 1) as u16).ch, 'x', "{anchor}");
+        }
+    }
+
+    #[test]
+    fn dense_labels_never_overlap_and_pick_their_own_cells() {
+        // A fixed linear congruential sequence keeps failures reproducible.
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let words = ["Tokyo", "東京駅", "Central Park", "🚉大手町", "x", "札幌市\u{200b}中央区役所前"];
+        for case in 0..24 {
+            let names: Vec<String> =
+                (0..40).map(|i| format!("{}{case}-{i}", words[next(words.len() as u64) as usize])).collect();
+            let items: Vec<_> =
+                names.iter().map(|n| (n.as_str(), next(400) as f64 / 10. - 15., next(240) as f64 / 10. - 9.)).collect();
+            let layout = match case % 3 {
+                0 => json!({}),
+                1 => json!({"text-variable-anchor":["left","right","top","bottom"],"text-radial-offset":0.6}),
+                _ => json!({"text-anchor":"bottom-left","text-max-width":3,"text-offset":[0.3,-0.4]}),
+            };
+            let aspect = [0.5, 0.45, 0.6][case % 3];
+            let vp = Viewport::new(0, 0, 61 + case as u16, 23, aspect);
+            let mut s = style(points(&items), layout);
+            if case % 4 == 3 {
+                s["projection"] = json!({"type":"globe"});
+            }
+            let zoom = 0.7 + case as f64 * 0.09;
+            let mut r = renderer(&s, &vp, zoom);
+            r.set_view(Camera::new([5., 3.], zoom, case as f64 * 17.).view(&vp));
+            assert!(draw(&mut r, &vp).len() > 3);
+        }
+    }
+
+    #[test]
+    fn line_and_polygon_labels_use_cells() {
+        let vp = Viewport::new(0, 0, 60, 20, 0.5);
+        let line = json!({"type":"Feature","properties":{"name":"Main Street"},
+            "geometry":{"type":"LineString","coordinates":[[-60,-20],[0,0],[60,20]]}});
+        let area = json!({"type":"Feature","properties":{"name":"Park"},
+            "geometry":{"type":"Polygon","coordinates":[[[-20,-20],[20,-20],[20,20],[-20,20],[-20,-20]]]}});
+        for (data, placement, text) in
+            [(&line, "line", "Main Street"), (&line, "line-center", "Main Street"), (&area, "point", "Park")]
+        {
+            let s = style(data.clone(), json!({"symbol-placement":placement}));
+            let shown = draw(&mut renderer(&s, &vp, 1.), &vp);
+            assert!(!shown.is_empty(), "{placement}");
+            assert!(shown.iter().all(|s| lines(s) == [text]), "{placement}");
+        }
+    }
+
+    #[test]
+    fn changing_cells_or_capture_rebuilds_labels() {
+        let s = style(points(&[("北海道札幌市中央", 0., 0.)]), json!({"text-max-width":4}));
+        let vp = Viewport::new(0, 0, 60, 20, 0.5);
+        let mut r = renderer(&s, &vp, 1.);
+        let narrow = draw(&mut r, &vp).remove(0);
+        // Cells as wide as they are tall fit half as many columns in an em.
+        let square = Viewport::new(0, 0, 60, 20, 1.);
+        r.set_view(Camera::new([0., 0.], 1., 0.).view(&square));
+        r.set_text_cells(Some(text_cells(&square)));
+        let wide = draw(&mut r, &square).remove(0);
+        assert!(wide.text.lines.len() > narrow.text.lines.len());
+        let fresh = draw(&mut renderer(&s, &square, 1.), &square).remove(0);
+        assert_eq!((wide.cell, &wide.text), (fresh.cell, &fresh.text));
+        // Without capture the same renderer goes back to glyphs.
+        r.set_scene_capture(false);
+        assert!(!r.needs().is_empty());
     }
 }

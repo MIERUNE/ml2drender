@@ -710,6 +710,9 @@ pub struct Ctx<'a> {
     /// Inputs required by all layers sharing each layout group's buckets.
     bucket_inputs: Option<&'a HashMap<usize, BucketInputs>>,
     queryable: bool,
+    /// Lay text out in the output's character cells instead of glyphs.
+    #[cfg(feature = "scene-capture")]
+    pub cells: Option<&'a crate::scene::TextCells>,
     /// Active paint transitions at the current animation timestamp, if any.
     paint_transitions: Option<&'a crate::transition::PaintTransitions>,
 }
@@ -846,6 +849,8 @@ pub(crate) enum BucketKey {
     },
     Symbol {
         layout: usize,
+        #[cfg(feature = "scene-capture")]
+        cells: bool,
         wrap: i32,
         pixel_ratio: u64,
         tiled: bool,
@@ -1655,6 +1660,8 @@ impl<'a> Ctx<'a> {
             smooth_tiles: RefCell::default(),
             bucket_inputs: None,
             queryable: false,
+            #[cfg(feature = "scene-capture")]
+            cells: None,
             paint_transitions: None,
         }
     }

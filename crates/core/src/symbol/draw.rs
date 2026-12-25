@@ -131,6 +131,13 @@ pub fn draw_symbol_layer(
             None,
         );
     }
+    #[cfg(feature = "scene-capture")]
+    if ctx.cells.is_some() {
+        if let Some(scene) = scene {
+            capture_cells(layer, ctx, buckets, placements, &order, scene);
+        }
+        return;
+    }
     if constant_or(crate::expression::style::Paint::TextOpacity, 1.0) != 0.0 {
         draw_pass(
             target,
@@ -145,6 +152,43 @@ pub fn draw_symbol_layer(
             #[cfg(feature = "scene-capture")]
             scene,
         );
+    }
+}
+
+/// Hands over the labels placed in character cells.
+#[cfg(feature = "scene-capture")]
+fn capture_cells(
+    layer: &Layer,
+    ctx: &Ctx,
+    buckets: &[Rc<SymbolBucket>],
+    placements: &[Vec<InstancePlacement>],
+    order: &[usize],
+    scene: &mut crate::Scene,
+) {
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
+    let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
+    let mut pass = PassPaint::new(layer, true, ctx, &buckets[0], &env);
+    for &bi in order {
+        let bucket = &buckets[bi];
+        for (inst, p) in bucket.instances.iter().zip(&placements[bi]) {
+            let (Some(text), Some(cell), false) = (&inst.cells, p.cell, p.outgoing[0]) else { continue };
+            let Some(&symbol) = inst.text.iter().flatten().next() else { continue };
+            let paint = paint_for(&mut pass, ctx, bucket, &bucket.text[symbol], 0, true);
+            let alpha = paint.opacity.clamp(0.0, 1.0);
+            let color = crate::scene::rgba8(paint.fill.map(|v| v * alpha));
+            if color[3] == 0 {
+                continue;
+            }
+            let halo = (paint.halo_width > 0.0 && paint.halo[3] > 0.0)
+                .then(|| crate::scene::rgba8(paint.halo.map(|v| v * alpha)));
+            let justify = text.justify.unwrap_or_else(|| {
+                let anchor = p.variable.as_ref().map_or("center", |v| v.anchor.as_str());
+                shaping::justification(shaping::anchor_justification(anchor))
+            });
+            let (layer_id, text) = (layer.index, text.clone());
+            scene.items.push(crate::SceneItem::CellLabel { layer_id, cell, text, justify, color, halo });
+        }
     }
 }
 

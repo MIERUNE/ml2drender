@@ -14,6 +14,17 @@ pub struct Grapheme<'a> {
     pub width: u8,
 }
 
+/// Units and column counts for core text layout. Keeps controls and zero-width spaces, which it
+/// needs for line breaks, as units of no width.
+pub fn measure_text(s: &str) -> Vec<(usize, u8)> {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    s.graphemes(true)
+        .map(|g| (g.len(), if g.chars().any(char::is_control) { 0 } else { g.width().min(2) as u8 }))
+        .collect()
+}
+
 /// Skip isolated zero-width marks and controls before emitting terminal text.
 pub fn split_graphemes(s: &str) -> Vec<Grapheme<'_>> {
     use unicode_segmentation::UnicodeSegmentation;
@@ -58,6 +69,7 @@ pub struct SceneScratch {
     occupied: Vec<bool>,
     last_cover: Vec<usize>,
     labels: Vec<(usize, f64, usize)>,
+    placed: Vec<usize>,
 }
 
 /// A translucent fill tints both the surface and any stroke beneath it.
@@ -294,7 +306,10 @@ pub fn render_scene_vectors_with_scratch(
                 }
                 order = order.saturating_add(1);
             }
-            SceneItem::Terrain { .. } | SceneItem::Label { .. } | SceneItem::RequiresRaster { .. } => {}
+            SceneItem::Terrain { .. }
+            | SceneItem::Label { .. }
+            | SceneItem::CellLabel { .. }
+            | SceneItem::RequiresRaster { .. } => {}
         }
     }
 
@@ -428,14 +443,18 @@ pub fn overlay_scene_labels_with_scratch(
         return 0;
     }
     scratch.labels.clear();
+    scratch.placed.clear();
     let mut first_label = scene.items.len();
     for (idx, item) in scene.items.iter().enumerate().rev() {
         if let SceneItem::Label { layer_id, sort_key, .. } = item {
             first_label = idx;
             scratch.labels.push((*layer_id, *sort_key, idx));
+        } else if let SceneItem::CellLabel { .. } = item {
+            first_label = idx;
+            scratch.placed.push(idx);
         }
     }
-    if scratch.labels.is_empty() {
+    if scratch.labels.is_empty() && scratch.placed.is_empty() {
         return 0;
     }
     // Each layer emits one contiguous run of labels. Visit top layers first,
@@ -546,21 +565,53 @@ pub fn overlay_scene_labels_with_scratch(
             for c in c0..(c0 + w) {
                 occupied[r * cols + c] = true;
             }
-            let out_row = pane_row0 + r as u16;
-            let mut cur_col = c0;
-            for g in line {
-                let out_col = pane_col0 + cur_col as u16;
-                let bg = if mono { None } else { grid.get(out_col, out_row).bg };
-                let fg =
-                    if mono { None } else { Some(grid.palette.label_ink(contrasting_label_fg(*color, *halo, bg), bg)) };
-                grid.set_grapheme(out_col, out_row, g.text, g.width, fg, bg);
-                cur_col += usize::from(g.width);
-            }
+            stamp_line(grid, pane_col0 + c0 as u16, pane_row0 + r as u16, &line, *color, *halo, mono);
+        }
+        placed += 1;
+    }
+
+    // Core already placed these in whole cells. Scene order puts upper layers on top where the
+    // style allows overlap.
+    for &idx in scratch.placed.iter().rev() {
+        let SceneItem::CellLabel { cell: [col, row], text, justify, color, halo, .. } = &scene.items[idx] else {
+            continue;
+        };
+        let line_at = |i: usize, w: usize| (row + i, col + ((text.width - w) as f64 * justify).round() as usize);
+        let hidden = text.lines.iter().enumerate().any(|(i, &(_, w))| {
+            let (r, c) = line_at(i, w);
+            r >= rows
+                || c + w > cols
+                || (!last_cover.is_empty() && last_cover[r * cols + c..r * cols + c + w].iter().any(|&v| v > idx))
+        });
+        if hidden {
+            continue;
+        }
+        for (i, (line, w)) in text.lines.iter().enumerate() {
+            let (r, c) = line_at(i, *w);
+            let line = split_graphemes(line);
+            stamp_line(grid, pane_col0 + c as u16, pane_row0 + r as u16, &line, *color, *halo, mono);
         }
         placed += 1;
     }
 
     placed
+}
+
+fn stamp_line(
+    grid: &mut CellGrid,
+    mut col: u16,
+    row: u16,
+    line: &[Grapheme<'_>],
+    color: [u8; 4],
+    halo: Option<[u8; 4]>,
+    mono: bool,
+) {
+    for g in line {
+        let bg = if mono { None } else { grid.get(col, row).bg };
+        let fg = if mono { None } else { Some(grid.palette.label_ink(contrasting_label_fg(color, halo, bg), bg)) };
+        grid.set_grapheme(col, row, g.text, g.width, fg, bg);
+        col += u16::from(g.width);
+    }
 }
 
 fn contrasting_label_fg(color: [u8; 4], halo: Option<[u8; 4]>, bg: Option<[u8; 3]>) -> [u8; 3] {

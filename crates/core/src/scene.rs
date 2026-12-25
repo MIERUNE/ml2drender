@@ -148,6 +148,25 @@ impl Scene {
     }
 }
 
+/// Character-cell metrics of a text output. One em of text is one row high, whatever `text-size` says.
+pub struct TextCells {
+    /// Cell width and height in CSS pixels. The grid starts at the top left of the view.
+    pub size: [f64; 2],
+    /// Splits text into units that must stay together: the byte length and column count of each,
+    /// covering all of the text. Controls and zero-width spaces take no columns.
+    pub measure: Box<dyn Fn(&str) -> Vec<(usize, u8)>>,
+}
+
+/// A label broken into lines, measured in columns.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CellText {
+    pub lines: Vec<(String, usize)>,
+    /// Columns of the longest line.
+    pub width: usize,
+    /// Horizontal alignment of the lines (0 to 1). `None` follows the placed variable anchor.
+    pub(crate) justify: Option<f64>,
+}
+
 /// Alignment within the text box (0 to 1) and displacement in em units.
 #[derive(Clone, Copy, Debug)]
 pub struct LabelLayout {
@@ -211,6 +230,15 @@ pub enum SceneItem {
         color: [u8; 4],
         halo: Option<[u8; 4]>,
         sort_key: f64,
+    },
+    /// A label that placement put at this column and row, already clear of the others.
+    CellLabel {
+        layer_id: usize,
+        cell: [usize; 2],
+        text: std::sync::Arc<CellText>,
+        justify: f64,
+        color: [u8; 4],
+        halo: Option<[u8; 4]>,
     },
 }
 

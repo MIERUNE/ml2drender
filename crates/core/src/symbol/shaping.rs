@@ -33,6 +33,9 @@ struct Section<'a> {
     /// `verticalAlign` factor: top 0, center 0.5, bottom 1.
     valign: f64,
     kind: SectionKind<'a>,
+    /// Stands for text of one column count in character cells.
+    #[cfg(feature = "scene-capture")]
+    cell: Option<Rc<Glyph>>,
     #[cfg(feature = "font-faces")]
     stack: &'a str,
     #[cfg(feature = "font-faces")]
@@ -292,6 +295,10 @@ impl Section<'_> {
     }
 
     fn glyph(&self, c: char, _vertical: bool) -> Option<&Rc<Glyph>> {
+        #[cfg(feature = "scene-capture")]
+        if self.cell.is_some() {
+            return self.cell.as_ref();
+        }
         #[cfg(feature = "font-faces")]
         if let Some(g) = &self.local {
             if _vertical && let Some(alt) = &g.alternate {
@@ -383,6 +390,8 @@ impl Ctx<'_> {
             scale: sec.scale,
             valign: sec.valign,
             kind: SectionKind::Text { font: None },
+            #[cfg(feature = "scene-capture")]
+            cell: None,
             stack: sec.stack,
             local: Some(LocalGlyph { section: index, normal, alternate, punctuation }),
         });
@@ -551,7 +560,7 @@ impl Ctx<'_> {
     }
 }
 
-fn justification(text_justify: &str) -> f64 {
+pub(super) fn justification(text_justify: &str) -> f64 {
     match text_justify {
         "right" => 1.0,
         "left" => 0.0,
@@ -756,6 +765,8 @@ pub fn shape_text(
             scale,
             valign,
             kind,
+            #[cfg(feature = "scene-capture")]
+            cell: None,
             #[cfg(feature = "font-faces")]
             stack: s.font_stack.as_deref().unwrap_or(default_font_stack),
             #[cfg(feature = "font-faces")]
@@ -837,6 +848,94 @@ pub fn shape_text(
         return None;
     }
     Some(shaping)
+}
+
+/// `shape_text` in character cells: the same line breaking and alignment, with the output's column
+/// counts for advances. Rows are one em high. Text keeps its logical order, as terminals reorder it.
+#[cfg(feature = "scene-capture")]
+pub fn shape_cells(
+    text: &Formatted,
+    cells: &crate::scene::TextCells,
+    max_width: f64,
+    text_anchor: &str,
+    text_justify: &str,
+    translate: [f64; 2],
+) -> Option<(Shaping, crate::scene::CellText)> {
+    let column = ONE_EM * cells.size[0] / cells.size[1];
+    // One section for each column count.
+    let sections = (0..=2)
+        .map(|n| Section {
+            scale: 1.0,
+            valign: 1.0,
+            kind: SectionKind::Text { font: None },
+            cell: Some(Rc::new(Glyph {
+                bitmap: Vec::new(),
+                bw: 0,
+                bh: 0,
+                metrics: Metrics { width: 0.0, height: 0.0, left: 0.0, top: 0.0, advance: n as f64 * column },
+                #[cfg(feature = "font-faces")]
+                double: false,
+            })),
+            #[cfg(feature = "font-faces")]
+            stack: "",
+            #[cfg(feature = "font-faces")]
+            local: None,
+        })
+        .collect();
+    let mut ctx = Ctx {
+        sections,
+        #[cfg(feature = "font-faces")]
+        has_pbf: false,
+    };
+    let mut parts: Vec<(&str, char, usize)> = Vec::new();
+    for s in text.sections.iter().filter(|s| s.image.is_none()) {
+        let mut rest = s.text.as_str();
+        for (len, columns) in (cells.measure)(rest) {
+            let (part, tail) = rest.split_at(len);
+            rest = tail;
+            if let Some(c) = part.chars().next() {
+                parts.push((part, c, usize::from(columns.min(2))));
+            }
+        }
+    }
+    let trim = |parts: &[(&str, char, usize)]| {
+        let space = |p: &(&str, char, usize)| unicode::is_whitespace(p.1);
+        let end = parts.iter().rposition(|p| !space(p)).map_or(0, |i| i + 1);
+        parts[..end].iter().position(|p| !space(p)).unwrap_or(end)..end
+    };
+    let parts = &parts[trim(&parts)];
+    if parts.iter().all(|p| p.2 == 0) {
+        return None;
+    }
+    let tagged = |parts: &[(&str, char, usize)]| Tagged {
+        chars: parts.iter().map(|p| p.1).collect(),
+        section: parts.iter().map(|p| p.2).collect(),
+    };
+    let mut lines = Vec::new();
+    let mut out = crate::scene::CellText::default();
+    let mut start = 0;
+    for end in ctx.line_breaks(&tagged(parts), 0.0, max_width, ONE_EM, &[]) {
+        let line = &parts[start..end];
+        start = end;
+        let line = &line[trim(line)];
+        let width = line.iter().map(|p| p.2).sum();
+        out.width = out.width.max(width);
+        out.lines.push((line.iter().filter(|p| p.2 > 0).map(|p| p.0).collect(), width));
+        lines.push(tagged(line));
+    }
+    let mut shaping = Shaping {
+        lines: Vec::with_capacity(lines.len()),
+        top: translate[1],
+        bottom: translate[1],
+        left: translate[0],
+        right: translate[0],
+        text: parts.iter().map(|p| p.0).collect(),
+        icons_in_text: false,
+        verticalizable: false,
+    };
+    let mode = WritingMode::Horizontal;
+    shape_lines(&mut shaping, &mut ctx, lines, ONE_EM, text_anchor, text_justify, mode, false, 0.0, ONE_EM);
+    Some((shaping, out))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -45,7 +45,7 @@ pub use projection::Projection;
 pub use query::FeatureIndex;
 pub use render::TextQuality;
 #[cfg(feature = "scene-capture")]
-pub use scene::{Scene, SceneItem};
+pub use scene::{CellText, Scene, SceneItem, TextCells};
 pub use screen::{ScreenCamera, ScreenProjection};
 #[cfg(feature = "font-faces")]
 pub use symbol::{
@@ -805,6 +805,8 @@ pub struct Renderer {
     scene_capture: bool,
     #[cfg(feature = "scene-capture")]
     captured_scene: Option<Scene>,
+    #[cfg(feature = "scene-capture")]
+    text_cells: Option<TextCells>,
     fades: Option<Box<symbol::fade::Fades>>,
     raster_fades: Option<Box<RasterFades>>,
     paint_transitions: transition::PaintTransitions,
@@ -1362,6 +1364,8 @@ impl Renderer {
             scene_capture: false,
             #[cfg(feature = "scene-capture")]
             captured_scene: None,
+            #[cfg(feature = "scene-capture")]
+            text_cells: None,
             fades: None,
             raster_fades: None,
             paint_transitions: Default::default(),
@@ -1592,6 +1596,27 @@ impl Renderer {
                 src.buckets.get_mut().clear();
             }
         }
+    }
+
+    /// Lay out and place text in character cells while capturing a scene. Line breaking, anchors,
+    /// collisions and feature queries then use the cells, and no glyphs are requested.
+    /// Set this again when the cell size changes.
+    #[cfg(feature = "scene-capture")]
+    pub fn set_text_cells(&mut self, cells: Option<TextCells>) {
+        self.text_cells = cells;
+        self.captured_scene = None;
+        self.invalidate_frame();
+        *self.glyph_plan.get_mut() = None;
+        for src in self.sources.values_mut() {
+            for buckets in src.buckets.get_mut().values() {
+                buckets.borrow_mut().retain(|key, _| !matches!(key, render::BucketKey::Symbol { .. }));
+            }
+        }
+    }
+
+    #[cfg(feature = "scene-capture")]
+    fn active_cells(&self) -> Option<&TextCells> {
+        self.text_cells.as_ref().filter(|_| self.scene_capture)
     }
 
     /// Take the scene captured during the last render, if scene capture is enabled.
@@ -2746,6 +2771,10 @@ impl Renderer {
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
         let mut ctx = render::Ctx::new(transform, self.sprites.images());
         ctx.text_quality = self.text_quality;
+        #[cfg(feature = "scene-capture")]
+        {
+            ctx.cells = self.active_cells();
+        }
         #[cfg(feature = "font-faces")]
         let ctx = {
             let mut ctx = ctx;
@@ -2760,6 +2789,8 @@ impl Renderer {
     fn symbol_key(&self, layer: &style::Layer, tile: RenderTile) -> render::BucketKey {
         render::BucketKey::Symbol {
             layout: layer.bucket_id,
+            #[cfg(feature = "scene-capture")]
+            cells: self.active_cells().is_some(),
             wrap: tile.wrap,
             // Symbols use the output DPR even when the intermediate Mercator
             // picture is downscaled to bound raster memory.
@@ -2772,6 +2803,10 @@ impl Renderer {
     /// its tiles are decoded, so this grows as tiles arrive.
     fn glyph_needs(&self, urls: &mut BTreeSet<String>) -> Vec<(String, symbol::glyphs::RangeNeed)> {
         if !self.glyphs.enabled() {
+            return vec![];
+        }
+        #[cfg(feature = "scene-capture")]
+        if self.active_cells().is_some() {
             return vec![];
         }
         if let Some(plan) = self.glyph_plan.borrow().as_ref() {

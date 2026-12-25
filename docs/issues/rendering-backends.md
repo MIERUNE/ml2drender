@@ -46,13 +46,11 @@ The CLI can convert a finished RGBA image to Braille or consume a [Scene](../../
 | --- | --- |
 | A projected fill disappeared when the CPU scanned its boundary and skipped the triangle loop. | Emit the polygon before choosing how to rasterize its interior. |
 | Triangulation introduces internal diagonals. Drawing every triangle edge would expose them. | Preserve original rings, holes and explicit outlines separately from the mesh. |
-| SDF quads lose the original text. The terminal needs grapheme clusters and cell widths, including for text without PBF glyphs. | Keep text and placement candidates available until the output has supplied its metrics. |
+| SDF quads lose the original text. The terminal needs grapheme clusters and cell widths, including for text without PBF glyphs. | Have the output supply its metrics before layout, and its snapping rule before placement. |
 | Hillshade needs sampled pixels. Converting the entire frame to two colors per cell can turn a road into a solid background. | Allow a raster surface at a specific point in layer order. Keep later strokes and labels separate. |
 | Vector mode still runs CPU rasterization. The CLI uses frame alpha at the globe horizon and a terrain snapshot for shaded maps. | Make pixel production an explicit dependency. Measure the cost of rasterization separately from shared preparation. |
 
-For labels that pass through core placement, the [terminal](../../crates/cli/src/term/scene_render.rs) applies a second collision test in cells. A rejected candidate can leave a gap because earlier alternatives are no longer available. Picking can also disagree with the visible cells. The terminal visits layers from top to bottom and compares sort keys only within a layer.
-
-Test supplying text measurements, line height and anchor snapping **before** placement. Use the accepted placements for both drawing and picking. Include a case where a wide label loses a collision and another candidate fits, and compare results with and without glyph resources.
+Placing labels with SDF metrics and testing them again in cells caused two problems. A label rejected by the second test left a gap because its other candidates were gone, and picking could disagree with the visible cells. The [first layout experiment](#first-layout-experiment) replaced the second test by supplying cell metrics before placement.
 
 ## Terminal rendering gaps
 
@@ -73,7 +71,7 @@ The two stages below are a working hypothesis. Choose the stage per layer. An SV
 
 Prepared layers can retain tile coordinates, paths, text and reusable meshes. A GPU consumer could retain these across camera changes and update transforms independently. The CPU can keep using its existing buckets. Consumers such as the terminal and SVG can use screen-space commands after projection and placement. SVG would also test dash phase, patterns, clipping and compositing.
 
-Share style evaluation, tile selection, projection, and placement logic where possible. Let each output supply its own text metrics. The key boundary is before geometry loses information needed by another output.
+Share style evaluation, tile selection, projection, and placement logic where possible. Let each output supply its own text metrics and position snapping. The key boundary is before geometry loses information needed by another output.
 
 - [FillBucket](../../crates/core/src/render/mod.rs) retains rings and triangle indices. Its rings are cut at tile edges, so SVG needs them [joined](#join-tile-pieces-for-export) first.
 - [LineGeom](../../crates/core/src/render/line.rs) can replace raw lines with tessellated geometry. Expose paths before that conversion for path consumers.
@@ -132,7 +130,21 @@ To check a first version, open an area with buildings across a tile edge in Blen
 
 ## First layout experiment
 
-Supply grapheme advances before `shape_text` for plain point labels. Test wrapping, collision priority and cache invalidation when changing the measurement provider. Compare the same text with and without glyphs. Keep ordinary RGBA shaping unchanged.
+The terminal now passes [`TextCells`](../../crates/core/src/scene.rs), which holds the cell size and a function that returns the column count of each grapheme. Core treats graphemes as glyphs without bitmaps, so the existing line breaking and line layout apply. Placement snaps each candidate box to whole cells before testing it. Collision, picking and drawing then share that box.
+
+- Words stay whole when a name wraps, and a zero-width space takes priority as a break point.
+- A label that loses a collision can move to another `text-variable-anchor` position.
+- Picking matched the displayed label in every cell of 24 dense layouts, including rotated and globe views.
+- Capturing with cells requests no glyphs. Ordinary RGBA shaping and its render-test hashes are unchanged.
+
+**The boundary needs two inputs from each output: metrics and position snapping.** SVG needs no snapping, so font advances alone may be enough. That is untested.
+
+Several gaps remain:
+
+- One em is one row whatever `text-size` says. `symbol-spacing` shrinks with the text, but icon collision boxes keep their pixel size.
+- Vector mode reserves space for icons it does not draw.
+- The terminal hides labels covered by a later opaque fill after placement, so they still reserve space.
+- Vertical, rotated and line-following text becomes horizontal. Colors of individual `format` sections are ignored.
 
 ## Follow-up experiment on fills without a framebuffer
 

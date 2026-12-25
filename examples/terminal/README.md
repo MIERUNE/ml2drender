@@ -33,7 +33,7 @@ All palettes default to `braille`. The optional `--mode smooth` samples a 4×8 g
 
 Smooth mode uses four times as many samples for the vector surface and stroke buffers and can emit more color changes. Use `--mode braille` for lower output traffic. Hybrid and RGBA backends use ordinary Braille when smooth mode is selected. The separate `--dither ordered` option affects indexed background colors.
 
-Point labels use a fixed text anchor and offset where available. One em corresponds to one terminal row. Font metrics and emoji widths vary between terminals.
+Labels are wrapped and placed in whole cells, following the style's anchors, offsets and collision rules. One em corresponds to one terminal row. Text along lines is drawn horizontally. Font metrics and emoji widths vary between terminals.
 
 ## Live vector tiles
 
