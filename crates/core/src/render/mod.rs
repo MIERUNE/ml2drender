@@ -3992,6 +3992,14 @@ fn padded_world_range(ctx: &Ctx, tile: &RenderTile) -> Option<[f64; 2]> {
     warp.world_range(tile).map(|[lo, hi]| [lo - pad, hi + pad])
 }
 
+/// A concave ring can double back along the world cut. Remove paired
+/// edges before clipping against the horizon: a tiny rounding difference
+/// between opposite crossings can otherwise trace the entire limb.
+fn clip_globe_rings(rings: &[Vec<[f64; 2]>], lo: f64, hi: f64) -> Vec<Vec<[f64; 2]>> {
+    let clipped = mvt::clip_axis(rings, GeomType::Polygon, lo, hi, 0);
+    crate::union(clipped).into_iter().flatten().collect()
+}
+
 /// An `edge` polygon's rings projected along the edge of the map, in output device pixels, and their
 /// triangles.
 fn edge_triangles(
@@ -4015,7 +4023,11 @@ fn edge_triangles(
     if let Some([lo, hi]) = padded_world_range(ctx, &tf.tile).map(|r| r.map(|x| x / EXTENT + tf.tile.wrap as f64))
         && rings.iter().flatten().any(|p| p[0] < lo || p[0] > hi)
     {
-        rings = mvt::clip_axis(&rings, GeomType::Polygon, lo, hi, 0);
+        rings = if warp.is_globe() {
+            clip_globe_rings(&rings, lo, hi)
+        } else {
+            mvt::clip_axis(&rings, GeomType::Polygon, lo, hi, 0)
+        };
     }
     // As densified in the bucket: the union in `project_screen` merges collinear points again,
     // and an edge with both ends off the map would lose what is on it in between.
@@ -4156,6 +4168,34 @@ fn classify_paths<'a>(rings: impl ExactSizeIterator<Item = &'a [[f64; 2]]>, max_
 mod tests {
     use super::*;
     use crate::tile::TileId;
+
+    #[test]
+    fn globe_world_cut_separates_disconnected_parts_before_horizon_clipping() {
+        // Two arms connected only in the tile buffer. Connecting them across
+        // the gap on the antimeridian would introduce a zero-width spike.
+        let ring = [
+            [0.75, 0.125],
+            [1.125, 0.125],
+            [1.125, 0.875],
+            [0.75, 0.875],
+            [0.75, 0.75],
+            [1.0625, 0.75],
+            [1.0625, 0.25],
+            [0.75, 0.25],
+            [0.75, 0.125],
+        ];
+        for wrap in [-1., 0., 1.] {
+            let shifted = ring.iter().map(|&[x, y]| [x + wrap, y]).collect();
+            let parts = clip_globe_rings(&[shifted], wrap, wrap + 1.);
+            assert_eq!(parts.len(), 2);
+            assert!(
+                parts.iter().all(|part| part.first() == part.last()
+                    && part.windows(2).all(|edge| (edge[0][1] - edge[1][1]).abs() < 0.2))
+            );
+            assert!(parts.iter().any(|part| part[0][1] < 0.5));
+            assert!(parts.iter().any(|part| part[0][1] > 0.5));
+        }
+    }
 
     #[test]
     fn polygon_scan_cancels_a_diagonal_with_duplicated_vertices() {
