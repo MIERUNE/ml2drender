@@ -75,7 +75,7 @@ Prepared layers can retain tile coordinates, paths, text and reusable meshes. A 
 
 Share style evaluation, tile selection, projection, and placement logic where possible. Let each output supply its own text metrics. The key boundary is before geometry loses information needed by another output.
 
-- [FillBucket](../../crates/core/src/render/mod.rs) retains rings and triangle indices. SVG can use the rings directly.
+- [FillBucket](../../crates/core/src/render/mod.rs) retains rings and triangle indices. Its rings are cut at tile edges, so SVG needs them [joined](#join-tile-pieces-for-export) first.
 - [LineGeom](../../crates/core/src/render/line.rs) can replace raw lines with tessellated geometry. Expose paths before that conversion for path consumers.
 - [Symbol drawing](../../crates/core/src/symbol/draw.rs) can use placed glyphs and icons. Keep label text available for terminal output. SDF glyph images alone cannot supply vector font outlines.
 
@@ -86,6 +86,43 @@ Try a private drawing interface that borrows batches of paths, circles, symbols 
 A display list records ordered drawing operations for replay. There is no single interchange format assumed here. Useful precedents include [SkPicture](https://api.skia.org/classSkPicture.html), [Cairo recording surfaces](https://cairographics.org/manual/cairo-Recording-Surfaces.html) and [Vello Scene](https://docs.rs/vello/latest/vello/struct.Scene.html).
 
 Make recording an optional consumer of the same batches. A self-contained recording must own its geometry and resources. Holding references to all frame buckets would defeat early eviction with `set_keep_buckets(false)`. Preserve layer order, clips, blend groups and optional feature IDs. A recording captures a particular view and placement result. A camera change can require new layout and placement. Defer a stable wire format until two consumers can replay the same scene.
+
+## Join tile pieces for export
+
+SVG and glTF exports should contain whole features, without cuts at internal tile edges. Cuts can show as hairlines in SVG, restart dashes, add line caps and leave walls inside buildings. They also make the result harder to edit.
+
+Make joining a shared step that only exports use. It runs on source geometry before projection, stroking, triangulation and wall generation. The CPU, GPU and terminal renderers keep working tile by tile. Joining holds the pieces from every tile of a source layer at once, so measure its peak memory on dense tiles.
+
+`export_vector` in [lib.rs](../../crates/core/src/lib.rs), used by `getTile`, already joins polygons this way but only clips lines to each tile.
+
+| Geometry | Rule |
+| --- | --- |
+| Polygons | Start from the `getTile` method, which takes the union of cut pieces with equal source layer and properties. It ignores IDs because some tilesets assign them per tile. |
+| Lines | New work. Clip each piece to its tile, then connect ends that meet on a shared edge and have equal source layer, properties and direction. Leave the ends separate when more than one match is possible. |
+| Points | Keep the copy in the tile that contains the point and drop buffer copies. |
+
+Equal properties do not prove that two pieces came from the same feature. Touching buildings with the same attributes can merge if both cross a tile edge. Check how often this happens in real tiles, and whether shared edges or stable IDs can separate them. Coordinates rounded differently in neighboring tiles may also need a small tolerance.
+
+Features still end at the boundary of the exported area. Choose whether glTF closes buildings there with a wall or includes the whole building.
+
+Test a polygon with a hole across four tiles, a dashed line across several edges, lines that cross exactly on an edge, and touching buildings with equal and different heights.
+
+## Candidate: glTF export
+
+A binary glTF (GLB) file could carry a styled map into Blender, three.js and other 3D tools. This is an export for a chosen area and reference zoom, closer to `getTile` than to drawing a view. It has no camera, so it would show whether prepared geometry still depends on the screen. The reader resolves occlusion, so the exporter needs no depth buffer.
+
+Start with the ground as an image from the CPU renderer, and add buildings and terrain as meshes. Drawing the ground layers into one image avoids coplanar meshes that flicker and keeps their style order.
+
+| Concern | Starting point |
+| --- | --- |
+| Line widths, text sizes and zoom expressions depend on zoom | Evaluate them at the reference zoom |
+| Buildings are cut at tile edges, which can leave internal walls | [Join the pieces](#join-tile-pieces-for-export) before building walls |
+| Mercator scale varies with latitude, and world coordinates exceed `f32` precision | Use meters around a local origin |
+| Labels have no viewpoint for placement | Omit them at first, or export only positions and text |
+
+This needs `fill-extrusion` evaluation and wall generation, a terrain mesh from DEM tiles, and a GLB writer. None of these exist yet. The first two could later serve a GPU or CPU 3D view. The export does not test reuse of GPU buffers while zoom or pitch changes, so it does not replace a GPU prototype.
+
+To check a first version, open an area with buildings across a tile edge in Blender. Confirm the heights, scale, orientation, wall normals and alignment between the ground image and the meshes.
 
 ## Height and occlusion in a possible 3D prototype
 
