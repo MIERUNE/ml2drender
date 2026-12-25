@@ -2973,6 +2973,27 @@ impl Renderer {
     /// not fetch it (e.g. 404). Raster and sparse vector sources try an ancestor.
     /// Other vector tiles are empty. Missing glyph ranges leave their glyphs unavailable.
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
+        self.provide_resource(url, bytes, None);
+    }
+
+    /// Whether [`Renderer::provide_decoded`] would use pixels for `url`: a requested raster tile or
+    /// image source. Elevation tiles and sprites are always decoded from their bytes.
+    pub fn wants_pixels(&self, url: &str) -> bool {
+        self.requested.borrow().get(url).is_some_and(|targets| {
+            targets.iter().any(|(id, _, _)| self.sources.get(id).is_some_and(|src| src.ty == "raster"))
+        }) || self.sources.values().any(|src| {
+            matches!(&src.data, Data::Image { url: u, texture, .. } if u == url && (texture.is_none() || src.stale))
+        })
+    }
+
+    /// Like [`Renderer::provide`], with `bytes` already decoded by the host to `w`×`h` straight RGBA8.
+    /// Raster tiles and image sources take the pixels. Anything else the URL serves, and pixels of the
+    /// wrong length, fall back to `bytes`.
+    pub fn provide_decoded(&mut self, url: &str, bytes: &[u8], w: usize, h: usize, rgba: &[u8]) {
+        self.provide_resource(url, Some(bytes), image::Decoded::new(w, h, rgba));
+    }
+
+    fn provide_resource(&mut self, url: &str, bytes: Option<&[u8]>, pixels: Option<image::Decoded<'_>>) {
         // A complete response (including a failed download) supersedes the
         // prefix. A later request for the same URL starts at byte zero.
         self.parts.remove(url);
@@ -3036,7 +3057,10 @@ impl Renderer {
                                 &image::Image { w: 1, h: 1, data: vec![0; 4] },
                                 true,
                             )))),
-                            ("raster", Some(b)) => image::Texture::decode_tile(b).map(|t| TileData::Raster(Rc::new(t))),
+                            ("raster", Some(b)) => pixels
+                                .map(|p| image::Texture::from_decoded(p, true))
+                                .or_else(|| image::Texture::decode_tile(b))
+                                .map(|t| TileData::Raster(Rc::new(t))),
                             ("raster-dem", Some(b)) => image::Image::decode(b)
                                 .and_then(|i| render::dem::Dem::new(&i, tj.encoding.as_str(), src.dem_factors))
                                 .map(|d| TileData::Dem(Rc::new(d))),
@@ -3063,8 +3087,9 @@ impl Renderer {
                     changed = true;
                     src.stale = false;
                     // Image sources are uploaded without mipmaps.
-                    *texture =
-                        Some(bytes.and_then(image::Image::decode).map(|i| Rc::new(image::Texture::new(&i, false))));
+                    let decode = |b| image::Image::decode(b).map(|i| image::Texture::new(&i, false));
+                    let next = pixels.map(|p| image::Texture::from_decoded(p, false)).or_else(|| decode(bytes?));
+                    *texture = Some(next.map(Rc::new));
                 }
                 _ => {}
             }
@@ -5277,6 +5302,45 @@ mod tests {
             let urls: Vec<_> = r.needs().into_iter().map(|need| need.url).collect();
             assert_eq!(urls, [format!("/new{suffix}.json"), format!("/new{suffix}.png")]);
         }
+    }
+
+    #[test]
+    fn host_pixels_replace_only_color_decoding() {
+        let rgba = [200, 30, 40, 128, 0, 40, 110, 255].repeat(8);
+        let png = encode_png(&rgba, 4, 4).unwrap();
+        let render = |style: &str, deliver: &dyn Fn(&mut Renderer, &str)| {
+            let mut r = Renderer::new(style, View::tile(0, 0, 0, 64)).unwrap();
+            for url in r.needs() {
+                deliver(&mut r, &url.url);
+            }
+            assert!(r.needs().is_empty());
+            r.render().unwrap()
+        };
+        let raster = r#"{"version":8,"sources":{"s":{"type":"raster","tiles":["/t"],"tileSize":512}},"layers":[{"id":"r","type":"raster","source":"s"}]}"#;
+        let image = r#"{"version":8,"sources":{"s":{"type":"image","url":"/t","coordinates":[[-90,60],[90,60],[90,-60],[-90,-60]]}},"layers":[{"id":"r","type":"raster","source":"s"}]}"#;
+        for style in [raster, image] {
+            let expected = render(style, &|r, url| r.provide(url, Some(&png)));
+            assert!(expected.iter().any(|&x| x != 0));
+            // The bytes are not an image, so a match proves that the pixels were used.
+            let pixels = render(style, &|r, url| {
+                assert!(r.wants_pixels(url));
+                assert!(!r.wants_pixels("/other"));
+                r.provide_decoded(url, b"?", 4, 4, &rgba);
+                assert!(!r.wants_pixels(url));
+            });
+            assert_eq!(pixels, expected);
+            for (w, h) in [(0, 4), (4, 5), (usize::MAX, 4)] {
+                assert_eq!(render(style, &|r, url| r.provide_decoded(url, &png, w, h, &rgba)), expected);
+            }
+        }
+        let dem = r#"{"version":8,"sources":{"s":{"type":"raster-dem","tiles":["/t"]}},"layers":[{"id":"h","type":"hillshade","source":"s"}]}"#;
+        let heights = encode_png(&(0..64u8).flat_map(|i| [1, i * 3, i, 255]).collect::<Vec<_>>(), 8, 8).unwrap();
+        let expected = render(dem, &|r, url| r.provide(url, Some(&heights)));
+        let actual = render(dem, &|r, url| {
+            assert!(!r.wants_pixels(url));
+            r.provide_decoded(url, &heights, 4, 4, &rgba);
+        });
+        assert_eq!(actual, expected);
     }
 
     #[test]

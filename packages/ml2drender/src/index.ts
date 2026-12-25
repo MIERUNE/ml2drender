@@ -7,6 +7,7 @@ import {
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 import type { StyleEdit } from './snapshot.ts';
+import { HostImages } from './host-images.ts';
 import { syncImages, type ImageSet } from './images.ts';
 
 export type { MapImage } from './images.ts';
@@ -40,6 +41,11 @@ export interface LocalGlyph {
 export interface InitOptions extends CommonInitOptions {
   /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers. */
   wasm?: WebAssembly.Module;
+  /** Who decodes WebP and JPEG raster tiles and image sources. `'auto'` (default) lets the host decode
+   * WebP off the calling thread where it has `createImageBitmap` and WebCodecs' `VideoFrame`, as browsers
+   * do. `'host'` also uses it for JPEG, whose pixels can differ slightly between hosts. `'wasm'` always
+   * decodes in WASM, as do other hosts, images the host rejects, elevation tiles and sprites. */
+  imageDecoder?: 'auto' | 'host' | 'wasm';
   /** Snapshot local graphemes at init. Requires a font-faces build. */
   localGlyphs?: readonly LocalGlyph[];
   /** Fade text and icons between sequential non-tiled views over this many milliseconds.
@@ -88,6 +94,9 @@ interface WasmExports {
   renderer_expire(handle: number): void;
   renderer_stale(handle: number): number;
   renderer_provide(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, found: number): void;
+  renderer_wants_pixels?(handle: number, urlPtr: number, urlLen: number): number;
+  renderer_provide_decoded?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number,
+    rgbaPtr: number, rgbaLen: number, width: number, height: number): void;
   renderer_provide_part?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, total: number): void;
   renderer_render_frame(handle: number, oldest: number, time: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
@@ -377,6 +386,7 @@ class WasmBackend implements Backend {
   private images?: ImageSet;
   snapshot: StyleSnapshot;
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
+  private readonly hostImages?: HostImages;
   private readonly ttlMs: number;
   private readonly tiles: TileRetention;
   private readonly fadeDuration: number;
@@ -395,6 +405,7 @@ class WasmBackend implements Backend {
     fadeDuration: number,
     queryable: boolean,
     clock: () => number,
+    hostImages?: HostImages,
     onInvalidate?: () => void,
     onError?: (error: unknown) => void,
     onArrival?: () => void,
@@ -406,6 +417,7 @@ class WasmBackend implements Backend {
     this.snapshot = snapshot;
     this.reuseStyle = reuseStyle;
     this.loadResource = loadResource;
+    this.hostImages = hostImages;
     this.ttlMs = ttlMs;
     this.tiles = tiles;
     this.fadeDuration = fadeDuration;
@@ -854,9 +866,16 @@ class WasmBackend implements Backend {
       const controller = new AbortController();
       const waiters = new Map([[core, ticket]]);
       const created: PendingRequest = { waiters, controller, liveWaiters: 1, request: Promise.resolve() };
-      created.request = this.loadResource(url, controller.signal).then((bytes) => {
+      created.request = this.loadResource(url, controller.signal).then(async (bytes) => {
+        const cancelled = () => controller.signal.aborted || brokenInstances.has(w) || this.disposed;
         // A custom loader may resolve even after its last waiter cancelled.
-        if (controller.signal.aborted || brokenInstances.has(w) || this.disposed) return;
+        if (cancelled()) return;
+        const format = bytes && this.hostImages?.format(bytes);
+        const wanted = format && withBytes(w, encoder.encode(url), (ptr, len) =>
+          [...waiters.keys()].some(target => !(target.active === 0 && target.retired) &&
+            w.renderer_wants_pixels?.(target.handle, ptr, len)));
+        const image = wanted ? await this.hostImages!.decode(bytes!, format!, controller.signal) : undefined;
+        if (cancelled()) return;
         // A sibling request may have failed and released this core.
         const live = [...waiters].filter(([target]) => !(target.active === 0 && target.retired));
         withBytes(w, encoder.encode(url), (urlPtr, urlLen) => {
@@ -875,6 +894,16 @@ class WasmBackend implements Backend {
             return;
           }
           withBytes(w, bytes ?? new Uint8Array(), (dataPtr, dataLen) => {
+            if (image) {
+              withBytes(w, image.data, (rgbaPtr, rgbaLen) => {
+                for (const [target, latest] of live) {
+                  w.renderer_set_ticket(target.handle, latest);
+                  w.renderer_provide_decoded!(target.handle, urlPtr, urlLen, dataPtr, dataLen,
+                    rgbaPtr, rgbaLen, image.width, image.height);
+                }
+              });
+              return;
+            }
             for (const [target, latest] of live) {
               w.renderer_set_ticket(target.handle, latest);
               w.renderer_provide(target.handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1);
@@ -1061,6 +1090,8 @@ async function createBackend(
   const duration = options.symbolFadeDuration ?? 0;
   if (!Number.isFinite(duration) || duration < 0) throw new RangeError('symbolFadeDuration must be finite and non-negative');
   if (duration && !ttlMs) throw new RangeError('symbolFadeDuration requires a positive cache.ttlMs');
+  const decoder = options.imageDecoder ?? 'auto';
+  if (!['auto', 'host', 'wasm'].includes(decoder)) throw new TypeError("imageDecoder must be 'auto', 'host' or 'wasm'");
   const loadResource = options.loadResource ?? fetchResource;
   const prepared = styleJson(style);
   const snapshot = new StyleSnapshot(style);
@@ -1078,7 +1109,7 @@ async function createBackend(
   }
   return new WasmBackend(
     options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
-    cacheClock(options), options.onInvalidate, options.onError, onArrival,
+    cacheClock(options), decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'), options.onInvalidate, options.onError, onArrival,
   );
 }
 
