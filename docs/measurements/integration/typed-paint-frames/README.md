@@ -8,7 +8,7 @@ status: stable
 
 On 2026-12-23, we compared three ways to deliver line paint to the ml2drender CPU renderer. Every paint value and final pixel matched within each engine and layout. Using direct columns saved at most 1.06% of the median paired time for this 21-frame path. Most of that small difference was also present when columns were filled through `Value`.
 
-Keep the [paint column prototype](https://github.com/MIERUNE/ml-style-vm/blob/833b0280710a728a5d7ed1e4e47be3052ca1dd3f/docs/render/integration/composite-endpoints.md#direct-vm-output) behind `internal-testing`. The larger gains measured for packing two zoom endpoints on Americana do not predict the frame cost here. Chicago uses one zoom per draw, a single road layer and f64 arithmetic.
+Keep the [paint column prototype](https://github.com/MIERUNE/ml-style-vm/blob/main/docs/measurements/composite-endpoints.md#direct-vm-output) behind `internal-testing`. The larger gains measured for packing two zoom endpoints on Americana do not predict the frame cost here. Chicago uses one zoom per draw, a single road layer and f64 arithmetic.
 
 ## Results
 

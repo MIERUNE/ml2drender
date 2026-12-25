@@ -72,7 +72,7 @@ Use a checkout of ml2drender at the revision above for `RENDERER` and a director
 
 ```sh
 set -e
-D="$PWD/docs/render/measurements/reactive-map"
+D="$PWD/docs/measurements/reactive-map"
 (cd "$ASSETS" && shasum -a 256 -c "$D/styles.sha256")
 (cd "$RENDERER" && cargo build --locked -p ml2drender-wasm \
     --target wasm32-unknown-unknown --profile wasm)
