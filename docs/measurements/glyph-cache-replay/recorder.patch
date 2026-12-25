@@ -1,0 +1,66 @@
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 5cced91..76429b8 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -10028,3 +10028,7 @@ mod tests {
+         assert_eq!(corner(&f2), [0, 0, 255, 255]);
+     }
+ }
++
++pub fn take_glyph_trace() -> String {
++    symbol::glyphs::TRACE.take()
++}
+diff --git a/crates/core/src/symbol/glyphs.rs b/crates/core/src/symbol/glyphs.rs
+index d887dd5..ea23222 100644
+--- a/crates/core/src/symbol/glyphs.rs
++++ b/crates/core/src/symbol/glyphs.rs
+@@ -354,6 +354,7 @@ impl Glyphs {
+ 
+     /// The range file `key` (`None`: failed to load), keeping the glyphs of `wanted`.
+     pub fn provide(&mut self, key: (String, u32), wanted: &BTreeSet<u32>, bytes: Option<&[u8]>) {
++        let name = key.0.clone();
+         let font = self.stacks.entry(key.0).or_default();
+         let range = font.ranges.entry(key.1).or_default();
+         let wanted: BTreeSet<u32> = wanted.difference(&range.looked_up).copied().collect();
+@@ -361,7 +362,11 @@ impl Glyphs {
+             return;
+         }
+         match bytes {
+-            Some(bytes) => font.glyphs.extend(parse(bytes, &wanted)),
++            Some(bytes) => {
++                let parsed = parse(bytes, &wanted);
++                trace(&name, key.1, bytes.len(), &wanted, &parsed);
++                font.glyphs.extend(parsed)
++            }
+             None if range.looked_up.is_empty() => range.failed = true,
+             None => {}
+         }
+@@ -540,3 +545,15 @@ mod tests {
+         assert_eq!(glyphs[&(' ' as u32)].bw, 6);
+     }
+ }
++
++thread_local!(pub static TRACE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
++fn trace(stack: &str, range: u32, size: usize, wanted: &BTreeSet<u32>, found: &HashMap<u32, Rc<Glyph>>) {
++    use std::fmt::Write;
++    TRACE.with_borrow_mut(|t| {
++        let _ = write!(t, "{stack}\t{range}\t{size}\t");
++        for cp in wanted {
++            let _ = write!(t, "{cp}:{} ", found.get(cp).map_or(-1, |g| g.bitmap.capacity() as i64));
++        }
++        t.push('\n');
++    });
++}
+diff --git a/crates/wasm/src/lib.rs b/crates/wasm/src/lib.rs
+index 02019f3..512ae45 100644
+--- a/crates/wasm/src/lib.rs
++++ b/crates/wasm/src/lib.rs
+@@ -839,3 +839,8 @@ pub unsafe extern "C" fn renderer_free(r: *mut Renderer) {
+     set_out(Vec::new());
+     drop(unsafe { Box::from_raw(r) });
+ }
++
++#[unsafe(no_mangle)]
++pub extern "C" fn glyph_trace() {
++    set_out(ml2drender::take_glyph_trace().into_bytes());
++}

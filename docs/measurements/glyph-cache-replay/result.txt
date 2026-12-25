@@ -1,0 +1,97 @@
+fonts ["Noto Sans CJK JP Bold", "Noto Sans CJK JP Regular"]
+tokyo14   z14 tiles  144 ranges/tile med  85 max 111 | glyphs/tile med  418 max  838 | range MB/tile avg 15.60 | unique glyphs  2211 = 2.31 MB
+tokyo16   z16 tiles  196 ranges/tile med 111 max 135 | glyphs/tile med  802 max 1410 | range MB/tile avg 21.27 | unique glyphs  2866 = 2.99 MB
+sapporo   z14 tiles   36 ranges/tile med  63 max  83 | glyphs/tile med  299 max  470 | range MB/tile avg 12.23 | unique glyphs   935 = 0.94 MB
+kyoto     z14 tiles   36 ranges/tile med  97 max 116 | glyphs/tile med  640 max 1067 | range MB/tile avg 18.33 | unique glyphs  1835 = 1.91 MB
+osaka     z14 tiles   36 ranges/tile med  90 max 114 | glyphs/tile med  510 max  755 | range MB/tile avg 17.24 | unique glyphs  1537 = 1.59 MB
+fukuoka   z14 tiles   36 ranges/tile med  73 max 101 | glyphs/tile med  343 max  520 | range MB/tile avg 12.60 | unique glyphs  1074 = 1.10 MB
+naha      z14 tiles   36 ranges/tile med  63 max  94 | glyphs/tile med  216 max  493 | range MB/tile avg 8.92 | unique glyphs   839 = 0.84 MB
+sendai    z14 tiles   36 ranges/tile med  73 max  99 | glyphs/tile med  378 max  763 | range MB/tile avg 14.16 | unique glyphs  1214 = 1.25 MB
+kanto10   z10 tiles   36 ranges/tile med  92 max 134 | glyphs/tile med  318 max  561 | range MB/tile avg 19.09 | unique glyphs  1192 = 1.22 MB
+kinki10   z10 tiles   16 ranges/tile med 104 max 119 | glyphs/tile med  331 max  482 | range MB/tile avg 19.03 | unique glyphs   895 = 0.91 MB
+kanto12   z12 tiles   36 ranges/tile med  78 max 119 | glyphs/tile med  194 max  426 | range MB/tile avg 15.62 | unique glyphs  1097 = 1.13 MB
+newyork   z14 tiles   16 ranges/tile med   3 max   4 | glyphs/tile med   89 max  100 | range MB/tile avg 0.17 | unique glyphs   126 = 0.08 MB
+
+Tokyo z14 in order: 144 tiles, all glyphs 2.3 MB; today 80.3 range requests and 15.60 MB per tile
+  policy              hit%  ranges/tile  MB/tile  tiles with no glyph request
+  glyphs lru          0.5 MB  71.5     48.7      9.45      2%
+  glyphs quick_cache  0.5 MB  69.7     57.7     11.26      2%
+  raw range files LRU  0.5 MB     -     80.3     15.60      1%
+  glyphs lru            1 MB  90.4     28.1      5.48      6%
+  glyphs quick_cache    1 MB  90.8     27.2      5.30      6%
+  raw range files LRU    1 MB     -     80.3     15.60      1%
+  glyphs lru            2 MB  96.4     11.4      2.22     13%
+  glyphs quick_cache    2 MB  96.3     11.7      2.28     12%
+  raw range files LRU    2 MB     -     80.3     15.60      1%
+  glyphs lru            4 MB  96.4     11.1      2.16     14%
+  glyphs quick_cache    4 MB  96.4     11.1      2.16     14%
+  raw range files LRU    4 MB     -     80.1     15.57      1%
+  glyphs lru            8 MB  96.4     11.1      2.16     14%
+  glyphs quick_cache    8 MB  96.4     11.1      2.16     14%
+  raw range files LRU    8 MB     -     78.9     15.33      3%
+  glyphs lru           16 MB  96.4     11.1      2.16     14%
+  glyphs quick_cache   16 MB  96.4     11.1      2.16     14%
+  raw range files LRU   16 MB     -     45.0      8.74      5%
+
+Tokyo z16 in order: 196 tiles, all glyphs 3.0 MB; today 109.9 range requests and 21.27 MB per tile
+  policy              hit%  ranges/tile  MB/tile  tiles with no glyph request
+  glyphs lru          0.5 MB  48.0     85.3     16.52      0%
+  glyphs quick_cache  0.5 MB  48.2     92.3     18.04      0%
+  raw range files LRU  0.5 MB     -    109.9     21.27      0%
+  glyphs lru            1 MB  84.8     53.8     10.44      0%
+  glyphs quick_cache    1 MB  81.1     69.5     13.57      0%
+  raw range files LRU    1 MB     -    109.9     21.27      0%
+  glyphs lru            2 MB  97.5     13.5      2.60      6%
+  glyphs quick_cache    2 MB  97.5     13.7      2.65      5%
+  raw range files LRU    2 MB     -    109.9     21.27      0%
+  glyphs lru            4 MB  98.2      8.9      1.71     12%
+  glyphs quick_cache    4 MB  98.2      8.9      1.71     12%
+  raw range files LRU    4 MB     -    109.9     21.27      0%
+  glyphs lru            8 MB  98.2      8.9      1.71     12%
+  glyphs quick_cache    8 MB  98.2      8.9      1.71     12%
+  raw range files LRU    8 MB     -    109.9     21.27      0%
+  glyphs lru           16 MB  98.2      8.9      1.71     12%
+  glyphs quick_cache   16 MB  98.2      8.9      1.71     12%
+  raw range files LRU   16 MB     -    106.1     20.54      0%
+
+areas interleaved: 660 tiles, all glyphs 4.0 MB; today 85.6 range requests and 16.63 MB per tile
+  policy              hit%  ranges/tile  MB/tile  tiles with no glyph request
+  glyphs lru          0.5 MB  47.1     68.2     13.27      2%
+  glyphs quick_cache  0.5 MB  57.6     68.7     13.41      2%
+  raw range files LRU  0.5 MB     -     85.5     16.63      2%
+  glyphs lru            1 MB  78.6     46.7      9.10      2%
+  glyphs quick_cache    1 MB  80.3     49.1      9.62      2%
+  raw range files LRU    1 MB     -     85.5     16.63      2%
+  glyphs lru            2 MB  96.1     14.8      2.90      7%
+  glyphs quick_cache    2 MB  95.9     15.3      2.99      7%
+  raw range files LRU    2 MB     -     85.5     16.63      2%
+  glyphs lru            4 MB  98.9      4.2      0.81     27%
+  glyphs quick_cache    4 MB  98.9      4.2      0.81     27%
+  raw range files LRU    4 MB     -     85.5     16.62      2%
+  glyphs lru            8 MB  98.9      4.2      0.81     27%
+  glyphs quick_cache    8 MB  98.9      4.2      0.81     27%
+  raw range files LRU    8 MB     -     84.8     16.50      2%
+  glyphs lru           16 MB  98.9      4.2      0.81     27%
+  glyphs quick_cache   16 MB  98.9      4.2      0.81     27%
+  raw range files LRU   16 MB     -     63.8     12.40      5%
+
+all shuffled: 660 tiles, all glyphs 4.0 MB; today 85.6 range requests and 16.63 MB per tile
+  policy              hit%  ranges/tile  MB/tile  tiles with no glyph request
+  glyphs lru          0.5 MB  39.3     75.0     14.59      1%
+  glyphs quick_cache  0.5 MB  57.3     71.4     13.95      2%
+  raw range files LRU  0.5 MB     -     85.5     16.63      1%
+  glyphs lru            1 MB  69.1     60.4     11.80      2%
+  glyphs quick_cache    1 MB  77.9     54.0     10.60      2%
+  raw range files LRU    1 MB     -     85.5     16.63      1%
+  glyphs lru            2 MB  90.9     29.9      5.87      3%
+  glyphs quick_cache    2 MB  92.6     25.7      5.02      4%
+  raw range files LRU    2 MB     -     85.5     16.63      1%
+  glyphs lru            4 MB  98.9      3.6      0.71     51%
+  glyphs quick_cache    4 MB  98.9      3.7      0.71     51%
+  raw range files LRU    4 MB     -     85.5     16.63      1%
+  glyphs lru            8 MB  98.9      3.6      0.71     51%
+  glyphs quick_cache    8 MB  98.9      3.6      0.71     51%
+  raw range files LRU    8 MB     -     85.1     16.55      1%
+  glyphs lru           16 MB  98.9      3.6      0.71     51%
+  glyphs quick_cache   16 MB  98.9      3.6      0.71     51%
+  raw range files LRU   16 MB     -     64.0     12.45      5%

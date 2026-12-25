@@ -100,6 +100,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Style-declared OpenType fonts](font-faces.md)
 - [Host-provided glyphs](host-glyphs.md)
 - [Decoding SDF glyph ranges](glyph-pbf.md)
+- [Glyph cache size and eviction policy](glyph-cache-replay.md)
 - [Glyph discovery after a preview](glyph-preview.md)
 - [Japanese label benchmarks](japanese-labels.md)
 - [Short horizontal label shaping](single-line-shaping.md)
