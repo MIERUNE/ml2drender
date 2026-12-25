@@ -7,6 +7,7 @@ title: Open design issues
 
 | Topic | Open question | Next check |
 | --- | --- | --- |
+| [Shared caches](shared-caches.md) | Can short-lived renderers reuse compiled styles, glyphs and images? | Bound compiled styles by size, then replay distinct tiles and measure glyph requests, hit rate and peak memory. |
 | [Rendering backends](rendering-backends.md) | Which drawing operations can the CPU and terminal renderers share? | Try a Braille street map with labels before defining a recording format. |
 | [Interactive map roadmap](interactive-map-roadmap.md) | Which workflows can each binding support today? | Check implementation limits and evidence for the target workflow. |
 | [ADR 0004 adoption](reactivity.md) | Which guarantees need agreement before adoption? | Resolve the API boundary, validation, continuity and freshness questions. |

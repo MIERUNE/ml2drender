@@ -26,3 +26,4 @@ This bundle follows the latest published [Open Knowledge Format specification](h
 # Open design issues
 
 * [Issue index](issues/README.md) - Find open questions, the next checks, and supporting measurements.
+* [Shared caches](issues/shared-caches.md) - Test whether a bounded cache lets short-lived renderers reuse compiled styles, glyphs and images.
