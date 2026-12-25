@@ -450,8 +450,9 @@ class WasmBackend implements Backend {
     return this.run(box, encoder.encode(source), undefined, signal, undefined, this.wasm.renderer_export_tile);
   }
 
+  // Encoding needs no renderer. A frame can outlive the one that drew it.
   async encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>> {
-    return this.guardWasm(() => {
+    return this.guardInstance(() => {
       const w = this.wasm;
       const ok = this.withBytes(rgba, (ptr, len) => format === 'png'
         ? w.encode_png(ptr, len, width, height)
@@ -670,6 +671,11 @@ class WasmBackend implements Backend {
 
   private guardWasm<T>(fn: () => T): T {
     this.assertUsable();
+    return this.guardInstance(fn);
+  }
+
+  private guardInstance<T>(fn: () => T): T {
+    this.assertInstance();
     try {
       return fn();
     } catch (error) {
@@ -685,6 +691,10 @@ class WasmBackend implements Backend {
     if (this.disposed) {
       throw new Error('Renderer has been disposed');
     }
+    this.assertInstance();
+  }
+
+  private assertInstance() {
     if (this.broken || brokenInstances.has(this.wasm)) {
       throw new Error('The renderer crashed earlier; create a new one', { cause: this.broken });
     }
