@@ -273,6 +273,15 @@ pub unsafe extern "C" fn renderer_set_view(
     unsafe { &mut *r }.set_view(view);
 }
 
+/// The map option `maxZoom` (see `Renderer::set_max_zoom`).
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_set_max_zoom(r: *mut Renderer, max_zoom: f64) {
+    unsafe { &mut *r }.set_max_zoom(max_zoom);
+}
+
 /// Renders a box of a projected CRS instead of a Mercator camera (see
 /// `Renderer::set_projected_view`). Returns 1, or 0 with an error message in the output buffer.
 ///
@@ -615,6 +624,52 @@ pub unsafe extern "C" fn renderer_apply_layer_edits(r: *mut Renderer, ptr: *cons
     let json = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
     clear_out_unless_aliased(ptr, len);
     match unsafe { &mut *r }.apply_layer_edits_json(&json) {
+        Ok(()) => 1,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            0
+        }
+    }
+}
+
+/// Registers `width` x `height` straight-alpha RGBA pixels as an image, with the JSON options of a sprite
+/// index entry (see `Renderer::add_image_rgba`). Returns 1, or 0 with an error message in the output buffer.
+///
+/// # Safety
+/// `r` must be a live handle; pointers must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_add_image(
+    r: *mut Renderer,
+    name_ptr: *const u8,
+    name_len: usize,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+    width: u32,
+    height: u32,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> u32 {
+    let name = String::from_utf8_lossy(unsafe { bytes(name_ptr, name_len) });
+    let options = String::from_utf8_lossy(unsafe { bytes(options_ptr, options_len) });
+    let rgba = unsafe { bytes(rgba_ptr, rgba_len) };
+    match unsafe { &mut *r }.add_image_rgba(&name, rgba, [width as usize, height as usize], &options) {
+        Ok(()) => 1,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            0
+        }
+    }
+}
+
+/// Removes an image registered with `renderer_add_image`. Returns 1, or 0 with an error message in the
+/// output buffer.
+///
+/// # Safety
+/// `r` must be a live handle; `ptr`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_remove_image(r: *mut Renderer, ptr: *const u8, len: usize) -> u32 {
+    let name = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
+    match unsafe { &mut *r }.remove_image(&name) {
         Ok(()) => 1,
         Err(e) => {
             set_out(e.to_string().into_bytes());

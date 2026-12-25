@@ -50,21 +50,35 @@ impl StyleImage {
     }
 
     fn standalone(image: Image, pixel_ratio: f64, sdf: bool) -> Rc<StyleImage> {
+        let size = [image.w, image.h];
+        Self::new(Rc::new(image), [0, 0], size, &serde_json::json!({ "pixelRatio": pixel_ratio, "sdf": sdf }), true)
+    }
+
+    /// The `size` at `origin` of `sheet`, with the options of a sprite index entry.
+    fn new(sheet: Rc<Image>, origin: [usize; 2], [w, h]: [usize; 2], options: &J, runtime: bool) -> Rc<StyleImage> {
+        let ranges = |k: &str| {
+            options[k]
+                .as_array()
+                .map(|a| a.iter().map(|r| [r[0].as_f64().unwrap_or(0.0), r[1].as_f64().unwrap_or(0.0)]).collect())
+        };
         Rc::new(StyleImage {
-            w: image.w,
-            h: image.h,
-            runtime: true,
-            sheet: Rc::new(image),
-            origin: [0, 0],
-            pixel_ratio,
-            sdf,
+            w,
+            h,
+            runtime,
+            sheet,
+            origin,
+            pixel_ratio: options["pixelRatio"].as_f64().unwrap_or(1.0),
+            sdf: options["sdf"].as_bool().unwrap_or(false),
             pattern: OnceCell::new(),
             icon: OnceCell::new(),
-            stretch_x: None,
-            stretch_y: None,
-            content: None,
-            text_fit_width: None,
-            text_fit_height: None,
+            stretch_x: ranges("stretchX"),
+            stretch_y: ranges("stretchY"),
+            content: options["content"]
+                .as_array()
+                .filter(|c| c.len() == 4)
+                .map(|c| std::array::from_fn(|i| c[i].as_f64().unwrap_or(0.0))),
+            text_fit_width: options["textFitWidth"].as_str().map(String::from),
+            text_fit_height: options["textFitHeight"].as_str().map(String::from),
         })
     }
 }
@@ -286,31 +300,7 @@ impl SheetSet {
                 if w == 0 || h == 0 || w > sheet.w.saturating_sub(origin[0]) || h > sheet.h.saturating_sub(origin[1]) {
                     continue;
                 }
-                let ranges = |k: &str| {
-                    e[k].as_array().map(|a| {
-                        a.iter().map(|r| [r[0].as_f64().unwrap_or(0.0), r[1].as_f64().unwrap_or(0.0)]).collect()
-                    })
-                };
-                let content = e["content"]
-                    .as_array()
-                    .filter(|c| c.len() == 4)
-                    .map(|c| std::array::from_fn(|i| c[i].as_f64().unwrap_or(0.0)));
-                let entry = Rc::new(StyleImage {
-                    pixel_ratio: e["pixelRatio"].as_f64().unwrap_or(1.0),
-                    sdf: e["sdf"].as_bool().unwrap_or(false),
-                    w,
-                    h,
-                    runtime: false,
-                    sheet: Rc::clone(&sheet),
-                    origin,
-                    pattern: OnceCell::new(),
-                    icon: OnceCell::new(),
-                    stretch_x: ranges("stretchX"),
-                    stretch_y: ranges("stretchY"),
-                    content,
-                    text_fit_width: e["textFitWidth"].as_str().map(String::from),
-                    text_fit_height: e["textFitHeight"].as_str().map(String::from),
-                });
+                let entry = StyleImage::new(Rc::clone(&sheet), origin, [w, h], e, false);
                 if hidden {
                     self.shadowed.insert(key, entry);
                 } else {
@@ -326,6 +316,34 @@ impl crate::Renderer {
     /// The image survives density changes and style updates with the same sprite sources.
     /// A registered name must be unused. Call \`needs()\` again after changing images.
     pub fn add_image(&mut self, name: &str, bytes: &[u8], pixel_ratio: f64, sdf: bool) -> Result<(), crate::Error> {
+        self.check_new_image(name, pixel_ratio)?;
+        let image = Image::decode(bytes)
+            .filter(|image| image.w > 0 && image.h > 0)
+            .ok_or_else(|| crate::Error::Style(format!("cannot decode image {name:?}")))?;
+        self.insert_image(name, StyleImage::standalone(image, pixel_ratio, sdf));
+        Ok(())
+    }
+
+    /// Like [`Self::add_image`], from straight-alpha RGBA pixels and the JSON options of a sprite
+    /// index entry (`pixelRatio`, `sdf`, `stretchX`, `stretchY`, `content`, `textFitWidth`, `textFitHeight`).
+    pub fn add_image_rgba(
+        &mut self,
+        name: &str,
+        rgba: &[u8],
+        [w, h]: [usize; 2],
+        options_json: &str,
+    ) -> Result<(), crate::Error> {
+        let options: J = serde_json::from_str(options_json).map_err(|e| crate::Error::Style(e.to_string()))?;
+        self.check_new_image(name, options["pixelRatio"].as_f64().unwrap_or(1.0))?;
+        if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
+            return Err(crate::Error::Style(format!("image {name:?} does not have {w} x {h} RGBA pixels")));
+        }
+        let image = Rc::new(Image { w, h, data: rgba.to_vec() });
+        self.insert_image(name, StyleImage::new(image, [0, 0], [w, h], &options, true));
+        Ok(())
+    }
+
+    fn check_new_image(&self, name: &str, pixel_ratio: f64) -> Result<(), crate::Error> {
         if name.is_empty() || !pixel_ratio.is_finite() || pixel_ratio <= 0.0 {
             return Err(crate::Error::Style("expected an image name and a positive pixel ratio".into()));
         }
@@ -334,12 +352,12 @@ impl crate::Renderer {
         {
             return Err(crate::Error::Style(format!("image {name:?} already exists")));
         }
-        let image = Image::decode(bytes)
-            .filter(|image| image.w > 0 && image.h > 0)
-            .ok_or_else(|| crate::Error::Style(format!("cannot decode image {name:?}")))?;
-        self.sprites.set_runtime(name, Some(StyleImage::standalone(image, pixel_ratio, sdf)));
-        self.images_changed();
         Ok(())
+    }
+
+    fn insert_image(&mut self, name: &str, image: Rc<StyleImage>) {
+        self.sprites.set_runtime(name, Some(image));
+        self.images_changed();
     }
 
     /// Remove an image previously registered with [\`Self::add_image\`].

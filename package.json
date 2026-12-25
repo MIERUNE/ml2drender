@@ -21,6 +21,7 @@
     "test": "cargo test --release --locked",
     "test:node": "pnpm --filter @ml2drender/node test",
     "test:parity": "node packages/ml2drender-node/tests/parity.ts",
+    "test:testing": "pnpm --filter @ml2drender/testing test",
     "test:python": "uv run --project crates/python --reinstall-package ml2drender python -m unittest discover crates/python/tests",
     "test:render": "node scripts/prepare-mlt.mjs && cargo run --release -p ml2drender-cli -- render-tests",
     "test:render:wasm": "node scripts/prepare-mlt.mjs && cargo build --locked -p ml2drender-cli --profile wasm --target wasm32-wasip1 && node scripts/render-wasm.ts",
