@@ -45,6 +45,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 ## Browser rendering and camera motion
 
 - [Sharing browser demo assets between workers](browser-assets.md)
+- [Host image decoding](host-image-decoding.md)
 - [Browser demo startup in Web Mercator](browser-startup.md)
 - [Browser demo tile size and margin](browser-tiles.md)
 - [Tile edges in the browser demo](browser-tile-edges.md)
