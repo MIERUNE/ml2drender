@@ -6,11 +6,9 @@ status: draft
 
 # Interactive maps with React and Svelte
 
-**Status** Proposed roadmap. Both bindings expose presented coordinates, controlled Mercator camera helpers, scoped overlays and queries for circles, fills, lines and placed symbols.
+Both bindings expose presented coordinates, controlled Mercator camera helpers, scoped overlays and queries for circles, fills, lines and placed symbols.
 
-The goal is to support the workflows of [MapLibre GL JS](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/) through an API that a React or Svelte component can own. The baseline is [GL JS 6.23.0](https://github.com/maplibre/maplibre-gl-js/blob/af818e1b7628f6282aae95a921f033f2a89af543/src/ui/map.ts). Count a workflow as covered when the user can perform it and observe the result through the public API. A matching method name or a passing image fixture alone cannot establish interactive parity.
-
-This document specifies the renderer's interactive TypeScript session contract and roadmap under [ADR 0002](https://github.com/MIERUNE/ml-style-vm/blob/833b0280710a728a5d7ed1e4e47be3052ca1dd3f/docs/adr/0002-reactive-state-and-control-api.md) (see also the [original cross-project proposal](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md)), building on the VM's guarantee that incremental evaluation matches a fresh compile. It targets the Wasm and Node packages. UI controls and input devices belong to a browser adapter. The same state and coordinate queries should work on a server without a DOM, GPU, or live map widget.
+[ADR 0004](../decisions/0004-reactivity.md) proposes the session contract. It builds on the [style VM’s incremental evaluation guarantee](https://github.com/MIERUNE/ml-style-vm/blob/main/docs/decisions/0002-reactive-state-and-control-api.md). The [original cross-project proposal](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md) covers both projects. The [roadmap](interactive-map-roadmap.md) lists the workflows to support and the evidence each needs. The contract targets the Wasm and Node packages. UI controls and input devices belong to a browser adapter. The same state and coordinate queries should work on a server without a DOM, GPU, or live map widget.
 
 ## Public contract
 
@@ -30,7 +28,17 @@ Collect declarations from committed UI updates. Cleanup releases only the regist
 
 ### Submission outcomes and disposal
 
-`submit(next)` settles with `applied`, `unchanged`, `rejected`, `superseded`, or `disposed`. Equal pending values share validation; a different value supersedes the pending submission immediately, even if it matches the applied state. With A already on screen, submitting A has four distinct outcomes:
+`submit(next)` settles with `applied`, `unchanged`, `rejected`, `superseded`, or `disposed`. Equal pending values share validation. If B is pending when C arrives, try C first. Keep B as a fallback when C could fail validation independently. For example, a camera move with the same style, overlays and images can supersede an earlier move after synchronous checks. A new style that differs from the applied style must leave the previous candidate available until validation succeeds.
+
+Suppose A is applied and the host submits B and C before either commits. The session checks in `packages/ml2drender/tests/session.ts` cover these outcomes.
+
+| B | C | B outcome | C outcome | Applied state |
+| --- | --- | --- | --- | --- |
+| Valid | Valid, distinct from A and B | `superseded` | `applied` | C |
+| Valid | Invalid style with a valid camera | `applied` | `rejected` | B, including B’s camera |
+| Valid | Return to A | `superseded` | `unchanged` | A |
+
+With A already on screen, submitting A has four distinct outcomes:
 
 | Applied | Pending | Action |
 | --- | --- | --- |
@@ -49,22 +57,6 @@ Collect declarations from committed UI updates. Cleanup releases only the regist
 4. Dispose the session. Its store becomes empty. Reading an already captured camera requires no live renderer handle. A retained snapshot can still use the Wasm module instance.
 
 This separates redraw requests from display notifications. A component can move a marker without scheduling another map render. The same boundary is needed for popups, measurements and picking. Coordinates alone cannot tell which feature was painted at a point.
-
-## Delivery order
-
-Rows within a priority are ordered. P0 covers a controlled, selectable map. P1 covers live editing and production integration. P2 needs a separate decision about the rendering model or host platform.
-
-| Priority | GL JS workflow | Current capability | Next acceptance test |
-| --- | --- | --- | --- |
-| P0 · delivered | [Project](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#project) a marker, [unproject](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#unproject) a click | `presented.getSnapshot()` and `presented.subscribe` work with style-driven flat, identity and zero-pitch globe views. | Keep the [camera and component comparisons](../measurements/map-session/README.md) passing on both packages. |
-| P0 | Add, remove, move and inspect layers and sources across `setStyle` | Complete styles, atomic layer edits, scoped overlays and state overrides work. Structural changes replace the document. | Preserve selection and declared order across base A → B → A, including delayed resources and missing anchors. |
-| P0 · partial | [Query rendered features](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#queryrenderedfeatures) for hover, selection and layer events | Circles, fills, lines and placed symbols support CSS points, boxes and viewport, scoped layers, feature filters and frame identity. Tests cover collisions, fades, line widths and offsets, holes, tile seams and mixed draw order. | Check ordering and tile fragments across layer types against full GL JS maps. |
-| P0 · partial | Controlled pan, zoom, rotation, bounds and camera animation | Both packages support flat Mercator gestures, padded bounds, easing, flight and pan inertia. Tests interrupt a glide with a resize and fit, then reject late proposals and frames. | Extend controls to globe and identity projections. Check gestures and interrupted motion on real input devices. |
-| P0 · delivered | Add, update and remove runtime images | Both sessions accept encoded or RGBA images with pixel ratio and SDF metadata. [Checks](../measurements/map-session/README.md#runtime-images) cover computed names, fallbacks and late sprite responses across style swaps. | Measure bucket reuse for repeated updates of large animated icons. Evaluate per-overlay image scopes. |
-| P1 | [Query source features](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#querysourcefeatures), update GeoJSON and inspect clusters | Sources render. Replacing inline data uses a style update. | Distinguish loaded tiles from visible features. Compare [ID-based edits](https://maplibre.org/maplibre-gl-js/docs/API/classes/GeoJSONSource/#updatedata) with full replacement. Check children, leaves, expansion zoom and unaffected tile reuse. |
-| P1 | Style transitions, events, loading, custom resource protocols and export | Wasm has progressive frames, an explicit clock and symbol fades. Node renders static frames. Both allow custom loaders and image encoding. | Replay interrupted transitions at fixed times. Test retry, abort, idle, style replacement, and an export of a known revision while a newer one is loading. |
-| P1 | Markers, popups, navigation, attribution, keyboard and touch controls | Hosts can position DOM content from CSS pixels. No bundled widget or control layer. | Drive equivalent React and Svelte examples with keyboard, pointer and touch input. Check focus, reduced motion, teardown and accessible names. |
-| P2 | Custom projections, terrain, pitch, extrusions, fog and [custom GPU layers](https://maplibre.org/maplibre-gl-js/docs/API/interfaces/CustomLayerInterface/) | `ProjectedRenderer` supports explicit CRS outputs separately. The software renderer targets 2D layers and zero pitch. | Decide which features need new core geometry, an adapter or a GL JS host. Track these as gaps until demonstrated. A 2D footprint does not establish 3D parity. |
 
 ### Why scopes precede feature picking
 
@@ -114,11 +106,3 @@ For paint transitions, use the first render that samples a changed target as the
 ### Sparse selection updates
 
 Keep full feature state as the replacement and recovery format. Measure a one-ID change in 1,000 and 10,000 entries across both submission and drawing. Compare bytes and calls on an unchanged redraw, a single change and a fresh handle. An unchanged redraw on a warm handle should send no feature state. A delta needs a known base on that handle, scoped source, source layer, feature ID and explicit removal semantics. An unknown base requires the complete selection. Compare pixels with a fresh render after each operation.
-
-## Evidence required for each addition
-
-- **React** — Use committed effects and `useSyncExternalStore`. Strict Mode remounts must release only the old registration. Equal inputs must avoid compilation, bucket eviction and unnecessary Wasm calls.
-- **Svelte 5** — Read nested proxy values during the effect. A direct mutation must update the map without forcing callers to clone the style. Store subscription supplies the initial value synchronously and cleans up on unmount.
-- **Lifecycle** — Recreate equal props 100 times, mutate a nested filter twice before initialization and unmount a source and its layer in both orders. Expect no extra backend updates, the final filter on first draw, and identical teardown. Restore missing assets without a remount.
-- **Both** — Submit before initialization, invert completion order, reject a malformed edit, replay a saved interaction and dispose mid-flight. Compare visible output and observed identities with a fresh session. Check for unnecessary redraws and retained resources.
-- **GL JS comparison** — Pin the reference revision and record inputs, tolerances, timing boundaries and known differences. Use the same scene in both bindings. Keep the stronger guarantees of atomic publication, explicit presentation identity and headless replay independently tested.

@@ -1,10 +1,10 @@
 ---
 type: ADR
-title: "ADR 0001. Keep GL JS-compatible rendering by default and add opt-in quality options"
+title: "ADR 0002. Keep GL JS-compatible rendering by default and add opt-in quality options"
 status: stable
 ---
 
-# ADR 0001. Keep GL JS-compatible rendering by default and add opt-in quality options
+# ADR 0002. Keep GL JS-compatible rendering by default and add opt-in quality options
 
 Accepted on 2026-12-22
 
