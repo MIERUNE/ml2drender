@@ -36,6 +36,7 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   await checkRejections(create);
   await checkValidation(create);
   await checkSubscribers(create());
+  await checkExport(create);
   const session = create();
   let notices = 0;
   const stop = session.subscribe(() => { notices++; });
@@ -405,4 +406,23 @@ async function checkSubscribers(session: MapSession) {
   fail = false;
   session.dispose();
   console.log('ok: a throwing subscriber does not hide a presentation from the others');
+}
+
+/** The displayed picture can be saved after its renderer has been replaced or released. */
+async function checkExport(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  const session = create({ cache: { ttlMs: Infinity } });
+  await session.submit(red);
+  const frame = (await session.render())!;
+  assert.equal(session.present(frame, () => {}), true);
+  const { image } = frame;
+  const encode = () => Promise.all([image.toPng(), image.toWebp(), image.toJpeg(80)]);
+  const expected = await encode();
+  // Changing the style and images together needs another renderer.
+  const icon = { width: 1, height: 1, data: new Uint8ClampedArray(4) };
+  assert.equal((await session.submit({ ...blue, images: { icon } })).status, 'applied');
+  assert.equal(session.presented.getSnapshot()?.revision, frame.revision);
+  assert.deepEqual(await encode(), expected);
+  session.dispose();
+  assert.deepEqual(await encode(), expected);
+  console.log('ok: a displayed frame can be encoded after its renderer is gone');
 }

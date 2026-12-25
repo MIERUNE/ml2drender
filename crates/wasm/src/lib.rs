@@ -385,6 +385,38 @@ pub unsafe extern "C" fn renderer_provide(
     unsafe { &mut *r }.provide(&url, data);
 }
 
+/// 1 if `renderer_provide_decoded` would use pixels for the URL. See `Renderer::wants_pixels`.
+///
+/// # Safety
+/// `r` must be a live handle; `url_ptr` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_wants_pixels(r: *mut Renderer, url_ptr: *const u8, url_len: usize) -> u32 {
+    let url = String::from_utf8_lossy(unsafe { bytes(url_ptr, url_len) });
+    u32::from(unsafe { &*r }.wants_pixels(&url))
+}
+
+/// Provide a resource with the straight RGBA8 that the host decoded from it.
+/// See `Renderer::provide_decoded`.
+///
+/// # Safety
+/// `r` must be a live handle; pointers must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_provide_decoded(
+    r: *mut Renderer,
+    url_ptr: *const u8,
+    url_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+    width: usize,
+    height: usize,
+) {
+    let url = String::from_utf8_lossy(unsafe { bytes(url_ptr, url_len) });
+    let (data, rgba) = unsafe { (bytes(data_ptr, data_len), bytes(rgba_ptr, rgba_len)) };
+    unsafe { &mut *r }.provide_decoded(&url, data, width, height, rgba);
+}
+
 /// One part of a resource of `total` bytes. See `Renderer::provide_part`.
 ///
 /// # Safety

@@ -1,0 +1,37 @@
+---
+type: ADR
+title: "ADR 0004. Reactive map sessions, two-layer API split, and cache lifecycle"
+status: draft
+---
+
+# ADR 0004. Reactive map sessions, two-layer API split, and cache lifecycle
+
+## Context
+
+A tile server can render several independent views of one style at once. An interactive map has one camera over time. Its next declaration can arrive while resources are loading, and a click must still target the frame on screen.
+
+## Decision
+
+Keep two public APIs over a shared backend. `MapRenderer` produces independent, complete outputs without sharing camera or animation state between requests. `MapSession` owns one viewport, reconciles complete declarations and preserves visual continuity. The session composes scoped overlays into one style for the [evaluator](0003-style-evaluation-boundary.md). Framework adapters submit committed state and leave camera control to the host.
+
+Preserve the workflows and their observable guarantees as the API evolves. Breaking changes to constructors, options and method signatures are acceptable when callers have a tested migration path. Independent renders must remain usable with request-scoped resources, bounded retention and a reusable Wasm instance. Both APIs must let the host batch requests, cache bytes and distinguish missing data from failed acquisition.
+
+Validate initial styles, incremental edits and replacements under the same strict rules. Apply the newest valid declaration atomically. Keep earlier pending candidates when a newer one could fail independently. Returning to the applied declaration cancels pending changes. If a patch has a stale base or an unsupported edit, rebuild from the captured declaration.
+
+Reuse each result while its inputs remain valid. A revision orders updates but cannot by itself establish which geometry, placement or pixels changed. When dependencies are uncertain, recompute. Given the same resources, settled pixels and hit tests must match a fresh session. During animation, preserve compatible transitions and compare against a replay of the same timed inputs.
+
+During progressive rendering, display available data and report individual resource failures separately. The host owns resource acquisition and retry policy. The renderer must allow recovery from transient failures without imposing a retry schedule or requiring an unrelated state change.
+
+Distinguish a failed request from a confirmed missing resource. Redrawing alone must not restart a failed request. Release obsolete demand and cancel a shared download only when its last consumer leaves. Ignore late results from cancelled requests.
+
+Applying a declaration advances the revision. Rendering can produce several frames for that revision as resources arrive or animations advance. Only successful presentation advances the visible frame, its coordinates and its hit tests together. Keep loading status separate and isolate subscriber failures.
+
+Control memory residency independently of resource freshness. Refresh expired data in place while retaining usable content. Use a monotonic host clock for resource freshness, and a separate animation clock for deterministic playback.
+
+## Alternatives and consequences
+
+A single mutable map would couple independent renders to a camera timeline. Recreating the backend whenever data expires would discard useful tiles and interrupt fades. Sharing the backend instead requires explicit cache invalidation and a clear distinction between the applied revision, completed frames and the frame on screen.
+
+Check the [migration scenarios](../issues/interactive-map-api.md#migration-scenarios) before changing either API. Compare [incremental GeoJSON edits](../measurements/structural-edits/geojson-submit.md) with full replacement and [session replay](../measurements/map-session/README.md) with identical timed inputs. Exercise delayed resources, rejected updates and failed presentations. Check the previous frame's queries until the next presentation succeeds.
+
+Track [adoption questions for ADR 0004](../issues/reactivity.md), [source identity](../issues/session-reconciliation.md) and [interactive workflows](../issues/interactive-map-roadmap.md) separately.

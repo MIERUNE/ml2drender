@@ -6,7 +6,7 @@ status: draft
 
 # Renderer integration roadmap
 
-This issue tracks the cost and correctness of using style evaluation in ml2drender. The [VM roadmap](https://github.com/MIERUNE/ml-style-vm/blob/833b0280710a728a5d7ed1e4e47be3052ca1dd3f/docs/render/integration/renderer-cooperation-and-roadmap.md) covers evaluator APIs, compiler optimizations and verification.
+This issue tracks the cost and correctness of using style evaluation in ml2drender. The [VM roadmap](https://github.com/MIERUNE/ml-style-vm/blob/main/docs/issues/renderer-cooperation-and-roadmap.md) covers evaluator APIs, compiler optimizations and verification.
 
 ## Renderer API priorities
 
