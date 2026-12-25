@@ -288,7 +288,7 @@ export interface InitOptions {
    * renderer and reused by later renders; the first render ttlMs or more after they started
    * being kept drops them. With 0, overlapping renders share resources in bounded batches
    * (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time, each with its own).
-   * The last render in each batch releases them.
+   * The last render in each batch releases them, except for glyphs in `cache.shared`.
    * Infinity never expires. Default: 5 minutes.
    * A Wasm session, or a renderer with onInvalidate, keeps drawing expired tiles, images and source
    * documents while it downloads them again, then asks for a redraw. Its sprites and glyphs do not expire.

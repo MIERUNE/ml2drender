@@ -43,6 +43,7 @@ pub use projection::Projection;
 pub use query::FeatureIndex;
 pub use render::TextQuality;
 pub use screen::{ScreenCamera, ScreenProjection};
+pub use symbol::glyph_cache::GlyphCache;
 #[cfg(feature = "font-faces")]
 pub use symbol::{
     glyphs::Metrics as LocalGlyphMetrics,
@@ -2543,6 +2544,12 @@ impl Renderer {
         (draw.into_iter().collect(), fetch)
     }
 
+    /// Take glyphs from `cache` instead of listing them in [`needs`](Self::needs), and add those
+    /// provided. Set it before the first `needs`. Fonts declared by the style do not use it.
+    pub fn set_glyph_cache(&mut self, cache: &GlyphCache) {
+        self.glyphs.set_cache(cache.clone());
+    }
+
     /// Resources still required before `render` can run. May grow after `provide`
     /// (tiles → glyph ranges → ...), so call it again after every round of `provide`.
     pub fn needs(&self) -> Vec<Resource> {
@@ -3269,6 +3276,7 @@ impl Renderer {
         animation: Option<(&mut symbol::fade::Fades, f64)>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
     ) -> Result<Vec<u8>, Error> {
+        self.glyphs.settle();
         if let Some((rf, _)) = &mut raster_animation {
             rf.pending = false;
         }

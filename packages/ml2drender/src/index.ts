@@ -9,8 +9,10 @@ import { createSession, type MapSession, type SnapshotOptions } from './session.
 import type { StyleEdit } from './snapshot.ts';
 import { HostImages } from './host-images.ts';
 import { syncImages, type ImageSet } from './images.ts';
+import { createCache, type GlyphCacheExports, SharedCache } from './shared-cache.ts';
 
 export type { MapImage } from './images.ts';
+export { type CacheOptions, createCache, type SharedCache } from './shared-cache.ts';
 
 export type {
   MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
@@ -39,6 +41,14 @@ export interface LocalGlyph {
 
 /** Options of `MapRenderer.init`. */
 export interface InitOptions extends CommonInitOptions {
+  cache?: CommonInitOptions['cache'] & {
+    /**
+     * With `ttlMs: 0`, take glyphs from this cache and add those downloaded, so that later renderers
+     * need fewer requests. By default renderers with the default `loadResource` share one of 8 MiB
+     * for 5 minutes, and those with their own loader share nothing. See `createCache`. `false` turns it off.
+     */
+    shared?: SharedCache | false;
+  };
   /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers. */
   wasm?: WebAssembly.Module;
   /** Who decodes WebP and JPEG raster tiles and image sources. `'auto'` (default) lets the host decode
@@ -63,7 +73,7 @@ export interface InitOptions extends CommonInitOptions {
   onError?: (error: unknown) => void;
 }
 
-interface WasmExports {
+interface WasmExports extends GlyphCacheExports {
   memory: WebAssembly.Memory;
   alloc(len: number): number;
   dealloc(ptr: number, len: number): void;
@@ -90,6 +100,7 @@ interface WasmExports {
   renderer_set_ticket(handle: number, ticket: number): void;
   renderer_trim_tiles(handle: number, keepParent: number): void;
   renderer_set_keep_buckets(handle: number, keep: number): void;
+  renderer_set_glyph_cache(handle: number, cache: number): void;
   renderer_needs(handle: number): number;
   renderer_expire(handle: number): void;
   renderer_stale(handle: number): number;
@@ -387,6 +398,7 @@ class WasmBackend implements Backend {
   snapshot: StyleSnapshot;
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
   private readonly hostImages?: HostImages;
+  private readonly shared?: SharedCache;
   private readonly ttlMs: number;
   private readonly tiles: TileRetention;
   private readonly fadeDuration: number;
@@ -409,7 +421,9 @@ class WasmBackend implements Backend {
     onInvalidate?: () => void,
     onError?: (error: unknown) => void,
     onArrival?: () => void,
+    shared?: SharedCache,
   ) {
+    this.shared = shared;
     this.module = module;
     this.instance = instance;
     this.wasm = wasm;
@@ -984,6 +998,10 @@ class WasmBackend implements Backend {
     if (!handle) throw new Error(outputText(this.wasm));
     if (this.queryable) this.wasm.renderer_enable_feature_queries(handle);
     if (this.ttlMs === 0 || this.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
+    if (this.shared) {
+      const w = this.wasm;
+      w.renderer_set_glyph_cache(handle, this.shared.handle(w, this.clock(), () => brokenInstances.has(w)));
+    }
     try {
       const editsJson = this.snapshot.replay;
       if (editsJson && !this.withBytes(encoder.encode(editsJson), (ptr, len) => this.wasm.renderer_apply_layer_edits(handle, ptr, len))) {
@@ -1089,6 +1107,8 @@ export class MapRenderer extends BaseMapRenderer {
   }
 }
 
+let defaultCache: SharedCache | undefined;
+
 async function createBackend(
   style: StyleSpecification, options: InitOptions, queryable = false, onArrival?: () => void,
 ): Promise<WasmBackend> {
@@ -1103,6 +1123,11 @@ async function createBackend(
   const decoder = options.imageDecoder ?? 'auto';
   if (!['auto', 'host', 'wasm'].includes(decoder)) throw new TypeError("imageDecoder must be 'auto', 'host' or 'wasm'");
   const loadResource = options.loadResource ?? fetchResource;
+  let shared = options.cache?.shared;
+  // Renderers that keep resources have a WASM instance of their own.
+  if (shared && ttlMs) throw new RangeError('cache.shared requires cache.ttlMs: 0');
+  // Only the default loader is known to answer every renderer alike.
+  if (shared === undefined && !ttlMs && !options.loadResource) shared = defaultCache ??= createCache();
   const prepared = styleJson(style);
   const snapshot = new StyleSnapshot(style);
   const reuseStyle = !!options.cache?.reuseStyle;
@@ -1120,6 +1145,7 @@ async function createBackend(
   return new WasmBackend(
     options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
     cacheClock(options), decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'), options.onInvalidate, options.onError, onArrival,
+    shared || undefined,
   );
 }
 
