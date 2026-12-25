@@ -39,6 +39,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Live layer, source and image render tests](live-layer-edits.md)
 - [Inline style replacement](set-style.md)
 - [Memory budgets for compiled Wasm styles](style-cache.md)
+- [Caches for short-lived renderers on random city tiles](short-lived-caches.md)
 - [Timed paint replay in the GL JS render tests](timed-paint.md)
 - [Updating one point in an inline GeoJSON source](geojson-updates.md)
 - [Rendering after the ml-style-vm update](ml-style-vm-d30f430.md)

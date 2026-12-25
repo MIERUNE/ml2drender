@@ -3,6 +3,9 @@ export interface CacheExports {
   glyph_cache_new(limit: number): number;
   glyph_cache_size(cache: number): number;
   glyph_cache_free(cache: number): void;
+  sprite_cache_new(limit: number): number;
+  sprite_cache_size(cache: number): number;
+  sprite_cache_free(cache: number): void;
   style_free(handle: number): void;
 }
 
@@ -12,6 +15,8 @@ export interface CacheOptions {
   styleBytes?: number;
   /** Estimated bytes for decoded glyphs per Wasm instance. Zero disables glyph sharing. Default 8 MiB. */
   glyphBytes?: number;
+  /** Estimated bytes for decoded sprite sheets per Wasm instance. Zero disables sprite sharing. Default 8 MiB. */
+  spriteBytes?: number;
   /** Discard the contents on the first use after this many milliseconds. Default 300,000. Infinity never expires. */
   maxAgeMs?: number;
 }
@@ -37,6 +42,7 @@ export class Styles {
 interface Contents {
   styles: Styles;
   glyphs: number;
+  sprites: number;
   since: number;
 }
 
@@ -50,6 +56,7 @@ function release(w: CacheExports, contents: Contents) {
   // Detach the store. Renderers already waiting for I/O may still write to
   // their own copy, but late deliveries cannot repopulate a cleared cache.
   if (contents.glyphs) w.glyph_cache_free(contents.glyphs);
+  if (contents.sprites) w.sprite_cache_free(contents.sprites);
 }
 
 function releaseAll(contents: Map<CacheExports, Contents>) {
@@ -67,7 +74,7 @@ function budget(name: string, bytes: number) {
   return bytes;
 }
 
-/** A host-owned scope for compiled styles and decoded glyphs. Create one with `createCache`. */
+/** A host-owned scope for compiled styles, decoded glyphs and sprite sheets. Create one with `createCache`. */
 export interface SharedCache {
   /** Estimated bytes in all instances, excluding references kept by active renders. */
   readonly size: number;
@@ -83,13 +90,15 @@ export interface SharedCache {
 export class WasmCache implements SharedCache {
   readonly #styleBytes: number;
   readonly #glyphBytes: number;
+  readonly #spriteBytes: number;
   readonly #maxAgeMs: number;
   readonly #contents = new Map<CacheExports, Contents>();
   #disposed = false;
 
-  constructor({styleBytes = 32 << 20, glyphBytes = 8 << 20, maxAgeMs = 300_000}: CacheOptions = {}) {
+  constructor({styleBytes = 32 << 20, glyphBytes = 8 << 20, spriteBytes = 8 << 20, maxAgeMs = 300_000}: CacheOptions = {}) {
     this.#styleBytes = budget('styleBytes', styleBytes);
     this.#glyphBytes = budget('glyphBytes', glyphBytes);
+    this.#spriteBytes = budget('spriteBytes', spriteBytes);
     if (!(maxAgeMs >= 0)) throw new RangeError('maxAgeMs must be non-negative');
     this.#maxAgeMs = maxAgeMs;
     unreachable?.register(this, this.#contents, this);
@@ -100,6 +109,7 @@ export class WasmCache implements SharedCache {
     for (const [w, entry] of this.#live()) {
       size += entry.styles.size;
       if (entry.glyphs) size += w.glyph_cache_size(entry.glyphs);
+      if (entry.sprites) size += w.sprite_cache_size(entry.sprites);
     }
     return size;
   }
@@ -136,7 +146,9 @@ export class WasmCache implements SharedCache {
     if (!entry) {
       const glyphs = this.#glyphBytes ? w.glyph_cache_new(this.#glyphBytes) : 0;
       if (this.#glyphBytes && !glyphs) throw new Error('Could not allocate a shared glyph cache');
-      entry = { styles: new Styles(this.#styleBytes), glyphs, since: now };
+      const sprites = this.#spriteBytes ? w.sprite_cache_new(this.#spriteBytes) : 0;
+      if (this.#spriteBytes && !sprites) throw new Error('Could not allocate a shared sprite cache');
+      entry = { styles: new Styles(this.#styleBytes), glyphs, sprites, since: now };
       this.#contents.set(w, entry);
     }
     return entry;
@@ -149,7 +161,7 @@ export class WasmCache implements SharedCache {
 }
 
 /** Create a cache for renderers with `cache.ttlMs: 0`. Share one only when loaders return the same
- * glyph bytes for the same URL. Use separate caches for different resource scopes. */
+ * glyph and sprite bytes for the same URL. Use separate caches for different resource scopes. */
 export function createCache(options?: CacheOptions): SharedCache {
   return new WasmCache(options);
 }

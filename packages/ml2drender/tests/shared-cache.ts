@@ -87,7 +87,7 @@ assert.equal(requests.length, 0);
 now = 100;
 await draw('A', brief);
 assert.equal(requests.length, 1);
-const none = createCache({ styleBytes: 0, glyphBytes: 0 });
+const none = createCache({ styleBytes: 0, glyphBytes: 0, spriteBytes: 0 });
 await draw('A', { shared: none });
 assert.equal(none.size, 0);
 
@@ -224,3 +224,41 @@ try {
   WebAssembly.instantiate = instantiate;
 }
 console.log('ok: shared base, private overlay and image, independent budgets and disposal');
+
+// Sprite sheets are shared per density. A renderer whose URLs mean something else stays out.
+async function sheet(color: string) {
+  const r = await MapRenderer.init(
+    { version: 8, sources: {}, layers: [{ id: 'b', type: 'background', paint: { 'background-color': color } }] }, { wasm });
+  const png = await (await r.renderView({ center: [0, 0], zoom: 0, width: 8, height: 8 })).toPng();
+  r.dispose();
+  return png;
+}
+const index = (ratio: number) => new TextEncoder().encode(`{"p":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":${ratio}}}`);
+const sheets = new Map([['s.png', await sheet('red')], ['s@2x.png', await sheet('blue')], ['mine', await sheet('lime')]]);
+async function paint(pixelRatio: number, cache: InitOptions['cache'], own = false) {
+  const asked: string[] = [];
+  const r = await MapRenderer.init({
+    version: 8, sprite: 's', sources: {}, layers: [{ id: 'b', type: 'background', paint: { 'background-pattern': 'p' } }],
+  }, {
+    wasm, cache: { ttlMs: 0, ...cache },
+    loadResource: async url => { asked.push(url); return url.endsWith('.json') ? index(pixelRatio) : sheets.get(own ? 'mine' : url)!; },
+  });
+  const { data } = await r.renderView({ center: [0, 0], zoom: 0, width: 32, height: 32, pixelRatio });
+  r.dispose();
+  return { asked: asked.length, color: [...data.subarray(0, 4)].join() };
+}
+const sprites = createCache({ styleBytes: 0, glyphBytes: 0 });
+assert.deepEqual(await paint(1, { shared: sprites }), { asked: 2, color: '255,0,0,255' });
+assert.deepEqual(await paint(1, { shared: sprites }), { asked: 0, color: '255,0,0,255' });
+assert.deepEqual(await paint(2, { shared: sprites }), { asked: 2, color: '0,0,255,255' });
+assert.deepEqual(await paint(2, { shared: sprites }), { asked: 0, color: '0,0,255,255' });
+assert.deepEqual(await paint(1, { shared: sprites, reuseSprites: false }, true), { asked: 2, color: '0,255,0,255' });
+assert.deepEqual(await paint(1, { shared: sprites }), { asked: 0, color: '255,0,0,255' });
+assert.ok(sprites.size > 0);
+const noSprites = createCache({ spriteBytes: 0 });
+for (let i = 0; i < 2; i++) assert.equal((await paint(1, { shared: noSprites })).asked, 2);
+sprites.clear();
+assert.equal(sprites.size, 0);
+assert.equal((await paint(1, { shared: sprites })).asked, 2);
+assert.throws(() => createCache({ spriteBytes: -1 }), RangeError);
+console.log('ok: sprite sheets per density, budget and opt-out');

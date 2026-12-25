@@ -3,6 +3,7 @@
 
 use crate::hash::{HashMap, HashSet};
 use crate::image::{Image, Texture};
+use crate::sprite_cache::{Sheet, SpriteCache};
 use serde_json::Value as J;
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
@@ -38,6 +39,11 @@ impl StyleImage {
     /// The image with 1px transparent padding, as packed for icons.
     pub fn icon(&self) -> &Texture {
         self.icon.get_or_init(|| Texture::new(&self.image().with_padding(), false))
+    }
+
+    /// Bytes of the textures cut so far.
+    pub(crate) fn texture_bytes(&self) -> usize {
+        [&self.pattern, &self.icon].into_iter().filter_map(OnceCell::get).map(Texture::bytes).sum()
     }
 
     fn image(&self) -> Image {
@@ -85,6 +91,8 @@ pub struct Sprites {
     other: Option<Box<SheetSet>>,
     // After trim, the last sheet can be discarded until a draw needs it.
     idle: Cell<bool>,
+    /// Sheets shared with other renderers.
+    cache: Option<SpriteCache>,
 }
 
 #[derive(Default)]
@@ -155,7 +163,17 @@ pub struct SpriteSpec {
 
 impl Sprites {
     pub fn new(specs: &[SpriteSpec], pixel_ratio: f64) -> Sprites {
-        Self { current: SheetSet::new(specs, pixel_ratio), other: None, idle: Cell::new(false) }
+        Self { current: SheetSet::new(specs, pixel_ratio), other: None, idle: Cell::new(false), cache: None }
+    }
+
+    /// Take sheets from `cache` and add those decoded here.
+    pub fn set_cache(&mut self, cache: Option<SpriteCache>) {
+        self.cache = cache;
+        self.current.take_shared(self.cache.as_ref());
+    }
+
+    pub fn cache(&self) -> Option<SpriteCache> {
+        self.cache.clone()
     }
 
     pub fn switch_density(&mut self, specs: &[SpriteSpec], pixel_ratio: f64) {
@@ -165,8 +183,10 @@ impl Sprites {
             self.current.sources = SheetSet::new(specs, pixel_ratio).sources;
             self.current.images.retain(|_, image| image.runtime);
             self.current.shadowed.clear();
+            self.current.take_shared(self.cache.as_ref());
             return;
         }
+        let cache = self.cache.as_ref();
         let other = self.other.get_or_insert_with(|| {
             let mut set = SheetSet::new(specs, pixel_ratio);
             for (name, image) in self.current.images.iter() {
@@ -174,6 +194,7 @@ impl Sprites {
                     set.images.insert(name.clone(), Rc::clone(image));
                 }
             }
+            set.take_shared(cache);
             Box::new(set)
         });
         std::mem::swap(&mut self.current, other);
@@ -212,9 +233,9 @@ impl Sprites {
     /// Return whether the current view acquired any new images.
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) -> bool {
         let count = self.current.images.len();
-        self.current.provide(url, bytes);
+        self.current.provide(url, bytes, self.cache.as_ref());
         if let Some(other) = &mut self.other {
-            other.provide(url, bytes);
+            other.provide(url, bytes, self.cache.as_ref());
         }
         self.current.images.len() != count
     }
@@ -253,7 +274,26 @@ impl SheetSet {
         out
     }
 
-    fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
+    /// Use the shared sheets for sources that have not finished loading.
+    fn take_shared(&mut self, cache: Option<&SpriteCache>) {
+        let Some(cache) = cache else { return };
+        for i in 0..self.sources.len() {
+            let s = &mut self.sources[i];
+            if matches!((&s.json, &s.png), (Some(None), Some(None))) {
+                continue;
+            }
+            if let Some(sheet) = cache.get(&s.json_url, &s.png_url) {
+                (s.json, s.png) = (Some(None), Some(None));
+                self.install(i, &sheet);
+            }
+        }
+    }
+
+    fn provide(&mut self, url: &str, bytes: Option<&[u8]>, cache: Option<&SpriteCache>) {
+        // Another renderer may have finished the same sheet while this one waited.
+        if self.sources.iter().any(|s| s.json_url == url || s.png_url == url) {
+            self.take_shared(cache);
+        }
         let mut changed = false;
         for s in &mut self.sources {
             if s.json.is_none() && s.json_url == url {
@@ -268,57 +308,73 @@ impl SheetSet {
         if !changed {
             return;
         }
-        for s in &mut self.sources {
+        for i in 0..self.sources.len() {
+            let s = &mut self.sources[i];
             // Once both responses have arrived, release the parts even if
             // one failed. Some(None) records completion for this density.
             let (Some(index), Some(image)) = (&mut s.json, &mut s.png) else { continue };
-            let (Some(json), Some(sheet)) = (index.take(), image.take()) else { continue };
-            for (name, e) in json.as_object().into_iter().flatten() {
-                let key = if s.id == "default" { name.clone() } else { format!("{}:{name}", s.id) };
-                let hidden = match self.images.get(&key) {
-                    None => false,
-                    Some(image) if image.runtime && !self.shadowed.contains_key(&key) => true,
-                    Some(_) => continue,
-                };
-                let n = |k: &str| e[k].as_f64().filter(|n| n.fract() == 0.0).unwrap_or(0.0) as usize;
-                let (w, h) = (n("width"), n("height"));
-                let origin = [n("x"), n("y")];
-                if w == 0 || h == 0 || w > sheet.w.saturating_sub(origin[0]) || h > sheet.h.saturating_sub(origin[1]) {
-                    continue;
+            let (Some(json), Some(image)) = (index.take(), image.take()) else { continue };
+            let sheet = Rc::new(read_sheet(&json, image));
+            if let Some(cache) = cache {
+                cache.insert(&s.json_url, &s.png_url, &sheet);
+            }
+            self.install(i, &sheet);
+        }
+    }
+
+    /// Register the images of a source's sheet.
+    fn install(&mut self, source: usize, sheet: &Sheet) {
+        let id = &self.sources[source].id;
+        for (name, image) in &sheet.images {
+            let key = if id == "default" { name.clone() } else { format!("{id}:{name}") };
+            match self.images.get(&key) {
+                None => self.images.insert(key, Rc::clone(image)),
+                Some(old) if old.runtime && !self.shadowed.contains_key(&key) => {
+                    self.shadowed.insert(key, Rc::clone(image));
                 }
-                let ranges = |k: &str| {
-                    e[k].as_array().map(|a| {
-                        a.iter().map(|r| [r[0].as_f64().unwrap_or(0.0), r[1].as_f64().unwrap_or(0.0)]).collect()
-                    })
-                };
-                let content = e["content"]
-                    .as_array()
-                    .filter(|c| c.len() == 4)
-                    .map(|c| std::array::from_fn(|i| c[i].as_f64().unwrap_or(0.0)));
-                let entry = Rc::new(StyleImage {
-                    pixel_ratio: e["pixelRatio"].as_f64().unwrap_or(1.0),
-                    sdf: e["sdf"].as_bool().unwrap_or(false),
-                    w,
-                    h,
-                    runtime: false,
-                    sheet: Rc::clone(&sheet),
-                    origin,
-                    pattern: OnceCell::new(),
-                    icon: OnceCell::new(),
-                    stretch_x: ranges("stretchX"),
-                    stretch_y: ranges("stretchY"),
-                    content,
-                    text_fit_width: e["textFitWidth"].as_str().map(String::from),
-                    text_fit_height: e["textFitHeight"].as_str().map(String::from),
-                });
-                if hidden {
-                    self.shadowed.insert(key, entry);
-                } else {
-                    self.images.insert(key, entry);
-                }
+                Some(_) => {}
             }
         }
     }
+}
+
+/// The images that the index `json` places inside `sheet`.
+fn read_sheet(json: &J, sheet: Rc<Image>) -> Sheet {
+    let mut images = Vec::new();
+    for (name, e) in json.as_object().into_iter().flatten() {
+        let n = |k: &str| e[k].as_f64().filter(|n| n.fract() == 0.0).unwrap_or(0.0) as usize;
+        let (w, h) = (n("width"), n("height"));
+        let origin = [n("x"), n("y")];
+        if w == 0 || h == 0 || w > sheet.w.saturating_sub(origin[0]) || h > sheet.h.saturating_sub(origin[1]) {
+            continue;
+        }
+        let ranges = |k: &str| {
+            e[k].as_array()
+                .map(|a| a.iter().map(|r| [r[0].as_f64().unwrap_or(0.0), r[1].as_f64().unwrap_or(0.0)]).collect())
+        };
+        let content = e["content"]
+            .as_array()
+            .filter(|c| c.len() == 4)
+            .map(|c| std::array::from_fn(|i| c[i].as_f64().unwrap_or(0.0)));
+        let image = Rc::new(StyleImage {
+            pixel_ratio: e["pixelRatio"].as_f64().unwrap_or(1.0),
+            sdf: e["sdf"].as_bool().unwrap_or(false),
+            w,
+            h,
+            runtime: false,
+            sheet: Rc::clone(&sheet),
+            origin,
+            pattern: OnceCell::new(),
+            icon: OnceCell::new(),
+            stretch_x: ranges("stretchX"),
+            stretch_y: ranges("stretchY"),
+            content,
+            text_fit_width: e["textFitWidth"].as_str().map(String::from),
+            text_fit_height: e["textFitHeight"].as_str().map(String::from),
+        });
+        images.push((name.clone(), image));
+    }
+    Sheet { image: sheet, images }
 }
 
 impl crate::Renderer {
@@ -591,6 +647,80 @@ mod tests {
         view.pixel_ratio = 1.;
         r.set_view(view);
         assert_eq!(pixel(&r), red);
+    }
+
+    #[test]
+    fn shared_sheets_need_no_request_and_follow_density_and_budget() {
+        use crate::{Renderer, SpriteCache, View, encode_png};
+        let style = |url: &str| {
+            format!(
+                r#"{{"version":8,"sprite":"{url}","sources":{{}},"layers":[{{"id":"b","type":"background","paint":{{"background-pattern":"p"}}}}]}}"#
+            )
+        };
+        let lo = View::tile(0, 0, 0, 32);
+        let hi = View { pixel_ratio: 2., ..lo };
+        let index = br#"{"p":{"x":0,"y":0,"width":4,"height":4}}"#;
+        let png = |rgba: [u8; 4]| encode_png(&rgba.repeat(16), 4, 4).unwrap();
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        let cache = SpriteCache::new(1 << 20);
+        let start = |url: &str, view: View, cache: &SpriteCache| {
+            let mut r = Renderer::new(&style(url), view).unwrap();
+            r.set_sprite_cache(cache);
+            r
+        };
+        let pixel = |r: &mut Renderer| r.render().unwrap()[..4].to_vec();
+
+        // Two renderers wait for the same sheet. The second uses the first one's.
+        let (mut first, mut late) = (start("/s", lo, &cache), start("/s", lo, &cache));
+        assert_eq!((first.needs().len(), late.needs().len()), (2, 2));
+        first.provide("/s.json", Some(index));
+        assert_eq!(cache.size(), 0, "half a sheet is not shared");
+        first.provide("/s.png", Some(&png(red)));
+        late.provide("/s.json", Some(index));
+        assert!(late.needs().is_empty());
+        late.provide("/s.png", Some(&png(blue)));
+        assert_eq!((pixel(&mut first), pixel(&mut late)), (red.to_vec(), red.to_vec()));
+
+        // Another density has its own entry, also when a renderer switches to it.
+        let mut dense = start("/s", hi, &cache);
+        assert_eq!(dense.needs().len(), 2);
+        dense.provide("/s@2x.json", Some(index));
+        dense.provide("/s@2x.png", Some(&png(blue)));
+        first.set_view(hi);
+        assert!(first.needs().is_empty());
+        assert_eq!(pixel(&mut first), blue);
+        // So does a new style of the same renderer.
+        let mut other = start("/other", lo, &cache);
+        assert_eq!(other.needs().len(), 2);
+        other.set_style(&style("/s")).unwrap();
+        assert!(other.needs().is_empty());
+
+        // Runtime images hide a shared sheet without changing it.
+        other.sync_images_json(0, r#"[["p",[64,[4,4],1,false]]]"#, &blue.repeat(16)).unwrap();
+        assert_eq!(pixel(&mut other), blue);
+        assert_eq!(pixel(&mut start("/s", lo, &cache)), red);
+
+        // Failures are retried. Sheets over the budget are not kept, and use updates the order.
+        let mut failed = start("/x", lo, &cache);
+        failed.provide("/x.json", Some(index));
+        failed.provide("/x.png", None);
+        assert!(failed.needs().is_empty());
+        assert_eq!(start("/x", lo, &cache).needs().len(), 2);
+        let small = SpriteCache::new(2 * (16 * 4 + 600));
+        let load = |url: &str, limit: &SpriteCache| {
+            let mut r = start(url, lo, limit);
+            let fresh = !r.needs().is_empty();
+            r.provide(&format!("{url}.json"), Some(index));
+            r.provide(&format!("{url}.png"), Some(&png(red)));
+            assert_eq!(pixel(&mut r), red);
+            assert!(limit.size() <= 2 * (16 * 4 + 600) + 1024);
+            fresh
+        };
+        assert_eq!(
+            ["/a", "/b", "/a", "/c", "/a", "/b"].map(|u| load(u, &small)),
+            [true, true, false, true, false, true]
+        );
+        assert!(load("/a", &SpriteCache::new(0)) && load("/a", &SpriteCache::new(0)));
     }
 
     #[test]

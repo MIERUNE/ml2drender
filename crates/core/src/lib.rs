@@ -29,6 +29,7 @@ mod query;
 mod render;
 mod screen;
 mod sprite;
+mod sprite_cache;
 #[cfg(test)]
 mod state_replay;
 mod style;
@@ -43,6 +44,7 @@ pub use projection::Projection;
 pub use query::FeatureIndex;
 pub use render::TextQuality;
 pub use screen::{ScreenCamera, ScreenProjection};
+pub use sprite_cache::SpriteCache;
 pub use symbol::glyph_cache::GlyphCache;
 #[cfg(feature = "font-faces")]
 pub use symbol::{
@@ -795,6 +797,19 @@ struct Partial {
     bytes: Option<Vec<u8>>,
 }
 
+#[derive(Default)]
+struct FrameNeeds {
+    resources: Vec<Resource>,
+    glyphs: Vec<(String, Vec<u32>)>,
+    glyph_only: bool,
+}
+
+impl FrameNeeds {
+    fn is_empty(&self) -> bool {
+        self.resources.is_empty() && self.glyphs.is_empty()
+    }
+}
+
 pub struct Renderer {
     queries_enabled: bool,
     feature_index: Option<Box<FeatureIndex>>,
@@ -1398,7 +1413,9 @@ impl Renderer {
         if self.style.sprites != compiled.style.sprites {
             // Match sync_pixel_ratio. An empty projected view leaves the
             // previous resource density active until the next usable camera.
+            let cache = self.sprites.cache();
             self.sprites = sprite::Sprites::new(&compiled.style.sprites, self.view.pixel_ratio);
+            self.sprites.set_cache(cache);
             self.advance_image_revision();
         }
         self.glyphs.update_style(&compiled.style);
@@ -2550,10 +2567,54 @@ impl Renderer {
         self.glyphs.set_cache(cache.clone());
     }
 
+    /// Take sprite sheets from `cache`, and add those decoded here to it. Call this before the first
+    /// [`needs`](Self::needs).
+    pub fn set_sprite_cache(&mut self, cache: &SpriteCache) {
+        self.sprites.set_cache(Some(cache.clone()));
+    }
+
+    /// Supply glyph PBFs by font stack and code points (`glyph_needs` / `provide_glyphs`) instead
+    /// of range URLs through `needs` / `provide`.
+    pub fn set_external_glyphs(&mut self, enabled: bool) {
+        if self.glyphs.external() != enabled {
+            self.glyphs.set_external(enabled);
+            self.glyph_urls.get_mut().clear();
+            *self.glyph_plan.get_mut() = None;
+        }
+    }
+
     /// Resources still required before `render` can run. May grow after `provide`
     /// (tiles → glyph ranges → ...), so call it again after every round of `provide`.
     pub fn needs(&self) -> Vec<Resource> {
-        self.frame_needs().0
+        self.frame_needs().resources
+    }
+
+    /// Missing glyph code points grouped by font stack when external glyph loading is enabled
+    /// (`set_external_glyphs(true)`).
+    pub fn glyph_needs(&self) -> Vec<(String, Vec<u32>)> {
+        if !self.glyphs.external()
+            || !self.glyphs.enabled()
+            || self.export.is_some()
+            || self.active_warp().is_some_and(|w| w.is_empty())
+        {
+            return vec![];
+        }
+        self.ensure_glyph_plan();
+        let mut ignored = BTreeSet::new();
+        self.glyphs.requests_by_font(&self.glyph_plan.borrow().as_ref().unwrap().dependencies, &mut ignored)
+    }
+
+    /// Hand over fetched glyph PBF bytes for `font` covering `codepoints` (which may span
+    /// multiple 256-codepoint ranges). `None` means the fetch failed.
+    pub fn provide_glyphs(&mut self, font: &str, codepoints: &[u32], bytes: Option<&[u8]>) {
+        if let Some(fades) = &mut self.fades
+            && fades.waiting_for_glyphs
+        {
+            fades.placed = None;
+        } else {
+            self.invalidate_frame();
+        }
+        self.glyphs.provide_codepoints(font, codepoints, bytes);
     }
 
     /// Mark every downloaded tile, image and source document as out of date. Renders keep using
@@ -2652,9 +2713,9 @@ impl Renderer {
 
     // The flag means only glyph ranges are outstanding. Check before
     // merging URLs so a sprite/tile URL alias cannot hide a dependency.
-    fn frame_needs(&self) -> (Vec<Resource>, bool) {
+    fn frame_needs(&self) -> FrameNeeds {
         if self.active_warp().is_some_and(|w| w.is_empty()) {
-            return (vec![], false);
+            return FrameNeeds::default();
         }
         if !self.keep_buckets {
             self.reserve_output();
@@ -2686,14 +2747,19 @@ impl Renderer {
         if self.keep_buckets && only_fonts {
             self.reserve_output();
         }
-        let glyphs = if self.export.is_some() { vec![] } else { self.glyph_needs(&mut out) };
+        if self.export.is_none() && self.glyphs.external() {
+            let glyphs = self.collect_glyph_needs_by_font(&mut out);
+            let glyph_only = only_fonts && (!out.is_empty() || !glyphs.is_empty());
+            return FrameNeeds { resources: out.into_iter().map(|url| Resource { url }).collect(), glyphs, glyph_only };
+        }
+        let glyphs = if self.export.is_some() { vec![] } else { self.collect_glyph_needs(&mut out) };
         let glyph_only = only_fonts && (!out.is_empty() || !glyphs.is_empty());
         out.extend(glyphs.iter().map(|(url, _)| url.clone()));
         let mut glyph_urls = self.glyph_urls.borrow_mut();
         for (url, (key, cps)) in glyphs {
             glyph_urls.entry(url).or_insert_with(|| (key, BTreeSet::new())).1.extend(cps);
         }
-        (out.into_iter().map(|url| Resource { url }).collect(), glyph_only)
+        FrameNeeds { resources: out.into_iter().map(|url| Resource { url }).collect(), glyphs: vec![], glyph_only }
     }
 
     fn eval_context(&self, zoom: f64) -> expression::EvalContext<'_> {
@@ -2736,12 +2802,9 @@ impl Renderer {
 
     /// Glyph ranges still to fetch for the text of the loaded tiles. Text is only known once
     /// its tiles are decoded, so this grows as tiles arrive.
-    fn glyph_needs(&self, urls: &mut BTreeSet<String>) -> Vec<(String, symbol::glyphs::RangeNeed)> {
-        if !self.glyphs.enabled() {
-            return vec![];
-        }
-        if let Some(plan) = self.glyph_plan.borrow().as_ref() {
-            return self.glyphs.requests(&plan.dependencies, urls);
+    fn ensure_glyph_plan(&self) {
+        if self.glyph_plan.borrow().is_some() {
+            return;
         }
         let ctx = self.ctx();
         let mut plan = symbol::layout::GlyphPlan::default();
@@ -2781,9 +2844,23 @@ impl Renderer {
                 }
             }
         }
-        let needs = self.glyphs.requests(&plan.dependencies, urls);
         *self.glyph_plan.borrow_mut() = Some(plan);
-        needs
+    }
+
+    fn collect_glyph_needs(&self, urls: &mut BTreeSet<String>) -> Vec<(String, symbol::glyphs::RangeNeed)> {
+        if !self.glyphs.enabled() {
+            return vec![];
+        }
+        self.ensure_glyph_plan();
+        self.glyphs.requests(&self.glyph_plan.borrow().as_ref().unwrap().dependencies, urls)
+    }
+
+    fn collect_glyph_needs_by_font(&self, urls: &mut BTreeSet<String>) -> Vec<(String, Vec<u32>)> {
+        if !self.glyphs.enabled() {
+            return vec![];
+        }
+        self.ensure_glyph_plan();
+        self.glyphs.requests_by_font(&self.glyph_plan.borrow().as_ref().unwrap().dependencies, urls)
     }
 
     /// Resolved tiles of a vector/GeoJSON source with their decoded layers (sliced when
@@ -3118,7 +3195,7 @@ impl Renderer {
     /// one opaque background. GL JS disables offscreen layer blending here.
     #[cfg(feature = "render-tests")]
     pub fn render_overdraw(&self) -> Result<Vec<u8>, Error> {
-        if !self.needs().is_empty() {
+        if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
         let t = &self.transform;
@@ -3162,7 +3239,7 @@ impl Renderer {
     /// `render`, keeping the cached tiles needed by tickets `oldest` and later (see `set_ticket`);
     /// 0 is `render`.
     pub fn render_retaining(&mut self, oldest: u64) -> Result<Vec<u8>, Error> {
-        if !self.needs().is_empty() {
+        if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
         self.fades = None;
@@ -3214,7 +3291,8 @@ impl Renderer {
         if self.tiled() {
             return self.render_retaining(oldest).map(|rgba| (rgba, false));
         }
-        let (pending, glyph_only) = self.frame_needs();
+        let pending = self.frame_needs();
+        let glyph_only = pending.glyph_only;
         self.preview = !pending.is_empty();
         self.glyph_preview = glyph_only;
         let glyph_wait =
@@ -10034,5 +10112,99 @@ mod tests {
         let (f2, a2) = r.render_frame_ms(0, Some(801.0), 200.0).unwrap();
         assert!(!a2);
         assert_eq!(corner(&f2), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn external_glyphs_match_range_rendering_at_1x_and_2x() {
+        let style = serde_json::json!({
+            "version": 8,
+            "glyphs": "{fontstack}/{range}.pbf",
+            "sources": {
+                "p": {
+                    "type": "geojson",
+                    "data": { "type": "Point", "coordinates": [0.0, 0.0] }
+                }
+            },
+            "layers": [{
+                "id": "lbl",
+                "type": "symbol",
+                "source": "p",
+                "layout": {
+                    "text-field": "Aあ",
+                    "text-font": ["font"],
+                    "text-allow-overlap": true
+                }
+            }]
+        })
+        .to_string();
+
+        let make_pbf = |cps: &[u32]| -> Vec<u8> {
+            let varint = |mut n: u32| {
+                let mut v = Vec::new();
+                loop {
+                    let b = (n & 0x7f) as u8;
+                    n >>= 7;
+                    if n == 0 {
+                        v.push(b);
+                        break;
+                    }
+                    v.push(b | 0x80);
+                }
+                v
+            };
+            let field = |tag: u8, payload: &[u8]| {
+                let mut out = vec![tag];
+                out.extend(varint(payload.len() as u32));
+                out.extend_from_slice(payload);
+                out
+            };
+            let mut stack_body = Vec::new();
+            for &cp in cps {
+                let w = 8u8;
+                let bmp = vec![255u8; (w as usize + 6) * 22];
+                let mut g = vec![8];
+                g.extend(varint(cp));
+                g.extend(field(18, &bmp));
+                g.extend([24, w, 32, 16, 40, 0, 48, 0, 56, w + 2]);
+                stack_body.extend(field(26, &g));
+            }
+            field(10, &stack_body)
+        };
+        let combined = make_pbf(&['A' as u32, 'あ' as u32]);
+        let range_ascii = make_pbf(&['A' as u32]);
+        let range_kana = make_pbf(&['あ' as u32]);
+
+        let cache = symbol::glyph_cache::GlyphCache::new(1 << 20);
+        for (i, pixel_ratio) in [1.0, 2.0].into_iter().enumerate() {
+            let mut view = View::tile(0, 0, 0, 128);
+            view.pixel_ratio = pixel_ratio;
+
+            // Range-based reference.
+            let mut ref_r = Renderer::new(&style, view).unwrap();
+            for res in ref_r.needs() {
+                let data = if res.url.contains("0-255") { &range_ascii[..] } else { &range_kana[..] };
+                ref_r.provide(&res.url, Some(data));
+            }
+            let expected = ref_r.render().unwrap();
+
+            // External codepoint-based loading with shared GlyphCache.
+            let mut ext_r = Renderer::new(&style, view).unwrap();
+            ext_r.set_external_glyphs(true);
+            ext_r.set_glyph_cache(&cache);
+            assert!(ext_r.needs().is_empty(), "range URLs must be omitted in external mode");
+            let glyph_needs = ext_r.glyph_needs();
+            if i == 0 {
+                assert_eq!(glyph_needs, vec![("font".to_string(), vec!['A' as u32, 'あ' as u32])]);
+                assert!(matches!(ext_r.render(), Err(Error::NotReady)));
+                ext_r.provide_glyphs("font", &['A' as u32, 'あ' as u32], Some(&combined));
+                assert!(ext_r.glyph_needs().is_empty());
+            } else {
+                // @2x hits the shared cache populated by @1x with zero glyph requests.
+                assert!(glyph_needs.is_empty());
+            }
+            let actual = ext_r.render().unwrap();
+            assert_eq!(actual, expected, "pixel_ratio={pixel_ratio}");
+            assert!(actual.iter().any(|&v| v != 0));
+        }
     }
 }
