@@ -5,7 +5,7 @@ title: ml2drender reports and tools
 
 # ml2drender reports and tools
 
-Start with [Interactive maps with React and Svelte](../issues/interactive-map-api.md) for the renderer API and its relationship to the style evaluator. These reports cover the [ml2drender source at b8b9f02](https://github.com/MIERUNE/ml2drender/tree/b8b9f02dd619a5f69e3ce8ae1738e495489f1db0) and the earlier revisions named in individual reports.
+Start with [Proposed TypeScript session contract](../issues/interactive-map-api.md) for the renderer API and its relationship to the style evaluator. These reports cover the [ml2drender source at b8b9f02](https://github.com/MIERUNE/ml2drender/tree/b8b9f02dd619a5f69e3ce8ae1738e495489f1db0) and the earlier revisions named in individual reports.
 
 See [VM integration](integration/README.md) for the renderer roadmap and frame measurements.
 

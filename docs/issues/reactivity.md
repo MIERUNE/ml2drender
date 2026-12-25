@@ -1,31 +1,69 @@
 ---
 type: Issue
-title: Reactivity gaps, unrealized items, and open questions
+title: Adoption questions for ADR 0004
 status: draft
 ---
 
-# Reactivity gaps, unrealized items, and open questions
+# Adoption questions for ADR 0004
 
-This issue tracks the current gaps, unimplemented pieces, and unresolved questions around reactive map rendering in `ml2drender`, separate from the architectural decisions proposed in [ADR 0004](../decisions/0004-reactivity.md). Related records: [Interactive maps with React and Svelte](interactive-map-api.md) and [Session reconciliation and source identity](session-reconciliation.md).
+The [workflow roadmap](interactive-map-roadmap.md) owns implementation status for both bindings. This issue asks what must be settled before accepting [ADR 0004](../decisions/0004-reactivity.md). The [draft contract](interactive-map-api.md) describes observable behavior.
 
-## Implementation and regression checks
+## Proposed acceptance criteria
 
-The session changes in #345, #347 and #348 addressed partial delivery, strict validation and in-place refresh. The Wasm backend retries failed downloads on subsequent renders, starting at one second and doubling up to one minute. Test expiry with a controlled cache clock while holding animation time fixed. Advancing animation time alone must leave the retry schedule unchanged.
+Resolve each question by checking the promised behavior or narrowing the ADR explicitly. Acceptance does not require every roadmap item to ship.
+
+1. **API boundary.** Preserve independent rendering and interactive continuity. For each proposed breaking change, map existing callers to the replacement and run the [migration scenarios](interactive-map-api.md#migration-scenarios). The exact set of methods to move remains open.
+2. **Atomic updates.** Replay initial load, incremental edits and replacement with the same invalid declarations. Agree on the scope of strict validation. A rejected candidate must preserve both the last applied state and any valid fallback.
+3. **Visual continuity and identity.** Define which layers and sources survive replacement. Demonstrate compatible symbol fades or document the reset boundary. Compare settled pixels and picking against a fresh session. During a failed presentation, clicks must still target the previous frame.
+4. **Resource lifecycle.** Specify which URLs are immutable, what may be refreshed in place and how a stale response is discarded. Confirm the [host-owned retry and cancellation boundary](#retry-after-a-failed-download) so a stationary map can recover from transient failure without a fixed library schedule or unrelated state changes. A superseded request must never wake a disposed session.
+
+## Open decisions
+
+- **`MapRenderer` slimming scope and migration**: `MapRenderer` still exposes imperative mutation and continuous-frame hooks (`setStyle`, `editLayers`, `setPaintProperty`, `setLayoutProperty`, `setFilter`, `setLayerZoomRange`, `onInvalidate`, `symbolFadeDuration`) that overlap with `MapSession`. Alternatives: remove all overlapping hooks from the public `MapRenderer` API vs. retain a minimal subset for benchmarks and low-level tests. Next check: inventory every call site in tests, benchmarks, demos, and non-JS bindings (Node, Python, Swift) before removing methods.
+- **Source replacement and `feature-state` identity**: when a source is replaced with unchanged ID, type, and options, `MapSession` currently reapplies declared `featureState` by feature ID, matching a fresh session ([session-reconciliation.md](session-reconciliation.md)). With `generateId: true` or a URL-backed GeoJSON whose records reorder, the same textual ID can refer to a different feature. Alternatives: keep fresh-session equivalence and recommend stable IDs / `promoteId`, or introduce explicit source generations / reset semantics. Next check: test ID-reassignment cases against [complete replacement](../measurements/structural-edits/geojson-submit.md) and scoped queries.
+- **Sprite and glyph freshness (`#348` remainder)**: stale-while-revalidate refreshes expired tiles, images, TileJSON, and GeoJSON in place, but sprites and glyphs never expire and do not reflect updated contents served at an unchanged URL. Alternatives: extend stale-while-revalidate to sprites and glyphs (invalidating dependent symbol/pattern buckets on byte change) or document sprites and glyphs as immutable per URL. Next check: measure the memory and redraw cost of revalidating sprite JSON/PNG and glyph ranges vs. URL versioning.
+
+## Checks before acceptance
+
+- **Symbol fade continuity across `setStyle` (`#345` remainder)**: `set_compiled_style` preserves paint transitions and raster fades when layer and source identity survive, but still drops active `symbol::fade::Fades`. Next check: preserve symbol fades across `setStyle` without leaking stale placement boxes into `FeatureIndex`, and replay interrupted symbol fades against a warm session.
+- **Remaining strict validation (`#347` remainder)**: unknown source `type` (e.g. `"wat"`), invalid `promoteId`, and unknown root fields are not yet rejected even under strict validation. These belong in `ml-style-vm`; history consistency is already uniform across `MapSession` paths. Next check: add the corresponding checks in `ml-style-vm` and verify that initial load, incremental edits, and full replacements reject all three cases identically in `packages/ml2drender/tests/session.ts`.
+
+The session changes in #345, #347 and #348 addressed partial delivery, strict validation and in-place refresh. Test cache expiry with a controlled cache clock while holding animation time fixed. Advancing animation time alone must leave cache freshness schedules unchanged.
 
 For the host boundary, see [controlled camera and time](interactive-map-api.md#controlled-camera-and-time). Compare React and Svelte behavior against the [session measurements](../measurements/map-session/README.md), including a rapid zoom while downloads are outstanding.
 
 ## When should the host draw again?
 
-A slow tile and a fading label can coexist. Polling on every animation frame until the tile arrives wastes CPU. Waiting only for the tile freezes the fade. The host needs two independent signals under the [session contract](interactive-map-api.md#public-contract).
+A slow tile and a fading label can coexist. Polling on every animation frame until the tile arrives wastes CPU. Waiting only for the tile freezes the fade. The [session contract](interactive-map-api.md#public-contract) separates resource notifications from animation ticks. A failed progressive download also needs a retry opportunity.
 
 | Event | Host action | What a click uses |
 | --- | --- | --- |
 | A new declaration applies or a resource invalidates the view | Schedule one draw. Coalesce repeated notifications. | Last presented frame |
-| A preview is presented with `isLoading` true and `needsRedraw` false | Wait for invalidation or user input. | Preview |
+| A preview is presented with `isLoading` true and `needsRedraw` false | Wait for resource arrival, user input or a host-initiated retry. | Preview |
+| Wasm reports a failed progressive download via `onError` | Keep the current image and apply the host’s retry policy (none, backoff, network online or auth refresh). See [retry handling](#retry-after-a-failed-download). | Last presented frame |
 | A frame is presented with `needsRedraw` true | Schedule the next animation tick even if downloads are pending. | That frame |
 | A draw throws or a late frame fails the presentation check | Keep the previous presentation. Preserve any outstanding redraw request. | Last presented frame |
 
+### Retry after a failed download
+
+The [Sans-IO principle](../decisions/0001-pure-rust-sans-io-core.md) leaves retry policy to the host. Today the Wasm session adapter records a deadline per failed URL. The delay starts at one second and doubles up to one minute. Expiry alone does not wake the session. A later draw can retry after the deadline, but a host requesting immediate recovery before it expires cannot bypass it.
+
+### Proposed recovery contract
+
+1. **While loading**, let a custom loader keep its promise pending across attempts. Keep sharing the request while consumers still need it. Success invalidates the current view if the result is relevant.
+2. **After rejection**, report the failure and keep it distinct from a missing resource (`null`). Preserve usable stale data. A pan, fade or unrelated redraw must not retry a continuously needed failed resource on its own.
+3. **On host request**, allow immediate recovery without a camera or style change. One option is `session.retryFailed()`, which would request a redraw. At draw time, retry only failures still needed by the current source generation. Coalesce repeated triggers and skip pending requests. Decide whether leaving and re-entering the viewport resets a failure.
+4. **When demand ends**, detach each obsolete consumer. Cancel the underlying operation and any loader retry delay only when the last consumer leaves. Ignore late success and failure even if the same URL is requested again. Cancellation must not report a download failure.
+
+The current `WasmBackend.follow` calls `fetch` without a consumer signal. The loader receives the shared request’s `AbortSignal`, but panning away does not detach that progressive consumer. Resolve this before moving automatic retries into a replaceable default loader.
+
+**Migration.** A custom loader that relies on retries during later draws would need to retry within its promise or use the host recovery trigger after rejection. A loader may also choose to stop after the first failure. Decide separately whether the default loader retries, how it bounds attempts and when it reports errors. A complete render must still be able to fail promptly.
+
 ### Proposed host test
+
+Fail the last tile after a fade settles. Advance the cache clock and draw repeatedly. With retries disabled, expect one loader call. In a separate run, trigger recovery twice immediately after failure and expect one new attempt, then a presentation without a gesture. Repeat with a loader that retries inside its original promise. Return `null` as a control and verify that retrying failures skips it.
+
+Share a pending request between two consumers. Detach one and verify that the other still receives the result. In a second run, detach both during a retry delay and verify cancellation. Replace the source with the same URL, then resolve or reject the obsolete request. Neither result may affect the replacement or wake a disposed session.
 
 Start with A visible. Apply B and hold a tile response. Present B’s preview, advance the fade clock until it settles, then hold the clock still. With no input or resource arrivals, the render count should stop increasing. Release the tile while another render is in flight. The follow-up frame must include the tile. In a host that allows concurrent draws, also let the older draw complete last and verify that it cannot replace the newer presentation. Repeat with several arrivals in one turn and check that the host schedules only one follow-up draw.
 
@@ -37,26 +75,16 @@ A frame’s `image.isLoading` describes missing inputs at draw time. The Wasm ba
 
 Start with the existing submission outcomes, frame flags and error callback. Test a spinner for missing data and an indicator for unapplied or unpresented edits separately in React and Svelte. Consider a separate status store if those adapters must reconstruct the same state independently. A refresh that returns identical bytes should never move a marker or replace its picking index solely to signal progress.
 
-## Unfinished items from the adversarial review
+## Application integration risks
 
-- **Symbol fade continuity across `setStyle` (`#345` remainder)**: `set_compiled_style` preserves paint transitions and raster fades when layer and source identity survive, but still drops active `symbol::fade::Fades`. Next check: preserve symbol fades across `setStyle` without leaking stale placement boxes into `FeatureIndex`, and replay interrupted symbol fades against a warm session.
-- **Sprite and glyph freshness (`#348` remainder)**: stale-while-revalidate refreshes expired tiles, images, TileJSON, and GeoJSON in place, but sprites and glyphs never expire and do not reflect updated contents served at an unchanged URL. Alternatives: extend stale-while-revalidate to sprites and glyphs (invalidating dependent symbol/pattern buckets on byte change) or document sprites and glyphs as immutable per URL. Next check: measure the memory and redraw cost of revalidating sprite JSON/PNG and glyph ranges vs. URL versioning.
-- **Remaining strict validation (`#347` remainder)**: unknown source `type` (e.g. `"wat"`), invalid `promoteId`, and unknown root fields are not yet rejected even under strict validation. These belong in `ml-style-vm`; history consistency is already uniform across `MapSession` paths. Next check: add the corresponding checks in `ml-style-vm` and verify that initial load, incremental edits, and full replacements reject all three cases identically in `packages/ml2drender/tests/session.ts`.
+Before choosing an adapter, check the [workflow limits](interactive-map-roadmap.md#workflow-support) for browser controls, projection and concurrency. A working component probe still leaves canvas upload, resizing, focus, input and teardown to the application.
 
-## Open API and architecture questions
+A camera-only submission can scan an entire mutable GeoJSON collection. Measure synchronous capture with 50,000 features and a recorded fixture before assigning a frame budget. The [equal submission measurements](../measurements/map-session/README.md#equal-submissions) cover different inputs. Test a mutable Svelte 5 camera with stable source data. Only opt into immutable capture when callers replace every changed ancestor.
 
-- **`MapRenderer` slimming scope and migration**: `MapRenderer` still exposes imperative mutation and continuous-frame hooks (`setStyle`, `editLayers`, `setPaintProperty`, `setLayoutProperty`, `setFilter`, `setLayerZoomRange`, `onInvalidate`, `symbolFadeDuration`) that overlap with `MapSession`. Alternatives: remove all overlapping hooks from the public `MapRenderer` API vs. retain a minimal subset for benchmarks and low-level tests. Next check: inventory every call site in tests, benchmarks, demos, and non-JS bindings (Node, Python, Swift) before removing methods.
+## Follow-up experiments after adoption
+
+These experiments can proceed independently of the ADR. Measure memory and frame time before adding cache controls or changing backend concurrency.
+
 - **Memory budget granularity**: `TileRetention` (`'lru' | 'parent' | 'none'`) expresses coarse policies, whereas dense urban tiles vary widely in decoded memory. Alternatives: keep `TileRetention` plus `MAX_CACHED_TILES` as-is, or pass an explicit byte-budget LRU limit into the Rust core for memory-rich static servers and constrained Edge Workers. Next check: measure peak Wasm and native memory across dense z14 tiles under `lru`, `parent`, and a byte-capped LRU.
-- **Source replacement and `feature-state` identity**: when a source is replaced with unchanged ID, type, and options, `MapSession` currently reapplies declared `featureState` by feature ID, matching a fresh session ([session-reconciliation.md](session-reconciliation.md)). With `generateId: true` or a URL-backed GeoJSON whose records reorder, the same textual ID can refer to a different feature. Alternatives: keep fresh-session equivalence and recommend stable IDs / `promoteId`, or introduce explicit source generations / reset semantics. Next check: test ID-reassignment cases against [complete replacement](../measurements/structural-edits/geojson-submit.md) and scoped queries.
-
-## Performance and capture gaps
-
-- **Mutable large GeoJSON capture cost**: a camera-only `submit()` scans mutable inputs completely; on 50,000 GeoJSON features the synchronous part takes `21.40 ms` median without `immutable: true` vs. `< 0.01 ms` with `immutable: true`. Svelte 5 users commonly hold mutable proxy state for `view` or filters while keeping large GeoJSON payloads unchanged. Alternatives: document `immutable: true` as required for large datasets, or add per-branch / per-source immutability hints so `style` and source data can skip deep scans independently of mutable `view` / state. Next check: benchmark mixed mutable `view` + immutable source data in the Svelte 5 harness.
 - **Native backend concurrency during I/O**: Wasm shares one backend across overlapping view/state draws, whereas the Node native backend draws one frame at a time and stages a replacement handle when an update arrives during slow I/O ([map-session/README.md](../measurements/map-session/README.md#camera-updates-during-a-draw)). Next check: evaluate whether the native backend should share downloads across view changes like Wasm or keep single-draw simplicity.
-
-## Unrealized interactive workflows
-
-- **React and Svelte adapter packages**: `docs/measurements/map-session/frameworks.mjs` verifies React 19 Strict Mode and Svelte 5 in jsdom, but no reusable browser adapter package (handling canvas upload, resize observer, pointer/wheel/touch controls, reduced motion, focus, and teardown) exists in the repository yet.
-- **Source queries and cluster inspection**: `querySourceFeatures` and GeoJSON cluster inspection (`getClusterChildren`, `getClusterLeaves`, `getClusterExpansionZoom`) are not yet exposed on `MapSession`.
-- **Non-Mercator camera controls and projected sessions**: controlled camera helpers (`transformMercatorView`, `fitMercatorBounds`, `createMercatorMotion`) cover flat Web Mercator only; globe and identity projections lack controlled gesture helpers, and `ProjectedRenderer` (arbitrary PROJJSON CRS) is not integrated into `MapSession`.
-- **Deterministic transition and export coverage**: interrupted transition replay across fixed timestamps, retry/abort/idle observation, and exporting a known presented revision while a newer revision is still loading remain unverified end to end ([roadmap](interactive-map-roadmap.md)).
+- **[Background reuse during hover](hover-background-reuse.md)**. Measure queryable frames before considering a new cache.

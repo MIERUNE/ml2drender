@@ -16,7 +16,7 @@ A tile server can supply bytes from a local archive. A browser can fetch the sam
 
 Keep the core in pure Rust, free of C and other native FFI dependencies, and build it for `wasm32-unknown-unknown`. Each render runs on a single thread. Hosts can schedule independent renders concurrently. The host owns file and network access, scheduling and clocks. The core identifies missing resources through `needs()` and accepts bytes or a missing response through `provide()`. Hosts repeat this exchange as dependencies become known. A response belongs to the request that produced it, even when the view has changed.
 
-The host decides how to fetch and reuse response bytes. The renderer can retain decoded tiles, glyphs and drawing buckets because it knows which changes invalidate them. [ADR 0004](0004-reactivity.md) discusses retention across session updates.
+The host owns resource acquisition and retry policy. The renderer must allow recovery from transient failures without imposing a retry schedule or requiring an unrelated state change. The host decides how to fetch and reuse response bytes. The renderer can retain decoded tiles, glyphs and drawing buckets because it knows which changes invalidate them. [ADR 0004](0004-reactivity.md) discusses retention across session updates.
 
 ## Alternatives and consequences
 

@@ -11,7 +11,7 @@ title: ml2drender documentation
 | Open questions and proposed changes | [Issue index](issues/README.md) |
 | Rendering backends, display lists and a terminal map | [Design proposal](issues/rendering-backends.md) |
 | Renderer measurements, image quality and test coverage | [Report index](measurements/README.md) |
-| Interactive maps and the session API | [Session contract](issues/interactive-map-api.md) and [roadmap](issues/interactive-map-roadmap.md) |
+| Interactive maps and the session API | [Workflow support](issues/interactive-map-roadmap.md), [ADR 0004 adoption](issues/reactivity.md) and [draft contract](issues/interactive-map-api.md) |
 | Style evaluation and renderer integration | [Integration studies](measurements/integration/README.md) |
 
 Each report describes the revisions measured at the time. For the current public API, see the [project README](../README.md).

@@ -20,7 +20,7 @@ The renderer aims to stay compatible with GL JS and to be able to exceed it late
 
 ## Evidence
 
-ml2drender's `docs/measurements/text-quality.md` compares SDF text fill coverage with exact glyph coverage from the Noto fixtures. Across 10–24 px on 1x sources, an edge of 0.08 lowers RMSE by 20–26% at 10–12 px, ~12% at 14–16 px, and ~3% at 24 px compared with GL JS's 0.105. Halo edge quality was not separately measured by this single-glyph fill test. 2x SDFs with linear coverage encoding have the lowest error at every size. At 32–48 px the error is roughly half that of 1x sources. The current Chrome-compatible 2x encoding thickens strokes by 5–8%.
+The [text quality measurement](../measurements/text-quality.md) compares SDF text fill coverage with exact glyph coverage from the Noto fixtures. Across 10–24 px on 1x sources, an edge of 0.08 lowers RMSE by 20–26% at 10–12 px, ~12% at 14–16 px, and ~3% at 24 px compared with GL JS's 0.105. Halo edge quality was not separately measured by this single-glyph fill test. 2x SDFs with linear coverage encoding have the lowest error at every size. At 32–48 px the error is roughly half that of 1x sources. The current Chrome-compatible 2x encoding thickens strokes by 5–8%.
 
 ## Consequences
 
