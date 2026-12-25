@@ -26,3 +26,5 @@ This bundle follows the latest published [Open Knowledge Format specification](h
 # Open design issues
 
 * [Issue index](issues/README.md) - Find open questions, the next checks, and supporting measurements.
+* [Incremental preparation](issues/incremental-preparation.md) - Test whether yielding between preparation steps improves responsiveness without raising peak memory under either bucket retention policy.
+* [Frame tracing](issues/render-tracing.md) - Test whether host events and clock-free dependency counts explain repeated glyph requests.

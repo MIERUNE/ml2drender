@@ -7,6 +7,8 @@ title: Open design issues
 
 | Topic | Open question | Next check |
 | --- | --- | --- |
+| [Incremental preparation](incremental-preparation.md) | Can idle time during resource loading shorten the longest blocking call? | Test a private `prepare_next()` on Berlin and dense urban tiles. Measure the final render and peak memory with and without bucket retention. |
+| [Frame tracing](render-tracing.md) | Why can a late tile delay a frame without adding a new glyph URL? | Correlate host events with per-request glyph counts and use sampling to locate CPU costs. |
 | [Rendering backends](rendering-backends.md) | Which drawing operations can the CPU and terminal renderers share? | Try a Braille street map with labels before defining a recording format. |
 | [Interactive map roadmap](interactive-map-roadmap.md) | Which workflows can each binding support today? | Check implementation limits and evidence for the target workflow. |
 | [ADR 0004 adoption](reactivity.md) | Which guarantees need agreement before adoption? | Resolve the API boundary, validation, continuity and freshness questions. |
