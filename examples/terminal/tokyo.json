@@ -1,0 +1,77 @@
+{
+  "version": 8,
+  "name": "Tokyo · terminal sketch",
+  "center": [139.759, 35.681],
+  "zoom": 12,
+  "sources": {
+    "city": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[139.746,35.68],[139.75,35.677],[139.759,35.68],[139.762,35.686],[139.751,35.69],[139.746,35.68]]]}},
+          {"type":"Feature","properties":{"route":"subway"},"geometry":{"type":"LineString","coordinates":[[139.739,35.675],[139.75,35.674],[139.765,35.672],[139.767,35.681],[139.766,35.686],[139.767,35.695]]}},
+          {"type":"Feature","properties":{"route":"subway"},"geometry":{"type":"LineString","coordinates":[[139.743,35.668],[139.759,35.675],[139.766,35.686],[139.78,35.69]]}},
+          {"type":"Feature","properties":{"route":"subway"},"geometry":{"type":"LineString","coordinates":[[139.755,35.668],[139.765,35.672],[139.774,35.682],[139.78,35.687]]}},
+          {"type":"Feature","properties":{"route":"road"},"geometry":{"type":"LineString","coordinates":[[139.738,35.681],[139.748,35.678],[139.756,35.678],[139.768,35.675],[139.780,35.671]]}},
+          {"type":"Feature","properties":{"route":"road"},"geometry":{"type":"LineString","coordinates":[[139.741,35.668],[139.745,35.678],[139.744,35.684],[139.750,35.694]]}},
+          {"type":"Feature","properties":{"route":"road"},"geometry":{"type":"LineString","coordinates":[[139.759,35.680],[139.767,35.681],[139.780,35.682]]}},
+          {"type":"Feature","properties":{"route":"motorway"},"geometry":{"type":"LineString","coordinates":[[139.738,35.687],[139.752,35.691],[139.766,35.688],[139.775,35.684],[139.773,35.677],[139.767,35.669]]}},
+          {"type":"Feature","properties":{"route":"rail"},"geometry":{"type":"LineString","coordinates":[[139.755,35.669],[139.763,35.675],[139.767,35.681],[139.770,35.689],[139.770,35.694]]}},
+          {"type":"Feature","properties":{"kind":"shinkansen","name":"東京"},"geometry":{"type":"Point","coordinates":[139.767,35.681]}},
+          {"type":"Feature","properties":{"kind":"metro","name":"大手町"},"geometry":{"type":"Point","coordinates":[139.766,35.686]}},
+          {"type":"Feature","properties":{"kind":"metro","name":"日比谷"},"geometry":{"type":"Point","coordinates":[139.759,35.675]}},
+          {"type":"Feature","properties":{"kind":"metro","name":"銀座"},"geometry":{"type":"Point","coordinates":[139.765,35.672]}},
+          {"type":"Feature","properties":{"kind":"metro","name":"霞ケ関"},"geometry":{"type":"Point","coordinates":[139.75,35.674]}},
+          {"type":"Feature","properties":{"kind":"park","name":"皇居"},"geometry":{"type":"Point","coordinates":[139.751,35.684]}},
+          {"type":"Feature","properties":{"class":"post","subclass":"post_office","name":"東京中央郵便局"},"geometry":{"type":"Point","coordinates":[139.765,35.679]}},
+          {"type":"Feature","properties":{"class":"police","name":"交番"},"geometry":{"type":"Point","coordinates":[139.762,35.6765]}},
+          {"type":"Feature","properties":{"class":"lodging","subclass":"hotel","name":"ホテル"},"geometry":{"type":"Point","coordinates":[139.758,35.6725]}},
+          {"type":"Feature","properties":{"class":"shop","subclass":"convenience","name":"コンビニ"},"geometry":{"type":"Point","coordinates":[139.7705,35.684]}},
+          {"type":"Feature","properties":{"class":"cafe","name":"カフェ"},"geometry":{"type":"Point","coordinates":[139.763,35.683]}},
+          {"type":"Feature","properties":{"class":"hospital","name":"病院"},"geometry":{"type":"Point","coordinates":[139.741,35.683]}},
+          {"type":"Feature","properties":{"class":"school","name":"学校"},"geometry":{"type":"Point","coordinates":[139.746,35.690]}},
+          {"type":"Feature","properties":{"class":"bus_stop","name":"バス停"},"geometry":{"type":"Point","coordinates":[139.746,35.676]}},
+          {"type":"Feature","properties":{"class":"library","name":"図書館"},"geometry":{"type":"Point","coordinates":[139.753,35.687]}},
+          {"type":"Feature","properties":{"class":"restaurant","name":"レストラン"},"geometry":{"type":"Point","coordinates":[139.747,35.672]}},
+          {"type":"Feature","properties":{"class":"parking","name":"駐車場"},"geometry":{"type":"Point","coordinates":[139.772,35.677]}},
+          {"type":"Feature","properties":{"class":"bank","name":"銀行"},"geometry":{"type":"Point","coordinates":[139.771,35.6865]}}
+        ]
+      }
+    }
+  },
+  "layers": [
+    {"id":"sky","type":"background","paint":{"background-color":"#122139"}},
+    {"id":"park","type":"fill","source":"city","filter":["==",["geometry-type"],"Polygon"],"paint":{"fill-color":"#226753","fill-outline-color":"#69bb93"}},
+    {"id":"roads","type":"line","source":"city","filter":["==",["get","route"],"road"],"paint":{"line-color":"#c9893e","line-width":1}},
+    {"id":"subways","type":"line","source":"city","filter":["==",["get","route"],"subway"],"paint":{"line-color":"#e05afa","line-width":1.5}},
+    {"id":"expressways","type":"line","source":"city","filter":["==",["get","route"],"motorway"],"paint":{"line-color":"#38dc5c","line-width":3}},
+    {"id":"railways","type":"line","source":"city","filter":["==",["get","route"],"rail"],"paint":{"line-color":"#43d9ff","line-width":2}},
+    {"id":"stops","type":"circle","source":"city","filter":["has","kind"],"paint":{"circle-color":"#fff","circle-radius":2}},
+    {
+      "id":"amenities","type":"symbol","source":"city","minzoom":11,"filter":["has","class"],
+      "layout":{
+        "text-field":["let","icon",
+          ["match",["get","subclass"],
+            "convenience","🏪","post_office","🏣","hotel","🏨",
+            ["match",["get","class"],
+              "police","👮","bank","🏦","cafe","☕","restaurant","🍴",
+              "hospital","🏥","school","🏫","library","📚","bus_stop","🚏","parking","🅿️",""
+            ]
+          ],
+          ["step",["zoom"],["var","icon"],12,["concat",["var","icon"]," ",["get","name"]]]
+        ],
+        "text-anchor":"left"
+      },
+      "paint":{"text-color":"#cce5ff"}
+    },
+    {
+      "id":"names","type":"symbol","source":"city","filter":["has","kind"],
+      "layout":{
+        "text-field":["concat",["match",["get","kind"],"metro","🚇 ","shinkansen","🚅 ","rail","🚉 ","park","🌳 ",""],["get","name"]],
+        "text-anchor":"left","text-offset":[1,0]
+      },
+      "paint":{"text-color":"#fff"}
+    }
+  ]
+}

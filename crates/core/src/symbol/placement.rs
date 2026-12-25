@@ -1294,6 +1294,8 @@ mod tests {
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: vec![],
+            #[cfg(feature = "scene-capture")]
+            fallback_labels: vec![],
         });
         let buckets = [bucket.clone()];
         let lb = LayerBuckets { layer: &style.layers[0], buckets: &buckets, group: 0, debug: false };
@@ -1413,6 +1415,8 @@ mod tests {
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: Vec::new(),
+            #[cfg(feature = "scene-capture")]
+            fallback_labels: Vec::new(),
         };
         let owned = OwnedTiles::default();
         let images = crate::sprite::ImageMap::default();

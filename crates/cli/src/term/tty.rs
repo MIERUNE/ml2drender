@@ -197,6 +197,7 @@ pub struct ResourceLoader {
     style_dir: Option<PathBuf>,
     cache: HashMap<String, Option<Vec<u8>>>,
     in_flight: HashSet<String>,
+    failed: HashSet<String>,
     queue: Arc<(Mutex<VecDeque<String>>, Condvar)>,
 }
 
@@ -228,7 +229,7 @@ impl ResourceLoader {
                 });
             }
         }
-        Self { assets_dir, style_dir, cache: HashMap::new(), in_flight: HashSet::new(), queue }
+        Self { assets_dir, style_dir, cache: HashMap::new(), in_flight: HashSet::new(), failed: HashSet::new(), queue }
     }
 
     pub fn in_flight_count(&self) -> usize {
@@ -241,7 +242,9 @@ impl ResourceLoader {
             return (cached.clone(), None);
         }
         let (bytes, err) = fetch_url(url, self.assets_dir.as_deref(), self.style_dir.as_deref());
-        self.cache.insert(url.to_string(), bytes.clone());
+        if err.is_none() {
+            self.cache.insert(url.to_string(), bytes.clone());
+        }
         (bytes, err)
     }
 
@@ -251,7 +254,7 @@ impl ResourceLoader {
         if let Some(cached) = self.cache.get(url) {
             return Some(cached.clone());
         }
-        if self.in_flight.insert(url.to_string()) {
+        if !self.failed.contains(url) && self.in_flight.insert(url.to_string()) {
             let (lock, cv) = &*self.queue;
             lock.lock().unwrap().push_back(url.to_string());
             cv.notify_one();
@@ -259,9 +262,19 @@ impl ResourceLoader {
         None
     }
 
-    pub fn complete_async(&mut self, url: &str, bytes: Option<Vec<u8>>) {
-        self.in_flight.remove(url);
-        self.cache.insert(url.to_string(), bytes);
+    pub fn complete_async(&mut self, url: String, bytes: Option<Vec<u8>>) {
+        self.in_flight.remove(&url);
+        self.cache.insert(url, bytes);
+    }
+
+    pub fn fail_async(&mut self, url: String) {
+        self.in_flight.remove(&url);
+        self.failed.insert(url);
+    }
+
+    /// Only URLs still requested by the next frame will be queued again.
+    pub fn retry_failed(&mut self) {
+        self.failed.clear();
     }
 }
 
@@ -383,4 +396,18 @@ mod tests {
     fn percent_decodes_glyph_paths() {
         assert_eq!(percent_decode("Open%20Sans%20Regular/0-255.pbf"), "Open Sans Regular/0-255.pbf");
     }
+}
+
+#[test]
+fn transient_errors_wait_for_retry_but_missing_tiles_stay_cached() {
+    let mut loader = ResourceLoader::new(None, None, None);
+    loader.request_async("busy");
+    loader.fail_async("busy".into());
+    loader.complete_async("missing".into(), None);
+    assert_eq!(loader.request_async("busy"), None);
+    assert_eq!(loader.in_flight_count(), 0);
+    loader.retry_failed();
+    assert_eq!(loader.request_async("missing"), Some(None));
+    assert_eq!(loader.request_async("busy"), None);
+    assert_eq!(loader.in_flight_count(), 1);
 }

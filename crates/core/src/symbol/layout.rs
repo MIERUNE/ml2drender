@@ -399,6 +399,9 @@ pub struct SymbolBucket {
     pub allow_vertical_placement: bool,
     /// `text-writing-mode` in order (point placement).
     pub writing_modes: Vec<WritingMode>,
+    /// Tile-space anchor points of labels that had no PBF/local glyphs (e.g. emoji in terminal styles).
+    #[cfg(feature = "scene-capture")]
+    pub fallback_labels: Vec<(P, usize)>,
 }
 
 impl SymbolBucket {
@@ -923,6 +926,9 @@ pub struct Builder<'a> {
     pub tiled: bool,
     /// Every glyph of the labels was looked up, so their shaping can serve later tiles.
     pub reuse_shaping: bool,
+    /// Retain raw label strings and unshaped fallback anchors for pre-rasterization scene capture.
+    #[cfg(feature = "scene-capture")]
+    pub retain_text: bool,
 }
 
 impl Builder<'_> {
@@ -974,6 +980,8 @@ impl Builder<'_> {
             sort_features_by_y: by_y && can_overlap,
             allow_vertical_placement: false,
             writing_modes: Vec::new(),
+            #[cfg(feature = "scene-capture")]
+            fallback_labels: Vec::new(),
         };
         if res.placement == "point" {
             let mut modes = Vec::new();
@@ -1019,7 +1027,11 @@ impl Builder<'_> {
                 overscaling,
             );
         }
-        bucket.features = features.into_iter().map(|s| BucketSymbol::from_feature(s, self.tiled)).collect();
+        #[cfg(feature = "scene-capture")]
+        let keep_text = self.tiled || self.retain_text;
+        #[cfg(not(feature = "scene-capture"))]
+        let keep_text = self.tiled;
+        bucket.features = features.into_iter().map(|s| BucketSymbol::from_feature(s, keep_text)).collect();
         bucket.instances.shrink_to_fit();
         bucket.text.shrink_to_fit();
         bucket.icon.shrink_to_fit();
@@ -1301,6 +1313,25 @@ impl Builder<'_> {
             bucket.icons_in_text |= s.icons_in_text;
         }
         if horizontal.is_empty() && vertical.is_none() && shaped_icon.is_none() {
+            #[cfg(feature = "scene-capture")]
+            if self.retain_text && feature.text.is_some() {
+                let mut capture = |pt: P| {
+                    if (0.0..=EXTENT).contains(&pt[0]) && (0.0..=EXTENT).contains(&pt[1]) {
+                        bucket.fallback_labels.push((pt, fi));
+                    }
+                };
+                if f.ty == GeomType::Polygon && res.placement == "point" {
+                    for pt in polygon_label_points(&feature.geometry) {
+                        capture(pt);
+                    }
+                } else {
+                    for line in &feature.geometry {
+                        if let Some(&pt) = line.get(line.len() / 2) {
+                            capture(pt);
+                        }
+                    }
+                }
+            }
             return;
         }
 
@@ -1432,8 +1463,7 @@ impl Builder<'_> {
                 }
             }
             _ if ty == GeomType::Polygon => {
-                for polygon in crate::render::classify_rings(geometry, 0) {
-                    let poi = anchors::pole_of_inaccessibility(&polygon, 16.0);
+                for poi in polygon_label_points(geometry) {
                     add_point(bucket, poi);
                 }
             }
@@ -1734,6 +1764,12 @@ struct AddSymbol<'a> {
     inputs: &'a LayoutInputs<'a>,
     has_icon_text_fit: bool,
     variable: &'a Option<Vec<(String, P)>>,
+}
+
+fn polygon_label_points(geometry: &[Vec<P>]) -> impl Iterator<Item = P> {
+    crate::render::classify_rings(geometry, 0)
+        .into_iter()
+        .map(|polygon| anchors::pole_of_inaccessibility(&polygon, 16.0))
 }
 
 fn is_outside(p: P) -> bool {
@@ -2213,7 +2249,15 @@ mod tests {
         };
         let tf = TileFeatures { tile, layer: &points, mask: &crate::render::raster::Mask::empty(), buckets: None };
         let glyphs = Glyphs::default();
-        let builder = Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled: true, reuse_shaping: true };
+        let builder = Builder {
+            layer: &doc.layers[0],
+            ctx: &ctx,
+            glyphs: &glyphs,
+            tiled: true,
+            reuse_shaping: true,
+            #[cfg(feature = "scene-capture")]
+            retain_text: false,
+        };
         let labels = builder.prepare_labels(&tf);
         for (label, (stack, text)) in labels.iter().zip([("Two", "east"), ("One", "WEST")]) {
             let label = label.text.as_ref().unwrap();
@@ -2269,8 +2313,16 @@ mod tests {
         );
         let layer = crate::mvt::Layer { name: "names".into(), extent: 4096, features };
         let tf = TileFeatures { tile, layer: &layer, mask: &crate::render::raster::Mask::empty(), buckets: None };
-        Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled: false, reuse_shaping: true }
-            .build(&tf, None)
+        Builder {
+            layer: &doc.layers[0],
+            ctx: &ctx,
+            glyphs: &glyphs,
+            tiled: false,
+            reuse_shaping: true,
+            #[cfg(feature = "scene-capture")]
+            retain_text: false,
+        }
+        .build(&tf, None)
     }
 
     #[test]
@@ -2303,8 +2355,16 @@ mod tests {
             let layer = crate::mvt::Layer { name: "names".into(), extent: 4096, features };
             let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
             let tf = TileFeatures { tile, layer: &layer, mask: &crate::render::raster::Mask::empty(), buckets: None };
-            let bucket =
-                Builder { layer: &style.layers[0], ctx: &ctx, glyphs, tiled: false, reuse_shaping }.build(&tf, None);
+            let bucket = Builder {
+                layer: &style.layers[0],
+                ctx: &ctx,
+                glyphs,
+                tiled: false,
+                reuse_shaping,
+                #[cfg(feature = "scene-capture")]
+                retain_text: false,
+            }
+            .build(&tf, None);
             let boxes: Vec<_> = bucket.instances.iter().map(|s| format!("{:?}", s.text_box)).collect();
             (boxes, bucket.text.len())
         };
@@ -2387,8 +2447,16 @@ mod tests {
         }));
         let glyphs = Glyphs::default();
         for tiled in [false, true] {
-            let bucket = Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled, reuse_shaping: true }
-                .build(&tf, None);
+            let bucket = Builder {
+                layer: &doc.layers[0],
+                ctx: &ctx,
+                glyphs: &glyphs,
+                tiled,
+                reuse_shaping: true,
+                #[cfg(feature = "scene-capture")]
+                retain_text: false,
+            }
+            .build(&tf, None);
             assert_eq!(bucket.features.len(), 1);
             let stored = &bucket.features[0];
             assert!(stored.f.spatial.is_none());

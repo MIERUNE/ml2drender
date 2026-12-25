@@ -520,6 +520,8 @@ mod tests {
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: vec![],
+            #[cfg(feature = "scene-capture")]
+            fallback_labels: vec![],
         }
     }
 
@@ -622,6 +624,8 @@ mod tests {
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: Vec::new(),
+            #[cfg(feature = "scene-capture")]
+            fallback_labels: Vec::new(),
         }
     }
 

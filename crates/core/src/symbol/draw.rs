@@ -93,6 +93,7 @@ fn adjacent_tiles_follow_screen_order_at_both_bearings() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_symbol_layer(
     target: &mut Target,
     layer: &Layer,
@@ -100,6 +101,7 @@ pub fn draw_symbol_layer(
     placement_margin: f64,
     buckets: &[Rc<SymbolBucket>],
     placements: &[Vec<InstancePlacement>],
+    #[cfg(feature = "scene-capture")] scene: Option<&mut crate::Scene>,
 ) {
     let Some(first) = buckets.first() else { return };
     let res = Resolved::for_view(layer, ctx, &first.tile);
@@ -115,10 +117,34 @@ pub fn draw_symbol_layer(
     let mut order: Vec<usize> = (0..buckets.len()).collect();
     order.sort_by(|&a, &b| compare(&buckets[a].tile, &buckets[b].tile));
     if constant_or(crate::expression::style::Paint::IconOpacity, 1.0) != 0.0 {
-        draw_pass(target, layer, ctx, placement_margin, &res, buckets, placements, &order, false);
+        draw_pass(
+            target,
+            layer,
+            ctx,
+            placement_margin,
+            &res,
+            buckets,
+            placements,
+            &order,
+            false,
+            #[cfg(feature = "scene-capture")]
+            None,
+        );
     }
     if constant_or(crate::expression::style::Paint::TextOpacity, 1.0) != 0.0 {
-        draw_pass(target, layer, ctx, placement_margin, &res, buckets, placements, &order, true);
+        draw_pass(
+            target,
+            layer,
+            ctx,
+            placement_margin,
+            &res,
+            buckets,
+            placements,
+            &order,
+            true,
+            #[cfg(feature = "scene-capture")]
+            scene,
+        );
     }
 }
 
@@ -133,6 +159,7 @@ fn draw_pass(
     placements: &[Vec<InstancePlacement>],
     order: &[usize],
     is_text: bool,
+    #[cfg(feature = "scene-capture")] scene: Option<&mut crate::Scene>,
 ) {
     let t = ctx.transform;
     let prefix = if is_text { "text" } else { "icon" };
@@ -376,6 +403,124 @@ fn draw_pass(
     }
     if sort_by_key {
         items.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
+    }
+
+    #[cfg(feature = "scene-capture")]
+    if is_text && let Some(scene) = scene {
+        let label_layout = |bucket: &SymbolBucket, fi: usize| {
+            use crate::expression::style::Layout;
+            // Placement already shifted variable anchors and positioned line glyphs.
+            if has_variable || res.text_along_line() {
+                return crate::scene::LabelLayout::default();
+            }
+            let get = |key: Layout| ctx.layout(layer, key, Some(&bucket.features[fi].f), &bucket.tile);
+            let anchor = get(Layout::TextAnchor);
+            let (h, v) = shaping::anchor_alignment(anchor.as_str().unwrap_or("center"));
+            crate::scene::LabelLayout { align: [h, v], offset_em: crate::render::num2(&get(Layout::TextOffset)) }
+        };
+        let names = ctx.images.names();
+        let lookup = |name: &str| names.contains(name);
+        let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
+        let mut pass = PassPaint::new(layer, true, ctx, &buckets[0], &env);
+        let ss = screen_scale(t, target.w, target.h);
+        for item in &items {
+            if item.outgoing || item.opacity <= 0.01 {
+                continue;
+            }
+            let bucket = &buckets[item.bucket];
+            let sym = &bucket.text[item.symbol];
+            let text = &bucket.features[sym.feature].text;
+            if text.is_empty() {
+                continue;
+            }
+            let anchor = match &item.positions {
+                Positions::Uniform(pt, _) => [pt[0] * ss[0], pt[1] * ss[1]],
+                Positions::Tile(pt, _) => {
+                    let w = ctx.tile_to_world(&bucket.tile)(*pt);
+                    t.world_to_screen(w)
+                }
+                Positions::PerQuad(pts) => {
+                    let Some(&(pt, _)) = pts.get(pts.len() / 2) else { continue };
+                    [pt[0] * ss[0], pt[1] * ss[1]]
+                }
+            };
+            let paint = paint_for(&mut pass, ctx, bucket, sym, 0, true);
+            let alpha = (paint.opacity * item.opacity).clamp(0.0, 1.0);
+            if alpha <= 0.01 {
+                continue;
+            }
+            let fill = [paint.fill[0] * alpha, paint.fill[1] * alpha, paint.fill[2] * alpha, paint.fill[3] * alpha];
+            let halo = (paint.halo_width > 0.0 && paint.halo[3] > 0.0).then(|| {
+                crate::scene::rgba8([
+                    paint.halo[0] * alpha,
+                    paint.halo[1] * alpha,
+                    paint.halo[2] * alpha,
+                    paint.halo[3] * alpha,
+                ])
+            });
+            scene.push_label(
+                layer.index,
+                text.to_string(),
+                anchor,
+                label_layout(bucket, sym.feature),
+                crate::scene::rgba8(fill),
+                halo,
+                item.sort_key,
+            );
+        }
+        // Emit labels that had no PBF/local glyphs (e.g. emoji expressions in terminal styles).
+        for &bi in order {
+            let bucket = &buckets[bi];
+            if bucket.fallback_labels.is_empty() {
+                continue;
+            }
+            let to_world = ctx.tile_to_world(&bucket.tile);
+            let tr = ctx.translate(layer, "text", &bucket.tile);
+            for &(tile_pt, fi) in &bucket.fallback_labels {
+                let feature = &bucket.features[fi];
+                if feature.text.is_empty() {
+                    continue;
+                }
+                let w = to_world(tile_pt);
+                let Some(anchor) = t.on_map([w[0] + tr[0], w[1] + tr[1]]) else { continue };
+                let color_v =
+                    ctx.paint(layer, crate::expression::style::Paint::TextColor, Some(&feature.f), &bucket.tile);
+                let opacity = num(&ctx.paint(
+                    layer,
+                    crate::expression::style::Paint::TextOpacity,
+                    Some(&feature.f),
+                    &bucket.tile,
+                ));
+                if opacity <= 0.01 {
+                    continue;
+                }
+                let fill = color(&color_v, opacity);
+                let halo_w = num(&ctx.paint(
+                    layer,
+                    crate::expression::style::Paint::TextHaloWidth,
+                    Some(&feature.f),
+                    &bucket.tile,
+                ));
+                let halo = (halo_w > 0.0).then(|| {
+                    let hc = ctx.paint(
+                        layer,
+                        crate::expression::style::Paint::TextHaloColor,
+                        Some(&feature.f),
+                        &bucket.tile,
+                    );
+                    crate::scene::rgba8(color(&hc, opacity))
+                });
+                scene.push_label(
+                    layer.index,
+                    feature.text.to_string(),
+                    anchor,
+                    label_layout(bucket, fi),
+                    crate::scene::rgba8(fill),
+                    halo,
+                    feature.sort_key.unwrap_or(0.0),
+                );
+            }
+        }
     }
 
     if items.is_empty() {

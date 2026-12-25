@@ -27,6 +27,8 @@ mod projection;
 mod proptests;
 mod query;
 mod render;
+#[cfg(feature = "scene-capture")]
+mod scene;
 mod screen;
 mod sprite;
 #[cfg(test)]
@@ -42,6 +44,8 @@ mod vector_tests;
 pub use projection::Projection;
 pub use query::FeatureIndex;
 pub use render::TextQuality;
+#[cfg(feature = "scene-capture")]
+pub use scene::{Scene, SceneItem};
 pub use screen::{ScreenCamera, ScreenProjection};
 #[cfg(feature = "font-faces")]
 pub use symbol::{
@@ -797,6 +801,10 @@ struct Partial {
 pub struct Renderer {
     queries_enabled: bool,
     feature_index: Option<Box<FeatureIndex>>,
+    #[cfg(feature = "scene-capture")]
+    scene_capture: bool,
+    #[cfg(feature = "scene-capture")]
+    captured_scene: Option<Scene>,
     fades: Option<Box<symbol::fade::Fades>>,
     raster_fades: Option<Box<RasterFades>>,
     paint_transitions: transition::PaintTransitions,
@@ -1350,6 +1358,10 @@ impl Renderer {
             bucket_inputs,
             queries_enabled: false,
             feature_index: None,
+            #[cfg(feature = "scene-capture")]
+            scene_capture: false,
+            #[cfg(feature = "scene-capture")]
+            captured_scene: None,
             fades: None,
             raster_fades: None,
             paint_transitions: Default::default(),
@@ -1557,6 +1569,34 @@ impl Renderer {
             None => Transform::new(v.center, zoom, v.bearing, w, h, v.pixel_ratio),
         };
         self.transform.set_margin(v.margin);
+    }
+
+    #[cfg(feature = "scene-capture")]
+    /// Enable pre-rasterization scene capture (paths and placed labels) for alternate backends.
+    pub fn enable_scene_capture(&mut self) {
+        self.set_scene_capture(true);
+    }
+
+    #[cfg(feature = "scene-capture")]
+    /// Toggle pre-rasterization scene capture. Disabling drops the last scene without evicting buckets.
+    pub fn set_scene_capture(&mut self, enabled: bool) {
+        if self.scene_capture == enabled {
+            return;
+        }
+        self.scene_capture = enabled;
+        self.captured_scene = None;
+        if enabled {
+            self.invalidate_frame();
+            for src in self.sources.values_mut() {
+                src.buckets.get_mut().clear();
+            }
+        }
+    }
+
+    /// Take the scene captured during the last render, if scene capture is enabled.
+    #[cfg(feature = "scene-capture")]
+    pub fn take_scene(&mut self) -> Option<Scene> {
+        self.captured_scene.take()
     }
 
     /// MapLibre's `maxZoom` map option: clamps the camera zoom and bounds tile slicing.
@@ -3134,7 +3174,16 @@ impl Renderer {
             self.with_tiles(resolved, &ctx, src, layer, (w, h, target.clip), |tiles| {
                 match layer.layer_type() {
                     LayerType::Fill => {
-                        render::draw_fill(&mut target, layer, &ctx, tiles, render::Pass::All, None);
+                        render::draw_fill(
+                            &mut target,
+                            layer,
+                            &ctx,
+                            tiles,
+                            render::Pass::All,
+                            None,
+                            #[cfg(feature = "scene-capture")]
+                            None,
+                        );
                     }
                     LayerType::Line => {
                         let maxzoom = match &src.data {
@@ -3142,7 +3191,19 @@ impl Renderer {
                             Data::GeoJson { index, .. } => index.maxzoom(),
                             _ => return Err(Error::Unsupported("overdraw line source".into())),
                         };
-                        render::draw_line(&mut target, layer, &ctx, tiles, maxzoom, self.max_zoom, false, false, None);
+                        render::draw_line(
+                            &mut target,
+                            layer,
+                            &ctx,
+                            tiles,
+                            maxzoom,
+                            self.max_zoom,
+                            false,
+                            false,
+                            None,
+                            #[cfg(feature = "scene-capture")]
+                            None,
+                        );
                     }
                     _ => return Err(Error::Unsupported("overdraw layer".into())),
                 }
@@ -3274,12 +3335,18 @@ impl Renderer {
         }
         let space = self.output_space.take().and_then(std::cell::OnceCell::into_inner);
         let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
+        #[cfg(feature = "scene-capture")]
+        let mut scene: Option<Scene> = None;
         if let Some(w) = self.active_warp().filter(|w| w.is_empty()) {
             if let Some((fades, _)) = animation {
                 *fades = Default::default();
             }
             let len = (w.size[0] - 2 * w.margin) * (w.size[1] - 2 * w.margin) * 4;
             self.feature_index = index;
+            #[cfg(feature = "scene-capture")]
+            {
+                self.captured_scene = None;
+            }
             return Ok(vec![0; len]);
         }
         if let Some(oldest) = evict_before {
@@ -3343,8 +3410,13 @@ impl Renderer {
                     Some(dw) => render::background_clear(l, out_ctx, dw.size[0], dw.size[1]),
                 },
             );
-        // A cached pixel prefix has no geometry for picking.
-        let background = animation.as_ref().filter(|_| index.is_none()).and_then(|(f, _)| f.background.as_ref());
+        // A cached pixel prefix has no geometry for picking or scene capture.
+        #[cfg(feature = "scene-capture")]
+        let capturing_scene = self.scene_capture;
+        #[cfg(not(feature = "scene-capture"))]
+        let capturing_scene = false;
+        let background =
+            animation.as_ref().filter(|_| index.is_none() && !capturing_scene).and_then(|(f, _)| f.background.as_ref());
         let start = background.map_or(0, |(i, _)| *i);
         // A heatmap can still need its margin, or a fade can supply pixels.
         // Drop a mismatched reservation before allocating any other target.
@@ -3382,6 +3454,11 @@ impl Renderer {
             inner(&mut o, dw.margin);
             o
         });
+        #[cfg(feature = "scene-capture")]
+        if self.scene_capture {
+            let (sw, sh) = out.as_ref().map_or((target.w, target.h), |o| (o.w, o.h));
+            scene = Some(Scene::new(sw, sh));
+        }
         let mut frame = FrameTiles::default();
         let placement_transform =
             compact_projected.then(|| self.transform.reprojected(Rc::clone(warp.as_ref().unwrap())));
@@ -3413,6 +3490,7 @@ impl Renderer {
             if ((fades.stationary && fades.pending) || (self.glyph_preview && fades.waiting_for_glyphs))
                 && start == 0
                 && index.is_none()
+                && !capturing_scene
                 && draw_warp.as_ref().is_none_or(|w| w.is_globe() && !mercator_drawn)
                 && out.as_ref().unwrap_or(&target).px.len() <= 4 * 1024 * 1024
                 && !self.style.layers.iter().any(|l| l.layer_type() == &LayerType::Heatmap)
@@ -3596,6 +3674,25 @@ impl Renderer {
                 main.opaque = render::raster::BitSet::zeroed(lw * lh);
             }
             if layer.layer_type() == &LayerType::Background {
+                #[cfg(feature = "scene-capture")]
+                if let Some(scene) = scene.as_mut() {
+                    let tile = render::dummy_tile();
+                    let opacity = render::num(&lctx.paint(
+                        layer,
+                        crate::expression::style::Paint::BackgroundOpacity,
+                        None,
+                        &tile,
+                    ));
+                    if opacity > 0.0
+                        && !layer.paint_properties().is_set(crate::expression::style::Paint::BackgroundPattern)
+                    {
+                        let c = render::color(
+                            &lctx.paint(layer, crate::expression::style::Paint::BackgroundColor, None, &tile),
+                            opacity,
+                        );
+                        scene.push_background(scene::rgba8(c));
+                    }
+                }
                 if !opaque_drawn[i] {
                     render::draw_background(main, layer, lctx, render::Pass::All);
                 }
@@ -3610,6 +3707,8 @@ impl Renderer {
                         placement_margin,
                         &placed.layers[i].1,
                         &placed.placements[i],
+                        #[cfg(feature = "scene-capture")]
+                        scene.as_mut(),
                     );
                     if let Some(debug) = placed.debug.get(i) {
                         symbol::draw::draw_collision_debug(main, lctx, debug);
@@ -3636,6 +3735,21 @@ impl Renderer {
                     } else {
                         let drawn = self.draw_dem_layer(main, layer, lctx, src, lw, lh);
                         warped_pending |= warp.is_some() && drawn;
+                    }
+                    #[cfg(feature = "scene-capture")]
+                    if let Some(scene) = scene.as_mut()
+                        && layer.layer_type() == &LayerType::Hillshade
+                        && (main.w, main.h) == (scene.width, scene.height)
+                        && scene.items.iter().all(|item| {
+                            matches!(
+                                item,
+                                SceneItem::Background { .. } | SceneItem::Fill { .. } | SceneItem::FillTriangles { .. }
+                            )
+                        })
+                    {
+                        // Keep a single shaded base below vector strokes and labels.
+                        let pixels = main.px.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+                        scene.items.push(SceneItem::Terrain { pixels });
                     }
                 }
                 continue;
@@ -3678,6 +3792,8 @@ impl Renderer {
                         tiles,
                         if opaque_drawn[i] { render::Pass::Translucent } else { render::Pass::All },
                         index.as_deref_mut(),
+                        #[cfg(feature = "scene-capture")]
+                        scene.as_mut(),
                     );
                 }
                 LayerType::Line => {
@@ -3698,9 +3814,19 @@ impl Renderer {
                         has_gradient,
                         has_pattern,
                         index.as_deref_mut(),
+                        #[cfg(feature = "scene-capture")]
+                        scene.as_mut(),
                     )
                 }
-                LayerType::Circle => render::draw_circle(dest, layer, lctx, tiles, index.as_deref_mut()),
+                LayerType::Circle => render::draw_circle(
+                    dest,
+                    layer,
+                    lctx,
+                    tiles,
+                    index.as_deref_mut(),
+                    #[cfg(feature = "scene-capture")]
+                    scene.as_mut(),
+                ),
                 LayerType::Heatmap => {
                     let colors = render::heatmap::draw_heatmap(dest, layer, lctx, tiles);
                     render::heatmap::blend(dest, &colors, None);
@@ -3767,6 +3893,10 @@ impl Renderer {
         };
         self.last_frame_used_depth = used_depth;
         self.feature_index = index;
+        #[cfg(feature = "scene-capture")]
+        {
+            self.captured_scene = scene;
+        }
         Ok(crop(rgba, w, margin))
     }
 
@@ -3810,6 +3940,8 @@ impl Renderer {
                 glyphs: &self.glyphs,
                 tiled,
                 reuse_shaping: glyphs_resolved && !self.glyphs.has_faces(),
+                #[cfg(feature = "scene-capture")]
+                retain_text: self.scene_capture,
             };
             let mut buckets = Vec::new();
             // A bearing filter changes bucket membership as the camera turns. Avoid
@@ -3917,6 +4049,17 @@ impl Renderer {
         // backdrop must not hold the layers above it.
         let cutoff =
             self.style.layers.iter().position(|l| self.layer_blend(l).in_shader()).unwrap_or(self.style.layers.len());
+        // A terrain snapshot is another backdrop. Keep later fills out of it.
+        #[cfg(feature = "scene-capture")]
+        let cutoff = if self.scene_capture {
+            self.style.layers[..cutoff]
+                .iter()
+                .zip(visible)
+                .position(|(l, v)| *v && l.layer_type() == &LayerType::Hillshade)
+                .unwrap_or(cutoff)
+        } else {
+            cutoff
+        };
         let occlusion =
             !self.style.layers.iter().zip(visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap)
                 && self.style.layers[..cutoff].iter().zip(visible).enumerate().any(|(i, (l, v))| {
@@ -3949,7 +4092,16 @@ impl Renderer {
                         };
                         let resolved = frame.get(self, name, src);
                         self.with_tiles(resolved, ctx, src, layer, (target.w, target.h, target.clip), |tiles| {
-                            render::draw_fill(target, layer, ctx, tiles, render::Pass::Opaque, None)
+                            render::draw_fill(
+                                target,
+                                layer,
+                                ctx,
+                                tiles,
+                                render::Pass::Opaque,
+                                None,
+                                #[cfg(feature = "scene-capture")]
+                                None,
+                            )
                         })
                     }
                     _ => false,

@@ -9,6 +9,8 @@ publish = false
 [features]
 # Test harness access to a fixed GeoJSON tile cover.
 render-tests = []
+# Opt-in pre-rasterization scene capture for experimental backends (CLI prototype).
+scene-capture = []
 font-faces = [
     "dep:harfrust", "dep:skrifa", "dep:swash", "dep:woff2-patched", "dep:brotli-decompressor",
     "dep:unicode-segmentation", "dep:unicode-properties", "dep:icu_segmenter",

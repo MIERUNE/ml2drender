@@ -1,0 +1,204 @@
+{
+  "version": 8,
+  "name": "Terminal · OpenFreeMap © OpenMapTiles · Data from OpenStreetMap",
+  "center": [139.767, 35.681],
+  "zoom": 14,
+  "sources": {
+    "omt": {
+      "type": "vector",
+      "url": "https://tiles.openfreemap.org/planet/latest",
+      "attribution": "OpenFreeMap © OpenMapTiles · Data from OpenStreetMap"
+    },
+    "bathymetry": {
+      "type": "vector",
+      "tiles": ["https://tiles.versatiles.org/tiles/bathymetry-vector/{z}/{x}/{y}"],
+      "bounds": [-180, -81.23926, 180, 85.051129],
+      "maxzoom": 10,
+      "attribution": "Bathymetry from GEBCO 2021 Grid and Natural Earth, processed by OpenDEM, served by <a href='https://versatiles.org/sources/'>VersaTiles</a>"
+    },
+    "mapterhorn": {
+      "type": "raster-dem",
+      "encoding": "terrarium",
+      "tileSize": 512,
+      "maxzoom": 12,
+      "tiles": ["https://tiles.mapterhorn.com/{z}/{x}/{y}.webp"],
+      "attribution": "<a href='https://mapterhorn.com/attribution'>© Mapterhorn</a>"
+    }
+  },
+  "layers": [
+    {"id":"background","type":"background","paint":{"background-color":"#122139"}},
+    {
+      "id":"landuse","type":"fill","source":"omt","source-layer":"landuse",
+      "paint":{
+        "fill-color":["match",["get","class"],
+          ["residential","suburb","quarter","neighbourhood"],"#24344b",
+          ["commercial","retail"],"#482f49",
+          ["industrial","garages","quarry"],"#383647",
+          ["railway","bus_station"],"#213d49",
+          ["school","university","college","kindergarten","library"],"#48402d",
+          "hospital","#532c39",
+          ["cemetery","stadium","pitch","playground","track","theme_park","zoo"],"#214939",
+          "transparent"]
+      }
+    },
+    {"id":"parks","type":"fill","source":"omt","source-layer":"park","paint":{"fill-color":"#226753"}},
+    {
+      "id":"landcover","type":"fill","source":"omt","source-layer":"landcover",
+      "paint":{
+        "fill-color":["match",["get","class"],
+          "wood","#17492f",
+          "grass","#405834",
+          "farmland","#594d30",
+          "wetland","#205052",
+          "sand","#765f41",
+          "rock","#4a4c57",
+          "ice","#678a9f",
+          "transparent"]
+      }
+    },
+    {
+      "id":"golf-courses","type":"fill","source":"omt","source-layer":"landcover","minzoom":10,
+      "filter":["==","subclass","golf_course"],"paint":{"fill-color":"#327c52"}
+    },
+    {
+      "id":"terrain","type":"hillshade","source":"mapterhorn",
+      "paint":{"hillshade-exaggeration":0.5,"hillshade-highlight-color":"#d2deb3","hillshade-shadow-color":"#030a12"}
+    },
+    {"id":"water","type":"fill","source":"omt","source-layer":"water","paint":{"fill-color":"#185990"}},
+    {
+      "id":"ocean-depth","type":"fill","source":"bathymetry","source-layer":"bathymetry","maxzoom":12,
+      "paint":{
+        "fill-antialias":false,
+        "fill-opacity":["interpolate",["linear"],["zoom"],10,1,12,0],
+        "fill-color":["interpolate",["linear"],["get","min_depth"],
+          25,"#19758c",200,"#176487",1000,"#145480",3000,"#113e69",
+          5000,"#0d3056",7000,"#0a2142",9000,"#07172e"]
+      }
+    },
+    {
+      "id":"buildings","type":"fill","source":"omt","source-layer":"building","minzoom":14,
+      "paint":{
+        "fill-color":["step",["zoom"],"#485269",16,"#606b82"],
+        "fill-outline-color":["step",["zoom"],"transparent",17,"#94a3bc"]
+      }
+    },
+    {
+      "id":"local-boundaries","type":"line","source":"omt","source-layer":"boundary","minzoom":9,
+      "filter":["all",["in","admin_level",6,7,8],["!=","maritime",1]],
+      "paint":{"line-color":"#817997","line-width":1}
+    },
+    {
+      "id":"regional-boundaries","type":"line","source":"omt","source-layer":"boundary","minzoom":5,
+      "filter":["all",["in","admin_level",3,4],["!=","maritime",1]],
+      "paint":{"line-color":"#bb9dde","line-width":1.5}
+    },
+    {
+      "id":"country-boundaries","type":"line","source":"omt","source-layer":"boundary",
+      "filter":["all",["==","admin_level",2],["!=","maritime",1]],
+      "paint":{"line-color":["case",["==",["get","disputed"],1],"#ad94a6","#f7c2d6"],"line-width":["step",["zoom"],1,5,2]}
+    },
+    {
+      "id":"roads","type":"line","source":"omt","source-layer":"transportation","minzoom":6,
+      "filter":["in","class","trunk","primary","secondary","tertiary","minor","service"],
+      "paint":{
+        "line-color":["match",["get","class"],["minor","service"],"#936744","#c9893e"],
+        "line-width":["interpolate",["linear"],["zoom"],
+          6,0.8,
+          12,["match",["get","class"],["trunk","primary"],1.5,0.8]]
+      }
+    },
+    {
+      "id":"expressways","type":"line","source":"omt","source-layer":"transportation",
+      "filter":["==","class","motorway"],
+      "paint":{
+        "line-color":["step",["zoom"],"#c9893e",6,"#38dc5c"],
+        "line-width":["interpolate",["linear"],["zoom"],6,1,11,2,13,3]
+      }
+    },
+    {
+      "id":"railways","type":"line","source":"omt","source-layer":"transportation","minzoom":8,
+      "filter":["in","class","rail","transit"],
+      "paint":{
+        "line-color":["match",["get","subclass"],"subway","#e05afa","#43d9ff"],
+        "line-width":["interpolate",["linear"],["zoom"],8,1,12,1.5]
+      }
+    },
+    {
+      "id":"golf-labels","type":"symbol","source":"omt","source-layer":"landcover","minzoom":11,
+      "filter":["==","subclass","golf_course"],"layout":{"text-field":"⛳"}
+    },
+    {
+      "id":"amenities","type":"symbol","source":"omt","source-layer":"poi","minzoom":11,
+      "filter":["any",
+        ["in",["get","subclass"],["literal",["zoo","theme_park","castle","stadium","camp_site","alpine_hut","ferry_terminal","aquarium","ski","marina"]]],
+        ["all",[">=",["zoom"],13],["in",["get","subclass"],["literal",["post_office","police","convenience","hotel","hospital","school","library","museum","university","cinema","theatre","fire_station","fuel","viewpoint","bus_station","waterfall","lighthouse","campsite","hot_spring","beach","amusement_park"]]]],
+        ["all",[">=",["zoom"],15],["in",["get","subclass"],["literal",["restaurant","cafe","bus_stop","parking","bank","supermarket","pharmacy","bakery","bar","pub","fast_food","ice_cream","bicycle_rental","charging_station","toilets","atm","playground","swimming_pool","dentist","veterinary","bookshop","florist"]]]]
+      ],
+      "layout":{
+        "text-field":["let","icon",["match",["get","subclass"],
+          "zoo","🦁",["theme_park","amusement_park"],"🎡","castle","🏰","stadium","🏟️",
+          ["camp_site","campsite"],"⛺","alpine_hut","🛖","ferry_terminal","⛴️","aquarium","🐠","ski","🎿","marina","⛵",
+          "post_office","🏣","police","👮","convenience","🏪","hotel","🏨","hospital","🏥","school","🏫","library","📚",
+          "museum","🏛️","university","🎓","cinema","🎬","theatre","🎭","fire_station","🚒","fuel","⛽","viewpoint","📷",
+          "bus_station","🚌","waterfall","💦","lighthouse","🔦","hot_spring","♨️","beach","🏖️",
+          "restaurant","🍴","cafe","☕","bus_stop","🚏","parking","🅿️","bank","🏦","supermarket","🛒","pharmacy","💊",
+          "bakery","🥐",["bar","pub"],"🍺","fast_food","🍔","ice_cream","🍦","bicycle_rental","🚲","charging_station","🔌",
+          "toilets","🚻","atm","🏧","playground","🛝","swimming_pool","🏊","dentist","🦷","veterinary","🐾",
+          "bookshop","📖","florist","💐",""],
+          ["step",["zoom"],["var","icon"],16,["concat",["var","icon"]," ",["coalesce",["get","name:ja"],["get","name"],""]]]
+        ],
+        "text-anchor":"left"
+      },
+      "paint":{"text-color":"#cce5ff"}
+    },
+    {
+      "id":"summits","type":"symbol","source":"omt","source-layer":"mountain_peak","minzoom":7,
+      "filter":["all",["in","class","peak","volcano"],["has","name"]],
+      "layout":{
+        "text-field":["concat",["case",["all",["==",["get","class"],"volcano"],["==",["get","volcano:status"],"active"]],"🌋 ","⛰️ "],
+          ["coalesce",["get","name:ja"],["get","name"]],
+          ["case",["has","ele"],["concat"," ",["to-string",["get","ele"]],"m"],""]]
+      },
+      "paint":{"text-color":"#ffe7bf"}
+    },
+    {
+      "id":"airports","type":"symbol","source":"omt","source-layer":"aerodrome_label","minzoom":6,
+      "layout":{
+        "text-field":["step",["zoom"],
+          ["concat","✈️ ",["coalesce",["get","iata"],["get","icao"],["get","name"],""]],
+          11,["concat","✈️ ",["coalesce",["get","name:ja"],["get","name"],["get","iata"],""]]]
+      },
+      "paint":{"text-color":"#fff"}
+    },
+    {
+      "id":"districts","type":"symbol","source":"omt","source-layer":"place","minzoom":10,"maxzoom":15,
+      "filter":["in","class","suburb","quarter","neighbourhood"],
+      "layout":{"text-field":["coalesce",["get","name:ja"],["get","name"],""]},
+      "paint":{"text-color":"#cad6ec"}
+    },
+    {
+      "id":"municipalities","type":"symbol","source":"omt","source-layer":"place","minzoom":5,"maxzoom":15,
+      "filter":["in","class","city","town","village"],
+      "layout":{"text-field":["coalesce",["get","name:ja"],["get","name"],""]},
+      "paint":{"text-color":"#fff"}
+    },
+    {
+      "id":"stations","type":"symbol","source":"omt","source-layer":"poi",
+      "filter":["any",["==","class","railway"],["in","subclass","station","subway","halt"]],
+      "layout":{"text-field":["concat",["match",["get","subclass"],"subway","🚇 ","🚉 "],["coalesce",["get","name:ja"],["get","name"],""]]},
+      "paint":{"text-color":"#fff"}
+    },
+    {
+      "id":"regions","type":"symbol","source":"omt","source-layer":"place","minzoom":5,"maxzoom":10,
+      "filter":["in","class","state","province"],
+      "layout":{"text-field":["coalesce",["get","name:ja"],["get","name"],""]},
+      "paint":{"text-color":"#e0c8ff"}
+    },
+    {
+      "id":"countries","type":"symbol","source":"omt","source-layer":"place","maxzoom":7,
+      "filter":["==","class","country"],
+      "layout":{"text-field":["coalesce",["get","name:ja"],["get","name"],["get","name:en"],""]},
+      "paint":{"text-color":"#ffe6a3"}
+    }
+  ]
+}

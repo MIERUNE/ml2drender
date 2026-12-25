@@ -1,25 +1,33 @@
 //! Interactive terminal map prototype (RGBA -> Braille / ASCII) over `ml2drender::Renderer`.
 //!
 //! Host owns terminal I/O, input coalescing, resource loading, and progressive redraws via
-//! `Renderer::render_frame_ms`. Core stays untouched.
+//! `Renderer::render_frame_ms`. Vector paths and labels come from scene capture.
 
 #[cfg(not(target_os = "wasi"))]
 mod braille;
 #[cfg(not(target_os = "wasi"))]
 mod camera;
 #[cfg(not(target_os = "wasi"))]
+mod color;
+#[cfg(not(target_os = "wasi"))]
+use color::Palette;
+#[cfg(not(target_os = "wasi"))]
 mod input;
+#[cfg(not(target_os = "wasi"))]
+mod scene_render;
 #[cfg(not(target_os = "wasi"))]
 mod tty;
 
 #[cfg(not(target_os = "wasi"))]
-use braille::{CellGrid, RenderMode, render_rgba_into_grid, write_diff, write_snapshot};
+use braille::{CellGrid, RenderMode, render_rgba_into_grid, write_diff_with_scratch, write_snapshot};
 #[cfg(not(target_os = "wasi"))]
 use camera::{Camera, Viewport};
 #[cfg(not(target_os = "wasi"))]
 use input::{InputEvent, Key, MouseButton, MouseKind};
 #[cfg(not(target_os = "wasi"))]
 use ml2drender::{FeatureIndex, Renderer, ScreenCamera, ScreenProjection};
+#[cfg(not(target_os = "wasi"))]
+use scene_render::{SceneScratch, overlay_scene_labels_with_scratch, render_scene_vectors_with_scratch};
 #[cfg(not(target_os = "wasi"))]
 use serde_json::Value;
 #[cfg(not(target_os = "wasi"))]
@@ -39,15 +47,50 @@ pub fn run(_root: &Path, _args: &[String]) {
 }
 
 #[cfg(not(target_os = "wasi"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TermBackend {
+    /// Direct vector paths (Background/Fill/Line/Circle) -> Braille + whole-cell Unicode/emoji labels.
+    Vector,
+    /// RGBA -> Braille (preserves raster/DEM/hillshade) + whole-cell Unicode/emoji labels overlaid.
+    Hybrid,
+    /// Step 1 raw RGBA -> Braille/ASCII without direct vector or label capture.
+    Rgba,
+}
+
+#[cfg(not(target_os = "wasi"))]
+impl TermBackend {
+    fn next(self) -> Self {
+        match self {
+            Self::Vector => Self::Hybrid,
+            Self::Hybrid => Self::Rgba,
+            Self::Rgba => Self::Vector,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Vector => "vector",
+            Self::Hybrid => "hybrid",
+            Self::Rgba => "rgba",
+        }
+    }
+}
+
+#[cfg(not(target_os = "wasi"))]
 struct Options {
     style: String,
+    globe: bool,
+    hillshade: bool,
     center: Option<[f64; 2]>,
     zoom: Option<f64>,
     bearing: Option<f64>,
     size: Option<(u16, u16)>,
     aspect: Option<f64>,
     mode: RenderMode,
+    backend: Option<TermBackend>,
     mono: bool,
+    palette: Palette,
+    ordered: bool,
     once: bool,
     stats: bool,
     assets: Option<PathBuf>,
@@ -57,34 +100,45 @@ struct Options {
 fn usage() -> &'static str {
     "usage: ml2drender term <style.json|url> [options]\n\
      options:\n  \
-       --center <lng,lat>     initial center\n  \
-       --zoom <z>             initial zoom\n  \
-       --bearing <deg>        initial bearing in degrees\n  \
-       --size <cols>x<rows>   override terminal size (e.g. 120x40)\n  \
-       --aspect <w/h>         cell width/height ratio (default: probe or 0.5)\n  \
-       --mode <braille|ascii> initial render mode (default: braille)\n  \
-       --mono                 monochrome output without ANSI colors\n  \
-       --once                 render one frame to stdout and exit\n  \
-       --stats                print timing/byte stats on stderr in --once mode\n  \
-       --assets <dir>         directory for local:// resources (default: fixtures/render/assets)\n\
+       --hillshade                    add Mapterhorn if the style has no hillshade\n  \
+       --globe                        start on a globe (default zoom: 0)\n  \
+       --center <lng,lat>             initial center\n  \
+       --zoom <z>                     initial zoom\n  \
+       --bearing <deg>                initial bearing in degrees\n  \
+       --size <cols>x<rows>           override terminal size (e.g. 120x40)\n  \
+       --aspect <w/h>                 cell width/height ratio (default: probe or 0.5)\n  \
+       --mode <braille|ascii|smooth>  glyph mode (default: braille)\n  \
+       --backend <vector|hybrid|rgba> terminal backend (default: vector, or hybrid for mixed raster styles)\n  \
+       --color <auto|truecolor|256|16|mono> terminal palette (default: auto)\n  \
+       --dither <none|ordered> background dithering for indexed colors\n  \
+       --mono                         monochrome output without ANSI colors\n  \
+       --once                         render one frame to stdout and exit\n  \
+       --stats                        print timing/byte stats on stderr in --once mode\n  \
+       --assets <dir>                 directory for local:// resources (default: fixtures/render/assets)\n\
      controls:\n  \
-       wheel / +/-            zoom (wheel anchors at cursor)\n  \
-       left drag / arrows / wasd  pan\n  \
-       right drag / [ ]       rotate around center (r resets bearing)\n  \
-       click / double-click   inspect feature / zoom in at cursor\n  \
-       b / l / m / q          toggle Braille, labels, monochrome, quit"
+       wheel / +/-                    zoom (wheel anchors at cursor)\n  \
+       left drag / arrows / wasd      pan\n  \
+       right drag / [ ]               rotate around center (r resets bearing)\n  \
+       click / double-click           inspect feature / zoom in at cursor\n  \
+       g                              switch globe / Mercator\n  \
+       R                              retry failed downloads\n  \
+       b / v / l / m / q              cycle glyphs, backend, labels, monochrome, quit"
 }
 
 #[cfg(not(target_os = "wasi"))]
 fn parse_args(root: &Path, args: &[String]) -> Result<Options, String> {
     let mut style: Option<String> = None;
+    let mut globe = false;
+    let mut hillshade = false;
     let mut center = None;
     let mut zoom = None;
     let mut bearing = None;
     let mut size = None;
     let mut aspect = None;
     let mut mode = RenderMode::Braille;
-    let mut mono = false;
+    let mut backend = None;
+    let mut palette = Palette::parse("auto")?;
+    let mut ordered = false;
     let mut once = false;
     let mut stats = false;
     let mut assets = None;
@@ -136,10 +190,30 @@ fn parse_args(root: &Path, args: &[String]) -> Result<Options, String> {
                 mode = match v {
                     "braille" => RenderMode::Braille,
                     "ascii" => RenderMode::Ascii,
-                    _ => return Err(format!("invalid --mode: {v} (expected braille or ascii)")),
+                    "smooth" => RenderMode::Smooth,
+                    _ => return Err(format!("invalid --mode: {v} (expected braille, ascii or smooth)")),
                 };
             }
-            "--mono" => mono = true,
+            "--backend" => {
+                let v = next(&mut i, "--backend")?;
+                backend = Some(match v {
+                    "vector" => TermBackend::Vector,
+                    "hybrid" => TermBackend::Hybrid,
+                    "rgba" => TermBackend::Rgba,
+                    _ => return Err(format!("invalid --backend: {v} (expected vector, hybrid, or rgba)")),
+                });
+            }
+            "--hillshade" => hillshade = true,
+            "--globe" => globe = true,
+            "--mono" => palette = Palette::Mono,
+            "--color" => palette = Palette::parse(next(&mut i, "--color")?)?,
+            "--dither" => {
+                ordered = match next(&mut i, "--dither")? {
+                    "none" => false,
+                    "ordered" => true,
+                    v => return Err(format!("invalid --dither: {v} (expected none or ordered)")),
+                }
+            }
             "--once" => once = true,
             "--stats" => stats = true,
             "--assets" => assets = Some(PathBuf::from(next(&mut i, "--assets")?)),
@@ -157,7 +231,28 @@ fn parse_args(root: &Path, args: &[String]) -> Result<Options, String> {
     let style = style.ok_or_else(|| usage().to_string())?;
     let default_assets = root.join("fixtures/render/assets");
     let assets = assets.or_else(|| default_assets.is_dir().then_some(default_assets));
-    Ok(Options { style, center, zoom, bearing, size, aspect, mode, mono, once, stats, assets })
+    let mono = palette == Palette::Mono;
+    if mono {
+        palette = Palette::TrueColor;
+    }
+    Ok(Options {
+        style,
+        globe,
+        hillshade,
+        center,
+        zoom: zoom.or(globe.then_some(0.0)),
+        bearing,
+        size,
+        aspect,
+        mode,
+        backend,
+        mono,
+        palette,
+        ordered,
+        once,
+        stats,
+        assets,
+    })
 }
 
 #[cfg(not(target_os = "wasi"))]
@@ -167,7 +262,72 @@ struct SymbolLayerVisibility {
 }
 
 #[cfg(not(target_os = "wasi"))]
-fn extract_style_defaults(style_json: &str) -> Result<([f64; 2], f64, f64, Vec<SymbolLayerVisibility>), String> {
+fn add_hillshade(json: &mut String) -> Result<bool, String> {
+    let mut doc: Value = serde_json::from_str(json).map_err(|e| format!("invalid style JSON: {e}"))?;
+    // Respect the style's source, paint, ordering and visibility even if the
+    // user also requested the fallback from the command line.
+    if doc["layers"].as_array().is_some_and(|layers| layers.iter().any(|l| l["type"] == "hillshade")) {
+        return Ok(false);
+    }
+    let id = "terminal-mapterhorn";
+    let sources = doc.get_mut("sources").and_then(Value::as_object_mut).ok_or("expected style sources")?;
+    if sources.contains_key(id) {
+        return Err(format!("source {id} already exists"));
+    }
+    sources.insert(
+        id.into(),
+        serde_json::json!({
+            "type":"raster-dem", "encoding":"terrarium", "tileSize":512, "maxzoom":12,
+            "tiles":["https://tiles.mapterhorn.com/{z}/{x}/{y}.webp"],
+            "attribution":"<a href='https://mapterhorn.com/attribution'>© Mapterhorn</a>"
+        }),
+    );
+    let layers = doc.get_mut("layers").and_then(Value::as_array_mut).ok_or("expected style layers")?;
+    if layers.iter().any(|l| l["id"] == id) {
+        return Err(format!("layer {id} already exists"));
+    }
+    let at = layers
+        .iter()
+        .position(|l| matches!(l["type"].as_str(), Some("line" | "circle" | "symbol")))
+        .unwrap_or(layers.len());
+    layers.insert(at, serde_json::json!({
+        "id":id, "type":"hillshade", "source":id,
+        "paint":{"hillshade-exaggeration":0.5, "hillshade-highlight-color":"#d2deb3", "hillshade-shadow-color":"#030a12"}
+    }));
+    *json = doc.to_string();
+    Ok(true)
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn projected_style(json: &str, globe: bool) -> Result<String, String> {
+    let mut doc: Value = serde_json::from_str(json).map_err(|e| format!("invalid style JSON: {e}"))?;
+    let root = doc.as_object_mut().ok_or("style must be a JSON object")?;
+    root.insert("projection".into(), serde_json::json!({"type": if globe {"globe"} else {"mercator"}}));
+    Ok(doc.to_string())
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn globe_requested(style_json: &str) -> bool {
+    serde_json::from_str::<Value>(style_json)
+        .ok()
+        .is_some_and(|doc| matches!(doc["projection"]["type"].as_str(), Some("globe" | "vertical-perspective")))
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn is_globe(cam: Option<ScreenCamera>) -> bool {
+    matches!(cam.map(|c| c.projection), Some(ScreenProjection::Globe(_)))
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn set_labels(renderer: &mut Renderer, layers: &[SymbolLayerVisibility], visible: bool) {
+    for sym in layers {
+        let val = if visible { sym.original.clone() } else { Value::String("none".into()) };
+        let _ = renderer.set_layout_property(&sym.id, "visibility", val);
+    }
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn extract_style_defaults(style_json: &str) -> Result<([f64; 2], f64, f64, Vec<SymbolLayerVisibility>, bool), String> {
     let doc: Value = serde_json::from_str(style_json).map_err(|e| format!("invalid style JSON: {e}"))?;
     let center = doc
         .get("center")
@@ -178,9 +338,18 @@ fn extract_style_defaults(style_json: &str) -> Result<([f64; 2], f64, f64, Vec<S
     let zoom = doc.get("zoom").and_then(Value::as_f64).unwrap_or(2.0);
     let bearing = doc.get("bearing").and_then(Value::as_f64).unwrap_or(0.0);
     let mut symbol_layers = Vec::new();
+    let mut has_raster_or_dem = false;
+    let mut can_capture_terrain = true;
     if let Some(layers) = doc.get("layers").and_then(Value::as_array) {
         for layer in layers {
-            if layer.get("type").and_then(Value::as_str) == Some("symbol")
+            let ty = layer.get("type").and_then(Value::as_str);
+            if matches!(ty, Some("raster" | "color-relief" | "heatmap"))
+                || (ty == Some("hillshade") && !can_capture_terrain)
+            {
+                has_raster_or_dem = true;
+            }
+            can_capture_terrain &= matches!(ty, Some("background" | "fill"));
+            if ty == Some("symbol")
                 && let Some(id) = layer.get("id").and_then(Value::as_str)
             {
                 let original = layer
@@ -192,7 +361,7 @@ fn extract_style_defaults(style_json: &str) -> Result<([f64; 2], f64, f64, Vec<S
             }
         }
     }
-    Ok((center, zoom, bearing, symbol_layers))
+    Ok((center, zoom, bearing, symbol_layers, has_raster_or_dem))
 }
 
 #[cfg(not(target_os = "wasi"))]
@@ -204,41 +373,64 @@ pub fn run(root: &Path, args: &[String]) {
             std::process::exit(2);
         }
     };
-    let (style_json, style_dir) = match tty::load_style_source(&opts.style, opts.assets.as_deref()) {
+    let (style_json, style_dir) = match tty::load_style_source(&opts.style, opts.assets.as_deref())
+        .and_then(|(mut json, dir)| {
+            if opts.hillshade {
+                add_hillshade(&mut json)?;
+            }
+            Ok((json, dir))
+        })
+        .and_then(|(json, dir)| if opts.globe { Ok((projected_style(&json, true)?, dir)) } else { Ok((json, dir)) })
+    {
         Ok(s) => s,
         Err(e) => {
             eprintln!("term: {e}");
             std::process::exit(1);
         }
     };
-    let (def_center, def_zoom, def_bearing, symbol_layers) = match extract_style_defaults(&style_json) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("term: {e}");
-            std::process::exit(1);
-        }
-    };
+    if style_json.contains("https://tiles.mapterhorn.com/") {
+        eprintln!("Terrain © Mapterhorn https://mapterhorn.com/attribution");
+    }
+    let (def_center, def_zoom, def_bearing, symbol_layers, has_raster_or_dem) =
+        match extract_style_defaults(&style_json) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("term: {e}");
+                std::process::exit(1);
+            }
+        };
+    let backend = opts.backend.unwrap_or(if has_raster_or_dem { TermBackend::Hybrid } else { TermBackend::Vector });
     let camera = Camera::new(
         opts.center.unwrap_or(def_center),
         opts.zoom.unwrap_or(def_zoom),
         opts.bearing.unwrap_or(def_bearing),
     );
     if opts.once {
-        if let Err(e) = run_once(&style_json, style_dir, &opts, camera) {
+        if let Err(e) = run_once(&style_json, style_dir, &opts, backend, camera) {
             eprintln!("term: {e}");
             std::process::exit(1);
         }
-    } else if let Err(e) = run_interactive(&style_json, style_dir, &opts, camera, &symbol_layers) {
+    } else if let Err(e) = run_interactive(&style_json, style_dir, &opts, backend, camera, &symbol_layers) {
         eprintln!("term: {e}");
         std::process::exit(1);
     }
 }
 
 #[cfg(not(target_os = "wasi"))]
-fn run_once(style_json: &str, style_dir: Option<PathBuf>, opts: &Options, camera: Camera) -> Result<(), String> {
+fn run_once(
+    style_json: &str,
+    style_dir: Option<PathBuf>,
+    opts: &Options,
+    backend: TermBackend,
+    camera: Camera,
+) -> Result<(), String> {
+    let mode = opts.mode;
     let (cols, rows) = opts.size.unwrap_or_else(tty::query_terminal_size);
     let vp = Viewport::new(0, 0, cols, rows, opts.aspect.unwrap_or(0.5));
     let mut renderer = Renderer::new(style_json, camera.view(&vp)).map_err(|e| format!("renderer init: {e:?}"))?;
+    if backend != TermBackend::Rgba {
+        renderer.enable_scene_capture();
+    }
     let mut loader = tty::ResourceLoader::new(opts.assets.clone(), style_dir, None);
 
     let load_start = Instant::now();
@@ -249,7 +441,10 @@ fn run_once(style_json: &str, style_dir: Option<PathBuf>, opts: &Options, camera
             break;
         }
         for res in needs {
-            let (bytes, _err) = loader.fetch_blocking(&res.url);
+            let (bytes, error) = loader.fetch_blocking(&res.url);
+            if let Some(err) = error {
+                return Err(err);
+            }
             fetched += 1;
             renderer.provide(&res.url, bytes.as_deref());
         }
@@ -258,13 +453,30 @@ fn run_once(style_json: &str, style_dir: Option<PathBuf>, opts: &Options, camera
 
     let render_start = Instant::now();
     let (rgba, _animating) = renderer.render_frame_ms(0, None, 0.0).map_err(|e| format!("render: {e:?}"))?;
+    let scene = renderer.take_scene();
     let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
 
     let (img_w, img_h) = vp.render_size();
     let conv_start = Instant::now();
     let mut grid = CellGrid::new(cols, rows);
-    render_rgba_into_grid(&rgba, img_w as usize, img_h as usize, &mut grid, 0, 0, cols, rows, opts.mode, opts.mono);
+    grid.palette = opts.palette;
+    let mut scratch = SceneScratch::default();
+    let labels_placed = render_to_grid(
+        &rgba,
+        scene.as_ref(),
+        is_globe(renderer.screen_camera()),
+        img_w as usize,
+        img_h as usize,
+        &mut grid,
+        &vp,
+        backend,
+        mode,
+        opts.mono,
+        true,
+        &mut scratch,
+    );
     let mut out = String::with_capacity(usize::from(cols) * usize::from(rows) * 20);
+    grid.quantize(opts.ordered);
     write_snapshot(&grid, &mut out);
     let conv_ms = conv_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -273,14 +485,16 @@ fn run_once(style_json: &str, style_dir: Option<PathBuf>, opts: &Options, camera
 
     if opts.stats {
         eprintln!(
-            "term --once: {}x{} cells ({}x{} px, aspect={:.2}, mode={}, mono={}) | resources={} ({:.1}ms) | render={:.1}ms | convert={:.1}ms | bytes={}",
+            "term --once: {}x{} cells ({}x{} px, aspect={:.2}, backend={}, mode={}, mono={}) | labels={} | resources={} ({:.1}ms) | render={:.1}ms | convert={:.1}ms | bytes={}",
             cols,
             rows,
             img_w,
             img_h,
             vp.cell_aspect,
-            opts.mode.label(),
+            backend.label(),
+            mode.label(),
             opts.mono,
+            labels_placed,
             fetched,
             load_ms,
             render_ms,
@@ -289,6 +503,75 @@ fn run_once(style_json: &str, style_dir: Option<PathBuf>, opts: &Options, camera
         );
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[allow(clippy::too_many_arguments)]
+fn render_to_grid(
+    rgba: &[u8],
+    scene: Option<&ml2drender::Scene>,
+    globe: bool,
+    img_w: usize,
+    img_h: usize,
+    grid: &mut CellGrid,
+    vp: &Viewport,
+    backend: TermBackend,
+    mode: RenderMode,
+    mono: bool,
+    labels_on: bool,
+    scratch: &mut SceneScratch,
+) -> usize {
+    match (backend, scene) {
+        (TermBackend::Vector, Some(scene)) => {
+            render_scene_vectors_with_scratch(
+                scene,
+                globe.then_some(rgba),
+                grid,
+                vp.origin_col,
+                vp.origin_row,
+                vp.cols,
+                vp.rows,
+                mode,
+                mono,
+                scratch,
+            );
+            if labels_on {
+                overlay_scene_labels_with_scratch(
+                    scene,
+                    grid,
+                    vp.origin_col,
+                    vp.origin_row,
+                    vp.cols,
+                    vp.rows,
+                    mono,
+                    scratch,
+                )
+            } else {
+                0
+            }
+        }
+        (TermBackend::Hybrid, Some(scene)) => {
+            render_rgba_into_grid(rgba, img_w, img_h, grid, vp.origin_col, vp.origin_row, vp.cols, vp.rows, mode, mono);
+            if labels_on {
+                overlay_scene_labels_with_scratch(
+                    scene,
+                    grid,
+                    vp.origin_col,
+                    vp.origin_row,
+                    vp.cols,
+                    vp.rows,
+                    mono,
+                    scratch,
+                )
+            } else {
+                0
+            }
+        }
+        _ => {
+            render_rgba_into_grid(rgba, img_w, img_h, grid, vp.origin_col, vp.origin_row, vp.cols, vp.rows, mode, mono);
+            0
+        }
+    }
 }
 
 #[cfg(not(target_os = "wasi"))]
@@ -314,29 +597,39 @@ fn run_interactive(
     style_json: &str,
     style_dir: Option<PathBuf>,
     opts: &Options,
+    mut backend: TermBackend,
     mut camera: Camera,
     symbol_layers: &[SymbolLayerVisibility],
 ) -> Result<(), String> {
     let _guard = tty::TtyGuard::enter().map_err(|e| format!("tty: {e}"))?;
 
+    let credit_mapterhorn = style_json.contains("https://tiles.mapterhorn.com/");
     let cell_aspect = opts.aspect.or_else(tty::probe_cell_aspect).unwrap_or(0.5);
     let (mut term_cols, mut term_rows) = opts.size.unwrap_or_else(tty::query_terminal_size);
     let mut vp = make_viewport(term_cols, term_rows, cell_aspect);
 
     let mut renderer = Renderer::new(style_json, camera.view(&vp)).map_err(|e| format!("renderer init: {e:?}"))?;
     renderer.enable_feature_queries();
+    renderer.set_scene_capture(backend != TermBackend::Rgba);
 
     let (tx, rx) = mpsc::channel();
     tty::spawn_input_reader(tx.clone());
     let mut loader = tty::ResourceLoader::new(opts.assets.clone(), style_dir, Some(tx));
 
+    // A globe style flattens at high zoom. Keep the requested projection
+    // independent of the current frame's effective projection.
+    let mut globe = globe_requested(style_json);
     let mut mode = opts.mode;
     let mut mono = opts.mono;
     let mut labels_on = true;
     let mut dirty = true;
     let mut needs_refresh = true;
     let mut animating = false;
-    let mut prev_grid: Option<CellGrid> = None;
+    let mut prev_grid = CellGrid::new(term_cols, term_rows);
+    let mut cur_grid = CellGrid::new(term_cols, term_rows);
+    let mut has_prev = false;
+    let mut scene_scratch = SceneScratch::default();
+    let mut dirty_scratch = Vec::new();
     let mut ansi_buf = String::new();
     let mut last_feature_index: Option<Box<FeatureIndex>> = None;
     let mut last_screen_cam: Option<ScreenCamera> = renderer.screen_camera();
@@ -364,45 +657,64 @@ fn run_interactive(
             dispatch_needs(&mut renderer, &mut loader);
 
             let now_ms = started.elapsed().as_secs_f64() * 1000.0;
+            // Whole-cell terminal labels cannot alpha-fade; skip the 250ms symbol fade loop.
+            let symbol_fade_ms = if backend == TermBackend::Rgba { 250.0 } else { 0.0 };
             let t0 = Instant::now();
-            match renderer.render_frame_ms(0, Some(now_ms), 250.0) {
+            match renderer.render_frame_ms(0, Some(now_ms), symbol_fade_ms) {
                 Ok((rgba, pending_anim)) => {
                     last_render_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     animating = pending_anim;
                     last_feature_index = renderer.take_feature_index();
                     last_screen_cam = renderer.screen_camera();
+                    let scene = renderer.take_scene();
 
                     let c0 = Instant::now();
                     let (img_w, img_h) = vp.render_size();
-                    let mut grid = CellGrid::new(term_cols, term_rows);
-                    render_rgba_into_grid(
+                    cur_grid.reset(term_cols, term_rows, opts.palette);
+                    let labels_placed = render_to_grid(
                         &rgba,
+                        scene.as_ref(),
+                        is_globe(last_screen_cam),
                         img_w as usize,
                         img_h as usize,
-                        &mut grid,
-                        vp.origin_col,
-                        vp.origin_row,
-                        vp.cols,
-                        vp.rows,
+                        &mut cur_grid,
+                        &vp,
+                        backend,
                         mode,
                         mono,
+                        labels_on,
+                        &mut scene_scratch,
                     );
                     if term_rows >= 2 {
-                        let status = format_status(
+                        let mut status = format_status(
                             &camera,
+                            last_screen_cam,
+                            globe,
+                            backend,
                             mode,
                             mono,
                             labels_on,
+                            labels_placed,
                             last_render_ms,
                             last_convert_ms,
                             last_bytes,
                             loader.in_flight_count(),
                             inspect_msg.as_deref().or(last_error.as_deref()),
                         );
+                        if credit_mapterhorn {
+                            status.push_str(" © Mapterhorn");
+                        }
                         let (fg, bg) = if mono { (None, None) } else { (Some([235, 235, 235]), Some([30, 34, 42])) };
-                        grid.write_status_row(term_rows - 1, &status, fg, bg);
+                        cur_grid.write_status_row(term_rows - 1, &status, fg, bg);
                     }
-                    write_diff(prev_grid.as_ref(), &grid, &mut ansi_buf, true);
+                    cur_grid.quantize(opts.ordered);
+                    write_diff_with_scratch(
+                        has_prev.then_some(&prev_grid),
+                        &cur_grid,
+                        &mut ansi_buf,
+                        &mut dirty_scratch,
+                        true,
+                    );
                     last_convert_ms = c0.elapsed().as_secs_f64() * 1000.0;
                     last_bytes = ansi_buf.len();
                     total_bytes += last_bytes;
@@ -411,7 +723,8 @@ fn run_interactive(
                     let mut stdout = io::stdout().lock();
                     stdout.write_all(ansi_buf.as_bytes()).map_err(|e| format!("stdout: {e}"))?;
                     stdout.flush().map_err(|e| format!("stdout flush: {e}"))?;
-                    prev_grid = Some(grid);
+                    std::mem::swap(&mut prev_grid, &mut cur_grid);
+                    has_prev = true;
                 }
                 Err(e) => {
                     last_error = Some(format!("render err: {e:?}"));
@@ -453,7 +766,7 @@ fn run_interactive(
                 term_cols = new_cols;
                 term_rows = new_rows;
                 vp = make_viewport(term_cols, term_rows, cell_aspect);
-                prev_grid = None;
+                has_prev = false;
                 dirty = true;
             }
         }
@@ -468,11 +781,13 @@ fn run_interactive(
             match ev {
                 tty::HostEvent::Resource { url, bytes, error } => {
                     if let Some(err) = error {
-                        last_error = Some(err);
+                        loader.fail_async(url);
+                        last_error = Some(format!("R to retry: {err}"));
+                    } else {
+                        renderer.provide(&url, bytes.as_deref());
+                        loader.complete_async(url, bytes);
+                        needs_refresh = true;
                     }
-                    loader.complete_async(&url, bytes.clone());
-                    renderer.provide(&url, bytes.as_deref());
-                    needs_refresh = true;
                     dirty = true;
                 }
                 tty::HostEvent::Input(InputEvent::Key(key)) => {
@@ -527,17 +842,39 @@ fn run_interactive(
                             mode = mode.toggle();
                             dirty = true;
                         }
+                        Key::Char('R') => {
+                            loader.retry_failed();
+                            last_error = None;
+                            dirty = true;
+                        }
+                        Key::Char('g') => {
+                            globe = !globe;
+                            let json = projected_style(style_json, globe)?;
+                            renderer.set_style(&json).map_err(|e| format!("projection: {e:?}"))?;
+                            if !labels_on {
+                                set_labels(&mut renderer, symbol_layers, false);
+                            }
+                            last_screen_cam = renderer.screen_camera();
+                            last_feature_index = None;
+                            inspect_msg = None;
+                            pending_drag = None;
+                            drag = None;
+                            last_click = None;
+                            dirty = true;
+                        }
+                        Key::Char('v') => {
+                            backend = backend.next();
+                            renderer.set_scene_capture(backend != TermBackend::Rgba);
+                            dirty = true;
+                        }
                         Key::Char('m') => {
                             mono = !mono;
-                            prev_grid = None;
+                            has_prev = false;
                             dirty = true;
                         }
                         Key::Char('l') => {
                             labels_on = !labels_on;
-                            for sym in symbol_layers {
-                                let val = if labels_on { sym.original.clone() } else { Value::String("none".into()) };
-                                let _ = renderer.set_layout_property(&sym.id, "visibility", val);
-                            }
+                            set_labels(&mut renderer, symbol_layers, labels_on);
                             dirty = true;
                         }
                         Key::Char(_) => {}
@@ -747,24 +1084,36 @@ fn inspect_cell(vp: &Viewport, index: Option<&FeatureIndex>, col: u16, row: u16)
 #[allow(clippy::too_many_arguments)]
 fn format_status(
     cam: &Camera,
+    screen: Option<ScreenCamera>,
+    globe: bool,
+    backend: TermBackend,
     mode: RenderMode,
     mono: bool,
     labels: bool,
+    labels_placed: usize,
     render_ms: f64,
     conv_ms: f64,
     bytes: usize,
     pending: usize,
     extra: Option<&str>,
 ) -> String {
+    let projection = match screen.map(|s| s.projection) {
+        Some(ScreenProjection::Globe(_)) => "globe",
+        Some(ScreenProjection::Identity) => "identity",
+        _ if globe => "globe (flat)",
+        _ => "mercator",
+    };
     let mut s = format!(
-        " z={:.2} {:.4},{:.4} b={:.0} | {}{} lbl:{} | {:.1}+{:.1}ms {}B",
+        " {projection} z={:.2} {:.4},{:.4} b={:.0} | {}/{}{} lbl:{}{} | {:.1}+{:.1}ms {}B",
         cam.zoom,
         cam.center[1],
         cam.center[0],
         cam.bearing,
+        backend.label(),
         mode.label(),
         if mono { "/mono" } else { "" },
         if labels { "on" } else { "off" },
+        if labels && backend != TermBackend::Rgba { format!("({labels_placed})") } else { String::new() },
         render_ms,
         conv_ms,
         bytes,
@@ -777,4 +1126,350 @@ fn format_status(
         s.push_str(msg);
     }
     s
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+#[test]
+fn braille_is_default_for_all_palettes() {
+    let parse = |flags: &[&str]| {
+        let mut args = vec!["style.json".to_owned()];
+        args.extend(flags.iter().map(|s| s.to_string()));
+        parse_args(Path::new("."), &args).unwrap()
+    };
+    for color in ["auto", "truecolor", "256", "16", "mono"] {
+        assert_eq!(parse(&["--color", color]).mode, RenderMode::Braille);
+    }
+    assert_eq!(parse(&["--mode", "smooth"]).mode, RenderMode::Smooth);
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+#[test]
+fn globe_start_and_projection_round_trip() {
+    let parse = |flags: &[&str]| {
+        let mut args = vec!["style.json".to_owned(), "--globe".to_owned()];
+        args.extend(flags.iter().map(|s| s.to_string()));
+        parse_args(Path::new("."), &args).unwrap()
+    };
+    assert!(parse(&[]).globe);
+    assert_eq!(parse(&[]).zoom, Some(0.0));
+    assert_eq!(parse(&["--zoom", "2.5"]).zoom, Some(2.5));
+    let json = r#"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background"}]}"#;
+    let vp = Viewport::new(0, 0, 110, 50, 0.5);
+    let view = Camera::new([135., 35.], 1.5, 12.).view(&vp);
+    let mut renderer = Renderer::new(json, view).unwrap();
+    for globe in [true, false, true] {
+        let style = projected_style(json, globe).unwrap();
+        assert_eq!(globe_requested(&style), globe);
+        renderer.set_style(&style).unwrap();
+        let screen = renderer.screen_camera().unwrap();
+        assert_eq!(is_globe(Some(screen)), globe);
+        assert_eq!(screen.view.center, view.center);
+        assert_eq!(screen.view.zoom, view.zoom);
+        assert_eq!(screen.view.bearing, view.bearing);
+    }
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+#[test]
+fn mapterhorn_shades_the_base_before_vector_strokes() {
+    let mut style = r##"{"version":8,"sources":{"roads":{"type":"geojson","data":{
+        "type":"LineString","coordinates":[[138.6,35.36],[138.85,35.36]]}}},
+        "layers":[{"id":"land","type":"background","paint":{"background-color":"#122139"}},
+        {"id":"road","type":"line","source":"roads","paint":{"line-color":"#38dc5c","line-width":3}}]}"##
+        .to_owned();
+    assert!(add_hillshade(&mut style).unwrap());
+    assert!(!extract_style_defaults(&style).unwrap().4);
+    assert!(!add_hillshade(&mut style).unwrap());
+    let vp = Viewport::new(0, 0, 64, 24, 0.5);
+    let view = Camera::new([138.727, 35.36], 9., 0.).view(&vp);
+    // A ridge encoded as Terrarium RGB, with a peak every 32 pixels.
+    let data: Vec<_> = (0..512 * 512).flat_map(|i: usize| [128, (i % 32).abs_diff(16) as u8 * 12, 0, 255]).collect();
+    let webp = ml2drender::encode_webp(&data, 512, 512).unwrap();
+    for globe in [false, true] {
+        let mut renderer = Renderer::new(&projected_style(&style, globe).unwrap(), view).unwrap();
+        renderer.enable_scene_capture();
+        let needs = renderer.needs();
+        assert!(!needs.is_empty());
+        for resource in needs {
+            assert!(resource.url.starts_with("https://tiles.mapterhorn.com/9/"));
+            renderer.provide(&resource.url, Some(&webp));
+        }
+        let rgba = renderer.render().unwrap();
+        let scene = renderer.take_scene().unwrap();
+        let mut grid = CellGrid::new(64, 24);
+        scene_render::render_scene_vectors(
+            &scene,
+            globe.then_some(&rgba),
+            &mut grid,
+            0,
+            0,
+            64,
+            24,
+            RenderMode::Braille,
+            false,
+        );
+        assert!(grid.cells[..64].windows(2).any(|w| w[0].bg != w[1].bg));
+        assert!(grid.cells.iter().any(|c| c.fg == Some([56, 220, 92])));
+        assert!(grid.cells.iter().all(|c| c.bg != Some([56, 220, 92])));
+    }
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+#[test]
+fn style_hillshade_takes_precedence_over_mapterhorn() {
+    let json = r#"{"version":8,"sources":{"dem":{"type":"raster-dem","tiles":["https://example.org/{z}/{x}/{y}.png"]}},
+        "layers":[{"id":"relief","type":"hillshade","source":"dem","paint":{"hillshade-exaggeration":0.3}}]}"#;
+    let mut style = json.to_owned();
+    assert!(!add_hillshade(&mut style).unwrap());
+    assert_eq!(style, json);
+    assert!(!extract_style_defaults(&style).unwrap().4);
+    let renderer = Renderer::new(&style, ml2drender::View::tile(0, 0, 0, 512)).unwrap();
+    let needs = renderer.needs();
+    assert!(!needs.is_empty());
+    assert!(needs.iter().all(|r| r.url.starts_with("https://example.org/")));
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+#[test]
+fn high_zoom_globe_can_switch_to_mercator_before_zooming_out() {
+    let base = r#"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background"}]}"#;
+    let json = projected_style(base, true).unwrap();
+    let mut renderer = Renderer::new(&json, ml2drender::View::tile(14, 0, 0, 128)).unwrap();
+    assert!(!is_globe(renderer.screen_camera()));
+    let requested = globe_requested(&json);
+    assert!(requested);
+    renderer.set_style(&projected_style(&json, !requested).unwrap()).unwrap();
+    renderer.set_view(ml2drender::View::tile(0, 0, 0, 128));
+    assert!(!is_globe(renderer.screen_camera()));
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+#[test]
+fn terrain_snapshot_excludes_later_opaque_fills() {
+    let style = serde_json::json!({
+        "version":8,
+        "sources":{
+            "dem":{"type":"raster-dem","tiles":["https://example.org/{z}/{x}/{y}.png"]},
+            "area":{"type":"geojson","data":{"type":"Polygon","coordinates":[[[-20.,-20.],[20.,-20.],[20.,20.],[-20.,20.],[-20.,-20.]]]}}
+        },
+        "layers":[
+            {"id":"base","type":"background","paint":{"background-color":"#112233"}},
+            {"id":"shade","type":"hillshade","source":"dem"},
+            {"id":"above","type":"fill","source":"area","paint":{"fill-color":"#ff0000"}}
+        ]
+    });
+    let mut renderer = Renderer::new(&style.to_string(), ml2drender::View::tile(0, 0, 0, 128)).unwrap();
+    renderer.enable_scene_capture();
+    for r in renderer.needs() {
+        renderer.provide(&r.url, None);
+    }
+    let rgba = renderer.render().unwrap();
+    let scene = renderer.take_scene().unwrap();
+    let mid = scene.width * (scene.height / 2) + scene.width / 2;
+    let base = scene
+        .items
+        .iter()
+        .find_map(|item| match item {
+            ml2drender::SceneItem::Terrain { pixels } => Some(pixels[mid]),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(base, [17, 34, 51]);
+    assert_eq!(&rgba[4 * mid..4 * mid + 4], &[255, 0, 0, 255]);
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+#[test]
+#[ignore = "run in release mode with --nocapture"]
+fn term_frame_bench() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let assets = root.join("fixtures/render/assets");
+
+    let cases: &[(&str, &str, bool, Option<[f64; 2]>, Option<f64>, RenderMode, Palette, usize)] = &[
+        (
+            "tokyo-braille-tc",
+            "examples/terminal/tokyo.json",
+            false,
+            None,
+            None,
+            RenderMode::Braille,
+            Palette::TrueColor,
+            80,
+        ),
+        (
+            "tokyo-smooth-tc",
+            "examples/terminal/tokyo.json",
+            false,
+            None,
+            None,
+            RenderMode::Smooth,
+            Palette::TrueColor,
+            80,
+        ),
+        (
+            "tokyo-braille-256",
+            "examples/terminal/tokyo.json",
+            false,
+            None,
+            None,
+            RenderMode::Braille,
+            Palette::Xterm,
+            80,
+        ),
+        (
+            "proj-braille-tc",
+            "crates/cli/tests/projected/style.json",
+            false,
+            Some([0., 20.]),
+            Some(1.5),
+            RenderMode::Braille,
+            Palette::TrueColor,
+            40,
+        ),
+        (
+            "proj-globe-braille-tc",
+            "crates/cli/tests/projected/style.json",
+            true,
+            Some([0., 20.]),
+            Some(1.5),
+            RenderMode::Braille,
+            Palette::TrueColor,
+            30,
+        ),
+        (
+            "proj-globe-smooth-tc",
+            "crates/cli/tests/projected/style.json",
+            true,
+            Some([0., 20.]),
+            Some(1.5),
+            RenderMode::Smooth,
+            Palette::TrueColor,
+            30,
+        ),
+    ];
+
+    let vp = Viewport::new(0, 0, 160, 50, 0.5);
+    let (img_w, img_h) = vp.render_size();
+
+    for &(name, rel_path, globe, center_ov, zoom_ov, mode, palette, frames) in cases {
+        let style_path = root.join(rel_path);
+        let (mut style_json, style_dir) = tty::load_style_source(style_path.to_str().unwrap(), Some(&assets)).unwrap();
+        if globe {
+            style_json = projected_style(&style_json, true).unwrap();
+        }
+        let (def_c, def_z, def_b, _, _) = extract_style_defaults(&style_json).unwrap();
+        let base_cam = Camera::new(center_ov.unwrap_or(def_c), zoom_ov.unwrap_or(def_z), def_b);
+
+        let load_all = |r: &mut Renderer, loader: &mut tty::ResourceLoader| {
+            for _ in 0..16 {
+                let needs = r.needs();
+                if needs.is_empty() {
+                    break;
+                }
+                for res in needs {
+                    let (bytes, _) = loader.fetch_blocking(&res.url);
+                    r.provide(&res.url, bytes.as_deref());
+                }
+            }
+        };
+
+        // Measure core render WITHOUT scene capture (warm frames)
+        let mut r_no_scene = Renderer::new(&style_json, base_cam.view(&vp)).unwrap();
+        let mut loader = tty::ResourceLoader::new(Some(assets.clone()), style_dir.clone(), None);
+        load_all(&mut r_no_scene, &mut loader);
+        let _ = r_no_scene.render_frame_ms(0, None, 0.0).unwrap();
+        let t0 = Instant::now();
+        for f in 0..frames {
+            let mut cam = base_cam;
+            let step = if f % 2 == 0 { 1.0 } else { -1.0 } * ((f / 2) % 4 + 1) as f64;
+            cam.center[0] += step * (0.04 / 2f64.powf(cam.zoom));
+            r_no_scene.set_view(cam.view(&vp));
+            load_all(&mut r_no_scene, &mut loader);
+            let _ = r_no_scene.render_frame_ms(0, None, 0.0).unwrap();
+        }
+        let rgba_only_ms = t0.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+
+        // Measure full pipeline WITH scene capture (warm frames)
+        let mut r = Renderer::new(&style_json, base_cam.view(&vp)).unwrap();
+        r.set_scene_capture(true);
+        load_all(&mut r, &mut loader);
+        let _ = r.render_frame_ms(0, None, 0.0).unwrap();
+        let _ = r.take_scene();
+
+        let mut prev_grid = CellGrid::new(160, 50);
+        let mut cur_grid = CellGrid::new(160, 50);
+        let mut has_prev = false;
+        let mut scratch = SceneScratch::default();
+        let mut dirty = Vec::new();
+        let mut ansi = String::new();
+
+        let mut sum_render = 0.0;
+        let mut sum_vec = 0.0;
+        let mut sum_lbl = 0.0;
+        let mut sum_quant = 0.0;
+        let mut sum_diff = 0.0;
+        let mut sum_diff_bytes = 0usize;
+        let mut full_bytes = 0usize;
+        let mut items_last = 0usize;
+
+        for f in 0..frames {
+            let mut cam = base_cam;
+            let step = if f % 2 == 0 { 1.0 } else { -1.0 } * ((f / 2) % 4 + 1) as f64;
+            cam.center[0] += step * (0.04 / 2f64.powf(cam.zoom));
+            r.set_view(cam.view(&vp));
+            load_all(&mut r, &mut loader);
+
+            let tr = Instant::now();
+            let (rgba, _) = r.render_frame_ms(0, None, 0.0).unwrap();
+            let scene = r.take_scene().unwrap();
+            sum_render += tr.elapsed().as_secs_f64() * 1000.0;
+            items_last = scene.items.len();
+
+            cur_grid.reset(160, 50, palette);
+            let tv = Instant::now();
+            render_scene_vectors_with_scratch(
+                &scene,
+                is_globe(r.screen_camera()).then_some(rgba.as_slice()),
+                &mut cur_grid,
+                0,
+                0,
+                160,
+                50,
+                mode,
+                false,
+                &mut scratch,
+            );
+            sum_vec += tv.elapsed().as_secs_f64() * 1000.0;
+
+            let tl = Instant::now();
+            let _ = overlay_scene_labels_with_scratch(&scene, &mut cur_grid, 0, 0, 160, 50, false, &mut scratch);
+            sum_lbl += tl.elapsed().as_secs_f64() * 1000.0;
+
+            let tq = Instant::now();
+            cur_grid.quantize(false);
+            sum_quant += tq.elapsed().as_secs_f64() * 1000.0;
+
+            let td = Instant::now();
+            write_diff_with_scratch(has_prev.then_some(&prev_grid), &cur_grid, &mut ansi, &mut dirty, true);
+            sum_diff += td.elapsed().as_secs_f64() * 1000.0;
+            if has_prev {
+                sum_diff_bytes += ansi.len();
+            } else {
+                full_bytes = ansi.len();
+            }
+
+            std::mem::swap(&mut prev_grid, &mut cur_grid);
+            has_prev = true;
+        }
+        let n = frames as f64;
+        let avg_diff_bytes = sum_diff_bytes / (frames - 1).max(1);
+        eprintln!(
+            "{name:22} ({img_w}x{img_h}) | items={items_last:4} | rgba_only={rgba_only_ms:5.2}ms core+scene={:5.2}ms | vec={:4.2}ms lbl={:4.2}ms q={:4.2}ms diff={:4.2}ms | full={full_bytes:6}B pan_diff={avg_diff_bytes:6}B",
+            sum_render / n,
+            sum_vec / n,
+            sum_lbl / n,
+            sum_quant / n,
+            sum_diff / n,
+        );
+    }
 }
