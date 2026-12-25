@@ -29,7 +29,7 @@ Use ordinary MapLibre expressions for the choice of symbol. For example, a termi
 | Right drag | Rotate around the view center |
 | Click | Inspect the feature under the pointer |
 | Double click | Zoom in at the pointer |
-| Arrow keys or `hjkl`, `+` / `-` | Pan and zoom without a mouse |
+| Arrow keys or `wasd`, `+` / `-` | Pan and zoom without a mouse |
 | `b`, `l`, `q` | Toggle Braille, toggle labels, quit |
 
 In the CLI, enable mouse capture on supported terminals. For example, [crossterm mouse events](https://docs.rs/crossterm/latest/crossterm/event/struct.MouseEvent.html) carry a column, row and event kind. Detect double clicks in the host. Keep keyboard controls available and restore terminal settings on exit or error.

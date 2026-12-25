@@ -1,6 +1,7 @@
 mod pixelmatch;
 mod quality;
 mod render_tests;
+mod term;
 
 use std::path::{Path, PathBuf};
 
@@ -29,6 +30,7 @@ fn main() {
     let filter = args.get(1).map(String::as_str);
     match args.first().map(String::as_str) {
         Some("render-tests") => render_tests::run(root, filter),
+        Some("term") => term::run(root, &args[1..]),
         Some("compare") if (3..=4).contains(&args.len()) => {
             match render_tests::compare(Path::new(&args[1]), Path::new(&args[2]), args.get(3).map(String::as_str)) {
                 Ok(diff) => println!("{diff}"),
@@ -40,7 +42,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: ml2drender render-tests [id-substring-filter]\n       ml2drender compare <a.png> <b.png> [threshold]  # mismatched pixel count"
+                "usage: ml2drender render-tests [id-substring-filter]\n       ml2drender compare <a.png> <b.png> [threshold]  # mismatched pixel count\n       ml2drender term <style.json|url> [options]      # interactive Braille terminal map"
             );
             std::process::exit(2);
         }
