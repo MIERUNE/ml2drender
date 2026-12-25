@@ -6,7 +6,7 @@ status: draft
 
 # Rendering backends and an interactive terminal map
 
-**Design proposal.** The terminal UI, drawing interface and recording format below are ideas for experiments. The existing CPU renderer remains the default and must continue to work in pure Rust and WebAssembly without a GPU.
+The [terminal map](../../examples/terminal/README.md) is an experimental second consumer of the rendering pipeline. The backend interface and recording format are still open questions. The existing CPU renderer remains the default and must continue to work in pure Rust and WebAssembly without a GPU.
 
 ## First experiment — a terminal map
 
@@ -22,7 +22,7 @@ Use ordinary MapLibre expressions for the choice of symbol. For example, a termi
 
 ### Interaction
 
-| Input | Proposed behavior |
+| Input | Behavior |
 | --- | --- |
 | Wheel up / down | Zoom around the pointer in fractional steps |
 | Left drag | Pan |
@@ -32,15 +32,33 @@ Use ordinary MapLibre expressions for the choice of symbol. For example, a termi
 | Arrow keys or `wasd`, `+` / `-` | Pan and zoom without a mouse |
 | `b`, `l`, `q` | Toggle Braille, toggle labels, quit |
 
-In the CLI, enable mouse capture on supported terminals. For example, [crossterm mouse events](https://docs.rs/crossterm/latest/crossterm/event/struct.MouseEvent.html) carry a column, row and event kind. Detect double clicks in the host. Keep keyboard controls available and restore terminal settings on exit or error.
+The CLI captures mouse events in terminal cell coordinates. Detect double clicks in the host. Keep keyboard controls available and restore terminal settings on exit or error.
 
 For wheel zoom, subtract the map pane's origin and use the center of the reported cell as the anchor. Convert it to map coordinates with the old camera. Apply the zoom, then adjust the camera center so the same map point projects back to the same cell. Account for bearing and cell aspect ratio. Coalesce wheel events before drawing and avoid assuming precise trackpad deltas.
 
 The host owns input, time, resource loading and terminal output. Follow the progressive redraw model of [`Renderer::render_frame`](../../crates/core/src/lib.rs). Show available data while resources load, redraw on arrival even if the camera has stopped, and write only changed runs of cells. Keep terminal I/O out of core.
 
+## Assumptions exposed by the terminal renderer
+
+The CLI can convert a finished RGBA image to Braille or consume a [Scene](../../crates/core/src/scene.rs). The latter records operations inside CPU drawing code. Five observations constrain a future interface.
+
+| Observation | Implication for the boundary |
+| --- | --- |
+| A projected fill disappeared when the CPU scanned its boundary and skipped the triangle loop. | Emit the polygon before choosing how to rasterize its interior. |
+| Triangulation introduces internal diagonals. Drawing every triangle edge would expose them. | Preserve original rings, holes and explicit outlines separately from the mesh. |
+| SDF quads lose the original text. The terminal needs grapheme clusters and cell widths, including for text without PBF glyphs. | Keep text and placement candidates available until the output has supplied its metrics. |
+| Hillshade needs sampled pixels. Converting the entire frame to two colors per cell can turn a road into a solid background. | Allow a raster surface at a specific point in layer order. Keep later strokes and labels separate. |
+| Vector mode still runs CPU rasterization. The CLI uses frame alpha at the globe horizon and a terrain snapshot for shaded maps. | Make pixel production an explicit dependency. Measure the cost of rasterization separately from shared preparation. |
+
+For labels that pass through core placement, the [terminal](../../crates/cli/src/term/scene_render.rs) applies a second collision test in cells. A rejected candidate can leave a gap because earlier alternatives are no longer available. Picking can also disagree with the visible cells. The terminal visits layers from top to bottom and compares sort keys only within a layer.
+
+Test supplying text measurements, line height and anchor snapping **before** placement. Use the accepted placements for both drawing and picking. Include a case where a wide label loses a collision and another candidate fits, and compare results with and without glyph resources.
+
 ## Where to separate drawing from preparation
 
-Start with a small CLI prototype that converts RGBA to Braille to test input, latency and redraws. To preserve readable labels and feature identity, a second prototype should receive paths and placed symbols before rasterization.
+The two stages below are a working hypothesis. Choose the stage per layer. An SVG or terminal renderer could consume projected ground paths and still need the original height data for buildings.
+
+Prepared layers can retain tile coordinates, paths, text and reusable meshes. A GPU consumer could retain these across camera changes and update transforms independently. The CPU can keep using its existing buckets. Consumers such as the terminal and SVG can use screen-space commands after projection and placement. SVG would also test dash phase, patterns, clipping and compositing.
 
 Share style evaluation, tile selection, projection, and placement logic where possible. Let each output supply its own text metrics. The key boundary is before geometry loses information needed by another output.
 
@@ -54,7 +72,23 @@ Try a private drawing interface that borrows batches of paths, circles, symbols 
 
 A display list records ordered drawing operations for replay. There is no single interchange format assumed here. Useful precedents include [SkPicture](https://api.skia.org/classSkPicture.html), [Cairo recording surfaces](https://cairographics.org/manual/cairo-Recording-Surfaces.html) and [Vello Scene](https://docs.rs/vello/latest/vello/struct.Scene.html).
 
-Make recording an optional consumer of the same batches. Only a recorder needs to retain geometry and resources beyond the draw call. Preserve layer order, clips, blend groups and optional feature IDs. A recording captures a particular view and placement result. A camera change can require new layout and placement. Defer a stable wire format until two consumers can replay the same scene.
+Make recording an optional consumer of the same batches. A self-contained recording must own its geometry and resources. Holding references to all frame buckets would defeat early eviction with `set_keep_buckets(false)`. Preserve layer order, clips, blend groups and optional feature IDs. A recording captures a particular view and placement result. A camera change can require new layout and placement. Defer a stable wire format until two consumers can replay the same scene.
+
+## Height and occlusion in a possible 3D prototype
+
+- Define height and occlusion rules at the interface. Keep the depth buffer private to each backend.
+- Backends resolve pixel visibility. Shared placement and picking need a point visibility query so that a hidden label cannot block another candidate or receive a click. Terrain and building occlusion need separate tests.
+- A CPU prototype would allocate depth storage only for scenes with extrusions or terrain. Pitch alone does not require it on a flat surface. Measure the Wasm high-water mark after switching back to 2D.
+
+## First layout experiment
+
+Supply grapheme advances before `shape_text` for plain point labels. Test wrapping, collision priority and cache invalidation when changing the measurement provider. Compare the same text with and without glyphs. Keep ordinary RGBA shaping unchanged.
+
+## Follow-up experiment on fills without a framebuffer
+
+Start with solid fills in a flat view. Borrow projected rings, explicit outlines, clipping information and paint in style order before the CPU chooses a scan or triangle pass. Have the CLI consume these batches without allocating the CPU color target. Compare the resulting cells with the current Vector path for holes, shared tile edges and overlapping layers. Then test globe clipping with a coverage mask independent of frame alpha.
+
+Keep a record of unsupported operations such as patterned fills, dashed strokes and sprite icons. Check that the caller can identify affected layers and choose a fallback. For CPU output, require unchanged render-test verdicts and image hashes and check the existing WASM benchmarks. Measure time and peak memory on the terminal path before extending the experiment to lines or symbols.
 
 ## Checks before adoption
 
