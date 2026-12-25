@@ -9,8 +9,10 @@ import { createSession, type MapSession, type SnapshotOptions } from './session.
 import type { StyleEdit } from './snapshot.ts';
 import { HostImages } from './host-images.ts';
 import { syncImages, type ImageSet } from './images.ts';
+import { brokenInstances, type CacheExports, type SharedCache, Styles, WasmCache } from './shared-cache.ts';
 
 export type { MapImage } from './images.ts';
+export { type CacheOptions, createCache, type SharedCache } from './shared-cache.ts';
 
 export type {
   MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
@@ -39,6 +41,11 @@ export interface LocalGlyph {
 
 /** Options of `MapRenderer.init`. */
 export interface InitOptions extends CommonInitOptions {
+  cache?: CommonInitOptions['cache'] & {
+    /** Share compiled base styles and decoded glyphs within an explicit scope. Requires `ttlMs: 0`.
+     * Use separate caches when the same URL can return different bytes. See `createCache`. */
+    shared?: SharedCache;
+  };
   /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers. */
   wasm?: WebAssembly.Module;
   /** Who decodes WebP and JPEG raster tiles and image sources. `'auto'` (default) lets the host decode
@@ -63,7 +70,7 @@ export interface InitOptions extends CommonInitOptions {
   onError?: (error: unknown) => void;
 }
 
-interface WasmExports {
+interface WasmExports extends CacheExports {
   memory: WebAssembly.Memory;
   alloc(len: number): number;
   dealloc(ptr: number, len: number): void;
@@ -90,6 +97,7 @@ interface WasmExports {
   renderer_set_ticket(handle: number, ticket: number): void;
   renderer_trim_tiles(handle: number, keepParent: number): void;
   renderer_set_keep_buckets(handle: number, keep: number): void;
+  renderer_set_glyph_cache(handle: number, cache: number): void;
   renderer_needs(handle: number): number;
   renderer_expire(handle: number): void;
   renderer_stale(handle: number): number;
@@ -250,9 +258,7 @@ function packGlyphs(glyphs: readonly LocalGlyph[]): Uint8Array {
 // Shared renderers have no retained resources. Only their compiled styles can
 // survive a render. Ordinary styles use the exact JSON snapshot as the key.
 const STYLE_LIMIT = 4;
-const STYLE_BUDGET = 32 * 1024 * 1024;
-interface CachedStyle { handle: number; bytes: number }
-const styles = new WeakMap<WasmExports, Map<string | symbol, CachedStyle>>();
+const styles = new WeakMap<WasmExports, Styles>();
 
 function compileHandle(w: WasmExports, style: string | Uint8Array | LocalStyle): number {
   const handle = isLocalStyle(style)
@@ -265,13 +271,14 @@ function compileHandle(w: WasmExports, style: string | Uint8Array | LocalStyle):
 
 // Look up the handle immediately before renderer_from_style, with no await in
 // between. A MapRenderer can outlive any number of evictions.
-function cachedStyle(w: WasmExports, style: string | LocalStyle, layers: number): number | undefined {
+function cachedStyle(w: WasmExports, style: string | LocalStyle, layers: number, scope?: Styles): number | undefined {
   const id = typeof style === 'string' ? style : style.key;
-  let cache = styles.get(w);
-  if (!cache) {
-    cache = new Map();
-    styles.set(w, cache);
+  let owner = scope ?? styles.get(w);
+  if (!owner) {
+    owner = new Styles();
+    styles.set(w, owner);
   }
+  const cache = owner.entries;
   const hit = cache.get(id);
   if (hit) {
     cache.delete(id);
@@ -283,11 +290,10 @@ function cachedStyle(w: WasmExports, style: string | LocalStyle, layers: number)
   // inline sources, plus layer overhead. See docs/measurements/style-cache.md.
   const bytes = 6 * (typeof style === 'string' ? style.length : style.json.length)
     + 2048 * layers + (typeof style === 'string' ? 0 : style.glyphs.byteLength);
-  if (bytes > STYLE_BUDGET) return undefined;
-  let total = bytes;
-  for (const entry of cache.values()) total += entry.bytes;
+  if (bytes > owner.limit) return undefined;
+  let total = bytes + owner.size;
   for (const [key, old] of cache) {
-    if (cache.size < STYLE_LIMIT && total <= STYLE_BUDGET) break;
+    if (cache.size < STYLE_LIMIT && total <= owner.limit) break;
     cache.delete(key);
     w.style_free(old.handle);
     total -= old.bytes;
@@ -304,8 +310,6 @@ function cachedStyle(w: WasmExports, style: string | LocalStyle, layers: number)
  * resources gets its own instance, which goes with it.
  */
 const instances = new Map<WebAssembly.Module | undefined, Promise<WasmExports>>();
-/** Instances a trap (Rust panic or out of memory) left in an unknown state. */
-const brokenInstances = new WeakSet<WasmExports>();
 
 function sharedWasm(module: WebAssembly.Module | undefined): Promise<WasmExports> {
   let instance = instances.get(module);
@@ -399,6 +403,7 @@ class WasmBackend implements Backend {
   snapshot: StyleSnapshot;
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
   private readonly hostImages?: HostImages;
+  private readonly shared?: WasmCache;
   private readonly ttlMs: number;
   private readonly tiles: TileRetention;
   private readonly fadeDuration: number;
@@ -421,7 +426,9 @@ class WasmBackend implements Backend {
     onInvalidate?: () => void,
     onError?: (error: unknown) => void,
     onArrival?: () => void,
+    shared?: WasmCache,
   ) {
+    this.shared = shared;
     this.module = module;
     this.instance = instance;
     this.wasm = wasm;
@@ -665,7 +672,7 @@ class WasmBackend implements Backend {
   // them once the JSON changes or this instance is disposed.
   private releaseGlyphStyle(): void {
     if (!isLocalStyle(this.style)) return;
-    const cache = styles.get(this.wasm);
+    const cache = styles.get(this.wasm)?.entries;
     if (!cache) return;
     const entry = cache.get(this.style.key);
     if (entry) {
@@ -980,11 +987,16 @@ class WasmBackend implements Backend {
 
   private createCore(args: ViewArgs, pending: Requests): Core {
     const style = this.style;
+    const w = this.wasm;
+    const scope = this.shared?.acquire(w, this.clock());
     let handle: number;
     if (style instanceof Uint8Array) {
       handle = this.withBytes(style, (ptr, len) => this.wasm.renderer_new(ptr, len, ...args));
     } else {
-      const cached = this.reuseStyle ? cachedStyle(this.wasm, style, this.snapshot.baseLayerCount) : undefined;
+      // A local font table belongs to just this renderer. Composed overlays
+      // that could not be replayed as edits must also stay out of shared storage.
+      const reusable = this.reuseStyle && !this.snapshot.composed && !(scope && isLocalStyle(style));
+      const cached = reusable ? cachedStyle(w, style, this.snapshot.baseLayerCount, scope?.styles) : undefined;
       const id = cached ?? compileHandle(this.wasm, style);
       // A normal failure returns zero. On a trap the whole instance is discarded
       // and even freeing a temporary handle would call into a broken allocator.
@@ -994,6 +1006,7 @@ class WasmBackend implements Backend {
     if (!handle) throw new Error(outputText(this.wasm));
     if (this.queryable) this.wasm.renderer_enable_feature_queries(handle);
     if (this.ttlMs === 0 || this.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
+    if (scope?.glyphs) w.renderer_set_glyph_cache(handle, scope.glyphs);
     try {
       const editsJson = this.snapshot.replay;
       if (editsJson && !this.withBytes(encoder.encode(editsJson), (ptr, len) => this.wasm.renderer_apply_layer_edits(handle, ptr, len))) {
@@ -1030,6 +1043,7 @@ class WasmBackend implements Backend {
    */
   private acquire(args: ViewArgs): Core {
     this.assertUsable();
+    this.shared?.assertOpen();
     if (this.core && this.revalidates && this.expired(this.core)) {
       this.wasm.renderer_expire(this.core.handle);
       this.core.createdAt = this.clock();
@@ -1113,14 +1127,19 @@ async function createBackend(
   const decoder = options.imageDecoder ?? 'auto';
   if (!['auto', 'host', 'wasm'].includes(decoder)) throw new TypeError("imageDecoder must be 'auto', 'host' or 'wasm'");
   const loadResource = options.loadResource ?? fetchResource;
+  const shared = options.cache?.shared;
+  if (shared !== undefined && !(shared instanceof WasmCache)) throw new TypeError('Use createCache() for cache.shared');
+  // Renderers that keep resources have a WASM instance of their own.
+  if (shared && ttlMs) throw new RangeError('cache.shared requires cache.ttlMs: 0');
   const prepared = styleJson(style);
   const snapshot = new StyleSnapshot(style);
-  const reuseStyle = !!options.cache?.reuseStyle;
+  const reuseStyle = shared ? shared.reuseStyle && options.cache?.reuseStyle !== false : !!options.cache?.reuseStyle;
   const input = options.localGlyphs?.length
     ? {json: prepared, glyphs: packGlyphs(options.localGlyphs), key: Symbol()}
     : reuseStyle ? prepared : encoder.encode(prepared);
   const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
   const wasm = await instance;
+  shared?.assertOpen();
   if (queryable && !wasm.renderer_enable_feature_queries) {
     throw new Error('This WASM build does not support rendered feature queries');
   }
@@ -1130,6 +1149,7 @@ async function createBackend(
   return new WasmBackend(
     options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
     cacheClock(options), decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'), options.onInvalidate, options.onError, onArrival,
+    shared,
   );
 }
 
@@ -1151,5 +1171,5 @@ export function createMapSession(options: SessionOptions = {}): MapSession {
   return createSession(async (style, invalidate) => {
     const progressive = options.progressive ?? (cacheTtl(options) > 0 && cacheTiles(options) === 'lru');
     return createBackend(style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError }, queryable, invalidate);
-  }, options);
+  }, options, !!(options.cache?.shared || options.cache?.reuseStyle));
 }

@@ -165,7 +165,7 @@ function presentation({ revision, sequence }: MapFrame, input: CoreView, camera:
   });
 }
 
-export function createSession(initialize: Initialize, options: SnapshotOptions): MapSession {
+export function createSession(initialize: Initialize, options: SnapshotOptions, reuseBase = false): MapSession {
   let immutable = options.immutable ? new WeakMap<object, unknown>() : undefined;
   let current: Applied | undefined;
   let pending: Pending | undefined;
@@ -279,6 +279,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       if (!request) return;
       const style = request.style;
       const base = previous?.style;
+      let editBase = base;
+      let editInput = previous?.input;
       // A native draw can be blocked on arbitrary user I/O. A progressive
       // download can also outlive its source, even if the new URL is identical.
       // Keep the old backend until validation of the candidate succeeds.
@@ -292,7 +294,13 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       if (!previous || stageImages || (previous.draws && !reusable) || (previous.loading && (
         base?.sources !== style.sources || base.sprite !== style.sprite || base.glyphs !== style.glyphs
       ))) {
-        staged = await initialize(base ?? style, () => {
+        // A staged backend can reuse the plain base across requests. Apply
+        // scoped overlays as private edits, including after an async supersession.
+        if (reuseBase && (previous?.input.overlays?.length || request.input.overlays?.length)) {
+          editBase = request.input.style;
+          editInput = { ...request.input, overlays: undefined };
+        }
+        staged = await initialize(editBase ?? style, () => {
           if (current?.backend === staged) notifyAll(listeners);
         });
         if (!pending) {
@@ -305,17 +313,17 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       const backend = staged ?? previous!.backend;
       // No await between choosing the latest candidate, mutating the
       // backend and publishing its matching view and state.
-      const edits = changesEscaping(previous?.input, input) ? null
-        : base ? planEdits(base, next) : (next === style ? [] : null);
+      const edits = changesEscaping(editInput, input) ? null
+        : editBase ? planEdits(editBase, next) : (next === style ? [] : null);
       const checkFragments = next !== base && (!edits?.length || diagnostics.length > 0);
       const checkBase = () => {
         if (input.style !== previous?.input.style) validateBase(backend, input.style, previous?.input.style);
       };
       // Edits are checked as they apply. Anything else needs the whole declaration checked.
-      if (!edits?.length) checkBase();
+      if (!edits?.length || editBase !== base) checkBase();
       if (checkFragments) validateOverlays(backend, input, previous?.input);
       if (edits === null) {
-        backend.setStyle(styleJson(next), new StyleSnapshot(next));
+        backend.setStyle(styleJson(next), new StyleSnapshot(next, !!input.overlays?.length));
       } else if (edits.length || staged) {
         // init() is lazy. Even an empty batch validates a fresh core without fetching resources.
         try {
@@ -326,7 +334,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
           // This also attributes the failure without validating it all on every paint change.
           if (edits.length) checkBase();
           if (!checkFragments) validateOverlays(backend, input, previous?.input);
-          backend.setStyle(styleJson(next), new StyleSnapshot(next));
+          backend.setStyle(styleJson(next), new StyleSnapshot(next, !!input.overlays?.length));
         }
       }
       if (images !== (staged ? undefined : previous!.images)) {

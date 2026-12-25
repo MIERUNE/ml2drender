@@ -4,7 +4,8 @@ import {createHash} from 'node:crypto';
 import {existsSync, readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 
-const [, , baseline, snapshot, tileFile, binary] = process.argv;
+const compareShared = process.argv.includes('--shared');
+const [, , baseline, snapshot, tileFile, binary] = process.argv.filter(arg => arg !== '--shared');
 assert(baseline && snapshot && tileFile, 'expected baseline checkout, snapshot, tile file and optional Wasm path');
 const [base, candidate] = await Promise.all([baseline, '.'].map(p => import(resolve(p, 'packages/ml2drender/src/index.ts'))));
 const bytes = readFileSync(binary ?? 'packages/ml2drender/wasm/ml2drender_wasm.wasm');
@@ -43,21 +44,27 @@ async function loadResource(url: string) {
 
 const hashes: string[] = [];
 const runs = [];
-for (const sequence of ['0', '1', '12', '1234', '11223344', '5678']) {
+for (const sequence of compareShared ? ['0', '1'] : ['0', '1', '12', '1234', '11223344', '5678']) {
   const cases = [];
-  for (const variant of ['off', 'four', 'budget']) {
+  for (const variant of compareShared ? ['off', 'styles', 'both'] : ['off', 'four', 'budget']) {
     const wasm = await WebAssembly.compile(bytes);
-    const engine = variant === 'budget' ? candidate : base;
-    const options = {wasm, cache: {ttlMs: 0, reuseStyle: variant !== 'off'}, loadResource, imageDecoder: 'wasm'};
+    const engine = compareShared || variant === 'budget' ? candidate : base;
+    const shared = compareShared && variant !== 'off'
+      ? candidate.createCache(variant === 'styles' ? {glyphBytes: 0} : {}) : undefined;
+    const options = {wasm, cache: {ttlMs: 0, reuseStyle: compareShared ? undefined : variant !== 'off', shared}, imageDecoder: 'wasm'};
     cases.push({variant, engine, options});
   }
   // Warm up a complete cycle, then rotate the first variant at every step.
-  for (let step = -sequence.length; step < 24; step++) {
+  for (let step = compareShared ? -3 : -sequence.length; step < (compareShared ? 15 : 24); step++) {
     const id = Number(sequence.at(step % sequence.length));
     for (let i = 0; i < cases.length; i++) {
       const {variant, engine, options} = cases.at((step + i) % cases.length)!;
       const start = performance.now();
-      const r = await engine.MapRenderer.init(styles[id], options);
+      let glyphLoads = 0;
+      const r = await engine.MapRenderer.init(styles[id], {...options, loadResource(url: string) {
+        if (/\d+-\d+\.pbf$/.test(url)) glyphLoads++;
+        return loadResource(url);
+      }});
       const image = await r.renderTile({z: 14, x: 14552, y: 6452, tileSize: 512, margin: 0});
       const ms = performance.now() - start;
       const w = r.backend.wasm;
@@ -67,8 +74,9 @@ for (const sequence of ['0', '1', '12', '1234', '11223344', '5678']) {
       const digest = hash(image.data);
       hashes[id] ??= digest;
       assert.equal(digest, hashes[id]);
-      if (step >= 0) runs.push({sequence, step, variant, ms, live, pages});
+      if (step >= 0) runs.push({sequence, step, variant, ms, live, pages, glyphLoads, size: options.cache.shared?.size});
     }
   }
+  for (const {options} of cases) options.cache.shared?.dispose();
 }
 console.log(JSON.stringify({node: process.version, wasm: hash(bytes), substitutes, hashes, runs}));

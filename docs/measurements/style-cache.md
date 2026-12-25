@@ -41,3 +41,18 @@ node docs/measurements/style-cache.ts /path/to/baseline /path/to/snapshot /path/
 ```
 
 The local snapshot contains `styles/liberty.json`, `styles/americana.json` and `cache/` with URL slashes replaced by `%2F`. These inputs are not bundled. The loader reads local files only. It used Noto Sans Regular 0–255 for 25 missing glyph URLs in both hosts. The 512 px tile uses DPR 1 and no margin. Sequences use 0 for Liberty, 1–4 for Americana with distinct background paints and 5–8 for synthetic styles with 20,000 inline points each outside the view. The synthetic case isolates index costs. The replay excludes network delays, overlapping requests and production Workers memory pressure.
+
+## Explicit cache ownership and decoded glyph reuse
+
+The [shared-cache replay](style-cache.ts) uses the same local snapshot, tile and 25 glyph stand-ins. It creates a fresh renderer and loader closure per draw and compares no cache, an explicit style cache with zero glyph bytes, and an explicit cache with both default budgets. Each variant uses a distinct Wasm instance and renders the same tile three times before 15 measured draws, rotating the order. All 90 measured images matched the RGBA hash for their style.
+
+| Style | No cache ms | Styles ms | Styles and glyphs ms | Glyph loader calls per warm draw | Wasm pages |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Liberty | 12.74 | 10.96 | 9.81 | 105 → 105 → 0 | 130 → 130 → 131 |
+| Americana | 44.67 | 21.23 | 20.73 | 139 → 139 → 0 | 333 → 333 → 333 |
+
+Times are medians. Counts and maximum pages follow the same column order. A warm hit avoids a call to the loader. The local replay has no network delay and cannot predict transfer savings, hit rates when moving to new tiles or total isolate memory. The [samples](shared-cache.json) use sequence 0 for Liberty and 1 for Americana. Run from the checkout containing the shared-cache implementation with its own Wasm build.
+
+```sh
+node docs/measurements/style-cache.ts . /path/to/snapshot /path/to/14-14552-6452.mvt --shared
+```

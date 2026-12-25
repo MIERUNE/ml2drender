@@ -7,7 +7,7 @@
 mod local;
 
 use ml2drender::{
-    CompiledStyle, Projection, Renderer, ScreenCamera, ScreenProjection, View,
+    CompiledStyle, GlyphCache, Projection, Renderer, ScreenCamera, ScreenProjection, View,
     reproject::{ProjectedView, TileMatrixSet},
 };
 use std::cell::RefCell;
@@ -16,6 +16,7 @@ thread_local! {
     // Handles are local to one instance and never recycled. Renderer::from_style
     // clones the Arcs it needs, so eviction cannot invalidate a live renderer.
     static STYLES: RefCell<Handles<CompiledStyle>> = const { RefCell::new(Handles::new()) };
+    static GLYPHS: RefCell<Handles<GlyphCache>> = const { RefCell::new(Handles::new()) };
     static INDEXES: RefCell<Handles<Box<ml2drender::FeatureIndex>>> = const { RefCell::new(Handles::new()) };
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// Numeric results of point, camera and tile matrix queries, read via `xy_ptr`.
@@ -47,6 +48,47 @@ impl<T> Handles<T> {
             self.entries.swap_remove(i);
         }
     }
+}
+
+/// Create a glyph cache of about `limit` bytes to share between renderers.
+#[unsafe(no_mangle)]
+pub extern "C" fn glyph_cache_new(limit: usize) -> u32 {
+    GLYPHS.with_borrow_mut(|caches| caches.insert(GlyphCache::new(limit)))
+}
+
+/// Forget the cached glyphs. Renderers keep those they have used.
+#[unsafe(no_mangle)]
+pub extern "C" fn glyph_cache_clear(handle: u32) {
+    GLYPHS.with_borrow(|caches| {
+        if let Some((_, cache)) = caches.entries.iter().find(|(id, _)| *id == handle) {
+            cache.clear();
+        }
+    });
+}
+
+/// Estimated size of the cached glyphs in bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn glyph_cache_size(handle: u32) -> usize {
+    GLYPHS.with_borrow(|caches| caches.entries.iter().find(|(id, _)| *id == handle).map_or(0, |(_, c)| c.size()))
+}
+
+/// Release the handle. Renderers that use the cache keep it alive.
+#[unsafe(no_mangle)]
+pub extern "C" fn glyph_cache_free(handle: u32) {
+    GLYPHS.with_borrow_mut(|caches| caches.free(handle));
+}
+
+/// Share the glyphs of a cache with a renderer that has not listed its needs yet.
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_set_glyph_cache(r: *mut Renderer, handle: u32) {
+    GLYPHS.with_borrow(|caches| {
+        if let Some((_, cache)) = caches.entries.iter().find(|(id, _)| *id == handle) {
+            unsafe { &mut *r }.set_glyph_cache(cache);
+        }
+    });
 }
 
 /// Release the style handle. Renderers created from it remain valid.

@@ -288,7 +288,7 @@ export interface InitOptions {
    * renderer and reused by later renders; the first render ttlMs or more after they started
    * being kept drops them. With 0, overlapping renders share resources in bounded batches
    * (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time, each with its own).
-   * The last render in each batch releases them.
+   * The last render in each batch releases them, except for glyphs in `cache.shared`.
    * Infinity never expires. Default: 5 minutes.
    * A Wasm session, or a renderer with onInvalidate, keeps drawing expired tiles, images and source
    * documents while it downloads them again, then asks for a redraw. Its sprites and glyphs do not expire.
@@ -300,7 +300,7 @@ export interface InitOptions {
     /** Milliseconds; 0 or `Infinity` included. Default: 300 000 (5 minutes). */
     ttlMs?: number;
     /**
-     * `@ml2drender/wasm` only. Reuse compiled styles across resource expiration. Default is false.
+     * `@ml2drender/wasm` only. Reuse compiled styles across resource expiration. Defaults to false unless an explicit Wasm cache enables it.
      * Each Wasm instance retains up to four styles within an estimated 32 MiB
      * budget for JSON keys, compiled data and inline GeoJSON indexes. Larger
      * styles still render without reuse. With zero TTL, renderers of the same
@@ -721,7 +721,11 @@ export class StyleSnapshot {
   // The compiled snapshot excludes the edits replayed on a fresh core.
   get baseLayerCount(): number { return this.#originalOrder?.length ?? this.#base.layers.length; }
 
-  constructor(style: StyleSpecification) {
+  /** A snapshot containing request-local overlays must never enter the style cache. */
+  readonly composed: boolean;
+
+  constructor(style: StyleSpecification, composed = false) {
+    this.composed = composed;
     this.#base = cloneStyleForProjection(style);
   }
 
