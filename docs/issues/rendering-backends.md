@@ -54,6 +54,19 @@ For labels that pass through core placement, the [terminal](../../crates/cli/src
 
 Test supplying text measurements, line height and anchor snapping **before** placement. Use the accepted placements for both drawing and picking. Include a case where a wide label loses a collision and another candidate fits, and compare results with and without glyph resources.
 
+## Terminal rendering gaps
+
+The [capture loop](../../crates/core/src/lib.rs) marks layers that need pixels with `SceneItem::RequiresRaster`. A visible dashed line or a fill group at 25% opacity can switch the whole frame to Hybrid. The CPU already computes those pixels. The tradeoff is that unrelated roads lose the vector backend's stroke detail for that frame.
+
+| Open question | Test |
+| --- | --- |
+| Can a backend composite a single layer and keep nearby layers as paths? | Overlap two opaque polygons in one translucent group. Apply opacity once and compare the overlap with the rest of the group. Preserve dash phase across tile boundaries. |
+| How should a cell represent a partially covered label? | A later opaque solid fill currently suppresses a label if it covers any occupied cell center. Test translucent groups, patterned fills, lines, circles, raster overlays and icons. Hybrid can also retain rasterized text under a terminal label. |
+| Can a consumer clip without a color buffer? | Compare a transparent map interior with points outside the globe. Preserve nonrectangular tile ownership when projecting adjacent tiles. |
+| Which feature did the user actually see? | Compare the CPU feature index with the final cells for wide labels, hidden candidates and overlapping roads. Preserve feature identity through batching and test the frame currently on screen. |
+| Can the host distinguish approximations from omitted operations? | Track sprite icons, line caps and joins, blur and other effects beyond the current raster marker. Check whether the host can choose a cheaper fallback. |
+| How far does an edit propagate? | Toggle one feature, replace a label and change an offscreen feature. Compare affected cells, bytes written and placement work with a full redraw. |
+
 ## Where to separate drawing from preparation
 
 The two stages below are a working hypothesis. Choose the stage per layer. An SVG or terminal renderer could consume projected ground paths and still need the original height data for buildings.

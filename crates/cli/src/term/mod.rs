@@ -59,6 +59,18 @@ enum TermBackend {
 
 #[cfg(not(target_os = "wasi"))]
 impl TermBackend {
+    fn for_frame(self, scene: Option<&ml2drender::Scene>) -> Self {
+        if self == Self::Vector
+            && scene.is_some_and(|s| {
+                s.items.iter().any(|item| matches!(item, ml2drender::SceneItem::RequiresRaster { .. }))
+            })
+        {
+            Self::Hybrid
+        } else {
+            self
+        }
+    }
+
     fn next(self) -> Self {
         match self {
             Self::Vector => Self::Hybrid,
@@ -108,7 +120,7 @@ fn usage() -> &'static str {
        --size <cols>x<rows>           override terminal size (e.g. 120x40)\n  \
        --aspect <w/h>                 cell width/height ratio (default: probe or 0.5)\n  \
        --mode <braille|ascii|smooth>  glyph mode (default: braille)\n  \
-       --backend <vector|hybrid|rgba> terminal backend (default: vector, or hybrid for mixed raster styles)\n  \
+       --backend <vector|hybrid|rgba> terminal backend (vector falls back to hybrid for raster or unsupported paint)\n  \
        --color <auto|truecolor|256|16|mono> terminal palette (default: auto)\n  \
        --dither <none|ordered> background dithering for indexed colors\n  \
        --mono                         monochrome output without ANSI colors\n  \
@@ -327,7 +339,7 @@ fn set_labels(renderer: &mut Renderer, layers: &[SymbolLayerVisibility], visible
 }
 
 #[cfg(not(target_os = "wasi"))]
-fn extract_style_defaults(style_json: &str) -> Result<([f64; 2], f64, f64, Vec<SymbolLayerVisibility>, bool), String> {
+fn extract_style_defaults(style_json: &str) -> Result<([f64; 2], f64, f64, Vec<SymbolLayerVisibility>), String> {
     let doc: Value = serde_json::from_str(style_json).map_err(|e| format!("invalid style JSON: {e}"))?;
     let center = doc
         .get("center")
@@ -338,17 +350,9 @@ fn extract_style_defaults(style_json: &str) -> Result<([f64; 2], f64, f64, Vec<S
     let zoom = doc.get("zoom").and_then(Value::as_f64).unwrap_or(2.0);
     let bearing = doc.get("bearing").and_then(Value::as_f64).unwrap_or(0.0);
     let mut symbol_layers = Vec::new();
-    let mut has_raster_or_dem = false;
-    let mut can_capture_terrain = true;
     if let Some(layers) = doc.get("layers").and_then(Value::as_array) {
         for layer in layers {
             let ty = layer.get("type").and_then(Value::as_str);
-            if matches!(ty, Some("raster" | "color-relief" | "heatmap"))
-                || (ty == Some("hillshade") && !can_capture_terrain)
-            {
-                has_raster_or_dem = true;
-            }
-            can_capture_terrain &= matches!(ty, Some("background" | "fill"));
             if ty == Some("symbol")
                 && let Some(id) = layer.get("id").and_then(Value::as_str)
             {
@@ -361,7 +365,7 @@ fn extract_style_defaults(style_json: &str) -> Result<([f64; 2], f64, f64, Vec<S
             }
         }
     }
-    Ok((center, zoom, bearing, symbol_layers, has_raster_or_dem))
+    Ok((center, zoom, bearing, symbol_layers))
 }
 
 #[cfg(not(target_os = "wasi"))]
@@ -391,15 +395,14 @@ pub fn run(root: &Path, args: &[String]) {
     if style_json.contains("https://tiles.mapterhorn.com/") {
         eprintln!("Terrain © Mapterhorn https://mapterhorn.com/attribution");
     }
-    let (def_center, def_zoom, def_bearing, symbol_layers, has_raster_or_dem) =
-        match extract_style_defaults(&style_json) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("term: {e}");
-                std::process::exit(1);
-            }
-        };
-    let backend = opts.backend.unwrap_or(if has_raster_or_dem { TermBackend::Hybrid } else { TermBackend::Vector });
+    let (def_center, def_zoom, def_bearing, symbol_layers) = match extract_style_defaults(&style_json) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("term: {e}");
+            std::process::exit(1);
+        }
+    };
+    let backend = opts.backend.unwrap_or(TermBackend::Vector);
     let camera = Camera::new(
         opts.center.unwrap_or(def_center),
         opts.zoom.unwrap_or(def_zoom),
@@ -454,6 +457,7 @@ fn run_once(
     let render_start = Instant::now();
     let (rgba, _animating) = renderer.render_frame_ms(0, None, 0.0).map_err(|e| format!("render: {e:?}"))?;
     let scene = renderer.take_scene();
+    let backend = backend.for_frame(scene.as_ref());
     let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
 
     let (img_w, img_h) = vp.render_size();
@@ -621,6 +625,7 @@ fn run_interactive(
     let mut globe = globe_requested(style_json);
     let mut mode = opts.mode;
     let mut mono = opts.mono;
+    let mut displayed_backend = backend;
     let mut labels_on = true;
     let mut dirty = true;
     let mut needs_refresh = true;
@@ -667,6 +672,8 @@ fn run_interactive(
                     last_feature_index = renderer.take_feature_index();
                     last_screen_cam = renderer.screen_camera();
                     let scene = renderer.take_scene();
+                    displayed_backend = backend.for_frame(scene.as_ref());
+                    let backend = displayed_backend;
 
                     let c0 = Instant::now();
                     let (img_w, img_h) = vp.render_size();
@@ -863,7 +870,7 @@ fn run_interactive(
                             dirty = true;
                         }
                         Key::Char('v') => {
-                            backend = backend.next();
+                            backend = displayed_backend.next();
                             renderer.set_scene_capture(backend != TermBackend::Rgba);
                             dirty = true;
                         }
@@ -1171,6 +1178,27 @@ fn globe_start_and_projection_round_trip() {
 
 #[cfg(all(test, not(target_os = "wasi")))]
 #[test]
+fn vector_fallback_tracks_visible_layers() {
+    use serde_json::json;
+    for (ty, paint) in [("fill", json!({"fill-layer-opacity":0.25})), ("line", json!({"line-dasharray":[2,4]}))] {
+        let style = json!({"version":8, "sources":{"s":{"type":"geojson","data":{
+            "type":"Polygon","coordinates":[[[-8,-5],[8,-5],[8,5],[-8,5],[-8,-5]]]
+        }}}, "layers":[{"id":"test","minzoom":1,"type":ty,"source":"s","paint":paint}]});
+        let view = |zoom| Camera::new([0., 0.], zoom, 0.).view(&Viewport::new(0, 0, 60, 20, 0.5));
+        let mut r = Renderer::new(&style.to_string(), view(0.)).unwrap();
+        r.enable_scene_capture();
+        for (zoom, expected) in [(0., TermBackend::Vector), (1., TermBackend::Hybrid), (0., TermBackend::Vector)] {
+            r.set_view(view(zoom));
+            r.render().unwrap();
+            let scene = r.take_scene().unwrap();
+            assert_eq!(TermBackend::Vector.for_frame(Some(&scene)), expected);
+            assert_eq!(TermBackend::Rgba.for_frame(Some(&scene)), TermBackend::Rgba);
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+#[test]
 fn mapterhorn_shades_the_base_before_vector_strokes() {
     let mut style = r##"{"version":8,"sources":{"roads":{"type":"geojson","data":{
         "type":"LineString","coordinates":[[138.6,35.36],[138.85,35.36]]}}},
@@ -1178,7 +1206,6 @@ fn mapterhorn_shades_the_base_before_vector_strokes() {
         {"id":"road","type":"line","source":"roads","paint":{"line-color":"#38dc5c","line-width":3}}]}"##
         .to_owned();
     assert!(add_hillshade(&mut style).unwrap());
-    assert!(!extract_style_defaults(&style).unwrap().4);
     assert!(!add_hillshade(&mut style).unwrap());
     let vp = Viewport::new(0, 0, 64, 24, 0.5);
     let view = Camera::new([138.727, 35.36], 9., 0.).view(&vp);
@@ -1196,6 +1223,7 @@ fn mapterhorn_shades_the_base_before_vector_strokes() {
         }
         let rgba = renderer.render().unwrap();
         let scene = renderer.take_scene().unwrap();
+        assert_eq!(TermBackend::Vector.for_frame(Some(&scene)), TermBackend::Vector);
         let mut grid = CellGrid::new(64, 24);
         scene_render::render_scene_vectors(
             &scene,
@@ -1222,7 +1250,6 @@ fn style_hillshade_takes_precedence_over_mapterhorn() {
     let mut style = json.to_owned();
     assert!(!add_hillshade(&mut style).unwrap());
     assert_eq!(style, json);
-    assert!(!extract_style_defaults(&style).unwrap().4);
     let renderer = Renderer::new(&style, ml2drender::View::tile(0, 0, 0, 512)).unwrap();
     let needs = renderer.needs();
     assert!(!needs.is_empty());
@@ -1357,7 +1384,7 @@ fn term_frame_bench() {
         if globe {
             style_json = projected_style(&style_json, true).unwrap();
         }
-        let (def_c, def_z, def_b, _, _) = extract_style_defaults(&style_json).unwrap();
+        let (def_c, def_z, def_b, _) = extract_style_defaults(&style_json).unwrap();
         let base_cam = Camera::new(center_ov.unwrap_or(def_c), zoom_ov.unwrap_or(def_z), def_b);
 
         let load_all = |r: &mut Renderer, loader: &mut tty::ResourceLoader| {

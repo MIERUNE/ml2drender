@@ -56,6 +56,7 @@ pub struct SceneScratch {
     overlay: Vec<StrokeDot>,
     xs: Vec<f64>,
     occupied: Vec<bool>,
+    last_cover: Vec<usize>,
     labels: Vec<(usize, f64, usize)>,
 }
 
@@ -190,18 +191,12 @@ pub fn render_scene_vectors_with_scratch(
                 let clip_x1 = ((clip[2] as f64 * sx).ceil() as usize).min(dot_w);
                 let clip_y1 = ((clip[3] as f64 * sy).ceil() as usize).min(dot_h);
                 if color[3] > 0 && clip_x0 < clip_x1 && clip_y0 < clip_y1 {
-                    scanline_fill(
-                        surface,
-                        overlay,
-                        dot_w,
-                        points,
-                        ring_lens,
-                        sx,
-                        sy,
-                        [clip_x0, clip_y0, clip_x1, clip_y1],
-                        *color,
-                        xs,
-                    );
+                    fill_spans(points, ring_lens, sx, sy, [clip_x0, clip_y0, clip_x1, clip_y1], xs, |y, x0, x1| {
+                        let span = y * dot_w + x0..y * dot_w + x1;
+                        for (px, dot) in surface[span.clone()].iter_mut().zip(&mut overlay[span]) {
+                            cover(px, dot, *color);
+                        }
+                    });
                 }
                 if let Some(oc) = outline
                     && oc[3] > 0
@@ -299,7 +294,7 @@ pub fn render_scene_vectors_with_scratch(
                 }
                 order = order.saturating_add(1);
             }
-            SceneItem::Terrain { .. } | SceneItem::Label { .. } => {}
+            SceneItem::Terrain { .. } | SceneItem::Label { .. } | SceneItem::RequiresRaster { .. } => {}
         }
     }
 
@@ -433,8 +428,10 @@ pub fn overlay_scene_labels_with_scratch(
         return 0;
     }
     scratch.labels.clear();
+    let mut first_label = scene.items.len();
     for (idx, item) in scene.items.iter().enumerate().rev() {
         if let SceneItem::Label { layer_id, sort_key, .. } = item {
+            first_label = idx;
             scratch.labels.push((*layer_id, *sort_key, idx));
         }
     }
@@ -449,6 +446,43 @@ pub fn overlay_scene_labels_with_scratch(
 
     let cols = usize::from(pane_cols);
     let rows = usize::from(pane_rows);
+    // Only interleaved styles need this grid. Record the last opaque cover at each
+    // cell center so a lower label can be rejected before it reserves any cells.
+    let last_cover = &mut scratch.last_cover;
+    last_cover.clear();
+    let sx = cols as f64 / scene.width as f64;
+    let sy = rows as f64 / scene.height as f64;
+    for (idx, item) in scene.items.iter().enumerate().skip(first_label + 1) {
+        let mut mark = |points: &[[f64; 2]], lengths: &[usize], clip: [usize; 4]| {
+            let col = |v: usize| ((v as f64 * sx - 0.5).ceil() as usize).min(cols);
+            let row = |v: usize| ((v as f64 * sy - 0.5).ceil() as usize).min(rows);
+            fill_spans(
+                points,
+                lengths,
+                sx,
+                sy,
+                [col(clip[0]), row(clip[1]), col(clip[2]), row(clip[3])],
+                &mut scratch.xs,
+                |y, x0, x1| {
+                    last_cover.resize(cols * rows, 0);
+                    last_cover[y * cols + x0..y * cols + x1].fill(idx);
+                },
+            );
+        };
+        match item {
+            SceneItem::Fill { color, points, ring_lens, clip, .. } if color[3] == 255 => mark(points, ring_lens, *clip),
+            SceneItem::FillTriangles { color, verts, clip } if color[3] == 255 => {
+                for tri in verts.as_chunks::<3>().0 {
+                    mark(tri, &[3], *clip);
+                }
+            }
+            SceneItem::Background { color } if color[3] == 255 => {
+                last_cover.resize(cols * rows, 0);
+                last_cover.fill(idx);
+            }
+            _ => {}
+        }
+    }
     scratch.occupied.clear();
     scratch.occupied.resize(cols * rows, false);
     let occupied = &mut scratch.occupied;
@@ -494,7 +528,10 @@ pub fn overlay_scene_labels_with_scratch(
             let c0 = start_col as usize;
             let pad_l = c0.saturating_sub(1);
             let pad_r = (c0 + w + 1).min(cols);
-            if (pad_l..pad_r).any(|c| occupied[r * cols + c]) {
+            if (pad_l..pad_r).any(|c| occupied[r * cols + c])
+                || (!last_cover.is_empty()
+                    && last_cover[r * cols + c0..r * cols + c0 + w].iter().any(|&cover| cover > idx))
+            {
                 fits = false;
                 break;
             }
@@ -843,17 +880,14 @@ fn scanline_triangle(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scanline_fill(
-    surface: &mut [[u8; 3]],
-    overlay: &mut [StrokeDot],
-    w: usize,
+fn fill_spans(
     points: &[[f64; 2]],
     ring_lens: &[usize],
     sx: f64,
     sy: f64,
     clip: [usize; 4],
-    color: [u8; 4],
     xs: &mut Vec<f64>,
+    mut span: impl FnMut(usize, usize, usize),
 ) {
     let [cx0, cy0, cx1, cy1] = clip;
     let mut min_y = f64::INFINITY;
@@ -893,15 +927,11 @@ fn scanline_fill(
             continue;
         }
         xs.sort_by(f64::total_cmp);
-        let row = &mut surface[y * w..(y + 1) * w];
-        let dots = &mut overlay[y * w..(y + 1) * w];
         for pair in xs.as_chunks::<2>().0 {
             let x0 = ((pair[0] - 0.5).ceil().max(cx0 as f64) as usize).min(cx1);
             let x1 = ((pair[1] - 0.5).ceil().max(cx0 as f64) as usize).min(cx1);
             if x0 < x1 {
-                for (px, dot) in row[x0..x1].iter_mut().zip(&mut dots[x0..x1]) {
-                    cover(px, dot, color);
-                }
+                span(y, x0, x1);
             }
         }
     }
@@ -1365,6 +1395,40 @@ mod tests {
         let actual = draw(&scene);
         scene.items.remove(0);
         assert_eq!(actual, draw(&scene));
+    }
+
+    #[test]
+    fn later_opaque_fills_hide_whole_labels_but_respect_holes_and_clips() {
+        let label = SceneItem::Label {
+            layer_id: 0,
+            text: "駅".into(),
+            anchor: [4., 2.],
+            layout: Default::default(),
+            color: [255; 4],
+            halo: None,
+            sort_key: 0.,
+        };
+        let fill = |alpha, clip, hole| {
+            let mut points = vec![[0., 0.], [8., 0.], [8., 4.], [0., 4.]];
+            let mut ring_lens = vec![4];
+            if hole {
+                points.extend([[2., 1.], [2., 3.], [6., 3.], [6., 1.]]);
+                ring_lens.push(4);
+            }
+            SceneItem::Fill { points, ring_lens, clip, color: [0, 0, 0, alpha], outline: None }
+        };
+        let mut scratch = SceneScratch::default();
+        let mut count = |items| {
+            let scene = Scene { width: 8, height: 4, items };
+            overlay_scene_labels_with_scratch(&scene, &mut CellGrid::new(4, 1), 0, 0, 4, 1, false, &mut scratch)
+        };
+        let all = [0, 0, 8, 4];
+        assert_eq!(count(vec![label.clone(), fill(255, all, false)]), 0);
+        assert_eq!(count(vec![fill(255, all, false), label.clone()]), 1);
+        assert_eq!(count(vec![label.clone(), fill(128, all, false)]), 1);
+        assert_eq!(count(vec![label.clone(), fill(255, all, true)]), 1);
+        assert_eq!(count(vec![label.clone(), fill(255, [0, 0, 2, 4], false)]), 1);
+        assert_eq!(count(vec![label, fill(255, [0, 0, 4, 4], false)]), 0);
     }
 
     #[test]

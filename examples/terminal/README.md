@@ -47,7 +47,7 @@ To change providers, set `sources.omt.url` to an OpenMapTiles-compatible TileJSO
 
 [OpenFreeMap](https://openfreemap.org/) © [OpenMapTiles](https://openmaptiles.org/) · Data from [OpenStreetMap](https://www.openstreetmap.org/copyright). Retain these credits when sharing output. The terminal view does not display source attribution automatically.
 
-Land use and land cover provide background colors. Forests, grassland, farmland, wetlands, sand, rock and ice remain visible inside park boundaries. Building footprints appear at z14 and outlines at z17. Roads and railways draw above these surfaces. The vector backend places text and emoji last, so the background never reserves label space.
+Land use and land cover provide background colors. Forests, grassland, farmland, wetlands, sand, rock and ice remain visible inside park boundaries. Building footprints appear at z14 and outlines at z17. Roads and railways draw above these surfaces. The terminal omits a whole label if a later opaque background or solid fill covers the center of any of its cells. Holes and rectangular clips leave room for labels. Translucent fills do not tint the text.
 
 ### Globe view
 
@@ -57,7 +57,7 @@ target/release/ml2drender term examples/terminal/omt.json --globe
 
 `--globe` starts at zoom 0 unless you pass `--zoom`. Use `--center 10,49` to center Europe. Press `g` to switch between Globe and Mercator while keeping the center, zoom, bearing and label visibility. Zoom out to see the curvature. The status bar shows `globe (flat)` when a globe style transitions to Mercator at high zoom. Pressing `g` there also changes the projection you will see after zooming out.
 
-Both projections use Vector for vector styles so roads and borders stay in the foreground. A single hillshade layer above background and fill layers also works in Vector. Raster, color-relief, heatmap and other hillshade arrangements default to Hybrid. An explicit `--backend` or a manual choice with `v` overrides this. The CLI changes the projection in memory and leaves the style file untouched.
+Both projections prefer Vector. A single hillshade layer above backgrounds and fills can supply the shaded base. When a visible layer needs raster imagery, color relief, heatmaps, other hillshade arrangements, patterns, line gradients, dashes or offscreen group compositing, the CLI uses Hybrid for that frame. This also applies to `--backend vector`. The status bar and `--stats` show the effective backend. Hybrid uses the CPU image for the entire base and adds readable terminal labels. Choose `--backend rgba` for the CPU image alone. The CLI leaves the style file untouched.
 
 ### Boundaries and place names
 

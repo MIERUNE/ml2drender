@@ -157,6 +157,10 @@ impl Default for LabelLayout {
 /// One captured vector primitive or placed text/emoji label in style draw order.
 #[derive(Clone, Debug)]
 pub enum SceneItem {
+    /// The vector primitives cannot reproduce this layer. Use the composited frame for the base.
+    RequiresRaster {
+        layer_id: usize,
+    },
     Background {
         color: [u8; 4],
     },

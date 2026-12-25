@@ -3587,6 +3587,19 @@ impl Renderer {
             if !visible[i] {
                 continue;
             }
+            #[cfg(feature = "scene-capture")]
+            if let Some(scene) = scene.as_mut() {
+                use crate::expression::style::Paint;
+                let paint = layer.paint_properties();
+                let needs_pixels = match layer.layer_type() {
+                    LayerType::Background => paint.is_set(Paint::BackgroundPattern),
+                    LayerType::Raster | LayerType::ColorRelief | LayerType::Heatmap => true,
+                    _ => false,
+                };
+                if needs_pixels {
+                    scene.items.push(SceneItem::RequiresRaster { layer_id: i });
+                }
+            }
             let direct = direct(layer);
             // A skipped raster must not split a pending Mercator picture or allocate a blend target.
             let raster = if layer.layer_type() == &LayerType::Raster {
@@ -3750,6 +3763,10 @@ impl Renderer {
                         // Keep a single shaded base below vector strokes and labels.
                         let pixels = main.px.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
                         scene.items.push(SceneItem::Terrain { pixels });
+                    } else if layer.layer_type() == &LayerType::Hillshade
+                        && let Some(scene) = scene.as_mut()
+                    {
+                        scene.items.push(SceneItem::RequiresRaster { layer_id: i });
                     }
                 }
                 continue;
@@ -3781,6 +3798,28 @@ impl Renderer {
             let clip = main.clip;
             let mut offscreen = (layer_opacity < 1.0 || blend != render::raster::LayerBlend::Normal)
                 .then(|| render::raster::Target { clip, ..render::raster::Target::new(lw, lh) });
+            // A per-feature alpha cannot represent group opacity on overlapping geometry.
+            #[cfg(feature = "scene-capture")]
+            let vector_scene = scene.as_mut().and_then(|s| {
+                use crate::expression::style::Paint;
+                let paint = layer.paint_properties();
+                let needs_pixels = offscreen.is_some()
+                    || match layer.layer_type() {
+                        LayerType::Fill => paint.is_set(Paint::FillPattern),
+                        LayerType::Line => {
+                            paint.is_set(Paint::LineDasharray)
+                                || paint.is_set(Paint::LinePattern)
+                                || paint.is_set(Paint::LineGradient)
+                        }
+                        _ => false,
+                    };
+                if needs_pixels {
+                    s.items.push(SceneItem::RequiresRaster { layer_id: i });
+                    None
+                } else {
+                    Some(s)
+                }
+            });
             let dest = offscreen.as_mut().unwrap_or(&mut *main);
             let resolved = frame.get(self, name, src);
             self.with_tiles(resolved, lctx, src, layer, (lw, lh, clip), |tiles| match layer.layer_type() {
@@ -3793,7 +3832,7 @@ impl Renderer {
                         if opaque_drawn[i] { render::Pass::Translucent } else { render::Pass::All },
                         index.as_deref_mut(),
                         #[cfg(feature = "scene-capture")]
-                        scene.as_mut(),
+                        vector_scene,
                     );
                 }
                 LayerType::Line => {
@@ -3815,7 +3854,7 @@ impl Renderer {
                         has_pattern,
                         index.as_deref_mut(),
                         #[cfg(feature = "scene-capture")]
-                        scene.as_mut(),
+                        vector_scene,
                     )
                 }
                 LayerType::Circle => render::draw_circle(
@@ -3825,7 +3864,7 @@ impl Renderer {
                     tiles,
                     index.as_deref_mut(),
                     #[cfg(feature = "scene-capture")]
-                    scene.as_mut(),
+                    vector_scene,
                 ),
                 LayerType::Heatmap => {
                     let colors = render::heatmap::draw_heatmap(dest, layer, lctx, tiles);
