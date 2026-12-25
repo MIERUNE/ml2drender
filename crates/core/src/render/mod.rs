@@ -2894,6 +2894,13 @@ pub fn draw_fill(
                 }
                 #[cfg(feature = "scene-capture")]
                 if let Some(scene) = scene.as_deref_mut()
+                    && matches!(paint, FillPaint::Pattern { .. })
+                    && opacity >= 0.01
+                {
+                    scene.require_raster(layer.index);
+                }
+                #[cfg(feature = "scene-capture")]
+                if let Some(scene) = scene.as_deref_mut()
                     && !ctx.transform.is_projected()
                     && let FillPaint::Color(c) = paint
                 {

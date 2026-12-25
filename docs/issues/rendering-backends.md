@@ -56,12 +56,12 @@ Test supplying text measurements, line height and anchor snapping **before** pla
 
 ## Terminal rendering gaps
 
-The [capture loop](../../crates/core/src/lib.rs) marks layers that need pixels with `SceneItem::RequiresRaster`. A visible dashed line or a fill group at 25% opacity can switch the whole frame to Hybrid. The CPU already computes those pixels. The tradeoff is that unrelated roads lose the vector backend's stroke detail for that frame.
+The [capture loop](../../crates/core/src/lib.rs) marks layers that drew something needing pixels with `SceneItem::RequiresRaster`. A visible dashed line or a fill group at 25% opacity can switch the whole frame to Hybrid. The CPU already computes those pixels. The tradeoff is that unrelated roads lose the vector backend's stroke detail for that frame.
 
 | Open question | Test |
 | --- | --- |
 | Can a backend composite a single layer and keep nearby layers as paths? | Overlap two opaque polygons in one translucent group. Apply opacity once and compare the overlap with the rest of the group. Preserve dash phase across tile boundaries. |
-| How should a cell represent a partially covered label? | A later opaque solid fill currently suppresses a label if it covers any occupied cell center. Test translucent groups, patterned fills, lines, circles, raster overlays and icons. Hybrid can also retain rasterized text under a terminal label. |
+| How should a cell represent a partially covered label? | A later opaque solid fill currently suppresses a label if it covers any occupied cell center. Test translucent groups, patterned fills, lines, circles, raster overlays and icons. Captured frames omit symbol text, so Hybrid shows only terminal labels. Images inside text are omitted too. |
 | Can a consumer clip without a color buffer? | Compare a transparent map interior with points outside the globe. Preserve nonrectangular tile ownership when projecting adjacent tiles. |
 | Which feature did the user actually see? | Compare the CPU feature index with the final cells for wide labels, hidden candidates and overlapping roads. Preserve feature identity through batching and test the frame currently on screen. |
 | Can the host distinguish approximations from omitted operations? | Track sprite icons, line caps and joins, blur and other effects beyond the current raster marker. Check whether the host can choose a cheaper fallback. |

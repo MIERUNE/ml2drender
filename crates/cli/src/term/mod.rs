@@ -1199,6 +1199,135 @@ fn vector_fallback_tracks_visible_layers() {
 
 #[cfg(all(test, not(target_os = "wasi")))]
 #[test]
+fn vector_fallback_requires_drawn_pixels() {
+    use serde_json::json;
+    let view = Camera::new([0., 0.], 1., 0.).view(&Viewport::new(0, 0, 60, 20, 0.5));
+    let png = ml2drender::encode_png(&[128, 200, 0, 255].repeat(256 * 256), 256, 256).unwrap();
+    let tiled = |ty: &str| json!({"type":ty,"tileSize":256,"tiles":["https://example.org/{z}/{x}/{y}.png"]});
+    let polygon = json!({"type":"geojson","data":{"type":"Polygon","coordinates":[[[-8,-5],[8,-5],[8,5],[-8,-5]]]}});
+    let point = json!({"type":"geojson","data":{"type":"Point","coordinates":[0,0]}});
+    let none = json!(["==", ["get", "missing"], true]);
+    let all = json!(true);
+    let (vector, hybrid) = (TermBackend::Vector, TermBackend::Hybrid);
+    for globe in [false, true] {
+        for (ty, source, paint, filter, loaded, expected) in [
+            ("raster", tiled("raster"), json!({}), None, true, hybrid),
+            ("raster", tiled("raster"), json!({}), None, false, vector),
+            ("raster", tiled("raster"), json!({"raster-opacity":0}), None, true, vector),
+            (
+                "color-relief",
+                tiled("raster-dem"),
+                json!({"color-relief-color":["interpolate",["linear"],["elevation"],0,"#000",9000,"#fff"]}),
+                None,
+                true,
+                hybrid,
+            ),
+            (
+                "color-relief",
+                tiled("raster-dem"),
+                json!({"color-relief-color":["interpolate",["linear"],["elevation"],0,"#000",9000,"#fff"]}),
+                None,
+                false,
+                vector,
+            ),
+            (
+                "color-relief",
+                tiled("raster-dem"),
+                json!({"color-relief-color":["interpolate",["linear"],["elevation"],0,"#000",9000,"#fff"],"color-relief-opacity":0}),
+                None,
+                true,
+                vector,
+            ),
+            ("hillshade", tiled("raster-dem"), json!({}), None, false, vector),
+            ("line", polygon.clone(), json!({"line-dasharray":[2,4]}), Some(&all), true, hybrid),
+            ("line", polygon.clone(), json!({"line-dasharray":[2,4]}), Some(&none), true, vector),
+            ("line", polygon.clone(), json!({"line-dasharray":[2,4],"line-opacity":0}), Some(&all), true, vector),
+            ("fill", polygon.clone(), json!({"fill-layer-opacity":0.25}), Some(&all), true, hybrid),
+            ("fill", polygon.clone(), json!({"fill-layer-opacity":0.25}), Some(&none), true, vector),
+            ("fill", polygon.clone(), json!({"fill-pattern":"missing"}), Some(&all), true, vector),
+            ("heatmap", point.clone(), json!({}), Some(&all), true, hybrid),
+            ("heatmap", point.clone(), json!({}), Some(&none), true, vector),
+        ] {
+            let mut layer = json!({"id":"test","type":ty,"source":"s","paint":paint});
+            if let Some(filter) = filter {
+                layer["filter"] = filter.clone();
+            }
+            let style = json!({"version":8,"sources":{"s":source},"layers":[layer]}).to_string();
+            let mut r = Renderer::new(&projected_style(&style, globe).unwrap(), view).unwrap();
+            r.enable_scene_capture();
+            loop {
+                let needs = r.needs();
+                if needs.is_empty() {
+                    break;
+                }
+                for resource in needs {
+                    r.provide(&resource.url, loaded.then_some(png.as_slice()));
+                }
+            }
+            r.render().unwrap();
+            let scene = r.take_scene().unwrap();
+            assert_eq!(vector.for_frame(Some(&scene)), expected, "globe {globe}, {ty} {paint} {filter:?} {loaded}");
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+#[test]
+fn captured_text_stays_out_of_the_frame() {
+    use serde_json::json;
+    // One solid 10 x 10 glyph for "A" in a glyph range.
+    let field = |tag: u8, bytes: &[u8]| {
+        let mut out = vec![tag << 3 | 2];
+        let mut n = bytes.len();
+        while n >= 128 {
+            out.push(n as u8 | 128);
+            n >>= 7;
+        }
+        out.push(n as u8);
+        out.extend(bytes);
+        out
+    };
+    let mut glyph = vec![1 << 3, 65];
+    glyph.extend(field(2, &[255; 16 * 16]));
+    glyph.extend([3 << 3, 10, 4 << 3, 10, 5 << 3, 0, 6 << 3, 0, 7 << 3, 12]);
+    let stack = [field(1, b"Test"), field(2, b"0-255"), field(3, &glyph)].concat();
+    let glyphs = field(1, &stack);
+
+    let render = |text: bool, capture: &[bool]| {
+        let mut layers = vec![json!({"id":"bg","type":"background","paint":{"background-color":"#fff"}})];
+        if text {
+            layers.push(json!({"id":"label","type":"symbol","source":"s",
+                "layout":{"text-field":"A","text-font":["Test"],"text-size":32}}));
+        }
+        let style = json!({"version":8,"glyphs":"https://example.org/{fontstack}/{range}.pbf",
+            "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},"layers":layers});
+        let view = Camera::new([0., 0.], 1., 0.).view(&Viewport::new(0, 0, 60, 20, 0.5));
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        let mut last = None;
+        for &enabled in capture {
+            r.set_scene_capture(enabled);
+            for resource in r.needs() {
+                r.provide(&resource.url, Some(&glyphs));
+            }
+            let rgba = r.render().unwrap();
+            last = Some((rgba, r.take_scene()));
+        }
+        last.unwrap()
+    };
+    let (blank, _) = render(false, &[false]);
+    let (with_text, _) = render(true, &[false]);
+    assert_ne!(with_text, blank);
+    let (captured, scene) = render(true, &[true]);
+    assert_eq!(captured, blank);
+    let labels = scene.unwrap().items.iter().filter(|i| matches!(i, ml2drender::SceneItem::Label { .. })).count();
+    assert_eq!(labels, 1);
+    // Switching to the RGBA backend restores the glyphs, and switching back removes them.
+    assert_eq!(render(true, &[true, false]).0, with_text);
+    assert_eq!(render(true, &[false, true, false, true]).0, blank);
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+#[test]
 fn mapterhorn_shades_the_base_before_vector_strokes() {
     let mut style = r##"{"version":8,"sources":{"roads":{"type":"geojson","data":{
         "type":"LineString","coordinates":[[138.6,35.36],[138.85,35.36]]}}},

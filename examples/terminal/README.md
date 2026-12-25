@@ -57,7 +57,7 @@ target/release/ml2drender term examples/terminal/omt.json --globe
 
 `--globe` starts at zoom 0 unless you pass `--zoom`. Use `--center 10,49` to center Europe. Press `g` to switch between Globe and Mercator while keeping the center, zoom, bearing and label visibility. Zoom out to see the curvature. The status bar shows `globe (flat)` when a globe style transitions to Mercator at high zoom. Pressing `g` there also changes the projection you will see after zooming out.
 
-Both projections prefer Vector. A single hillshade layer above backgrounds and fills can supply the shaded base. When a visible layer needs raster imagery, color relief, heatmaps, other hillshade arrangements, patterns, line gradients, dashes or offscreen group compositing, the CLI uses Hybrid for that frame. This also applies to `--backend vector`. The status bar and `--stats` show the effective backend. Hybrid uses the CPU image for the entire base and adds readable terminal labels. Choose `--backend rgba` for the CPU image alone. The CLI leaves the style file untouched.
+Both projections prefer Vector. A single hillshade layer above backgrounds and fills can supply the shaded base. When a layer actually draws raster imagery, color relief, heatmaps, other hillshade arrangements, patterns, line gradients, dashes or an offscreen group, the CLI uses Hybrid for that frame. Layers with no loaded tiles, matching features or opacity do not trigger it. This also applies to `--backend vector`. The status bar and `--stats` show the effective backend. Hybrid uses the CPU image without its symbol text for the entire base and adds readable terminal labels. Choose `--backend rgba` for the CPU image alone. The CLI leaves the style file untouched.
 
 ### Boundaries and place names
 

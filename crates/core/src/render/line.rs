@@ -1282,7 +1282,12 @@ pub fn draw_line(
         if let Some(scene) = scene.as_deref_mut()
             && !transparent
         {
-            bucket.capture_scene(scene, layer, ctx, tf, tr, shared, tile_clip);
+            // A data-driven dash is unresolved here and may differ by feature.
+            if has_pattern || has_gradient || tile_dash != Some(None) {
+                scene.require_raster(layer.index);
+            } else {
+                bucket.capture_scene(scene, layer, ctx, tf, tr, shared, tile_clip);
+            }
         }
         if transparent {
             continue;

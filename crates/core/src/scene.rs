@@ -16,6 +16,13 @@ impl Scene {
         Self { width, height, items: Vec::new() }
     }
 
+    /// Mark a layer that drew something the vector primitives cannot reproduce.
+    pub(crate) fn require_raster(&mut self, layer_id: usize) {
+        if !matches!(self.items.last(), Some(SceneItem::RequiresRaster { layer_id: last }) if *last == layer_id) {
+            self.items.push(SceneItem::RequiresRaster { layer_id });
+        }
+    }
+
     pub(crate) fn push_background(&mut self, color: [u8; 4]) {
         if color[3] > 0 {
             self.items.push(SceneItem::Background { color });
@@ -157,7 +164,7 @@ impl Default for LabelLayout {
 /// One captured vector primitive or placed text/emoji label in style draw order.
 #[derive(Clone, Debug)]
 pub enum SceneItem {
-    /// The vector primitives cannot reproduce this layer. Use the composited frame for the base.
+    /// This layer drew something the vector primitives cannot reproduce. Use the composited frame for the base.
     RequiresRaster {
         layer_id: usize,
     },

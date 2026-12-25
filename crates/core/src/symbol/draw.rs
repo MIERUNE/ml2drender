@@ -521,6 +521,8 @@ fn draw_pass(
                 );
             }
         }
+        // The consumer draws the captured text. Glyphs in the frame would show through around it.
+        return;
     }
 
     if items.is_empty() {

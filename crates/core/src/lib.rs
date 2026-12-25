@@ -1579,14 +1579,15 @@ impl Renderer {
 
     #[cfg(feature = "scene-capture")]
     /// Toggle pre-rasterization scene capture. Disabling drops the last scene without evicting buckets.
+    /// While enabled, the frame omits symbol text (including images inside it), which the scene holds as labels.
     pub fn set_scene_capture(&mut self, enabled: bool) {
         if self.scene_capture == enabled {
             return;
         }
         self.scene_capture = enabled;
         self.captured_scene = None;
+        self.invalidate_frame();
         if enabled {
-            self.invalidate_frame();
             for src in self.sources.values_mut() {
                 src.buckets.get_mut().clear();
             }
@@ -3587,19 +3588,6 @@ impl Renderer {
             if !visible[i] {
                 continue;
             }
-            #[cfg(feature = "scene-capture")]
-            if let Some(scene) = scene.as_mut() {
-                use crate::expression::style::Paint;
-                let paint = layer.paint_properties();
-                let needs_pixels = match layer.layer_type() {
-                    LayerType::Background => paint.is_set(Paint::BackgroundPattern),
-                    LayerType::Raster | LayerType::ColorRelief | LayerType::Heatmap => true,
-                    _ => false,
-                };
-                if needs_pixels {
-                    scene.items.push(SceneItem::RequiresRaster { layer_id: i });
-                }
-            }
             let direct = direct(layer);
             // A skipped raster must not split a pending Mercator picture or allocate a blend target.
             let raster = if layer.layer_type() == &LayerType::Raster {
@@ -3609,6 +3597,12 @@ impl Renderer {
             } else {
                 None
             };
+            #[cfg(feature = "scene-capture")]
+            if let (Some(scene), Some((src, ..))) = (scene.as_mut(), &raster)
+                && self.has_raster(src)
+            {
+                scene.require_raster(i);
+            }
             let blended_raster = warp.is_some()
                 && raster.as_ref().is_some_and(|(_, _, blend)| *blend != render::raster::LayerBlend::Normal);
             if let (Some(wp), Some(o), true) = (&draw_warp, &mut out, (direct || blended_raster) && warped_pending) {
@@ -3706,8 +3700,13 @@ impl Renderer {
                         scene.push_background(scene::rgba8(c));
                     }
                 }
-                if !opaque_drawn[i] {
-                    render::draw_background(main, layer, lctx, render::Pass::All);
+                let _drawn = opaque_drawn[i] || render::draw_background(main, layer, lctx, render::Pass::All);
+                #[cfg(feature = "scene-capture")]
+                if _drawn
+                    && layer.paint_properties().is_set(crate::expression::style::Paint::BackgroundPattern)
+                    && let Some(scene) = scene.as_mut()
+                {
+                    scene.require_raster(i);
                 }
                 continue;
             }
@@ -3743,30 +3742,40 @@ impl Renderer {
             }
             if layer.layer_type() == &LayerType::Hillshade || layer.layer_type() == &LayerType::ColorRelief {
                 if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
-                    if let Some(wp) = &draw_warp {
-                        self.draw_direct_dem_layer(main, wp, layer, lctx, src);
+                    let drawn = if let Some(wp) = &draw_warp {
+                        self.draw_direct_dem_layer(main, wp, layer, lctx, src)
                     } else {
-                        let drawn = self.draw_dem_layer(main, layer, lctx, src, lw, lh);
-                        warped_pending |= warp.is_some() && drawn;
-                    }
+                        self.draw_dem_layer(main, layer, lctx, src, lw, lh)
+                    };
+                    warped_pending |= draw_warp.is_none() && warp.is_some() && drawn;
                     #[cfg(feature = "scene-capture")]
-                    if let Some(scene) = scene.as_mut()
-                        && layer.layer_type() == &LayerType::Hillshade
-                        && (main.w, main.h) == (scene.width, scene.height)
-                        && scene.items.iter().all(|item| {
-                            matches!(
-                                item,
-                                SceneItem::Background { .. } | SceneItem::Fill { .. } | SceneItem::FillTriangles { .. }
-                            )
-                        })
-                    {
-                        // Keep a single shaded base below vector strokes and labels.
-                        let pixels = main.px.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-                        scene.items.push(SceneItem::Terrain { pixels });
-                    } else if layer.layer_type() == &LayerType::Hillshade
-                        && let Some(scene) = scene.as_mut()
-                    {
-                        scene.items.push(SceneItem::RequiresRaster { layer_id: i });
+                    if let Some(scene) = scene.as_mut() {
+                        let hillshade = layer.layer_type() == &LayerType::Hillshade;
+                        if hillshade
+                            && (main.w, main.h) == (scene.width, scene.height)
+                            && scene.items.iter().all(|item| {
+                                matches!(
+                                    item,
+                                    SceneItem::Background { .. }
+                                        | SceneItem::Fill { .. }
+                                        | SceneItem::FillTriangles { .. }
+                                )
+                            })
+                        {
+                            // Keep a single shaded base below vector strokes and labels.
+                            let pixels = main.px.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+                            scene.items.push(SceneItem::Terrain { pixels });
+                        } else if drawn
+                            && (hillshade
+                                || render::num(&lctx.paint(
+                                    layer,
+                                    crate::expression::style::Paint::ColorReliefOpacity,
+                                    None,
+                                    &render::dummy_tile(),
+                                )) > 0.0)
+                        {
+                            scene.require_raster(i);
+                        }
                     }
                 }
                 continue;
@@ -3800,26 +3809,7 @@ impl Renderer {
                 .then(|| render::raster::Target { clip, ..render::raster::Target::new(lw, lh) });
             // A per-feature alpha cannot represent group opacity on overlapping geometry.
             #[cfg(feature = "scene-capture")]
-            let vector_scene = scene.as_mut().and_then(|s| {
-                use crate::expression::style::Paint;
-                let paint = layer.paint_properties();
-                let needs_pixels = offscreen.is_some()
-                    || match layer.layer_type() {
-                        LayerType::Fill => paint.is_set(Paint::FillPattern),
-                        LayerType::Line => {
-                            paint.is_set(Paint::LineDasharray)
-                                || paint.is_set(Paint::LinePattern)
-                                || paint.is_set(Paint::LineGradient)
-                        }
-                        _ => false,
-                    };
-                if needs_pixels {
-                    s.items.push(SceneItem::RequiresRaster { layer_id: i });
-                    None
-                } else {
-                    Some(s)
-                }
-            });
+            let vector_scene = scene.as_mut().filter(|_| offscreen.is_none());
             let dest = offscreen.as_mut().unwrap_or(&mut *main);
             let resolved = frame.get(self, name, src);
             self.with_tiles(resolved, lctx, src, layer, (lw, lh, clip), |tiles| match layer.layer_type() {
@@ -3869,6 +3859,12 @@ impl Renderer {
                 LayerType::Heatmap => {
                     let colors = render::heatmap::draw_heatmap(dest, layer, lctx, tiles);
                     render::heatmap::blend(dest, &colors, None);
+                    #[cfg(feature = "scene-capture")]
+                    if let Some(scene) = vector_scene
+                        && colors.iter().any(|c| c[3] > 0.0)
+                    {
+                        scene.require_raster(i);
+                    }
                     heatmaps.push(colors);
                 }
                 _ => {}
@@ -3889,6 +3885,12 @@ impl Renderer {
                 }
             }
             if let Some(off) = &offscreen {
+                #[cfg(feature = "scene-capture")]
+                if let Some(scene) = scene.as_mut()
+                    && off.px.iter().any(|p| p[3] > 0)
+                {
+                    scene.require_raster(i);
+                }
                 main.composite(off, layer_opacity as f32, blend);
             }
         }
@@ -4153,6 +4155,15 @@ impl Renderer {
             }
         }
         opaque_drawn
+    }
+
+    /// Whether the current view has decoded pixels for a raster or image source.
+    #[cfg(feature = "scene-capture")]
+    fn has_raster(&self, src: &Source) -> bool {
+        match &src.data {
+            Data::Image { texture, .. } => matches!(texture, Some(Some(_))),
+            _ => self.resolve(src).0.iter().any(|(_, id)| matches!(src.tiles.get(id), Some(Some(TileData::Raster(_))))),
+        }
     }
 
     /// Whether a quad was submitted, so an empty picture needs no warp.
