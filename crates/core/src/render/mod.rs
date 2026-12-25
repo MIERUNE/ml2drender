@@ -3616,7 +3616,31 @@ fn clip_tri_x(tri: [[f64; 2]; 3], vary: [[f32; 2]; 3], lo: f64, hi: f64) -> Vec<
 /// between opposite crossings can otherwise trace the entire limb.
 fn clip_globe_rings(rings: &[Vec<[f64; 2]>], lo: f64, hi: f64) -> Vec<Vec<[f64; 2]>> {
     let clipped = mvt::clip_axis(rings, GeomType::Polygon, lo, hi, 0);
-    crate::union(clipped).into_iter().flatten().collect()
+    // Preserve the original vertices unless a cut has edges in both directions.
+    let mut directions = [0u8; 2];
+    for edge in clipped.iter().flat_map(|ring| ring.windows(2)) {
+        let ([x, y], [xx, yy]) = (edge[0], edge[1]);
+        if x == xx && (x == lo || x == hi) && y != yy {
+            let seen = &mut directions[usize::from(x == hi)];
+            *seen |= if y < yy { 1 } else { 2 };
+            if *seen == 3 {
+                // Only the outer ring and holes touching a cut can share cut edges.
+                // project_screen assigns untouched holes to their projected outer rings.
+                let mut rings = clipped.into_iter();
+                let mut boundary = vec![rings.next().unwrap()];
+                let mut holes = Vec::new();
+                for ring in rings {
+                    if ring.iter().any(|p| p[0] == lo || p[0] == hi) {
+                        boundary.push(ring);
+                    } else {
+                        holes.push(ring);
+                    }
+                }
+                return crate::union(boundary).into_iter().flatten().chain(holes).collect();
+            }
+        }
+    }
+    clipped
 }
 
 /// An `edge` polygon's rings projected along the edge of the map, in output device pixels, and their
@@ -3769,6 +3793,23 @@ fn classify_paths<'a>(rings: impl ExactSizeIterator<Item = &'a [[f64; 2]]>, max_
 mod tests {
     use super::*;
     use crate::tile::TileId;
+
+    #[test]
+    fn simple_world_cut_preserves_densified_vertices() {
+        let ring = vec![[0.5, 0.], [0.75, 0.], [1.5, 0.], [1.5, 0.5], [0.5, 0.5], [0.5, 0.]];
+        let rings = [ring];
+        assert_eq!(clip_globe_rings(&rings, 0., 1.), mvt::clip_axis(&rings, GeomType::Polygon, 0., 1., 0));
+    }
+
+    #[test]
+    fn world_cut_keeps_interior_holes_in_their_original_coordinates() {
+        let outer = vec![[0., 0.], [1.1, 0.], [1.1, 1.], [0., 1.], [0., 0.]];
+        let cut = vec![[0.9, 0.5], [0.9, 0.75], [1.1, 0.75], [1.1, 0.5], [0.9, 0.5]];
+        let inner = vec![[0.1, 0.1], [0.1, 0.2], [0.2, 0.2], [0.2, 0.1], [0.1, 0.1]];
+        let parts = clip_globe_rings(&[outer, cut, inner.clone()], 0., 1.);
+        assert_eq!(parts.len(), 2);
+        assert!(parts.contains(&inner));
+    }
 
     #[test]
     fn globe_world_cut_separates_disconnected_parts_before_horizon_clipping() {
