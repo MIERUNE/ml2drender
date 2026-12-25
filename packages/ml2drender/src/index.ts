@@ -250,7 +250,9 @@ function packGlyphs(glyphs: readonly LocalGlyph[]): Uint8Array {
 // Shared renderers have no retained resources. Only their compiled styles can
 // survive a render. Ordinary styles use the exact JSON snapshot as the key.
 const STYLE_LIMIT = 4;
-const styles = new WeakMap<WasmExports, Map<string | symbol, number>>();
+const STYLE_BUDGET = 32 * 1024 * 1024;
+interface CachedStyle { handle: number; bytes: number }
+const styles = new WeakMap<WasmExports, Map<string | symbol, CachedStyle>>();
 
 function compileHandle(w: WasmExports, style: string | Uint8Array | LocalStyle): number {
   const handle = isLocalStyle(style)
@@ -263,25 +265,35 @@ function compileHandle(w: WasmExports, style: string | Uint8Array | LocalStyle):
 
 // Look up the handle immediately before renderer_from_style, with no await in
 // between. A MapRenderer can outlive any number of evictions.
-function cachedStyle(w: WasmExports, style: string | LocalStyle): number {
+function cachedStyle(w: WasmExports, style: string | LocalStyle, layers: number): number | undefined {
   const id = typeof style === 'string' ? style : style.key;
   let cache = styles.get(w);
   if (!cache) {
     cache = new Map();
     styles.set(w, cache);
   }
-  let handle = cache.get(id);
-  if (handle !== undefined) {
+  const hit = cache.get(id);
+  if (hit) {
     cache.delete(id);
-  } else {
-    if (cache.size >= STYLE_LIMIT) {
-      const [key, old] = cache.entries().next().value!;
-      cache.delete(key);
-      w.style_free(old);
-    }
-    handle = compileHandle(w, style);
+    cache.set(id, hit);
+    return hit.handle;
   }
-  cache.set(id, handle);
+  // Estimate before compiling so the new style can reuse evicted memory.
+  // Allow two bytes per UTF-16 unit for the key, four for compiled data and
+  // inline sources, plus layer overhead. See docs/measurements/style-cache.md.
+  const bytes = 6 * (typeof style === 'string' ? style.length : style.json.length)
+    + 2048 * layers + (typeof style === 'string' ? 0 : style.glyphs.byteLength);
+  if (bytes > STYLE_BUDGET) return undefined;
+  let total = bytes;
+  for (const entry of cache.values()) total += entry.bytes;
+  for (const [key, old] of cache) {
+    if (cache.size < STYLE_LIMIT && total <= STYLE_BUDGET) break;
+    cache.delete(key);
+    w.style_free(old.handle);
+    total -= old.bytes;
+  }
+  const handle = compileHandle(w, style);
+  cache.set(id, { handle, bytes });
   return handle;
 }
 
@@ -655,10 +667,10 @@ class WasmBackend implements Backend {
     if (!isLocalStyle(this.style)) return;
     const cache = styles.get(this.wasm);
     if (!cache) return;
-    const id = cache.get(this.style.key);
-    if (id !== undefined) {
+    const entry = cache.get(this.style.key);
+    if (entry) {
       cache.delete(this.style.key);
-      if (!brokenInstances.has(this.wasm)) this.wasm.style_free(id);
+      if (!brokenInstances.has(this.wasm)) this.wasm.style_free(entry.handle);
     }
   }
 
@@ -971,15 +983,13 @@ class WasmBackend implements Backend {
     let handle: number;
     if (style instanceof Uint8Array) {
       handle = this.withBytes(style, (ptr, len) => this.wasm.renderer_new(ptr, len, ...args));
-    } else if (this.reuseStyle) {
-      handle = this.wasm.renderer_from_style(cachedStyle(this.wasm, style), ...args);
     } else {
-      const id = compileHandle(this.wasm, style);
-      try {
-        handle = this.wasm.renderer_from_style(id, ...args);
-      } finally {
-        if (!brokenInstances.has(this.wasm)) this.wasm.style_free(id);
-      }
+      const cached = this.reuseStyle ? cachedStyle(this.wasm, style, this.snapshot.baseLayerCount) : undefined;
+      const id = cached ?? compileHandle(this.wasm, style);
+      // A normal failure returns zero. On a trap the whole instance is discarded
+      // and even freeing a temporary handle would call into a broken allocator.
+      handle = this.wasm.renderer_from_style(id, ...args);
+      if (cached === undefined) this.wasm.style_free(id);
     }
     if (!handle) throw new Error(outputText(this.wasm));
     if (this.queryable) this.wasm.renderer_enable_feature_queries(handle);

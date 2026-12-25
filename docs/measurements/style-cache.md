@@ -1,0 +1,43 @@
+---
+type: Measurement
+title: Memory budgets for compiled Wasm styles
+status: draft
+---
+
+# Memory budgets for compiled Wasm styles
+
+Keep `cache.reuseStyle` opt-in. Reusing a single Americana style roughly halved the time to initialize a renderer and draw a Tokyo tile. When styles with large inline GeoJSON indexes cycled through the cache, limiting their combined weight reduced memory but eliminated the speedup.
+
+## What the budget covers
+
+The [Wasm host](../../packages/ml2drender/src/index.ts) at `510948d` retains up to four compiled handles per instance. The candidate also limits their estimated size to 32 MiB. On a miss it evicts the least recently used handles before compiling. A style larger than the budget gets a temporary handle and leaves existing entries alone. Each active renderer keeps its own references even if the handle is evicted.
+
+The estimate charges six bytes per UTF-16 code unit of serialized JSON (two for the key and four for compiled data), 2 KiB per original layer and the packed byte length of any local glyph table. This is a heuristic. Using [the counting allocator](../../scripts/source-heap.rs), the increase in outstanding allocation sizes across `style_compile` was about 2.6 bytes per code unit for Americana, 6.7 for Liberty, 7.4 for Bright and 8.1 for Basic. Measure after allocating the input, in a fresh instance per style. The layer allowance accounts for compact declarations. Source indexes, expression complexity and lazy allocations can all change the ratio.
+
+The estimate bounds cache admission. It cannot cap transient compilation allocations, references held by active draws, JavaScript heap usage or the high-water mark of Wasm linear memory. No downloaded bytes, runtime images or loader results are shared by this change.
+
+## Tokyo tile replay
+
+Median milliseconds from the start of `MapRenderer.init` through the completion of `renderTile`, with a fresh renderer per request and `ttlMs: 0`. The last two columns compare the original four-entry cache with the candidate. They show maximum Wasm linear memory and maximum outstanding Rust allocation sizes after disposal, in MiB. All variants produced identical RGBA for each input.
+
+| Request sequence | Reuse off | Four entries | Four and 32 MiB | Wasm MiB | Live Rust MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Liberty | 13.22 | 11.47 | 11.42 | 8.12 → 8.12 | 0.35 → 0.35 |
+| Americana | 44.27 | 21.28 | 21.37 | 20.81 → 20.81 | 3.25 → 3.25 |
+| Two Americana variants, alternating | 43.63 | 20.95 | 20.94 | 24.31 → 24.31 | 6.49 → 6.49 |
+| Four Americana variants, rotating | 43.32 | 21.05 | 21.14 | 31.44 → 31.44 | 12.98 → 12.98 |
+| Four Americana variants, twice each | 43.88 | 21.17 | 21.16 | 31.44 → 31.44 | 12.98 → 12.98 |
+| Four inline point indexes, rotating | 21.19 | 3.87 | 21.14 | 47.31 → 38.38 | 20.00 → 10.00 |
+
+An earlier 16 MiB trial fit only two Americana variants. Cycling through four increased the median from 21.75 to 46.21 ms while reducing Wasm memory from 31.44 to 26.44 MiB. The 32 MiB budget preserves reuse for this set but still fits only two of the four synthetic indexes. Neither threshold is universally optimal.
+
+## Reproduction and limits
+
+Run the [replay](style-cache.ts) with Node 24.22.1 from the candidate checkout. Both hosts use the same Wasm binary. The baseline checkout is `510948d`. Each sequence and variant gets its own module, one warmup cycle and 24 measured draws. Execution order rotates. The [samples](style-cache.json) group both trials by budget in MiB, sequence and variant. Within each series, array indexes correspond to draw order. The replay checks all hashes and emits per-draw milliseconds, 64 KiB pages and, when available, live bytes. The normal build provides times and pages. A separate build with the [benchmark allocator](../../scripts/bench-source-edits.md) provides live bytes only.
+
+```sh
+node docs/measurements/style-cache.ts /path/to/baseline /path/to/snapshot /path/to/14-14552-6452.mvt > /tmp/style-time.json
+node docs/measurements/style-cache.ts /path/to/baseline /path/to/snapshot /path/to/14-14552-6452.mvt /path/to/count.wasm > /tmp/style-live.json
+```
+
+The local snapshot contains `styles/liberty.json`, `styles/americana.json` and `cache/` with URL slashes replaced by `%2F`. These inputs are not bundled. The loader reads local files only. It used Noto Sans Regular 0–255 for 25 missing glyph URLs in both hosts. The 512 px tile uses DPR 1 and no margin. Sequences use 0 for Liberty, 1–4 for Americana with distinct background paints and 5–8 for synthetic styles with 20,000 inline points each outside the view. The synthetic case isolates index costs. The replay excludes network delays, overlapping requests and production Workers memory pressure.
