@@ -279,6 +279,21 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
       }
       const { input, style: next, view, state, images, diagnostics } = request;
       const backend = staged ?? previous!.backend;
+      const changeImages = images !== (staged ? undefined : previous!.images);
+      let prepared = images;
+      if (changeImages && images) {
+        path = 'images';
+        const decoding = backend.prepareImages?.(images);
+        if (decoding) {
+          prepared = await decoding;
+          // A newer snapshot or a draw on the live backend can arrive during decoding.
+          if (request !== pending || (!staged && previous?.draws)) {
+            staged?.dispose();
+            return;
+          }
+        }
+        path = 'style';
+      }
       // No await between choosing the latest candidate, mutating the
       // backend and publishing its matching view and state.
       const edits = changesEscaping(previous?.input, input) ? null
@@ -299,9 +314,9 @@ export function createSession(initialize: Initialize, options: SnapshotOptions):
           backend.setStyle(styleJson(next), new StyleSnapshot(next));
         }
       }
-      if (images !== (staged ? undefined : previous!.images)) {
+      if (changeImages) {
         path = 'images';
-        backend.setImages(images);
+        backend.setImages(prepared);
       }
       const revision = (previous?.revision ?? 0) + 1;
       retireBefore(Infinity);

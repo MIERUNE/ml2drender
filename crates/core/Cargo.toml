@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+default = ["jpeg", "webp", "extra-encoders"]
+jpeg = ["dep:zune-jpeg"]
+webp = ["dep:image-webp"]
+extra-encoders = ["dep:jpeg-encoder", "dep:image-webp"]
+
 # Test harness access to a fixed GeoJSON tile cover.
 render-tests = []
 font-faces = [
@@ -33,10 +38,10 @@ flatgeom = { version = "0.2.0", default-features = false }
 tinymvt = "0.5.0"
 miniz_oxide = "0.8"
 png = "0.18"
-zune-jpeg = "0.4"
-image-webp = "0.2"
+zune-jpeg = { version = "0.4", optional = true }
+image-webp = { version = "0.2", optional = true }
 i_overlay = { version = "9", default-features = false }
-jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
+jpeg-encoder = { version = "0.7.1", optional = true, default-features = false, features = ["std"] }
 geographiclib-rs = { version = "0.2.7", default-features = false }
 
 [lints]

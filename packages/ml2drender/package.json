@@ -12,6 +12,10 @@
     "./renderer.wasm": {
       "types": "./src/wasm.d.ts",
       "default": "./wasm/ml2drender_wasm.wasm"
+    },
+    "./renderer-full.wasm": {
+      "types": "./src/wasm.d.ts",
+      "default": "./wasm/ml2drender_full.wasm"
     }
   },
   "publishConfig": {
@@ -20,6 +24,10 @@
       "./renderer.wasm": {
         "types": "./src/wasm.d.ts",
         "default": "./wasm/ml2drender_wasm.wasm"
+      },
+      "./renderer-full.wasm": {
+        "types": "./src/wasm.d.ts",
+        "default": "./wasm/ml2drender_full.wasm"
       }
     }
   },

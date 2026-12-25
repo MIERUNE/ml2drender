@@ -334,6 +334,39 @@ pub unsafe extern "C" fn renderer_needs(r: *mut Renderer) -> usize {
     needs.len()
 }
 
+/// Formats requiring host decoding. Old and full modules omit this export.
+#[cfg(not(all(feature = "jpeg", feature = "webp")))]
+#[unsafe(no_mangle)]
+pub extern "C" fn host_image_decoders() -> u32 {
+    u32::from(!cfg!(feature = "jpeg")) | (u32::from(!cfg!(feature = "webp")) << 1)
+}
+
+/// Supply tightly packed straight RGBA8 for a requested image.
+///
+/// # Safety
+/// `r` must be a live handle and both pointer/length pairs must be readable.
+#[cfg(not(all(feature = "jpeg", feature = "webp")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_provide_rgba(
+    r: *mut Renderer,
+    url_ptr: *const u8,
+    url_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+    width: usize,
+    height: usize,
+) -> u32 {
+    let url = String::from_utf8_lossy(unsafe { bytes(url_ptr, url_len) });
+    let data = unsafe { bytes(data_ptr, data_len) };
+    match unsafe { &mut *r }.provide_rgba(&url, width, height, data) {
+        Ok(()) => 1,
+        Err(e) => {
+            set_out(e.to_string().into_bytes());
+            0
+        }
+    }
+}
+
 /// `found == 0` means the host could not fetch the URL.
 ///
 /// # Safety

@@ -2,7 +2,7 @@
 //! Images of sprite `id` are registered as `id:name`, except for the `default` sprite.
 
 use crate::hash::{HashMap, HashSet};
-use crate::image::{Image, Texture};
+use crate::image::{Image, Rgba, Texture};
 use serde_json::Value as J;
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
@@ -210,11 +210,11 @@ impl Sprites {
     }
 
     /// Return whether the current view acquired any new images.
-    pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) -> bool {
+    pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>, rgba: Option<Rgba<'_>>) -> bool {
         let count = self.current.images.len();
-        self.current.provide(url, bytes);
+        self.current.provide(url, bytes, rgba);
         if let Some(other) = &mut self.other {
-            other.provide(url, bytes);
+            other.provide(url, bytes, rgba);
         }
         self.current.images.len() != count
     }
@@ -253,7 +253,7 @@ impl SheetSet {
         out
     }
 
-    fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
+    fn provide(&mut self, url: &str, bytes: Option<&[u8]>, rgba: Option<Rgba<'_>>) {
         let mut changed = false;
         for s in &mut self.sources {
             if s.json.is_none() && s.json_url == url {
@@ -261,7 +261,7 @@ impl SheetSet {
                 changed = true;
             }
             if s.png.is_none() && s.png_url == url {
-                s.png = Some(bytes.and_then(Image::decode).map(Rc::new));
+                s.png = Some(rgba.map(Rgba::into_image).or_else(|| bytes.and_then(Image::decode)).map(Rc::new));
                 changed = true;
             }
         }

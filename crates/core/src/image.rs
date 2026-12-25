@@ -10,17 +10,20 @@ pub struct Image {
 }
 
 impl Image {
-    /// PNG, JPEG or WebP, by magic bytes.
+    /// PNG and enabled JPEG or WebP decoders, selected by magic bytes.
     pub fn decode(bytes: &[u8]) -> Option<Image> {
         if bytes.starts_with(b"\x89PNG") {
-            decode_png(png_reader(bytes)?)
-        } else if bytes.starts_with(&[0xff, 0xd8]) {
-            decode_jpeg(bytes)
-        } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            decode_webp(bytes)
-        } else {
-            None
+            return decode_png(png_reader(bytes)?);
         }
+        #[cfg(feature = "jpeg")]
+        if bytes.starts_with(&[0xff, 0xd8]) {
+            return decode_jpeg(bytes);
+        }
+        #[cfg(feature = "webp")]
+        if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            return decode_webp(bytes);
+        }
+        None
     }
 
     /// Copy a `w`×`h` region at `(x, y)` (out-of-range pixels are transparent).
@@ -73,6 +76,7 @@ impl Image {
     }
 }
 
+#[cfg(feature = "jpeg")]
 fn decode_jpeg(bytes: &[u8]) -> Option<Image> {
     use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
     let mut dec = zune_jpeg::JpegDecoder::new_with_options(
@@ -84,6 +88,7 @@ fn decode_jpeg(bytes: &[u8]) -> Option<Image> {
     Some(Image { w, h, data })
 }
 
+#[cfg(feature = "webp")]
 fn decode_webp(bytes: &[u8]) -> Option<Image> {
     let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
     let (w, h) = dec.dimensions();
@@ -117,6 +122,20 @@ fn decode_png(mut reader: png::Reader<std::io::Cursor<&[u8]>>) -> Option<Image> 
         png::ColorType::Indexed => return None,
     };
     Some(Image { w: info.width as usize, h: info.height as usize, data })
+}
+
+/// Straight RGBA8 from the host, borrowed only for the duration of provide.
+#[derive(Clone, Copy)]
+pub(crate) struct Rgba<'a> {
+    pub w: usize,
+    pub h: usize,
+    pub data: &'a [u8],
+}
+
+impl Rgba<'_> {
+    pub fn into_image(self) -> Image {
+        Image { w: self.w, h: self.h, data: self.data.to_vec() }
+    }
 }
 
 /// One mip level: premultiplied RGBA8.
@@ -167,6 +186,10 @@ impl Texture {
 
     /// `premultiplyAlpha` (rounded) on upload; `mipmaps` like `gl.generateMipmap` (box filter).
     pub fn new(img: &Image, mipmaps: bool) -> Texture {
+        Self::from_rgba(Rgba { w: img.w, h: img.h, data: &img.data }, mipmaps)
+    }
+
+    pub(crate) fn from_rgba(img: Rgba<'_>, mipmaps: bool) -> Texture {
         let px = img
             .data
             .as_chunks::<4>()

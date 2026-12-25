@@ -466,6 +466,7 @@ pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error
 }
 
 /// Lossless WebP of row-major RGBA8 pixels, e.g. the output of [`Renderer::render`].
+#[cfg(feature = "extra-encoders")]
 pub fn encode_webp(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
     // The encoder panics (a WASM trap) on a size mismatch instead of returning an error.
     if rgba.len() as u64 != width as u64 * height as u64 * 4 {
@@ -488,6 +489,7 @@ pub fn encode_webp(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Erro
 /// Baseline JPEG of row-major RGBA8 pixels at `quality` (1–100), flattened over black, with 4:2:0
 /// chroma subsampling at every quality (libjpeg's and sharp's default; the encoder's own keeps full
 /// chroma from quality 90, at about twice the encoding time and 1.5 times the size).
+#[cfg(feature = "extra-encoders")]
 pub fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, Error> {
     let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else {
         return Err(Error::ImageEncoding(format!("{width}x{height} exceeds JPEG's 65535 px limit")));
@@ -2837,6 +2839,25 @@ impl Renderer {
     /// not fetch it (e.g. 404). Raster and sparse vector sources try an ancestor.
     /// Other vector tiles are empty. Missing glyph ranges leave their glyphs unavailable.
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
+        self.provide_resource(url, bytes, None);
+    }
+
+    /// Supply a decoded color image as tightly packed, straight RGBA8.
+    /// Elevation tiles require the original bytes and a built-in decoder.
+    pub fn provide_rgba(&mut self, url: &str, w: usize, h: usize, data: &[u8]) -> Result<(), Error> {
+        if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(data.len()) {
+            return Err(Error::Unsupported("invalid RGBA image dimensions".into()));
+        }
+        if self.requested.get_mut().get(url).is_some_and(|targets| {
+            targets.iter().any(|(id, _, _)| self.sources.get(id).is_some_and(|src| src.ty == "raster-dem"))
+        }) {
+            return Err(Error::Unsupported("raster-dem requires a built-in decoder for this format".into()));
+        }
+        self.provide_resource(url, None, Some(image::Rgba { w, h, data }));
+        Ok(())
+    }
+
+    fn provide_resource(&mut self, url: &str, bytes: Option<&[u8]>, rgba: Option<image::Rgba<'_>>) {
         // A complete response (including a failed download) supersedes the
         // prefix. A later request for the same URL starts at byte zero.
         self.parts.remove(url);
@@ -2851,7 +2872,7 @@ impl Renderer {
         } else {
             self.invalidate_frame();
         }
-        let mut changed = self.sprites.provide(url, bytes);
+        let mut changed = self.sprites.provide(url, bytes, rgba);
         // Glyph ranges are recognized from the last `needs()` (evaluating text is costly).
         #[cfg(feature = "font-faces")]
         self.glyphs.provide_font(url, bytes);
@@ -2895,6 +2916,9 @@ impl Renderer {
                                 &image::Image { w: 1, h: 1, data: vec![0; 4] },
                                 true,
                             )))),
+                            ("raster", None) => {
+                                rgba.map(|img| TileData::Raster(Rc::new(image::Texture::from_rgba(img, true))))
+                            }
                             ("raster", Some(b)) => image::Texture::decode_tile(b).map(|t| TileData::Raster(Rc::new(t))),
                             ("raster-dem", Some(b)) => image::Image::decode(b)
                                 .and_then(|i| {
@@ -2927,8 +2951,11 @@ impl Renderer {
                 Data::Image { url: u, texture, .. } if u == url && texture.is_none() => {
                     changed = true;
                     // Image sources are uploaded without mipmaps.
-                    *texture =
-                        Some(bytes.and_then(image::Image::decode).map(|i| Rc::new(image::Texture::new(&i, false))));
+                    *texture = Some(
+                        rgba.map(|img| image::Texture::from_rgba(img, false))
+                            .or_else(|| bytes.and_then(image::Image::decode).map(|i| image::Texture::new(&i, false)))
+                            .map(Rc::new),
+                    );
                 }
                 _ => {}
             }
@@ -4978,6 +5005,7 @@ mod tests {
         assert!(matches!(encode_png(&[0; 16], 3, 1), Err(Error::ImageEncoding(_))));
     }
 
+    #[cfg(feature = "extra-encoders")]
     #[test]
     fn webp_roundtrip_is_lossless() {
         let rgba: Vec<u8> = (0..5 * 3 * 4).map(|i| (i * 37 % 256) as u8).collect();
@@ -4990,6 +5018,7 @@ mod tests {
         assert!(matches!(encode_webp(&rgba, 4, 3), Err(Error::ImageEncoding(_))));
     }
 
+    #[cfg(all(feature = "extra-encoders", feature = "jpeg"))]
     #[test]
     fn jpeg_flattens_over_black() {
         // Opaque white beside transparent white: the second decodes as black.
@@ -5130,6 +5159,36 @@ mod tests {
             let urls: Vec<_> = r.needs().into_iter().map(|need| need.url).collect();
             assert_eq!(urls, [format!("/new{suffix}.json"), format!("/new{suffix}.png")]);
         }
+    }
+
+    #[test]
+    fn decoded_raster_validates_before_delivery_and_matches_png() {
+        let style = r#"{"version":8,"sources":{"s":{"type":"raster","tiles":["/t"],"tileSize":512}},"layers":[{"id":"r","type":"raster","source":"s"}]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 64)).unwrap();
+        let needs = r.needs();
+        assert_eq!(needs.len(), 1);
+        let rgba = [200, 30, 40, 128, 0, 40, 110, 255].repeat(8);
+        for (w, h) in [(0, 1), (4, 5), (usize::MAX, 4)] {
+            assert!(r.provide_rgba("/t", w, h, &rgba).is_err());
+            assert_eq!(r.needs(), needs);
+        }
+        r.provide_rgba("/t", 4, 4, &rgba).unwrap();
+        let frame = r.render().unwrap();
+        assert!(frame.iter().any(|&x| x != 0));
+        r.trim_tiles(false);
+        assert_eq!(r.needs(), needs);
+        r.provide("/t", Some(&encode_png(&rgba, 4, 4).unwrap()));
+        assert_eq!(r.render().unwrap(), frame);
+    }
+
+    #[test]
+    fn decoded_color_cannot_replace_elevation_samples() {
+        let style = r#"{"version":8,"sources":{"s":{"type":"raster-dem","tiles":["/t"]}},"layers":[{"id":"h","type":"hillshade","source":"s"}]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 64)).unwrap();
+        let needs = r.needs();
+        assert!(!needs.is_empty());
+        assert!(r.provide_rgba("/t", 1, 1, &[0; 4]).is_err());
+        assert_eq!(r.needs(), needs);
     }
 
     #[test]

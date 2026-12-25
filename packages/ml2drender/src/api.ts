@@ -268,9 +268,9 @@ export interface RenderedImage {
   readonly isFading: boolean;
   /** Encode `data` as an owned, lossless RGBA8 PNG. */
   toPng(): Promise<Uint8Array<ArrayBuffer>>;
-  /** Encode `data` as an owned, lossless WebP. */
+  /** Encode `data` as an owned, lossless WebP. Requires `extra-encoders` in Wasm. */
   toWebp(): Promise<Uint8Array<ArrayBuffer>>;
-  /** Encode `data` as an owned JPEG of `quality` (1–100), flattened over black. */
+  /** Encode `data` as an owned JPEG of `quality` (1–100), flattened over black. Requires `extra-encoders` in Wasm. */
   toJpeg(quality: number): Promise<Uint8Array<ArrayBuffer>>;
 }
 
@@ -400,6 +400,8 @@ export interface Backend {
   setStyle(styleJson: string, snapshot: StyleSnapshot): void;
   /** Apply a direct edit array or a revisioned session patch atomically. */
   editLayers(editsJson: string, captured?: readonly StyleEdit[]): void;
+  /** Decode host-only formats before committing an image change. */
+  prepareImages?(images: ImageSet): Promise<ImageSet> | undefined;
   /** Apply a session's captured image set atomically and retain it for cache expiry. */
   setImages(images: ImageSet | undefined): void;
   /** Release the underlying core immediately (or once active renders settle). Idempotent. */

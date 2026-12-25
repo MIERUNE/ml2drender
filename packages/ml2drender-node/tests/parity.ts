@@ -1,6 +1,6 @@
 // @ml2drender/node and @ml2drender/wasm are one API on two backends: the same calls give the same pixels, bytes
 // and errors.
-// Run: node tests/parity.ts (after pnpm build:native and pnpm build:wasm)
+// Run: node tests/parity.ts (after pnpm build:native and pnpm build:wasm:full)
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
@@ -9,7 +9,7 @@ import { MapRenderer as WasmRenderer } from '../../ml2drender/src/index.ts';
 import { MapRenderer as NodeRenderer } from '../src/index.ts';
 import { rgbaDiff } from '../../../scripts/rgba-diff.ts';
 
-const wasm = await WebAssembly.compile(readFileSync(new URL('../../ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url)));
+const wasm = await WebAssembly.compile(readFileSync(new URL('../../ml2drender/wasm/ml2drender_full.wasm', import.meta.url)));
 
 /** Minimal uncompressed RGBA PNG encoder so parity tests need no external fixtures. */
 function encodeRgbaPng(width: number, height: number, pixels: (x: number, y: number) => [number, number, number, number]): Uint8Array<ArrayBuffer> {

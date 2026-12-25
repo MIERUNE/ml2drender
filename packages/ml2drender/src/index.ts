@@ -7,6 +7,7 @@ import {
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 import type { StyleEdit } from './snapshot.ts';
+import { BrowserImages } from './browser-images.ts';
 import { syncImages, type ImageSet } from './images.ts';
 
 export type { MapImage } from './images.ts';
@@ -38,7 +39,10 @@ export interface LocalGlyph {
 
 /** Options of `MapRenderer.init`. */
 export interface InitOptions extends CommonInitOptions {
-  /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers. */
+  /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers.
+   * The default module uses browser APIs for JPEG and WebP input. Use renderer-full.wasm
+   * to decode these formats without browser APIs. Both modules can encode them.
+   * Elevation tiles always require a built-in decoder. */
   wasm?: WebAssembly.Module;
   /** Snapshot local graphemes at init. Requires a font-faces build. */
   localGlyphs?: readonly LocalGlyph[];
@@ -85,6 +89,9 @@ interface WasmExports {
   renderer_set_keep_buckets(handle: number, keep: number): void;
   renderer_needs(handle: number): number;
   renderer_provide(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, found: number): void;
+  host_image_decoders?(): number;
+  renderer_provide_rgba?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number,
+    width: number, height: number): number;
   renderer_provide_part?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, total: number): void;
   renderer_render_frame(handle: number, oldest: number, time: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
@@ -98,8 +105,8 @@ interface WasmExports {
   renderer_sync_images(handle: number, base: number, ptr: number, len: number, dataPtr: number, dataLen: number): number;
   renderer_export_tile(handle: number, oldest: number): number;
   encode_png(ptr: number, len: number, width: number, height: number): number;
-  encode_webp(ptr: number, len: number, width: number, height: number): number;
-  encode_jpeg(ptr: number, len: number, width: number, height: number, quality: number): number;
+  encode_webp?(ptr: number, len: number, width: number, height: number): number;
+  encode_jpeg?(ptr: number, len: number, width: number, height: number, quality: number): number;
   renderer_free(handle: number): void;
   projection_new(ptr: number, len: number): number;
   projection_forward(handle: number, lng: number, lat: number): number;
@@ -366,6 +373,7 @@ class WasmBackend implements Backend {
   private style: string | Uint8Array | LocalStyle;
   private readonly reuseStyle: boolean;
   private images?: ImageSet;
+  private readonly browserImages?: BrowserImages;
   snapshot: StyleSnapshot;
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
   private readonly ttlMs: number;
@@ -391,6 +399,8 @@ class WasmBackend implements Backend {
     this.module = module;
     this.instance = instance;
     this.wasm = wasm;
+    const missing = wasm.host_image_decoders?.();
+    if (missing) this.browserImages = new BrowserImages(missing);
     this.style = style;
     this.snapshot = snapshot;
     this.reuseStyle = reuseStyle;
@@ -440,9 +450,9 @@ class WasmBackend implements Backend {
   async encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>> {
     return this.guardWasm(() => {
       const w = this.wasm;
-      const ok = this.withBytes(rgba, (ptr, len) => format === 'png'
-        ? w.encode_png(ptr, len, width, height)
-        : format === 'webp' ? w.encode_webp(ptr, len, width, height) : w.encode_jpeg(ptr, len, width, height, format.quality));
+      const encode = format === 'png' ? w.encode_png : format === 'webp' ? w.encode_webp : w.encode_jpeg;
+      if (!encode) throw new Error('Enable the extra-encoders Wasm feature for JPEG and WebP output');
+      const ok = this.withBytes(rgba, (ptr, len) => encode(ptr, len, width, height, typeof format === 'string' ? 0 : format.quality));
       if (!ok) throw new Error(outputText(this.wasm));
       return withOutput(this.wasm, bytes => bytes.slice());
     });
@@ -577,6 +587,10 @@ class WasmBackend implements Backend {
         this.refreshNotifications(live, edits);
       }
     });
+  }
+
+  prepareImages(images: ImageSet) {
+    return this.browserImages?.prepare(images);
   }
 
   setImages(images: ImageSet | undefined): void {
@@ -813,9 +827,13 @@ class WasmBackend implements Backend {
       const controller = new AbortController();
       const waiters = new Map([[core, ticket]]);
       const created: PendingRequest = { waiters, controller, liveWaiters: 1, request: Promise.resolve() };
-      created.request = this.loadResource(url, controller.signal).then((bytes) => {
-        // A custom loader may resolve even after its last waiter cancelled.
+      created.request = this.loadResource(url, controller.signal).then(async (bytes) => {
+        // The last waiter can leave during the fetch or during browser decoding.
         if (controller.signal.aborted || brokenInstances.has(w) || this.disposed) return;
+        const decoding = bytes && this.browserImages?.resource(bytes, controller.signal);
+        const image = decoding ? await decoding : undefined;
+        if (decoding && (controller.signal.aborted || brokenInstances.has(w) || this.disposed)) return;
+        if (image === null) bytes = null;
         // A sibling request may have failed and released this core.
         const live = [...waiters].filter(([target]) => !(target.active === 0 && target.retired));
         withBytes(w, encoder.encode(url), (urlPtr, urlLen) => {
@@ -833,10 +851,16 @@ class WasmBackend implements Backend {
             }
             return;
           }
-          withBytes(w, bytes ?? new Uint8Array(), (dataPtr, dataLen) => {
+          withBytes(w, image?.data ?? bytes ?? new Uint8Array(), (dataPtr, dataLen) => {
             for (const [target, latest] of live) {
               w.renderer_set_ticket(target.handle, latest);
-              w.renderer_provide(target.handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1);
+              if (image) {
+                if (!w.renderer_provide_rgba!(target.handle, urlPtr, urlLen, dataPtr, dataLen, image.width, image.height)) {
+                  throw new Error(outputText(w));
+                }
+              } else {
+                w.renderer_provide(target.handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1);
+              }
             }
           });
         });

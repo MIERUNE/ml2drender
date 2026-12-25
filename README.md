@@ -22,10 +22,12 @@ const style = await (await fetch('https://demotiles.maplibre.org/style.json')).j
 const renderer = await MapRenderer.init(style);
 
 const image = await renderer.renderView({ center: [139.767, 35.681], zoom: 5, width: 512, height: 512 });
-const png = await image.toPng(); // or image.toWebp(), image.toJpeg(80); raw RGBA in image.data
+const png = await image.toPng(); // Raw RGBA is available in image.data.
 ```
 
 The renderer works out which tiles, TileJSON, sprites and glyphs it needs, and fetches them. In browsers (with Vite or similar), the bundled WASM loads automatically. Elsewhere, pass the compiled module as the `wasm` option: `await WebAssembly.compile(readFileSync(new URL(import.meta.resolve('@ml2drender/wasm/renderer.wasm'))))` in Node.js and Deno, or `import wasm from '@ml2drender/wasm/renderer.wasm'` in Cloudflare Workers (Wrangler).
+
+To read JPEG or WebP without browser image APIs, select [`renderer-full.wasm`](#browser-image-codecs).
 
 ### Installation
 
@@ -472,6 +474,8 @@ A `RenderedImage` has:
 - `toPng()` and `toWebp()`: a promise of a lossless PNG or WebP, encoded inside WASM (on the thread pool in `@ml2drender/node`). WebP is about 30% smaller than PNG.
 - `toJpeg(quality)`: a promise of a JPEG. `quality` is 1–100, chroma is subsampled 4:2:0, and transparent pixels become black.
 
+Both [bundled Wasm modules](#browser-image-codecs) support `toWebp()` and `toJpeg()`. These methods reject in custom builds without `extra-encoders`.
+
 Don't modify `data` until an encoder's promise resolves.
 
 ### renderer.projected(crs)
@@ -722,11 +726,47 @@ Known gaps include the following.
 
 The renderer does not imitate the GPU pipeline. It ports MapLibre's bucket building, shader math and quantization, and rasterizes with the same rules as GL.
 
+## Browser image codecs
+
+Native builds include JPEG and WebP decoding and encoding by default. The default Wasm build (`renderer.wasm`) delegates JPEG and WebP input to the browser and encodes PNG, JPEG and WebP in Rust.
+
+The npm package also ships `renderer-full.wasm` for hosts without browser image APIs. Pass the compiled module to `MapRenderer.init` or `createMapSession`. For example, in Node.js or Deno:
+
+```ts
+import { readFileSync } from 'node:fs';
+import { MapRenderer } from '@ml2drender/wasm';
+
+const url = new URL(import.meta.resolve('@ml2drender/wasm/renderer-full.wasm'));
+const wasm = await WebAssembly.compile(readFileSync(url));
+const renderer = await MapRenderer.init(style, { wasm });
+```
+
+The Rust core and the Wasm wrapper share three image features. PNG input and output are always available.
+
+| Cargo feature | Enables |
+|---|---|
+| `jpeg` | JPEG decoding in Rust |
+| `webp` | WebP decoding in Rust |
+| `extra-encoders` | Both JPEG and WebP output, independently of the decoders |
+
+The Rust core enables all three by default. Wasm enables only `extra-encoders` by default. The full Wasm build adds both Rust decoders with `--features jpeg,webp`.
+
+The Pages demo only needs RGBA and PNG output. To build the same smaller module with browser decoding, run
+
+```sh
+cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm \
+  --no-default-features
+```
+
+The browser path detects the format from the bytes. It tries WebCodecs first, then `createImageBitmap` with `OffscreenCanvas`. Each backend can decode up to four images concurrently. Use the full build on hosts without those APIs or when matching native decoding matters. JPEG rounding and browser color or alpha conversion can change pixels. For `raster-dem`, use PNG or enable the corresponding Rust decoder so browser conversion cannot alter encoded elevations.
+
 ## Development
 
 ```sh
 pnpm install
-pnpm build:wasm        # WASM → packages/ml2drender/wasm/
+pnpm build:wasm        # default browser module → packages/ml2drender/wasm/
+pnpm build:wasm:full   # separate full module for parity tests and packaging
+pnpm test:wasm:browser # build and test the default browser module
 pnpm demo              # starts the demo (examples/browser)
 pnpm test              # Rust unit tests
 pnpm typecheck         # TypeScript type checks, including the API type tests
