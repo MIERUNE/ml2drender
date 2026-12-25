@@ -42,7 +42,7 @@ node docs/measurements/style-cache.ts /path/to/baseline /path/to/snapshot /path/
 
 The local snapshot contains `styles/liberty.json`, `styles/americana.json` and `cache/` with URL slashes replaced by `%2F`. These inputs are not bundled. The loader reads local files only. It used Noto Sans Regular 0–255 for 25 missing glyph URLs in both hosts. The 512 px tile uses DPR 1 and no margin. Sequences use 0 for Liberty, 1–4 for Americana with distinct background paints and 5–8 for synthetic styles with 20,000 inline points each outside the view. The synthetic case isolates index costs. The replay excludes network delays, overlapping requests and production Workers memory pressure.
 
-## Explicit cache ownership and decoded glyph reuse
+## Original 1× shared-cache replay
 
 The [shared-cache replay](style-cache.ts) uses the same local snapshot, tile and 25 glyph stand-ins. It creates a fresh renderer and loader closure per draw and compares no cache, an explicit style cache with zero glyph bytes, and an explicit cache with both default budgets. Each variant uses a distinct Wasm instance and renders the same tile three times before 15 measured draws, rotating the order. All 90 measured images matched the RGBA hash for their style.
 
@@ -54,5 +54,40 @@ The [shared-cache replay](style-cache.ts) uses the same local snapshot, tile and
 Times are medians. Counts and maximum pages follow the same column order. A warm hit avoids a call to the loader. The local replay has no network delay and cannot predict transfer savings, hit rates when moving to new tiles or total isolate memory. The [samples](shared-cache.json) use sequence 0 for Liberty and 1 for Americana. Run from the checkout containing the shared-cache implementation with its own Wasm build.
 
 ```sh
+node docs/measurements/style-cache.ts . /path/to/snapshot /path/to/14-14552-6452.mvt --shared --1x-only
+```
+
+## Shared cache at 1× and 2×
+
+The [density replay](style-cache.ts) holds tile 14/14552/6452 and the 512 CSS pixel tile size fixed. Pixel ratios 1 and 2 produce 512 × 512 and 1024 × 1024 RGBA images. Each style and schedule runs in a fresh Wasm instance per cache setting. Each draw creates a new renderer and loader closure with zero TTL. Each density gets three warmups and 15 measured renders per schedule. The first variant rotates between draws.
+
+These samples use the renderer at `7d8c539` with **no glyph substitutions**. The snapshot now includes the 25 missing Americana glyph responses and matching normal and high-density sprite pairs. Compare variants within this run because the earlier fixture set was different.
+
+| Style | Fixed ratio | No sharing ms | Styles ms | Styles and glyphs ms | Max Wasm pages in the same order |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Liberty | 1× | 12.67 | 11.01 | 9.78 | 130 / 130 / 131 |
+| Liberty | 2× | 20.16 | 18.44 | 17.33 | 203 / 203 / 268 |
+| Americana | 1× | 43.61 | 20.90 | 20.21 | 333 / 333 / 333 |
+| Americana | 2× | 50.98 | 28.16 | 27.80 | 436 / 333 / 333 |
+
+The next table uses a single shared cache for both densities and alternates them, starting at the indicated ratio. Times are medians from initialization through rendering. Linear memory is the maximum for the whole schedule. Live Rust allocations are sampled after renderer disposal in a second build with the counting allocator.
+
+| Style | First ratio | 1× ms | 2× ms | Max linear MiB | Live Rust MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Liberty | 1× | 9.65 | 17.48 | 13.56 | 0.66 |
+| Liberty | 2× | 9.53 | 17.13 | 16.75 | 0.66 |
+| Americana | 1× | 20.68 | 27.90 | 20.81 | 3.35 |
+| Americana | 2× | 20.61 | 28.88 | 20.81 | 3.35 |
+
+Liberty at fixed 2× grew by 65 Wasm pages (4.06 MiB) when adding glyphs to style reuse. Outstanding Rust allocations grew by only 0.31 MiB. Order changed the linear memory high-water mark even though both orders retained the same amount. This warrants checking both orders on memory-constrained hosts. The experiment does not identify which allocation caused growth or measure total isolate memory.
+
+At both densities and in both orders, warm glyph calls went from 105 to zero for Liberty and from 139 to zero for Americana. Each render still loaded one matching sprite JSON and PNG pair. These are local loader calls. All 540 measured outputs per build matched the same-style, same-density reference across settings, orders and both builds.
+
+The [samples](shared-cache-dpr.json) use sequence 0 for Liberty and 1 for Americana. Schedules 1 and 2 are fixed. Schedules 12 and 21 alternate in the indicated order. Each series stores its 15 observations in draw order, with constant values stored once. Times, linear memory pages and cache size estimates come from the regular build. Live bytes come from the instrumented build. Sheet hashes cover the regular JSON and PNG followed by the 2× JSON and PNG.
+
+Use the snapshot layout above with all glyph responses and both sprite densities present. A missing input fails the density replay. The earlier 1× experiment retains its original fallback with `--1x-only`.
+
+```sh
 node docs/measurements/style-cache.ts . /path/to/snapshot /path/to/14-14552-6452.mvt --shared
+node docs/measurements/style-cache.ts . /path/to/snapshot /path/to/14-14552-6452.mvt /path/to/count.wasm --shared
 ```
