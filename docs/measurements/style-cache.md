@@ -91,3 +91,36 @@ Use the snapshot layout above with all glyph responses and both sprite densities
 node docs/measurements/style-cache.ts . /path/to/snapshot /path/to/14-14552-6452.mvt --shared
 node docs/measurements/style-cache.ts . /path/to/snapshot /path/to/14-14552-6452.mvt /path/to/count.wasm --shared
 ```
+
+## Mixing three styles and both pixel ratios
+
+The [mixed replay](mixed-style-cache.ts) tested the renderer at `a42697c` with MIERUNE Streets, Gray and Dark on the same 36 Tokyo tiles at z14 (x 14549–14554, y 6449–6454). All six combinations of style and pixel ratio appear once per tile in a shuffled stream of 216 draws. These styles share their glyph and sprite URLs. The snapshot lacked elevation tiles, so this run omitted the hillshade source and its layer in each style. All 191 requested files were available locally.
+
+Each variant starts empty with its own Wasm instance. Each draw creates a renderer and loader with `ttlMs: 0`, renders a 512 CSS pixel tile with zero margin and disposes the renderer. The instance and any shared cache survive style and density changes. The first variant rotates after each job. Times include initialization through disposal and exclude loading files from disk, hashing and network I/O. The table shows medians across 108 draws per density, including cache misses, on macOS arm64 with Node 24.22.1.
+
+| Shared | 1× ms | 2× ms | Mean glyph range calls per draw | Max linear MiB | Live Rust MiB after last disposal |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Nothing | 12.16 | 16.90 | 91.94 | 18.81 | 0.003 |
+| Styles | 9.72 | 14.61 | 91.94 | 20.63 | 1.97 |
+| Glyphs | 11.23 | 16.26 | 3.74 | 20.69 | 1.78 |
+| Both | 8.53 | 13.46 | 3.74 | 23.69 | 3.75 |
+
+| Style | 1× off ms | 1× both ms | 2× off ms | 2× both ms |
+| --- | ---: | ---: | ---: | ---: |
+| Streets | 12.16 | 8.54 | 17.20 | 13.54 |
+| Gray | 11.99 | 8.57 | 16.20 | 12.97 |
+| Dark | 12.34 | 8.53 | 17.24 | 13.81 |
+
+A second process replayed the same order. Sharing both reduced the medians from 12.36 to 8.73 ms at 1× and from 17.48 to 13.79 ms at 2×. In both runs 182 of 216 draws made no glyph request with shared glyphs. Every draw still requested a sprite index and PNG matching its density.
+
+Starting four draws together on one instance reduced the median time for a batch of four from 58.89 to 44.76 ms with both caches. The linear memory high-water mark rose from 35.25 to 38.94 MiB. Glyph calls averaged 4.48 per draw with sharing. These promises overlap on one thread. Linear memory excludes JavaScript buffers and other isolate costs.
+
+All four variants matched the unshared RGBA reference for all 216 jobs in both processes, the overlapping replay and the counting build. The [samples](mixed-style-cache.json) store jobs as style index (Streets, Gray, Dark), x, y and pixel ratio. Arrays follow job order, with one entry per four consecutive jobs for batch metrics. Live bytes come from the counting allocator. Cache size estimates and linear memory pages come from the regular build.
+
+Reproduce with `data/{streets,gray,dark}.json` and a `cache/` directory containing each decoded HTTP response under the lowercase SHA-1 hex digest of its URL. The script only reads local files. Omit `--no-dem` to include hillshade when elevation responses are available.
+
+```sh
+node docs/measurements/mixed-style-cache.ts /path/to/snapshot --no-dem
+node docs/measurements/mixed-style-cache.ts /path/to/snapshot --no-dem --overlap
+node docs/measurements/mixed-style-cache.ts /path/to/snapshot /path/to/count.wasm --no-dem
+```
