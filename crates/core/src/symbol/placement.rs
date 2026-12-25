@@ -3,7 +3,7 @@
 //! where the settled state is "visible iff placed").
 
 use super::anchors::{self, P};
-use super::layout::{CollisionBox, Resolved, SymbolBucket, overlap_mode};
+use super::layout::{CollisionBox, Resolved, SymbolBucket, SymbolInstance, overlap_mode};
 use super::shaping::{self, WritingMode};
 use crate::render::{Ctx, EXTENT, num};
 use crate::style::Layer;
@@ -271,6 +271,9 @@ pub struct InstancePlacement {
     pub variable: Option<VariableOffset>,
     /// Writing mode the text was placed in.
     pub orientation: Option<WritingMode>,
+    /// Column and row of the label's top left character cell.
+    #[cfg(feature = "scene-capture")]
+    pub cell: Option<[usize; 2]>,
 }
 
 /// What GL JS's collision debug overlay draws for one symbol instance (`storeCollisionData`).
@@ -901,6 +904,68 @@ impl<'a> BucketPlacer<'a> {
         (bx, placeable, occluded || persp_ratio < PERSPECTIVE_RATIO_CUTOFF)
     }
 
+    /// Places a text box. In character cells it snaps to them first, so that collisions, feature
+    /// queries and the drawn label agree.
+    fn place_text(
+        &self,
+        index: &CollisionIndex,
+        _inst: &SymbolInstance,
+        b: &CollisionBox,
+        mode: Overlap,
+        shift: Option<P>,
+    ) -> ([f64; 4], bool, bool) {
+        #[cfg(feature = "scene-capture")]
+        if let (Some(cells), Some(text)) = (self.ctx.cells, &_inst.cells) {
+            return self.place_cells(index, b, mode, shift, cells, text);
+        }
+        self.place_box(index, b, mode, &self.text_params, shift)
+    }
+
+    #[cfg(feature = "scene-capture")]
+    fn place_cells(
+        &self,
+        index: &CollisionIndex,
+        b: &CollisionBox,
+        mode: Overlap,
+        shift: Option<P>,
+        cells: &crate::scene::TextCells,
+        text: &crate::scene::CellText,
+    ) -> ([f64; 4], bool, bool) {
+        let p = &self.text_params;
+        let at = [b.anchor[0] + p.translation[0], b.anchor[1] + p.translation[1]];
+        // Perspective hides labels near the limb but does not scale cells.
+        let occluded = self.proj.globe_perspective(at).is_some_and(|(_, ratio, hidden, _)| hidden || ratio < 0.6);
+        let pt = self.proj.project(at);
+        if occluded || !pt[0].is_finite() || !pt[1].is_finite() {
+            return ([f64::NAN; 4], false, true);
+        }
+        let shift = shift.unwrap_or_default();
+        let origin = self.cell_origin();
+        let start: [f64; 2] = std::array::from_fn(|k| {
+            let edge = [b.x1, b.y1][k];
+            ((pt[k] + (shift[k] + edge) * p.text_pixel_ratio - origin) / cells.size[k]).round()
+        });
+        let end = [start[0] + text.width as f64, start[1] + text.lines.len() as f64];
+        let t = self.ctx.transform;
+        let view = [t.width, t.height].map(|v| v - 2.0 * t.margin());
+        let inside = (0..2).all(|k| start[k] >= 0.0 && end[k] * cells.size[k] <= view[k] + 1e-6);
+        // Touching boxes collide in the grid, so stay just inside the cells.
+        let (dx, dy) = (cells.size[0] * 0.01, cells.size[1] * 0.01);
+        let [x1, y1] = [0, 1].map(|k| origin + start[k] * cells.size[k]);
+        let [x2, y2] = [0, 1].map(|k| origin + end[k] * cells.size[k]);
+        let bounds = [x1 + dx, y1 + dy, x2 - dx, y2 - dy];
+        // Keep a free column on each side.
+        let padded = [bounds[0] - cells.size[0], bounds[1], bounds[2] + cells.size[0], bounds[3]];
+        let free = mode == Overlap::Always || !index.grid.hit_test(padded, mode, self.group);
+        (bounds, inside && free, false)
+    }
+
+    /// The top left of the cell grid in the collision grid, on both axes.
+    #[cfg(feature = "scene-capture")]
+    fn cell_origin(&self) -> f64 {
+        self.proj.padding + self.ctx.transform.margin()
+    }
+
     /// `canPlaceAtVariableAnchor`: in a tile view, a label crosses the tile border only at its first
     /// anchor, if it does without the anchor's shift too, in the first pass.
     fn can_place_at(&self, ts: Option<&TileState>, b: &CollisionBox, first: bool, shift: P) -> bool {
@@ -963,7 +1028,7 @@ impl<'a> BucketPlacer<'a> {
                             if !self.can_place_at(ts, text_box, *anchor == inst.anchor_offsets[0].0, s) {
                                 continue;
                             }
-                            let r = self.place_box(index, text_box, mode, &self.text_params, Some(s));
+                            let r = self.place_text(index, inst, text_box, mode, Some(s));
                             if let Some(ib) = icon_box
                                 && !self.place_box(index, ib, mode, &self.icon_params, Some(s)).1
                             {
@@ -995,7 +1060,7 @@ impl<'a> BucketPlacer<'a> {
                 let r = match (m, vertical_box) {
                     (WritingMode::Vertical, Some(vb)) => {
                         let r = if inst.anchor_offsets.is_empty() {
-                            Some(self.place_box(index, &vb, text_mode, &self.text_params, None))
+                            Some(self.place_text(index, inst, &vb, text_mode, None))
                         } else if !placed_text.is_some_and(|p| p.1) {
                             place_variable(&vb, inst.vertical_icon_box.as_ref(), out)
                         } else {
@@ -1005,7 +1070,7 @@ impl<'a> BucketPlacer<'a> {
                         r
                     }
                     _ if inst.anchor_offsets.is_empty() => {
-                        Some(self.place_box(index, text_box, text_mode, &self.text_params, None))
+                        Some(self.place_text(index, inst, text_box, text_mode, None))
                     }
                     _ => place_variable(text_box, inst.icon_box.as_ref(), out),
                 };
@@ -1105,6 +1170,14 @@ impl<'a> BucketPlacer<'a> {
         }
         out.text = (place_text || self.always_show_text) && !text_occluded;
         out.icon = (place_icon || self.always_show_icon) && !icon_occluded;
+        #[cfg(feature = "scene-capture")]
+        if let (Some(cells), Some(_)) = (self.ctx.cells, &inst.cells) {
+            // A label that does not fit the view has no cells to show.
+            out.text = place_text;
+            out.cell = placed_text
+                .filter(|_| place_text)
+                .map(|(b, ..)| [0, 1].map(|k| ((b[k] - self.cell_origin()) / cells.size[k]).floor() as usize));
+        }
         if out.text && out.orientation.is_none() && bucket.allow_vertical_placement {
             out.orientation = bucket.writing_modes.iter().copied().find(|&m| match m {
                 WritingMode::Vertical => inst.vertical_text.is_some(),
@@ -1294,6 +1367,8 @@ mod tests {
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: vec![],
+            #[cfg(feature = "scene-capture")]
+            fallback_labels: vec![],
         });
         let buckets = [bucket.clone()];
         let lb = LayerBuckets { layer: &style.layers[0], buckets: &buckets, group: 0, debug: false };
@@ -1370,6 +1445,8 @@ mod tests {
             num_vertical_glyph_vertices: 0,
             num_icon_vertices: 4,
             anchor_offsets: Vec::new(),
+            #[cfg(feature = "scene-capture")]
+            cells: None,
             text_box_scale: 1.0,
         });
         let debug_buckets = [bucket];
@@ -1413,6 +1490,8 @@ mod tests {
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: Vec::new(),
+            #[cfg(feature = "scene-capture")]
+            fallback_labels: Vec::new(),
         };
         let owned = OwnedTiles::default();
         let images = crate::sprite::ImageMap::default();

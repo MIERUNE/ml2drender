@@ -1015,6 +1015,83 @@ impl LineBucket {
             }
         }
     }
+    #[cfg(feature = "scene-capture")]
+    #[allow(clippy::too_many_arguments)]
+    fn capture_scene(
+        &self,
+        scene: &mut crate::Scene,
+        layer: &Layer,
+        ctx: &Ctx,
+        tf: &TileFeatures,
+        tr: P,
+        shared: Option<LinePaint>,
+        clip: [usize; 4],
+    ) {
+        let transform = ctx.transform;
+        let to_world = ctx.tile_to_world(&tf.tile);
+        let globe = transform.warp().filter(|w| w.is_globe());
+        let project = |(p, delta): (P, P)| {
+            let w = to_world(p);
+            let shift = if let Some(warp) = globe
+                && delta != [0., 0.]
+            {
+                let correction = warp.globe_pitched_correction(mult(w, 1. / transform.world_size));
+                add(tr, mult(delta, correction))
+            } else {
+                add(tr, delta)
+            };
+            if globe.is_some()
+                && tf.tile.canonical.z == 0
+                && !(0.0..=EXTENT).contains(&(p[0] + shift[0] * EXTENT / ctx.tile_px(&tf.tile)))
+            {
+                return None;
+            }
+            transform.on_map(add(w, shift))
+        };
+        let paint_of = |f: &BucketFeature| -> Option<LinePaint> {
+            if let Some(p) = shared {
+                return Some(p);
+            }
+            let p = |name| ctx.paint(layer, name, Some(f), &tf.tile);
+            let opacity = num(&p(Paint::LineOpacity));
+            if opacity < MIN_OPACITY {
+                return None;
+            }
+            Some(LinePaint {
+                opacity,
+                width: num(&p(Paint::LineWidth)),
+                gap: num(&p(Paint::LineGapWidth)),
+                offset: num(&p(Paint::LineOffset)),
+                blur: num(&p(Paint::LineBlur)),
+                c: color(&p(Paint::LineColor), opacity),
+            })
+        };
+        match &*self.geom.borrow() {
+            LineGeom::Raw(raw) => {
+                for &fl in &raw.lines {
+                    let f = &self.features[fl.feature_index()];
+                    let Some(lp) = paint_of(f) else { continue };
+                    let w = lp.width * transform.pixel_ratio;
+                    let c = crate::scene::rgba8(lp.c);
+                    for path in raw.paths(fl) {
+                        scene.push_line(c, w, offset_path(path.iter().copied(), lp.offset).map(project), clip);
+                    }
+                }
+            }
+            LineGeom::Tessellated(tess) => {
+                for &fl in &tess.lines {
+                    let f = &self.features[fl.feature_index()];
+                    let Some(lp) = paint_of(f) else { continue };
+                    let w = lp.width * transform.pixel_ratio;
+                    let c = crate::scene::rgba8(lp.c);
+                    for vertices in tess.slice(fl).paths() {
+                        let path = vertices.iter().filter(|v| v.source_point).map(|v| v.pos);
+                        scene.push_line(c, w, offset_path(path, lp.offset).map(project), clip);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Feature-independent paint reads only one feature for the whole layout group.
@@ -1045,6 +1122,7 @@ pub fn draw_line(
     has_gradient: bool,
     has_pattern: bool,
     mut queries: Option<&mut crate::FeatureIndex>,
+    #[cfg(feature = "scene-capture")] mut scene: Option<&mut crate::Scene>,
 ) {
     if let Some(index) = &mut queries {
         index.begin_layer(layer, target.clip);
@@ -1199,9 +1277,20 @@ pub fn draw_line(
         };
         if let Some(index) = &mut queries {
             bucket.capture(index, layer, ctx, tf, tr, shared);
-            if transparent {
-                continue;
+        }
+        #[cfg(feature = "scene-capture")]
+        if let Some(scene) = scene.as_deref_mut()
+            && !transparent
+        {
+            // A data-driven dash is unresolved here and may differ by feature.
+            if has_pattern || has_gradient || tile_dash != Some(None) {
+                scene.require_raster(layer.index);
+            } else {
+                bucket.capture_scene(scene, layer, ctx, tf, tr, shared, tile_clip);
             }
+        }
+        if transparent {
+            continue;
         }
         let to_world = ctx.tile_to_world(&tf.tile);
         let tile_affine = can_thin_layer.then(|| {
@@ -2629,7 +2718,19 @@ mod tests {
         let mask = raster::Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
         let tf = TileFeatures { tile, layer: &roads, mask: &mask, buckets: Some(&buckets) };
         let mut target = Target::new(512, 512);
-        draw_line(&mut target, &style.layers[0], &ctx, std::slice::from_ref(&tf), 9, 22., false, false, None);
+        draw_line(
+            &mut target,
+            &style.layers[0],
+            &ctx,
+            std::slice::from_ref(&tf),
+            9,
+            22.,
+            false,
+            false,
+            None,
+            #[cfg(feature = "scene-capture")]
+            None,
+        );
         let key = crate::render::BucketKey::geometry(&style.layers[0], &ctx);
         let bucket = tf.cached_bucket::<LineBucket>(key).unwrap();
         let geom = bucket.geom.borrow();
@@ -2661,8 +2762,21 @@ mod tests {
         let mask = raster::Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
         let tf = TileFeatures { tile, layer: &roads, mask: &mask, buckets: Some(&buckets) };
         let mut target = Target::new(512, 512);
-        let mut draw =
-            |layer| draw_line(&mut target, layer, &ctx, std::slice::from_ref(&tf), 9, 22., false, false, None);
+        let mut draw = |layer| {
+            draw_line(
+                &mut target,
+                layer,
+                &ctx,
+                std::slice::from_ref(&tf),
+                9,
+                22.,
+                false,
+                false,
+                None,
+                #[cfg(feature = "scene-capture")]
+                None,
+            )
+        };
         let cached = |layer| tf.cached_geometry::<LineBucket>(layer, &ctx, 0.0, false);
 
         // Nothing is known yet, and a transparent layer does not find out.
@@ -2699,7 +2813,19 @@ mod tests {
         let mask = raster::Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
         let draw = |target: &mut Target, roads: &crate::mvt::Layer| {
             let tiles = [TileFeatures { tile, layer: roads, mask: &mask, buckets: None }];
-            draw_line(target, &style.layers[0], &ctx, &tiles, 9, 22., false, false, None);
+            draw_line(
+                target,
+                &style.layers[0],
+                &ctx,
+                &tiles,
+                9,
+                22.,
+                false,
+                false,
+                None,
+                #[cfg(feature = "scene-capture")]
+                None,
+            );
         };
         let mut combined = roads.clone();
         let mut single = roads;
@@ -2737,7 +2863,19 @@ mod tests {
         let tiles = [TileFeatures { tile, layer: &roads, mask: &mask, buckets: Some(&buckets) }];
         let draw = || {
             let mut target = Target::new(32, 32);
-            draw_line(&mut target, &style.layers[0], &ctx, &tiles, 9, 22., false, false, None);
+            draw_line(
+                &mut target,
+                &style.layers[0],
+                &ctx,
+                &tiles,
+                9,
+                22.,
+                false,
+                false,
+                None,
+                #[cfg(feature = "scene-capture")]
+                None,
+            );
             target.px
         };
         let first = draw();
