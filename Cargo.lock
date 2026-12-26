@@ -645,7 +645,7 @@ dependencies = [
  "ml-style-vm",
  "png",
  "proptest",
- "serde",
+ "serde_core",
  "serde_json",
  "skrifa",
  "swash",
@@ -653,7 +653,6 @@ dependencies = [
  "unicode-bidi",
  "unicode-normalization",
  "unicode-properties",
- "unicode-segmentation",
  "woff2-patched",
  "zune-jpeg",
 ]

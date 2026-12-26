@@ -13,7 +13,10 @@ use crate::{
     style::Layer,
     symbol::placement::QueryBox,
 };
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
+use serde_core::{
+    Deserialize, Serialize, Serializer,
+    ser::{SerializeSeq, SerializeStruct},
+};
 use std::rc::Rc;
 
 // A new consumer must retain the same properties as a freshly compiled style.
@@ -82,29 +85,50 @@ struct Record {
 
 // Serialize each match directly into the response. A viewport query can
 // return every record, including all its attributes and coordinates.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct QueryHit<'a> {
     layer: &'a str,
     layer_type: &'static str,
     source: &'a str,
-    #[serde(serialize_with = "serialize_properties")]
     properties: &'a ex::Properties,
     occurrence: (u8, u8, u32, u32, usize),
-    #[serde(skip_serializing_if = "Option::is_none")]
     source_layer: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     geometry: Option<Geometry>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<J>,
 }
 
-fn serialize_properties<S: Serializer>(properties: &ex::Properties, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_map(properties.to_object().iter().map(|(k, v)| (k.as_ref(), v.to_json())))
+struct PropertiesJson<'a>(&'a ex::Properties);
+
+impl Serialize for PropertiesJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.to_object().iter().map(|(k, v)| (k.as_ref(), v.to_json())))
+    }
 }
 
-#[derive(Serialize)]
-#[serde(tag = "type", content = "coordinates")]
+impl Serialize for QueryHit<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let len = 5
+            + usize::from(self.source_layer.is_some())
+            + usize::from(self.geometry.is_some())
+            + usize::from(self.id.is_some());
+        let mut s = serializer.serialize_struct("QueryHit", len)?;
+        s.serialize_field("layer", self.layer)?;
+        s.serialize_field("layerType", self.layer_type)?;
+        s.serialize_field("source", self.source)?;
+        s.serialize_field("properties", &PropertiesJson(self.properties))?;
+        s.serialize_field("occurrence", &self.occurrence)?;
+        if let Some(source_layer) = self.source_layer {
+            s.serialize_field("sourceLayer", source_layer)?;
+        }
+        if let Some(geometry) = &self.geometry {
+            s.serialize_field("geometry", geometry)?;
+        }
+        if let Some(id) = &self.id {
+            s.serialize_field("id", id)?;
+        }
+        s.end()
+    }
+}
+
 enum Geometry {
     Point(Point),
     MultiPoint(Vec<Point>),
@@ -112,6 +136,39 @@ enum Geometry {
     MultiLineString(Vec<Vec<Point>>),
     Polygon(Vec<Vec<Point>>),
     MultiPolygon(Vec<Vec<Vec<Point>>>),
+}
+
+impl Serialize for Geometry {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("Geometry", 2)?;
+        match self {
+            Self::Point(coords) => {
+                s.serialize_field("type", "Point")?;
+                s.serialize_field("coordinates", coords)?;
+            }
+            Self::MultiPoint(coords) => {
+                s.serialize_field("type", "MultiPoint")?;
+                s.serialize_field("coordinates", coords)?;
+            }
+            Self::LineString(coords) => {
+                s.serialize_field("type", "LineString")?;
+                s.serialize_field("coordinates", coords)?;
+            }
+            Self::MultiLineString(coords) => {
+                s.serialize_field("type", "MultiLineString")?;
+                s.serialize_field("coordinates", coords)?;
+            }
+            Self::Polygon(coords) => {
+                s.serialize_field("type", "Polygon")?;
+                s.serialize_field("coordinates", coords)?;
+            }
+            Self::MultiPolygon(coords) => {
+                s.serialize_field("type", "MultiPolygon")?;
+                s.serialize_field("coordinates", coords)?;
+            }
+        }
+        s.end()
+    }
 }
 
 struct Circle {
@@ -426,7 +483,7 @@ impl FeatureIndex {
             })
             .map_err(json_error)?;
         }
-        hits.end().map_err(json_error)?;
+        SerializeSeq::end(hits).map_err(json_error)?;
         Ok(String::from_utf8(output).expect("JSON is UTF-8"))
     }
 }
