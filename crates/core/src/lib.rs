@@ -784,25 +784,36 @@ fn reverse_fade(started_ms: f64, now_ms: f64, duration_ms: f64) -> f64 {
     now_ms - (duration_ms - (now_ms - started_ms)).clamp(0., duration_ms)
 }
 
-// Several short-lived renderers can wait for I/O on the same Wasm heap.
-// Reserve at most one output ahead of time. The others allocate at draw time.
+// Counts the renderers that share a Wasm heap. An output reserved while others
+// load or draw adds to their peak, so only a lone renderer reserves one.
+// Native hosts can move a renderer between threads, which this cannot follow.
+#[cfg(any(target_arch = "wasm32", test))]
 thread_local! {
-    static OUTPUT_RESERVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LIVE_RENDERERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+struct LiveRenderer;
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl LiveRenderer {
+    fn new() -> Self {
+        LIVE_RENDERERS.set(LIVE_RENDERERS.get() + 1);
+        Self
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl Drop for LiveRenderer {
+    fn drop(&mut self) {
+        LIVE_RENDERERS.set(LIVE_RENDERERS.get() - 1);
+    }
 }
 
 #[derive(Default)]
 struct FrameSpace {
     pixels: Vec<[u8; 4]>,
     depth: Vec<u8>,
-    reservation: Option<OutputReservation>,
-}
-
-struct OutputReservation;
-
-impl Drop for OutputReservation {
-    fn drop(&mut self) {
-        OUTPUT_RESERVED.set(false);
-    }
 }
 
 /// A resource delivered through `Renderer::provide_part`. Declared font
@@ -878,6 +889,8 @@ pub struct Renderer {
     // Armed by a low-memory trim or a move along a tile grid. Filled by
     // needs() and consumed by one draw.
     output_space: Option<std::cell::OnceCell<FrameSpace>>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    _live: LiveRenderer,
     last_frame_used_depth: bool,
     /// Set by `set_export_source`: the source `needs` and `export_tile` are about.
     export: Option<String>,
@@ -1401,6 +1414,8 @@ impl Renderer {
             projected: None,
             keep_buckets: true,
             output_space: None,
+            #[cfg(any(target_arch = "wasm32", test))]
+            _live: LiveRenderer::new(),
             last_frame_used_depth: false,
             export: None,
             global_state: None,
@@ -2724,7 +2739,11 @@ impl Renderer {
     fn reserve_output(&self) {
         const MAX_BYTES: usize = 16 * 1024 * 1024; // At most 16 MiB while waiting for resources.
         let Some(space) = &self.output_space else { return };
-        if self.export.is_some() || OUTPUT_RESERVED.get() {
+        if self.export.is_some() {
+            return;
+        }
+        #[cfg(any(target_arch = "wasm32", test))]
+        if LIVE_RENDERERS.get() > 1 {
             return;
         }
         space.get_or_init(|| {
@@ -2739,8 +2758,6 @@ impl Renderer {
             if len == 0 || len > MAX_BYTES / 4 || buffers.pixels.try_reserve_exact(len).is_err() {
                 return buffers;
             }
-            OUTPUT_RESERVED.set(true);
-            buffers.reservation = Some(OutputReservation);
             // The previous frame is only a hint. The opaque pass decides
             // whether to use this capacity and initializes it then.
             if self.last_frame_used_depth && len <= MAX_BYTES / 5 {
@@ -3480,7 +3497,7 @@ impl Renderer {
         let mut output = |w, h| match background {
             Some((_, pixels)) => render::raster::Target::from_pixels(w, h, pixels.clone()),
             None => match reserved.take() {
-                Some(FrameSpace { mut pixels, depth, .. }) => {
+                Some(FrameSpace { mut pixels, depth }) => {
                     pixels.resize(w * h, clear.unwrap_or_default());
                     let mut target = render::raster::Target::from_pixels(w, h, pixels);
                     target.occ = depth;
@@ -5110,26 +5127,32 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_tiles_share_one_reservation_and_release_it_on_drop() {
+    fn only_a_lone_renderer_reserves_its_output() {
         let tile = || {
             let mut r = Renderer::new(r#"{"version":8,"sources":{},"layers":[]}"#, View::tile(0, 0, 0, 64)).unwrap();
             r.set_keep_buckets(false);
             r
         };
-        let first = tile();
-        let mut second = tile();
+        let reserved = |r: &Renderer| r.output_space.as_ref().is_some_and(|v| v.get().is_some());
+        let mut first = tile();
         assert!(first.needs().is_empty());
-        assert!(second.needs().is_empty());
-        assert!(first.output_space.as_ref().unwrap().get().is_some());
-        assert!(second.output_space.as_ref().unwrap().get().is_none());
-        drop(first);
-        assert!(second.needs().is_empty());
-        let ptr = second.output_space.as_ref().unwrap().get().unwrap().pixels.as_ptr();
-        let result = second.render().unwrap();
-        assert_eq!(result.as_ptr(), ptr.cast::<u8>());
+        assert!(reserved(&first));
+        // A renderer that starts later neither reserves nor takes the first one's.
+        let mut second = tile();
         let third = tile();
-        assert!(third.needs().is_empty());
-        assert!(third.output_space.as_ref().unwrap().get().is_some());
+        assert!(second.needs().is_empty());
+        assert!(reserved(&first) && !reserved(&second));
+        let ptr = first.output_space.as_ref().unwrap().get().unwrap().pixels.as_ptr();
+        let reference = first.render().unwrap();
+        assert_eq!(reference.as_ptr(), ptr.cast::<u8>());
+        drop(first);
+        // Two are still loading, so the finished one hands nothing over.
+        assert!(second.needs().is_empty());
+        assert!(!reserved(&second));
+        drop(third);
+        assert!(second.needs().is_empty());
+        assert!(reserved(&second));
+        assert_eq!(second.render().unwrap(), reference);
     }
 
     #[test]

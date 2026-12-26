@@ -187,3 +187,45 @@ try {
   WebAssembly.instantiate = instantiate;
 }
 console.log('ok: shared style handles, eviction, opt-out and recovery');
+
+// A renderer waiting for its next resource must not hold an output that the
+// others could draw into. Each 512 px tile at 2x needs 4 MiB.
+{
+  const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+  const start = async () => {
+    const steps = ['source.json', 'tile/0/0/0'].map(url => ({
+      url, asked: Promise.withResolvers<void>(), reply: Promise.withResolvers<Uint8Array | null>(),
+    }));
+    const r = await MapRenderer.init({
+      version: 8, sources: { v: { type: 'vector', url: 'source.json' } },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': 'red' } },
+        { id: 'f', type: 'fill', source: 'v', 'source-layer': 'a' },
+      ],
+    }, { wasm, cache: { ttlMs: 0 }, loadResource: url => {
+      const step = steps.find(s => s.url === url)!;
+      step.asked.resolve();
+      return step.reply.promise;
+    } });
+    const image = r.renderTile({ z: 0, x: 0, y: 0, tileSize: 512, pixelRatio: 2 });
+    await steps[0]!.asked.promise;
+    return {
+      size: () => memory(r).buffer.byteLength,
+      source: async () => {
+        steps[0]!.reply.resolve(new TextEncoder().encode('{"tiles":["tile/{z}/{x}/{y}"],"maxzoom":0}'));
+        await steps[1]!.asked.promise;
+      },
+      tile: async () => { steps[1]!.reply.resolve(null); return (await image).data; },
+    };
+  };
+  const draws = [];
+  for (let i = 0; i < 4; i++) draws.push(await start());
+  await draws[0]!.source();
+  const reference = await draws[0]!.tile();
+  const size = draws[0]!.size();
+  // The rest now wait for tiles together, then draw one after another.
+  for (const draw of draws.slice(1)) await draw.source();
+  for (const draw of draws.slice(1).reverse()) assert.deepEqual(await draw.tile(), reference);
+  assert.equal(draws[0]!.size(), size, 'waiting renderers hold no output');
+  console.log(`ok: 4 overlapping 2x tiles in ${(size / 2 ** 20).toFixed(1)} MiB of WASM memory`);
+}
