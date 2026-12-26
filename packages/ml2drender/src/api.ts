@@ -71,8 +71,9 @@ export interface Crs {
    * Mercator, Mercator, Pseudo Mercator, Lambert Conic Conformal, Albers Equal Area, Equidistant Conic, Polar and
    * Oblique Stereographic, Hotine Oblique Mercator, Krovak (North Orientated), Cassini-Soldner, American Polyconic,
    * Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical,
-   * Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Miller Cylindrical and
-   * PROJ's Geostationary Satellite, without datum shifts.
+   * Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Aitoff, Hammer,
+   * Eckert IV and VI, Gnomonic, Vertical Perspective (spherical), Miller Cylindrical and PROJ's Geostationary
+   * Satellite, without datum shifts.
    */
   projjson: object;
   /**

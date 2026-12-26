@@ -60,6 +60,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 
 ## Globe and projections
 
+- [World and perspective projections against PROJ 9.9](world-projections.md)
 - [Globe atmosphere at zero pitch](globe-atmosphere.md)
 - [Globe memory and moving views](globe-motion.md)
 - [Globe geometry during repeated zooms](globe-camera-cache.md)

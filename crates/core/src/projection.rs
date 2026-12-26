@@ -65,6 +65,9 @@ enum Method {
     Eqc(Eqc),
     Aeqd(Box<Aeqd>),
     Ortho(Ortho),
+    Oval(Oval, f64),
+    Eckert(Eckert, f64),
+    Perspective(Perspective),
     Moll(Moll),
     Robin(Robin),
     Sinu(Sinu),
@@ -231,6 +234,25 @@ impl Projection {
             "eqc" => Method::Eqc(Eqc::new(el, num("lat_ts")?.unwrap_or(0.0), lat_0)?),
             "aeqd" => Method::Aeqd(Box::new(Aeqd::new(el, lat_0))),
             "ortho" => Method::Ortho(Ortho::new(el, lat_0)),
+            "hammer" => {
+                if num("W")?.unwrap_or(0.5) != 0.5 || num("M")?.unwrap_or(1.) != 1. {
+                    return Err(unsupported("nonstandard Hammer W or M"));
+                }
+                Method::Oval(Oval::Hammer, a)
+            }
+            "aitoff" => Method::Oval(Oval::Aitoff, a),
+            "eck4" => Method::Eckert(Eckert::IV, a),
+            "eck6" => Method::Eckert(Eckert::VI, a),
+            "gnom" => Method::Perspective(Perspective::new(el, lat_0, None)),
+            "nsper" => {
+                let h = num("h")?
+                    .filter(|h| *h > 0. && h.is_finite())
+                    .ok_or_else(|| unsupported("Vertical Perspective requires positive viewpoint height"))?;
+                if num("h_0")?.unwrap_or(0.) != 0. {
+                    return Err(unsupported("nonzero height of topocentric origin"));
+                }
+                Method::Perspective(Perspective::new(el, lat_0, Some(h)))
+            }
             "moll" => Method::Moll(Moll { a }),
             "robin" => Method::Robin(Robin { a }),
             "sinu" => Method::Sinu(Sinu { el, m: Meridian::new(el) }),
@@ -363,6 +385,9 @@ impl Projection {
             Method::Eqc(m) => m.forward(lam, phi),
             Method::Aeqd(m) => m.forward(lam, phi),
             Method::Ortho(m) => m.forward(lam, phi),
+            Method::Oval(m, a) => m.unit(lam, phi).map(|v| v * a),
+            Method::Eckert(m, a) => m.forward(*a, lam, phi),
+            Method::Perspective(m) => m.forward(lam, phi),
             Method::Moll(m) => m.forward(lam, phi),
             Method::Robin(m) => m.forward(lam, phi),
             Method::Sinu(m) => m.forward(lam, phi),
@@ -391,10 +416,11 @@ impl Projection {
 
     /// Longitude/latitude on the map around which the projection's domain is star-shaped (on the
     /// map, any straight line out from it leaves the map once): its central meridian on the
-    /// equator, or an orthographic view's center, whose equator may be on the limb.
+    /// equator, or the view center for a perspective or orthographic projection.
     pub fn center(&self) -> [f64; 2] {
         let lat = match &self.method {
             Method::Ortho(o) => o.lat_0,
+            Method::Perspective(p) => p.lat_0,
             Method::Globe(g) => g.lat_0,
             _ => 0.0,
         };
@@ -749,6 +775,9 @@ impl Projection {
             Method::Eqc(m) => m.inverse(xy),
             Method::Aeqd(m) => m.inverse(xy),
             Method::Ortho(m) => m.inverse(xy),
+            Method::Oval(m, a) => m.inverse(*a, xy),
+            Method::Eckert(m, a) => m.inverse(*a, xy),
+            Method::Perspective(m) => m.inverse(xy),
             Method::Moll(m) => m.inverse(xy),
             Method::Robin(m) => m.inverse(xy),
             Method::Sinu(m) => m.inverse(xy),
@@ -2553,6 +2582,208 @@ impl NatEarth {
     }
 }
 
+/// Aitoff and Hammer double the horizontal coordinate of an azimuthal
+/// projection at half longitude. Their radial laws differ (equidistant vs equal area).
+#[derive(Debug, Clone, Copy)]
+enum Oval {
+    Aitoff,
+    Hammer,
+}
+
+impl Oval {
+    fn unit(self, lam: f64, phi: f64) -> [f64; 2] {
+        let (s, c) = phi.sin_cos();
+        let (sl, cl) = (lam * 0.5).sin_cos();
+        let cos_d = (c * cl).clamp(-1., 1.);
+        let k = match self {
+            Self::Aitoff => {
+                let d = cos_d.acos();
+                if d == 0. { 1. } else { d / d.sin() }
+            }
+            Self::Hammer => (2. / (1. + cos_d)).sqrt(),
+        };
+        [2. * k * c * sl, k * s]
+    }
+
+    fn inverse(self, a: f64, [x, y]: [f64; 2]) -> [f64; 2] {
+        let (x, y) = (x / (2. * a), y / a);
+        let r = hypot(x, y);
+        if r == 0. {
+            return [0., 0.];
+        }
+        let d = match self {
+            Self::Aitoff => r,
+            Self::Hammer => 2. * (0.5 * r).asin(),
+        };
+        if !d.is_finite() || d > FRAC_PI_2 + 1e-12 {
+            return [f64::NAN; 2];
+        }
+        let (s, c) = d.min(FRAC_PI_2).sin_cos();
+        let east = x * s / r;
+        let north = y * s / r;
+        [2. * east.atan2(c), north.atan2(hypot(c, east))]
+    }
+}
+
+/// Equal-area pseudocylindrical maps. Each uses an auxiliary latitude
+/// determined by equating the area south of the two parallels.
+#[derive(Debug, Clone, Copy)]
+enum Eckert {
+    IV,
+    VI,
+}
+
+impl Eckert {
+    fn scale(self, a: f64) -> f64 {
+        match self {
+            Self::IV => 2. * a / (PI * (4. + PI)).sqrt(),
+            Self::VI => a / (2. + PI).sqrt(),
+        }
+    }
+
+    fn area(self, t: f64) -> (f64, f64) {
+        let (s, c) = t.sin_cos();
+        match self {
+            Self::IV => (t + s * (c + 2.), 2. * c * (1. + c)),
+            Self::VI => (t + s, 1. + c),
+        }
+    }
+
+    fn forward(self, a: f64, lam: f64, phi: f64) -> [f64; 2] {
+        let scale = self.scale(a);
+        let target = self.area(FRAC_PI_2).0 * phi.sin();
+        let mut t = phi;
+        for _ in 0..12 {
+            let (area, derivative) = self.area(t);
+            if area == target {
+                break;
+            }
+            let dt = (area - target) / derivative;
+            t -= dt;
+            if dt.abs() < 1e-14 {
+                break;
+            }
+        }
+        let y = match self {
+            Self::IV => PI * t.sin(),
+            Self::VI => 2. * t,
+        };
+        [scale * lam * (1. + t.cos()), scale * y]
+    }
+
+    fn inverse(self, a: f64, [x, y]: [f64; 2]) -> [f64; 2] {
+        let scale = self.scale(a);
+        let t = match self {
+            Self::IV => {
+                let s = y / (PI * scale);
+                if s.abs() > 1. + 1e-12 {
+                    return [f64::NAN; 2];
+                }
+                s.clamp(-1., 1.).asin()
+            }
+            Self::VI => y / (2. * scale),
+        };
+        if t.abs() > FRAC_PI_2 + 1e-12 {
+            return [f64::NAN; 2];
+        }
+        let lam = x / (scale * (1. + t.cos()));
+        let phi = (self.area(t).0 / self.area(FRAC_PI_2).0).clamp(-1., 1.).asin();
+        within_outline([lam, phi])
+    }
+}
+
+/// Perspective in a plane tangent at the origin. PROJ's nsper uses a
+/// sphere of radius a. Gnomonic on an ellipsoid uses geodesic scale.
+#[derive(Debug)]
+struct Perspective {
+    a: f64,
+    lat_0: f64,
+    sin0: f64,
+    cos0: f64,
+    kind: PerspectiveKind,
+}
+
+#[derive(Debug)]
+enum PerspectiveKind {
+    Vertical { height_ratio: f64 },
+    Central,
+    Geodesic(Box<Geodesic>),
+}
+
+impl Perspective {
+    fn new(el: Ellipsoid, lat_0: f64, height: Option<f64>) -> Self {
+        let (sin0, cos0) = lat_0.to_radians().sin_cos();
+        let kind = match height {
+            Some(h) => PerspectiveKind::Vertical { height_ratio: h / el.a },
+            None if el.e == 0. => PerspectiveKind::Central,
+            None => PerspectiveKind::Geodesic(Box::new(Geodesic::new(el.a, 1. - (1. - el.e * el.e).sqrt()))),
+        };
+        Self { a: el.a, lat_0, sin0, cos0, kind }
+    }
+
+    fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+        if let PerspectiveKind::Geodesic(geod) = &self.kind {
+            let (_, az, _, m, scale, _, _): (f64, f64, f64, f64, f64, f64, f64) =
+                geod.inverse(self.lat_0, 0., phi.to_degrees(), lam.to_degrees());
+            if scale <= 0. {
+                return [f64::NAN; 2];
+            }
+            let (s, c) = az.to_radians().sin_cos();
+            return [m / scale * s, m / scale * c];
+        }
+        let (s, c) = phi.sin_cos();
+        let (sl, cl) = lam.sin_cos();
+        let z = self.sin0 * s + self.cos0 * c * cl;
+        let k = match self.kind {
+            PerspectiveKind::Vertical { height_ratio: h } if z >= 1. / (1. + h) => self.a * h / (h + (1. - z)),
+            PerspectiveKind::Central if z > 1e-14 => self.a / z,
+            _ => return [f64::NAN; 2],
+        };
+        [k * c * sl, k * (self.cos0 * s - self.sin0 * c * cl)]
+    }
+
+    fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        let rho = hypot(x, y);
+        if rho == 0. {
+            return [0., self.lat_0.to_radians()];
+        }
+        let r = rho / self.a;
+        let angle = match &self.kind {
+            PerspectiveKind::Central => r.atan(),
+            PerspectiveKind::Vertical { height_ratio: h } => {
+                // Solve the quadratic in tan(angle / 2), choosing the near intersection.
+                let disc = 1. - (1. + 2. / h) * r * r;
+                if disc < -1e-14 {
+                    return [f64::NAN; 2];
+                }
+                2. * (r / (1. + disc.max(0.).sqrt())).atan()
+            }
+            PerspectiveKind::Geodesic(geod) => {
+                let az = x.atan2(y).to_degrees();
+                let mut distance = self.a * r.atan();
+                // d(m12/M12)/ds = 1/M12². Near the horizon solve for the
+                // reciprocal instead, avoiding division by a vanishing scale.
+                for _ in 0..10 {
+                    let (lat, lon, _, m, scale, _): (f64, f64, f64, f64, f64, f64) =
+                        geod.direct(self.lat_0, 0., az, distance);
+                    let ds = if r <= 1. { (m - rho * scale) * scale } else { (m / rho - scale) * m };
+                    if ds.abs() < 1e-8 && scale > 0. {
+                        return [lon.to_radians(), lat.to_radians()];
+                    }
+                    distance -= ds;
+                }
+                return [f64::NAN; 2];
+            }
+        };
+        let (s, c) = angle.sin_cos();
+        let east = s * (x / rho);
+        let north = s * (y / rho);
+        let along = self.cos0 * c - self.sin0 * north;
+        let up = self.sin0 * c + self.cos0 * north;
+        [east.atan2(along), up.atan2(hypot(east, along))]
+    }
+}
+
 /// Winkel tripel, spherical (PROJ's wintri).
 #[derive(Debug)]
 pub struct Wintri {
@@ -2562,14 +2793,7 @@ pub struct Wintri {
 
 impl Wintri {
     fn unit(&self, lam: f64, phi: f64) -> [f64; 2] {
-        let c = 0.5 * lam;
-        let d = (phi.cos() * c.cos()).clamp(-1.0, 1.0).acos();
-        let [x, y] = if d != 0.0 {
-            let k = d / d.sin();
-            [2.0 * k * phi.cos() * c.sin(), k * phi.sin()]
-        } else {
-            [0.0, 0.0]
-        };
+        let [x, y] = Oval::Aitoff.unit(lam, phi);
         [0.5 * (x + lam * self.cos_phi1), 0.5 * (y + phi)]
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
@@ -2603,7 +2827,15 @@ type MethodDef = (u64, &'static str, &'static str, &'static [(u64, &'static str)
 
 const CYLINDRICAL: &[(u64, &str)] = &[(8801, "lat_0"), (8823, "lat_ts"), (8802, "lon_0"), (8806, "x_0"), (8807, "y_0")];
 
+const WORLD: &[(u64, &str)] = &[(8802, "lon_0"), (8806, "x_0"), (8807, "y_0")];
+
 const METHODS: &[MethodDef] = &[
+    (
+        9838,
+        "Vertical Perspective",
+        "nsper",
+        &[(8834, "lat_0"), (8835, "lon_0"), (8836, "h_0"), (8840, "h"), (8806, "x_0"), (8807, "y_0")],
+    ),
     (
         9807,
         "Transverse Mercator",
@@ -2725,11 +2957,17 @@ const METHODS: &[MethodDef] = &[
     (9834, "Lambert Cylindrical Equal Area (Spherical)", "cea +R_A", CYLINDRICAL),
     (9823, "Equidistant Cylindrical (Spherical)", "eqc", CYLINDRICAL),
     // PROJ's own methods and parameters, without EPSG codes (0: matched by name).
-    (0, "Mollweide", "moll", &[(8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
-    (0, "Robinson", "robin", &[(8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
-    (0, "Sinusoidal", "sinu", &[(8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
-    (0, "Natural Earth", "natearth", &[(8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
-    (0, "Miller Cylindrical", "mill +R_A", &[(8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
+    (0, "Gnomonic", "gnom", &[(8801, "lat_0"), (8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
+    (0, "PROJ hammer", "hammer", &[(0, "lon_0"), (0, "x_0"), (0, "y_0"), (0, "W"), (0, "M")]),
+    (0, "Hammer", "hammer", WORLD),
+    (0, "Aitoff", "aitoff", WORLD),
+    (0, "Eckert IV", "eck4", WORLD),
+    (0, "Eckert VI", "eck6", WORLD),
+    (0, "Mollweide", "moll", WORLD),
+    (0, "Robinson", "robin", WORLD),
+    (0, "Sinusoidal", "sinu", WORLD),
+    (0, "Natural Earth", "natearth", WORLD),
+    (0, "Miller Cylindrical", "mill +R_A", WORLD),
     (0, "Winkel Tripel", "wintri", &[(8802, "lon_0"), (8823, "lat_1"), (8806, "x_0"), (8807, "y_0")]),
     (
         0,
@@ -2772,6 +3010,10 @@ const PARAMETER_NAMES: &[(u64, &str)] = &[
     (8827, "Northing at false origin"),
     (8832, "Latitude of standard parallel"),
     (8833, "Longitude of origin"),
+    (8834, "Latitude of topocentric origin"),
+    (8835, "Longitude of topocentric origin"),
+    (8836, "Ellipsoidal height of topocentric origin"),
+    (8840, "Viewpoint height"),
     (0, "Satellite Height"),
 ];
 
@@ -2863,7 +3105,8 @@ fn proj_string(mut crs: &J) -> Result<String, Error> {
         let code = p["id"]["code"].as_u64().or_else(|| PARAMETER_NAMES.iter().find(|n| n.1 == pname).map(|n| n.0));
         let key = keys
             .iter()
-            .find(|k| Some(k.0) == code)
+            // Generic PROJJSON conversions use the PROJ keys verbatim.
+            .find(|k| if name == "PROJ hammer" { k.1 == pname } else { Some(k.0) == code })
             .ok_or_else(|| unsupported(format!("parameter {pname} of {name}")))?
             .1;
         let value = p["value"].as_f64().ok_or_else(|| unsupported(format!("parameter {pname}")))?;
@@ -3697,6 +3940,14 @@ mod tests {
             ("Miller Cylindrical", r#""semi_major_axis":6378137,"inverse_flattening":298.257223563"#, &[("Longitude of natural origin", 0.0), ("False easting", 0.0), ("False northing", 0.0)], [-170.0, -80.0], [-18903158.83627547, -11674140.641483014]),
             ("Natural Earth", r#""semi_major_axis":6378137,"inverse_flattening":298.257223563"#, &[("Longitude of natural origin", 0.0), ("False easting", 0.0), ("False northing", 0.0)], [139.76, 35.68], [12718279.489365363, 4015900.931179231]),
             ("Natural Earth", r#""semi_major_axis":6378137,"inverse_flattening":298.257223563"#, &[("Longitude of natural origin", 0.0), ("False easting", 0.0), ("False northing", 0.0)], [-170.0, -80.0], [-11143938.433007937, -8527794.77272659]),
+            // PROJ 9.9, longitude of origin 10 degrees.
+            ("PROJ hammer", WGS84, &[("lon_0", 10.)], [45., 50.], [2745528.2330994336, 5440522.1661157]),
+            ("Aitoff", WGS84, &[("Longitude of natural origin", 10.)], [45., 50.], [2842795.638800248, 5633266.669842202]),
+            ("Eckert IV", WGS84, &[("Longitude of natural origin", 10.)], [45., 50.], [2790836.6575635956, 6071482.405990218]),
+            ("Eckert VI", WGS84, &[("Longitude of natural origin", 10.)], [45., 50.], [2520504.0799059244, 6104019.103998736]),
+            ("Gnomonic", WGS84, &[("Longitude of natural origin", 10.), ("Latitude of natural origin", 30.)], [45., 50.], [2808713.640951447, 3037338.3365220423]),
+            ("Gnomonic", r#""radius":6378137"#, &[("Longitude of natural origin", 10.), ("Latitude of natural origin", 30.)], [45., 50.], [2802724.2497366173, 3041847.24021666]),
+            ("Vertical Perspective", WGS84, &[("Longitude of topocentric origin", 10.), ("Latitude of topocentric origin", 30.), ("Viewpoint height", 35785831.)], [45., 50.], [2285953.7786504226, 2480986.916035027]),
             ("Winkel Tripel", r#""semi_major_axis":6378137,"inverse_flattening":298.257223563"#, &[("Longitude of natural origin", 0.0), ("Latitude of 1st standard parallel", 50.46700000000001), ("False easting", 0.0), ("False northing", 0.0)], [139.76, 35.68], [11475202.282200357, 4480307.6191124115]),
             ("Winkel Tripel", r#""semi_major_axis":6378137,"inverse_flattening":298.257223563"#, &[("Longitude of natural origin", 0.0), ("Latitude of 1st standard parallel", 50.46700000000001), ("False easting", 0.0), ("False northing", 0.0)], [-170.0, -80.0], [-7739491.771480376, -9339079.344355782]),
             ("Orthographic", r#""semi_major_axis":6378137,"inverse_flattening":298.257223563"#, &[("Latitude of natural origin", 35.0), ("Longitude of natural origin", 135.0), ("False easting", 0.0), ("False northing", 0.0)], [139.76, 35.68], [430410.79303808004, 85702.80492914576]),
@@ -3729,6 +3980,117 @@ mod tests {
         .unwrap();
         let apex = aea.forward(0.0, 90.0);
         assert_eq!(aea.inverse([1e6, apex[1] + 5e6]), None);
+    }
+
+    #[test]
+    fn world_map_outlines_and_perspective_horizons() {
+        for method in ["Hammer", "Aitoff", "Eckert IV", "Eckert VI"] {
+            let p = Projection::parse(&projected(method, WGS84, &[])).unwrap();
+            for lat in [-89.99, -70., 0., 30., 89.99] {
+                for lon in [-180., -120., 0., 95., 180.] {
+                    let xy = p.forward(lon, lat);
+                    let [l, b] = p.inverse(xy).unwrap();
+                    assert!(
+                        (b - lat).abs() < 1e-8 && ((l - lon + 180.).rem_euclid(360.) - 180.).abs() < 1e-7,
+                        "{method} {lon} {lat} -> {l} {b}"
+                    );
+                }
+            }
+            let [x, y] = p.forward(180., 45.);
+            assert!(p.inverse([x + 1., y]).is_none(), "{method}");
+            let [_, pole] = p.forward(0., 90.);
+            assert!(p.inverse([0., pole + 1.]).is_none());
+            assert!(close(p.inverse([0., pole]).unwrap(), [0., 90.], 1e-8));
+        }
+        let sphere = r#""radius":6378137"#;
+        for ellipsoid in [sphere, WGS84] {
+            let p =
+                Projection::parse(&projected("Gnomonic", ellipsoid, &[("Latitude of natural origin", -25.)])).unwrap();
+            assert!(p.forward(180., 25.)[0].is_nan());
+            assert_eq!(p.center(), [0., -25.]);
+            for xy in [[0., 0.], [1e7, 0.], [-1e8, 5e8], [1e9, -1e9]] {
+                let [lon, lat] = p.inverse(xy).unwrap();
+                assert!(close(p.forward(lon, lat), xy, 1e-3), "{ellipsoid} {xy:?}");
+            }
+        }
+        let perspective = |h, base| {
+            Projection::parse(&projected(
+                "Vertical Perspective",
+                WGS84,
+                &[("Viewpoint height", h), ("Ellipsoidal height of topocentric origin", base)],
+            ))
+        };
+        assert!(perspective(0., 0.).is_err());
+        assert!(perspective(-1., 0.).is_err());
+        assert!(perspective(1e6, 100.).is_err());
+        let p = perspective(6378137., 0.).unwrap();
+        assert!(p.forward(61., 0.)[0].is_nan());
+        let limb = 6378137. / 3f64.sqrt();
+        assert!(p.inverse([limb + 1., 0.]).is_none());
+        assert!(close(p.inverse([limb, 0.]).unwrap(), [60., 0.], 1e-5));
+        assert!(Projection::parse(&projected("PROJ hammer", WGS84, &[("W", 0.8)])).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires projinfo and proj from PROJ 9.9 or newer"]
+    fn compare_world_and_perspective_grids_with_proj() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        for def in [
+            "+proj=hammer",
+            "+proj=aitoff",
+            "+proj=eck4",
+            "+proj=eck6",
+            "+proj=gnom +lat_0=30",
+            "+proj=gnom +lat_0=-90",
+            "+proj=gnom +lat_0=0 +R=6371000",
+            "+proj=nsper +lat_0=-45 +h=35785831",
+            "+proj=nsper +lat_0=90 +h=400000",
+        ] {
+            let def = format!("{def} +lon_0=10 +x_0=123 +y_0=-456 +ellps=WGS84");
+            let crs =
+                Command::new("projinfo").args(["-q", "-o", "PROJJSON", &format!("{def} +type=crs")]).output().unwrap();
+            assert!(crs.status.success(), "{def}");
+            let p = Projection::parse(std::str::from_utf8(&crs.stdout).unwrap()).unwrap();
+            let mut cmd = Command::new("proj")
+                .args(["-f", "%.12f"])
+                .args(def.split_whitespace())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let points: Vec<_> = (-175..180)
+                .step_by(10)
+                .flat_map(|l| (-85..90).step_by(10).map(move |b| [l as f64, b as f64]))
+                .collect();
+            let mut input = cmd.stdin.take().unwrap();
+            // Drain stdout concurrently even on platforms with small pipe buffers.
+            let out = std::thread::scope(|scope| {
+                let grid = &points;
+                scope.spawn(move || {
+                    for [l, b] in grid {
+                        writeln!(input, "{l} {b}").unwrap();
+                    }
+                });
+                cmd.wait_with_output().unwrap()
+            });
+            assert!(out.status.success());
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            assert_eq!(text.lines().count(), points.len());
+            for (ll, line) in points.into_iter().zip(text.lines()) {
+                let actual = p.forward(ll[0], ll[1]);
+                if line.starts_with('*') {
+                    assert!(actual[0].is_nan(), "{def} {ll:?}");
+                    continue;
+                }
+                let mut nums = line.split_whitespace().map(|x| x.parse::<f64>().unwrap());
+                let xy = [nums.next().unwrap(), nums.next().unwrap()];
+                let tol = 1e-6 + 1e-12 * xy[0].abs().max(xy[1].abs());
+                assert!(close(actual, xy, tol), "{def} {ll:?} {actual:?} {xy:?}");
+                let inverse = p.inverse(xy).unwrap();
+                assert!(close(inverse, ll, 1e-8), "{def} {ll:?} {inverse:?}");
+            }
+        }
     }
 
     #[test]

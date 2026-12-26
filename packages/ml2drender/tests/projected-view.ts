@@ -72,4 +72,38 @@ assert.deepEqual(
   renderer.projected(crs).toStyle({ tiles: (source) => `https://example.test/${source}/{z}/{x}/{y}.pbf` }),
   expectedProjected,
 );
-console.log('ok: projected renderView and render');
+
+// Center each box on PROJ 9.9's independent result for 45°E, 50°N.
+// The vertical perspective case deliberately uses EPSG IDs rather than names.
+const sample = await MapRenderer.init({
+  version: 8,
+  sources: { g: { type: 'geojson', data: point([45, 50]) } },
+  layers: [{ id: 'point', type: 'circle', source: 'g', paint: { 'circle-radius': 4 } }],
+}, { wasm });
+const meridian = { name: 'Longitude of natural origin', value: 10 };
+const epsg = (code: number) => ({ authority: 'EPSG', code });
+const projections = [
+  ['PROJ hammer', [{ name: 'lon_0', value: 10 }], 2745528.23, 5440522.17],
+  ['Aitoff', [meridian], 2842795.64, 5633266.67],
+  ['Eckert IV', [meridian], 2790836.66, 6071482.41],
+  ['Eckert VI', [meridian], 2520504.08, 6104019.10],
+  ['Gnomonic', [meridian, { name: 'Latitude of natural origin', value: 30 }], 2808713.64, 3037338.34],
+  ['Vertical Perspective', [
+    { id: epsg(8834), value: 30 }, { id: epsg(8835), value: 10 },
+    { id: epsg(8836), value: 0 }, { id: epsg(8840), value: 35785831 },
+  ], 2285953.78, 2480986.92],
+] as const;
+try {
+  for (const [name, parameters, cx, cy] of projections) {
+    const method = name === 'Vertical Perspective' ? { id: epsg(9838) } : { name };
+    const crs = { projjson: { ...projjson, conversion: { method, parameters } } };
+    const frame = await sample.projected(crs).render({
+      bbox: [cx - 64000, cy - 64000, cx + 64000, cy + 64000], size: 128,
+    });
+    assert.equal(frame.data[(64 * frame.width + 64) * 4 + 3], 255, name);
+    assert.equal(frame.data[3], 0, name);
+  }
+} finally {
+  sample.dispose();
+}
+console.log('ok: projected renderView, render and six world and perspective methods');

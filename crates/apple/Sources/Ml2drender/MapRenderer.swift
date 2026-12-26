@@ -158,7 +158,8 @@ public enum TileMatrixSet: Sendable, Hashable {
 /// Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator, Krovak (North Orientated),
 /// Cassini-Soldner, American Polyconic, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical
 /// Equal Area, Equidistant Cylindrical, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth,
-/// Winkel Tripel, Miller Cylindrical and PROJ's Geostationary Satellite, without datum shifts.
+/// Winkel Tripel, Aitoff, Hammer, Eckert IV and VI,
+/// Gnomonic, Vertical Perspective (spherical), Miller Cylindrical and PROJ's Geostationary Satellite, without datum shifts.
 ///
 /// `tileMatrixSet` is the CRS's tile grid, which a CRS does not have by itself. Required by `renderTile`, `getTile`
 /// and `renderView` (whose zoom is the grid's); `render` of a box works without it. `name` is the name GL JS knows
