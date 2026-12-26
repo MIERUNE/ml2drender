@@ -51,3 +51,44 @@ ML2D_VERIFY_REUSE=1 cargo run --locked --release -p ml2drender-cli -- render-tes
 ```
 
 For profiles, build the base separately with `CARGO_PROFILE_WASM_STRIP=none`. Run the script in `profile` mode with `"$BASE" - pan,zoom,rotate,fresh 200` for the full style and `"$BASE" - pan,zoom,rotate 420` for lines only. Use the same Node flags as the paired benchmark. For the direct pixel-center and join tests, run `cargo test --locked -p ml2drender --lib line_segment`.
+
+## Four-pixel endpoint masks
+
+Base `6f61574`, macOS arm64, Rust 1.100.1, Node 24.22.1, SIMD Wasm. A thin line crosses few pixels on most rows. In the first Orthographic view below, 736,517 rows reached endpoint clipping with a mean width of 3.19 pixels. Only 364,432 rows survived. Ordinary Web Mercator had 304,253 incoming rows with a mean width of 3.67 pixels and 160,802 surviving rows.
+
+To isolate the cost on the base revision, use the line-only replay below and instrument `rasterize_segment` to skip the rest of each row before endpoint clipping, before tile clipping, or before shading. Rotate those variants with the unmodified path and variants that omit the row loop, segment rasterization or all of `draw_segments`. Take the median of 13 sweeps after four warmups. Skipping before endpoint clipping versus before tile clipping gave 15.68 versus 28.70 ms on Orthographic and 4.79 versus 10.62 ms on Web Mercator. The corresponding cost of shading was about 9.7 and 4.6 ms. These differences include instrumentation and changes in control flow.
+
+For an incoming span of one to four pixels, test four centers per endpoint and intersect both masks with the width mask. Each half-plane keeps a contiguous interval, so the lowest and highest set bits identify the exact run to shade. Adjacent segments use complementary tests for a shared bisector, including ties. Wider rows retain the binary search. An explicit Wasm SIMD prototype performed similarly to the portable Rust version.
+
+### Replay
+
+Use the build and 21 cached MapLibre demo tiles from the [moving-center replay](projected-views.md#replay-of-a-moving-projection-center). Run the following from the candidate checkout. Each command uses a fresh process and alternates the order of the two modules. The line-only mode pans between the same two views for 25 timed pairs after six warmups. Other modes use nine timed pairs after two warmups and include the background and fills. All world views are 1400 × 800 without symbols.
+
+```sh
+for camera in Orthographic web; do
+  node scripts/bench-projected-drag.ts before.wasm after.wasm tiles lines "$camera"
+  node scripts/bench-projected-drag.ts before.wasm after.wasm tiles pan "$camera"
+done
+node scripts/bench-projected-drag.ts before.wasm after.wasm tiles drag Orthographic
+node scripts/bench-projected-drag.ts before.wasm after.wasm tiles limb Orthographic
+node scripts/bench-projected-drag.ts before.wasm after.wasm tiles pan 54032
+node scripts/bench-projected-drag.ts before.wasm after.wasm tiles drag 54032
+cargo test --locked -p ml2drender --lib line_segment
+```
+
+Times are first-run medians in milliseconds. Each percentage is the median of the per-pair changes in one process.
+
+| Camera and motion | Base | Masks | Paired changes |
+| --- | ---: | ---: | --- |
+| Orthographic, lines only | 41.3 | 39.5 | −4.14%, −4.99%, −4.88% |
+| Web Mercator, lines only | 14.4 | 13.5 | −6.10%, −5.39%, −6.24% |
+| Orthographic, pan | 66.2 | 64.0 | −3.19%, −3.06%, −3.38% |
+| Orthographic, moving center | 100.7 | 98.2 | −2.53%, −1.85%, −2.97% |
+| Orthographic, rotated horizon | 111.0 | 109.1 | −1.84%, −1.80% |
+| Web Mercator, pan | 16.0 | 15.0 | −6.01%, −6.39% |
+| Azimuthal Equidistant, pan | 80.8 | 79.9 | −0.66%, −1.08% |
+| Azimuthal Equidistant, moving center | 132.5 | 130.8 | −0.84%, −0.44% |
+
+The [Berlin replay](projected-views.md) at 1024 px with one view, both tile policies and five cameras ranged from −0.9% to +1.1% in two runs of 21 pairs after six warmups. Web Mercator with retained tiles was 1.0% and 1.1% slower. Repeating just that case with 151 measured pairs gave +0.4% and +0.2% in the original order. With the modules swapped the base was 1.1% and 0.2% faster. Comparing the base with itself gave −0.9%. A small urban regression remains possible.
+
+All 340 world-view pairs, 540 Berlin pairs and 628 longer Berlin comparison pairs matched byte for byte, including warmups. Final Wasm linear memory capacity was unchanged in each comparison. The module grew by 499 bytes with `gzip -9n` (1,787,937 to 1,788,436 bytes). Native speed was not measured.
