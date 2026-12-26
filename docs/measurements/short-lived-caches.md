@@ -63,6 +63,22 @@ Wasm linear memory in MiB after 200 draws, as the mean and maximum of the four s
 
 One at a time, the caches cost about 5 MiB. They held 10.6 MiB by their own estimate: 5.7 MiB of sprite sheets, 2.7 MiB of styles and 2.2 MiB of glyphs. With overlap every renderer otherwise decodes a sheet of its own (4 MB at 2×), which outweighs that. JavaScript memory is not included. Host held 1.5 MiB of encoded glyphs there.
 
+## Reserving the output early
+
+A renderer can claim the memory of its output before it decodes tiles, which keeps the decoded data from splitting the space of the previous image. A 512 px tile at 2× needs 4 MiB. On a heap shared by several renderers that memory stays occupied while others load and draw. We compared three rules on 2026-12-26. Values are peak Wasm linear memory in MiB. The city tiles use the sequences above with all caches, 100 draws each and a simulated delay per tile and glyph batch (lognormal, median 50 ms), as mean and maximum of the sequences.
+
+| Case | New renderers never reserve | One reservation per heap | Only a lone renderer reserves |
+| --- | ---: | ---: | ---: |
+| Bright, 20 tiles, new renderer each | 5.8 | 4.8 | 4.8 |
+| Bright, LAEA, margin 64 | 6.8 | 5.7 | 5.7 |
+| City tiles, 1 at a time (2 sequences) | 25.2 / 25.9 | 24.9 / 25.2 | 24.9 / 25.2 |
+| City tiles, 4 overlapping (4 sequences) | 27.3 / 28.0 | 31.2 / 31.9 | 27.2 / 27.9 |
+| City tiles, 8 overlapping (4 sequences) | 30.8 / 32.3 | 34.9 / 36.1 | 31.2 / 32.2 |
+
+The first two rows are cases of `pnpm bench`, which draws one tile at a time. They alone would have favored one reservation per heap. That rule passes the reservation to the next waiting renderer as soon as one finishes, so 4 MiB stays taken throughout an overlapping run. The renderer now counts its live siblings and reserves only while it is alone (`bcf15f0`). Images matched across the three rules.
+
+The LAEA difference depends on where allocations happen to fall. Of ten combinations of size and margin, only margins 56 and 64 at 256 px changed. The count applies to Wasm only. A native host can drop a renderer on another thread, where a thread-local count or flag would go wrong. `tests/shared-instance.ts` checks that waiting renderers hold no output. The driver with simulated delays is not checked in.
+
 ## Limits
 
 This is one machine (macOS arm64, Node 26.13.0) and one family of styles with a common sprite. Styles with separate sprites need a larger `spriteBytes`: the 8 MiB default holds one pair of these sheets. CPU time and isolate lifetime on a deployed service still have to be measured there. Fetching glyphs earlier, in parallel with other work, is a separate problem that no cache of this kind solves.

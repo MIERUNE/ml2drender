@@ -6,24 +6,24 @@ status: draft
 
 # Overlapping glyph requests with slow tiles
 
-The browser demo enables `overlapGlyphs` for blocking Wasm draws. A short-lived host can opt in with the same option and use its own `loadGlyphs` callback. The best case is a label-bearing tile that arrives well before an independent resource. If the last tile adds text, fetching early can cost another batch.
+The browser demo enables `overlapGlyphs` for blocking Wasm draws. A short-lived host can opt in with the same option and use its own `loadGlyphs` callback. The best case is a label-bearing tile that arrives well before an independent resource. With `loadGlyphs`, the renderer waits until no more tiles with labels are missing, so that one batch covers all characters. Late label tiles therefore gain nothing with that loader, but they no longer cost another batch.
 
 ## Offline replay
 
 Run `node scripts/bench-waterfall.ts trace.json 5` from the repository root with the render fixtures and Wasm built. The script prints medians and maximum Wasm page counts as JSON lines. It records the first pair of each condition in Trace Event format. In the trace, each draw starts at its own time zero. Read the independent request lanes alongside the synchronous Wasm calls. Loader times include scheduling delays. No resource URLs or label text are recorded.
 
-The experiment used Node 24.22.1 and the same Wasm binary as the Tokyo replay. The early response budget was 4 MiB with a positive TTL, enough for all four Berlin ranges. Each condition alternated five pairs with the option off and on. Time covers the render call including resource waits, excluding initialization and encoding. Both modes used the same Bright Berlin vector and font fixtures, one sprite sheet at both pixel ratios and 512 CSS pixels per side. The range loader used a fresh renderer with infinite TTL. The code-point loader used zero TTL and returned the relevant fixture ranges together per font, with one delay per batch. The simulation has no bandwidth limit or network cache.
+The tables come from a run on 2026-12-26 at `f05a1df` with Node 24.22.1. The early response budget is 32 MiB with a positive TTL, more than the four Berlin ranges need. Each condition alternated five pairs with the option off and on. Time covers the render call including resource waits, excluding initialization and encoding. Both modes used the same Bright Berlin vector and font fixtures, one sprite sheet at both pixel ratios and 512 CSS pixels per side. The range loader used a fresh renderer with infinite TTL. The code-point loader used zero TTL and returned the relevant fixture ranges together per font, with one delay per batch. The simulation has no bandwidth limit or network cache.
 
 ## Slower elevation tile
 
-A single z14 output tile at 8802/5374 combines the vector tile with an independent hillshade layer. Its elevation bytes come from a terrain fixture at another location. The DEM takes 150 ms and each other resource takes 50 ms. In the first range-loader pair at 1x, glyph downloads started at 154 ms with the option off and 56 ms with it on. All four ranges finished before the DEM in the latter draw.
+A single z14 output tile at 8802/5374 combines the vector tile with an independent hillshade layer. Its elevation bytes come from a terrain fixture at another location. The DEM takes 150 ms and each other resource takes 50 ms. In the first range-loader pair of an earlier run at 1x, glyph downloads started at 154 ms with the option off and 56 ms with it on. All four ranges finished before the DEM in the latter draw.
 
 | Loader | Pixel ratio | Off (ms) | On (ms) | Glyph calls per draw |
 | --- | --- | ---: | ---: | ---: |
-| Range URLs | 1x | 214.5 | 165.5 | 4 |
-| Range URLs | 2x | 231.4 | 178.5 | 4 |
-| Code points | 1x | 220.5 | 167.8 | 1 |
-| Code points | 2x | 227.2 | 178.1 | 1 |
+| Range URLs | 1x | 212.3 | 161.6 | 4 |
+| Range URLs | 2x | 222.4 | 171.8 | 4 |
+| Code points | 1x | 213.0 | 160.4 | 1 |
+| Code points | 2x | 224.0 | 174.6 | 1 |
 
 ## Slower vector tile
 
@@ -31,13 +31,15 @@ A view at z15.25 covers four vector tiles without a DEM. Each resource takes 50 
 
 | Late tile | Range URLs 1x, off → on (ms) | Code points 1x, off → on (ms) | Code-point batches, off → on |
 | --- | ---: | ---: | ---: |
-| None | 111.1 → 113.4 | 111.6 → 111.4 | 1 → 1 |
-| 8802/5374 | 209.0 → 208.8 | 211.5 → 214.0 | 1 → 2 |
-| 8802/5375 | 211.3 → 211.3 | 210.0 → 213.9 | 1 → 2 |
-| 8803/5374 | 212.1 → 160.6 | 215.5 → 218.6 | 1 → 2 |
-| 8803/5375 | 213.7 → 161.2 | 211.1 → 159.4 | 1 → 1 |
+| None | 110.2 → 109.5 | 114.1 → 114.1 | 1 → 1 |
+| 8802/5374 | 208.4 → 208.7 | 208.0 → 208.6 | 1 → 1 |
+| 8802/5375 | 209.3 → 209.4 | 209.0 → 208.8 | 1 → 1 |
+| 8803/5374 | 209.1 → 156.9 | 209.4 → 208.3 | 1 → 1 |
+| 8803/5375 | 208.5 → 157.4 | 207.9 → 207.9 | 1 → 1 |
 
-The same tiles saved roughly one round trip at 2x. For 8803/5374 the late characters belong to ranges already delivered. The range loader can supply the bytes again locally. The custom loader receives a second request for the missing characters. Keep the option off when batching all characters in one request matters more than overlapping I/O.
+At 2x the range loader saved a round trip on the same two tiles. For 8803/5374 the late characters belong to ranges already delivered, and the host supplies those bytes again locally. The code-point loader sent one batch in every draw at both pixel ratios. Its 2x medians moved by between −5.6 and +6.1 ms with the same requests, which we read as noise.
+
+Before `08ca6d5` the code-point loader started with the first label tile. Three of the four late tiles then needed a second batch and saved nothing. 8803/5375 adds no characters and saved a round trip (211.1 → 159.4 ms). Waiting gives that case up. The nine-tile comparison under [Rejected alternatives](#rejected-alternatives) shows why.
 
 All 280 measured renders matched the corresponding reference RGBA bytes, including the zero-delay controls. Maximum Wasm pages did not increase in any pair of conditions. This excludes JavaScript memory. Early range responses are retained per draw up to 32 MiB, or 1 MiB with zero TTL. Check request counts, traffic, peak memory and latency on the target host before enabling this for large character sets. These numbers measure synthetic delays and do not predict browser frame rates or production latency.
 
@@ -67,3 +69,24 @@ Run from the checkout root with a built Wasm package. Supply a local snapshot co
 ```sh
 node docs/measurements/tokyo-glyphs.ts /path/to/snapshot /path/to/tiles /tmp/tokyo-results.json
 ```
+
+## Rejected alternatives
+
+These trials ran on 2026-12-26 with simulated delays around `08ca6d5`. Their drivers are not checked in.
+
+**Requesting code points before the last label tile.** The nine-tile Tokyo view with `loadGlyphs` was slower with overlap than without it, because the characters were split across two batches.
+
+| Style | Off (ms) | Early first batch (ms) | One batch, current (ms) |
+| --- | ---: | ---: | ---: |
+| Liberty | 261 | 288 | 259 |
+| Americana | 241 | 266 | 221 |
+
+The gain for Americana is not from overlap. In the run of the current version, off took 220 ms as well.
+
+**Starting the second batch without waiting for the first.** With glyph responses three times slower, Americana took 327 ms with overlap off, 452 ms with an early first batch and 408 ms with both batches in flight. Splitting the request was the cost, so one batch replaced this.
+
+**Not fetching early what the budget cannot keep.** At zero TTL the host keeps 1 MiB of early ranges, and late tiles load the others again. Holding those back removed nearly all repeated calls for Liberty on the Tokyo replay (201.5 → 152, against 151 with overlap off). It also removed the gain: 458.3 ms, against 457.0 ms with overlap off. Without the hold the draw took 414.1 ms, against 460.7 ms with overlap off in that run.
+
+**Scanning for glyphs without the 4 ms timer that groups arrivals.** On single 512 px city tiles with `loadGlyphs`, four sequences of 150 draws averaged 129.1 ms with the timer, 129.1 ms without it and 137.5 ms with overlap off. On the Tokyo replay Liberty at zero TTL took 421.7 ms with the timer and 416.5 ms without it, while overlap off varied by 3 ms between the two runs. The timer stays.
+
+The city tiles also show the limit of the option. It saved about 6% when each tile arrived on its own, with no extra glyph calls. When the host returned all tiles of a draw together, two sequences took the same time with it on and off (112.1 and 125.7 ms on average, off).
