@@ -1876,7 +1876,6 @@ fn glyph_quads(
             for g in &line.glyphs {
                 let (mut rect_buffer, mut pixel_ratio) = (BORDER as f64 + 1.0, 1.0);
                 let is_image = matches!(g.tex, Tex::Image(_));
-                #[cfg(feature = "font-faces")]
                 if matches!(&g.tex, Tex::Glyph(glyph) if glyph.double) {
                     pixel_ratio = 2.;
                 }
@@ -2508,7 +2507,6 @@ mod tests {
             bitmap: vec![],
             bw: 0,
             bh: 0,
-            #[cfg(feature = "font-faces")]
             double: false,
             metrics: Metrics { width: 0., height: 0., left: 0., top: 0., advance: 0. },
         });

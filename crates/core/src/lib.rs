@@ -45,6 +45,7 @@ pub use render::TextQuality;
 pub use screen::{ScreenCamera, ScreenProjection};
 pub use sprite_cache::SpriteCache;
 pub use symbol::glyph_cache::GlyphCache;
+pub use symbol::glyphs::LocalGlyph;
 #[cfg(feature = "font-faces")]
 pub use symbol::{
     glyphs::Metrics as LocalGlyphMetrics,
@@ -2745,6 +2746,36 @@ impl Renderer {
         }
     }
 
+    /// Let the host draw ideographs, kana and Hangul with the device's fonts, as GL JS does by default
+    /// (`local_glyph_needs` / `provide_local_glyphs`), instead of listing them for download.
+    pub fn set_local_ideographs(&mut self, enabled: bool) {
+        if self.glyphs.local_ideographs() != enabled {
+            self.glyphs.set_local_ideographs(enabled);
+            self.glyph_urls.get_mut().clear();
+            *self.glyph_plan.get_mut() = None;
+        }
+    }
+
+    /// Missing ideographs by font stack that the host should draw. Empty unless
+    /// `set_local_ideographs(true)`. May grow as tiles arrive, like `needs`.
+    pub fn local_glyph_needs(&self) -> Vec<(String, Vec<u32>)> {
+        if !self.glyphs.local_ideographs()
+            || !self.glyphs.enabled()
+            || self.export.is_some()
+            || self.active_warp().is_some_and(|w| w.is_empty())
+        {
+            return vec![];
+        }
+        self.ensure_glyph_plan();
+        self.glyphs.local_requests(&self.glyph_plan.borrow().as_ref().unwrap().dependencies)
+    }
+
+    /// Hand over ideographs of `font` drawn by the host.
+    pub fn provide_local_glyphs(&mut self, font: &str, glyphs: &[LocalGlyph]) {
+        self.glyphs_arrived();
+        self.glyphs.provide_local(font, glyphs);
+    }
+
     /// Resources still required before `render` can run. May grow after `provide`
     /// (tiles → glyph ranges → ...), so call it again after every round of `provide`.
     pub fn needs(&self) -> Vec<Resource> {
@@ -2786,6 +2817,11 @@ impl Renderer {
     /// Hand over fetched glyph PBF bytes for `font` covering `codepoints` (which may span
     /// multiple 256-codepoint ranges). `None` means the fetch failed.
     pub fn provide_glyphs(&mut self, font: &str, codepoints: &[u32], bytes: Option<&[u8]>) {
+        self.glyphs_arrived();
+        self.glyphs.provide_codepoints(font, codepoints, bytes);
+    }
+
+    fn glyphs_arrived(&mut self) {
         if let Some(fades) = &mut self.fades
             && fades.waiting_for_glyphs
         {
@@ -2793,7 +2829,6 @@ impl Renderer {
         } else {
             self.invalidate_placement();
         }
-        self.glyphs.provide_codepoints(font, codepoints, bytes);
     }
 
     /// Mark every downloaded tile, image and source document as out of date. Renders keep using
@@ -2936,18 +2971,20 @@ impl Renderer {
             self.reserve_output();
         }
         if self.export.is_none() && self.glyphs.external() {
-            let glyphs = self.collect_glyph_needs_by_font(&mut out);
+            let mut glyphs = self.collect_glyph_needs_by_font(&mut out);
+            glyphs.extend(self.local_glyph_needs());
             let glyph_only = only_fonts && (!out.is_empty() || !glyphs.is_empty());
             return FrameNeeds { resources: out.into_iter().map(|url| Resource { url }).collect(), glyphs, glyph_only };
         }
         let glyphs = if self.export.is_some() { vec![] } else { self.collect_glyph_needs(&mut out) };
-        let glyph_only = only_fonts && (!out.is_empty() || !glyphs.is_empty());
+        let local = self.local_glyph_needs();
+        let glyph_only = only_fonts && (!out.is_empty() || !glyphs.is_empty() || !local.is_empty());
         out.extend(glyphs.iter().map(|(url, _)| url.clone()));
         let mut glyph_urls = self.glyph_urls.borrow_mut();
         for (url, (key, cps)) in glyphs {
             glyph_urls.entry(url).or_insert_with(|| (key, BTreeSet::new())).1.extend(cps);
         }
-        FrameNeeds { resources: out.into_iter().map(|url| Resource { url }).collect(), glyphs: vec![], glyph_only }
+        FrameNeeds { resources: out.into_iter().map(|url| Resource { url }).collect(), glyphs: local, glyph_only }
     }
 
     fn eval_context(&self, zoom: f64) -> expression::EvalContext<'_> {
@@ -11180,6 +11217,55 @@ mod tests {
             let actual = ext_r.render().unwrap();
             assert_eq!(actual, expected, "pixel_ratio={pixel_ratio}");
             assert!(actual.iter().any(|&v| v != 0));
+        }
+    }
+
+    #[test]
+    fn host_draws_ideographs_and_other_text_is_downloaded() {
+        let style = serde_json::json!({
+            "version": 8, "glyphs": "{fontstack}/{range}.pbf",
+            "sources": {"p": {"type": "geojson", "data": {"type": "Point", "coordinates": [0.0, 0.0]}}},
+            "layers": [{"id": "l", "type": "symbol", "source": "p", "layout": {"text-field": "A\u{3042}\u{6f22}", "text-font": ["font"]}}]
+        })
+        .to_string();
+        let sdf = vec![255; 44 * 44];
+        let glyph = |cp: char, sdf| LocalGlyph {
+            codepoint: cp as u32,
+            width: 16.0,
+            height: 16.0,
+            left: 0.0,
+            top: -8.0,
+            advance: 24.0,
+            sdf,
+        };
+        for external in [false, true] {
+            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 128)).unwrap();
+            r.set_external_glyphs(external);
+            r.set_local_ideographs(true);
+            let urls: Vec<_> = r.needs().into_iter().map(|n| n.url).collect();
+            if external {
+                assert!(urls.is_empty());
+                assert_eq!(r.glyph_needs(), [("font".to_string(), vec!['A' as u32])]);
+                r.provide_glyphs("font", &['A' as u32], None);
+            } else {
+                assert_eq!(urls, ["font/0-255.pbf"]);
+                r.provide("font/0-255.pbf", None);
+            }
+            assert_eq!(r.local_glyph_needs(), [("font".to_string(), vec!['\u{3042}' as u32, '\u{6f22}' as u32])]);
+            assert!(matches!(r.render(), Err(Error::NotReady)));
+            // A bitmap of the wrong size leaves the character out, without asking again.
+            r.provide_local_glyphs("font", &[glyph('\u{3042}', &sdf), glyph('\u{6f22}', &sdf[1..])]);
+            assert!(r.local_glyph_needs().is_empty() && r.needs().is_empty() && r.glyph_needs().is_empty());
+            let one = r.render().unwrap();
+            assert!(one.iter().any(|&v| v != 0));
+            let mut both = Renderer::new(&style, View::tile(0, 0, 0, 128)).unwrap();
+            both.set_local_ideographs(true);
+            both.provide("font/0-255.pbf", None);
+            for n in both.needs() {
+                both.provide(&n.url, None);
+            }
+            both.provide_local_glyphs("font", &[glyph('\u{3042}', &sdf), glyph('\u{6f22}', &sdf)]);
+            assert_ne!(both.render().unwrap(), one);
         }
     }
 }

@@ -67,7 +67,7 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     const onInvalidate = request.continuous ? () => {
       if (request.generation === generation) worker.postMessage({ kind: 'invalidate', generation } satisfies WorkerResponse);
     } : undefined;
-    void MapRenderer.init(request.style, { wasm, onInvalidate, overlapGlyphs: true, cache, symbolFadeDuration: request.symbolFadeDuration, loadResource })
+    void MapRenderer.init(request.style, { wasm, onInvalidate, overlapGlyphs: true, localIdeographFontFamily: 'sans-serif', cache, symbolFadeDuration: request.symbolFadeDuration, loadResource })
       .then((loaded) => {
         if (request.generation !== generation) return loaded.dispose();
         renderer = loaded;
