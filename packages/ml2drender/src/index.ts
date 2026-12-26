@@ -934,25 +934,24 @@ class WasmBackend implements Backend {
         const urlCount = w.renderer_needs(core.handle);
         const urls = urlCount ? outputText(w).split('\n') : [];
         // In a blocking draw, a batch before the last tile with labels would only add another.
-        const wait = overlap && urls.length > 0 && this.loadGlyphs && w.renderer_labels_pending!(core.handle);
+        const wait = arrivals?.loadingGlyphs ||
+          (overlap && urls.length > 0 && this.loadGlyphs && w.renderer_labels_pending!(core.handle));
         const glyphCount = this.loadGlyphs && !wait ? w.renderer_glyph_needs!(core.handle) : 0;
         const glyphRequests = glyphCount ? readGlyphNeeds(w, glyphCount) : [];
         const total = urls.length + glyphRequests.length;
         if (!source.length) onLoading?.(!!notify && total > 0);
-        if (total === 0) break;
+        if (total === 0 && !arrivals?.loadingGlyphs) break;
         if (notify) {
           for (const url of urls) this.follow(core, url, ticket, notify, !!this.onArrival);
           if (glyphRequests.length) this.followGlyphs(core, glyphRequests, ticket, notify, !!this.onArrival);
           break;
         }
-        if (overlap && (arrivals || urls.length > 1)) {
-          arrivals ??= new Arrivals((this.ttlMs === 0 ? 1 : 32) * 1024 * 1024);
-          // Once a custom batch starts, drain this wave before collecting the remaining
-          // code points. This bounds fragmentation and avoids resubscribing on each arrival.
-          const loading = arrivals.wait(urls, this.glyphPattern,
-            (url, cache) => this.fetch(core, url, ticket, signal, cache), !glyphRequests.length);
-          if (glyphRequests.length) await Promise.all([loading, ...this.fetchGlyphBatches(core, glyphRequests, ticket, signal)]);
-          else await loading;
+        if (overlap && (arrivals || (urls.length > 0 && total > 1))) {
+          arrivals ??= new Arrivals((this.ttlMs === 0 ? 1 : 32) * 1024 * 1024,
+            url => this.snapshot.isTileDocument(url));
+          await arrivals.wait(urls, this.glyphPattern,
+            (url, cache) => this.fetch(core, url, ticket, signal, cache),
+            glyphRequests.length ? () => this.fetchGlyphBatches(core, glyphRequests, ticket, signal) : undefined);
         } else {
           if (round >= 32) throw new Error('Resource requests did not settle');
           const pending = urls.map((url) => this.fetch(core, url, ticket, signal));

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { setImmediate as nextTurn, setTimeout as sleep } from 'node:timers/promises';
+import { StyleSnapshot } from '../src/api.ts';
 import { Arrivals, glyphPattern } from '../src/arrivals.ts';
 import { createCache, MapRenderer, type StyleSpecification } from '../src/index.ts';
 
@@ -316,4 +317,71 @@ test('cancelling during a custom batch aborts both the glyphs and the slower sou
   await assert.rejects(drawing, {name: 'AbortError'});
   assert.ok(source?.aborted && glyphs.aborted);
   r.dispose();
+});
+
+test('TileJSON unlocks tiles while the single custom glyph batch is pending', {timeout: 3000}, async () => {
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const tile = Promise.withResolvers<void>();
+  const requests: string[] = [];
+  const r = await MapRenderer.init({
+    ...style,
+    sources: { ...style.sources, terrain: { type: 'raster-dem', url: 'metadata' } },
+    layers: [{ id: 'hill', type: 'hillshade', source: 'terrain' }, ...style.layers],
+  }, {
+    wasm, overlapGlyphs: true, cache: {ttlMs: 0},
+    loadResource: async url => {
+      requests.push(url);
+      if (url === 'metadata') {
+        await started.promise;
+        return new TextEncoder().encode(JSON.stringify({tiles: ['dem/{z}/{x}/{y}']}));
+      }
+      if (url.startsWith('dem/')) {
+        tile.resolve();
+        return null;
+      }
+      return load(url);
+    },
+    loadGlyphs: async batch => {
+      requests.push('glyphs');
+      assert.deepEqual(batch[0].codepoints, [65, 66]);
+      started.resolve();
+      await release.promise;
+      return [font];
+    },
+  });
+  try {
+    let finished = false;
+    const drawing = r.renderView(view).then(image => { finished = true; return image; });
+    await tile.promise;
+    await nextTurn();
+    assert.equal(finished, false);
+    release.resolve();
+    assert.deepEqual((await drawing).data, expected);
+    assert.deepEqual(requests.sort(), ['a', 'b', 'dem/0/0/0', 'glyphs', 'metadata']);
+  } finally {
+    r.dispose();
+  }
+});
+
+test('a batch error wakes the current round after a TileJSON arrival', {timeout: 3000}, async () => {
+  const draw = new Arrivals(0, url => url === 'metadata');
+  const glyphs = Promise.withResolvers<void>();
+  const tile = Promise.withResolvers<void>();
+  await draw.wait(['metadata'], undefined, async () => {}, () => [glyphs.promise]);
+  assert.equal(draw.loadingGlyphs, true);
+  const loading = draw.wait(['tile'], undefined, () => tile.promise);
+  glyphs.reject(new Error('font unavailable'));
+  await assert.rejects(loading, /font unavailable/);
+  draw.close();
+  tile.resolve();
+});
+
+test('source edits refresh TileJSON URLs without treating images as tile documents', () => {
+  const snapshot = new StyleSnapshot(withImage);
+  assert.equal(snapshot.isTileDocument('image'), false);
+  assert.equal(snapshot.isTileDocument('a'), false);
+  snapshot.record(JSON.stringify([{type: 'add-source', id: 'extra', source: {type: 'vector', url: 'meta'}}]));
+  assert.equal(snapshot.isTileDocument('meta'), true);
+  snapshot.record(JSON.stringify([{type: 'remove-source', id: 'extra'}]));
+  assert.equal(snapshot.isTileDocument('meta'), false);
 });

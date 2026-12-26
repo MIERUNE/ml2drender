@@ -8,7 +8,29 @@ status: draft
 
 The browser demo enables `overlapGlyphs` for blocking Wasm draws. A short-lived host can opt in with the same option and use its own `loadGlyphs` callback. The best case is a label-bearing tile that arrives well before an independent resource. With `loadGlyphs`, the renderer waits until no more tiles with labels are missing, so that one batch covers all characters. Late label tiles therefore gain nothing with that loader, but they no longer cost another batch.
 
-## Offline replay
+## TileJSON arriving during a custom glyph batch
+
+A terrain source can need two requests. The first returns a TileJSON document with tile URL templates. The second returns the elevation tile. At `08ca6d5`, a blocking draw fetching glyphs waited for the entire glyph batch before processing a newly available template. The updated host checks for dependent tiles when a TileJSON document arrives. It keeps the original glyph subscription until completion and skips additional glyph planning while that batch is pending.
+
+In the first 1× pair with 75 ms of simulated TileJSON latency, metadata arrived at 77.6 ms. The terrain tile request started at 142.2 ms, after the glyphs were ready. With the change, metadata arrived at 77.5 ms, the tile request ran from 77.9 to 128.3 ms and the glyph request ran from 57.4 to 138.2 ms. Times are relative to the start of the draw.
+
+| TileJSON latency | 1× before → after (ms) | 2× before → after (ms) |
+| --- | ---: | ---: |
+| 25 ms | 157.61 → 157.51 | 173.25 → 172.75 |
+| 75 ms | 213.16 → 157.41 | 226.72 → 172.65 |
+| 150 ms | 220.25 → 223.83 | 241.90 → 242.70 |
+
+The middle case saves roughly one tile request. An earlier document already overlapped the other downloads. A later document arrived after the glyphs had finished. The direct DEM and vector-only controls changed by less than 2% in either direction. These are simulated delays with no bandwidth contention. A host that delivers all resources together cannot take advantage of separate arrival times.
+
+Run with a local baseline checkout at `08ca6d5`, Node 24.22.1, the Berlin fixtures below and a Wasm build that exports `renderer_labels_pending`.
+
+```sh
+node scripts/bench-waterfall.ts tilejson.json 7 /path/to/baseline
+```
+
+Both hosts used the same Wasm module, zero TTL, `overlapGlyphs: true` and a custom loader. The chained cases delayed glyphs by 80 ms and tiles and sprites by 50 ms. Each condition alternated seven pairs. The medians cover drawing through RGBA output and exclude initialization and encoding. All 196 timed draws matched reference pixels. Every draw used one glyph batch. Within each condition the total number of loader calls, character counts, glyph bytes, median number of needs checks and maximum Wasm pages matched. The chained cases requested 115 characters and received 323,044 bytes of full fixture ranges. No JavaScript heap or live network measurements were made.
+
+## Original offline replay
 
 Run `node scripts/bench-waterfall.ts trace.json 5` from the repository root with the render fixtures and Wasm built. The script prints medians and maximum Wasm page counts as JSON lines. It records the first pair of each condition in Trace Event format. In the trace, each draw starts at its own time zero. Read the independent request lanes alongside the synchronous Wasm calls. Loader times include scheduling delays. No resource URLs or label text are recorded.
 

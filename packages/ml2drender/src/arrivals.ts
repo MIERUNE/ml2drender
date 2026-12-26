@@ -20,16 +20,18 @@ export class Arrivals {
   private readonly pending = new Set<string>();
   private readonly delivered = new Set<string>();
   private readonly maxBytes: number;
+  private readonly isTileDocument?: (url: string) => boolean;
   private bytes = 0;
   private closed = false;
   private stalls = 0;
-  private allowEarlyWake = true;
+  private batchPending = false;
   private wake?: () => void;
   private timer?: ReturnType<typeof setTimeout>;
   private failure?: { error: unknown };
 
-  constructor(maxBytes: number) {
+  constructor(maxBytes: number, isTileDocument?: (url: string) => boolean) {
     this.maxBytes = maxBytes;
+    this.isTileDocument = isTileDocument;
   }
 
   lookup(url: string) { return this.glyphs.get(url); }
@@ -50,9 +52,15 @@ export class Arrivals {
     if (this.failure) throw this.failure.error;
   }
 
-  async wait(urls: string[], glyph: RegExp | undefined, fetch: Fetch, allowEarlyWake = true) {
+  get loadingGlyphs() { return this.batchPending; }
+
+  private failed = (error: unknown) => {
+    this.failure ??= { error };
+    this.wake?.();
+  };
+
+  async wait(urls: string[], glyph: RegExp | undefined, fetch: Fetch, loadBatch?: () => Promise<void>[]) {
     this.checkFailure();
-    this.allowEarlyWake = allowEarlyWake;
     const ready = new Promise<void>(resolve => { this.wake = resolve; });
     const before = this.delivered.size;
     try {
@@ -67,17 +75,25 @@ export class Arrivals {
         fetch(url, cache).then(() => {
           this.pending.delete(url);
           this.delivered.add(url);
-          if (!this.pending.size) this.wake?.();
+          if (this.batchPending) {
+            if (this.isTileDocument?.(url)) this.wake?.();
+          } else if (!this.pending.size) this.wake?.();
           // Coalesce tile arrivals. Glyphs alone do not justify rescanning labels.
-          else if (this.allowEarlyWake && !range && this.wake && this.timer === undefined) {
+          else if (!range && this.wake && this.timer === undefined) {
             this.timer = setTimeout(this.wake, 4);
           }
-        }, error => {
-          this.failure ??= { error };
-          this.wake?.();
-        });
+        }, this.failed);
       }
-      if (this.pending.size) await ready;
+      // A source document can unlock its tiles before the glyphs arrive.
+      // Keep the batch subscribed across wakeups, including its failure path.
+      if (loadBatch) {
+        this.batchPending = true;
+        Promise.all(loadBatch()).then(() => {
+          this.batchPending = false;
+          if (!this.pending.size) this.wake?.();
+        }, this.failed);
+      }
+      if (this.pending.size || this.batchPending) await ready;
       this.checkFailure();
       this.stalls = this.delivered.size > before ? 0 : this.stalls + 1;
       if (this.stalls >= 32) throw new Error('Resource requests did not settle');
