@@ -463,6 +463,8 @@ fn stamp<K: Eq + std::hash::Hash>(last_used: &mut HashMap<K, u64>, id: K, clock:
     *t = (*t).max(clock);
 }
 
+/// The finest zoom of the tiles behind a projected view that shows nothing but a polar cap.
+const POLAR_CAP_ZOOM: i32 = 4;
 const ZOOM_LEVELS_TO_OVERSCALE: u8 = 4;
 // ponytail: a tile count, not bytes. Dense low-zoom tiles cost far more; bound by size if
 // memory becomes the constraint.
@@ -789,6 +791,7 @@ fn reverse_fade(started_ms: f64, now_ms: f64, duration_ms: f64) -> f64 {
 #[cfg(any(target_arch = "wasm32", test))]
 thread_local! {
     static LIVE_RENDERERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OUTPUT_RESERVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -809,10 +812,33 @@ impl Drop for LiveRenderer {
     }
 }
 
+// At most one output may wait for I/O in a single-threaded Wasm instance.
+// A lone renderer can reserve storage before decoding. If it later paints
+// below the labels, the saved pixels inherit the same reservation.
+struct OutputReservation;
+
+impl OutputReservation {
+    fn acquire() -> Option<Self> {
+        #[cfg(any(target_arch = "wasm32", test))]
+        if OUTPUT_RESERVED.replace(true) {
+            return None;
+        }
+        Some(Self)
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl Drop for OutputReservation {
+    fn drop(&mut self) {
+        OUTPUT_RESERVED.set(false);
+    }
+}
+
 #[derive(Default)]
 struct FrameSpace {
     pixels: Vec<[u8; 4]>,
     depth: Vec<u8>,
+    reservation: Option<OutputReservation>,
 }
 
 /// A resource delivered through `Renderer::provide_part`. Declared font
@@ -833,6 +859,15 @@ impl FrameNeeds {
     fn is_empty(&self) -> bool {
         self.resources.is_empty() && self.glyphs.is_empty()
     }
+}
+
+// Premultiplied static output, owned by a single pending draw. Resuming moves the
+// pixels back into the raster target, without keeping another frame alive.
+struct PreparedBase {
+    ticket: u64,
+    next_layer: usize,
+    pixels: Vec<[u8; 4]>,
+    _reservation: OutputReservation,
 }
 
 pub struct Renderer {
@@ -872,6 +907,7 @@ pub struct Renderer {
     requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId, bool)>>>,
     /// Advances with every view change, or set by `set_ticket`; orders tiles for eviction.
     clock: u64,
+    prepared_base: Option<Box<PreparedBase>>,
     view: View,
     /// MapLibre map option `maxZoom` (default 22).
     max_zoom: f64,
@@ -1405,6 +1441,7 @@ impl Renderer {
             probe: Default::default(),
             requested: Default::default(),
             clock: 0,
+            prepared_base: None,
             view,
             max_zoom: 22.0,
             cross_source_collisions: true,
@@ -1584,6 +1621,11 @@ impl Renderer {
     // State setters must also invalidate placements and background pixels,
     // even when a paint-only update leaves all geometry buckets valid.
     fn invalidate_frame(&mut self) {
+        self.prepared_base = None;
+        self.invalidate_placement();
+    }
+
+    fn invalidate_placement(&mut self) {
         if let Some(fades) = &mut self.fades {
             fades.invalidate_frame();
         }
@@ -2378,6 +2420,12 @@ impl Renderer {
         if z < minzoom as i32 {
             return vec![];
         }
+        // A view wholly within a polar cap touches every tile along Mercator's edge. They only tell
+        // which fills reach the pole: read them from a coarse zoom, not 2^z tiles.
+        let cover_z = match self.active_warp() {
+            Some(w) if w.within_polar_cap() => z.min((minzoom as i32).max(POLAR_CAP_ZOOM)),
+            _ => z,
+        };
         // MapLibre's default `zoomLevelsToOverscale` (4) below the map maxZoom (22): vector
         // tiles up to that zoom are sliced out of the source's maxzoom tile.
         let maxzoom = if src.ty == "vector" {
@@ -2398,16 +2446,16 @@ impl Renderer {
             // The target's size (`render`), whole pixels.
             let (w, h) = ((t.width * t.pixel_ratio).round(), (t.height * t.pixel_ratio).round());
             let off = t.aligned_offset();
-            t.covering_tiles_of(z, [e, e, w - e, h - e], [-off[0], -off[1]])
+            t.covering_tiles_of(cover_z, [e, e, w - e, h - e], [-off[0], -off[1]])
         } else if src.ty == "raster-dem" {
-            t.covering_tiles(z)
+            t.covering_tiles(cover_z)
         } else {
             // The view of one tile is computed from the longitude and latitude of its center, and its
             // rounded edges often lie just inside a neighbor. Leave out what a millionth of a tile
             // (under 1/1000 pixel) reaches: it shows nothing, but costs a tile to load and lay out.
-            let e = 1e-6 * t.world_size / (1u64 << z) as f64 * t.pixel_ratio;
+            let e = 1e-6 * t.world_size / (1u64 << cover_z) as f64 * t.pixel_ratio;
             let (w, h) = (t.width * t.pixel_ratio, t.height * t.pixel_ratio);
-            t.covering_tiles_of(z, [e, e, w - e, h - e], [0.0; 2])
+            t.covering_tiles_of(cover_z, [e, e, w - e, h - e], [0.0; 2])
         };
         // A projected view's rasters are drawn in the Mercator picture, and `composite` reads it within
         // a pixel (bilinearly) of the Mercator position of each output pixel: the tiles there, for the
@@ -2415,9 +2463,10 @@ impl Renderer {
         if let Some(warp) = self.active_warp().filter(|w| src.ty == "raster" && w.margin > 0) {
             let inner = warp.inner_world_box();
             let (ws, off, pad) = (t.world_size, t.aligned_offset(), 2.0 / t.pixel_ratio);
-            let s = ws / (1u64 << z) as f64;
+            let s = ws / (1u64 << cover_z) as f64;
             tiles.retain(|&(x, y, wrap)| {
-                let (x0, y0) = ((wrap as f64 * (1u64 << z) as f64 + x as f64) * s + off[0], y as f64 * s + off[1]);
+                let (x0, y0) =
+                    ((wrap as f64 * (1u64 << cover_z) as f64 + x as f64) * s + off[0], y as f64 * s + off[1]);
                 inner.is_some_and(|b| {
                     x0 <= b[2] * ws + pad
                         && x0 + s >= b[0] * ws - pad
@@ -2428,8 +2477,8 @@ impl Renderer {
         }
         let mut out = BTreeSet::new();
         for (x, y, wrap) in tiles {
-            let id = TileId { z: z as u8, x: x as u32, y: y as u32 };
-            let canonical = if z > maxzoom as i32 { id.parent_at(maxzoom) } else { id };
+            let id = TileId { z: cover_z as u8, x: x as u32, y: y as u32 };
+            let canonical = if cover_z > maxzoom as i32 { id.parent_at(maxzoom) } else { id };
             if let Some(b) = bounds {
                 let n = (1u64 << canonical.z) as f64;
                 let (x0, x1) = (canonical.x as f64 / n, (canonical.x + 1) as f64 / n);
@@ -2660,7 +2709,7 @@ impl Renderer {
         {
             fades.placed = None;
         } else {
-            self.invalidate_frame();
+            self.invalidate_placement();
         }
         self.glyphs.provide_codepoints(font, codepoints, bytes);
     }
@@ -2754,9 +2803,11 @@ impl Renderer {
             let mut buffers = FrameSpace::default();
             // Allocate largest first. A smaller depth allocation can split
             // the one free block large enough for the color buffer.
+            let Some(reservation) = OutputReservation::acquire() else { return buffers };
             if len == 0 || len > MAX_BYTES / 4 || buffers.pixels.try_reserve_exact(len).is_err() {
                 return buffers;
             }
+            buffers.reservation = Some(reservation);
             // The previous frame is only a hint. The opaque pass decides
             // whether to use this capacity and initializes it then.
             if self.last_frame_used_depth && len <= MAX_BYTES / 5 {
@@ -3144,6 +3195,10 @@ impl Renderer {
             && fades.waiting_for_glyphs
         {
             fades.placed = None;
+        } else if glyph_key.is_some() {
+            // Registered PBF ranges cannot change pixels below the first symbol.
+            // A shared URL that also supplies scene data invalidates those below.
+            self.invalidate_placement();
         } else {
             self.invalidate_frame();
         }
@@ -3300,7 +3355,7 @@ impl Renderer {
         self.fades = None;
         self.raster_fades = None;
         self.paint_transitions.settle();
-        self.render_inner(Some(oldest), None, None)
+        self.render_inner(Some(oldest), None, None, None)
     }
 
     /// Render successive camera views with symbol fades. Supply a monotonic timestamp
@@ -3373,7 +3428,7 @@ impl Renderer {
         let defer_eviction =
             self.preview || (now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| !rf.rendered.is_empty()));
         let raster_animation = now_ms.map(|t| (raster_fades.get_or_insert_with(Default::default).as_mut(), t));
-        let result = self.render_inner((!defer_eviction).then_some(oldest), animation, raster_animation);
+        let result = self.render_inner((!defer_eviction).then_some(oldest), animation, raster_animation, None);
         let raster_pending = now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| rf.pending);
         if let Some(f) = &mut fades {
             if glyph_wait && !raster_pending && !paint_pending && result.is_ok() {
@@ -3403,13 +3458,77 @@ impl Renderer {
         result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending) || raster_pending || paint_pending))
     }
 
+    /// Release the waiting output of a cancelled draw on a retained renderer.
+    #[doc(hidden)]
+    pub fn discard_base(&mut self, ticket: u64) {
+        if self.prepared_base.as_ref().is_some_and(|base| base.ticket == ticket) {
+            self.prepared_base = None;
+        }
+    }
+
+    /// Paint the portion below labels while a static tile waits for glyphs.
+    #[doc(hidden)]
+    pub fn prepare_base(&mut self) -> bool {
+        if !self.tiled()
+            || self.projected.is_some()
+            || self.export.is_some()
+            || self.queries_enabled
+            || !self.paint_transitions.is_empty()
+            || self.fades.is_some()
+            || self.raster_fades.is_some()
+            || self.prepared_base.is_some()
+            || (self.view.width as f64 * self.view.pixel_ratio).round()
+                * (self.view.height as f64 * self.view.pixel_ratio).round()
+                > 1_048_576.
+            || !self.frame_needs().glyph_only
+        {
+            return false;
+        }
+        let ctx = self.eval_context(self.transform.zoom);
+        // Heatmaps carry state across layers that a pixel snapshot cannot restore.
+        let mut stop = None;
+        for (i, layer) in self.style.layers.iter().enumerate() {
+            if layer.is_hidden(&ctx) {
+                continue;
+            }
+            match layer.layer_type() {
+                LayerType::Symbol => {
+                    stop.get_or_insert(i);
+                }
+                LayerType::Heatmap => return false,
+                _ => {}
+            }
+        }
+        let Some(stop) = stop.filter(|i| *i > 0) else { return false };
+        // Another renderer may have started since this draw reserved its frame.
+        // Never allocate a second waiting output or queue behind the first one.
+        let reservation = self
+            .output_space
+            .as_mut()
+            .and_then(std::cell::OnceCell::get_mut)
+            .and_then(|space| space.reservation.take())
+            .or_else(OutputReservation::acquire);
+        let Some(reservation) = reservation else { return false };
+        self.render_inner(None, None, None, Some((stop, reservation))).is_ok() && self.prepared_base.is_some()
+    }
+
     fn render_inner(
         &mut self,
         evict_before: Option<u64>,
         animation: Option<(&mut symbol::fade::Fades, f64)>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
+        prepare: Option<(usize, OutputReservation)>,
     ) -> Result<Vec<u8>, Error> {
-        self.glyphs.settle();
+        let prefix = self.prepared_base.take().filter(|base| {
+            base.ticket == self.clock
+                && prepare.is_none()
+                && animation.is_none()
+                && raster_animation.is_none()
+                && !self.queries_enabled
+        });
+        if prepare.is_none() {
+            self.glyphs.settle();
+        }
         if let Some((rf, _)) = &mut raster_animation {
             rf.pending = false;
         }
@@ -3486,7 +3605,7 @@ impl Renderer {
             );
         // A cached pixel prefix has no geometry for picking.
         let background = animation.as_ref().filter(|_| index.is_none()).and_then(|(f, _)| f.background.as_ref());
-        let start = background.map_or(0, |(i, _)| *i);
+        let start = prefix.as_ref().map_or_else(|| background.map_or(0, |(i, _)| *i), |base| base.next_layer);
         // A heatmap can still need its margin, or a fade can supply pixels.
         // Drop a mismatched reservation before allocating any other target.
         let [ow, oh] = draw_warp.as_ref().map_or([w, h], |dw| dw.size);
@@ -3496,7 +3615,7 @@ impl Renderer {
         let mut output = |w, h| match background {
             Some((_, pixels)) => render::raster::Target::from_pixels(w, h, pixels.clone()),
             None => match reserved.take() {
-                Some(FrameSpace { mut pixels, depth }) => {
+                Some(FrameSpace { mut pixels, depth, .. }) => {
                     pixels.resize(w * h, clear.unwrap_or_default());
                     let mut target = render::raster::Target::from_pixels(w, h, pixels);
                     target.occ = depth;
@@ -3505,7 +3624,9 @@ impl Renderer {
                 None => render::raster::Target::cleared(w, h, clear.unwrap_or_default()),
             },
         };
-        let mut target = if warp.is_none() {
+        let mut target = if let Some(base) = prefix {
+            render::raster::Target::from_pixels(w, h, base.pixels)
+        } else if warp.is_none() {
             output(w, h)
         } else if mercator_drawn {
             render::raster::Target::new(w, h)
@@ -3537,10 +3658,14 @@ impl Renderer {
         } else {
             0.0
         };
-        let mut placed = animation
-            .as_ref()
-            .and_then(|(f, _)| f.placed.clone())
-            .unwrap_or_else(|| self.place_symbols(placement_ctx.as_ref().unwrap_or(out_ctx), &mut frame));
+        let mut placed = if prepare.is_some() {
+            symbol::fade::Placed::default()
+        } else {
+            animation
+                .as_ref()
+                .and_then(|(f, _)| f.placed.clone())
+                .unwrap_or_else(|| self.place_symbols(placement_ctx.as_ref().unwrap_or(out_ctx), &mut frame))
+        };
         let mut save = None;
         if let Some((fades, time)) = animation {
             // Keep the unfaded placement until a resource or the camera
@@ -3570,9 +3695,12 @@ impl Renderer {
         let mut heatmaps: Vec<Vec<render::raster::Rgba>> = Vec::new();
         // Opaque pass, top-down (see `render::Pass`). Not for a projected view: the warp blends
         // neighboring pixels, and splitting fills into two passes would project outline rings twice.
+        // Never bake later opaque layers into the snapshot. After resuming, draw
+        // all remaining layers in style order without a depth buffer.
+        let opaque_visible = prepare.as_ref().map_or(&visible[..], |(stop, _)| &visible[..*stop]);
         let opaque_drawn = match &draw_warp {
             None if start != 0 => vec![false; self.style.layers.len()],
-            None => self.opaque_pass(&mut target, &ctx, &visible, &mut frame, clear.is_some()),
+            None => self.opaque_pass(&mut target, &ctx, opaque_visible, &mut frame, clear.is_some()),
             Some(_) => {
                 let mut drawn = vec![false; self.style.layers.len()];
                 if clear.is_some() {
@@ -3619,6 +3747,27 @@ impl Renderer {
         // background, if present, is removed from this count at index zero.
         let mut opaque_above = opaque_drawn.iter().filter(|&&drawn| drawn).count();
         for (i, layer) in self.style.layers.iter().enumerate().skip(start) {
+            if visible[i] && layer.layer_type() == &LayerType::Symbol {
+                // Earlier roads may already have evaluated the filters for arrows.
+                // Only cross an icon layer if every tile is known empty. A missing
+                // result leaves the layer for normal placement and drawing.
+                if prepare.is_some()
+                    && !layer.layout_properties().is_set(expression::style::Layout::TextField)
+                    && let Some(tiles) = layer.source().and_then(|name| frame.0.get(name))
+                    && tiles.tiles.iter().all(|tile| ctx.known_empty(layer, *tile))
+                {
+                    continue;
+                }
+                if let Some((_, reservation)) = prepare {
+                    self.prepared_base = Some(Box::new(PreparedBase {
+                        ticket: self.clock,
+                        next_layer: i,
+                        pixels: target.px,
+                        _reservation: reservation,
+                    }));
+                    return Ok(Vec::new());
+                }
+            }
             opaque_above -= usize::from(opaque_drawn[i]);
             // Once past the highest opaque layer (including its own translucent outline pass),
             // nothing can read `target.occ` again; release it before later layers allocate.
@@ -4057,8 +4206,8 @@ impl Renderer {
         let lowest = visible.iter().position(|v| *v);
         // The pass ends below the first layer that blends in the shader (hidden or not): its
         // backdrop must not hold the layers above it.
-        let cutoff =
-            self.style.layers.iter().position(|l| self.layer_blend(l).in_shader()).unwrap_or(self.style.layers.len());
+        let layers = &self.style.layers[..visible.len()];
+        let cutoff = layers.iter().position(|l| self.layer_blend(l).in_shader()).unwrap_or(layers.len());
         let occlusion =
             !self.style.layers.iter().zip(visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap)
                 && self.style.layers[..cutoff].iter().zip(visible).enumerate().any(|(i, (l, v))| {
@@ -7304,7 +7453,7 @@ mod tests {
             }
         }
         // Wholly past the pole: transparent, without fetching. Straddling the Mercator limit:
-        // drawn below it only.
+        // drawn up to the pole.
         let pole = reproject::ProjectedView {
             projjson: test_crs::geographic(),
             bbox: [0.0, 95.0, 10.0, 105.0],
@@ -7327,7 +7476,7 @@ mod tests {
             tiled: false,
         };
         let rgba = render(&mut r, Some(&edge));
-        assert_eq!((at(&rgba, 10, 5.5, 1.5)[3], at(&rgba, 10, 5.5, 8.5)), (0, white));
+        assert_eq!((at(&rgba, 10, 5.5, 1.5), at(&rgba, 10, 5.5, 8.5)), (white, white));
         // UTM 31N (central meridian 3°), 2 km per CSS px at pixel ratio 2: the icon stays a
         // 16-device-pixel square at the projected point.
         let utm = test_crs::projected(
@@ -7804,7 +7953,7 @@ mod tests {
             r.provide(&need.url, Some(&png));
         }
         let rgba = r.render().unwrap();
-        // The pole (top-left corner) is off the Mercator map, about 700 km from it (83.6°N) is not.
+        // The pole (top-left corner) is off the image, about 700 km from it (83.6°N) is not.
         assert_eq!(rgba[3], 0);
         assert_eq!(rgba[(510 * 512 + 510) * 4..][..4], [255, 0, 0, 255]);
     }
@@ -7921,9 +8070,9 @@ mod tests {
                 .map(|q| q[0].hypot(q[1]))
                 .fold(0.0, f64::max);
             let r = radius / (2.0 * e) * n as f64;
-            // Points on the map, but not in the polar caps past the tiles' latitudes.
+            // Points on the map.
             let missing: Vec<(usize, usize)> = (-360..360)
-                .flat_map(|lon| (-168..=168).map(move |lat| (lon as f64 / 2.0, lat as f64 / 2.0)))
+                .flat_map(|lon| (-179..=179).map(move |lat| (lon as f64 / 2.0, lat as f64 / 2.0)))
                 .map(|(lon, lat)| p.forward(lon, lat))
                 .filter(|q| q[0].is_finite() && q[0].hypot(q[1]) / (2.0 * e) * (n as f64) < r - 2.0)
                 .map(|q| (((q[0] + e) / (2.0 * e) * n as f64) as usize, ((e - q[1]) / (2.0 * e) * n as f64) as usize))
@@ -8044,10 +8193,172 @@ mod tests {
         }
         assert!(r.needs().is_empty());
         let rgba = r.render().unwrap();
-        // The raster wherever Mercator has the pixel (transparent past 85.05°N), never the bare
-        // background.
+        // The raster everywhere, its last row stretched to the pole, never the bare background.
         let red = rgba.chunks(4).filter(|c| c == &[255, 0, 0, 255]).count();
         assert_eq!(red, 0, "{red} of {} pixels without the raster", n * n);
+    }
+
+    #[test]
+    fn fills_of_a_polar_view_do_not_depend_on_its_meridian() {
+        // The corners of a tile as wide as half the world can project to any order around the pole.
+        let stars: Vec<f64> = (0..12).map(|i| i as f64 * 30.0 - 165.0).collect();
+        let polygons: Vec<String> = stars
+            .iter()
+            .map(|c| {
+                // Small enough not to be subdivided: those are filled row by row.
+                let ring = (0..=16).map(|i| {
+                    let (sin, cos) = (i as f64 / 8.0 * std::f64::consts::PI).sin_cos();
+                    let r = if i % 2 == 0 { 1.2 } else { 1.0 };
+                    format!("[{},{}]", c + r * cos, 50.0 + r * sin)
+                });
+                format!("[[{}]]", ring.collect::<Vec<_>>().join(","))
+            })
+            .collect();
+        let style = format!(
+            r##"{{"version":8,"sources":{{"g":{{"type":"geojson","data":{{"type":"MultiPolygon","coordinates":[{}]}}}}}},
+            "layers":[{{"id":"f","type":"fill","source":"g","paint":{{"fill-color":"#00f"}}}}]}}"##,
+            polygons.join(",")
+        );
+        for lng in (0..180).step_by(20) {
+            let crs = test_crs::projected(
+                "Azimuthal Equidistant",
+                test_crs::WGS84,
+                &[("Latitude of natural origin", 90.0), ("Longitude of natural origin", lng as f64 + 1.0)],
+            );
+            let half = 6.5e6;
+            let view = reproject::ProjectedView {
+                projjson: crs.clone(),
+                bbox: [-half, -half, half, half],
+                bearing: 0.0,
+                width: 500,
+                height: 500,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            };
+            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
+            r.set_projected_view(&view).unwrap();
+            assert!(r.needs().is_empty());
+            let rgba = r.render().unwrap();
+            let proj = projection::Projection::parse(&crs).unwrap();
+            for &star in &stars {
+                let [x, y] = proj.forward(star, 50.0);
+                let pixel = |v: f64| ((v + half) / (2.0 * half) * 500.0) as usize;
+                let i = pixel(-y) * 500 + pixel(x);
+                assert_eq!(rgba[i * 4..][..4], [0, 0, 255, 255], "{star} around {lng}");
+            }
+        }
+    }
+
+    #[test]
+    fn projected_fills_reach_the_pole() {
+        // Half-transparent fills over the whole world but a sector (0..90°E), on a red background: past
+        // Mercator's edge they go on to the pole, blended once, with no line where the tiles end.
+        let style = r##"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"MultiPolygon","coordinates":[
+            [[[-180,-90],[0,-90],[0,90],[-180,90],[-180,-90]]],[[[90,-90],[180,-90],[180,90],[90,90],[90,-90]]]]}}},
+            "layers":[{"id":"bg","type":"background","paint":{"background-color":"#f00"}},
+            {"id":"f","type":"fill","source":"g","paint":{"fill-color":"#00f","fill-opacity":0.5}}]}"##;
+        let stere = |lat: f64, lon: f64| {
+            test_crs::projected(
+                "Polar Stereographic (variant B)",
+                test_crs::WGS84,
+                &[("Latitude of standard parallel", lat), ("Longitude of origin", lon)],
+            )
+        };
+        let laea = |lat: f64| {
+            test_crs::projected(
+                "Lambert Azimuthal Equal Area",
+                test_crs::WGS84,
+                &[("Latitude of natural origin", lat), ("Longitude of natural origin", 20.0)],
+            )
+        };
+        let equal_earth = test_crs::projected("Equal Earth", test_crs::WGS84, &[]);
+        let n = 200usize;
+        for (crs, side) in [
+            (stere(70.0, -45.0), 1.0),
+            (stere(-71.0, 0.0), -1.0),
+            (laea(90.0), 1.0),
+            (laea(60.0), 1.0),
+            (equal_earth.clone(), 1.0),
+            (equal_earth, -1.0),
+        ] {
+            let p = projection::Projection::parse(&crs).unwrap();
+            let c = p.forward(-60.0, side * 88.0);
+            for (e, bearing) in [(1_500e3, 0.0), (1_500e3, 40.0), (100e3, 0.0)] {
+                let view = reproject::ProjectedView {
+                    projjson: crs.clone(),
+                    bbox: [c[0] - e, c[1] - e, c[0] + e, c[1] + e],
+                    bearing,
+                    width: n as u32,
+                    height: n as u32,
+                    pixel_ratio: 1.0,
+                    margin: 0,
+                    tiled: false,
+                };
+                let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+                r.set_projected_view(&view).unwrap();
+                assert!(r.needs().is_empty());
+                let rgba = r.render().unwrap();
+                let (sin, cos) = f64::to_radians(-bearing).sin_cos();
+                let mut seen = 0;
+                for (i, px) in rgba.chunks(4).enumerate() {
+                    let (dx, dy) = ((i % n) as f64 + 0.5 - 100.0, (i / n) as f64 + 0.5 - 100.0);
+                    let (x, y) = (dx * cos + dy * sin, dy * cos - dx * sin);
+                    let u = 2.0 * e / n as f64;
+                    // Leave out the sector's sides, where the outline is.
+                    let near = |d: f64| p.inverse([c[0] + (x + d) * u, c[1] - (y + d) * u]);
+                    let Some([lng, lat]) = near(0.0) else { continue };
+                    let lng = (lng + 180.0).rem_euclid(360.0) - 180.0;
+                    let side_px = [-180.0, 0.0, 90.0, 180.0]
+                        .iter()
+                        .map(|m| {
+                            let q = p.forward_continuous(*m, lat);
+                            (q[0] - c[0] - x * u).hypot(q[1] - c[1] + y * u) / u
+                        })
+                        .fold(f64::MAX, f64::min);
+                    if side_px < 4.0 || near(3.0).is_none() || near(-3.0).is_none() {
+                        continue;
+                    }
+                    seen += usize::from(lat.abs() > 85.1);
+                    let expected: [u8; 2] = if (0.0..90.0).contains(&lng) { [255, 0] } else { [128, 128] };
+                    assert!(
+                        px[0].abs_diff(expected[0]) <= 1 && px[2].abs_diff(expected[1]) <= 1 && px[3] == 255,
+                        "{px:?} at {lng:.2}, {lat:.2} (pixel {}, {}), {e} m, bearing {bearing}, {crs}",
+                        i % n,
+                        i / n
+                    );
+                }
+                assert!(seen > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn views_of_a_pole_ask_for_few_tiles() {
+        // Every tile along Mercator's edge meets at the pole: 2^z of them.
+        let style = r##"{"version":8,"sources":{"v":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":14}},
+            "layers":[{"id":"f","type":"fill","source":"v","source-layer":"a"}]}"##;
+        let crs = test_crs::projected(
+            "Polar Stereographic (variant B)",
+            test_crs::WGS84,
+            &[("Latitude of standard parallel", 70.0), ("Longitude of origin", -45.0)],
+        );
+        for e in [100e3, 1e3, 10.0] {
+            let view = reproject::ProjectedView {
+                projjson: crs.clone(),
+                bbox: [-e, -e, e, e],
+                bearing: 0.0,
+                width: 512,
+                height: 512,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            };
+            let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+            r.set_projected_view(&view).unwrap();
+            let needs = r.needs();
+            assert!((1..=16).contains(&needs.len()), "{} tiles", needs.len());
+        }
     }
 
     #[test]
@@ -10223,6 +10534,227 @@ mod tests {
         let (f2, a2) = r.render_frame_ms(0, Some(801.0), 200.0).unwrap();
         assert!(!a2);
         assert_eq!(corner(&f2), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn output_reservation_follows_the_static_base_until_resume_or_cancellation() {
+        let view = View::tile(0, 0, 0, 128);
+        let style = serde_json::json!({
+            "version":8, "glyphs":"/{fontstack}/{range}",
+            "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[
+                {"id":"bg","type":"background","paint":{"background-color":"red"}},
+                {"id":"label","type":"symbol","source":"g",
+                 "layout":{"text-field":"A","text-font":["Test Font"]}}
+            ]
+        })
+        .to_string();
+        let make = || {
+            let mut r = Renderer::new(&style, view).unwrap();
+            r.set_keep_buckets(false);
+            r.set_external_glyphs(true);
+            r
+        };
+        let mut first = make();
+        assert!(first.needs().is_empty());
+        let ptr = first.output_space.as_ref().unwrap().get().unwrap().pixels.as_ptr();
+        let mut second = make();
+        assert!(!second.prepare_base(), "the first renderer has already reserved output");
+        assert!(first.prepare_base());
+        assert_eq!(first.prepared_base.as_ref().unwrap().pixels.as_ptr(), ptr);
+        assert!(!second.prepare_base(), "the same reservation now belongs to the pixels");
+        first.provide_glyphs("Test Font", &[65], None);
+        assert!(!second.prepare_base(), "delivery alone does not release the pixels");
+        let reference = first.render().unwrap();
+        assert!(second.prepare_base(), "resuming the first draw releases its reservation");
+        assert!(!make().prepare_base());
+        second.set_view(View { center: [20., 0.], ..view });
+        let mut third = make();
+        assert!(third.prepare_base(), "changing the view releases the old base");
+        drop(third);
+        let mut last = make();
+        assert!(last.prepare_base(), "dropping a pending draw releases the reservation");
+        last.provide_glyphs("Test Font", &[65], None);
+        assert!(last.render().unwrap() == reference);
+    }
+
+    #[test]
+    fn static_base_survives_glyphs_but_not_a_new_view() {
+        let mut style = serde_json::json!({
+            "version":8, "glyphs":"/{fontstack}/{range}",
+            "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[
+                {"id":"bg","type":"background","paint":{"background-color":"rgba(50,70,30,0.6)"}},
+                {"id":"dot","type":"circle","source":"g","paint":{"circle-radius":20}},
+                {"id":"label","type":"symbol","source":"g",
+                 "layout":{"text-field":"A","text-font":["Test Font"],"text-allow-overlap":true}}
+            ]
+        });
+        let make = |view: View, style: &serde_json::Value| {
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            r.set_external_glyphs(true);
+            assert_eq!(r.glyph_needs().len(), 1);
+            r
+        };
+        let font = synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+        let supply = |r: &mut Renderer| r.provide_glyphs("Test Font", &[65], Some(&font));
+        for pixel_ratio in [1., 2.] {
+            let view = View { pixel_ratio, margin: 8, ..View::tile(0, 0, 0, 128) };
+            let mut r = make(view, &style);
+            assert!(r.prepare_base());
+            assert!(!r.prepare_base());
+            supply(&mut r);
+            assert!(r.prepared_base.is_some());
+            let mut reference = make(view, &style);
+            supply(&mut reference);
+            assert!(r.render().unwrap() == reference.render().unwrap());
+            assert!(r.prepared_base.is_none());
+
+            let mut r = make(view, &style);
+            assert!(r.prepare_base());
+            let next = View { center: [20., 0.], ..view };
+            r.set_view(next);
+            assert!(r.prepared_base.is_none());
+            supply(&mut r);
+            let mut reference = make(next, &style);
+            supply(&mut reference);
+            assert!(r.render().unwrap() == reference.render().unwrap());
+        }
+        style["layers"].as_array_mut().unwrap().swap(1, 2);
+        // The dot above the label must still be painted after placement.
+        let view = View::tile(0, 0, 0, 128);
+        let mut r = make(view, &style);
+        assert!(r.prepare_base());
+        assert_eq!(r.prepared_base.as_ref().unwrap().next_layer, 1);
+        supply(&mut r);
+        let mut reference = make(view, &style);
+        supply(&mut reference);
+        assert!(r.render().unwrap() == reference.render().unwrap());
+    }
+
+    #[test]
+    fn static_base_survives_multiple_range_responses() {
+        let style = serde_json::json!({
+            "version":8, "glyphs":"/{fontstack}/{range}",
+            "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[
+                {"id":"bg","type":"background","paint":{"background-color":"#234567"}},
+                {"id":"label","type":"symbol","source":"g",
+                 "layout":{"text-field":"A字","text-font":["Test"],"text-allow-overlap":true}}
+            ]
+        });
+        let make = || Renderer::new(&style.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        let font = synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+        let mut r = make();
+        let mut reference = make();
+        let ranges = r.needs();
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(reference.needs().len(), 2);
+        assert!(r.prepare_base());
+        for range in ranges {
+            let data = range.url.ends_with("/0-255").then_some(font.as_slice());
+            reference.provide(&range.url, data);
+            r.provide(&range.url, data);
+            assert!(r.prepared_base.is_some());
+        }
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap() == reference.render().unwrap());
+        assert!(r.prepared_base.is_none());
+    }
+
+    #[test]
+    fn static_base_only_crosses_proven_empty_icons() {
+        let view = View::tile(0, 0, 0, 128);
+        let font = synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+        for (filtered, matches, stop) in [(true, false, 4), (true, true, 2), (false, false, 2)] {
+            let mut style = serde_json::json!({
+                "version":8, "glyphs":"/{fontstack}/{range}",
+                "sources":{"g":{"type":"geojson","data":{
+                    "type":"Feature","properties":{"arrow":matches},
+                    "geometry":{"type":"Point","coordinates":[0,0]}
+                }}},
+                "layers":[
+                    {"id":"bg","type":"background","paint":{"background-color":"red"}},
+                    {"id":"dot","type":"circle","source":"g","filter":["has","arrow"]},
+                    {"id":"arrow","type":"symbol","source":"g","filter":["==",["get","arrow"],true],
+                     "layout":{"icon-image":"arrow"}},
+                    {"id":"overlay","type":"background","paint":{"background-color":"blue"}},
+                    {"id":"label","type":"symbol","source":"g",
+                     "layout":{"text-field":"A","text-font":["Test Font"],"text-allow-overlap":true}},
+                    {"id":"top","type":"background","paint":{"background-color":"green"}}
+                ]
+            });
+            if !filtered {
+                style["layers"][1].as_object_mut().unwrap().remove("filter");
+            }
+            let make = || {
+                let mut r = Renderer::new(&style.to_string(), view).unwrap();
+                r.set_keep_buckets(false);
+                r.set_external_glyphs(true);
+                assert_eq!(r.glyph_needs().len(), 1);
+                r
+            };
+            let finish = |mut r: Renderer| {
+                r.provide_glyphs("Test Font", &[65], Some(&font));
+                r.render().unwrap()
+            };
+            let mut r = make();
+            assert!(r.prepare_base());
+            let base = r.prepared_base.as_ref().unwrap();
+            assert_eq!(base.next_layer, stop);
+            assert_eq!(base.pixels[0], if stop == 4 { [0, 0, 255, 255] } else { [255, 0, 0, 255] });
+            assert!(finish(r) == finish(make()));
+        }
+    }
+
+    #[test]
+    fn static_base_stops_for_an_icon_on_either_tile() {
+        let view = View { center: [0., 40.], height: 256, ..View::tile(2, 1, 1, 512) };
+        let font = synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+        let icon = encode_png(&[255, 0, 0, 255].repeat(16 * 16), 16, 16).unwrap();
+        for arrow_lon in [Some(-20), Some(20), None] {
+            // The dot warms the shared filter on both sides of longitude zero.
+            let point = |lon: i32| {
+                serde_json::json!({
+                    "type":"Feature","properties":{"arrow":Some(lon) == arrow_lon},
+                    "geometry":{"type":"Point","coordinates":[lon,40]}
+                })
+            };
+            let style = serde_json::json!({
+                "version":8, "glyphs":"/{fontstack}/{range}",
+                "sources":{"g":{"type":"geojson","buffer":0,"data":{
+                    "type":"FeatureCollection","features":[point(-20),point(20)]
+                }}},
+                "layers":[
+                    {"id":"dot","type":"circle","source":"g","filter":["has","arrow"]},
+                    {"id":"arrow","type":"symbol","source":"g","filter":["==",["get","arrow"],true],
+                     "layout":{"icon-image":"arrow","icon-allow-overlap":true}},
+                    {"id":"label","type":"symbol","source":"g",
+                     "layout":{"text-field":"A","text-font":["Test Font"]}}
+                ]
+            })
+            .to_string();
+            let make = || {
+                let mut r = Renderer::new(&style, view).unwrap();
+                r.set_keep_buckets(false);
+                r.add_image("arrow", &icon, 1., false).unwrap();
+                r.set_external_glyphs(true);
+                assert_eq!(r.glyph_needs().len(), 1);
+                assert_eq!(r.tile_layers(&r.sources["g"]).len(), 2);
+                r
+            };
+            let finish = |mut r: Renderer| {
+                r.provide_glyphs("Test Font", &[65], Some(&font));
+                r.render().unwrap()
+            };
+            let mut r = make();
+            assert!(r.prepare_base());
+            assert_eq!(r.prepared_base.as_ref().unwrap().next_layer, if arrow_lon.is_some() { 1 } else { 2 });
+            let pixels = finish(r);
+            assert!(pixels == finish(make()));
+            let red = pixels.as_chunks::<4>().0.iter().position(|px| *px == [255, 0, 0, 255]);
+            assert_eq!(red.map(|i| i % 512 >= 256), arrow_lon.map(|lon| lon > 0));
+        }
     }
 
     #[test]

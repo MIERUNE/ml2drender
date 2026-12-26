@@ -154,6 +154,16 @@ impl Projection {
         scalar(points);
     }
 
+    /// Whether the map reaches the north (`side` 1) or south (-1) pole, rather than growing without
+    /// end towards it, as Mercator and the far side of conic and stereographic projections do.
+    pub(crate) fn reaches_pole(&self, side: f64) -> bool {
+        let lng = self.center()[0];
+        // There, each tenth of the distance to the pole adds as much map as the last, or more.
+        let [a, b] = [1e-4, 1e-6].map(|d| self.forward_continuous(lng, side * (90.0 - d)));
+        // Hidden: nothing of it shows anyway.
+        !a[0].is_finite() || !b[0].is_finite() || (a[0] - b[0]).hypot(a[1] - b[1]) < 0.05 * self.units_per_turn()
+    }
+
     /// Width in degrees of the latitude bands whose polynomial fits may disagree at their joins.
     pub(crate) fn latitude_band_width(&self) -> Option<f64> {
         match &self.0 {
@@ -889,6 +899,31 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_finite_poles_are_reached() {
+        let crs = |m: &str, params: &[(&str, f64)]| {
+            Projection::parse(&test_crs::projected(m, test_crs::WGS84, params)).unwrap()
+        };
+        let lcc = crs(
+            "Lambert Conic Conformal (2SP)",
+            &[("Latitude of 1st standard parallel", 33.0), ("Latitude of 2nd standard parallel", 45.0)],
+        );
+        let polar = crs("Polar Stereographic (variant B)", &[("Latitude of standard parallel", 70.0)]);
+        let south = crs("Polar Stereographic (variant B)", &[("Latitude of standard parallel", -71.0)]);
+        for (p, north, south) in [
+            (crs("Mercator (variant A)", &[("Scale factor at natural origin", 1.0)]), false, false),
+            (crs("Popular Visualisation Pseudo Mercator", &[]), false, false),
+            (lcc, true, false),
+            (polar, true, false),
+            (south, false, true),
+            (crs("Equal Earth", &[]), true, true),
+            (crs("Transverse Mercator", &[("Scale factor at natural origin", 0.9996)]), true, true),
+            (Projection::parse(&test_crs::geographic()).unwrap(), true, true),
+        ] {
+            assert_eq!([p.reaches_pole(1.0), p.reaches_pole(-1.0)], [north, south], "{p:?}");
         }
     }
 

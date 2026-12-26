@@ -671,6 +671,24 @@ fn more_methods_match_proj() {
         assert_eq!(world(m).inverse([2.0e7, 1.0e6]), None, "{m}");
         assert!(world(m).inverse([1.0e6, 1.0e6]).is_some(), "{m}");
     }
+    let wintri = world("Winkel Tripel");
+    // Geometry of the next world copy, which tiles across the antimeridian have, stays off the map.
+    for lat in [-60.0, 0.0, 75.0] {
+        let [edge, past] = [180.0, 260.0].map(|lng| wintri.forward_continuous(lng, lat)[0]);
+        assert!(past > edge, "{lat}");
+    }
+    // The outline of Winkel tripel is a formula of its own: everything up to it has an answer.
+    for lat in (-87..=87).step_by(3) {
+        for lng in [-180.0, -179.99, -120.0, 0.0, 120.0, 179.99, 180.0] {
+            let xy = wintri.forward(lng, lat as f64);
+            let back = wintri.inverse(xy).unwrap_or_else(|| panic!("{lng} {lat}"));
+            let turn = (back[0] - lng + 180.0).rem_euclid(360.0) - 180.0;
+            assert!(turn.abs() < 1e-6 && (back[1] - lat as f64).abs() < 1e-6, "{lng} {lat}: {back:?}");
+            if lng.abs() == 180.0 {
+                assert_eq!(wintri.inverse([xy[0] + lng.signum(), xy[1]]), None, "{lng} {lat}");
+            }
+        }
+    }
     let ortho = Projection::parse(&projected("Orthographic", WGS84, &[("Latitude of natural origin", 35.0)])).unwrap();
     assert!(ortho.forward(180.0, -35.0)[0].is_nan());
     assert_eq!(ortho.inverse([7.0e6, 0.0]), None);

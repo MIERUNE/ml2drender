@@ -426,11 +426,26 @@ impl Wintri {
         [0.5 * (x + lam * self.cos_phi1), 0.5 * (y + phi)]
     }
     pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        self.unit(lam, phi).map(|v| v * self.a)
+        // Past the outline the formula folds back over the map: go on straight out instead.
+        let edge = lam.clamp(-PI, PI);
+        let [x, y] = self.unit(edge, phi);
+        [(x + 0.5 * self.cos_phi1 * (lam - edge)) * self.a, y * self.a]
     }
     pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let xy = [x / self.a, y / self.a];
+        if !(xy[1].abs() <= FRAC_PI_2) {
+            return [f64::NAN; 2];
+        }
+        // Off the map Newton's method would run out of steps for each pixel. The outline is where
+        // y = (π/2·sin φ + φ) / 2, which grows with φ.
+        let mut phi = xy[1] / (0.5 * (1.0 + FRAC_PI_2));
+        for _ in 0..8 {
+            phi -= (0.5 * (FRAC_PI_2 * phi.sin() + phi) - xy[1]) / (0.5 * (FRAC_PI_2 * phi.cos() + 1.0));
+        }
+        if xy[0].abs() > self.unit(PI, phi)[0] + 1e-9 {
+            return [f64::NAN; 2];
+        }
         let guess = [xy[0] / (0.5 * (1.0 + self.cos_phi1)), xy[1].clamp(-FRAC_PI_2, FRAC_PI_2)];
-        within_outline(newton(|l, p| self.unit(l, p), xy, 1e-14, guess))
+        within_outline(newton(|l, p| self.unit(l, p), xy, 1e-12, guess))
     }
 }

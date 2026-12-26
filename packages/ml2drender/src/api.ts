@@ -712,6 +712,7 @@ export class StyleSnapshot {
   readonly #inserted = new Set<string>();
   readonly #addedSources = new Map<string, SourceAdd>();
   #originalSources?: Set<string>;
+  #tileDocuments?: Set<string>;
   readonly #defaults = new Map<string, StateEdit>();
   #layers?: Map<string, LayerSpecification>;
   #replay?: string;
@@ -720,6 +721,20 @@ export class StyleSnapshot {
 
   get revision(): number { return this.#revision; }
   get glyphs(): string | undefined { return this.#base.glyphs; }
+
+  // Only a TileJSON response can unlock tile requests during a custom glyph batch.
+  isTileDocument(url: string): boolean {
+    if (!this.#tileDocuments) {
+      this.#tileDocuments = new Set();
+      for (const source of Object.values(this.#base.sources ?? {})) {
+        if ((source?.type === 'vector' || source?.type === 'raster' || source?.type === 'raster-dem') && source.url) {
+          this.#tileDocuments.add(source.url);
+        }
+      }
+    }
+    return this.#tileDocuments.has(url);
+  }
+
   // The compiled snapshot excludes the edits replayed on a fresh core.
   get baseLayerCount(): number { return this.#originalOrder?.length ?? this.#base.layers.length; }
 
@@ -750,6 +765,7 @@ export class StyleSnapshot {
       }
       if (edit.type === 'add-source' || edit.type === 'remove-source') {
         const sources = this.#base.sources;
+        this.#tileDocuments = undefined;
         this.#originalSources ??= new Set(Object.keys(sources));
         this.#sources.delete(edit.id);
         if (edit.type === 'remove-source') {
