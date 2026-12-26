@@ -132,7 +132,8 @@ class Crs:
     Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator, Krovak (North Orientated),
     Cassini-Soldner, American Polyconic, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical
     Equal Area, Equidistant Cylindrical, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth,
-    Winkel Tripel, Miller Cylindrical and PROJ's Geostationary Satellite, without datum shifts.
+    Winkel Tripel, Aitoff, Hammer, Eckert IV and VI,
+    Gnomonic, Vertical Perspective (spherical), Miller Cylindrical and PROJ's Geostationary Satellite, without datum shifts.
 
     ``tile_matrix_set`` is the CRS's tile grid, which a CRS does not have by itself: a :class:`TileMatrixSet` or an
     OGC 2D TileMatrixSet dict. Required by ``render_tile``, ``get_tile`` and ``render_view`` (whose zoom is the

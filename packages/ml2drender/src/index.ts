@@ -8,7 +8,7 @@ import {
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 import { Arrivals, glyphPattern } from './arrivals.ts';
 import type { StyleEdit } from './snapshot.ts';
-import { HostImages } from './host-images.ts';
+import { HostImages, isSimpleLosslessWebp } from './host-images.ts';
 import { syncImages, type ImageSet } from './images.ts';
 import { brokenInstances, type CacheExports, type SharedCache, Styles, WasmCache } from './shared-cache.ts';
 
@@ -89,10 +89,11 @@ export interface InitOptions extends CommonInitOptions {
   overlapGlyphs?: boolean;
   /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers. */
   wasm?: WebAssembly.Module;
-  /** Who decodes WebP and JPEG raster tiles and image sources. `'auto'` (default) lets the host decode
-   * WebP off the calling thread where it has `createImageBitmap` and WebCodecs' `VideoFrame`, as browsers
-   * do. `'host'` also uses it for JPEG, whose pixels can differ slightly between hosts. `'wasm'` always
-   * decodes in WASM, as do other hosts, images the host rejects, elevation tiles and sprites. */
+  /** Who decodes WebP and JPEG raster tiles, image sources and simple lossless WebP elevation tiles.
+   * `'auto'` (default) lets the host decode WebP off the calling thread where it has `createImageBitmap`
+   * and WebCodecs' `VideoFrame`, as browsers do. `'host'` also uses it for JPEG raster/image tiles, whose
+   * pixels can differ slightly between hosts. `'wasm'` always decodes in WASM, as do other hosts, images
+   * the host rejects, non-`VP8L` elevation tiles and sprites. */
   imageDecoder?: 'auto' | 'host' | 'wasm';
   /** Snapshot local graphemes at init. Requires a font-faces build. */
   localGlyphs?: readonly LocalGlyph[];
@@ -135,6 +136,7 @@ interface WasmExports extends CacheExports {
   screen_point(lng: number, lat: number, zoom: number, bearing: number, width: number, height: number,
     pixelRatio: number, weight: number, inverse: number, x: number, y: number): number;
   renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
+  renderer_reuse_projected_views?(handle: number, enabled: number): void;
   renderer_set_ticket(handle: number, ticket: number): void;
   renderer_trim_tiles(handle: number, keepParent: number): void;
   renderer_set_keep_buckets(handle: number, keep: number): void;
@@ -188,6 +190,7 @@ interface Core {
   handle: number;
   createdAt: number;
   active: number;
+  sharingViews?: boolean;
   retired: boolean;
   subscriptions?: Map<Promise<void>, { url?: string; glyphFonts?: readonly string[]; needed: boolean }>;
   backgroundErrors?: Map<string, unknown>;
@@ -403,6 +406,9 @@ function cachedStyle(w: WasmExports, style: string | LocalStyle, layers: number,
  * resources gets its own instance, which goes with it.
  */
 const instances = new Map<WebAssembly.Module | undefined, Promise<WasmExports>>();
+// One handle per instance, including when callers discard zero-TTL renderers
+// without disposing them. The handle is used only in synchronous calls.
+const projections = new WeakMap<WasmExports, { key: string; handle: number }>();
 
 function sharedWasm(module: WebAssembly.Module | undefined): Promise<WasmExports> {
   let instance = instances.get(module);
@@ -609,33 +615,32 @@ class WasmBackend implements Backend {
     });
   }
 
+  private projectionHandle(key: string): number {
+    const w = this.wasm;
+    const previous = projections.get(w);
+    if (previous?.key === key) return previous.handle;
+    const handle = this.withBytes(encoder.encode(key), (ptr, len) => w.projection_new(ptr, len));
+    if (!handle) throw new Error(outputText(w));
+    if (previous) w.projection_free(previous.handle);
+    projections.set(w, { key, handle });
+    return handle;
+  }
+
   forward(projjson: string, lng: number, lat: number): [x: number, y: number] {
     return this.guardWasm(() => {
       const w = this.wasm;
-      const handle = this.withBytes(encoder.encode(projjson), (ptr, len) => w.projection_new(ptr, len));
-      if (!handle) throw new Error(outputText(this.wasm));
-      try {
-        w.projection_forward(handle, lng, lat);
-        const [x, y] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
-        return [x, y] as [x: number, y: number];
-      } finally {
-        if (!brokenInstances.has(w)) w.projection_free(handle);
-      }
+      w.projection_forward(this.projectionHandle(projjson), lng, lat);
+      const [x, y] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
+      return [x, y] as [x: number, y: number];
     });
   }
 
   inverse(projjson: string, x: number, y: number): [lng: number, lat: number] | null {
     return this.guardWasm(() => {
       const w = this.wasm;
-      const handle = this.withBytes(encoder.encode(projjson), (ptr, len) => w.projection_new(ptr, len));
-      if (!handle) throw new Error(outputText(this.wasm));
-      try {
-        if (!w.projection_inverse(handle, x, y)) return null;
-        const [lng, lat] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
-        return [lng, lat] as [lng: number, lat: number];
-      } finally {
-        if (!brokenInstances.has(w)) w.projection_free(handle);
-      }
+      if (!w.projection_inverse(this.projectionHandle(projjson), x, y)) return null;
+      const [lng, lat] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
+      return [lng, lat] as [lng: number, lat: number];
     });
   }
 
@@ -806,6 +811,11 @@ class WasmBackend implements Backend {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    const projection = projections.get(this.wasm);
+    if (projection) {
+      projections.delete(this.wasm);
+      if (!brokenInstances.has(this.wasm)) this.wasm.projection_free(projection.handle);
+    }
     this.releaseGlyphStyle();
     this.style = '';
     const abort = new DOMException('Renderer has been disposed.', 'AbortError');
@@ -929,6 +939,10 @@ class WasmBackend implements Backend {
         throw error;
       }
       const overlap = !notify && !source.length && this.overlapGlyphs && (this.loadGlyphs || this.glyphPattern);
+      if ('projjson' in view && core.active > 1 && !core.sharingViews && w.renderer_reuse_projected_views) {
+        w.renderer_reuse_projected_views(core.handle, 1);
+        core.sharingViews = true;
+      }
       // Other renders may move the camera while this one awaits resources.
       for (let round = 0; ; round++) {
         throwIfAborted(signal);
@@ -1074,9 +1088,13 @@ class WasmBackend implements Backend {
         // A later tile may require more code points from the same range.
         if (created.glyphWaiters) for (const draw of created.glyphWaiters) draw.remember(url, bytes);
         const format = bytes && this.hostImages?.format(bytes);
+        const losslessWebp = format === 'image/webp' && isSimpleLosslessWebp(bytes!);
         const wanted = format && withBytes(w, encoder.encode(url), (ptr, len) =>
-          [...waiters.keys()].some(target => !(target.active === 0 && target.retired) &&
-            w.renderer_wants_pixels?.(target.handle, ptr, len)));
+          [...waiters.keys()].some(target => {
+            if (target.active === 0 && target.retired) return false;
+            const kind = w.renderer_wants_pixels?.(target.handle, ptr, len) ?? 0;
+            return (kind & 1) !== 0 || (losslessWebp && (kind & 2) !== 0);
+          }));
         const image = wanted ? await this.hostImages!.decode(bytes!, format!, controller.signal) : undefined;
         if (cancelled()) return;
         // A sibling request may have failed and released this core.
@@ -1400,6 +1418,10 @@ class WasmBackend implements Backend {
   private release(core: Core) {
     core.active--;
     if (core.active !== 0) return;
+    if (core.sharingViews) {
+      this.wasm.renderer_reuse_projected_views!(core.handle, 0);
+      core.sharingViews = false;
+    }
     if (this.ttlMs === 0 && !core.retired) {
       core.retired = true;
       if (this.core === core) this.core = undefined;

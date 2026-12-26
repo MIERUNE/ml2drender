@@ -347,6 +347,15 @@ pub unsafe extern "C" fn renderer_set_view(
     unsafe { &mut *r }.set_view(view);
 }
 
+/// Share small projection meshes across interleaved requests.
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_reuse_projected_views(r: *mut Renderer, enabled: u32) {
+    unsafe { &mut *r }.reuse_projected_views(enabled != 0);
+}
+
 /// Renders a box of a projected CRS instead of a Mercator camera (see
 /// `Renderer::set_projected_view`). Returns 1, or 0 with an error message in the output buffer.
 ///
@@ -544,14 +553,17 @@ pub unsafe extern "C" fn renderer_provide(
     unsafe { &mut *r }.provide(&url, data);
 }
 
-/// 1 if `renderer_provide_decoded` would use pixels for the URL. See `Renderer::wants_pixels`.
+/// Bitmask of host-decoded pixel demand for `url`: bit 0 = raster tile or image source
+/// (`Renderer::wants_pixels`), bit 1 = elevation tile (`Renderer::wants_dem_pixels`, simple
+/// lossless `VP8L` WebP only).
 ///
 /// # Safety
 /// `r` must be a live handle; `url_ptr` must describe readable memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_wants_pixels(r: *mut Renderer, url_ptr: *const u8, url_len: usize) -> u32 {
     let url = String::from_utf8_lossy(unsafe { bytes(url_ptr, url_len) });
-    u32::from(unsafe { &*r }.wants_pixels(&url))
+    let r = unsafe { &*r };
+    u32::from(r.wants_pixels(&url)) | (u32::from(r.wants_dem_pixels(&url)) << 1)
 }
 
 /// Provide a resource with the straight RGBA8 that the host decoded from it.

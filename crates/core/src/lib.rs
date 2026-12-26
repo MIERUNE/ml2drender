@@ -37,7 +37,6 @@ mod supercluster;
 mod symbol;
 mod tile;
 mod transition;
-mod trig;
 #[cfg(test)]
 mod vector_tests;
 pub use projection::Projection;
@@ -926,6 +925,7 @@ pub struct Renderer {
     /// The PROJJSON CRSs drawn last, the newest at the end, and whether each was returned to after
     /// another. Only those and the current one keep their geometry on the tiles.
     recent_crs: Vec<(u64, bool)>,
+    suspended: Option<Vec<(reproject::ProjectedView, Rc<reproject::Warp>, View)>>,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
     keep_buckets: bool,
     // Armed by a low-memory trim or a move along a tile grid. Filled by
@@ -1407,6 +1407,10 @@ impl<'a> FrameTiles<'a> {
     }
 }
 
+fn is_simple_lossless_webp(bytes: &[u8]) -> bool {
+    bytes.len() >= 16 && &bytes[..4] == b"RIFF" && &bytes[8..16] == b"WEBPVP8L"
+}
+
 impl Renderer {
     /// The style's own `center`/`zoom`/`bearing` are ignored; `view` decides the camera.
     pub fn new(style_json: &str, view: View) -> Result<Self, Error> {
@@ -1456,6 +1460,7 @@ impl Renderer {
             text_quality: render::TextQuality::GlJs,
             projected: None,
             recent_crs: Vec::new(),
+            suspended: None,
             keep_buckets: true,
             output_space: None,
             #[cfg(any(target_arch = "wasm32", test))]
@@ -2058,6 +2063,17 @@ impl Renderer {
         self.clock = ticket;
     }
 
+    /// Temporarily reuse small meshes while multiple requests share this renderer.
+    /// Disable when the last request finishes to release all inactive cameras.
+    #[doc(hidden)]
+    pub fn reuse_projected_views(&mut self, enabled: bool) {
+        if enabled {
+            self.suspended.get_or_insert_with(Vec::new);
+        } else {
+            self.suspended = None;
+        }
+    }
+
     /// Renders `view`, a box in a projected CRS, instead of a Mercator camera. Layers drawn from
     /// vertices (background, fill, line, circle, heatmap, symbol) and tiled rasters / DEMs are
     /// rendered directly into the projected output; image sources are rendered in Mercator and
@@ -2067,7 +2083,35 @@ impl Renderer {
             return Ok(());
         }
         let tiled = self.tiled();
-        let (warp, mercator) = reproject::Warp::new(view)?;
+        let previous = match &self.projected {
+            Some(ActiveProjection::Projected(v, warp)) if v.projjson == view.projjson => Some(warp.as_ref()),
+            _ => None,
+        };
+        let cached = self.suspended.as_mut().and_then(|views| {
+            let index = views.iter().position(|(v, _, _)| v == view)?;
+            Some(views.remove(index))
+        });
+        let (next, mercator) = if let Some((v, warp, camera)) = cached {
+            (ActiveProjection::Projected(v, warp), Some(camera))
+        } else {
+            let (warp, camera) = reproject::Warp::for_camera(view, previous)?;
+            (ActiveProjection::Projected(view.clone(), Rc::new(warp)), camera)
+        };
+        // Only keep siblings of this CRS. Together the three inactive
+        // cameras retain less than 1 MiB of nodes and PROJJSON.
+        if let Some(views) = &mut self.suspended {
+            if previous.is_none() {
+                views.clear();
+            } else if view.projjson.len() <= 32 * 1024
+                && previous.is_some_and(|w| w.can_suspend())
+                && let Some(ActiveProjection::Projected(v, warp)) = &self.projected
+            {
+                if views.len() == 3 {
+                    views.remove(0);
+                }
+                views.push((v.clone(), Rc::clone(warp), self.view));
+            }
+        }
         // An empty warp keeps the previous Mercator view. Its cached sprite
         // and {ratio} tiles must stay at that view's density as well.
         if let Some(mercator) = mercator {
@@ -2075,7 +2119,7 @@ impl Renderer {
             self.view = mercator;
         }
         self.clock += 1;
-        self.replace_projection(Some(ActiveProjection::Projected(view.clone(), Rc::new(warp))));
+        self.replace_projection(Some(next));
         if view.tiled != tiled {
             *self.glyph_plan.get_mut() = None;
         }
@@ -3205,7 +3249,7 @@ impl Renderer {
     }
 
     /// Whether [`Renderer::provide_decoded`] would use pixels for `url`: a requested raster tile or
-    /// image source. Elevation tiles and sprites are always decoded from their bytes.
+    /// image source. Sprites are always decoded from their bytes.
     pub fn wants_pixels(&self, url: &str) -> bool {
         self.requested.borrow().get(url).is_some_and(|targets| {
             targets.iter().any(|(id, _, _)| self.sources.get(id).is_some_and(|src| src.ty == "raster"))
@@ -3214,9 +3258,18 @@ impl Renderer {
         })
     }
 
+    /// Whether [`Renderer::provide_decoded`] would use host-decoded pixels for a requested
+    /// elevation (`raster-dem`) tile at `url`. Only simple lossless WebP (`VP8L`) bytes accept
+    /// host pixels, to preserve exact elevation channel bits.
+    pub fn wants_dem_pixels(&self, url: &str) -> bool {
+        self.requested.borrow().get(url).is_some_and(|targets| {
+            targets.iter().any(|(id, _, _)| self.sources.get(id).is_some_and(|src| src.ty == "raster-dem"))
+        })
+    }
+
     /// Like [`Renderer::provide`], with `bytes` already decoded by the host to `w`×`h` straight RGBA8.
-    /// Raster tiles and image sources take the pixels. Anything else the URL serves, and pixels of the
-    /// wrong length, fall back to `bytes`.
+    /// Raster tiles, image sources, and simple lossless WebP (`VP8L`) elevation tiles take the
+    /// pixels. Anything else the URL serves, and pixels of the wrong length, fall back to `bytes`.
     pub fn provide_decoded(&mut self, url: &str, bytes: &[u8], w: usize, h: usize, rgba: &[u8]) {
         self.provide_resource(url, Some(bytes), image::Decoded::new(w, h, rgba));
     }
@@ -3293,8 +3346,13 @@ impl Renderer {
                                 .map(|p| image::Texture::from_decoded(p, true))
                                 .or_else(|| image::Texture::decode_tile(b))
                                 .map(|t| TileData::Raster(Rc::new(t))),
-                            ("raster-dem", Some(b)) => image::Image::decode(b)
-                                .and_then(|i| render::dem::Dem::new(&i, tj.encoding.as_str(), src.dem_factors))
+                            ("raster-dem", Some(b)) => pixels
+                                .filter(|_| is_simple_lossless_webp(b))
+                                .and_then(|p| render::dem::Dem::from_decoded(p, tj.encoding.as_str(), src.dem_factors))
+                                .or_else(|| {
+                                    image::Image::decode(b)
+                                        .and_then(|i| render::dem::Dem::new(&i, tj.encoding.as_str(), src.dem_factors))
+                                })
                                 .map(|d| TileData::Dem(Rc::new(d))),
                             ("vector", None) if tj.sparse => None,
                             _ if raster => None,
@@ -5613,6 +5671,53 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_projected_cameras_reuse_only_matching_meshes() {
+        let style = r#"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Polygon","coordinates":[[[1.01,1.01],[1.025,1.01],[1.025,1.025],[1.01,1.025],[1.01,1.01]]]}}},"layers":[{"id":"a","type":"fill","source":"g"}]}"#;
+        let a = reproject::ProjectedView {
+            projjson: test_crs::geographic(),
+            bbox: [1., 1., 1.04, 1.04],
+            bearing: 0.,
+            width: 96,
+            height: 96,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        };
+        let b = reproject::ProjectedView { bearing: 23., margin: 3, pixel_ratio: 2., ..a.clone() };
+        let make = || Renderer::new(style, View::tile(0, 0, 0, 128)).unwrap();
+        let mut r = make();
+        r.set_projected_view(&a).unwrap();
+        let camera = r.view;
+        let first = Rc::clone(r.active_warp().unwrap());
+        let expected = r.render().unwrap();
+        assert!(expected.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+        r.reuse_projected_views(true);
+        r.set_projected_view(&b).unwrap();
+        assert!(Rc::ptr_eq(&first.grids, &r.active_warp().unwrap().grids));
+        let mut fresh = make();
+        fresh.set_projected_view(&b).unwrap();
+        assert!(r.render().unwrap() == fresh.render().unwrap());
+        let bad = reproject::ProjectedView { projjson: "{}".into(), ..a.clone() };
+        assert!(r.set_projected_view(&bad).is_err());
+        r.set_projected_view(&a).unwrap();
+        assert_eq!(r.view, camera);
+        assert!(Rc::ptr_eq(&first, r.active_warp().unwrap()));
+        assert!(r.render().unwrap() == expected);
+        for n in 1..=5 {
+            r.set_projected_view(&reproject::ProjectedView { bearing: n as f64, ..a.clone() }).unwrap();
+        }
+        assert_eq!(r.suspended.as_ref().unwrap().len(), 3);
+        r.set_projected_view(&a).unwrap();
+        assert!(!Rc::ptr_eq(&first, r.active_warp().unwrap()));
+        let other = reproject::ProjectedView { projjson: format!("{} ", a.projjson), ..a };
+        r.set_projected_view(&other).unwrap();
+        assert!(!Rc::ptr_eq(&first.grids, &r.active_warp().unwrap().grids));
+        assert!(r.suspended.as_ref().unwrap().is_empty());
+        r.reuse_projected_views(false);
+        assert!(r.suspended.is_none());
+    }
+
+    #[test]
     fn projected_symbol_cache_tracks_output_density_when_the_picture_is_downscaled() {
         let style = r#"{"version":8,"sprite":"/sheet","sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[0,84]}}},"layers":[{"id":"marker","source":"g","type":"symbol","layout":{"icon-image":"red"}}]}"#;
         let mut r = Renderer::new(style, View::tile(0, 0, 0, 64)).unwrap();
@@ -5718,13 +5823,31 @@ mod tests {
             }
         }
         let dem = r#"{"version":8,"sources":{"s":{"type":"raster-dem","tiles":["/t"]}},"layers":[{"id":"h","type":"hillshade","source":"s"}]}"#;
-        let heights = encode_png(&(0..64u8).flat_map(|i| [1, i * 3, i, 255]).collect::<Vec<_>>(), 8, 8).unwrap();
-        let expected = render(dem, &|r, url| r.provide(url, Some(&heights)));
-        let actual = render(dem, &|r, url| {
+        let height_rgba: Vec<u8> = (0..64u8).flat_map(|i| [1, i * 3, i, 255]).collect();
+        let heights_png = encode_png(&height_rgba, 8, 8).unwrap();
+        let heights_webp = encode_webp(&height_rgba, 8, 8).unwrap();
+        assert!(is_simple_lossless_webp(&heights_webp));
+        let expected = render(dem, &|r, url| r.provide(url, Some(&heights_png)));
+        // PNG DEM ignores host pixels and decodes from bytes.
+        let from_png = render(dem, &|r, url| {
             assert!(!r.wants_pixels(url));
-            r.provide_decoded(url, &heights, 4, 4, &rgba);
+            assert!(r.wants_dem_pixels(url));
+            r.provide_decoded(url, &heights_png, 4, 4, &rgba);
+            assert!(!r.wants_dem_pixels(url));
         });
-        assert_eq!(actual, expected);
+        assert_eq!(from_png, expected);
+        // Simple lossless WebP (VP8L) DEM uses host-decoded RGBA pixels directly.
+        let fake_vp8l_header = b"RIFF\x10\x00\x00\x00WEBPVP8L\x00\x00\x00\x00";
+        let from_vp8l_pixels = render(dem, &|r, url| {
+            assert!(r.wants_dem_pixels(url));
+            r.provide_decoded(url, fake_vp8l_header, 8, 8, &height_rgba);
+        });
+        assert_eq!(from_vp8l_pixels, expected);
+        // Wrong dimensions (non-square) on VP8L DEM fall back to decoding the WebP bytes.
+        let from_vp8l_fallback = render(dem, &|r, url| {
+            r.provide_decoded(url, &heights_webp, 4, 8, &[0u8; 4 * 8 * 4]);
+        });
+        assert_eq!(from_vp8l_fallback, expected);
     }
 
     #[test]
@@ -7434,6 +7557,7 @@ mod tests {
             {"id":"l","type":"line","source":"g","paint":{"line-color":"#00f"}}]}"##;
         let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
         r.set_keep_buckets(true);
+        r.reuse_projected_views(true);
         let mut draw = |lng: f64| {
             let e = 1e6;
             let projjson = test_crs::projected(
@@ -7443,6 +7567,9 @@ mod tests {
             );
             let view = reproject::ProjectedView::fit(&projjson, [-e, -e, e, e], 64, 1., 0);
             r.set_projected_view(&view).unwrap();
+            r.render().unwrap();
+            // Another camera in the same CRS is no return to it.
+            r.set_projected_view(&reproject::ProjectedView { bearing: 10.0, ..view }).unwrap();
             r.render().unwrap();
             let kept: std::collections::HashSet<_> = r
                 .sources
