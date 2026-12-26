@@ -73,6 +73,26 @@ assert.deepEqual(
   expectedProjected,
 );
 
+// Changing or disposing a CRS on one shared instance must never leave stale handles.
+const shared = await MapRenderer.init({ version: 8, sources: {}, layers: [] }, { wasm, cache: { ttlMs: 0 } });
+const peer = await MapRenderer.init({ version: 8, sources: {}, layers: [] }, { wasm, cache: { ttlMs: 0 } });
+const mercator = shared.projected(crs);
+const original = mercator.project(center);
+assert.ok(original);
+const rotated = peer.projected({ projjson: { ...projjson, conversion: { ...projjson.conversion,
+  parameters: [{ name: 'Longitude of natural origin', value: 10 }] } } });
+assert.notDeepEqual(rotated.project(center), original);
+assert.deepEqual(mercator.project(center), original);
+assert.throws(() => peer.projected({ projjson: {} }).project(center));
+assert.deepEqual(mercator.project(center), original);
+peer.dispose();
+assert.deepEqual(mercator.project(center), original);
+const roundTrip = mercator.unproject(original);
+assert.ok(roundTrip && center.every((v, i) => Math.abs(roundTrip[i] - v) < 1e-9));
+shared.dispose();
+assert.throws(() => mercator.project(center), /disposed/);
+renderer.dispose();
+
 // Center each box on PROJ 9.9's independent result for 45°E, 50°N.
 // The vertical perspective case deliberately uses EPSG IDs rather than names.
 const sample = await MapRenderer.init({

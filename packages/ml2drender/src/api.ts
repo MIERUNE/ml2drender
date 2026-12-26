@@ -941,6 +941,7 @@ export abstract class BaseMapRenderer {
     const projjson = JSON.stringify(crs.projjson);
     const grid = crs.tileMatrixSet && JSON.stringify(crs.tileMatrixSet);
     const backend = this.#backend;
+    let unitAtZoomZero: number | undefined;
     // Tile z/x/y of the grid (0/0/0 for the grid's scale only).
     const tile = ({ z, x, y }: { z: number; x: number; y: number }) => {
       if (!grid) throw new TypeError('crs.tileMatrixSet is required for tiles and cameras');
@@ -965,7 +966,8 @@ export abstract class BaseMapRenderer {
         const [x, y] = backend.forward(projjson, lng, lat);
         if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('center is outside the CRS');
         // CRS units per CSS pixel.
-        const unit = tile({ z: 0, x: 0, y: 0 }).unit / 2 ** zoom;
+        unitAtZoomZero ??= tile({ z: 0, x: 0, y: 0 }).unit;
+        const unit = unitAtZoomZero / 2 ** zoom;
         const [w, h] = [(width / 2) * unit, (height / 2) * unit];
         // The box at bearing 0, which the core turns around its center.
         return render({ bbox: [x - w, y - h, x + w, y + h], bearing, width, height, pixelRatio, margin }, options);
