@@ -1,0 +1,50 @@
+// Renders nine Tokyo tiles in headless Chrome. See ../local-ideographs.md.
+import http from 'node:http';
+import fs from 'node:fs';
+import {createRequire} from 'node:module';
+import {resolve} from 'node:path';
+import {spawn} from 'node:child_process';
+import os from 'node:os';
+const [,,snap,tiles,D]=process.argv;
+if(!D)throw new Error('Usage: node run.mjs <snapshot> <tiles> <output directory>');
+const repo=resolve(import.meta.dirname,'../../..');
+const vite=await import(resolve(repo,'examples/browser/node_modules/vite/dist/node/index.js'));
+const b=await vite.build({configFile:false,root:import.meta.dirname,logLevel:'error',resolve:{alias:{'@src':resolve(repo,'packages/ml2drender/src')}},build:{write:false,target:'esnext',minify:false,assetsInlineLimit:0,rollupOptions:{input:import.meta.dirname+'/page.ts',output:{format:'es'}}}});
+const js=(Array.isArray(b)?b[0]:b).output.find(o=>o.type==='chunk').code;
+const body=q=>new Promise(r=>{const c=[];
+q.on('data',x=>c.push(x)).on('end',()=>r(Buffer.concat(c)))});
+let chrome;
+const s=http.createServer(async(q,a)=>{const u=new URL(q.url,'http://x');
+ if(u.pathname==='/')return a.setHeader('content-type','text/html').end('<!doctype html><script type=module src=/p.js></script>');
+ if(u.pathname==='/p.js')return a.setHeader('content-type','text/javascript').end(js);
+ if(u.pathname==='/w.wasm')return a.setHeader('content-type','application/wasm').end(fs.readFileSync(repo+'/packages/ml2drender/wasm/ml2drender_wasm.wasm'));
+ if(u.pathname.startsWith('/s/'))return a.end(fs.readFileSync(snap+'/styles/'+u.pathname.slice(3)+'.json'));
+ if(u.pathname==='/f'){const x=u.searchParams.get('u');
+const t=x.match(/\/14\/(\d+)\/(\d+)\.(pbf|mvt)$/);
+const f=t?`${tiles}/14-${t[1]}-${t[2]}.mvt`:snap+'/cache/'+x.replaceAll('/','%2F');
+if(!fs.existsSync(f)){a.statusCode=204;
+return a.end();
+}return a.end(fs.readFileSync(f));
+}
+ if(u.pathname.startsWith('/shot/')){fs.writeFileSync(D+'/'+u.pathname.slice(6)+'.png',await body(q));
+return a.end();
+}
+ if(u.pathname==='/done'){console.log(String(await body(q)));
+a.end();
+chrome.kill();
+s.close();
+setTimeout(()=>process.exit(0),200);
+return;
+}
+ a.statusCode=404;
+a.end();
+});
+s.listen(0,'127.0.0.1',()=>{const p=fs.mkdtempSync(os.tmpdir()+'/cr-');
+chrome=spawn(process.env.CHROME_PATH??'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',['--headless=new','--user-data-dir='+p,'--no-first-run','--disable-background-networking','--enable-logging=stderr','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1','http://127.0.0.1:'+s.address().port+'/'],{stdio:['ignore','ignore','pipe']});
+chrome.stderr.on('data',d=>{const t=String(d);
+if(/CONSOLE/.test(t))console.error(t.slice(0,600));
+});
+});
+setTimeout(()=>{console.error('timeout');
+chrome?.kill();
+process.exit(1)},85000);

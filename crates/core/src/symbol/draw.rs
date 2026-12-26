@@ -2046,7 +2046,6 @@ mod tests {
                 bw: 2,
                 bh: 1,
                 metrics: Default::default(),
-                #[cfg(feature = "font-faces")]
                 double: false,
             }));
             let mut t = Target::new(8, 1);

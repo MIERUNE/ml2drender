@@ -215,6 +215,10 @@ importers:
         version: 4.174.0(@types/node@24.19.2)
 
   packages/ml2drender:
+    dependencies:
+      '@mapbox/tiny-sdf':
+        specifier: ^2.3.0
+        version: 2.3.0
     devDependencies:
       '@maplibre/maplibre-gl-style-spec':
         specifier: 26.4.4
