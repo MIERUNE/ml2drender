@@ -2604,6 +2604,23 @@ impl Renderer {
         self.glyphs.requests_by_font(&self.glyph_plan.borrow().as_ref().unwrap().dependencies, &mut ignored)
     }
 
+    /// Whether sources of visible symbol layers are still loading, so that more characters may follow.
+    pub fn labels_pending(&self) -> bool {
+        if self.active_warp().is_some_and(|w| w.is_empty()) {
+            return false;
+        }
+        let ctx = self.eval_context(self.transform.zoom);
+        self.style.symbols.iter().any(|&(index, _)| {
+            let layer = &self.style.layers[index];
+            !layer.is_hidden(&ctx)
+                && layer.source().and_then(|id| self.sources.get(id)).is_some_and(|src| match &src.data {
+                    Data::Pending(..) => true,
+                    Data::Tiled(tj) => !tj.tiles.is_empty() && !self.resolve(src).1.is_empty(),
+                    _ => false,
+                })
+        })
+    }
+
     /// Hand over fetched glyph PBF bytes for `font` covering `codepoints` (which may span
     /// multiple 256-codepoint ranges). `None` means the fetch failed.
     pub fn provide_glyphs(&mut self, font: &str, codepoints: &[u32], bytes: Option<&[u8]>) {

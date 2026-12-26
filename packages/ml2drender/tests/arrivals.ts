@@ -220,16 +220,22 @@ test('the guard still rejects repeated requests without progress', async () => {
   await assert.rejects(repeat(), /did not settle/);
 });
 
-test('a short-lived renderer can overlap a code-point batch with a late source', {timeout: 3000}, async () => {
+// The same labels over an image, which cannot add characters.
+const withImage: StyleSpecification = {
+  ...style,
+  sources: { ...style.sources, i: { type: 'image', url: 'image', coordinates: [[-10, 10], [10, 10], [10, -10], [-10, -10]] } },
+  layers: [{ id: 'i', type: 'raster', source: 'i' }, ...style.layers],
+};
+
+test('a custom batch overlaps a slower source without labels', {timeout: 3000}, async () => {
   const shared = createCache();
-  const started = Promise.withResolvers<void>(), late = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  const started = Promise.withResolvers<void>(), image = Promise.withResolvers<null>();
   const batches: number[][] = [];
-  const r = await MapRenderer.init(style, {
+  const r = await MapRenderer.init(withImage, {
     wasm, overlapGlyphs: true, cache: { ttlMs: 0, shared },
-    loadResource: async url => url === 'b' ? late.promise : a,
+    loadResource: async url => url === 'image' ? image.promise : url === 'b' ? b : a,
     loadGlyphs: async requests => {
-      assert.equal(requests.length, 1);
-      batches.push(requests[0].codepoints);
+      batches.push(requests[0]!.codepoints);
       started.resolve();
       return [font];
     },
@@ -237,14 +243,34 @@ test('a short-lived renderer can overlap a code-point batch with a late source',
   try {
     const drawing = r.renderView(view);
     await started.promise;
-    assert.deepEqual(batches, [[65]]);
-    late.resolve(b);
+    assert.deepEqual(batches, [[65, 66]]);
+    image.resolve(null);
     assert.deepEqual((await drawing).data, expected);
-    assert.deepEqual(batches, [[65], [66]]);
+    assert.equal(batches.length, 1);
   } finally {
     r.dispose();
     shared.dispose();
   }
+});
+
+test('a custom batch waits for the last source with labels', {timeout: 3000}, async () => {
+  const late = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  const batches: number[][] = [];
+  const r = await MapRenderer.init(style, {
+    wasm, overlapGlyphs: true,
+    loadResource: async url => url === 'b' ? late.promise : a,
+    loadGlyphs: async requests => {
+      batches.push(requests[0]!.codepoints);
+      return [font];
+    },
+  });
+  const drawing = r.renderView(view);
+  await sleep(15);
+  assert.deepEqual(batches, []);
+  late.resolve(b);
+  assert.deepEqual((await drawing).data, expected);
+  assert.deepEqual(batches, [[65, 66]]);
+  r.dispose();
 });
 
 test('the default still collects late code points in one custom batch', {timeout: 3000}, async () => {
@@ -271,10 +297,10 @@ test('cancelling during a custom batch aborts both the glyphs and the slower sou
   const pending = (signal: AbortSignal) => new Promise<never>((_, reject) =>
     signal.addEventListener('abort', () => reject(signal.reason), {once: true}));
   let source: AbortSignal | undefined;
-  const r = await MapRenderer.init(style, {
+  const r = await MapRenderer.init(withImage, {
     wasm, overlapGlyphs: true,
     loadResource: async (url, signal) => {
-      if (url === 'a') return a;
+      if (url !== 'image') return load(url);
       source = signal;
       return pending(signal!);
     },

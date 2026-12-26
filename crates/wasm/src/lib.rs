@@ -452,6 +452,15 @@ pub unsafe extern "C" fn renderer_glyph_needs(r: *mut Renderer) -> usize {
         }
     }
     set_out(out);
+/// Whether tiles or documents that may add labels are still missing.
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_labels_pending(r: *mut Renderer) -> u32 {
+    unsafe { &*r }.labels_pending() as u32
+}
+
     needs.len()
 }
 

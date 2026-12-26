@@ -77,7 +77,7 @@ export interface InitOptions extends CommonInitOptions {
   loadGlyphs?: GlyphLoader;
   /**
    * In blocking draws, discover glyphs as sources arrive, overlapping font I/O with slower tiles.
-   * May split a custom `loadGlyphs` batch into several requests. With range URLs, each draw can
+   * A custom `loadGlyphs` runs once no more tiles with labels are missing. With range URLs, each draw can
    * retain up to 32 MiB of early responses (1 MiB with zero TTL) until rasterization. Default false.
    * Progressive views already consume arrivals as they render.
    */
@@ -138,6 +138,7 @@ interface WasmExports extends CacheExports {
   renderer_set_external_glyphs?(handle: number, enabled: number): void;
   renderer_needs(handle: number): number;
   renderer_glyph_needs?(handle: number): number;
+  renderer_labels_pending?(r: number): number;
   renderer_expire(handle: number): void;
   renderer_stale(handle: number): number;
   renderer_provide(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, found: number): void;
@@ -932,7 +933,9 @@ class WasmBackend implements Backend {
         w.renderer_set_ticket(core.handle, ticket);
         const urlCount = w.renderer_needs(core.handle);
         const urls = urlCount ? outputText(w).split('\n') : [];
-        const glyphCount = this.loadGlyphs ? w.renderer_glyph_needs!(core.handle) : 0;
+        // In a blocking draw, a batch before the last tile with labels would only add another.
+        const wait = overlap && urls.length > 0 && this.loadGlyphs && w.renderer_labels_pending!(core.handle);
+        const glyphCount = this.loadGlyphs && !wait ? w.renderer_glyph_needs!(core.handle) : 0;
         const glyphRequests = glyphCount ? readGlyphNeeds(w, glyphCount) : [];
         const total = urls.length + glyphRequests.length;
         if (!source.length) onLoading?.(!!notify && total > 0);
