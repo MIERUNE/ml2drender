@@ -1,7 +1,7 @@
 //! Light autohinting for TrueType, with a bounded mask for both outline formats.
 use skrifa::{
     FontRef, GlyphId, MetadataProvider,
-    instance::{LocationRef, Size},
+    instance::{Location, Size},
     outline::{DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, SmoothMode},
 };
 use swash::{
@@ -96,21 +96,21 @@ pub(super) struct Rasterizer {
     pub synthetic_bold: bool,
 }
 impl Rasterizer {
-    pub fn new(data: &[u8]) -> Option<Self> {
+    pub fn new(data: &[u8], location: &Location) -> Option<Self> {
         let outlines = FontRef::from_index(data, 0).ok()?.outline_glyphs();
         let options = HintingOptions { engine: Engine::Auto(None), target: SmoothMode::Light.into() };
-        HintingInstance::new(&outlines, Size::new(super::EM), LocationRef::default(), options)
+        HintingInstance::new(&outlines, Size::new(super::EM), location, options)
             .ok()
             .map(|hints| Self { hints: Some(hints), synthetic_bold: false })
     }
 
-    pub fn raster(&self, data: &[u8], id: u16, offset: Vector) -> Option<Image> {
+    pub fn raster(&self, data: &[u8], location: &Location, id: u16, offset: Vector) -> Option<Image> {
         let glyph = FontRef::from_index(data, 0).ok()?.outline_glyphs().get(GlyphId::new(id as u32))?;
         let quarter_grid = self.hints.is_none() || self.synthetic_bold;
         let mut path = Path { fine: quarter_grid, ..Path::default() };
         let settings = match &self.hints {
             Some(hints) => DrawSettings::hinted(hints, false),
-            None => DrawSettings::unhinted(Size::new(super::EM), LocationRef::default()),
+            None => DrawSettings::unhinted(Size::new(super::EM), location),
         };
         glyph.draw(settings, &mut path).ok()?;
         if path.invalid {

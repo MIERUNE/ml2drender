@@ -26,12 +26,14 @@ const CACHE_BYTES: usize = 4 << 20;
 #[derive(PartialEq)]
 struct Declaration {
     file: usize,
+    /// Ascending and disjoint. Subset fonts list over a hundred ranges per file.
     ranges: Vec<RangeInclusive<u32>>,
 }
 
 impl Declaration {
     fn includes(&self, cp: u32) -> bool {
-        self.ranges.is_empty() || self.ranges.iter().any(|r| r.contains(&cp))
+        let after = self.ranges.partition_point(|r| *r.start() <= cp);
+        self.ranges.is_empty() || after > 0 && self.ranges[after - 1].contains(&cp)
     }
 }
 
@@ -64,6 +66,18 @@ fn parse_range(s: &str) -> Option<RangeInclusive<u32>> {
     (start <= end).then_some(start..=end)
 }
 
+fn merge_ranges(mut ranges: Vec<RangeInclusive<u32>>) -> Vec<RangeInclusive<u32>> {
+    ranges.sort_unstable_by_key(|r| *r.start());
+    ranges.dedup_by(|next, last| {
+        let joined = *next.start() <= *last.end();
+        if joined {
+            *last = *last.start()..=*last.end().max(next.end());
+        }
+        joined
+    });
+    ranges
+}
+
 pub(crate) struct FontFaces {
     local: Option<LocalGlyphs>,
     declarations: Arc<Declarations>,
@@ -87,7 +101,7 @@ impl FontFaces {
                         if valid.is_empty() {
                             continue;
                         }
-                        valid
+                        merge_ranges(valid)
                     }
                     _ => continue,
                 };
@@ -382,6 +396,30 @@ mod tests {
         for bad in ["", "41", "U+", "U+00?0", "U+41-3F", "U+110000", "U+1234567", "U+1-"] {
             assert!(parse_range(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn unsorted_and_overlapping_ranges_keep_their_union() {
+        let ranges = [5..=9, 1..=2, 7..=7, 8..=12, 2..=3, 20..=20];
+        let decl = Declaration { file: 0, ranges: merge_ranges(ranges.to_vec()) };
+        assert_eq!(decl.ranges, [1..=3, 5..=12, 20..=20]);
+        for cp in 0..30 {
+            assert_eq!(decl.includes(cp), ranges.iter().any(|r| r.contains(&cp)), "{cp}");
+        }
+    }
+
+    #[test]
+    fn variable_fonts_default_to_regular_weight() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/render/assets/fonts/montserrat/files/montserrat-latin-wght-normal.woff2");
+        let sfnt = decode::sfnt(&std::fs::read(path).unwrap(), MAX_FONT_BYTES).unwrap();
+        let face = Face::new(sfnt).unwrap();
+        // The font defaults to weight 100, where H is 816 units wide. It has 813 at 400.
+        let glyph = face.draw(&mut ScaleContext::default(), "H", false, false).unwrap();
+        assert!((glyph.metrics.advance - 24. * 0.813).abs() < 0.01, "{}", glyph.metrics.advance);
+        // The bar is about 1 px thick at 100 and 2 px at 400 on the 24 px grid.
+        let ink = glyph.bitmap.iter().filter(|&&a| a >= 191).count();
+        assert!(ink > 200, "{ink}");
     }
 
     fn style() -> Value {
