@@ -447,6 +447,7 @@ pub unsafe extern "C" fn renderer_prepare_base(r: *mut Renderer) -> u32 {
 pub unsafe extern "C" fn renderer_discard_base(r: *mut Renderer, ticket: f64) {
     unsafe { &mut *r }.discard_base(ticket as u64);
 }
+
 /// Whether tiles or documents that may add labels are still missing.
 ///
 /// # Safety
