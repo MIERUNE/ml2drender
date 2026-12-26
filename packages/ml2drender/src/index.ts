@@ -7,7 +7,7 @@ import {
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 import { Arrivals, glyphPattern } from './arrivals.ts';
-import { canDrawIdeographs, defaultLang, type IdeographFont, ideographs } from './ideographs.ts';
+import { canDrawIdeographs, defaultLang, type IdeographFont, type Ideographs, loadIdeographs } from './ideographs.ts';
 import type { StyleEdit } from './snapshot.ts';
 import { HostImages, isSimpleLosslessWebp } from './host-images.ts';
 import { syncImages, type ImageSet } from './images.ts';
@@ -521,7 +521,7 @@ class WasmBackend implements Backend {
   snapshot: StyleSnapshot;
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
   private readonly loadGlyphs?: GlyphLoader;
-  private readonly ideographFont?: IdeographFont;
+  private readonly ideographs?: { font: IdeographFont; glyphs: Ideographs };
   private readonly hostImages?: HostImages;
   private readonly shared?: WasmCache;
   private readonly reuseSprites: boolean;
@@ -551,13 +551,13 @@ class WasmBackend implements Backend {
     loadGlyphs?: GlyphLoader,
     reuseSprites = true,
     overlapGlyphs = false,
-    ideographFont?: IdeographFont,
+    ideographs?: { font: IdeographFont; glyphs: Ideographs },
   ) {
     this.shared = shared;
     this.reuseSprites = reuseSprites;
     this.loadGlyphs = loadGlyphs;
     this.overlapGlyphs = overlapGlyphs;
-    this.ideographFont = ideographFont;
+    this.ideographs = ideographs;
     this.module = module;
     this.instance = instance;
     this.wasm = wasm;
@@ -972,7 +972,7 @@ class WasmBackend implements Backend {
           throw new Error(outputText(this.wasm));
         }
         w.renderer_set_ticket(core.handle, ticket);
-        if (this.ideographFont && !source.length) this.drawIdeographs(core, this.ideographFont);
+        if (this.ideographs && !source.length) this.drawIdeographs(core, this.ideographs);
         const urlCount = w.renderer_needs(core.handle);
         const urls = urlCount ? outputText(w).split('\n') : [];
         // In a blocking draw, a batch before the last tile with labels would only add another.
@@ -1199,12 +1199,12 @@ class WasmBackend implements Backend {
   }
 
   // Needs no I/O, so it happens as soon as a tile brings new text, often while other tiles are loading.
-  private drawIdeographs(core: Core, css: IdeographFont): void {
+  private drawIdeographs(core: Core, { font: css, glyphs: store }: { font: IdeographFont; glyphs: Ideographs }): void {
     const w = this.wasm;
     const count = w.renderer_local_glyph_needs!(core.handle);
     if (!count) return;
     for (const { font, codepoints } of readGlyphNeeds(w, count)) {
-      const glyphs = ideographs.draw(font, css, codepoints);
+      const glyphs = store.draw(font, css, codepoints);
       withBytes(w, encoder.encode(font), (fontPtr, fontLen) => withBytes(w, glyphs, (ptr, len) => {
         if (!w.renderer_provide_local_glyphs!(core.handle, fontPtr, fontLen, ptr, len)) throw new Error('Invalid local glyphs');
       }));
@@ -1384,7 +1384,7 @@ class WasmBackend implements Backend {
     if (this.queryable) this.wasm.renderer_enable_feature_queries(handle);
     if (this.ttlMs === 0 || this.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
     if (this.loadGlyphs) w.renderer_set_external_glyphs!(handle, 1);
-    if (this.ideographFont) w.renderer_set_local_ideographs!(handle, 1);
+    if (this.ideographs) w.renderer_set_local_ideographs!(handle, 1);
     if (scope?.glyphs) w.renderer_set_glyph_cache(handle, scope.glyphs);
     if (scope?.sprites && this.reuseSprites) w.renderer_set_sprite_cache(handle, scope.sprites);
     try {
@@ -1550,11 +1550,14 @@ async function createBackend(
   if (isLocalStyle(input) && (!wasm.style_compile_with_local_glyphs || !wasm.renderer_set_compiled_style)) {
     throw new Error('Local glyphs require a WASM build with font-faces');
   }
+  const ideographs = family && canDrawIdeographs()
+    ? { font: { family, lang: options.localIdeographLang ?? defaultLang() }, glyphs: await loadIdeographs() }
+    : undefined;
   return new WasmBackend(
     options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
     cacheClock(options), decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'), options.onInvalidate, options.onError, onArrival,
     shared, options.loadGlyphs, options.cache?.reuseSprites, options.overlapGlyphs,
-    family && canDrawIdeographs() ? { family, lang: options.localIdeographLang ?? defaultLang() } : undefined,
+    ideographs,
   );
 }
 
