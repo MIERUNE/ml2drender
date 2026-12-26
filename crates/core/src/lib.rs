@@ -547,6 +547,9 @@ pub fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<
     Ok(bytes)
 }
 
+/// How many PROJJSON CRSs can keep their geometry on the tiles.
+const MAX_RECENT_CRS: usize = 4;
+
 /// Non-Mercator projection active on a `Renderer`: either an explicit PROJJSON CRS from
 /// `set_projected_view`, or the style's own `"projection": { "type": "globe" | ... }`.
 enum ActiveProjection {
@@ -919,6 +922,9 @@ pub struct Renderer {
     /// Set by `set_projected_view` or by a style declaring `projection: { type: "globe" | ... }`:
     /// `view` is then the Mercator render of its rasters and DEMs, warped into it.
     projected: Option<ActiveProjection>,
+    /// The PROJJSON CRSs drawn last, the newest at the end, and whether each was returned to after
+    /// another. Only those and the current one keep their geometry on the tiles.
+    recent_crs: Vec<(u64, bool)>,
     suspended: Option<Vec<(reproject::ProjectedView, Rc<reproject::Warp>, View)>>,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
     keep_buckets: bool,
@@ -1453,6 +1459,7 @@ impl Renderer {
             collision_debug: false,
             text_quality: render::TextQuality::GlJs,
             projected: None,
+            recent_crs: Vec::new(),
             suspended: None,
             keep_buckets: true,
             output_space: None,
@@ -1573,27 +1580,57 @@ impl Renderer {
         self.projected.as_ref().map(ActiveProjection::warp)
     }
 
+    /// Drop the fills and lines projected to a CRS, and those globes share unless `keep_shared`.
+    fn drop_projected_geometry(&mut self, crs_key: u64, keep_shared: bool) {
+        use render::BucketKey;
+        for source in self.sources.values_mut() {
+            for buckets in source.buckets.get_mut().values() {
+                buckets.borrow_mut().retain(|key, _| match key {
+                    BucketKey::Geometry { crs, .. } | BucketKey::RoundedFill { crs, .. } => *crs != Some(crs_key),
+                    BucketKey::Globe { .. } => keep_shared,
+                    BucketKey::Symbol { .. } => true,
+                });
+            }
+        }
+    }
+
     fn replace_projection(&mut self, next: Option<ActiveProjection>) {
         if next.is_some() || self.projected.is_some() {
             self.output_space = None;
         }
         let shares = matches!(&next, Some(ActiveProjection::Globe { warp, .. }) if warp.globeness() == 1.0);
+        let next_crs = match &next {
+            Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
+            _ => None,
+        };
+        let previous = std::mem::replace(&mut self.projected, next);
         // A globe CRS includes the camera center and radius. During fractional
         // zooms the same tiles can stay visible indefinitely, so tile eviction
         // alone cannot bound the number of projected meshes on each tile.
-        if let Some(ActiveProjection::Globe { warp, .. }) = std::mem::replace(&mut self.projected, next)
+        if let Some(ActiveProjection::Globe { warp, .. }) = &previous
             && self.active_warp().is_none_or(|w| w.crs_key != warp.crs_key)
         {
-            use render::BucketKey;
-            for source in self.sources.values_mut() {
-                for buckets in source.buckets.get_mut().values() {
-                    buckets.borrow_mut().retain(|key, _| match key {
-                        BucketKey::Geometry { crs, .. } | BucketKey::RoundedFill { crs, .. } => {
-                            *crs != Some(warp.crs_key)
-                        }
-                        BucketKey::Globe { .. } => shares,
-                        BucketKey::Symbol { .. } => true,
-                    });
+            self.drop_projected_geometry(warp.crs_key, shares);
+        }
+        // Nor while the parameters of a PROJJSON CRS change. Keep only what a host taking turns
+        // between a few comes back to: the steps of a drag are not drawn again.
+        let previous_crs = match &previous {
+            Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
+            _ => None,
+        };
+        if previous_crs != next_crs {
+            if let Some(crs) = previous_crs
+                && self.recent_crs.contains(&(crs, false))
+            {
+                self.drop_projected_geometry(crs, true);
+            }
+            if let Some(crs) = next_crs {
+                let count = self.recent_crs.len();
+                self.recent_crs.retain(|&(k, _)| k != crs);
+                self.recent_crs.push((crs, self.recent_crs.len() < count));
+                if self.recent_crs.len() > MAX_RECENT_CRS {
+                    let (oldest, _) = self.recent_crs.remove(0);
+                    self.drop_projected_geometry(oldest, true);
                 }
             }
         }
@@ -2067,12 +2104,12 @@ impl Renderer {
                 views.clear();
             } else if view.projjson.len() <= 32 * 1024
                 && previous.is_some_and(|w| w.can_suspend())
-                && let Some(ActiveProjection::Projected(v, warp)) = self.projected.take()
+                && let Some(ActiveProjection::Projected(v, warp)) = &self.projected
             {
                 if views.len() == 3 {
                     views.remove(0);
                 }
-                views.push((v, warp, self.view));
+                views.push((v.clone(), Rc::clone(warp), self.view));
             }
         }
         // An empty warp keeps the previous Mercator view. Its cached sprite
@@ -7510,6 +7547,64 @@ mod tests {
         }
         // Not by accident: another bearing is another picture.
         assert!(different(30.0, 0.0) > 0.1);
+    }
+
+    #[test]
+    fn changing_projections_keep_only_geometry_drawn_again() {
+        let style = r##"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Polygon",
+            "coordinates":[[[2,2],[8,2],[8,8],[2,8],[2,2]]]}}},"layers":[
+            {"id":"f","type":"fill","source":"g","paint":{"fill-color":"#f00"}},
+            {"id":"l","type":"line","source":"g","paint":{"line-color":"#00f"}}]}"##;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_keep_buckets(true);
+        r.reuse_projected_views(true);
+        let mut draw = |lng: f64| {
+            let e = 1e6;
+            let projjson = test_crs::projected(
+                "Azimuthal Equidistant",
+                test_crs::WGS84,
+                &[("Latitude of natural origin", 5.), ("Longitude of natural origin", lng)],
+            );
+            let view = reproject::ProjectedView::fit(&projjson, [-e, -e, e, e], 64, 1., 0);
+            r.set_projected_view(&view).unwrap();
+            r.render().unwrap();
+            // Another camera in the same CRS is no return to it.
+            r.set_projected_view(&reproject::ProjectedView { bearing: 10.0, ..view }).unwrap();
+            r.render().unwrap();
+            let kept: std::collections::HashSet<_> = r
+                .sources
+                .values()
+                .flat_map(|s| {
+                    s.buckets
+                        .borrow()
+                        .values()
+                        .flat_map(|b| b.borrow().keys().copied().collect::<Vec<_>>())
+                        .collect::<Vec<_>>()
+                })
+                .filter_map(|k| match k {
+                    render::BucketKey::Geometry { crs, .. } => crs,
+                    _ => None,
+                })
+                .collect();
+            (kept.len(), kept.contains(&r.active_warp().unwrap().crs_key))
+        };
+        assert_eq!(draw(5.0), (1, true));
+        // The steps of a drag are dropped.
+        for i in 0..10 {
+            assert_eq!(draw(6.0 + i as f64 / 10.0), (1, true));
+        }
+        // Taking turns keeps both once each has come back.
+        assert_eq!([draw(5.0), draw(7.0), draw(5.0), draw(7.0)], [(1, true), (1, true), (1, true), (2, true)]);
+        assert_eq!([draw(5.0), draw(5.0), draw(7.0)], [(2, true); 3]);
+        // Up to a limit.
+        for i in 0..20 {
+            let (kept, current) = draw(10.0 + (i % 6) as f64);
+            assert!(kept <= MAX_RECENT_CRS && current);
+        }
+        for i in 0..12 {
+            draw(20.0 + (i % 4) as f64);
+        }
+        assert_eq!(draw(20.0), (4, true));
     }
 
     #[test]
