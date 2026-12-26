@@ -378,7 +378,7 @@ pub fn draw_direct_tiled<'a>(
                       scale: f64,
                       tex: &Texture|
      -> f64 {
-        let at_pole = globe && (p[1] <= 1e-9 || p[1] >= 1.0 - 1e-8);
+        let at_pole = p[1] <= 1e-9 || p[1] >= 1.0 - 1e-8;
         if at_pole {
             return 0.0;
         }
@@ -714,7 +714,7 @@ pub fn draw_direct_image(
                 }
             }
             let Some((u, v)) = hit else { continue };
-            let lambda = if globe && (my <= 1e-9 || my >= 1.0 - 1e-8) {
+            let lambda = if my <= 1e-9 || my >= 1.0 - 1e-8 {
                 0.0
             } else {
                 let dm_dx = match (

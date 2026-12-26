@@ -378,6 +378,16 @@ impl Projection {
         })
     }
 
+    /// Whether the map reaches the north (`side` 1) or south (-1) pole, rather than growing without
+    /// end towards it, as Mercator and the far side of conic and stereographic projections do.
+    pub(crate) fn reaches_pole(&self, side: f64) -> bool {
+        let lng = self.center()[0];
+        // There, each tenth of the distance to the pole adds as much map as the last, or more.
+        let [a, b] = [1e-4, 1e-6].map(|d| self.forward_continuous(lng, side * (90.0 - d)));
+        // Hidden: nothing of it shows anyway.
+        !a[0].is_finite() || !b[0].is_finite() || (a[0] - b[0]).hypot(a[1] - b[1]) < 0.05 * self.units_per_turn()
+    }
+
     /// Width in degrees of the latitude bands whose polynomial fits may disagree at their joins.
     pub(crate) fn latitude_band_width(&self) -> Option<f64> {
         matches!(self.method, Method::Robin(_)).then_some(5.0)
@@ -2573,12 +2583,27 @@ impl Wintri {
         [0.5 * (x + lam * self.cos_phi1), 0.5 * (y + phi)]
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        self.unit(lam, phi).map(|v| v * self.a)
+        // Past the outline the formula folds back over the map: go on straight out instead.
+        let edge = lam.clamp(-PI, PI);
+        let [x, y] = self.unit(edge, phi);
+        [(x + 0.5 * self.cos_phi1 * (lam - edge)) * self.a, y * self.a]
     }
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let xy = [x / self.a, y / self.a];
+        if !(xy[1].abs() <= FRAC_PI_2) {
+            return [f64::NAN; 2];
+        }
+        // Off the map Newton's method would run out of steps for each pixel. The outline is where
+        // y = (π/2·sin φ + φ) / 2, which grows with φ.
+        let mut phi = xy[1] / (0.5 * (1.0 + FRAC_PI_2));
+        for _ in 0..8 {
+            phi -= (0.5 * (FRAC_PI_2 * phi.sin() + phi) - xy[1]) / (0.5 * (FRAC_PI_2 * phi.cos() + 1.0));
+        }
+        if xy[0].abs() > self.unit(PI, phi)[0] + 1e-9 {
+            return [f64::NAN; 2];
+        }
         let guess = [xy[0] / (0.5 * (1.0 + self.cos_phi1)), xy[1].clamp(-FRAC_PI_2, FRAC_PI_2)];
-        within_outline(newton(|l, p| self.unit(l, p), xy, 1e-14, guess))
+        within_outline(newton(|l, p| self.unit(l, p), xy, 1e-12, guess))
     }
 }
 
@@ -3717,6 +3742,24 @@ mod tests {
             assert_eq!(world(m).inverse([2.0e7, 1.0e6]), None, "{m}");
             assert!(world(m).inverse([1.0e6, 1.0e6]).is_some(), "{m}");
         }
+        let wintri = world("Winkel Tripel");
+        // Geometry of the next world copy, which tiles across the antimeridian have, stays off the map.
+        for lat in [-60.0, 0.0, 75.0] {
+            let [edge, past] = [180.0, 260.0].map(|lng| wintri.forward_continuous(lng, lat)[0]);
+            assert!(past > edge, "{lat}");
+        }
+        // The outline of Winkel tripel is a formula of its own: everything up to it has an answer.
+        for lat in (-87..=87).step_by(3) {
+            for lng in [-180.0, -179.99, -120.0, 0.0, 120.0, 179.99, 180.0] {
+                let xy = wintri.forward(lng, lat as f64);
+                let back = wintri.inverse(xy).unwrap_or_else(|| panic!("{lng} {lat}"));
+                let turn = (back[0] - lng + 180.0).rem_euclid(360.0) - 180.0;
+                assert!(turn.abs() < 1e-6 && (back[1] - lat as f64).abs() < 1e-6, "{lng} {lat}: {back:?}");
+                if lng.abs() == 180.0 {
+                    assert_eq!(wintri.inverse([xy[0] + lng.signum(), xy[1]]), None, "{lng} {lat}");
+                }
+            }
+        }
         let ortho =
             Projection::parse(&projected("Orthographic", WGS84, &[("Latitude of natural origin", 35.0)])).unwrap();
         assert!(ortho.forward(180.0, -35.0)[0].is_nan());
@@ -3816,6 +3859,31 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_finite_poles_are_reached() {
+        let crs = |m: &str, params: &[(&str, f64)]| {
+            Projection::parse(&test_crs::projected(m, test_crs::WGS84, params)).unwrap()
+        };
+        let lcc = crs(
+            "Lambert Conic Conformal (2SP)",
+            &[("Latitude of 1st standard parallel", 33.0), ("Latitude of 2nd standard parallel", 45.0)],
+        );
+        let polar = crs("Polar Stereographic (variant B)", &[("Latitude of standard parallel", 70.0)]);
+        let south = crs("Polar Stereographic (variant B)", &[("Latitude of standard parallel", -71.0)]);
+        for (p, north, south) in [
+            (crs("Mercator (variant A)", &[("Scale factor at natural origin", 1.0)]), false, false),
+            (crs("Popular Visualisation Pseudo Mercator", &[]), false, false),
+            (lcc, true, false),
+            (polar, true, false),
+            (south, false, true),
+            (crs("Equal Earth", &[]), true, true),
+            (crs("Transverse Mercator", &[("Scale factor at natural origin", 0.9996)]), true, true),
+            (Projection::parse(&test_crs::geographic()).unwrap(), true, true),
+        ] {
+            assert_eq!([p.reaches_pole(1.0), p.reaches_pole(-1.0)], [north, south], "{p:?}");
         }
     }
 
