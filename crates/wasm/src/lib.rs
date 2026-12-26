@@ -7,7 +7,7 @@
 mod local;
 
 use ml2drender::{
-    CompiledStyle, Projection, Renderer, ScreenCamera, ScreenProjection, View,
+    CompiledStyle, GlyphCache, Projection, Renderer, ScreenCamera, ScreenProjection, SpriteCache, View,
     reproject::{ProjectedView, TileMatrixSet},
 };
 use std::cell::RefCell;
@@ -16,6 +16,8 @@ thread_local! {
     // Handles are local to one instance and never recycled. Renderer::from_style
     // clones the Arcs it needs, so eviction cannot invalidate a live renderer.
     static STYLES: RefCell<Handles<CompiledStyle>> = const { RefCell::new(Handles::new()) };
+    static GLYPHS: RefCell<Handles<GlyphCache>> = const { RefCell::new(Handles::new()) };
+    static SPRITES: RefCell<Handles<SpriteCache>> = const { RefCell::new(Handles::new()) };
     static INDEXES: RefCell<Handles<Box<ml2drender::FeatureIndex>>> = const { RefCell::new(Handles::new()) };
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// Numeric results of point, camera and tile matrix queries, read via `xy_ptr`.
@@ -47,6 +49,78 @@ impl<T> Handles<T> {
             self.entries.swap_remove(i);
         }
     }
+}
+
+/// Create a glyph cache of about `limit` bytes to share between renderers.
+#[unsafe(no_mangle)]
+pub extern "C" fn glyph_cache_new(limit: usize) -> u32 {
+    GLYPHS.with_borrow_mut(|caches| caches.insert(GlyphCache::new(limit)))
+}
+
+/// Forget the cached glyphs. Renderers keep those they have used.
+#[unsafe(no_mangle)]
+pub extern "C" fn glyph_cache_clear(handle: u32) {
+    GLYPHS.with_borrow(|caches| {
+        if let Some((_, cache)) = caches.entries.iter().find(|(id, _)| *id == handle) {
+            cache.clear();
+        }
+    });
+}
+
+/// Estimated size of the cached glyphs in bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn glyph_cache_size(handle: u32) -> usize {
+    GLYPHS.with_borrow(|caches| caches.entries.iter().find(|(id, _)| *id == handle).map_or(0, |(_, c)| c.size()))
+}
+
+/// Release the handle. Renderers that use the cache keep it alive.
+#[unsafe(no_mangle)]
+pub extern "C" fn glyph_cache_free(handle: u32) {
+    GLYPHS.with_borrow_mut(|caches| caches.free(handle));
+}
+
+/// Share the glyphs of a cache with a renderer that has not listed its needs yet.
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_set_glyph_cache(r: *mut Renderer, handle: u32) {
+    GLYPHS.with_borrow(|caches| {
+        if let Some((_, cache)) = caches.entries.iter().find(|(id, _)| *id == handle) {
+            unsafe { &mut *r }.set_glyph_cache(cache);
+        }
+    });
+}
+
+/// Create a sprite cache of about `limit` bytes to share between renderers.
+#[unsafe(no_mangle)]
+pub extern "C" fn sprite_cache_new(limit: usize) -> u32 {
+    SPRITES.with_borrow_mut(|caches| caches.insert(SpriteCache::new(limit)))
+}
+
+/// Estimated size of the cached sprite sheets in bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn sprite_cache_size(handle: u32) -> usize {
+    SPRITES.with_borrow(|caches| caches.entries.iter().find(|(id, _)| *id == handle).map_or(0, |(_, c)| c.size()))
+}
+
+/// Release the handle. Renderers that use the cache keep it alive.
+#[unsafe(no_mangle)]
+pub extern "C" fn sprite_cache_free(handle: u32) {
+    SPRITES.with_borrow_mut(|caches| caches.free(handle));
+}
+
+/// Share the sprite sheets of a cache with a renderer that has not listed its needs yet.
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_set_sprite_cache(r: *mut Renderer, handle: u32) {
+    SPRITES.with_borrow(|caches| {
+        if let Some((_, cache)) = caches.entries.iter().find(|(id, _)| *id == handle) {
+            unsafe { &mut *r }.set_sprite_cache(cache);
+        }
+    });
 }
 
 /// Release the style handle. Renderers created from it remain valid.
@@ -334,6 +408,16 @@ pub unsafe extern "C" fn renderer_set_ticket(r: *mut Renderer, ticket: f64) {
     unsafe { &mut *r }.set_ticket(ticket as u64);
 }
 
+/// Supply glyph PBFs by font stack and code points (`renderer_glyph_needs` /
+/// `renderer_provide_glyphs`) instead of range URLs through `renderer_needs` / `renderer_provide`.
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_set_external_glyphs(r: *mut Renderer, enabled: u32) {
+    unsafe { &mut *r }.set_external_glyphs(enabled != 0);
+}
+
 /// Writes the needed URLs, newline-separated, to the output buffer; returns their count.
 ///
 /// # Safety
@@ -344,6 +428,54 @@ pub unsafe extern "C" fn renderer_needs(r: *mut Renderer) -> usize {
     let needs = unsafe { &*r }.needs();
     set_out(needs.iter().map(|n| n.url.as_str()).collect::<Vec<_>>().join("\n").into_bytes());
     needs.len()
+}
+
+/// Writes missing glyphs by font stack to the output buffer; returns the font stack count.
+/// Format: repeated `(font_len: u32le, font_utf8, cp_count: u32le, codepoints: [u32le])`.
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_glyph_needs(r: *mut Renderer) -> usize {
+    clear_out();
+    let needs = unsafe { &*r }.glyph_needs();
+    if needs.is_empty() {
+        return 0;
+    }
+    let mut out = Vec::new();
+    for (font, cps) in &needs {
+        out.extend_from_slice(&(font.len() as u32).to_le_bytes());
+        out.extend_from_slice(font.as_bytes());
+        out.extend_from_slice(&(cps.len() as u32).to_le_bytes());
+        for &cp in cps {
+            out.extend_from_slice(&cp.to_le_bytes());
+        }
+    }
+    set_out(out);
+    needs.len()
+}
+
+/// Provide glyph PBF bytes for `font` covering the little-endian `u32` code points in `cps`.
+/// `found == 0` means the host could not fetch them.
+///
+/// # Safety
+/// `r` must be a live handle; pointers must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_provide_glyphs(
+    r: *mut Renderer,
+    font_ptr: *const u8,
+    font_len: usize,
+    cps_ptr: *const u8,
+    cps_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+    found: u32,
+) {
+    let font = String::from_utf8_lossy(unsafe { bytes(font_ptr, font_len) });
+    let cps: Vec<u32> =
+        unsafe { bytes(cps_ptr, cps_len) }.as_chunks::<4>().0.iter().map(|&chunk| u32::from_le_bytes(chunk)).collect();
+    let data = (found != 0).then(|| unsafe { bytes(data_ptr, data_len) });
+    unsafe { &mut *r }.provide_glyphs(&font, &cps, data);
 }
 
 /// Mark downloaded tiles, images and source documents as out of date, but keep drawing them.

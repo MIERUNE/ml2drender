@@ -94,7 +94,7 @@ interface Renderer {
 }
 // With `crs`, a projected view (`MapRenderer.projected(crs).renderView`) of the same camera.
 const draw = (r: Renderer, view: View, crs?: object) => crs ? r.projected!(crs).renderView(view) : r.renderView ? r.renderView(view) : r.render!(view);
-interface Api {MapRenderer: {init(style: object, options: object): Promise<Renderer>; prototype: Renderer}}
+interface Api {createCache?(): {dispose(): void}; MapRenderer: {init(style: object, options: object): Promise<Renderer>; prototype: Renderer}}
 
 // Synthetic styles. Fixture resources are local://<path under assets>.
 const tile = (z: number, x: number, y: number): [number, number] =>
@@ -251,10 +251,11 @@ const pyramid = (maxZoom: number, options?: Partial<Pick<Tile, 'tileSize' | 'pix
 // renderer that moves to new tiles. `keepParent` also retains one decoded overzoom parent per
 // source, so the next draw can slice a tile during needs(). `cold` times a new renderer's first render.
 // With `then`, prime one renderer with `view` before timing. With `series`, include setup once and
-// render `tiles` XYZ tiles (--tiles N overrides it).
+// render `tiles` XYZ tiles (--tiles N overrides it). `fresh` gives every tile a renderer of its own with a
+// zero TTL and, where the checkout has one, a shared cache: a tile service that keeps nothing else.
 type Case = {name: string; style: string; crs?: object; keepParent?: boolean} & (
-  {view: View; then?: View[]; cold?: boolean; series?: never; tiles?: never}
-  | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never; cold?: never}
+  {view: View; then?: View[]; cold?: boolean; series?: never; tiles?: never; fresh?: never}
+  | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never; cold?: never; fresh?: boolean}
 );
 const countOf = (c: Case) => tileCount || c.tiles || 0;
 const iconView: View = {center: berlin, zoom: 14, width: 1024, height: 1024};
@@ -274,6 +275,7 @@ const cases: Case[] = tileGrids ? [
   // One compiled style drawing many distinct XYZ tiles, as a tile server does.
   {name: 'bright z14–17, 340 XYZ', style: 'bright', ...pyramid(17)},
   {name: 'basic z14–17, 340 XYZ', style: 'basic', ...pyramid(17)},
+  {name: 'bright z14–15, 20 XYZ, new renderer each', style: 'bright', fresh: true, ...pyramid(15)},
   // The fixture sprites are 1x only, so cases with icons use DPR 1. The dense tiles span 1024 px at z15.
   {name: 'bright z14', style: 'bright', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   // Includes what a renderer prepares once: glyphs, sprites, filter and paint plans.
@@ -513,16 +515,17 @@ for (const c of selected) {
       for (const run of batch) {
         const hash = i === 0 ? createHash('sha256') : undefined;
         if (warm && run.renderer) {
-          trials.push({run, renderer: run.renderer, elapsed: 0, hash});
+          trials.push({run, renderer: run.renderer, elapsed: 0, hash, cache: undefined});
           continue;
         }
         const init = now();
-        const cache = warm ? {ttlMs: Infinity, tiles: c.keepParent ? 'parent' : 'none'} : {ttlMs: zeroTtl ? 0 : Infinity};
+        const cache = warm ? {ttlMs: Infinity, tiles: c.keepParent ? 'parent' : 'none'}
+          : c.fresh ? {ttlMs: 0, shared: run.v.api.createCache?.()} : {ttlMs: zeroTtl ? 0 : Infinity};
         const renderer = await run.v.api.MapRenderer.init(styles[c.style], {wasm: run.v.module, cache});
         const elapsed = now() - init;
         run.renderer = renderer;
         if (warm) await draw(renderer, c.view!, c.crs);
-        trials.push({run, renderer, elapsed, hash});
+        trials.push({run, renderer, elapsed: c.fresh ? 0 : elapsed, hash, cache});
       }
       if (c.series) {
         // The first sample is in baseline order. Keep only the current tile,
@@ -535,7 +538,10 @@ for (const c of selected) {
             const trial = trials[index];
             if (!trial.renderer.renderTile) throw new Error('--tiles requires renderTile');
             const start = now();
-            const image = await trial.renderer.renderTile(xyz);
+            if (c.fresh) {
+              trial.renderer = trial.run.renderer = await trial.run.v.api.MapRenderer.init(styles[c.style], {wasm: trial.run.v.module, cache: trial.cache});
+            }
+            const image = await trial.renderer.renderTile!(xyz);
             trial.elapsed += now() - start;
             if (tileGrids) {
               if (image.data.byteLength !== 1024 * 1024 * 4) throw new Error(`Unexpected RGBA size in ${c.name}`);
@@ -582,6 +588,7 @@ for (const c of selected) {
         if (hash) run.hash = hash.digest('hex');
         if (!tileGrids) run.peak = Math.max(run.peak, wasmBytes(renderer));
       }
+      for (const {cache} of trials) if (cache && 'shared' in cache) cache.shared?.dispose();
     }
   };
   for (let i = 0; i < caseSamples + caseWarmups; i++) {
