@@ -320,10 +320,7 @@ impl Projection {
             Method::Lcc(l) => l.world_row((l.n * lam).fast_sin_cos(), y, cache),
             Method::Stere(s) => s.world_row(lam.fast_sin_cos(), y, cache),
             Method::Tmerc(t) => {
-                let (taup, _) = cached_row(y, cache, || {
-                    let phi = row_latitude(y).clamp(-FRAC_PI_2 + 1e-11, FRAC_PI_2 - 1e-11);
-                    (t.el.taup(phi.tan()), 0.0)
-                });
+                let (taup, _) = cached_row(y, cache, || (t.conformal_tan(row_latitude(y)), 0.0));
                 t.forward_row(lam, taup)
             }
             _ => return self.forward_continuous(lng, crate::tile::mercator_lat(y)),
@@ -1014,19 +1011,25 @@ impl Tmerc {
             4583.0 * n5 / 161280.0 - 108847.0 * n6 / 3991680.0,
             20648693.0 * n6 / 638668800.0,
         ];
-        let k0a = k_0 * el.a / (1.0 + n) * (1.0 + n2 / 4.0 + n4 / 64.0 + n6 / 256.0);
+        // Evaluate the rectifying radius as a polynomial in n² before applying the scale.
+        let radius_ratio = (1.0 + n2 * (0.25 + n2 * (1.0 / 64.0 + n2 / 256.0))) / (1.0 + n);
+        let k0a = el.a * radius_ratio * k_0;
         let mut t = Tmerc { el, k0a, alpha, beta, xi0: 0.0 };
-        t.xi0 = t.xi_eta(lat_0.to_radians(), 0.0)[0];
+        t.xi0 = t.xi_eta_taup(t.conformal_tan(lat_0.to_radians()), 0.0)[0];
         t
     }
 
-    fn xi_eta(&self, phi: f64, lam: f64) -> [f64; 2] {
-        let taup = self.el.taup(phi.clamp(-FRAC_PI_2 + 1e-11, FRAC_PI_2 - 1e-11).tan());
-        self.xi_eta_taup(taup, lam)
+    #[inline]
+    fn conformal_tan(&self, phi: f64) -> f64 {
+        // Keep the exact pole distinct from finite latitudes, including in the row cache.
+        if phi.abs() == FRAC_PI_2 { f64::INFINITY.copysign(phi) } else { self.el.taup(phi.tan()) }
     }
 
     #[inline]
     fn xi_eta_taup(&self, taup: f64, lam: f64) -> [f64; 2] {
+        if taup.is_infinite() {
+            return [FRAC_PI_2.copysign(taup), 0.0];
+        }
         let (sl, cl) = lam.fast_sin_cos();
         let (xi1, eta1) = (taup.atan2(cl), (sl / hypot_fast(taup, cl)).asinh());
         // The series move η by less than 0.1 inside the domain, but diverge farther out (toward the
@@ -1042,7 +1045,7 @@ impl Tmerc {
         if lam.abs() > FRAC_PI_2 {
             return [f64::NAN; 2];
         }
-        let [xi, eta] = self.xi_eta(phi, lam);
+        let [xi, eta] = self.xi_eta_taup(self.conformal_tan(phi), lam);
         if eta.abs() > TMERC_ETA_MAX {
             return [f64::NAN; 2];
         }
@@ -1063,6 +1066,11 @@ impl Tmerc {
 
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let (xi, eta) = (y / self.k0a + self.xi0, x / self.k0a);
+        // Allow rounding when removing a false northing and restoring the origin latitude.
+        // Longitude is undefined at a pole, so return the central meridian.
+        if eta == 0.0 && (xi.abs() - FRAC_PI_2).abs() <= 2.0 * f64::EPSILON {
+            return [0.0, FRAC_PI_2.copysign(xi)];
+        }
         // 90° from the central meridian is ξ = ±π/2 before and after the series.
         if xi.abs() > FRAC_PI_2 || eta.abs() > TMERC_ETA_MAX {
             return [f64::NAN; 2];
@@ -1357,10 +1365,12 @@ impl Geos {
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
         let rp2 = self.radius_p * self.radius_p;
-        // Geocentric latitude, and the vector from the center to the surface (units of `a`).
-        let phi = (rp2 * phi.tan()).atan();
-        let r = self.radius_p / hypot(self.radius_p * phi.cos(), phi.sin());
-        let (vx, vy, vz) = (r * lam.cos() * phi.cos(), r * lam.sin() * phi.cos(), r * phi.sin());
+        // Earth-centered coordinates on the ellipsoid at zero height, in units of a.
+        let (sp, cp) = phi.fast_sin_cos();
+        let (sl, cl) = lam.fast_sin_cos();
+        let n = 1.0 / (1.0 - (1.0 - rp2) * sp * sp).sqrt();
+        let r = n * cp;
+        let (vx, vy, vz) = (r * cl, r * sl, rp2 * n * sp);
         if (self.radius_g - vx) * vx - vy * vy - vz * vz / rp2 < 0.0 {
             return [f64::NAN; 2];
         }
@@ -3184,6 +3194,74 @@ mod tests {
 
     fn close(a: [f64; 2], b: [f64; 2], tol: f64) -> bool {
         (a[0] - b[0]).abs() <= tol && (a[1] - b[1]).abs() <= tol
+    }
+
+    #[test]
+    fn transverse_mercator_poles_and_central_meridian() {
+        // PROJ 9.9, UTM 54N parameters extended to the poles.
+        let p =
+            Projection::from_proj_string("+proj=tmerc +lon_0=141 +k_0=0.9996 +x_0=500000 +a=6378137 +rf=298.257223563")
+                .unwrap();
+        let cache = LatitudeCache::default();
+        for sign in [-1.0, 1.0] {
+            let pole = [500_000.0, sign * 9_997_964.943_020_998];
+            for lon in [51., 138., 141., 144., 231.] {
+                let xy = p.forward(lon, sign * 90.);
+                assert!(close(xy, pole, 1e-8));
+                assert_eq!(xy, p.forward(141., sign * 90.));
+                assert_eq!(p.inverse(xy), Some([141., sign * 90.]));
+                // Outlying Mercator rows can round to an exact pole.
+                assert_eq!(p.project_world_row(lon, -sign * 10., &cache), xy);
+            }
+            assert!(p.inverse([pole[0], pole[1] + sign * 0.001]).is_none());
+            let near = p.forward(141., sign * 89.9999999999);
+            assert!((pole[1].abs() - near[1].abs() - 0.00001117).abs() < 1e-8);
+        }
+        let polar_origin =
+            Projection::from_proj_string("+proj=tmerc +lat_0=90 +y_0=123 +a=6378137 +rf=298.257223563").unwrap();
+        assert_eq!(polar_origin.forward(30., 90.), [0., 123.]);
+        assert_eq!(polar_origin.inverse(polar_origin.forward(30., -90.)), Some([0., -90.]));
+        for (ll, expected) in [
+            ([144., 89.999999], [500_000.005_843_272_96, 9_997_964.831_524_706]),
+            ([138., 84.], [465_005.344_938_863_53, 9_329_005.182_447_437]),
+            ([141., 0.], [500_000., 0.]),
+            ([141.00000001, 35.], [500_000.000_912_516_1, 3_873_043.064_534_261_4]),
+            ([140.99999999, -35.], [499_999.999_087_481_64, -3_873_043.064_534_261_4]),
+        ] {
+            let xy = p.forward(ll[0], ll[1]);
+            assert!(close(xy, expected, 1e-8), "{ll:?} -> {xy:?}");
+            // Longitude becomes ill-conditioned near the poles. Check the distance on the map.
+            let [lon, lat] = p.inverse(expected).unwrap();
+            assert!(close(p.forward(lon, lat), expected, 1e-8));
+        }
+    }
+
+    #[test]
+    fn geostationary_sweeps_and_horizon() {
+        // PROJ 9.9, GOES and Himawari. The second pair straddles the visible limb.
+        for (spec, ll, expected, inside, outside) in [
+            (
+                "+proj=geos +lon_0=-75 +h=35786023 +a=6378137 +b=6356752.31414 +sweep=x",
+                [-55., 50.],
+                [1_301_587.318_011_279_2, 4_518_948.222_208_706],
+                6.,
+                7.,
+            ),
+            (
+                "+proj=geos +lon_0=140.7 +h=35785863 +a=6378137 +b=6356752.3",
+                [150., 60.],
+                [473_947.956_716_738_2, 5_012_524.975_365_482],
+                -139.,
+                -138.,
+            ),
+        ] {
+            let p = Projection::from_proj_string(spec).unwrap();
+            assert!(close(p.forward(ll[0], ll[1]), expected, 1e-7));
+            assert!(close(p.inverse(expected).unwrap(), ll, 1e-9));
+            let xy = p.forward(inside, 0.);
+            assert!(close(p.inverse(xy).unwrap(), [inside, 0.], 1e-9));
+            assert!(p.forward(outside, 0.)[0].is_nan());
+        }
     }
 
     #[test]

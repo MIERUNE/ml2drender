@@ -82,7 +82,14 @@ const sample = await MapRenderer.init({
 }, { wasm });
 const meridian = { name: 'Longitude of natural origin', value: 10 };
 const epsg = (code: number) => ({ authority: 'EPSG', code });
+const satellite = [meridian, { name: 'Satellite Height', value: 35785831 }];
 const projections = [
+  ['Geostationary Satellite (Sweep X)', satellite, 2153716.91, 4461873.90],
+  ['Geostationary Satellite (Sweep Y)', satellite, 2170525.50, 4453753.76],
+  ['Transverse Mercator', [
+    { ...meridian, value: 45 }, { name: 'Scale factor at natural origin', value: 0.9996 },
+    { name: 'False easting', value: 500000 },
+  ], 500000, 5538630.70],
   ['PROJ hammer', [{ name: 'lon_0', value: 10 }], 2745528.23, 5440522.17],
   ['Aitoff', [meridian], 2842795.64, 5633266.67],
   ['Eckert IV', [meridian], 2790836.66, 6071482.41],
@@ -106,4 +113,4 @@ try {
 } finally {
   sample.dispose();
 }
-console.log('ok: projected renderView, render and six world and perspective methods');
+console.log('ok: projected renderView, render and PROJ reference points');
