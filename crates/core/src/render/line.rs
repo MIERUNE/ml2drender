@@ -663,6 +663,8 @@ impl FeatureLines {
 #[derive(Default)]
 struct RawLines {
     points: Vec<[f64; 2]>,
+    /// `points` in the CRS of the bucket's key, from the first projected draw.
+    crs: std::cell::OnceCell<Box<[P]>>,
     /// Start index of each path relative to its feature's first point.
     path_starts: Vec<u32>,
     lines: Vec<FeatureLines>,
@@ -673,6 +675,13 @@ impl RawLines {
         let points = &self.points[fl.vertices_start as usize..fl.vertices_end as usize];
         let starts = &self.path_starts[fl.lines_start as usize..fl.lines_end as usize];
         path_ranges(starts, points.len()).map(move |range| &points[range])
+    }
+
+    /// The paths' ranges in `points`.
+    fn ranges(&self, fl: FeatureLines) -> impl Iterator<Item = Range<usize>> + Clone + '_ {
+        let base = fl.vertices_start as usize;
+        let starts = &self.path_starts[fl.lines_start as usize..fl.lines_end as usize];
+        path_ranges(starts, fl.vertices_end as usize - base).map(move |r| base + r.start..base + r.end)
     }
 }
 
@@ -687,9 +696,35 @@ struct TessellatedLines {
     /// `lineMetrics` clips of all lines; the gradient texture covers the whole tile bucket.
     clips: Vec<(f64, f64)>,
     max_line_length: f64,
+    /// The vertices in the CRS of the bucket's key, from the first projected draw.
+    crs: std::cell::OnceCell<CrsPoints>,
+}
+
+/// One point for each run of vertices at the same place, and where each of `lines` starts in them.
+struct CrsPoints {
+    points: Box<[P]>,
+    starts: Box<[u32]>,
 }
 
 impl TessellatedLines {
+    fn crs_points(&self, to_crs: impl Fn(P) -> P) -> &CrsPoints {
+        self.crs.get_or_init(|| {
+            let mut points = Vec::new();
+            let starts = self.lines.iter().map(|&fl| {
+                let start = points.len() as u32;
+                let mut last = None;
+                for v in self.slice(fl).vertices {
+                    if last.replace(v.pos) != Some(v.pos) {
+                        points.push(to_crs(v.pos));
+                    }
+                }
+                start
+            });
+            let starts = starts.collect();
+            CrsPoints { points: points.into(), starts }
+        })
+    }
+
     fn from_builder(mut b: Builder, mut lines: Vec<FeatureLines>) -> Self {
         // The bucket outlives this render. Drop the growth slack once for the whole tile.
         b.vertices.shrink_to_fit();
@@ -704,6 +739,7 @@ impl TessellatedLines {
             lines,
             clips: b.clips,
             max_line_length: b.max_line_length,
+            crs: Default::default(),
         }
     }
 
@@ -760,9 +796,19 @@ pub(super) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
     let b = bucket.downcast_ref::<LineBucket>().expect("unsupported replay bucket");
     bytes(&b.features)
         + match &*b.geom.borrow() {
-            LineGeom::Raw(g) => bytes(&g.points) + bytes(&g.path_starts) + bytes(&g.lines),
+            LineGeom::Raw(g) => {
+                bytes(&g.points)
+                    + bytes(&g.path_starts)
+                    + bytes(&g.lines)
+                    + g.crs.get().map_or(0, |p| std::mem::size_of_val(&**p))
+            }
             LineGeom::Tessellated(g) => {
-                bytes(&g.vertices) + bytes(&g.line_starts) + bytes(&g.line_scales) + bytes(&g.lines) + bytes(&g.clips)
+                bytes(&g.vertices)
+                    + bytes(&g.line_starts)
+                    + bytes(&g.line_scales)
+                    + bytes(&g.lines)
+                    + bytes(&g.clips)
+                    + g.crs.get().map_or(0, |c| std::mem::size_of_val(&*c.points) + std::mem::size_of_val(&*c.starts))
             }
         }
 }
@@ -1034,6 +1080,129 @@ fn compact_features(features: &mut Vec<BucketFeature>, lines: &mut [FeatureLines
 
 const MIN_OPACITY: f64 = 0.01;
 
+impl LineGeom {
+    fn len(&self) -> usize {
+        match self {
+            LineGeom::Raw(raw) => raw.lines.len(),
+            LineGeom::Tessellated(tess) => tess.lines.len(),
+        }
+    }
+}
+
+/// A tile in a PROJJSON view, for `PathPainter`.
+struct WarpedTile<'a> {
+    warp: &'a crate::reproject::Warp,
+    /// Mercator (world = 1) of the tile's corner, and its size.
+    origin: P,
+    size: f64,
+    /// Whether this is the copy of the tile on the map, the same for every camera.
+    cacheable: bool,
+}
+
+impl<'a> WarpedTile<'a> {
+    fn new(warp: &'a crate::reproject::Warp, tile: &crate::tile::RenderTile) -> Self {
+        let size = 1.0 / (1u64 << tile.canonical.z) as f64;
+        let (x, y) = (tile.canonical.x as f64, tile.canonical.y as f64);
+        let shift = warp.central_x().map_or(0.0, |c| (c - (x + 0.5) * size).round());
+        Self {
+            warp,
+            origin: [x * size + tile.wrap as f64, y * size],
+            size: size / EXTENT,
+            cacheable: tile.wrap as f64 == shift,
+        }
+    }
+
+    fn to_crs(&self, p: P) -> P {
+        self.warp.world_to_crs([self.origin[0] + p[0] * self.size, self.origin[1] + p[1] * self.size])
+    }
+
+    /// Draw feature `i` of a bucket, leaving out what the triangle strip leaves out: segments to
+    /// points off the map, and those across a singularity of the projection (`bent`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_feature(
+        &self,
+        painter: &super::line_segment::PathPainter,
+        target: &mut Target,
+        mask: Option<&raster::Mask>,
+        geom: &LineGeom,
+        i: usize,
+        path: &mut Vec<(P, P)>,
+        scratch: &mut super::line_segment::Scratch,
+    ) {
+        let cache = self.cacheable;
+        let screen = |p: P, crs: Option<P>| (p, self.warp.crs_to_screen(crs.unwrap_or_else(|| self.to_crs(p))));
+        match geom {
+            LineGeom::Raw(raw) => {
+                let fl = raw.lines[i];
+                let crs = cache.then(|| raw.crs.get_or_init(|| raw.points.iter().map(|&p| self.to_crs(p)).collect()));
+                for range in raw.ranges(fl) {
+                    path.clear();
+                    path.extend(range.map(|k| screen(raw.points[k], crs.map(|c| c[k]))));
+                    self.draw_path(painter, target, mask, path, fl.is_polygon(), scratch);
+                }
+            }
+            LineGeom::Tessellated(tess) => {
+                let fl = tess.lines[i];
+                let mut crs = cache.then(|| {
+                    let c = tess.crs_points(|p| self.to_crs(p));
+                    c.points[c.starts[i] as usize..].iter().copied()
+                });
+                let (mut last, mut at) = (None, None);
+                for vertices in tess.slice(fl).paths() {
+                    path.clear();
+                    for v in vertices {
+                        if last.replace(v.pos) != Some(v.pos) {
+                            at = crs.as_mut().and_then(Iterator::next);
+                        }
+                        if v.source_point {
+                            path.push(screen(v.pos, at));
+                        }
+                    }
+                    self.draw_path(painter, target, mask, path, fl.is_polygon(), scratch);
+                }
+            }
+        }
+    }
+
+    /// Draw a path of tile points with their places on the screen.
+    fn draw_path(
+        &self,
+        painter: &super::line_segment::PathPainter,
+        target: &mut Target,
+        mask: Option<&raster::Mask>,
+        path: &[(P, P)],
+        is_polygon: bool,
+        scratch: &mut super::line_segment::Scratch,
+    ) {
+        let visible = |s: P| s[0].is_finite() && s[1].is_finite();
+        let joined = |&[(a, sa), (b, sb)]: &[(P, P); 2]| {
+            visible(sa)
+                && visible(sb)
+                && !super::bent(|q| self.warp.crs_to_screen(self.to_crs(q)), a, b, sa, sb, super::BENT_MIN)
+        };
+        let mut start = 0;
+        // Where a ring that is cut somewhere ends up: its first part continues its last one.
+        let mut first = 0;
+        let ring = is_polygon && path.len() > 2 && path[0].0 == path[path.len() - 1].0;
+        for (k, pair) in path.array_windows::<2>().enumerate() {
+            if joined(pair) {
+                continue;
+            }
+            if start == 0 && ring {
+                first = k + 1;
+            } else {
+                scratch.clear_pts();
+                path[start..=k].iter().for_each(|p| scratch.push_visible(p.1));
+                painter.draw_run(target, mask, is_polygon, [start > 0, true], scratch, None);
+            }
+            start = k + 1;
+        }
+        scratch.clear_pts();
+        path[start..].iter().chain(&path[..first]).for_each(|p| scratch.push_visible(p.1));
+        painter.draw_run(target, mask, is_polygon, [start > 0, first > 0], scratch, None);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_line(
     target: &mut Target,
@@ -1077,6 +1246,7 @@ pub fn draw_line(
     let can_thin_layer = can_thin_base && is_mercator;
     let mut seg_scratch = super::line_segment::Scratch::default();
     let mut vertex_scratch = VertexScratch::default();
+    let mut warped_scratch = Vec::new();
     for tf in tiles {
         let (tile_clip, tile_row_mask) = match tf.mask.rectangle_clip(target.clip) {
             Some(clip) => (clip, None),
@@ -1152,7 +1322,9 @@ pub fn draw_line(
                 round_limit: num(&l(crate::expression::style::Layout::LineRoundLimit)),
             }
         };
-        let shared_thin_layout = (can_thin_tile && shared_layout).then(|| thin_layout_for(None));
+        let warped = projected.map(|warp| WarpedTile::new(warp, &tf.tile));
+        let can_thin_warped = can_thin_base && warped.is_some() && tr == [0.0, 0.0];
+        let shared_thin_layout = ((can_thin_tile || can_thin_warped) && shared_layout).then(|| thin_layout_for(None));
         let thin_painter_for = |values: LinePaint, layout: super::line_segment::ThinLayout| {
             if values.gap != 0.0
                 || values.offset != 0.0
@@ -1182,7 +1354,7 @@ pub fn draw_line(
         } else {
             None
         };
-        let prefer_raw = can_thin_tile
+        let prefer_raw = (can_thin_tile || can_thin_warped)
             && tile_dash == Some(None)
             && shared_thin_layout.is_some_and(|l| l.is_eligible())
             && (shared.is_none() || shared_thin_painter.is_some());
@@ -1275,6 +1447,15 @@ pub fn draw_line(
             }
         }
 
+        let thin_warp = warped.as_ref().filter(|_| can_thin_warped);
+        if let (Some(painter), Some(warped)) = (shared_thin_painter.as_ref(), thin_warp) {
+            let geom = bucket.geom.borrow();
+            for i in fallback_from..geom.len() {
+                warped.draw_feature(painter, target, tile_row_mask, &geom, i, &mut warped_scratch, &mut seg_scratch);
+            }
+            continue;
+        }
+
         // Start on the first drawable tile and reuse the scan at this paint zoom.
         if !shared_paint && !transitioning && scan.is_none() {
             let plan = layer.line_plan.get_or_init(|| Box::new(layer.property_plan(keys)));
@@ -1332,6 +1513,31 @@ pub fn draw_line(
             }
         }
 
+        if let (Some(warped), Some(thin_layout)) = (thin_warp, shared_thin_layout)
+            && matches!(&*bucket.geom.borrow(), LineGeom::Raw(_))
+        {
+            let geom = bucket.geom.borrow();
+            let LineGeom::Raw(raw) = &*geom else { unreachable!() };
+            let mut all_handled = true;
+            for (li, &fl) in raw.lines.iter().enumerate() {
+                let f = &bucket.features[fl.feature_index()];
+                let Some(values) = feature_paint(f) else { continue };
+                if values.width == 0.0 {
+                    continue;
+                }
+                let index = tile_dash.unwrap_or_else(|| dash_index(&mut dashes, Some(f)));
+                let Some(painter) = index.is_none().then(|| thin_painter_for(values, thin_layout)).flatten() else {
+                    fallback_from = li;
+                    all_handled = false;
+                    break;
+                };
+                warped.draw_feature(&painter, target, tile_row_mask, &geom, li, &mut warped_scratch, &mut seg_scratch);
+            }
+            if all_handled {
+                continue;
+            }
+        }
+
         bucket.ensure_tessellated(layer, ctx, &tf.tile);
         let geom = bucket.geom.borrow();
         let LineGeom::Tessellated(tess) = &*geom else { unreachable!() };
@@ -1354,7 +1560,12 @@ pub fn draw_line(
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         let line_mask = solid_line_mask(tf.mask, target.clip);
         let rotations = std::cell::LazyCell::new(|| ctx.rotations(&tf.tile));
-        for &fl in &tess.lines[fallback_from..] {
+        let crs = tile_quad
+            .is_none()
+            .then(|| warped.as_ref().filter(|w| w.cacheable))
+            .flatten()
+            .map(|w| tess.crs_points(|p| w.to_crs(p)));
+        for (i, &fl) in tess.lines.iter().enumerate().skip(fallback_from) {
             let f = &bucket.features[fl.feature_index()];
             let Some(values) = feature_paint(f) else { continue };
             if values.width == 0.0 {
@@ -1405,6 +1616,14 @@ pub fn draw_line(
                 }
                 continue;
             }
+            if let Some(warped) = thin_warp
+                && index.is_none()
+                && let Some(layout) = shared_thin_layout
+                && let Some(painter) = thin_painter_for(values, layout)
+            {
+                warped.draw_feature(&painter, target, tile_row_mask, &geom, i, &mut warped_scratch, &mut seg_scratch);
+                continue;
+            }
             draw_feature(
                 target,
                 &mut vertex_scratch,
@@ -1426,6 +1645,7 @@ pub fn draw_line(
                 projected.map(|_| rotations.as_ref()),
                 tile_smooth,
                 tile_quad,
+                crs.map(|c| &c.points[c.starts[i] as usize..]),
             );
         }
     }
@@ -1499,6 +1719,7 @@ fn draw_feature(
     rotations: Option<&super::RotationGrid>,
     tile_smooth: bool,
     tile_quad: Option<super::TileScreenQuad>,
+    crs: Option<&[P]>,
 ) {
     let LinePaint { opacity, width, gap, offset, blur, c } = paint;
     let floor_zoom = ctx.transform.zoom.floor();
@@ -1610,9 +1831,23 @@ fn draw_feature(
     let VertexScratch { screen, extruded_x, points, starts, point_of, broken } = scratch;
     screen.clear();
     if let Some(rotations) = rotations {
-        let project_pt = |pos: [f64; 2], w: [f64; 2]| match tile_quad {
-            Some(q) if near_tile(pos) => q.eval(pos),
-            _ => ctx.transform.world_to_screen(w),
+        let mut crs = crs.zip(ctx.transform.warp()).map(|(points, warp)| (points.iter(), warp, None));
+        let mut project_pt = |pos: [f64; 2], w: [f64; 2]| {
+            if let Some((points, warp, last)) = &mut crs {
+                // Paths can meet at one point, which `CrsPoints` has once.
+                return match last {
+                    Some((p, s)) if *p == pos => *s,
+                    _ => {
+                        let s = warp.crs_to_screen(*points.next().expect("a CRS point for each vertex"));
+                        *last = Some((pos, s));
+                        s
+                    }
+                };
+            }
+            match tile_quad {
+                Some(q) if near_tile(pos) => q.eval(pos),
+                _ => ctx.transform.world_to_screen(w),
+            }
         };
         if !needs_along && !needs_broken {
             screen.extend(b.vertices.iter().map(|v| {
@@ -2721,9 +2956,18 @@ mod tests {
         let (style, roads, transform, tile) =
             projected_line_fixture(vec![vec![[0, 4096], [8192, 4096]], vec![[0, 8192], [8192, 8192]]]);
         let images = crate::sprite::ImageMap::default();
-        let ctx = Ctx::new(&transform, &images);
-        // Inject a quadratic whose second path overflows inside the buffer.
-        let q = super::super::TileScreenQuad {
+        let mask = raster::Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
+        let draw = |quad: Option<super::super::TileScreenQuad>| {
+            let ctx = Ctx::new(&transform, &images);
+            ctx.smooth_tiles.borrow_mut().insert(tile, (super::super::TileSmooth::Smooth, quad));
+            let buckets = Default::default();
+            let tiles = [TileFeatures { tile, layer: &roads, mask: &mask, buckets: Some(&buckets) }];
+            let mut target = Target::new(512, 512);
+            draw_line(&mut target, &style.layers[0], &ctx, &tiles, 9, 22., false, false, None);
+            target.px
+        };
+        // A quadratic whose second path overflows inside the buffer.
+        let overflowing = super::super::TileScreenQuad {
             c0: [16., 16.],
             cu: [18., 0.],
             cv: [0., f64::MAX],
@@ -2731,20 +2975,85 @@ mod tests {
             cuu: [0.; 2],
             cuv: [0.; 2],
         };
-        ctx.smooth_tiles.borrow_mut().insert(tile, (super::super::TileSmooth::Smooth, Some(q)));
-        let mask = raster::Mask::from_quad(32, 32, [[0., 0.], [32., 0.], [32., 32.], [0., 32.]]);
+        let exact = draw(None);
+        assert!(exact.iter().any(|p| (127..=128).contains(&p[3])));
+        assert!(draw(Some(overflowing)) == exact);
+    }
+
+    /// An orthographic view of the whole earth from 0°, 0°, and the tile that covers it.
+    fn world_fixture(
+        paths: Vec<Vec<[i32; 2]>>,
+        paint: serde_json::Value,
+    ) -> (crate::style::Style, crate::mvt::Layer, crate::tile::Transform, crate::tile::RenderTile) {
+        let (_, roads, ..) = projected_line_fixture(paths);
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version": 8,
+            "sources": {"s": {"type": "vector"}},
+            "layers": [{"id": "l", "type": "line", "source": "s", "source-layer": roads.name,
+                "layout": {"line-cap": "round", "line-join": "round"}, "paint": paint}]
+        }));
+        let crs = crate::projection::test_crs::projected("Orthographic", crate::projection::test_crs::WGS84, &[]);
+        let r = 6_378_137.0 * 1.02;
+        let view = crate::reproject::ProjectedView::fit(&crs, [-r, -r, r, r], 256, 1., 0);
+        let (warp, _) = crate::reproject::Warp::new(&view).unwrap();
+        let transform =
+            crate::tile::Transform::new([0., 0.], 0., 0., 256., 256., 1.).reprojected(std::rc::Rc::new(warp));
+        (
+            style,
+            roads,
+            transform,
+            crate::tile::RenderTile { canonical: crate::tile::TileId { z: 0, x: 0, y: 0 }, overscaled_z: 0, wrap: 0 },
+        )
+    }
+
+    fn draw_world(paths: Vec<Vec<[i32; 2]>>, ty: GeomType, draws: usize) -> Vec<[u8; 4]> {
+        let paint = serde_json::json!({"line-width": 3, "line-color": "#000", "line-opacity": 0.5});
+        let (style, mut roads, transform, tile) = world_fixture(paths, paint);
+        roads.features[0].ty = ty;
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let mask = raster::Mask::from_quad(256, 256, [[0., 0.], [256., 0.], [256., 256.], [0., 256.]]);
         let buckets = Default::default();
         let tiles = [TileFeatures { tile, layer: &roads, mask: &mask, buckets: Some(&buckets) }];
-        let draw = || {
-            let mut target = Target::new(32, 32);
-            draw_line(&mut target, &style.layers[0], &ctx, &tiles, 9, 22., false, false, None);
-            target.px
-        };
-        let first = draw();
-        // The next draw uses the promoted bucket from the start.
-        let tessellated = draw();
-        assert!((127..=128).contains(&tessellated[16 * 32 + 16][3]));
-        assert!(first == tessellated);
+        let mut px = Vec::new();
+        for _ in 0..draws {
+            let mut target = Target::new(256, 256);
+            draw_line(&mut target, &style.layers[0], &ctx, &tiles, 0, 22., false, false, None);
+            px = target.px;
+        }
+        px
+    }
+
+    #[test]
+    fn projected_thin_lines_end_flat_at_the_horizon() {
+        // The equator, all the way around: only its near half shows.
+        let px = draw_world(vec![vec![[0, 4096], [8192, 4096]]], GeomType::LineString, 1);
+        let alpha = |x: usize, y: usize| px[y * 256 + x][3];
+        assert!((126..=129).contains(&alpha(128, 128)));
+        // The earth's radius is 125.5 px. A round cap would reach past it.
+        assert!(alpha(4, 128) > 0);
+        assert_eq!([alpha(1, 128), alpha(254, 128)], [0, 0]);
+        // Nothing is painted twice.
+        assert!(px.iter().all(|p| p[3] <= 129));
+    }
+
+    #[test]
+    fn projected_thin_rings_cut_by_the_horizon_join_at_their_first_point() {
+        // From 0° east past the horizon and back, starting and ending in view.
+        let ring = vec![[4096, 3500], [7500, 3500], [7500, 4700], [4096, 4700], [4096, 3500]];
+        let mut turned = ring[1..].to_vec();
+        turned.push(ring[1]);
+        let a = draw_world(vec![ring], GeomType::Polygon, 1);
+        let b = draw_world(vec![turned], GeomType::Polygon, 1);
+        assert!(a.iter().any(|p| p[3] > 0));
+        assert!(a.iter().all(|p| p[3] <= 129));
+        assert!(a.iter().zip(&b).all(|(p, q)| p[3].abs_diff(q[3]) <= 1));
+    }
+
+    #[test]
+    fn projected_thin_lines_draw_the_same_from_kept_coordinates() {
+        let line = vec![vec![[3000, 2500], [5000, 3500], [4500, 5500], [8000, 5000]]];
+        assert!(draw_world(line.clone(), GeomType::LineString, 1) == draw_world(line, GeomType::LineString, 3));
     }
 
     #[test]
