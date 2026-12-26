@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
+import { parse } from '../src/request.ts';
+import { cases } from './cases.ts';
+import type { upstream } from './upstream.ts';
+
+export async function test(url: string, mock: Awaited<ReturnType<typeof upstream>>['state']) {
+  const tile = '/tiles/liberty/14/14552/6452';
+  async function get(path: string, status = 200) {
+    const response = await fetch(url + path);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(response.status, status, path + ' ' + bytes.toString('utf8', 0, 60));
+    const read = (key: string) => {
+      assert(response.headers.has('X-' + key), key);
+      return Number(response.headers.get('X-' + key));
+    };
+    return { bytes, read, headers: response.headers };
+  }
+  function png(data: Buffer, w: number, h: number) {
+    assert.equal(data.toString('hex', 0, 8), '89504e470d0a1a0a');
+    assert.equal(data.readUInt32BE(16), w);
+    assert.equal(data.readUInt32BE(20), h);
+    assert.equal(data.toString('ascii', data.length - 8, data.length - 4), 'IEND');
+  }
+  const base = tile + '.png?';
+  for (const control of ['cache=off','overlap=0','glyphs=batch','trace=1']) {
+    assert.throws(() => parse(new URL(url + base + control), false, false), /Invalid render/);
+  }
+  assert.throws(() => parse(new URL(url + base + 'glyphs=batch'), true, false), /Invalid render/);
+  const reference = (await get(base + cases[0])).bytes;
+  png(reference, 512, 512);
+  for (const params of cases) {
+    const cached = params.startsWith('cache=on');
+    const batch = params.endsWith('batch');
+    const first = await get(base + params + '&trace=1');
+    const second = await get(base + params);
+    assert(first.bytes.equals(reference) && second.bytes.equals(reference), params);
+    assert.equal(first.read('Glyph-Calls'), batch ? 1 : 2, params);
+    assert.equal(first.read('Sprite-Calls'), 2);
+    assert.equal(second.read('Glyph-Calls'), cached ? 0 : first.read('Glyph-Calls'));
+    assert.equal(second.read('Sprite-Calls'), cached ? 0 : 2);
+    assert.equal(second.read('Glyph-Wait'), cached ? 0 : 1);
+    assert.equal(second.read('Cache-Size-KiB') > 0, cached);
+    assert(second.read('Isolate-Draws') > first.read('Isolate-Draws'));
+    assert(first.read('Wasm-Memory-MiB') > 0);
+    assert.match(first.headers.get('X-Trace')!, /final render/);
+    assert(!second.headers.has('X-Trace'));
+    if (batch) assert.deepEqual(mock.requested.toSorted((a,b) => a-b), [65, 12354]);
+  }
+  console.log('All eight combinations matched the uncached PNG, with independent cache hits');
+  const high = (await get(tile + '@2x.png')).bytes;
+  png(high, 1024, 1024);
+  assert(high.equals((await get(base + 'ratio=2')).bytes));
+  for (const params of cases) assert(high.equals((await get(tile + '@2x.png?' + params)).bytes));
+  for (const ratio of [1,2]) {
+    const { bytes, headers } = await get(tile + '.webp?ratio=' + ratio);
+    assert.equal(headers.get('content-type'), 'image/webp');
+    assert.equal(bytes.toString('ascii', 8, 16), 'WEBPVP8L');
+    assert.equal((bytes.readUInt32LE(21) & 16383) + 1, 512 * ratio);
+    assert.equal(((bytes.readUInt32LE(21) >> 14) & 16383) + 1, 512 * ratio);
+  }
+  png((await get('/static?bbox=139,35,140,36&width=300&height=150&bearing=15&ratio=2')).bytes, 600, 300);
+  const view = '/static?center=0,0&zoom=0&width=160&height=160';
+  const original = (await get(view)).bytes;
+  png(original, 160, 160);
+  mock.alternate = true;
+  const custom = (await get(view)).bytes;
+  assert(!custom.equals(original), 'request-specific sprite changed');
+  assert(custom.equals((await get(view + '&cache=off')).bytes));
+  mock.alternate = false;
+  assert(original.equals((await get(view)).bytes));
+  assert(reference.equals((await get(tile + '.png')).bytes));
+
+  const paths = Array.from({length: 8}, (_, i) =>
+    '/tiles/' + (i % 3 ? 'liberty' : 'bright') + '/14/' + (14552 + i) + '/6452' +
+    (i % 2 ? '@2x' : '') + '.png?glyphs=batch');
+  const single: Buffer[] = [];
+  for (const p of paths) single.push((await get(p + '&cache=off')).bytes);
+  assert(!single[0].equals(single[2]));
+  for (const n of [4,8]) {
+    const results = await Promise.all(paths.slice(0,n).map(p => get(p)));
+    results.forEach(({ bytes }, i) => assert(bytes.equals(single[i]), paths[i]));
+  }
+  console.log('PNG/WebP, static, sprite isolation and mixed 4/8 concurrent draws passed');
+
+  for (const path of ['/static?width=2048&height=2048&ratio=2', '/static?width=0', '/static?center=0,NaN',
+    '/static?bbox=1,2,0,3', '/tiles/liberty/1/2/0.png', base + 'ratio=1&ratio=2', base + 'glyphs=bad',
+    base + 'url=https://example.invalid', tile + '@2x.png?ratio=2']) await get(path, 400);
+  await get('/tiles/unknown/1/0/0.png', 404);
+  mock.fail = '/styles/';
+  await get(tile + '.png', 502);
+  mock.fail = '/tiles/';
+  const missing = await get(base + 'cache=off');
+  assert(!missing.bytes.equals(reference));
+  mock.fail = '/fonts/';
+  assert(!(await get(base + 'cache=off')).bytes.equals(reference), 'labels affect the output');
+  mock.fail = '/tiles/';
+  mock.code = 503;
+  await get(base + 'cache=off', 502);
+  mock.fail = '';
+  mock.code = 404;
+
+  const oldLag = mock.lag.glyphs;
+  mock.lag.glyphs = 1000;
+  const before = mock.batches;
+  const ctrl = new AbortController();
+  const pending = fetch(url + base + 'glyphs=batch&cache=off', {signal: ctrl.signal});
+  for (let i = 0; mock.batches === before && i < 100; i++) await delay(3);
+  assert(mock.batches > before);
+  ctrl.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  // The Wrangler proxy may finish the disconnected request. Inject a signal
+  // inside workerd as well and verify that specific upstream socket closes.
+  const next = mock.batches + 1;
+  const cancelled = await fetch(url + base + 'glyphs=batch&cache=off', {headers: {'X-Test-Timeout':'1'}});
+  assert.equal(cancelled.status, 499);
+  mock.lag.glyphs = oldLag;
+  for (let i = 0; !mock.cancelled.has(next) && i < 50; i++) await delay(10);
+  assert(mock.cancelled.has(next), 'Worker signal should abort the in-flight batch');
+  assert((await get(base + 'glyphs=batch&cache=off')).bytes.equals(reference));
+  console.log('Validation, upstream errors and cancellation passed');
+}

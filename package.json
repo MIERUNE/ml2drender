@@ -19,6 +19,8 @@
     "build:apple": "sh scripts/build-apple.sh",
     "build:docs": "pnpm --filter @ml2drender/wasm run docs",
     "test": "cargo test --release --locked",
+    "test:workers": "pnpm --filter demo-workers test",
+    "bench:workers": "pnpm --filter demo-workers bench",
     "test:node": "pnpm --filter @ml2drender/node test",
     "test:parity": "node packages/ml2drender-node/tests/parity.ts",
     "test:python": "uv run --project crates/python --reinstall-package ml2drender python -m unittest discover crates/python/tests",
