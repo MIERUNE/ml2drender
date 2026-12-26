@@ -906,7 +906,7 @@ pub struct Renderer {
     requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId, bool)>>>,
     /// Advances with every view change, or set by `set_ticket`; orders tiles for eviction.
     clock: u64,
-    prepared_base: Option<PreparedBase>,
+    prepared_base: Option<Box<PreparedBase>>,
     view: View,
     /// MapLibre map option `maxZoom` (default 22).
     max_zoom: f64,
@@ -3751,12 +3751,12 @@ impl Renderer {
                     continue;
                 }
                 if let Some((_, reservation)) = prepare {
-                    self.prepared_base = Some(PreparedBase {
+                    self.prepared_base = Some(Box::new(PreparedBase {
                         ticket: self.clock,
                         next_layer: i,
                         pixels: target.px,
                         _reservation: reservation,
-                    });
+                    }));
                     return Ok(Vec::new());
                 }
             }

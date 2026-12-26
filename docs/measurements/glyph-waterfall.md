@@ -66,6 +66,24 @@ done
 node docs/measurements/paint-during-glyphs.ts "$SNAPSHOT" "$TILES" "$BASELINE_WASM" 1 hold separate 8
 ```
 
+### Mixed city tiles with short-lived renderers
+
+A separate replay of the [city tile workload](short-lived-caches.md#setup) compared early painting off and on before boxing `PreparedBase`. Both paths overlapped requests and shared compiled styles, glyphs and sprites. Each concurrency level used three sequences of 100 tiles at z14–16, mixing three styles and both 1× and 2×. Each sequence started with an empty cache. Tile and glyph batch responses had independent simulated delays with a median of 50 ms. All nine pairs of sequence image hashes matched.
+
+| Concurrent draws | Mean ms per draw, off → on | Mean of three Wasm peaks, MiB | Highest observed peak, MiB |
+| ---: | ---: | ---: | ---: |
+| 1 | 131.3 → 123.7 | 25.4 → 24.4 | 26.7 → 25.0 |
+| 4 | 157.3 → 148.7 | 26.9 → 30.0 | 27.8 → 30.9 |
+| 8 | 233.1 → 226.0 | 30.5 → 34.4 | 31.1 → 35.0 |
+
+Each time covers a single request from renderer initialization through image return. At four and eight concurrent draws, early painting saved 7–9 ms per request while increasing the mean peak by 3–4 MiB. These measurements cover Wasm linear memory only. The local driver and snapshot are not included.
+
+### Cost with early painting disabled
+
+Keeping the optional prepared frame inline changed the size of every renderer. In the 47-case Wasm benchmark on Node 26.13.0, `bright z15` used 9.125 MiB before early painting (`ed92b8b`), 10.1875 MiB with the inline field (`ae9b128`) and 9.125 MiB with a boxed field. Only a draw that suspends allocates the box. The pixel buffer moves into it without copying.
+
+Allocation boundaries vary by workload. For `bright z16.5 bearing 17°`, boxing increased the peak from 10.375 to 10.8125 MiB. The suite peak stayed at 18.375 MiB in all three builds. All 47 RGBA checks matched.
+
 ## Painting a static tile during a glyph request
 
 The first experiment prepared just fill and line buckets. With zero TTL the median cost of preparing both on a Tokyo tile was 0.56–0.61 ms at z14 and 0.15–0.19 ms at z16 (11 runs, no artificial delay). The extra Wasm export in that experiment is unnecessary for the second approach.
