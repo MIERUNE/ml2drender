@@ -174,3 +174,43 @@ Both orthographic runs and one control run of Azimuthal Equidistant (use `54032`
 For a wider range of horizon crossings, the same drag replay also matched all 11 pairs with bearings increasing by 17° from zero and centers at (0, 0), (180, 0), (−179.999, −20), (179.999, 20), (0, 84), (0, −84), (90, 45), (−90, −45), (135, 0), (0.0001, 0.0001) and (−120, 33). A separate drag run against `983a017` from the thin-line change measured the combined effect of latitude caching and short chords at 345.3 → 230.5 ms (−33.4%), with identical pixels in all 11 pairs.
 
 The Berlin replay above at 1024 px with one view, 21 pairs after six warmups, both tile policies and all five cameras matched on all 540 pairs across two processes. The paired changes ranged from −0.8% to +0.9%.
+
+## Solid backgrounds and the orthographic horizon
+
+We profiled `a5c209b` with the moving-center replay above. The world view spends about 47 ms per frame on the background and domain edge even when the projection origin stays fixed. Geometry reuse alone would leave that cost in place.
+
+### Where the time went
+
+For this diagnostic run, bracket the Rust scopes below with an imported host clock using `performance.now()`. Charge the interval between callbacks only to the innermost active scope. Sum the named scopes within each frame before taking the median of nine measured frames. The table shows selected costs in milliseconds for spherical Orthographic. Timing tiny line segments individually adds significant overhead, so the line totals come from the coarser run. A second run separated background and boundary sampling from the rest of the frame. The delivery builds used for comparison below omit all timing hooks.
+
+| Work | Drag | Pan |
+| --- | ---: | ---: |
+| Fill bucket construction including earcut and subdivision | 48.78 | 0.00 |
+| Fill drawing including screen projection, clipping and outlines | 49.45 | 49.27 |
+| Line construction and drawing including vertex preparation | 69.12 | 54.35 |
+| Loading paths for both kinds of bucket | 12.02 | 0.00 |
+| Selecting bucket features | 0.18 | 0.00 |
+| Projected tile masks | 1.01 | 0.99 |
+| Checking grid smoothness | 0.74 | 0.25 |
+| Building the inverse mesh | 3.70 | 3.67 |
+| Solid background | 19.41 | 19.41 |
+| Finding boundary pixels | 27.67 | 27.52 |
+
+Earcut alone accounted for 11.14 ms during drag, included in the first row. In a separate trial we retained triangle indices per tile and layout for unrounded polygons with at least 32 points. We reused them across projection changes only after comparing the complete input coordinates and hole offsets. Drag took 229.6 → 221.2 ms (−4.1%), while pan took 155.4 → 154.9 ms (−0.3%). All 22 image pairs matched. Wasm capacity rose from 31.69 to 33.50 MiB during drag and from 34.31 to 36.31 MiB during pan. We left this cache out.
+
+### Rendering changes
+
+On spherical Orthographic, bound the distance from the center of each inverse mesh cell to the farthest corner in CRS units. Skip boundary sampling if the entire cell lies inside or outside the projected disk. The remaining cells retain the existing subpixel tests and neighbor selection. This change alone took drag from 232.4 to 209.3 ms and pan from 155.2 to 132.0 ms.
+
+For a solid background, fill runs of interpolated cells, skip empty cells and use the original pixel sampler for the rest. This uses the same coverage decisions as the inverse mesh, including at polar cutoffs. It also helps other projections. Patterns still need coordinates.
+
+To reproduce, compare `a5c209b` with both changes using the moving-center commands above. Each row shows the first process's medians and the paired percentage change in each of two processes. Memory is final Wasm linear memory capacity, unchanged in both comparisons.
+
+| Projection | Motion | Before (ms) | After (ms) | Change | Repeat | Memory (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Orthographic | Drag | 231.8 | 189.7 | −18.0% | −18.2% | 31.69 |
+| Orthographic | Pan | 154.3 | 113.1 | −26.6% | −26.9% | 34.31 |
+| Azimuthal Equidistant | Drag | 274.7 | 256.3 | −6.9% | −7.3% | 16.38 |
+| Azimuthal Equidistant | Pan | 162.9 | 143.2 | −12.0% | −11.6% | 17.13 |
+
+All 88 world-view pairs and the 11 rotated horizon cases from the short-chord experiment matched byte for byte. Repeat the Berlin comparison at 1024 px with one view, 21 pairs after six warmups, both retention policies and five cameras. Across two processes all 540 pairs matched, with paired changes between −1.0% and +1.3%. This test shows no consistent city-view speedup. The Wasm module grew from 1,785,806 to 1,787,121 bytes with `gzip -9n` (+1,315 bytes).

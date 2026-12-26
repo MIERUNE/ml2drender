@@ -2587,31 +2587,22 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
                 return true;
             }
             // Solid backgrounds only need coverage. Patterns below also need coordinates.
-            if world.globeness() == 1.0 {
-                let runs = world.globe_coverage();
-                if let Some(px) = raster::opaque_pixel(c) {
-                    for run in runs {
-                        target.cover_run(run.clone(), px);
-                    }
+            let opaque = raster::opaque_pixel(c);
+            let draw = |run: std::ops::Range<usize>| {
+                if let Some(px) = opaque {
+                    target.cover_run(run, px);
                 } else {
-                    for run in runs {
-                        for i in run.clone() {
-                            if target.visible(i) {
-                                target.blend(i, c);
-                            }
+                    for i in run {
+                        if target.visible(i) {
+                            target.blend(i, c);
                         }
                     }
                 }
-                return true;
-            }
-            for (i, m) in world.pixel_world().enumerate() {
-                if m[0].is_finite() {
-                    if c[3] == 1.0 {
-                        target.cover(i, c);
-                    } else if target.visible(i) {
-                        target.blend(i, c);
-                    }
-                }
+            };
+            if world.globeness() == 1.0 {
+                world.globe_coverage().iter().cloned().for_each(draw);
+            } else {
+                world.for_each_covered_run(draw);
             }
             return true;
         }
