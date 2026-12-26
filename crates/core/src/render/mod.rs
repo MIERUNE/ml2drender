@@ -1681,7 +1681,8 @@ impl FillBucket {
                                         }
                                         checked.test(a, b, || bent(project, local[a], local[b], crs[a], crs[b], 0.0))
                                     })
-                                });
+                                })
+                                || globe.is_none() && folded(&crs, &indices);
                         }
                     }
                     if !edge && boundary_intact {
@@ -2670,7 +2671,10 @@ struct FillProjection<'a> {
     smoothness: TileSmooth,
     quad: Option<TileScreenQuad>,
     flat_pad: f64,
-    clip_z0: bool,
+    /// `Warp::world_range`.
+    clip_z0: Option<[f64; 2]>,
+    /// `padded_world_range`.
+    clip_tris: Option<[f64; 2]>,
     pure_globe_untranslated: bool,
 }
 
@@ -2680,8 +2684,8 @@ impl<'a> FillProjection<'a> {
         let warp = transform.warp();
         let untranslated = tr == [0.0, 0.0];
         let globe = warp.filter(|w| w.is_globe());
-        let clip_z0 = globe.is_some() && tile.canonical.z == 0;
-        let (smoothness, quad) = if untranslated && !clip_z0 && warp.is_some_and(|w| w.bounded_aspect()) {
+        let clip_z0 = warp.and_then(|w| w.world_range(tile));
+        let (smoothness, quad) = if untranslated && clip_z0.is_none() && warp.is_some_and(|w| w.bounded_aspect()) {
             ctx.tile_smooth_entry(tile)
         } else {
             (TileSmooth::Rough, None)
@@ -2698,6 +2702,7 @@ impl<'a> FillProjection<'a> {
             quad,
             flat_pad,
             clip_z0,
+            clip_tris: padded_world_range(ctx, tile),
             pure_globe_untranslated: untranslated && globe.is_some_and(|w| w.globeness() >= 0.9999),
         }
     }
@@ -3174,11 +3179,11 @@ pub fn draw_fill(
                             &mut earcut_indices,
                         ),
                     };
-                    let clip_z0 = projection.clip_z0 && !polygon.edge;
+                    let clip_z0 = projection.clip_tris.filter(|_| !polygon.edge);
                     let check_bent = ctx.transform.is_projected()
                         && !polygon.edge
                         && !is_smooth_poly
-                        && (!projection.pure_globe_untranslated || clip_z0);
+                        && (!projection.pure_globe_untranslated || clip_z0.is_some());
                     if check_bent {
                         checked.reset(triangles.len());
                     }
@@ -3191,8 +3196,10 @@ pub fn draw_fill(
                         // a triangle's corners around the rim): its chord triangle would cover the map.
                         if check_bent {
                             let tri = [points[t[0]], points[t[1]], points[t[2]]];
-                            if clip_z0 && tri.iter().any(|q| q[0] < 0.0 || q[0] > EXTENT) {
-                                let clipped = clip_tri_x(tri, v, 0.0, EXTENT);
+                            if let Some([lo, hi]) = clip_z0
+                                && tri.iter().any(|q| q[0] < lo || q[0] > hi)
+                            {
+                                let clipped = clip_tri_x(tri, v, lo, hi);
                                 if clipped.len() >= 3 {
                                     let sc: Vec<[f64; 2]> = clipped.iter().map(|(q, _)| to_screen(*q)).collect();
                                     for k in 1..clipped.len() - 1 {
@@ -3350,7 +3357,7 @@ pub fn draw_fill(
                     continue;
                 }
                 vary_of(&mut vary, pattern.as_ref(), pattern_size, points, screen);
-                let pure_globe_outline = !polygon.edge && !clip_z0 && projection.pure_globe_untranslated;
+                let pure_globe_outline = !polygon.edge && clip_z0.is_none() && projection.pure_globe_untranslated;
                 let mut start = 0;
                 for &len in rings {
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
@@ -3383,20 +3390,20 @@ pub fn draw_fill(
                         let (mut sa, mut sb) = (screen[a], screen[b]);
                         let (mut va, mut vb) =
                             if pattern_size.is_some() { (vary[a], vary[b]) } else { ([0.; 2], [0.; 2]) };
-                        if clip_z0 {
-                            // Half-open `[0, EXTENT)` matching GL JS `clipAntimeridian()`.
-                            if (pa[0] < 0.0 && pb[0] < 0.0) || (pa[0] >= EXTENT && pb[0] >= EXTENT) {
+                        if let Some([lo, hi]) = clip_z0 {
+                            // Half-open matching GL JS `clipAntimeridian()`.
+                            if (pa[0] < lo && pb[0] < lo) || (pa[0] >= hi && pb[0] >= hi) {
                                 continue;
                             }
-                            if pa[0] < 0.0 || pa[0] >= EXTENT || pb[0] < 0.0 || pb[0] >= EXTENT {
+                            if pa[0] < lo || pa[0] >= hi || pb[0] < lo || pb[0] >= hi {
                                 let dx = pb[0] - pa[0];
                                 if dx == 0.0 {
                                     continue;
                                 }
                                 let (t0, t1) = if dx > 0.0 {
-                                    (((0.0 - pa[0]) / dx).max(0.0), ((EXTENT - pa[0]) / dx).min(1.0))
+                                    (((lo - pa[0]) / dx).max(0.0), ((hi - pa[0]) / dx).min(1.0))
                                 } else {
-                                    (((EXTENT - pa[0]) / dx).max(0.0), ((0.0 - pa[0]) / dx).min(1.0))
+                                    (((hi - pa[0]) / dx).max(0.0), ((lo - pa[0]) / dx).min(1.0))
                                 };
                                 if t0 >= t1 {
                                     continue;
@@ -3755,6 +3762,14 @@ fn clip_tri_x(tri: [[f64; 2]; 3], vary: [[f32; 2]; 3], lo: f64, hi: f64) -> Vec<
     poly
 }
 
+/// `Warp::world_range` for fills, whose two ends overlap by half a pixel in a projected view: their
+/// curved edges are divided at different points, which would leave gaps between them.
+fn padded_world_range(ctx: &Ctx, tile: &RenderTile) -> Option<[f64; 2]> {
+    let warp = ctx.transform.warp()?;
+    let pad = if warp.is_globe() { 0.0 } else { 0.5 * EXTENT / ctx.tile_px(tile) };
+    warp.world_range(tile).map(|[lo, hi]| [lo - pad, hi + pad])
+}
+
 /// An `edge` polygon's rings projected along the edge of the map, in output device pixels, and their
 /// triangles.
 fn edge_triangles(
@@ -3775,8 +3790,9 @@ fn edge_triangles(
             ring.iter().map(|&p| to_world(p).map(|v| v / ws)).collect()
         })
         .collect();
-    let (lo, hi) = (tf.tile.wrap as f64, tf.tile.wrap as f64 + 1.0);
-    if warp.is_globe() && tf.tile.canonical.z == 0 && rings.iter().flatten().any(|p| p[0] < lo || p[0] > hi) {
+    if let Some([lo, hi]) = padded_world_range(ctx, &tf.tile).map(|r| r.map(|x| x / EXTENT + tf.tile.wrap as f64))
+        && rings.iter().flatten().any(|p| p[0] < lo || p[0] > hi)
+    {
         rings = mvt::clip_axis(&rings, GeomType::Polygon, lo, hi, 0);
     }
     // As densified in the bucket: the union in `project_screen` merges collinear points again,
@@ -3806,6 +3822,19 @@ fn edge_triangles(
         triangles.extend(indices.iter().map(|&i| base + i));
     }
     (points, triangles)
+}
+
+/// Whether triangles turn over when projected, covering area outside their polygon by over 1% of its own:
+/// each edge can be nearly straight while a polygon curves around a singularity.
+fn folded(projected: &[[f64; 2]], indices: &[usize]) -> bool {
+    let (mut covered, mut area) = (0.0, 0.0);
+    for &[a, b, c] in indices.as_chunks::<3>().0 {
+        let [a, b, c] = [projected[a], projected[b], projected[c]];
+        let v = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        covered += v.abs();
+        area += v;
+    }
+    covered > 1.01 * area.abs()
 }
 
 /// Subdivision can place distinct vertices a few ulps apart. At that scale projection

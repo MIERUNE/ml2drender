@@ -8302,6 +8302,119 @@ mod tests {
     }
 
     #[test]
+    fn projected_worlds_blend_what_the_buffer_repeats_once() {
+        // The zoom 0 tile's buffer repeats what is within 90° of its edges.
+        let layers = [
+            r##"{"id":"l","type":"line","source":"g","paint":{"line-color":"#000","line-width":2,"line-opacity":0.5}}"##,
+            r##"{"id":"l","type":"line","source":"g","paint":{"line-color":"#000","line-width":5,"line-opacity":0.5}}"##,
+            r##"{"id":"l","type":"fill","source":"g","paint":{"fill-color":"#000","fill-antialias":false,"fill-opacity":0.5}}"##,
+        ];
+        let (n, e) = (256usize, 12_000_000.0);
+        for (layer, longitude) in layers.iter().flat_map(|l| [0.0, -61.0, 135.0].map(|lon| (l, lon))) {
+            let squares: Vec<String> = (0..12)
+                .map(|i| -175 + 30 * i)
+                .map(|x| format!("[[[{x},45],[{0},45],[{0},60],[{x},60],[{x},45]]]", x + 15))
+                .collect();
+            let style = format!(
+                r##"{{"version":8,"sources":{{"g":{{"type":"geojson","data":{{"type":"MultiPolygon","coordinates":[{}]}}}}}},"layers":[{layer}]}}"##,
+                squares.join(",")
+            );
+            let view = reproject::ProjectedView {
+                projjson: test_crs::projected(
+                    "Azimuthal Equidistant",
+                    test_crs::WGS84,
+                    &[("Latitude of natural origin", 90.0), ("Longitude of natural origin", longitude)],
+                ),
+                bbox: [-e, -e, e, e],
+                bearing: 0.0,
+                width: n as u32,
+                height: n as u32,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            };
+            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
+            r.set_projected_view(&view).unwrap();
+            let rgba = r.render().unwrap();
+            let alphas = || rgba.iter().skip(3).step_by(4);
+            assert!(alphas().filter(|&&a| (126..=129).contains(&a)).count() > 300, "{layer} {longitude}");
+            let twice = alphas().filter(|&&a| a > 140).count();
+            // Only where the two ends meet.
+            assert!(twice <= 24, "{layer} {longitude}: {twice}");
+        }
+    }
+
+    #[test]
+    fn projected_fills_stay_inside_their_outline_near_the_antipode() {
+        // Long curved shapes there, whose triangles turn over.
+        let mut sq = Vec::new();
+        for l in (-172..180).step_by(15) {
+            for a in (-50..=50).step_by(25) {
+                sq.push(format!("[[[{l},{a}],[{0},{a}],[{0},{1}],[{l},{1}],[{l},{a}]]]", l + 6, a + 8));
+            }
+        }
+        let style = format!(
+            r##"{{"version":8,"sources":{{"g":{{"type":"geojson","data":{{"type":"MultiPolygon","coordinates":[{}]}}}}}},"layers":[{{"id":"l","type":"fill","source":"g","paint":{{"fill-color":"#000","fill-antialias":false,"fill-opacity":0.5}}}}]}}"##,
+            sq.join(",")
+        );
+        let e = 20_020_000.0;
+        let view = reproject::ProjectedView {
+            projjson: test_crs::projected(
+                "Azimuthal Equidistant",
+                test_crs::WGS84,
+                &[("Latitude of natural origin", 44.0)],
+            ),
+            bbox: [-e, -e, e, e],
+            bearing: 0.0,
+            width: 500,
+            height: 500,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&view).unwrap();
+        let rgba = r.render().unwrap();
+        let twice = rgba.iter().skip(3).step_by(4).filter(|&&a| a > 140).count();
+        assert!(twice <= 24, "{twice}");
+    }
+
+    #[test]
+    fn projected_strips_keep_their_width_where_the_map_is_stretched() {
+        // Toward the antipode an azimuthal equidistant map stretches parallels far more than
+        // meridians, and turns directions between them. A solid line, painted from its center line,
+        // and one with hardly any gaps, painted as a strip, are as wide.
+        let area = |paint: &str| {
+            let line: Vec<String> = (0..=60).map(|i| format!("[{},{}]", 100 + i, -60.0 + 0.5 * i as f64)).collect();
+            let style = format!(
+                r##"{{"version":8,"sources":{{"g":{{"type":"geojson","data":{{"type":"LineString","coordinates":[{}]}}}}}},"layers":[{{"id":"l","type":"line","source":"g","paint":{{"line-color":"#000",{paint}}}}}]}}"##,
+                line.join(",")
+            );
+            let e = 20_020_000.0;
+            let view = reproject::ProjectedView {
+                projjson: test_crs::projected(
+                    "Azimuthal Equidistant",
+                    test_crs::WGS84,
+                    &[("Latitude of natural origin", 44.0)],
+                ),
+                bbox: [-e, -e, e, e],
+                bearing: 0.0,
+                width: 500,
+                height: 500,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            };
+            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
+            r.set_projected_view(&view).unwrap();
+            r.render().unwrap().iter().skip(3).step_by(4).map(|&a| a as f64 / 255.0).sum::<f64>()
+        };
+        let (center, strip) = (area(r#""line-width":4"#), area(r#""line-width":4,"line-dasharray":[1000,0.01]"#));
+        assert!(center > 100.0, "{center}");
+        assert!((strip / center - 1.0).abs() < 0.03, "{center} {strip}");
+    }
+
+    #[test]
     fn projected_lines_to_the_antipode_stop_at_the_edge() {
         // An ellipsoidal azimuthal equidistant (ESRI:54032) maps the last 0.6° of the equator before
         // the antipode onto a quarter of its outline: the equator (vertices every degree, like
