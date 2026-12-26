@@ -1029,9 +1029,8 @@ impl LineBucket {
             };
             // The z0 antimeridian clip is local to this tile. The camera can
             // display a wrapped copy whose world x lies outside [0, world_size].
-            if globe.is_some()
-                && tf.tile.canonical.z == 0
-                && !(0.0..=EXTENT).contains(&(p[0] + shift[0] * EXTENT / ctx.tile_px(&tf.tile)))
+            if let Some([lo, hi]) = transform.warp().and_then(|w| w.world_range(&tf.tile))
+                && !(lo..=hi).contains(&(p[0] + shift[0] * EXTENT / ctx.tile_px(&tf.tile)))
             {
                 return None;
             }
@@ -1097,6 +1096,8 @@ struct WarpedTile<'a> {
     size: f64,
     /// Whether this is the copy of the tile on the map, the same for every camera.
     cacheable: bool,
+    /// `Warp::world_range`.
+    range: Option<[f64; 2]>,
 }
 
 impl<'a> WarpedTile<'a> {
@@ -1109,6 +1110,7 @@ impl<'a> WarpedTile<'a> {
             origin: [x * size + tile.wrap as f64, y * size],
             size: size / EXTENT,
             cacheable: tile.wrap as f64 == shift,
+            range: warp.world_range(tile),
         }
     }
 
@@ -1174,6 +1176,73 @@ impl<'a> WarpedTile<'a> {
         is_polygon: bool,
         scratch: &mut super::line_segment::Scratch,
     ) {
+        let [lo, hi] = self.range.unwrap_or([f64::NEG_INFINITY, f64::INFINITY]);
+        let outside = |p: P| !(lo..=hi).contains(&p[0]);
+        if !path.iter().any(|p| outside(p.0)) {
+            // A line along one edge of the tile is there again along the other. If both are the map's
+            // cut, one mask has them both.
+            let twice = |p: &(P, P)| self.range == Some([0.0, EXTENT]) && p.0[0] == hi;
+            if !path.iter().all(twice) {
+                self.draw_part(painter, target, mask, path, [false; 2], is_polygon, scratch);
+            }
+            return;
+        }
+        // The parts inside the range, without caps where they leave it.
+        let mut part: Vec<(P, P)> = Vec::new();
+        let mut cut = false;
+        for &[a, b] in path.array_windows::<2>() {
+            let (a, b) = (a.0, b.0);
+            let dx = b[0] - a[0];
+            let (mut t0, mut t1) = (0.0f64, 1.0f64);
+            if dx == 0.0 {
+                if outside(a) {
+                    t1 = -1.0;
+                }
+            } else {
+                let (u, v) = ((lo - a[0]) / dx, (hi - a[0]) / dx);
+                (t0, t1) = (t0.max(u.min(v)), t1.min(u.max(v)));
+            }
+            if t0 >= t1 {
+                continue;
+            }
+            let at = |t: f64| {
+                let p = if t == 0.0 {
+                    a
+                } else if t == 1.0 {
+                    b
+                } else {
+                    [(a[0] + dx * t).clamp(lo, hi), a[1] + (b[1] - a[1]) * t]
+                };
+                (p, self.warp.crs_to_screen(self.to_crs(p)))
+            };
+            if part.is_empty() {
+                cut = t0 > 0.0 || a != path[0].0;
+                part.push(at(t0));
+            }
+            part.push(at(t1));
+            if t1 < 1.0 {
+                self.draw_part(painter, target, mask, &part, [cut, true], false, scratch);
+                part.clear();
+            }
+        }
+        if !part.is_empty() {
+            let last = part.last().map(|p| p.0) != path.last().map(|p| p.0);
+            self.draw_part(painter, target, mask, &part, [cut, last], false, scratch);
+        }
+    }
+
+    /// `draw_path` for a part inside `range`. An end where the path was `cut` has no cap.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_part(
+        &self,
+        painter: &super::line_segment::PathPainter,
+        target: &mut Target,
+        mask: Option<&raster::Mask>,
+        path: &[(P, P)],
+        cut: [bool; 2],
+        is_polygon: bool,
+        scratch: &mut super::line_segment::Scratch,
+    ) {
         let visible = |s: P| s[0].is_finite() && s[1].is_finite();
         let joined = |&[(a, sa), (b, sb)]: &[(P, P); 2]| {
             visible(sa)
@@ -1193,13 +1262,13 @@ impl<'a> WarpedTile<'a> {
             } else {
                 scratch.clear_pts();
                 path[start..=k].iter().for_each(|p| scratch.push_visible(p.1));
-                painter.draw_run(target, mask, is_polygon, [start > 0, true], scratch, None);
+                painter.draw_run(target, mask, is_polygon, [cut[0] || start > 0, true], scratch, None);
             }
             start = k + 1;
         }
         scratch.clear_pts();
         path[start..].iter().chain(&path[..first]).for_each(|p| scratch.push_visible(p.1));
-        painter.draw_run(target, mask, is_polygon, [start > 0, first > 0], scratch, None);
+        painter.draw_run(target, mask, is_polygon, [start > 0 || cut[0], first > 0 || cut[1]], scratch, None);
     }
 }
 
@@ -1746,7 +1815,9 @@ fn draw_feature(
     let outset =
         gapwidth + halfwidth * if gapwidth > 0.0 { 2.0 } else { 1.0 } + if halfwidth == 0.0 { 0.0 } else { aa };
     let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
-    let clip_antimeridian = globe_warp.is_some() && tf.tile.canonical.z == 0;
+    let world_range = ctx.transform.warp().and_then(|w| w.world_range(&tf.tile));
+    let clip_antimeridian = world_range.is_some();
+    let [world_lo, world_hi] = world_range.unwrap_or_default().map(|x| x as f32);
     // Vertices come in pairs on the same point: its projection and rotation.
     type Frame = (P, (f64, f64));
     let mut frame: Option<(P, Frame)> = None;
@@ -1830,6 +1901,11 @@ fn draw_feature(
     let needs_broken = rotations.is_some() && !all_near;
     let VertexScratch { screen, extruded_x, points, starts, point_of, broken } = scratch;
     screen.clear();
+    if clip_antimeridian && globe_warp.is_none() {
+        let tile_px = ctx.tile_px(&tf.tile);
+        extruded_x.clear();
+        extruded_x.extend(b.vertices.iter().map(|v| (v.pos[0] + (extrude(v).1 + tr[0]) * EXTENT / tile_px) as f32));
+    }
     if let Some(rotations) = rotations {
         let mut crs = crs.zip(ctx.transform.warp()).map(|(points, warp)| (points.iter(), warp, None));
         let mut project_pt = |pos: [f64; 2], w: [f64; 2]| {
@@ -2037,17 +2113,17 @@ fn draw_feature(
         }
         let tx = if clip_antimeridian { t.map(|i| extruded_x[i]) } else { [0.0; 3] };
         let straddles_x = if clip_antimeridian {
-            if tx.iter().all(|&x| x < 0.0) || tx.iter().all(|&x| x > super::EXTENT as f32) {
+            if tx.iter().all(|&x| x < world_lo) || tx.iter().all(|&x| x > world_hi) {
                 continue;
             }
-            tx.iter().any(|&x| !(0.0..=super::EXTENT as f32).contains(&x))
+            tx.iter().any(|&x| !(world_lo..=world_hi).contains(&x))
         } else {
             false
         };
         // All three vertices of a triangle share the split row.
         let split = b.vertices[t[0]].split as usize;
         let mut shade = |v: &[f32; 5]| {
-            if straddles_x && !(0.0..=super::EXTENT as f32).contains(&v[4]) {
+            if straddles_x && !(world_lo..=world_hi).contains(&v[4]) {
                 return None;
             }
             let d = (v[0] * v[0] + v[1] * v[1]).sqrt() * outset_f;

@@ -1191,6 +1191,20 @@ impl Warp {
         self.central_x
     }
 
+    /// The part of a zoom 0 tile (x in tile units) to draw. Its buffer repeats the other side of the
+    /// world, which a globe and azimuthal projections put in the same place. Up to the map's own cut
+    /// the buffer is another copy's, and the tile masks clip it. `None` where nothing repeats.
+    pub fn world_range(&self, tile: &crate::tile::RenderTile) -> Option<[f64; 2]> {
+        use crate::render::EXTENT;
+        if tile.canonical.z != 0 {
+            None
+        } else if self.is_globe() {
+            Some([0.0, EXTENT])
+        } else {
+            self.central_x.map(|c| [-0.5, 0.5].map(|d| (c + d - tile.wrap as f64) * EXTENT))
+        }
+    }
+
     /// Mercator x offsets (whole worlds) that bring the range `x0..x1` within 0.5 of the central
     /// meridian, where its geometry lands on the map; two for a range across the antimeridian.
     pub fn branch_shifts(&self, x0: f64, x1: f64) -> std::ops::RangeInclusive<i32> {
