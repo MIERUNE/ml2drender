@@ -8,7 +8,7 @@ import {
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 import { Arrivals, glyphPattern } from './arrivals.ts';
 import type { StyleEdit } from './snapshot.ts';
-import { HostImages } from './host-images.ts';
+import { HostImages, isSimpleLosslessWebp } from './host-images.ts';
 import { syncImages, type ImageSet } from './images.ts';
 import { brokenInstances, type CacheExports, type SharedCache, Styles, WasmCache } from './shared-cache.ts';
 
@@ -89,10 +89,11 @@ export interface InitOptions extends CommonInitOptions {
   overlapGlyphs?: boolean;
   /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers. */
   wasm?: WebAssembly.Module;
-  /** Who decodes WebP and JPEG raster tiles and image sources. `'auto'` (default) lets the host decode
-   * WebP off the calling thread where it has `createImageBitmap` and WebCodecs' `VideoFrame`, as browsers
-   * do. `'host'` also uses it for JPEG, whose pixels can differ slightly between hosts. `'wasm'` always
-   * decodes in WASM, as do other hosts, images the host rejects, elevation tiles and sprites. */
+  /** Who decodes WebP and JPEG raster tiles, image sources and simple lossless WebP elevation tiles.
+   * `'auto'` (default) lets the host decode WebP off the calling thread where it has `createImageBitmap`
+   * and WebCodecs' `VideoFrame`, as browsers do. `'host'` also uses it for JPEG raster/image tiles, whose
+   * pixels can differ slightly between hosts. `'wasm'` always decodes in WASM, as do other hosts, images
+   * the host rejects, non-`VP8L` elevation tiles and sprites. */
   imageDecoder?: 'auto' | 'host' | 'wasm';
   /** Snapshot local graphemes at init. Requires a font-faces build. */
   localGlyphs?: readonly LocalGlyph[];
@@ -1074,9 +1075,13 @@ class WasmBackend implements Backend {
         // A later tile may require more code points from the same range.
         if (created.glyphWaiters) for (const draw of created.glyphWaiters) draw.remember(url, bytes);
         const format = bytes && this.hostImages?.format(bytes);
+        const losslessWebp = format === 'image/webp' && isSimpleLosslessWebp(bytes!);
         const wanted = format && withBytes(w, encoder.encode(url), (ptr, len) =>
-          [...waiters.keys()].some(target => !(target.active === 0 && target.retired) &&
-            w.renderer_wants_pixels?.(target.handle, ptr, len)));
+          [...waiters.keys()].some(target => {
+            if (target.active === 0 && target.retired) return false;
+            const kind = w.renderer_wants_pixels?.(target.handle, ptr, len) ?? 0;
+            return (kind & 1) !== 0 || (losslessWebp && (kind & 2) !== 0);
+          }));
         const image = wanted ? await this.hostImages!.decode(bytes!, format!, controller.signal) : undefined;
         if (cancelled()) return;
         // A sibling request may have failed and released this core.

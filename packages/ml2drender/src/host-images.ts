@@ -2,6 +2,14 @@ type Format = 'image/jpeg' | 'image/webp';
 interface Pixels { data: Uint8Array; width: number; height: number }
 
 const MAX_DECODES = 4;
+const RGB_FORMATS = new Set(['RGBA', 'RGBX', 'BGRA', 'BGRX']);
+
+/** Simple lossless WebP (`RIFF....WEBPVP8L`, without extended `VP8X`/ICC chunks). */
+export function isSimpleLosslessWebp(data: Uint8Array): boolean {
+  if (data.length < 16) return false;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return view.getUint32(0) === 0x52494646 && view.getUint32(8) === 0x57454250 && view.getUint32(12) === 0x5650384c;
+}
 
 /** Decodes images with the host's `createImageBitmap`, off the calling thread. The caller keeps the
  * original bytes and decodes them in WASM whenever this gives up. */
@@ -49,6 +57,8 @@ async function decodeFrame(data: Uint8Array, type: Format): Promise<Pixels | und
   try {
     const frame = new VideoFrame(bitmap, { timestamp: 0 });
     try {
+      // Only accept RGB-backed frames so no YUV conversion can alter elevation or pixel channels.
+      if (!frame.format || !RGB_FORMATS.has(frame.format)) return undefined;
       const { width, height } = bitmap;
       // Not into WASM memory: a concurrent `memory.grow` would detach the view.
       const pixels = new Uint8Array(width * height * 4);

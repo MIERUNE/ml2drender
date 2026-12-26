@@ -1401,6 +1401,10 @@ impl<'a> FrameTiles<'a> {
     }
 }
 
+fn is_simple_lossless_webp(bytes: &[u8]) -> bool {
+    bytes.len() >= 16 && &bytes[..4] == b"RIFF" && &bytes[8..16] == b"WEBPVP8L"
+}
+
 impl Renderer {
     /// The style's own `center`/`zoom`/`bearing` are ignored; `view` decides the camera.
     pub fn new(style_json: &str, view: View) -> Result<Self, Error> {
@@ -3168,7 +3172,7 @@ impl Renderer {
     }
 
     /// Whether [`Renderer::provide_decoded`] would use pixels for `url`: a requested raster tile or
-    /// image source. Elevation tiles and sprites are always decoded from their bytes.
+    /// image source. Sprites are always decoded from their bytes.
     pub fn wants_pixels(&self, url: &str) -> bool {
         self.requested.borrow().get(url).is_some_and(|targets| {
             targets.iter().any(|(id, _, _)| self.sources.get(id).is_some_and(|src| src.ty == "raster"))
@@ -3177,9 +3181,18 @@ impl Renderer {
         })
     }
 
+    /// Whether [`Renderer::provide_decoded`] would use host-decoded pixels for a requested
+    /// elevation (`raster-dem`) tile at `url`. Only simple lossless WebP (`VP8L`) bytes accept
+    /// host pixels, to preserve exact elevation channel bits.
+    pub fn wants_dem_pixels(&self, url: &str) -> bool {
+        self.requested.borrow().get(url).is_some_and(|targets| {
+            targets.iter().any(|(id, _, _)| self.sources.get(id).is_some_and(|src| src.ty == "raster-dem"))
+        })
+    }
+
     /// Like [`Renderer::provide`], with `bytes` already decoded by the host to `w`×`h` straight RGBA8.
-    /// Raster tiles and image sources take the pixels. Anything else the URL serves, and pixels of the
-    /// wrong length, fall back to `bytes`.
+    /// Raster tiles, image sources, and simple lossless WebP (`VP8L`) elevation tiles take the
+    /// pixels. Anything else the URL serves, and pixels of the wrong length, fall back to `bytes`.
     pub fn provide_decoded(&mut self, url: &str, bytes: &[u8], w: usize, h: usize, rgba: &[u8]) {
         self.provide_resource(url, Some(bytes), image::Decoded::new(w, h, rgba));
     }
@@ -3256,8 +3269,13 @@ impl Renderer {
                                 .map(|p| image::Texture::from_decoded(p, true))
                                 .or_else(|| image::Texture::decode_tile(b))
                                 .map(|t| TileData::Raster(Rc::new(t))),
-                            ("raster-dem", Some(b)) => image::Image::decode(b)
-                                .and_then(|i| render::dem::Dem::new(&i, tj.encoding.as_str(), src.dem_factors))
+                            ("raster-dem", Some(b)) => pixels
+                                .filter(|_| is_simple_lossless_webp(b))
+                                .and_then(|p| render::dem::Dem::from_decoded(p, tj.encoding.as_str(), src.dem_factors))
+                                .or_else(|| {
+                                    image::Image::decode(b)
+                                        .and_then(|i| render::dem::Dem::new(&i, tj.encoding.as_str(), src.dem_factors))
+                                })
                                 .map(|d| TileData::Dem(Rc::new(d))),
                             ("vector", None) if tj.sparse => None,
                             _ if raster => None,
@@ -5681,13 +5699,31 @@ mod tests {
             }
         }
         let dem = r#"{"version":8,"sources":{"s":{"type":"raster-dem","tiles":["/t"]}},"layers":[{"id":"h","type":"hillshade","source":"s"}]}"#;
-        let heights = encode_png(&(0..64u8).flat_map(|i| [1, i * 3, i, 255]).collect::<Vec<_>>(), 8, 8).unwrap();
-        let expected = render(dem, &|r, url| r.provide(url, Some(&heights)));
-        let actual = render(dem, &|r, url| {
+        let height_rgba: Vec<u8> = (0..64u8).flat_map(|i| [1, i * 3, i, 255]).collect();
+        let heights_png = encode_png(&height_rgba, 8, 8).unwrap();
+        let heights_webp = encode_webp(&height_rgba, 8, 8).unwrap();
+        assert!(is_simple_lossless_webp(&heights_webp));
+        let expected = render(dem, &|r, url| r.provide(url, Some(&heights_png)));
+        // PNG DEM ignores host pixels and decodes from bytes.
+        let from_png = render(dem, &|r, url| {
             assert!(!r.wants_pixels(url));
-            r.provide_decoded(url, &heights, 4, 4, &rgba);
+            assert!(r.wants_dem_pixels(url));
+            r.provide_decoded(url, &heights_png, 4, 4, &rgba);
+            assert!(!r.wants_dem_pixels(url));
         });
-        assert_eq!(actual, expected);
+        assert_eq!(from_png, expected);
+        // Simple lossless WebP (VP8L) DEM uses host-decoded RGBA pixels directly.
+        let fake_vp8l_header = b"RIFF\x10\x00\x00\x00WEBPVP8L\x00\x00\x00\x00";
+        let from_vp8l_pixels = render(dem, &|r, url| {
+            assert!(r.wants_dem_pixels(url));
+            r.provide_decoded(url, fake_vp8l_header, 8, 8, &height_rgba);
+        });
+        assert_eq!(from_vp8l_pixels, expected);
+        // Wrong dimensions (non-square) on VP8L DEM fall back to decoding the WebP bytes.
+        let from_vp8l_fallback = render(dem, &|r, url| {
+            r.provide_decoded(url, &heights_webp, 4, 8, &[0u8; 4 * 8 * 4]);
+        });
+        assert_eq!(from_vp8l_fallback, expected);
     }
 
     #[test]
