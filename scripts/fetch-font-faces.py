@@ -19,6 +19,10 @@ PACKAGES = [
 ARIMO = ("arimo", "5.2.6", "0f67c9d031d88c9cf49928aab5de07532904691675a3484cc72160f3f4009c37cd8996a93c35ca69f9515f8643bb2c70908fe88b327dc999307412fbe4c167a1", ("latin",))
 
 
+# Declares weights 100 to 900 and defaults to 100.
+MONTSERRAT = ("montserrat", "6.0.0", "eef8450f34f76e925168084692833b3e242b5a7bf19afd0ed2984250bd3c41915ceff9a2f5101241312b68670e0fbe12a4353a3ce2f7b4442a5fe189851721bd", ("latin",))
+
+
 # Host fallback only. Keep the Noto 2.001 outlines used for the Linux
 # comparison independent of the declared WOFF2 faces in the GL JS styles.
 NOTO_REV = "20bc5918912503bc1537a407a694738c33c048aa"  # v20201206-phase3
@@ -49,10 +53,11 @@ def save(path, contents):
 
 def install(dest):
     noto = [(f"noto-sans-{s}", v, digest, (s, "latin") if s == "hebrew" else (s,)) for s, v, digest in PACKAGES]
-    for name, version, digest, subsets in [*noto, ARIMO]:
-        url = f"https://registry.npmjs.org/@fontsource/{name}/-/{name}-{version}.tgz"
+    static = [("fontsource", "400", *package) for package in [*noto, ARIMO]]
+    for scope, weight, name, version, digest, subsets in [*static, ("fontsource-variable", "wght", *MONTSERRAT)]:
+        url = f"https://registry.npmjs.org/@{scope}/{name}/-/{name}-{version}.tgz"
         data = fetch(url, digest)
-        files = ["LICENSE"] + [f"files/{name}-{lang}-400-normal.woff2" for lang in subsets]
+        files = ["LICENSE"] + [f"files/{name}-{lang}-{weight}-normal.woff2" for lang in subsets]
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
             for file in files:
                 with archive.extractfile(f"package/{file}") as src:

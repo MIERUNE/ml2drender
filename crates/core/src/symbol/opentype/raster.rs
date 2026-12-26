@@ -1,6 +1,7 @@
 use super::super::glyphs::{Glyph, Metrics};
 use super::{EM, MAX_SIDE, light, sdf};
 use harfrust::{Buffer, Feature, Font, ShapeOptions, ShaperFont, shape};
+use skrifa::{MetadataProvider, instance::Location};
 use std::sync::Arc;
 use swash::{
     scale::{ScaleContext, image::Image},
@@ -40,6 +41,8 @@ pub(super) struct Face {
     font: Font,
     key: swash::CacheKey,
     light: Option<light::Rasterizer>,
+    /// Selected position on the axes of a variable font.
+    location: Location,
     #[cfg(feature = "render-tests")]
     pub fixture: Option<FixtureRaster>,
 }
@@ -59,14 +62,24 @@ impl Face {
         if !(16..=16384).contains(&font.units_per_em()) {
             return None;
         }
+        // GL JS loads a face without a weight, which the browser draws at 400. The
+        // default of a variable font can differ (Noto Sans JP starts at 100).
+        let axes = skrifa::FontRef::from_index(&bytes, 0).ok()?.axes();
+        let location = axes.location([("wght", 400.)]);
+        let font = if axes.is_empty() {
+            font
+        } else {
+            font.instance_builder().normalized_coords(location.coords().iter().copied()).build()
+        };
         let key = swash::FontRef::from_index(&bytes, 0)?.key;
         // CFF, or TrueType the autohinter rejects, uses the swash outline path.
-        let light = if bytes.starts_with(b"OTTO") { None } else { light::Rasterizer::new(&bytes) };
+        let light = if bytes.starts_with(b"OTTO") { None } else { light::Rasterizer::new(&bytes, &location) };
         Some(Self {
             bytes,
             font,
             key,
             light,
+            location,
             #[cfg(feature = "render-tests")]
             fixture: None,
         })
@@ -127,10 +140,16 @@ impl Face {
                 && !bold
                 && em == EM
             {
-                light.raster(&self.bytes, id, offset)?
+                light.raster(&self.bytes, &self.location, id, offset)?
             } else {
                 let font = swash::FontRef { data: &self.bytes, offset: 0, key: self.key };
-                let mut outline = ctx.builder(font).size(em).hint(true).build().scale_outline(id)?;
+                let mut outline = ctx
+                    .builder(font)
+                    .size(em)
+                    .hint(true)
+                    .normalized_coords(self.location.coords().iter().map(|c| c.to_bits()))
+                    .build()
+                    .scale_outline(id)?;
                 if outline.is_empty() {
                     continue;
                 }
