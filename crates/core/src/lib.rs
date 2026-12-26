@@ -8380,6 +8380,41 @@ mod tests {
     }
 
     #[test]
+    fn projected_strips_keep_their_width_where_the_map_is_stretched() {
+        // Toward the antipode an azimuthal equidistant map stretches parallels far more than
+        // meridians, and turns directions between them. A solid line, painted from its center line,
+        // and one with hardly any gaps, painted as a strip, are as wide.
+        let area = |paint: &str| {
+            let line: Vec<String> = (0..=60).map(|i| format!("[{},{}]", 100 + i, -60.0 + 0.5 * i as f64)).collect();
+            let style = format!(
+                r##"{{"version":8,"sources":{{"g":{{"type":"geojson","data":{{"type":"LineString","coordinates":[{}]}}}}}},"layers":[{{"id":"l","type":"line","source":"g","paint":{{"line-color":"#000",{paint}}}}}]}}"##,
+                line.join(",")
+            );
+            let e = 20_020_000.0;
+            let view = reproject::ProjectedView {
+                projjson: test_crs::projected(
+                    "Azimuthal Equidistant",
+                    test_crs::WGS84,
+                    &[("Latitude of natural origin", 44.0)],
+                ),
+                bbox: [-e, -e, e, e],
+                bearing: 0.0,
+                width: 500,
+                height: 500,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            };
+            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
+            r.set_projected_view(&view).unwrap();
+            r.render().unwrap().iter().skip(3).step_by(4).map(|&a| a as f64 / 255.0).sum::<f64>()
+        };
+        let (center, strip) = (area(r#""line-width":4"#), area(r#""line-width":4,"line-dasharray":[1000,0.01]"#));
+        assert!(center > 100.0, "{center}");
+        assert!((strip / center - 1.0).abs() < 0.03, "{center} {strip}");
+    }
+
+    #[test]
     fn projected_lines_to_the_antipode_stop_at_the_edge() {
         // An ellipsoidal azimuthal equidistant (ESRI:54032) maps the last 0.6° of the equator before
         // the antipode onto a quarter of its outline: the equator (vertices every degree, like

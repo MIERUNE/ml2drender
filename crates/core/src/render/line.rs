@@ -1765,6 +1765,47 @@ struct VertexScratch {
     starts: Vec<usize>,
     point_of: Vec<u32>,
     broken: Vec<bool>,
+    turns: Vec<(f64, f64)>,
+}
+
+/// The rotation (sin, cos) from tile to screen of a line at each of its `points` (tile and projected
+/// position). It follows the line itself: a projection that is not conformal turns every direction
+/// differently, and a line widened along the turned tile normal would be too thin.
+fn line_rotations(points: &[(P, P, f64)], fallback: &super::RotationGrid, out: &mut Vec<(f64, f64)>) {
+    // The directions of the segment from `a` to `b` in both spaces.
+    let step = |a: &(P, P, f64), b: &(P, P, f64)| {
+        let unit = |a: P, b: P| {
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let l = d[0].hypot(d[1]);
+            (l > 0.0 && l.is_finite()).then(|| [d[0] / l, d[1] / l])
+        };
+        unit(a.0, b.0).zip(unit(a.1, b.1))
+    };
+    let segments = points.len().saturating_sub(1);
+    let closed = segments > 1 && points[0].0 == points[segments].0;
+    out.clear();
+    let mut before = if closed { step(&points[segments - 1], &points[segments]) } else { None };
+    for (i, p) in points.iter().enumerate() {
+        let after = match points.get(i + 1) {
+            Some(q) => step(p, q),
+            None if closed => step(&points[0], &points[1]),
+            None => None,
+        };
+        // Between both segments at a join, unless it turns back.
+        let both = before
+            .zip(after)
+            .map(|((t0, s0), (t1, s1))| ([t0[0] + t1[0], t0[1] + t1[1]], [s0[0] + s1[0], s0[1] + s1[1]]));
+        let long = |v: P| v[0] * v[0] + v[1] * v[1] > 0.01;
+        out.push(match both.filter(|&(t, s)| long(t) && long(s)).or(after).or(before) {
+            Some((t, s)) => {
+                let (sin, cos) = (t[0] * s[1] - t[1] * s[0], t[0] * s[0] + t[1] * s[1]);
+                let l = sin.hypot(cos);
+                (sin / l, cos / l)
+            }
+            None => fallback.at(p.0),
+        });
+        before = after;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1818,9 +1859,6 @@ fn draw_feature(
     let world_range = ctx.transform.warp().and_then(|w| w.world_range(&tf.tile));
     let clip_antimeridian = world_range.is_some();
     let [world_lo, world_hi] = world_range.unwrap_or_default().map(|x| x as f32);
-    // Vertices come in pairs on the same point: its projection and rotation.
-    type Frame = (P, (f64, f64));
-    let mut frame: Option<(P, Frame)> = None;
     // Choose the vertex loop once per line so the Mercator path has no
     // projected-distance bookkeeping or per-vertex rotation lookup.
     let extrude = |v: &Vertex| {
@@ -1899,7 +1937,7 @@ fn draw_feature(
     let all_near = rotations.is_some() && tile_smooth && b.vertices.iter().all(|v| near_tile(v.pos));
     let needs_along = rotations.is_some() && scale_x != 0.0;
     let needs_broken = rotations.is_some() && !all_near;
-    let VertexScratch { screen, extruded_x, points, starts, point_of, broken } = scratch;
+    let VertexScratch { screen, extruded_x, points, starts, point_of, broken, turns } = scratch;
     screen.clear();
     if clip_antimeridian && globe_warp.is_none() {
         let tile_px = ctx.tile_px(&tf.tile);
@@ -1925,55 +1963,50 @@ fn draw_feature(
                 _ => ctx.transform.world_to_screen(w),
             }
         };
-        if !needs_along && !needs_broken {
-            screen.extend(b.vertices.iter().map(|v| {
-                let (w, ox, oy) = extrude(v);
-                let (c, (sin, cos)) = match frame {
-                    Some((p, f)) if p == v.pos => f,
+        // Track projected distance for dashes and patterns. Adjacent paths can share an endpoint.
+        points.clear();
+        starts.clear();
+        point_of.clear();
+        screen.reserve(b.vertices.len());
+        point_of.reserve(b.vertices.len());
+        for path in b.paths() {
+            let start = points.len();
+            starts.push(start);
+            for v in path {
+                match points[start..].last() {
+                    Some(&(p, ..)) if p == v.pos => {}
+                    last => {
+                        let c = project_pt(v.pos, extrude(v).0);
+                        let d = last.map_or(0.0, |&(_, prev, d)| {
+                            // Steps to or from a point off the map (not drawn) add nothing.
+                            let step = ((c[0] - prev[0]).powi(2) + (c[1] - prev[1]).powi(2)).sqrt();
+                            d + if step.is_finite() { step } else { 0.0 }
+                        });
+                        points.push((v.pos, c, d));
+                    }
+                }
+                point_of.push(points.len() as u32 - 1);
+            }
+            line_rotations(&points[start..], rotations, turns);
+            let mut shift = None;
+            for (v, &i) in path.iter().zip(&point_of[screen.len()..]) {
+                let (pos, c, _) = points[i as usize];
+                let (sin, cos) = turns[i as usize - start];
+                let (_, ox, oy) = extrude(v);
+                let [tx, ty] = match shift {
+                    Some((at, t)) if at == i => t,
                     _ => {
-                        let f = (project_pt(v.pos, w), rotations.at(v.pos));
-                        frame = Some((v.pos, f));
-                        f
+                        let t = if tr == [0.0, 0.0] {
+                            tr
+                        } else {
+                            let (sin, cos) = rotations.at(pos);
+                            [tr[0] * cos - tr[1] * sin, tr[0] * sin + tr[1] * cos]
+                        };
+                        shift = Some((i, t));
+                        t
                     }
                 };
-                let (ox, oy) = (ox + tr[0], oy + tr[1]);
-                [c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]
-            }));
-        } else {
-            // Track projected distance for dashes and patterns. Adjacent paths can share an endpoint.
-            points.clear();
-            starts.clear();
-            point_of.clear();
-            screen.reserve(b.vertices.len());
-            point_of.reserve(b.vertices.len());
-            for path in b.paths() {
-                frame = None;
-                for v in path {
-                    let (w, ox, oy) = extrude(v);
-                    let (c, (sin, cos)) = match frame {
-                        Some((p, f)) if p == v.pos => f,
-                        _ => {
-                            let f = (project_pt(v.pos, w), rotations.at(v.pos));
-                            let d = match points.last() {
-                                Some(&(_, prev, d)) if frame.is_some() => {
-                                    // Steps to or from a point off the map (not drawn) add nothing.
-                                    let step = ((f.0[0] - prev[0]).powi(2) + (f.0[1] - prev[1]).powi(2)).sqrt();
-                                    d + if step.is_finite() { step } else { 0.0 }
-                                }
-                                _ => {
-                                    starts.push(points.len());
-                                    0.0
-                                }
-                            };
-                            frame = Some((v.pos, f));
-                            points.push((v.pos, f.0, d));
-                            f
-                        }
-                    };
-                    point_of.push(points.len() as u32 - 1);
-                    let (ox, oy) = (ox + tr[0], oy + tr[1]);
-                    screen.push([c[0] + (ox * cos - oy * sin) * dpr, c[1] + (ox * sin + oy * cos) * dpr]);
-                }
+                screen.push([c[0] + (ox * cos - oy * sin + tx) * dpr, c[1] + (ox * sin + oy * cos + ty) * dpr]);
             }
         }
     } else if let Some(warp) = globe_warp {

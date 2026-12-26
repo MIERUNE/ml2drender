@@ -338,6 +338,8 @@ pub struct Warp {
     reference_lng: f64,
     /// Mercator x (world = 1) of the projection's central meridian; `None` for longlat.
     central_x: Option<f64>,
+    /// Whether a point and its copy a world away project to the same place (azimuthal projections).
+    folds: bool,
     /// True when every output pixel has a finite Mercator x.
     pub all_valid: bool,
     rows: Rc<crate::projection::LatitudeCache>,
@@ -769,6 +771,7 @@ impl Warp {
             cols,
             reference_lng: 0.0,
             central_x: None,
+            folds: false,
             all_valid: false,
             rows: Default::default(),
             grids: Default::default(),
@@ -806,6 +809,13 @@ impl Warp {
         // The central meridian itself (not a world copy of it): `world_to_screen` measures
         // longitudes from it.
         warp.central_x = warp.proj.central_meridian().map(tile::mercator_x);
+        warp.folds = warp.central_x.is_some_and(|c| {
+            (1..20).map(|i| i as f64 / 20.0).any(|y| {
+                let [p, q, r] = [c, c + 1.0, c + 0.1].map(|x| warp.world_to_crs([x, y]));
+                // `r` tells how large the map is.
+                (p[0] - q[0]).hypot(p[1] - q[1]) < 1e-6 * (p[0] - r[0]).hypot(p[1] - r[1])
+            })
+        });
         // The zoom styles are evaluated and tiles are chosen at: CRS units per pixel read as Web
         // Mercator at the equator (OGC scale denominators), so all tiles of a grid level share it
         // wherever they are. A local scale would change across the view and seam neighboring tiles.
@@ -1093,6 +1103,7 @@ impl Warp {
             cols: self.cols,
             reference_lng: self.reference_lng,
             central_x: self.central_x,
+            folds: self.folds,
             all_valid: self.all_valid,
             rows: Rc::clone(&self.rows),
             grids: Rc::clone(&self.grids),
@@ -1201,7 +1212,7 @@ impl Warp {
         } else if self.is_globe() {
             Some([0.0, EXTENT])
         } else {
-            self.central_x.map(|c| [-0.5, 0.5].map(|d| (c + d - tile.wrap as f64) * EXTENT))
+            self.central_x.filter(|_| self.folds).map(|c| [-0.5, 0.5].map(|d| (c + d - tile.wrap as f64) * EXTENT))
         }
     }
 
