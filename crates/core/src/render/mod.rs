@@ -2064,12 +2064,9 @@ impl<'a> Ctx<'a> {
 
     /// Whether a filter pass already run for the layer's group selected no feature of the tile.
     /// Never runs the pass itself.
-    pub(crate) fn known_empty(&self, layer: &Layer, tf: &TileFeatures) -> bool {
+    pub(crate) fn known_empty(&self, layer: &Layer, tile: RenderTile) -> bool {
         layer.filter_batch.as_ref().is_some_and(|batch| {
-            self.filter_matches
-                .borrow()
-                .get(&(layer.filter_id, tf.tile))
-                .is_some_and(|m| m.features_for(batch).is_empty())
+            self.filter_matches.borrow().get(&(layer.filter_id, tile)).is_some_and(|m| m.features_for(batch).is_empty())
         })
     }
 

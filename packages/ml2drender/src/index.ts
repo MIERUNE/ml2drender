@@ -79,6 +79,11 @@ export interface InitOptions extends CommonInitOptions {
    * In blocking draws, discover glyphs as sources arrive, overlapping font I/O with slower tiles.
    * A custom `loadGlyphs` runs once no more tiles with labels are missing. With range URLs, each draw can
    * retain up to 32 MiB of early responses (1 MiB with zero TTL) until rasterization. Default false.
+   * A tile with exclusive use of its renderer can paint up to 4 MiB of its final pixels during a slow glyph
+   * request. One Wasm instance can hold one such output, including across renderers.
+   * Other draws continue loading and paint normally when ready.
+   * Painting pauses at the first visible symbol layer, skipping icon-only layers
+   * whose filters have already ruled out every feature on every tile.
    * Progressive views already consume arrivals as they render.
    */
   overlapGlyphs?: boolean;
@@ -138,6 +143,8 @@ interface WasmExports extends CacheExports {
   renderer_set_external_glyphs?(handle: number, enabled: number): void;
   renderer_needs(handle: number): number;
   renderer_glyph_needs?(handle: number): number;
+  renderer_prepare_base?(handle: number): number;
+  renderer_discard_base?(handle: number, ticket: number): void;
   renderer_labels_pending?(r: number): number;
   renderer_expire(handle: number): void;
   renderer_stale(handle: number): number;
@@ -911,6 +918,7 @@ class WasmBackend implements Backend {
     const ticket = ++this.lastTicket;
     this.tickets.add(ticket);
     let arrivals: Arrivals | undefined;
+    let prepared = false;
     try {
       const notify = !view.tiled && !source.length ? this.onInvalidate : undefined;
       if (notify && core.backgroundErrors?.size) {
@@ -934,31 +942,51 @@ class WasmBackend implements Backend {
         const urlCount = w.renderer_needs(core.handle);
         const urls = urlCount ? outputText(w).split('\n') : [];
         // In a blocking draw, a batch before the last tile with labels would only add another.
-        const wait = overlap && urls.length > 0 && this.loadGlyphs && w.renderer_labels_pending!(core.handle);
+        const wait = arrivals?.loadingGlyphs ||
+          (overlap && urls.length > 0 && this.loadGlyphs && w.renderer_labels_pending!(core.handle));
         const glyphCount = this.loadGlyphs && !wait ? w.renderer_glyph_needs!(core.handle) : 0;
         const glyphRequests = glyphCount ? readGlyphNeeds(w, glyphCount) : [];
         const total = urls.length + glyphRequests.length;
         if (!source.length) onLoading?.(!!notify && total > 0);
-        if (total === 0) break;
+        if (total === 0 && !arrivals?.loadingGlyphs) break;
         if (notify) {
           for (const url of urls) this.follow(core, url, ticket, notify, !!this.onArrival);
           if (glyphRequests.length) this.followGlyphs(core, glyphRequests, ticket, notify, !!this.onArrival);
           break;
         }
-        if (overlap && (arrivals || urls.length > 1)) {
-          arrivals ??= new Arrivals((this.ttlMs === 0 ? 1 : 32) * 1024 * 1024);
-          // Once a custom batch starts, drain this wave before collecting the remaining
-          // code points. This bounds fragmentation and avoids resubscribing on each arrival.
-          const loading = arrivals.wait(urls, this.glyphPattern,
-            (url, cache) => this.fetch(core, url, ticket, signal, cache), !glyphRequests.length);
-          if (glyphRequests.length) await Promise.all([loading, ...this.fetchGlyphBatches(core, glyphRequests, ticket, signal)]);
-          else await loading;
+        let loading: Promise<unknown>;
+        if (overlap && (arrivals || (urls.length > 0 && total > 1))) {
+          arrivals ??= new Arrivals((this.ttlMs === 0 ? 1 : 32) * 1024 * 1024,
+            url => this.snapshot.isTileDocument(url));
+          loading = arrivals.wait(urls, this.glyphPattern,
+            (url, cache) => this.fetch(core, url, ticket, signal, cache),
+            glyphRequests.length ? () => this.fetchGlyphBatches(core, glyphRequests, ticket, signal) : undefined);
         } else {
           if (round >= 32) throw new Error('Resource requests did not settle');
           const pending = urls.map((url) => this.fetch(core, url, ticket, signal));
           if (glyphRequests.length) pending.push(...this.fetchGlyphBatches(core, glyphRequests, ticket, signal));
-          await Promise.all(pending);
+          loading = Promise.all(pending);
         }
+        // Give cache hits a chance to finish. Only start CPU work after the loader has
+        // started, and never paint a core another draw may have moved in the meantime.
+        // The URL check avoids timers for unrelated loads. The core verifies dependencies
+        // again before painting, including URLs shared by a glyph range and a source.
+        if (overlap && view.tiled && !prepared && core.active === 1 && w.renderer_prepare_base &&
+            (this.ttlMs === 0 ? core.uses === 1 : w.renderer_discard_base) &&
+            (urls.length ? urls.every(url => this.glyphPattern?.test(url)) : glyphRequests.length || arrivals?.loadingGlyphs)) {
+          const uses = core.uses;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const slow = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(true), 1); });
+            if (await Promise.race([loading.then(() => false), slow]) && !signal?.aborted &&
+                !this.disposed && !core.retired && core.uses === uses && !brokenInstances.has(w)) {
+              prepared = !!w.renderer_prepare_base(core.handle);
+            }
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+        await loading;
       }
       throwIfAborted(signal);
       this.assertUsable();
@@ -976,6 +1004,7 @@ class WasmBackend implements Backend {
       arrivals?.close();
       // Mark the instance before release tries to trim tiles or free the core.
       if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
+      if (prepared && !brokenInstances.has(w)) w.renderer_discard_base?.(core.handle, ticket);
       throw error;
     } finally {
       this.tickets.delete(ticket);
