@@ -1,0 +1,84 @@
+---
+type: Measurement
+title: "Projected views during pans and overlapping requests"
+status: stable
+---
+
+# Projected views during pans and overlapping requests
+
+The ordinary Web Mercator camera can place MVT geometry in pixels with a scale, rotation and translation. A PROJJSON camera also builds an inverse mesh for coverage, derives curved tile masks and tests how much projected edges bend. Fills can require triangulation and subdivision before the renderer knows which polygons are on screen. The ordinary camera can postpone triangulation. Rendering EPSG:3857 through both paths helps separate that extra work from the choice of projection. The paths have different clipping and approximation rules.
+
+## Berlin replay
+
+We compared `3774ebd` with the reuse changes on macOS arm64, Rust 1.100.1 and Node 24.22.1. Bright v9 at z15 pans slightly across the intersection of four z14 Berlin vector tiles. The loader uses local fixtures, substitutes two missing fonts as in `scripts/bench.ts` and yields once per resource. This measures CPU work without network latency. A common zoom fixes the nominal scale at the equator. Ground coverage and visible features can differ across projections.
+
+The table shows median milliseconds over 31 pairs after six warmup pairs, with order alternating. Percentages are medians of paired ratios. The last column gives a second process's paired result. LRU retains tiles and buckets. The four-view case drops tiles between batches and interleaves four requests on one renderer. Each run compared RGBA byte for byte between revisions for all 703 output pairs, including warmups. All matched.
+
+| Camera | Size | Cache | Before (ms) | After (ms) | Change | Repeat |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Ordinary Web Mercator | 512 | LRU | 1.81 | 1.83 | +0.1% | −0.5% |
+| Ordinary Web Mercator | 1024 | LRU | 5.08 | 5.01 | +0.4% | −1.3% |
+| Projected EPSG:3857 | 512 | LRU | 3.34 | 2.55 | −24.6% | −25.2% |
+| Projected EPSG:3857 | 1024 | LRU | 13.16 | 12.86 | −4.0% | −2.7% |
+| LAEA Europe | 512 | LRU | 3.78 | 3.42 | −8.6% | −9.6% |
+| LAEA Europe | 1024 | LRU | 12.69 | 12.29 | −2.9% | −4.4% |
+| LCC Europe | 512 | LRU | 4.10 | 3.73 | −10.3% | −7.9% |
+| LCC Europe | 1024 | LRU | 13.41 | 13.04 | −2.8% | −2.6% |
+| Equal Earth | 512 | LRU | 5.50 | 3.95 | −20.4% | −21.0% |
+| Equal Earth | 1024 | LRU | 16.45 | 15.86 | −3.4% | −3.1% |
+| LAEA Europe | 1024 | None | 21.48 | 20.95 | −2.0% | −1.2% |
+| LAEA Europe, four views | 1024 | None | 76.09 | 72.07 | −5.2% | −5.7% |
+
+In a separate timing probe on the baseline, setting up one changed 1024 px LAEA camera took about 0.55 ms. Most of the difference persists during drawing. Layer subsets share work, so their individual timings cannot be added. The next useful comparison is projected fill and line drawing with the same tile retention, clipping and antialiasing settings.
+
+## What is reused
+
+- The Wasm host holds one parsed projection per instance. A camera also remembers its grid's zoom-zero scale. In the second run, 1,000 LAEA calls to `project` took 21.278 → 0.129 ms and `unproject` took 21.335 → 0.209 ms. The frame timings above already include the camera call. Bulk coordinate throughput does not predict frame speed.
+- In the original reuse benchmarks, cameras with identical PROJJSON shared the projection, latitude cache and up to eight 25 × 25 tile grids (about 78 KiB). The renderer still tests flatness and fits the screen-space transform for the current view. Adjacent interior cells with one owner emit a single span per row. Boundary cells retain individual tests.
+- The inverse mesh moves into shared storage without copying the nodes. While requests overlap, the renderer may retain three displaced views with less than 1 MiB total of nodes and PROJJSON. It excludes empty views, incomplete coverage and large edge caches. The last request releases inactive views.
+- Wasm linear memory in the four-view case went from 16.625 to 14 MiB. The largest increase across the single-view cases was 0.1875 MiB. These are allocated Wasm pages, excluding JS and host memory. The module grew by 3,561 bytes with `gzip -9n`.
+- A separate trial deferred triangulation when a flat polygon's bounding diagonal guaranteed that no edge needed subdivision. Gains were small and allocated memory grew from 17.1875 to 21 MiB on 1024 px LAEA and Equal Earth with LRU. This trial is excluded.
+
+## Reproduction
+
+Use two checkouts with the same Rust and Node versions and the render fixtures available in the candidate checkout. Build each from its own workspace root with the same Wasm flags.
+
+```sh
+cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm
+gzip -9nc target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm | wc -c
+```
+
+From the candidate checkout run the following twice, pointing to the baseline checkout.
+
+```sh
+node scripts/bench-projected.ts ../baseline 31
+node scripts/bench.ts base=../baseline head=. --filter 'LAEA|Conus Albers' --samples 5 --paired
+```
+
+The second command checks the existing fixed-camera workloads, including a raster case. All three images matched in the five-pair check. The Conus Albers timing was inconclusive.
+
+## Berlin follow-up with a larger grid cache
+
+At `3a71e32`, a stationary 1024 px EPSG:3857 view of the same intersection requested 16 projected grids every frame. The order repeated. An instrumented build counted 16 rebuilds per warm frame at both 8 and 12 entries, and zero at 16 and 24. This also happened with tile LRU enabled. In this case the 16-entry limit adds up to 78.125 KiB of grid coordinates per active CRS, allocated on demand. Larger footprints can still exceed the limit.
+
+With tile LRU enabled, the instrumented total for projected EPSG:3857 fills dropped from 6.43 to 3.63 ms, including a change from 2.75 to 0.03 ms in the grid check. Ordinary Mercator fills took 2.35 ms in the same run. Without tile retention the grid check runs during bucket construction. Its cost is included in the bucket time. Timings from instrumented and uninstrumented builds should be compared separately.
+
+The table compares the original limit of eight with sixteen in two runs of the Berlin replay above, with 21 measured pairs after six warm-up pairs per case. Times are full-view medians in milliseconds for the first run. Percentages are medians of paired changes. All RGBA buffers matched including warm-ups. The ordinary Web Mercator camera is a control.
+
+| Camera | px | Tile cache | Views | Eight | Sixteen | Paired | Repeat |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| web | 1024 | lru | 1 | 5.20 | 5.24 | 1.8% | 0.5% |
+| web | 1024 | none | 1 | 9.20 | 9.54 | 1.4% | -0.4% |
+| 3857 | 512 | lru | 1 | 2.64 | 2.66 | -0.3% | -1.1% |
+| 3857 | 1024 | lru | 1 | 13.08 | 10.56 | -20.6% | -22.3% |
+| 3857 | 1024 | none | 1 | 20.21 | 17.58 | -12.8% | -13.2% |
+| 3035 | 512 | lru | 1 | 3.51 | 3.58 | 4.6% | -0.4% |
+| 3035 | 1024 | lru | 1 | 12.62 | 11.67 | -7.2% | -6.0% |
+| 3035 | 1024 | none | 1 | 20.98 | 20.52 | -3.7% | -4.1% |
+| 3034 | 1024 | lru | 1 | 12.85 | 12.23 | -4.3% | 9.1% |
+| 3034 | 1024 | none | 1 | 21.77 | 21.07 | -3.2% | -3.2% |
+| 8857 | 1024 | lru | 1 | 15.22 | 11.92 | -21.4% | -20.4% |
+| 8857 | 1024 | none | 1 | 23.79 | 20.84 | -12.9% | -13.9% |
+| 3035 | 1024 | none | 4 | 70.40 | 67.22 | -4.8% | -5.1% |
+
+EPSG:3034 with LRU showed a 9.1% slowdown in the second run. Three isolated repeats of the 1024 px case with 41 measured pairs each gave −5.1%, −4.8% and −4.5%. The slowdown did not recur and its cause is unknown. Across the two full runs the largest increase in allocated Wasm pages was 0.0625 MiB. The 512 px cases showed no consistent benefit.

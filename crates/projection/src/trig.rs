@@ -59,7 +59,8 @@ fn k_cos(x: f64) -> f64 {
     one_minus + (((1.0 - one_minus) - hz) + z * r)
 }
 
-pub(crate) trait FastSinCos {
+/// Paired sine and cosine for projection calculations.
+pub trait FastSinCos {
     /// `sin_cos` with a single argument reduction (see the module documentation).
     fn fast_sin_cos(self) -> (f64, f64);
 }
@@ -137,7 +138,7 @@ mod tests {
 
 /// Two lanes of `fast_sin_cos` and of `exp` on wasm32 SIMD.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-pub(crate) mod x2 {
+pub mod x2 {
     use super::*;
     use core::arch::wasm32::*;
 
@@ -199,7 +200,7 @@ pub(crate) mod x2 {
 
     /// `fast_sin_cos` of both lanes, for |x| < `MEDIUM` (callers check).
     #[inline(always)]
-    pub(crate) fn sin_cos(x: v128) -> (v128, v128) {
+    pub fn sin_cos(x: v128) -> (v128, v128) {
         let k = f64x2_nearest(f64x2_mul(x, sp(std::f64::consts::FRAC_2_PI)));
         let r = f64x2_sub(
             f64x2_sub(f64x2_sub(x, f64x2_mul(k, sp(PIO2_1))), f64x2_mul(k, sp(PIO2_2))),
@@ -218,7 +219,7 @@ pub(crate) mod x2 {
 
     /// `exp` of both lanes for x in [−700, 700] (callers check).
     #[inline(always)]
-    pub(crate) fn exp(x: v128) -> v128 {
+    pub fn exp(x: v128) -> v128 {
         let k = f64x2_nearest(f64x2_mul(x, sp(std::f64::consts::LOG2_E)));
         let hi = f64x2_sub(x, f64x2_mul(k, sp(LN2_HI)));
         let lo = f64x2_mul(k, sp(LN2_LO));

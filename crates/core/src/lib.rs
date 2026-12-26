@@ -37,7 +37,6 @@ mod supercluster;
 mod symbol;
 mod tile;
 mod transition;
-mod trig;
 #[cfg(test)]
 mod vector_tests;
 pub use projection::Projection;
@@ -920,6 +919,7 @@ pub struct Renderer {
     /// Set by `set_projected_view` or by a style declaring `projection: { type: "globe" | ... }`:
     /// `view` is then the Mercator render of its rasters and DEMs, warped into it.
     projected: Option<ActiveProjection>,
+    suspended: Option<Vec<(reproject::ProjectedView, Rc<reproject::Warp>, View)>>,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
     keep_buckets: bool,
     // Armed by a low-memory trim or a move along a tile grid. Filled by
@@ -1453,6 +1453,7 @@ impl Renderer {
             collision_debug: false,
             text_quality: render::TextQuality::GlJs,
             projected: None,
+            suspended: None,
             keep_buckets: true,
             output_space: None,
             #[cfg(any(target_arch = "wasm32", test))]
@@ -2025,6 +2026,17 @@ impl Renderer {
         self.clock = ticket;
     }
 
+    /// Temporarily reuse small meshes while multiple requests share this renderer.
+    /// Disable when the last request finishes to release all inactive cameras.
+    #[doc(hidden)]
+    pub fn reuse_projected_views(&mut self, enabled: bool) {
+        if enabled {
+            self.suspended.get_or_insert_with(Vec::new);
+        } else {
+            self.suspended = None;
+        }
+    }
+
     /// Renders `view`, a box in a projected CRS, instead of a Mercator camera. Layers drawn from
     /// vertices (background, fill, line, circle, heatmap, symbol) and tiled rasters / DEMs are
     /// rendered directly into the projected output; image sources are rendered in Mercator and
@@ -2034,7 +2046,35 @@ impl Renderer {
             return Ok(());
         }
         let tiled = self.tiled();
-        let (warp, mercator) = reproject::Warp::new(view)?;
+        let previous = match &self.projected {
+            Some(ActiveProjection::Projected(v, warp)) if v.projjson == view.projjson => Some(warp.as_ref()),
+            _ => None,
+        };
+        let cached = self.suspended.as_mut().and_then(|views| {
+            let index = views.iter().position(|(v, _, _)| v == view)?;
+            Some(views.remove(index))
+        });
+        let (next, mercator) = if let Some((v, warp, camera)) = cached {
+            (ActiveProjection::Projected(v, warp), Some(camera))
+        } else {
+            let (warp, camera) = reproject::Warp::for_camera(view, previous)?;
+            (ActiveProjection::Projected(view.clone(), Rc::new(warp)), camera)
+        };
+        // Only keep siblings of this CRS. Together the three inactive
+        // cameras retain less than 1 MiB of nodes and PROJJSON.
+        if let Some(views) = &mut self.suspended {
+            if previous.is_none() {
+                views.clear();
+            } else if view.projjson.len() <= 32 * 1024
+                && previous.is_some_and(|w| w.can_suspend())
+                && let Some(ActiveProjection::Projected(v, warp)) = self.projected.take()
+            {
+                if views.len() == 3 {
+                    views.remove(0);
+                }
+                views.push((v, warp, self.view));
+            }
+        }
         // An empty warp keeps the previous Mercator view. Its cached sprite
         // and {ratio} tiles must stay at that view's density as well.
         if let Some(mercator) = mercator {
@@ -2042,7 +2082,7 @@ impl Renderer {
             self.view = mercator;
         }
         self.clock += 1;
-        self.replace_projection(Some(ActiveProjection::Projected(view.clone(), Rc::new(warp))));
+        self.replace_projection(Some(next));
         if view.tiled != tiled {
             *self.glyph_plan.get_mut() = None;
         }
@@ -5591,6 +5631,53 @@ mod tests {
         source["cluster"] = J::Bool(false);
         let unclustered = geojson_index(&data, &source).tile(0, 0, 0);
         assert_eq!(unclustered.features.len(), 2);
+    }
+
+    #[test]
+    fn interleaved_projected_cameras_reuse_only_matching_meshes() {
+        let style = r#"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Polygon","coordinates":[[[1.01,1.01],[1.025,1.01],[1.025,1.025],[1.01,1.025],[1.01,1.01]]]}}},"layers":[{"id":"a","type":"fill","source":"g"}]}"#;
+        let a = reproject::ProjectedView {
+            projjson: test_crs::geographic(),
+            bbox: [1., 1., 1.04, 1.04],
+            bearing: 0.,
+            width: 96,
+            height: 96,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        };
+        let b = reproject::ProjectedView { bearing: 23., margin: 3, pixel_ratio: 2., ..a.clone() };
+        let make = || Renderer::new(style, View::tile(0, 0, 0, 128)).unwrap();
+        let mut r = make();
+        r.set_projected_view(&a).unwrap();
+        let camera = r.view;
+        let first = Rc::clone(r.active_warp().unwrap());
+        let expected = r.render().unwrap();
+        assert!(expected.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+        r.reuse_projected_views(true);
+        r.set_projected_view(&b).unwrap();
+        assert!(Rc::ptr_eq(&first.grids, &r.active_warp().unwrap().grids));
+        let mut fresh = make();
+        fresh.set_projected_view(&b).unwrap();
+        assert!(r.render().unwrap() == fresh.render().unwrap());
+        let bad = reproject::ProjectedView { projjson: "{}".into(), ..a.clone() };
+        assert!(r.set_projected_view(&bad).is_err());
+        r.set_projected_view(&a).unwrap();
+        assert_eq!(r.view, camera);
+        assert!(Rc::ptr_eq(&first, r.active_warp().unwrap()));
+        assert!(r.render().unwrap() == expected);
+        for n in 1..=5 {
+            r.set_projected_view(&reproject::ProjectedView { bearing: n as f64, ..a.clone() }).unwrap();
+        }
+        assert_eq!(r.suspended.as_ref().unwrap().len(), 3);
+        r.set_projected_view(&a).unwrap();
+        assert!(!Rc::ptr_eq(&first, r.active_warp().unwrap()));
+        let other = reproject::ProjectedView { projjson: format!("{} ", a.projjson), ..a };
+        r.set_projected_view(&other).unwrap();
+        assert!(!Rc::ptr_eq(&first.grids, &r.active_warp().unwrap().grids));
+        assert!(r.suspended.as_ref().unwrap().is_empty());
+        r.reuse_projected_views(false);
+        assert!(r.suspended.is_none());
     }
 
     #[test]

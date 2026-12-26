@@ -570,14 +570,16 @@ GL JS evaluates the style at its own zoom on the projected grid, and hillshade s
 
 CRSs are given as PROJJSON (`GeographicCRS` or `ProjectedCRS`, or a `BoundCRS` or `CompoundCRS` of one, whose datum shift and vertical part are ignored). PROJ strings and WKT are not accepted. You can get PROJJSON from `projinfo -o PROJJSON -q EPSG:32654`, for example.
 
-- **Supported methods:** longlat, Transverse Mercator (UTM, national grids), Mercator (including Web Mercator), Lambert Conformal Conic, Albers Equal Area, Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator (variants A and B), Krovak (North Orientated), Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical, Cassini-Soldner, American Polyconic, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Miller Cylindrical and Geostationary Satellite (geos), including EPSG's spherical variants. Any ellipsoid, linear unit (e.g. US survey feet) and prime meridian works. A geographic CRS must use degrees from Greenwich. Results match PROJ 9.8 within a micrometre, except Cassini-Soldner, which follows EPSG's series (within 0.2 mm 1° from the central meridian).
+- **Supported methods:** longlat, Transverse Mercator (UTM, national grids), Mercator (including Web Mercator), Lambert Conformal Conic, Albers Equal Area, Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator (variants A and B), Krovak (North Orientated), Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical, Cassini-Soldner, American Polyconic, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Aitoff, Hammer, Eckert IV and VI, Miller Cylindrical, Gnomonic, Vertical Perspective and Geostationary Satellite (geos), including EPSG's spherical variants. Any ellipsoid, linear unit (e.g. US survey feet) and prime meridian works. A geographic CRS must use degrees from Greenwich. The reference tests use PROJ coordinates. Cassini-Soldner follows EPSG's series (within 0.2 mm of PROJ 1° from the central meridian).
+- For a world map, generate the CRS with `projinfo -q -o PROJJSON '+proj=eck4 +lon_0=0 +datum=WGS84 +type=crs'`. Other options include `eck6`, `aitoff` and `hammer`. Hammer supports the standard parameters (`W=0.5`, `M=1`).
+- Gnomonic (`gnom`) uses geodesic scale on ellipsoids and the central projection on spheres. Vertical Perspective (EPSG method 9838) follows PROJ's spherical `nsper` model with a positive viewpoint height in metres and zero height of the topocentric origin. For example, `projinfo -q -o PROJJSON '+proj=nsper +lat_0=35 +lon_0=140 +h=35785831 +datum=WGS84 +type=crs'` centers the view on Japan.
 - **TODO, not supported yet:**
-  - Gnomonic and Modified Azimuthal Equidistant (EPSG 9832).
+  - Modified Azimuthal Equidistant (EPSG 9832).
   - South- and west-orientated axes: Transverse Mercator (South Orientated) (EPSG 9808), Lambert Conic Conformal (West Orientated) (EPSG 9826) and Krovak (EPSG 9819, southing/westing). Krovak (North Orientated) works.
   - Other EPSG variants: Mercator (variant C) (EPSG 1044), Polar Stereographic (variant C) (EPSG 9830), Lambert Conic Conformal (2SP Belgium) (EPSG 9803), (2SP Michigan) (EPSG 1051) and Near-Conformal (EPSG 9817), Krovak Modified (EPSG 1042, 1043), Hyperbolic Cassini-Soldner (EPSG 9833), Transverse Mercator Zoned Grid System (EPSG 9824).
-  - National and local methods: New Zealand Map Grid (EPSG 9811), Laborde Oblique Mercator (EPSG 9813), Guam Projection (EPSG 9831) and Vertical Perspective (EPSG 9838).
+  - National and local methods: New Zealand Map Grid (EPSG 9811), Laborde Oblique Mercator (EPSG 9813) and Guam Projection (EPSG 9831).
   - Interrupted projections such as Interrupted Goode Homolosine.
-  - Other PROJ methods not listed above, such as Bonne, Van der Grinten, Eckert, Hammer and Aitoff.
+  - Other PROJ methods not listed above, such as Bonne, Van der Grinten and Eckert I, II, III and V.
   - Geographic CRSs with a prime meridian other than Greenwich or angles in units other than degrees.
   - Exact Cassini-Soldner (as PROJ 9) in place of EPSG's series.
 - **No datum transformations.** Style coordinates (WGS84) are projected as if they were lng/lat on the CRS's ellipsoid.
@@ -768,6 +770,7 @@ Known gaps include the following.
 ```
 
 - [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) is a Rust library with no network, files, async, threads or clocks (sans-IO). It reports the URLs it needs through `needs()` and works on the bytes the host passes to `provide()`. What it needs becomes known step by step: tiles first, then the text they contain, then the glyph ranges for that text.
+- [`crates/projection`](https://github.com/Kanahiro/ml2drender/tree/main/crates/projection) is the internal Rust crate `ml2d-projection`. It parses PROJJSON and projects coordinates without a renderer or style. The globe camera, tile selection, clipping and raster warping stay in `crates/core`.
 - [`crates/wasm`](https://github.com/Kanahiro/ml2drender/tree/main/crates/wasm) exposes the core through a plain C ABI, without wasm-bindgen.
 - [`packages/ml2drender`](https://github.com/Kanahiro/ml2drender/blob/main/packages/ml2drender/src/index.ts) hides WASM memory handling and the fetch loop behind the TypeScript API.
 
@@ -824,8 +827,11 @@ microseconds spent inside `render()`, excluding fixture loading and image
 comparison. Use these single samples to find expensive cases and confirm
 performance changes with repeated benchmarks.
 
+The renderer uses the Cargo package name `ml2drender`. Its CLI and host bindings use the `ml2drender-*` prefix. Libraries that work independently of the renderer, such as `ml2d-projection`, use `ml2d-*`.
+
 ```text
 crates/core/               rendering engine (sans-IO)
+crates/projection/         PROJJSON parsing and coordinate transforms (ml2d-projection)
 crates/wasm/               C ABI for WebAssembly
 crates/napi/               Node-API addon
 crates/python/             Python extension

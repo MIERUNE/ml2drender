@@ -625,6 +625,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml2d-projection"
+version = "0.0.0"
+dependencies = [
+ "geographiclib-rs",
+ "serde_json",
+]
+
+[[package]]
 name = "ml2drender"
 version = "0.0.0"
 dependencies = [
@@ -633,7 +641,6 @@ dependencies = [
  "earcut",
  "fearless_simd",
  "flatgeom",
- "geographiclib-rs",
  "harfrust",
  "i_overlay",
  "icu_segmenter",
@@ -643,6 +650,7 @@ dependencies = [
  "libc",
  "miniz_oxide 0.8.9",
  "ml-style-vm",
+ "ml2d-projection",
  "png",
  "proptest",
  "serde_core",
