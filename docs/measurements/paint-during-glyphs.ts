@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { MapRenderer } from '../../packages/ml2drender/src/index.ts';
+import { MapRenderer, type GlyphRequest } from '../../packages/ml2drender/src/index.ts';
 
-const [, , snapshot, tiles, previous, rounds = '11', waits = '25,0', coverage] = process.argv;
+const [, , snapshot, tiles, previous, rounds = '11', waits = '25,0', coverage, concurrency] = process.argv;
 assert(snapshot && tiles && previous, 'expected snapshot, tile directory and baseline .wasm');
 const binaries = [previous, 'packages/ml2drender/wasm/ml2drender_wasm.wasm'].map(file => readFileSync(file));
 const files = new Map<string, Uint8Array>();
@@ -23,11 +23,26 @@ function fixture(url: string) {
   return files.get(url)!;
 }
 
+function glyphBatches(pattern: string, requests: readonly GlyphRequest[]) {
+  return requests.map(({ font, codepoints }) => {
+    const ranges = new Set(codepoints.map(cp => cp & ~255));
+    return Buffer.concat([...ranges].map(lo =>
+      fixture(pattern.replace('{fontstack}', font).replace('{range}', lo + '-' + (lo + 255)))));
+  });
+}
+
 const median = (xs: number[]) => Number(xs.toSorted((a, b) => a - b)[xs.length >> 1].toFixed(2));
 const views = coverage === 'children'
   ? Array.from({ length: 16 }, (_, child) => ({ z: 16, dx: child % 4, dy: Math.floor(child / 4) }))
   : [14, 16].map(z => ({ z, dx: 0, dy: 0 }));
-for (const name of ['liberty', 'americana']) {
+if (coverage === 'shared' || coverage === 'separate') {
+  await concurrent(Number(concurrency), coverage === 'shared', waits === 'hold');
+} else {
+  for (const name of ['liberty', 'americana']) await replay(name);
+}
+console.log('Missing glyph ranges', substitutes.size);
+
+async function replay(name: string) {
   const style = JSON.parse(readFileSync(resolve(snapshot, 'styles', name + '.json'), 'utf8'));
   for (const { z, dx, dy } of views) for (const pixelRatio of [1, 2]) {
     const k = 2 ** (z - 14);
@@ -45,11 +60,7 @@ for (const name of ['liberty', 'americana']) {
             loadResource: async url => fixture(url),
             loadGlyphs: async requests => {
               calls++;
-              const batches = requests.map(({ font, codepoints }) => {
-                const ranges = new Set(codepoints.map(cp => cp & ~255));
-                return Buffer.concat([...ranges].map(lo =>
-                  fixture(style.glyphs.replace('{fontstack}', font).replace('{range}', lo + '-' + (lo + 255)))));
-              });
+              const batches = glyphBatches(style.glyphs, requests);
               if (latency) await delay(latency);
               delivered = performance.now();
               return batches;
@@ -81,4 +92,73 @@ for (const name of ['liberty', 'americana']) {
     }
   }
 }
-console.log('Missing glyph ranges', substitutes.size);
+
+// One zero-TTL renderer per request, or a single renderer serving the whole batch.
+// Use a fresh module for each variant. Wasm memory cannot shrink between batches.
+async function concurrent(count: number, shared: boolean, hold: boolean) {
+  assert(Number.isInteger(count) && count >= 1 && count <= 16);
+  const style = JSON.parse(readFileSync(resolve(snapshot, 'styles/liberty.json'), 'utf8'));
+  const variants = ['off', 'before', 'after'].map((mode, i) => ({
+    mode, wasm: new WebAssembly.Module(binaries[i === 1 ? 0 : 1]!),
+    times: [] as number[], prepared: [] as number[], peak: 0, held: 0, cold: 0,
+    painted: 0, observed: undefined as Record<string, unknown> | undefined,
+  }));
+  const expected: Buffer[] = [];
+  for (let i = -2; i < Number(rounds); i++) {
+    for (let j = 0; j < variants.length; j++) {
+      const v = variants[(i + j + variants.length) % variants.length]!;
+      const release = Promise.withResolvers<void>();
+      v.painted = 0;
+      const renderers = await Promise.all(Array.from({ length: shared ? 1 : count }, () =>
+        MapRenderer.init(style, {
+          wasm: v.wasm, overlapGlyphs: true, cache: { ttlMs: 0, reuseStyle: true }, imageDecoder: 'wasm',
+          loadResource: async url => fixture(url),
+          loadGlyphs: async requests => {
+            const batches = glyphBatches(style.glyphs, requests);
+            if (hold) await release.promise;
+            else await delay(25);
+            return batches;
+          },
+        })));
+      const w = (renderers[0] as any).backend.wasm;
+      const memory = () => w.memory.buffer.byteLength / 1048576;
+      // Compiled styles are cached by exports identity. Reuse the wrapper across rounds.
+      v.observed ??= { ...w, renderer_prepare_base: v.mode === 'off' ? undefined : (handle: number) => {
+        const result = w.renderer_prepare_base(handle);
+        v.painted += result;
+        return result;
+      } };
+      for (const renderer of renderers) {
+        const backend = (renderer as any).backend;
+        assert.equal(backend.wasm.memory, w.memory);
+        backend.wasm = v.observed;
+      }
+      const start = performance.now();
+      const drawing = Promise.all(Array.from({ length: count }, (_, k) =>
+        renderers[k % renderers.length]!.renderTile({
+          z: 16, x: 14552 * 4 + k % 4, y: 6452 * 4 + (k >> 2), tileSize: 512, pixelRatio: 2, margin: 0,
+        })));
+      if (hold) {
+        await delay(100);
+        if (i === -2) v.held = memory();
+        release.resolve();
+      }
+      const frames = await drawing;
+      const elapsed = performance.now() - start;
+      if (i === -2) v.cold = memory();
+      v.peak = Math.max(v.peak, memory());
+      if (i >= 0) {
+        v.times.push(elapsed);
+        v.prepared.push(v.painted);
+      }
+      for (const [k, frame] of frames.entries()) {
+        expected[k] ??= Buffer.from(frame.data);
+        assert.ok(expected[k]!.equals(Buffer.from(frame.data)), 'RGBA mismatch');
+      }
+      for (const renderer of renderers) renderer.dispose();
+    }
+  }
+  console.log(JSON.stringify({ count, shared, hold, substitutes: substitutes.size,
+    variants: variants.map(v => ({ mode: v.mode, cold: v.cold, peak: v.peak, held: v.held,
+      painted: median(v.prepared), ms: median(v.times) })) }));
+}

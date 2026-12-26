@@ -161,7 +161,7 @@ Concurrent requests for the same URL on one renderer share a download. Pass the 
 
 Try `overlapGlyphs: true` if a vector tile often arrives before a slower source such as hillshade. A custom `loadGlyphs` runs once all tiles with labels have arrived. While that batch is in flight, a TileJSON response can [start dependent tile requests](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#tilejson-arriving-during-a-custom-glyph-batch). It has no effect when the host returns all tiles in one response. For range URLs, a draw temporarily retains up to 32 MiB of early glyph responses (1 MiB with zero TTL) for additional characters in the same ranges. It releases them before drawing. For reuse across draws rely on the browser's HTTP cache or cache inside `loadResource`.
 
-Renderers with `cache.ttlMs: 0` share one WASM instance per module, and WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. Peak memory can still grow with the number of distinct tiles in flight. Where memory is tight, limit that number yourself:
+Renderers with `cache.ttlMs: 0` share one WASM instance per module, and WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. With `overlapGlyphs` and a custom glyph loader, [one tile per instance](docs/measurements/glyph-waterfall.md#one-waiting-output-per-wasm-instance) can hold up to 4 MiB of painted pixels while it waits. Other tiles finish loading and draw normally. Peak memory can still grow with the number of distinct tiles in flight. Where memory is tight, limit that number yourself:
 
 ```ts
 import pLimit from 'p-limit';

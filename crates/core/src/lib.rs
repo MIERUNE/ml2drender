@@ -790,6 +790,7 @@ fn reverse_fade(started_ms: f64, now_ms: f64, duration_ms: f64) -> f64 {
 #[cfg(any(target_arch = "wasm32", test))]
 thread_local! {
     static LIVE_RENDERERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OUTPUT_RESERVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -810,10 +811,33 @@ impl Drop for LiveRenderer {
     }
 }
 
+// At most one output may wait for I/O in a single-threaded Wasm instance.
+// A lone renderer can reserve storage before decoding. If it later paints
+// below the labels, the saved pixels inherit the same reservation.
+struct OutputReservation;
+
+impl OutputReservation {
+    fn acquire() -> Option<Self> {
+        #[cfg(any(target_arch = "wasm32", test))]
+        if OUTPUT_RESERVED.replace(true) {
+            return None;
+        }
+        Some(Self)
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl Drop for OutputReservation {
+    fn drop(&mut self) {
+        OUTPUT_RESERVED.set(false);
+    }
+}
+
 #[derive(Default)]
 struct FrameSpace {
     pixels: Vec<[u8; 4]>,
     depth: Vec<u8>,
+    reservation: Option<OutputReservation>,
 }
 
 /// A resource delivered through `Renderer::provide_part`. Declared font
@@ -842,6 +866,7 @@ struct PreparedBase {
     ticket: u64,
     next_layer: usize,
     pixels: Vec<[u8; 4]>,
+    _reservation: OutputReservation,
 }
 
 pub struct Renderer {
@@ -2770,9 +2795,11 @@ impl Renderer {
             let mut buffers = FrameSpace::default();
             // Allocate largest first. A smaller depth allocation can split
             // the one free block large enough for the color buffer.
+            let Some(reservation) = OutputReservation::acquire() else { return buffers };
             if len == 0 || len > MAX_BYTES / 4 || buffers.pixels.try_reserve_exact(len).is_err() {
                 return buffers;
             }
+            buffers.reservation = Some(reservation);
             // The previous frame is only a hint. The opaque pass decides
             // whether to use this capacity and initializes it then.
             if self.last_frame_used_depth && len <= MAX_BYTES / 5 {
@@ -3454,7 +3481,16 @@ impl Renderer {
             }
         }
         let Some(stop) = stop.filter(|i| *i > 0) else { return false };
-        self.render_inner(None, None, None, Some(stop)).is_ok() && self.prepared_base.is_some()
+        // Another renderer may have started since this draw reserved its frame.
+        // Never allocate a second waiting output or queue behind the first one.
+        let reservation = self
+            .output_space
+            .as_mut()
+            .and_then(std::cell::OnceCell::get_mut)
+            .and_then(|space| space.reservation.take())
+            .or_else(OutputReservation::acquire);
+        let Some(reservation) = reservation else { return false };
+        self.render_inner(None, None, None, Some((stop, reservation))).is_ok() && self.prepared_base.is_some()
     }
 
     fn render_inner(
@@ -3462,7 +3498,7 @@ impl Renderer {
         evict_before: Option<u64>,
         animation: Option<(&mut symbol::fade::Fades, f64)>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
-        prepare: Option<usize>,
+        prepare: Option<(usize, OutputReservation)>,
     ) -> Result<Vec<u8>, Error> {
         let prefix = self.prepared_base.take().filter(|base| {
             base.ticket == self.clock
@@ -3560,7 +3596,7 @@ impl Renderer {
         let mut output = |w, h| match background {
             Some((_, pixels)) => render::raster::Target::from_pixels(w, h, pixels.clone()),
             None => match reserved.take() {
-                Some(FrameSpace { mut pixels, depth }) => {
+                Some(FrameSpace { mut pixels, depth, .. }) => {
                     pixels.resize(w * h, clear.unwrap_or_default());
                     let mut target = render::raster::Target::from_pixels(w, h, pixels);
                     target.occ = depth;
@@ -3642,7 +3678,7 @@ impl Renderer {
         // neighboring pixels, and splitting fills into two passes would project outline rings twice.
         // Never bake later opaque layers into the snapshot. After resuming, draw
         // all remaining layers in style order without a depth buffer.
-        let opaque_visible = prepare.map_or(&visible[..], |stop| &visible[..stop]);
+        let opaque_visible = prepare.as_ref().map_or(&visible[..], |(stop, _)| &visible[..*stop]);
         let opaque_drawn = match &draw_warp {
             None if start != 0 => vec![false; self.style.layers.len()],
             None => self.opaque_pass(&mut target, &ctx, opaque_visible, &mut frame, clear.is_some()),
@@ -3692,18 +3728,26 @@ impl Renderer {
         // background, if present, is removed from this count at index zero.
         let mut opaque_above = opaque_drawn.iter().filter(|&&drawn| drawn).count();
         for (i, layer) in self.style.layers.iter().enumerate().skip(start) {
-            if prepare.is_some() && visible[i] && layer.layer_type() == &LayerType::Symbol {
+            if visible[i] && layer.layer_type() == &LayerType::Symbol {
                 // Earlier roads may already have evaluated the filters for arrows.
                 // Only cross an icon layer if every tile is known empty. A missing
                 // result leaves the layer for normal placement and drawing.
-                if !layer.layout_properties().is_set(expression::style::Layout::TextField)
+                if prepare.is_some()
+                    && !layer.layout_properties().is_set(expression::style::Layout::TextField)
                     && let Some(tiles) = layer.source().and_then(|name| frame.0.get(name))
                     && tiles.tiles.iter().all(|tile| ctx.known_empty(layer, *tile))
                 {
                     continue;
                 }
-                self.prepared_base = Some(PreparedBase { ticket: self.clock, next_layer: i, pixels: target.px });
-                return Ok(Vec::new());
+                if let Some((_, reservation)) = prepare {
+                    self.prepared_base = Some(PreparedBase {
+                        ticket: self.clock,
+                        next_layer: i,
+                        pixels: target.px,
+                        _reservation: reservation,
+                    });
+                    return Ok(Vec::new());
+                }
             }
             opaque_above -= usize::from(opaque_drawn[i]);
             // Once past the highest opaque layer (including its own translucent outline pass),
@@ -10309,6 +10353,48 @@ mod tests {
         let (f2, a2) = r.render_frame_ms(0, Some(801.0), 200.0).unwrap();
         assert!(!a2);
         assert_eq!(corner(&f2), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn output_reservation_follows_the_static_base_until_resume_or_cancellation() {
+        let view = View::tile(0, 0, 0, 128);
+        let style = serde_json::json!({
+            "version":8, "glyphs":"/{fontstack}/{range}",
+            "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[
+                {"id":"bg","type":"background","paint":{"background-color":"red"}},
+                {"id":"label","type":"symbol","source":"g",
+                 "layout":{"text-field":"A","text-font":["Test Font"]}}
+            ]
+        })
+        .to_string();
+        let make = || {
+            let mut r = Renderer::new(&style, view).unwrap();
+            r.set_keep_buckets(false);
+            r.set_external_glyphs(true);
+            r
+        };
+        let mut first = make();
+        assert!(first.needs().is_empty());
+        let ptr = first.output_space.as_ref().unwrap().get().unwrap().pixels.as_ptr();
+        let mut second = make();
+        assert!(!second.prepare_base(), "the first renderer has already reserved output");
+        assert!(first.prepare_base());
+        assert_eq!(first.prepared_base.as_ref().unwrap().pixels.as_ptr(), ptr);
+        assert!(!second.prepare_base(), "the same reservation now belongs to the pixels");
+        first.provide_glyphs("Test Font", &[65], None);
+        assert!(!second.prepare_base(), "delivery alone does not release the pixels");
+        let reference = first.render().unwrap();
+        assert!(second.prepare_base(), "resuming the first draw releases its reservation");
+        assert!(!make().prepare_base());
+        second.set_view(View { center: [20., 0.], ..view });
+        let mut third = make();
+        assert!(third.prepare_base(), "changing the view releases the old base");
+        drop(third);
+        let mut last = make();
+        assert!(last.prepare_base(), "dropping a pending draw releases the reservation");
+        last.provide_glyphs("Test Font", &[65], None);
+        assert!(last.render().unwrap() == reference);
     }
 
     #[test]

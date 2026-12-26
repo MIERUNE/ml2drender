@@ -473,3 +473,61 @@ test('overlapping tiles share the glyph batch but keep their own output sizes', 
     }
   }
 });
+
+test('one waiting output per Wasm instance, reusable after abort or render', { timeout: 5000 }, async () => {
+  const tile = { z: 0, x: 0, y: 0, tileSize: 128, pixelRatio: 1, margin: 0 };
+  const map: StyleSpecification = {
+    ...style,
+    layers: [{ id: 'dot', type: 'circle', source: 'a' }, ...style.layers],
+  };
+  const ref = await MapRenderer.init(map, { wasm, loadResource: async url => load(url) });
+  const expected = (await ref.renderTile(tile)).data;
+  ref.dispose();
+  const start = async (module: WebAssembly.Module) => {
+    const gate = Promise.withResolvers<void>();
+    const attempt = Promise.withResolvers<number>();
+    const controller = new AbortController();
+    const r = await MapRenderer.init(map, {
+      wasm: module, overlapGlyphs: true, cache: { ttlMs: 0 },
+      loadResource: async url => load(url),
+      loadGlyphs: async () => { await gate.promise; return [font]; },
+    });
+    const backend = (r as any).backend;
+    const w = backend.wasm;
+    backend.wasm = { ...w, renderer_prepare_base(handle: number) {
+      const result = w.renderer_prepare_base(handle);
+      attempt.resolve(result);
+      return result;
+    } };
+    const image = r.renderTile(tile, { signal: controller.signal }).finally(() => r.dispose());
+    return { gate, attempt, controller, image, memory: w.memory };
+  };
+  const other = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+  const draws = await Promise.all(Array.from({ length: 8 }, () => start(wasm)));
+  const parallel = await start(other);
+  try {
+    assert.ok(draws.every(d => d.memory === draws[0]!.memory));
+    assert.notEqual(parallel.memory, draws[0]!.memory);
+    const attempts = await Promise.all(draws.map(d => d.attempt.promise));
+    assert.equal(attempts.filter(Boolean).length, 1);
+    assert.equal(await parallel.attempt.promise, 1);
+    const winner = draws[attempts.indexOf(1)]!;
+    winner.controller.abort(new Error('cancel owner'));
+    await assert.rejects(winner.image, /cancel owner/);
+    for (let i = 0; i < 2; i++) {
+      const next = await start(wasm);
+      try {
+        assert.equal(await next.attempt.promise, 1);
+      } finally {
+        next.gate.resolve();
+      }
+      assert.deepEqual((await next.image).data, expected);
+    }
+    for (const d of [...draws, parallel]) {
+      d.gate.resolve();
+      if (d !== winner) assert.deepEqual((await d.image).data, expected);
+    }
+  } finally {
+    for (const d of [...draws, parallel]) d.gate.resolve();
+  }
+});

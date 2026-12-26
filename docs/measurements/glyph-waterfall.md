@@ -8,6 +8,32 @@ status: draft
 
 The browser demo enables `overlapGlyphs` for blocking Wasm draws. A short-lived host can opt in with the same option and use its own `loadGlyphs` callback. The best case is a label-bearing tile that arrives well before an independent resource. With `loadGlyphs`, the renderer waits until no more tiles with labels are missing, so that one batch covers all characters. Late label tiles therefore gain nothing with that loader, but they no longer cost another batch.
 
+## One waiting output per Wasm instance
+
+With zero TTL, separate renderers using the same Wasm module share an instance. A check on one renderer's request count cannot see the other renderers. The core now shares one reservation between early frame allocation and static painting during glyph I/O. Only a lone renderer can reserve an empty output buffer. A rendered prefix can take over that reservation or claim a free one. The saved pixels occupy at most 4 MiB. Other requests keep fetching and draw when ready. Resuming, invalidating or dropping the pending draw frees its reservation. The rule applies separately to each single-threaded Wasm instance. It does not bound total linear memory or impose a shared limit on native threads.
+
+Tokyo Liberty z16, 512 CSS pixels at 2×, zero margin, zero TTL and a custom glyph loader with 25 ms simulated latency. Each request used a separate renderer on the same instance. The three columns show peak Wasm linear memory in MiB and median wall time in ms for the entire batch. All three ran the same host code with glyph request overlap enabled. The control omitted the optional paint export. The uncapped build (`50ea63a`) already contains the lone-renderer rule for empty frame buffers.
+
+| Requests | No early paint (MiB / ms) | Uncapped (MiB / ms) | One reservation (MiB / ms) |
+|---:|---:|---:|---:|
+| 1 | 27.81 / 41.92 | 19.63 / 33.66 | 19.63 / 33.23 |
+| 4 | 47.81 / 81.73 | 52.13 / 61.39 | 38.88 / 74.71 |
+| 8 | 61.00 / 132.38 | 71.69 / 115.43 | 52.00 / 125.95 |
+
+The guard saved 19.69 MiB at eight concurrent requests while adding 10.52 ms to batch completion versus unrestricted early painting. Holding all eight glyph responses for 100 ms increased the uncapped peak to 81.63 MiB. The guarded build still peaked at 52.00 MiB. With four or eight simultaneous requests on a single renderer, the host already skips early painting. All three variants peaked at 33.69 and 34.31 MiB respectively in that control. Linear memory includes allocator effects and cannot shrink. A lower peak than the control is not guaranteed.
+
+Run the following from the candidate checkout using the fixtures and build instructions below with `50ea63a` as the baseline. Each invocation starts a fresh Node process. Each variant uses a separate module, reuses its compiled style across batches and runs in rotating order. Peak memory includes two warm-up batches per variant. Times exclude both warm-ups and renderer initialization. All 603 draws matched the corresponding RGBA reference, including warm-ups. Up to 28 missing glyph ranges used substitute PBFs. Real network and production workloads remain untested.
+
+```sh
+for n in 1 4 8; do
+  node docs/measurements/paint-during-glyphs.ts "$SNAPSHOT" "$TILES" "$BASELINE_WASM" 7 25 separate "$n"
+done
+for n in 4 8; do
+  node docs/measurements/paint-during-glyphs.ts "$SNAPSHOT" "$TILES" "$BASELINE_WASM" 3 25 shared "$n"
+done
+node docs/measurements/paint-during-glyphs.ts "$SNAPSHOT" "$TILES" "$BASELINE_WASM" 1 hold separate 8
+```
+
 ## Painting a static tile during a glyph request
 
 The first experiment prepared just fill and line buckets. With zero TTL the median cost of preparing both on a Tokyo tile was 0.56–0.61 ms at z14 and 0.15–0.19 ms at z16 (11 runs, no artificial delay). The extra Wasm export in that experiment is unnecessary for the second approach.

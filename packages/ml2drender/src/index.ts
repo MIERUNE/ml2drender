@@ -80,7 +80,9 @@ export interface InitOptions extends CommonInitOptions {
    * A custom `loadGlyphs` runs once no more tiles with labels are missing. With range URLs, each draw can
    * retain up to 32 MiB of early responses (1 MiB with zero TTL) until rasterization. Default false.
    * A zero-TTL tile can also paint up to 4 MiB of its final pixels during a slow custom glyph
-   * request. Painting pauses at the first visible symbol layer, skipping icon-only layers
+   * request. One Wasm instance can hold one such output, including across renderers.
+   * Other draws continue loading and paint normally when ready.
+   * Painting pauses at the first visible symbol layer, skipping icon-only layers
    * whose filters have already ruled out every feature on every tile.
    * Progressive views already consume arrivals as they render.
    */
