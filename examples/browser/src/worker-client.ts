@@ -1,6 +1,6 @@
 import type { Crs, SourceTile, Tile, View } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
-import type { WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
+import type { GlyphOptions, WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
 
 type TileImage = Pick<Extract<WorkerResponse, { kind: 'image' }>, 'bitmap' | 'renderMs' | 'loading' | 'fading'>;
 type SourceData = Pick<Extract<WorkerResponse, { kind: 'source' }>, 'data' | 'renderMs'>;
@@ -41,17 +41,18 @@ export class TileWorker {
     }
   }
 
-  private readonly slots: Slot[] = Array.from({ length: WORKER_COUNT }, () => ({
-    active: new Map(),
-    waiting: new Set(),
-    draining: false,
-    worker: new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module' }),
-  }));
+  private readonly slots: Slot[];
   onInvalidate?: () => void;
   private generation = 0;
   private nextId = 0;
 
-  constructor() {
+  constructor(workers = WORKER_COUNT) {
+    this.slots = Array.from({ length: Math.min(workers, WORKER_COUNT) }, () => ({
+      active: new Map(),
+      waiting: new Set(),
+      draining: false,
+      worker: new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module' }),
+    }));
     for (const slot of this.slots) {
       slot.worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
         const response = event.data;
@@ -100,7 +101,15 @@ export class TileWorker {
     slot.active.clear();
   }
 
-  async init(style: StyleSpecification, continuous = false): Promise<void> {
+  /** Stops the workers and frees their memory. The object cannot be used again. */
+  dispose() {
+    for (const slot of this.slots) {
+      this.rejectAll(slot, new Error('Disposed'));
+      slot.worker.terminate();
+    }
+  }
+
+  async init(style: StyleSpecification, continuous = false, glyphs?: GlyphOptions): Promise<void> {
     const replaced = new Error('Style changed');
 
     const generation = ++this.generation;
@@ -118,7 +127,7 @@ export class TileWorker {
       const progressive = continuous && index === 0;
       const animate = progressive && !matchMedia('(prefers-reduced-motion: reduce)').matches;
       const cache = progressive ? { ttlMs: Infinity } : CACHE;
-      slot.worker.postMessage({ kind: 'init', generation, style, cache, continuous: progressive, symbolFadeDuration: animate ? 180 : 0 } satisfies WorkerRequest);
+      slot.worker.postMessage({ kind: 'init', generation, style, cache, glyphs, continuous: progressive, symbolFadeDuration: animate ? 180 : 0 } satisfies WorkerRequest);
     })));
   }
 

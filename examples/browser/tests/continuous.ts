@@ -38,7 +38,7 @@ test('continuous views stay at full scale and skip intermediate cameras while bu
       });
     },
   };
-  const stop = continuousView(map as never, worker as never, undefined, 2, () => {}, () => {}, assert.fail);
+  const stop = continuousView(map as never, worker as never, () => ({}), 2, () => {}, () => {}, assert.fail);
   await Promise.resolve();
   finish!();
   await Promise.resolve();
