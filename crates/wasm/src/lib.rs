@@ -430,6 +430,15 @@ pub unsafe extern "C" fn renderer_needs(r: *mut Renderer) -> usize {
     needs.len()
 }
 
+/// Whether tiles or documents that may add labels are still missing.
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_labels_pending(r: *mut Renderer) -> u32 {
+    unsafe { &*r }.labels_pending() as u32
+}
+
 /// Writes missing glyphs by font stack to the output buffer; returns the font stack count.
 /// Format: repeated `(font_len: u32le, font_utf8, cp_count: u32le, codepoints: [u32le])`.
 ///
@@ -452,15 +461,6 @@ pub unsafe extern "C" fn renderer_glyph_needs(r: *mut Renderer) -> usize {
         }
     }
     set_out(out);
-/// Whether tiles or documents that may add labels are still missing.
-///
-/// # Safety
-/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn renderer_labels_pending(r: *mut Renderer) -> u32 {
-    unsafe { &*r }.labels_pending() as u32
-}
-
     needs.len()
 }
 
