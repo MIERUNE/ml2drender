@@ -197,30 +197,135 @@ impl Sterea {
 }
 
 /// Azimuthal equidistant: geodesic distance and azimuth from the origin, like PROJ's aeqd.
+///
+/// `world_row`, for drawing, uses Vincenty's series on the auxiliary sphere with the origin's part
+/// computed once. It stays within a few millimetres of `Geodesic`, which takes about ten times as long
+/// per point on wasm32.
 #[derive(Debug)]
 pub(super) struct Aeqd {
-    geod: Geodesic,
+    f: f64,
+    b: f64,
+    /// The second eccentricity squared.
+    ep2: f64,
+    /// Sine and cosine of the origin's reduced latitude.
+    origin: (f64, f64),
     lat_0: f64,
+    /// Exact, also for points near the antipode, where the iteration of `forward_row` does not converge.
+    geod: Geodesic,
     /// Distances from here (π·b) on are off the map, like d3's `clipAngle(180 − ε)`: the antipode's
     /// cut locus starts there (for an equatorial origin, the equator within f·180° of the antipode,
     /// which spreads over the outline), and segments into it would cut across the map.
-    max: f64,
+    pub(super) max: f64,
+}
+
+/// Sine and cosine of the reduced latitude.
+fn reduced_latitude(f: f64, (sin, cos): (f64, f64)) -> (f64, f64) {
+    let sin = sin * (1.0 - f);
+    let n = hypot(sin, cos);
+    (sin / n, cos / n)
+}
+
+/// Sine and cosine of a turn of at most 0.02.
+fn small_sin_cos(d: f64) -> (f64, f64) {
+    let d2 = d * d;
+    (d * (1.0 - d2 / 6.0 * (1.0 - d2 / 20.0)), 1.0 - d2 / 2.0 * (1.0 - d2 / 12.0 * (1.0 - d2 / 30.0)))
 }
 
 impl Aeqd {
     pub(super) fn new(el: Ellipsoid, lat_0: f64) -> Aeqd {
         let b = el.a * (1.0 - el.e * el.e).sqrt();
-        Aeqd { geod: Geodesic::new(el.a, 1.0 - b / el.a), lat_0, max: PI * b }
+        let f = 1.0 - b / el.a;
+        Aeqd {
+            f,
+            b,
+            ep2: (el.a * el.a - b * b) / (b * b),
+            origin: reduced_latitude(f, lat_0.to_radians().fast_sin_cos()),
+            lat_0,
+            geod: Geodesic::new(el.a, f),
+            max: PI * b,
+        }
     }
+
+    /// Vincenty's A and B from the squared cosine of the geodesic's azimuth at the equator.
+    fn series(&self, cos2_alpha: f64) -> (f64, f64) {
+        let q = (1.0 + cos2_alpha * self.ep2).sqrt();
+        let k = (q - 1.0) / (q + 1.0);
+        let k2 = k * k;
+        ((1.0 + k2 / 4.0 + k2 * k2 / 64.0) / (1.0 - k), k * (1.0 - 3.0 / 8.0 * k2))
+    }
+
+    /// Longitude on the auxiliary sphere less the longitude on the ellipsoid.
+    fn longitude_excess(&self, sin_alpha: f64, cos2_alpha: f64, sigma: f64, (ss, cs): (f64, f64), c2m: f64) -> f64 {
+        let c = self.f / 16.0 * cos2_alpha * (4.0 + self.f * (4.0 - 3.0 * cos2_alpha));
+        (1.0 - c) * self.f * sin_alpha * (sigma + c * ss * (c2m + c * cs * (2.0 * c2m * c2m - 1.0)))
+    }
+
+    /// Vincenty's Δσ.
+    fn arc_excess(b: f64, (ss, cs): (f64, f64), c2m: f64) -> f64 {
+        let e = 2.0 * c2m * c2m - 1.0;
+        b * ss * (c2m + b / 4.0 * (cs * e - b / 6.0 * c2m * (4.0 * ss * ss - 3.0) * (2.0 * e - 1.0)))
+    }
+
     pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
         let (s, azi, _, _): (f64, f64, f64, f64) =
             self.geod.inverse(self.lat_0, 0.0, phi.to_degrees(), lam.to_degrees());
-        if s >= self.max {
+        if !(s < self.max) {
             return [f64::NAN; 2];
         }
         let (sin, cos) = azi.to_radians().fast_sin_cos();
         [s * sin, s * cos]
     }
+
+    #[inline]
+    pub(super) fn world_row(&self, lam: (f64, f64), y: f64, cache: &LatitudeCache) -> [f64; 2] {
+        self.forward_row(lam, cache.mercator_sin_cos(y))
+    }
+
+    /// From the sines and cosines of the longitude and latitude.
+    pub(super) fn forward_row(&self, (sin_lam, cos_lam): (f64, f64), sc: (f64, f64)) -> [f64; 2] {
+        let (su1, cu1) = self.origin;
+        let (su2, cu2) = reduced_latitude(self.f, sc);
+        let (ss12, cc12) = (su1 * su2, cu1 * cu2);
+        let (mut excess, mut sigma, mut last) = (0.0, 0.0, None);
+        for _ in 0..8 {
+            let (sd, cd) = small_sin_cos(excess);
+            let (so, co) = (sin_lam * cd + cos_lam * sd, cos_lam * cd - sin_lam * sd);
+            let (x, y) = (cu2 * so, cu1 * su2 - su1 * cu2 * co);
+            let (ss, cs) = (hypot(x, y), ss12 + cc12 * co);
+            if ss < 1e-14 && cs > 0.0 {
+                return [0.0; 2];
+            }
+            match last.replace((ss, cs)) {
+                None => sigma = ss.atan2(cs),
+                // A small turn from the last step, whose arcsine is cheaper.
+                Some((ps, pc)) => {
+                    let t: f64 = ss * pc - cs * ps;
+                    if t.abs() > 0.02 {
+                        break;
+                    }
+                    let t2 = t * t;
+                    sigma += t * (1.0 + t2 / 6.0 * (1.0 + 0.45 * t2));
+                }
+            }
+            if !(sigma < 3.05) {
+                break;
+            }
+            let sin_alpha = cc12 * so / ss;
+            let cos2_alpha = 1.0 - sin_alpha * sin_alpha;
+            let c2m = if cos2_alpha > 1e-15 { cs - 2.0 * ss12 / cos2_alpha } else { 0.0 };
+            let next = self.longitude_excess(sin_alpha, cos2_alpha, sigma, (ss, cs), c2m);
+            let change = (next - excess).abs();
+            excess = next;
+            // The next step's change would be about `f` times this one.
+            if change < 1e-11 {
+                let (a, b) = self.series(cos2_alpha);
+                let k = self.b * a * (sigma - Self::arc_excess(b, (ss, cs), c2m)) / ss;
+                return [x * k, y * k];
+            }
+        }
+        self.forward(sin_lam.atan2(cos_lam), sc.0.atan2(sc.1))
+    }
+
     pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let s = hypot(x, y);
         if s < 1e-10 {
@@ -256,8 +361,17 @@ impl Ortho {
         Ortho { a: el.a, es, lat_0, sinph0, cosph0, nu0: 1.0 / (1.0 - es * sinph0 * sinph0).sqrt() }
     }
     pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        let (sinphi, cosphi) = phi.fast_sin_cos();
-        let (sinlam, coslam) = lam.fast_sin_cos();
+        self.forward_row(lam.fast_sin_cos(), phi.fast_sin_cos())
+    }
+
+    #[inline]
+    pub(super) fn world_row(&self, lam: (f64, f64), y: f64, cache: &LatitudeCache) -> [f64; 2] {
+        self.forward_row(lam, cache.mercator_sin_cos(y))
+    }
+
+    /// From the sines and cosines of the longitude and latitude.
+    #[inline]
+    fn forward_row(&self, (sinlam, coslam): (f64, f64), (sinphi, cosphi): (f64, f64)) -> [f64; 2] {
         // The surface's normal away from the viewer.
         if sinphi * self.sinph0 + cosphi * self.cosph0 * coslam < -1e-10 {
             return [f64::NAN; 2];
