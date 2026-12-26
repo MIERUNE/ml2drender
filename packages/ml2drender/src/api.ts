@@ -294,7 +294,7 @@ export interface InitOptions {
    * documents while it downloads them again, then asks for a redraw. Its sprites and glyphs do not expire.
    * With 0, a render also drops each layer bucket once drawn, which lowers its peak memory
    * (e.g. on Cloudflare Workers, whose 128 MB includes WASM memory, which never shrinks).
-   * Fetched bytes are not cached: rely on the HTTP cache, or cache in `loadResource`.
+   * For byte reuse across draws, rely on the HTTP cache or cache in `loadResource`.
    */
   cache?: {
     /** Milliseconds; 0 or `Infinity` included. Default: 300 000 (5 minutes). */
@@ -718,6 +718,7 @@ export class StyleSnapshot {
   #revision = 0;
 
   get revision(): number { return this.#revision; }
+  get glyphs(): string | undefined { return this.#base.glyphs; }
   // The compiled snapshot excludes the edits replayed on a fresh core.
   get baseLayerCount(): number { return this.#originalOrder?.length ?? this.#base.layers.length; }
 

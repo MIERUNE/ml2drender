@@ -124,6 +124,7 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `cache.reuseStyle` | `false` without an explicit cache | Wasm only. Reuse up to four compiled styles per instance within an estimated 32 MiB, including exact JSON keys and inline GeoJSON indexes. An explicit cache enables this within its own budget. Set `false` to opt out for a particular renderer. |
 | `cache.shared` | none | Wasm only, with `ttlMs: 0`. Pass a cache from `createCache()` to share compiled base styles, decoded glyphs and sprite sheets across renderers. |
 | `cache.reuseSprites` | `true` | Wasm only, with `cache.shared`. Set `false` when the loader serves request-specific images under a fixed sprite URL. |
+| `overlapGlyphs` | `false` | Wasm only. Start glyph requests while slower sources are still loading in a blocking draw. The browser demo enables this. Progressive views already react to arrivals. |
 | `loadGlyphs` | none | Wasm only. `(requests, signal)` receives the missing characters of a draw as `{ font, codepoints }[]` and returns one glyph PBF (or `null`) for each, in the same order. Without it, glyphs come from `loadResource` in ranges of 256 characters. |
 | `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. At zero TTL, only explicitly shared glyphs and sprite sheets can survive the last render among downloaded resources. |
 
@@ -156,7 +157,9 @@ For vector sources with `sparse: true`, a missing tile triggers a search for the
 
 For vector sources with `promoteId`, filters, sort keys and symbol text and icon selection use the original MVT ID. Paint expressions use the promoted ID.
 
-Concurrent requests for the same URL are fetched once. Fetched bytes are not cached: rely on the browser's HTTP cache, or cache inside `loadResource` (for example with the Cache API on Workers).
+Concurrent requests for the same URL on one renderer share a download. Pass the request's `AbortSignal` to `renderTile(tile, { signal })` or `renderView(view, { signal })`. Forward the signal that the renderer supplies to `loadResource` and `loadGlyphs` to your own I/O. Cancelling one draw leaves shared downloads running for other callers.
+
+Try `overlapGlyphs: true` if a vector tile often arrives before a slower source such as hillshade. A late tile carrying new text can split a custom `loadGlyphs` call into two batches. Measure both latency and request count before enabling it. For range URLs, a draw temporarily retains up to 32 MiB of early glyph responses (1 MiB with zero TTL) for additional characters in the same ranges. It releases them before drawing. For reuse across draws rely on the browser's HTTP cache or cache inside `loadResource`.
 
 Renderers with `cache.ttlMs: 0` share one WASM instance per module, and WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. Peak memory can still grow with the number of distinct tiles in flight. Where memory is tight, limit that number yourself:
 

@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { setImmediate as nextTurn, setTimeout as sleep } from 'node:timers/promises';
+import { Arrivals, glyphPattern } from '../src/arrivals.ts';
+import { createCache, MapRenderer, type StyleSpecification } from '../src/index.ts';
+
+const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+const view = { center: [0, 0] as [number, number], zoom: 0, width: 128, height: 64 };
+const style: StyleSpecification = {
+  version: 8, glyphs: 'asset+test://{fontstack}?range={range}',
+  sources: { a: { type: 'geojson', data: 'a' }, b: { type: 'geojson', data: 'b' } },
+  layers: ['a', 'b'].map(source => ({
+    id: source, type: 'symbol', source,
+    layout: { 'text-field': source.toUpperCase(), 'text-font': ['Test'], 'text-allow-overlap': true },
+  })),
+};
+const point = (x: number) => new TextEncoder().encode(JSON.stringify({ type: 'Point', coordinates: [x, 0] }));
+const a = point(-20), b = point(20);
+// Two glyphs in one range. The core only retains the requested subset.
+function field(tag: number, values: number[]) {
+  const n = values.length;
+  const length = n < 128 ? [n] : [128 + n % 128, n >> 7];
+  return [tag * 8 + 2, ...length, ...values];
+}
+const font = new Uint8Array(field(1, [65, 66].flatMap(cp => field(3, [
+  8, cp, ...field(2, Array(100).fill(255)), 24, 4, 32, 4, 40, 6, 48, 20, 56, 10,
+]))));
+const glyph = 'asset+test://Test?range=0-255';
+const load = (url: string) => url === 'a' ? a : url === 'b' ? b : font;
+const baseline = await MapRenderer.init(style, { wasm, loadResource: async url => load(url) });
+const expected = (await baseline.renderView(view)).data;
+baseline.dispose();
+assert.ok(expected.some(x => x));
+
+test('early glyph delivery and late code points share bytes only within a draw', {timeout: 3000}, async () => {
+  let started = Promise.withResolvers<void>();
+  let late = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  let calls = 0;
+  const r = await MapRenderer.init(style, { wasm, overlapGlyphs: true, cache: { ttlMs: 0 }, loadResource: async url => {
+    if (url === 'a') return a;
+    if (url === 'b') return late.promise;
+    assert.equal(url, glyph);
+    calls++;
+    started.resolve();
+    return font;
+  }});
+  for (let i = 1; i <= 2; i++) {
+    const drawing = r.renderView(view);
+    await started.promise;
+    await nextTurn();
+    late.resolve(b);
+    assert.deepEqual((await drawing).data, expected);
+    assert.equal(calls, i);
+    started = Promise.withResolvers<void>();
+    late = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  }
+  r.dispose();
+});
+
+test('aborting one overlapping draw leaves its sibling and shared downloads alive', {timeout: 3000}, async () => {
+  const started = Promise.withResolvers<void>(), late = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  const signals: AbortSignal[] = [];
+  const calls: string[] = [];
+  const r = await MapRenderer.init(style, { wasm, overlapGlyphs: true, loadResource: async (url, signal) => {
+    calls.push(url);
+    signals.push(signal!);
+    if (url === glyph) started.resolve();
+    return url === 'b' ? late.promise : load(url);
+  }});
+  const controller = new AbortController();
+  const first = r.renderView({ ...view, center: [4, 0] }, { signal: controller.signal });
+  const second = r.renderView(view);
+  await started.promise;
+  controller.abort();
+  await assert.rejects(first, {name: 'AbortError'});
+  assert.ok(signals.every(signal => !signal.aborted));
+  late.resolve(b);
+  assert.deepEqual((await second).data, expected);
+  assert.deepEqual(calls.sort(), ['a', glyph, 'b']);
+  r.dispose();
+});
+
+test('aborting the only draw detaches pending tile and glyph requests', {timeout: 3000}, async () => {
+  const started = Promise.withResolvers<void>();
+  const signals: AbortSignal[] = [];
+  const r = await MapRenderer.init(style, { wasm, overlapGlyphs: true, loadResource: async (url, signal) => {
+    if (url === 'a') return a;
+    signals.push(signal!);
+    if (url === glyph) started.resolve();
+    return new Promise<never>((_, reject) => signal!.addEventListener('abort', () => reject(signal!.reason)));
+  }});
+  const controller = new AbortController();
+  const drawing = r.renderView(view, {signal: controller.signal});
+  await started.promise;
+  controller.abort();
+  await assert.rejects(drawing, {name: 'AbortError'});
+  assert.equal(signals.length, 2);
+  assert.ok(signals.every(signal => signal.aborted));
+  r.dispose();
+});
+
+test('an early glyph error rejects before the late source arrives and can be retried', {timeout: 3000}, async () => {
+  const late = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  let fail = true;
+  const r = await MapRenderer.init(style, { wasm, overlapGlyphs: true, loadResource: async url => {
+    if (url === glyph && fail) throw new Error('font unavailable');
+    return url === 'b' ? late.promise : load(url);
+  }});
+  await assert.rejects(r.renderView(view), /font unavailable/);
+  fail = false;
+  late.resolve(b);
+  assert.deepEqual((await r.renderView(view)).data, expected);
+  r.dispose();
+});
+
+test('more than 32 separate tile arrivals are progress', {timeout: 5000}, async () => {
+  const tiles = new Map<string, ReturnType<typeof Promise.withResolvers<null>>>();
+  const r = await MapRenderer.init({
+    version: 8, glyphs: style.glyphs, sources: { v: { type: 'vector', tiles: ['t/{z}/{x}/{y}'] } },
+    layers: [{ id: 'label', type: 'symbol', source: 'v', 'source-layer': 'l', layout: { 'text-field': 'A' } }],
+  }, { wasm, overlapGlyphs: true, loadResource: async url => {
+    assert.ok(!tiles.has(url));
+    const pending = Promise.withResolvers<null>();
+    tiles.set(url, pending);
+    return pending.promise;
+  }});
+  const backend = (r as any).backend;
+  const w = backend.wasm;
+  let checks = 0;
+  backend.wasm = { ...w, renderer_needs(handle: number) {
+    checks++;
+    return w.renderer_needs(handle);
+  }};
+  const drawing = r.renderView({ ...view, zoom: 6, width: 3072, height: 3072 });
+  await nextTurn();
+  assert.ok(tiles.size > 32);
+  for (const tile of tiles.values()) {
+    tile.resolve(null);
+    await sleep(7);
+  }
+  assert.equal((await drawing).width, 3072);
+  assert.ok(checks > 32);
+  r.dispose();
+});
+
+test('a large range set can start before the final tile even with no retention', async () => {
+  const draw = new Arrivals(0);
+  const pattern = glyphPattern(style.glyphs)!;
+  const many = Array.from({ length: 231 }, (_, i) => glyph.replace('0-255', `${256 * i}-${256 * i + 255}`));
+  assert.ok(pattern.test(glyph));
+  assert.ok(!pattern.test('assett test://Test?range=0-255'));
+  const calls: string[] = [];
+  const late = Promise.withResolvers<void>();
+  const pending = draw.wait([...many, 'tile'], pattern, async (url, cache) => {
+    if (url === 'tile') return late.promise;
+    assert.equal(cache, draw);
+    calls.push(url);
+  });
+  assert.deepEqual(calls, many);
+  late.resolve();
+  await pending;
+  draw.close();
+});
+
+test('retention counts whole backing buffers and ends at close', () => {
+  const draw = new Arrivals(16);
+  draw.remember('large', new Uint8Array(17).subarray(0, 1));
+  assert.equal(draw.lookup('large'), undefined);
+  const first = new Uint8Array(10).subarray(0, 1);
+  const second = new Uint8Array(6);
+  draw.remember('a', first);
+  draw.remember('a', first);
+  draw.remember('b', second);
+  draw.remember('c', new Uint8Array(1));
+  assert.equal(draw.lookup('a'), first);
+  assert.equal(draw.lookup('b'), second);
+  assert.equal(draw.lookup('c'), undefined);
+  draw.close();
+  assert.equal(draw.lookup('a'), undefined);
+  const closed = new Arrivals(16);
+  closed.close();
+  closed.remember('late', first);
+  assert.equal(closed.lookup('late'), undefined);
+});
+
+test('early range buffers respect the per-draw TTL budgets', {timeout: 3000}, async () => {
+  for (const [ttlMs, mib] of [[300_000, 32], [0, 1]]) {
+    for (const extra of [0, 1]) {
+      const backing = new Uint8Array(mib * 2 ** 20 + extra);
+      backing.set(font);
+      const response = backing.subarray(0, font.length);
+      const started = Promise.withResolvers<void>(), late = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+      let calls = 0;
+      const r = await MapRenderer.init(style, { wasm, overlapGlyphs: true, cache: { ttlMs }, loadResource: async url => {
+        if (url === 'a') return a;
+        if (url === 'b') return late.promise;
+        assert.equal(url, glyph);
+        calls++;
+        started.resolve();
+        return response;
+      }});
+      const drawing = r.renderView(view);
+      await started.promise;
+      await nextTurn();
+      late.resolve(b);
+      assert.deepEqual((await drawing).data, expected);
+      assert.equal(calls, 1 + extra);
+      r.dispose();
+    }
+  }
+});
+
+test('the guard still rejects repeated requests without progress', async () => {
+  const draw = new Arrivals(0);
+  const pattern = glyphPattern(style.glyphs)!;
+  const repeat = () => draw.wait(['stuck'], pattern, async () => {});
+  await repeat();
+  for (let i = 1; i < 32; i++) await repeat();
+  await assert.rejects(repeat(), /did not settle/);
+});
+
+test('a short-lived renderer can overlap a code-point batch with a late source', {timeout: 3000}, async () => {
+  const shared = createCache();
+  const started = Promise.withResolvers<void>(), late = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  const batches: number[][] = [];
+  const r = await MapRenderer.init(style, {
+    wasm, overlapGlyphs: true, cache: { ttlMs: 0, shared },
+    loadResource: async url => url === 'b' ? late.promise : a,
+    loadGlyphs: async requests => {
+      assert.equal(requests.length, 1);
+      batches.push(requests[0].codepoints);
+      started.resolve();
+      return [font];
+    },
+  });
+  try {
+    const drawing = r.renderView(view);
+    await started.promise;
+    assert.deepEqual(batches, [[65]]);
+    late.resolve(b);
+    assert.deepEqual((await drawing).data, expected);
+    assert.deepEqual(batches, [[65], [66]]);
+  } finally {
+    r.dispose();
+    shared.dispose();
+  }
+});
+
+test('the default still collects late code points in one custom batch', {timeout: 3000}, async () => {
+  const late = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  const batches: number[][] = [];
+  const r = await MapRenderer.init(style, {
+    wasm, loadResource: async url => url === 'b' ? late.promise : a,
+    loadGlyphs: async requests => {
+      batches.push(requests[0].codepoints);
+      return [font];
+    },
+  });
+  const drawing = r.renderView(view);
+  await sleep(15);
+  assert.deepEqual(batches, []);
+  late.resolve(b);
+  assert.deepEqual((await drawing).data, expected);
+  assert.deepEqual(batches, [[65, 66]]);
+  r.dispose();
+});
+
+test('cancelling during a custom batch aborts both the glyphs and the slower source', {timeout: 3000}, async () => {
+  const started = Promise.withResolvers<AbortSignal>();
+  const pending = (signal: AbortSignal) => new Promise<never>((_, reject) =>
+    signal.addEventListener('abort', () => reject(signal.reason), {once: true}));
+  let source: AbortSignal | undefined;
+  const r = await MapRenderer.init(style, {
+    wasm, overlapGlyphs: true,
+    loadResource: async (url, signal) => {
+      if (url === 'a') return a;
+      source = signal;
+      return pending(signal!);
+    },
+    loadGlyphs: async (_, signal) => {
+      started.resolve(signal);
+      return pending(signal);
+    },
+  });
+  const controller = new AbortController();
+  const drawing = r.renderView(view, {signal: controller.signal});
+  const glyphs = await started.promise;
+  controller.abort();
+  await assert.rejects(drawing, {name: 'AbortError'});
+  assert.ok(source?.aborted && glyphs.aborted);
+  r.dispose();
+});

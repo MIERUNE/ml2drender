@@ -6,6 +6,7 @@ import {
   type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
+import { Arrivals, glyphPattern } from './arrivals.ts';
 import type { StyleEdit } from './snapshot.ts';
 import { HostImages } from './host-images.ts';
 import { syncImages, type ImageSet } from './images.ts';
@@ -74,6 +75,13 @@ export interface InitOptions extends CommonInitOptions {
    * With `cache.ttlMs: 0`, pass `cache.shared` to share decoded glyphs across renderers.
    */
   loadGlyphs?: GlyphLoader;
+  /**
+   * In blocking draws, discover glyphs as sources arrive, overlapping font I/O with slower tiles.
+   * May split a custom `loadGlyphs` batch into several requests. With range URLs, each draw can
+   * retain up to 32 MiB of early responses (1 MiB with zero TTL) until rasterization. Default false.
+   * Progressive views already consume arrivals as they render.
+   */
+  overlapGlyphs?: boolean;
   /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers. */
   wasm?: WebAssembly.Module;
   /** Who decodes WebP and JPEG raster tiles and image sources. `'auto'` (default) lets the host decode
@@ -184,6 +192,7 @@ interface Core {
 }
 
 interface PendingRequest {
+  glyphWaiters?: Set<Arrivals>;
   request: Promise<void>;
   controller: AbortController;
   waiters: Map<Core, number>;
@@ -476,6 +485,8 @@ class WasmBackend implements Backend {
   /** JSON, its bytes, or an isolated snapshot including host glyphs. */
   private style: string | Uint8Array | LocalStyle;
   private readonly reuseStyle: boolean;
+  private readonly overlapGlyphs: boolean;
+  private glyphPattern?: RegExp;
   private images?: ImageSet;
   snapshot: StyleSnapshot;
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
@@ -508,15 +519,18 @@ class WasmBackend implements Backend {
     shared?: WasmCache,
     loadGlyphs?: GlyphLoader,
     reuseSprites = true,
+    overlapGlyphs = false,
   ) {
     this.shared = shared;
     this.reuseSprites = reuseSprites;
     this.loadGlyphs = loadGlyphs;
+    this.overlapGlyphs = overlapGlyphs;
     this.module = module;
     this.instance = instance;
     this.wasm = wasm;
     this.style = style;
     this.snapshot = snapshot;
+    if (overlapGlyphs && !loadGlyphs) this.glyphPattern = glyphPattern(snapshot.glyphs);
     this.reuseStyle = reuseStyle;
     this.loadResource = loadResource;
     this.hostImages = hostImages;
@@ -667,6 +681,7 @@ class WasmBackend implements Backend {
       this.releaseGlyphStyle();
       this.style = this.reuseStyle && next instanceof Uint8Array ? json : next;
       this.snapshot = snapshot;
+      if (this.overlapGlyphs && !this.loadGlyphs) this.glyphPattern = glyphPattern(snapshot.glyphs);
     });
   }
 
@@ -894,6 +909,7 @@ class WasmBackend implements Backend {
     const core = this.acquire(viewArgs(view));
     const ticket = ++this.lastTicket;
     this.tickets.add(ticket);
+    let arrivals: Arrivals | undefined;
     try {
       const notify = !view.tiled && !source.length ? this.onInvalidate : undefined;
       if (notify && core.backgroundErrors?.size) {
@@ -903,6 +919,7 @@ class WasmBackend implements Backend {
         core.backgroundErrors.clear();
         throw error;
       }
+      const overlap = !notify && !source.length && this.overlapGlyphs && (this.loadGlyphs || this.glyphPattern);
       // Other renders may move the camera while this one awaits resources.
       for (let round = 0; ; round++) {
         throwIfAborted(signal);
@@ -920,18 +937,29 @@ class WasmBackend implements Backend {
         const total = urls.length + glyphRequests.length;
         if (!source.length) onLoading?.(!!notify && total > 0);
         if (total === 0) break;
-        if (round >= 32) throw new Error('Resource requests did not settle');
         if (notify) {
           for (const url of urls) this.follow(core, url, ticket, notify, !!this.onArrival);
           if (glyphRequests.length) this.followGlyphs(core, glyphRequests, ticket, notify, !!this.onArrival);
           break;
         }
-        const pending: Promise<void>[] = urls.map((url) => this.fetch(core, url, ticket, signal));
-        if (glyphRequests.length) pending.push(...this.fetchGlyphBatches(core, glyphRequests, ticket, signal));
-        await Promise.all(pending);
+        if (overlap && (arrivals || urls.length > 1)) {
+          arrivals ??= new Arrivals((this.ttlMs === 0 ? 1 : 32) * 1024 * 1024);
+          // Once a custom batch starts, drain this wave before collecting the remaining
+          // code points. This bounds fragmentation and avoids resubscribing on each arrival.
+          const loading = arrivals.wait(urls, this.glyphPattern,
+            (url, cache) => this.fetch(core, url, ticket, signal, cache), !glyphRequests.length);
+          if (glyphRequests.length) await Promise.all([loading, ...this.fetchGlyphBatches(core, glyphRequests, ticket, signal)]);
+          else await loading;
+        } else {
+          if (round >= 32) throw new Error('Resource requests did not settle');
+          const pending = urls.map((url) => this.fetch(core, url, ticket, signal));
+          if (glyphRequests.length) pending.push(...this.fetchGlyphBatches(core, glyphRequests, ticket, signal));
+          await Promise.all(pending);
+        }
       }
       throwIfAborted(signal);
       this.assertUsable();
+      arrivals?.close();
       const arrived = this.onArrival ?? this.onInvalidate;
       if (arrived && !view.tiled && !source.length && w.renderer_stale(core.handle)) {
         for (const url of outputText(w).split('\n')) this.follow(core, url, ticket, arrived, true);
@@ -942,6 +970,7 @@ class WasmBackend implements Backend {
       // Own the bytes before another render can overwrite or grow WASM memory.
       return withOutput(this.wasm, bytes => bytes.slice());
     } catch (error) {
+      arrivals?.close();
       // Mark the instance before release tries to trim tiles or free the core.
       if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
       throw error;
@@ -993,7 +1022,7 @@ class WasmBackend implements Backend {
 
   // Share the download, but deliver it once per core with that core's newest ticket.
   // Overlapping renders have separate cores only across a TTL or `OVERLAP_RENDERS` boundary.
-  private fetch(core: Core, url: string, ticket: number, signal?: AbortSignal): Promise<void> {
+  private fetch(core: Core, url: string, ticket: number, signal?: AbortSignal, glyphs?: Arrivals): Promise<void> {
     throwIfAborted(signal);
     let entry = core.pending.get(url);
     if (entry) {
@@ -1004,10 +1033,14 @@ class WasmBackend implements Backend {
       const controller = new AbortController();
       const waiters = new Map([[core, ticket]]);
       const created: PendingRequest = { waiters, controller, liveWaiters: 1, request: Promise.resolve() };
-      created.request = this.loadResource(url, controller.signal).then(async (bytes) => {
+      const cached = glyphs?.lookup(url);
+      const download = cached ? Promise.resolve(cached) : this.loadResource(url, controller.signal);
+      created.request = download.then(async (bytes) => {
         const cancelled = () => controller.signal.aborted || brokenInstances.has(w) || this.disposed;
         // A custom loader may resolve even after its last waiter cancelled.
         if (cancelled()) return;
+        // A later tile may require more code points from the same range.
+        if (created.glyphWaiters) for (const draw of created.glyphWaiters) draw.remember(url, bytes);
         const format = bytes && this.hostImages?.format(bytes);
         const wanted = format && withBytes(w, encoder.encode(url), (ptr, len) =>
           [...waiters.keys()].some(target => !(target.active === 0 && target.retired) &&
@@ -1056,6 +1089,7 @@ class WasmBackend implements Backend {
       core.pending.set(url, created);
       entry = created;
     }
+    if (glyphs) (entry.glyphWaiters ??= new Set()).add(glyphs);
     if (!signal) return entry.request;
     const activeEntry = entry;
     return new Promise<void>((resolve, reject) => {
@@ -1396,6 +1430,9 @@ async function createBackend(
   if (options.loadGlyphs !== undefined && typeof options.loadGlyphs !== 'function') {
     throw new TypeError('loadGlyphs must be a function');
   }
+  if (options.overlapGlyphs !== undefined && typeof options.overlapGlyphs !== 'boolean') {
+    throw new TypeError('overlapGlyphs must be a boolean');
+  }
   const shared = options.cache?.shared;
   if (shared !== undefined && !(shared instanceof WasmCache)) throw new TypeError('Use createCache() for cache.shared');
   // Renderers that keep resources have a WASM instance of their own.
@@ -1421,7 +1458,7 @@ async function createBackend(
   return new WasmBackend(
     options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
     cacheClock(options), decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'), options.onInvalidate, options.onError, onArrival,
-    shared, options.loadGlyphs, options.cache?.reuseSprites,
+    shared, options.loadGlyphs, options.cache?.reuseSprites, options.overlapGlyphs,
   );
 }
 
