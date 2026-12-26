@@ -1,12 +1,14 @@
 /// <reference lib="webworker" />
-import { type Crs, type ProjectedRenderer, type InitOptions, MapRenderer, type SourceTile, type Tile, type View } from '@ml2drender/wasm';
+import { createCache, type Crs, type ProjectedRenderer, type InitOptions, MapRenderer, type SharedCache, type SourceTile, type Tile, type View } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
 import { resourceLoader } from './resource-cache.ts';
+import { traceResources } from './resource-timing.ts';
 
-export type WorkerModule = { kind: 'module'; wasm: WebAssembly.Module };
+export type WorkerModule = { kind: 'module'; wasm: WebAssembly.Module; trace?: boolean; sharedGlyphs?: boolean };
 
 export type WorkerRequest =
   | { kind: 'init'; continuous?: boolean; symbolFadeDuration?: number; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']> }
+  | { kind: 'cancel'; generation: number; id: number }
   | { kind: 'clear'; generation: number }
   /** A tile of the Web Mercator grid, or with `crs` of that CRS's grid. */
   | { kind: 'render'; generation: number; id: number; tile: Tile; crs?: Crs }
@@ -21,7 +23,11 @@ export type WorkerResponse =
   | { kind: 'error'; generation: number; id?: number; message: string };
 
 let wasm: WebAssembly.Module | undefined;
+let tracing = false;
+let shareGlyphs = false;
+let shared: SharedCache | undefined;
 let generation = 0;
+const jobs = new Map<number, AbortController>();
 let renderer: MapRenderer | undefined;
 const worker = self as DedicatedWorkerGlobalScope;
 
@@ -36,32 +42,41 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
   const request = event.data;
   if (request.kind === 'module') {
     wasm = request.wasm;
+    tracing = !!request.trace;
+    shareGlyphs = !!request.sharedGlyphs;
     return;
   }
-  if (request.kind === 'clear') {
+  if (request.kind === 'clear' || request.kind === 'init') {
+    for (const controller of jobs.values()) controller.abort();
+    jobs.clear();
     generation = request.generation;
     renderer?.dispose();
+    shared?.dispose();
+    shared = undefined;
     renderer = undefined;
     projected = undefined;
-    return;
-  }
-  if (request.kind === 'init') {
-    generation = request.generation;
-    renderer?.dispose();
-    renderer = undefined;
-    projected = undefined;
-    const loadResource = request.cache.ttlMs === 0 ? resourceLoader() : undefined;
+    if (request.kind === 'clear') return;
+    const shortLived = request.cache.ttlMs === 0;
+    const loader = shortLived ? resourceLoader() : undefined;
+    const loadResource = tracing ? traceResources(request.style, loader ?? resourceLoader(0)) : loader;
+    // Each worker owns one scope per style generation. Persistent views retain glyphs themselves.
+    if (shortLived && shareGlyphs && request.style.glyphs) {
+      shared = createCache({ glyphBytes: 2 << 20, spriteBytes: 0, maxAgeMs: 5000 });
+    }
+    const cache = shared ? { ...request.cache, shared } : request.cache;
     const onInvalidate = request.continuous ? () => {
       if (request.generation === generation) worker.postMessage({ kind: 'invalidate', generation } satisfies WorkerResponse);
     } : undefined;
-    void MapRenderer.init(request.style, { wasm, onInvalidate, cache: request.cache, symbolFadeDuration: request.symbolFadeDuration, loadResource })
+    void MapRenderer.init(request.style, { wasm, onInvalidate, overlapGlyphs: true, cache, symbolFadeDuration: request.symbolFadeDuration, loadResource })
       .then((loaded) => {
-        if (request.generation !== generation) return;
+        if (request.generation !== generation) return loaded.dispose();
         renderer = loaded;
         worker.postMessage({ kind: 'ready', generation } satisfies WorkerResponse);
       })
       .catch((error: unknown) => {
         if (request.generation === generation) {
+          shared?.dispose();
+          shared = undefined;
           worker.postMessage({ kind: 'error', generation, message: String(error) } satisfies WorkerResponse);
         }
       });
@@ -69,12 +84,19 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
   }
   const active = renderer;
   if (request.generation !== generation || !active) return;
+  if (request.kind === 'cancel') {
+    jobs.get(request.id)?.abort();
+    return;
+  }
+  const controller = new AbortController();
+  jobs.set(request.id, controller);
+  const { signal } = controller;
   // The client bounds in-flight tiles. Resource waits may overlap, while each
   // synchronous Wasm call still runs to completion on this worker.
   const started = performance.now();
   try {
     if (request.kind === 'source') {
-      const tile = await projection(active, request.crs).getTile(request.tile);
+      const tile = await projection(active, request.crs).getTile(request.tile, { signal });
       if (request.generation !== generation) return;
       // The WASM backend returns a fresh copy. Keep the exact range for subarray outputs.
       const data = tile.byteOffset === 0 && tile.byteLength === tile.buffer.byteLength ? tile.buffer : tile.slice().buffer;
@@ -82,12 +104,14 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
       return;
     }
     const target = request.crs ? projection(active, request.crs) : active;
-    const image = request.kind === 'view' ? await target.renderView(request.view) : await target.renderTile(request.tile);
+    const image = request.kind === 'view' ? await target.renderView(request.view, { signal }) : await target.renderTile(request.tile, { signal });
     if (request.generation !== generation) return;
+    signal.throwIfAborted();
     const renderMs = performance.now() - started;
     const bitmap = await createImageBitmap(new ImageData(image.data, image.width, image.height));
-    if (request.generation !== generation) {
+    if (request.generation !== generation || signal.aborted) {
       bitmap.close();
+      signal.throwIfAborted();
       return;
     }
     try {
@@ -100,5 +124,7 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     if (request.generation === generation) {
       worker.postMessage({ kind: 'error', generation, id: request.id, message: String(error) } satisfies WorkerResponse);
     }
+  } finally {
+    jobs.delete(request.id);
   }
 };
