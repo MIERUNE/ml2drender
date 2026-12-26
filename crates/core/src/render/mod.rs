@@ -1413,6 +1413,12 @@ impl FillBucket {
         let tile = tf.tile.canonical;
         let north = tile.y == 0 && globe.and_then(|w| w.north_pole()).is_some();
         let south = tile.y == (1u32 << tile.z) - 1 && globe.and_then(|w| w.south_pole()).is_some();
+        // The other projections' polar caps, for tiles that touch Mercator's edge.
+        let capped = ctx
+            .transform
+            .warp()
+            .filter(|w| !w.is_globe() && (tile.y == 0 || tile.y == (1u32 << tile.z) - 1))
+            .map(|w| (w, ctx.tile_to_world(&tf.tile), ctx.transform.world_size));
         for (i, f) in features.iter().enumerate() {
             if f.ty == GeomType::Point {
                 continue;
@@ -1461,13 +1467,26 @@ impl FillBucket {
                             !q[0].is_finite()
                         })
                 });
-                if off_map
-                    && !(north
-                        && (points[start..].iter().filter(|p| p[1] <= 0.0).count() >= 2
-                            || points[start..].iter().any(|p| p[1] < 0.0)))
-                    && !(south
-                        && (points[start..].iter().filter(|p| p[1] >= EXTENT).count() >= 2
-                            || points[start..].iter().any(|p| p[1] > EXTENT)))
+                // One mesh with the cap, so that no seam shows between them.
+                let has_cap = capped.as_ref().is_some_and(|(warp, to_world, ws)| {
+                    let mut at = start;
+                    let rings: Vec<Vec<[f64; 2]>> = ring_lens[ring_start..]
+                        .iter()
+                        .map(|&len| {
+                            at += len;
+                            points[at - len..at].iter().map(|&p| to_world(p).map(|v| v / ws)).collect()
+                        })
+                        .collect();
+                    !warp.polar_caps(&rings).is_empty()
+                });
+                if has_cap
+                    || off_map
+                        && !(north
+                            && (points[start..].iter().filter(|p| p[1] <= 0.0).count() >= 2
+                                || points[start..].iter().any(|p| p[1] < 0.0)))
+                        && !(south
+                            && (points[start..].iter().filter(|p| p[1] >= EXTENT).count() >= 2
+                                || points[start..].iter().any(|p| p[1] > EXTENT)))
                 {
                     let tri_cell = std::cell::OnceCell::new();
                     let _ = tri_cell.set(triangles.len()..triangles.len());
@@ -3271,6 +3290,14 @@ pub fn draw_fill(
                                 (sa, sb) = (to_screen(pa), to_screen(pb));
                                 (va, vb) = (lerp_v(t0 as f32), lerp_v(t1 as f32));
                             }
+                        }
+                        // Where the tile cuts a polygon that goes on to the pole.
+                        if polygon.edge
+                            && pa[1] == pb[1]
+                            && !(0.0 < pa[1] && pa[1] < EXTENT)
+                            && ctx.transform.warp().is_some_and(|w| !w.is_globe())
+                        {
+                            continue;
                         }
                         if ctx.transform.is_projected() && bent(to_screen, pa, pb, sa, sb, BENT_MIN) {
                             continue;

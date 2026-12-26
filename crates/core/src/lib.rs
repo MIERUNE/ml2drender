@@ -464,6 +464,8 @@ fn stamp<K: Eq + std::hash::Hash>(last_used: &mut HashMap<K, u64>, id: K, clock:
     *t = (*t).max(clock);
 }
 
+/// The finest zoom of the tiles behind a projected view that shows nothing but a polar cap.
+const POLAR_CAP_ZOOM: i32 = 4;
 const ZOOM_LEVELS_TO_OVERSCALE: u8 = 4;
 // ponytail: a tile count, not bytes. Dense low-zoom tiles cost far more; bound by size if
 // memory becomes the constraint.
@@ -2379,6 +2381,12 @@ impl Renderer {
         if z < minzoom as i32 {
             return vec![];
         }
+        // A view wholly within a polar cap touches every tile along Mercator's edge. They only tell
+        // which fills reach the pole: read them from a coarse zoom, not 2^z tiles.
+        let cover_z = match self.active_warp() {
+            Some(w) if w.within_polar_cap() => z.min((minzoom as i32).max(POLAR_CAP_ZOOM)),
+            _ => z,
+        };
         // MapLibre's default `zoomLevelsToOverscale` (4) below the map maxZoom (22): vector
         // tiles up to that zoom are sliced out of the source's maxzoom tile.
         let maxzoom = if src.ty == "vector" {
@@ -2399,16 +2407,16 @@ impl Renderer {
             // The target's size (`render`), whole pixels.
             let (w, h) = ((t.width * t.pixel_ratio).round(), (t.height * t.pixel_ratio).round());
             let off = t.aligned_offset();
-            t.covering_tiles_of(z, [e, e, w - e, h - e], [-off[0], -off[1]])
+            t.covering_tiles_of(cover_z, [e, e, w - e, h - e], [-off[0], -off[1]])
         } else if src.ty == "raster-dem" {
-            t.covering_tiles(z)
+            t.covering_tiles(cover_z)
         } else {
             // The view of one tile is computed from the longitude and latitude of its center, and its
             // rounded edges often lie just inside a neighbor. Leave out what a millionth of a tile
             // (under 1/1000 pixel) reaches: it shows nothing, but costs a tile to load and lay out.
-            let e = 1e-6 * t.world_size / (1u64 << z) as f64 * t.pixel_ratio;
+            let e = 1e-6 * t.world_size / (1u64 << cover_z) as f64 * t.pixel_ratio;
             let (w, h) = (t.width * t.pixel_ratio, t.height * t.pixel_ratio);
-            t.covering_tiles_of(z, [e, e, w - e, h - e], [0.0; 2])
+            t.covering_tiles_of(cover_z, [e, e, w - e, h - e], [0.0; 2])
         };
         // A projected view's rasters are drawn in the Mercator picture, and `composite` reads it within
         // a pixel (bilinearly) of the Mercator position of each output pixel: the tiles there, for the
@@ -2416,9 +2424,10 @@ impl Renderer {
         if let Some(warp) = self.active_warp().filter(|w| src.ty == "raster" && w.margin > 0) {
             let inner = warp.inner_world_box();
             let (ws, off, pad) = (t.world_size, t.aligned_offset(), 2.0 / t.pixel_ratio);
-            let s = ws / (1u64 << z) as f64;
+            let s = ws / (1u64 << cover_z) as f64;
             tiles.retain(|&(x, y, wrap)| {
-                let (x0, y0) = ((wrap as f64 * (1u64 << z) as f64 + x as f64) * s + off[0], y as f64 * s + off[1]);
+                let (x0, y0) =
+                    ((wrap as f64 * (1u64 << cover_z) as f64 + x as f64) * s + off[0], y as f64 * s + off[1]);
                 inner.is_some_and(|b| {
                     x0 <= b[2] * ws + pad
                         && x0 + s >= b[0] * ws - pad
@@ -2429,8 +2438,8 @@ impl Renderer {
         }
         let mut out = BTreeSet::new();
         for (x, y, wrap) in tiles {
-            let id = TileId { z: z as u8, x: x as u32, y: y as u32 };
-            let canonical = if z > maxzoom as i32 { id.parent_at(maxzoom) } else { id };
+            let id = TileId { z: cover_z as u8, x: x as u32, y: y as u32 };
+            let canonical = if cover_z > maxzoom as i32 { id.parent_at(maxzoom) } else { id };
             if let Some(b) = bounds {
                 let n = (1u64 << canonical.z) as f64;
                 let (x0, x1) = (canonical.x as f64 / n, (canonical.x + 1) as f64 / n);
@@ -7305,7 +7314,7 @@ mod tests {
             }
         }
         // Wholly past the pole: transparent, without fetching. Straddling the Mercator limit:
-        // drawn below it only.
+        // drawn up to the pole.
         let pole = reproject::ProjectedView {
             projjson: test_crs::geographic(),
             bbox: [0.0, 95.0, 10.0, 105.0],
@@ -7328,7 +7337,7 @@ mod tests {
             tiled: false,
         };
         let rgba = render(&mut r, Some(&edge));
-        assert_eq!((at(&rgba, 10, 5.5, 1.5)[3], at(&rgba, 10, 5.5, 8.5)), (0, white));
+        assert_eq!((at(&rgba, 10, 5.5, 1.5), at(&rgba, 10, 5.5, 8.5)), (white, white));
         // UTM 31N (central meridian 3°), 2 km per CSS px at pixel ratio 2: the icon stays a
         // 16-device-pixel square at the projected point.
         let utm = test_crs::projected(
@@ -7805,7 +7814,7 @@ mod tests {
             r.provide(&need.url, Some(&png));
         }
         let rgba = r.render().unwrap();
-        // The pole (top-left corner) is off the Mercator map, about 700 km from it (83.6°N) is not.
+        // The pole (top-left corner) is off the image, about 700 km from it (83.6°N) is not.
         assert_eq!(rgba[3], 0);
         assert_eq!(rgba[(510 * 512 + 510) * 4..][..4], [255, 0, 0, 255]);
     }
@@ -7922,9 +7931,9 @@ mod tests {
                 .map(|q| q[0].hypot(q[1]))
                 .fold(0.0, f64::max);
             let r = radius / (2.0 * e) * n as f64;
-            // Points on the map, but not in the polar caps past the tiles' latitudes.
+            // Points on the map.
             let missing: Vec<(usize, usize)> = (-360..360)
-                .flat_map(|lon| (-168..=168).map(move |lat| (lon as f64 / 2.0, lat as f64 / 2.0)))
+                .flat_map(|lon| (-179..=179).map(move |lat| (lon as f64 / 2.0, lat as f64 / 2.0)))
                 .map(|(lon, lat)| p.forward(lon, lat))
                 .filter(|q| q[0].is_finite() && q[0].hypot(q[1]) / (2.0 * e) * (n as f64) < r - 2.0)
                 .map(|q| (((q[0] + e) / (2.0 * e) * n as f64) as usize, ((e - q[1]) / (2.0 * e) * n as f64) as usize))
@@ -8045,10 +8054,120 @@ mod tests {
         }
         assert!(r.needs().is_empty());
         let rgba = r.render().unwrap();
-        // The raster wherever Mercator has the pixel (transparent past 85.05°N), never the bare
-        // background.
+        // The raster everywhere, its last row stretched to the pole, never the bare background.
         let red = rgba.chunks(4).filter(|c| c == &[255, 0, 0, 255]).count();
         assert_eq!(red, 0, "{red} of {} pixels without the raster", n * n);
+    }
+
+    #[test]
+    fn projected_fills_reach_the_pole() {
+        // Half-transparent fills over the whole world but a sector (0..90°E), on a red background: past
+        // Mercator's edge they go on to the pole, blended once, with no line where the tiles end.
+        let style = r##"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"MultiPolygon","coordinates":[
+            [[[-180,-90],[0,-90],[0,90],[-180,90],[-180,-90]]],[[[90,-90],[180,-90],[180,90],[90,90],[90,-90]]]]}}},
+            "layers":[{"id":"bg","type":"background","paint":{"background-color":"#f00"}},
+            {"id":"f","type":"fill","source":"g","paint":{"fill-color":"#00f","fill-opacity":0.5}}]}"##;
+        let stere = |lat: f64, lon: f64| {
+            test_crs::projected(
+                "Polar Stereographic (variant B)",
+                test_crs::WGS84,
+                &[("Latitude of standard parallel", lat), ("Longitude of origin", lon)],
+            )
+        };
+        let laea = |lat: f64| {
+            test_crs::projected(
+                "Lambert Azimuthal Equal Area",
+                test_crs::WGS84,
+                &[("Latitude of natural origin", lat), ("Longitude of natural origin", 20.0)],
+            )
+        };
+        let equal_earth = test_crs::projected("Equal Earth", test_crs::WGS84, &[]);
+        let n = 200usize;
+        for (crs, side) in [
+            (stere(70.0, -45.0), 1.0),
+            (stere(-71.0, 0.0), -1.0),
+            (laea(90.0), 1.0),
+            (laea(60.0), 1.0),
+            (equal_earth.clone(), 1.0),
+            (equal_earth, -1.0),
+        ] {
+            let p = projection::Projection::parse(&crs).unwrap();
+            let c = p.forward(-60.0, side * 88.0);
+            for (e, bearing) in [(1_500e3, 0.0), (1_500e3, 40.0), (100e3, 0.0)] {
+                let view = reproject::ProjectedView {
+                    projjson: crs.clone(),
+                    bbox: [c[0] - e, c[1] - e, c[0] + e, c[1] + e],
+                    bearing,
+                    width: n as u32,
+                    height: n as u32,
+                    pixel_ratio: 1.0,
+                    margin: 0,
+                    tiled: false,
+                };
+                let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+                r.set_projected_view(&view).unwrap();
+                assert!(r.needs().is_empty());
+                let rgba = r.render().unwrap();
+                let (sin, cos) = f64::to_radians(-bearing).sin_cos();
+                let mut seen = 0;
+                for (i, px) in rgba.chunks(4).enumerate() {
+                    let (dx, dy) = ((i % n) as f64 + 0.5 - 100.0, (i / n) as f64 + 0.5 - 100.0);
+                    let (x, y) = (dx * cos + dy * sin, dy * cos - dx * sin);
+                    let u = 2.0 * e / n as f64;
+                    // Leave out the sector's sides, where the outline is.
+                    let near = |d: f64| p.inverse([c[0] + (x + d) * u, c[1] - (y + d) * u]);
+                    let Some([lng, lat]) = near(0.0) else { continue };
+                    let lng = (lng + 180.0).rem_euclid(360.0) - 180.0;
+                    let side_px = [-180.0, 0.0, 90.0, 180.0]
+                        .iter()
+                        .map(|m| {
+                            let q = p.forward_continuous(*m, lat);
+                            (q[0] - c[0] - x * u).hypot(q[1] - c[1] + y * u) / u
+                        })
+                        .fold(f64::MAX, f64::min);
+                    if side_px < 4.0 || near(3.0).is_none() || near(-3.0).is_none() {
+                        continue;
+                    }
+                    seen += usize::from(lat.abs() > 85.1);
+                    let expected: [u8; 2] = if (0.0..90.0).contains(&lng) { [255, 0] } else { [128, 128] };
+                    assert!(
+                        px[0].abs_diff(expected[0]) <= 1 && px[2].abs_diff(expected[1]) <= 1 && px[3] == 255,
+                        "{px:?} at {lng:.2}, {lat:.2} (pixel {}, {}), {e} m, bearing {bearing}, {crs}",
+                        i % n,
+                        i / n
+                    );
+                }
+                assert!(seen > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn views_of_a_pole_ask_for_few_tiles() {
+        // Every tile along Mercator's edge meets at the pole: 2^z of them.
+        let style = r##"{"version":8,"sources":{"v":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":14}},
+            "layers":[{"id":"f","type":"fill","source":"v","source-layer":"a"}]}"##;
+        let crs = test_crs::projected(
+            "Polar Stereographic (variant B)",
+            test_crs::WGS84,
+            &[("Latitude of standard parallel", 70.0), ("Longitude of origin", -45.0)],
+        );
+        for e in [100e3, 1e3, 10.0] {
+            let view = reproject::ProjectedView {
+                projjson: crs.clone(),
+                bbox: [-e, -e, e, e],
+                bearing: 0.0,
+                width: 512,
+                height: 512,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            };
+            let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+            r.set_projected_view(&view).unwrap();
+            let needs = r.needs();
+            assert!((1..=16).contains(&needs.len()), "{} tiles", needs.len());
+        }
     }
 
     #[test]
