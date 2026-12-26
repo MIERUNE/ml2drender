@@ -548,7 +548,7 @@ pub fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<
     Ok(bytes)
 }
 
-/// How many PROJJSON CRSs keep their geometry on the tiles.
+/// How many PROJJSON CRSs can keep their geometry on the tiles.
 const MAX_RECENT_CRS: usize = 4;
 
 /// Non-Mercator projection active on a `Renderer`: either an explicit PROJJSON CRS from
@@ -923,8 +923,9 @@ pub struct Renderer {
     /// Set by `set_projected_view` or by a style declaring `projection: { type: "globe" | ... }`:
     /// `view` is then the Mercator render of its rasters and DEMs, warped into it.
     projected: Option<ActiveProjection>,
-    /// The PROJJSON CRSs drawn last, whose geometry the tiles keep. The current one is at the end.
-    recent_crs: Vec<u64>,
+    /// The PROJJSON CRSs drawn last, the newest at the end, and whether each was returned to after
+    /// another. Only those and the current one keep their geometry on the tiles.
+    recent_crs: Vec<(u64, bool)>,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
     keep_buckets: bool,
     // Armed by a low-memory trim or a move along a tile grid. Filled by
@@ -1601,18 +1602,31 @@ impl Renderer {
         // A globe CRS includes the camera center and radius. During fractional
         // zooms the same tiles can stay visible indefinitely, so tile eviction
         // alone cannot bound the number of projected meshes on each tile.
-        if let Some(ActiveProjection::Globe { warp, .. }) = previous
+        if let Some(ActiveProjection::Globe { warp, .. }) = &previous
             && self.active_warp().is_none_or(|w| w.crs_key != warp.crs_key)
         {
             self.drop_projected_geometry(warp.crs_key, shares);
         }
-        // Nor while the parameters of a PROJJSON CRS change. Hosts can also take turns between a few.
-        if let Some(crs) = next_crs {
-            self.recent_crs.retain(|&k| k != crs);
-            self.recent_crs.push(crs);
-            if self.recent_crs.len() > MAX_RECENT_CRS {
-                let oldest = self.recent_crs.remove(0);
-                self.drop_projected_geometry(oldest, true);
+        // Nor while the parameters of a PROJJSON CRS change. Keep only what a host taking turns
+        // between a few comes back to: the steps of a drag are not drawn again.
+        let previous_crs = match &previous {
+            Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
+            _ => None,
+        };
+        if previous_crs != next_crs {
+            if let Some(crs) = previous_crs
+                && self.recent_crs.contains(&(crs, false))
+            {
+                self.drop_projected_geometry(crs, true);
+            }
+            if let Some(crs) = next_crs {
+                let count = self.recent_crs.len();
+                self.recent_crs.retain(|&(k, _)| k != crs);
+                self.recent_crs.push((crs, self.recent_crs.len() < count));
+                if self.recent_crs.len() > MAX_RECENT_CRS {
+                    let (oldest, _) = self.recent_crs.remove(0);
+                    self.drop_projected_geometry(oldest, true);
+                }
             }
         }
         self.rebuild_transform();
@@ -7413,7 +7427,7 @@ mod tests {
     }
 
     #[test]
-    fn changing_projections_keep_geometry_of_a_few() {
+    fn changing_projections_keep_only_geometry_drawn_again() {
         let style = r##"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Polygon",
             "coordinates":[[[2,2],[8,2],[8,8],[2,8],[2,2]]]}}},"layers":[
             {"id":"f","type":"fill","source":"g","paint":{"fill-color":"#f00"}},
@@ -7448,12 +7462,22 @@ mod tests {
             (kept.len(), kept.contains(&r.active_warp().unwrap().crs_key))
         };
         assert_eq!(draw(5.0), (1, true));
-        // Taking turns keeps both.
-        assert_eq!([draw(6.0), draw(5.0), draw(6.0)], [(2, true); 3]);
+        // The steps of a drag are dropped.
         for i in 0..10 {
-            let (kept, current) = draw(7.0 + i as f64 / 10.0);
+            assert_eq!(draw(6.0 + i as f64 / 10.0), (1, true));
+        }
+        // Taking turns keeps both once each has come back.
+        assert_eq!([draw(5.0), draw(7.0), draw(5.0), draw(7.0)], [(1, true), (1, true), (1, true), (2, true)]);
+        assert_eq!([draw(5.0), draw(5.0), draw(7.0)], [(2, true); 3]);
+        // Up to a limit.
+        for i in 0..20 {
+            let (kept, current) = draw(10.0 + (i % 6) as f64);
             assert!(kept <= MAX_RECENT_CRS && current);
         }
+        for i in 0..12 {
+            draw(20.0 + (i % 4) as f64);
+        }
+        assert_eq!(draw(20.0), (4, true));
     }
 
     #[test]
