@@ -37,7 +37,7 @@ Count filter and cluster expression compilations separately during validation an
 
 ## Renderer API priorities
 
-Measure total frame time and peak memory with identical inputs. Compare ordered feature indices, paint values and final pixels before timing. Include copies and worker transfers when the host uses them.
+Compare the existing host integration with the migrated one on identical inputs. Include host work such as resource preparation, copies and cache management. Allow small changes to the calling code under the [proposed migration policy](../decisions/0004-reactivity.md#decision). For short-lived renderers, measure initialization, time to the first tile and peak memory with overlapping requests. For interactive sessions, measure full frame time and peak memory. Compare ordered feature indices, paint values and final pixels before timing. Include worker transfers when the host uses them.
 
 ### Paint columns and paired endpoints
 
