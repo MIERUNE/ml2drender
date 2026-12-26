@@ -26,7 +26,7 @@ Resolve each question by checking the promised behavior or narrowing the ADR exp
 ## Checks before acceptance
 
 - **Symbol fade continuity across `setStyle` (`#345` remainder)**: `set_compiled_style` preserves paint transitions and raster fades when layer and source identity survive, but still drops active `symbol::fade::Fades`. Next check: preserve symbol fades across `setStyle` without leaking stale placement boxes into `FeatureIndex`, and replay interrupted symbol fades against a warm session.
-- **Session validation (#347).** Decide which unsupported sources and lint warnings prevent publication. The VM accepts host-defined source types, and some invalid values produce warnings. Check [the same cases across submission paths](renderer-cooperation-and-roadmap.md#decide-which-findings-block-publication) before adopting the policy.
+- **Session validation (#347).** Keep root extensions such as `id` admissible. Check the [scope-specific policy](renderer-cooperation-and-roadmap.md#decide-which-findings-block-publication) for nested fields and unsupported source types in both bindings.
 
 The session changes in #345, #347 and #348 addressed partial delivery, strict validation and in-place refresh. Test cache expiry with a controlled cache clock while holding animation time fixed. Advancing animation time alone must leave cache freshness schedules unchanged.
 

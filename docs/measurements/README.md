@@ -32,6 +32,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Style updates at the TypeScript session boundary](structural-edits/session.md)
 - [Inline GeoJSON submissions and frame timings](structural-edits/geojson-submit.md)
 - [MapSession verification](map-session/README.md)
+- [Session validation and compilation costs](map-session/validation.md)
 - [Feature state transfers in MapSession](map-session/feature-state.md)
 - [Unchanged feature state](feature-state-resend.md)
 - [Querying a displayed frame](feature-queries.md)

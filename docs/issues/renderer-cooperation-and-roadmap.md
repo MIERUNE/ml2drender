@@ -12,22 +12,23 @@ This issue tracks the cost and correctness of using style evaluation in ml2drend
 
 [ADR 0004](../decisions/0004-reactivity.md) proposes the same acceptance decision for a fresh session, an edit and a replacement. Keep lenient loading for independent renders.
 
-### Remove duplicate checks first
-
-In `510948d`, [`CompiledStyle::check`](../../crates/core/src/lib.rs) calls VM `validate` on the document. For a valid style it then calls [`edits::check_source`](../../crates/core/src/edits.rs) on every source. That helper checks inline GeoJSON geometry and calls `Source::parse`, compiling GeoJSON filters and cluster properties a second time.
-
-Extract the geometry check and run only that check after document validation. Keep `Source::parse` for newly staged sources and reuse the compiled options for data-only updates. This change can be tested with VM 0.2.0. It removes one redundant pass inside validation. The [subsequent renderer build](../../crates/core/src/style/mod.rs) still needs compiled layers and an editor.
-
 ### Decide which findings block publication
 
-| Case | Session responsibility |
-| --- | --- |
-| VM error, including a malformed `promoteId` map | Reject the candidate. Preserve the [overlay exception](interactive-map-api.md#why-scopes-precede-feature-picking) for a layer awaiting its local source. Continue checking that layer’s expressions. |
-| Invalid inline GeoJSON geometry | Reject before building a local index. A URL is checked as a declaration at submission time. |
-| Host-defined or unsupported source type | Decide which source types the renderer accepts. A VM parse can succeed with `Source::Unsupported`. An edit the VM cannot represent may trigger a full replacement. |
-| Number, boolean or null in `promoteId`, non-object state entry or unknown root field | Decide which lint warnings, if any, a strict session rejects. Preserve valid TileJSON extensions. |
+For strict sessions, **accept unknown root fields** and keep any lint warning advisory. The [reference checks](../measurements/map-session/validation.md#declaration-checks) accepted a root `id` in all three sample styles. Rejecting every `UnknownProperty` would exclude them. Use the declaration scope supplied by the VM. A dotted root key can look like a nested field in a formatted diagnostic path.
 
-VM 0.2.0 lacks the unknown-field warnings added in [VM #213](https://github.com/MIERUNE/ml-style-vm/pull/213). If the session needs lint findings, evaluate the proposed `Style::parse_with_lint` and `Source::parse_with_lint` together. Select warnings by code and scope. Keep base and overlay IDs in the caller's namespace. Before reusing a parsed result for drawing, check how to retain editor support and how to handle [validation of fragments](../../packages/ml2drender/src/overlays.ts) that omit unchanged inline data. A fragment with placeholder geometry cannot replace the full source.
+| Case | Proposed session behavior |
+| --- | --- |
+| Extra field in `transition`, GeoJSON, image or video | Reject the field when the VM can identify its scope. |
+| Extra vector or raster field | Allow TileJSON extensions. Check raster DEM separately because the reference validator rejects the tested field and the VM currently omits that warning. |
+| Numeric `promoteId`, reversed source zoom bounds or non-object state entry | Accept with advisory lint findings. Reject a `promoteId` map containing a non-string value. |
+| Unrecognized source type such as `wat` | Reject if the host does not support it. A valid video declaration can also yield `Source::Unsupported`, so check the actual kind. |
+| VM error or invalid inline geometry | Reject before publication. Preserve the [overlay exception](interactive-map-api.md#why-scopes-precede-feature-picking) for a layer awaiting its local source. Continue checking that layer's expressions. |
+
+### Prioritize reuse of compiled layers
+
+In `510948d`, [`CompiledStyle::check`](../../crates/core/src/lib.rs) calls VM `validate` and discards the compiled layers. [Building the renderer](../../crates/core/src/style/mod.rs) compiles them again. The [Wasm measurements](../measurements/map-session/validation.md#cost-of-two-separate-calls) put both calls near 1.6–1.7 ms each for a 175-layer style. First prototype carrying validated layers into renderer construction. Measure submission through editor initialization, including copies and peak memory. Keep the caller's base and overlay IDs intact. [Fragment validation](../../packages/ml2drender/src/overlays.ts) can replace unchanged inline data with empty geometry, so a checked fragment cannot stand in for the full source.
+
+GeoJSON expressions can compile three times on a full load. After validating the document, the renderer calls [`edits::check_source`](../../crates/core/src/edits.rs) on each source, then compiles again when building the renderer. Extract the inline geometry check as cleanup. The source-only probe took under 0.01 ms per call. Keep `Source::parse` for new sources and reuse compiled options for data-only edits. Consider `Source::parse_with_lint` only if source additions need warning-based rejection.
 
 ### Verify each path
 
