@@ -26,7 +26,7 @@ Resolve each question by checking the promised behavior or narrowing the ADR exp
 ## Checks before acceptance
 
 - **Symbol fade continuity across `setStyle` (`#345` remainder)**: `set_compiled_style` preserves paint transitions and raster fades when layer and source identity survive, but still drops active `symbol::fade::Fades`. Next check: preserve symbol fades across `setStyle` without leaking stale placement boxes into `FeatureIndex`, and replay interrupted symbol fades against a warm session.
-- **Remaining strict validation (`#347` remainder)**: unknown source `type` (e.g. `"wat"`), invalid `promoteId`, and unknown root fields are not yet rejected even under strict validation. These belong in `ml-style-vm`; history consistency is already uniform across `MapSession` paths. Next check: add the corresponding checks in `ml-style-vm` and verify that initial load, incremental edits, and full replacements reject all three cases identically in `packages/ml2drender/tests/session.ts`.
+- **Session validation (#347).** Keep root extensions such as `id` admissible. Check the [scope-specific policy](renderer-cooperation-and-roadmap.md#decide-which-findings-block-publication) for nested fields and unsupported source types in both bindings.
 
 The session changes in #345, #347 and #348 addressed partial delivery, strict validation and in-place refresh. Test cache expiry with a controlled cache clock while holding animation time fixed. Advancing animation time alone must leave cache freshness schedules unchanged.
 
