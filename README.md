@@ -125,6 +125,8 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `cache.shared` | none | Wasm only, with `ttlMs: 0`. Pass a cache from `createCache()` to share compiled base styles, decoded glyphs and sprite sheets across renderers. |
 | `cache.reuseSprites` | `true` | Wasm only, with `cache.shared`. Set `false` when the loader serves request-specific images under a fixed sprite URL. |
 | `overlapGlyphs` | `false` | Wasm only. Start glyph requests while slower sources are still loading in a blocking draw. The browser demo enables this. Progressive views already react to arrivals. |
+| `localIdeographFontFamily` | `false` | Wasm only. Pass a CSS font family such as `'sans-serif'` to draw Chinese, Japanese and Korean characters with the device's fonts, as GL JS does by default. The browser demo enables this. It avoids most glyph requests on such maps, but the picture depends on the device. Hosts without `OffscreenCanvas` keep downloading. |
+| `localIdeographLang` | page or browser language | Language tag for regional shapes of those characters, such as `'ja'`. |
 | `loadGlyphs` | none | Wasm only. `(requests, signal)` receives the missing characters of a draw as `{ font, codepoints }[]` and returns one glyph PBF (or `null`) for each, in the same order. Without it, glyphs come from `loadResource` in ranges of 256 characters. |
 | `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. At zero TTL, only explicitly shared glyphs and sprite sheets can survive the last render among downloaded resources. |
 

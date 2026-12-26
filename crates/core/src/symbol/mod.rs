@@ -8,6 +8,7 @@ pub mod draw;
 pub mod fade;
 pub mod glyph_cache;
 pub mod glyphs;
+mod ideographs;
 pub mod layout;
 #[cfg(feature = "font-faces")]
 pub(crate) mod opentype;

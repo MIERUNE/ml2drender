@@ -474,12 +474,15 @@ pub unsafe extern "C" fn renderer_labels_pending(r: *mut Renderer) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_glyph_needs(r: *mut Renderer) -> usize {
     clear_out();
-    let needs = unsafe { &*r }.glyph_needs();
+    write_glyph_needs(&unsafe { &*r }.glyph_needs())
+}
+
+fn write_glyph_needs(needs: &[(String, Vec<u32>)]) -> usize {
     if needs.is_empty() {
         return 0;
     }
     let mut out = Vec::new();
-    for (font, cps) in &needs {
+    for (font, cps) in needs {
         out.extend_from_slice(&(font.len() as u32).to_le_bytes());
         out.extend_from_slice(font.as_bytes());
         out.extend_from_slice(&(cps.len() as u32).to_le_bytes());
@@ -512,6 +515,58 @@ pub unsafe extern "C" fn renderer_provide_glyphs(
         unsafe { bytes(cps_ptr, cps_len) }.as_chunks::<4>().0.iter().map(|&chunk| u32::from_le_bytes(chunk)).collect();
     let data = (found != 0).then(|| unsafe { bytes(data_ptr, data_len) });
     unsafe { &mut *r }.provide_glyphs(&font, &cps, data);
+}
+
+/// Let the host draw ideographs (`renderer_local_glyph_needs` / `renderer_provide_local_glyphs`).
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_set_local_ideographs(r: *mut Renderer, enabled: u32) {
+    unsafe { &mut *r }.set_local_ideographs(enabled != 0);
+}
+
+/// Writes the ideographs to draw to the output buffer, in the format of `renderer_glyph_needs`;
+/// returns the font stack count.
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_local_glyph_needs(r: *mut Renderer) -> usize {
+    clear_out();
+    write_glyph_needs(&unsafe { &*r }.local_glyph_needs())
+}
+
+/// Provide ideographs of `font` drawn by the host. Format: repeated `(codepoint: u32le, sdf_len: u32le,
+/// width, height, left, top, advance: f64le, sdf)`. Returns 0 if the data is malformed.
+///
+/// # Safety
+/// `r` must be a live handle; pointers must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_provide_local_glyphs(
+    r: *mut Renderer,
+    font_ptr: *const u8,
+    font_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> u32 {
+    let font = String::from_utf8_lossy(unsafe { bytes(font_ptr, font_len) });
+    let Some(glyphs) = local_glyphs(unsafe { bytes(data_ptr, data_len) }) else { return 0 };
+    unsafe { &mut *r }.provide_local_glyphs(&font, &glyphs);
+    1
+}
+
+fn local_glyphs(mut data: &[u8]) -> Option<Vec<ml2drender::LocalGlyph<'_>>> {
+    let mut out = Vec::new();
+    while !data.is_empty() {
+        let mut word = || Some(u32::from_le_bytes(data.split_off(..4)?.try_into().ok()?));
+        let (codepoint, len) = (word()?, word()? as usize);
+        let mut metric = || Some(f64::from_le_bytes(data.split_off(..8)?.try_into().ok()?));
+        let (width, height, left, top, advance) = (metric()?, metric()?, metric()?, metric()?, metric()?);
+        let sdf = data.split_off(..len)?;
+        out.push(ml2drender::LocalGlyph { codepoint, width, height, left, top, advance, sdf });
+    }
+    Some(out)
 }
 
 /// Mark downloaded tiles, images and source documents as out of date, but keep drawing them.
