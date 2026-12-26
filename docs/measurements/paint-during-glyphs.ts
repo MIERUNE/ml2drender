@@ -7,6 +7,9 @@ import { MapRenderer, type GlyphRequest } from '../../packages/ml2drender/src/in
 
 const [, , snapshot, tiles, previous, rounds = '11', waits = '25,0', coverage, concurrency] = process.argv;
 assert(snapshot && tiles && previous, 'expected snapshot, tile directory and baseline .wasm');
+const cities = coverage === 'cities';
+const ranges = cities || coverage === 'ranges';
+const ttlMs = cities && concurrency === 'retained' ? Infinity : 0;
 const binaries = [previous, 'packages/ml2drender/wasm/ml2drender_wasm.wasm'].map(file => readFileSync(file));
 const files = new Map<string, Uint8Array>();
 const substitutes = new Set<string>();
@@ -14,6 +17,10 @@ function fixture(url: string) {
   if (!files.has(url)) {
     const t = url.match(/\/14\/(\d+)\/(\d+)\.(pbf|mvt)$/);
     let file = t ? resolve(tiles, `14-${t[1]}-${t[2]}.mvt`) : resolve(snapshot, 'cache', url.replaceAll('/', '%2F'));
+    if (cities && /\d+-\d+\.pbf$/.test(url)) {
+      file = resolve(tiles, url.split('/').at(-1)!);
+      assert.ok(existsSync(file), file);
+    }
     if (!existsSync(file) && /\d+-\d+\.pbf$/.test(url)) {
       substitutes.add(url);
       file = resolve(snapshot, 'cache', 'https:%2F%2Ftiles.openfreemap.org%2Ffonts%2FNoto Sans Regular%2F0-255.pbf');
@@ -37,28 +44,49 @@ const views = coverage === 'children'
   : [14, 16].map(z => ({ z, dx: 0, dy: 0 }));
 if (coverage === 'shared' || coverage === 'separate') {
   await concurrent(Number(concurrency), coverage === 'shared', waits === 'hold');
+} else if (cities) {
+  for (const [city, [x, y]] of Object.entries({
+    Tokyo: [14552, 6451], Berlin: [8802, 5373], 'New York': [4824, 6157],
+    Beijing: [13489, 6207], Seoul: [13970, 6344], Cairo: [9613, 6757],
+  })) await replay('liberty', city, x, y);
 } else {
   for (const name of ['liberty', 'americana']) await replay(name);
 }
 console.log('Missing glyph ranges', substitutes.size);
 
-async function replay(name: string) {
+async function replay(name: string, label = name, x = 14552, y = 6452) {
   const style = JSON.parse(readFileSync(resolve(snapshot, 'styles', name + '.json'), 'utf8'));
+  if (cities) {
+    for (const layer of style.layers) {
+      if (layer.type === 'symbol' && layer.layout?.['text-field']) layer.layout['text-font'] = ['Noto Sans Regular'];
+    }
+  }
   for (const { z, dx, dy } of views) for (const pixelRatio of [1, 2]) {
+    if (cities && (z !== 14 || pixelRatio !== 2)) continue;
     const k = 2 ** (z - 14);
-    const tile = { z, x: 14552 * k + dx, y: 6452 * k + dy, tileSize: 512, pixelRatio, margin: 0 };
+    const tile = { z, x: x * k + dx, y: y * k + dy, tileSize: 512, pixelRatio, margin: 0 };
     let expected: Buffer | undefined;
+    let expectedCalls: number | undefined;
     for (const latency of waits.split(',').map(Number)) {
       const variants = binaries.map(bytes => ({
+        observed: undefined as Record<string, unknown> | undefined, painted: 0,
         wasm: new WebAssembly.Module(bytes), total: [] as number[], tail: [] as number[], peak: 0,
       }));
       for (let i = -2; i < Number(rounds); i++) {
         for (const v of i % 2 ? [...variants].reverse() : variants) {
           let delivered = 0, calls = 0;
           const renderer = await MapRenderer.init(style, {
-            wasm: v.wasm, overlapGlyphs: true, cache: { ttlMs: 0, reuseStyle: true }, imageDecoder: 'wasm',
-            loadResource: async url => fixture(url),
-            loadGlyphs: async requests => {
+            wasm: v.wasm, overlapGlyphs: true, cache: ttlMs ? { ttlMs } : { ttlMs, reuseStyle: true }, imageDecoder: 'wasm',
+            loadResource: async url => {
+              const bytes = fixture(url);
+              if (ranges && /\d+-\d+\.pbf$/.test(url)) {
+                calls++;
+                if (latency) await delay(latency);
+                delivered = performance.now();
+              }
+              return bytes;
+            },
+            loadGlyphs: ranges ? undefined : async requests => {
               calls++;
               const batches = glyphBatches(style.glyphs, requests);
               if (latency) await delay(latency);
@@ -66,13 +94,27 @@ async function replay(name: string) {
               return batches;
             },
           });
+          if (ranges) {
+            // Suppress the timer on the baseline as in the previous range loader.
+            const backend = (renderer as any).backend;
+            const w = backend.wasm;
+            if (ttlMs) v.observed = undefined; // Retained renderers each own a fresh instance.
+            v.observed ??= { ...w, renderer_prepare_base: v === variants[0] ? undefined : (handle: number) => {
+              const result = w.renderer_prepare_base(handle);
+              v.painted += result;
+              return result;
+            } };
+            backend.wasm = v.observed;
+          }
           const start = performance.now();
           const image = await renderer.renderTile(tile);
           const end = performance.now();
           v.peak = Math.max(v.peak, (renderer as any).backend.wasm.memory.buffer.byteLength / 1048576);
           expected ??= Buffer.from(image.data);
           assert.ok(expected.equals(Buffer.from(image.data)), 'RGBA mismatch');
-          assert.equal(calls, 1);
+          expectedCalls ??= ranges ? calls : 1;
+          assert.ok(calls > 0);
+          assert.equal(calls, expectedCalls);
           renderer.dispose();
           if (i >= 0) {
             v.total.push(end - start);
@@ -80,13 +122,15 @@ async function replay(name: string) {
           }
         }
       }
+      if (ranges) console.log('PBF requests', expectedCalls, 'prepared including warmup', variants[1]!.painted,
+        'paired ms', median(variants[1]!.total.map((ms, i) => ms - variants[0]!.total[i]!)));
       if (coverage === 'children') {
         const [base, head] = variants;
         console.log(JSON.stringify({ name, tile, latency, peakMiB: variants.map(v => v.peak),
           deltaMs: head!.total.map((ms, i) => ms - base!.total[i]!) }));
         continue;
       }
-      console.log(name, z, pixelRatio, latency, JSON.stringify(variants.map(v => ({
+      console.log(label, z, pixelRatio, latency, JSON.stringify(variants.map(v => ({
         ms: median(v.total), tail: median(v.tail), MiB: v.peak,
       }))), 'wins', variants[1]!.total.filter((ms, i) => ms < variants[0]!.total[i]!).length);
     }

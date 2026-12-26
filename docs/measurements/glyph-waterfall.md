@@ -8,6 +8,38 @@ status: draft
 
 The browser demo enables `overlapGlyphs` for blocking Wasm draws. A short-lived host can opt in with the same option and use its own `loadGlyphs` callback. The best case is a label-bearing tile that arrives well before an independent resource. With `loadGlyphs`, the renderer waits until no more tiles with labels are missing, so that one batch covers all characters. Late label tiles therefore gain nothing with that loader, but they no longer cost another batch.
 
+## Painting during PBF range requests
+
+When only glyphs remain, a blocking Mercator tile can start painting below labels while its PBF requests are in flight. The browser demo already enables `overlapGlyphs`. The same path works for custom batches. The host waits for a 1 ms timer to win a race with the loader. A fast hit can finish immediately. The core checks that no source or sprite is pending and reuses the pixels only for the same ticket and view. A registered PBF response can change symbol placement. If the response also changes a source or sprite, the core discards the pixels. A failed or cancelled draw releases its own reservation even when the renderer stays alive.
+
+The worker can have two active tiles. We skip early paint when the core is busy or another draw started during the timer. An exploratory variant that let the most recent of two simultaneous draws start painting lost work when the other draw changed the view. On two adjacent Tokyo tiles with a retained renderer, its median paired completion time increased by 13.8 ms over seven pairs. A draw starting after early paint can still invalidate it. The timings below cover single draws only.
+
+`renderTile` returns the complete image once. Continuous views already display an incomplete frame and redraw on arrival. In a separate check on the six cities below, holding the glyph responses open still allowed a 480 × 480 CSS pixel view at 2× to display map content. With fades disabled, releasing the responses triggered notifications and the settled RGBA matched a blocking view.
+
+### Six cities at z14
+
+The table shows median milliseconds per tile with 25 ms simulated latency on each concurrent PBF request. Both columns for each cache policy compare the same range requests before and after early painting. The last column measures time from the last loader response to the final image with zero TTL.
+
+| City | Ranges | Zero TTL before → after | Retained before → after | Zero TTL after last response |
+|---|---:|---:|---:|---:|
+| Tokyo | 73 | 46.87 → 34.41 | 47.65 → 35.68 | 16.11 → 4.39 |
+| Berlin | 1 | 38.15 → 29.99 | 40.02 → 31.46 | 9.94 → 1.98 |
+| New York | 1 | 43.15 → 31.37 | 45.07 → 32.40 | 14.83 → 2.81 |
+| Beijing | 58 | 35.26 → 30.39 | 36.85 → 31.22 | 6.66 → 1.63 |
+| Seoul | 39 | 42.42 → 32.34 | 44.25 → 33.38 | 12.78 → 2.84 |
+| Cairo | 3 | 37.59 → 30.61 | 39.54 → 32.10 | 9.17 → 2.70 |
+
+All 132 timed pairs with latency improved. With no delay, early paint never ran and the median paired changes by case ranged from −0.28 to +0.27 ms. The largest increase in peak linear memory was 1.375 MiB in Cairo with zero TTL (10.375 → 11.75 MiB). All 624 images including warm-ups matched their reference bytes. No glyph ranges were missing. Request counts matched. There was no bandwidth limit, browser scheduling, image transfer or live network in this replay.
+
+The [replay](paint-during-glyphs.ts) uses one OpenFreeMap tile per city, 512 CSS pixels at 2×, zero margin and Liberty with all text set to Noto Sans Regular. Each condition alternates 11 pairs after two warm-up pairs in Node 24.22.1. The control uses the `a31f747` Wasm module with the early paint export hidden. Both variants use the same host. Timing excludes initialization. Zero TTL reuses the compiled style. The retained case measures the first draw on a fresh renderer with infinite TTL, so it does not estimate steady-state cache hits.
+
+Use the local snapshot layout described below. Put the six files named `14-{x}-{y}.mvt` at the coordinates in the script and Noto Sans Regular files named `{first}-{last}.pbf` together in the tile directory. The optional `ranges` mode instead uses the original Tokyo fixtures and font stacks. Its 95 missing ranges used stand-ins, so the table excludes those results. At z16 and 2×, the median for Americana moved only from 37.68 to 36.79 ms in that mode. An earlier run regressed, so the small difference is inconclusive.
+
+```sh
+node docs/measurements/paint-during-glyphs.ts /path/to/snapshot /path/to/tiles /path/to/base.wasm 11 25,0 cities
+node docs/measurements/paint-during-glyphs.ts /path/to/snapshot /path/to/tiles /path/to/base.wasm 11 25,0 cities retained
+```
+
 ## One waiting output per Wasm instance
 
 With zero TTL, separate renderers using the same Wasm module share an instance. A check on one renderer's request count cannot see the other renderers. The core now shares one reservation between early frame allocation and static painting during glyph I/O. Only a lone renderer can reserve an empty output buffer. A rendered prefix can take over that reservation or claim a free one. The saved pixels occupy at most 4 MiB. Other requests keep fetching and draw when ready. Resuming, invalidating or dropping the pending draw frees its reservation. The rule applies separately to each single-threaded Wasm instance. It does not bound total linear memory or impose a shared limit on native threads.

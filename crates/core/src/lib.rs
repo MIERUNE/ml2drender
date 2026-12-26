@@ -3187,6 +3187,10 @@ impl Renderer {
             && fades.waiting_for_glyphs
         {
             fades.placed = None;
+        } else if glyph_key.is_some() {
+            // Registered PBF ranges cannot change pixels below the first symbol.
+            // A shared URL that also supplies scene data invalidates those below.
+            self.invalidate_placement();
         } else {
             self.invalidate_frame();
         }
@@ -3446,11 +3450,18 @@ impl Renderer {
         result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending) || raster_pending || paint_pending))
     }
 
+    /// Release the waiting output of a cancelled draw on a retained renderer.
+    #[doc(hidden)]
+    pub fn discard_base(&mut self, ticket: u64) {
+        if self.prepared_base.as_ref().is_some_and(|base| base.ticket == ticket) {
+            self.prepared_base = None;
+        }
+    }
+
     /// Paint the portion below labels while a static tile waits for glyphs.
     #[doc(hidden)]
     pub fn prepare_base(&mut self) -> bool {
         if !self.tiled()
-            || !self.glyphs.external()
             || self.projected.is_some()
             || self.export.is_some()
             || self.queries_enabled
@@ -10449,6 +10460,36 @@ mod tests {
         let mut reference = make(view, &style);
         supply(&mut reference);
         assert!(r.render().unwrap() == reference.render().unwrap());
+    }
+
+    #[test]
+    fn static_base_survives_multiple_range_responses() {
+        let style = serde_json::json!({
+            "version":8, "glyphs":"/{fontstack}/{range}",
+            "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[
+                {"id":"bg","type":"background","paint":{"background-color":"#234567"}},
+                {"id":"label","type":"symbol","source":"g",
+                 "layout":{"text-field":"A字","text-font":["Test"],"text-allow-overlap":true}}
+            ]
+        });
+        let make = || Renderer::new(&style.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        let font = synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+        let mut r = make();
+        let mut reference = make();
+        let ranges = r.needs();
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(reference.needs().len(), 2);
+        assert!(r.prepare_base());
+        for range in ranges {
+            let data = range.url.ends_with("/0-255").then_some(font.as_slice());
+            reference.provide(&range.url, data);
+            r.provide(&range.url, data);
+            assert!(r.prepared_base.is_some());
+        }
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap() == reference.render().unwrap());
+        assert!(r.prepared_base.is_none());
     }
 
     #[test]
