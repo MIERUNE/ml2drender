@@ -1681,7 +1681,8 @@ impl FillBucket {
                                         }
                                         checked.test(a, b, || bent(project, local[a], local[b], crs[a], crs[b], 0.0))
                                     })
-                                });
+                                })
+                                || globe.is_none() && folded(&crs, &indices);
                         }
                     }
                     if !edge && boundary_intact {
@@ -3821,6 +3822,19 @@ fn edge_triangles(
         triangles.extend(indices.iter().map(|&i| base + i));
     }
     (points, triangles)
+}
+
+/// Whether triangles turn over when projected, covering area outside their polygon by over 1% of its own:
+/// each edge can be nearly straight while a polygon curves around a singularity.
+fn folded(projected: &[[f64; 2]], indices: &[usize]) -> bool {
+    let (mut covered, mut area) = (0.0, 0.0);
+    for &[a, b, c] in indices.as_chunks::<3>().0 {
+        let [a, b, c] = [projected[a], projected[b], projected[c]];
+        let v = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        covered += v.abs();
+        area += v;
+    }
+    covered > 1.01 * area.abs()
 }
 
 /// Subdivision can place distinct vertices a few ulps apart. At that scale projection

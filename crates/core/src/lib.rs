@@ -8345,6 +8345,41 @@ mod tests {
     }
 
     #[test]
+    fn projected_fills_stay_inside_their_outline_near_the_antipode() {
+        // Long curved shapes there, whose triangles turn over.
+        let mut sq = Vec::new();
+        for l in (-172..180).step_by(15) {
+            for a in (-50..=50).step_by(25) {
+                sq.push(format!("[[[{l},{a}],[{0},{a}],[{0},{1}],[{l},{1}],[{l},{a}]]]", l + 6, a + 8));
+            }
+        }
+        let style = format!(
+            r##"{{"version":8,"sources":{{"g":{{"type":"geojson","data":{{"type":"MultiPolygon","coordinates":[{}]}}}}}},"layers":[{{"id":"l","type":"fill","source":"g","paint":{{"fill-color":"#000","fill-antialias":false,"fill-opacity":0.5}}}}]}}"##,
+            sq.join(",")
+        );
+        let e = 20_020_000.0;
+        let view = reproject::ProjectedView {
+            projjson: test_crs::projected(
+                "Azimuthal Equidistant",
+                test_crs::WGS84,
+                &[("Latitude of natural origin", 44.0)],
+            ),
+            bbox: [-e, -e, e, e],
+            bearing: 0.0,
+            width: 500,
+            height: 500,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&view).unwrap();
+        let rgba = r.render().unwrap();
+        let twice = rgba.iter().skip(3).step_by(4).filter(|&&a| a > 140).count();
+        assert!(twice <= 24, "{twice}");
+    }
+
+    #[test]
     fn projected_lines_to_the_antipode_stop_at_the_edge() {
         // An ellipsoidal azimuthal equidistant (ESRI:54032) maps the last 0.6° of the equator before
         // the antipode onto a quarter of its outline: the equator (vertices every degree, like
