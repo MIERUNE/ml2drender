@@ -498,6 +498,17 @@ impl Limb {
     }
 }
 
+/// Where a view puts CRS coordinates in its output.
+#[derive(Clone, Copy)]
+pub(crate) struct ScreenFrame {
+    crs_key: u64,
+    turn: Option<(f64, f64)>,
+    /// CRS units.
+    pixel: [f64; 2],
+    /// Output pixel of the CRS's origin.
+    origin: [f64; 2],
+}
+
 impl Warp {
     /// Whether this warp renders MapLibre's globe / vertical-perspective projection.
     pub fn is_globe(&self) -> bool {
@@ -520,6 +531,35 @@ impl Warp {
 
     pub(crate) fn orthographic_sphere(&self) -> Option<(f64, [f64; 2])> {
         Some((self.proj.orthographic_sphere_radius()?, self.proj.center()))
+    }
+
+    /// How far (output pixels) what `project_screen` returned for `from` moves in this view, if only
+    /// the view's position in the CRS changed, and the frame to compare the next view with.
+    pub(crate) fn moved_from(&self, from: &ScreenFrame) -> Option<([f64; 2], ScreenFrame)> {
+        let to = self.screen_frame()?;
+        // The size of a pixel comes from the bounding box, whose rounding changes as it moves. Keep
+        // comparing with the first one, so that a slow zoom does not add up.
+        let world_px = self.proj.units_per_turn() / to.pixel[0].min(to.pixel[1]);
+        let same = |k: usize| (to.pixel[k] / from.pixel[k] - 1.0).abs() * world_px < 1e-3;
+        (to.crs_key == from.crs_key && to.turn == from.turn && same(0) && same(1)).then(|| {
+            let d = [to.origin[0] - from.origin[0], to.origin[1] - from.origin[1]];
+            (d, ScreenFrame { pixel: from.pixel, ..to })
+        })
+    }
+
+    /// `None` where geometry is cut depending on the camera: at a globe's limb, or (`fill_limit`)
+    /// around the output.
+    pub(crate) fn screen_frame(&self) -> Option<ScreenFrame> {
+        if self.globe || self.proj.edge_at_infinity() || self.is_empty() {
+            return None;
+        }
+        let b = self.bbox;
+        Some(ScreenFrame {
+            crs_key: self.crs_key,
+            turn: self.turn,
+            pixel: [(b[2] - b[0]) / self.full_size[0] as f64, (b[3] - b[1]) / self.full_size[1] as f64],
+            origin: self.crs_to_screen([0.0; 2]),
+        })
     }
 
     /// `globeness` in `(0, 1]` for a globe warp, or `0.0` for PROJJSON projected views.

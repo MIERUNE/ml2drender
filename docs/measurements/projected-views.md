@@ -230,3 +230,20 @@ The table compares `99088bb` with this change and those of the last two sections
 | Robinson world, zoom 1.3 | 78 → 63 | 116 → 77 | 177 → 143 |
 
 The first frame of each replay is identical, and memory changes by at most 0.1 MiB.
+
+## Reusing work when only the position changes
+
+Two further changes start at `128bfdb`, which has the changes above.
+
+The inverse mesh and the edge of the map of an Azimuthal Equidistant view use Vincenty's series too, within a few millimetres of GeographicLib. A test compares both on eight origins, up to and past the rim. Only drawing uses it: the public inverse still calls GeographicLib.
+
+Polygons that cross the edge of the map are cut and triangulated on screen. This was repeated for every new camera. Moving the view within one CRS only shifts the result, so the renderer now shifts the cached points instead. It starts over when the resolution, bearing or CRS changes, on a globe, and in projections whose edge is infinitely far out, where the cut depends on the camera.
+
+Times are median milliseconds of the same world views, each the first of two alternating runs. The machine was less busy than for the tables above, so compare only within this table.
+
+| View | Motion | Before | Faster inverse | And shifted triangles |
+| --- | --- | ---: | ---: | ---: |
+| Orthographic | Pan | 67 | 67 | 56 |
+| Azimuthal Equidistant world | Pan | 84 | 74 | 74 |
+| Azimuthal Equidistant world | Center | 130 | 119 | 119 |
+| Robinson world | Pan | | 52 | 49 |
