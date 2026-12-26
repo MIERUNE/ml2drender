@@ -2190,19 +2190,26 @@ impl Warp {
                         continue;
                     }
                 }
-                // Fast skip for strictly interior cells (4 corners, 4 edge midpoints, and center valid).
+                // Fast skip for cells strictly inside or outside (4 corners, 4 edge midpoints, and center agree).
                 let k = j * self.cols + i;
                 let [a, b, c, d] =
                     [self.nodes[k], self.nodes[k + 1], self.nodes[k + self.cols], self.nodes[k + self.cols + 1]];
-                if a[0].is_finite() && b[0].is_finite() && c[0].is_finite() && d[0].is_finite() {
-                    let x0f = cx0 as f64;
-                    let y0f = cy0 as f64;
-                    let xmf = x0f + GRID as f64 * 0.5;
-                    let ymf = y0f + GRID as f64 * 0.5;
-                    let x1f = x0f + GRID as f64;
-                    let y1f = y0f + GRID as f64;
-                    if in_dom(xmf, ymf) && in_dom(xmf, y0f) && in_dom(xmf, y1f) && in_dom(x0f, ymf) && in_dom(x1f, ymf)
-                    {
+                let finite = [a, b, c, d].iter().filter(|p| p[0].is_finite()).count();
+                if finite % 4 == 0 {
+                    let [x0f, y0f] = [cx0 as f64, cy0 as f64];
+                    let [xmf, ymf] = [x0f + GRID as f64 * 0.5, y0f + GRID as f64 * 0.5];
+                    let [x1f, y1f] = [x0f + GRID as f64, y0f + GRID as f64];
+                    let uniform = |inside: bool| {
+                        [(xmf, ymf), (xmf, y0f), (xmf, y1f), (x0f, ymf), (x1f, ymf)]
+                            .iter()
+                            .all(|&(x, y)| in_dom(x, y) == inside)
+                    };
+                    // Mesh nodes past the Mercator cutoff are NaN inside the domain too: test the corners themselves.
+                    let empty = || {
+                        uniform(false)
+                            && ![(x0f, y0f), (x1f, y0f), (x0f, y1f), (x1f, y1f)].iter().any(|&(x, y)| in_dom(x, y))
+                    };
+                    if if finite == 4 { uniform(true) } else { empty() } {
                         continue;
                     }
                 }
@@ -3356,6 +3363,59 @@ mod tests {
                 let reference = warp.sample_boundary(None);
                 assert!(!reference.is_empty());
                 assert_eq!(warp.boundary_pixels(), reference);
+            }
+        }
+    }
+
+    #[test]
+    fn boundary_skips_no_pixel_of_any_domain() {
+        // Every pixel of the view, without skipping cells.
+        for (method, lat, bbox) in [
+            ("Orthographic", Some(35.0), [-9e6, -7e6, 8e6, 9e6]),
+            ("Lambert Azimuthal Equal Area", Some(52.0), [-1.6e7, -1.4e7, 1.5e7, 1.6e7]),
+            ("Azimuthal Equidistant", Some(30.0), [-2.4e7, -2.2e7, 2.3e7, 2.5e7]),
+            ("Robinson", None, [-2e7, -1.1e7, 1.9e7, 1.2e7]),
+            ("Mollweide", None, [-2.1e7, -1.1e7, 1.9e7, 1.2e7]),
+            ("Sinusoidal", None, [-2.2e7, -1.2e7, 2.1e7, 1.1e7]),
+        ] {
+            let mut params = vec![("Longitude of natural origin", 20.0)];
+            params.extend(lat.map(|v| ("Latitude of natural origin", v)));
+            for (bearing, zoom) in [(0.0, 1.0), (33.0, 1.0), (0.0, 0.15)] {
+                let view = ProjectedView {
+                    projjson: test_crs::projected(method, test_crs::WGS84, &params),
+                    bbox: bbox.map(|v| v / zoom),
+                    bearing,
+                    width: 150,
+                    height: 110,
+                    pixel_ratio: 1.0,
+                    margin: 5,
+                    tiled: false,
+                };
+                let (warp, _) = Warp::new(&view).unwrap();
+                let ([w, h], m, o) = (warp.size, warp.margin, warp.offset);
+                let inside = |x: f64, y: f64| warp.projected_lnglat(x + o as f64, y + o as f64).is_some();
+                let mut expected = Vec::new();
+                for y in m..h - m {
+                    for x in m..w - m {
+                        let [fx, fy] = [x as f64, y as f64];
+                        let center = inside(fx + 0.5, fy + 0.5);
+                        if [(0., 0.), (1., 0.), (0., 1.), (1., 1.)].iter().all(|d| inside(fx + d.0, fy + d.1) == center)
+                        {
+                            continue;
+                        }
+                        let samples = (0..16)
+                            .filter(|i| inside(fx + ((i % 4) as f64 + 0.5) / 4.0, fy + ((i / 4) as f64 + 0.5) / 4.0))
+                            .count() as u8;
+                        if samples != if center { 16 } else { 0 } {
+                            expected.push((y * w + x, samples, center));
+                        }
+                    }
+                }
+                assert!(!expected.is_empty(), "{method}");
+                let mut actual: Vec<_> =
+                    warp.boundary_pixels().iter().map(|b| (b.idx, b.cov16, b.center_inside)).collect();
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "{method} {bearing} {zoom}");
             }
         }
     }

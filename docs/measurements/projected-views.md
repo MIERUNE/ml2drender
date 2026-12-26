@@ -214,3 +214,19 @@ To reproduce, compare `a5c209b` with both changes using the moving-center comman
 | Azimuthal Equidistant | Pan | 162.9 | 143.2 | −12.0% | −11.6% | 17.13 |
 
 All 88 world-view pairs and the 11 rotated horizon cases from the short-chord experiment matched byte for byte. Repeat the Berlin comparison at 1024 px with one view, 21 pairs after six warmups, both retention policies and five cameras. Across two processes all 540 pairs matched, with paired changes between −1.0% and +1.3%. This test shows no consistent city-view speedup. The Wasm module grew from 1,785,806 to 1,787,121 bytes with `gzip -9n` (+1,315 bytes).
+
+## Empty cells at the edge of any projection
+
+The measurements of the last two sections were made on a branch whose Azimuthal Equidistant and Orthographic code differs slightly from what was merged, so their absolute times differ from the table below.
+
+The orthographic horizon test does not help other projections, whose empty cells still took up to 145 inverse projections each. For any projection, a cell is now skipped when its corners, edge midpoints and center are all outside the domain, as was already done for cells inside it. A test compares the boundary pixels with a check of every pixel in six projections, with a rotated and a zoomed out view of each.
+
+The table compares `99088bb` with this change and those of the last two sections together, in median milliseconds. It uses the world views of "World views with thin lines from their center lines".
+
+| View | Still | Pan | Center |
+| --- | ---: | ---: | ---: |
+| Orthographic, zoom 2.29 | 91 → 78 | 131 → 98 | 230 → 158 |
+| Azimuthal Equidistant world, zoom 0.67 | 66 → 51 | 156 → 127 | 224 → 195 |
+| Robinson world, zoom 1.3 | 78 → 63 | 116 → 77 | 177 → 143 |
+
+The first frame of each replay is identical, and memory changes by at most 0.1 MiB.
