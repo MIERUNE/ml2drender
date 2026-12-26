@@ -106,3 +106,18 @@ The table shows median milliseconds over 12 renders after four warmups on macOS 
 With tiles retained the frames took about 4 ms before and after, or 6 ms for the two geodesic projections. World views gain little because most of their tiles curve too much for the bicubic. RGBA matched in all 128 comparisons, which covered 16 projections at eight cameras from z2 to z18.4. Peak Wasm memory over that set went from 21.3125 to 21.875 MiB and the gzipped module grew by 3,736 bytes.
 
 The inverse of Azimuthal Equidistant no longer measures the geodesic back. No point of an oblate ellipsoid has its cut locus nearer than π·b, where the domain ends. A world raster at 512 px went from about 9 to 4.8 ms.
+
+## World views with thin lines from their center lines
+
+Projected tiles used to draw most lines as strips of triangles, stored with two or more 40-byte vertices for each point. Thin solid lines now go through the painter that ordinary Web Mercator uses, which shades pixels by their distance from the center line. A bucket then keeps only its points and their CRS coordinates, 32 bytes each. Dashed, cased, offset, patterned and very wide lines still use strips.
+
+The table compares `22c7f14` with this change on macOS arm64 with Node.js. The MapLibre demo tiles style is drawn at 1400 × 800 with tiles retained. "Pan" moves the view by 0.7° a frame, "center" moves the projection's central longitude with the view by 0.35°. Times are median milliseconds of the first of two alternating runs, which agreed within 3%. The machine was busy: the same views took about a third less time earlier that day, with similar ratios.
+
+| View | Still | Pan | Center | Wasm memory |
+| --- | ---: | ---: | ---: | ---: |
+| Orthographic, zoom 2.29 | 265 → 110 | 312 → 157 | 505 → 325 | 80 → 32 MiB |
+| Azimuthal Equidistant world, zoom 0.67 | 452 → 273 | 551 → 378 | 1026 → 943 | 37 → 17 MiB |
+| Robinson world, zoom 1.3 | 175 → 78 | 214 → 117 | 297 → 178 | 54 → 19 MiB |
+| Ordinary Web Mercator, zoom 2.29 | 26 → 27 | 26 → 26 | | 13 → 13 MiB |
+
+Web Mercator output is identical. In the projected views 4 to 6% of the pixels change, and 1 to 3% by more than 16 of 255. Most are at tight bends, such as small islands, where overlapping triangles blended a line over itself. The new pixels are closer to a render at four times the resolution.
