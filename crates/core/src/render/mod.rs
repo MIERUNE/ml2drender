@@ -65,10 +65,76 @@ impl Granularity {
 /// Margin around a tile (tile units) and cells a side of the grid `Ctx::smooth_tile` checks.
 const SMOOTH_BUFFER: f64 = EXTENT / 4.0;
 const SMOOTH_GRID: usize = 24;
+const CUBIC_HALF: f64 = EXTENT / 2.0 + SMOOTH_BUFFER;
+/// How far a tile's `Cubic` may be off, in CSS pixels.
+const CUBIC_PX: f64 = 1e-4;
 
 // Only the projected grid and the chord test are camera-independent. Recheck
 // flatness, the screen-space fit and its error for each new view.
-type SmoothGrid = Rc<[[f64; 2]]>;
+type SmoothGrid = Rc<(Box<[[f64; 2]]>, Rc<Cubic>)>;
+
+/// The projection over a smooth tile and its buffer as a bicubic, fitted to nodes of its grid.
+#[derive(Debug)]
+pub(crate) struct Cubic {
+    c: [[[f64; 2]; 4]; 4],
+    /// The largest distance from the grid's nodes, in CRS units.
+    error: f64,
+}
+
+impl Cubic {
+    fn fit(grid: &[[f64; 2]]) -> Self {
+        // Near the Chebyshev nodes of the grid's 24 steps.
+        const AT: [usize; 4] = [1, 8, 16, 23];
+        let n = SMOOTH_GRID;
+        let u = |i: usize| i as f64 / (n / 2) as f64 - 1.0;
+        // Coefficients of the Lagrange basis at each node.
+        let basis = AT.map(|i| {
+            let mut poly = [1.0, 0.0, 0.0, 0.0];
+            for j in AT.into_iter().filter(|&j| j != i) {
+                let d = 1.0 / (u(i) - u(j));
+                for k in (0..4).rev() {
+                    poly[k] = d * (if k > 0 { poly[k - 1] } else { 0.0 } - u(j) * poly[k]);
+                }
+            }
+            poly
+        });
+        // Relative to the middle, to keep the precision of large coordinates.
+        let mid = grid[(n / 2) * (n + 1) + n / 2];
+        let mut c = [[[0.0; 2]; 4]; 4];
+        for (bv, j) in basis.iter().zip(AT) {
+            for (bu, i) in basis.iter().zip(AT) {
+                let g = grid[j * (n + 1) + i];
+                for (row, v) in c.iter_mut().zip(bv) {
+                    for (out, u) in row.iter_mut().zip(bu) {
+                        for a in 0..2 {
+                            out[a] += (g[a] - mid[a]) * u * v;
+                        }
+                    }
+                }
+            }
+        }
+        for a in 0..2 {
+            c[0][0][a] += mid[a];
+        }
+        let mut fit = Cubic { c, error: 0.0 };
+        fit.error = grid
+            .iter()
+            .enumerate()
+            .map(|(k, g)| {
+                let p = fit.at([u(k % (n + 1)), u(k / (n + 1))]);
+                (p[0] - g[0]).hypot(p[1] - g[1])
+            })
+            .fold(0.0, f64::max);
+        fit
+    }
+
+    #[inline]
+    fn at(&self, [u, v]: [f64; 2]) -> [f64; 2] {
+        let row = |c: &[[f64; 2]; 4], a: usize| c[0][a] + u * (c[1][a] + u * (c[2][a] + u * c[3][a]));
+        [0, 1]
+            .map(|a| row(&self.c[0], a) + v * (row(&self.c[1], a) + v * (row(&self.c[2], a) + v * row(&self.c[3], a))))
+    }
+}
 #[derive(Debug, Default)]
 pub(crate) struct SmoothGrids(RefCell<Vec<(crate::tile::TileId, SmoothGrid)>>);
 
@@ -733,6 +799,8 @@ pub struct Ctx<'a> {
     filter_matches: RefCell<HashMap<(usize, RenderTile), ex::plan::Matches>>,
     /// `(tile_smoothness, tile_screen_quad)` by tile.
     smooth_tiles: RefCell<HashMap<RenderTile, (TileSmooth, Option<TileScreenQuad>)>>,
+    /// `tile_cubic` of each tile (it does not depend on the overscaled zoom).
+    cubics: RefCell<HashMap<crate::tile::TileId, Option<Rc<Cubic>>>>,
     /// Inputs required by all layers sharing each layout group's buckets.
     bucket_inputs: Option<&'a HashMap<usize, BucketInputs>>,
     queryable: bool,
@@ -1698,6 +1766,7 @@ impl<'a> Ctx<'a> {
             rotations: RefCell::default(),
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
+            cubics: RefCell::default(),
             bucket_inputs: None,
             queryable: false,
             paint_transitions: None,
@@ -1805,7 +1874,8 @@ impl<'a> Ctx<'a> {
         Self::grid_smoothness(warp, tile).0 != TileSmooth::Rough
     }
 
-    fn grid_smoothness(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> (TileSmooth, Option<TileScreenQuad>) {
+    /// The projection at a grid over the tile and its buffer, if it is smooth there.
+    fn smooth_grid(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> Option<SmoothGrid> {
         let project = Self::tile_projector(warp, tile);
         // The grid can miss a jump at a latitude band boundary, even for very short edges.
         let id = tile.canonical;
@@ -1813,7 +1883,7 @@ impl<'a> Ctx<'a> {
         let pad = SMOOTH_BUFFER / EXTENT;
         let y = id.y as f64;
         if warp.crosses_latitude_join((y - pad) / ntiles, (y + 1.0 + pad) / ntiles) {
-            return (TileSmooth::Rough, None);
+            return None;
         }
         let n = SMOOTH_GRID;
         let step = (EXTENT + 2.0 * SMOOTH_BUFFER) / n as f64;
@@ -1838,11 +1908,20 @@ impl<'a> Ctx<'a> {
             if !is_smooth {
                 return None;
             }
-            Some(Rc::from(grid))
+            let cubic = Rc::new(Cubic::fit(&grid));
+            Some(Rc::new((grid.into_boxed_slice(), cubic)))
         };
-        let Some(grid) = (if warp.is_globe() { build() } else { warp.grids.get(id, build) }) else {
+        if warp.is_globe() { build() } else { warp.grids.get(id, build) }
+    }
+
+    fn grid_smoothness(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> (TileSmooth, Option<TileScreenQuad>) {
+        let Some(entry) = Self::smooth_grid(warp, tile) else {
             return (TileSmooth::Rough, None);
         };
+        let grid = &entry.0;
+        let id = tile.canonical;
+        let ntiles = (1u64 << id.z) as f64;
+        let n = SMOOTH_GRID;
         if warp.is_globe() || id.z == 0 {
             return (TileSmooth::Smooth, None);
         }
@@ -1965,7 +2044,14 @@ impl<'a> Ctx<'a> {
         granularity: Granularity,
     ) -> Option<(impl Fn([f64; 2]) -> [f64; 2] + use<'a>, f64, Split)> {
         let warp = self.transform.warp()?;
-        let project = Self::tile_projector(warp, tile);
+        let exact = Self::tile_projector(warp, tile);
+        let cubic = self.tile_cubic(warp, tile);
+        let project = move |p: [f64; 2]| match &cubic {
+            Some(c) if (p[0] - EXTENT / 2.0).abs().max((p[1] - EXTENT / 2.0).abs()) <= CUBIC_HALF => {
+                c.at([(p[0] - EXTENT / 2.0) / CUBIC_HALF, (p[1] - EXTENT / 2.0) / CUBIC_HALF])
+            }
+            _ => exact(p),
+        };
         // A globe is split as MapLibre GL JS splits it, to draw the same chords.
         if warp.is_globe() {
             let cell = granularity.cell(tile.canonical.z);
@@ -1973,6 +2059,19 @@ impl<'a> Ctx<'a> {
         }
         let step = self.adaptive_step(tile);
         Some((project, warp.css_pixel(tile.overscaled_z as f64) * BEND_PX, Split::Even(step)))
+    }
+
+    /// The bicubic that stands in for the projection over a tile and its buffer, if one is close enough.
+    /// Kept for the render: a view can have more tiles than `Warp::grids` holds.
+    fn tile_cubic(&self, warp: &'a crate::reproject::Warp, tile: &RenderTile) -> Option<Rc<Cubic>> {
+        if warp.is_globe() || tile.canonical.z == 0 {
+            return None;
+        }
+        let px = warp.css_pixel(tile.overscaled_z as f64);
+        let mut cubics = self.cubics.borrow_mut();
+        let cubic =
+            cubics.entry(tile.canonical).or_insert_with(|| Self::smooth_grid(warp, tile).map(|g| Rc::clone(&g.1)));
+        cubic.as_ref().filter(|c| c.error < px * CUBIC_PX).cloned()
     }
 
     /// The first step (tile units) of a tile split by how its segments bend.
@@ -4300,7 +4399,8 @@ mod tests {
     fn smooth_grids_keep_a_four_by_four_view_and_evict_the_least_recent_tile() {
         let grids = SmoothGrids::default();
         let id = |i: u32| TileId { z: 15, x: i % 4, y: i / 4 };
-        let build = || Some(Rc::<[[f64; 2]]>::from([[0.0, 0.0]]));
+        let nodes = vec![[0.0; 2]; (SMOOTH_GRID + 1).pow(2)];
+        let build = || Some(Rc::new((nodes.clone().into(), Rc::new(Cubic::fit(&nodes)))));
         for i in 0..16 {
             grids.get(id(i), build).unwrap();
         }
@@ -4349,6 +4449,48 @@ mod tests {
                 let approx = quad.eval(p);
                 let err = (exact[0] - approx[0]).hypot(exact[1] - approx[1]);
                 assert!(err <= 0.005, "point {p:?} err={err}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tile_cubic_matches_the_projection() {
+        use crate::projection::test_crs::{WGS84, projected};
+        use crate::reproject::{ProjectedView, Warp};
+
+        let origin = [("Latitude of natural origin", 52.0), ("Longitude of natural origin", 10.0)];
+        for (method, params) in [
+            ("Lambert Azimuthal Equal Area", &origin[..]),
+            ("Azimuthal Equidistant", &origin[..]),
+            ("Gnomonic", &origin[..]),
+            ("Transverse Mercator", &origin[1..]),
+            ("Mollweide", &origin[1..]),
+        ] {
+            let projjson = projected(method, WGS84, params);
+            let p = crate::Projection::parse(&projjson).unwrap();
+            let [x, y] = p.forward(13.43, 52.5);
+            let view = ProjectedView {
+                projjson,
+                bbox: [x - 1000.0, y - 1000.0, x + 1000.0, y + 1000.0],
+                bearing: 0.0,
+                width: 512,
+                height: 512,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            };
+            let (warp, _) = Warp::new(&view).unwrap();
+            let tile = RenderTile { canonical: TileId { z: 14, x: 8803, y: 5375 }, overscaled_z: 14, wrap: 0 };
+            let cubic = Rc::clone(&Ctx::smooth_grid(&warp, &tile).unwrap().1);
+            let tol = warp.css_pixel(14.0) * CUBIC_PX;
+            assert!(cubic.error < tol, "{method}: {}", cubic.error);
+            let project = Ctx::tile_projector(&warp, &tile);
+            // Between the nodes of the grid as well.
+            for k in 0..=50 * 50 {
+                let uv = [(k % 50) as f64 / 25.0 - 1.0, (k / 50) as f64 / 25.0 - 1.0];
+                let a = cubic.at(uv);
+                let b = project(uv.map(|v| v * CUBIC_HALF + EXTENT / 2.0));
+                assert!((a[0] - b[0]).hypot(a[1] - b[1]) < tol, "{method} at {uv:?}: {a:?} {b:?}");
             }
         }
     }

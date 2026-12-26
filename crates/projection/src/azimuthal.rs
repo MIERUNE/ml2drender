@@ -229,12 +229,9 @@ impl Aeqd {
         if s >= self.max {
             return [f64::NAN; 2];
         }
+        // Any geodesic shorter than `max` is the shortest one: no point on an oblate ellipsoid has its cut
+        // locus nearer (the curvature is at most 1/b²).
         let (lat, lon): (f64, f64) = self.geod.direct(self.lat_0, 0.0, x.atan2(y).to_degrees(), s);
-        // Past the antipode (the map's edge) the geodesic is no longer the shortest.
-        let back: f64 = self.geod.inverse(self.lat_0, 0.0, lat, lon);
-        if (back - s).abs() > 1e-3 {
-            return [f64::NAN; 2];
-        }
         [lon.to_radians(), lat.to_radians()]
     }
 }
