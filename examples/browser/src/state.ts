@@ -1,0 +1,75 @@
+import type { Engine } from './pane.ts';
+
+export type Layout = 'single' | 'two-up' | 'split' | 'difference';
+export interface State {
+  layout: Layout;
+  /** Key of a style preset, or `custom`. Both maps draw it. */
+  style: string;
+  globe: boolean;
+  /** Key of a CRS preset for the flat map, or empty for Web Mercator. */
+  crs: string;
+  /** The center that replaces the one in the parameters of `crs`. */
+  center?: { lat: number; lng: number };
+  /** Draw meridians and parallels on both maps. */
+  graticule: boolean;
+  /** Draw Chinese, Japanese and Korean characters with the device's fonts. */
+  localFonts: boolean;
+  overlapGlyphs: boolean;
+  /** Divider position of the split layout, from 0 to 1. */
+  divider: number;
+  camera: { zoom: number; lat: number; lng: number };
+  /** The renderer of each map. */
+  a: Engine;
+  b: Engine;
+}
+
+const layouts: readonly Layout[] = ['single', 'two-up', 'split', 'difference'];
+const engines: readonly Engine[] = ['continuous', 'tiles', 'gl'];
+
+export const defaults = (): State => ({
+  layout: 'single',
+  style: 'demotiles',
+  globe: false,
+  crs: '',
+  graticule: false,
+  localFonts: true,
+  overlapGlyphs: true,
+  divider: 0.5,
+  camera: { zoom: 1.5, lat: 25, lng: 60 },
+  // The reference is on the left. A single map shows B.
+  a: 'gl',
+  b: 'continuous',
+});
+
+export function toHash({ layout, style, globe, crs, center, graticule, localFonts, overlapGlyphs, divider, camera, a, b }: State): string {
+  const { zoom, lat, lng } = camera;
+  return `#map=${+zoom.toFixed(2)}/${+lat.toFixed(5)}/${+lng.toFixed(5)}&style=${style}&layout=${layout}&view=${globe ? 'globe' : crs || 'flat'}${center ? `&center=${+center.lat.toFixed(3)}/${+center.lng.toFixed(3)}` : ''}${graticule ? '&graticule=1' : ''}${localFonts ? '' : '&fonts=server'}${overlapGlyphs ? '' : '&glyphs=late'}` +
+    `${layout === 'split' ? `&divider=${+divider.toFixed(3)}` : ''}&a=${a}&b=${b}`;
+}
+
+/** Reads a shared link. Anything missing or invalid keeps its default. */
+export function fromHash(hash: string, styles: readonly string[], crss: readonly string[] = []): State {
+  const state = defaults();
+  const params = new URLSearchParams(hash.replace(/^#/, ''));
+  const [zoom, lat, lng] = (params.get('map') ?? '').split('/').map(Number);
+  if ([zoom, lat, lng].every(Number.isFinite) && Math.abs(lat) <= 90) state.camera = { zoom: Math.min(Math.max(zoom, 0), 22), lat, lng };
+  const layout = params.get('layout') as Layout;
+  if (layouts.includes(layout)) state.layout = layout;
+  const style = params.get('style') ?? '';
+  if (styles.includes(style)) state.style = style;
+  const view = params.get('view') ?? '';
+  state.globe = view === 'globe';
+  if (crss.includes(view)) state.crs = view;
+  const center = (params.get('center') ?? '').split('/').map(Number);
+  if (state.crs && center.length === 2 && Math.abs(center[0]) <= 90 && Math.abs(center[1]) <= 180) state.center = { lat: center[0], lng: center[1] };
+  state.graticule = params.get('graticule') === '1';
+  state.localFonts = params.get('fonts') !== 'server';
+  state.overlapGlyphs = params.get('glyphs') !== 'late';
+  const divider = Number(params.get('divider') ?? NaN);
+  if (divider >= 0 && divider <= 1) state.divider = divider;
+  for (const side of ['a', 'b'] as const) {
+    const engine = params.get(side) as Engine;
+    if (engines.includes(engine)) state[side] = engine;
+  }
+  return state;
+}

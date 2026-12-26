@@ -1,4 +1,4 @@
-import { addProjection, type LngLat, removeProjection } from 'maplibre-gl';
+import { addProjection, removeProjection } from 'maplibre-gl';
 import type * as GeoJSON from 'geojson';
 import { type Converter, converter as proj4Converter } from './proj.ts';
 
@@ -11,6 +11,8 @@ export interface Crs {
   /** Top-left of tile 0/0/0 and its width, in CRS units. */
   origin: [number, number];
   extent: number;
+  /** Width of the square around the projected area of use. */
+  area: number;
   /** The projection MapLibre places the tiles with (proj4js). */
   converter: Converter;
 }
@@ -18,8 +20,16 @@ export interface Crs {
 type Area = [west: number, south: number, east: number, north: number];
 const WORLD: Area = [-180, -90, 180, 90];
 
+/** The width of Web Mercator's world in the units of `crs`. */
+function worldWidth(crs: any): number {
+  if (crs.type === 'BoundCRS') return worldWidth(crs.source_crs);
+  if (crs.type === 'CompoundCRS') return worldWidth(crs.components[0]);
+  const unit = crs.coordinate_system?.axis?.[0]?.unit;
+  return unit === 'degree' ? 360 : 2 * Math.PI * 6378137 / (unit?.conversion_factor ?? 1);
+}
+
 /** Registers `definition` with MapLibre, on a square tile grid around its projected area of use. */
-function register(name: string, label: string, definition: object, [west, south, east, north]: Area): Crs {
+function register(name: string, label: string, definition: object, [west, south, east, north]: Area, worldGrid = false): Crs {
   const converter = proj4Converter(definition);
   if (east < west) east += 360;
   let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
@@ -36,29 +46,47 @@ function register(name: string, label: string, definition: object, [west, south,
     }
   }
   if (!(x1 > x0 && y1 > y0)) throw new Error(`${label}: no projectable extent`);
-  const extent = Math.max(x1 - x0, y1 - y0);
+  const area = Math.max(x1 - x0, y1 - y0);
+  const extent = worldGrid ? worldWidth(definition) : area;
   const origin: [number, number] = [(x0 + x1 - extent) / 2, (y0 + y1 + extent) / 2];
   addProjection({ name, projection: converter, tileMatrixSet: { origin, extentAtZoom0: extent }, definition: JSON.stringify(definition) });
-  return { name, definition, origin, extent, converter };
+  return { name, definition, origin, extent, area, converter };
 }
 
 let registered = 0;
 let previous: string | undefined;
 
-/** Registers a PROJJSON text, replacing the previous one, on a grid around its `bbox` (or the world). */
-export function registerProjJson(text: string): Crs {
+/**
+ * Registers a PROJJSON text on a grid around its `bbox` (or the world). With `worldGrid` the grid is as wide as
+ * Web Mercator's, so that GL JS evaluates a style at the zoom ml2drender derives from the scale.
+ */
+export function addProjJson(text: string, worldGrid = false): Crs {
   const json = JSON.parse(text);
   if (!json || typeof json !== 'object' || Array.isArray(json)) throw new Error('PROJJSON must be an object');
   const b = json.bbox;
   const area: Area = b ? [b.west_longitude, b.south_latitude, b.east_longitude, b.north_latitude] : WORLD;
-  const crs = register(`ml2drender:${++registered}`, json.name ?? 'PROJJSON', json, area);
+  return register(`ml2drender:${++registered}`, json.name ?? 'PROJJSON', json, area, worldGrid);
+}
+
+/** `base` with another definition on the same grid: the plane stays, and the earth moves in it. Not registered yet. */
+export const variant = (base: Crs, definition: object): Crs =>
+  ({ ...base, name: `ml2drender:${++registered}`, definition, converter: proj4Converter(definition) });
+
+/** Registers a CRS made by `variant` with MapLibre. */
+export function addVariant({ name, definition, origin, extent, converter }: Crs) {
+  addProjection({ name, projection: converter, tileMatrixSet: { origin, extentAtZoom0: extent }, definition: JSON.stringify(definition) });
+}
+
+/** Like `addProjJson`, replacing the previous one. */
+export function registerProjJson(text: string): Crs {
+  const crs = addProjJson(text);
   if (previous) removeProjection(previous);
   previous = crs.name;
   return crs;
 }
 
 /** Zoom to add to a Mercator zoom for the same ground resolution in `c` at `center`. */
-export function zoomOffset(c: Crs, center: LngLat): number {
+export function zoomOffset(c: Crs, center: { lng: number; lat: number }): number {
   const d = 1e-4;
   const area = (f: (p: number[]) => number[]) => {
     const [a, b, e] = [f([center.lng, center.lat]), f([center.lng + d, center.lat]), f([center.lng, center.lat + d])];
