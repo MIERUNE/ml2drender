@@ -1,6 +1,6 @@
 # Local Worker replay
 
-One run of `ROUNDS=20 pnpm bench:workers` on macOS arm64 with Node 26.13.0, Wrangler 4.174.0 and the Wasm build from `f2eb994`. The [offline setup](README.md#offline-experiments) used generated data, 512 CSS pixel tiles at alternating pixel ratios, and delays of 5 ms for MVT, 15 ms for DEM, 25 ms for glyphs and 2 ms for sprites. Each row covers 20 groups of the indicated size. All 2,080 responses succeeded.
+The initial Worker at `67c39b0` completed one run of `ROUNDS=20 pnpm bench:workers` on macOS arm64 with Node 26.13.0, Wrangler 4.174.0 and the Wasm build from `f2eb994`. The [offline setup](README.md#offline-experiments) used generated data, 512 CSS pixel tiles at alternating pixel ratios, and delays of 5 ms for MVT, 15 ms for DEM, 25 ms for glyphs and 2 ms for sprites. Each row covers 20 groups of the indicated size. All 2,080 responses succeeded.
 
 ## Results
 
@@ -40,3 +40,24 @@ With sharing disabled, the two-range label required two range fetches or one bat
 With sharing enabled, only the first draw of each condition needed glyphs. Both densities were warm before the groups of four and eight. This fixture repeats the same label, so the near-perfect hit rate says little about real city tiles. One isolate handled the entire sequence in table order. Its first draw took 85.91 ms. The later rows include JIT and allocator history from earlier rows. Repeat the benchmark and vary the order before attributing small differences to a particular option.
 
 Wasm linear memory reached 8.4375 MiB after 1,361 responses and stayed there through the remaining 719. The measurement excludes the JS heap and other runtime costs. The production bundle dry run reported 4,994.98 KiB uncompressed and 1,765.22 KiB gzip. No deployment was made.
+
+## Reusing tile metadata and both sprite densities
+
+A separate local replay compared the initial Worker with a 3 MiB sprite budget and short-lived reuse of public style and TileJSON responses. Both variants used independent workerd processes, shared renderer caches, overlapping range loads and the same Wasm build. A loopback server replayed a Liberty snapshot with Noto Sans Regular for all text and real z14 vector tiles from Tokyo, Berlin, New York and Seoul. The server set `Cache-Control: public, max-age=300` on the two documents. Delays below apply to each document separately. The snapshot is external to the repository. Run `METADATA_MS=15 ROUNDS=5 pnpm bench:workers` for a synthetic check of the same request sequence.
+
+After warming all four cities at both pixel ratios, each single-image row covers 32 paired requests with alternating variant order. Concurrent rows give the median time to receive all images in ten paired groups, mixing both densities equally. Requests count upstream calls per group. All 128 timed single-image pairs matched byte for byte. All 480 concurrent images matched the individual PNGs. No timed draw needed glyphs.
+
+| Delay per document | Draws | Before (ms) | After (ms) | Requests before → after |
+| ---: | --- | ---: | ---: | ---: |
+| 0 ms | 1× | 21.44 | 19.39 | 3 → 1 |
+| 0 ms | 2× | 37.61 | 34.10 | 5 → 1 |
+| 0 ms | 4 concurrent | 88.24 | 82.28 | 16 → 4 |
+| 0 ms | 8 concurrent | 166.40 | 159.42 | 32 → 8 |
+| 15 ms | 1× | 54.03 | 19.19 | 3 → 1 |
+| 15 ms | 2× | 68.66 | 33.02 | 5 → 1 |
+| 15 ms | 4 concurrent | 113.32 | 81.37 | 16 → 4 |
+| 15 ms | 8 concurrent | 190.30 | 158.94 | 32 → 8 |
+
+The decoded 1024 × 526 sprite sheet alone exceeded the former 2 MiB budget. Raising only that budget removed two requests per warm 2× tile and reduced the 2× median from 36.24 to 34.38 ms without added latency. The 1× median barely changed (20.90 to 21.02 ms).
+
+Observed Wasm linear memory rose from 17.38 to 18.94 MiB in the single-image run. In the separate concurrent run it peaked at 23.75 and 18.69 MiB respectively. Allocator history and request overlap affect these values. They exclude JS document bytes. A cold Tokyo 1× draw still needed 79 upstream calls, including 74 glyph ranges. Real savings depend on upstream cache directives, latency and how many requests reach a warm isolate.

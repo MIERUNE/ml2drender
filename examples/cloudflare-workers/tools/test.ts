@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
+import { expiry } from '../src/documents.ts';
 import { parse } from '../src/request.ts';
 import { cases } from './cases.ts';
 import type { upstream } from './upstream.ts';
 
 export async function test(url: string, mock: Awaited<ReturnType<typeof upstream>>['state']) {
+  mock.metadata = false;
   const tile = '/tiles/liberty/14/14552/6452';
   async function get(path: string, status = 200) {
     const response = await fetch(url + path);
@@ -119,4 +121,38 @@ export async function test(url: string, mock: Awaited<ReturnType<typeof upstream
   assert(mock.cancelled.has(next), 'Worker signal should abort the in-flight batch');
   assert((await get(base + 'glyphs=batch&cache=off')).bytes.equals(reference));
   console.log('Validation, upstream errors and cancellation passed');
+
+  const now = 100_000;
+  const fresh = (control: string, extra = {}) => expiry(new Headers({ 'Cache-Control': control, ...extra }), now);
+  const cc = 'public, max-age=300';
+  assert.equal(fresh(cc), now + 60_000);
+  assert.equal(fresh(cc, { Age: '298' }), now + 2000);
+  assert(fresh(cc, { Age: '300' }) <= now);
+  assert(fresh(cc, { Date: new Date(now - 301_000).toUTCString() }) <= now);
+  for (const rule of ['private', 'no-store', 'no-cache', 's-maxage=0', 'max-age=1']) {
+    assert.equal(fresh(cc + ', ' + rule), 0);
+  }
+  assert.equal(fresh('max-age=300'), 0);
+  assert.equal(fresh(cc, { Vary: 'Cookie' }), 0);
+  assert.equal(fresh(cc, { 'Set-Cookie': 'test=1' }), 0);
+  mock.metadata = true;
+  mock.fail = '/tiles/';
+  mock.code = 503;
+  await get(tile + '.png', 502);
+  mock.fail = '';
+  const cold = await get(tile + '.png');
+  const warm = await get(tile + '.png');
+  assert.equal(cold.read('Document-Hits'), 0, 'failed draw did not publish metadata');
+  assert.equal(warm.read('Document-Hits'), 2);
+  assert.equal(cold.read('Upstream-Requests') - warm.read('Upstream-Requests'), 2);
+  assert(cold.bytes.equals(reference) && warm.bytes.equals(reference));
+  assert.equal((await get(base + 'overlap=0')).read('Document-Hits'), 0);
+  assert.equal((await get(base + 'cache=off')).read('Document-Hits'), 0);
+  assert.equal((await get(view)).read('Document-Hits'), 0);
+  mock.fail = '/styles/';
+  assert((await get(tile + '.png')).bytes.equals(reference));
+  await get(base + 'cache=off', 502);
+  mock.fail = '/tiles/';
+  await get(tile + '.png', 502);
+  console.log('Public style and TileJSON reuse, freshness and scope isolation passed');
 }

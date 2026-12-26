@@ -5,7 +5,8 @@ import { glyphs, resource, style } from './fixtures.ts';
 
 export async function upstream() {
   const state = {
-    lag: { tiles: 5, dem: 15, glyphs: 25, sprites: 2 },
+    metadata: process.env.METADATA_MS !== undefined,
+    lag: { metadata: 0, tiles: 5, dem: 15, glyphs: 25, sprites: 2 },
     alternate: false, fail: '', code: 404, cancelled: new Set<number>(), batches: 0, requested: [] as number[],
   };
   for (const key of Object.keys(state.lag) as (keyof typeof state.lag)[]) {
@@ -17,6 +18,14 @@ export async function upstream() {
     const path = req.url!;
     try {
       if (state.fail && path.startsWith(state.fail)) { res.writeHead(state.code).end(); return; }
+      if (state.metadata && (path.startsWith('/styles/') || path === '/planet')) {
+        if (state.lag.metadata) await delay(state.lag.metadata);
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        const doc = style(origin, path.endsWith('/bright'));
+        const sources = { ...doc.sources, place: { type: 'vector', url: origin + '/planet' } };
+        res.end(JSON.stringify(path === '/planet' ? doc.sources.place : { ...doc, sources }));
+        return;
+      }
       if (path.startsWith('/styles/')) {
         res.end(JSON.stringify(style(origin, path.endsWith('/bright'))));
         return;

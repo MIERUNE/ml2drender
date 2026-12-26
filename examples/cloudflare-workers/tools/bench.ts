@@ -67,7 +67,7 @@ export async function bench(base: string) {
             }
           }
           return { end, ms: end-start, isolateDraw, conditionDraw: read('Condition-Draws'),
-            calls: read('Upstream-Requests'), bytes: read('Upstream-Bytes'), glyphs: read('Glyph-Calls'),
+            documentHits: read('Document-Hits'), calls: read('Upstream-Requests'), bytes: read('Upstream-Bytes'), glyphs: read('Glyph-Calls'),
             wait: read('Glyph-Wait'), cacheKiB: read('Cache-Size-KiB') };
         } catch (e) {
           const name = e instanceof Error ? e.name : 'failure';
@@ -93,7 +93,7 @@ export async function bench(base: string) {
         firstImageMs: stats(first), allImagesMs: stats(last),
         serverMs: Object.fromEntries(Object.entries(timings).map(([k,v]) => [k,stats(v)])),
         upstreamRequests: sum(samples.map(s => s.calls)), upstreamBytes: sum(samples.map(s => s.bytes)),
-        glyphCalls: sum(samples.map(s => s.glyphs)),
+        documentHits: sum(samples.map(s => s.documentHits)), glyphCalls: sum(samples.map(s => s.glyphs)),
         glyphWaitPercent: samples.length ? round(100 * sum(samples.map(s => s.wait))/samples.length) : null,
         maxIsolateDraw: Math.max(0,...samples.map(s => s.isolateDraw)),
         maxCacheKiB: Math.max(0,...samples.map(s => s.cacheKiB)),

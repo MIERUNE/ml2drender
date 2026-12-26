@@ -1,5 +1,6 @@
 import { createCache, MapRenderer, type SharedCache, type StyleSpecification } from '@ml2drender/wasm';
 import wasm from '@ml2drender/wasm/renderer.wasm';
+import { type Documents, expiry, remember } from './documents.ts';
 import { HttpError, parse } from './request.ts';
 
 type Span = [name: string, offset: number, duration: number];
@@ -10,14 +11,17 @@ interface Local {
   current: { run<T>(metrics: Metrics, run: () => T): T };
 }
 
-const caches = new Map<string, SharedCache>();
+const caches = new Map<string, { shared: SharedCache; documents: Documents }>();
 let draws = 0;
 const byCondition = new Map<string, number>();
 function cacheFor(key: string) {
   let value = caches.get(key);
   if (!value) {
     // At most four enabled combinations per isolate. Budgets are estimates.
-    value = createCache({ styleBytes: 4 << 20, glyphBytes: 2 << 20, spriteBytes: 2 << 20 });
+    value = {
+      shared: createCache({ styleBytes: 4 << 20, glyphBytes: 2 << 20, spriteBytes: 3 << 20 }),
+      documents: new Map(),
+    };
     caches.set(key, value);
   }
   return value;
@@ -36,6 +40,12 @@ export async function serve(request: Request, controls: boolean, local?: Local, 
     const opts = parse(url, controls, !!batchEndpoint);
     const origin = local?.origin ?? 'https://tiles.openfreemap.org';
     const isTile = 'z' in opts.view;
+    const key = [opts.cache, opts.overlap, opts.batch].join('/');
+    const scope = opts.cache ? cacheFor(key) : undefined;
+    const shared = scope?.shared;
+    const documents = isTile ? scope?.documents : undefined;
+    const pending: Documents = new Map();
+    let hits = 0;
     const trace: Span[] = [];
     const timing: string[] = [];
     const metrics: Metrics = {
@@ -51,6 +61,16 @@ export async function serve(request: Request, controls: boolean, local?: Local, 
       // Only the operator-configured batch endpoint may use a different host.
       const allowed = body && !local ? raw === batchEndpoint && u.protocol === 'https:' : u.origin === origin;
       if (!allowed || u.username || u.password) throw new HttpError(502, 'Blocked upstream');
+      const metadata = documents && (kind === 'style' || kind === 'TileJSON');
+      if (metadata) {
+        (signal ?? request.signal).throwIfAborted();
+        const entry = documents.get(raw);
+        if (entry && entry.expires > Date.now()) {
+          hits++;
+          return entry.bytes;
+        }
+        if (entry) documents.delete(raw);
+      }
       if (++calls > 512) throw new HttpError(502, 'Too many resources');
       if (kind === 'glyphs') glyphs++;
       if (kind === 'sprite') sprites++;
@@ -68,7 +88,13 @@ export async function serve(request: Request, controls: boolean, local?: Local, 
         }
         const data = await response.arrayBuffer();
         bytes += data.byteLength;
-        return new Uint8Array(data);
+        const payload = new Uint8Array(data);
+        if (metadata && response.status === 200 && data.byteLength <= 128 * 1024 && pending.size < 4) {
+          const now = Date.now();
+          const expires = expiry(response.headers, now);
+          if (expires > now) pending.set(raw, { bytes: payload, expires });
+        }
+        return payload;
       } catch (error) {
         if (error instanceof HttpError) throw error;
         throw new HttpError(502, 'Upstream unavailable');
@@ -79,24 +105,29 @@ export async function serve(request: Request, controls: boolean, local?: Local, 
     }
 
     const id = ++draws;
-    const key = [opts.cache, opts.overlap, opts.batch].join('/');
     const conditionDraw = (byCondition.get(key) ?? 0) + 1;
     byCondition.set(key, conditionDraw);
     const styleBytes = await upstream(origin + '/styles/' + opts.style, 'style');
     let style: StyleSpecification;
     try {
       style = JSON.parse(new TextDecoder().decode(styleBytes!));
+      if (!style?.sources || typeof style.sources !== 'object') throw new Error();
     } catch {
       throw new HttpError(502, 'Invalid upstream style');
     }
-    const shared = opts.cache ? cacheFor(key) : undefined;
+    const tileJSON = new Set<string>();
+    for (const source of Object.values(style.sources)) {
+      if (source && ['vector', 'raster', 'raster-dem'].includes(source.type) && 'url' in source && typeof source.url === 'string') {
+        tileJSON.add(source.url);
+      }
+    }
     const init = performance.now();
     renderer = await MapRenderer.init(style, {
       wasm, imageDecoder: 'wasm', overlapGlyphs: opts.overlap,
       cache: { ttlMs: 0, shared, reuseStyle: isTile && !!shared, reuseSprites: isTile },
       loadResource(raw, signal) {
         const path = new URL(raw).pathname;
-        const kind = path.includes('/fonts/') ? 'glyphs' : path.includes('/sprites/') ? 'sprite'
+        const kind = tileJSON.has(raw) ? 'TileJSON' : path.includes('/fonts/') ? 'glyphs' : path.includes('/sprites/') ? 'sprite'
           : path.includes('/dem/') ? 'DEM tiles' : /\.(mvt|pbf)$/.test(path) ? 'vector tiles' : 'resource';
         return upstream(raw, kind, signal);
       },
@@ -130,10 +161,12 @@ export async function serve(request: Request, controls: boolean, local?: Local, 
     const encode = performance.now();
     const output = await (opts.webp ? image.toWebp() : image.toPng());
     metrics.record('encode', encode);
+    if (documents) for (const [raw, entry] of pending) remember(documents, raw, entry);
     timing.push('upstream_sum;dur=' + io.toFixed(2), 'total;dur=' + (performance.now() - start).toFixed(2));
     const headers = new Headers({
       'Content-Type': opts.webp ? 'image/webp' : 'image/png', 'Cache-Control': 'no-store',
       'Server-Timing': timing.join(', '), 'X-Isolate-Draws': String(id),
+      'X-Document-Hits': String(hits),
       'X-Condition-Draws': String(conditionDraw),
       'X-Cache-Size-KiB': String(Math.ceil((shared?.size ?? 0) / 1024)),
       'X-Upstream-Requests': String(calls), 'X-Upstream-Bytes': String(bytes),
