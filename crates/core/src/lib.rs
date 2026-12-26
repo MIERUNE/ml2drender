@@ -8060,6 +8060,58 @@ mod tests {
     }
 
     #[test]
+    fn fills_of_a_polar_view_do_not_depend_on_its_meridian() {
+        // The corners of a tile as wide as half the world can project to any order around the pole.
+        let stars: Vec<f64> = (0..12).map(|i| i as f64 * 30.0 - 165.0).collect();
+        let polygons: Vec<String> = stars
+            .iter()
+            .map(|c| {
+                // Small enough not to be subdivided: those are filled row by row.
+                let ring = (0..=16).map(|i| {
+                    let (sin, cos) = (i as f64 / 8.0 * std::f64::consts::PI).sin_cos();
+                    let r = if i % 2 == 0 { 1.2 } else { 1.0 };
+                    format!("[{},{}]", c + r * cos, 50.0 + r * sin)
+                });
+                format!("[[{}]]", ring.collect::<Vec<_>>().join(","))
+            })
+            .collect();
+        let style = format!(
+            r##"{{"version":8,"sources":{{"g":{{"type":"geojson","data":{{"type":"MultiPolygon","coordinates":[{}]}}}}}},
+            "layers":[{{"id":"f","type":"fill","source":"g","paint":{{"fill-color":"#00f"}}}}]}}"##,
+            polygons.join(",")
+        );
+        for lng in (0..180).step_by(20) {
+            let crs = test_crs::projected(
+                "Azimuthal Equidistant",
+                test_crs::WGS84,
+                &[("Latitude of natural origin", 90.0), ("Longitude of natural origin", lng as f64 + 1.0)],
+            );
+            let half = 6.5e6;
+            let view = reproject::ProjectedView {
+                projjson: crs.clone(),
+                bbox: [-half, -half, half, half],
+                bearing: 0.0,
+                width: 500,
+                height: 500,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            };
+            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
+            r.set_projected_view(&view).unwrap();
+            assert!(r.needs().is_empty());
+            let rgba = r.render().unwrap();
+            let proj = projection::Projection::parse(&crs).unwrap();
+            for &star in &stars {
+                let [x, y] = proj.forward(star, 50.0);
+                let pixel = |v: f64| ((v + half) / (2.0 * half) * 500.0) as usize;
+                let i = pixel(-y) * 500 + pixel(x);
+                assert_eq!(rgba[i * 4..][..4], [0, 0, 255, 255], "{star} around {lng}");
+            }
+        }
+    }
+
+    #[test]
     fn projected_fills_reach_the_pole() {
         // Half-transparent fills over the whole world but a sector (0..90°E), on a red background: past
         // Mercator's edge they go on to the pole, blended once, with no line where the tiles end.

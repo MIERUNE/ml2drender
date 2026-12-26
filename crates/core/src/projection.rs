@@ -2583,12 +2583,27 @@ impl Wintri {
         [0.5 * (x + lam * self.cos_phi1), 0.5 * (y + phi)]
     }
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        self.unit(lam, phi).map(|v| v * self.a)
+        // Past the outline the formula folds back over the map: go on straight out instead.
+        let edge = lam.clamp(-PI, PI);
+        let [x, y] = self.unit(edge, phi);
+        [(x + 0.5 * self.cos_phi1 * (lam - edge)) * self.a, y * self.a]
     }
     fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let xy = [x / self.a, y / self.a];
+        if !(xy[1].abs() <= FRAC_PI_2) {
+            return [f64::NAN; 2];
+        }
+        // Off the map Newton's method would run out of steps for each pixel. The outline is where
+        // y = (π/2·sin φ + φ) / 2, which grows with φ.
+        let mut phi = xy[1] / (0.5 * (1.0 + FRAC_PI_2));
+        for _ in 0..8 {
+            phi -= (0.5 * (FRAC_PI_2 * phi.sin() + phi) - xy[1]) / (0.5 * (FRAC_PI_2 * phi.cos() + 1.0));
+        }
+        if xy[0].abs() > self.unit(PI, phi)[0] + 1e-9 {
+            return [f64::NAN; 2];
+        }
         let guess = [xy[0] / (0.5 * (1.0 + self.cos_phi1)), xy[1].clamp(-FRAC_PI_2, FRAC_PI_2)];
-        within_outline(newton(|l, p| self.unit(l, p), xy, 1e-14, guess))
+        within_outline(newton(|l, p| self.unit(l, p), xy, 1e-12, guess))
     }
 }
 
@@ -3726,6 +3741,24 @@ mod tests {
         for m in ["Mollweide", "Robinson", "Sinusoidal", "Natural Earth", "Winkel Tripel"] {
             assert_eq!(world(m).inverse([2.0e7, 1.0e6]), None, "{m}");
             assert!(world(m).inverse([1.0e6, 1.0e6]).is_some(), "{m}");
+        }
+        let wintri = world("Winkel Tripel");
+        // Geometry of the next world copy, which tiles across the antimeridian have, stays off the map.
+        for lat in [-60.0, 0.0, 75.0] {
+            let [edge, past] = [180.0, 260.0].map(|lng| wintri.forward_continuous(lng, lat)[0]);
+            assert!(past > edge, "{lat}");
+        }
+        // The outline of Winkel tripel is a formula of its own: everything up to it has an answer.
+        for lat in (-87..=87).step_by(3) {
+            for lng in [-180.0, -179.99, -120.0, 0.0, 120.0, 179.99, 180.0] {
+                let xy = wintri.forward(lng, lat as f64);
+                let back = wintri.inverse(xy).unwrap_or_else(|| panic!("{lng} {lat}"));
+                let turn = (back[0] - lng + 180.0).rem_euclid(360.0) - 180.0;
+                assert!(turn.abs() < 1e-6 && (back[1] - lat as f64).abs() < 1e-6, "{lng} {lat}: {back:?}");
+                if lng.abs() == 180.0 {
+                    assert_eq!(wintri.inverse([xy[0] + lng.signum(), xy[1]]), None, "{lng} {lat}");
+                }
+            }
         }
         let ortho =
             Projection::parse(&projected("Orthographic", WGS84, &[("Latitude of natural origin", 35.0)])).unwrap();

@@ -2735,12 +2735,6 @@ pub fn draw_fill(
         } else {
             [0; 2]
         };
-        let mirrored = if projection.pure_globe_untranslated {
-            false
-        } else {
-            let [o, x, y] = [[0.0, 0.0], [EXTENT, 0.0], [0.0, EXTENT]].map(&to_screen);
-            (x[0] - o[0]) * (y[1] - o[1]) - (x[1] - o[1]) * (y[0] - o[0]) < 0.0
-        };
         let tp = has_pattern.then(|| pattern::TilePattern::new(ctx, &tf.tile));
         let mut outlines = Vec::new();
         // In the combined pass the outline visits the same rings in fill order.
@@ -2969,19 +2963,14 @@ pub fn draw_fill(
                         None
                     };
                     boundary.is_some_and(|boundary| {
-                        let scanned = scan.runs(
-                            rect.unwrap_or(target.clip),
-                            active_screen,
-                            boundary,
-                            mirrored,
-                            |y, x0, x1, count| {
+                        let scanned =
+                            scan.runs(rect.unwrap_or(target.clip), active_screen, boundary, |y, x0, x1, count| {
                                 if let Some(px) = opaque {
                                     opaque_run!(px)(y, x0, x1);
                                 } else {
                                     target.blend_run(rect.is_none().then_some(tf.mask), y, x0..x1, c, count);
                                 }
-                            },
-                        );
+                            });
                         if let Some(index) = &mut index
                             && scanned
                             && ctx.transform.is_projected()
@@ -3796,7 +3785,7 @@ mod tests {
         let mut outline = Vec::new();
         triangle_outline(&points, &[0, 1, 2, 4, 3, 5], &mut outline, &mut Vec::new());
         let mut rows = Vec::new();
-        assert!(raster::Scan::default().runs([0, 0, 4, 4], &points, &outline, false, |y, x0, x1, _| {
+        assert!(raster::Scan::default().runs([0, 0, 4, 4], &points, &outline, |y, x0, x1, _| {
             rows.push((y, x0, x1));
         }));
         assert_eq!(rows, [(0, 0, 4), (1, 0, 4), (2, 0, 4), (3, 0, 4)]);
@@ -3945,7 +3934,7 @@ mod tests {
                 raster::triangle(&mut expected, mask, t.map(|i| points[i]), [[]; 3], &mut |_| Some(c));
             }
             let mut max_count = 0;
-            assert!(raster::Scan::default().runs(actual.clip, &points, &outline, false, |y, x0, x1, count| {
+            assert!(raster::Scan::default().runs(actual.clip, &points, &outline, |y, x0, x1, count| {
                 max_count = max_count.max(count);
                 actual.blend_run(mask, y, x0..x1, c, count);
             }));
@@ -3995,12 +3984,10 @@ mod tests {
                 _ => (1.0 + next(100) as f64, next(628) as f64 / 100.0, -(next(3000) as f64)),
             };
             let (sin, cos) = f64::sin_cos(angle);
-            let mirrored = next(4) == 0;
-            let side = if mirrored { -1.0 } else { 1.0 };
             let screen: Vec<[f64; 2]> = points
                 .iter()
                 .map(|p| {
-                    let x = side * scale * (cos * p[0] - sin * p[1]) + shift + if mirrored { 40.0 } else { 4.0 };
+                    let x = scale * (cos * p[0] - sin * p[1]) + shift + 4.0;
                     [x, scale * (sin * p[0] + cos * p[1]) + shift + 2.0]
                 })
                 .collect();
@@ -4017,7 +4004,7 @@ mod tests {
             outlined += 1;
             let mut actual = vec![0usize; w * h];
             let mut rows = Vec::new();
-            let drawn = scan.runs(clip, &screen, &outline, mirrored, |y, x0, x1, count| {
+            let drawn = scan.runs(clip, &screen, &outline, |y, x0, x1, count| {
                 assert!(x0 < x1 && clip[0] <= x0 && x1 <= clip[2] && clip[1] <= y && y < clip[3]);
                 // Runs of a row are disjoint and ascending.
                 assert!(rows.last().is_none_or(|&(py, px)| py < y || (py == y && px <= x0)), "case {case}");
@@ -4044,7 +4031,6 @@ mod tests {
             [0, 0, 8, 8],
             &[[0.0, 0.0], [1e300, 0.0], [0.0, f64::NAN]],
             &[[0, 1], [1, 2], [2, 0]],
-            false,
             |_, _, _, _| panic!()
         ));
     }
