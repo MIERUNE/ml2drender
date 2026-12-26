@@ -191,6 +191,13 @@ impl Projection {
         }
     }
 
+    pub(crate) fn orthographic_sphere_radius(&self) -> Option<f64> {
+        match &self.0 {
+            Method::Crs(p) => p.orthographic_sphere_radius(),
+            Method::Globe(_) => None,
+        }
+    }
+
     /// Whether the edge of the domain is infinitely far out on the map.
     pub(crate) fn edge_at_infinity(&self) -> bool {
         matches!(&self.0, Method::Crs(p) if p.edge_at_infinity())

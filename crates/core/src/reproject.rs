@@ -518,6 +518,10 @@ impl Warp {
         h.finish()
     }
 
+    pub(crate) fn orthographic_sphere(&self) -> Option<(f64, [f64; 2])> {
+        Some((self.proj.orthographic_sphere_radius()?, self.proj.center()))
+    }
+
     /// `globeness` in `(0, 1]` for a globe warp, or `0.0` for PROJJSON projected views.
     pub fn globeness(&self) -> f64 {
         self.globeness

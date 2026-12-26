@@ -144,3 +144,33 @@ The city pan draws the Bright style over the Berlin fixture tiles at 1024 × 102
 | Equal Earth (EPSG:8857) | 19.3, 19.0 → 17.5, 18.5 | 21.7, 22.0 → 14.9, 16.0 |
 
 The first frame of each world replay is identical. In the city views at most 32 of 1,048,576 pixels change, by up to 19 of 255. Ordinary Web Mercator output is identical.
+
+## Replay of a moving projection center
+
+Build each revision as in the Berlin replay. Save the two Wasm files as `before.wasm` and `after.wasm`. Populate a local `tiles` directory with the 21 MapLibre demo tiles at z0 through z2 from `https://demotiles.maplibre.org/tiles/{z}/{x}/{y}.pbf`, named `{z}-{x}-{y}.pbf`. Run each comparison twice from the candidate root. Output includes changed pixels, the largest channel difference, pixels differing by more than 16 and both memory capacities.
+
+```sh
+node scripts/bench-projected-drag.ts before.wasm after.wasm tiles drag
+node scripts/bench-projected-drag.ts before.wasm after.wasm tiles pan
+cargo test --locked -p ml2d-projection --lib
+cargo test --locked -p ml2d-projection --lib compare_world_and_perspective_grids_with_proj -- --ignored
+```
+
+## Skipping curvature probes on a sphere
+
+The baseline is `d0ca631`, including the orthographic latitude cache. The renderer can keep a short edge between the same two tile coordinates when an upper bound on its deviation is below the usual tolerance and the full edge stays on one side of the horizon. The bound applies only to the exact spherical orthographic projection. The regular bend test still handles uncertain crossings, long segments, ellipsoids and fitted tile polynomials.
+
+To reproduce, use the moving-center replay above with `Orthographic` after the motion argument. Run each motion twice with separate Node processes. The table gives the first run's median milliseconds and the median of paired changes in each run.
+
+| Motion | Before (ms) | After (ms) | Change | Repeat | Wasm memory (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Drag | 285.9 | 229.8 | −19.4% | −19.6% | 31.69 → 31.69 |
+| Pan | 155.2 | 154.3 | −0.3% | +0.1% | 34.31 → 34.31 |
+
+In separate instrumented builds, count each call to the projection callback inside `densify_into`, resetting the counter after every frame. The median of the nine measured frames went from 1,313,564 to 213,284 calls for drag (−83.8%). Pan stayed at 185,864. These counts include interpolated evaluations. The renderer keeps all input vertices and still runs the ordinary horizon search when the clearance test is inconclusive.
+
+Both orthographic runs and one control run of Azimuthal Equidistant (use `54032` instead of `Orthographic`) matched RGBA byte for byte on all 66 pairs, including warmups. The control changed by +0.1% for drag and −0.4% for pan. The gzipped Wasm module measured 1,785,932 bytes before and 1,785,806 bytes after.
+
+For a wider range of horizon crossings, the same drag replay also matched all 11 pairs with bearings increasing by 17° from zero and centers at (0, 0), (180, 0), (−179.999, −20), (179.999, 20), (0, 84), (0, −84), (90, 45), (−90, −45), (135, 0), (0.0001, 0.0001) and (−120, 33). A separate drag run against `983a017` from the thin-line change measured the combined effect of latitude caching and short chords at 345.3 → 230.5 ms (−33.4%), with identical pixels in all 11 pairs.
+
+The Berlin replay above at 1024 px with one view, 21 pairs after six warmups, both tile policies and all five cameras matched on all 540 pairs across two processes. The paired changes ranged from −0.8% to +0.9%.

@@ -355,6 +355,10 @@ pub(super) struct Ortho {
 }
 
 impl Ortho {
+    pub(super) fn sphere_radius(&self) -> Option<f64> {
+        (self.es == 0.0).then_some(self.a)
+    }
+
     pub(super) fn new(el: Ellipsoid, lat_0: f64) -> Ortho {
         let (sinph0, cosph0) = lat_0.to_radians().fast_sin_cos();
         let es = el.e * el.e;

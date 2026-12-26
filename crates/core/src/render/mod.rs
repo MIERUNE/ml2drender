@@ -177,7 +177,7 @@ fn mid(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
 /// Keep the along-chord error too, since dashes and gradients depend on progress.
 pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2]) -> [f64; 2]) -> Vec<[f64; 2]> {
     let mut out = Vec::with_capacity(line.len());
-    densify_into(&mut out, line.iter().copied(), Split::Even(max), tol, (0.0, 0.0), project);
+    densify_into(&mut out, line.iter().copied(), Split::Even(max), tol, (0.0, 0.0), None, project);
     out
 }
 
@@ -200,7 +200,7 @@ pub(crate) fn densify_grid_bounded(
     project: impl Fn([f64; 2]) -> [f64; 2],
 ) -> Vec<[f64; 2]> {
     let mut out = Vec::with_capacity(line.len());
-    densify_into(&mut out, line.iter().copied(), Split::Grid { cell, unit }, f64::INFINITY, safe_disk, project);
+    densify_into(&mut out, line.iter().copied(), Split::Grid { cell, unit }, f64::INFINITY, safe_disk, None, project);
     out
 }
 
@@ -288,6 +288,50 @@ pub(crate) fn grid_crossings(a: [f64; 2], b: [f64; 2], cell: f64, unit: f64, mut
     }
 }
 
+/// Short chords in a spherical orthographic view. On the unit sphere in Mercator
+/// radians, N = (cos(u) sech(v), sin(u) sech(v), tanh(v)). Each second partial
+/// has norm at most one, so along a segment of length d the second derivative
+/// on [0,1] is bounded by 2d². Linear interpolation errs by at most d²/4,
+/// also after orthogonal projection. Reserve a factor of four for rounding.
+struct OrthoChords {
+    origin: [f64; 2],
+    view: (f64, f64),
+    scale: f64,
+    max_d2: f64,
+}
+
+impl OrthoChords {
+    fn new(tile: &RenderTile, radius: f64, [lon, lat]: [f64; 2], tol: f64) -> Option<Self> {
+        let n = (1u64 << tile.canonical.z) as f64;
+        let scale = std::f64::consts::TAU / (EXTENT * n);
+        let error = tol / radius;
+        if !(1e-11..=1.0).contains(&error) {
+            return None;
+        }
+        Some(Self {
+            origin: [
+                (tile.canonical.x as f64 / n - 0.5) * std::f64::consts::TAU - lon.to_radians(),
+                (0.5 - tile.canonical.y as f64 / n) * std::f64::consts::TAU,
+            ],
+            view: lat.to_radians().sin_cos(),
+            scale,
+            max_d2: error / (scale * scale),
+        })
+    }
+
+    // N is 1-Lipschitz. A disk smaller than the absolute dot product with the
+    // view direction stays entirely on the same side, including on the back.
+    fn clearance2(&self, [x, y]: [f64; 2]) -> f64 {
+        let u = self.origin[0] + x * self.scale;
+        let v = self.origin[1] - y * self.scale;
+        if u.abs() > 32.0 || v.abs() > 32.0 {
+            return 0.0;
+        }
+        let h = (self.view.0 * v.sinh() + self.view.1 * u.cos()) / v.cosh();
+        (0.9 * (h.abs() - 1e-8).max(0.0) / self.scale).powi(2)
+    }
+}
+
 // Each call starts a new path, even when the destination already contains other paths.
 fn densify_into(
     out: &mut Vec<[f64; 2]>,
@@ -295,6 +339,7 @@ fn densify_into(
     split: Split,
     tol: f64,
     safe_disk: (f64, f64),
+    ortho: Option<&OrthoChords>,
     project: impl Fn([f64; 2]) -> [f64; 2],
 ) {
     type P = ([f64; 2], [f64; 2]);
@@ -370,14 +415,34 @@ fn densify_into(
         out.push(m);
         bend((m, pm), b, depth - 1, tol, safe_disk, project, out);
     }
-    let mut prev: Option<P> = None;
+    // Reuse a clearance disk along each path. Project an endpoint only when
+    // an adjacent segment needs the full bend test, even on the hidden side.
+    let mut prev: Option<([f64; 2], Option<[f64; 2]>)> = None;
+    let mut center = [0.0; 2];
+    let mut r2 = 0.0;
+    let dist2 = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
     let mut push = |p: [f64; 2], out: &mut Vec<[f64; 2]>| {
-        let q = (p, project(p));
-        if let Some(a) = prev {
-            bend(a, q, BEND_DEPTH, tol, safe_disk, &project, out);
+        let mut projected = None;
+        if let Some((a, pa)) = prev {
+            let skip = ortho.is_some_and(|o| {
+                if !(0.0..=o.max_d2).contains(&dist2(a, p)) {
+                    return false;
+                }
+                if dist2(a, center) >= r2 {
+                    center = a;
+                    r2 = o.clearance2(a);
+                }
+                dist2(p, center) < r2
+            });
+            if !skip {
+                let qa = pa.unwrap_or_else(|| project(a));
+                let qp = project(p);
+                bend((a, qa), (p, qp), BEND_DEPTH, tol, safe_disk, &project, out);
+                projected = Some(qp);
+            }
         }
         out.push(p);
-        prev = Some(q);
+        prev = Some((p, projected));
     };
     let mut previous = None::<[f64; 2]>;
     for p in line {
@@ -630,6 +695,15 @@ impl BucketPaths {
                 .append_paths_with_transform(&mut self.points, &mut self.offsets, |p| scale_point(&p, scale));
             return;
         }
+        let ortho = projection.as_ref().and_then(|(_, tol, _)| {
+            let warp = ctx.transform.warp()?;
+            let (radius, center) = warp.orthographic_sphere()?;
+            // The bound applies to the exact projection, not a fitted polynomial.
+            if ctx.tile_cubic(warp, &tf.tile).is_some() {
+                return None;
+            }
+            OrthoChords::new(&tf.tile, radius, center, *tol)
+        });
         let near = |p: [f64; 2]| {
             (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[0])
                 && (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[1])
@@ -642,7 +716,7 @@ impl BucketPaths {
                 r.input.clear();
                 r.input.extend(scaled);
                 rounded::ring(&r.input, r.distance, &mut r.output);
-                self.append(r.output.iter().copied(), projection.as_ref(), safe_disk);
+                self.append(r.output.iter().copied(), projection.as_ref(), safe_disk, ortho.as_ref());
             } else if flat_ok {
                 let start = self.points.len();
                 let mut ok = true;
@@ -657,10 +731,15 @@ impl BucketPaths {
                 }
                 if !ok {
                     self.points.truncate(start);
-                    self.append(line.iter().map(|p| scale_point(p, scale)), projection.as_ref(), safe_disk);
+                    self.append(
+                        line.iter().map(|p| scale_point(p, scale)),
+                        projection.as_ref(),
+                        safe_disk,
+                        ortho.as_ref(),
+                    );
                 }
             } else {
-                self.append(scaled, projection.as_ref(), safe_disk);
+                self.append(scaled, projection.as_ref(), safe_disk, ortho.as_ref());
             }
             self.offsets.push(u32::try_from(self.points.len()).expect("too many bucket vertices"));
         }
@@ -671,9 +750,10 @@ impl BucketPaths {
         path: impl Iterator<Item = [f64; 2]>,
         projection: Option<&(impl Fn([f64; 2]) -> [f64; 2], f64, Split)>,
         safe_disk: (f64, f64),
+        ortho: Option<&OrthoChords>,
     ) {
         if let Some((project, tol, split)) = projection {
-            densify_into(&mut self.points, path, *split, *tol, safe_disk, project);
+            densify_into(&mut self.points, path, *split, *tol, safe_disk, ortho, project);
         } else {
             self.points.extend(path);
         }
@@ -4588,6 +4668,142 @@ mod tests {
     }
 
     #[test]
+    fn ortho_chords_keep_limb_crossings_and_skip_short_interiors() {
+        use crate::projection::{Projection, test_crs::projected};
+        use std::cell::Cell;
+
+        let tile = RenderTile { canonical: TileId { z: 0, x: 0, y: 0 }, overscaled_z: 0, wrap: 0 };
+        let crs = |ellipsoid| Projection::parse(&projected("Orthographic", ellipsoid, &[])).unwrap();
+        let sphere = crs(r#""radius":6378137"#);
+        assert!(crs(crate::projection::test_crs::WGS84).orthographic_sphere_radius().is_none());
+        let radius = sphere.orthographic_sphere_radius().unwrap();
+        let tol = sphere.units_per_turn() * BEND_PX / 512.0;
+        let bound = OrthoChords::new(&tile, radius, sphere.center(), tol).unwrap();
+        let calls = Cell::new(0);
+        let project = |[x, y]: [f64; 2]| {
+            calls.set(calls.get() + 1);
+            sphere.forward_continuous(x / EXTENT * 360.0 - 180.0, crate::tile::mercator_lat(y / EXTENT))
+        };
+        let mut path = Vec::new();
+        for x in [128.0, 4096.0, 8000.0] {
+            let input = [[x, 4096.0], [x + 1.0, 4095.0], [x + 2.0, 4097.0]];
+            path.clear();
+            densify_into(
+                &mut path,
+                input.into_iter(),
+                Split::Even(PROJECTED_SEGMENT),
+                tol,
+                (0., 0.),
+                Some(&bound),
+                project,
+            );
+            assert_eq!(path, input);
+            assert_eq!(calls.get(), 0);
+        }
+        for x in [EXTENT * 0.25, EXTENT * 0.75] {
+            let input = [[x - 1.0, 4096.0], [x + 1.0, 4096.0]];
+            let expected = densify(&input, PROJECTED_SEGMENT, tol, project);
+            assert!(expected.len() > input.len());
+            path.clear();
+            densify_into(
+                &mut path,
+                input.into_iter(),
+                Split::Even(PROJECTED_SEGMENT),
+                tol,
+                (0., 0.),
+                Some(&bound),
+                project,
+            );
+            assert_eq!(path, expected);
+        }
+    }
+
+    #[test]
+    fn ortho_chords_detect_an_interior_crossing_with_matching_endpoints() {
+        use crate::projection::{Projection, test_crs::projected};
+
+        let tile = RenderTile { canonical: TileId { z: 0, x: 0, y: 0 }, overscaled_z: 0, wrap: 0 };
+        for sign in [-1., 1.] {
+            let proj = Projection::parse(&projected(
+                "Orthographic",
+                r#""radius":6378137"#,
+                &[("Latitude of natural origin", 45. * sign)],
+            ))
+            .unwrap();
+            let project = |[x, y]: [f64; 2]| {
+                proj.forward_continuous(x / EXTENT * 360. - 180., crate::tile::mercator_lat(y / EXTENT))
+            };
+            // The latitude grazes the limb at the far meridian for +45°, and
+            // at the central meridian for -45°. Both crossings lie inside one short edge.
+            let x = if sign > 0. { EXTENT } else { EXTENT / 2. };
+            let y = crate::tile::mercator_y(44.9995) * EXTENT;
+            let input = [[x - 12., y], [x + 12., y]];
+            assert_eq!(project(input[0])[0].is_finite(), project(input[1])[0].is_finite());
+            assert_ne!(project(input[0])[0].is_finite(), project([x, y])[0].is_finite());
+            let tol = proj.units_per_turn() * BEND_PX / 512.;
+            let bound =
+                OrthoChords::new(&tile, proj.orthographic_sphere_radius().unwrap(), proj.center(), tol).unwrap();
+            assert!(24. * 24. < bound.max_d2);
+            let expected = densify(&input, PROJECTED_SEGMENT, tol, project);
+            assert!(expected.len() > input.len());
+            let mut path = Vec::new();
+            densify_into(
+                &mut path,
+                input.into_iter(),
+                Split::Even(PROJECTED_SEGMENT),
+                tol,
+                (0., 0.),
+                Some(&bound),
+                project,
+            );
+            assert_eq!(path, expected);
+        }
+    }
+
+    #[test]
+    fn ortho_chords_match_adaptive_subdivision() {
+        use crate::projection::{Projection, test_crs::projected};
+        let mut path = Vec::new();
+        for (lon, lat) in [(0., 0.), (179.95, 25.), (-170., -75.), (35., 90.)] {
+            let proj = Projection::parse(&projected(
+                "Orthographic",
+                r#""radius":6378137"#,
+                &[("Latitude of natural origin", lat), ("Longitude of natural origin", lon)],
+            ))
+            .unwrap();
+            for z in [0, 2, 10] {
+                let n = 1u32 << z;
+                let tile = RenderTile { canonical: TileId { z, x: n / 2, y: n / 2 }, overscaled_z: z, wrap: 0 };
+                let tol = proj.units_per_turn() * BEND_PX / (512. * n as f64);
+                let bound =
+                    OrthoChords::new(&tile, proj.orthographic_sphere_radius().unwrap(), proj.center(), tol).unwrap();
+                let project = |[x, y]: [f64; 2]| {
+                    let wx = (tile.canonical.x as f64 + x / EXTENT) / n as f64;
+                    let wy = (tile.canonical.y as f64 + y / EXTENT) / n as f64;
+                    proj.forward_continuous(wx * 360. - 180., crate::tile::mercator_lat(wy))
+                };
+                for j in -2..=18 {
+                    let input: Vec<_> = (-128..=1152)
+                        .map(|i| [i as f64 * 8., j as f64 * 512. + (i as f64 * 0.09).sin() * 100.])
+                        .collect();
+                    let expected = densify(&input, PROJECTED_SEGMENT, tol, project);
+                    path.clear();
+                    densify_into(
+                        &mut path,
+                        input.into_iter(),
+                        Split::Even(PROJECTED_SEGMENT),
+                        tol,
+                        (0., 0.),
+                        Some(&bound),
+                        project,
+                    );
+                    assert_eq!(path, expected, "{lon} {lat} z{z} row {j}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn grid_split_leaves_broken_segments_whole() {
         let crossings = |a: [f64; 2], b: [f64; 2], cell: f64| {
             let mut out = Vec::new();
@@ -4876,8 +5092,8 @@ mod tests {
     fn projected_paths_append_without_joining_at_the_map_edge() {
         let project = |p: [f64; 2]| if p[0] > 1.0 { [f64::NAN; 2] } else { p };
         let mut out = vec![[-5.0, 0.0]];
-        densify_into(&mut out, std::iter::empty(), Split::Even(2.0), 0.1, (0.0, 0.0), project);
-        densify_into(&mut out, [[0.0, 0.0], [2.0, 0.0]].into_iter(), Split::Even(2.0), 0.1, (0.0, 0.0), project);
+        densify_into(&mut out, std::iter::empty(), Split::Even(2.0), 0.1, (0.0, 0.0), None, project);
+        densify_into(&mut out, [[0.0, 0.0], [2.0, 0.0]].into_iter(), Split::Even(2.0), 0.1, (0.0, 0.0), None, project);
         assert_eq!(out, [[-5.0, 0.0], [0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
     }
 
