@@ -247,3 +247,32 @@ Times are median milliseconds of the same world views, each the first of two alt
 | Azimuthal Equidistant world | Pan | 84 | 74 | 74 |
 | Azimuthal Equidistant world | Center | 130 | 119 | 119 |
 | Robinson world | Pan | | 52 | 49 |
+
+## Bounding the midpoint check for projected fill triangles
+
+After subdivision, a fill bucket checks whether any projected triangle edge deviates from its chord by more than a quarter of the chord length at the midpoint. In a spherical orthographic view the same bound as for short chords applies. For an edge of length d in Mercator radians, four times the midpoint error is at most R·d². The renderer skips projecting that midpoint only when a padded bound is smaller than the projected chord. It retains the original checks on ellipsoids, fitted cubics and polygons extending beyond the smoothness buffer. The triangle fold check still runs.
+
+Compare `bec1b17` with this change. Use the Wasm build and 21 local demo tiles from the moving-center replay above. The benchmark runs at 1400 × 800 without symbols, alternates the two builds, and reports nine timed pairs after two warmups. For the limb cases the camera bearing increases by 17° per frame as the center moves between the equator, antimeridian and polar regions. Run each motion in a fresh Node process.
+
+```sh
+node scripts/bench-projected-drag.ts before.wasm after.wasm tiles drag Orthographic
+node scripts/bench-projected-drag.ts before.wasm after.wasm tiles pan Orthographic
+node scripts/bench-projected-drag.ts before.wasm after.wasm tiles limb Orthographic
+node scripts/bench-projected-drag.ts before.wasm after.wasm tiles drag 54032
+node scripts/bench-projected-drag.ts before.wasm after.wasm tiles pan 54032
+cargo test --locked -p ml2drender --lib orthographic_fill_bound_preserves_midpoint_decisions
+```
+
+| Spherical Orthographic | Median before (ms) | Median after (ms) | Median paired change |
+| --- | ---: | ---: | ---: |
+| Drag, first run | 113.6 | 104.0 | −8.17% |
+| Drag, second run | 113.0 | 103.3 | −8.41% |
+| Drag, third run | 124.4 | 114.1 | −8.21% |
+| Rotated horizon, first run | 118.5 | 111.4 | −5.94% |
+| Rotated horizon, second run | 118.5 | 110.5 | −6.71% |
+
+A fixed-origin pan typically reuses fill buckets. Two pan runs measured −0.14% and −0.10%. Both builds ran much slower in another run (136.4 → 122.5 ms, paired change −7.08%). We could not establish a repeatable pan improvement. Azimuthal Equidistant measured +1.30% and +0.96% for drag and −0.96% for pan. The Berlin replay at 1024 px with one view, both tile policies and all five cameras ranged from −1.4% to +1.5% across two processes with 21 measured pairs after six warmups.
+
+All 121 world-view pairs and 540 Berlin pairs matched RGBA byte for byte. Final Wasm linear memory capacity was unchanged, including 31.375 MiB for Orthographic drag. The module grew from 1,787,789 to 1,787,937 bytes with `gzip -9n` (+148 bytes). Compare timings within each pair of builds, as machine load varied across experiments.
+
+Two separate thin-line trials were excluded. Switching scanline indices to pointer-sized integers and skipping single-point runs together slowed Orthographic pans by 3–4% against `764c7c3`. Forcing the join and segment rasterization functions inline against `bec1b17` saved 1–2% on those pans but increased the module by 250 compressed bytes and showed a 2.1% slowdown on the Berlin Web Mercator LRU run.

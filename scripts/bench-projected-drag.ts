@@ -5,8 +5,12 @@ import { resolve } from 'node:path';
 import { MapRenderer } from '../packages/ml2drender/src/index.ts';
 
 const [, , baseline, candidate, tiles, mode = 'drag', projection = 'both'] = process.argv;
-assert(baseline && candidate && tiles && ['pan', 'drag'].includes(mode));
+assert(baseline && candidate && tiles && ['pan', 'drag', 'limb'].includes(mode));
 assert(['both', '54032', 'Orthographic'].includes(projection));
+const limb: [number, number][] = [
+  [0, 0], [180, 0], [-179.999, -20], [179.999, 20], [0, 84], [0, -84],
+  [90, 45], [-90, -45], [135, 0], [0.0001, 0.0001], [-120, 33],
+];
 const wasm = [baseline, candidate].map(file => new WebAssembly.Module(readFileSync(file)));
 const style = JSON.parse(readFileSync('examples/browser/src/style.json', 'utf8'));
 style.layers = style.layers.filter((layer: { type: string; source?: string }) => layer.type !== 'symbol' && layer.source !== 'crimea');
@@ -52,11 +56,12 @@ for (const which of ['54032', 'Orthographic']) {
     let pixels = 0, max = 0, over16 = 0;
     for (let j = -2; j < 9; j++) {
       const step = mode === 'pan' ? Math.max(0, j) % 2 : j + 2;
-      const center: [number, number] = [lon + step * 0.7, lat + step * 0.12];
+      const center: [number, number] = mode === 'limb' ? limb[step] : [lon + step * 0.7, lat + step * 0.12];
       const draw = async (k: number) => {
         const start = performance.now();
         const cam = mode === 'pan' ? fixed[k] : camera(hosts[k], ...center);
-        const result = await cam.renderView({ center, zoom, width: 1400, height: 800 });
+        const bearing = mode === 'limb' ? step * 17 : 0;
+        const result = await cam.renderView({ center, zoom, bearing, width: 1400, height: 800 });
         if (j >= 0) times[k].push(performance.now() - start);
         return result.data;
       };

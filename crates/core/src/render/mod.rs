@@ -332,6 +332,29 @@ impl OrthoChords {
     }
 }
 
+/// Bound the midpoint test in `bent` for an exact spherical orthographic tile.
+/// For a Mercator edge of length d radians the midpoint can deviate by at most
+/// R*d²/4 (see OrthoChords). Compare four times that error to the chord length,
+/// with extra room for rounding and a floor for nearly coincident endpoints.
+struct OrthoBend {
+    scale2: f64,
+    radius: f64,
+}
+
+impl OrthoBend {
+    fn new(z: u8, radius: f64) -> Self {
+        let scale = std::f64::consts::TAU / (EXTENT * (1u64 << z) as f64);
+        Self { scale2: scale * scale, radius }
+    }
+
+    fn straight(&self, a: [f64; 2], b: [f64; 2], sa: [f64; 2], sb: [f64; 2]) -> bool {
+        let d2 = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)) * self.scale2;
+        let bound = self.radius * (2.0 * d2 + 1e-10);
+        let chord2 = (sa[0] - sb[0]).powi(2) + (sa[1] - sb[1]).powi(2);
+        chord2.is_normal() && chord2 > bound * bound
+    }
+}
+
 // Each call starts a new path, even when the destination already contains other paths.
 fn densify_into(
     out: &mut Vec<[f64; 2]>,
@@ -1608,6 +1631,11 @@ impl FillBucket {
         let mut outline_storage = Vec::new();
         let mut outline_edges = Vec::new();
         let projection = ctx.tile_to_crs(&tf.tile, Granularity::Fill);
+        // A fitted cubic has different curvature. Keep its ordinary midpoint test.
+        let ortho = ctx.transform.warp().and_then(|warp| {
+            let (radius, _) = warp.orthographic_sphere()?;
+            ctx.tile_cubic(warp, &tf.tile).is_none().then(|| OrthoBend::new(tf.tile.canonical.z, radius))
+        });
         // Every polygon in the bucket shares the same buffered tile.
         let smooth = projection.is_some() && !features.is_empty() && ctx.smooth_tile(&tf.tile);
         let flat = smooth && ctx.flat_tile(&tf.tile);
@@ -1777,6 +1805,7 @@ impl FillBucket {
                             // On a pure globe, any subdivided edge (`<= step_world <= 45°`) with both
                             // endpoints inside `safe_r2` cannot cross the horizon or bend by > 25%.
                             let skip_interior_bend = safe_r2 > 0.0 && step_world <= 0.125;
+                            let ortho = ortho.as_ref().filter(|_| local.iter().all(near));
                             checked.reset(indices.len());
                             edge = crs.iter().any(|p| !p[0].is_finite())
                                 || indices.as_chunks::<3>().0.iter().any(|t| {
@@ -1786,6 +1815,11 @@ impl FillBucket {
                                             && crs[a][0] * crs[a][0] + crs[a][1] * crs[a][1] < safe_r2
                                             && crs[b][0] * crs[b][0] + crs[b][1] * crs[b][1] < safe_r2
                                         {
+                                            return false;
+                                        }
+                                        // Both endpoints are finite. A hidden midpoint also
+                                        // yields false in bent. The fold check below still runs.
+                                        if ortho.is_some_and(|o| o.straight(local[a], local[b], crs[a], crs[b])) {
                                             return false;
                                         }
                                         checked.test(a, b, || bent(project, local[a], local[b], crs[a], crs[b], 0.0))
@@ -4776,6 +4810,60 @@ mod tests {
             );
             assert_eq!(path, expected);
         }
+    }
+
+    #[test]
+    fn orthographic_fill_bound_preserves_midpoint_decisions() {
+        use crate::projection::{Projection, test_crs::projected};
+
+        let mut skipped = 0;
+        let mut bent_edges = 0;
+        for (lon, lat) in [(0., 0.), (179.99, 25.), (-90., -80.), (45., 90.)] {
+            let proj = Projection::parse(&projected(
+                "Orthographic",
+                r#""radius":6378137"#,
+                &[
+                    ("Latitude of natural origin", lat),
+                    ("Longitude of natural origin", lon),
+                    ("False easting", 500_000.0),
+                    ("False northing", -350_000.0),
+                ],
+            ))
+            .unwrap();
+            for z in [0, 2, 12, 22] {
+                let n = (1_u32 << z) as f64;
+                let bound = OrthoBend::new(z, proj.orthographic_sphere_radius().unwrap());
+                let project = |[x, y]: [f64; 2]| {
+                    let wx = ((n / 2.).floor() + x / EXTENT) / n;
+                    let wy = ((n / 2.).floor() + y / EXTENT) / n;
+                    proj.forward_continuous(wx * 360. - 180., crate::tile::mercator_lat(wy))
+                };
+                for j in -4..=20 {
+                    for i in -16..=80 {
+                        let a = [i as f64 * 128., j as f64 * 512.];
+                        let sa = project(a);
+                        if !sa[0].is_finite() {
+                            continue;
+                        }
+                        assert!(!bound.straight(a, a, sa, sa));
+                        for (dx, dy) in [(1e-5, 0.), (1., -2.), (64., 32.), (-128., 0.), (1024., 1024.)] {
+                            let b = [a[0] + dx, a[1] + dy];
+                            let sb = project(b);
+                            if !sb[0].is_finite() {
+                                continue;
+                            }
+                            let actual = bent(project, a, b, sa, sb, 0.0);
+                            bent_edges += usize::from(actual);
+                            if bound.straight(a, b, sa, sb) {
+                                skipped += 1;
+                                assert!(!actual, "origin {lon},{lat} z{z} {a:?} → {b:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(skipped > 0 && bent_edges > 0);
     }
 
     #[test]
