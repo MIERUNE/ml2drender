@@ -323,10 +323,16 @@ impl Section<'_> {
 
 #[cfg(feature = "font-faces")]
 pub(super) fn clusters(text: &str) -> Vec<&str> {
-    use unicode_segmentation::UnicodeSegmentation;
+    use icu_segmenter::GraphemeClusterSegmenter;
     let mut groups: Vec<&str> = Vec::new();
     let mut start = 0;
-    for (i, part) in text.grapheme_indices(true) {
+    let segmenter = GraphemeClusterSegmenter::new();
+    let mut bounds = segmenter.segment_str(text);
+    let mut prev = bounds.next().unwrap_or(0);
+    for end in bounds {
+        let i = prev;
+        let part = &text[i..end];
+        prev = end;
         use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
         let spacing_mark = part.chars().next().unwrap().general_category() == GeneralCategory::SpacingMark;
         if groups.last().is_some_and(|prev| {
@@ -1660,5 +1666,18 @@ mod tests {
         assert!((img_glyph.metrics.advance - 16.0).abs() < 1e-9);
         // Total advance along column = 24 ('東') + 16 (wide image height) + 24 ('京') = 64.
         assert!((vert.right - vert.left - 64.0).abs() < 1e-9);
+    }
+
+    #[cfg(feature = "font-faces")]
+    #[test]
+    fn clusters_group_graphemes_spacing_marks_and_viramas() {
+        assert!(clusters("").is_empty());
+        assert_eq!(clusters("e\u{0301}東京"), vec!["e\u{0301}", "東", "京"]);
+        assert_eq!(
+            clusters("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"),
+            vec!["\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"]
+        );
+        // Khmer coeng (U+17D2) joins the following consonant into one cluster.
+        assert_eq!(clusters("\u{1780}\u{17D2}\u{179A}"), vec!["\u{1780}\u{17D2}\u{179A}"]);
     }
 }
