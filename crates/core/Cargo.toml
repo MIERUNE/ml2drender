@@ -38,7 +38,10 @@ zune-jpeg = "0.4"
 image-webp = "0.2"
 i_overlay = { version = "9", default-features = false }
 jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
-geographiclib-rs = { version = "0.2.7", default-features = false }
+ml2d-projection = { path = "../projection" }
+
+[dev-dependencies]
+ml2d-projection = { path = "../projection", features = ["test-support"] }
 
 [lints]
 workspace = true

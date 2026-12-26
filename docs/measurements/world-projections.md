@@ -15,7 +15,7 @@ For visible points, the forward coordinate tolerance in metres is `1e-6 + 1e-12 
 Run the grid test with PROJ 9.9 on the path. It is optional in the regular test suite. The fixed reference cases run without PROJ.
 
 ```sh
-cargo test --locked -p ml2drender --lib compare_world_and_perspective_grids_with_proj -- --ignored
+cargo test --locked -p ml2d-projection --lib compare_world_and_perspective_grids_with_proj -- --ignored
 ```
 
 With Rust 1.100.1 and the wasm profile, the gzipped module grew from 1,757,639 bytes on `e960d56` to 1,761,015 bytes with the six methods (+3,376 bytes, 0.19%). Run the build and size check on each revision, then run the rendering test on the revision with the new projections.
@@ -52,6 +52,15 @@ A separate forward-only timing on a 256 × 256 cell-centered grid spanning ±90�
 Run the fixed coordinate, horizon and row cache tests and the Wasm placement test with the module built above.
 
 ```sh
+cargo test --locked -p ml2d-projection --lib
 cargo test --locked -p ml2drender --lib projection::tests
 node packages/ml2drender/tests/projected-view.ts
 ```
+
+## Extraction into ml2d-projection
+
+Compared with `f03c0a1`, the Wasm package grew from 1,761,280 to 1,762,497 bytes with the same build and gzip commands (+1,217 bytes). On macOS arm64 with Rust 1.100.1 and Node 24.22.1, time per point in the [projection batch benchmark](wasm-projection-rows.md) changed by −3.1% across the 12 cases. Individual changes ranged from −4.1% to −0.5%. This measures coordinate batches only. Code placement can affect these small differences.
+
+For reproduction, use the two revisions' own `projection_rows` examples, with the WASI build and alternating order in the linked benchmark. Discard the warm-up pair. For each case take the median ratio of new to old nanoseconds per point over 12 pairs, then report the median of the 12 case ratios. Both versions passed the example's comparison of batched and scalar output.
+
+All 23 Wasm frames matched byte for byte. To repeat the comparison, run `packages/ml2drender/tests/projected-view.ts` against each module and compare the RGBA arrays for the nine PROJ reference points and the two Web Mercator views (`image` and `turned`). For the other 12 frames, initialize the same two-point style with `projection: {type: 'globe'}` and call `renderView` at the test center, 256 × 256 pixels, zooms 0, 1, 2, 4, 5.5 and 7, with bearings 0° and 37°. This small fixture checks projection and camera integration.

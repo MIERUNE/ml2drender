@@ -37,7 +37,6 @@ mod supercluster;
 mod symbol;
 mod tile;
 mod transition;
-mod trig;
 #[cfg(test)]
 mod vector_tests;
 pub use projection::Projection;
