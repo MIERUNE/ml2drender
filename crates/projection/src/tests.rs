@@ -809,3 +809,20 @@ fn compare_world_and_perspective_grids_with_proj() {
         }
     }
 }
+
+#[test]
+fn ovals_do_not_fold_back_past_their_outline() {
+    for name in ["PROJ hammer", "Aitoff", "Winkel Tripel"] {
+        let p = Projection::parse(&test_crs::projected(name, test_crs::WGS84, &[])).unwrap();
+        for lat in [-80.0, -30.0, 0.0, 45.0, 85.0] {
+            for side in [-1.0, 1.0] {
+                let x = |lng: f64| side * p.forward_continuous(side * lng, lat)[0];
+                let mut last = x(179.0);
+                for lng in [180.0, 181.0, 200.0, 270.0, 360.0, 540.0] {
+                    assert!(x(lng) > last, "{name} at {lng}, {lat}");
+                    last = x(lng);
+                }
+            }
+        }
+    }
+}

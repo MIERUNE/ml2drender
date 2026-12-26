@@ -312,7 +312,7 @@ pub(super) enum Oval {
 }
 
 impl Oval {
-    pub(super) fn unit(self, lam: f64, phi: f64) -> [f64; 2] {
+    fn unit(self, lam: f64, phi: f64) -> [f64; 2] {
         let (s, c) = phi.sin_cos();
         let (sl, cl) = (lam * 0.5).sin_cos();
         let cos_d = (c * cl).clamp(-1., 1.);
@@ -324,6 +324,13 @@ impl Oval {
             Self::Hammer => (2. / (1. + cos_d)).sqrt(),
         };
         [2. * k * c * sl, k * s]
+    }
+
+    pub(super) fn forward(self, a: f64, lam: f64, phi: f64) -> [f64; 2] {
+        // Past the outline the formula folds back over the map: go on straight out instead.
+        let edge = lam.clamp(-PI, PI);
+        let [x, y] = self.unit(edge, phi);
+        [(x + (lam - edge)) * a, y * a]
     }
 
     pub(super) fn inverse(self, a: f64, [x, y]: [f64; 2]) -> [f64; 2] {

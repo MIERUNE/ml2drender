@@ -191,6 +191,11 @@ impl Projection {
         }
     }
 
+    /// Whether the edge of the domain is infinitely far out on the map.
+    pub(crate) fn edge_at_infinity(&self) -> bool {
+        matches!(&self.0, Method::Crs(p) if p.edge_at_infinity())
+    }
+
     /// CRS units in a turn of Web Mercator's equator: the zoom of a scale is read as Web Mercator's
     /// (OGC scale denominators).
     pub fn units_per_turn(&self) -> f64 {

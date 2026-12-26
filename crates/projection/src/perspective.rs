@@ -93,6 +93,10 @@ impl Perspective {
         Self { a: el.a, lat_0, sin0, cos0, kind }
     }
 
+    pub(super) fn edge_at_infinity(&self) -> bool {
+        !matches!(self.kind, PerspectiveKind::Vertical { .. })
+    }
+
     pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
         if let PerspectiveKind::Geodesic(geod) = &self.kind {
             let (_, az, _, m, scale, _, _): (f64, f64, f64, f64, f64, f64, f64) =

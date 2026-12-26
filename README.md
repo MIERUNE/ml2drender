@@ -770,7 +770,7 @@ Known gaps include the following.
 ```
 
 - [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) is a Rust library with no network, files, async, threads or clocks (sans-IO). It reports the URLs it needs through `needs()` and works on the bytes the host passes to `provide()`. What it needs becomes known step by step: tiles first, then the text they contain, then the glyph ranges for that text.
-- [`crates/projection`](crates/projection) is the internal Rust crate `ml2d-projection`. It parses PROJJSON and projects coordinates without a renderer or style. The globe camera, tile selection, clipping and raster warping stay in `crates/core`.
+- [`crates/projection`](https://github.com/Kanahiro/ml2drender/tree/main/crates/projection) is the internal Rust crate `ml2d-projection`. It parses PROJJSON and projects coordinates without a renderer or style. The globe camera, tile selection, clipping and raster warping stay in `crates/core`.
 - [`crates/wasm`](https://github.com/Kanahiro/ml2drender/tree/main/crates/wasm) exposes the core through a plain C ABI, without wasm-bindgen.
 - [`packages/ml2drender`](https://github.com/Kanahiro/ml2drender/blob/main/packages/ml2drender/src/index.ts) hides WASM memory handling and the fetch loop behind the TypeScript API.
 

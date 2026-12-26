@@ -383,7 +383,7 @@ impl Projection {
             Method::Eqc(m) => m.forward(lam, phi),
             Method::Aeqd(m) => m.forward(lam, phi),
             Method::Ortho(m) => m.forward(lam, phi),
-            Method::Oval(m, a) => m.unit(lam, phi).map(|v| v * a),
+            Method::Oval(m, a) => m.forward(*a, lam, phi),
             Method::Eckert(m, a) => m.forward(*a, lam, phi),
             Method::Perspective(m) => m.forward(lam, phi),
             Method::Moll(m) => m.forward(lam, phi),
@@ -421,6 +421,12 @@ impl Projection {
             _ => 0.0,
         };
         [self.p.lon_0, lat]
+    }
+
+    /// Whether the edge of the domain is infinitely far out on the map, as a gnomonic projection's
+    /// horizon is.
+    pub fn edge_at_infinity(&self) -> bool {
+        matches!(&self.method, Method::Perspective(p) if p.edge_at_infinity())
     }
 
     /// CRS units in a turn of Web Mercator's equator: the zoom of a scale is read as Web Mercator's

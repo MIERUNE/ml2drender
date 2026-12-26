@@ -1644,14 +1644,18 @@ impl Warp {
         let b = self.bbox;
         let tol = ((b[2] - b[0]) / self.full_size[0] as f64).min((b[3] - b[1]) / self.full_size[1] as f64)
             * crate::render::BEND_PX;
+        let limit = if ty == GeomType::Polygon { self.fill_limit() } else { None };
+        // Off the map past the limit, so that edges are not bent towards an edge at infinity.
+        let to_crs = |p: [f64; 2]| {
+            let crs = self.world_to_crs(p);
+            if limit.is_none_or(|l| l.contains(self.crs_to_screen(crs))) { crs } else { [f64::NAN; 2] }
+        };
         let densify = |line: &[[f64; 2]]| match split {
-            crate::render::Split::Even(segment) => crate::render::densify(line, segment, tol, |p| self.world_to_crs(p)),
+            crate::render::Split::Even(segment) => crate::render::densify(line, segment, tol, to_crs),
             crate::render::Split::Grid { cell, unit } => {
                 let max_d = if cell.is_finite() { cell * std::f64::consts::SQRT_2 } else { 0.0 };
                 let safe_r2 = if max_d > 0.0 { self.globe_safe_radius_sq(max_d) } else { 0.0 };
-                crate::render::densify_grid_bounded(line, cell, unit, (safe_r2, max_d * max_d), |p| {
-                    self.world_to_crs(p)
-                })
+                crate::render::densify_grid_bounded(line, cell, unit, (safe_r2, max_d * max_d), to_crs)
             }
         };
         // Output pixels, as `world_to_screen`.
@@ -1660,18 +1664,14 @@ impl Warp {
             GeomType::Point => projected.extend(geom.iter().flatten().filter_map(|&p| self.on_map(p)).map(|s| vec![s])),
             GeomType::LineString => {
                 for line in &geom {
-                    projected.extend(self.visible_runs(&densify(line), false).into_iter().map(|r| r.points));
+                    projected.extend(self.visible_runs(&densify(line), false, None).into_iter().map(|r| r.points));
                 }
             }
             GeomType::Polygon => {
                 let (mut runs, mut hidden) = (Vec::new(), Vec::new());
                 for ring in &geom {
-                    let ring = if capped {
-                        densify_capped(ring, &densify, |p| self.world_to_crs(p), tol)
-                    } else {
-                        densify(ring)
-                    };
-                    let mut parts = self.visible_runs(&ring, true);
+                    let ring = if capped { densify_capped(ring, &densify, to_crs, tol) } else { densify(ring) };
+                    let mut parts = self.visible_runs(&ring, true, limit);
                     match parts.as_slice() {
                         [] => hidden.push(ring),
                         // Wholly visible.
@@ -1680,7 +1680,7 @@ impl Warp {
                     }
                 }
                 if !runs.is_empty() || !hidden.is_empty() {
-                    projected.extend(self.rejoin(runs, &hidden));
+                    projected.extend(self.rejoin(runs, &hidden, limit));
                 }
             }
             GeomType::Unknown => {}
@@ -1731,8 +1731,9 @@ impl Warp {
     /// The parts of `line` (Mercator) on the map, in output pixels, each starting and ending on the
     /// domain's edge where it enters or leaves it. A `ring` (closed) that is wholly on the map is
     /// one run with no `enter`; otherwise its runs wrap around its start.
-    fn visible_runs(&self, line: &[[f64; 2]], ring: bool) -> Vec<Run> {
-        let on: Vec<Option<[f64; 2]>> = line.iter().map(|&p| self.on_map(p)).collect();
+    /// `limit` cuts the map short (`fill_limit`).
+    fn visible_runs(&self, line: &[[f64; 2]], ring: bool, limit: Option<Disk>) -> Vec<Run> {
+        let on: Vec<Option<[f64; 2]>> = line.iter().map(|&p| self.within(p, limit)).collect();
         let n = if ring { line.len().saturating_sub(1) } else { line.len() };
         if (ring || n > 1) && on[..n].iter().all(Option::is_some) {
             return vec![Run { points: on.into_iter().flatten().collect(), enter: None, leave: None }];
@@ -1746,11 +1747,11 @@ impl Warp {
                 (Some(s), Some(r)) => r.points.push(s),
                 (Some(s), None) => {
                     // Entering: from the domain's edge, unless the line starts here.
-                    let enter = (ring || k > 0).then(|| self.edge_between(line[i], line[prev], ring));
+                    let enter = (ring || k > 0).then(|| self.edge_between(line[i], line[prev], ring, limit));
                     run = Some(Run { points: enter.into_iter().chain([s]).collect(), enter, leave: None });
                 }
                 (None, Some(r)) => {
-                    let leave = self.edge_between(line[prev], line[i], ring);
+                    let leave = self.edge_between(line[prev], line[i], ring, limit);
                     r.points.push(leave);
                     r.leave = Some(leave);
                     runs.extend(run.take());
@@ -1765,11 +1766,17 @@ impl Warp {
 
     /// Output pixel position of the domain's edge between Mercator points `inside` (on the map) and
     /// `outside`.
-    fn edge_between(&self, mut inside: [f64; 2], mut outside: [f64; 2], nudge_globe_rim: bool) -> [f64; 2] {
+    fn edge_between(
+        &self,
+        mut inside: [f64; 2],
+        mut outside: [f64; 2],
+        nudge_globe_rim: bool,
+        limit: Option<Disk>,
+    ) -> [f64; 2] {
         let mut s = self.on_map(inside).unwrap_or([f64::NAN; 2]);
         for _ in 0..crate::render::EDGE_STEPS {
             let mid = [(inside[0] + outside[0]) / 2.0, (inside[1] + outside[1]) / 2.0];
-            match self.on_map(mid) {
+            match self.within(mid, limit) {
                 Some(p) => (inside, s) = (mid, p),
                 None => outside = mid,
             }
@@ -1795,13 +1802,39 @@ impl Warp {
         Some(self.crs_to_screen(self.proj.forward_continuous(lng, lat))).filter(|s| s[0].is_finite())
     }
 
+    /// Where polygons are cut in a projection whose domain has its edge at infinity: a circle well
+    /// outside the output. Followed out to the edge itself, rings take thousands of points at
+    /// coordinates whose size leaves the triangulation no precision for what is in the output.
+    fn fill_limit(&self) -> Option<Disk> {
+        if !self.proj.edge_at_infinity() {
+            return None;
+        }
+        let center = self.domain_center()?;
+        // Of the whole frame, so that a cropped warp cuts the same.
+        let o = self.offset as f64;
+        let [w, h] = self.full_size.map(|n| n as f64);
+        let corner = [[0.0, 0.0], [w, 0.0], [0.0, h], [w, h]]
+            .iter()
+            .map(|p| (p[0] - o - center[0]).hypot(p[1] - o - center[1]))
+            .fold(0.0, f64::max);
+        Some(Disk { center, radius: 2.0 * corner })
+    }
+
+    /// `on_map` of a point within `limit`.
+    fn within(&self, p: [f64; 2], limit: Option<Disk>) -> Option<[f64; 2]> {
+        self.on_map(p).filter(|&s| limit.is_none_or(|l| l.contains(s)))
+    }
+
     /// The domain's edge in direction `angle` (radians, y down) from `center`, in output pixels: the
     /// projection's, where geometry leaves the map, not Mercator's (whose polar caps would cut off
     /// e.g. a polar view's center).
-    fn edge_at(&self, center: [f64; 2], angle: f64) -> [f64; 2] {
+    fn edge_at(&self, center: [f64; 2], angle: f64, limit: Option<Disk>) -> [f64; 2] {
         let d = [angle.cos(), angle.sin()];
         let o = self.offset as f64;
         let at = |r: f64| [center[0] + d[0] * r, center[1] + d[1] * r];
+        if let Some(l) = limit {
+            return at(l.radius);
+        }
         let on = |r: f64| {
             let p = at(r);
             self.projected_lnglat(p[0] + o, p[1] + o).is_some()
@@ -1823,7 +1856,7 @@ impl Warp {
     /// along the domain's edge, clockwise on screen (the polygon's inside stays on the right, as an
     /// MVT ring keeps it), like d3-geo's clipping. With no runs, the whole edge if the `hidden` rings
     /// (Mercator) enclose the map.
-    fn rejoin(&self, runs: Vec<Run>, hidden: &[Vec<[f64; 2]>]) -> Vec<Vec<[f64; 2]>> {
+    fn rejoin(&self, runs: Vec<Run>, hidden: &[Vec<[f64; 2]>], limit: Option<Disk>) -> Vec<Vec<[f64; 2]>> {
         use std::f64::consts::TAU;
         let Some(center) = self.domain_center() else {
             // ponytail: no center to walk the edge around (not seen in supported projections):
@@ -1837,7 +1870,7 @@ impl Warp {
             let radius = ((a[0] - center[0]).powi(2) + (a[1] - center[1]).powi(2)).sqrt();
             // ponytail: at most 16384 points a turn, half a pixel off the edge up to a radius of ~10^7 px.
             let steps = ((sweep * radius.sqrt() / 2.0).ceil() as usize).clamp(1, 16384);
-            (1..steps).map(|k| self.edge_at(center, ta + sweep * k as f64 / steps as f64)).collect()
+            (1..steps).map(|k| self.edge_at(center, ta + sweep * k as f64 / steps as f64, limit)).collect()
         };
         if runs.is_empty() {
             let c = [
@@ -1847,9 +1880,10 @@ impl Warp {
             if hidden.iter().map(|r| winding(r, c)).sum::<i32>() == 0 {
                 return vec![];
             }
-            let start = self.edge_at(center, 0.0);
-            let mut ring: Vec<[f64; 2]> =
-                std::iter::once(start).chain((1..64).map(|k| self.edge_at(center, TAU * k as f64 / 64.0))).collect();
+            let start = self.edge_at(center, 0.0, limit);
+            let mut ring: Vec<[f64; 2]> = std::iter::once(start)
+                .chain((1..64).map(|k| self.edge_at(center, TAU * k as f64 / 64.0, limit)))
+                .collect();
             // Refined like an arc between each pair.
             ring = ring
                 .iter()
@@ -2173,6 +2207,19 @@ impl Warp {
     }
 }
 
+/// A circle in output pixels.
+#[derive(Clone, Copy)]
+struct Disk {
+    center: [f64; 2],
+    radius: f64,
+}
+
+impl Disk {
+    fn contains(&self, p: [f64; 2]) -> bool {
+        (p[0] - self.center[0]).powi(2) + (p[1] - self.center[1]).powi(2) <= self.radius * self.radius
+    }
+}
+
 /// A part of a line or ring on the map (see `Warp::visible_runs`), with where it enters and leaves
 /// it (output pixels) if it does.
 struct Run {
@@ -2473,6 +2520,41 @@ mod tests {
         // The disk (radius ~2084 extent units, π r² ≈ 13.6M) but for what is past 85°, where the ring ends.
         let total: i64 = rings.iter().map(area).sum();
         assert!(total > 13_000_000, "{total}: {:?}", rings.iter().map(|r| (r.len(), area(r))).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_world_past_a_gnomonic_horizon_fills_the_view_with_few_points() {
+        for (datum, lat_0) in [(test_crs::WGS84, 0.0), (test_crs::WGS84, 30.0), (test_crs::WGS84, 90.0)] {
+            for e in [5e6, 2e7] {
+                let view = ProjectedView {
+                    projjson: test_crs::projected("Gnomonic", datum, &[("Latitude of natural origin", lat_0)]),
+                    bbox: [-e, -e, e, e],
+                    bearing: 0.0,
+                    width: 512,
+                    height: 512,
+                    pixel_ratio: 1.0,
+                    margin: 0,
+                    tiled: false,
+                };
+                let (warp, _) = Warp::new(&view).unwrap();
+                let m = |lng: f64, lat: f64| [tile::mercator_x(lng), tile::mercator_y(lat)];
+                let ring = vec![m(-180.0, 85.0), m(180.0, 85.0), m(180.0, -85.0), m(-180.0, -85.0), m(-180.0, 85.0)];
+                let split = crate::render::Split::Even(1.0 / 32.0);
+                let rings = warp.project_screen(mvt::GeomType::Polygon, vec![ring], split);
+                let points = rings.iter().flatten().count();
+                assert!(points < 3000, "lat_0 {lat_0}, ±{e}: {points} points");
+                assert!(rings.iter().flatten().flatten().all(|v| v.abs() < 2048.0));
+                let mut clipped = rings;
+                for axis in 0..2 {
+                    clip_if_needed(&mut clipped, mvt::GeomType::Polygon, 0.0, 512.0, axis);
+                }
+                let area =
+                    |r: &[[f64; 2]]| r.windows(2).map(|w| w[0][0] * w[1][1] - w[1][0] * w[0][1]).sum::<f64>() / 2.0;
+                // All of it but a polar cap of 5° (radius 0.0875 of the Earth's) if in view.
+                let area = clipped.iter().map(|r| area(r)).sum::<f64>();
+                assert!(area > 0.95 * 512.0 * 512.0 && area < 512.0 * 512.0 + 1.0, "lat_0 {lat_0}, ±{e}: {area}");
+            }
+        }
     }
 
     #[test]
