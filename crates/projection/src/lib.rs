@@ -427,6 +427,14 @@ impl Projection {
         [self.p.lon_0, lat]
     }
 
+    /// Radius in CRS units for a spherical orthographic projection with a
+    /// conventional origin, for bounding chord errors near the horizon.
+    pub fn orthographic_sphere_radius(&self) -> Option<f64> {
+        let Method::Ortho(o) = &self.method else { return None };
+        let r = o.sphere_radius()?;
+        (self.p.lon_0.abs() <= 360.0 && self.p.origin.iter().all(|v| v.abs() <= r)).then_some(r / self.p.to_meter)
+    }
+
     /// Whether the edge of the domain is infinitely far out on the map, as a gnomonic projection's
     /// horizon is.
     pub fn edge_at_infinity(&self) -> bool {
