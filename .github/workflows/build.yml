@@ -122,6 +122,8 @@ jobs:
       - run: node --test examples/browser/tests/*.ts
       - name: Test on Node.js
         run: pnpm --filter @ml2drender/wasm test
+      - name: Test the Cloudflare Worker offline in workerd
+        run: pnpm test:workers
       - name: Test that @ml2drender/node gives what @ml2drender/wasm gives
         run: pnpm build:native && pnpm test:parity
       - name: Test on Deno

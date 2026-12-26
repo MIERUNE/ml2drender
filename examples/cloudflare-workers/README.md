@@ -1,0 +1,58 @@
+# Rendering maps in a Cloudflare Worker
+
+This example runs the workspace Wasm module in a real local Worker. Each draw owns its renderer and disposes it in a finally block. Renderers share a Wasm instance with `ttlMs: 0`. A bounded `createCache()` keeps compiled styles, decoded glyphs and sprites across tile requests. Static requests skip style and sprite reuse so a per-request overlay can have different pixels under the same image URL.
+
+## Run locally
+
+Use the repository's Node and pnpm versions. From the repository root, run the following commands.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build:wasm
+pnpm test:workers
+pnpm bench:workers
+pnpm --filter demo-workers dev
+```
+
+After dependency installation and the Wasm build, tests and benchmarks need no external fixtures or network services. The runner starts a loopback HTTP server and Wrangler with `wrangler.local.jsonc`. The server synthesizes a vector point with a two-range label, a DEM, a sprite sheet and glyphs. Both glyph delivery modes use the same glyph records. The local presets exercise the pipeline and do not reproduce the public cartography.
+
+Open these paths on `http://127.0.0.1:8787` in dev mode. Set `PORT` to change the port.
+
+- `/health` checks that Wrangler supplied a compiled Wasm module.
+- `/tiles/liberty/14/14552/6452.png` returns a 512-pixel tile.
+- `/tiles/bright/14/14552/6452@2x.webp` returns a 1024-pixel tile. Use either the suffix or `?ratio=1|2`.
+- `/static?style=liberty&center=139.76,35.68&zoom=14&width=640&height=400&bearing=15` returns a PNG.
+- `/static?bbox=139.74,35.66,139.78,35.70&width=640&height=400&ratio=2` fits west, south, east and north into the output using the same camera helper as the JS API. Supply a non-wrapping box or a center and zoom.
+
+Static sizes are CSS pixels. Each physical dimension is capped at 2048. Styles are limited to `liberty` and `bright`. Invalid parameters return 400 and unknown styles return 404. Missing data resources use the renderer's normal missing-resource behavior. Failure to obtain a style or a required batch returns 502. The Worker passes the request signal through rendering and upstream fetches. The local proxy may finish a disconnected request. The test also injects a timed signal inside workerd and checks that the specific pending batch socket closes.
+
+## Offline experiments
+
+```sh
+TILES_MS=5 DEM_MS=15 GLYPHS_MS=25 SPRITES_MS=2 ROUNDS=20 pnpm bench:workers
+```
+
+See [a local replay](benchmark.md) for example results. The four independent delays above are the defaults. The default round count is five. To substitute your own tile files, set `SNAPSHOT` to a directory containing `tiles/{z}/{x}/{y}.mvt` and `dem/{z}/{x}/{y}.png`. Provide a `places` layer with a point and a `name` attribute, and Terrarium DEMs. The test font only has A and あ. The mock serves assets locally with no fallback to the Internet. Run CI tests with the generated data and default delays.
+
+Set `METADATA_MS=15` to serve the vector source through TileJSON and add 15 ms each to the style and TileJSON responses. This mode explicitly marks both documents public and fresh. Without the variable the fixture uses an inline tile template and an uncached style.
+
+Tile requests with sharing enabled also keep up to four style or TileJSON responses per condition in JS, each at most 128 KiB. Only successful draws publish them. Reuse requires explicit `public` and `max-age` directives and lasts at most 60 seconds within the remaining freshness lifetime. Unknown directives, cookies and variants other than Accept-Encoding bypass reuse. Static requests skip this cache. `X-Document-Hits` and the benchmark's `documentHits` count avoided requests. `X-Cache-Size-KiB` covers the renderer cache only.
+
+Every run tests 1, 4 and 8 concurrent draws, mixing 1× and 2× at four z14 coordinates. The synthetic tile repeats at every coordinate. This makes cache reuse unusually favorable. Varying the coordinates does not simulate a real city's character distribution. Each of the eight combinations of `cache=on|off`, `overlap=0|1` and `glyphs=range|batch` runs in sequence. Each enabled cache has an independent budget of 4 MiB for compiled styles, 2 MiB for glyphs and 3 MiB for sprites. Changes to concurrency reuse the same condition's cache. Isolate memory and JIT state persist across conditions. Repeat runs for timing comparisons.
+
+The mock accepts one POST to `/batch` with the JSON array of font stacks and missing code points supplied by `loadGlyphs`. It returns one glyph PBF per stack, in order, each prefixed by its byte length as a little-endian uint32. No range fetches occur on the Worker in this mode.
+
+The runner writes two local files under `examples/cloudflare-workers/dist/`.
+
+- `bench.json` reports client p50, p95 and mean times, first and last completion per group, errors, fetch counts, payload bytes, server timings and linear memory samples. A first draw per isolate and a first draw per condition are identified by separate counters. These are observations of the running process. A warm request may still miss an asset. A missing series is reported as null. Inspect the memory history across long runs for growth.
+- `trace.json` contains Chrome Trace events for the first round of each local case. Open the file in a trace viewer such as Perfetto. Relative Worker offsets are aligned to the client request start, so cross-request timing is approximate. The local harness observes synchronous Wasm calls using an instance-stable wrapper and async context. Base painting only occurs on eligible tiles during an outstanding glyph request. Final rendering includes symbol work and any remaining layers. The public API cannot time symbols alone. A zero duration can reflect timer resolution.
+
+`X-Glyph-Wait` counts draws that requested glyphs even if other work covered all the latency. `X-Upstream-Bytes` counts response payload bytes read by the loader. `Server-Timing` reports summed upstream durations, which can overlap, and total elapsed time. Local render time includes I/O. `X-Wasm-Memory-MiB` is available only with the local probe. The cache size estimate overlaps with linear memory. JS heap and in-flight buffers also count toward the [128 MB per-isolate limit](https://developers.cloudflare.com/workers/platform/limits/). Local concurrency tests cannot certify production memory usage.
+
+## Public deployment
+
+From this directory, run `pnpm bundle` for a dry run. Run `pnpm exec wrangler deploy` to deploy the public configuration to your own account. Only deploy `wrangler.jsonc`. It imports the precompiled module, uses OpenFreeMap styles and range PBFs, restricts upstream URLs to HTTPS on tiles.openfreemap.org and rejects redirects. Observe [OpenFreeMap attribution requirements](https://openfreemap.org/) when displaying images. Responses are uncached to allow measurement. Add appropriate rate limits and access controls before exposing the service.
+
+The public configuration disables experimental query parameters. Use a private benchmark deployment with `ENABLE_BENCH_CONTROLS=1` to compare range requests. Run `pnpm bench:workers https://your-worker.example` from the repository root against a deployment you control. For the full matrix, also set a trusted HTTPS `GLYPH_BATCH_URL` in that deployment and set `BATCH=1` on the driver. The endpoint must implement the batch protocol above and return matching font data. Do not direct a load test at public services without permission.
+
+[Workers limits](https://developers.cloudflare.com/workers/platform/limits/) include 10 ms CPU and 50 subrequests per request on Free. Paid allows up to five minutes of CPU with suitable configuration and 10,000 subrequests. Large maps may exceed the Free limits. The current bundle limit is 64 MiB uncompressed. [Production clocks](https://developers.cloudflare.com/workers/runtime-apis/performance/) advance after I/O. Use client latency and Workers CPU metrics in deployment. Error 1102 may indicate CPU or memory exhaustion. Check the invocation outcome to distinguish them.
