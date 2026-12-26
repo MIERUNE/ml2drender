@@ -61,7 +61,7 @@ async function draw({wasm, shared}: Awaited<ReturnType<typeof setup>>, job: Job)
   const sheet = styles[style].sprite + (pixelRatio === 2 ? '@2x' : '');
   let glyphs = 0, indices = 0, sprites = 0, elevation = 0;
   const renderer = await MapRenderer.init(styles[style], {
-    wasm, cache: {ttlMs: 0, shared}, imageDecoder: 'wasm',
+    wasm, cache: {ttlMs: 0, reuseSprites: false, shared}, imageDecoder: 'wasm',
     loadResource(url) {
       if (url === sheet + '.json') indices++;
       if (url === sheet + '.png') sprites++;

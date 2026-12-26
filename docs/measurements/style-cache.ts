@@ -54,7 +54,7 @@ async function replay(sequence: string, ratios: number[]) {
     const engine = compareShared || variant === 'budget' ? candidate : base;
     const shared = compareShared && variant !== 'off'
       ? candidate.createCache(variant === 'styles' ? {glyphBytes: 0} : {}) : undefined;
-    const cache = {ttlMs: 0, reuseStyle: compareShared ? undefined : variant !== 'off', shared};
+    const cache = {ttlMs: 0, reuseSprites: false, reuseStyle: compareShared ? undefined : variant !== 'off', shared};
     const options: InitOptions = {wasm, cache, imageDecoder: 'wasm'};
     cases.push({variant, engine, options});
   }
