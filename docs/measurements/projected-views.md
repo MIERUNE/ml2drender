@@ -82,3 +82,27 @@ The table compares the original limit of eight with sixteen in two runs of the B
 | 3035 | 1024 | none | 4 | 70.40 | 67.22 | -4.8% | -5.1% |
 
 EPSG:3034 with LRU showed a 9.1% slowdown in the second run. Three isolated repeats of the 1024 px case with 41 measured pairs each gave −5.1%, −4.8% and −4.5%. The slowdown did not recur and its cause is unknown. Across the two full runs the largest increase in allocated Wasm pages was 0.0625 MiB. The 512 px cases showed no consistent benefit.
+
+## Tile cubics in place of the projection
+
+Bucket construction used to evaluate the projection for every vertex of a new tile. Where a tile is smooth, a bicubic fitted to 16 nodes of its 25 × 25 grid now stands in for it. All 625 nodes check the fit, and a tile keeps the exact formulas if any is off by 0.0001 CSS px or more. Points past the tile's buffer, globes and z0 tiles are always exact.
+
+The table shows median milliseconds over 12 renders after four warmups on macOS arm64 with Node 24.22.1. Bright v9 draws the four z14 Berlin tiles in a 1.6 km box at 512 px without retaining tiles. Ordinary fixtures and local loading apply as in the replay above. The two builds ran in turn, with the ranges covering the undisturbed runs.
+
+| Projection | Exact | Cubic |
+| --- | ---: | ---: |
+| Azimuthal Equidistant, ellipsoid | 82–83 | 15 |
+| Gnomonic, ellipsoid | 83–84 | 15–16 |
+| Mollweide | 28 | 13–14 |
+| Transverse Mercator (UTM 33N) | 25 | 13 |
+| Oblique Stereographic | 25 | 13–14 |
+| Cassini-Soldner | 23 | 13 |
+| Lambert Conformal Conic | 22 | 13 |
+| Winkel Tripel | 21 | 13 |
+| Equal Earth | 20 | 13 |
+| Polar Stereographic | 18 | 13 |
+| Lambert Azimuthal Equal Area | 17–18 | 13–14 |
+
+With tiles retained the frames took about 4 ms before and after, or 6 ms for the two geodesic projections. World views gain little because most of their tiles curve too much for the bicubic. RGBA matched in all 128 comparisons, which covered 16 projections at eight cameras from z2 to z18.4. Peak Wasm memory over that set went from 21.3125 to 21.875 MiB and the gzipped module grew by 3,736 bytes.
+
+The inverse of Azimuthal Equidistant no longer measures the geodesic back. No point of an oblate ellipsoid has its cut locus nearer than π·b, where the domain ends. A world raster at 512 px went from about 9 to 4.8 ms.

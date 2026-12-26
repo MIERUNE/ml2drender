@@ -826,3 +826,21 @@ fn ovals_do_not_fold_back_past_their_outline() {
         }
     }
 }
+
+#[test]
+fn azimuthal_equidistant_inverts_up_to_its_edge() {
+    let edge = std::f64::consts::PI * 6378137.0 * (1.0 - 1.0 / 298.257223563);
+    for lat_0 in [0.0, 1e-3, 30.0, 75.0, 90.0] {
+        let params = [("Latitude of natural origin", lat_0)];
+        let p = Projection::parse(&test_crs::projected("Azimuthal Equidistant", test_crs::WGS84, &params)).unwrap();
+        for r in [1.0, 0.5 * edge, 0.99 * edge, edge - 100.0] {
+            for k in 0..72 {
+                let (s, c) = (k as f64 * 5f64.to_radians()).sin_cos();
+                let [lng, lat] = p.inverse([r * s, r * c]).unwrap();
+                let q = p.forward(lng, lat);
+                assert!((q[0] - r * s).hypot(q[1] - r * c) < 1e-3, "{lat_0} {r} {k}: {q:?}");
+            }
+        }
+        assert!(p.inverse([edge + 1.0, 0.0]).is_none());
+    }
+}
