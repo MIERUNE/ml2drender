@@ -66,6 +66,30 @@ impl Granularity {
 const SMOOTH_BUFFER: f64 = EXTENT / 4.0;
 const SMOOTH_GRID: usize = 24;
 
+// Only the projected grid and the chord test are camera-independent. Recheck
+// flatness, the screen-space fit and its error for each new view.
+type SmoothGrid = Rc<[[f64; 2]]>;
+#[derive(Debug, Default)]
+pub(crate) struct SmoothGrids(RefCell<Vec<(crate::tile::TileId, SmoothGrid)>>);
+
+impl SmoothGrids {
+    fn get(&self, id: crate::tile::TileId, build: impl FnOnce() -> Option<SmoothGrid>) -> Option<SmoothGrid> {
+        let mut grids = self.0.borrow_mut();
+        let grid = if let Some(index) = grids.iter().position(|(key, _)| *key == id) {
+            grids.remove(index).1
+        } else {
+            let grid = build()?;
+            // 8 * 25 * 25 points, about 78 KiB per active CRS.
+            if grids.len() == 8 {
+                grids.remove(0);
+            }
+            grid
+        };
+        grids.push((id, Rc::clone(&grid)));
+        Some(grid)
+    }
+}
+
 /// Tolerance for sampled deviations from the projected chord, in pixels.
 pub const BEND_PX: f64 = 0.25;
 
@@ -1792,25 +1816,31 @@ impl<'a> Ctx<'a> {
         let n = SMOOTH_GRID;
         let step = (EXTENT + 2.0 * SMOOTH_BUFFER) / n as f64;
         let at = |i: usize, j: usize| [i as f64 * step - SMOOTH_BUFFER, j as f64 * step - SMOOTH_BUFFER];
-        let grid: Vec<[f64; 2]> =
-            (0..=n).flat_map(|j| (0..=n).map(move |i| (i, j))).map(|(i, j)| project(at(i, j))).collect();
-        if grid.iter().any(|p| !(p[0].is_finite() && p[1].is_finite())) {
-            return (TileSmooth::Rough, None);
-        }
-        let straight = |(i0, j0): (usize, usize), (i1, j1): (usize, usize)| {
-            let (a, b) = (grid[j0 * (n + 1) + i0], grid[j1 * (n + 1) + i1]);
-            let [x0, y0] = at(i0, j0);
-            let [x1, y1] = at(i1, j1);
-            let m = project([(x0 + x1) / 2.0, (y0 + y1) / 2.0]);
-            let d = [(a[0] + b[0]) / 2.0 - m[0], (a[1] + b[1]) / 2.0 - m[1]];
-            let len2 = (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2);
-            len2 > 0.0 && 256.0 * (d[0] * d[0] + d[1] * d[1]) <= len2
+        let build = || {
+            let grid: Vec<[f64; 2]> = (0..(n + 1) * (n + 1)).map(|k| project(at(k % (n + 1), k / (n + 1)))).collect();
+            if grid.iter().any(|p| !(p[0].is_finite() && p[1].is_finite())) {
+                return None;
+            }
+            let straight = |(i0, j0): (usize, usize), (i1, j1): (usize, usize)| {
+                let (a, b) = (grid[j0 * (n + 1) + i0], grid[j1 * (n + 1) + i1]);
+                let [x0, y0] = at(i0, j0);
+                let [x1, y1] = at(i1, j1);
+                let m = project([(x0 + x1) / 2.0, (y0 + y1) / 2.0]);
+                let d = [(a[0] + b[0]) / 2.0 - m[0], (a[1] + b[1]) / 2.0 - m[1]];
+                let len2 = (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2);
+                len2 > 0.0 && 256.0 * (d[0] * d[0] + d[1] * d[1]) <= len2
+            };
+            let is_smooth = (0..=n)
+                .all(|j| (0..n).all(|i| straight((i, j), (i + 1, j)) && straight((j, i), (j, i + 1))))
+                && (0..n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j + 1))));
+            if !is_smooth {
+                return None;
+            }
+            Some(Rc::from(grid))
         };
-        let is_smooth = (0..=n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j)) && straight((j, i), (j, i + 1))))
-            && (0..n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j + 1))));
-        if !is_smooth {
+        let Some(grid) = (if warp.is_globe() { build() } else { warp.grids.get(id, build) }) else {
             return (TileSmooth::Rough, None);
-        }
+        };
         if warp.is_globe() || id.z == 0 {
             return (TileSmooth::Smooth, None);
         }

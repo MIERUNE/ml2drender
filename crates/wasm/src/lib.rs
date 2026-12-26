@@ -347,6 +347,15 @@ pub unsafe extern "C" fn renderer_set_view(
     unsafe { &mut *r }.set_view(view);
 }
 
+/// Share small projection meshes across interleaved requests.
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_reuse_projected_views(r: *mut Renderer, enabled: u32) {
+    unsafe { &mut *r }.reuse_projected_views(enabled != 0);
+}
+
 /// Renders a box of a projected CRS instead of a Mercator camera (see
 /// `Renderer::set_projected_view`). Returns 1, or 0 with an error message in the output buffer.
 ///

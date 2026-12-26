@@ -331,7 +331,7 @@ pub struct Warp {
     pub margin: usize,
     /// Mercator coordinates (world = 1, unwrapped around the reference point) of the mesh nodes,
     /// row-major; NaN outside the projection's domain. Empty when the whole view is outside.
-    nodes: Rc<[[f64; 2]]>,
+    nodes: Rc<Vec<[f64; 2]>>,
     exact: Rc<ExactPixels>,
     cols: usize,
     /// Longitudes are unwrapped to within 180° of this one.
@@ -341,6 +341,7 @@ pub struct Warp {
     /// True when every output pixel has a finite Mercator x.
     pub all_valid: bool,
     rows: Rc<crate::projection::LatitudeCache>,
+    pub(crate) grids: Rc<crate::render::SmoothGrids>,
     /// `inner_world_box`, computed once.
     inner: std::cell::OnceCell<Option<[f64; 4]>>,
     /// Device pixels per CSS pixel of the output.
@@ -651,8 +652,18 @@ impl Warp {
             (view.height as f64 * view.pixel_ratio).round().max(1.0) as usize,
         ];
         let margin = (view.margin as f64 * view.pixel_ratio).round() as usize;
-        let (mut warp, mercator) =
-            Self::build(proj, crs_key, bbox, view.bearing, out, margin, view.pixel_ratio, Some(zoom), true, globeness);
+        let (mut warp, mercator) = Self::build(
+            Rc::new(proj),
+            crs_key,
+            bbox,
+            view.bearing,
+            out,
+            margin,
+            view.pixel_ratio,
+            Some(zoom),
+            true,
+            globeness,
+        );
         warp.planet_scale = planet_scale;
         if globeness > 0.98 {
             let pole = |lat: f64| {
@@ -670,7 +681,15 @@ impl Warp {
     /// units per pixel, covering the whole output. No Mercator view when nothing
     /// of `view` is in the projection's domain (the output is then transparent).
     pub fn new(view: &ProjectedView) -> Result<(Warp, Option<View>), Error> {
-        let proj = Projection::parse(&view.projjson)?;
+        Self::for_camera(view, None)
+    }
+
+    // The caller compares the full PROJJSON before sharing CRS-dependent data.
+    pub(crate) fn for_camera(view: &ProjectedView, previous: Option<&Warp>) -> Result<(Warp, Option<View>), Error> {
+        let proj = match previous {
+            Some(warp) => Rc::clone(&warp.proj),
+            None => Rc::new(Projection::parse(&view.projjson)?),
+        };
         let b = view.bbox;
         let out = [
             (view.width as f64 * view.pixel_ratio).round() as usize,
@@ -692,12 +711,28 @@ impl Warp {
             view.projjson.hash(&mut h);
             h.finish()
         };
-        Ok(Self::build(proj, crs_key, b, view.bearing, out, margin, view.pixel_ratio, None, false, 0.0))
+        let (mut warp, camera) =
+            Self::build(proj, crs_key, b, view.bearing, out, margin, view.pixel_ratio, None, false, 0.0);
+        if let Some(previous) = previous {
+            warp.rows = Rc::clone(&previous.rows);
+            warp.grids = Rc::clone(&previous.grids);
+        }
+        Ok((warp, camera))
+    }
+
+    // Avoid retaining large, lazily populated edge and exact-pixel caches across requests.
+    pub(crate) fn can_suspend(&self) -> bool {
+        self.all_valid
+            && self.nodes.capacity() <= 18_000
+            && self.exact.slots.get().is_none()
+            && self.coverage.iter().all(|c| c.get().is_none_or(|v| v.capacity() == 0))
+            && self.boundary_aa.iter().all(|c| c.get().is_none_or(|v| v.capacity() == 0))
+            && self.limb.get().is_none_or(Option::is_none)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn build(
-        proj: Projection,
+        proj: Rc<Projection>,
         crs_key: u64,
         b: [f64; 4],
         bearing: f64,
@@ -720,7 +755,7 @@ impl Warp {
         let (cx, cy) = (size[0] as f64 / 2.0, size[1] as f64 / 2.0);
         let css_size = [size[0] as f64 / pixel_ratio, size[1] as f64 / pixel_ratio];
         let mut warp = Warp {
-            proj: Rc::new(proj),
+            proj,
             crs_key,
             bbox: b,
             turn: (bearing % 360.0 != 0.0).then_some((sin, cos)),
@@ -729,13 +764,14 @@ impl Warp {
             offset: 0,
             css_size,
             margin,
-            nodes: Rc::from([]),
+            nodes: Rc::new(Vec::new()),
             exact: Default::default(),
             cols,
             reference_lng: 0.0,
             central_x: None,
             all_valid: false,
-            rows: Rc::new(Default::default()),
+            rows: Default::default(),
+            grids: Default::default(),
             inner: Default::default(),
             pixel_ratio,
             picture_ratio: pixel_ratio,
@@ -868,12 +904,18 @@ impl Warp {
             }
             nodes
         } else {
-            (0..rows).flat_map(|j| (0..cols).map(move |i| merc((i * GRID) as f64, (j * GRID) as f64))).collect()
+            let mut nodes = Vec::with_capacity(rows * cols);
+            for j in 0..rows {
+                for i in 0..cols {
+                    nodes.push(merc((i * GRID) as f64, (j * GRID) as f64));
+                }
+            }
+            nodes
         };
         // The box of the pixels, which are what is read of the picture, along the axes of the Mercator
         // view, which has the view's bearing. Bilinear interpolation in a finite `linear_ok` cell
         // attains its rotated extrema at the cell's four corner pixels.
-        warp.nodes = Rc::from(nodes);
+        warp.nodes = Rc::new(nodes);
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         let mut all_valid = true;
         let ref_x = tile::mercator_x(reference_lng);
@@ -996,7 +1038,7 @@ impl Warp {
             }
         }
         if !(x0 <= x1 && y0 <= y1) {
-            warp.nodes = Rc::from([]);
+            warp.nodes = Rc::new(Vec::new());
             warp.all_valid = false;
             return (warp, None);
         }
@@ -1009,7 +1051,7 @@ impl Warp {
         let area = w * h;
         let scale = if area > max_area { (max_area / area).sqrt() } else { 1.0 };
         if !(w.is_finite() && h.is_finite() && scale > 0.0 && scale.is_finite()) {
-            warp.nodes = Rc::from([]);
+            warp.nodes = Rc::new(Vec::new());
             warp.all_valid = false;
             return (warp, None);
         }
@@ -1053,6 +1095,7 @@ impl Warp {
             central_x: self.central_x,
             all_valid: self.all_valid,
             rows: Rc::clone(&self.rows),
+            grids: Rc::clone(&self.grids),
             inner: Default::default(),
             limb: Rc::clone(&self.limb),
             coverage: Rc::clone(&self.coverage),
@@ -1275,6 +1318,14 @@ impl Warp {
             let fy = y + o;
             let rows = (GRID - fy % GRID).min(h - y);
             let row_cell = fy / GRID;
+            // A strip of adjacent interior cells usually belongs to one tile.
+            // Emit it once per row, keeping mixed cells on the exact path.
+            let mut pending: Option<(usize, usize, u32)> = None;
+            let flush = |(left, right, id), emit: &mut dyn FnMut(usize, usize, usize, u32)| {
+                for j in 0..rows {
+                    emit(y + j, left, right, id);
+                }
+            };
             for i in o / GRID..(o + w).div_ceil(GRID) {
                 let k = row_cell * self.cols + i;
                 let x = (i * GRID).saturating_sub(o);
@@ -1301,11 +1352,19 @@ impl Warp {
                     });
                     safe.then(|| lookup(a))
                 };
+                if let Some((_, end, id)) = &mut pending
+                    && *end == x
+                    && common == Some(*id)
+                {
+                    *end = right;
+                    continue;
+                }
+                if let Some(run) = pending.take() {
+                    flush(run, &mut emit);
+                }
                 if let Some(id) = common {
                     if id != u32::MAX {
-                        for j in 0..rows {
-                            emit(y + j, x, right, id);
-                        }
+                        pending = Some((x, right, id));
                     }
                 } else {
                     let sample = self.cell_sampler(i, row_cell);
@@ -1327,6 +1386,9 @@ impl Warp {
                         }
                     }
                 }
+            }
+            if let Some(run) = pending {
+                flush(run, &mut emit);
             }
             y += rows;
         }
@@ -2746,7 +2808,7 @@ mod tests {
         for empty in [false, true] {
             if empty {
                 // Force the exact fallback used by cells with no visible corner.
-                padded.nodes = Rc::from([]);
+                padded.nodes = Rc::new(Vec::new());
             }
             let compact = padded.without_margin();
             assert!(Rc::ptr_eq(&compact.limb, &padded.limb));
@@ -2834,6 +2896,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn interior_cells_emit_one_run_per_row() {
+        let (warp, _) = Warp::new(&ProjectedView {
+            projjson: test_crs::geographic(),
+            bbox: [10., 10., 11., 11.],
+            bearing: 0.,
+            width: 139,
+            height: 51,
+            pixel_ratio: 1.,
+            margin: 3,
+            tiled: false,
+        })
+        .unwrap();
+        let warp = warp.without_margin();
+        let mut runs = Vec::new();
+        warp.for_each_owner_run(1, |_| 7, |y, x, end, id| runs.push((y, x, end, id)));
+        assert_eq!(runs, (0..51).map(|y| (y, 0, 139, 7)).collect::<Vec<_>>());
     }
 
     #[test]
