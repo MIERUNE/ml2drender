@@ -784,10 +784,25 @@ fn reverse_fade(started_ms: f64, now_ms: f64, duration_ms: f64) -> f64 {
     now_ms - (duration_ms - (now_ms - started_ms)).clamp(0., duration_ms)
 }
 
+// Several short-lived renderers can wait for I/O on the same Wasm heap.
+// Reserve at most one output ahead of time. The others allocate at draw time.
+thread_local! {
+    static OUTPUT_RESERVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Default)]
 struct FrameSpace {
     pixels: Vec<[u8; 4]>,
     depth: Vec<u8>,
+    reservation: Option<OutputReservation>,
+}
+
+struct OutputReservation;
+
+impl Drop for OutputReservation {
+    fn drop(&mut self) {
+        OUTPUT_RESERVED.set(false);
+    }
 }
 
 /// A resource delivered through `Renderer::provide_part`. Declared font
@@ -1502,7 +1517,7 @@ impl Renderer {
     }
 
     fn replace_projection(&mut self, next: Option<ActiveProjection>) {
-        if next.is_some() {
+        if next.is_some() || self.projected.is_some() {
             self.output_space = None;
         }
         let shares = matches!(&next, Some(ActiveProjection::Globe { warp, .. }) if warp.globeness() == 1.0);
@@ -1940,6 +1955,8 @@ impl Renderer {
         self.keep_buckets = keep;
         if keep {
             self.output_space = None;
+        } else if self.view.tiled && self.projected.is_none() {
+            self.output_space.get_or_insert_default();
         }
     }
 
@@ -2203,7 +2220,7 @@ impl Renderer {
     /// This discards outstanding tile requests, so do not call it between fetch rounds.
     pub fn trim_tiles(&mut self, keep_parent: bool) {
         self.invalidate_frame();
-        self.output_space = (!self.keep_buckets && self.projected.is_none()).then(std::cell::OnceCell::new);
+        self.output_space = (!self.keep_buckets).then(std::cell::OnceCell::new);
         self.raster_fades = None;
         self.requested.get_mut().clear();
         self.glyph_urls.get_mut().clear();
@@ -2707,18 +2724,23 @@ impl Renderer {
     fn reserve_output(&self) {
         const MAX_BYTES: usize = 16 * 1024 * 1024; // At most 16 MiB while waiting for resources.
         let Some(space) = &self.output_space else { return };
-        if self.export.is_some() || self.projected.is_some() {
+        if self.export.is_some() || OUTPUT_RESERVED.get() {
             return;
         }
         space.get_or_init(|| {
             let pixels = |css: u32| (css as f64 * self.view.pixel_ratio).round() as usize;
-            let len = pixels(self.view.width).saturating_mul(pixels(self.view.height));
+            let len = match self.active_warp() {
+                Some(warp) => (warp.size[0] - 2 * warp.margin).saturating_mul(warp.size[1] - 2 * warp.margin),
+                None => pixels(self.view.width).saturating_mul(pixels(self.view.height)),
+            };
             let mut buffers = FrameSpace::default();
             // Allocate largest first. A smaller depth allocation can split
             // the one free block large enough for the color buffer.
-            if len > MAX_BYTES / 4 || buffers.pixels.try_reserve_exact(len).is_err() {
+            if len == 0 || len > MAX_BYTES / 4 || buffers.pixels.try_reserve_exact(len).is_err() {
                 return buffers;
             }
+            OUTPUT_RESERVED.set(true);
+            buffers.reservation = Some(OutputReservation);
             // The previous frame is only a hint. The opaque pass decides
             // whether to use this capacity and initializes it then.
             if self.last_frame_used_depth && len <= MAX_BYTES / 5 {
@@ -3451,13 +3473,14 @@ impl Renderer {
         let start = background.map_or(0, |(i, _)| *i);
         // A heatmap can still need its margin, or a fade can supply pixels.
         // Drop a mismatched reservation before allocating any other target.
-        let mut reserved = space.filter(|v| warp.is_none() && background.is_none() && v.pixels.capacity() == w * h);
+        let [ow, oh] = draw_warp.as_ref().map_or([w, h], |dw| dw.size);
+        let mut reserved = space.filter(|v| background.is_none() && v.pixels.capacity() == ow * oh);
         // Restore pixels only in the final drawing target. The intermediate
         // Mercator picture may have a different resolution and margin.
         let mut output = |w, h| match background {
             Some((_, pixels)) => render::raster::Target::from_pixels(w, h, pixels.clone()),
             None => match reserved.take() {
-                Some(FrameSpace { mut pixels, depth }) => {
+                Some(FrameSpace { mut pixels, depth, .. }) => {
                     pixels.resize(w * h, clear.unwrap_or_default());
                     let mut target = render::raster::Target::from_pixels(w, h, pixels);
                     target.occ = depth;
@@ -5084,6 +5107,55 @@ mod tests {
         r.set_export_source(Some("s")).unwrap();
         assert!(!r.needs().is_empty());
         assert!(r.output_space.is_none());
+    }
+
+    #[test]
+    fn overlapping_tiles_share_one_reservation_and_release_it_on_drop() {
+        let tile = || {
+            let mut r = Renderer::new(r#"{"version":8,"sources":{},"layers":[]}"#, View::tile(0, 0, 0, 64)).unwrap();
+            r.set_keep_buckets(false);
+            r
+        };
+        let first = tile();
+        let mut second = tile();
+        assert!(first.needs().is_empty());
+        assert!(second.needs().is_empty());
+        assert!(first.output_space.as_ref().unwrap().get().is_some());
+        assert!(second.output_space.as_ref().unwrap().get().is_none());
+        drop(first);
+        assert!(second.needs().is_empty());
+        let ptr = second.output_space.as_ref().unwrap().get().unwrap().pixels.as_ptr();
+        let result = second.render().unwrap();
+        assert_eq!(result.as_ptr(), ptr.cast::<u8>());
+        let third = tile();
+        assert!(third.needs().is_empty());
+        assert!(third.output_space.as_ref().unwrap().get().is_some());
+    }
+
+    #[test]
+    fn trimmed_projected_view_reserves_the_output_without_its_margin() {
+        let mut r = Renderer::new(r#"{"version":8,"sources":{},"layers":[]}"#, View::tile(0, 0, 0, 64)).unwrap();
+        r.set_keep_buckets(false);
+        r.set_projected_view(&reproject::ProjectedView {
+            projjson: test_crs::projected("Popular Visualisation Pseudo Mercator", test_crs::WGS84, &[]),
+            bbox: [-1e7, -1e7, 1e7, 1e7],
+            bearing: 0.0,
+            width: 96,
+            height: 64,
+            pixel_ratio: 2.0,
+            margin: 16,
+            tiled: false,
+        })
+        .unwrap();
+        let reference = r.render().unwrap();
+        r.trim_tiles(false);
+        assert!(r.needs().is_empty());
+        let pixels = &r.output_space.as_ref().unwrap().get().unwrap().pixels;
+        assert_eq!(pixels.capacity(), 192 * 128);
+        let ptr = pixels.as_ptr();
+        let result = r.render().unwrap();
+        assert_eq!(result.as_ptr(), ptr.cast::<u8>());
+        assert_eq!(result, reference);
     }
 
     #[test]
