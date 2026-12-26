@@ -827,6 +827,8 @@ microseconds spent inside `render()`, excluding fixture loading and image
 comparison. Use these single samples to find expensive cases and confirm
 performance changes with repeated benchmarks.
 
+The renderer uses the Cargo package name `ml2drender`. Its CLI and host bindings use the `ml2drender-*` prefix. Libraries that work independently of the renderer, such as `ml2d-projection`, use `ml2d-*`.
+
 ```text
 crates/core/               rendering engine (sans-IO)
 crates/projection/         PROJJSON parsing and coordinate transforms (ml2d-projection)
