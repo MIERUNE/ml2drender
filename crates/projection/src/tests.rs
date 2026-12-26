@@ -844,3 +844,55 @@ fn azimuthal_equidistant_inverts_up_to_its_edge() {
         assert!(p.inverse([edge + 1.0, 0.0]).is_none());
     }
 }
+
+#[test]
+fn azimuthal_equidistant_rows_match_the_exact_geodesics() {
+    use geographiclib_rs::InverseGeodesic;
+    let (a, f): (f64, f64) = (6378137.0, 1.0 / 298.257223563);
+    let el = Ellipsoid::new(a, (f * (2.0 - f)).sqrt());
+    let exact = geographiclib_rs::Geodesic::new(a, f);
+    for lat_0 in [0.0, 1e-3, 30.0, -45.0, 52.3, 89.0, 90.0, -90.0] {
+        let p = super::azimuthal::Aeqd::new(el, lat_0);
+        for i in 0..=60 {
+            for j in 0..=60 {
+                // The whole earth, the origin's surroundings, and those of the antipode.
+                for (scale, mid) in [(1.0, [0.0, 0.0]), (1e-5, [0.0, lat_0]), (2e-2, [179.0, -lat_0])] {
+                    let lng = mid[0] + (i as f64 * 6.0 - 180.0) * scale;
+                    let lat = (mid[1] + (j as f64 * 3.0 - 90.0) * scale).clamp(-90.0, 90.0);
+                    let (s, azi, _, _): (f64, f64, f64, f64) = exact.inverse(lat_0, 0.0, lat, lng);
+                    let xy = p.forward_row(lng.to_radians().sin_cos(), lat.to_radians().sin_cos());
+                    if s >= p.max {
+                        assert!(xy[0].is_nan(), "{lat_0}: {lng} {lat}");
+                        continue;
+                    }
+                    let (sin, cos) = azi.to_radians().sin_cos();
+                    // At a pole's own point every azimuth is right.
+                    assert!((xy[0] - s * sin).hypot(xy[1] - s * cos) < 5e-3, "{lat_0}: {lng} {lat} → {xy:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_from_sines_match_the_projection() {
+    for spec in [
+        "+proj=ortho +lat_0=25 +lon_0=135 +a=6378137 +rf=298.257223563",
+        "+proj=ortho +lat_0=-90 +R=6371000",
+        "+proj=aeqd +lat_0=44 +lon_0=-61 +a=6378137 +rf=298.257223563",
+        "+proj=aeqd +lat_0=90 +R=6371000",
+    ] {
+        let projection = Projection::from_proj_string(spec).unwrap();
+        let cache = super::LatitudeCache::default();
+        for (i, j) in (0..=120).flat_map(|i| (-50..=50).map(move |j| (i, j))) {
+            let (lng, y) = (j as f64 * 3.7, i as f64 / 120.0);
+            let direct = projection.forward_continuous(lng, mercator_lat(y));
+            let mut rows = [[lng, y]; 3];
+            projection.project_world_rows(&mut rows, &cache);
+            for row in rows {
+                assert_eq!(direct[0].is_nan(), row[0].is_nan(), "{spec} {lng} {y}");
+                assert!(!(super::hypot(direct[0] - row[0], direct[1] - row[1]) > 5e-3), "{spec} {lng} {y}");
+            }
+        }
+    }
+}

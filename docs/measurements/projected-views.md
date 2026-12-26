@@ -121,3 +121,26 @@ The table compares `22c7f14` with this change on macOS arm64 with Node.js. The M
 | Ordinary Web Mercator, zoom 2.29 | 26 → 27 | 26 → 26 | | 13 → 13 MiB |
 
 Web Mercator output is identical. In the projected views 4 to 6% of the pixels change, and 1 to 3% by more than 16 of 255. Most are at tight bends, such as small islands, where overlapping triangles blended a line over itself. The new pixels are closer to a render at four times the resolution.
+
+## Series for the azimuthal equidistant projection and shifted fills
+
+Drawing projects long rows of vertices, and may use approximations that do not move pixels. Azimuthal Equidistant rows now use Vincenty's series with the origin's part computed once, instead of solving a geodesic for each point. The result stays within a few millimetres of GeographicLib, which still handles points near the antipode and the public coordinate calls. Orthographic rows take the sine and cosine of the latitude directly from the Mercator y.
+
+Fills with `fill-translate`, such as the building tops of the Bright style, were always projected point by point. They now use the tile's quadratic, shifted by the translation. It is still used only where it matches the projection within 0.005 device pixels. Allowing 0.05 pixels made no clear difference to these times.
+
+The tables compare `8afdff4` with this change on macOS arm64 with Node.js, in median milliseconds. The world views repeat the replay of the previous section.
+
+| View | Still | Pan | Center |
+| --- | ---: | ---: | ---: |
+| Orthographic, zoom 2.29 | 110 → 92 | 157 → 134 | 326 → 231 |
+| Azimuthal Equidistant world, zoom 0.67 | 273 → 66 | 380 → 156 | 953 → 224 |
+
+The city pan draws the Bright style over the Berlin fixture tiles at 1024 × 1024 and alternates between two positions 0.00013° apart. Each cell has the medians of two runs of 40 frames, on a busy machine.
+
+| CRS | Zoom 15 | Zoom 15.717 |
+| --- | ---: | ---: |
+| EPSG:3857 | 16.8, 16.0 → 16.2, 15.4 | 12.7, 14.6 → 9.0, 10.1 |
+| LAEA Europe (EPSG:3035) | 18.3, 19.5 → 17.7, 18.6 | 22.4, 23.8 → 17.7, 16.9 |
+| Equal Earth (EPSG:8857) | 19.3, 19.0 → 17.5, 18.5 | 21.7, 22.0 → 14.9, 16.0 |
+
+The first frame of each world replay is identical. In the city views at most 32 of 1,048,576 pixels change, by up to 19 of 255. Ordinary Web Mercator output is identical.

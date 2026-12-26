@@ -1776,7 +1776,7 @@ fn line_rotations(points: &[(P, P, f64)], fallback: &super::RotationGrid, out: &
     let step = |a: &(P, P, f64), b: &(P, P, f64)| {
         let unit = |a: P, b: P| {
             let d = [b[0] - a[0], b[1] - a[1]];
-            let l = d[0].hypot(d[1]);
+            let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
             (l > 0.0 && l.is_finite()).then(|| [d[0] / l, d[1] / l])
         };
         unit(a.0, b.0).zip(unit(a.1, b.1))
@@ -1799,7 +1799,7 @@ fn line_rotations(points: &[(P, P, f64)], fallback: &super::RotationGrid, out: &
         out.push(match both.filter(|&(t, s)| long(t) && long(s)).or(after).or(before) {
             Some((t, s)) => {
                 let (sin, cos) = (t[0] * s[1] - t[1] * s[0], t[0] * s[0] + t[1] * s[1]);
-                let l = sin.hypot(cos);
+                let l = (sin * sin + cos * cos).sqrt();
                 (sin / l, cos / l)
             }
             None => fallback.at(p.0),
@@ -2603,7 +2603,7 @@ fn offset_distances(b: LineSlice<'_>, scaled: bool) -> Vec<f64> {
             if let Some((p, po)) = prev {
                 let (dx, dy) = (v.pos[0] - p[0], v.pos[1] - p[1]);
                 if dx != 0.0 || dy != 0.0 {
-                    d += ((o[0] - po[0]) * dx + (o[1] - po[1]) * dy) / dx.hypot(dy);
+                    d += ((o[0] - po[0]) * dx + (o[1] - po[1]) * dy) / (dx * dx + dy * dy).sqrt();
                 }
             }
             out.push(d * scale);

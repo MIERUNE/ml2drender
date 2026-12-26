@@ -908,6 +908,18 @@ pub(crate) struct TileScreenQuad {
 }
 
 impl TileScreenQuad {
+    /// The one that gives at `p` what this gives at `p` + `d` (tile units).
+    fn shifted(&self, d: [f64; 2]) -> Self {
+        let [a, b] = d.map(|d| d / (EXTENT * 0.5 + SMOOTH_BUFFER));
+        let each = |f: &dyn Fn(usize) -> f64| [f(0), f(1)];
+        Self {
+            c0: self.eval([EXTENT * 0.5 + d[0], EXTENT * 0.5 + d[1]]),
+            cu: each(&|i| self.cu[i] + 2.0 * a * self.cuu[i] + b * self.cuv[i]),
+            cv: each(&|i| self.cv[i] + 2.0 * b * self.cvv[i] + a * self.cuv[i]),
+            ..*self
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn eval(&self, p: [f64; 2]) -> [f64; 2] {
         const HALF: f64 = EXTENT * 0.5;
@@ -2676,6 +2688,8 @@ struct FillProjection<'a> {
     /// `padded_world_range`.
     clip_tris: Option<[f64; 2]>,
     pure_globe_untranslated: bool,
+    /// `fill-translate` in tile units.
+    shift: [f64; 2],
 }
 
 impl<'a> FillProjection<'a> {
@@ -2685,11 +2699,14 @@ impl<'a> FillProjection<'a> {
         let untranslated = tr == [0.0, 0.0];
         let globe = warp.filter(|w| w.is_globe());
         let clip_z0 = warp.and_then(|w| w.world_range(tile));
-        let (smoothness, quad) = if untranslated && clip_z0.is_none() && warp.is_some_and(|w| w.bounded_aspect()) {
-            ctx.tile_smooth_entry(tile)
-        } else {
-            (TileSmooth::Rough, None)
-        };
+        let shift = tr.map(|v| v * EXTENT / ctx.tile_px(tile));
+        let (smoothness, quad) =
+            if (untranslated || globe.is_none()) && clip_z0.is_none() && warp.is_some_and(|w| w.bounded_aspect()) {
+                let (smoothness, quad) = ctx.tile_smooth_entry(tile);
+                (smoothness, if untranslated { quad } else { quad.map(|q| q.shifted(shift)) })
+            } else {
+                (TileSmooth::Rough, None)
+            };
         let flat_pad = if smoothness == TileSmooth::Flat {
             let overzoom = 2f64.powf((transform.zoom - tile.overscaled_z as f64).max(0.0));
             1.0 + overzoom * transform.pixel_ratio * BEND_PX
@@ -2703,18 +2720,18 @@ impl<'a> FillProjection<'a> {
             flat_pad,
             clip_z0,
             clip_tris: padded_world_range(ctx, tile),
+            shift,
             pure_globe_untranslated: untranslated && globe.is_some_and(|w| w.globeness() >= 0.9999),
         }
     }
 
     /// The tile's approximation is valid only within its sampled buffer.
     fn is_smooth(&self, polygon: &FillPolygon) -> bool {
-        self.smoothness != TileSmooth::Rough
-            && !polygon.edge
-            && f64::from(polygon.bounds[0]) >= -SMOOTH_BUFFER
-            && f64::from(polygon.bounds[1]) >= -SMOOTH_BUFFER
-            && f64::from(polygon.bounds[2]) <= EXTENT + SMOOTH_BUFFER
-            && f64::from(polygon.bounds[3]) <= EXTENT + SMOOTH_BUFFER
+        let near = |k: usize| {
+            f64::from(polygon.bounds[k]) + self.shift[k] >= -SMOOTH_BUFFER
+                && f64::from(polygon.bounds[k + 2]) + self.shift[k] <= EXTENT + SMOOTH_BUFFER
+        };
+        self.smoothness != TileSmooth::Rough && !polygon.edge && near(0) && near(1)
     }
 
     fn off_screen(
@@ -4467,6 +4484,9 @@ mod tests {
         let (smooth, quad) = Ctx::grid_smoothness(&warp, &tile);
         assert!(smooth != TileSmooth::Rough);
         let quad = quad.expect("high-zoom LAEA tile should certify a screen quadratic");
+        let shifted = quad.shifted([30.0, -70.0]);
+        let (a, b) = (quad.eval([1030.0, 7930.0]), shifted.eval([1000.0, 8000.0]));
+        assert!((a[0] - b[0]).abs() + (a[1] - b[1]).abs() < 1e-9);
         let project = Ctx::tile_projector(&warp, &tile);
         for iy in 0..=16 {
             for ix in 0..=16 {

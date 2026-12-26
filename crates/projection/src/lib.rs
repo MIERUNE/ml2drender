@@ -331,6 +331,8 @@ impl Projection {
             Method::Aea(a) => a.world_row((a.n * lam).fast_sin_cos(), y, cache),
             Method::Lcc(l) => l.world_row((l.n * lam).fast_sin_cos(), y, cache),
             Method::Stere(s) => s.world_row(lam.fast_sin_cos(), y, cache),
+            Method::Aeqd(m) => m.world_row(lam.fast_sin_cos(), y, cache),
+            Method::Ortho(m) => m.world_row(lam.fast_sin_cos(), y, cache),
             Method::Tmerc(t) => {
                 let (taup, _) = cached_row(y, cache, || (t.conformal_tan(row_latitude(y)), 0.0));
                 t.forward_row(lam, taup)
@@ -355,6 +357,8 @@ impl Projection {
                 Method::Aea(a) => self.p.pairs(pairs, a.n, |sc, y| a.world_row(sc, y, cache)),
                 Method::Lcc(l) => self.p.pairs(pairs, l.n, |sc, y| l.world_row(sc, y, cache)),
                 Method::Stere(s) => self.p.pairs(pairs, 1.0, |sc, y| s.world_row(sc, y, cache)),
+                Method::Aeqd(m) => self.p.pairs(pairs, 1.0, |sc, y| m.world_row(sc, y, cache)),
+                Method::Ortho(m) => self.p.pairs(pairs, 1.0, |sc, y| m.world_row(sc, y, cache)),
                 _ => return scalar(points),
             }
             rest
