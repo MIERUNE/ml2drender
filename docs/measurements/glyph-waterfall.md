@@ -14,7 +14,7 @@ The first experiment prepared just fill and line buckets. With zero TTL the medi
 
 The second experiment moves rasterization of the layers below the first visible symbol into the wait for a custom glyph batch. It starts only when `overlapGlyphs` is enabled, a blocking tile with zero TTL has no other outstanding resources, the core has served only this request and a 1 ms timer fires before the loader settles. It runs on the same thread as the loader. A cache hit can finish without waiting for the timer. A change of camera or style invalidates the saved pixels. Ticket matching prevents another request from resuming the draw.
 
-The raster target holds at most 4 MiB of premultiplied pixels for the pause. This is a limit on the saved pixels only. It does not cap Wasm memory growth. The final draw takes ownership of the pixels and places labels with the newly delivered glyphs. The ordinary path handles interleaved symbols, heatmaps, projected views, animation, queries and larger outputs. At z16 both styles put some road layers after a symbol and use the ordinary path.
+The raster target holds at most 4 MiB of premultiplied pixels for the pause. This is a limit on the saved pixels only. It does not cap Wasm memory growth. The final draw takes ownership of the pixels and places labels with the newly delivered glyphs. Heatmaps, projected views, animation, queries and larger outputs use the ordinary path. The initial implementation at `cfc65e3` also excluded styles with visible non-symbol layers above a symbol. Both Tokyo styles fell into that category at z16. The next experiment below lifts that restriction.
 
 Median wall time in milliseconds for the baseline → candidate at each simulated delay. The tail is the time from the loader returning its batch until `renderTile` completed, measured in the 25 ms case. The memory column also uses the 25 ms case.
 
@@ -29,17 +29,36 @@ Median wall time in milliseconds for the baseline → candidate at each simulate
 | Americana | 16 | 1× | 34.00 → 34.01 | 10.10 → 10.20 | 7.45 → 7.63 | 4.14 → 4.12 | 20.81 → 20.81 |
 | Americana | 16 | 2× | 37.36 → 37.15 | 13.33 → 13.38 | 13.78 → 15.19 | 6.30 → 6.11 | 20.81 → 20.81 |
 
-All 624 draws matched, including warm-ups. At z14 the candidate won 42 of 44 pairs at 25 ms and all 44 at 3 ms. At z16 there was no consistent gain. Liberty at z14 and 2× grew by 5.125 MiB of linear memory. The Wasm binary grew from 1,783,960 to 1,785,604 bytes with `gzip -9nc`. Keep this opt-in. The timer lets slow I/O overlap synchronous painting, which can delay callbacks for other requests sharing the event loop. Multi-request throughput under load remains unmeasured.
+All 624 draws matched, including warm-ups. The original replay sorted both timing arrays before counting wins, so its win counts cannot be interpreted as paired comparisons. The medians are unaffected. At z16 there was no consistent gain. Liberty at z14 and 2× grew by 5.125 MiB of linear memory. The Wasm binary grew from 1,783,960 to 1,785,604 bytes with `gzip -9nc`. Keep this opt-in. The timer lets slow I/O overlap synchronous painting, which can delay callbacks for other requests sharing the event loop. Multi-request throughput under load remains unmeasured.
 
 Immediate batches showed noise in both directions. The largest slowdown in the table (Americana z16 at 2×) did not repeat in a separate 31-pair run with arguments `31 0` (9.69 → 9.63 ms). Across all eight configurations in that repeat, median differences ranged from −0.62 to +0.36 ms, with no change to the memory peak. All 528 draws matched.
 
-Run from the candidate checkout with Node 24.22.1 and the same local snapshot and tile directory as the Tokyo replay below. Build `ml2drender-wasm` at `677ce57` and the candidate with `cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm`. Pass the earlier module as the third argument and place the candidate module under `packages/ml2drender/wasm/`. The [replay script](paint-during-glyphs.ts) uses the same TypeScript host for both. The old module lacks the optional export and takes the ordinary path.
+Run from the candidate checkout with Node 24.22.1 and the same local snapshot and tile directory as the Tokyo replay below. Build `ml2drender-wasm` at `677ce57` and `cfc65e3` with `cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm`. Pass the earlier module as the third argument and place the candidate module under `packages/ml2drender/wasm/`. The [replay script](paint-during-glyphs.ts) uses the same TypeScript host for both. The old module lacks the optional export and takes the ordinary path.
 
 ```sh
 node docs/measurements/paint-during-glyphs.ts "$SNAPSHOT" "$TILES" "$BASELINE_WASM" 11 25,3,0
 ```
 
 Each pair uses the Tokyo z14 tile at 14552/6452 or its northwest z16 descendant, 512 CSS pixels, zero margin, one custom batch and a reused compiled style. Reported times cover `renderTile` after initialization. The script alternates order, discards two warm-up pairs per condition and compares RGBA bytes on every draw. Each variant has its own module and memory. The memory figure is the maximum Wasm linear memory size observed after a draw, including warm-ups. Responses come from local files with simulated glyph latency. The snapshot lacks 31 glyph ranges, so the replay supplies the same substitute PBF on both sides. The comparison covers those fixture inputs. Full glyph coverage and real network latency remain untested.
+
+## Roads interleaved with icons at z16
+
+While the glyph batch is pending, limit the opaque pass to layers below the first visible symbol. Continue past an icon-only layer only when the shared filter results for every contributing tile are already available and empty. Otherwise pause before the layer. Once the glyphs arrive, place all symbols together and draw the remaining layers in style order. This keeps later opaque fills out of the saved pixels and requires no extra filter evaluation.
+
+The comparison below uses `cfc65e3` as the baseline. The candidate combines both changes. A separate instrumented run on the same tiles reached the second arrow layer on 6 of 16 Americana tiles. Liberty always stopped at its first arrow layer. The table measures the combined benefit.
+
+| Style | Scale | Median paired change (ms) | Faster pairs | Peak Wasm (MiB) |
+|---|---:|---:|---:|---:|
+| Liberty | 1× | −1.78 | 79/80 | 24.88 → 26.00 |
+| Liberty | 2× | −7.36 | 79/80 | 26.69 → 31.81 |
+| Americana | 1× | −0.67 | 62/80 | 20.81 → 20.81 |
+| Americana | 2× | −1.39 | 70/80 | 20.81 → 20.81 |
+
+Using Node 24.22.1 and the same setup as above, replay all 16 z16 children of the Tokyo tile with 25 ms simulated glyph latency. Each row pools five timed pairs per child after two warm-up pairs. All 896 draws including warm-ups matched their respective RGBA reference. This wider area needed substitutes for 62 missing glyph ranges. The larger Liberty memory peak at 2× matters for concurrent draws, which this sequential replay does not measure.
+
+```sh
+node docs/measurements/paint-during-glyphs.ts "$SNAPSHOT" "$TILES" "$CFC65E3_WASM" 5 25 children
+```
 
 ## TileJSON arriving during a custom glyph batch
 

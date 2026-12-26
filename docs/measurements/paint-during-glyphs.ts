@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MapRenderer } from '../../packages/ml2drender/src/index.ts';
 
-const [, , snapshot, tiles, previous, rounds = '11', waits = '25,0'] = process.argv;
+const [, , snapshot, tiles, previous, rounds = '11', waits = '25,0', coverage] = process.argv;
 assert(snapshot && tiles && previous, 'expected snapshot, tile directory and baseline .wasm');
 const binaries = [previous, 'packages/ml2drender/wasm/ml2drender_wasm.wasm'].map(file => readFileSync(file));
 const files = new Map<string, Uint8Array>();
@@ -23,12 +23,15 @@ function fixture(url: string) {
   return files.get(url)!;
 }
 
-const median = (xs: number[]) => Number(xs.sort((a, b) => a - b)[xs.length >> 1].toFixed(2));
+const median = (xs: number[]) => Number(xs.toSorted((a, b) => a - b)[xs.length >> 1].toFixed(2));
+const views = coverage === 'children'
+  ? Array.from({ length: 16 }, (_, child) => ({ z: 16, dx: child % 4, dy: Math.floor(child / 4) }))
+  : [14, 16].map(z => ({ z, dx: 0, dy: 0 }));
 for (const name of ['liberty', 'americana']) {
   const style = JSON.parse(readFileSync(resolve(snapshot, 'styles', name + '.json'), 'utf8'));
-  for (const z of [14, 16]) for (const pixelRatio of [1, 2]) {
+  for (const { z, dx, dy } of views) for (const pixelRatio of [1, 2]) {
     const k = 2 ** (z - 14);
-    const tile = { z, x: 14552 * k, y: 6452 * k, tileSize: 512, pixelRatio, margin: 0 };
+    const tile = { z, x: 14552 * k + dx, y: 6452 * k + dy, tileSize: 512, pixelRatio, margin: 0 };
     let expected: Buffer | undefined;
     for (const latency of waits.split(',').map(Number)) {
       const variants = binaries.map(bytes => ({
@@ -65,6 +68,12 @@ for (const name of ['liberty', 'americana']) {
             v.tail.push(end - delivered);
           }
         }
+      }
+      if (coverage === 'children') {
+        const [base, head] = variants;
+        console.log(JSON.stringify({ name, tile, latency, peakMiB: variants.map(v => v.peak),
+          deltaMs: head!.total.map((ms, i) => ms - base!.total[i]!) }));
+        continue;
       }
       console.log(name, z, pixelRatio, latency, JSON.stringify(variants.map(v => ({
         ms: median(v.total), tail: median(v.tail), MiB: v.peak,

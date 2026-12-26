@@ -1093,7 +1093,7 @@ pub fn draw_line(
         }
         // The group's filter pass may already show that no feature matches. Do not start one here:
         // a transparent layer below never needs it.
-        if cached.is_none() && ctx.known_empty(layer, tf) {
+        if cached.is_none() && ctx.known_empty(layer, tf.tile) {
             tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, true));
             continue;
         }
@@ -2668,13 +2668,13 @@ mod tests {
         // Nothing is known yet, and a transparent layer does not find out.
         draw(rail);
         assert!(ctx.filter_matches.borrow().is_empty());
-        assert!(!ctx.known_empty(rail, &tf) && cached(rail).is_none());
+        assert!(!ctx.known_empty(rail, tf.tile) && cached(rail).is_none());
 
         // One pass answers for the whole group.
         draw(road);
         assert_eq!(ctx.filter_matches.borrow().len(), 1);
-        assert!(!ctx.known_empty(road, &tf) && !cached(road).unwrap().is_empty());
-        assert!(ctx.known_empty(rail, &tf) && ctx.known_empty(path, &tf));
+        assert!(!ctx.known_empty(road, tf.tile) && !cached(road).unwrap().is_empty());
+        assert!(ctx.known_empty(rail, tf.tile) && ctx.known_empty(path, tf.tile));
 
         // An empty bucket for the transparent layer shows that it returned before reading paint.
         draw(rail);

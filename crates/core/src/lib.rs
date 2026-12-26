@@ -3439,8 +3439,7 @@ impl Renderer {
             return false;
         }
         let ctx = self.eval_context(self.transform.zoom);
-        // Only a symbol suffix needs neither the opaque pass depth buffer nor
-        // intermediate heatmap state. Leave interleaved styles on the ordinary path.
+        // Heatmaps carry state across layers that a pixel snapshot cannot restore.
         let mut stop = None;
         for (i, layer) in self.style.layers.iter().enumerate() {
             if layer.is_hidden(&ctx) {
@@ -3451,7 +3450,6 @@ impl Renderer {
                     stop.get_or_insert(i);
                 }
                 LayerType::Heatmap => return false,
-                _ if stop.is_some() => return false,
                 _ => {}
             }
         }
@@ -3642,9 +3640,12 @@ impl Renderer {
         let mut heatmaps: Vec<Vec<render::raster::Rgba>> = Vec::new();
         // Opaque pass, top-down (see `render::Pass`). Not for a projected view: the warp blends
         // neighboring pixels, and splitting fills into two passes would project outline rings twice.
+        // Never bake later opaque layers into the snapshot. After resuming, draw
+        // all remaining layers in style order without a depth buffer.
+        let opaque_visible = prepare.map_or(&visible[..], |stop| &visible[..stop]);
         let opaque_drawn = match &draw_warp {
             None if start != 0 => vec![false; self.style.layers.len()],
-            None => self.opaque_pass(&mut target, &ctx, &visible, &mut frame, clear.is_some()),
+            None => self.opaque_pass(&mut target, &ctx, opaque_visible, &mut frame, clear.is_some()),
             Some(_) => {
                 let mut drawn = vec![false; self.style.layers.len()];
                 if clear.is_some() {
@@ -3691,7 +3692,16 @@ impl Renderer {
         // background, if present, is removed from this count at index zero.
         let mut opaque_above = opaque_drawn.iter().filter(|&&drawn| drawn).count();
         for (i, layer) in self.style.layers.iter().enumerate().skip(start) {
-            if prepare == Some(i) {
+            if prepare.is_some() && visible[i] && layer.layer_type() == &LayerType::Symbol {
+                // Earlier roads may already have evaluated the filters for arrows.
+                // Only cross an icon layer if every tile is known empty. A missing
+                // result leaves the layer for normal placement and drawing.
+                if !layer.layout_properties().is_set(expression::style::Layout::TextField)
+                    && let Some(tiles) = layer.source().and_then(|name| frame.0.get(name))
+                    && tiles.tiles.iter().all(|tile| ctx.known_empty(layer, *tile))
+                {
+                    continue;
+                }
                 self.prepared_base = Some(PreparedBase { ticket: self.clock, next_layer: i, pixels: target.px });
                 return Ok(Vec::new());
             }
@@ -4133,8 +4143,8 @@ impl Renderer {
         let lowest = visible.iter().position(|v| *v);
         // The pass ends below the first layer that blends in the shader (hidden or not): its
         // backdrop must not hold the layers above it.
-        let cutoff =
-            self.style.layers.iter().position(|l| self.layer_blend(l).in_shader()).unwrap_or(self.style.layers.len());
+        let layers = &self.style.layers[..visible.len()];
+        let cutoff = layers.iter().position(|l| self.layer_blend(l).in_shader()).unwrap_or(layers.len());
         let occlusion =
             !self.style.layers.iter().zip(visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap)
                 && self.style.layers[..cutoff].iter().zip(visible).enumerate().any(|(i, (l, v))| {
@@ -10344,7 +10354,110 @@ mod tests {
             assert!(r.render().unwrap() == reference.render().unwrap());
         }
         style["layers"].as_array_mut().unwrap().swap(1, 2);
-        assert!(!make(View::tile(0, 0, 0, 128), &style).prepare_base());
+        // The dot above the label must still be painted after placement.
+        let view = View::tile(0, 0, 0, 128);
+        let mut r = make(view, &style);
+        assert!(r.prepare_base());
+        assert_eq!(r.prepared_base.as_ref().unwrap().next_layer, 1);
+        supply(&mut r);
+        let mut reference = make(view, &style);
+        supply(&mut reference);
+        assert!(r.render().unwrap() == reference.render().unwrap());
+    }
+
+    #[test]
+    fn static_base_only_crosses_proven_empty_icons() {
+        let view = View::tile(0, 0, 0, 128);
+        let font = synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+        for (filtered, matches, stop) in [(true, false, 4), (true, true, 2), (false, false, 2)] {
+            let mut style = serde_json::json!({
+                "version":8, "glyphs":"/{fontstack}/{range}",
+                "sources":{"g":{"type":"geojson","data":{
+                    "type":"Feature","properties":{"arrow":matches},
+                    "geometry":{"type":"Point","coordinates":[0,0]}
+                }}},
+                "layers":[
+                    {"id":"bg","type":"background","paint":{"background-color":"red"}},
+                    {"id":"dot","type":"circle","source":"g","filter":["has","arrow"]},
+                    {"id":"arrow","type":"symbol","source":"g","filter":["==",["get","arrow"],true],
+                     "layout":{"icon-image":"arrow"}},
+                    {"id":"overlay","type":"background","paint":{"background-color":"blue"}},
+                    {"id":"label","type":"symbol","source":"g",
+                     "layout":{"text-field":"A","text-font":["Test Font"],"text-allow-overlap":true}},
+                    {"id":"top","type":"background","paint":{"background-color":"green"}}
+                ]
+            });
+            if !filtered {
+                style["layers"][1].as_object_mut().unwrap().remove("filter");
+            }
+            let make = || {
+                let mut r = Renderer::new(&style.to_string(), view).unwrap();
+                r.set_keep_buckets(false);
+                r.set_external_glyphs(true);
+                assert_eq!(r.glyph_needs().len(), 1);
+                r
+            };
+            let finish = |mut r: Renderer| {
+                r.provide_glyphs("Test Font", &[65], Some(&font));
+                r.render().unwrap()
+            };
+            let mut r = make();
+            assert!(r.prepare_base());
+            let base = r.prepared_base.as_ref().unwrap();
+            assert_eq!(base.next_layer, stop);
+            assert_eq!(base.pixels[0], if stop == 4 { [0, 0, 255, 255] } else { [255, 0, 0, 255] });
+            assert!(finish(r) == finish(make()));
+        }
+    }
+
+    #[test]
+    fn static_base_stops_for_an_icon_on_either_tile() {
+        let view = View { center: [0., 40.], height: 256, ..View::tile(2, 1, 1, 512) };
+        let font = synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+        let icon = encode_png(&[255, 0, 0, 255].repeat(16 * 16), 16, 16).unwrap();
+        for arrow_lon in [Some(-20), Some(20), None] {
+            // The dot warms the shared filter on both sides of longitude zero.
+            let point = |lon: i32| {
+                serde_json::json!({
+                    "type":"Feature","properties":{"arrow":Some(lon) == arrow_lon},
+                    "geometry":{"type":"Point","coordinates":[lon,40]}
+                })
+            };
+            let style = serde_json::json!({
+                "version":8, "glyphs":"/{fontstack}/{range}",
+                "sources":{"g":{"type":"geojson","buffer":0,"data":{
+                    "type":"FeatureCollection","features":[point(-20),point(20)]
+                }}},
+                "layers":[
+                    {"id":"dot","type":"circle","source":"g","filter":["has","arrow"]},
+                    {"id":"arrow","type":"symbol","source":"g","filter":["==",["get","arrow"],true],
+                     "layout":{"icon-image":"arrow","icon-allow-overlap":true}},
+                    {"id":"label","type":"symbol","source":"g",
+                     "layout":{"text-field":"A","text-font":["Test Font"]}}
+                ]
+            })
+            .to_string();
+            let make = || {
+                let mut r = Renderer::new(&style, view).unwrap();
+                r.set_keep_buckets(false);
+                r.add_image("arrow", &icon, 1., false).unwrap();
+                r.set_external_glyphs(true);
+                assert_eq!(r.glyph_needs().len(), 1);
+                assert_eq!(r.tile_layers(&r.sources["g"]).len(), 2);
+                r
+            };
+            let finish = |mut r: Renderer| {
+                r.provide_glyphs("Test Font", &[65], Some(&font));
+                r.render().unwrap()
+            };
+            let mut r = make();
+            assert!(r.prepare_base());
+            assert_eq!(r.prepared_base.as_ref().unwrap().next_layer, if arrow_lon.is_some() { 1 } else { 2 });
+            let pixels = finish(r);
+            assert!(pixels == finish(make()));
+            let red = pixels.as_chunks::<4>().0.iter().position(|px| *px == [255, 0, 0, 255]);
+            assert_eq!(red.map(|i| i % 512 >= 256), arrow_lon.map(|lon| lon > 0));
+        }
     }
 
     #[test]
