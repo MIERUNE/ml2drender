@@ -121,8 +121,35 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `imageDecoder` | `'auto'` | `@ml2drender/wasm` only. Who decodes WebP and JPEG raster tiles and image sources. `'auto'` lets browsers decode WebP off the calling thread, with [identical pixels in Chrome and about half the time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/host-image-decoding.md). `'host'` also uses the browser for JPEG, whose pixels can differ slightly. `'wasm'` always decodes in WASM. Hosts without `createImageBitmap` and `VideoFrame`, such as Node.js, and images the browser rejects use WASM in every mode. Elevation tiles and sprites always do. |
 | `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. A Wasm session, or a renderer with `onInvalidate`, keeps drawing expired tiles, images and source documents while it downloads them again. Its sprites and glyphs do not expire. |
 | `cache.clock` | `performance.now` | Current time in milliseconds, for resource ages and retry delays. It is separate from the `nowMs` of a render. Inject one to test expiration. |
-| `cache.reuseStyle` | `false` | `@ml2drender/wasm` only. Keep the compiled style across resource expiration. With `ttlMs: 0`, renderers using the same WASM module share up to four exact JSON snapshots and their compiled styles, including inline GeoJSON indexes. Fetched resources still expire normally. |
-| `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. A zero TTL always releases fetched resources. |
+| `cache.reuseStyle` | `false` without an explicit cache | Wasm only. Reuse up to four compiled styles per instance within an estimated 32 MiB, including exact JSON keys and inline GeoJSON indexes. An explicit cache enables this within its own budget. Set `false` to opt out for a particular renderer. |
+| `cache.shared` | none | Wasm only, with `ttlMs: 0`. Pass a cache from `createCache()` to share compiled base styles, decoded glyphs and sprite sheets across renderers. |
+| `cache.reuseSprites` | `true` | Wasm only, with `cache.shared`. Set `false` when the loader serves request-specific images under a fixed sprite URL. |
+| `overlapGlyphs` | `false` | Wasm only. Start glyph requests while slower sources are still loading in a blocking draw. The browser demo enables this. Progressive views already react to arrivals. |
+| `loadGlyphs` | none | Wasm only. `(requests, signal)` receives the missing characters of a draw as `{ font, codepoints }[]` and returns one glyph PBF (or `null`) for each, in the same order. Without it, glyphs come from `loadResource` in ranges of 256 characters. |
+| `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. At zero TTL, only explicitly shared glyphs and sprite sheets can survive the last render among downloaded resources. |
+
+Create one cache per group of short-lived renderers that can safely reuse the same base styles and receive identical glyph and sprite bytes for a URL. Separate groups when credentials, data versions or virtual resources differ. The loader still owns I/O and response caching.
+
+```ts
+import { createCache, MapRenderer } from '@ml2drender/wasm';
+
+const shared = createCache({ styleBytes: 32 << 20, glyphBytes: 8 << 20, spriteBytes: 8 << 20, maxAgeMs: 300_000 });
+
+async function render(tile: Parameters<MapRenderer['renderTile']>[0]) {
+  const renderer = await MapRenderer.init(style, { wasm, cache: { ttlMs: 0, shared } });
+  try {
+    return await renderer.renderTile(tile);
+  } finally {
+    renderer.dispose();
+  }
+}
+
+// Call shared.clear() on a content change, or shared.dispose() at shutdown.
+```
+
+These are the default budgets per Wasm instance. Set any byte limit to zero to disable that part. Estimated cache size (`shared.size`) excludes temporary allocations and resources still in use. Wasm linear memory can grow beyond the budgets and does not shrink on disposal. The first use after `maxAgeMs` starts fresh. A clear also detaches pending downloads from the new cache. Disposing a cache closes it permanently and allows existing draws to finish. Use `using` in runtimes with `Symbol.dispose`.
+
+For a declarative session pass a stable base as `style` and request-specific content as `overlays` and `images`. The cache never stores composed overlay documents or runtime images. Anything embedded directly in the base JSON, including inline GeoJSON, is part of the cache key. Pass `reuseStyle: false` for one-off documents.
 
 Overlapping views can use different pixel ratios. The renderer loads the regular sprite sheet for ratios up to 1 and the `@2x` sheet for higher ratios. With `'lru'` it can keep both sheets if both are used. With `'parent'` or `'none'` it keeps only the active density after the last draw finishes.
 
@@ -130,7 +157,9 @@ For vector sources with `sparse: true`, a missing tile triggers a search for the
 
 For vector sources with `promoteId`, filters, sort keys and symbol text and icon selection use the original MVT ID. Paint expressions use the promoted ID.
 
-Concurrent requests for the same URL are fetched once. Fetched bytes are not cached: rely on the browser's HTTP cache, or cache inside `loadResource` (for example with the Cache API on Workers).
+Concurrent requests for the same URL on one renderer share a download. Pass the request's `AbortSignal` to `renderTile(tile, { signal })` or `renderView(view, { signal })`. Forward the signal that the renderer supplies to `loadResource` and `loadGlyphs` to your own I/O. Cancelling one draw leaves shared downloads running for other callers.
+
+Try `overlapGlyphs: true` if a vector tile often arrives before a slower source such as hillshade. A custom `loadGlyphs` runs once every tile with labels has arrived, so overlap does not split its batch. It has no effect when the host returns all tiles in one response. For range URLs, a draw temporarily retains up to 32 MiB of early glyph responses (1 MiB with zero TTL) for additional characters in the same ranges. It releases them before drawing. For reuse across draws rely on the browser's HTTP cache or cache inside `loadResource`.
 
 Renderers with `cache.ttlMs: 0` share one WASM instance per module, and WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. Peak memory can still grow with the number of distinct tiles in flight. Where memory is tight, limit that number yourself:
 
