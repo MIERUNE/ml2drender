@@ -1,4 +1,4 @@
-import TinySDF from '@mapbox/tiny-sdf';
+import type TinySDF from '@mapbox/tiny-sdf';
 
 // GL JS draws at twice the 24 px em of PBF glyphs, with three texels of padding at 1x.
 const SCALE = 2;
@@ -54,7 +54,7 @@ export class Ideographs {
   private readonly glyphs = new Map<string, Uint8Array>();
   private readonly create: CreateRasterizer;
 
-  constructor(create: CreateRasterizer = options => new TinySDF(options)) {
+  constructor(create: CreateRasterizer) {
     this.create = create;
   }
 
@@ -105,4 +105,9 @@ export class Ideographs {
   }
 }
 
-export const ideographs = new Ideographs();
+let shared: Promise<Ideographs> | undefined;
+
+/** Load `@mapbox/tiny-sdf` on demand so environments without `OffscreenCanvas` never import it. */
+export function loadIdeographs(): Promise<Ideographs> {
+  return shared ??= import('@mapbox/tiny-sdf').then(({ default: TinySDF }) => new Ideographs(options => new TinySDF(options)));
+}
