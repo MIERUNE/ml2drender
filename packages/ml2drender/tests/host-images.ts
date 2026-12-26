@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { MapRenderer, type InitOptions, type StyleSpecification } from '../src/index.ts';
-import { HostImages } from '../src/host-images.ts';
+import { HostImages, isSimpleLosslessWebp } from '../src/host-images.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 const raster: StyleSpecification = {
@@ -38,7 +38,9 @@ const copies = async (dest: Uint8Array) => {
   return [{ offset: 0, stride: 16 }];
 };
 let decode: () => Promise<unknown> = works, copy = copies;
+let frameFormat: string | null = 'RGBA';
 class Frame {
+  get format() { return frameFormat; }
   copyTo(dest: Uint8Array) { return copy(dest); }
   close() { decoded.push('frame closed'); }
 }
@@ -46,6 +48,7 @@ function host(t: test.TestContext) {
   decoded = [];
   decode = works;
   copy = copies;
+  frameFormat = 'RGBA';
   const globals = { VideoFrame: Frame, createImageBitmap(blob: Blob) { decoded.push(blob.type); return decode(); } };
   for (const [name, value] of Object.entries(globals)) {
     const old = Object.getOwnPropertyDescriptor(globalThis, name);
@@ -94,13 +97,43 @@ test('a host that fails to decode or convert falls back to WASM and releases its
   assert.deepEqual(decoded, ['image/webp', 'frame closed', 'bitmap closed']);
 });
 
-test('elevation tiles never reach the host', async t => {
+test('non-RGB VideoFrame formats fall back to WASM and close host objects', async t => {
+  host(t);
+  for (const fmt of ['I420', 'NV12', null] as const) {
+    decoded = [];
+    frameFormat = fmt;
+    assert.deepEqual(color(await draw(raster, webp)), blue);
+    assert.deepEqual(decoded, ['image/webp', 'frame closed', 'bitmap closed']);
+  }
+});
+
+test('simple lossless VP8L elevation tiles use the host, while non-VP8L and JPEG stay in WASM', async t => {
   host(t);
   const dem: StyleSpecification = {
     version: 8, sources: { s: { type: 'raster-dem', tiles: ['local://dem/{z}/{x}/{y}'] } },
-    layers: [{ id: 'h', type: 'hillshade', source: 's' }],
+    layers: [{
+      id: 'c', type: 'color-relief', source: 's',
+      paint: { 'color-relief-color': ['interpolate', ['linear'], ['elevation'], -10000, '#0000ff', 100000, '#ff0000'] },
+    }],
   };
-  await draw(dem, webp);
+  assert.equal(isSimpleLosslessWebp(webp), true);
+  // WASM decodes blue (#00f, elevation -9974.5 m); the stubbed host returns red (#f00, >100000 m).
+  assert.deepEqual(color(await draw(dem, webp, { imageDecoder: 'wasm' })), blue);
+  decoded = [];
+  assert.deepEqual(color(await draw(dem, webp)), red);
+  assert.deepEqual(decoded, ['image/webp', 'frame closed', 'bitmap closed']);
+
+  // Lossy VP8, extended VP8X WebP, and JPEG DEM tiles never reach the host decoder.
+  decoded = [];
+  const vp8 = new Uint8Array(webp);
+  vp8.set([0x56, 0x50, 0x38, 0x20], 12); // "VP8 "
+  const vp8x = new Uint8Array(webp);
+  vp8x.set([0x56, 0x50, 0x38, 0x58], 12); // "VP8X"
+  assert.equal(isSimpleLosslessWebp(vp8), false);
+  assert.equal(isSimpleLosslessWebp(vp8x), false);
+  await draw(dem, vp8, { imageDecoder: 'host' });
+  await draw(dem, vp8x, { imageDecoder: 'host' });
+  await draw(dem, jpeg, { imageDecoder: 'host' });
   assert.deepEqual(decoded, []);
 });
 
