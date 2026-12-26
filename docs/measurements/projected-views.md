@@ -34,7 +34,7 @@ In a separate timing probe on the baseline, setting up one changed 1024 px LAEA 
 ## What is reused
 
 - The Wasm host holds one parsed projection per instance. A camera also remembers its grid's zoom-zero scale. In the second run, 1,000 LAEA calls to `project` took 21.278 → 0.129 ms and `unproject` took 21.335 → 0.209 ms. The frame timings above already include the camera call. Bulk coordinate throughput does not predict frame speed.
-- For identical PROJJSON, cameras share the projection, latitude cache and up to eight 25 × 25 tile grids (about 78 KiB). The renderer still tests flatness and fits the screen-space transform for the current view. Adjacent interior cells with one owner emit a single span per row. Boundary cells retain individual tests.
+- In the original reuse benchmarks, cameras with identical PROJJSON shared the projection, latitude cache and up to eight 25 × 25 tile grids (about 78 KiB). The renderer still tests flatness and fits the screen-space transform for the current view. Adjacent interior cells with one owner emit a single span per row. Boundary cells retain individual tests.
 - The inverse mesh moves into shared storage without copying the nodes. While requests overlap, the renderer may retain three displaced views with less than 1 MiB total of nodes and PROJJSON. It excludes empty views, incomplete coverage and large edge caches. The last request releases inactive views.
 - Wasm linear memory in the four-view case went from 16.625 to 14 MiB. The largest increase across the single-view cases was 0.1875 MiB. These are allocated Wasm pages, excluding JS and host memory. The module grew by 3,561 bytes with `gzip -9n`.
 - A separate trial deferred triangulation when a flat polygon's bounding diagonal guaranteed that no edge needed subdivision. Gains were small and allocated memory grew from 17.1875 to 21 MiB on 1024 px LAEA and Equal Earth with LRU. This trial is excluded.
@@ -56,3 +56,29 @@ node scripts/bench.ts base=../baseline head=. --filter 'LAEA|Conus Albers' --sam
 ```
 
 The second command checks the existing fixed-camera workloads, including a raster case. All three images matched in the five-pair check. The Conus Albers timing was inconclusive.
+
+## Berlin follow-up with a larger grid cache
+
+At `3a71e32`, a stationary 1024 px EPSG:3857 view of the same intersection requested 16 projected grids every frame. The order repeated. An instrumented build counted 16 rebuilds per warm frame at both 8 and 12 entries, and zero at 16 and 24. This also happened with tile LRU enabled. In this case the 16-entry limit adds up to 78.125 KiB of grid coordinates per active CRS, allocated on demand. Larger footprints can still exceed the limit.
+
+With tile LRU enabled, the instrumented total for projected EPSG:3857 fills dropped from 6.43 to 3.63 ms, including a change from 2.75 to 0.03 ms in the grid check. Ordinary Mercator fills took 2.35 ms in the same run. Without tile retention the grid check runs during bucket construction. Its cost is included in the bucket time. Timings from instrumented and uninstrumented builds should be compared separately.
+
+The table compares the original limit of eight with sixteen in two runs of the Berlin replay above, with 21 measured pairs after six warm-up pairs per case. Times are full-view medians in milliseconds for the first run. Percentages are medians of paired changes. All RGBA buffers matched including warm-ups. The ordinary Web Mercator camera is a control.
+
+| Camera | px | Tile cache | Views | Eight | Sixteen | Paired | Repeat |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| web | 1024 | lru | 1 | 5.20 | 5.24 | 1.8% | 0.5% |
+| web | 1024 | none | 1 | 9.20 | 9.54 | 1.4% | -0.4% |
+| 3857 | 512 | lru | 1 | 2.64 | 2.66 | -0.3% | -1.1% |
+| 3857 | 1024 | lru | 1 | 13.08 | 10.56 | -20.6% | -22.3% |
+| 3857 | 1024 | none | 1 | 20.21 | 17.58 | -12.8% | -13.2% |
+| 3035 | 512 | lru | 1 | 3.51 | 3.58 | 4.6% | -0.4% |
+| 3035 | 1024 | lru | 1 | 12.62 | 11.67 | -7.2% | -6.0% |
+| 3035 | 1024 | none | 1 | 20.98 | 20.52 | -3.7% | -4.1% |
+| 3034 | 1024 | lru | 1 | 12.85 | 12.23 | -4.3% | 9.1% |
+| 3034 | 1024 | none | 1 | 21.77 | 21.07 | -3.2% | -3.2% |
+| 8857 | 1024 | lru | 1 | 15.22 | 11.92 | -21.4% | -20.4% |
+| 8857 | 1024 | none | 1 | 23.79 | 20.84 | -12.9% | -13.9% |
+| 3035 | 1024 | none | 4 | 70.40 | 67.22 | -4.8% | -5.1% |
+
+EPSG:3034 with LRU showed a 9.1% slowdown in the second run. Three isolated repeats of the 1024 px case with 41 measured pairs each gave −5.1%, −4.8% and −4.5%. The slowdown did not recur and its cause is unknown. Across the two full runs the largest increase in allocated Wasm pages was 0.0625 MiB. The 512 px cases showed no consistent benefit.

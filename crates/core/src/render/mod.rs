@@ -79,8 +79,10 @@ impl SmoothGrids {
             grids.remove(index).1
         } else {
             let grid = build()?;
-            // 8 * 25 * 25 points, about 78 KiB per active CRS.
-            if grids.len() == 8 {
+            // A buffered 1024 px view can visit a 4 × 4 tile footprint every frame.
+            // Keep the full sweep to avoid evicting each entry just before its next use.
+            // At 25 × 25 points per tile this bounds the grid data to 156.25 KiB per CRS.
+            if grids.len() == 16 {
                 grids.remove(0);
             }
             grid
@@ -4292,6 +4294,23 @@ mod tests {
             assert!(Ctx::grid_is_smooth(&warp, &interior), "{interior:?}");
             assert!(!Ctx::grid_is_smooth(&warp, &boundary), "{boundary:?}");
         }
+    }
+
+    #[test]
+    fn smooth_grids_keep_a_four_by_four_view_and_evict_the_least_recent_tile() {
+        let grids = SmoothGrids::default();
+        let id = |i: u32| TileId { z: 15, x: i % 4, y: i / 4 };
+        let build = || Some(Rc::<[[f64; 2]]>::from([[0.0, 0.0]]));
+        for i in 0..16 {
+            grids.get(id(i), build).unwrap();
+        }
+        for i in 0..16 {
+            grids.get(id(i), || panic!("rebuilding visible tile {i}")).unwrap();
+        }
+        grids.get(id(0), || unreachable!()).unwrap();
+        grids.get(id(16), build).unwrap();
+        grids.get(id(0), || panic!("most recent tile evicted")).unwrap();
+        assert!(grids.get(id(1), || None).is_none());
     }
 
     #[test]
