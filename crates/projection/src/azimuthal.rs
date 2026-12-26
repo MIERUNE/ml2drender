@@ -198,9 +198,9 @@ impl Sterea {
 
 /// Azimuthal equidistant: geodesic distance and azimuth from the origin, like PROJ's aeqd.
 ///
-/// `world_row`, for drawing, uses Vincenty's series on the auxiliary sphere with the origin's part
-/// computed once. It stays within a few millimetres of `Geodesic`, which takes about ten times as long
-/// per point on wasm32.
+/// `world_row` and `inverse_approx`, for drawing, use Vincenty's series on the auxiliary sphere with the
+/// origin's part computed once. They stay within a few millimetres of `Geodesic`, which takes about ten
+/// times as long per point on wasm32.
 #[derive(Debug)]
 pub(super) struct Aeqd {
     f: f64,
@@ -338,6 +338,49 @@ impl Aeqd {
         // locus nearer (the curvature is at most 1/b²).
         let (lat, lon): (f64, f64) = self.geod.direct(self.lat_0, 0.0, x.atan2(y).to_degrees(), s);
         [lon.to_radians(), lat.to_radians()]
+    }
+
+    /// `inverse` for drawing: Vincenty's series, within a few millimetres of `Geodesic`.
+    pub(super) fn inverse_approx(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        let s = hypot(x, y);
+        if s < 1e-10 {
+            return [0.0, self.lat_0.to_radians()];
+        }
+        if !s.is_finite() || s >= self.max {
+            return [f64::NAN; 2];
+        }
+        // Near the edge an error is magnified on the way back.
+        if s >= 2.9 * self.b || self.f > 1.0 / 280.0 {
+            return self.inverse([x, y]);
+        }
+        let (su1, cu1) = self.origin;
+        let (sa1, ca1) = (x / s, y / s);
+        let sin_alpha = cu1 * sa1;
+        let cos2_alpha = 1.0 - sin_alpha * sin_alpha;
+        let (a, b) = self.series(cos2_alpha);
+        // Twice the arc from the equator to the origin.
+        let h = hypot(su1, cu1 * ca1);
+        let (s1, c1) = if h > 0.0 { (su1 / h, cu1 * ca1 / h) } else { (0.0, 1.0) };
+        let (s21, c21) = (2.0 * s1 * c1, c1 * c1 - s1 * s1);
+        let base = s / (self.b * a);
+        let (sin_base, cos_base) = base.fast_sin_cos();
+        let (mut ss, mut cs, mut excess) = (sin_base, cos_base, 0.0f64);
+        let mut c2m = c21 * cs - s21 * ss;
+        for _ in 0..4 {
+            let next = Self::arc_excess(b, (ss, cs), c2m);
+            let done = (next - excess).abs() < 1e-13;
+            excess = next;
+            let (sd, cd) = small_sin_cos(excess);
+            (ss, cs) = (sin_base * cd + cos_base * sd, cos_base * cd - sin_base * sd);
+            c2m = c21 * cs - s21 * ss;
+            if done {
+                break;
+            }
+        }
+        let t = su1 * ss - cu1 * cs * ca1;
+        let phi = (su1 * cs + cu1 * ss * ca1).atan2((1.0 - self.f) * hypot(sin_alpha, t));
+        let omega = (ss * sa1).atan2(cu1 * cs - su1 * ss * ca1);
+        [omega - self.longitude_excess(sin_alpha, cos2_alpha, base + excess, (ss, cs), c2m), phi]
     }
 }
 

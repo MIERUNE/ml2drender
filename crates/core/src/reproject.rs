@@ -1152,7 +1152,7 @@ impl Warp {
 
     /// Longitude/latitude at an output pixel position, if the projection has it.
     fn projected_lnglat(&self, x: f64, y: f64) -> Option<[f64; 2]> {
-        self.proj.inverse(self.pixel_crs(x, y))
+        self.proj.inverse_approx(self.pixel_crs(x, y))
     }
 
     fn pixel_crs(&self, x: f64, y: f64) -> [f64; 2] {

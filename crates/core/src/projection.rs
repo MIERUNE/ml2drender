@@ -106,6 +106,14 @@ impl Projection {
         }
     }
 
+    /// `inverse` for drawing, which may be off by a few millimetres on the ground.
+    pub(crate) fn inverse_approx(&self, xy: [f64; 2]) -> Option<[f64; 2]> {
+        match &self.0 {
+            Method::Crs(p) => p.inverse_approx(xy),
+            Method::Globe(_) => self.inverse(xy),
+        }
+    }
+
     pub(crate) fn project_world_row(&self, lng: f64, y: f64, cache: &LatitudeCache) -> [f64; 2] {
         match &self.0 {
             Method::Crs(p) => p.project_world_row(lng, y, cache),
