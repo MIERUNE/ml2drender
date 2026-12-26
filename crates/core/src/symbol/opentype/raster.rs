@@ -1,7 +1,7 @@
 use super::super::glyphs::{Glyph, Metrics};
 use super::{EM, MAX_SIDE, light, sdf};
 use harfrust::{Buffer, Feature, Font, ShapeOptions, ShaperFont, shape};
-use skrifa::{MetadataProvider, instance::Location};
+use skrifa::{MetadataProvider, Tag, instance::Location};
 use std::sync::Arc;
 use swash::{
     scale::{ScaleContext, image::Image},
@@ -55,8 +55,7 @@ pub(super) struct FixtureRaster {
 }
 
 impl Face {
-    pub fn new(bytes: Vec<u8>) -> Option<Self> {
-        let bytes = Arc::new(bytes);
+    pub fn new(bytes: Arc<Vec<u8>>, variations: &[([u8; 4], u32)]) -> Option<Self> {
         let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = bytes.clone();
         let font = Font::new(shared, 0)?;
         if !(16..=16384).contains(&font.units_per_em()) {
@@ -65,7 +64,10 @@ impl Face {
         // GL JS loads a face without a weight, which the browser draws at 400. The
         // default of a variable font can differ (Noto Sans JP starts at 100).
         let axes = skrifa::FontRef::from_index(&bytes, 0).ok()?.axes();
-        let location = axes.location([("wght", 400.)]);
+        let location = axes.location(
+            std::iter::once((Tag::new(b"wght"), 400.))
+                .chain(variations.iter().map(|(tag, v)| (Tag::new(tag), f32::from_bits(*v)))),
+        );
         let font = if axes.is_empty() {
             font
         } else {
