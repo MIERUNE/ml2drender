@@ -430,6 +430,14 @@ pub unsafe extern "C" fn renderer_needs(r: *mut Renderer) -> usize {
     needs.len()
 }
 
+/// Prepare the base of a static tile waiting on glyphs.
+///
+/// # Safety
+/// `r` must be a live, exclusively borrowed renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_prepare_base(r: *mut Renderer) -> u32 {
+    unsafe { &mut *r }.prepare_base() as u32
+}
 /// Whether tiles or documents that may add labels are still missing.
 ///
 /// # Safety

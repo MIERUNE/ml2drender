@@ -79,6 +79,8 @@ export interface InitOptions extends CommonInitOptions {
    * In blocking draws, discover glyphs as sources arrive, overlapping font I/O with slower tiles.
    * A custom `loadGlyphs` runs once no more tiles with labels are missing. With range URLs, each draw can
    * retain up to 32 MiB of early responses (1 MiB with zero TTL) until rasterization. Default false.
+   * A zero-TTL tile can also paint up to 4 MiB of its final pixels during a slow custom glyph
+   * request when all visible symbols are above the other layers.
    * Progressive views already consume arrivals as they render.
    */
   overlapGlyphs?: boolean;
@@ -138,6 +140,7 @@ interface WasmExports extends CacheExports {
   renderer_set_external_glyphs?(handle: number, enabled: number): void;
   renderer_needs(handle: number): number;
   renderer_glyph_needs?(handle: number): number;
+  renderer_prepare_base?(handle: number): number;
   renderer_labels_pending?(r: number): number;
   renderer_expire(handle: number): void;
   renderer_stale(handle: number): number;
@@ -946,18 +949,35 @@ class WasmBackend implements Backend {
           if (glyphRequests.length) this.followGlyphs(core, glyphRequests, ticket, notify, !!this.onArrival);
           break;
         }
+        let loading: Promise<unknown>;
         if (overlap && (arrivals || (urls.length > 0 && total > 1))) {
           arrivals ??= new Arrivals((this.ttlMs === 0 ? 1 : 32) * 1024 * 1024,
             url => this.snapshot.isTileDocument(url));
-          await arrivals.wait(urls, this.glyphPattern,
+          loading = arrivals.wait(urls, this.glyphPattern,
             (url, cache) => this.fetch(core, url, ticket, signal, cache),
             glyphRequests.length ? () => this.fetchGlyphBatches(core, glyphRequests, ticket, signal) : undefined);
         } else {
           if (round >= 32) throw new Error('Resource requests did not settle');
           const pending = urls.map((url) => this.fetch(core, url, ticket, signal));
           if (glyphRequests.length) pending.push(...this.fetchGlyphBatches(core, glyphRequests, ticket, signal));
-          await Promise.all(pending);
+          loading = Promise.all(pending);
         }
+        // Give cache hits a chance to finish. Only start CPU work after the loader has
+        // started, and never paint a core another draw may have moved in the meantime.
+        if (overlap && view.tiled && this.ttlMs === 0 && !urls.length && core.uses === 1 &&
+            (glyphRequests.length || arrivals?.loadingGlyphs) && w.renderer_prepare_base) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const slow = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(true), 1); });
+            if (await Promise.race([loading.then(() => false), slow]) && !signal?.aborted &&
+                !this.disposed && !core.retired && core.uses === 1 && !brokenInstances.has(w)) {
+              w.renderer_prepare_base(core.handle);
+            }
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+        await loading;
       }
       throwIfAborted(signal);
       this.assertUsable();

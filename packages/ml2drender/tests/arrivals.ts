@@ -385,3 +385,91 @@ test('source edits refresh TileJSON URLs without treating images as tile documen
   snapshot.record(JSON.stringify([{type: 'remove-source', id: 'extra'}]));
   assert.equal(snapshot.isTileDocument('meta'), false);
 });
+
+test('a static tile can paint below labels while a custom glyph request is pending', { timeout: 3000 }, async () => {
+  const tile = { z: 0, x: 0, y: 0, tileSize: 128, pixelRatio: 1, margin: 0 };
+  const map: StyleSpecification = {
+    ...style,
+    layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#ffdd44' } }, ...style.layers],
+  };
+  const reference = await MapRenderer.init(map, { wasm, loadResource: async url => load(url) });
+  const expected = (await reference.renderTile(tile)).data;
+  reference.dispose();
+  for (const slow of [false, true]) {
+    const painted = Promise.withResolvers<void>();
+    let calls = 0;
+    const r = await MapRenderer.init(map, {
+      wasm, overlapGlyphs: true, cache: { ttlMs: 0 },
+      loadResource: async url => load(url),
+      loadGlyphs: async () => {
+        if (slow) await painted.promise;
+        return [font];
+      },
+    });
+    const backend = (r as any).backend;
+    const w = backend.wasm;
+    backend.wasm = { ...w, renderer_prepare_base(handle: number) {
+      calls++;
+      const result = w.renderer_prepare_base(handle);
+      if (result) painted.resolve();
+      return result;
+    } };
+    try {
+      assert.deepEqual((await r.renderTile(tile)).data, expected);
+      assert.equal(calls, slow ? 1 : 0);
+    } finally {
+      r.dispose();
+    }
+  }
+});
+
+test('overlapping tiles share the glyph batch but keep their own output sizes', { timeout: 3000 }, async () => {
+  const tile = { z: 0, x: 0, y: 0, tileSize: 128, pixelRatio: 1, margin: 0 };
+  const other = { ...tile, pixelRatio: 2 };
+  const map: StyleSpecification = {
+    ...style,
+    layers: [{ id: 'dot', type: 'circle', source: 'a' }, ...style.layers],
+  };
+  const reference = await MapRenderer.init(map, { wasm, loadResource: async url => load(url) });
+  const first = await reference.renderTile(tile);
+  const second = await reference.renderTile(other);
+  reference.dispose();
+  for (const afterPaint of [false, true]) {
+    const started = Promise.withResolvers<void>(), painted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let batches = 0, attempts = 0;
+    const r = await MapRenderer.init(map, {
+      wasm, overlapGlyphs: true, cache: { ttlMs: 0 },
+      loadResource: async url => load(url),
+      loadGlyphs: async () => {
+        batches++;
+        started.resolve();
+        await release.promise;
+        return [font];
+      },
+    });
+    const backend = (r as any).backend;
+    const w = backend.wasm;
+    backend.wasm = { ...w, renderer_prepare_base(handle: number) {
+      attempts++;
+      const result = w.renderer_prepare_base(handle);
+      if (result) painted.resolve();
+      return result;
+    } };
+    try {
+      const one = r.renderTile(tile);
+      await (afterPaint ? painted : started).promise;
+      const two = r.renderTile(other);
+      await sleep(5);
+      release.resolve();
+      const [a, b] = await Promise.all([one, two]);
+      assert.deepEqual(a.data, first.data);
+      assert.deepEqual(b.data, second.data);
+      assert.equal(attempts, afterPaint ? 1 : 0);
+      assert.equal(batches, 1);
+    } finally {
+      release.resolve();
+      r.dispose();
+    }
+  }
+});

@@ -74,7 +74,7 @@ type DebugPlacements = Vec<Vec<Option<CollisionDebug>>>;
 
 // One row per layout group, before fade processing appends outgoing labels.
 // Indices refer to the immutable compiled style, not a particular frame.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Placed {
     pub layers: Vec<(usize, Buckets)>,
     pub leaders: Vec<Option<usize>>,

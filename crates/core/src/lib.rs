@@ -836,6 +836,14 @@ impl FrameNeeds {
     }
 }
 
+// Premultiplied static output, owned by a single pending draw. Resuming moves the
+// pixels back into the raster target, without keeping another frame alive.
+struct PreparedBase {
+    ticket: u64,
+    next_layer: usize,
+    pixels: Vec<[u8; 4]>,
+}
+
 pub struct Renderer {
     queries_enabled: bool,
     feature_index: Option<Box<FeatureIndex>>,
@@ -873,6 +881,7 @@ pub struct Renderer {
     requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId, bool)>>>,
     /// Advances with every view change, or set by `set_ticket`; orders tiles for eviction.
     clock: u64,
+    prepared_base: Option<PreparedBase>,
     view: View,
     /// MapLibre map option `maxZoom` (default 22).
     max_zoom: f64,
@@ -1406,6 +1415,7 @@ impl Renderer {
             probe: Default::default(),
             requested: Default::default(),
             clock: 0,
+            prepared_base: None,
             view,
             max_zoom: 22.0,
             cross_source_collisions: true,
@@ -1585,6 +1595,11 @@ impl Renderer {
     // State setters must also invalidate placements and background pixels,
     // even when a paint-only update leaves all geometry buckets valid.
     fn invalidate_frame(&mut self) {
+        self.prepared_base = None;
+        self.invalidate_placement();
+    }
+
+    fn invalidate_placement(&mut self) {
         if let Some(fades) = &mut self.fades {
             fades.invalidate_frame();
         }
@@ -2661,7 +2676,7 @@ impl Renderer {
         {
             fades.placed = None;
         } else {
-            self.invalidate_frame();
+            self.invalidate_placement();
         }
         self.glyphs.provide_codepoints(font, codepoints, bytes);
     }
@@ -3301,7 +3316,7 @@ impl Renderer {
         self.fades = None;
         self.raster_fades = None;
         self.paint_transitions.settle();
-        self.render_inner(Some(oldest), None, None)
+        self.render_inner(Some(oldest), None, None, None)
     }
 
     /// Render successive camera views with symbol fades. Supply a monotonic timestamp
@@ -3374,7 +3389,7 @@ impl Renderer {
         let defer_eviction =
             self.preview || (now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| !rf.rendered.is_empty()));
         let raster_animation = now_ms.map(|t| (raster_fades.get_or_insert_with(Default::default).as_mut(), t));
-        let result = self.render_inner((!defer_eviction).then_some(oldest), animation, raster_animation);
+        let result = self.render_inner((!defer_eviction).then_some(oldest), animation, raster_animation, None);
         let raster_pending = now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| rf.pending);
         if let Some(f) = &mut fades {
             if glyph_wait && !raster_pending && !paint_pending && result.is_ok() {
@@ -3404,13 +3419,63 @@ impl Renderer {
         result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending) || raster_pending || paint_pending))
     }
 
+    /// Paint the portion below labels while a static tile waits for glyphs.
+    #[doc(hidden)]
+    pub fn prepare_base(&mut self) -> bool {
+        if !self.tiled()
+            || !self.glyphs.external()
+            || self.projected.is_some()
+            || self.export.is_some()
+            || self.queries_enabled
+            || !self.paint_transitions.is_empty()
+            || self.fades.is_some()
+            || self.raster_fades.is_some()
+            || self.prepared_base.is_some()
+            || (self.view.width as f64 * self.view.pixel_ratio).round()
+                * (self.view.height as f64 * self.view.pixel_ratio).round()
+                > 1_048_576.
+            || !self.frame_needs().glyph_only
+        {
+            return false;
+        }
+        let ctx = self.eval_context(self.transform.zoom);
+        // Only a symbol suffix needs neither the opaque pass depth buffer nor
+        // intermediate heatmap state. Leave interleaved styles on the ordinary path.
+        let mut stop = None;
+        for (i, layer) in self.style.layers.iter().enumerate() {
+            if layer.is_hidden(&ctx) {
+                continue;
+            }
+            match layer.layer_type() {
+                LayerType::Symbol => {
+                    stop.get_or_insert(i);
+                }
+                LayerType::Heatmap => return false,
+                _ if stop.is_some() => return false,
+                _ => {}
+            }
+        }
+        let Some(stop) = stop.filter(|i| *i > 0) else { return false };
+        self.render_inner(None, None, None, Some(stop)).is_ok() && self.prepared_base.is_some()
+    }
+
     fn render_inner(
         &mut self,
         evict_before: Option<u64>,
         animation: Option<(&mut symbol::fade::Fades, f64)>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
+        prepare: Option<usize>,
     ) -> Result<Vec<u8>, Error> {
-        self.glyphs.settle();
+        let prefix = self.prepared_base.take().filter(|base| {
+            base.ticket == self.clock
+                && prepare.is_none()
+                && animation.is_none()
+                && raster_animation.is_none()
+                && !self.queries_enabled
+        });
+        if prepare.is_none() {
+            self.glyphs.settle();
+        }
         if let Some((rf, _)) = &mut raster_animation {
             rf.pending = false;
         }
@@ -3487,7 +3552,7 @@ impl Renderer {
             );
         // A cached pixel prefix has no geometry for picking.
         let background = animation.as_ref().filter(|_| index.is_none()).and_then(|(f, _)| f.background.as_ref());
-        let start = background.map_or(0, |(i, _)| *i);
+        let start = prefix.as_ref().map_or_else(|| background.map_or(0, |(i, _)| *i), |base| base.next_layer);
         // A heatmap can still need its margin, or a fade can supply pixels.
         // Drop a mismatched reservation before allocating any other target.
         let [ow, oh] = draw_warp.as_ref().map_or([w, h], |dw| dw.size);
@@ -3506,7 +3571,9 @@ impl Renderer {
                 None => render::raster::Target::cleared(w, h, clear.unwrap_or_default()),
             },
         };
-        let mut target = if warp.is_none() {
+        let mut target = if let Some(base) = prefix {
+            render::raster::Target::from_pixels(w, h, base.pixels)
+        } else if warp.is_none() {
             output(w, h)
         } else if mercator_drawn {
             render::raster::Target::new(w, h)
@@ -3538,10 +3605,14 @@ impl Renderer {
         } else {
             0.0
         };
-        let mut placed = animation
-            .as_ref()
-            .and_then(|(f, _)| f.placed.clone())
-            .unwrap_or_else(|| self.place_symbols(placement_ctx.as_ref().unwrap_or(out_ctx), &mut frame));
+        let mut placed = if prepare.is_some() {
+            symbol::fade::Placed::default()
+        } else {
+            animation
+                .as_ref()
+                .and_then(|(f, _)| f.placed.clone())
+                .unwrap_or_else(|| self.place_symbols(placement_ctx.as_ref().unwrap_or(out_ctx), &mut frame))
+        };
         let mut save = None;
         if let Some((fades, time)) = animation {
             // Keep the unfaded placement until a resource or the camera
@@ -3620,6 +3691,10 @@ impl Renderer {
         // background, if present, is removed from this count at index zero.
         let mut opaque_above = opaque_drawn.iter().filter(|&&drawn| drawn).count();
         for (i, layer) in self.style.layers.iter().enumerate().skip(start) {
+            if prepare == Some(i) {
+                self.prepared_base = Some(PreparedBase { ticket: self.clock, next_layer: i, pixels: target.px });
+                return Ok(Vec::new());
+            }
             opaque_above -= usize::from(opaque_drawn[i]);
             // Once past the highest opaque layer (including its own translucent outline pass),
             // nothing can read `target.occ` again; release it before later layers allocate.
@@ -10224,6 +10299,52 @@ mod tests {
         let (f2, a2) = r.render_frame_ms(0, Some(801.0), 200.0).unwrap();
         assert!(!a2);
         assert_eq!(corner(&f2), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn static_base_survives_glyphs_but_not_a_new_view() {
+        let mut style = serde_json::json!({
+            "version":8, "glyphs":"/{fontstack}/{range}",
+            "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[
+                {"id":"bg","type":"background","paint":{"background-color":"rgba(50,70,30,0.6)"}},
+                {"id":"dot","type":"circle","source":"g","paint":{"circle-radius":20}},
+                {"id":"label","type":"symbol","source":"g",
+                 "layout":{"text-field":"A","text-font":["Test Font"],"text-allow-overlap":true}}
+            ]
+        });
+        let make = |view: View, style: &serde_json::Value| {
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            r.set_external_glyphs(true);
+            assert_eq!(r.glyph_needs().len(), 1);
+            r
+        };
+        let font = synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+        let supply = |r: &mut Renderer| r.provide_glyphs("Test Font", &[65], Some(&font));
+        for pixel_ratio in [1., 2.] {
+            let view = View { pixel_ratio, margin: 8, ..View::tile(0, 0, 0, 128) };
+            let mut r = make(view, &style);
+            assert!(r.prepare_base());
+            assert!(!r.prepare_base());
+            supply(&mut r);
+            assert!(r.prepared_base.is_some());
+            let mut reference = make(view, &style);
+            supply(&mut reference);
+            assert!(r.render().unwrap() == reference.render().unwrap());
+            assert!(r.prepared_base.is_none());
+
+            let mut r = make(view, &style);
+            assert!(r.prepare_base());
+            let next = View { center: [20., 0.], ..view };
+            r.set_view(next);
+            assert!(r.prepared_base.is_none());
+            supply(&mut r);
+            let mut reference = make(next, &style);
+            supply(&mut reference);
+            assert!(r.render().unwrap() == reference.render().unwrap());
+        }
+        style["layers"].as_array_mut().unwrap().swap(1, 2);
+        assert!(!make(View::tile(0, 0, 0, 128), &style).prepare_base());
     }
 
     #[test]

@@ -8,6 +8,39 @@ status: draft
 
 The browser demo enables `overlapGlyphs` for blocking Wasm draws. A short-lived host can opt in with the same option and use its own `loadGlyphs` callback. The best case is a label-bearing tile that arrives well before an independent resource. With `loadGlyphs`, the renderer waits until no more tiles with labels are missing, so that one batch covers all characters. Late label tiles therefore gain nothing with that loader, but they no longer cost another batch.
 
+## Painting a static tile during a glyph request
+
+The first experiment prepared just fill and line buckets. With zero TTL the median cost of preparing both on a Tokyo tile was 0.56–0.61 ms at z14 and 0.15–0.19 ms at z16 (11 runs, no artificial delay). The extra Wasm export in that experiment is unnecessary for the second approach.
+
+The second experiment moves rasterization of the layers below the first visible symbol into the wait for a custom glyph batch. It starts only when `overlapGlyphs` is enabled, a blocking tile with zero TTL has no other outstanding resources, the core has served only this request and a 1 ms timer fires before the loader settles. It runs on the same thread as the loader. A cache hit can finish without waiting for the timer. A change of camera or style invalidates the saved pixels. Ticket matching prevents another request from resuming the draw.
+
+The raster target holds at most 4 MiB of premultiplied pixels for the pause. This is a limit on the saved pixels only. It does not cap Wasm memory growth. The final draw takes ownership of the pixels and places labels with the newly delivered glyphs. The ordinary path handles interleaved symbols, heatmaps, projected views, animation, queries and larger outputs. At z16 both styles put some road layers after a symbol and use the ordinary path.
+
+Median wall time in milliseconds for the baseline → candidate at each simulated delay. The tail is the time from the loader returning its batch until `renderTile` completed, measured in the 25 ms case. The memory column also uses the 25 ms case.
+
+| Style | Zoom | Scale | 25 ms | 3 ms | 0 ms | Tail (ms) | Wasm (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Liberty | 14 | 1× | 40.32 → 33.02 | 14.88 → 12.66 | 11.47 → 11.73 | 11.49 → 4.41 | 23.38 → 16.44 |
+| Liberty | 14 | 2× | 47.79 → 34.43 | 25.41 → 23.22 | 24.07 → 23.88 | 18.19 → 5.01 | 25.19 → 30.31 |
+| Liberty | 16 | 1× | 34.23 → 33.92 | 9.47 → 9.89 | 6.27 → 6.28 | 5.32 → 5.15 | 22.25 → 22.25 |
+| Liberty | 16 | 2× | 41.44 → 41.39 | 16.70 → 16.62 | 13.92 → 14.61 | 12.30 → 12.36 | 24.06 → 24.06 |
+| Americana | 14 | 1× | 37.31 → 32.36 | 13.21 → 11.42 | 9.58 → 9.55 | 7.61 → 1.97 | 20.81 → 20.81 |
+| Americana | 14 | 2× | 43.85 → 32.63 | 20.01 → 18.13 | 16.35 → 16.42 | 13.24 → 2.47 | 20.81 → 20.81 |
+| Americana | 16 | 1× | 34.00 → 34.01 | 10.10 → 10.20 | 7.45 → 7.63 | 4.14 → 4.12 | 20.81 → 20.81 |
+| Americana | 16 | 2× | 37.36 → 37.15 | 13.33 → 13.38 | 13.78 → 15.19 | 6.30 → 6.11 | 20.81 → 20.81 |
+
+All 624 draws matched, including warm-ups. At z14 the candidate won 42 of 44 pairs at 25 ms and all 44 at 3 ms. At z16 there was no consistent gain. Liberty at z14 and 2× grew by 5.125 MiB of linear memory. The Wasm binary grew from 1,783,960 to 1,785,604 bytes with `gzip -9nc`. Keep this opt-in. The timer lets slow I/O overlap synchronous painting, which can delay callbacks for other requests sharing the event loop. Multi-request throughput under load remains unmeasured.
+
+Immediate batches showed noise in both directions. The largest slowdown in the table (Americana z16 at 2×) did not repeat in a separate 31-pair run with arguments `31 0` (9.69 → 9.63 ms). Across all eight configurations in that repeat, median differences ranged from −0.62 to +0.36 ms, with no change to the memory peak. All 528 draws matched.
+
+Run from the candidate checkout with Node 24.22.1 and the same local snapshot and tile directory as the Tokyo replay below. Build `ml2drender-wasm` at `677ce57` and the candidate with `cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm`. Pass the earlier module as the third argument and place the candidate module under `packages/ml2drender/wasm/`. The [replay script](paint-during-glyphs.ts) uses the same TypeScript host for both. The old module lacks the optional export and takes the ordinary path.
+
+```sh
+node docs/measurements/paint-during-glyphs.ts "$SNAPSHOT" "$TILES" "$BASELINE_WASM" 11 25,3,0
+```
+
+Each pair uses the Tokyo z14 tile at 14552/6452 or its northwest z16 descendant, 512 CSS pixels, zero margin, one custom batch and a reused compiled style. Reported times cover `renderTile` after initialization. The script alternates order, discards two warm-up pairs per condition and compares RGBA bytes on every draw. Each variant has its own module and memory. The memory figure is the maximum Wasm linear memory size observed after a draw, including warm-ups. Responses come from local files with simulated glyph latency. The snapshot lacks 31 glyph ranges, so the replay supplies the same substitute PBF on both sides. The comparison covers those fixture inputs. Full glyph coverage and real network latency remain untested.
+
 ## TileJSON arriving during a custom glyph batch
 
 A terrain source can need two requests. The first returns a TileJSON document with tile URL templates. The second returns the elevation tile. At `08ca6d5`, a blocking draw fetching glyphs waited for the entire glyph batch before processing a newly available template. The updated host checks for dependent tiles when a TileJSON document arrives. It keeps the original glyph subscription until completion and skips additional glyph planning while that batch is pending.
