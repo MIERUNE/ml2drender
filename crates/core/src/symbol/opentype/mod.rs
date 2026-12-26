@@ -25,7 +25,7 @@ const CACHE_BYTES: usize = 4 << 20;
 
 #[derive(PartialEq)]
 struct Declaration {
-    file: usize,
+    face: usize,
     /// Ascending and disjoint. Subset fonts list over a hundred ranges per file.
     ranges: Vec<RangeInclusive<u32>>,
 }
@@ -41,6 +41,26 @@ impl Declaration {
 struct Declarations {
     families: HashMap<String, Vec<Declaration>>,
     urls: IndexMap<String, ()>,
+    /// Each file once per distinct `font-variation-settings`.
+    faces: IndexMap<(usize, Variations), ()>,
+}
+
+/// Axis values by tag, from the proposed `font-variation-settings` of a face
+/// (maplibre-style-spec#2103). Unsupported axes are ignored and values clamped.
+/// Values are `f32` bits so that a face can be looked up.
+type Variations = Vec<([u8; 4], u32)>;
+
+fn parse_variations(value: Option<&Value>) -> Variations {
+    let entries = value.and_then(Value::as_object).into_iter().flatten();
+    let mut settings: Variations = entries
+        .filter_map(|(tag, value)| {
+            let tag = <[u8; 4]>::try_from(tag.as_bytes()).ok()?;
+            let value = value.as_f64()? as f32;
+            (tag.iter().all(|b| (b' '..=b'~').contains(b)) && value.is_finite()).then_some((tag, value.to_bits()))
+        })
+        .collect();
+    settings.sort_unstable_by_key(|s| s.0);
+    settings
 }
 
 fn parse_range(s: &str) -> Option<RangeInclusive<u32>> {
@@ -106,7 +126,9 @@ impl FontFaces {
                     _ => continue,
                 };
                 let (file, _) = result.urls.insert_full(url.to_owned(), ());
-                result.families.entry(name.clone()).or_default().push(Declaration { file, ranges });
+                let variations = parse_variations(entry.get("font-variation-settings"));
+                let (face, _) = result.faces.insert_full((file, variations), ());
+                result.families.entry(name.clone()).or_default().push(Declaration { face, ranges });
             }
         }
         if result.urls.is_empty() {
@@ -127,7 +149,7 @@ impl FontFaces {
     }
 }
 
-enum File {
+enum State {
     Pending,
     Failed,
     Ready(Box<Face>),
@@ -225,7 +247,8 @@ fn covers_form(cp: u32, covers: impl Fn(u32) -> bool) -> bool {
 pub(crate) struct Faces {
     local: Option<LocalGlyphs>,
     declarations: Arc<Declarations>,
-    files: Vec<File>,
+    /// Parallel to the declared faces. Faces of one file change state together.
+    faces: Vec<State>,
     /// Files arriving in parts, by URL index.
     streams: crate::hash::HashMap<usize, decode::Stream>,
     remaining: usize,
@@ -242,16 +265,18 @@ impl Faces {
             _ => return false,
         }
         let next = &style.declarations;
-        // Each declaration refers to a file by its position in the URL table.
+        // Declarations refer to faces, and faces to files, by position.
         Arc::ptr_eq(&self.declarations, next)
-            || (self.declarations.urls.keys().eq(next.urls.keys()) && self.declarations.families == next.families)
+            || (self.declarations.urls.keys().eq(next.urls.keys())
+                && self.declarations.faces.keys().eq(next.faces.keys())
+                && self.declarations.families == next.families)
     }
 
     pub fn new(style: &FontFaces) -> Self {
         let declarations = &style.declarations;
         Self {
             local: style.local.clone(),
-            files: (0..declarations.urls.len()).map(|_| File::Pending).collect(),
+            faces: (0..declarations.faces.len()).map(|_| State::Pending).collect(),
             streams: Default::default(),
             declarations: declarations.clone(),
             remaining: TOTAL_FONT_BYTES,
@@ -278,16 +303,16 @@ impl Faces {
             if !covers_form(cp, |cp| decl.includes(cp)) {
                 return None;
             }
-            match &self.files[decl.file] {
-                File::Failed => None,
-                File::Ready(font) if !covers_form(cp, |cp| font.covers(cp)) => None,
-                _ => Some(decl.file),
+            match &self.faces[decl.face] {
+                State::Failed => None,
+                State::Ready(font) if !covers_form(cp, |cp| font.covers(cp)) => None,
+                _ => Some(decl.face),
             }
         })
     }
 
     pub fn covers(&self, stack: &str, c: char) -> bool {
-        self.candidates(stack, c as u32).any(|id| matches!(self.files[id], File::Ready(_)))
+        self.candidates(stack, c as u32).any(|id| matches!(self.faces[id], State::Ready(_)))
     }
 
     pub(super) fn has_declarations(&self) -> bool {
@@ -306,8 +331,13 @@ impl Faces {
         for (stack, cps) in deps {
             for &cp in cps {
                 if let Some(id) = self.candidates(stack, cp).next() {
-                    if matches!(self.files[id], File::Pending) {
-                        let url = &self.declarations.urls.get_index(id).unwrap().0;
+                    if matches!(self.faces[id], State::Pending) {
+                        let url = &self
+                            .declarations
+                            .urls
+                            .get_index(self.declarations.faces.get_index(id).unwrap().0.0)
+                            .unwrap()
+                            .0;
                         if !out.contains(url.as_str()) {
                             out.insert(url.to_string());
                         }
@@ -330,7 +360,8 @@ impl Faces {
     /// The URL index of a declared file that has not been provided yet.
     pub fn pending(&self, url: &str) -> Option<usize> {
         let id = self.declarations.urls.get_index_of(url)?;
-        matches!(self.files[id], File::Pending).then_some(id)
+        let face = self.declarations.faces.keys().position(|f| f.0 == id)?;
+        matches!(self.faces[face], State::Pending).then_some(id)
     }
 
     /// Decode a declared file as its parts arrive. Only the decoded font and
@@ -346,13 +377,19 @@ impl Faces {
     }
 
     fn install(&mut self, id: usize, data: Option<Vec<u8>>) {
-        self.files[id] = File::Failed;
         // Another file may have finished while this one was streaming.
-        let Some(data) = data.filter(|d| d.len() <= self.remaining) else { return };
-        let len = data.len();
-        if let Some(font) = Face::new(data) {
-            self.remaining -= len;
-            self.files[id] = File::Ready(Box::new(font));
+        let data = data.filter(|d| d.len() <= self.remaining).map(Arc::new);
+        let mut used = false;
+        for (state, (file, variations)) in self.faces.iter_mut().zip(self.declarations.faces.keys()) {
+            if *file == id {
+                let face = data.as_ref().and_then(|d| Face::new(d.clone(), variations));
+                used |= face.is_some();
+                *state = face.map_or(State::Failed, |f| State::Ready(Box::new(f)));
+            }
+        }
+        // The faces of a file share its bytes.
+        if let Some(data) = data.filter(|_| used) {
+            self.remaining -= data.len();
         }
     }
 
@@ -368,7 +405,7 @@ impl Faces {
         // A cmap hit for the base does not guarantee that this face can shape
         // every mark. Try other loaded faces before splitting the cluster.
         for id in self.candidates(stack, cp as u32) {
-            let File::Ready(face) = &self.files[id] else { continue };
+            let State::Ready(face) = &self.faces[id] else { continue };
             let Some(normal) = cache.glyph(face, id, text, None, self.linear) else { continue };
             let alternate = if vertical && text.len() == cp.len_utf8() {
                 cache.glyph(face, id, text, Some(&normal), self.linear)
@@ -401,7 +438,7 @@ mod tests {
     #[test]
     fn unsorted_and_overlapping_ranges_keep_their_union() {
         let ranges = [5..=9, 1..=2, 7..=7, 8..=12, 2..=3, 20..=20];
-        let decl = Declaration { file: 0, ranges: merge_ranges(ranges.to_vec()) };
+        let decl = Declaration { face: 0, ranges: merge_ranges(ranges.to_vec()) };
         assert_eq!(decl.ranges, [1..=3, 5..=12, 20..=20]);
         for cp in 0..30 {
             assert_eq!(decl.includes(cp), ranges.iter().any(|r| r.contains(&cp)), "{cp}");
@@ -413,13 +450,62 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/render/assets/fonts/montserrat/files/montserrat-latin-wght-normal.woff2");
         let sfnt = decode::sfnt(&std::fs::read(path).unwrap(), MAX_FONT_BYTES).unwrap();
-        let face = Face::new(sfnt).unwrap();
+        let face = Face::new(sfnt.into(), &[]).unwrap();
         // The font defaults to weight 100, where H is 816 units wide. It has 813 at 400.
         let glyph = face.draw(&mut ScaleContext::default(), "H", false, false).unwrap();
         assert!((glyph.metrics.advance - 24. * 0.813).abs() < 0.01, "{}", glyph.metrics.advance);
         // The bar is about 1 px thick at 100 and 2 px at 400 on the 24 px grid.
         let ink = glyph.bitmap.iter().filter(|&&a| a >= 191).count();
         assert!(ink > 200, "{ink}");
+    }
+
+    #[test]
+    fn variation_settings_select_instances_of_one_file() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/render/assets/fonts");
+        let font = std::fs::read(root.join("montserrat/files/montserrat-latin-wght-normal.woff2")).unwrap();
+        let faces = |settings: &[Value]| {
+            let entry = |s: &Value| json!({"url": "/variable", "font-variation-settings": s});
+            let families: serde_json::Map<_, _> =
+                settings.iter().enumerate().map(|(i, s)| (i.to_string(), json!([entry(s)]))).collect();
+            let mut faces = Faces::new(&FontFaces::parse(&Value::Object(families)).unwrap());
+            let deps = (0..settings.len()).map(|i| (i.to_string(), [72].into_iter().collect())).collect();
+            let mut urls = BTreeSet::new();
+            assert!(faces.requests(&deps, &mut urls).is_empty());
+            assert_eq!(urls.into_iter().collect::<Vec<_>>(), ["/variable"]);
+            faces.provide("/variable", Some(&font));
+            assert!(faces.pending("/variable").is_none());
+            faces
+        };
+        let settings = [
+            json!(null),
+            json!({"wght": 400}),
+            json!({"wght": 100}),
+            json!({"wght": 700}),
+            json!({"wght": 900}),
+            // Values clamp. Unsupported axes and malformed entries are ignored.
+            json!({"wght": 5000, "XXXX": 1, "weight": 100, "wdth": "wide"}),
+        ];
+        let all = faces(&settings);
+        let glyph = |i: usize| all.glyph(&i.to_string(), "H", false).unwrap().normal;
+        // Advances of the static instances, in thousandths of an em.
+        for (i, advance) in [813., 813., 816., 808., 804., 804.].into_iter().enumerate() {
+            let drawn = glyph(i).metrics.advance;
+            assert!((drawn - 24. * advance / 1000.).abs() < 0.01, "{}: {drawn}", settings[i]);
+        }
+        assert!(glyph(0).bitmap == glyph(1).bitmap && glyph(4).bitmap == glyph(5).bitmap);
+        let ink = |i| glyph(i).bitmap.iter().filter(|&&a| a >= 191).count();
+        assert!(ink(2) < ink(1) && ink(1) < ink(3) && ink(3) < ink(4));
+        // One copy of the file counts against the budget.
+        assert_eq!(all.remaining, faces(&settings[..1]).remaining);
+    }
+
+    #[test]
+    fn variation_settings_are_part_of_the_declaration() {
+        let parse = |weight: f64| {
+            FontFaces::parse(&json!({"A": [{"url": "/v", "font-variation-settings": {"wght": weight}}]})).unwrap()
+        };
+        assert!(Faces::new(&parse(400.)).matches(&parse(400.)));
+        assert!(!Faces::new(&parse(400.)).matches(&parse(700.)));
     }
 
     fn style() -> Value {
@@ -635,7 +721,7 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/render/assets/fonts/noto-sans-hebrew/files/noto-sans-hebrew-latin-400-normal.woff2");
         let bytes = std::fs::read(path).unwrap();
-        let face = Face::new(decode::sfnt(&bytes, MAX_FONT_BYTES).unwrap()).unwrap();
+        let face = Face::new(decode::sfnt(&bytes, MAX_FONT_BYTES).unwrap().into(), &[]).unwrap();
         let mut cache = Cache::default();
         let normal = cache.glyph(&face, 0, "A", None, false).unwrap();
         let _other = cache.glyph(&face, 0, "B", None, false).unwrap();
