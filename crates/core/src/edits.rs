@@ -121,9 +121,8 @@ impl Renderer {
             self.fades = None;
             *self.glyph_plan.get_mut() = None;
             self.glyph_urls.get_mut().clear();
-        } else {
-            self.invalidate_frame();
         }
+        self.invalidate_frame();
     }
 
     /// Apply a batch atomically and in order. Each edited layer compiles once.
@@ -396,9 +395,8 @@ impl Renderer {
             if membership {
                 self.glyph_urls.get_mut().clear();
             }
-        } else {
-            self.invalidate_frame();
         }
+        self.invalidate_frame();
         if let Some(style) = detached {
             self.style = Rc::new(style);
         }
@@ -472,9 +470,12 @@ impl Renderer {
         source.buckets.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
         self.glyph_urls.get_mut().clear();
         *self.glyph_plan.get_mut() = None;
-        // Refresh placement and pixels but retain cross-tile matching and
-        // independent raster transitions during a stream of point updates.
-        self.invalidate_frame();
+        self.seen_geojson_edit = true;
+        // Refresh placement and pixels (or record bounded dirty rectangles on a retained
+        // fixed-camera frame) while retaining cross-tile matching and raster transitions.
+        if !self.record_geojson_dirty(id, dirty.bounds()) {
+            self.invalidate_frame();
+        }
     }
 
     /// Apply a JSON array of layer edits or a revisioned session patch atomically.
@@ -688,6 +689,7 @@ impl Renderer {
                 }
             }
             self.fades = None;
+            self.invalidate_frame();
             *self.glyph_plan.get_mut() = None;
             self.glyph_urls.get_mut().clear();
         }
