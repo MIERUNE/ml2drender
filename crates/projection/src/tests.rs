@@ -911,6 +911,7 @@ fn azimuthal_equidistant_drawing_inverse_matches_the_exact_geodesics() {
                 let xy = [r * b * sin, r * b * cos];
                 let (exact, fast) = (p.inverse(xy), p.inverse_approx(xy));
                 assert_eq!(exact.is_some(), fast.is_some(), "{lat_0} {r} {i}");
+                assert_eq!(exact.is_some(), p.has_inverse(xy), "{lat_0} {r} {i}");
                 if let (Some(e), Some(f)) = (exact, fast) {
                     // Chord between the two, in units of the radius: longitudes mean nothing at a pole.
                     let v = |[lng, lat]: [f64; 2]| {

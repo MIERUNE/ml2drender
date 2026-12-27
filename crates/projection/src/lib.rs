@@ -525,6 +525,15 @@ impl Projection {
         }
     }
 
+    /// Whether `inverse` has a point here.
+    #[doc(hidden)]
+    pub fn has_inverse(&self, xy: [f64; 2]) -> bool {
+        match &self.method {
+            Method::Aeqd(m) => m.contains(self.p.local(xy)),
+            _ => self.inverse(xy).is_some(),
+        }
+    }
+
     fn degrees(&self, [lam, phi]: [f64; 2]) -> Option<[f64; 2]> {
         let lon_0 = self.p.lon_0;
         let r = [(lon_0 + lam.to_degrees() + 540.0).rem_euclid(360.0) - 180.0, phi.to_degrees()];
