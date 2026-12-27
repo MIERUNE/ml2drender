@@ -2817,6 +2817,74 @@ fn outside_clip(screen: &[[f64; 2]], clip: [usize; 4]) -> bool {
     outside_clip_padded(screen, clip, 1.0)
 }
 
+/// Inverse of a flat-Mercator tile's affine `to_screen` map for fast tile-space clip culling.
+pub(super) struct TileClipInv {
+    base: [f64; 4],
+    pad_scale: [f64; 2],
+}
+
+impl TileClipInv {
+    pub(super) fn new(to_screen: &impl Fn([f64; 2]) -> [f64; 2], clip: [usize; 4]) -> Option<Self> {
+        if clip[0] >= clip[2] || clip[1] >= clip[3] {
+            return None;
+        }
+        let s0 = to_screen([0.0, 0.0]);
+        let s1 = to_screen([EXTENT, 0.0]);
+        let s2 = to_screen([0.0, EXTENT]);
+        let ex = [s1[0] - s0[0], s1[1] - s0[1]];
+        let ey = [s2[0] - s0[0], s2[1] - s0[1]];
+        let det = ex[0] * ey[1] - ex[1] * ey[0];
+        if !det.is_finite() || det.abs() < 1e-12 {
+            return None;
+        }
+        let inv_det = EXTENT / det;
+        let [l, t, r, b] = clip.map(|v| v as f64);
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for [sx, sy] in [[l, t], [r, t], [r, b], [l, b]] {
+            let dx = sx - s0[0];
+            let dy = sy - s0[1];
+            let tx = (dx * ey[1] - dy * ey[0]) * inv_det;
+            let ty = (ex[0] * dy - ex[1] * dx) * inv_det;
+            if !(tx.is_finite() && ty.is_finite()) {
+                return None;
+            }
+            min_x = min_x.min(tx);
+            min_y = min_y.min(ty);
+            max_x = max_x.max(tx);
+            max_y = max_y.max(ty);
+        }
+        let pad_x = (ey[1].abs() + ey[0].abs()) * inv_det.abs();
+        let pad_y = (ex[0].abs() + ex[1].abs()) * inv_det.abs();
+        if !(pad_x.is_finite() && pad_y.is_finite()) {
+            return None;
+        }
+        Some(Self { base: [min_x, min_y, max_x, max_y], pad_scale: [pad_x, pad_y] })
+    }
+
+    #[inline]
+    pub(super) fn padded(&self, pad_px: f64) -> Option<[f32; 4]> {
+        if !pad_px.is_finite() || pad_px < 0.0 {
+            return None;
+        }
+        let px = pad_px * self.pad_scale[0];
+        let py = pad_px * self.pad_scale[1];
+        Some([
+            ((self.base[0] - px) as f32).next_down(),
+            ((self.base[1] - py) as f32).next_down(),
+            ((self.base[2] + px) as f32).next_up(),
+            ((self.base[3] + py) as f32).next_up(),
+        ])
+    }
+}
+
+#[inline]
+pub(super) fn bounds_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
 fn outside_clip_padded(screen: &[[f64; 2]], [left, top, right, bottom]: [usize; 4], pad: f64) -> bool {
     let Some(&[x, y]) = screen.first() else { return true };
     let (l, t) = (left as f64 - pad, top as f64 - pad);
@@ -2930,6 +2998,7 @@ struct PreparedOutlines<'a, F> {
     outlines: Vec<(std::ops::Range<usize>, FillPaint<'a>, Option<[f32; 2]>)>,
     projected: Vec<[f64; 2]>,
     projection: FillProjection<'a>,
+    tile_clip: Option<[f32; 4]>,
     to_world: F,
     pattern: Option<pattern::TilePattern>,
 }
@@ -3077,6 +3146,10 @@ pub fn draw_fill(
         let capturing = index.is_some() || scene.is_some();
         #[cfg(not(feature = "scene-capture"))]
         let capturing = index.is_some();
+        let clip_rect = if capturing { target.clip } else { rect.unwrap_or(target.clip) };
+        let tile_clip = (!ctx.transform.is_projected())
+            .then(|| TileClipInv::new(&to_screen, clip_rect).and_then(|inv| inv.padded(2.0)))
+            .flatten();
         let groups = if shared_paint && !capturing { &shared[..] } else { &bucket.groups };
         if !shared_paint && !transitioning && fill_scan.is_none() {
             use ex::style::Paint;
@@ -3089,6 +3162,12 @@ pub fn draw_fill(
             fill_scan = Some(PaintScan::new(ctx, layer, plan, &env));
         }
         for (i, polygons) in groups {
+            if let Some(tc) = tile_clip
+                && (!shared_paint || capturing)
+                && !polygons.clone().any(|pi| bounds_overlap(bucket.polygons[pi].bounds, tc))
+            {
+                continue;
+            }
             let f = &bucket.features[*i];
             let (opacity, fill_color, tint_color, outline_color) = if let Some(scan) = fill_scan.as_mut() {
                 let row = scan.evaluate(f);
@@ -3169,7 +3248,11 @@ pub fn draw_fill(
             for poly_idx in polygons.clone() {
                 let polygon = &bucket.polygons[poly_idx];
                 let is_smooth_poly = projection.is_smooth(polygon);
-                if projection.off_screen(polygon, is_smooth_poly, &to_screen, target.clip) {
+                if let Some(tc) = tile_clip {
+                    if !bounds_overlap(polygon.bounds, tc) {
+                        continue;
+                    }
+                } else if projection.off_screen(polygon, is_smooth_poly, &to_screen, target.clip) {
                     continue;
                 }
                 let points = &bucket.points[polygon.points.clone()];
@@ -3552,6 +3635,7 @@ pub fn draw_fill(
                 outlines,
                 projected,
                 projection,
+                tile_clip,
                 to_world,
                 pattern: tp,
             });
@@ -3568,7 +3652,7 @@ pub fn draw_fill(
         (true, _) => occ[i] < layer_index || !cull && occ[i] != layer_index,
         _ => true,
     };
-    for PreparedOutlines { mask, bucket, outlines, projected, projection, to_world, pattern } in prepared {
+    for PreparedOutlines { mask, bucket, outlines, projected, projection, tile_clip, to_world, pattern } in prepared {
         let rect = mask.rectangle_clip(target.clip);
         let clip_rect = rect.unwrap_or(target.clip);
         let outline_mask = rect.is_none().then_some(mask);
@@ -3593,7 +3677,11 @@ pub fn draw_fill(
             };
             for polygon in &bucket.polygons[range] {
                 let is_smooth_poly = projection.is_smooth(polygon);
-                if projection.off_screen(polygon, is_smooth_poly, &to_screen, target.clip) {
+                if let Some(tc) = tile_clip {
+                    if !bounds_overlap(polygon.bounds, tc) {
+                        continue;
+                    }
+                } else if projection.off_screen(polygon, is_smooth_poly, &to_screen, target.clip) {
                     continue;
                 }
                 let points = &bucket.points[polygon.points.clone()];
@@ -3806,7 +3894,13 @@ pub fn query_fill(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], clip: [usize
             [w[0] + tr[0], w[1] + tr[1]]
         };
         let to_screen = |p: [f64; 2]| ctx.transform.world_to_screen(to_world(p));
+        let tile_clip = TileClipInv::new(&to_screen, clip).and_then(|inv| inv.padded(2.0));
         for (i, polygons) in &bucket.groups {
+            if let Some(tc) = tile_clip
+                && !polygons.clone().any(|pi| bounds_overlap(bucket.polygons[pi].bounds, tc))
+            {
+                continue;
+            }
             let f = &bucket.features[*i];
             if has_pattern {
                 let v = if pattern_prop.is_feature_constant() {
@@ -6111,6 +6205,115 @@ mod tests {
             let hits_c = culled.take_feature_index().unwrap().query_json(&req).unwrap();
             let hits_f = full.take_feature_index().unwrap().query_json(&req).unwrap();
             assert_eq!(hits_c, hits_f, "case {i} query mismatch");
+        }
+    }
+
+    #[test]
+    fn fill_and_line_early_cull_match_unclipped_draws_and_queries() {
+        use crate::{Renderer, View};
+        let mut features = Vec::new();
+        for i in 0..48 {
+            let lng = -0.012 + (i % 8) as f64 * 0.0035;
+            let lat = 51.492 + (i / 8) as f64 * 0.0025;
+            features.push(serde_json::json!({
+                "type": "Feature",
+                "id": i + 1,
+                "properties": { "cat": i % 3, "w": 1.5 + (i % 4) as f64 * 1.5 },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [lng, lat],
+                        [lng + 0.0018, lat],
+                        [lng + 0.0018, lat + 0.0012],
+                        [lng, lat + 0.0012],
+                        [lng, lat]
+                    ]]
+                }
+            }));
+            features.push(serde_json::json!({
+                "type": "Feature",
+                "id": 100 + i,
+                "properties": { "cat": i % 3, "w": 1.5 + (i % 4) as f64 * 1.5 },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [
+                        [lng - 0.0005, lat + 0.0003],
+                        [lng + 0.0010, lat + 0.0016],
+                        [lng + 0.0022, lat + 0.0002]
+                    ]
+                }
+            }));
+        }
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": { "s": { "type": "geojson", "data": { "type": "FeatureCollection", "features": features } } },
+            "layers": [
+                { "id": "bg", "type": "background", "paint": { "background-color": "#f8fafc" } },
+                {
+                    "id": "fills", "type": "fill", "source": "s",
+                    "filter": ["==", ["geometry-type"], "Polygon"],
+                    "paint": {
+                        "fill-color": ["match", ["get", "cat"], 0, "#3182ce", 1, "#38a169", "#d69e2e"],
+                        "fill-opacity": 0.75,
+                        "fill-outline-color": "#1a202c",
+                        "fill-translate": [3, -2]
+                    }
+                },
+                {
+                    "id": "thin-lines", "type": "line", "source": "s",
+                    "filter": ["==", ["geometry-type"], "LineString"],
+                    "paint": { "line-color": "#4a5568", "line-width": 1.2, "line-translate": [-2, 2] }
+                },
+                {
+                    "id": "wide-lines", "type": "line", "source": "s",
+                    "filter": ["==", ["geometry-type"], "LineString"],
+                    "layout": { "line-join": "miter", "line-cap": "square" },
+                    "paint": {
+                        "line-color": ["match", ["get", "cat"], 0, "#e53e3e", 1, "#805ad5", "#dd6b20"],
+                        "line-width": ["get", "w"],
+                        "line-offset": 2.0,
+                        "line-blur": 0.8,
+                        "line-dasharray": [2, 1]
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        for (bearing, dpr) in [(0.0, 1.0), (33.0, 2.0)] {
+            let view = View {
+                center: [0.0, 51.5],
+                zoom: 15.2,
+                bearing,
+                width: 96,
+                height: 96,
+                pixel_ratio: dpr,
+                margin: 0,
+                tiled: false,
+            };
+            let mut r = Renderer::new(&style, view).unwrap();
+            r.enable_feature_queries();
+            let px_cull = r.render().unwrap();
+            let idx_cull = r.take_feature_index().unwrap();
+
+            let wide_view = View { width: 288, height: 288, ..view };
+            let mut rw = Renderer::new(&style, wide_view).unwrap();
+            let px_wide = rw.render().unwrap();
+            let w_px = (view.width as f64 * dpr) as usize;
+            let h_px = (view.height as f64 * dpr) as usize;
+            let ww_px = (wide_view.width as f64 * dpr) as usize;
+            let ox = (ww_px - w_px) / 2;
+            let oy = (ww_px - h_px) / 2;
+            let mut cropped = Vec::with_capacity(w_px * h_px * 4);
+            for y in 0..h_px {
+                let start = ((oy + y) * ww_px + ox) * 4;
+                cropped.extend_from_slice(&px_wide[start..start + w_px * 4]);
+            }
+            assert_eq!(px_cull, cropped, "fill/line cull mismatch bearing={bearing} dpr={dpr}");
+            let hits = idx_cull
+                .query_json(&serde_json::json!({"bounds": [0, 0, view.width, view.height]}).to_string())
+                .unwrap();
+            assert!(!hits.is_empty());
         }
     }
 }

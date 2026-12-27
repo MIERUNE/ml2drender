@@ -625,6 +625,39 @@ impl Gradient {
 }
 
 const POLYGON_FLAG: u32 = 1 << 31;
+const UNBOUNDED_I16: [i16; 4] = [i16::MIN, i16::MIN, i16::MAX, i16::MAX];
+
+fn pack_tile_bounds(points: impl Iterator<Item = P>) -> [i16; 4] {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for [x, y] in points {
+        if !(x.is_finite() && y.is_finite()) {
+            return UNBOUNDED_I16;
+        }
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    if min_x > max_x {
+        return UNBOUNDED_I16;
+    }
+    let lo = f64::from(i16::MIN);
+    let hi = f64::from(i16::MAX);
+    let (l, t, r, b) = (min_x.floor(), min_y.floor(), max_x.ceil(), max_y.ceil());
+    if l < lo || t < lo || r > hi || b > hi {
+        return UNBOUNDED_I16;
+    }
+    [l as i16, t as i16, r as i16, b as i16]
+}
+
+#[inline]
+fn bounds_i16_overlap(a: [i16; 4], b: [f32; 4]) -> bool {
+    a == UNBOUNDED_I16
+        || (f32::from(a[0]) <= b[2] && b[0] <= f32::from(a[2]) && f32::from(a[1]) <= b[3] && b[1] <= f32::from(a[3]))
+}
 
 /// Ranges within a bucket, in raw points or tessellated vertices and their path starts.
 #[derive(Clone, Copy)]
@@ -634,10 +667,12 @@ struct FeatureLines {
     vertices_end: u32,
     lines_start: u32,
     lines_end: u32,
+    /// Outward-rounded tile-coordinate AABB `[left, top, right, bottom]` (`UNBOUNDED_I16` if out of range).
+    bounds: [i16; 4],
 }
 
 impl FeatureLines {
-    fn new(index: usize, polygon: bool, vertices: Range<usize>, lines: Range<usize>) -> Self {
+    fn new(index: usize, polygon: bool, vertices: Range<usize>, lines: Range<usize>, bounds: [i16; 4]) -> Self {
         let index = u32::try_from(index).expect("too many line features");
         assert!(index & POLYGON_FLAG == 0, "too many line features");
         Self {
@@ -646,6 +681,7 @@ impl FeatureLines {
             vertices_end: u32::try_from(vertices.end).expect("too many line vertices"),
             lines_start: u32::try_from(lines.start).expect("too many line paths"),
             lines_end: u32::try_from(lines.end).expect("too many line paths"),
+            bounds,
         }
     }
 
@@ -851,6 +887,7 @@ impl LineBucket {
                     fl.is_polygon(),
                     vertices_start..b.vertices.len(),
                     lines_start..b.line_starts.len(),
+                    fl.bounds,
                 ));
             }
         }
@@ -893,11 +930,13 @@ impl LineBucket {
                     }
                 }
                 if raw.points.len() > points_start {
+                    let bounds = pack_tile_bounds(raw.points[points_start..].iter().copied());
                     raw.lines.push(FeatureLines::new(
                         i,
                         is_polygon,
                         points_start..raw.points.len(),
                         paths_start..raw.path_starts.len(),
+                        bounds,
                     ));
                 }
             }
@@ -953,11 +992,13 @@ impl LineBucket {
                 );
             }
             if b.vertices.len() > vertices_start {
+                let bounds = pack_tile_bounds(b.vertices[vertices_start..].iter().map(|v| v.pos));
                 lines.push(FeatureLines::new(
                     i,
                     f.ty == GeomType::Polygon,
                     vertices_start..b.vertices.len(),
                     lines_start..b.line_starts.len(),
+                    bounds,
                 ));
             }
         }
@@ -1573,6 +1614,17 @@ pub fn draw_line(
             continue;
         }
         let to_world = ctx.tile_to_world(&tf.tile);
+        let clip_inv = is_mercator
+            .then(|| {
+                super::TileClipInv::new(
+                    &|p| {
+                        let w = to_world(p);
+                        ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
+                    },
+                    tile_clip,
+                )
+            })
+            .flatten();
         let tile_affine = can_thin_layer.then(|| {
             let w0 = to_world([0.0, 0.0]);
             let w1 = to_world([EXTENT, 0.0]);
@@ -1585,9 +1637,30 @@ pub fn draw_line(
 
         // Fast path: every feature in this tile shares one thin solid painter.
         if let (Some(painter), Some(affine)) = (shared_thin_painter.as_ref(), tile_affine) {
+            let thin_clip =
+                shared.and_then(|v| clip_inv.as_ref().and_then(|inv| inv.padded((v.width * 0.5 + v.blur) * dpr + 2.5)));
+            if let Some(tc) = thin_clip
+                && bucket.bounds[0] <= bucket.bounds[2]
+                && !super::bounds_overlap(
+                    [
+                        (bucket.bounds[0] as f32).next_down(),
+                        (bucket.bounds[1] as f32).next_down(),
+                        (bucket.bounds[2] as f32).next_up(),
+                        (bucket.bounds[3] as f32).next_up(),
+                    ],
+                    tc,
+                )
+            {
+                continue;
+            }
             match &*bucket.geom.borrow() {
                 LineGeom::Raw(raw) => {
                     for &fl in &raw.lines {
+                        if let Some(tc) = thin_clip
+                            && !bounds_i16_overlap(fl.bounds, tc)
+                        {
+                            continue;
+                        }
                         for path in raw.paths(fl) {
                             painter.draw_raw_path(
                                 target,
@@ -1602,6 +1675,11 @@ pub fn draw_line(
                 }
                 LineGeom::Tessellated(tess) => {
                     for &fl in &tess.lines {
+                        if let Some(tc) = thin_clip
+                            && !bounds_i16_overlap(fl.bounds, tc)
+                        {
+                            continue;
+                        }
                         let slice = tess.slice(fl);
                         let is_polygon = fl.is_polygon();
                         for path in slice.paths() {
@@ -1679,6 +1757,62 @@ pub fn draw_line(
             values
         };
 
+        // Conservative flat-Mercator clip box when stroke geometry is feature-constant
+        // (lets us skip PaintScan and dash lookups for off-clip features).
+        let tile_miter = (clip_inv.is_some()
+            && layer.layout(crate::expression::style::Layout::LineJoin).is_feature_constant()
+            && layer.layout(crate::expression::style::Layout::LineMiterLimit).is_feature_constant())
+        .then(|| {
+            let join = ctx.layout(layer, crate::expression::style::Layout::LineJoin, None, &tf.tile);
+            let limit = num(&ctx.layout(layer, crate::expression::style::Layout::LineMiterLimit, None, &tf.tile));
+            if join.as_str() == Some("miter") { limit.max(2.0) } else { limit.clamp(2.0, 4.0) }
+        });
+        let const_line_clip = tile_miter
+            .filter(|_| {
+                !transitioning
+                    && [Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur]
+                        .iter()
+                        .all(|&k| layer.paint(k).is_feature_constant())
+            })
+            .and_then(|miter| {
+                let (w, g, o, b) = match shared {
+                    Some(p) => (p.width, p.gap, p.offset, p.blur),
+                    None => (
+                        num(&ctx.paint(layer, Paint::LineWidth, None, &tf.tile)),
+                        num(&ctx.paint(layer, Paint::LineGapWidth, None, &tf.tile)),
+                        num(&ctx.paint(layer, Paint::LineOffset, None, &tf.tile)),
+                        num(&ctx.paint(layer, Paint::LineBlur, None, &tf.tile)),
+                    ),
+                };
+                if ![w, g, o, b, miter].iter().all(|v| v.is_finite()) || w < 0.0 || g < 0.0 || b < 0.0 {
+                    return None;
+                }
+                clip_inv.as_ref()?.padded((w + g + b + o.abs()) * miter * dpr + 2.5)
+            });
+        if let Some(tc) = const_line_clip
+            && bucket.bounds[0] <= bucket.bounds[2]
+            && !super::bounds_overlap(
+                [
+                    (bucket.bounds[0] as f32).next_down(),
+                    (bucket.bounds[1] as f32).next_down(),
+                    (bucket.bounds[2] as f32).next_up(),
+                    (bucket.bounds[3] as f32).next_up(),
+                ],
+                tc,
+            )
+        {
+            continue;
+        }
+        let feature_off_clip = |fl: FeatureLines, values: LinePaint| -> bool {
+            let Some(inv) = &clip_inv else { return false };
+            let Some(miter) = tile_miter else { return false };
+            let pad = (values.width.max(0.0) + values.gap.max(0.0) + values.blur.max(0.0) + values.offset.abs())
+                * miter
+                * dpr
+                + 2.5;
+            inv.padded(pad).is_some_and(|tc| !bounds_i16_overlap(fl.bounds, tc))
+        };
+
         // Fast path for data-driven paint on a `Raw` bucket: stay raw if every feature is thin/zero.
         if let (Some(affine), Some(thin_layout)) = (tile_affine, shared_thin_layout)
             && matches!(&*bucket.geom.borrow(), LineGeom::Raw(_))
@@ -1687,9 +1821,14 @@ pub fn draw_line(
             let LineGeom::Raw(raw) = &*geom else { unreachable!() };
             let mut all_handled = true;
             for (li, &fl) in raw.lines.iter().enumerate() {
+                if let Some(tc) = const_line_clip
+                    && !bounds_i16_overlap(fl.bounds, tc)
+                {
+                    continue;
+                }
                 let f = &bucket.features[fl.feature_index()];
                 let Some(values) = feature_paint(f) else { continue };
-                if values.width == 0.0 {
+                if values.width == 0.0 || (const_line_clip.is_none() && feature_off_clip(fl, values)) {
                     continue;
                 }
                 let index = tile_dash.unwrap_or_else(|| dash_index(&mut dashes, Some(f)));
@@ -1763,9 +1902,14 @@ pub fn draw_line(
             .flatten()
             .map(|w| tess.crs_points(|p| w.to_crs(p)));
         for (i, &fl) in tess.lines.iter().enumerate().skip(fallback_from) {
+            if let Some(tc) = const_line_clip
+                && !bounds_i16_overlap(fl.bounds, tc)
+            {
+                continue;
+            }
             let f = &bucket.features[fl.feature_index()];
             let Some(values) = feature_paint(f) else { continue };
-            if values.width == 0.0 {
+            if values.width == 0.0 || (const_line_clip.is_none() && feature_off_clip(fl, values)) {
                 continue;
             }
             let index = tile_dash.unwrap_or_else(|| dash_index(&mut dashes, Some(f)));
