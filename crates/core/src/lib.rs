@@ -912,6 +912,9 @@ struct RetainedFrame {
     dirty: Option<Vec<[usize; 4]>>,
     /// Source IDs edited since the retained frame was drawn (used to rebuild only their query layers).
     dirty_sources: Vec<String>,
+    /// Individual style layer indexes whose picking geometry changed (e.g. `feature-state`-driven
+    /// `circle-radius` or `line-width`), rebuilt selectively while reusing all other layers in O(1).
+    dirty_query_layers: Vec<usize>,
 }
 
 /// Merge overlapping or touching physical-pixel rectangles `[x0, y0, x1, y1]`.
@@ -2000,10 +2003,30 @@ impl Renderer {
         self.finish_dirty_rects(rf, rects)
     }
 
+    /// Whether any visible style layer affected by `changed` has a geometry-sizing property
+    /// depending on `feature-state` (requiring a pre-mutation dirty-rect pass before applying the
+    /// new state so both old and new painted extents are covered).
+    fn has_feature_state_size_layer(&self, changed: &[(String, Option<String>, String)]) -> bool {
+        if changed.is_empty() || self.retained_frame.is_none() {
+            return false;
+        }
+        let vis_ctx = self.eval_context(self.transform.zoom);
+        self.style.layers.iter().any(|layer| {
+            !layer.is_hidden(&vis_ctx)
+                && layer.source().is_some_and(|src_id| {
+                    let src_layer = layer.source_layer();
+                    changed.iter().any(|(s, sl, _)| s == src_id && sl.as_deref() == src_layer)
+                })
+                && render::layer_size_depends_on_feature_state(layer)
+        })
+    }
+
     /// Record conservative screen-space dirty rectangles for changed `feature-state` entries on a
     /// retained fixed-camera frame. Always computes paint bounds from raw source tiles (separate
     /// from picking `query::LayerIndex`, which omits offscreen miter spikes, fill AA outlines, and
-    /// hidden features), while reusing all `FeatureIndex` layers in O(1).
+    /// hidden features). Supports feature-constant sizes, data-driven sizes (evaluated per matched
+    /// feature), and `feature-state`-driven size changes (via pre- and post-mutation passes),
+    /// reusing untouched `FeatureIndex` layers in O(1).
     fn record_feature_state_dirty(&mut self, changed: &[(String, Option<String>, String)]) -> bool {
         if changed.is_empty() {
             return true;
@@ -2036,11 +2059,23 @@ impl Renderer {
             if !layer_reads_feature_state(layer) {
                 continue;
             }
-            let Some((pad_px, tr)) =
-                render::constant_layer_paint_extent(layer, &ctx, &dummy, self.paint_transitions.has_layer(i))
-            else {
-                return false;
+            let transitioning = self.paint_transitions.has_layer(i);
+            let (const_pad, tr) = match render::constant_layer_paint_extent(layer, &ctx, &dummy, transitioning) {
+                Some((pad, tr)) => (Some(pad), tr),
+                None => {
+                    if transitioning {
+                        return false;
+                    }
+                    let Some(tr) = render::layer_paint_translate(layer, &ctx, &dummy) else {
+                        return false;
+                    };
+                    (None, tr)
+                }
             };
+            let size_varies_with_state = render::layer_size_depends_on_feature_state(layer);
+            if self.queries_enabled && size_varies_with_state && !rf.dirty_query_layers.contains(&i) {
+                rf.dirty_query_layers.push(i);
+            }
             let Some((name, src)) = self.sources.get_key_value(src_id) else { continue };
             let resolved = frame.get(self, name, src);
             let target_ids: Vec<&str> = changed
@@ -2048,28 +2083,43 @@ impl Renderer {
                 .filter(|(s, sl, _)| s == src_id && sl.as_deref() == src_layer)
                 .map(|(_, _, id)| id.as_str())
                 .collect();
-            let push_feature =
-                |tile: &RenderTile, extent: u32, f: &mvt::Feature, rects: &mut Vec<[usize; 4]>| -> bool {
-                    if extent == 0 {
-                        return true;
+            let push_feature = |tile: &RenderTile,
+                                extent: u32,
+                                feat_idx: usize,
+                                f: &mvt::Feature,
+                                rects: &mut Vec<[usize; 4]>|
+             -> bool {
+                if extent == 0 {
+                    return true;
+                }
+                let pad_px = match const_pad {
+                    Some(pad) => pad,
+                    None => {
+                        match render::feature_layer_paint_pad_px(layer, &ctx, tile, extent, feat_idx, f, transitioning)
+                        {
+                            Ok(Some(pad)) => pad,
+                            Ok(None) => return true,
+                            Err(()) => return false,
+                        }
                     }
-                    let Some((min, max)) = f.geometry.bounds() else {
-                        return true;
-                    };
-                    let scale = render::EXTENT / extent as f64;
-                    let to_world = ctx.tile_to_world(tile);
-                    let corners = [
-                        [min[0] as f64 * scale, min[1] as f64 * scale],
-                        [max[0] as f64 * scale, min[1] as f64 * scale],
-                        [max[0] as f64 * scale, max[1] as f64 * scale],
-                        [min[0] as f64 * scale, max[1] as f64 * scale],
-                    ]
-                    .map(|p| {
-                        let wp = to_world(p);
-                        [wp[0] + tr[0], wp[1] + tr[1]]
-                    });
-                    Self::push_world_dirty_rect(t, corners, pad_px, w, h, rects)
                 };
+                let Some((min, max)) = f.geometry.bounds() else {
+                    return true;
+                };
+                let scale = render::EXTENT / extent as f64;
+                let to_world = ctx.tile_to_world(tile);
+                let corners = [
+                    [min[0] as f64 * scale, min[1] as f64 * scale],
+                    [max[0] as f64 * scale, min[1] as f64 * scale],
+                    [max[0] as f64 * scale, max[1] as f64 * scale],
+                    [min[0] as f64 * scale, max[1] as f64 * scale],
+                ]
+                .map(|p| {
+                    let wp = to_world(p);
+                    [wp[0] + tr[0], wp[1] + tr[1]]
+                });
+                Self::push_world_dirty_rect(t, corners, pad_px, w, h, rects)
+            };
 
             let total_features: usize = resolved
                 .layers
@@ -2085,12 +2135,12 @@ impl Renderer {
                 };
                 for (tile, layers, _) in &resolved.layers {
                     let Some(mvt_layer) = self.source_layer(src, layer, layers.as_ref()) else { continue };
-                    for f in &mvt_layer.features {
+                    for (feat_idx, f) in mvt_layer.features.iter().enumerate() {
                         let matched = match (&layer.promote_id, &f.id) {
                             (None, Some(mvt::FeatureId::Mvt(n))) => target_mvt_ids.contains(n),
                             _ => mvt_feature_state_key(layer, f).is_some_and(|key| target_ids.contains(&key.as_ref())),
                         };
-                        if matched && !push_feature(tile, mvt_layer.extent, f, &mut rects) {
+                        if matched && !push_feature(tile, mvt_layer.extent, feat_idx, f, &mut rects) {
                             return false;
                         }
                     }
@@ -2126,7 +2176,7 @@ impl Renderer {
                             if let Some((tile, layers, _)) = resolved.layers.get(t_idx as usize)
                                 && let Some(mvt_layer) = self.source_layer(src, layer, layers.as_ref())
                                 && let Some(f) = mvt_layer.features.get(f_idx as usize)
-                                && !push_feature(tile, mvt_layer.extent, f, &mut rects)
+                                && !push_feature(tile, mvt_layer.extent, f_idx as usize, f, &mut rects)
                             {
                                 return false;
                             }
@@ -2140,7 +2190,7 @@ impl Renderer {
                             if let Some((tile, layers, _)) = resolved.layers.get(t_idx as usize)
                                 && let Some(mvt_layer) = self.source_layer(src, layer, layers.as_ref())
                                 && let Some(f) = mvt_layer.features.get(f_idx as usize)
-                                && !push_feature(tile, mvt_layer.extent, f, &mut rects)
+                                && !push_feature(tile, mvt_layer.extent, f_idx as usize, f, &mut rects)
                             {
                                 return false;
                             }
@@ -2158,6 +2208,7 @@ impl Renderer {
         mut rf: Box<RetainedFrame>,
         rects: Vec<[usize; 4]>,
         dirty_sources: Vec<String>,
+        dirty_query_layers: Vec<usize>,
         visible: &[bool],
         clear: Option<[u8; 4]>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
@@ -2281,7 +2332,8 @@ impl Renderer {
                 if !visible[i] || !query::supports_layer(layer.layer_type()) {
                     continue;
                 }
-                let is_dirty = layer.source().is_some_and(|s| dirty_sources.iter().any(|d| d == s));
+                let is_dirty = dirty_query_layers.contains(&i)
+                    || layer.source().is_some_and(|s| dirty_sources.iter().any(|d| d == s));
                 if !is_dirty {
                     if let Some(prev) = prev_layers.get(i).and_then(|l| l.as_ref()) {
                         next_index.push_layer(std::sync::Arc::clone(prev));
@@ -2322,6 +2374,7 @@ impl Renderer {
         rf.pixels = target.px;
         rf.dirty = None;
         rf.dirty_sources.clear();
+        rf.dirty_query_layers.clear();
         self.retained_frame = Some(rf);
         self.last_frame_used_depth = false;
         rgba
@@ -2587,7 +2640,20 @@ impl Renderer {
         if state.is_empty() {
             return;
         }
+        let already_same = self
+            .feature_states
+            .get(source)
+            .and_then(|s| s.map_for(source_layer))
+            .and_then(|m| m.get(id))
+            .is_some_and(|prev| !state.iter().any(|(k, v)| !prev.get(k).is_some_and(|pv| pv.cache_eq(v))));
+        if already_same {
+            return;
+        }
         self.advance_feature_state();
+        let changed_key = [(source.to_owned(), source_layer.map(str::to_owned), id.to_owned())];
+        if self.has_feature_state_size_layer(&changed_key) {
+            let _ = self.record_feature_state_dirty(&changed_key);
+        }
         let entry = self
             .feature_states
             .entry(source.to_owned())
@@ -2595,17 +2661,12 @@ impl Renderer {
             .map_for_mut(source_layer)
             .entry(id.to_owned())
             .or_insert_with(|| std::sync::Arc::new(expression::Object::new()));
-        if !state.iter().any(|(k, v)| !entry.get(k).is_some_and(|prev| prev.cache_eq(v))) {
-            return;
-        }
         let obj = std::sync::Arc::make_mut(entry);
         for (k, v) in state.iter() {
             obj.insert(k.to_owned(), v.clone());
         }
         self.seen_interactive_edit = true;
-        if self.retained_frame.is_none()
-            || !self.record_feature_state_dirty(&[(source.to_owned(), source_layer.map(str::to_owned), id.to_owned())])
-        {
+        if self.retained_frame.is_none() || !self.record_feature_state_dirty(&changed_key) {
             self.invalidate_frame();
         }
     }
@@ -2637,6 +2698,19 @@ impl Renderer {
         key: Option<&str>,
     ) {
         self.advance_feature_state();
+        let single_changed = id.and_then(|fid| {
+            let obj = self.feature_states.get(source)?.map_for(source_layer)?.get(fid)?;
+            let will_remove = match key {
+                None => true,
+                Some(k) => obj.contains_key(k),
+            };
+            will_remove.then(|| [(source.to_owned(), source_layer.map(str::to_owned), fid.to_owned())])
+        });
+        if let Some(changed_key) = &single_changed
+            && self.has_feature_state_size_layer(changed_key)
+        {
+            let _ = self.record_feature_state_dirty(changed_key);
+        }
         let Some(src) = self.feature_states.get_mut(source) else {
             return;
         };
@@ -2686,13 +2760,7 @@ impl Renderer {
             self.seen_interactive_edit = true;
             if !(single_id
                 && self.retained_frame.is_some()
-                && id.is_some_and(|fid| {
-                    self.record_feature_state_dirty(&[(
-                        source.to_owned(),
-                        source_layer.map(str::to_owned),
-                        fid.to_owned(),
-                    )])
-                }))
+                && single_changed.as_ref().is_some_and(|k| self.record_feature_state_dirty(k)))
             {
                 self.invalidate_frame();
             }
@@ -2706,6 +2774,11 @@ impl Renderer {
             let empty = HashMap::default();
             let diff =
                 self.retained_frame.is_some().then(|| diff_feature_states(&self.feature_states, &empty, 8)).flatten();
+            if let Some(changed) = diff.as_deref()
+                && self.has_feature_state_size_layer(changed)
+            {
+                let _ = self.record_feature_state_dirty(changed);
+            }
             self.feature_states.clear();
             self.seen_interactive_edit = true;
             if !diff.as_deref().is_some_and(|changed| self.record_feature_state_dirty(changed)) {
@@ -2746,6 +2819,9 @@ impl Renderer {
             match diff_feature_states(&self.feature_states, &next, 8) {
                 Some(changed) if changed.is_empty() => {}
                 Some(changed) => {
+                    if self.has_feature_state_size_layer(&changed) {
+                        let _ = self.record_feature_state_dirty(&changed);
+                    }
                     self.feature_states = next;
                     self.seen_interactive_edit = true;
                     if !self.record_feature_state_dirty(&changed) {
@@ -2788,6 +2864,23 @@ impl Renderer {
             let entries = parse_feature_states(json)?;
             let changes = entries.iter().map(FeatureStateEntry::parse).collect::<Result<Vec<_>, _>>()?;
             let track = self.retained_frame.is_some() && changes.len() <= 8;
+            if track {
+                let mut preview_keys: Vec<(String, Option<String>, String)> = Vec::new();
+                for FeatureStateEntry { source, layer, id, state } in &changes {
+                    let prev = self.feature_states.get(*source).and_then(|s| s.map_for(*layer)).and_then(|m| m.get(id));
+                    let will_change = match (prev, state) {
+                        (Some(p), Some(s)) => !p.cache_eq(s),
+                        (None, Some(_)) | (Some(_), None) => true,
+                        (None, None) => false,
+                    };
+                    if will_change {
+                        preview_keys.push(((*source).to_owned(), layer.map(str::to_owned), id.clone()));
+                    }
+                }
+                if self.has_feature_state_size_layer(&preview_keys) {
+                    let _ = self.record_feature_state_dirty(&preview_keys);
+                }
+            }
             let mut dirty_keys: Vec<(String, Option<String>, String)> = Vec::new();
             let mut any_changed = false;
             for FeatureStateEntry { source, layer, id, state } in changes {
@@ -4593,7 +4686,17 @@ impl Renderer {
             let mut rf = self.retained_frame.take().unwrap();
             let rects = rf.dirty.take().unwrap_or_default();
             let dirty_sources = std::mem::take(&mut rf.dirty_sources);
-            return Ok(self.render_dirty_regions(rf, rects, dirty_sources, &visible, clear, raster_animation, index));
+            let dirty_query_layers = std::mem::take(&mut rf.dirty_query_layers);
+            return Ok(self.render_dirty_regions(
+                rf,
+                rects,
+                dirty_sources,
+                dirty_query_layers,
+                &visible,
+                clear,
+                raster_animation,
+                index,
+            ));
         }
         self.retained_frame = None;
         let t = inner_view.as_ref().unwrap_or(&self.transform);
@@ -5167,6 +5270,7 @@ impl Renderer {
                         tile_id_indexes: HashMap::default(),
                         dirty: None,
                         dirty_sources: Vec::new(),
+                        dirty_query_layers: Vec::new(),
                     }));
                     bytes
                 } else {
@@ -5186,6 +5290,7 @@ impl Renderer {
                         tile_id_indexes: HashMap::default(),
                         dirty: None,
                         dirty_sources: Vec::new(),
+                        dirty_query_layers: Vec::new(),
                     }));
                     bytes
                 } else {
@@ -12982,35 +13087,237 @@ mod tests {
             }
         }
 
-        // Geometry-changing feature-state (`circle-radius` depends on feature-state) falls back cleanly.
+        // Geometry-changing feature-state (`circle-radius` depends on feature-state) uses dirty
+        // regions covering both pre- and post-mutation radii, and refreshes only that layer's index.
         let growing_style = serde_json::json!({
             "version": 8,
-            "sources": { "pts": { "type": "geojson", "data": { "type": "FeatureCollection", "features": pts } } },
+            "sources": {
+                "polys": { "type": "geojson", "data": polys },
+                "pts": { "type": "geojson", "data": { "type": "FeatureCollection", "features": pts } }
+            },
             "layers": [
                 { "id": "bg", "type": "background", "paint": { "background-color": "#ffffff" } },
+                { "id": "bg-poly", "type": "fill", "source": "polys", "paint": { "fill-color": "#e2e8f0" } },
                 {
                     "id": "pt-grow", "type": "circle", "source": "pts",
                     "paint": {
                         "circle-radius": ["case", ["boolean", ["feature-state", "hover"], false], 12, 4],
-                        "circle-color": "#2b6cb0"
+                        "circle-color": ["case", ["boolean", ["feature-state", "hover"], false], "#e53e3e", "#2b6cb0"]
                     }
                 }
             ]
         })
         .to_string();
         let view = views[0];
+        let full_req = serde_json::json!({ "bounds": [0, 0, view.width, view.height] }).to_string();
         let mut r = Renderer::new(&growing_style, view).unwrap();
         r.enable_feature_queries();
         r.set_feature_states_json(Some(r#"[{"source":"pts","id":28,"state":{"hover":true}}]"#)).unwrap();
         let _ = r.render().unwrap();
-        assert!(r.retained_frame.is_some());
+        let _ = r.take_feature_index();
+        let saved_poly = std::sync::Arc::clone(
+            r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap(),
+        );
         r.set_feature_states_json(Some(r#"[{"source":"pts","id":36,"state":{"hover":true}}]"#)).unwrap();
-        assert!(r.retained_frame.is_none());
+        assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
         let got = r.render().unwrap();
+        let idx = r.take_feature_index().unwrap();
+        let after_poly = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&saved_poly, after_poly), "untouched fill layer index should be reused");
         let mut fresh = Renderer::new(&growing_style, view).unwrap();
         fresh.enable_feature_queries();
         fresh.set_feature_states_json(Some(r#"[{"source":"pts","id":36,"state":{"hover":true}}]"#)).unwrap();
         assert_eq!(got, fresh.render().unwrap());
+        let fresh_idx = fresh.take_feature_index().unwrap();
+        assert_eq!(idx.query_json(&full_req).unwrap(), fresh_idx.query_json(&full_req).unwrap());
+    }
+
+    #[test]
+    fn dirty_region_data_driven_and_feature_state_sizes_match_fresh_renders() {
+        let view = View {
+            center: [0.0, 51.5],
+            zoom: 14.5,
+            bearing: 17.0,
+            width: 256,
+            height: 256,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {
+                "roads": {
+                    "type": "geojson",
+                    "tolerance": 0,
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "type": "Feature",
+                                "id": 1,
+                                "properties": {"class": "primary"},
+                                "geometry": {"type": "LineString", "coordinates": [[-0.001, 51.499], [0.0, 51.500], [0.001, 51.499]]}
+                            },
+                            {
+                                "type": "Feature",
+                                "id": 2,
+                                "properties": {"class": "minor"},
+                                "geometry": {"type": "LineString", "coordinates": [[-0.001, 51.5015], [0.001, 51.5015]]}
+                            }
+                        ]
+                    }
+                },
+                "pts": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {"type": "Feature", "id": 10, "properties": {"sz": 4}, "geometry": {"type": "Point", "coordinates": [-0.001, 51.5]}},
+                            {"type": "Feature", "id": 11, "properties": {"sz": 7}, "geometry": {"type": "Point", "coordinates": [0.001, 51.5]}}
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#f8fafc"}},
+                {
+                    "id": "dd-roads",
+                    "type": "line",
+                    "source": "roads",
+                    "layout": {"line-join": "round", "line-cap": "round"},
+                    "paint": {
+                        "line-width": ["match", ["get", "class"], "primary", 8, "minor", 3, 2],
+                        "line-color": ["case", ["boolean", ["feature-state", "hover"], false], "#dd6b20", "#4a5568"]
+                    }
+                },
+                {
+                    "id": "grow-roads",
+                    "type": "line",
+                    "source": "roads",
+                    "layout": {"line-join": "miter", "line-miter-limit": 2},
+                    "paint": {
+                        "line-width": ["case", ["boolean", ["feature-state", "wide"], false], 10, 0],
+                        "line-color": "#e53e3e"
+                    }
+                },
+                {
+                    "id": "grow-pts",
+                    "type": "circle",
+                    "source": "pts",
+                    "paint": {
+                        "circle-radius": ["case", ["boolean", ["feature-state", "active"], false], 11, ["get", "sz"]],
+                        "circle-color": ["case", ["boolean", ["feature-state", "active"], false], "#38a169", "#3182ce"]
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let full_req = serde_json::json!({ "bounds": [0, 0, view.width, view.height] }).to_string();
+        for queryable in [true, false] {
+            let mut r = Renderer::new(&style, view).unwrap();
+            if queryable {
+                r.enable_feature_queries();
+            }
+            let _ = r.render().unwrap();
+            // Step 1: initial feature-state (enables frame retention).
+            let mut rev =
+                r.sync_feature_states_json(0, r#"[{"source":"roads","id":1,"state":{"hover":true}}]"#).unwrap();
+            let _ = r.render().unwrap();
+            let _ = r.take_feature_index();
+            let saved_dd_road = r
+                .retained_frame
+                .as_ref()
+                .unwrap()
+                .query_layers
+                .as_ref()
+                .map(|qls| std::sync::Arc::clone(qls[1].as_ref().unwrap()));
+
+            // Step 2: hover data-driven road 2 (no feature-state size change -> ALL LayerIndex reused!).
+            rev = r
+                .sync_feature_states_json(
+                    rev,
+                    r#"[{"source":"roads","id":1,"state":null},{"source":"roads","id":2,"state":{"hover":true}}]"#,
+                )
+                .unwrap();
+            assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+            let px2 = r.render().unwrap();
+            let idx2 = r.take_feature_index();
+            if let Some(saved) = &saved_dd_road {
+                let after = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap();
+                assert!(
+                    std::sync::Arc::ptr_eq(saved, after),
+                    "data-driven line-width color hover must reuse LayerIndex"
+                );
+            }
+            let mut fresh2 = Renderer::new(&style, view).unwrap();
+            if queryable {
+                fresh2.enable_feature_queries();
+            }
+            fresh2.set_feature_states_json(Some(r#"[{"source":"roads","id":2,"state":{"hover":true}}]"#)).unwrap();
+            assert_eq!(px2, fresh2.render().unwrap(), "step 2 queryable={queryable}");
+            if let (Some(i2), Some(fi2)) = (idx2, fresh2.take_feature_index()) {
+                assert_eq!(i2.query_json(&full_req).unwrap(), fi2.query_json(&full_req).unwrap());
+            }
+
+            // Step 3: widen road 1 from 0 -> 10 AND grow pt 10 from 4 -> 11 via set_feature_state.
+            let mut wide = expression::Object::new();
+            wide.insert("wide".into(), expression::Value::Bool(true));
+            r.set_feature_state("roads", None, "1", &wide);
+            let mut active = expression::Object::new();
+            active.insert("active".into(), expression::Value::Bool(true));
+            r.set_feature_state("pts", None, "10", &active);
+            assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+            let px3 = r.render().unwrap();
+            let idx3 = r.take_feature_index();
+            if let Some(saved) = &saved_dd_road {
+                let after = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap();
+                assert!(std::sync::Arc::ptr_eq(saved, after), "untouched dd-roads LayerIndex must stay reused");
+            }
+            let mut fresh3 = Renderer::new(&style, view).unwrap();
+            if queryable {
+                fresh3.enable_feature_queries();
+            }
+            fresh3
+                .set_feature_states_json(Some(
+                    r#"[{"source":"roads","id":2,"state":{"hover":true}},{"source":"roads","id":1,"state":{"wide":true}},{"source":"pts","id":10,"state":{"active":true}}]"#,
+                ))
+                .unwrap();
+            assert_eq!(px3, fresh3.render().unwrap(), "step 3 queryable={queryable}");
+            if let (Some(i3), Some(fi3)) = (idx3, fresh3.take_feature_index()) {
+                assert_eq!(i3.query_json(&full_req).unwrap(), fi3.query_json(&full_req).unwrap());
+            }
+
+            // Step 4: shrink road 1 back 10 -> 0 via remove_feature_state AND clear all via clear_feature_states.
+            r.remove_feature_state("roads", None, Some("1"), Some("wide"));
+            assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+            let px4 = r.render().unwrap();
+            let mut fresh4 = Renderer::new(&style, view).unwrap();
+            if queryable {
+                fresh4.enable_feature_queries();
+            }
+            fresh4
+                .set_feature_states_json(Some(
+                    r#"[{"source":"roads","id":2,"state":{"hover":true}},{"source":"pts","id":10,"state":{"active":true}}]"#,
+                ))
+                .unwrap();
+            assert_eq!(px4, fresh4.render().unwrap(), "step 4 queryable={queryable}");
+
+            r.clear_feature_states();
+            assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+            let px5 = r.render().unwrap();
+            let idx5 = r.take_feature_index();
+            let mut fresh5 = Renderer::new(&style, view).unwrap();
+            if queryable {
+                fresh5.enable_feature_queries();
+            }
+            assert_eq!(px5, fresh5.render().unwrap(), "step 5 queryable={queryable}");
+            if let (Some(i5), Some(fi5)) = (idx5, fresh5.take_feature_index()) {
+                assert_eq!(i5.query_json(&full_req).unwrap(), fi5.query_json(&full_req).unwrap());
+            }
+            let _ = rev;
+        }
     }
 
     #[test]
