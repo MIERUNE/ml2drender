@@ -276,3 +276,33 @@ A fixed-origin pan typically reuses fill buckets. Two pan runs measured −0.14%
 All 121 world-view pairs and 540 Berlin pairs matched RGBA byte for byte. Final Wasm linear memory capacity was unchanged, including 31.375 MiB for Orthographic drag. The module grew from 1,787,789 to 1,787,937 bytes with `gzip -9n` (+148 bytes). Compare timings within each pair of builds, as machine load varied across experiments.
 
 Two separate thin-line trials were excluded. Switching scanline indices to pointer-sized integers and skipping single-point runs together slowed Orthographic pans by 3–4% against `764c7c3`. Forcing the join and segment rasterization functions inline against `bec1b17` saved 1–2% on those pans but increased the module by 250 compressed bytes and showed a 2.1% slowdown on the Berlin Web Mercator LRU run.
+
+## Leaving out points of thin lines
+
+A world view has far more line points than pixels. Panning the spherical Orthographic view above draws about 222,000 thin segments a frame. Of these, 82% are shorter than half a pixel and 67% shorter than a quarter. None are off screen. Each still costs a join and a few rows of clipping.
+
+A projected view now leaves out points while the line stays within 0.05 px of all of them. That is slightly less than one unit of an 8192-unit tile drawn at 512 px. Ordinary Web Mercator is unchanged. One pass over the points is enough: it keeps the range of directions from the last kept point that pass close enough to every point since.
+
+| Tolerance | Segments left, Orthographic | Azimuthal Equidistant | Robinson |
+| --- | ---: | ---: | ---: |
+| None | 222,314 | 61,408 | 189,292 |
+| 0.005 px | 181,072 | 55,954 | 167,301 |
+| 0.02 px | 148,550 | 54,576 | 158,042 |
+| 0.05 px | 114,672 | 50,326 | 137,339 |
+| 0.1 px | 83,012 | 44,144 | 109,477 |
+
+These counts come from a temporary counter with a slower exhaustive search, so the renderer keeps slightly different numbers.
+
+Times are median milliseconds at 1400 × 800, compared with `71ccb28`. Each is the median of three alternating runs of nine frames.
+
+| View | Still | Pan | Center |
+| --- | ---: | ---: | ---: |
+| Orthographic, zoom 2.29 | 48.8 → 42.5 | 53.2 → 47.1 | 94.2 → 89.7 |
+| Robinson world, zoom 1.3 | 39.1 → 37.2 | 46.8 → 44.9 | 93.9 → 90.2 |
+| Azimuthal Equidistant world, zoom 0.67 | 33.4 → 32.7 | 69.0 → 68.4 | 117.1 → 117.3 |
+
+A Berlin view at zoom 15 in EPSG:3035 and EPSG:8857 is identical and takes as long as before (11.5 ms in both). City tiles are drawn from their four corners there, without this step.
+
+Over 12 panned frames, 0.75% of the pixels change in the Orthographic view, 0.46% in Robinson and 0.15% in Azimuthal Equidistant. At most 0.12% change by more than 16 of 255. Against a render at four times the resolution, the changed pixels are as close as before (mean error 11.5 for both in Orthographic, 14.8 before and 14.5 after in Robinson). At 0.1 px they are slightly further away.
+
+A ring keeps all its points if fewer than three segments would be left. A first version did not do this, and small islands lost half of their outline. The module grew by 470 bytes with `gzip -9n` (1,804,742 to 1,805,212 bytes).

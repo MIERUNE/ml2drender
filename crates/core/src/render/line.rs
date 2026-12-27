@@ -1165,6 +1165,10 @@ impl LineGeom {
     }
 }
 
+/// How far a thin line may move when a projected view leaves out some of its points. World views
+/// have many segments per pixel, and each costs a join and a few rows.
+const SIMPLIFY_PX: f64 = 0.05;
+
 /// A tile in a PROJJSON view, for `PathPainter`.
 struct WarpedTile<'a> {
     warp: &'a crate::reproject::Warp,
@@ -1339,12 +1343,14 @@ impl<'a> WarpedTile<'a> {
             } else {
                 scratch.clear_pts();
                 path[start..=k].iter().for_each(|p| scratch.push_visible(p.1));
+                scratch.simplify(SIMPLIFY_PX);
                 painter.draw_run(target, mask, is_polygon, [cut[0] || start > 0, true], scratch, None);
             }
             start = k + 1;
         }
         scratch.clear_pts();
         path[start..].iter().chain(&path[..first]).for_each(|p| scratch.push_visible(p.1));
+        scratch.simplify(SIMPLIFY_PX);
         painter.draw_run(target, mask, is_polygon, [start > 0 || cut[0], first > 0 || cut[1]], scratch, None);
     }
 }

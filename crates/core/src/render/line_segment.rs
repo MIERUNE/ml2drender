@@ -90,6 +90,7 @@ pub(super) struct Scratch {
     dirs: Vec<[f64; 2]>,
     // Incoming and outgoing distance can differ at a restart, even at the same point.
     distances: Vec<[f64; 2]>,
+    simplified: Vec<[f64; 2]>,
 }
 
 #[derive(Clone, Copy)]
@@ -126,6 +127,50 @@ impl Scratch {
     pub(super) fn push_pt(&mut self, sp: [f64; 2]) {
         if self.pts.last() != Some(&sp) {
             self.pts.push(sp);
+        }
+    }
+
+    /// Drop points that stay within `tolerance` of the line drawn without them. The first and last
+    /// points stay, and so does a ring that would have fewer than the three segments it needs to
+    /// join up.
+    ///
+    /// `cone` has the directions from the last kept point that pass within the tolerance of every
+    /// point since, so each point is looked at once.
+    pub(super) fn simplify(&mut self, tolerance: f64) {
+        let [first, .., end] = self.pts[..] else { return };
+        let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+        let out = &mut self.simplified;
+        out.clear();
+        out.push(first);
+        let (mut from, mut last) = (first, first);
+        let mut cone: Option<[[f64; 2]; 2]> = None;
+        // Squared distance of `last` from `from`.
+        let mut reach = 0.0;
+        for &p in &self.pts[1..] {
+            let mut d = [p[0] - from[0], p[1] - from[1]];
+            let mut len2 = d[0] * d[0] + d[1] * d[1];
+            // A chord to a nearer point could miss the end of a hairpin.
+            if len2 < reach || cone.is_some_and(|[lo, hi]| cross(lo, d) < 0.0 || cross(d, hi) < 0.0) {
+                out.push(last);
+                from = last;
+                cone = None;
+                d = [p[0] - from[0], p[1] - from[1]];
+                len2 = d[0] * d[0] + d[1] * d[1];
+            }
+            last = p;
+            reach = len2;
+            if len2 > tolerance * tolerance {
+                let side = tolerance / len2.sqrt();
+                let (lo, hi) = ([d[0] + d[1] * side, d[1] - d[0] * side], [d[0] - d[1] * side, d[1] + d[0] * side]);
+                cone = Some(match cone {
+                    Some([a, b]) => [if cross(a, lo) > 0.0 { lo } else { a }, if cross(hi, b) > 0.0 { hi } else { b }],
+                    None => [lo, hi],
+                });
+            }
+        }
+        out.push(end);
+        if first != end || out.len() > 3 {
+            std::mem::swap(&mut self.pts, &mut self.simplified);
         }
     }
 }
@@ -930,6 +975,67 @@ mod tests {
         assert_eq!(s.distances, [[0., 0.], [17000., 0.], [32., 32.]]);
         s.clear_pts();
         assert!(s.distances.is_empty());
+    }
+
+    #[test]
+    fn simplified_lines_stay_within_the_tolerance_and_keep_their_ends() {
+        let distance = |p: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+            let (d, e) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+            let len2 = d[0] * d[0] + d[1] * d[1];
+            let t = if len2 > 0.0 { ((e[0] * d[0] + e[1] * d[1]) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            (e[0] - d[0] * t).hypot(e[1] - d[1] * t)
+        };
+        // A walk whose steps and turns run from far below the tolerance to far above it.
+        let mut seed = 1u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from(seed >> 8) / f64::from(1 << 24)
+        };
+        let mut dropped = 0;
+        for turn in [0.0, 0.02, 0.3, 2.0, 6.3] {
+            for step in [0.004, 0.04, 0.4, 4.0] {
+                let mut s = Scratch::default();
+                let (mut p, mut angle) = ([100.0, 100.0], 0.0f64);
+                for _ in 0..500 {
+                    s.push_pt(p);
+                    angle += (random() - 0.5) * turn;
+                    let len = random() * step;
+                    p = [p[0] + angle.cos() * len, p[1] + angle.sin() * len];
+                }
+                let all = s.pts.clone();
+                s.simplify(0.05);
+                assert_eq!((s.pts.first(), s.pts.last()), (all.first(), all.last()));
+                dropped += all.len() - s.pts.len();
+                // The kept points are points of the line, in order. Those between two are near their chord.
+                let mut at = 0;
+                for pair in s.pts.array_windows::<2>() {
+                    let len = 1 + all[at + 1..].iter().position(|p| p == &pair[1]).unwrap();
+                    for &p in &all[at..=at + len] {
+                        let d = distance(p, pair[0], pair[1]);
+                        assert!(d <= 0.05 + 1e-9, "turn {turn}, step {step}: {d}");
+                    }
+                    at += len;
+                }
+                assert_eq!(at, all.len() - 1);
+            }
+        }
+        assert!(dropped > 3000, "{dropped}");
+    }
+
+    #[test]
+    fn simplified_lines_keep_hairpins_and_small_rings() {
+        let simplify = |points: &[[f64; 2]]| {
+            let mut s = Scratch::default();
+            points.iter().for_each(|&p| s.push_pt(p));
+            s.simplify(0.05);
+            s.pts
+        };
+        assert_eq!(simplify(&[[0., 0.], [1., 0.], [3., 0.], [2., 0.]]), [[0., 0.], [3., 0.], [2., 0.]]);
+        // With two segments left, a ring would no longer join up at its first point.
+        let ring = [[0., 0.], [0.3, 0.02], [0.6, 0.], [0.3, -0.02], [0., 0.]];
+        assert_eq!(simplify(&ring), ring);
+        let square = [[0., 0.], [0.5, 0.], [1., 0.], [1., 1.], [0., 1.], [0., 0.]];
+        assert_eq!(simplify(&square), [[0., 0.], [1., 0.], [1., 1.], [0., 1.], [0., 0.]]);
     }
 
     #[test]
