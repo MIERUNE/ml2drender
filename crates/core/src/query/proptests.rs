@@ -120,3 +120,27 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn globe_line_hits_cross_the_antimeridian_with_the_stroke() {
+    // The line ends just east of the antimeridian, and its round cap is drawn on both sides.
+    let line = json!({"type": "LineString", "coordinates": [[-178.5, 0.0], [-150.0, 0.0]]});
+    let view = View { center: [180.0, 0.0], tiled: false, ..View::tile(0, 0, 0, SIZE) };
+    let layers = json!([{
+        "id": "l", "type": "line", "source": "s", "layout": {"line-cap": "round"}, "paint": {"line-width": 12}
+    }]);
+    let (pixels, index) = draw(&[line], true, view, layers);
+    let mut west = 0;
+    for x in 110..150 {
+        let hit = query(&index, [x as f64 + 0.5, 128.5, x as f64 + 0.5, 128.5]) != "[]";
+        match pixels[(128 * SIZE as usize + x) * 4 + 3] {
+            255 => {
+                assert!(hit, "no hit at {x}");
+                west += u32::from(x < 128);
+            }
+            0 => assert!(!hit, "a hit on nothing at {x}"),
+            _ => {}
+        }
+    }
+    assert!(west > 0);
+}

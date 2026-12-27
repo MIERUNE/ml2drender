@@ -87,7 +87,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Property tests
         run: |
-          if [ "$EXPLORE" = true ]; then export PROPTEST_CASES=8192; else export PROPTEST_CASES=2048; fi
+          if [ "$EXPLORE" = true ]; then export PROPTEST_CASES=8192; else export PROPTEST_CASES=2048 PROPTEST_RNG_SEED=1; fi
           cargo test --release --locked -p ml2drender proptests
       - run: pnpm build:wasm
       # A failure prints the seed and the declarations.
