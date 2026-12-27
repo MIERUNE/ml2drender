@@ -1014,6 +1014,8 @@ pub struct Renderer {
     clock: u64,
     prepared_base: Option<Box<PreparedBase>>,
     seen_interactive_edit: bool,
+    // Unlike an edit, a pan only warrants retention while consecutive views overlap.
+    retain_for_pan: bool,
     retained_frame: Option<Box<RetainedFrame>>,
     view: View,
     /// MapLibre map option `maxZoom` (default 22).
@@ -1653,6 +1655,7 @@ impl Renderer {
             clock: 0,
             prepared_base: None,
             seen_interactive_edit: false,
+            retain_for_pan: false,
             retained_frame: None,
             view,
             max_zoom: 22.0,
@@ -1882,7 +1885,7 @@ impl Renderer {
         if self.scene_capture {
             return false;
         }
-        if !self.seen_interactive_edit
+        if !(self.seen_interactive_edit || self.retain_for_pan)
             || !self.keep_buckets
             || self.view.tiled
             || self.view.margin != 0
@@ -2395,20 +2398,8 @@ impl Renderer {
         true
     }
 
-    /// Attempt to preserve a clean retained frame across a pure flat-Mercator integer-pixel pan
-    /// by shifting `rf.pixels` in place and marking only the newly exposed 1–2 border strips as
-    /// dirty rectangles. Returns `false` if any exactness precondition fails (dropping `rf` cleanly).
-    fn try_scroll_blit(&mut self, mut rf: Box<RetainedFrame>, old_t: &Transform) -> bool {
-        if rf.dirty.is_some()
-            || !rf.dirty_sources.is_empty()
-            || !rf.dirty_query_layers.is_empty()
-            || self.fades.is_some()
-            || self.raster_fades.is_some()
-            || !self.can_record_dirty_on(&rf)
-            || !self.scroll_blit_layers_eligible()
-        {
-            return false;
-        }
+    // Check overlap before paying to retain the first frame of a pan.
+    fn scroll_blit_shift(&self, old_t: &Transform) -> Option<(isize, isize)> {
         let new_t = &self.transform;
         if old_t.zoom != new_t.zoom
             || old_t.bearing_deg != new_t.bearing_deg
@@ -2417,33 +2408,54 @@ impl Renderer {
             || old_t.height != new_t.height
             || old_t.identity != new_t.identity
         {
-            return false;
+            return None;
         }
         let old_s = old_t.world_to_screen(old_t.center);
         let new_s = new_t.world_to_screen(old_t.center);
         let dx_f = new_s[0] - old_s[0];
         let dy_f = new_s[1] - old_s[1];
         if !(dx_f.is_finite() && dy_f.is_finite()) {
-            return false;
+            return None;
         }
         let dx = dx_f.round();
         let dy = dy_f.round();
         if (dx_f - dx).abs() > 1e-4 || (dy_f - dy).abs() > 1e-4 {
-            return false;
+            return None;
         }
         let (sx, sy) = (dx as isize, dy as isize);
         if sx == 0 && sy == 0 {
-            return false;
+            return None;
         }
-        let (w, h) = (rf.w, rf.h);
+        let w = (new_t.width * new_t.pixel_ratio).round() as usize;
+        let h = (new_t.height * new_t.pixel_ratio).round() as usize;
+        let area = w.checked_mul(h)?;
         let (ax, ay) = (sx.unsigned_abs(), sy.unsigned_abs());
         if ax >= w || ay >= h {
-            return false;
+            return None;
         }
         let overlap = (w - ax) * (h - ay);
-        if w * h - overlap > w * h / 2 {
+        if area - overlap > area / 2 {
+            return None;
+        }
+        Some((sx, sy))
+    }
+
+    /// Attempt to preserve a clean retained frame across a pure flat-Mercator integer-pixel pan
+    /// by shifting `rf.pixels` in place and marking only the newly exposed 1–2 border strips as
+    /// dirty rectangles. Returns `false` if any exactness precondition fails (dropping `rf` cleanly).
+    fn try_scroll_blit(&mut self, mut rf: Box<RetainedFrame>, (sx, sy): (isize, isize)) -> bool {
+        if rf.dirty.is_some()
+            || !rf.dirty_sources.is_empty()
+            || !rf.dirty_query_layers.is_empty()
+            || self.fades.is_some()
+            || self.raster_fades.is_some()
+            || !self.can_record_dirty_on(&rf)
+        {
             return false;
         }
+        let new_t = &self.transform;
+        let (w, h) = (rf.w, rf.h);
+        let (ax, ay) = (sx.unsigned_abs(), sy.unsigned_abs());
         let copy_w = w - ax;
         let src_x0 = if sx < 0 { ax } else { 0 };
         let dst_x0 = if sx > 0 { ax } else { 0 };
@@ -2753,6 +2765,7 @@ impl Renderer {
     }
 
     fn rebuild_transform(&mut self) {
+        self.retain_for_pan = false;
         self.invalidate_frame();
         *self.glyph_plan.get_mut() = None;
         let v = self.view;
@@ -2860,7 +2873,8 @@ impl Renderer {
             }
         }
         let same_pan_params = prev_view.is_some_and(|pv| {
-            self.projected.is_none()
+            self.keep_buckets
+                && self.projected.is_none()
                 && !tiled
                 && !view.tiled
                 && pv.zoom == view.zoom
@@ -2878,11 +2892,12 @@ impl Renderer {
         self.apply_style_projection(view);
         if let Some(old_t) = old_transform
             && self.projected.is_none()
+            && let Some(shift) = self.scroll_blit_shift(&old_t)
             && self.scroll_blit_layers_eligible()
         {
-            self.seen_interactive_edit = true;
+            self.retain_for_pan = true;
             if let Some(rf) = saved_rf {
-                let _ = self.try_scroll_blit(rf, &old_t);
+                let _ = self.try_scroll_blit(rf, shift);
             }
         }
     }
@@ -14573,7 +14588,14 @@ mod tests {
             // Frame 0: cold render does NOT retain RetainedFrame.
             let _ = r.render().unwrap();
             assert!(r.retained_frame.is_none());
-            // First pan enables retention on Frame 1.
+            // A pan with no reusable pixels must not enable retention.
+            r.set_view(pan_by(v0, -256.0, 0.0));
+            r.render().unwrap();
+            assert!(r.retained_frame.is_none());
+            r.set_view(v0);
+            r.render().unwrap();
+            assert!(r.retained_frame.is_none());
+            // First small pan enables retention.
             let mut cur = pan_by(v0, -8.0, 0.0);
             r.set_view(cur);
             let _ = r.render().unwrap();
@@ -14602,7 +14624,9 @@ mod tests {
                     max_ch_diff <= 1 && diff_px <= 2,
                     "bearing={bearing} q={queryable} pan ({dx},{dy}) mismatch: max_ch_diff={max_ch_diff}, diff_px={diff_px}"
                 );
-                if let (Some(got), Some(exp)) = (idx, fresh.take_feature_index()) {
+                if queryable {
+                    let got = idx.unwrap();
+                    let exp = fresh.take_feature_index().unwrap();
                     assert_eq!(got.query_json(full_req).unwrap(), exp.query_json(full_req).unwrap());
                 }
             }
@@ -14612,6 +14636,15 @@ mod tests {
             assert!(r.retained_frame.is_none(), "fractional pan must drop retained frame");
             let px = r.render().unwrap();
             assert_eq!(px, Renderer::new(&style, cur).unwrap().render().unwrap());
+            assert!(r.retained_frame.is_none(), "fractional pan must not re-arm retention");
+
+            // At half overlap we still retain. One more pixel on either axis disqualifies the next pan.
+            for (dx, dy, retain) in [(128.0, 0.0, true), (128.0, 1.0, false), (0.0, 1.0, true), (0.0, 256.0, false)] {
+                cur = pan_by(cur, dx, dy);
+                r.set_view(cur);
+                r.render().unwrap();
+                assert_eq!(r.retained_frame.is_some(), retain, "pan ({dx},{dy})");
+            }
         }
     }
 }
