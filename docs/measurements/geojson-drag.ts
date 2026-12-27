@@ -42,11 +42,13 @@ async function run(points: boolean, queryable: boolean) {
       async function draw(k: number) {
         const session = sessions[k];
         const start = performance.now();
-        await session.submit({ style, view });
+        const submission = await session.submit({ style, view });
         const submitted = performance.now();
         const frame = (await session.render())!;
-        session.present(frame, () => {});
+        const presented = session.present(frame, () => {});
         const end = performance.now();
+        assert.equal(submission.status, 'applied');
+        assert.equal(presented, true);
         if (step >= 3) {
           times[k].submit.push(submitted - start);
           times[k].draw.push(end - submitted);
