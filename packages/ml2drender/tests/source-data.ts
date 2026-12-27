@@ -242,6 +242,55 @@ export async function checkSourceData(create: (options?: InitOptions & SnapshotO
     const capturedProxy = capture(proxied, base) as Record<string, unknown>;
     assert.deepEqual({ ...capturedProxy }, { a: 1, c: 99 });
     assert.deepEqual(reads, { a: 1, b: 1, c: 1 });
+
+    // Large immutable array fast path (>= 64 elements): in-place replace, append/remove,
+    // sparse/undefined normalization, and WeakMap isolation across sessions.
+    const bigWm = new WeakMap<object, unknown>();
+    const bigRaw = Array.from({ length: 80 }, (_, i) => ({
+      type: 'Feature' as const,
+      id: i + 1,
+      properties: { n: i },
+      geometry: { type: 'Point' as const, coordinates: [i * 0.01, 0] },
+    }));
+    const big0 = capture(mk(bigRaw), undefined, bigWm) as StyleSpecification;
+    const bigFeats0 = (big0.sources.s as { data: { features: unknown[] } }).data.features;
+    const bigReplaced = bigRaw.slice();
+    bigReplaced[40] = {
+      type: 'Feature' as const,
+      id: 41,
+      properties: { n: 999 },
+      geometry: { type: 'Point' as const, coordinates: [1, 1] },
+    };
+    const big1 = capture(mk(bigReplaced), big0, bigWm) as StyleSpecification;
+    const bigFeats1 = (big1.sources.s as { data: { features: { properties: { n: number } }[] } }).data.features;
+    assert.equal(bigFeats1[0], bigFeats0[0]);
+    assert.equal(bigFeats1[79], bigFeats0[79]);
+    assert.equal(bigFeats1[40].properties.n, 999);
+    // Append preserves prefix element identities.
+    const bigAppended = [...bigReplaced, {
+      type: 'Feature' as const,
+      id: 81,
+      properties: { n: 80 },
+      geometry: { type: 'Point' as const, coordinates: [2, 2] },
+    }];
+    const big2 = capture(mk(bigAppended), big1, bigWm) as StyleSpecification;
+    const bigFeats2 = (big2.sources.s as { data: { features: unknown[] } }).data.features;
+    assert.equal(bigFeats2.length, 81);
+    assert.equal(bigFeats2[0], bigFeats1[0]);
+    assert.equal(bigFeats2[40], bigFeats1[40]);
+    // Sparse / undefined elements normalize to null consistently.
+    const sparseA: unknown[] = new Array(70);
+    sparseA[0] = { a: 1 };
+    const sparseB: unknown[] = Array.from({ length: 70 }, (_, i) => (i === 0 ? sparseA[0] : null));
+    const capSparseA = capture(sparseA, undefined, bigWm) as unknown[];
+    const capSparseB = capture(sparseB, capSparseA, bigWm) as unknown[];
+    assert.equal(capSparseB, capSparseA);
+    // Mutable mode (no WeakMap) must still detect in-place mutation of an earlier raw element.
+    const mutRaw = Array.from({ length: 70 }, (_, i) => ({ v: i }));
+    const mutBase = capture(mutRaw, undefined, bigWm) as { v: number }[];
+    mutRaw[10].v = 777;
+    const mutNext = capture(mutRaw, mutBase) as { v: number }[];
+    assert.equal(mutNext[10].v, 777);
   }
   console.log('ok: inline GeoJSON updates, replay, promoted IDs, displayed queries and rollback');
 }
