@@ -150,6 +150,20 @@ impl GeoJsonIndex {
         self.hidden = Some(Rc::new(hidden));
     }
 
+    /// The bounds of every feature, unless there are more than `limit`. Clusters depend on the zoom
+    /// and have no fixed bounds.
+    pub(crate) fn all_bounds(&self, limit: usize) -> Option<Vec<[f64; 4]>> {
+        if self.cluster.is_some() {
+            return None;
+        }
+        let bounds = |f: &GFeature| [f.min_x, f.min_y, f.max_x, f.max_y];
+        let bounds: Vec<_> = match &self.edits {
+            None => self.features.iter().flatten().take(limit + 1).map(bounds).collect(),
+            Some(rows) => rows.features(&self.features).take(limit + 1).map(bounds).collect(),
+        };
+        (bounds.len() <= limit).then_some(bounds)
+    }
+
     pub(crate) fn prepare_update(&self, upsert: &[J], remove: &[J]) -> Result<Update, Error> {
         let initial = if self.edits.is_none() {
             let hidden = self.hidden.as_ref().ok_or_else(|| Error::Style(
