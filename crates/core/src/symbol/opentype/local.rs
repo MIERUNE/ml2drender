@@ -99,7 +99,7 @@ impl LocalFont {
     }
 
     pub fn new(bytes: &[u8]) -> Option<Self> {
-        let face = super::raster::Face::new(super::decode::sfnt(bytes, super::MAX_FONT_BYTES)?)?;
+        let face = super::raster::Face::new(super::decode::sfnt(bytes, super::MAX_FONT_BYTES)?.into(), &[])?;
         Some(Self { face, scale: Default::default() })
     }
 
@@ -173,7 +173,7 @@ impl super::Faces {
         let normal = host.lookup(stack, text)?;
         // Wait for the same face chosen by requests(), even without a PBF URL.
         if self.has_declarations()
-            && self.candidates(stack, c as u32).next().is_some_and(|id| matches!(self.files[id], super::File::Pending))
+            && self.candidates(stack, c as u32).next().is_some_and(|id| matches!(self.faces[id], super::State::Pending))
         {
             return None;
         }
