@@ -121,9 +121,8 @@ impl Renderer {
             self.fades = None;
             *self.glyph_plan.get_mut() = None;
             self.glyph_urls.get_mut().clear();
-        } else {
-            self.invalidate_frame();
         }
+        self.invalidate_frame();
     }
 
     /// Apply a batch atomically and in order. Each edited layer compiles once.
@@ -396,9 +395,8 @@ impl Renderer {
             if membership {
                 self.glyph_urls.get_mut().clear();
             }
-        } else {
-            self.invalidate_frame();
         }
+        self.invalidate_frame();
         if let Some(style) = detached {
             self.style = Rc::new(style);
         }
@@ -691,6 +689,7 @@ impl Renderer {
                 }
             }
             self.fades = None;
+            self.invalidate_frame();
             *self.glyph_plan.get_mut() = None;
             self.glyph_urls.get_mut().clear();
         }

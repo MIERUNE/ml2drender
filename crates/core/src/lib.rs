@@ -3150,6 +3150,7 @@ impl Renderer {
             self.glyphs.set_external(enabled);
             self.glyph_urls.get_mut().clear();
             *self.glyph_plan.get_mut() = None;
+            self.invalidate_placement();
         }
     }
 
@@ -3160,6 +3161,7 @@ impl Renderer {
             self.glyphs.set_local_ideographs(enabled);
             self.glyph_urls.get_mut().clear();
             *self.glyph_plan.get_mut() = None;
+            self.invalidate_placement();
         }
     }
 
@@ -3232,6 +3234,7 @@ impl Renderer {
         if let Some(fades) = &mut self.fades
             && fades.waiting_for_glyphs
         {
+            self.retained_frame = None;
             fades.placed = None;
         } else {
             self.invalidate_placement();
@@ -3743,6 +3746,7 @@ impl Renderer {
             && let Some(fades) = &mut self.fades
             && fades.waiting_for_glyphs
         {
+            self.retained_frame = None;
             fades.placed = None;
         } else if glyph_key.is_some() {
             // Registered PBF ranges cannot change pixels below the first symbol.

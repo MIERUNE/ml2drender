@@ -483,6 +483,7 @@ impl crate::Renderer {
         }
         *self.glyph_plan.get_mut() = None;
         self.fades = None;
+        self.invalidate_frame();
     }
 }
 
