@@ -1349,6 +1349,36 @@ impl<'a> WarpedTile<'a> {
     }
 }
 
+pub fn query_line(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], clip: [usize; 4], index: &mut crate::FeatureIndex) {
+    index.begin_layer(layer, clip);
+    for tf in tiles {
+        let tile_clip = tf.mask.rectangle_clip(clip).unwrap_or(clip);
+        if tile_clip[0] >= tile_clip[2] || tile_clip[1] >= tile_clip[3] {
+            continue;
+        }
+        let cached = tf.cached_geometry::<LineBucket>(layer, ctx, 0.0, false);
+        if cached.as_deref().is_some_and(LineBucket::is_empty) {
+            continue;
+        }
+        if cached.is_none() && ctx.known_empty(layer, tf.tile) {
+            tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, true));
+            continue;
+        }
+        let bucket = match cached {
+            Some(bucket) => bucket,
+            None => {
+                let bucket = tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, true));
+                if bucket.is_empty() {
+                    continue;
+                }
+                bucket
+            }
+        };
+        let tr = ctx.translate(layer, "line", &tf.tile);
+        bucket.capture(index, layer, ctx, tf, tr, None);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_line(
     target: &mut Target,

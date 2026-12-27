@@ -890,9 +890,13 @@ struct RetainedFrame {
     w: usize,
     h: usize,
     placed: symbol::fade::Placed,
+    /// Per-style-layer immutable query indexes from the previous frame (`queries_enabled` only).
+    query_layers: Option<Vec<Option<std::sync::Arc<query::LayerIndex>>>>,
     /// Disjoint physical-pixel rectangles `[x0, y0, x1, y1]` waiting to be redrawn.
     /// `None` means the retained pixels already match the current state.
     dirty: Option<Vec<[usize; 4]>>,
+    /// Source IDs edited since the retained frame was drawn (used to rebuild only their query layers).
+    dirty_sources: Vec<String>,
 }
 
 /// Merge overlapping or touching physical-pixel rectangles `[x0, y0, x1, y1]`.
@@ -1747,7 +1751,6 @@ impl Renderer {
             || self.view.tiled
             || self.view.margin != 0
             || self.preview
-            || self.queries_enabled
             || self.collision_debug
             || self.active_warp().is_some()
             || w == 0
@@ -1896,7 +1899,11 @@ impl Renderer {
         if let Some(fades) = &mut self.fades {
             fades.background = None;
         }
-        self.retained_frame.as_mut().unwrap().dirty = Some(rects);
+        let rf = self.retained_frame.as_mut().unwrap();
+        rf.dirty = Some(rects);
+        if self.queries_enabled && !rf.dirty_sources.iter().any(|s| s == source_id) {
+            rf.dirty_sources.push(source_id.to_owned());
+        }
         true
     }
 
@@ -1905,9 +1912,11 @@ impl Renderer {
         &mut self,
         mut rf: Box<RetainedFrame>,
         rects: Vec<[usize; 4]>,
+        dirty_sources: Vec<String>,
         visible: &[bool],
         clear: Option<[u8; 4]>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
+        index: Option<Box<FeatureIndex>>,
     ) -> Vec<u8> {
         let (w, h) = (rf.w, rf.h);
         let ctx = self.ctx_for(&self.transform);
@@ -2018,6 +2027,47 @@ impl Renderer {
                 }
             }
         }
+        if let Some(mut next_index) = index {
+            let viewport_clip = [0, 0, w, h];
+            next_index.set_clip(viewport_clip);
+            let prev_layers = rf.query_layers.as_deref().unwrap_or(&[]);
+            let mut next_query_layers = vec![None; self.style.layers.len()];
+            for (i, layer) in self.style.layers.iter().enumerate() {
+                if !visible[i] || !query::supports_layer(layer.layer_type()) {
+                    continue;
+                }
+                let is_dirty = layer.source().is_some_and(|s| dirty_sources.iter().any(|d| d == s));
+                if !is_dirty {
+                    if let Some(prev) = prev_layers.get(i).and_then(|l| l.as_ref()) {
+                        next_index.push_layer(std::sync::Arc::clone(prev));
+                        next_query_layers[i] = Some(std::sync::Arc::clone(prev));
+                    }
+                    continue;
+                }
+                if self.layer_opacity(layer).unwrap_or(1.0) == 0.0 {
+                    continue;
+                }
+                let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
+                    continue;
+                };
+                let resolved = frame.get(self, name, src);
+                self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| match layer.layer_type() {
+                    LayerType::Fill => render::query_fill(layer, &ctx, tiles, viewport_clip, &mut next_index),
+                    LayerType::Line => render::query_line(layer, &ctx, tiles, viewport_clip, &mut next_index),
+                    LayerType::Circle => render::query_circle(layer, &ctx, tiles, viewport_clip, &mut next_index),
+                    _ => {}
+                });
+                if let Some(built) = next_index.finish_layer() {
+                    next_query_layers[i] = Some(built);
+                }
+            }
+            next_index.finish();
+            rf.query_layers = Some(next_query_layers);
+            self.feature_index = Some(next_index);
+        } else {
+            rf.query_layers = None;
+            self.feature_index = None;
+        }
         let rgba = if clear.is_some() {
             debug_assert!(target.px.iter().all(|p| p[3] == 255));
             target.px.as_flattened().to_vec()
@@ -2026,9 +2076,9 @@ impl Renderer {
         };
         rf.pixels = target.px;
         rf.dirty = None;
+        rf.dirty_sources.clear();
         self.retained_frame = Some(rf);
         self.last_frame_used_depth = false;
-        self.feature_index = None;
         rgba
     }
 
@@ -4207,15 +4257,18 @@ impl Renderer {
         if prepare.is_none()
             && prefix.is_none()
             && draw_warp.is_none()
-            && index.is_none()
             && !capturing_scene
             && settled_animations
             && self.dirty_region_eligible(w, h)
-            && self.retained_frame.as_ref().is_some_and(|rf| rf.w == w && rf.h == h)
+            && self
+                .retained_frame
+                .as_ref()
+                .is_some_and(|rf| rf.w == w && rf.h == h && (index.is_none() || rf.query_layers.is_some()))
         {
             let mut rf = self.retained_frame.take().unwrap();
             let rects = rf.dirty.take().unwrap_or_default();
-            return Ok(self.render_dirty_regions(rf, rects, &visible, clear, raster_animation));
+            let dirty_sources = std::mem::take(&mut rf.dirty_sources);
+            return Ok(self.render_dirty_regions(rf, rects, dirty_sources, &visible, clear, raster_animation, index));
         }
         self.retained_frame = None;
         let t = inner_view.as_ref().unwrap_or(&self.transform);
@@ -4757,13 +4810,17 @@ impl Renderer {
             }
             _ => render::heatmap::reapply(&mut target, &heatmaps),
         }
+        if let Some(idx) = &mut index {
+            idx.finish();
+        }
         let retain_after = prepare.is_none()
             && draw_warp.is_none()
-            && index.is_none()
             && !capturing_scene
             && settled_animations
             && self.dirty_region_eligible(w, h)
             && target.px.len() == w * h;
+        let query_layers =
+            retain_after.then(|| index.as_deref().map(|idx| idx.snapshot_layers(self.style.layers.len()))).flatten();
         let (rgba, w, margin) = match (draw_warp, out) {
             (Some(warp), Some(out)) if clear.is_some() => {
                 debug_assert!(out.px.iter().all(|p| p[3] == 255));
@@ -4776,8 +4833,15 @@ impl Renderer {
                 debug_assert!(target.px.iter().all(|p| p[3] == 255));
                 let rgba = if retain_after {
                     let bytes = target.px.as_flattened().to_vec();
-                    self.retained_frame =
-                        Some(Box::new(RetainedFrame { pixels: target.px, w, h, placed, dirty: None }));
+                    self.retained_frame = Some(Box::new(RetainedFrame {
+                        pixels: target.px,
+                        w,
+                        h,
+                        placed,
+                        query_layers,
+                        dirty: None,
+                        dirty_sources: Vec::new(),
+                    }));
                     bytes
                 } else {
                     target.px.into_flattened()
@@ -4787,8 +4851,15 @@ impl Renderer {
             _ => {
                 let rgba = if retain_after {
                     let bytes = render::raster::Target::from_pixels(w, h, target.px.clone()).into_unpremultiplied();
-                    self.retained_frame =
-                        Some(Box::new(RetainedFrame { pixels: target.px, w, h, placed, dirty: None }));
+                    self.retained_frame = Some(Box::new(RetainedFrame {
+                        pixels: target.px,
+                        w,
+                        h,
+                        placed,
+                        query_layers,
+                        dirty: None,
+                        dirty_sources: Vec::new(),
+                    }));
                     bytes
                 } else {
                     target.into_unpremultiplied()
@@ -12159,6 +12230,201 @@ mod tests {
             r.update_geojson("marker", &[make_marker(0.0, 51.5)], &[]).unwrap();
             let _ = r.render().unwrap();
             assert!(r.retained_frame.is_none());
+        }
+    }
+
+    #[test]
+    fn dirty_region_queries_reuse_untouched_layers_and_match_fresh_renders() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<FeatureIndex>();
+
+        let mut bg_features = Vec::new();
+        for i in 0..80 {
+            let lng = -0.008 + (i % 10) as f64 * 0.0018;
+            let lat = 51.495 + (i / 10) as f64 * 0.0012;
+            bg_features.push(serde_json::json!({
+                "type": "Feature",
+                "id": i + 1,
+                "properties": { "kind": if i % 2 == 0 { "even" } else { "odd" } },
+                "geometry": { "type": "Point", "coordinates": [lng, lat] }
+            }));
+        }
+        let make_marker = |id: &str, lng: f64, lat: f64, tag: &str| {
+            serde_json::json!({
+                "type": "Feature",
+                "id": id,
+                "properties": { "tag": tag },
+                "geometry": { "type": "Point", "coordinates": [lng, lat] }
+            })
+        };
+        let make_poly = |dx: f64, dy: f64| {
+            serde_json::json!({
+                "type": "Feature",
+                "id": "p1",
+                "properties": { "tag": "poly" },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [0.0002 + dx, 51.4996 + dy],
+                        [0.0005 + dx, 51.4996 + dy],
+                        [0.0005 + dx, 51.4999 + dy],
+                        [0.0002 + dx, 51.4999 + dy],
+                        [0.0002 + dx, 51.4996 + dy]
+                    ]]
+                }
+            })
+        };
+        let make_line = |dy: f64| {
+            serde_json::json!({
+                "type": "Feature",
+                "id": "l1",
+                "properties": { "tag": "line" },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-0.0006, 51.5004 + dy], [-0.0002, 51.5005 + dy]]
+                }
+            })
+        };
+        let make_style = |markers: Vec<J>, poly: J, line: J| {
+            serde_json::json!({
+                "version": 8,
+                "sources": {
+                    "bg": { "type": "geojson", "data": { "type": "FeatureCollection", "features": bg_features } },
+                    "edit_poly": { "type": "geojson", "data": { "type": "FeatureCollection", "features": [poly] } },
+                    "edit_line": { "type": "geojson", "data": { "type": "FeatureCollection", "features": [line] } },
+                    "marker": { "type": "geojson", "data": { "type": "FeatureCollection", "features": markers } }
+                },
+                "layers": [
+                    { "id": "bg-fill", "type": "background", "paint": { "background-color": "#eef2f5" } },
+                    { "id": "bg-pts", "type": "circle", "source": "bg", "paint": { "circle-radius": 4, "circle-color": "#2b6cb0" } },
+                    { "id": "poly", "type": "fill", "source": "edit_poly", "paint": { "fill-color": "#38a169", "fill-opacity": 0.6 } },
+                    { "id": "line", "type": "line", "source": "edit_line", "paint": { "line-color": "#d69e2e", "line-width": 3 } },
+                    { "id": "marker", "type": "circle", "source": "marker", "paint": { "circle-radius": 6, "circle-color": "#e53e3e", "circle-stroke-width": 1.5, "circle-stroke-color": "#ffffff" } }
+                ]
+            })
+            .to_string()
+        };
+
+        let views = [
+            View {
+                center: [0.0, 51.5],
+                zoom: 14.95,
+                bearing: 0.0,
+                width: 128,
+                height: 128,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            },
+            View {
+                center: [0.0, 51.5],
+                zoom: 14.95,
+                bearing: 27.0,
+                width: 96,
+                height: 96,
+                pixel_ratio: 2.0,
+                margin: 0,
+                tiled: false,
+            },
+        ];
+
+        for view in views {
+            let full_bounds = serde_json::json!({ "bounds": [0, 0, view.width, view.height] }).to_string();
+            let marker_only = serde_json::json!({
+                "bounds": [0, 0, view.width, view.height],
+                "layers": ["marker"]
+            })
+            .to_string();
+            let filtered = serde_json::json!({
+                "bounds": [0, 0, view.width, view.height],
+                "filter": ["==", ["get", "kind"], "even"]
+            })
+            .to_string();
+            let center_pt = serde_json::json!({
+                "bounds": [view.width as f64 / 2.0, view.height as f64 / 2.0, view.width as f64 / 2.0, view.height as f64 / 2.0]
+            })
+            .to_string();
+
+            let init_markers = vec![make_marker("m1", 0.0, 51.5, "a")];
+            let init_poly = make_poly(0.0, 0.0);
+            let init_line = make_line(0.0);
+            let mut r =
+                Renderer::new(&make_style(init_markers.clone(), init_poly.clone(), init_line.clone()), view).unwrap();
+            r.enable_feature_queries();
+
+            // Cold render retains nothing before the first edit.
+            let _ = r.render().unwrap();
+            assert!(r.retained_frame.is_none());
+            let detached_initial = r.take_feature_index().unwrap();
+            let detached_initial_hits = detached_initial.query_json(&full_bounds).unwrap();
+
+            // First edit engages retention on full render.
+            let m1_step1 = make_marker("m1", 0.0006, 51.5002, "b");
+            r.update_geojson("marker", std::slice::from_ref(&m1_step1), &[]).unwrap();
+            let px1 = r.render().unwrap();
+            let idx1 = r.take_feature_index().unwrap();
+            let idx1_hits = idx1.query_json(&full_bounds).unwrap();
+            let bg_arc_1 = std::sync::Arc::clone(
+                r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap(),
+            );
+            let poly_arc_1 = std::sync::Arc::clone(
+                r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[2].as_ref().unwrap(),
+            );
+            let line_arc_1 = std::sync::Arc::clone(
+                r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[3].as_ref().unwrap(),
+            );
+
+            // Second edit uses dirty region and reuses untouched background/poly/line LayerIndex Arcs in O(1).
+            let m1_step2 = make_marker("m1", -0.003, 51.498, "c");
+            let m2_step2 = make_marker("m2", 0.002, 51.501, "d");
+            r.update_geojson("marker", &[m1_step2.clone(), m2_step2.clone()], &[]).unwrap();
+            assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+            let px2 = r.render().unwrap();
+            let idx2 = r.take_feature_index().unwrap();
+            let retained_layers_2 = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+            assert!(std::sync::Arc::ptr_eq(&bg_arc_1, retained_layers_2[1].as_ref().unwrap()));
+            assert!(std::sync::Arc::ptr_eq(&poly_arc_1, retained_layers_2[2].as_ref().unwrap()));
+            assert!(std::sync::Arc::ptr_eq(&line_arc_1, retained_layers_2[3].as_ref().unwrap()));
+
+            let mut fresh2 = Renderer::new(
+                &make_style(vec![m1_step2.clone(), m2_step2.clone()], init_poly.clone(), init_line.clone()),
+                view,
+            )
+            .unwrap();
+            fresh2.enable_feature_queries();
+            assert_eq!(px2, fresh2.render().unwrap());
+            let fresh_idx2 = fresh2.take_feature_index().unwrap();
+            for req in [&full_bounds, &marker_only, &filtered, &center_pt] {
+                assert_eq!(idx2.query_json(req).unwrap(), fresh_idx2.query_json(req).unwrap(), "req={req}");
+            }
+
+            // Edit fill + line + remove marker in one frame; bg-pts Arc is still reused in O(1).
+            let poly3 = make_poly(0.0001, -0.0001);
+            let line3 = make_line(-0.0001);
+            r.update_geojson("edit_poly", std::slice::from_ref(&poly3), &[]).unwrap();
+            r.update_geojson("edit_line", std::slice::from_ref(&line3), &[]).unwrap();
+            r.update_geojson("marker", &[], &[serde_json::json!("m1")]).unwrap();
+            assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+            let px3 = r.render().unwrap();
+            let idx3 = r.take_feature_index().unwrap();
+            let retained_layers_3 = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+            assert!(std::sync::Arc::ptr_eq(&bg_arc_1, retained_layers_3[1].as_ref().unwrap()));
+
+            let mut fresh3 = Renderer::new(&make_style(vec![m2_step2], poly3, line3), view).unwrap();
+            fresh3.enable_feature_queries();
+            assert_eq!(px3, fresh3.render().unwrap());
+            let fresh_idx3 = fresh3.take_feature_index().unwrap();
+            for req in [&full_bounds, &marker_only, &filtered, &center_pt] {
+                assert_eq!(idx3.query_json(req).unwrap(), fresh_idx3.query_json(req).unwrap(), "step3 req={req}");
+            }
+
+            // Earlier detached FeatureIndexes remain completely unaffected by later edits.
+            assert_eq!(detached_initial.query_json(&full_bounds).unwrap(), detached_initial_hits);
+            assert_eq!(idx1.query_json(&full_bounds).unwrap(), idx1_hits);
+            let mut fresh1 = Renderer::new(&make_style(vec![m1_step1], init_poly, init_line), view).unwrap();
+            fresh1.enable_feature_queries();
+            assert_eq!(px1, fresh1.render().unwrap());
+            assert_eq!(idx1_hits, fresh1.take_feature_index().unwrap().query_json(&full_bounds).unwrap());
         }
     }
 }
