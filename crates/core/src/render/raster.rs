@@ -126,8 +126,8 @@ pub struct Target {
     pub layer: u8,
     /// Whether `occ` can hide anything from the layers being drawn.
     pub cull: bool,
-    /// Triangles only cover pixels in `x0..x1`, `y0..y1` (`[x0, y0, x1, y1]`): the part of the
-    /// image that is kept (a margin is cropped off).
+    /// Triangles and lines only cover pixels in `x0..x1`, `y0..y1` (`[x0, y0, x1, y1]`): the part of the
+    /// image that is kept (a margin is cropped off, or a dirty region is redrawn).
     pub clip: [usize; 4],
     /// The last blend's color bits, destination and result: runs of fragments often repeat both.
     pub(crate) memo: ([u32; 4], [u8; 4], [u8; 4]),
@@ -1635,20 +1635,24 @@ pub fn line(
     let (lo, hi) = if major_a <= major_b { (major_a, major_b) } else { (major_b, major_a) };
     let start = (lo - 0.5).ceil() as i64;
     let end = (hi - 0.5).ceil() as i64; // exclusive: diamond-exit drops the last pixel
-    // Only rows/columns of the target (projected endpoints can be far outside it).
-    let limit = if x_major { t.w } else { t.h } as i64;
-    for i in start.max(0)..end.min(limit) {
+    // Only rows/columns inside `t.clip` (projected endpoints can be far outside it,
+    // and margin or dirty-region renders restrict drawing to a sub-rectangle).
+    let (maj_lo, maj_hi, min_lo, min_hi) = if x_major {
+        (t.clip[0] as i64, t.clip[2] as i64, t.clip[1] as i64, t.clip[3] as i64)
+    } else {
+        (t.clip[1] as i64, t.clip[3] as i64, t.clip[0] as i64, t.clip[2] as i64)
+    };
+    for i in start.max(maj_lo)..end.min(maj_hi) {
         let c = i as f64 + 0.5;
         let t_param = (c - major_a) / (major_b - major_a);
         let minor = if x_major { a[1] + dy * t_param } else { a[0] + dx * t_param };
         // Diamond-exit tie-breaker (OpenGL ES 3.0 §13.4.1): exact integer coordinates sit on
         // the right/bottom boundary of pixel `j = minor - 1` (included) and left/top of `minor` (excluded).
         let j = minor.ceil() as i64 - 1;
-        let (x, y) = if x_major { (i, j) } else { (j, i) };
-        if x < 0 || y < 0 || x >= t.w as i64 || y >= t.h as i64 {
+        if j < min_lo || j >= min_hi {
             continue;
         }
-        let (x, y) = (x as usize, y as usize);
+        let (x, y) = if x_major { (i as usize, j as usize) } else { (j as usize, i as usize) };
         if !t.visible(y * t.w + x) || !accept(x, y) {
             continue;
         }
@@ -1694,6 +1698,33 @@ mod tests {
         let mut rows = Vec::new();
         assert!(Scan::default().runs([1, 1, 7, 5], &points, &outline, |y, x0, x1, _| rows.push((y, x0, x1))));
         assert_eq!(rows, [(1, 1, 7), (2, 1, 3), (2, 5, 7), (3, 1, 3), (3, 5, 7), (4, 1, 7)]);
+    }
+
+    #[test]
+    fn gl_line_respects_target_clip() {
+        let clip = [4, 5, 12, 11];
+        let segments = [
+            // x-major crossing left, top, right, and bottom of clip
+            ([0.5, 4.2], [15.5, 11.8]),
+            ([15.5, 6.3], [0.5, 9.7]),
+            // y-major crossing top, left, bottom, and right of clip
+            ([3.4, 0.5], [12.6, 15.5]),
+            ([10.2, 15.5], [5.8, 0.5]),
+        ];
+        for (a, b) in segments {
+            let mut full = Target::new(16, 16);
+            line(&mut full, &|_, _| true, a, b, &mut |dist, t| Some([t as f32, 1.0 - dist as f32, 0.5, 0.75]));
+            let mut clipped = Target::new(16, 16);
+            clipped.clip = clip;
+            line(&mut clipped, &|_, _| true, a, b, &mut |dist, t| Some([t as f32, 1.0 - dist as f32, 0.5, 0.75]));
+            for y in 0..16 {
+                for x in 0..16 {
+                    let inside = x >= clip[0] && x < clip[2] && y >= clip[1] && y < clip[3];
+                    let expected = if inside { full.px[y * 16 + x] } else { [0, 0, 0, 0] };
+                    assert_eq!(clipped.px[y * 16 + x], expected, "segment {a:?}->{b:?} at ({x}, {y})");
+                }
+            }
+        }
     }
 
     #[test]
