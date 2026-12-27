@@ -22,16 +22,29 @@ function captureField(value: unknown, base: unknown, immutable?: WeakMap<object,
   return owned;
 }
 
+// For large arrays captured in immutable mode, remember the caller-owned array so
+// subsequent shallow copies (e.g. `features.with(i, next)` or `slice()`) can skip
+// per-element `WeakMap.get` lookups with a direct reference check.
+const immutableArraySource = new WeakMap<readonly unknown[], readonly unknown[]>();
+
 function captureObject(value: object, base: unknown, immutable?: WeakMap<object, unknown>, identity?: 'id' | 'scope'): unknown {
   if (Array.isArray(value)) {
     const previous = Array.isArray(base) ? base : undefined;
+    const sameLen = previous !== undefined && previous.length === value.length;
+    const rawPrev = immutable && previous ? immutableArraySource.get(previous) : undefined;
+    const prevRaw = rawPrev && immutable!.get(rawPrev) === previous ? rawPrev : undefined;
+    const prevRawLen = prevRaw?.length ?? 0;
     let byId: Map<string | number, unknown> | undefined;
-    let copy: unknown[] | undefined = previous?.length === value.length ? undefined : [];
+    let copy: unknown[] | undefined = sameLen ? undefined : new Array(value.length);
     for (let i = 0; i < value.length; i++) {
       const raw = value[i] ?? null;
+      if (i < prevRawLen && raw === (prevRaw![i] ?? null)) {
+        if (!sameLen) copy![i] = previous![i];
+        continue;
+      }
       let old = previous?.[i];
       if (old !== undefined && (raw === old || (raw !== null && typeof raw === 'object' && immutable?.get(raw) === old))) {
-        copy?.push(old);
+        if (!sameLen) copy![i] = old;
         continue;
       }
       if (identity && previous && raw && typeof raw === 'object') {
@@ -43,10 +56,16 @@ function captureObject(value: object, base: unknown, immutable?: WeakMap<object,
       }
       // Identity only selects an earlier capture. Mutable inputs still need a value comparison.
       const item = capture(raw, old, immutable);
-      if (!copy && item !== previous![i]) copy = previous!.slice(0, i);
-      copy?.push(item);
+      if (sameLen) {
+        if (!copy && item !== previous![i]) copy = previous!.slice();
+        if (copy) copy[i] = item;
+      } else {
+        copy![i] = item;
+      }
     }
-    return copy ?? previous;
+    const out = copy ?? previous!;
+    if (immutable && out.length >= 64) immutableArraySource.set(out, value);
+    return out;
   }
   const previous = base && typeof base === 'object' && !Array.isArray(base) ? base as Fields : undefined;
   let result: Fields | undefined = previous === undefined ? Object.create(null) : undefined;
