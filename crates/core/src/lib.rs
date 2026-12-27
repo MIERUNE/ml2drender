@@ -930,8 +930,14 @@ struct RetainedFrame {
     /// updates) or need a full per-layer query rebuild.
     dirty_sources: HashMap<String, DirtyFeatures>,
     /// Individual style layer indexes whose picking geometry changed (e.g. `feature-state`-driven
-    /// `circle-radius`, `line-width` or `fill-pattern`), rebuilt selectively while reusing all other layers in O(1).
-    dirty_query_layers: Vec<usize>,
+    /// `circle-radius`, `line-width` or `fill-pattern`), with matched `(tile, feat_idx)` pairs for
+    /// O(1) delta query updates or `All` when exceeding the delta cap.
+    dirty_query_layers: HashMap<usize, DirtyFeatures>,
+    /// Conservative maximum physical-pixel paint padding observed per style layer across the
+    /// retained full-frame render and any subsequent `feature-state` or GeoJSON edits
+    /// (`f64::INFINITY` if unobserved or unbounded). Enables flat-Mercator dirty-region early
+    /// culling for data-driven and `feature-state`-sized circle/line layers.
+    layer_max_pad: Vec<f64>,
 }
 
 /// Merge overlapping or touching physical-pixel rectangles `[x0, y0, x1, y1]`.
@@ -2004,14 +2010,87 @@ impl Renderer {
         let vis_ctx = self.eval_context(t.zoom);
         let dummy = render::dummy_tile();
         let ws = t.world_size;
+        let mut frame = FrameTiles::default();
         for (i, layer) in self.style.layers.iter().enumerate() {
             if layer.is_hidden(&vis_ctx) || layer.source() != Some(source_id) {
                 continue;
             }
-            let Some((pad_px, tr)) =
-                render::constant_layer_paint_extent(layer, &ctx, &dummy, self.paint_transitions.has_layer(i))
-            else {
-                return false;
+            let transitioning = self.paint_transitions.has_layer(i);
+            let (pad_px, tr) = match render::constant_layer_paint_extent(layer, &ctx, &dummy, transitioning) {
+                Some(v) => v,
+                None => {
+                    if transitioning {
+                        return false;
+                    }
+                    let Some(tr) = render::layer_paint_translate(layer, &ctx, &dummy) else {
+                        return false;
+                    };
+                    let Some(mut max_pad) = rf.layer_max_pad.get(i).copied().filter(|p| p.is_finite()) else {
+                        return false;
+                    };
+                    let Some((name, src)) = self.sources.get_key_value(source_id) else {
+                        continue;
+                    };
+                    let resolved = frame.get(self, name, src);
+                    if let Some(patched) = patched_features.as_deref() {
+                        for &(tid, feat_idx) in patched {
+                            for (tile, layers, _) in &resolved.layers {
+                                if tile.canonical != tid {
+                                    continue;
+                                }
+                                let Some(mvt_layer) = self.source_layer(src, layer, layers.as_ref()) else {
+                                    continue;
+                                };
+                                let Some(f) = mvt_layer.features.get(feat_idx) else { continue };
+                                match render::feature_layer_paint_pad_px(
+                                    layer,
+                                    &ctx,
+                                    tile,
+                                    mvt_layer.extent,
+                                    feat_idx,
+                                    f,
+                                    transitioning,
+                                ) {
+                                    Ok(Some(p)) => max_pad = max_pad.max(p),
+                                    Ok(None) => {}
+                                    Err(()) => return false,
+                                }
+                            }
+                        }
+                    } else {
+                        let total_features: usize = resolved
+                            .layers
+                            .iter()
+                            .filter_map(|(_, layers, _)| self.source_layer(src, layer, layers.as_ref()))
+                            .map(|l| l.features.len())
+                            .sum();
+                        if total_features > 256 {
+                            return false;
+                        }
+                        for (tile, layers, _) in &resolved.layers {
+                            let Some(mvt_layer) = self.source_layer(src, layer, layers.as_ref()) else {
+                                continue;
+                            };
+                            for (feat_idx, f) in mvt_layer.features.iter().enumerate() {
+                                match render::feature_layer_paint_pad_px(
+                                    layer,
+                                    &ctx,
+                                    tile,
+                                    mvt_layer.extent,
+                                    feat_idx,
+                                    f,
+                                    transitioning,
+                                ) {
+                                    Ok(Some(p)) => max_pad = max_pad.max(p),
+                                    Ok(None) => {}
+                                    Err(()) => return false,
+                                }
+                            }
+                        }
+                    }
+                    rf.layer_max_pad[i] = max_pad;
+                    (max_pad, tr)
+                }
             };
             for &[mx0, my0, mx1, my1] in dirty_bounds {
                 let corners = [
@@ -2027,27 +2106,39 @@ impl Renderer {
         }
         rf.tile_id_indexes.retain(|(s, _, _), _| s != source_id);
         if self.queries_enabled {
-            match (rf.dirty_sources.get_mut(source_id), patched_features) {
-                (Some(DirtyFeatures::All), _) => {}
-                (Some(DirtyFeatures::Patched(existing)), Some(new_patched)) => {
-                    for pair in new_patched {
-                        if !existing.contains(&pair) {
-                            existing.push(pair);
-                        }
-                    }
-                    if existing.len() > 32 {
-                        rf.dirty_sources.insert(source_id.to_owned(), DirtyFeatures::All);
+            Self::record_dirty_features(&mut rf.dirty_sources, source_id.to_owned(), patched_features);
+        }
+        self.finish_dirty_rects(rf, rects)
+    }
+
+    fn record_dirty_features<K: Eq + std::hash::Hash>(
+        map: &mut HashMap<K, DirtyFeatures>,
+        key: K,
+        patched: Option<Vec<(TileId, usize)>>,
+    ) {
+        match (map.get_mut(&key), patched) {
+            (Some(DirtyFeatures::All), _) => {}
+            (Some(DirtyFeatures::Patched(existing)), Some(new_patched)) => {
+                for pair in new_patched {
+                    if !existing.contains(&pair) {
+                        existing.push(pair);
                     }
                 }
-                (Some(_), None) | (None, None) => {
-                    rf.dirty_sources.insert(source_id.to_owned(), DirtyFeatures::All);
+                if existing.len() > 32 {
+                    map.insert(key, DirtyFeatures::All);
                 }
-                (None, Some(new_patched)) => {
-                    rf.dirty_sources.insert(source_id.to_owned(), DirtyFeatures::Patched(new_patched));
+            }
+            (Some(_), None) | (None, None) => {
+                map.insert(key, DirtyFeatures::All);
+            }
+            (None, Some(new_patched)) => {
+                if new_patched.len() > 32 {
+                    map.insert(key, DirtyFeatures::All);
+                } else {
+                    map.insert(key, DirtyFeatures::Patched(new_patched));
                 }
             }
         }
-        self.finish_dirty_rects(rf, rects)
     }
 
     /// Whether any visible style layer affected by `changed` has a geometry-sizing property
@@ -2119,12 +2210,9 @@ impl Renderer {
                     (None, tr)
                 }
             };
-            if self.queries_enabled
-                && render::layer_queries_depend_on_feature_state(layer)
-                && !rf.dirty_query_layers.contains(&i)
-            {
-                rf.dirty_query_layers.push(i);
-            }
+            let track_query = self.queries_enabled && render::layer_queries_depend_on_feature_state(layer);
+            let mut query_patched: Vec<(TileId, usize)> = Vec::new();
+            let mut observed_pad = 0.0f64;
             let Some((name, src)) = self.sources.get_key_value(src_id) else { continue };
             let resolved = frame.get(self, name, src);
             let target_ids: Vec<&str> = changed
@@ -2132,11 +2220,11 @@ impl Renderer {
                 .filter(|(s, sl, _)| s == src_id && sl.as_deref() == src_layer)
                 .map(|(_, _, id)| id.as_str())
                 .collect();
-            let push_feature = |tile: &RenderTile,
-                                extent: u32,
-                                feat_idx: usize,
-                                f: &mvt::Feature,
-                                rects: &mut Vec<[usize; 4]>|
+            let mut push_feature = |tile: &RenderTile,
+                                    extent: u32,
+                                    feat_idx: usize,
+                                    f: &mvt::Feature,
+                                    rects: &mut Vec<[usize; 4]>|
              -> bool {
                 if extent == 0 {
                     return true;
@@ -2146,7 +2234,10 @@ impl Renderer {
                     None => {
                         match render::feature_layer_paint_pad_px(layer, &ctx, tile, extent, feat_idx, f, transitioning)
                         {
-                            Ok(Some(pad)) => pad,
+                            Ok(Some(pad)) => {
+                                observed_pad = observed_pad.max(pad);
+                                pad
+                            }
                             Ok(None) => return true,
                             Err(()) => return false,
                         }
@@ -2155,6 +2246,12 @@ impl Renderer {
                 let Some((min, max)) = f.geometry.bounds() else {
                     return true;
                 };
+                if track_query {
+                    let pair = (tile.canonical, feat_idx);
+                    if !query_patched.contains(&pair) {
+                        query_patched.push(pair);
+                    }
+                }
                 let scale = render::EXTENT / extent as f64;
                 let to_world = ctx.tile_to_world(tile);
                 let corners = [
@@ -2247,6 +2344,14 @@ impl Renderer {
                     }
                 }
             }
+            if !query_patched.is_empty() {
+                Self::record_dirty_features(&mut rf.dirty_query_layers, i, Some(query_patched));
+            }
+            if observed_pad > 0.0
+                && let Some(slot) = rf.layer_max_pad.get_mut(i)
+            {
+                *slot = slot.max(observed_pad);
+            }
         }
         self.finish_dirty_rects(rf, rects)
     }
@@ -2257,7 +2362,7 @@ impl Renderer {
         mut rf: Box<RetainedFrame>,
         rects: Vec<[usize; 4]>,
         dirty_sources: HashMap<String, DirtyFeatures>,
-        dirty_query_layers: Vec<usize>,
+        dirty_query_layers: HashMap<usize, DirtyFeatures>,
         visible: &[bool],
         clear: Option<[u8; 4]>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
@@ -2352,6 +2457,7 @@ impl Renderer {
                                     has_gradient,
                                     has_pattern,
                                     None,
+                                    rf.layer_max_pad.get(i).copied().map(render::PaintPadHint::Clip),
                                     #[cfg(feature = "scene-capture")]
                                     None,
                                 );
@@ -2362,6 +2468,7 @@ impl Renderer {
                                 &ctx,
                                 tiles,
                                 None,
+                                rf.layer_max_pad.get(i).copied().map(render::PaintPadHint::Clip),
                                 #[cfg(feature = "scene-capture")]
                                 None,
                             ),
@@ -2381,18 +2488,34 @@ impl Renderer {
                 if !visible[i] || !query::supports_layer(layer.layer_type()) {
                     continue;
                 }
-                // A patch covers only the edited features. A state change can resize any feature of the layer.
-                let dirty_scope = if dirty_query_layers.contains(&i) {
-                    Some(&DirtyFeatures::All)
-                } else {
-                    layer.source().and_then(|s| dirty_sources.get(s))
-                };
-                let Some(dirty_scope) = dirty_scope else {
-                    if let Some(prev) = prev_layers.get(i).and_then(|l| l.as_ref()) {
-                        next_index.push_layer(std::sync::Arc::clone(prev));
-                        next_query_layers[i] = Some(std::sync::Arc::clone(prev));
+                let source_dirty = layer.source().and_then(|s| dirty_sources.get(s));
+                let layer_dirty = dirty_query_layers.get(&i);
+                let merged_patched: Vec<(TileId, usize)>;
+                let patched_slice: Option<&[(TileId, usize)]> = match (source_dirty, layer_dirty) {
+                    (None, None) => {
+                        if let Some(prev) = prev_layers.get(i).and_then(|l| l.as_ref()) {
+                            next_index.push_layer(std::sync::Arc::clone(prev));
+                            next_query_layers[i] = Some(std::sync::Arc::clone(prev));
+                        }
+                        continue;
                     }
-                    continue;
+                    (Some(DirtyFeatures::All), _) | (_, Some(DirtyFeatures::All)) => None,
+                    (Some(DirtyFeatures::Patched(a)), None) => Some(a.as_slice()),
+                    (None, Some(DirtyFeatures::Patched(b))) => Some(b.as_slice()),
+                    (Some(DirtyFeatures::Patched(a)), Some(DirtyFeatures::Patched(b))) => {
+                        let mut combined = a.clone();
+                        for &pair in b {
+                            if !combined.contains(&pair) {
+                                combined.push(pair);
+                            }
+                        }
+                        if combined.len() > 32 {
+                            None
+                        } else {
+                            merged_patched = combined;
+                            Some(merged_patched.as_slice())
+                        }
+                    }
                 };
                 if self.layer_opacity(layer).unwrap_or(1.0) == 0.0 {
                     continue;
@@ -2409,7 +2532,7 @@ impl Renderer {
                     _ => false,
                 };
                 let mut used_delta = false;
-                if let (Some(prev), DirtyFeatures::Patched(patched)) = (prev_layer, dirty_scope)
+                if let (Some(prev), Some(patched)) = (prev_layer, patched_slice)
                     && const_sort_key
                 {
                     self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| {
@@ -4503,6 +4626,7 @@ impl Renderer {
                             false,
                             false,
                             None,
+                            None,
                             #[cfg(feature = "scene-capture")]
                             None,
                         );
@@ -4874,6 +4998,21 @@ impl Renderer {
             let (sw, sh) = out.as_ref().map_or((target.w, target.h), |o| (o.w, o.h));
             scene = Some(Scene::new(sw, sh));
         }
+        let retain_after = prepare.is_none()
+            && draw_warp.is_none()
+            && !capturing_scene
+            && settled_animations
+            && self.dirty_region_eligible(w, h)
+            && target.px.len() == w * h;
+        let mut layer_max_pad: Vec<f64> = if retain_after {
+            let mut v = vec![0.0; self.style.layers.len()];
+            for slot in v.iter_mut().take(start) {
+                *slot = f64::INFINITY;
+            }
+            v
+        } else {
+            Vec::new()
+        };
         let mut frame = FrameTiles::default();
         let placement_transform =
             compact_projected.then(|| self.transform.reprojected(Rc::clone(warp.as_ref().unwrap())));
@@ -5285,6 +5424,7 @@ impl Renderer {
                         has_gradient,
                         has_pattern,
                         index.as_deref_mut(),
+                        layer_max_pad.get_mut(i).map(render::PaintPadHint::Observe),
                         #[cfg(feature = "scene-capture")]
                         vector_scene,
                     )
@@ -5295,6 +5435,7 @@ impl Renderer {
                     lctx,
                     tiles,
                     index.as_deref_mut(),
+                    layer_max_pad.get_mut(i).map(render::PaintPadHint::Observe),
                     #[cfg(feature = "scene-capture")]
                     vector_scene,
                 ),
@@ -5363,12 +5504,6 @@ impl Renderer {
         if let Some(idx) = &mut index {
             idx.finish();
         }
-        let retain_after = prepare.is_none()
-            && draw_warp.is_none()
-            && !capturing_scene
-            && settled_animations
-            && self.dirty_region_eligible(w, h)
-            && target.px.len() == w * h;
         let query_layers =
             retain_after.then(|| index.as_deref().map(|idx| idx.snapshot_layers(self.style.layers.len()))).flatten();
         let (rgba, w, margin) = match (draw_warp, out) {
@@ -5392,7 +5527,8 @@ impl Renderer {
                         tile_id_indexes: HashMap::default(),
                         dirty: None,
                         dirty_sources: HashMap::default(),
-                        dirty_query_layers: Vec::new(),
+                        dirty_query_layers: HashMap::default(),
+                        layer_max_pad,
                     }));
                     bytes
                 } else {
@@ -5412,7 +5548,8 @@ impl Renderer {
                         tile_id_indexes: HashMap::default(),
                         dirty: None,
                         dirty_sources: HashMap::default(),
-                        dirty_query_layers: Vec::new(),
+                        dirty_query_layers: HashMap::default(),
+                        layer_max_pad,
                     }));
                     bytes
                 } else {
@@ -13912,5 +14049,303 @@ mod tests {
             }
             drop((held_idx, held_idx2));
         }
+    }
+
+    #[test]
+    fn dirty_region_feature_state_size_and_pattern_use_delta_layer_index() {
+        let pts: Vec<serde_json::Value> = (0..320)
+            .map(|i| {
+                let lng = 0.002 + (i % 20) as f64 * 0.00035;
+                let lat = 51.501 + (i / 20) as f64 * 0.00025;
+                serde_json::json!({"type":"Feature","id":i + 1,"properties":{},"geometry":{"type":"Point","coordinates":[lng,lat]}})
+            })
+            .collect();
+        let lines: Vec<serde_json::Value> = (0..320)
+            .map(|i| {
+                let lng = 0.002 + (i % 20) as f64 * 0.00035;
+                let lat = 51.501 + (i / 20) as f64 * 0.00025;
+                serde_json::json!({"type":"Feature","id":i + 1,"properties":{},"geometry":{"type":"LineString","coordinates":[[lng,lat],[lng + 0.00018,lat + 0.0001]]}})
+            })
+            .collect();
+        let polys: Vec<serde_json::Value> = (0..320)
+            .map(|i| {
+                let lng = 0.002 + (i % 20) as f64 * 0.00035;
+                let lat = 51.501 + (i / 20) as f64 * 0.00025;
+                let d = 0.00012;
+                serde_json::json!({"type":"Feature","id":i + 1,"properties":{"pat":i != 10},"geometry":{"type":"Polygon","coordinates":[[[lng,lat],[lng+d,lat],[lng+d,lat+d],[lng,lat+d],[lng,lat]]]}})
+            })
+            .collect();
+        let make_style = |polys: &[serde_json::Value]| {
+            serde_json::json!({
+                "version": 8,
+                "sprite": "https://example.test/sprite",
+                "sources": {
+                    "pts": {"type": "geojson", "data": {"type": "FeatureCollection", "features": pts}},
+                    "lines": {"type": "geojson", "data": {"type": "FeatureCollection", "features": lines}},
+                    "polys": {"type": "geojson", "data": {"type": "FeatureCollection", "features": polys}}
+                },
+                "layers": [
+                    {"id": "bg", "type": "background", "paint": {"background-color": "#ffffff"}},
+                    {"id": "poly-l", "type": "fill", "source": "polys", "paint": {
+                        "fill-pattern": ["case", ["any", ["get", "pat"], ["boolean", ["feature-state", "lit"], false]], "checker", ""]
+                    }},
+                    {"id": "line-l", "type": "line", "source": "lines", "paint": {
+                        "line-color": "#008800",
+                        "line-width": ["case", ["boolean", ["feature-state", "wide"], false], 10, 0]
+                    }},
+                    {"id": "pt-l", "type": "circle", "source": "pts", "paint": {
+                        "circle-color": "#0000cc",
+                        "circle-radius": ["case",
+                            ["boolean", ["feature-state", "hide"], false], 0,
+                            ["boolean", ["feature-state", "big"], false], 12,
+                            4
+                        ]
+                    }}
+                ]
+            })
+            .to_string()
+        };
+        let sprite_json = br#"{"checker":{"width":2,"height":2,"x":0,"y":0,"pixelRatio":1}}"#;
+        let sprite_png = encode_png(&[255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255], 2, 2).unwrap();
+        let provide_sprite = |r: &mut Renderer| {
+            for res in r.needs() {
+                if res.url.ends_with(".json") {
+                    r.provide(&res.url, Some(sprite_json));
+                } else if res.url.ends_with(".png") {
+                    r.provide(&res.url, Some(&sprite_png));
+                }
+            }
+        };
+
+        let view = View {
+            center: [0.0055, 51.503],
+            zoom: 14.0,
+            bearing: 17.0,
+            width: 256,
+            height: 256,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let full_req = r#"{"bounds":[0,0,256,256]}"#;
+        let mut cur_polys = polys.clone();
+        let mut r = Renderer::new(&make_style(&cur_polys), view).unwrap();
+        r.enable_feature_queries();
+        provide_sprite(&mut r);
+
+        // Seed initial state so line-l has a non-empty base LayerIndex too.
+        r.set_feature_states_json(Some(r#"[{"source":"lines","id":2,"state":{"wide":true}}]"#)).unwrap();
+        let px0 = r.render().unwrap();
+        let held_idx0 = r.take_feature_index().unwrap();
+        let held_q0 = held_idx0.query_json(full_req).unwrap();
+        let base_ptrs: Vec<*const query::LayerIndex> = {
+            let rf = r.retained_frame.as_ref().unwrap();
+            assert!(
+                rf.layer_max_pad[2].is_finite() && rf.layer_max_pad[2] > 10.0,
+                "line-l observed max pad should be finite and reflect initial wide line: {:?}",
+                rf.layer_max_pad[2]
+            );
+            assert!(
+                rf.layer_max_pad[3].is_finite() && rf.layer_max_pad[3] >= 5.5 && rf.layer_max_pad[3] < 8.0,
+                "pt-l observed initial max pad should reflect r=4: {:?}",
+                rf.layer_max_pad[3]
+            );
+            let qls = rf.query_layers.as_ref().unwrap();
+            (1..=3).map(|i| std::sync::Arc::as_ptr(qls[i].as_ref().unwrap())).collect()
+        };
+
+        // Trigger first edit to retain frame & exercise feature-state size/pattern delta updates.
+        let mut states = vec![
+            serde_json::json!({"source":"lines","id":2,"state":{"wide":true}}),
+            serde_json::json!({"source":"pts","id":105,"state":{"big":true}}),
+            serde_json::json!({"source":"lines","id":105,"state":{"wide":true}}),
+            serde_json::json!({"source":"polys","id":11,"state":{"lit":true}}),
+        ];
+        let mut s_big = expression::Object::new();
+        s_big.insert("big".into(), expression::Value::Bool(true));
+        r.set_feature_state("pts", None, "105", &s_big);
+        let mut s_wide = expression::Object::new();
+        s_wide.insert("wide".into(), expression::Value::Bool(true));
+        r.set_feature_state("lines", None, "105", &s_wide);
+        let mut s_lit = expression::Object::new();
+        s_lit.insert("lit".into(), expression::Value::Bool(true));
+        r.set_feature_state("polys", None, "11", &s_lit);
+        assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+        let px1 = r.render().unwrap();
+        assert_ne!(px1, px0);
+        let idx1 = r.take_feature_index().unwrap();
+        {
+            let rf = r.retained_frame.as_ref().unwrap();
+            assert!(
+                rf.layer_max_pad[3].is_finite() && rf.layer_max_pad[3] >= 13.5,
+                "pt-l max pad must grow after feature-state circle-radius hover (4->12): {:?}",
+                rf.layer_max_pad[3]
+            );
+            let qls = rf.query_layers.as_ref().unwrap();
+            for (k, layer_idx) in (1..=3).enumerate() {
+                assert_eq!(
+                    qls[layer_idx].as_ref().unwrap().delta_base_ptr(),
+                    Some(base_ptrs[k]),
+                    "layer {layer_idx} should delta-update over its immutable base"
+                );
+            }
+        }
+        assert_eq!(held_idx0.query_json(full_req).unwrap(), held_q0, "previous FeatureIndex must stay immutable");
+        let check = |label: &str,
+                     got_px: &[u8],
+                     got_idx: &FeatureIndex,
+                     polys_now: &[serde_json::Value],
+                     st: &[serde_json::Value]| {
+            let mut fresh = Renderer::new(&make_style(polys_now), view).unwrap();
+            fresh.enable_feature_queries();
+            provide_sprite(&mut fresh);
+            fresh.set_feature_states_json(Some(&serde_json::to_string(st).unwrap())).unwrap();
+            assert_eq!(got_px, fresh.render().unwrap().as_slice(), "{label}: RGBA mismatch");
+            assert_eq!(
+                got_idx.query_json(full_req).unwrap(),
+                fresh.take_feature_index().unwrap().query_json(full_req).unwrap(),
+                "{label}: queryRenderedFeatures mismatch"
+            );
+        };
+        check("step 1 (grow circle, widen line 0->10, light fill-pattern)", &px1, &idx1, &cur_polys, &states);
+
+        // Step 2: hide circle (12 -> 0), shrink line (10 -> 0), turn off fill-pattern ("checker" -> "").
+        let mut s_hide = expression::Object::new();
+        s_hide.insert("hide".into(), expression::Value::Bool(true));
+        r.set_feature_state("pts", None, "105", &s_hide);
+        r.remove_feature_state("lines", None, Some("105"), Some("wide"));
+        r.remove_feature_state("polys", None, Some("11"), Some("lit"));
+        states = vec![
+            serde_json::json!({"source":"lines","id":2,"state":{"wide":true}}),
+            serde_json::json!({"source":"pts","id":105,"state":{"big":true,"hide":true}}),
+        ];
+        assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+        let px2 = r.render().unwrap();
+        let idx2 = r.take_feature_index().unwrap();
+        {
+            let qls = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+            for (k, layer_idx) in (1..=3).enumerate() {
+                assert_eq!(qls[layer_idx].as_ref().unwrap().delta_base_ptr(), Some(base_ptrs[k]));
+            }
+        }
+        check("step 2 (hide circle, shrink line 10->0, hide fill-pattern)", &px2, &idx2, &cur_polys, &states);
+
+        // Step 3: combine update_geojson AND feature-state fill-pattern change on the same fill layer.
+        // First edit enables geojson_tile_rows; second edit patches in place alongside feature-state.
+        let poly_at = |id: usize, lng: f64, lat: f64| {
+            let d = 0.00012;
+            serde_json::json!({"type":"Feature","id":id,"properties":{"pat":true},"geometry":{"type":"Polygon","coordinates":[[[lng,lat],[lng+d,lat],[lng+d,lat+d],[lng,lat+d],[lng,lat]]]}})
+        };
+        let moved_a = poly_at(106, 0.0056, 51.5031);
+        cur_polys[105] = moved_a.clone();
+        r.update_geojson("polys", &[moved_a], &[]).unwrap();
+        let _ = r.render().unwrap();
+        let poly_base_after_ordinals = std::sync::Arc::as_ptr(
+            r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap(),
+        );
+        let moved_b = poly_at(106, 0.0058, 51.5032);
+        cur_polys[105] = moved_b.clone();
+        r.update_geojson("polys", &[moved_b], &[]).unwrap();
+        r.set_feature_state("polys", None, "11", &s_lit);
+        states.push(serde_json::json!({"source":"polys","id":11,"state":{"lit":true}}));
+        assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+        let px3 = r.render().unwrap();
+        let idx3 = r.take_feature_index().unwrap();
+        {
+            let qls = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+            assert_eq!(qls[1].as_ref().unwrap().delta_base_ptr(), Some(poly_base_after_ordinals));
+        }
+        check("step 3 (combined update_geojson + feature-state fill-pattern)", &px3, &idx3, &cur_polys, &states);
+
+        // Step 4: data-driven circle-radius and line-width GeoJSON edits stay on dirty regions +
+        // DeltaBase + PaintPadHint even when a feature grows its size via update_geojson.
+        let mut dd_pts: Vec<serde_json::Value> = (0..320)
+            .map(|i| {
+                let lng = 0.002 + (i % 20) as f64 * 0.00035;
+                let lat = 51.501 + (i / 20) as f64 * 0.00025;
+                serde_json::json!({"type":"Feature","id":i + 1,"properties":{"sz": 2.0 + (i % 4) as f64},"geometry":{"type":"Point","coordinates":[lng,lat]}})
+            })
+            .collect();
+        let mut dd_lines: Vec<serde_json::Value> = (0..320)
+            .map(|i| {
+                let lng = 0.002 + (i % 20) as f64 * 0.00035;
+                let lat = 51.501 + (i / 20) as f64 * 0.00025;
+                serde_json::json!({"type":"Feature","id":i + 1,"properties":{"w": 1.5 + (i % 3) as f64},"geometry":{"type":"LineString","coordinates":[[lng,lat],[lng + 0.00018,lat + 0.0001]]}})
+            })
+            .collect();
+        let mut marker = vec![
+            serde_json::json!({"type":"Feature","id":1,"properties":{"sz":5.0},"geometry":{"type":"Point","coordinates":[0.0055,51.503]}}),
+        ];
+        let make_dd_style = |p: &[serde_json::Value], l: &[serde_json::Value], m: &[serde_json::Value]| {
+            serde_json::json!({
+                "version": 8,
+                "sources": {
+                    "pts": {"type": "geojson", "data": {"type": "FeatureCollection", "features": p}},
+                    "lines": {"type": "geojson", "data": {"type": "FeatureCollection", "features": l}},
+                    "marker": {"type": "geojson", "data": {"type": "FeatureCollection", "features": m}}
+                },
+                "layers": [
+                    {"id": "bg", "type": "background", "paint": {"background-color": "#ffffff"}},
+                    {"id": "line-l", "type": "line", "source": "lines", "paint": {
+                        "line-color": "#008800",
+                        "line-width": ["get", "w"]
+                    }},
+                    {"id": "pt-l", "type": "circle", "source": "pts", "paint": {
+                        "circle-color": "#0000cc",
+                        "circle-radius": ["get", "sz"]
+                    }},
+                    {"id": "mk-l", "type": "circle", "source": "marker", "paint": {
+                        "circle-color": "#cc0000",
+                        "circle-radius": ["get", "sz"]
+                    }}
+                ]
+            })
+            .to_string()
+        };
+        let mut rd = Renderer::new(&make_dd_style(&dd_pts, &dd_lines, &marker), view).unwrap();
+        rd.enable_feature_queries();
+        let _ = rd.render().unwrap();
+        // Warmup edit to enable retention & geojson_tile_rows.
+        let p_warm = serde_json::json!({"type":"Feature","id":105,"properties":{"sz":4.0},"geometry":{"type":"Point","coordinates":[0.0055,51.503]}});
+        dd_pts[104] = p_warm.clone();
+        rd.update_geojson("pts", &[p_warm], &[]).unwrap();
+        let l_warm = serde_json::json!({"type":"Feature","id":105,"properties":{"w":3.0},"geometry":{"type":"LineString","coordinates":[[0.0055,51.503],[0.0057,51.5031]]}});
+        dd_lines[104] = l_warm.clone();
+        rd.update_geojson("lines", &[l_warm], &[]).unwrap();
+        let _ = rd.render().unwrap();
+        let dd_bases: Vec<*const query::LayerIndex> = {
+            let qls = rd.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+            [1, 2].into_iter().map(|i| std::sync::Arc::as_ptr(qls[i].as_ref().unwrap())).collect()
+        };
+        // Move AND grow data-driven point (sz 4 -> 18), line (w 3 -> 12), and small 1-feature marker (sz 5 -> 14).
+        let p_big = serde_json::json!({"type":"Feature","id":105,"properties":{"sz":18.0},"geometry":{"type":"Point","coordinates":[0.0058,51.5032]}});
+        dd_pts[104] = p_big.clone();
+        rd.update_geojson("pts", &[p_big], &[]).unwrap();
+        let l_big = serde_json::json!({"type":"Feature","id":105,"properties":{"w":12.0},"geometry":{"type":"LineString","coordinates":[[0.0056,51.5031],[0.0058,51.5032]]}});
+        dd_lines[104] = l_big.clone();
+        rd.update_geojson("lines", &[l_big], &[]).unwrap();
+        let m_big = serde_json::json!({"type":"Feature","id":1,"properties":{"sz":14.0},"geometry":{"type":"Point","coordinates":[0.0053,51.5029]}});
+        marker[0] = m_big.clone();
+        rd.update_geojson("marker", &[m_big], &[]).unwrap();
+        assert!(rd.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+        let dd_px = rd.render().unwrap();
+        let dd_idx = rd.take_feature_index().unwrap();
+        {
+            let rf = rd.retained_frame.as_ref().unwrap();
+            assert!(rf.layer_max_pad[1] >= 15.5, "line-l max_pad must grow for w=12: {}", rf.layer_max_pad[1]);
+            assert!(rf.layer_max_pad[2] >= 19.5, "pt-l max_pad must grow for sz=18: {}", rf.layer_max_pad[2]);
+            assert!(rf.layer_max_pad[3] >= 15.5, "mk-l max_pad must grow for sz=14: {}", rf.layer_max_pad[3]);
+            let qls = rf.query_layers.as_ref().unwrap();
+            assert_eq!(qls[1].as_ref().unwrap().delta_base_ptr(), Some(dd_bases[0]));
+            assert_eq!(qls[2].as_ref().unwrap().delta_base_ptr(), Some(dd_bases[1]));
+        }
+        let mut fresh_dd = Renderer::new(&make_dd_style(&dd_pts, &dd_lines, &marker), view).unwrap();
+        fresh_dd.enable_feature_queries();
+        assert_eq!(dd_px, fresh_dd.render().unwrap(), "step 4 dd GeoJSON RGBA mismatch");
+        assert_eq!(
+            dd_idx.query_json(full_req).unwrap(),
+            fresh_dd.take_feature_index().unwrap().query_json(full_req).unwrap(),
+            "step 4 dd GeoJSON query mismatch"
+        );
     }
 }
