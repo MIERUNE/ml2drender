@@ -97,7 +97,8 @@ jobs:
           fi
 
       - name: Trigger Workers Builds deploy hook
-        if: ${{ secrets.WORKERS_DEPLOY_HOOK != '' }}
         env:
           HOOK: ${{ secrets.WORKERS_DEPLOY_HOOK }}
-        run: curl -fsSL -X POST "$HOOK"
+        run: |
+          # `if` conditions cannot read secrets.
+          if [ -n "$HOOK" ]; then curl -fsSL -X POST "$HOOK"; fi
