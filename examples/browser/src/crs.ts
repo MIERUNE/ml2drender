@@ -1,5 +1,6 @@
 import { importScriptInWorkers } from 'maplibre-gl';
 import projectionHandlerUrl from './gl-projection-handler.ts?worker&url';
+import type { Marks } from './guide.ts';
 import type { Crs } from './projections.ts';
 import presetList from './projjson-presets.json';
 
@@ -31,26 +32,29 @@ const catalog: Record<string, [name: string, property: string, sets: Record<stri
     ['Cylindrical Equal Area', 'Equal-area', { 'gall-peters': 'Gall\u2013Peters', 'EPSG:6933': 'EASE-Grid 2.0', 'ESRI:54034': 'Lambert' }],
     ['Transverse Mercator', 'Conformal', { 'EPSG:6677': 'Japan Plane Rect. IX', 'EPSG:32654': 'UTM 54N', 'EPSG:25832': 'Europe, UTM 32N', 'EPSG:27700': 'British National Grid', 'EPSG:2193': 'New Zealand' }],
     ['Oblique Mercator', 'Conformal', { 'EPSG:2056': 'Switzerland LV95', 'EPSG:3375': 'Peninsular Malaysia' }],
-    ['Cassini–Soldner', 'Equidistant', { 'EPSG:3068': 'Berlin' }],
   ],
   'World maps': [
     ['Equal Earth', 'Equal-area', { 'EPSG:8857': 'Greenwich', 'EPSG:8859': 'Asia-Pacific', 'EPSG:8858': 'Americas' }],
     ['Winkel Tripel', 'Compromise', { 'ESRI:54042': 'World' }],
     ['Natural Earth', 'Compromise', { 'ESRI:54077': 'World' }],
+    ['Eckert IV', 'Equal-area', { 'ESRI:54012': 'World' }],
+    ['Hammer', 'Equal-area', { hammer: 'World' }],
     ['Mollweide', 'Equal-area', { 'ESRI:54009': 'World' }],
     ['Robinson', 'Compromise', { 'ESRI:54030': 'World' }],
-    ['Sinusoidal', 'Equal-area', { 'ESRI:54008': 'World' }],
+    ['Sinusoidal', 'Equal-area', { 'ESRI:54008': 'World', modis: 'MODIS' }],
   ],
   'Azimuthal': [
-    ['Stereographic', 'Conformal', { 'EPSG:3995': 'Arctic', 'EPSG:3413': 'Arctic, NSIDC', 'EPSG:3031': 'Antarctic', 'EPSG:32661': 'UPS North', 'EPSG:28992': 'Netherlands RD New' }],
-    ['Lambert Azimuthal', 'Equal-area', { 'EPSG:3035': 'Europe', 'EPSG:6931': 'Arctic, EASE-Grid 2.0', 'EPSG:6932': 'Antarctic, EASE-Grid 2.0' }],
+    ['Stereographic', 'Conformal', { 'EPSG:3995': 'Arctic', 'EPSG:3413': 'Arctic, NSIDC', 'EPSG:3031': 'Antarctic', 'EPSG:32661': 'UPS North', 'EPSG:5042': 'UPS South', 'EPSG:28992': 'Netherlands RD New' }],
+    ['Lambert Azimuthal', 'Equal-area', { 'EPSG:3035': 'Europe', 'EPSG:9311': 'US National Atlas', 'EPSG:6931': 'Arctic, EASE-Grid 2.0', 'EPSG:6932': 'Antarctic, EASE-Grid 2.0' }],
     ['Azimuthal Equidistant', 'Equidistant', { 'ESRI:102016': 'North Pole', 'ESRI:54032': 'World' }],
+    ['Gnomonic', 'Straight great circles', { 'gnomonic-pacific': 'North Pacific', 'gnomonic-atlantic': 'North Atlantic', 'gnomonic-arctic': 'Arctic' }],
+    ['Vertical Perspective', 'Perspective', { 'perspective-japan': 'Japan', 'perspective-europe': 'Europe' }],
     ['Orthographic', 'Perspective', { 'ortho-asia': 'Asia-Pacific', 'ortho-europe': 'Europe and Africa', 'ortho-americas': 'Americas' }],
     ['Geostationary', 'Perspective', { himawari: 'Himawari', 'goes-west': 'GOES-West', 'goes-east': 'GOES-East', meteosat: 'Meteosat', 'meteosat-iodc': 'Meteosat, Indian Ocean' }],
   ],
   'Conic': [
-    ['Lambert Conformal Conic', 'Conformal', { 'EPSG:3034': 'Europe', 'EPSG:2154': 'France, Lambert-93', 'EPSG:2263': 'New York, Long Island', 'EPSG:3978': 'Canada', 'ESRI:102009': 'North America', 'EPSG:7755': 'India', 'ESRI:102012': 'Asia' }],
-    ['Albers', 'Equal-area', { 'EPSG:5070': 'Conterminous US', 'EPSG:3338': 'Alaska', 'EPSG:3577': 'Australia', 'ESRI:102008': 'North America', 'ESRI:102033': 'South America', 'ESRI:102022': 'Africa', 'ESRI:102025': 'Northern Asia', 'ESRI:102028': 'Southern Asia' }],
+    ['Lambert Conformal Conic', 'Conformal', { 'EPSG:3034': 'Europe', 'lcc-japan': 'Japan', 'EPSG:2154': 'France, Lambert-93', 'EPSG:2263': 'New York, Long Island', 'EPSG:3978': 'Canada', 'ESRI:102009': 'North America', 'EPSG:7755': 'India', 'ESRI:102012': 'Asia' }],
+    ['Albers', 'Equal-area', { 'EPSG:5070': 'Conterminous US', 'EPSG:3338': 'Alaska', 'EPSG:9473': 'Australia', 'ESRI:102008': 'North America', 'ESRI:102033': 'South America', 'ESRI:102022': 'Africa', 'ESRI:102025': 'Northern Asia', 'ESRI:102028': 'Southern Asia' }],
     ['Equidistant Conic', 'Equidistant', { 'ESRI:102031': 'Europe' }],
     ['Krovak', 'Conformal', { 'EPSG:5514': 'Czechia and Slovakia' }],
     ['Polyconic', 'Compromise', { 'EPSG:5880': 'Brazil' }],
@@ -62,7 +66,7 @@ function parameters(conversion: any): string[] {
   const value = (pattern: RegExp) => conversion?.parameters.find(({ name }: { name: string }) => pattern.test(name))?.value as number | undefined;
   const degrees = (v: number, positive: string, negative: string) => `${Math.abs(+v.toFixed(1))}°${v > 0 ? positive : v < 0 ? negative : ''}`;
   const parallels = [value(/1st standard parallel/), value(/2nd standard parallel/)].filter(v => v !== undefined);
-  const lat = value(/^Latitude of (natural origin|standard parallel|projection centre)/);
+  const lat = value(/^Latitude of (natural origin|topocentric origin|standard parallel|projection centre)/);
   const lng = value(/^Longitude of/);
   return [
     ...(parallels.length ? [parallels.map(v => degrees(v, 'N', 'S')).join('–')] : lat ? [degrees(lat, 'N', 'S')] : []),
@@ -87,8 +91,8 @@ export const crsPresets: CrsPreset[] = projections.flatMap(projection => project
 export const projectionOf = (key: string) => projections.find(projection => projection.presets.some(preset => preset.key === key))!;
 
 export interface Center { lat: number; lng: number }
-const LAT = /^Latitude of (natural origin|false origin|projection centre)$/;
-const LNG = /^Longitude of (natural origin|false origin|projection centre|origin)$/;
+const LAT = /^Latitude of (natural origin|topocentric origin|false origin|projection centre)$/;
+const LNG = /^Longitude of (natural origin|topocentric origin|false origin|projection centre|origin)$/;
 const PARALLEL = /^Latitude of (1st|2nd) standard parallel$/;
 const conversionOf = (key: string) => (definitions.get(key) as any)?.conversion;
 const methodOf = (key: string): string => conversionOf(key)?.method.name ?? '';
@@ -99,14 +103,17 @@ const isGeographic = (key: string) => (definitions.get(key) as any)?.type === 'G
 
 /**
  * The parameters that can follow a drag: the center, or only the meridian in the middle where another latitude would
- * just slide the same map. Web Mercator has neither: it repeats, so this would be the same as moving the map. Nor has
- * Krovak, which is made for one country and folds over itself further out.
+ * just slide the same map. Mercator has neither: around another meridian it is the same map, moved. Nor has Krovak,
+ * which is made for one country and folds over itself further out.
  */
 export function adjustable(key: string): 'center' | 'meridian' | undefined {
-  if (!key || methodOf(key).startsWith('Krovak')) return undefined;
-  if (isConic(key) || /Stereographic|^(Orthographic|Azimuthal Equidistant|Lambert Azimuthal Equal Area|Hotine Oblique Mercator \(variant B\))$/.test(methodOf(key))) return 'center';
+  if (!key || /^(Mercator|Krovak)/.test(methodOf(key))) return undefined;
+  if (isConic(key) || /Stereographic|^(Orthographic|Gnomonic|Vertical Perspective|Azimuthal Equidistant|Lambert Azimuthal Equal Area( \(Spherical\))?|Hotine Oblique Mercator \(variant B\))$/.test(methodOf(key))) return 'center';
   return 'meridian';
 }
+
+/** Whether the projection is made around one point, and not along lines like a cone or a cylinder. */
+export const turnsAround = (key: string) => adjustable(key) === 'center' && !isConic(key);
 
 const valuesOf = (key: string, name: RegExp): number[] =>
   conversionOf(key).parameters.filter((p: any) => name.test(p.name)).map((p: any) => p.value);
@@ -169,6 +176,30 @@ function obliqueStereographic(key: string, definition: any) {
       ],
     },
   };
+}
+
+/** Whether `marksOf` covers the preset. */
+export const hasMarks = (key: string) => !!key && !methodOf(key).startsWith('Krovak');
+
+/** What the parameters of the preset `key` refer to. `definition` is that preset, or it around another `center`. */
+export function marksOf(key: string, definition: any, center: Center): Marks {
+  const method = methodOf(key);
+  const value = (name: RegExp): number => definition.conversion.parameters.find((p: any) => name.test(p.name)).value;
+  if (isConic(key)) return { center, meridian: true, parallels: [value(/1st standard parallel/), value(/2nd standard parallel/)] };
+  // Its parameters give the latitude too, also where only the meridian can be changed.
+  if (/Hotine/.test(method)) return { center: { lat: value(LAT), lng: value(LNG) }, point: true, bearing: value(/^Angle from Rectified/) };
+  if (/Stereographic/.test(method)) {
+    const [parallel] = valuesOf(key, /^Latitude of standard parallel$/);
+    const [scale] = valuesOf(key, /^Scale factor/);
+    // The scale grows from the center on, and is true this far from it (on a sphere).
+    const radius = parallel === undefined ? Math.acos(Math.min(2 * scale - 1, 1)) * 180 / Math.PI : 90 - Math.abs(parallel);
+    return { center, point: true, radius };
+  }
+  if (adjustable(key) === 'center') return { center, point: true, distances: method === 'Azimuthal Equidistant' };
+  // The satellite is above the equator.
+  if (/^Geostationary/.test(method)) return { center, point: true, meridian: true };
+  const [parallel] = method === 'Lambert Cylindrical Equal Area' ? valuesOf(key, PARALLEL) : isGeographic(key) || /^(Mercator|Miller)/.test(method) ? [0] : [];
+  return { center, meridian: true, parallels: parallel === undefined ? [] : parallel ? [parallel, -parallel] : [0] };
 }
 
 /** `base`, made from the preset `key`, around another center. Needs `addVariant` before GL JS can use it. */

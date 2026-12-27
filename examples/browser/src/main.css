@@ -6,7 +6,8 @@ h1 { font-size: 16px; margin: 0; white-space: nowrap; }
 h1 small { font-weight: 400; font-size: 13px; color: var(--muted); margin-left: 8px; }
 a { color: var(--accent); text-decoration: none; }
 #style-group { margin-left: auto; display: flex; align-items: center; gap: 4px; min-width: 0; }
-#options { margin-left: -16px; }
+#guides, #distortion, #options { margin-left: -16px; }
+.tool:disabled { opacity: 0.4; cursor: default; }
 #style-field { display: flex; align-items: center; min-width: 0; padding: 0 6px 0 12px; background: #ffffff1a; border: 1px solid #ffffff3d; border-radius: 9px; }
 #style-field:hover { background: #ffffff26; }
 #style-field span { color: var(--muted); }
@@ -98,8 +99,19 @@ summary svg, .tool svg { width: 16px; height: 16px; fill: none; stroke: currentC
 #stage[data-adjusts] .map canvas { cursor: move; touch-action: none; }
 #stage[data-adjusts="meridian"] .map canvas { cursor: ew-resize; }
 #stage[data-adjusts] .maplibregl-canvas-container { touch-action: none; }
+/* A dark edge below a bright line, to stand out on any style. Above the difference. */
+.guide { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; pointer-events: none; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.guide .edge { stroke: #10181b; stroke-width: 2.75; }
+.guide .line { stroke: var(--accent); stroke-width: 1.25; }
+.guide circle.edge { stroke-width: 2.25; opacity: 0.55; }
+.guide circle.line { stroke-width: 1; }
+.guide .distortion { fill: #e0245e55; stroke: #a3123f; stroke-width: 0.75; vector-effect: non-scaling-stroke; }
+.guide text { fill: var(--text); stroke: #10181b; stroke-width: 4; paint-order: stroke; font-size: 12px; font-weight: 600; text-anchor: middle; dominant-baseline: central; font-variant-numeric: tabular-nums; }
+/* Both maps in one place need only one. */
+[data-layout="split"] #pane-b .guide, [data-layout="difference"] #pane-a .guide { display: none; }
 /* Drawn with the parameters from before the drag. */
 .pane.stale .map { opacity: 0.35; }
+[data-layout="two-up"] .pane.stale .distortion { display: none; }
 #editor:not([hidden]) { width: 420px; display: flex; flex-direction: column; border-left: 1px solid var(--line); }
 .editor-head { display: flex; justify-content: space-between; align-items: center; padding: 8px 8px 8px 14px; }
 #code { flex: 1; min-height: 0; }
@@ -124,7 +136,7 @@ summary svg, .tool svg { width: 16px; height: 16px; fill: none; stroke: currentC
 @media (max-width: 600px) {
   header { flex-wrap: wrap; gap: 6px 12px; padding: 9px 12px; }
   #graticule { margin-left: auto; }
-  #options { margin-left: -8px; }
+  #guides, #distortion, #options { margin-left: -8px; }
   #style-group { order: 1; flex: 1 0 100%; }
   #style-field, #style { flex: 1; }
   #projection { flex-wrap: wrap; justify-content: center; max-width: calc(100vw - 24px); }
