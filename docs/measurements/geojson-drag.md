@@ -16,14 +16,14 @@ Each cell gives the two run medians in milliseconds. The replay alternates which
 
 | Layer | Picking | Baseline draw | Candidate draw | Baseline total | Candidate total |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 100,000 points | Off | 81.82 / 82.40 | 0.69 / 0.72 | 87.28 / 88.55 | 5.65 / 5.64 |
-| 100,000 points | On | 88.86 / 89.37 | 0.69 / 0.66 | 93.74 / 94.27 | 5.59 / 5.48 |
-| 20,000 lines | Off | 8.86 / 9.11 | 1.45 / 1.54 | 10.29 / 10.53 | 2.83 / 2.91 |
-| 20,000 lines | On | 19.64 / 19.58 | 2.45 / 2.23 | 21.38 / 21.16 | 3.92 / 4.09 |
+| 100,000 points | Off | 81.908 / 82.729 | 0.721 / 0.799 | 87.215 / 87.958 | 5.906 / 5.896 |
+| 100,000 points | On | 89.733 / 89.550 | 0.774 / 0.736 | 94.706 / 95.063 | 5.625 / 5.776 |
+| 20,000 lines | Off | 9.234 / 9.234 | 1.505 / 1.503 | 11.158 / 10.681 | 2.978 / 2.882 |
+| 20,000 lines | On | 20.604 / 19.768 | 2.591 / 2.246 | 22.714 / 21.806 | 4.393 / 3.801 |
 
-The replay confirmed that each submission was applied and each frame presented. All 112 frame pairs including warm-ups matched byte for byte. With picking enabled, the ordered feature and layer IDs in a 72 × 72 box around the edit matched in all 56 pairs. For points with picking enabled, submit alone still took 4.76 / 4.76 ms in the candidate. These results cover a single edit at a fixed camera. They do not predict pan, label placement, or bulk replacement performance.
+The replay confirmed that each submission was applied and each frame presented. All 112 frame pairs including warm-ups matched byte for byte. With picking enabled, the ordered feature and layer IDs in a 72 × 72 box around the edit matched in all 56 pairs. For points with picking enabled, submit alone still took 4.976 / 4.979 ms in the candidate. These results cover a single edit at a fixed camera. They do not predict pan, label placement, or bulk replacement performance.
 
-The Wasm module changed from 5,336,059 to 5,333,617 bytes (-2,442), or from 1,874,543 to 1,873,936 bytes (-607) with `gzip -9n`.
+With separate clean build directories, the Wasm module grew from 5,324,785 to 5,333,617 bytes (+8,832), or from 1,870,805 to 1,873,936 bytes (+3,131) with `gzip -9n`.
 
 ## Reproduction
 
@@ -35,12 +35,14 @@ mkdir -p "$tmp/base" "$tmp/docs/measurements"
 git archive 5dd0eef | tar xf - -C "$tmp/base"
 git archive 5dd0eef packages/ml2drender/src | tar xf - -C "$tmp"
 cp docs/measurements/geojson-drag.ts "$tmp/docs/measurements/"
-for tree in "$tmp/base" "$PWD"; do
-    cargo build --manifest-path "$tree/Cargo.toml" --target-dir "$tree/target" \
+for build in base candidate; do
+    tree="$PWD"
+    if [ "$build" = base ]; then tree="$tmp/base"; fi
+    cargo build --manifest-path "$tree/Cargo.toml" --target-dir "$tmp/$build-target" \
         --profile wasm --target wasm32-unknown-unknown --locked -p ml2drender-wasm
 done
-module=target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm
+module=wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm
 for order in normal reverse; do
-    node "$tmp/docs/measurements/geojson-drag.ts" "$tmp/base/$module" "$PWD/$module" "$order"
+    node "$tmp/docs/measurements/geojson-drag.ts" "$tmp/base-target/$module" "$tmp/candidate-target/$module" "$order"
 done
 ```
