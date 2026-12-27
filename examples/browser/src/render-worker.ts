@@ -6,8 +6,11 @@ import { traceResources } from './resource-timing.ts';
 
 export type WorkerModule = { kind: 'module'; wasm: WebAssembly.Module; trace?: boolean; sharedGlyphs?: boolean };
 
+/** How a pane obtains its glyphs. */
+export interface GlyphOptions { local: boolean; overlap: boolean }
+
 export type WorkerRequest =
-  | { kind: 'init'; continuous?: boolean; symbolFadeDuration?: number; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']> }
+  | { kind: 'init'; continuous?: boolean; glyphs?: GlyphOptions; symbolFadeDuration?: number; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']> }
   | { kind: 'cancel'; generation: number; id: number }
   | { kind: 'clear'; generation: number }
   /** A tile of the Web Mercator grid, or with `crs` of that CRS's grid. */
@@ -67,7 +70,7 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     const onInvalidate = request.continuous ? () => {
       if (request.generation === generation) worker.postMessage({ kind: 'invalidate', generation } satisfies WorkerResponse);
     } : undefined;
-    void MapRenderer.init(request.style, { wasm, onInvalidate, overlapGlyphs: true, localIdeographFontFamily: 'sans-serif', cache, symbolFadeDuration: request.symbolFadeDuration, loadResource })
+    void MapRenderer.init(request.style, { wasm, onInvalidate, overlapGlyphs: request.glyphs?.overlap ?? true, localIdeographFontFamily: request.glyphs?.local === false ? false : 'sans-serif', cache, symbolFadeDuration: request.symbolFadeDuration, loadResource })
       .then((loaded) => {
         if (request.generation !== generation) return loaded.dispose();
         renderer = loaded;

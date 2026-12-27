@@ -2,9 +2,12 @@ import type { Crs, View } from '@ml2drender/wasm';
 import type { Map as MapLibreMap } from 'maplibre-gl';
 import type { TileWorker } from './worker-client';
 
+/** What to draw instead of the map's own camera. */
+export interface Frame { crs?: Crs; center?: [number, number]; zoom?: number }
+
 /** Present the basemap and GeoJSON together. GL JS handles navigation and hit testing. */
 export function continuousView(
-  map: MapLibreMap, worker: TileWorker, crs: Crs | undefined, pixelRatio: number,
+  map: MapLibreMap, worker: TileWorker, current: () => Frame, pixelRatio: number,
   record: (renderMs: number, started: number) => void, status: (message: string) => void,
   fail: (error: unknown) => void,
 ) {
@@ -16,6 +19,7 @@ export function continuousView(
   const controller = new AbortController();
   const { signal } = controller;
   let displayed: View | undefined;
+  let displayedCrs: string | undefined;
   let pending = false;
   let busy = false;
   let fading = false;
@@ -41,11 +45,11 @@ export function continuousView(
     // scale until the next one is ready, including while zooming.
     const { clientWidth: width, clientHeight: height } = map.getCanvas();
     if (!width || !height) return;
-    const zoom = map.getZoom();
+    const { crs, center = map.getCenter().toArray(), zoom = map.getZoom() } = current();
     const view: View = {
-      center: map.getCenter().toArray(), zoom, bearing: map.getBearing(), width, height, pixelRatio,
+      center, zoom, bearing: map.getBearing(), width, height, pixelRatio,
     };
-    if (!dirty && !fading && displayed && displayed.zoom === zoom && displayed.bearing === view.bearing &&
+    if (!dirty && !fading && displayed && displayedCrs === crs?.name && displayed.zoom === zoom && displayed.bearing === view.bearing &&
         displayed.width === width && displayed.height === height &&
         displayed.center[0] === view.center[0] && displayed.center[1] === view.center[1]) {
       if (!loading && !map.isMoving()) status(`Done · zoom ${zoom.toFixed(2)}`);
@@ -72,6 +76,7 @@ export function continuousView(
         bitmap.close();
       }
       displayed = view;
+      displayedCrs = crs?.name;
       fading = !!more;
       loading = !!incomplete;
       record(renderMs, started);
