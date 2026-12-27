@@ -2,8 +2,10 @@ import { setWorkerUrl, type StyleSpecification } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import { createCatalog } from './catalog.ts';
-import { adjustable, type Camera, type Center, centerOf, convertCamera, covers, crsPresets, loadCrs, maxLatitude, presetFor, projectionOf, recenter, within } from './crs.ts';
+import { adjustable, type Camera, type Center, centerOf, convertCamera, covers, crsPresets, loadCrs, marksOf, maxLatitude, presetFor, projectionOf, recenter, within } from './crs.ts';
 import { Difference } from './difference.ts';
+import { distortionSvg, indicatrices, webMercator } from './distortion.ts';
+import { guide, guideSvg, type Marks } from './guide.ts';
 import { type Engine, Pane, type Report } from './pane.ts';
 import type { Crs } from './projections.ts';
 import { fromHash, type Layout, toHash } from './state.ts';
@@ -137,6 +139,13 @@ const degrees = (value: number, positive: string, negative: string) => `${Math.a
 const describe = ({ lat, lng }: Center) =>
   [...(adjustable(state.crs) === 'center' ? [degrees(lat, 'N', 'S')] : []), degrees(lng, 'E', 'W')].join(' ');
 
+/** What to mark in `shown`. The center itself matters only to change it. */
+function marksIn(shown: Crs | undefined): Marks | undefined {
+  if (state.globe || !shown || !adjustable(state.crs)) return undefined;
+  const marks = marksOf(state.crs, shown.definition, state.center ?? centerOf(state.crs));
+  if (stage.dataset.adjusts) return marks;
+  return marks.meridian || marks.radius || marks.bearing !== undefined || marks.distances ? { ...marks, point: false } : undefined;
+}
 const badge = (side: Side) => state[side] === 'gl' ? 'GL' : 'ML';
 
 function sync() {
@@ -164,14 +173,22 @@ function sync() {
   if (active) stage.dataset.adjusts = adjusts; else delete stage.dataset.adjusts;
   for (const button of tool.querySelectorAll<HTMLButtonElement>('button')) button.ariaPressed = String((button.dataset.tool === 'adjust') === !!active);
   const adjust = $('[data-tool=adjust]', tool);
-  adjust.title = adjust.ariaLabel = adjusts === 'center' ? 'Drag to change the center of the projection' : 'Drag to change the central meridian';
-  for (const side of sides) panes[side].map.dragPan[active ? 'disable' : 'enable']();
+  adjust.title = adjust.ariaLabel = adjusts === 'center' ? 'Drag or double-click to change the center of the projection' : 'Drag or double-click to change the central meridian';
+  for (const side of sides) for (const gesture of ['dragPan', 'doubleClickZoom'] as const) panes[side].map[gesture][active ? 'disable' : 'enable']();
   catalog.select(state.crs);
   $<HTMLOptionElement>('#style option[value=custom]').hidden = custom === undefined;
   $<HTMLSelectElement>('#style').value = state.style;
   $<HTMLInputElement>('#fonts').checked = state.localFonts;
   $<HTMLInputElement>('#early').checked = state.overlapGlyphs;
   $('#graticule').ariaPressed = String(state.graticule);
+  const guides = $<HTMLButtonElement>('#guides');
+  const hasGuides = !!marksIn(crs);
+  guides.disabled = !hasGuides || !!active;
+  guides.ariaPressed = String(hasGuides && (state.guides || !!active));
+  guides.title = active ? 'Guides: always shown while the projection is adjusted' : hasGuides ? 'Guides: standard lines and distances of the projection' : 'Guides: none for this projection';
+  const distortion = $<HTMLButtonElement>('#distortion');
+  distortion.disabled = state.globe;
+  distortion.ariaPressed = String(state.distortion && !state.globe);
   $('#edit').ariaPressed = String(!editor.hidden);
   for (const side of sides) {
     const bar = $(`#top-${side}`);
@@ -182,6 +199,7 @@ function sync() {
     bar.dataset.engine = engine;
     $('.side', bar).textContent = badge(side);
   }
+  showGuide();
   save();
 }
 
@@ -209,6 +227,9 @@ $('#fonts').onchange = event => { state.localFonts = (event.target as HTMLInputE
 $('#early').onchange = event => { state.overlapGlyphs = (event.target as HTMLInputElement).checked; apply(sides); };
 $('#reload').onclick = () => apply(sides);
 $('#graticule').onclick = () => { state.graticule = !state.graticule; apply(sides); };
+
+$('#distortion').onclick = () => { state.distortion = !state.distortion; sync(); };
+$('#guides').onclick = () => { state.guides = !state.guides; sync(); };
 
 document.addEventListener('pointerdown', event => {
   const options = $<HTMLDetailsElement>('#options');
@@ -251,6 +272,35 @@ async function setProjection(globe: boolean, key: string, center?: Center) {
   }
 }
 
+/** Where the maps are, with the middle of the screen in the units of `plane`. */
+function view(plane: Crs) {
+  const { map, projection } = panes.b;
+  // The map is late when its projection changes. In a drag it keeps the old one.
+  const camera = projection === plane.name ? { ...map.getCenter(), zoom: map.getZoom() } : state.camera;
+  // The grid of a CRS is 512 pixels wide at zoom 0.
+  return { camera, middle: drag?.middle ?? plane.converter.forward([camera.lng, camera.lat]), unit: plane.extent / (512 * 2 ** camera.zoom) };
+}
+
+/** Marks what the parameters refer to, and the distances from a center that keeps them. A drag of the parameters needs them. */
+function showGuide() {
+  const distorted = state.distortion && !state.globe;
+  const plane = crs ?? webMercator;
+  const { middle, unit } = view(plane);
+  const shown = drag?.next ?? plane;
+  const found = state.guides || stage.dataset.adjusts ? marksIn(crs && shown) : undefined;
+  const marks = found && guide(shown, found);
+  const drawn = new Map<string, string>();
+  for (const side of sides) {
+    const { clientWidth: width, clientHeight: height } = panes[side].map.getContainer();
+    const size = `${width} ${height}`;
+    // Both maps are often as large.
+    if (!drawn.has(size)) drawn.set(size, (distorted ? distortionSvg(indicatrices(shown, middle, unit, width, height)) : '') +
+      (marks ? guideSvg(marks, middle, unit, width, height) : ''));
+    document.querySelector(`#pane-${side} .guide`)!.innerHTML = drawn.get(size)!;
+  }
+}
+for (const type of ['move', 'resize'] as const) panes.b.map.on(type, showGuide);
+
 $('#tool').onclick = event => {
   const tool = pressed(event)?.dataset.tool;
   if (!tool) return;
@@ -259,29 +309,34 @@ $('#tool').onclick = event => {
 };
 
 // In a drag of the parameters the plane keeps its place on the screen, and the earth moves in it.
-let drag: { pointer: number; x: number; y: number; middle: number[]; key: string; from: Crs; wide: number; moved: boolean } | undefined;
+let drag: { pointer: number; x: number; y: number; middle: number[]; key: string; from: Crs; next?: Crs; wide: number; moved: boolean } | undefined;
+const round = (value: number) => +value.toFixed(3);
+const wrap = (lng: number) => (lng % 360 + 540) % 360 - 180;
 /** The camera at the middle of the drag in `next`. */
 const cameraIn = (next: Crs, middle: number[]): Camera => {
   const [lng, lat] = next.converter.inverse(middle);
   return { lng, lat, zoom: panes.b.map.getZoom() };
 };
-function endDrag() {
-  if (!drag) return;
-  const { key, from, moved, middle } = drag;
-  drag = undefined;
-  if (!moved) return;
+/** Takes the state's center, from `from`. The maps keep what they have loaded. */
+function adoptCenter(key: string, from: Crs, cameraOf: (next: Crs) => Camera) {
   const current = ++change;
   recenter(key, from, state.center!, true).then(next => {
     // Another projection was chosen meanwhile.
     if (current !== change) return;
     crs = next;
-    state.camera = cameraIn(next, middle);
+    state.camera = cameraOf(next);
     sync();
     for (const side of sides) {
       $(`#pane-${side}`).classList.remove('stale');
       if (visible(side) && !panes[side].adopt(next, () => state.camera)) void draw(side);
     }
   });
+}
+function endDrag() {
+  if (!drag) return;
+  const { key, from, moved, middle } = drag;
+  drag = undefined;
+  if (moved) adoptCenter(key, from, next => cameraIn(next, middle));
 }
 for (const side of sides) {
   const area = $('.map', $(`#pane-${side}`));
@@ -308,9 +363,8 @@ for (const side of sides) {
     const most = maxLatitude(key);
     // Near a pole a step to the side would be a full turn.
     const turned = lng - dx * scale / Math.max(both ? Math.cos(lat * Math.PI / 180) : wide, 0.25);
-    const round = (value: number) => +value.toFixed(3);
     Object.assign(drag, { x: event.clientX, y: event.clientY });
-    const center = { lat: both ? round(Math.min(Math.max(lat + dy * scale, -most), most)) : 0, lng: round((turned % 360 + 540) % 360 - 180) };
+    const center = { lat: both ? round(Math.min(Math.max(lat + dy * scale, -most), most)) : 0, lng: round(wrap(turned)) };
     const { middle } = drag;
     recenter(key, from, center).then(next => {
       if (!drag) return;
@@ -319,10 +373,28 @@ for (const side of sides) {
       const [px, py] = next.converter.forward([camera.lng, camera.lat]);
       if (!(Math.hypot(px - middle[0], py - middle[1]) < from.extent * 1e-7)) return;
       drag.moved = true;
+      drag.next = next;
       state.center = center;
       showSet('Custom', describe(center));
       for (const side of sides) if (visible(side)) $(`#pane-${side}`).classList.toggle('stale', !panes[side].preview(next, camera));
+      showGuide();
     });
+  });
+  // Takes the parameters to a place at once, and the maps with them.
+  area.addEventListener('dblclick', event => {
+    if (!stage.dataset.adjusts || !crs) return;
+    const { left, top, width, height } = area.getBoundingClientRect();
+    const { camera, middle, unit } = view(crs);
+    const clicked = [middle[0] + (event.clientX - left - width / 2) * unit, middle[1] - (event.clientY - top - height / 2) * unit];
+    const [east, lat] = crs.converter.inverse(clicked);
+    // Outside the map there is nowhere to go.
+    const [x, y] = crs.converter.forward([east, lat]);
+    if (!(Math.hypot(x - clicked[0], y - clicked[1]) < unit)) return;
+    const lng = wrap(east);
+    const both = adjustable(state.crs) === 'center';
+    const most = maxLatitude(state.crs);
+    state.center = { lat: both ? round(Math.min(Math.max(lat, -most), most)) : 0, lng: round(lng) };
+    adoptCenter(state.crs, crs, () => ({ lng, lat: both ? lat : camera.lat, zoom: camera.zoom }));
   });
   area.addEventListener('pointerup', event => { if (event.pointerId === drag?.pointer) endDrag(); });
   area.addEventListener('pointercancel', event => { if (event.pointerId === drag?.pointer) endDrag(); });

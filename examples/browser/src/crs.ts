@@ -1,5 +1,6 @@
 import { importScriptInWorkers } from 'maplibre-gl';
 import projectionHandlerUrl from './gl-projection-handler.ts?worker&url';
+import type { Marks } from './guide.ts';
 import type { Crs } from './projections.ts';
 import presetList from './projjson-presets.json';
 
@@ -169,6 +170,27 @@ function obliqueStereographic(key: string, definition: any) {
       ],
     },
   };
+}
+
+/** What the parameters of the preset `key` refer to. `definition` is that preset, or it around another `center`. */
+export function marksOf(key: string, definition: any, center: Center): Marks {
+  const method = methodOf(key);
+  const value = (name: RegExp): number => definition.conversion.parameters.find((p: any) => name.test(p.name)).value;
+  if (isConic(key)) return { center, meridian: true, parallels: [value(/1st standard parallel/), value(/2nd standard parallel/)] };
+  // Its parameters give the latitude too, also where only the meridian can be changed.
+  if (/Hotine/.test(method)) return { center: { lat: value(LAT), lng: value(LNG) }, point: true, bearing: value(/^Angle from Rectified/) };
+  if (/Stereographic/.test(method)) {
+    const [parallel] = valuesOf(key, /^Latitude of standard parallel$/);
+    const [scale] = valuesOf(key, /^Scale factor/);
+    // The scale grows from the center on, and is true this far from it (on a sphere).
+    const radius = parallel === undefined ? Math.acos(Math.min(2 * scale - 1, 1)) * 180 / Math.PI : 90 - Math.abs(parallel);
+    return { center, point: true, radius };
+  }
+  if (adjustable(key) === 'center') return { center, point: true, distances: method === 'Azimuthal Equidistant' };
+  // The satellite is above the equator.
+  if (/^Geostationary/.test(method)) return { center, point: true, meridian: true };
+  const [parallel] = method === 'Lambert Cylindrical Equal Area' ? valuesOf(key, PARALLEL) : isGeographic(key) || /^(Mercator|Miller)/.test(method) ? [0] : [];
+  return { center, meridian: true, parallels: parallel === undefined ? [] : parallel ? [parallel, -parallel] : [0] };
 }
 
 /** `base`, made from the preset `key`, around another center. Needs `addVariant` before GL JS can use it. */

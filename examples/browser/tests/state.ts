@@ -9,8 +9,8 @@ test('links restore the whole comparison', () => {
   assert.deepEqual(fromHash(toHash(state), ['demotiles', 'liberty']), state);
 });
 
-test('links restore a projection and the graticule', () => {
-  const state = { ...defaults(), crs: 'EPSG:8857', graticule: true };
+test('links restore a projection, the graticule, the guides and the distortion', () => {
+  const state = { ...defaults(), crs: 'EPSG:8857', graticule: true, guides: true, distortion: true };
   assert.deepEqual(fromHash(toHash(state), ['demotiles'], ['EPSG:8857']), state);
   assert.equal(fromHash(toHash(state), ['demotiles'], ['EPSG:3035']).crs, '');
   const moved = { ...state, center: { lat: 35.7, lng: -139.7 } };

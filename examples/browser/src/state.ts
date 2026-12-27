@@ -12,6 +12,10 @@ export interface State {
   center?: { lat: number; lng: number };
   /** Draw meridians and parallels on both maps. */
   graticule: boolean;
+  /** Mark what the parameters of the projection refer to on both maps. */
+  guides: boolean;
+  /** Draw equally large circles on the earth as the projection distorts them. */
+  distortion: boolean;
   /** Draw Chinese, Japanese and Korean characters with the device's fonts. */
   localFonts: boolean;
   overlapGlyphs: boolean;
@@ -32,6 +36,8 @@ export const defaults = (): State => ({
   globe: false,
   crs: '',
   graticule: false,
+  guides: false,
+  distortion: false,
   localFonts: true,
   overlapGlyphs: true,
   divider: 0.5,
@@ -41,9 +47,9 @@ export const defaults = (): State => ({
   b: 'continuous',
 });
 
-export function toHash({ layout, style, globe, crs, center, graticule, localFonts, overlapGlyphs, divider, camera, a, b }: State): string {
+export function toHash({ layout, style, globe, crs, center, graticule, guides, distortion, localFonts, overlapGlyphs, divider, camera, a, b }: State): string {
   const { zoom, lat, lng } = camera;
-  return `#map=${+zoom.toFixed(2)}/${+lat.toFixed(5)}/${+lng.toFixed(5)}&style=${style}&layout=${layout}&view=${globe ? 'globe' : crs || 'flat'}${center ? `&center=${+center.lat.toFixed(3)}/${+center.lng.toFixed(3)}` : ''}${graticule ? '&graticule=1' : ''}${localFonts ? '' : '&fonts=server'}${overlapGlyphs ? '' : '&glyphs=late'}` +
+  return `#map=${+zoom.toFixed(2)}/${+lat.toFixed(5)}/${+lng.toFixed(5)}&style=${style}&layout=${layout}&view=${globe ? 'globe' : crs || 'flat'}${center ? `&center=${+center.lat.toFixed(3)}/${+center.lng.toFixed(3)}` : ''}${graticule ? '&graticule=1' : ''}${guides ? '&guides=1' : ''}${distortion ? '&distortion=1' : ''}${localFonts ? '' : '&fonts=server'}${overlapGlyphs ? '' : '&glyphs=late'}` +
     `${layout === 'split' ? `&divider=${+divider.toFixed(3)}` : ''}&a=${a}&b=${b}`;
 }
 
@@ -63,6 +69,8 @@ export function fromHash(hash: string, styles: readonly string[], crss: readonly
   const center = (params.get('center') ?? '').split('/').map(Number);
   if (state.crs && center.length === 2 && Math.abs(center[0]) <= 90 && Math.abs(center[1]) <= 180) state.center = { lat: center[0], lng: center[1] };
   state.graticule = params.get('graticule') === '1';
+  state.guides = params.get('guides') === '1';
+  state.distortion = params.get('distortion') === '1';
   state.localFonts = params.get('fonts') !== 'server';
   state.overlapGlyphs = params.get('glyphs') !== 'late';
   const divider = Number(params.get('divider') ?? NaN);
