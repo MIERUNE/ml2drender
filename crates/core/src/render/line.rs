@@ -1029,7 +1029,10 @@ impl LineBucket {
             };
             // The z0 antimeridian clip is local to this tile. The camera can
             // display a wrapped copy whose world x lies outside [0, world_size].
-            if let Some([lo, hi]) = transform.warp().and_then(|w| w.world_range(&tf.tile))
+            // A globe draws the buffer where a stroke crosses the antimeridian. The tile
+            // masks keep the two sides apart.
+            if globe.is_none()
+                && let Some([lo, hi]) = transform.warp().and_then(|w| w.world_range(&tf.tile))
                 && !(lo..=hi).contains(&(p[0] + shift[0] * EXTENT / ctx.tile_px(&tf.tile)))
             {
                 return None;
