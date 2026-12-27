@@ -8,6 +8,8 @@ status: draft
 
 This experiment concerns [sparse selection updates](interactive-map-api.md#sparse-selection-updates). It can proceed independently of [ADR 0004 adoption](reactivity.md).
 
+Since this proposal was written, the renderer has gained [partial redraws](spatial-invalidation.md) for feature-state changes at a fixed camera, with picking enabled or disabled. The question remains for hovers that still redraw the whole frame, such as those that restyle labels. Recheck the constraints below against the current code first.
+
 Test whether a stationary map can keep the pixels below a frequently changing overlay. Start with the same selection highlight in two positions in the layer order. A highlight above the base map may leave most pixels reusable. A highlight below roads and labels may require nearly the whole map to be drawn again.
 
 ## What the measurements establish
@@ -37,4 +39,4 @@ For a prototype, keep at most one snapshot per renderer within the existing 16 M
 3. Compare RGBA and fade flags on every frame against a full redraw with identical inputs and timestamps. Query overlapping features above and below the boundary. Change a circle radius under a stationary pointer and verify hit order and IDs after presentation. A failed presentation must preserve the previous hits.
 4. Alternate baseline and candidate runs. Report p50 and p95 frame time, submission through presentation separately, peak Wasm pages (64 KiB each) and retained index bytes. Include a same-build control. Proceed only if queryable hover improves beyond noise without a repeatable pan regression or excessive memory growth.
 
-Defer placement-only changes and per-feature paint caches until a profile identifies a larger cost. Revisit partial pixel redraw only if lower-layer edits remain expensive at high DPR. A correct region must cover both old and new bounds and restore compositing order across overlapping layers.
+Defer placement-only changes and per-feature paint caches until a profile identifies a larger cost. Compare any prototype with the partial redraw path where both apply.
