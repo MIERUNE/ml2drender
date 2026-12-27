@@ -30,6 +30,10 @@ function captureObject(value: object, base: unknown, immutable?: WeakMap<object,
     for (let i = 0; i < value.length; i++) {
       const raw = value[i] ?? null;
       let old = previous?.[i];
+      if (old !== undefined && (raw === old || (raw !== null && typeof raw === 'object' && immutable?.get(raw) === old))) {
+        copy?.push(old);
+        continue;
+      }
       if (identity && previous && raw && typeof raw === 'object') {
         const id = raw[identity];
         if ((typeof id === 'string' || typeof id === 'number') && id !== old?.[identity]) {
@@ -45,20 +49,42 @@ function captureObject(value: object, base: unknown, immutable?: WeakMap<object,
     return copy ?? previous;
   }
   const previous = base && typeof base === 'object' && !Array.isArray(base) ? base as Fields : undefined;
-  const keys = Object.keys(value);
-  const result: Fields = Object.create(null);
-  let same = previous !== undefined;
+  let result: Fields | undefined = previous === undefined ? Object.create(null) : undefined;
   let count = 0;
-  for (const key of keys) {
+  let skipped: Set<string> | undefined;
+  const materialize = (stopKey?: string): Fields => {
+    const out: Fields = Object.create(null);
+    for (const prevKey in value) {
+      if (prevKey === stopKey) break;
+      if (!Object.hasOwn(value, prevKey) || skipped?.has(prevKey)) continue;
+      out[prevKey] = previous![prevKey];
+    }
+    return out;
+  };
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
     const field = (value as Fields)[key];
-    if (field === undefined) continue;
+    if (field === undefined) {
+      if (result === undefined) (skipped ??= new Set()).add(key);
+      continue;
+    }
+    const prev = previous !== undefined && Object.hasOwn(previous, key) ? previous[key] : undefined;
     const identity = key === 'layers' || key === 'features' ? 'id' : key === 'overlays' ? 'scope' : undefined;
-    const item = captureField(field, previous?.[key], immutable, identity);
-    result[key] = item;
+    const item = captureField(field, prev, immutable, identity);
     count++;
-    if (item !== previous?.[key]) same = false;
+    if (result === undefined) {
+      if (item !== prev || (prev === undefined && !Object.hasOwn(previous!, key))) {
+        result = materialize(key);
+        result[key] = item;
+      }
+    } else {
+      result[key] = item;
+    }
   }
-  return same && Object.keys(previous!).length === count ? previous : result;
+  if (result !== undefined) return result;
+  let prevCount = 0;
+  for (const _ in previous!) prevCount++;
+  return prevCount === count ? previous : materialize();
 }
 
 const editable = new Set(['paint', 'layout', 'filter', 'minzoom', 'maxzoom']);
@@ -109,6 +135,10 @@ function canStage(source: Source): source is SourceAdd['source'] {
 }
 
 const featureField = new Set(['features']);
+// Owned captured `features` arrays whose IDs have already been verified unique under
+// a given `promoteId` (`null` for top-level `id`). Never mutated, so subsequent
+// same-length in-place edits can skip allocating a full ID map.
+const validFeatureIds = new WeakMap<readonly unknown[], string | null>();
 
 function collectionFields(data: unknown): Fields | undefined {
   if (data && typeof data === 'object' && 'type' in data && data.type === 'FeatureCollection') return data as Fields;
@@ -130,10 +160,31 @@ function featureDiff(old: object, source: Extract<Source, { type: 'geojson' }>):
 
   // Match the Rust row table and feature state. Numeric 7 aliases string "7".
   const promote = source.promoteId;
+  const promoteKey = promote ?? null;
   function key(feature: Fields): string | undefined {
     if (feature?.type !== 'Feature') return;
     const id = promote === undefined ? feature.id : (feature.properties as Fields | null)?.[promote];
     if (typeof id === 'string' || Number.isSafeInteger(id)) return String(id);
+  }
+  // Fast path: when `a` already has verified-unique IDs and `b` replaces a few
+  // features in place at the same indexes with unchanged IDs, avoid building a Map.
+  if (a.length === b.length && validFeatureIds.get(a) === promoteKey) {
+    const upsert: object[] = [];
+    let inPlace = true;
+    for (let i = 0; i < b.length; i++) {
+      if (a[i] === b[i]) continue;
+      const k = key(b[i]);
+      if (k === undefined || k !== key(a[i])) {
+        inPlace = false;
+        break;
+      }
+      upsert.push(b[i]);
+      if (upsert.length > limit) return;
+    }
+    if (inPlace) {
+      validFeatureIds.set(b, promoteKey);
+      return { upsert, remove: [] };
+    }
   }
   // Avoid allocating the ID table when most rows moved on the map.
   // Do not count rows that only shifted after a deletion.
@@ -149,6 +200,7 @@ function featureDiff(old: object, source: Extract<Source, { type: 'geojson' }>):
     if (id === undefined || positions.has(id)) return;
     positions.set(id, i);
   }
+  validFeatureIds.set(a, promoteKey);
   // Replacements stay in place and new rows append. An insertion among
   // surviving rows or a reorder would change painting and query order.
   let last = -1;
@@ -172,7 +224,10 @@ function featureDiff(old: object, source: Extract<Source, { type: 'geojson' }>):
   }
   const remove: string[] = [];
   for (const [id, pos] of positions) if (pos >= 0) remove.push(id);
-  if (upsert.length + remove.length <= limit) return { upsert, remove };
+  if (upsert.length + remove.length <= limit) {
+    validFeatureIds.set(b, promoteKey);
+    return { upsert, remove };
+  }
 }
 
 function planSources(before: StyleSpecification['sources'], after: StyleSpecification['sources']): SourceChange[] | null {
