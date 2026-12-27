@@ -275,7 +275,179 @@ impl GeoJsonIndex {
         }
     }
 
+    /// The tile `z/x/y` as a single vector tile layer with extent 8192, plus an optional
+    /// per-feature `(world, row)` ordinal table when edits are active on a large non-clustered tile
+    /// (enabling O(log N) in-place tile patching on subsequent `update_geojson` calls without
+    /// adding any allocation to cold or small renders).
+    pub(crate) fn tile_with_rows(&self, z: u8, x: u32, y: u32) -> (Layer, Option<Vec<(u8, usize)>>) {
+        if self.cluster.is_none()
+            && !self.options.line_metrics
+            && let Some(rows) = &self.edits
+        {
+            let mut ordinals = Vec::new();
+            let layer = self.tile_features_with_ordinals(
+                z,
+                x,
+                y,
+                rows.features_with_ordinals(&self.features),
+                Some(&mut ordinals),
+            );
+            let ordinals = (layer.features.len() > 256).then_some(ordinals);
+            return (layer, ordinals);
+        }
+        (self.tile(z, x, y), None)
+    }
+
+    /// Attempt to patch `changed_rows` in place inside an existing cached tile `layer`.
+    /// Succeeds only when every changed `(world, row)` produces the exact same number of clipped
+    /// tile features as before (preserving every other feature's `feat_idx` in `layer.features`).
+    /// On success, appends each patched `(tile, feat_idx)` to `patched_out` and returns `true`.
+    /// On failure, leaves `layer` completely unmodified and returns `false`.
+    pub(crate) fn try_patch_tile(
+        &self,
+        tile: crate::tile::TileId,
+        layer: &mut Layer,
+        ordinals: &[(u8, usize)],
+        changed_rows: &[usize],
+        patched_out: &mut Vec<(crate::tile::TileId, usize)>,
+    ) -> bool {
+        let (Some(rows), true) = (&self.edits, self.cluster.is_none() && !self.options.line_metrics) else {
+            return false;
+        };
+        if ordinals.len() != layer.features.len() {
+            return false;
+        }
+        let z2 = (1u64 << tile.z.min(crate::tile::MAX_TILE_ZOOM)) as f64;
+        let b = self.options.buffer / EXTENT;
+        let (x0, x1) = ((tile.x as f64 - b) / z2, (tile.x as f64 + 1.0 + b) / z2);
+        let (y0, y1) = ((tile.y as f64 - b) / z2, (tile.y as f64 + 1.0 + b) / z2);
+        let tolerance = if tile.z == self.options.maxzoom { 0.0 } else { self.options.tolerance / (z2 * EXTENT) };
+        let sq = tolerance * tolerance;
+        let mut replacements: Vec<(usize, Feature)> = Vec::new();
+        for &row in changed_rows {
+            for world in 0..3usize {
+                let key = (world as u8, row);
+                let start = ordinals.partition_point(|&o| o < key);
+                let end = start + ordinals[start..].partition_point(|&o| o == key);
+                let mut clipped = Vec::new();
+                for source in rows.row_features(world, row, &self.features) {
+                    if let Some(f) =
+                        self.clip_feature_for_tile(tile.x, tile.y, z2, x0, x1, y0, y1, tolerance, sq, source)
+                    {
+                        clipped.push(f);
+                    }
+                }
+                if clipped.len() != end - start {
+                    return false;
+                }
+                for (offset, f) in clipped.into_iter().enumerate() {
+                    replacements.push((start + offset, f));
+                }
+            }
+        }
+        for (idx, f) in replacements {
+            layer.features[idx] = f;
+            patched_out.push((tile, idx));
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn clip_feature_for_tile(
+        &self,
+        x: u32,
+        y: u32,
+        z2: f64,
+        x0: f64,
+        x1: f64,
+        y0: f64,
+        y1: f64,
+        tolerance: f64,
+        sq: f64,
+        source: &GFeature,
+    ) -> Option<Feature> {
+        let tp = |p: &[f64; 3]| -> [i32; 2] {
+            [(EXTENT * (p[0] * z2 - x as f64)).round() as i32, (EXTENT * (p[1] * z2 - y as f64)).round() as i32]
+        };
+        let add_line = |out: &mut crate::mvt::PathBuilder, s: &Slice, is_polygon: bool, is_outer: bool| {
+            if tolerance > 0.0 && s.size < if is_polygon { sq } else { tolerance } {
+                return;
+            }
+            let points = s.points.iter().filter(|p| tolerance == 0.0 || p[2] > sq);
+            if is_polygon {
+                let mut ring: Vec<_> = points.copied().collect();
+                rewind(&mut ring, is_outer);
+                out.push(ring.iter().map(tp));
+            } else {
+                out.push(points.map(tp));
+            }
+        };
+        let horizontal = clip(source, x0, x1, Axis::X)?;
+        let f = clip(&horizontal, y0, y1, Axis::Y)?;
+        let (ty, geometry) = match &f.geom {
+            Geom::Points(ps) => match ps.as_slice() {
+                [] => return None,
+                [p] => (GeomType::Point, Geometry::Point(tp(p))),
+                _ => (GeomType::Point, Geometry::Ready(ps.iter().map(|p| [tp(p)]).collect())),
+            },
+            Geom::Lines(lines) => {
+                let mut g = crate::mvt::PathBuilder::default();
+                for l in lines {
+                    add_line(&mut g, l, false, false);
+                }
+                (GeomType::LineString, Geometry::Ready(g.finish()))
+            }
+            Geom::Polygons(polys) => {
+                let mut g = crate::mvt::PathBuilder::default();
+                for poly in polys {
+                    for (i, r) in poly.iter().enumerate() {
+                        add_line(&mut g, r, true, i == 0);
+                    }
+                }
+                (GeomType::Polygon, Geometry::Ready(g.finish()))
+            }
+        };
+        if matches!(&geometry, Geometry::Ready(paths) if paths.is_empty()) {
+            return None;
+        }
+        Some(Feature {
+            id: f.id.clone().map(Into::into),
+            ty,
+            properties: Properties::Object(f.props.clone()),
+            geometry,
+        })
+    }
+
+    fn tile_features_with_ordinals<'a>(
+        &self,
+        z: u8,
+        x: u32,
+        y: u32,
+        input: impl Iterator<Item = ((u8, usize), &'a GFeature)>,
+        mut ordinals: Option<&mut Vec<(u8, usize)>>,
+    ) -> Layer {
+        let z2 = (1u64 << z.min(crate::tile::MAX_TILE_ZOOM)) as f64;
+        let b = self.options.buffer / EXTENT;
+        let (x0, x1) = ((x as f64 - b) / z2, (x as f64 + 1.0 + b) / z2);
+        let (y0, y1) = ((y as f64 - b) / z2, (y as f64 + 1.0 + b) / z2);
+        let tolerance = if z == self.options.maxzoom { 0.0 } else { self.options.tolerance / (z2 * EXTENT) };
+        let sq = tolerance * tolerance;
+        let mut features = Vec::new();
+        for (ord, source) in input {
+            if let Some(f) = self.clip_feature_for_tile(x, y, z2, x0, x1, y0, y1, tolerance, sq, source) {
+                features.push(f);
+                if let Some(ords) = ordinals.as_deref_mut() {
+                    ords.push(ord);
+                }
+            }
+        }
+        Layer { name: String::new(), extent: EXTENT as u32, features }
+    }
+
     fn tile_features<'a>(&self, z: u8, x: u32, y: u32, input: impl Iterator<Item = &'a GFeature>) -> Layer {
+        if !self.options.line_metrics {
+            return self.tile_features_with_ordinals(z, x, y, input.map(|f| ((0, 0), f)), None);
+        }
         let z2 = (1u64 << z.min(crate::tile::MAX_TILE_ZOOM)) as f64;
         let b = self.options.buffer / EXTENT;
         let (x0, x1) = ((x as f64 - b) / z2, (x as f64 + 1.0 + b) / z2);
@@ -308,7 +480,7 @@ impl GeoJsonIndex {
                     [p] => (GeomType::Point, Geometry::Point(tp(p))),
                     _ => (GeomType::Point, Geometry::Ready(ps.iter().map(|p| [tp(p)]).collect())),
                 },
-                Geom::Lines(lines) if self.options.line_metrics => {
+                Geom::Lines(lines) => {
                     for l in lines {
                         let mut g = crate::mvt::PathBuilder::default();
                         add_line(&mut g, l, false, false);
@@ -329,13 +501,6 @@ impl GeoJsonIndex {
                         });
                     }
                     continue;
-                }
-                Geom::Lines(lines) => {
-                    let mut g = crate::mvt::PathBuilder::default();
-                    for l in lines {
-                        add_line(&mut g, l, false, false);
-                    }
-                    (GeomType::LineString, Geometry::Ready(g.finish()))
                 }
                 Geom::Polygons(polys) => {
                     let mut g = crate::mvt::PathBuilder::default();

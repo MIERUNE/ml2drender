@@ -51,6 +51,7 @@ impl Renderer {
                 src.tiles.clear();
                 src.other_density.clear();
                 src.vector_layers.get_mut().clear();
+                src.geojson_tile_rows.get_mut().clear();
                 src.slice_last_used.get_mut().clear();
                 *self.glyph_plan.get_mut() = None;
             }
@@ -247,6 +248,15 @@ fn intersects_triangle(p: [[f64; 2]; 3], uv: [[f32; 2]; 3], bounds: Bounds) -> b
     })
 }
 
+/// Shared immutable base + tombstone set for O(1) differential picking updates when a few
+/// features in a large layer change on a fixed camera (without cloning the base `LayerIndex`
+/// while the previously presented frame still holds an `Arc` to it).
+struct DeltaBase {
+    base: Arc<LayerIndex>,
+    tile_order: Vec<RenderTile>,
+    tombstones: HashSet<(RenderTile, usize)>,
+}
+
 /// Immutable per-layer picking geometry in output device pixels, shared across frames
 /// when only other layers change on a fixed camera.
 pub(crate) struct LayerIndex {
@@ -259,6 +269,7 @@ pub(crate) struct LayerIndex {
     masks: Vec<crate::render::raster::Mask>,
     cells: HashMap<(u32, u32), Vec<usize>>,
     large: Vec<usize>,
+    delta: Option<Box<DeltaBase>>,
 }
 
 impl LayerIndex {
@@ -284,6 +295,29 @@ impl LayerIndex {
             masks: Vec::new(),
             cells: HashMap::default(),
             large: Vec::new(),
+            delta: None,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.records.is_empty() && self.delta.as_ref().is_none_or(|d| d.base.records.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delta_base_ptr(&self) -> Option<*const LayerIndex> {
+        self.delta.as_ref().map(|d| Arc::as_ptr(&d.base))
+    }
+
+    /// Return `(base_arc, existing_tombstones)` for extending a delta patch without chaining bases.
+    /// Returns `None` if `tile_order` differs from an existing delta base.
+    pub(crate) fn delta_base<'a>(
+        self: &'a Arc<Self>,
+        tile_order: &[RenderTile],
+    ) -> Option<(Arc<Self>, Option<&'a HashSet<(RenderTile, usize)>>)> {
+        match &self.delta {
+            None => Some((Arc::clone(self), None)),
+            Some(d) if d.tile_order.as_slice() == tile_order => Some((Arc::clone(&d.base), Some(&d.tombstones))),
+            Some(_) => None,
         }
     }
 
@@ -340,6 +374,21 @@ impl FeatureIndex {
         self.finish();
         self.clip = clip.map(|v| v as f64);
         self.building = Some(LayerIndex::new(layer));
+    }
+
+    pub(crate) fn begin_delta_layer(
+        &mut self,
+        layer: &Layer,
+        clip: [usize; 4],
+        base: Arc<LayerIndex>,
+        tile_order: Vec<RenderTile>,
+        tombstones: HashSet<(RenderTile, usize)>,
+    ) {
+        self.finish();
+        self.clip = clip.map(|v| v as f64);
+        let mut idx = LayerIndex::new(layer);
+        idx.delta = Some(Box::new(DeltaBase { base, tile_order, tombstones }));
+        self.building = Some(idx);
     }
 
     pub(crate) fn finish_layer(&mut self) -> Option<Arc<LayerIndex>> {
@@ -491,7 +540,7 @@ impl FeatureIndex {
         }
         let [w, h] = self.css;
         let [l, t, r, b] = self.clip;
-        if self.layers.iter().all(|layer| layer.records.is_empty())
+        if self.layers.iter().all(|layer| layer.is_empty())
             || w <= 0.
             || h <= 0.
             || x0.max(0.) > x1.min(w)
@@ -507,42 +556,82 @@ impl FeatureIndex {
         let mut serializer = serde_json::Serializer::new(&mut output);
         let mut hits = serializer.serialize_seq(None).map_err(json_error)?;
         for layer in self.layers.iter().rev() {
-            if layer.records.is_empty() || layers.as_ref().is_some_and(|ids| !ids.contains(&layer.info.id.as_str())) {
+            if layer.is_empty() || layers.as_ref().is_some_and(|ids| !ids.contains(&layer.info.id.as_str())) {
                 continue;
             }
             seen.clear();
-            for id in layer.candidates(bounds).rev() {
-                let record = &layer.records[id];
-                if !layer.shapes[record.shapes.clone()].iter().any(|shape| shape.intersects(layer, self.clip, bounds)) {
-                    continue;
+            let mut emit = |src: &LayerIndex, id: usize| -> Result<(), Error> {
+                let record = &src.records[id];
+                if !src.shapes[record.shapes.clone()].iter().any(|shape| shape.intersects(src, self.clip, bounds)) {
+                    return Ok(());
                 }
                 let tile = RenderTile { wrap: 0, ..record.tile };
                 if !seen.insert((tile, record.index)) {
-                    continue;
+                    return Ok(());
                 }
                 if let Some(filter) = &filter {
                     let host = record.shape.input();
                     let row = ex::spatial::SpatialRow::new(record.index, &host);
                     let ctx = ex::EvalContext::at_zoom(tile.overscaled_z as f64).with_feature(&record.feature);
                     if !filter.evaluate_spatial(&ctx, &row).is_truthy() {
-                        continue;
+                        return Ok(());
                     }
                 }
                 let t = tile.canonical;
                 hits.serialize_element(&QueryHit {
-                    layer: &layer.info.id,
-                    layer_type: layer.info.kind,
-                    source: &layer.info.source,
+                    layer: &src.info.id,
+                    layer_type: src.info.kind,
+                    source: &src.info.source,
                     properties: &record.feature.properties,
                     occurrence: (tile.overscaled_z, t.z, t.x, t.y, record.index),
-                    source_layer: layer.info.source_layer.as_deref(),
+                    source_layer: src.info.source_layer.as_deref(),
                     geometry: self.geometry(record),
                     id: record.id.as_ref().map(|id| match id {
                         FeatureId::Mvt(n) if *n > (1 << 53) - 1 => J::String(n.to_string()),
                         _ => id.to_value().to_json(),
                     }),
                 })
-                .map_err(json_error)?;
+                .map_err(json_error)
+            };
+            if let Some(delta) = &layer.delta {
+                let rank = |tile: RenderTile| delta.tile_order.iter().position(|&t| t == tile).unwrap_or(usize::MAX);
+                let key = |r: &Record| (rank(r.tile), r.index);
+                let mut base_it = delta
+                    .base
+                    .candidates(bounds)
+                    .rev()
+                    .filter(|&id| {
+                        let r = &delta.base.records[id];
+                        !delta.tombstones.contains(&(r.tile, r.index))
+                    })
+                    .peekable();
+                let mut patch_it = layer.candidates(bounds).rev().peekable();
+                loop {
+                    match (base_it.peek().copied(), patch_it.peek().copied()) {
+                        (Some(b), Some(p)) => {
+                            if key(&layer.records[p]) >= key(&delta.base.records[b]) {
+                                patch_it.next();
+                                emit(layer, p)?;
+                            } else {
+                                base_it.next();
+                                emit(&delta.base, b)?;
+                            }
+                        }
+                        (Some(b), None) => {
+                            base_it.next();
+                            emit(&delta.base, b)?;
+                        }
+                        (None, Some(p)) => {
+                            patch_it.next();
+                            emit(layer, p)?;
+                        }
+                        (None, None) => break,
+                    }
+                }
+            } else {
+                for id in layer.candidates(bounds).rev() {
+                    emit(layer, id)?;
+                }
             }
         }
         SerializeSeq::end(hits).map_err(json_error)?;

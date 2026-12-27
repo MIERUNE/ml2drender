@@ -1120,6 +1120,79 @@ impl LineBucket {
             }
         }
     }
+    fn capture_subset(
+        &self,
+        index: &mut crate::FeatureIndex,
+        layer: &Layer,
+        ctx: &Ctx,
+        tf: &TileFeatures,
+        tr: P,
+        feat_indices: impl Iterator<Item = usize>,
+    ) {
+        index.begin_tile(tf.mask);
+        let transform = ctx.transform;
+        let to_world = ctx.tile_to_world(&tf.tile);
+        let globe = transform.warp().filter(|w| w.is_globe());
+        let dimensions = |f: &BucketFeature| {
+            let value = |key| num(&ctx.paint(layer, key, Some(f), &tf.tile));
+            let (width, gap, offset) = (value(Paint::LineWidth), value(Paint::LineGapWidth), value(Paint::LineOffset));
+            let half = if gap > 0. { gap / 2. + width } else { width / 2. };
+            (if width > 0. { half * transform.pixel_ratio } else { 0. }, offset)
+        };
+        let project = |(p, delta): (P, P)| {
+            let w = to_world(p);
+            let shift = if let Some(warp) = globe
+                && delta != [0., 0.]
+            {
+                let correction = warp.globe_pitched_correction(mult(w, 1. / transform.world_size));
+                add(tr, mult(delta, correction))
+            } else {
+                add(tr, delta)
+            };
+            if globe.is_none()
+                && let Some([lo, hi]) = transform.warp().and_then(|w| w.world_range(&tf.tile))
+                && !(lo..=hi).contains(&(p[0] + shift[0] * EXTENT / ctx.tile_px(&tf.tile)))
+            {
+                return None;
+            }
+            transform.on_map(add(w, shift))
+        };
+        let geom = self.geom.borrow();
+        for feat_idx in feat_indices {
+            let Ok(slot) = self.features.binary_search_by_key(&feat_idx, |f| f.index) else {
+                continue;
+            };
+            let f = &self.features[slot];
+            let (radius, offset) = dimensions(f);
+            match &*geom {
+                LineGeom::Raw(raw) => {
+                    let start = raw.lines.partition_point(|fl| fl.feature_index() < slot);
+                    for &fl in &raw.lines[start..] {
+                        if fl.feature_index() != slot {
+                            break;
+                        }
+                        for path in raw.paths(fl) {
+                            index.line_path(offset_path(path.iter().copied(), offset).map(project), radius);
+                        }
+                    }
+                }
+                LineGeom::Tessellated(tess) => {
+                    let start = tess.lines.partition_point(|fl| fl.feature_index() < slot);
+                    for &fl in &tess.lines[start..] {
+                        if fl.feature_index() != slot {
+                            break;
+                        }
+                        for vertices in tess.slice(fl).paths() {
+                            let path = vertices.iter().filter(|v| v.source_point).map(|v| v.pos);
+                            index.line_path(offset_path(path, offset).map(project), radius);
+                        }
+                    }
+                }
+            }
+            index.finish_feature(tf, f);
+        }
+    }
+
     #[cfg(feature = "scene-capture")]
     #[allow(clippy::too_many_arguments)]
     fn capture_scene(
@@ -1441,6 +1514,44 @@ pub fn query_line(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], clip: [usize
         };
         let tr = ctx.translate(layer, "line", &tf.tile);
         bucket.capture(index, layer, ctx, tf, tr, None);
+    }
+}
+
+/// Index only `subset` (`(tile, feat_idx)` pairs in ascending `(tile_rank, feat_idx)` order)
+/// into an already-started delta `FeatureIndex` layer.
+pub fn query_line_subset(
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    clip: [usize; 4],
+    subset: &[(crate::RenderTile, usize)],
+    index: &mut crate::FeatureIndex,
+) {
+    for tf in tiles {
+        let mut feat_indices = subset.iter().filter(|&&(t, _)| t == tf.tile).map(|&(_, i)| i).peekable();
+        if feat_indices.peek().is_none() {
+            continue;
+        }
+        let tile_clip = tf.mask.rectangle_clip(clip).unwrap_or(clip);
+        if tile_clip[0] >= tile_clip[2] || tile_clip[1] >= tile_clip[3] {
+            continue;
+        }
+        let cached = tf.cached_geometry::<LineBucket>(layer, ctx, 0.0, false);
+        if cached.as_deref().is_some_and(LineBucket::is_empty) {
+            continue;
+        }
+        let bucket = match cached {
+            Some(bucket) => bucket,
+            None => {
+                let bucket = tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, true));
+                if bucket.is_empty() {
+                    continue;
+                }
+                bucket
+            }
+        };
+        let tr = ctx.translate(layer, "line", &tf.tile);
+        bucket.capture_subset(index, layer, ctx, tf, tr, feat_indices);
     }
 }
 

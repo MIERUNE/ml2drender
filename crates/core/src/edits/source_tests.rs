@@ -598,3 +598,54 @@ fn replacing_a_large_clustered_or_labelled_source_redraws_the_frame() {
         assert!(r.render().unwrap() == open(20.).render().unwrap());
     }
 }
+
+/// The patch lists only the moved polygon, but the state change makes the other one pickable.
+#[test]
+fn a_state_change_and_a_patch_in_one_frame_refresh_every_query_box() {
+    let square = |id: u32, x: f64| {
+        json!({"type":"Feature","id":id,"properties":{},"geometry":{"type":"Polygon",
+            "coordinates":[[[x, 9.], [x + 1., 9.], [x + 1., 10.], [x, 10.], [x, 9.]]]}})
+    };
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.write_header().unwrap().write_image_data(&[90, 90, 90, 255].repeat(4)).unwrap();
+    }
+    let open = |x: f64| {
+        let mut doc = style();
+        // Only tiles with more than 256 features are patched in place.
+        let features: Vec<_> =
+            [square(1, 7.), square(2, x)].into_iter().chain((3..303).map(|i| square(i, 12.))).collect();
+        doc["sources"]["tool"]["data"] = json!({"type":"FeatureCollection","features":features});
+        doc["layers"][1] = json!({"id":"area","type":"fill","source":"tool","paint":{
+            "fill-pattern":["case",["boolean",["feature-state","on"],false],"dots",["==",["id"],2],"dots",""]}});
+        let view = View { zoom: 4., center: [10., 10.], width: 200, height: 200, ..view() };
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        r.add_image("dots", &png, 1., false).unwrap();
+        r.enable_feature_queries();
+        r
+    };
+    let on = Some(r#"[{"source":"tool","id":1,"state":{"on":true}}]"#);
+    let query = |r: &mut Renderer| r.take_feature_index().unwrap().query_json(r#"{"bounds":[0,0,200,200]}"#).unwrap();
+    for patch_first in [true, false] {
+        let mut r = open(8.);
+        for x in [8.5, 9.] {
+            r.update_geojson("tool", &[square(2, x)], &[]).unwrap();
+            r.render().unwrap();
+        }
+        if patch_first {
+            r.update_geojson("tool", &[square(2, 10.)], &[]).unwrap();
+        }
+        r.set_feature_states_json(on).unwrap();
+        if !patch_first {
+            r.update_geojson("tool", &[square(2, 10.)], &[]).unwrap();
+        }
+        let frame = r.retained_frame.as_ref().unwrap();
+        assert!(matches!(frame.dirty_sources["tool"], crate::DirtyFeatures::Patched(_)));
+        let mut fresh = open(10.);
+        fresh.set_feature_states_json(on).unwrap();
+        assert!(r.render().unwrap() == fresh.render().unwrap());
+        assert_eq!(query(&mut r), query(&mut fresh), "patch_first = {patch_first}");
+    }
+}

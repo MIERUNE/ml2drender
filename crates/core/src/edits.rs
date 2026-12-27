@@ -59,6 +59,7 @@ impl Source {
         // A cached overzoom slice can omit entire layers beyond their old maximum.
         req.max_zoom = req.max_zoom.max(layer.max_zoom());
         self.vector_layers.get_mut().clear();
+        self.geojson_tile_rows.get_mut().clear();
         self.slice_last_used.get_mut().clear();
         self.buckets.get_mut().clear();
         true
@@ -122,6 +123,7 @@ impl Renderer {
             dirty.push(bounds.map(|(old, new)| (id, [old, new].concat())));
             *index = replacement;
             src.vector_layers.get_mut().clear();
+            src.geojson_tile_rows.get_mut().clear();
             src.buckets.get_mut().clear();
             src.last_used.get_mut().clear();
             src.slice_last_used.get_mut().clear();
@@ -482,15 +484,41 @@ impl Renderer {
     fn commit_geojson(&mut self, id: &str, update: super::geojson::Update) {
         let source = self.sources.get_mut(id).unwrap();
         let Data::GeoJson { index, .. } = &mut source.data else { unreachable!() };
-        let dirty = Rc::make_mut(index).commit_update(update);
-        source.vector_layers.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
+        let index = Rc::make_mut(index);
+        let dirty = index.commit_update(update);
+        let mut patched: Vec<(crate::TileId, usize)> = Vec::new();
+        let mut all_dirty = dirty.had_removals() || dirty.changed_rows().is_empty() || dirty.changed_rows().len() > 8;
+        let vector_layers = source.vector_layers.get_mut();
+        let tile_rows = source.geojson_tile_rows.get_mut();
+        vector_layers.retain(|&(_, t, _), layers| {
+            if !dirty.touches(t) {
+                return true;
+            }
+            if !all_dirty
+                && let Some(ordinals) = tile_rows.get(&t)
+                && let super::VectorLayers::Ready(rc) = layers
+                && let Some(vec) = Rc::get_mut(rc)
+                && let Some(layer) = vec.first_mut()
+                && index.try_patch_tile(t, layer, ordinals, dirty.changed_rows(), &mut patched)
+            {
+                return true;
+            }
+            tile_rows.remove(&t);
+            all_dirty = true;
+            false
+        });
         source.buckets.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
         self.glyph_urls.get_mut().clear();
         *self.glyph_plan.get_mut() = None;
         self.seen_interactive_edit = true;
         // Refresh placement and pixels (or record bounded dirty rectangles on a retained
         // fixed-camera frame) while retaining cross-tile matching and raster transitions.
-        if !self.record_geojson_dirty(id, dirty.bounds()) {
+        let recorded = if all_dirty || patched.is_empty() {
+            self.record_geojson_dirty(id, dirty.bounds())
+        } else {
+            self.record_patched_geojson_dirty(id, dirty.bounds(), Some(patched))
+        };
+        if !recorded {
             self.invalidate_frame();
         }
     }

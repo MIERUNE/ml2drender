@@ -291,6 +291,9 @@ struct Source {
     /// Include the data tile so fallback parents cannot share the wrong slice, and whether the
     /// slice keeps a whole tile of buffer for points (a tile view, see `View::tiled`).
     vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, bool), VectorLayers>>,
+    /// Per-tile `(world, row)` ordinal tables for large edited GeoJSON tiles (enabling O(log N)
+    /// in-place tile patching without adding any memory to static or cold renders).
+    geojson_tile_rows: std::cell::RefCell<HashMap<TileId, Vec<(u8, usize)>>>,
     /// Layer buckets by (data tile, canonical tile, overscaled zoom), kept across views.
     buckets: std::cell::RefCell<HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>>,
     /// The latest `Renderer::clock` each data tile (GeoJSON: canonical tile) was needed or
@@ -335,6 +338,7 @@ impl Source {
             tiles: HashMap::default(),
             other_density: HashMap::default(),
             vector_layers: Default::default(),
+            geojson_tile_rows: Default::default(),
             buckets: Default::default(),
             last_used: Default::default(),
             slice_last_used: Default::default(),
@@ -365,6 +369,7 @@ impl Source {
                 tiles: if can_reuse_tiles { old.tiles } else { HashMap::default() },
                 other_density: if can_reuse_tiles { old.other_density } else { HashMap::default() },
                 vector_layers: Default::default(),
+                geojson_tile_rows: Default::default(),
                 buckets: Default::default(),
                 last_used: if can_reuse_tiles { old.last_used } else { Default::default() },
                 slice_last_used: Default::default(),
@@ -388,6 +393,7 @@ impl Source {
                     tiles: if can_reuse_tiles { old.tiles } else { HashMap::default() },
                     other_density: if can_reuse_tiles { old.other_density } else { HashMap::default() },
                     vector_layers: Default::default(),
+                    geojson_tile_rows: Default::default(),
                     buckets: Default::default(),
                     last_used: if can_reuse_tiles { old.last_used } else { Default::default() },
                     slice_last_used: Default::default(),
@@ -408,6 +414,7 @@ impl Source {
                     tiles: HashMap::default(),
                     other_density: HashMap::default(),
                     vector_layers: Default::default(),
+                    geojson_tile_rows: Default::default(),
                     buckets: Default::default(),
                     last_used: Default::default(),
                     #[cfg(feature = "render-tests")]
@@ -452,6 +459,7 @@ impl Source {
         self.other_density.clear();
         self.stale_tiles.clear();
         self.vector_layers.get_mut().clear();
+        self.geojson_tile_rows.get_mut().clear();
         self.buckets.get_mut().clear();
         self.last_used.get_mut().clear();
         self.slice_last_used.get_mut().clear();
@@ -896,6 +904,14 @@ struct TileFeatureIdIndex {
 
 type TileIdIndexKey = (String, Option<String>, Option<String>);
 
+/// Scope of query-layer invalidation for one edited source on a retained fixed-camera frame.
+enum DirtyFeatures {
+    /// Full layer index rebuild required (insert/remove/cross-tile move or > 8 features).
+    All,
+    /// Exact `(canonical_tile, feat_idx)` slots patched in place without shifting other indexes.
+    Patched(Vec<(TileId, usize)>),
+}
+
 // Premultiplied settled frame retained across fixed-camera interactive edits.
 // Never allocated on renderers that do not perform interactive edits or do not retain buckets.
 struct RetainedFrame {
@@ -910,8 +926,9 @@ struct RetainedFrame {
     /// Disjoint physical-pixel rectangles `[x0, y0, x1, y1]` waiting to be redrawn.
     /// `None` means the retained pixels already match the current state.
     dirty: Option<Vec<[usize; 4]>>,
-    /// Source IDs edited since the retained frame was drawn (used to rebuild only their query layers).
-    dirty_sources: Vec<String>,
+    /// Edited sources and whether their tiles were patched in place (allowing O(1) delta query
+    /// updates) or need a full per-layer query rebuild.
+    dirty_sources: HashMap<String, DirtyFeatures>,
     /// Individual style layer indexes whose picking geometry changed (e.g. `feature-state`-driven
     /// `circle-radius`, `line-width` or `fill-pattern`), rebuilt selectively while reusing all other layers in O(1).
     dirty_query_layers: Vec<usize>,
@@ -1707,6 +1724,7 @@ impl Renderer {
                     src.tiles.clear();
                     src.other_density.clear();
                     src.vector_layers.get_mut().clear();
+                    src.geojson_tile_rows.get_mut().clear();
                 }
                 Some(_) => {}
                 None => self.export = None,
@@ -1962,6 +1980,17 @@ impl Renderer {
     /// retained fixed-camera frame. Returns `false` when the renderer must fall back to a
     /// full redraw.
     pub(crate) fn record_geojson_dirty(&mut self, source_id: &str, dirty_bounds: &[[f64; 4]]) -> bool {
+        self.record_patched_geojson_dirty(source_id, dirty_bounds, None)
+    }
+
+    /// Like `record_geojson_dirty`. With `patched_features`, only those features of the source's
+    /// tiles changed, and its query layers can be updated instead of rebuilt.
+    pub(crate) fn record_patched_geojson_dirty(
+        &mut self,
+        source_id: &str,
+        dirty_bounds: &[[f64; 4]],
+        patched_features: Option<Vec<(TileId, usize)>>,
+    ) -> bool {
         let Some(mut rf) = self.retained_frame.take() else {
             return false;
         };
@@ -1997,8 +2026,26 @@ impl Renderer {
             }
         }
         rf.tile_id_indexes.retain(|(s, _, _), _| s != source_id);
-        if self.queries_enabled && !rf.dirty_sources.iter().any(|s| s == source_id) {
-            rf.dirty_sources.push(source_id.to_owned());
+        if self.queries_enabled {
+            match (rf.dirty_sources.get_mut(source_id), patched_features) {
+                (Some(DirtyFeatures::All), _) => {}
+                (Some(DirtyFeatures::Patched(existing)), Some(new_patched)) => {
+                    for pair in new_patched {
+                        if !existing.contains(&pair) {
+                            existing.push(pair);
+                        }
+                    }
+                    if existing.len() > 32 {
+                        rf.dirty_sources.insert(source_id.to_owned(), DirtyFeatures::All);
+                    }
+                }
+                (Some(_), None) | (None, None) => {
+                    rf.dirty_sources.insert(source_id.to_owned(), DirtyFeatures::All);
+                }
+                (None, Some(new_patched)) => {
+                    rf.dirty_sources.insert(source_id.to_owned(), DirtyFeatures::Patched(new_patched));
+                }
+            }
         }
         self.finish_dirty_rects(rf, rects)
     }
@@ -2209,7 +2256,7 @@ impl Renderer {
         &mut self,
         mut rf: Box<RetainedFrame>,
         rects: Vec<[usize; 4]>,
-        dirty_sources: Vec<String>,
+        dirty_sources: HashMap<String, DirtyFeatures>,
         dirty_query_layers: Vec<usize>,
         visible: &[bool],
         clear: Option<[u8; 4]>,
@@ -2334,15 +2381,19 @@ impl Renderer {
                 if !visible[i] || !query::supports_layer(layer.layer_type()) {
                     continue;
                 }
-                let is_dirty = dirty_query_layers.contains(&i)
-                    || layer.source().is_some_and(|s| dirty_sources.iter().any(|d| d == s));
-                if !is_dirty {
+                // A patch covers only the edited features. A state change can resize any feature of the layer.
+                let dirty_scope = if dirty_query_layers.contains(&i) {
+                    Some(&DirtyFeatures::All)
+                } else {
+                    layer.source().and_then(|s| dirty_sources.get(s))
+                };
+                let Some(dirty_scope) = dirty_scope else {
                     if let Some(prev) = prev_layers.get(i).and_then(|l| l.as_ref()) {
                         next_index.push_layer(std::sync::Arc::clone(prev));
                         next_query_layers[i] = Some(std::sync::Arc::clone(prev));
                     }
                     continue;
-                }
+                };
                 if self.layer_opacity(layer).unwrap_or(1.0) == 0.0 {
                     continue;
                 }
@@ -2350,12 +2401,74 @@ impl Renderer {
                     continue;
                 };
                 let resolved = frame.get(self, name, src);
-                self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| match layer.layer_type() {
-                    LayerType::Fill => render::query_fill(layer, &ctx, tiles, viewport_clip, &mut next_index),
-                    LayerType::Line => render::query_line(layer, &ctx, tiles, viewport_clip, &mut next_index),
-                    LayerType::Circle => render::query_circle(layer, &ctx, tiles, viewport_clip, &mut next_index),
-                    _ => {}
-                });
+                let prev_layer = prev_layers.get(i).and_then(|l| l.as_ref());
+                let const_sort_key = match layer.layer_type() {
+                    LayerType::Circle => layer.layout(expression::style::Layout::CircleSortKey).is_feature_constant(),
+                    LayerType::Fill => layer.layout(expression::style::Layout::FillSortKey).is_feature_constant(),
+                    LayerType::Line => layer.layout(expression::style::Layout::LineSortKey).is_feature_constant(),
+                    _ => false,
+                };
+                let mut used_delta = false;
+                if let (Some(prev), DirtyFeatures::Patched(patched)) = (prev_layer, dirty_scope)
+                    && const_sort_key
+                {
+                    self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| {
+                        let tile_order: Vec<RenderTile> = tiles.iter().map(|tf| tf.tile).collect();
+                        if let Some((base, existing_tombstones)) = prev.delta_base(&tile_order) {
+                            let mut tombstones: hash::HashSet<(RenderTile, usize)> =
+                                existing_tombstones.cloned().unwrap_or_default();
+                            for &(tid, feat_idx) in patched {
+                                for &rt in &tile_order {
+                                    if rt.canonical == tid {
+                                        tombstones.insert((rt, feat_idx));
+                                    }
+                                }
+                            }
+                            if tombstones.len() <= 64 {
+                                let mut subset: Vec<(RenderTile, usize)> = tombstones.iter().copied().collect();
+                                let rank =
+                                    |tile: RenderTile| tile_order.iter().position(|&t| t == tile).unwrap_or(usize::MAX);
+                                subset.sort_unstable_by_key(|&(t, idx)| (rank(t), idx));
+                                next_index.begin_delta_layer(layer, viewport_clip, base, tile_order, tombstones);
+                                match layer.layer_type() {
+                                    LayerType::Fill => render::query_fill_subset(
+                                        layer,
+                                        &ctx,
+                                        tiles,
+                                        viewport_clip,
+                                        &subset,
+                                        &mut next_index,
+                                    ),
+                                    LayerType::Line => render::query_line_subset(
+                                        layer,
+                                        &ctx,
+                                        tiles,
+                                        viewport_clip,
+                                        &subset,
+                                        &mut next_index,
+                                    ),
+                                    LayerType::Circle => {
+                                        render::query_circle_subset(layer, &ctx, tiles, &subset, &mut next_index)
+                                    }
+                                    _ => {}
+                                }
+                                used_delta = true;
+                            }
+                        }
+                    });
+                }
+                if !used_delta {
+                    self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| {
+                        match layer.layer_type() {
+                            LayerType::Fill => render::query_fill(layer, &ctx, tiles, viewport_clip, &mut next_index),
+                            LayerType::Line => render::query_line(layer, &ctx, tiles, viewport_clip, &mut next_index),
+                            LayerType::Circle => {
+                                render::query_circle(layer, &ctx, tiles, viewport_clip, &mut next_index)
+                            }
+                            _ => {}
+                        }
+                    });
+                }
                 if let Some(built) = next_index.finish_layer() {
                     next_query_layers[i] = Some(built);
                 }
@@ -2507,6 +2620,7 @@ impl Renderer {
                     }
                     std::mem::swap(&mut src.tiles, &mut src.other_density);
                     src.vector_layers.get_mut().clear();
+                    src.geojson_tile_rows.get_mut().clear();
                     src.buckets.get_mut().clear();
                     src.slice_last_used.get_mut().clear();
                 }
@@ -3028,6 +3142,7 @@ impl Renderer {
                 src.tiles.clear();
                 src.other_density.clear();
                 src.vector_layers.get_mut().clear();
+                src.geojson_tile_rows.get_mut().clear();
                 *self.glyph_plan.get_mut() = None;
             }
         }
@@ -3261,6 +3376,7 @@ impl Renderer {
             src.last_used.get_mut().retain(|id, _| Some(*id) == parent);
             slices.clear();
             src.vector_layers.get_mut().clear();
+            src.geojson_tile_rows.get_mut().clear();
             src.buckets.get_mut().clear();
         }
     }
@@ -3288,6 +3404,7 @@ impl Renderer {
             }
             let keep = |data, tile| !evicted.contains(&data) && !expired.contains(&(data, tile));
             src.vector_layers.get_mut().retain(|&(data, tile, _), _| keep(data, tile));
+            src.geojson_tile_rows.get_mut().retain(|&tile, _| keep(tile, tile));
             src.buckets.get_mut().retain(|&(data, tile, _), _buckets| {
                 let retain = keep(data, tile);
                 #[cfg(test)]
@@ -4058,11 +4175,13 @@ impl Renderer {
                             .borrow_mut()
                             .entry((rt.canonical, rt.canonical, false))
                             .or_insert_with(|| {
-                                VectorLayers::Ready(Rc::new(vec![g.tile(
-                                    rt.canonical.z,
-                                    rt.canonical.x,
-                                    rt.canonical.y,
-                                )]))
+                                let (layer, rows) = g.tile_with_rows(rt.canonical.z, rt.canonical.x, rt.canonical.y);
+                                if let Some(rows) = rows {
+                                    src.geojson_tile_rows.borrow_mut().insert(rt.canonical, rows);
+                                } else {
+                                    src.geojson_tile_rows.borrow_mut().remove(&rt.canonical);
+                                }
+                                VectorLayers::Ready(Rc::new(vec![layer]))
                             })
                             .clone(),
                     ),
@@ -4259,6 +4378,7 @@ impl Renderer {
                             // Drop what was built from the expired tile, in either density.
                             other.remove(&t);
                             src.vector_layers.get_mut().retain(|&(data, _, _), _| data != t);
+                            src.geojson_tile_rows.get_mut().remove(&t);
                             src.buckets.get_mut().retain(|&(data, _, _), _| data != t);
                         } else if tiles.contains_key(&t) {
                             continue;
@@ -5271,7 +5391,7 @@ impl Renderer {
                         query_layers,
                         tile_id_indexes: HashMap::default(),
                         dirty: None,
-                        dirty_sources: Vec::new(),
+                        dirty_sources: HashMap::default(),
                         dirty_query_layers: Vec::new(),
                     }));
                     bytes
@@ -5291,7 +5411,7 @@ impl Renderer {
                         query_layers,
                         tile_id_indexes: HashMap::default(),
                         dirty: None,
-                        dirty_sources: Vec::new(),
+                        dirty_sources: HashMap::default(),
                         dirty_query_layers: Vec::new(),
                     }));
                     bytes
@@ -13628,6 +13748,169 @@ mod tests {
             let mut fresh = Renderer::new(&make_style(make_marker(lng, lat)), view).unwrap();
             fresh.add_image("checker", &pat, 1.0, false).unwrap();
             assert_eq!(got, fresh.render().unwrap(), "step {step} fill-pattern outline bled outside dirty rect");
+        }
+    }
+
+    #[test]
+    fn dirty_region_geojson_in_place_tile_and_query_delta_match_fresh_renders() {
+        let mut pts = Vec::with_capacity(320);
+        let mut polys = Vec::with_capacity(320);
+        let mut lines = Vec::with_capacity(320);
+        for i in 0..320usize {
+            let lng = 0.002 + (i % 20) as f64 * 0.00035;
+            let lat = 51.501 + (i / 20) as f64 * 0.00025;
+            let show = i % 3 != 0;
+            pts.push(serde_json::json!({
+                "type": "Feature",
+                "id": i + 1,
+                "properties": {"show": show, "tag": i},
+                "geometry": {"type": "Point", "coordinates": [lng, lat]}
+            }));
+            let d = 0.00012;
+            polys.push(serde_json::json!({
+                "type": "Feature",
+                "id": i + 1,
+                "properties": {"show": show},
+                "geometry": {"type": "Polygon", "coordinates": [[[lng, lat], [lng + d, lat], [lng + d, lat + d], [lng, lat + d], [lng, lat]]]}
+            }));
+            lines.push(serde_json::json!({
+                "type": "Feature",
+                "id": i + 1,
+                "properties": {"show": show},
+                "geometry": {"type": "LineString", "coordinates": [[lng, lat], [lng + d, lat + d]]}
+            }));
+        }
+        let make_style = |pts: &[serde_json::Value], polys: &[serde_json::Value], lines: &[serde_json::Value]| {
+            serde_json::json!({
+                "version": 8,
+                "sources": {
+                    "pts": {"type": "geojson", "data": {"type": "FeatureCollection", "features": pts}},
+                    "polys": {"type": "geojson", "data": {"type": "FeatureCollection", "features": polys}},
+                    "lines": {"type": "geojson", "data": {"type": "FeatureCollection", "features": lines}}
+                },
+                "layers": [
+                    {"id": "bg", "type": "background", "paint": {"background-color": "#ffffff"}},
+                    {"id": "poly-l", "type": "fill", "source": "polys", "filter": ["==", ["get", "show"], true], "paint": {"fill-color": "#68d391", "fill-opacity": 0.7}},
+                    {"id": "line-l", "type": "line", "source": "lines", "filter": ["==", ["get", "show"], true], "paint": {"line-color": "#ed8936", "line-width": 2.5}},
+                    {"id": "pt-l", "type": "circle", "source": "pts", "filter": ["==", ["get", "show"], true], "paint": {"circle-radius": 4.0, "circle-color": "#3182ce"}}
+                ]
+            })
+            .to_string()
+        };
+        let view = View {
+            center: [0.0055, 51.503],
+            zoom: 14.0,
+            bearing: 23.0,
+            width: 192,
+            height: 192,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let full_req = serde_json::json!({"bounds": [0, 0, view.width, view.height]}).to_string();
+
+        for queryable in [true, false] {
+            let mut cur_pts = pts.clone();
+            let mut cur_polys = polys.clone();
+            let mut cur_lines = lines.clone();
+            let mut r = Renderer::new(&make_style(&cur_pts, &cur_polys, &cur_lines), view).unwrap();
+            if queryable {
+                r.enable_feature_queries();
+            }
+            // Cold render allocates no geojson_tile_rows ordinal tables.
+            let _ = r.render().unwrap();
+            assert!(r.sources["pts"].geojson_tile_rows.borrow().is_empty());
+
+            // Step 1: initial edit triggers tile build with row ordinals + frame retention.
+            let p1 = serde_json::json!({"type":"Feature","id":100,"properties":{"show":true,"tag":999},"geometry":{"type":"Point","coordinates":[0.0052,51.5028]}});
+            cur_pts[99] = p1.clone();
+            r.update_geojson("pts", &[p1], &[]).unwrap();
+            let _ = r.render().unwrap();
+            let held_idx = r.take_feature_index();
+            assert!(!r.sources["pts"].geojson_tile_rows.borrow().is_empty());
+
+            // Step 2: first edit on polys/lines builds their row ordinals; second edit hits the delta path.
+            let poly1 = serde_json::json!({"type":"Feature","id":101,"properties":{"show":true},"geometry":{"type":"Polygon","coordinates":[[[0.0050,51.5025],[0.0052,51.5025],[0.0052,51.5027],[0.0050,51.5027],[0.0050,51.5025]]]}});
+            let line1 = serde_json::json!({"type":"Feature","id":102,"properties":{"show":true},"geometry":{"type":"LineString","coordinates":[[0.0048,51.5024],[0.0051,51.5027]]}});
+            cur_polys[100] = poly1.clone();
+            cur_lines[101] = line1.clone();
+            r.update_geojson("polys", &[poly1], &[]).unwrap();
+            r.update_geojson("lines", &[line1], &[]).unwrap();
+            let _ = r.render().unwrap();
+            let held_idx2 = r.take_feature_index();
+            let base_ptrs: Option<Vec<*const query::LayerIndex>> =
+                r.retained_frame.as_ref().and_then(|rf| rf.query_layers.as_ref()).map(|qls| {
+                    [1, 2, 3].into_iter().map(|i| std::sync::Arc::as_ptr(qls[i].as_ref().unwrap())).collect()
+                });
+
+            // Step 3: in-place edits on all 3 sources (including filter match -> no-match on id=100,
+            // and filter no-match -> match on id=103 which had 102 % 3 == 0 -> show=false).
+            let p2a = serde_json::json!({"type":"Feature","id":100,"properties":{"show":false,"tag":1000},"geometry":{"type":"Point","coordinates":[0.0054,51.5030]}});
+            let p2b = serde_json::json!({"type":"Feature","id":103,"properties":{"show":true,"tag":1001},"geometry":{"type":"Point","coordinates":[0.0056,51.5031]}});
+            let poly2 = serde_json::json!({"type":"Feature","id":101,"properties":{"show":true},"geometry":{"type":"Polygon","coordinates":[[[0.0051,51.5026],[0.0053,51.5026],[0.0053,51.5028],[0.0051,51.5028],[0.0051,51.5026]]]}});
+            let line2 = serde_json::json!({"type":"Feature","id":102,"properties":{"show":true},"geometry":{"type":"LineString","coordinates":[[0.0049,51.5025],[0.0053,51.5028]]}});
+            cur_pts[99] = p2a.clone();
+            cur_pts[102] = p2b.clone();
+            cur_polys[100] = poly2.clone();
+            cur_lines[101] = line2.clone();
+            r.update_geojson("pts", &[p2a, p2b], &[]).unwrap();
+            r.update_geojson("polys", &[poly2], &[]).unwrap();
+            r.update_geojson("lines", &[line2], &[]).unwrap();
+            assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+            let px3 = r.render().unwrap();
+            let idx3 = r.take_feature_index();
+            if let Some(expected_bases) = &base_ptrs {
+                let qls = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+                for (slot, &layer_idx) in [1, 2, 3].iter().enumerate() {
+                    assert_eq!(
+                        qls[layer_idx].as_ref().unwrap().delta_base_ptr(),
+                        Some(expected_bases[slot]),
+                        "layer {layer_idx} should share base LayerIndex via delta overlay"
+                    );
+                }
+            }
+            let mut fresh3 = Renderer::new(&make_style(&cur_pts, &cur_polys, &cur_lines), view).unwrap();
+            if queryable {
+                fresh3.enable_feature_queries();
+            }
+            assert_eq!(px3, fresh3.render().unwrap(), "step 3 rgba queryable={queryable}");
+            if let (Some(i3), Some(fi3)) = (idx3, fresh3.take_feature_index()) {
+                assert_eq!(i3.query_json(&full_req).unwrap(), fi3.query_json(&full_req).unwrap());
+            }
+
+            // Step 4: repeated drag on the same feature reuses the EXACT same delta base (no chaining).
+            let p3 = serde_json::json!({"type":"Feature","id":103,"properties":{"show":true,"tag":1002},"geometry":{"type":"Point","coordinates":[0.0058,51.5032]}});
+            cur_pts[102] = p3.clone();
+            r.update_geojson("pts", &[p3], &[]).unwrap();
+            let px4 = r.render().unwrap();
+            let idx4 = r.take_feature_index();
+            if let Some(expected_bases) = &base_ptrs {
+                let qls = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+                assert_eq!(qls[3].as_ref().unwrap().delta_base_ptr(), Some(expected_bases[2]));
+            }
+            let mut fresh4 = Renderer::new(&make_style(&cur_pts, &cur_polys, &cur_lines), view).unwrap();
+            if queryable {
+                fresh4.enable_feature_queries();
+            }
+            assert_eq!(px4, fresh4.render().unwrap(), "step 4 rgba queryable={queryable}");
+            if let (Some(i4), Some(fi4)) = (idx4, fresh4.take_feature_index()) {
+                assert_eq!(i4.query_json(&full_req).unwrap(), fi4.query_json(&full_req).unwrap());
+            }
+
+            // Step 5: removal falls back cleanly and matches fresh render + query.
+            cur_pts.remove(102);
+            r.update_geojson("pts", &[], &[serde_json::json!(103)]).unwrap();
+            let px5 = r.render().unwrap();
+            let idx5 = r.take_feature_index();
+            let mut fresh5 = Renderer::new(&make_style(&cur_pts, &cur_polys, &cur_lines), view).unwrap();
+            if queryable {
+                fresh5.enable_feature_queries();
+            }
+            assert_eq!(px5, fresh5.render().unwrap(), "step 5 rgba queryable={queryable}");
+            if let (Some(i5), Some(fi5)) = (idx5, fresh5.take_feature_index()) {
+                assert_eq!(i5.query_json(&full_req).unwrap(), fi5.query_json(&full_req).unwrap());
+            }
+            drop((held_idx, held_idx2));
         }
     }
 }
