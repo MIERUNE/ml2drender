@@ -355,9 +355,27 @@ impl OrthoBend {
     }
 }
 
+/// Marks a point whose projection is not known yet. A point off the map has NaN.
+const UNPROJECTED: [f64; 2] = [f64::INFINITY; 2];
+
+/// Where `densify_into` writes a path. It has projected most points to test how the path bends,
+/// so a destination can keep their CRS coordinates for the next step.
+trait PathSink {
+    fn add(&mut self, p: [f64; 2], crs: [f64; 2]);
+    /// Set the CRS coordinates of the last point added.
+    fn project_last(&mut self, crs: [f64; 2]);
+}
+
+impl PathSink for Vec<[f64; 2]> {
+    fn add(&mut self, p: [f64; 2], _: [f64; 2]) {
+        self.push(p);
+    }
+    fn project_last(&mut self, _: [f64; 2]) {}
+}
+
 // Each call starts a new path, even when the destination already contains other paths.
-fn densify_into(
-    out: &mut Vec<[f64; 2]>,
+fn densify_into<S: PathSink>(
+    out: &mut S,
     line: impl Iterator<Item = [f64; 2]>,
     split: Split,
     tol: f64,
@@ -366,14 +384,17 @@ fn densify_into(
     project: impl Fn([f64; 2]) -> [f64; 2],
 ) {
     type P = ([f64; 2], [f64; 2]);
+    #[allow(clippy::too_many_arguments)]
     fn bend(
         a: P,
         b: P,
         depth: u32,
         tol: f64,
         safe_disk: (f64, f64),
+        // The projected midpoint, if the caller has it.
+        middle: Option<[f64; 2]>,
         project: &impl Fn([f64; 2]) -> [f64; 2],
-        out: &mut Vec<[f64; 2]>,
+        out: &mut impl PathSink,
     ) {
         let visible = |p: [f64; 2]| p[0].is_finite();
         if visible(a.1) != visible(b.1) {
@@ -387,11 +408,11 @@ fn densify_into(
             }
             if on.0 != a.0 && on.0 != b.0 {
                 if visible(a.1) {
-                    bend(a, on, depth, tol, safe_disk, project, out);
-                    out.push(on.0);
+                    bend(a, on, depth, tol, safe_disk, None, project, out);
+                    out.add(on.0, on.1);
                 } else {
-                    out.push(on.0);
-                    bend(on, b, depth, tol, safe_disk, project, out);
+                    out.add(on.0, on.1);
+                    bend(on, b, depth, tol, safe_disk, None, project, out);
                 }
             }
             return;
@@ -409,17 +430,17 @@ fn densify_into(
                 return;
             }
             let m = mid(a.0, b.0);
-            let pm = project(m);
+            let pm = middle.unwrap_or_else(|| project(m));
             if visible(pm) {
                 return;
             }
-            bend(a, (m, pm), depth - 1, tol, safe_disk, project, out);
-            out.push(m);
-            bend((m, pm), b, depth - 1, tol, safe_disk, project, out);
+            bend(a, (m, pm), depth - 1, tol, safe_disk, None, project, out);
+            out.add(m, pm);
+            bend((m, pm), b, depth - 1, tol, safe_disk, None, project, out);
             return;
         }
         let m = mid(a.0, b.0);
-        let pm = project(m);
+        let pm = middle.unwrap_or_else(|| project(m));
         let c = mid(a.1, b.1);
         let deviates = |p: [f64; 2], expected: [f64; 2]| {
             visible(p) != visible(expected) || (p[0] - expected[0]).powi(2) + (p[1] - expected[1]).powi(2) > tol * tol
@@ -428,15 +449,18 @@ fn densify_into(
         // segments hidden at both ends for a bend or a visible interval.
         // At the default tolerance, reserve the extra projections for chords over 16 px.
         let long = (a.1[0] - b.1[0]).powi(2) + (a.1[1] - b.1[1]).powi(2) > (64.0 * tol).powi(2);
+        // The halves have these midpoints too.
+        let (mut left, mut right) = (None, None);
         let split = deviates(pm, c)
             || ((long || !visible(c))
-                && (deviates(project(mid(a.0, m)), mid(a.1, c)) || deviates(project(mid(m, b.0)), mid(c, b.1))));
+                && (deviates(*left.insert(project(mid(a.0, m))), mid(a.1, c))
+                    || deviates(*right.insert(project(mid(m, b.0))), mid(c, b.1))));
         if !split {
             return;
         }
-        bend(a, (m, pm), depth - 1, tol, safe_disk, project, out);
-        out.push(m);
-        bend((m, pm), b, depth - 1, tol, safe_disk, project, out);
+        bend(a, (m, pm), depth - 1, tol, safe_disk, left, project, out);
+        out.add(m, pm);
+        bend((m, pm), b, depth - 1, tol, safe_disk, right, project, out);
     }
     // Reuse a clearance disk along each path. Project an endpoint only when
     // an adjacent segment needs the full bend test, even on the hidden side.
@@ -444,7 +468,7 @@ fn densify_into(
     let mut center = [0.0; 2];
     let mut r2 = 0.0;
     let dist2 = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
-    let mut push = |p: [f64; 2], out: &mut Vec<[f64; 2]>| {
+    let mut push = |p: [f64; 2], out: &mut S| {
         let mut projected = None;
         if let Some((a, pa)) = prev {
             let skip = ortho.is_some_and(|o| {
@@ -458,13 +482,17 @@ fn densify_into(
                 dist2(p, center) < r2
             });
             if !skip {
-                let qa = pa.unwrap_or_else(|| project(a));
+                let qa = pa.unwrap_or_else(|| {
+                    let q = project(a);
+                    out.project_last(q);
+                    q
+                });
                 let qp = project(p);
-                bend((a, qa), (p, qp), BEND_DEPTH, tol, safe_disk, &project, out);
+                bend((a, qa), (p, qp), BEND_DEPTH, tol, safe_disk, None, &project, out);
                 projected = Some(qp);
             }
         }
-        out.push(p);
+        out.add(p, projected.unwrap_or(UNPROJECTED));
         prev = Some((p, projected));
     };
     let mut previous = None::<[f64; 2]>;
@@ -657,7 +685,19 @@ fn subdivide(
 #[derive(Default)]
 struct BucketPaths {
     points: Vec<[f64; 2]>,
+    /// `points` in the CRS or `UNPROJECTED`. Empty where nothing or a cheap cubic projects them.
+    crs: Vec<[f64; 2]>,
     offsets: Vec<u32>,
+}
+
+impl PathSink for (&mut Vec<[f64; 2]>, &mut Vec<[f64; 2]>) {
+    fn add(&mut self, p: [f64; 2], crs: [f64; 2]) {
+        self.0.push(p);
+        self.1.push(crs);
+    }
+    fn project_last(&mut self, crs: [f64; 2]) {
+        *self.1.last_mut().expect("a point was added") = crs;
+    }
 }
 
 fn scale_point(p: &[i32; 2], scale: f64) -> [f64; 2] {
@@ -678,11 +718,13 @@ impl BucketPaths {
         granularity: Granularity,
     ) {
         self.points.clear();
+        self.crs.clear();
         self.offsets.clear();
         self.offsets.push(0);
         let scale = EXTENT / tf.layer.extent as f64;
         let geometry = &tf.layer.features[f.index].geometry;
         let projection = ctx.tile_to_crs(&tf.tile, granularity);
+        let keep_crs = ctx.transform.warp().is_some_and(|w| ctx.tile_cubic(w, &tf.tile).is_none());
         let safe_disk = projection.as_ref().map_or((0.0, 0.0), |(_, tol, split)| {
             if !tol.is_infinite() {
                 return (0.0, 0.0);
@@ -739,7 +781,7 @@ impl BucketPaths {
                 r.input.clear();
                 r.input.extend(scaled);
                 rounded::ring(&r.input, r.distance, &mut r.output);
-                self.append(r.output.iter().copied(), projection.as_ref(), safe_disk, ortho.as_ref());
+                self.append(r.output.iter().copied(), projection.as_ref(), keep_crs, safe_disk, ortho.as_ref());
             } else if flat_ok {
                 let start = self.points.len();
                 let mut ok = true;
@@ -754,15 +796,20 @@ impl BucketPaths {
                 }
                 if !ok {
                     self.points.truncate(start);
+                    self.crs.truncate(start);
                     self.append(
                         line.iter().map(|p| scale_point(p, scale)),
                         projection.as_ref(),
+                        keep_crs,
                         safe_disk,
                         ortho.as_ref(),
                     );
                 }
             } else {
-                self.append(scaled, projection.as_ref(), safe_disk, ortho.as_ref());
+                self.append(scaled, projection.as_ref(), keep_crs, safe_disk, ortho.as_ref());
+            }
+            if keep_crs {
+                self.crs.resize(self.points.len(), UNPROJECTED);
             }
             self.offsets.push(u32::try_from(self.points.len()).expect("too many bucket vertices"));
         }
@@ -772,11 +819,16 @@ impl BucketPaths {
         &mut self,
         path: impl Iterator<Item = [f64; 2]>,
         projection: Option<&(impl Fn([f64; 2]) -> [f64; 2], f64, Split)>,
+        keep_crs: bool,
         safe_disk: (f64, f64),
         ortho: Option<&OrthoChords>,
     ) {
         if let Some((project, tol, split)) = projection {
-            densify_into(&mut self.points, path, *split, *tol, safe_disk, ortho, project);
+            if keep_crs {
+                densify_into(&mut (&mut self.points, &mut self.crs), path, *split, *tol, safe_disk, ortho, project);
+            } else {
+                densify_into(&mut self.points, path, *split, *tol, safe_disk, ortho, project);
+            }
         } else {
             self.points.extend(path);
         }
@@ -788,6 +840,14 @@ impl BucketPaths {
 
     fn path(&self, i: usize) -> &[[f64; 2]] {
         &self.points[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+
+    /// `path` in the CRS, with `UNPROJECTED` points, or nothing.
+    fn path_crs(&self, i: usize) -> &[[f64; 2]] {
+        if self.crs.is_empty() {
+            return &[];
+        }
+        &self.crs[self.offsets[i] as usize..self.offsets[i + 1] as usize]
     }
 }
 
@@ -1314,6 +1374,9 @@ struct FillBucket {
     groups: Vec<(usize, std::ops::Range<usize>)>,
     polygons: Vec<FillPolygon>,
     points: Vec<[f64; 2]>,
+    /// `points` in the CRS of the bucket's key. Empty for a tile that has a cheaper stand-in for
+    /// the projection, and `UNPROJECTED` for polygons drawn from `edge_cache`.
+    crs: Vec<[f64; 2]>,
     ring_lens: Vec<usize>,
     /// Indices are relative to each polygon's slice of points.
     triangles: RefCell<Vec<usize>>,
@@ -1331,6 +1394,7 @@ pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
             + bytes(&b.groups)
             + bytes(&b.polygons)
             + bytes(&b.points)
+            + bytes(&b.crs)
             + bytes(&b.ring_lens)
             + bytes(&b.triangles.borrow())
             + bytes(&b.outline.borrow())
@@ -1618,6 +1682,12 @@ impl GeometryBucket for FillBucket {
 }
 
 impl FillBucket {
+    /// The camera that can draw from `crs`: the points are of the tile's copy on the map.
+    fn crs_warp<'a>(&self, ctx: &Ctx<'a>, tile: &RenderTile, tr: [f64; 2]) -> Option<&'a crate::reproject::Warp> {
+        let on_map = |w: &&crate::reproject::Warp| w.tile_wrap(tile) == tile.wrap as f64;
+        ctx.transform.warp().filter(|_| !self.crs.is_empty() && tr == [0.0; 2]).filter(on_map)
+    }
+
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Self {
         let mut rounding = (meters > 0.)
             .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
@@ -1630,6 +1700,7 @@ impl FillBucket {
         let mut points = Vec::new();
         let mut ring_lens = Vec::new();
         let mut crs = Vec::new();
+        let mut bucket_crs = Vec::new();
         let mut checked = CheckedEdges::default();
         let mut triangles = Vec::new();
         let mut indices = Vec::new();
@@ -1645,6 +1716,7 @@ impl FillBucket {
         let smooth = projection.is_some() && !features.is_empty() && ctx.smooth_tile(&tf.tile);
         let flat = smooth && ctx.flat_tile(&tf.tile);
         let globe = ctx.transform.warp().filter(|w| w.is_globe());
+        let keep_crs = projection.is_some() && globe.is_none() && !smooth;
         let pure_globe = globe.is_some_and(|w| w.globeness() >= 0.9999);
         let tile = tf.tile.canonical;
         let north = tile.y == 0 && globe.and_then(|w| w.north_pole()).is_some();
@@ -1670,6 +1742,8 @@ impl FillBucket {
                 let start = points.len();
                 let ring_start = ring_lens.len();
                 holes.clear();
+                // Rings bring the points projected to test their bends.
+                crs.clear();
                 for (k, &j) in polygon.iter().enumerate() {
                     if k != 0 {
                         holes.push(points.len() - start);
@@ -1677,6 +1751,7 @@ impl FillBucket {
                     let ring = rings.path(j);
                     ring_lens.push(ring.len());
                     points.extend_from_slice(ring);
+                    crs.extend_from_slice(rings.path_crs(j));
                 }
                 if projection.is_none() {
                     // Defer Mercator triangulation until a polygon is actually drawn on screen.
@@ -1694,12 +1769,15 @@ impl FillBucket {
                 // An off-map ring vertex already forces the slow tile check below to
                 // select edge_triangles. That path retriangulates the clipped rings in
                 // screen space. Keep tile triangles where they can supply a polar cap.
-                crs.clear();
+                if projection.is_some() && !smooth {
+                    crs.resize(points.len() - start, UNPROJECTED);
+                }
                 let off_map = projection.as_ref().is_some_and(|(project, _, _)| {
                     !smooth
-                        && points[start..].iter().any(|&p| {
-                            let q = project(p);
-                            crs.push(q);
+                        && crs.iter_mut().zip(&points[start..]).any(|(q, &p)| {
+                            if *q == UNPROJECTED {
+                                *q = project(p);
+                            }
                             !q[0].is_finite()
                         })
                 });
@@ -1839,6 +1917,16 @@ impl FillBucket {
                         outline_storage.truncate(ol_start);
                     }
                 }
+                if let Some((project, ..)) = projection.as_ref().filter(|_| keep_crs && !edge) {
+                    crs.resize(points.len() - start, UNPROJECTED);
+                    for (q, &p) in crs.iter_mut().zip(&points[start..]) {
+                        if *q == UNPROJECTED {
+                            *q = project(p);
+                        }
+                    }
+                    bucket_crs.resize(start, UNPROJECTED);
+                    bucket_crs.extend_from_slice(&crs);
+                }
                 let tri_start = triangles.len();
                 triangles.extend_from_slice(&indices);
                 let tri_cell = std::cell::OnceCell::new();
@@ -1869,6 +1957,10 @@ impl FillBucket {
         groups.shrink_to_fit();
         polygons.shrink_to_fit();
         points.shrink_to_fit();
+        if !bucket_crs.is_empty() {
+            bucket_crs.resize(points.len(), UNPROJECTED);
+            bucket_crs.shrink_to_fit();
+        }
         ring_lens.shrink_to_fit();
         triangles.shrink_to_fit();
         outline_storage.shrink_to_fit();
@@ -1878,6 +1970,7 @@ impl FillBucket {
             polygons,
             bounds: point_bounds(points.iter()),
             points,
+            crs: bucket_crs,
             ring_lens,
             triangles: RefCell::new(triangles),
             outline: RefCell::new(outline_storage),
@@ -2276,7 +2369,7 @@ impl<'a> Ctx<'a> {
     fn tile_projector(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> impl Fn([f64; 2]) -> [f64; 2] + use<'a> {
         let n = (1u64 << tile.canonical.z) as f64;
         let (x, y) = (tile.canonical.x as f64, tile.canonical.y as f64);
-        let shift = warp.central_x().map_or(0.0, |c| (c - (x + 0.5) / n).round());
+        let shift = warp.tile_wrap(tile);
         move |p: [f64; 2]| warp.world_to_crs([(x + p[0] / EXTENT) / n + shift, (y + p[1] / EXTENT) / n])
     }
 
@@ -2913,6 +3006,13 @@ fn extend_screen(
     }
 }
 
+/// `extend_screen` for points already in the CRS. Kept out of `draw_fill`, whose other paths slow
+/// down when this is inlined.
+#[inline(never)]
+fn extend_from_crs(screen: &mut Vec<[f64; 2]>, warp: &crate::reproject::Warp, crs: &[[f64; 2]]) {
+    screen.extend(crs.iter().map(|&p| warp.crs_to_screen(p)));
+}
+
 /// The interior and outline must cull the same polygons in the same order when
 /// the outline borrows projected ring vertices from the interior pass.
 struct FillProjection<'a> {
@@ -3000,6 +3100,7 @@ struct PreparedOutlines<'a, F> {
     projection: FillProjection<'a>,
     tile_clip: Option<[f32; 4]>,
     to_world: F,
+    crs_warp: Option<&'a crate::reproject::Warp>,
     pattern: Option<pattern::TilePattern>,
 }
 
@@ -3112,6 +3213,7 @@ pub fn draw_fill(
             [w[0] + tr[0], w[1] + tr[1]]
         };
         let to_screen = |p: [f64; 2]| ctx.transform.world_to_screen(to_world(p));
+        let crs_warp = bucket.crs_warp(ctx, &tf.tile, tr);
         let tr_key = if let Some(warp) = ctx.transform.warp() {
             let sk = warp.screen_key();
             let tr_key = tr.map(|v| (v / ctx.transform.world_size).to_bits());
@@ -3267,53 +3369,60 @@ pub fn draw_fill(
                 };
                 let mut ring_only = 0usize;
                 let mut owned_edge: Option<EdgeMesh> = None;
-                let (active_screen, edge_tris): (&[[f64; 2]], Option<&[usize]>) =
-                    match ctx.transform.warp().filter(|_| polygon.edge) {
-                        Some(warp) => {
-                            let edge_key = (poly_idx, tf.tile.wrap, tr_key);
-                            let cache = edge_cache.as_mut().unwrap();
-                            if !cache.entries.contains_key(&edge_key) {
-                                let mesh = edge_triangles(ctx, &to_world, tf, warp, points, ring_lens);
-                                let cost = mesh.0.len() + mesh.1.len();
-                                if cache.elements + cost <= EDGE_CACHE_MAX_ELEMENTS {
-                                    cache.elements += cost;
-                                    cache.entries.insert(edge_key, mesh);
-                                } else {
-                                    owned_edge = Some(mesh);
-                                }
-                            }
-                            if let Some((v, t)) = owned_edge.as_ref() {
-                                (v.as_slice(), Some(t.as_slice()))
+                let (active_screen, edge_tris): (&[[f64; 2]], Option<&[usize]>) = match ctx
+                    .transform
+                    .warp()
+                    .filter(|_| polygon.edge)
+                {
+                    Some(warp) => {
+                        let edge_key = (poly_idx, tf.tile.wrap, tr_key);
+                        let cache = edge_cache.as_mut().unwrap();
+                        if !cache.entries.contains_key(&edge_key) {
+                            let mesh = edge_triangles(ctx, &to_world, tf, warp, points, ring_lens);
+                            let cost = mesh.0.len() + mesh.1.len();
+                            if cache.elements + cost <= EDGE_CACHE_MAX_ELEMENTS {
+                                cache.elements += cost;
+                                cache.entries.insert(edge_key, mesh);
                             } else {
-                                let (v, t) = &cache.entries[&edge_key];
-                                (v.as_slice(), Some(t.as_slice()))
+                                owned_edge = Some(mesh);
                             }
                         }
-                        None => {
-                            screen.clear();
-                            let pts = if globe_outline.is_some() {
-                                // Only ring vertices are needed for boundary scanning and antialias outlines.
-                                let ring_count: usize = ring_lens.iter().sum();
-                                ring_only = ring_count;
-                                &points[..ring_count]
-                            } else {
-                                points
-                            };
-                            if let Some(q) = &projection.quad
-                                && is_smooth_poly
-                            {
-                                screen.extend(pts.iter().map(|&p| q.eval(p)));
+                        if let Some((v, t)) = owned_edge.as_ref() {
+                            (v.as_slice(), Some(t.as_slice()))
+                        } else {
+                            let (v, t) = &cache.entries[&edge_key];
+                            (v.as_slice(), Some(t.as_slice()))
+                        }
+                    }
+                    None => {
+                        screen.clear();
+                        let pts = if globe_outline.is_some() {
+                            // Only ring vertices are needed for boundary scanning and antialias outlines.
+                            let ring_count: usize = ring_lens.iter().sum();
+                            ring_only = ring_count;
+                            &points[..ring_count]
+                        } else {
+                            points
+                        };
+                        if let Some(q) = &projection.quad
+                            && is_smooth_poly
+                        {
+                            screen.extend(pts.iter().map(|&p| q.eval(p)));
+                        } else {
+                            if let Some(warp) = crs_warp {
+                                extend_from_crs(&mut screen, warp, &bucket.crs[polygon.points.clone()][..pts.len()]);
                             } else {
                                 extend_screen(&mut screen, ctx.transform, pts, &to_world, to_screen);
                             }
-                            if reuse && opacity >= 0.01 {
-                                // Subdivision appends interior vertices after the original rings.
-                                let n = if ring_only > 0 { ring_only } else { ring_lens.iter().sum() };
-                                projected.extend_from_slice(&screen[..n]);
-                            }
-                            (screen.as_slice(), None)
                         }
-                    };
+                        if reuse && opacity >= 0.01 {
+                            // Subdivision appends interior vertices after the original rings.
+                            let n = if ring_only > 0 { ring_only } else { ring_lens.iter().sum() };
+                            projected.extend_from_slice(&screen[..n]);
+                        }
+                        (screen.as_slice(), None)
+                    }
+                };
                 if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(active_screen, target.clip) {
                     continue;
                 }
@@ -3637,6 +3746,7 @@ pub fn draw_fill(
                 projection,
                 tile_clip,
                 to_world,
+                crs_warp,
                 pattern: tp,
             });
         }
@@ -3652,7 +3762,9 @@ pub fn draw_fill(
         (true, _) => occ[i] < layer_index || !cull && occ[i] != layer_index,
         _ => true,
     };
-    for PreparedOutlines { mask, bucket, outlines, projected, projection, tile_clip, to_world, pattern } in prepared {
+    for PreparedOutlines { mask, bucket, outlines, projected, projection, tile_clip, to_world, crs_warp, pattern } in
+        prepared
+    {
         let rect = mask.rectangle_clip(target.clip);
         let clip_rect = rect.unwrap_or(target.clip);
         let outline_mask = rect.is_none().then_some(mask);
@@ -3699,7 +3811,11 @@ pub fn draw_fill(
                     {
                         screen.extend(points.iter().map(|&p| q.eval(p)));
                     } else {
-                        extend_screen(&mut screen, ctx.transform, points, &to_world, to_screen);
+                        if let Some(warp) = crs_warp.filter(|_| !polygon.edge) {
+                            extend_from_crs(&mut screen, warp, &bucket.crs[polygon.points.clone()][..points.len()]);
+                        } else {
+                            extend_screen(&mut screen, ctx.transform, points, &to_world, to_screen);
+                        }
                     }
                     screen.as_slice()
                 };
@@ -5136,6 +5252,65 @@ mod tests {
         let state = ex::Object::from_iter([("radius".into(), Value::Number(9.))]);
         for (input, radius) in [(None, 4.), (Some(&state), 9.), (None, 4.)] {
             assert_eq!(selected[0].properties(&mut scan, input)[0].as_f64(), Some(radius));
+        }
+    }
+
+    #[test]
+    fn buckets_keep_exact_crs_points() {
+        use crate::projection::test_crs::{WGS84, projected};
+        use serde_json::json;
+        let style = crate::style::Style::parse(json!({"layers":[{"id":"f","source":"s","type":"fill"}]}));
+        let ring = |[l, t, r, b]: [i32; 4]| vec![[l, t], [r, t], [r, b], [l, b], [l, t]];
+        // Small and tile-sized rings, a hole, and one that an orthographic horizon cuts.
+        let features = [
+            vec![ring([1900, 1500, 2300, 1900]), ring([2000, 1700, 2010, 1600])],
+            vec![ring([2000, 1800, 2020, 1810])],
+            vec![ring([-128, -128, 4224, 4224])],
+            vec![ring([100, 1000, 2300, 3000])],
+        ]
+        .map(|rings| mvt::Feature {
+            id: None,
+            ty: GeomType::Polygon,
+            properties: ex::Properties::Object(ex::Object::default().into()),
+            geometry: mvt::Geometry::from_paths(rings),
+        });
+        let layer = mvt::Layer { name: "p".into(), extent: 4096, features: features.into() };
+        let images = crate::sprite::ImageMap::default();
+        for name in ["Robinson", "Orthographic", "Azimuthal Equidistant"] {
+            let crs = projected(name, WGS84, &[]);
+            let view = crate::reproject::ProjectedView::fit(&crs, [-6e6, -6e6, 6e6, 6e6], 512, 1., 0);
+            let mut tests = 0;
+            for (z, x, y) in [(0, 0, 0), (1, 1, 0), (9, 256, 200)] {
+                let base = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+                let warp = Rc::new(crate::reproject::Warp::new(&view).unwrap().0);
+                let transform = base.reprojected(Rc::clone(&warp));
+                let ctx = Ctx::new(&transform, &images);
+                let tile = RenderTile { canonical: crate::tile::TileId { z, x, y }, overscaled_z: z, wrap: 0 };
+                let tf = TileFeatures { tile, mask: &Mask::empty(), layer: &layer, buckets: None };
+                let same = |crs: &[[f64; 2]], points: &[[f64; 2]]| {
+                    assert_eq!(crs.len(), points.len());
+                    let project = Ctx::tile_projector(&warp, &tile);
+                    crs.iter().zip(points).filter(|(q, _)| **q != UNPROJECTED).for_each(|(q, &p)| {
+                        assert_eq!(q.map(f64::to_bits), project(p).map(f64::to_bits), "{name} {tile:?} {p:?}");
+                    });
+                    crs.iter().filter(|q| q[0].is_finite()).count()
+                };
+                let mut paths = BucketPaths::default();
+                for f in ctx.bucket_features(&style.layers[0], &tf, None) {
+                    paths.load(&ctx, &tf, &f);
+                    if !paths.crs.is_empty() {
+                        tests += same(&paths.crs, &paths.points);
+                    }
+                }
+                let bucket = FillBucket::new(&style.layers[0], &ctx, &tf, 0.0);
+                if !bucket.crs.is_empty() {
+                    tests += same(&bucket.crs, &bucket.points);
+                    for p in bucket.polygons.iter().filter(|p| !p.edge) {
+                        assert!(!bucket.crs[p.points.clone()].contains(&UNPROJECTED));
+                    }
+                }
+            }
+            assert!(tests > 100, "{name}: {tests}");
         }
     }
 
