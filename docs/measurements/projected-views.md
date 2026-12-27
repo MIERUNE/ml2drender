@@ -343,3 +343,21 @@ The base is `d24557b`. Orthographic gains little because its projection is cheap
 Berlin at zoom 15 does not use the kept points. With the new loop inlined in `draw_fill`, its projected views took 1.7 to 3.8% longer in all six cases. Out of line, projected Web Mercator, EPSG:3035 and EPSG:8857 are within about 1% of before. The ordinary Web Mercator camera takes 0.1 ms longer (5.3 ms with tiles retained, +1.6 to 2.2%, and 9.3 ms without, +0.9 to 1.1%), while a second copy of the base differed by −2.2 to −0.3%. Frames are identical. The module grew by 3,030 bytes with `gzip -9n` (1,836,783 to 1,839,813 bytes).
 
 A table of recent results in front of the projection was slower to pay off. It needed 8 MiB to take Azimuthal Equidistant from 95 to 72 ms, and did not help Orthographic or Robinson. About half of the projections that lines still make in the demo style are for a second layer of the same outlines, whose filter is written differently (`["all"]` and none).
+
+## Storing projected points as f32 offsets
+
+The kept points of fills and lines are now `f32` offsets from the first point on the map, 8 bytes each instead of 16. Lines already stored theirs before the section above. Polygons drawn from the edge cache no longer reserve unused points, which were 28% of the kept fill points in the Orthographic world.
+
+Wasm memory in MiB, compared with `7167192`, for the same frames as above. The first column is `d24557b`, before fills kept any points.
+
+| World view, after still frames | No fill points | f64 | f32 offsets |
+| --- | ---: | ---: | ---: |
+| Orthographic | 30.6 | 33.4 | 29.8 |
+| Robinson | 17.8 | 19.2 | 17.6 |
+| Azimuthal Equidistant | 12.9 | 14.5 | 12.8 |
+
+After pans and center drags the totals depend on when the heap grows. Orthographic stayed 3.6 MiB lower (37.7 → 34.1) and Azimuthal Equidistant 0.2 to 1.7 MiB lower. Robinson went from 19.2 to 21.9 after the pans and from 24.2 to 21.9 after the drag.
+
+World frames take 0.1 to 0.5 ms longer (0.1 to 1.5%). Berlin at zoom 15 in EPSG:8857 and the ordinary Web Mercator camera differ by less than 1% in most runs, in either direction depending on the order in which the builds were created. A single order had suggested 1 to 3%, so comparisons this small need both orders.
+
+A test keeps fill points within a thousandth of a pixel of the exact projection. Such a shift decides a few ties at pixel centers differently. Over 12 panned frames of 1400 × 800, 19 to 33 pixels per frame change, mostly by 1 of 255. In all 12 frames together, 13 pixels change by more than 16 in Orthographic, 4 in Robinson and 1 in Azimuthal Equidistant. All but that last one stay within the colors of their neighbors. The module grew by 657 bytes with `gzip -9n` (1,839,813 to 1,840,470 bytes).
