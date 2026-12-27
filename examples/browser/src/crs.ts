@@ -109,6 +109,9 @@ export function adjustable(key: string): 'center' | 'meridian' | undefined {
   return 'meridian';
 }
 
+/** Whether the projection is made around one point, and not along lines like a cone or a cylinder. */
+export const turnsAround = (key: string) => adjustable(key) === 'center' && !isConic(key);
+
 const valuesOf = (key: string, name: RegExp): number[] =>
   conversionOf(key).parameters.filter((p: any) => name.test(p.name)).map((p: any) => p.value);
 

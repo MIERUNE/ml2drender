@@ -2,7 +2,7 @@ import { setWorkerUrl, type StyleSpecification } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import { createCatalog } from './catalog.ts';
-import { adjustable, type Camera, type Center, centerOf, convertCamera, covers, crsPresets, hasMarks, loadCrs, marksOf, maxLatitude, presetFor, projectionOf, recenter, within } from './crs.ts';
+import { adjustable, type Camera, type Center, centerOf, convertCamera, covers, crsPresets, hasMarks, loadCrs, marksOf, maxLatitude, presetFor, projectionOf, recenter, turnsAround, within } from './crs.ts';
 import { Difference } from './difference.ts';
 import { distortionSvg, indicatrices, webMercator } from './distortion.ts';
 import { guide, guideSvg, type Marks } from './guide.ts';
@@ -24,6 +24,8 @@ const state = fromHash(location.hash, keys, crsPresets.map(({ key }) => key));
 let crs: Crs | undefined;
 /** Drag the parameters of the projection instead of the map. */
 let adjusting = false;
+/** Whether the maps zoom around the middle of the screen, where the center of the projection is while it is adjusted. */
+let centered = false;
 const projectionName = () => state.globe ? 'globe' : crs?.name ?? 'mercator';
 
 const compile = async () => WebAssembly.compileStreaming(fetch($<HTMLLinkElement>('#renderer-wasm').href));
@@ -174,7 +176,16 @@ function sync() {
   for (const button of tool.querySelectorAll<HTMLButtonElement>('button')) button.ariaPressed = String((button.dataset.tool === 'adjust') === !!active);
   const adjust = $('[data-tool=adjust]', tool);
   adjust.title = adjust.ariaLabel = adjusts === 'center' ? 'Drag or double-click to change the center of the projection' : 'Drag or double-click to change the central meridian';
-  for (const side of sides) for (const gesture of ['dragPan', 'doubleClickZoom'] as const) panes[side].map[gesture][active ? 'disable' : 'enable']();
+  for (const side of sides) for (const gesture of ['dragPan', 'doubleClickZoom', 'boxZoom'] as const) panes[side].map[gesture][active ? 'disable' : 'enable']();
+  if (centered !== (!!active && turnsAround(state.crs))) {
+    centered = !centered;
+    for (const side of sides) for (const gesture of ['scrollZoom', 'touchZoomRotate'] as const) {
+      const handler = panes[side].map[gesture];
+      // It keeps its options while it is enabled.
+      handler.disable();
+      handler.enable(centered ? { around: 'center' } : undefined);
+    }
+  }
   catalog.select(state.crs);
   $<HTMLOptionElement>('#style option[value=custom]').hidden = custom === undefined;
   $<HTMLSelectElement>('#style').value = state.style;
@@ -260,8 +271,9 @@ async function setProjection(globe: boolean, key: string, center?: Center) {
   try {
     let next = key ? await loadCrs(key) : undefined;
     if (next && center) next = await recenter(key, next, center, true);
-    const camera = await convertCamera(state.camera, state.globe ? undefined : crs, globe ? undefined : next, mapSize());
+    let camera = await convertCamera(state.camera, state.globe ? undefined : crs, globe ? undefined : next, mapSize());
     if (current !== change) return;
+    if (adjusting && !globe && turnsAround(key)) camera = { ...camera, ...(center ?? centerOf(key)) };
     crs = next;
     Object.assign(state, { globe, crs: key, center, camera });
     apply(sides);
@@ -305,6 +317,12 @@ $('#tool').onclick = event => {
   const tool = pressed(event)?.dataset.tool;
   if (!tool) return;
   adjusting = tool === 'adjust';
+  if (adjusting && !state.globe && turnsAround(state.crs)) {
+    // A drag keeps the center of the projection where it is on the screen.
+    state.camera = { ...state.camera, ...(state.center ?? centerOf(state.crs)) };
+    const { lng, lat, zoom } = state.camera;
+    panes.b.map.jumpTo({ center: [lng, lat], zoom });
+  }
   sync();
 };
 
