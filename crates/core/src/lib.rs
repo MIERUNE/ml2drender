@@ -883,6 +883,42 @@ struct PreparedBase {
     _reservation: OutputReservation,
 }
 
+// Premultiplied settled frame retained across fixed-camera inline GeoJSON edits.
+// Never allocated on renderers that do not edit inline GeoJSON or do not retain buckets.
+struct RetainedFrame {
+    pixels: Vec<[u8; 4]>,
+    w: usize,
+    h: usize,
+    placed: symbol::fade::Placed,
+    /// Disjoint physical-pixel rectangles `[x0, y0, x1, y1]` waiting to be redrawn.
+    /// `None` means the retained pixels already match the current state.
+    dirty: Option<Vec<[usize; 4]>>,
+}
+
+/// Merge overlapping or touching physical-pixel rectangles `[x0, y0, x1, y1]`.
+fn coalesce_dirty_rects(rects: &mut Vec<[usize; 4]>) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i = 0;
+        while i < rects.len() {
+            let mut j = i + 1;
+            while j < rects.len() {
+                let a = rects[i];
+                let b = rects[j];
+                if a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3] {
+                    rects[i] = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+                    rects.swap_remove(j);
+                    changed = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
 pub struct Renderer {
     queries_enabled: bool,
     feature_index: Option<Box<FeatureIndex>>,
@@ -927,6 +963,8 @@ pub struct Renderer {
     /// Advances with every view change, or set by `set_ticket`; orders tiles for eviction.
     clock: u64,
     prepared_base: Option<Box<PreparedBase>>,
+    seen_geojson_edit: bool,
+    retained_frame: Option<Box<RetainedFrame>>,
     view: View,
     /// MapLibre map option `maxZoom` (default 22).
     max_zoom: f64,
@@ -1475,6 +1513,8 @@ impl Renderer {
             requested: Default::default(),
             clock: 0,
             prepared_base: None,
+            seen_geojson_edit: false,
+            retained_frame: None,
             view,
             max_zoom: 22.0,
             cross_source_collisions: true,
@@ -1691,9 +1731,305 @@ impl Renderer {
     }
 
     fn invalidate_placement(&mut self) {
+        self.retained_frame = None;
         if let Some(fades) = &mut self.fades {
             fades.invalidate_frame();
         }
+    }
+
+    fn dirty_region_eligible(&self, w: usize, h: usize) -> bool {
+        #[cfg(feature = "scene-capture")]
+        if self.scene_capture {
+            return false;
+        }
+        if !self.seen_geojson_edit
+            || !self.keep_buckets
+            || self.view.tiled
+            || self.view.margin != 0
+            || self.preview
+            || self.queries_enabled
+            || self.collision_debug
+            || self.active_warp().is_some()
+            || w == 0
+            || h == 0
+            || w.saturating_mul(h) > 4 * 1024 * 1024
+            || !self.paint_transitions.is_empty()
+        {
+            return false;
+        }
+        let ctx = self.eval_context(self.transform.zoom);
+        for layer in &self.style.layers {
+            if layer.is_hidden(&ctx) {
+                continue;
+            }
+            if layer.layer_type() == &LayerType::Heatmap
+                || self.layer_opacity(layer).is_some_and(|o| o < 1.0)
+                || self.layer_blend(layer) != render::raster::LayerBlend::Normal
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Record conservative screen-space dirty rectangles for an inline GeoJSON edit on a
+    /// retained fixed-camera frame. Returns `false` when the renderer must fall back to a
+    /// full redraw.
+    pub(crate) fn record_geojson_dirty(&mut self, source_id: &str, dirty_bounds: &[[f64; 4]]) -> bool {
+        let Some((w, h)) = self.retained_frame.as_ref().map(|rf| (rf.w, rf.h)) else {
+            return false;
+        };
+        if !self.dirty_region_eligible(w, h)
+            || self.fades.as_ref().is_some_and(|f| f.pending)
+            || self.raster_fades.as_ref().is_some_and(|rf| rf.pending)
+        {
+            return false;
+        }
+        let (ew, eh) = (
+            (self.transform.width * self.transform.pixel_ratio).round() as usize,
+            (self.transform.height * self.transform.pixel_ratio).round() as usize,
+        );
+        if (w, h) != (ew, eh) {
+            return false;
+        }
+        let mut rects = self.retained_frame.as_mut().unwrap().dirty.take().unwrap_or_default();
+        let t = &self.transform;
+        let ctx = self.ctx_for(t);
+        let vis_ctx = self.eval_context(t.zoom);
+        let dummy = render::dummy_tile();
+        let dpr = t.pixel_ratio;
+        let ws = t.world_size;
+        use expression::style::{Layout, Paint};
+        for (i, layer) in self.style.layers.iter().enumerate() {
+            if layer.is_hidden(&vis_ctx) || layer.source() != Some(source_id) {
+                continue;
+            }
+            let (pad_px, tr) = match layer.layer_type() {
+                LayerType::Circle => {
+                    if self.paint_transitions.has_layer(i)
+                        || !layer.paint(Paint::CircleRadius).is_feature_constant()
+                        || !layer.paint(Paint::CircleStrokeWidth).is_feature_constant()
+                    {
+                        return false;
+                    }
+                    let r = render::num(&ctx.eval(layer.paint(Paint::CircleRadius), None, &dummy, t.zoom));
+                    let sw = render::num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, &dummy, t.zoom));
+                    if !(r >= 0.0 && sw >= 0.0 && (r + sw).is_finite()) {
+                        return false;
+                    }
+                    ((r + sw) * dpr + 2.0, ctx.translate(layer, "circle", &dummy))
+                }
+                LayerType::Fill => {
+                    if layer.paint_properties().is_set(Paint::FillRoundedCornerDistance) {
+                        return false;
+                    }
+                    (2.0, ctx.translate(layer, "fill", &dummy))
+                }
+                LayerType::Line => {
+                    if self.paint_transitions.has_layer(i)
+                        || !layer.paint(Paint::LineWidth).is_feature_constant()
+                        || !layer.paint(Paint::LineGapWidth).is_feature_constant()
+                        || !layer.paint(Paint::LineOffset).is_feature_constant()
+                        || !layer.paint(Paint::LineBlur).is_feature_constant()
+                        || !layer.layout(Layout::LineJoin).is_feature_constant()
+                    {
+                        return false;
+                    }
+                    let width = render::num(&ctx.eval(layer.paint(Paint::LineWidth), None, &dummy, t.zoom));
+                    let gap = render::num(&ctx.eval(layer.paint(Paint::LineGapWidth), None, &dummy, t.zoom));
+                    let offset = render::num(&ctx.eval(layer.paint(Paint::LineOffset), None, &dummy, t.zoom));
+                    let blur = render::num(&ctx.eval(layer.paint(Paint::LineBlur), None, &dummy, t.zoom));
+                    let join = ctx.eval(layer.layout(Layout::LineJoin), None, &dummy, t.zoom);
+                    let miter = if join.as_str() == Some("miter") {
+                        render::num(&ctx.eval(layer.layout(Layout::LineMiterLimit), None, &dummy, t.zoom)).max(1.0)
+                    } else {
+                        1.0
+                    };
+                    if ![width, gap, offset, blur, miter].iter().all(|v| v.is_finite())
+                        || width < 0.0
+                        || gap < 0.0
+                        || blur < 0.0
+                    {
+                        return false;
+                    }
+                    (((width + gap + blur) * miter + offset.abs()) * dpr + 2.0, ctx.translate(layer, "line", &dummy))
+                }
+                _ => return false,
+            };
+            if !pad_px.is_finite() || !tr[0].is_finite() || !tr[1].is_finite() {
+                return false;
+            }
+            for &[mx0, my0, mx1, my1] in dirty_bounds {
+                let corners = [
+                    [mx0 * ws + tr[0], my0 * ws + tr[1]],
+                    [mx1 * ws + tr[0], my0 * ws + tr[1]],
+                    [mx1 * ws + tr[0], my1 * ws + tr[1]],
+                    [mx0 * ws + tr[0], my1 * ws + tr[1]],
+                ];
+                let (mut sx0, mut sy0, mut sx1, mut sy1) =
+                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for wp in corners {
+                    let s = t.world_to_screen(wp);
+                    if !(s[0].is_finite() && s[1].is_finite()) {
+                        return false;
+                    }
+                    sx0 = sx0.min(s[0]);
+                    sy0 = sy0.min(s[1]);
+                    sx1 = sx1.max(s[0]);
+                    sy1 = sy1.max(s[1]);
+                }
+                let x0 = (sx0 - pad_px).floor().clamp(0.0, w as f64) as usize;
+                let y0 = (sy0 - pad_px).floor().clamp(0.0, h as f64) as usize;
+                let x1 = (sx1 + pad_px).ceil().clamp(0.0, w as f64) as usize;
+                let y1 = (sy1 + pad_px).ceil().clamp(0.0, h as f64) as usize;
+                if x0 < x1 && y0 < y1 {
+                    rects.push([x0, y0, x1, y1]);
+                }
+            }
+        }
+        coalesce_dirty_rects(&mut rects);
+        let area: usize = rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum();
+        if rects.len() > 8 || area > w * h / 2 {
+            return false;
+        }
+        self.prepared_base = None;
+        if let Some(fades) = &mut self.fades {
+            fades.background = None;
+        }
+        self.retained_frame.as_mut().unwrap().dirty = Some(rects);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_dirty_regions(
+        &mut self,
+        mut rf: Box<RetainedFrame>,
+        rects: Vec<[usize; 4]>,
+        visible: &[bool],
+        clear: Option<[u8; 4]>,
+        mut raster_animation: Option<(&mut RasterFades, f64)>,
+    ) -> Vec<u8> {
+        let (w, h) = (rf.w, rf.h);
+        let ctx = self.ctx_for(&self.transform);
+        let mut target = render::raster::Target::from_pixels(w, h, std::mem::take(&mut rf.pixels));
+        let mut frame = FrameTiles::default();
+        let clear_px = clear.unwrap_or_default();
+        let start_layer = usize::from(clear.is_some());
+        for rect in rects {
+            let [x0, y0, x1, y1] = rect;
+            for y in y0..y1 {
+                let row = y * w;
+                target.px[row + x0..row + x1].fill(clear_px);
+            }
+            target.clip = rect;
+            for (i, layer) in self.style.layers.iter().enumerate().skip(start_layer) {
+                if !visible[i] {
+                    continue;
+                }
+                match layer.layer_type() {
+                    LayerType::Background => {
+                        let _ = render::draw_background(&mut target, layer, &ctx, render::Pass::All);
+                    }
+                    LayerType::Symbol => {
+                        if let Some(si) = rf.placed.leaders[layer.layout_zoom_group_index()] {
+                            symbol::draw::draw_symbol_layer(
+                                &mut target,
+                                layer,
+                                &ctx,
+                                0.0,
+                                &rf.placed.layers[si].1,
+                                &rf.placed.placements[si],
+                                #[cfg(feature = "scene-capture")]
+                                None,
+                            );
+                        }
+                    }
+                    LayerType::Hillshade | LayerType::ColorRelief => {
+                        if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
+                            let _ = self.draw_dem_layer(&mut target, layer, &ctx, src, w, h);
+                        }
+                    }
+                    LayerType::Raster => {
+                        if let Some(src) = layer.source().and_then(|s| self.sources.get(s))
+                            && let Some(params) = render::raster_layer::RasterParams::new(layer, &ctx)
+                        {
+                            let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
+                            let _ = self.draw_raster(&mut target, &params, &ctx, src, i, ra);
+                        }
+                    }
+                    LayerType::Fill | LayerType::Line | LayerType::Circle => {
+                        if self.layer_opacity(layer).unwrap_or(1.0) == 0.0 {
+                            continue;
+                        }
+                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
+                            continue;
+                        };
+                        let resolved = frame.get(self, name, src);
+                        self.with_tiles(resolved, &ctx, src, layer, (w, h, rect), |tiles| match layer.layer_type() {
+                            LayerType::Fill => {
+                                render::draw_fill(
+                                    &mut target,
+                                    layer,
+                                    &ctx,
+                                    tiles,
+                                    render::Pass::All,
+                                    None,
+                                    #[cfg(feature = "scene-capture")]
+                                    None,
+                                );
+                            }
+                            LayerType::Line => {
+                                let source_maxzoom = match &src.data {
+                                    Data::Tiled(tj) => tj.maxzoom,
+                                    Data::GeoJson { index: g, .. } => g.maxzoom(),
+                                    _ => 22,
+                                };
+                                let has_gradient =
+                                    layer.paint_properties().is_set(crate::expression::style::Paint::LineGradient);
+                                let has_pattern =
+                                    layer.paint_properties().is_set(crate::expression::style::Paint::LinePattern);
+                                render::draw_line(
+                                    &mut target,
+                                    layer,
+                                    &ctx,
+                                    tiles,
+                                    source_maxzoom,
+                                    self.max_zoom,
+                                    has_gradient,
+                                    has_pattern,
+                                    None,
+                                    #[cfg(feature = "scene-capture")]
+                                    None,
+                                );
+                            }
+                            LayerType::Circle => render::draw_circle(
+                                &mut target,
+                                layer,
+                                &ctx,
+                                tiles,
+                                None,
+                                #[cfg(feature = "scene-capture")]
+                                None,
+                            ),
+                            _ => {}
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let rgba = if clear.is_some() {
+            debug_assert!(target.px.iter().all(|p| p[3] == 255));
+            target.px.as_flattened().to_vec()
+        } else {
+            render::raster::Target::from_pixels(w, h, target.px.clone()).into_unpremultiplied()
+        };
+        rf.pixels = target.px;
+        rf.dirty = None;
+        self.retained_frame = Some(rf);
+        self.last_frame_used_depth = false;
+        self.feature_index = None;
+        rgba
     }
 
     fn rebuild_transform(&mut self) {
@@ -3842,22 +4178,48 @@ impl Renderer {
         };
         // The Mercator picture, unless a projected view has no layer drawn in it.
         let mercator_drawn = warp.is_none() || self.style.layers.iter().zip(&visible).any(|(l, v)| *v && !direct(l));
-        let ctx = self.ctx_for(t);
-        let out_transform = draw_warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
-        let out_ctx = out_transform.as_ref().map(|ot| self.ctx_for(ot));
-        let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
-        let clear =
-            self.style.layers.first().filter(|l| visible[0] && l.layer_type() == &LayerType::Background).and_then(
-                |l| match &draw_warp {
-                    None => render::background_clear(l, &ctx, w, h),
-                    Some(dw) => render::background_clear(l, out_ctx, dw.size[0], dw.size[1]),
-                },
-            );
-        // A cached pixel prefix has no geometry for picking or scene capture.
         #[cfg(feature = "scene-capture")]
         let capturing_scene = self.scene_capture;
         #[cfg(not(feature = "scene-capture"))]
         let capturing_scene = false;
+        let settled_animations = !animation.as_ref().is_some_and(|(f, _)| f.pending)
+            && !raster_animation.as_ref().is_some_and(|(rf, _)| rf.pending)
+            && self.paint_transitions.is_empty();
+        let clear = {
+            let ctx = self.ctx_for(t);
+            let out_transform = draw_warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
+            let out_ctx = out_transform.as_ref().map(|ot| self.ctx_for(ot));
+            let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
+            self.style.layers.first().filter(|l| visible[0] && l.layer_type() == &LayerType::Background).and_then(|l| {
+                match &draw_warp {
+                    None => render::background_clear(l, &ctx, w, h),
+                    Some(dw) => render::background_clear(l, out_ctx, dw.size[0], dw.size[1]),
+                }
+            })
+        };
+        if !settled_animations {
+            self.retained_frame = None;
+        }
+        if prepare.is_none()
+            && prefix.is_none()
+            && draw_warp.is_none()
+            && index.is_none()
+            && !capturing_scene
+            && settled_animations
+            && self.dirty_region_eligible(w, h)
+            && self.retained_frame.as_ref().is_some_and(|rf| rf.w == w && rf.h == h)
+        {
+            let mut rf = self.retained_frame.take().unwrap();
+            let rects = rf.dirty.take().unwrap_or_default();
+            return Ok(self.render_dirty_regions(rf, rects, &visible, clear, raster_animation));
+        }
+        self.retained_frame = None;
+        let t = inner_view.as_ref().unwrap_or(&self.transform);
+        let ctx = self.ctx_for(t);
+        let out_transform = draw_warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
+        let out_ctx = out_transform.as_ref().map(|ot| self.ctx_for(ot));
+        let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
+        // A cached pixel prefix has no geometry for picking or scene capture.
         let background =
             animation.as_ref().filter(|_| index.is_none() && !capturing_scene).and_then(|(f, _)| f.background.as_ref());
         let start = prefix.as_ref().map_or_else(|| background.map_or(0, |(i, _)| *i), |base| base.next_layer);
@@ -4391,6 +4753,13 @@ impl Renderer {
             }
             _ => render::heatmap::reapply(&mut target, &heatmaps),
         }
+        let retain_after = prepare.is_none()
+            && draw_warp.is_none()
+            && index.is_none()
+            && !capturing_scene
+            && settled_animations
+            && self.dirty_region_eligible(w, h)
+            && target.px.len() == w * h;
         let (rgba, w, margin) = match (draw_warp, out) {
             (Some(warp), Some(out)) if clear.is_some() => {
                 debug_assert!(out.px.iter().all(|p| p[3] == 255));
@@ -4401,9 +4770,27 @@ impl Renderer {
             // backdrop. Straight and premultiplied RGBA are then identical.
             _ if clear.is_some() => {
                 debug_assert!(target.px.iter().all(|p| p[3] == 255));
-                (target.px.into_flattened(), w, margin)
+                let rgba = if retain_after {
+                    let bytes = target.px.as_flattened().to_vec();
+                    self.retained_frame =
+                        Some(Box::new(RetainedFrame { pixels: target.px, w, h, placed, dirty: None }));
+                    bytes
+                } else {
+                    target.px.into_flattened()
+                };
+                (rgba, w, margin)
             }
-            _ => (target.into_unpremultiplied(), w, margin),
+            _ => {
+                let rgba = if retain_after {
+                    let bytes = render::raster::Target::from_pixels(w, h, target.px.clone()).into_unpremultiplied();
+                    self.retained_frame =
+                        Some(Box::new(RetainedFrame { pixels: target.px, w, h, placed, dirty: None }));
+                    bytes
+                } else {
+                    target.into_unpremultiplied()
+                };
+                (rgba, w, margin)
+            }
         };
         self.last_frame_used_depth = used_depth;
         self.feature_index = index;
@@ -11623,6 +12010,151 @@ mod tests {
             }
             both.provide_local_glyphs("font", &[glyph('\u{3042}', &sdf), glyph('\u{6f22}', &sdf)]);
             assert_ne!(both.render().unwrap(), one);
+        }
+    }
+
+    #[test]
+    fn dirty_region_geojson_updates_match_fresh_renders_and_skip_cold_retention() {
+        let mut static_pts = Vec::new();
+        for i in 0..400 {
+            let lng = -0.015 + (i % 20) as f64 * 0.0015;
+            let lat = 51.485 + (i / 20) as f64 * 0.0015;
+            static_pts.push(serde_json::json!({
+                "type": "Feature",
+                "id": i + 1,
+                "properties": {"c": if i % 2 == 0 { "#3a86ff" } else { "#8338ec" }},
+                "geometry": {"type": "Point", "coordinates": [lng, lat]}
+            }));
+        }
+        let bg_polys = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "id": 1, "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-0.02, 51.48], [0.02, 51.48], [0.02, 51.52], [-0.02, 51.52], [-0.02, 51.48]]]}},
+                {"type": "Feature", "id": 2, "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-0.006, 51.494], [0.006, 51.494], [0.006, 51.506], [-0.006, 51.506], [-0.006, 51.494]]]}}
+            ]
+        });
+        let bg_pts = serde_json::json!({"type": "FeatureCollection", "features": static_pts});
+        let make_marker = |lng: f64, lat: f64| {
+            serde_json::json!({
+                "type": "Feature",
+                "id": "m1",
+                "properties": {},
+                "geometry": {"type": "Point", "coordinates": [lng, lat]}
+            })
+        };
+        let make_style = |opaque_bg: bool, marker: serde_json::Value| {
+            let mut layers = Vec::new();
+            if opaque_bg {
+                layers.push(
+                    serde_json::json!({"id": "bg", "type": "background", "paint": {"background-color": "#f1faee"}}),
+                );
+            }
+            layers.extend([
+                    serde_json::json!({"id": "land", "type": "fill", "source": "polys", "paint": {"fill-color": "#e9edc9", "fill-outline-color": "#606c38"}}),
+                    serde_json::json!({"id": "park", "type": "fill", "source": "polys", "paint": {"fill-color": "#ccd5ae", "fill-opacity": 0.6}}),
+                    serde_json::json!({"id": "pts", "type": "circle", "source": "pts", "paint": {"circle-radius": 3.0, "circle-opacity": 0.65, "circle-color": ["get", "c"]}}),
+                    serde_json::json!({"id": "marker", "type": "circle", "source": "marker", "paint": {"circle-radius": 8.0, "circle-color": "#e63946", "circle-opacity": 0.75, "circle-stroke-width": 2.0, "circle-stroke-color": "#1d3557"}}),
+                    serde_json::json!({"id": "road", "type": "line", "source": "edit_line", "paint": {"line-color": "#fb8500", "line-width": 3.0, "line-opacity": 0.8}}),
+                ]);
+            serde_json::json!({
+                    "version": 8,
+                    "sources": {
+                        "polys": {"type": "geojson", "data": bg_polys},
+                        "pts": {"type": "geojson", "data": bg_pts},
+                        "marker": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [marker]}},
+                        "edit_line": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
+                            {"type": "Feature", "id": "l1", "properties": {}, "geometry": {"type": "LineString", "coordinates": [[-0.0012, 51.5008], [0.0012, 51.5012]]}}
+                        ]}}
+                    },
+                    "layers": layers
+                })
+                .to_string()
+        };
+
+        let views = [
+            (
+                true,
+                View {
+                    center: [0.0, 51.5],
+                    zoom: 14.95,
+                    bearing: 0.0,
+                    width: 128,
+                    height: 128,
+                    pixel_ratio: 1.0,
+                    margin: 0,
+                    tiled: false,
+                },
+            ),
+            (
+                false,
+                View {
+                    center: [0.0, 51.5],
+                    zoom: 14.95,
+                    bearing: 31.0,
+                    width: 96,
+                    height: 96,
+                    pixel_ratio: 2.0,
+                    margin: 0,
+                    tiled: false,
+                },
+            ),
+        ];
+        let stops = [
+            [0.0, 51.5],
+            [0.0005, 51.5003], // small overlapping move
+            [-0.004, 51.497],  // far jump (2 disjoint dirty rects)
+            [0.003, 51.502],   // another far jump
+            [0.0, 51.5],       // return to start
+        ];
+        for (opaque_bg, view) in views {
+            let mut r = Renderer::new(&make_style(opaque_bg, make_marker(stops[0][0], stops[0][1])), view).unwrap();
+            // Cold render before any edit retains nothing (zero overhead).
+            let first = r.render().unwrap();
+            assert!(r.retained_frame.is_none());
+            assert_eq!(
+                first,
+                Renderer::new(&make_style(opaque_bg, make_marker(stops[0][0], stops[0][1])), view)
+                    .unwrap()
+                    .render()
+                    .unwrap()
+            );
+
+            for (step, &[lng, lat]) in stops.iter().enumerate().skip(1) {
+                r.update_geojson("marker", &[make_marker(lng, lat)], &[]).unwrap();
+                if step >= 2 {
+                    assert!(
+                        r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some(),
+                        "step {step} should use dirty region"
+                    );
+                }
+                let got = r.render().unwrap();
+                assert!(r.retained_frame.is_some());
+                let expected =
+                    Renderer::new(&make_style(opaque_bg, make_marker(lng, lat)), view).unwrap().render().unwrap();
+                assert_eq!(got, expected, "opaque_bg={opaque_bg} step={step}");
+            }
+
+            // Multiple updates before a single render + editing a short line layer.
+            let moved_line = serde_json::json!({
+                "type": "Feature", "id": "l1", "properties": {},
+                "geometry": {"type": "LineString", "coordinates": [[-0.0010, 51.5014], [0.0010, 51.5006]]}
+            });
+            r.update_geojson("marker", &[make_marker(0.002, 51.499)], &[]).unwrap();
+            r.update_geojson("marker", &[make_marker(-0.002, 51.501)], &[]).unwrap();
+            r.update_geojson("edit_line", std::slice::from_ref(&moved_line), &[]).unwrap();
+            assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+            let got = r.render().unwrap();
+            let mut expected_r = Renderer::new(&make_style(opaque_bg, make_marker(-0.002, 51.501)), view).unwrap();
+            expected_r.update_geojson("edit_line", &[moved_line], &[]).unwrap();
+            assert_eq!(got, expected_r.render().unwrap(), "multi-edit opaque_bg={opaque_bg}");
+
+            // View change and keep_buckets(false) drop retained frame immediately.
+            r.set_view(View { zoom: view.zoom + 0.1, ..view });
+            assert!(r.retained_frame.is_none());
+            r.set_keep_buckets(false);
+            r.update_geojson("marker", &[make_marker(0.0, 51.5)], &[]).unwrap();
+            let _ = r.render().unwrap();
+            assert!(r.retained_frame.is_none());
         }
     }
 }

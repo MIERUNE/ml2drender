@@ -116,6 +116,10 @@ impl Dirty {
         self.bounds.extend(features.iter().map(|f| [f.min_x, f.min_y, f.max_x, f.max_y]));
     }
 
+    pub(crate) fn bounds(&self) -> &[[f64; 4]] {
+        &self.bounds
+    }
+
     pub(crate) fn touches(&self, tile: TileId) -> bool {
         let scale = (1u64 << tile.z) as f64;
         let (x, y, b) = (tile.x as f64, tile.y as f64, self.buffer);

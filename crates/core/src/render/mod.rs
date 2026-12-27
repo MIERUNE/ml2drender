@@ -2681,19 +2681,42 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
             }
             return true;
         }
+        let [cx0, cy0, cx1, cy1] = target.clip;
+        let full_clip = cx0 == 0 && cy0 == 0 && cx1 == target.w && cy1 == target.h;
         if covers_view(t, target.w, target.h) {
-            match raster::opaque_pixel(c) {
-                Some(px) => target.cover_run(0..target.w * target.h, px),
-                None => (0..target.w * target.h).for_each(|i| {
-                    if target.visible(i) {
-                        target.blend(i, c);
+            if full_clip {
+                match raster::opaque_pixel(c) {
+                    Some(px) => target.cover_run(0..target.w * target.h, px),
+                    None => (0..target.w * target.h).for_each(|i| {
+                        if target.visible(i) {
+                            target.blend(i, c);
+                        }
+                    }),
+                }
+            } else {
+                match raster::opaque_pixel(c) {
+                    Some(px) => {
+                        for y in cy0..cy1 {
+                            let row = y * target.w;
+                            target.cover_run(row + cx0..row + cx1, px);
+                        }
                     }
-                }),
+                    None => {
+                        for y in cy0..cy1 {
+                            let row = y * target.w;
+                            for i in row + cx0..row + cx1 {
+                                if target.visible(i) {
+                                    target.blend(i, c);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             return true;
         }
-        for y in 0..target.h {
-            for x in 0..target.w {
+        for y in cy0..cy1 {
+            for x in cx0..cx1 {
                 let wy = t.screen_to_world([x as f64 + 0.5, y as f64 + 0.5])[1];
                 if (0.0..t.world_size).contains(&wy) {
                     if c[3] == 1.0 {
