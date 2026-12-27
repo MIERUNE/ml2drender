@@ -15,6 +15,10 @@ fn resolve_property<'a, K: Key>(name: impl PropertyName<'a, K>) -> &'a str {
     }
 }
 
+/// A replaced source with more features than this redraws the frame. Its rectangles rarely stay
+/// within the dirty-region budget.
+const MAX_REPLACED_FEATURES: usize = 32;
+
 impl Source {
     // The decoder may already have discarded keys. Widen the selection only
     // when the edit needs them. The host can satisfy needs() from its tile cache.
@@ -109,9 +113,14 @@ impl Renderer {
             .symbols
             .iter()
             .any(|(i, _)| self.style.layers[*i].source().is_some_and(|id| updates.contains_key(id)));
+        // A replaced source has no row to compare. When it is small, like a marker declared as a
+        // bare Feature without an ID, redraw where its features were and where they are now.
+        let mut dirty = Vec::new();
         for (id, replacement) in updates {
             let src = self.sources.get_mut(id).unwrap();
             let crate::Data::GeoJson { index, .. } = &mut src.data else { unreachable!() };
+            let bounds = index.all_bounds(MAX_REPLACED_FEATURES).zip(replacement.all_bounds(MAX_REPLACED_FEATURES));
+            dirty.push(bounds.map(|(old, new)| (id, [old, new].concat())));
             *index = replacement;
             src.vector_layers.get_mut().clear();
             src.geojson_tile_rows.get_mut().clear();
@@ -124,7 +133,15 @@ impl Renderer {
             *self.glyph_plan.get_mut() = None;
             self.glyph_urls.get_mut().clear();
         }
-        self.invalidate_frame();
+        let dirty: Option<Vec<_>> = dirty.into_iter().collect();
+        let Some(dirty) = dirty.filter(|_| !affects_symbols) else {
+            self.invalidate_frame();
+            return;
+        };
+        self.seen_interactive_edit = true;
+        if !dirty.iter().all(|(id, bounds)| self.record_geojson_dirty(id, bounds)) {
+            self.invalidate_frame();
+        }
     }
 
     /// Apply a batch atomically and in order. Each edited layer compiles once.

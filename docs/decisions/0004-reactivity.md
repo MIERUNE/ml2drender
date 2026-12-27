@@ -20,6 +20,8 @@ Apply one session policy to initial styles, incremental edits and replacements. 
 
 Reuse each result while its inputs remain valid. A revision orders updates but cannot by itself establish which geometry, placement or pixels changed. When dependencies are uncertain, recompute. Given the same resources, settled pixels and hit tests must match a fresh session. During animation, preserve compatible transitions and compare against a replay of the same timed inputs.
 
+If a frame is updated in parts, [spatial invalidation](../issues/spatial-invalidation.md) must cover both the old and new effects of a change, including any indirect changes to label placement, compositing and hit tests.
+
 During progressive rendering, display available data and report individual resource failures separately. The host owns resource acquisition and retry policy. The renderer must allow recovery from transient failures without imposing a retry schedule or requiring an unrelated state change.
 
 Distinguish a failed request from a confirmed missing resource. Redrawing alone must not restart a failed request. Release obsolete demand and cancel a shared download only when its last consumer leaves. Ignore late results from cancelled requests.

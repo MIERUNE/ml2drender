@@ -469,3 +469,183 @@ fn malformed_promote_map_keeps_valid_entries_only_for_lenient_styles() {
     assert_eq!(r.style.layers[0].promote_id.as_deref(), Some("code"));
     assert!(matches!(r.stage_source("v", source), Err(crate::Error::StyleDiagnostics(_))));
 }
+
+/// Replaces a source in place, without IDs, and compares pixels and queries with a new renderer.
+#[test]
+fn replacing_a_small_source_redraws_only_its_surroundings() {
+    let mut seed = 7u32;
+    let mut random = move |n: u32| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) % n
+    };
+    let layers = json!([
+        {"id":"base","type":"fill","source":"base","paint":{"fill-color":"#fd8","fill-outline-color":"#333"}},
+        {"id":"area","type":"fill","source":"tool","filter":["==",["geometry-type"],"Polygon"],
+            "paint":{"fill-color":"rgba(0,80,255,0.4)"}},
+        {"id":"line","type":"line","source":"tool","filter":["!=",["geometry-type"],"Point"],
+            "paint":{"line-width":5,"line-color":"#063"}},
+        {"id":"dot","type":"circle","source":"tool","filter":["==",["geometry-type"],"Point"],
+            "paint":{"circle-radius":6,"circle-color":"red","circle-stroke-width":1.5}},
+        {"id":"top","type":"line","source":"base","paint":{"line-width":2,"line-opacity":0.5}}
+    ]);
+    let cases = std::env::var("REPLACE_CASES").ok().and_then(|n| n.parse().ok()).unwrap_or(12);
+    let (mut steps, mut partial) = (0, 0);
+    for case in 0..cases {
+        let queries = case % 2 == 1;
+        let lng = [0., 179.5, -100.][case % 3];
+        let view = View {
+            center: [lng, 10.],
+            zoom: 3. + random(30) as f64 / 10.,
+            bearing: [0., 33.][case / 3 % 2],
+            width: 256,
+            height: 200,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        };
+        let span = 200. / view.zoom.exp2();
+        let mut geometry = || {
+            let (x, y) =
+                (lng + (random(200) as f64 / 100. - 1.) * span, 10. + (random(100) as f64 / 100. - 0.5) * span);
+            let mut at = || {
+                json!([
+                    x + (random(100) as f64 / 100. - 0.5) * span / 6.,
+                    y + (random(100) as f64 / 100. - 0.5) * span / 6.
+                ])
+            };
+            let (a, b, c) = (at(), at(), at());
+            match random(4) {
+                0 | 1 => json!({"type":"Point","coordinates":a}),
+                2 => json!({"type":"LineString","coordinates":[a,b,c]}),
+                _ => json!({"type":"Polygon","coordinates":[[a,b,c,a]]}),
+            }
+        };
+        let mut data = |step: usize| {
+            let feature = |g: J| json!({"type":"Feature","properties":{},"geometry":g});
+            match step % 6 {
+                4 => geometry(),
+                5 => json!({"type":"FeatureCollection","features":[feature(geometry()),feature(geometry())]}),
+                _ => feature(geometry()),
+            }
+        };
+        let open = |data: &J| {
+            let mut doc = style();
+            doc["sources"]["base"]["data"]["coordinates"] =
+                json!([[[lng - 9., 2.], [lng + 9., 4.], [lng + 5., 17.], [lng - 9., 2.]]]);
+            doc["sources"]["tool"]["data"] = data.clone();
+            doc["layers"] = layers.clone();
+            let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+            if queries {
+                r.enable_feature_queries();
+            }
+            r
+        };
+        let mut r = open(&data(0));
+        r.render().unwrap();
+        assert!(r.retained_frame.is_none());
+        for step in 0..10 {
+            let next = data(step);
+            r.apply_layer_edits_json(&patch(step as u64, json!([update("tool", next.clone())]))).unwrap();
+            // Views across the antimeridian and the first edit of a renderer redraw everything.
+            if case % 3 == 1 || step == 0 {
+                assert!(r.retained_frame.is_none());
+            } else {
+                steps += 1;
+            }
+            partial += usize::from(r.retained_frame.as_ref().is_some_and(|f| f.dirty.is_some()));
+            let mut fresh = open(&next);
+            assert!(r.render().unwrap() == fresh.render().unwrap(), "case {case} step {step}: {view:?} {next}");
+            if queries {
+                let all = r#"{"bounds":[0,0,256,200]}"#;
+                let hits = |r: &mut Renderer| r.take_feature_index().unwrap().query_json(all).unwrap();
+                assert_eq!(hits(&mut r), hits(&mut fresh), "case {case} step {step}: {next}");
+            }
+        }
+    }
+    assert!(partial * 10 > steps * 9, "{partial} of {steps} edits used the retained frame");
+}
+
+#[test]
+fn replacing_a_large_clustered_or_labelled_source_redraws_the_frame() {
+    let points = |n: usize, x: f64| {
+        let features: Vec<_> = (0..n)
+            .map(|i| json!({"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[x, i as f64 / 9.]}}))
+            .collect();
+        json!({"type":"FeatureCollection","features":features})
+    };
+    let circle = json!({"id":"dot","type":"circle","source":"tool"});
+    let symbol = json!({"id":"dot","type":"symbol","source":"tool","minzoom":9,"layout":{"icon-image":"x"}});
+    for (n, cluster, layer, expected) in [
+        (super::MAX_REPLACED_FEATURES, false, &circle, true),
+        (super::MAX_REPLACED_FEATURES + 1, false, &circle, false),
+        (3, true, &circle, false),
+        (3, false, &symbol, false),
+    ] {
+        let open = |x| {
+            let mut doc = style();
+            doc["sources"]["tool"] = json!({"type":"geojson","data":points(n, x),"cluster":cluster});
+            doc["layers"][1] = layer.clone();
+            let view = View { zoom: 3., center: [10., 1.], ..view() };
+            Renderer::new(&doc.to_string(), view).unwrap()
+        };
+        let mut r = open(0.);
+        // Any earlier interactive edit starts retaining frames.
+        r.seen_interactive_edit = true;
+        r.render().unwrap();
+        assert!(r.retained_frame.is_some());
+        r.apply_layer_edits_json(&patch(r.style_revision, json!([update("tool", points(n, 20.))]))).unwrap();
+        assert_eq!(r.retained_frame.is_some(), expected, "{n} {cluster} {layer}");
+        assert!(r.render().unwrap() == open(20.).render().unwrap());
+    }
+}
+
+/// The patch lists only the moved polygon, but the state change makes the other one pickable.
+#[test]
+fn a_state_change_and_a_patch_in_one_frame_refresh_every_query_box() {
+    let square = |id: u32, x: f64| {
+        json!({"type":"Feature","id":id,"properties":{},"geometry":{"type":"Polygon",
+            "coordinates":[[[x, 9.], [x + 1., 9.], [x + 1., 10.], [x, 10.], [x, 9.]]]}})
+    };
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.write_header().unwrap().write_image_data(&[90, 90, 90, 255].repeat(4)).unwrap();
+    }
+    let open = |x: f64| {
+        let mut doc = style();
+        // Only tiles with more than 256 features are patched in place.
+        let features: Vec<_> =
+            [square(1, 7.), square(2, x)].into_iter().chain((3..303).map(|i| square(i, 12.))).collect();
+        doc["sources"]["tool"]["data"] = json!({"type":"FeatureCollection","features":features});
+        doc["layers"][1] = json!({"id":"area","type":"fill","source":"tool","paint":{
+            "fill-pattern":["case",["boolean",["feature-state","on"],false],"dots",["==",["id"],2],"dots",""]}});
+        let view = View { zoom: 4., center: [10., 10.], width: 200, height: 200, ..view() };
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        r.add_image("dots", &png, 1., false).unwrap();
+        r.enable_feature_queries();
+        r
+    };
+    let on = Some(r#"[{"source":"tool","id":1,"state":{"on":true}}]"#);
+    let query = |r: &mut Renderer| r.take_feature_index().unwrap().query_json(r#"{"bounds":[0,0,200,200]}"#).unwrap();
+    for patch_first in [true, false] {
+        let mut r = open(8.);
+        for x in [8.5, 9.] {
+            r.update_geojson("tool", &[square(2, x)], &[]).unwrap();
+            r.render().unwrap();
+        }
+        if patch_first {
+            r.update_geojson("tool", &[square(2, 10.)], &[]).unwrap();
+        }
+        r.set_feature_states_json(on).unwrap();
+        if !patch_first {
+            r.update_geojson("tool", &[square(2, 10.)], &[]).unwrap();
+        }
+        let frame = r.retained_frame.as_ref().unwrap();
+        assert!(matches!(frame.dirty_sources["tool"], crate::DirtyFeatures::Patched(_)));
+        let mut fresh = open(10.);
+        fresh.set_feature_states_json(on).unwrap();
+        assert!(r.render().unwrap() == fresh.render().unwrap());
+        assert_eq!(query(&mut r), query(&mut fresh), "patch_first = {patch_first}");
+    }
+}

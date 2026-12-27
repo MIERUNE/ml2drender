@@ -701,7 +701,7 @@ impl FeatureLines {
 struct RawLines {
     points: Vec<[f64; 2]>,
     /// `points` in the CRS of the bucket's key, from the first projected draw.
-    crs: std::cell::OnceCell<Box<[P]>>,
+    crs: std::cell::OnceCell<super::CrsOffsets>,
     /// Start index of each path relative to its feature's first point.
     path_starts: Vec<u32>,
     lines: Vec<FeatureLines>,
@@ -739,14 +739,14 @@ struct TessellatedLines {
 
 /// One point for each run of vertices at the same place, and where each of `lines` starts in them.
 struct CrsPoints {
-    points: Box<[P]>,
+    points: super::CrsOffsets,
     starts: Box<[u32]>,
 }
 
 impl TessellatedLines {
     fn crs_points(&self, to_crs: impl Fn(P) -> P) -> &CrsPoints {
         self.crs.get_or_init(|| {
-            let mut points = Vec::new();
+            let mut points = super::CrsOffsets::default();
             let starts = self.lines.iter().map(|&fl| {
                 let start = points.len() as u32;
                 let mut last = None;
@@ -758,7 +758,8 @@ impl TessellatedLines {
                 start
             });
             let starts = starts.collect();
-            CrsPoints { points: points.into(), starts }
+            points.shrink_to_fit();
+            CrsPoints { points, starts }
         })
     }
 
@@ -837,7 +838,7 @@ pub(super) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
                 bytes(&g.points)
                     + bytes(&g.path_starts)
                     + bytes(&g.lines)
-                    + g.crs.get().map_or(0, |p| std::mem::size_of_val(&**p))
+                    + g.crs.get().map_or(0, super::CrsOffsets::cache_bytes)
             }
             LineGeom::Tessellated(g) => {
                 bytes(&g.vertices)
@@ -845,7 +846,7 @@ pub(super) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
                     + bytes(&g.line_scales)
                     + bytes(&g.lines)
                     + bytes(&g.clips)
-                    + g.crs.get().map_or(0, |c| std::mem::size_of_val(&*c.points) + std::mem::size_of_val(&*c.starts))
+                    + g.crs.get().map_or(0, |c| c.points.cache_bytes() + std::mem::size_of_val(&*c.starts))
             }
         }
 }
@@ -918,7 +919,7 @@ impl LineBucket {
             // Densifying has projected most points. Keep them for the first draw, unless a cubic
             // stood in for the projection.
             let warp = ctx.transform.warp().filter(|w| !w.is_globe() && ctx.tile_cubic(w, &tf.tile).is_none());
-            let mut crs = Vec::new();
+            let mut crs = super::CrsOffsets::default();
             for (i, f) in
                 features.iter().enumerate().filter(|(_, f)| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
             {
@@ -928,8 +929,11 @@ impl LineBucket {
                 paths.load(ctx, tf, f);
                 for (k, line) in paths.iter().enumerate() {
                     if let Some(range) = trim_path(line, is_polygon) {
-                        if warp.is_some() {
-                            crs.extend_from_slice(&paths.path_crs(k)[range.clone()]);
+                        if let Some(warp) = warp {
+                            let project = Ctx::tile_projector(warp, &tf.tile);
+                            for (&q, &p) in paths.path_crs(k)[range.clone()].iter().zip(&line[range.clone()]) {
+                                crs.push(if q == super::UNPROJECTED { project(p) } else { q });
+                            }
                         }
                         raw.path_starts.push(
                             u32::try_from(raw.points.len() - points_start).expect("too many line points in feature"),
@@ -949,14 +953,9 @@ impl LineBucket {
                 }
             }
             compact_features(&mut features, &mut raw.lines, ctx.keeps_bucket_features(layer));
-            if let Some(warp) = warp {
-                let project = Ctx::tile_projector(warp, &tf.tile);
-                for (q, &p) in crs.iter_mut().zip(&raw.points) {
-                    if *q == super::UNPROJECTED {
-                        *q = project(p);
-                    }
-                }
-                let _ = raw.crs.set(crs.into_boxed_slice());
+            if warp.is_some() {
+                crs.shrink_to_fit();
+                let _ = raw.crs.set(crs);
             }
             raw.points.shrink_to_fit();
             raw.path_starts.shrink_to_fit();
@@ -1353,7 +1352,7 @@ impl<'a> WarpedTile<'a> {
                 let crs = cache.then(|| raw.crs.get_or_init(|| raw.points.iter().map(|&p| self.to_crs(p)).collect()));
                 for range in raw.ranges(fl) {
                     path.clear();
-                    path.extend(range.map(|k| screen(raw.points[k], crs.map(|c| c[k]))));
+                    path.extend(range.map(|k| screen(raw.points[k], crs.map(|c| c.get(k)))));
                     self.draw_path(painter, target, mask, path, fl.is_polygon(), scratch);
                 }
             }
@@ -1361,7 +1360,7 @@ impl<'a> WarpedTile<'a> {
                 let fl = tess.lines[i];
                 let mut crs = cache.then(|| {
                     let c = tess.crs_points(|p| self.to_crs(p));
-                    c.points[c.starts[i] as usize..].iter().copied()
+                    c.points.iter(c.starts[i] as usize..c.points.len())
                 });
                 let (mut last, mut at) = (None, None);
                 for vertices in tess.slice(fl).paths() {
@@ -2113,7 +2112,7 @@ pub fn draw_line(
                 projected.map(|_| rotations.as_ref()),
                 tile_smooth,
                 tile_quad,
-                crs.map(|c| &c.points[c.starts[i] as usize..]),
+                crs.map(|c| c.points.iter(c.starts[i] as usize..c.points.len())),
             );
         }
     }
@@ -2228,7 +2227,7 @@ fn draw_feature(
     rotations: Option<&super::RotationGrid>,
     tile_smooth: bool,
     tile_quad: Option<super::TileScreenQuad>,
-    crs: Option<&[P]>,
+    crs: Option<impl Iterator<Item = P>>,
 ) {
     let LinePaint { opacity, width, gap, offset, blur, c } = paint;
     let floor_zoom = ctx.transform.zoom.floor();
@@ -2344,14 +2343,14 @@ fn draw_feature(
         extruded_x.extend(b.vertices.iter().map(|v| (v.pos[0] + (extrude(v).1 + tr[0]) * EXTENT / tile_px) as f32));
     }
     if let Some(rotations) = rotations {
-        let mut crs = crs.zip(ctx.transform.warp()).map(|(points, warp)| (points.iter(), warp, None));
+        let mut crs = crs.zip(ctx.transform.warp()).map(|(points, warp)| (points, warp, None));
         let mut project_pt = |pos: [f64; 2], w: [f64; 2]| {
             if let Some((points, warp, last)) = &mut crs {
                 // Paths can meet at one point, which `CrsPoints` has once.
                 return match last {
                     Some((p, s)) if *p == pos => *s,
                     _ => {
-                        let s = warp.crs_to_screen(*points.next().expect("a CRS point for each vertex"));
+                        let s = warp.crs_to_screen(points.next().expect("a CRS point for each vertex"));
                         *last = Some((pos, s));
                         s
                     }
