@@ -10,6 +10,8 @@ status: stable
 
 ## Results
 
+These timings describe `7167192`, before the renderer could reuse a frame across a small source replacement.
+
 All points are circles of radius 4 px in a 512 × 512 view at z14 and DPR 1. The moving point is declared in one of three ways. **Shared** puts it in the same `FeatureCollection` as the other points. **Own** gives it a separate source holding a `FeatureCollection` with one feature. **Bare** gives it a separate source whose `data` is the `Feature` itself. Times are medians in milliseconds with queries enabled.
 
 | Points | In view | Shared, submit / render | Own, submit / render | Bare, submit / render |
@@ -25,7 +27,9 @@ Without queries, rendering the shared collection of 100,000 points in view took 
 
 **The edited layer is still processed as a whole.** Only the dirty pixels are repainted, but the query records of the edited source are rebuilt for the entire view. That accounts for most of the difference between 5.53 and 16.24 ms. The replay does not divide the remaining time.
 
-**A bare feature is never patched.** `featureDiff` in `packages/ml2drender/src/snapshot.ts` compares only two `FeatureCollection` values. Any other `data` replaces the source, which discards the retained frame and draws everything again. Until that changes, wrap a moving marker in a collection.
+**A bare feature caused a full redraw in this replay.** `featureDiff` in `packages/ml2drender/src/snapshot.ts` only patches pairs of `FeatureCollection` values. At the measured revision, replacing the source data also discarded the retained frame.
+
+In a later [#410 benchmark](https://github.com/MIERUNE/ml2drender/pull/410), the median render time for a bare marker over 100,000 visible points fell from 58.5 to 0.79 ms. The marker had its own source. [Small source replacements](../issues/spatial-invalidation.md#replacing-a-small-geojson-source) can now repaint just the affected regions, even without a feature ID.
 
 ## Reproduction
 

@@ -10,7 +10,7 @@ An edit or a pan should cost what it changes, not what the map contains. The ren
 
 ## What works today
 
-This section describes `7167192`. After the first interactive edit the renderer keeps the premultiplied pixels, placed labels and query records of the settled frame. The next small edit marks the old and new footprints of the changed features as dirty rectangles, clears them and draws every layer again inside them in style order.
+The first seven steps describe `7167192`. After the first interactive edit the renderer keeps the premultiplied pixels, placed labels and query records of the settled frame. The next small edit marks the old and new footprints of the changed features as dirty rectangles, clears them and draws every layer again inside them in style order.
 
 | Step | Pull request |
 | --- | --- |
@@ -22,7 +22,13 @@ This section describes `7167192`. After the first interactive edit the renderer 
 | Keep pattern outlines inside the clip | [#400](https://github.com/MIERUNE/ml2drender/pull/400) |
 | Derive dirty rectangles from painted extents instead of query records | [#402](https://github.com/MIERUNE/ml2drender/pull/402) |
 
-[#403](https://github.com/MIERUNE/ml2drender/pull/403) extends this to sizes that vary by feature or by feature state.
+[#403](https://github.com/MIERUNE/ml2drender/pull/403) also bounds feature-state changes when sizes vary by feature or state. For GeoJSON edits, the renderer still needs a fixed amount of padding around each affected layer’s geometry.
+
+### Replacing a small GeoJSON source
+
+A moving marker can be a bare `Feature` without an ID. The session replaces its source data on each move. Since [#410](https://github.com/MIERUNE/ml2drender/pull/410), the renderer can reuse a retained frame by repainting the old and new footprints together. This also works for bare geometries and small collections without stable IDs.
+
+Each version of the source must have at most 32 internal feature bounds, including world copies. Clustering or a symbol layer using the source forces a full redraw. The [usual fallback rules](#when-the-whole-frame-is-drawn) still apply. This limit applies only to whole-source replacements. A patch can change a few rows of a much larger collection.
 
 In the runs reported with #391, moving a marker over 100,000 points fell from 47.92 to 1.29 ms with queries enabled. That marker had its own source. [Editing a point inside the large collection](../measurements/edit-in-place.md) is a different case and remains slow.
 
@@ -32,7 +38,7 @@ The renderer redraws everything when it cannot bound the change or when a partia
 
 - **Camera and output.** The camera or output size changed, the output is a tile or has a margin, the view uses the globe or another projection, the view extends past the edge of the world, or the frame exceeds 4 million pixels (16 MiB).
 - **Style.** Any visible layer is a heatmap, has layer opacity below 1 or uses a blend mode other than normal.
-- **Edited layers.** The change reaches a symbol layer, a fill with rounded corners, or a circle or line whose size varies by feature.
+- **Edited layers.** The change reaches a symbol layer or a fill with rounded corners. GeoJSON edits also fall back when a circle or line varies in size by feature.
 - **Animation.** A fade or paint transition is running.
 - **Extent.** More than eight feature states changed at once, more than eight rectangles remain after merging, or they cover more than half of the frame.
 
@@ -44,7 +50,7 @@ The first interactive edit also draws the whole frame, because a renderer that n
 
 **Pixels and queries are separate results.** Correct pixels do not prove that queries are current. A fill whose pattern has no image paints nothing and returns no hits, so switching the pattern with feature state must refresh its query records although no size changed. #403 includes that fix. Compare both results with a fresh renderer.
 
-**Source layout does not decide the redraw region.** The host supplies data in its own units, the renderer indexes them as it likes, and the frame decides which pixels need work. An XYZ address must not be required to describe an edit. Candidate selection may include extra features but must never omit a contributor or change draw order.
+**Source layout does not decide the redraw region.** The [source abstraction proposal](source-abstraction.md) separates retrieval units and drawing batches. The renderer chooses an index and the frame determines which pixels need work. An XYZ address must not be required to describe an edit. Candidate selection may include extra features but must never omit a contributor or change draw order.
 
 **An index is optional.** A scan that rejects features by their bounds is correct for any collection and often fast enough. In [point experiments](../measurements/spatial-candidates.md) a coordinate scan supplied most of the saving, and building a grid for a single use cost more than scanning.
 
@@ -52,11 +58,7 @@ The first interactive edit also draws the whole frame, because a renderer that n
 
 ### Edits inside a large collection
 
-Moving one of 100,000 visible points takes [about 31 ms to submit and 16 ms to render](../measurements/edit-in-place.md). The session scans the collection to find the change, and the renderer rebuilds the query records of the whole layer. Update the records of the edited features and select contributors to the dirty rectangles without visiting every feature. For submission, test an explicit patch from hosts that already know what changed. Grow the collection tenfold with the edit fixed, and require the edit time to stay nearly flat.
-
-### Markers declared as one feature
-
-A source whose `data` is a bare `Feature` is replaced on every move and draws the whole frame. Compare it with a collection of one feature and patch it when the ID matches.
+At `7167192`, moving one of 100,000 visible points took [about 31 ms to submit and 16 ms to render](../measurements/edit-in-place.md). The session scans the collection to find the change, and the renderer rebuilds the query records of the whole layer. Update the records of the edited features and select contributors to the dirty rectangles without visiting every feature. For submission, test an explicit patch from hosts that already know what changed. Grow the collection tenfold with the edit fixed, and require the edit time to stay nearly flat.
 
 ### Pans
 
