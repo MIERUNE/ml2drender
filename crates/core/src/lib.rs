@@ -1760,6 +1760,18 @@ impl Renderer {
         {
             return false;
         }
+        // Dirty bounds are in the canonical world. A wrapped tile can paint a second
+        // copy outside those bounds, so keep the full redraw for such views.
+        let t = &self.transform;
+        if !t.identity {
+            let (x, y) = (t.width * t.pixel_ratio, t.height * t.pixel_ratio);
+            if [[0.0, 0.0], [x, 0.0], [x, y], [0.0, y]]
+                .iter()
+                .any(|&p| !(0.0..=t.world_size).contains(&t.screen_to_world(p)[0]))
+            {
+                return false;
+            }
+        }
         let ctx = self.eval_context(self.transform.zoom);
         for layer in &self.style.layers {
             if layer.is_hidden(&ctx) {
@@ -12085,6 +12097,58 @@ mod tests {
             }
             both.provide_local_glyphs("font", &[glyph('\u{3042}', &sdf), glyph('\u{6f22}', &sdf)]);
             assert_ne!(both.render().unwrap(), one);
+        }
+    }
+
+    #[test]
+    fn dirty_region_wrapped_geojson_matches_fresh_render() {
+        for queries in [false, true] {
+            for sign in [1.0, -1.0] {
+                let view = View {
+                    center: [170.0 * sign, 0.0],
+                    zoom: 0.0,
+                    bearing: 0.0,
+                    width: 512,
+                    height: 256,
+                    pixel_ratio: 1.0,
+                    margin: 0,
+                    tiled: false,
+                };
+                let point = |lon: f64| {
+                    serde_json::json!({
+                        "type": "Feature", "id": 7, "properties": {},
+                        "geometry": {"type": "Point", "coordinates": [lon * sign, 0.0]}
+                    })
+                };
+                let open = |lon| {
+                    let style = serde_json::json!({
+                        "version": 8,
+                        "sources": {"s": {"type": "geojson", "data": {
+                            "type": "FeatureCollection", "features": [point(lon)]
+                        }}},
+                        "layers": [{"type": "circle", "source": "s", "id": "dots", "paint": {"circle-radius": 5}}]
+                    });
+                    let mut renderer = Renderer::new(&style.to_string(), view).unwrap();
+                    if queries {
+                        renderer.enable_feature_queries();
+                    }
+                    renderer
+                };
+                let mut r = open(-50.0);
+                r.render().unwrap();
+                for lon in [-40.0, -30.0] {
+                    r.update_geojson("s", &[point(lon)], &[]).unwrap();
+                    let mut fresh = open(lon);
+                    assert!(r.render().unwrap() == fresh.render().unwrap(), "sign={sign} queries={queries} lon={lon}");
+                    if queries {
+                        let query = r#"{"bounds":[0,0,512,256]}"#;
+                        assert_eq!(
+                            r.take_feature_index().unwrap().query_json(query).unwrap(),
+                            fresh.take_feature_index().unwrap().query_json(query).unwrap()
+                        );
+                    }
+                }
+            }
         }
     }
 
