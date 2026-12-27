@@ -26,7 +26,13 @@ This section describes `b9534c9`. After the first interactive edit the renderer 
 | Find an in-place edit without building a table of all IDs | [#409](https://github.com/MIERUNE/ml2drender/pull/409) |
 | Repaint dirty rectangles when a small source is replaced, with or without IDs | [#410](https://github.com/MIERUNE/ml2drender/pull/410) |
 
-Moving one of 100,000 visible points takes [about 7 ms in total](../measurements/edit-in-place.md), and about 1 ms when the point has its own source.
+In the [fixed-camera replay](../measurements/edit-in-place.md), submitting and rendering a move took about 7 ms for a point in a collection of 100,000 visible points and about 1 ms for a marker in its own source. Both measurements exclude presentation.
+
+### Replacing a small GeoJSON source
+
+A moving marker can be a bare `Feature` without an ID. The session replaces its source data on each move. Since [#410](https://github.com/MIERUNE/ml2drender/pull/410), the renderer can reuse a retained frame by repainting the old and new footprints together. This also works for bare geometries and small collections without stable IDs.
+
+Each version of the source must have at most 32 internal feature bounds, including world copies. Clustering or a symbol layer using the source forces a full redraw. The [usual fallback rules](#when-the-whole-frame-is-drawn) still apply. This limit applies only to whole-source replacements. A patch can change a few rows of a much larger collection.
 
 ## When the whole frame is drawn
 
@@ -34,8 +40,8 @@ The renderer redraws everything when it cannot bound the change or when a partia
 
 - **Camera and output.** The camera or output size changed, the output is a tile or has a margin, the view uses the globe or another projection, the view extends past the edge of the world, or the frame exceeds 4 million pixels (16 MiB).
 - **Style.** Any visible layer is a heatmap, has layer opacity below 1 or uses a blend mode other than normal.
-- **Edited layers.** The change reaches a symbol layer or a fill with rounded corners, or, for an edit to GeoJSON data, a circle or line whose size varies by feature.
-- **Replaced sources.** The new or the old data has more than 32 features, or the source is clustered.
+- **Edited layers.** The change reaches a symbol layer or a fill with rounded corners. GeoJSON edits also fall back when a circle or line varies in size by feature.
+- **Replaced sources.** Either version exceeds the [limit on internal bounds](#replacing-a-small-geojson-source), or the source is clustered.
 - **Animation.** A fade or paint transition is running.
 - **Extent.** More than eight feature states changed at once, more than eight rectangles remain after merging, or they cover more than half of the frame.
 
@@ -47,7 +53,7 @@ The first interactive edit also draws the whole frame, because a renderer that n
 
 **Pixels and queries are separate results.** Correct pixels do not prove that queries are current. A fill whose pattern has no image paints nothing and returns no hits, so switching the pattern with feature state must refresh its query records although no size changed. #403 includes that fix. The same switch can arrive in one frame with an in-place edit, whose patch does not list the features the state changed. Compare both results with a fresh renderer.
 
-**Source layout does not decide the redraw region.** The host supplies data in its own units, the renderer indexes them as it likes, and the frame decides which pixels need work. An XYZ address must not be required to describe an edit. Candidate selection may include extra features but must never omit a contributor or change draw order.
+**Source layout does not decide the redraw region.** The [source abstraction proposal](source-abstraction.md) separates retrieval units and drawing batches. The renderer chooses an index and the frame determines which pixels need work. An XYZ address must not be required to describe an edit. Candidate selection may include extra features but must never omit a contributor or change draw order.
 
 **An index is optional.** A scan that rejects features by their bounds is correct for any collection and often fast enough. In [point experiments](../measurements/spatial-candidates.md) a coordinate scan supplied most of the saving, and building a grid for a single use cost more than scanning.
 
@@ -57,7 +63,7 @@ The first interactive edit also draws the whole frame, because a renderer that n
 
 Submission still [grows with the collection](../measurements/edit-in-place.md) because the session scans it to find the change. Test an explicit patch from hosts that already know what changed. Grow the collection tenfold with the edit fixed, and require the edit time to stay nearly flat.
 
-In-place updates apply to tiles with more than 256 features, when an edit changes at most eight features, removes none and leaves the number of features in each tile the same. A point that crosses a tile border rebuilds the tiles it touches. Measure how often real drags do that before adding a path for it.
+In-place updates apply to tiles with more than 256 features, when an edit changes at most eight rows, removes none and preserves the number of clipped features for each changed row in each tile and world copy. A point that enters or leaves a buffered tile forces a rebuild there. Measure how often real drags trigger this fallback.
 
 ### Changes shared by several consumers
 

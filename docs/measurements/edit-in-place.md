@@ -10,6 +10,8 @@ status: stable
 
 ## Results
 
+These timings describe `b9534c9` with `immutable: true`. The [earlier replay](#before-the-changes) used `7167192`.
+
 All points are circles of radius 4 px in a 512 × 512 view at z14 and DPR 1. The moving point is declared in one of three ways. **Shared** puts it in the same `FeatureCollection` as the other points. **Own** gives it a separate source holding a `FeatureCollection` with one feature. **Bare** gives it a separate source whose `data` is the `Feature` itself. Times are medians in milliseconds with queries enabled.
 
 | Points | In view | Shared, submit / render | Own, submit / render | Bare, submit / render |
@@ -33,7 +35,9 @@ The same replay at `7167192` gave these times for 100,000 points in view.
 | Own | 0.08 / 0.85 | 0.11 / 0.84 | |
 | Bare | 0.12 / 58.40 | 0.15 / 0.96 | [#410](https://github.com/MIERUNE/ml2drender/pull/410) redraws only the old and new positions when a small source is replaced. |
 
-The moving point stays inside one tile here. #408 rebuilds the tile when a point crosses a border, which this replay does not cover.
+The moving point stays inside one tile here. This replay does not cover changes to the number of clipped features in a tile, which force a rebuild. The [original results](https://github.com/MIERUNE/ml2drender/blob/8b71c44/docs/measurements/edit-in-place.md#results) include smaller collections and a sparse view.
+
+At `7167192`, replacing a bare marker discarded the retained frame. The session still replaces the whole source because `featureDiff` only patches pairs of `FeatureCollection` values. The renderer can now [repaint just the affected regions](../issues/spatial-invalidation.md#replacing-a-small-geojson-source) even without an ID. A separate [#410 benchmark](https://github.com/MIERUNE/ml2drender/pull/410) measured 58.5 to 0.79 ms per render for a bare marker over 100,000 visible points.
 
 ## Reproduction
 
