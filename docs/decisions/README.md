@@ -14,6 +14,7 @@ title: Architecture decisions
 | [0005](0005-projection-independent-rendering.md) | Separate source tiles from the output projection. | Accepted 2026-12-25 |
 | [0006](0006-text-and-glyph-providers.md) | Separate glyph supply from label placement. | Accepted 2026-12-25 |
 | [0007](0007-host-bindings.md) | Keep rendering semantics consistent across host bindings. | Accepted 2026-12-25 |
+| [0008](0008-source-access.md) | Separate data access from rendering. | Draft |
 
 New decisions use the next available number in this directory and a short slug. Keep numbers stable even when a decision changes.
 
