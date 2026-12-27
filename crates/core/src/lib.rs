@@ -1976,7 +1976,13 @@ impl Renderer {
     /// Record conservative screen-space dirty rectangles for an inline GeoJSON edit on a
     /// retained fixed-camera frame. Returns `false` when the renderer must fall back to a
     /// full redraw.
-    pub(crate) fn record_geojson_dirty(
+    pub(crate) fn record_geojson_dirty(&mut self, source_id: &str, dirty_bounds: &[[f64; 4]]) -> bool {
+        self.record_patched_geojson_dirty(source_id, dirty_bounds, None)
+    }
+
+    /// Like `record_geojson_dirty`. With `patched_features`, only those features of the source's
+    /// tiles changed, and its query layers can be updated instead of rebuilt.
+    pub(crate) fn record_patched_geojson_dirty(
         &mut self,
         source_id: &str,
         dirty_bounds: &[[f64; 4]],

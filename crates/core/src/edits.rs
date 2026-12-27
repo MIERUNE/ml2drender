@@ -496,8 +496,12 @@ impl Renderer {
         self.seen_interactive_edit = true;
         // Refresh placement and pixels (or record bounded dirty rectangles on a retained
         // fixed-camera frame) while retaining cross-tile matching and raster transitions.
-        let patched_features = (!all_dirty && !patched.is_empty()).then_some(patched);
-        if !self.record_geojson_dirty(id, dirty.bounds(), patched_features) {
+        let recorded = if all_dirty || patched.is_empty() {
+            self.record_geojson_dirty(id, dirty.bounds())
+        } else {
+            self.record_patched_geojson_dirty(id, dirty.bounds(), Some(patched))
+        };
+        if !recorded {
             self.invalidate_frame();
         }
     }
