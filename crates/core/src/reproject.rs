@@ -1328,6 +1328,12 @@ impl Warp {
         }
     }
 
+    /// The world copy of a tile that is on the map, whatever `tile.wrap` is.
+    pub(crate) fn tile_wrap(&self, tile: &crate::tile::RenderTile) -> f64 {
+        let n = (1u64 << tile.canonical.z) as f64;
+        self.central_x().map_or(0.0, |c| (c - (tile.canonical.x as f64 + 0.5) / n).round())
+    }
+
     /// Mercator (world = 1) → CRS coordinates, unfolded like `world_to_screen`.
     pub fn world_to_crs(&self, p: [f64; 2]) -> [f64; 2] {
         #[cfg(test)]

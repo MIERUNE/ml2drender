@@ -323,3 +323,23 @@ Times are median milliseconds of the Azimuthal Equidistant world at 1400 × 800,
 | Center | 115.3 | 84.5 |
 
 An earlier comparison of the steps gave 65 → 43 ms for pans and 108 → 86 ms for the moving center from the first change alone. Over 12 panned frames no channel differs by more than 1 of 255. Orthographic and Robinson frames are identical. The module grew by 599 bytes with `gzip -9n` (1,819,139 to 1,819,738 bytes). The public `forward` and `inverse` still use GeographicLib.
+
+## Keeping projected points from build to draw
+
+In a view whose center moves, every frame builds its fills and lines again. Counting projections in such a frame at `22b2211` gave 2.9 to 3.9 per distinct point. Densifying a path projects most of its points to test how the path bends, and the results were then thrown away. The fill build projected them again to find points off the map, and the draw projected them once more.
+
+Paths now carry the projected points. Lines keep them for their first draw, which already stored them from then on. Fill buckets keep the points in the CRS, so later frames at any position only scale and shift them. Tiles smooth enough for a cheaper stand-in (a cubic or their four corners) do not keep any. The points are the exact results of the same function, so frames are identical.
+
+Times are median milliseconds at 1400 × 800 with tiles retained. The builds took turns within each of 12 rounds, and the change is the median over the rounds.
+
+| View | Still | Pan | Center |
+| --- | ---: | ---: | ---: |
+| Orthographic, zoom 2.29 | 42.0 → 40.8 (−2.7%) | 46.6 → 45.4 (−2.4%) | 88.3 → 88.5 (+0.4%) |
+| Robinson world, zoom 1.3 | 36.1 → 33.7 (−6.3%) | 43.4 → 40.9 (−5.7%) | 89.0 → 80.6 (−9.2%) |
+| Azimuthal Equidistant world, zoom 0.67 | 28.8 → 26.3 (−8.4%) | 44.9 → 42.2 (−6.0%) | 81.6 → 70.1 (−14.0%) |
+
+The base is `d24557b`. Orthographic gains little because its projection is cheap and most of its edges are already known to be straight. The kept points take 16 bytes each. After the still frames the Wasm memory was 1.4 to 2.9 MiB larger (Orthographic 30.6 → 33.5 MiB, Robinson 17.8 → 19.2, Azimuthal Equidistant 12.9 → 14.5). After the center drag it was 2.9 MiB larger in Orthographic and 2.2 to 2.8 MiB smaller in the other two, where the heap grew at other moments.
+
+Berlin at zoom 15 does not use the kept points. With the new loop inlined in `draw_fill`, its projected views took 1.7 to 3.8% longer in all six cases. Out of line, projected Web Mercator, EPSG:3035 and EPSG:8857 are within about 1% of before. The ordinary Web Mercator camera takes 0.1 ms longer (5.3 ms with tiles retained, +1.6 to 2.2%, and 9.3 ms without, +0.9 to 1.1%), while a second copy of the base differed by −2.2 to −0.3%. Frames are identical. The module grew by 3,030 bytes with `gzip -9n` (1,836,783 to 1,839,813 bytes).
+
+A table of recent results in front of the projection was slower to pay off. It needed 8 MiB to take Azimuthal Equidistant from 95 to 72 ms, and did not help Orthographic or Robinson. About half of the projections that lines still make in the demo style are for a second layer of the same outlines, whose filter is written differently (`["all"]` and none).

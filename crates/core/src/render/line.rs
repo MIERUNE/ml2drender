@@ -201,7 +201,8 @@ impl Builder {
         round_limit: f64,
         overscaling: f64,
     ) {
-        let Some(vertices) = trim_path(vertices, is_polygon) else { return };
+        let Some(range) = trim_path(vertices, is_polygon) else { return };
+        let vertices = &vertices[range];
         let len = vertices.len();
         self.line_starts
             .push(u32::try_from(self.vertices.len() - self.vertex_base).expect("too many line vertices in feature"));
@@ -797,7 +798,7 @@ enum LineGeom {
 }
 
 /// Raw and tessellated paths ignore duplicate endpoints and degenerate lines.
-fn trim_path(vertices: &[P], is_polygon: bool) -> Option<&[P]> {
+fn trim_path(vertices: &[P], is_polygon: bool) -> Option<Range<usize>> {
     let mut len = vertices.len();
     while len >= 2 && vertices[len - 1] == vertices[len - 2] {
         len -= 1;
@@ -809,7 +810,7 @@ fn trim_path(vertices: &[P], is_polygon: bool) -> Option<&[P]> {
     if len < first + if is_polygon { 3 } else { 2 } {
         return None;
     }
-    Some(&vertices[first..len])
+    Some(first..len)
 }
 
 /// A line layer's features in one tile (`LineBucket`).
@@ -914,6 +915,10 @@ impl LineBucket {
 
         if can_raw {
             let mut raw = RawLines::default();
+            // Densifying has projected most points. Keep them for the first draw, unless a cubic
+            // stood in for the projection.
+            let warp = ctx.transform.warp().filter(|w| !w.is_globe() && ctx.tile_cubic(w, &tf.tile).is_none());
+            let mut crs = Vec::new();
             for (i, f) in
                 features.iter().enumerate().filter(|(_, f)| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
             {
@@ -921,12 +926,15 @@ impl LineBucket {
                 let points_start = raw.points.len();
                 let paths_start = raw.path_starts.len();
                 paths.load(ctx, tf, f);
-                for line in paths.iter() {
-                    if let Some(trimmed) = trim_path(line, is_polygon) {
+                for (k, line) in paths.iter().enumerate() {
+                    if let Some(range) = trim_path(line, is_polygon) {
+                        if warp.is_some() {
+                            crs.extend_from_slice(&paths.path_crs(k)[range.clone()]);
+                        }
                         raw.path_starts.push(
                             u32::try_from(raw.points.len() - points_start).expect("too many line points in feature"),
                         );
-                        raw.points.extend_from_slice(trimmed);
+                        raw.points.extend_from_slice(&line[range]);
                     }
                 }
                 if raw.points.len() > points_start {
@@ -941,6 +949,15 @@ impl LineBucket {
                 }
             }
             compact_features(&mut features, &mut raw.lines, ctx.keeps_bucket_features(layer));
+            if let Some(warp) = warp {
+                let project = Ctx::tile_projector(warp, &tf.tile);
+                for (q, &p) in crs.iter_mut().zip(&raw.points) {
+                    if *q == super::UNPROJECTED {
+                        *q = project(p);
+                    }
+                }
+                let _ = raw.crs.set(crs.into_boxed_slice());
+            }
             raw.points.shrink_to_fit();
             raw.path_starts.shrink_to_fit();
             raw.lines.shrink_to_fit();
@@ -1229,12 +1246,11 @@ impl<'a> WarpedTile<'a> {
     fn new(warp: &'a crate::reproject::Warp, tile: &crate::tile::RenderTile) -> Self {
         let size = 1.0 / (1u64 << tile.canonical.z) as f64;
         let (x, y) = (tile.canonical.x as f64, tile.canonical.y as f64);
-        let shift = warp.central_x().map_or(0.0, |c| (c - (x + 0.5) * size).round());
         Self {
             warp,
             origin: [x * size + tile.wrap as f64, y * size],
             size: size / EXTENT,
-            cacheable: tile.wrap as f64 == shift,
+            cacheable: tile.wrap as f64 == warp.tile_wrap(tile),
             range: warp.world_range(tile),
         }
     }
