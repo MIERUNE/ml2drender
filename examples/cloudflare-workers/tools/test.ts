@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { authorized } from '../src/auth.ts';
 import { expiry } from '../src/documents.ts';
 import { parse } from '../src/request.ts';
+import { authHeaders } from './bench.ts';
 import { cases } from './cases.ts';
+import { fetchWasm } from './fetch-wasm.ts';
 import type { upstream } from './upstream.ts';
 
 export async function test(url: string, mock: Awaited<ReturnType<typeof upstream>>['state']) {
@@ -155,4 +163,60 @@ export async function test(url: string, mock: Awaited<ReturnType<typeof upstream
   mock.fail = '/tiles/';
   await get(tile + '.png', 502);
   console.log('Public style and TileJSON reuse, freshness and scope isolation passed');
+
+  // Bearer auth and remote benchmark header helpers.
+  assert.equal(await authorized(new Request('https://example.invalid/health'), undefined), true);
+  assert.equal(await authorized(new Request('https://example.invalid/health'), 'secret-token'), false);
+  assert.equal(
+    await authorized(new Request('https://example.invalid/health', { headers: { Authorization: 'Bearer wrong' } }), 'secret-token'),
+    false,
+  );
+  assert.equal(
+    await authorized(new Request('https://example.invalid/health', { headers: { Authorization: 'Bearer secret-token' } }), 'secret-token'),
+    true,
+  );
+  assert.deepEqual(authHeaders({}), {});
+  assert.deepEqual(
+    authHeaders({ BENCH_AUTH_TOKEN: 'tok', CF_ACCESS_CLIENT_ID: 'id', CF_ACCESS_CLIENT_SECRET: 'sec' }),
+    { Authorization: 'Bearer tok', 'CF-Access-Client-Id': 'id', 'CF-Access-Client-Secret': 'sec' },
+  );
+
+  // Rolling Wasm fetcher verifies SHA-256 and strict commit checks.
+  const payload = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  const digest = createHash('sha256').update(payload).digest('hex');
+  let manifestBody = JSON.stringify({ commit: 'abc1234', sha256: digest, bytes: payload.byteLength });
+  const server = createServer((req, res) => {
+    if (req.url === '/wasm-main.json') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(manifestBody);
+      return;
+    }
+    if (req.url === '/ml2drender_wasm.wasm') {
+      res.writeHead(200, { 'content-type': 'application/wasm' });
+      res.end(payload);
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const dir = mkdtempSync(join(tmpdir(), 'ml2d-fetch-wasm-'));
+  try {
+    const addr = server.address();
+    assert(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const outPath = join(dir, 'ml2drender_wasm.wasm');
+    const fetched = await fetchWasm({ baseUrl, outPath, expectedCommit: 'abc1234', strictCommit: true });
+    assert.equal(fetched.manifest.commit, 'abc1234');
+    assert(readFileSync(outPath).equals(payload));
+    await assert.rejects(
+      fetchWasm({ baseUrl, outPath, expectedCommit: 'different', strictCommit: true }),
+      /does not match expected commit/,
+    );
+    manifestBody = JSON.stringify({ commit: 'abc1234', sha256: '0'.repeat(64), bytes: payload.byteLength });
+    await assert.rejects(fetchWasm({ baseUrl, outPath }), /SHA-256 mismatch/);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+  console.log('Bearer auth, remote headers and rolling Wasm fetcher checks passed');
 }

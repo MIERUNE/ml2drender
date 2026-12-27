@@ -12,10 +12,21 @@ function stats(xs: number[]) {
   return { n: xs.length, p50: p(.5), p95: p(.95), mean: round(sum(xs) / xs.length) };
 }
 
+export function authHeaders(env: Record<string, string | undefined> = process.env): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (env.BENCH_AUTH_TOKEN) headers['Authorization'] = `Bearer ${env.BENCH_AUTH_TOKEN}`;
+  if (env.CF_ACCESS_CLIENT_ID && env.CF_ACCESS_CLIENT_SECRET) {
+    headers['CF-Access-Client-Id'] = env.CF_ACCESS_CLIENT_ID;
+    headers['CF-Access-Client-Secret'] = env.CF_ACCESS_CLIENT_SECRET;
+  }
+  return headers;
+}
+
 export async function bench(base: string) {
   const url = new URL(base);
   const local = ['127.0.0.1','localhost','[::1]'].includes(url.hostname);
   if (!local && url.protocol !== 'https:') throw Error('Use HTTPS for a remote benchmark');
+  const headers = local ? undefined : authHeaders();
   const rounds = Number(process.env.ROUNDS ?? 5);
   if (!Number.isInteger(rounds) || rounds < 1 || rounds > 1000) throw Error('ROUNDS must be 1–1000');
   const variants = local || process.env.BATCH === '1' ? cases : cases.filter(q => q.endsWith('range'));
@@ -37,7 +48,7 @@ export async function bench(base: string) {
         const start = performance.now();
         try {
           const res = await fetch(new URL(path + (trace ? '&trace=1' : ''), url), {
-            signal: AbortSignal.timeout(30_000), redirect: 'error',
+            headers, signal: AbortSignal.timeout(30_000), redirect: 'error',
           });
           const data = await res.arrayBuffer();
           const end = performance.now();
