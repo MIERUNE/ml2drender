@@ -6,38 +6,46 @@ status: stable
 
 # Editing one point of a large collection
 
-[Partial redraws](../issues/spatial-invalidation.md) make a small edit cheap when the edited feature has a source of its own. This replay moves one point at a fixed camera and asks what happens when it shares a source with 100,000 others, and whether the shape of the declaration matters.
+[Partial redraws](../issues/spatial-invalidation.md) make a small edit cheap at a fixed camera. This replay moves one point and asks what happens when it shares a source with 100,000 others, and whether the shape of the declaration matters.
 
 ## Results
 
-These timings describe `7167192`, before the renderer could reuse a frame across a small source replacement.
+These timings describe `b9534c9` with `immutable: true`. The [earlier replay](#before-the-changes) used `7167192`.
 
 All points are circles of radius 4 px in a 512 × 512 view at z14 and DPR 1. The moving point is declared in one of three ways. **Shared** puts it in the same `FeatureCollection` as the other points. **Own** gives it a separate source holding a `FeatureCollection` with one feature. **Bare** gives it a separate source whose `data` is the `Feature` itself. Times are medians in milliseconds with queries enabled.
 
 | Points | In view | Shared, submit / render | Own, submit / render | Bare, submit / render |
 | ---: | --- | ---: | ---: | ---: |
-| 1,000 | All | 0.16 / 0.28 | 0.04 / 0.09 | 0.05 / 0.85 |
-| 10,000 | All | 2.09 / 1.76 | 0.03 / 0.15 | 0.09 / 6.22 |
-| 100,000 | All | 31.45 / 16.24 | 0.08 / 0.85 | 0.12 / 58.40 |
-| 100,000 | About 1 in 400 | 33.23 / 2.72 | 0.02 / 0.07 | 0.03 / 0.26 |
+| 1,000 | All | 0.05 / 0.07 | 0.03 / 0.07 | 0.02 / 0.08 |
+| 10,000 | All | 0.77 / 0.24 | 0.05 / 0.15 | 0.10 / 0.20 |
+| 100,000 | All | 6.10 / 0.90 | 0.11 / 0.84 | 0.15 / 0.96 |
+| 100,000 | About 1 in 400 | 5.47 / 0.16 | 0.03 / 0.07 | 0.03 / 0.07 |
 
-Without queries, rendering the shared collection of 100,000 points in view took 5.53 ms. Submission was similar.
+**Submission still grows with the collection.** The session scans all features to find the change, even though the unchanged objects are reused. The time does not depend on how many points are visible. [Earlier measurements](structural-edits/geojson-submit.md) saw the same scan at 10,000 points.
 
-**The session finds the change by scanning the collection.** With 100,000 points, `submit` costs more than drawing, even though the unchanged feature objects are reused. The time does not depend on how many points are visible. [Earlier measurements](structural-edits/geojson-submit.md) saw the same scan at 10,000 points.
+**Rendering no longer depends on where the point is declared.** The three declarations now differ by about the noise of a run. The remaining time grows with the points in view, since every draw visits the circles of a tile to find those inside the dirty rectangles.
 
-**The edited layer is still processed as a whole.** Only the dirty pixels are repainted, but the query records of the edited source are rebuilt for the entire view. That accounts for most of the difference between 5.53 and 16.24 ms. The replay does not divide the remaining time.
+## Before the changes
 
-**A bare feature caused a full redraw in this replay.** `featureDiff` in `packages/ml2drender/src/snapshot.ts` only patches pairs of `FeatureCollection` values. At the measured revision, replacing the source data also discarded the retained frame.
+The same replay at `7167192` gave these times for 100,000 points in view.
 
-In a later [#410 benchmark](https://github.com/MIERUNE/ml2drender/pull/410), the median render time for a bare marker over 100,000 visible points fell from 58.5 to 0.79 ms. The marker had its own source. [Small source replacements](../issues/spatial-invalidation.md#replacing-a-small-geojson-source) can now repaint just the affected regions, even without a feature ID.
+| Source | Submit / render before | Submit / render after | What changed |
+| --- | ---: | ---: | --- |
+| Shared | 31.45 / 16.24 | 6.10 / 0.90 | [#409](https://github.com/MIERUNE/ml2drender/pull/409) stopped building a table of all IDs. [#408](https://github.com/MIERUNE/ml2drender/pull/408) updates the tile and query records in place. |
+| Own | 0.08 / 0.85 | 0.11 / 0.84 | |
+| Bare | 0.12 / 58.40 | 0.15 / 0.96 | [#410](https://github.com/MIERUNE/ml2drender/pull/410) redraws only the old and new positions when a small source is replaced. |
+
+The moving point stays inside one tile here. This replay does not cover changes to the number of clipped features in a tile, which force a rebuild. The [original results](https://github.com/MIERUNE/ml2drender/blob/8b71c44/docs/measurements/edit-in-place.md#results) include smaller collections and a sparse view.
+
+At `7167192`, replacing a bare marker discarded the retained frame. The session still replaces the whole source because `featureDiff` only patches pairs of `FeatureCollection` values. The renderer can now [repaint just the affected regions](../issues/spatial-invalidation.md#replacing-a-small-geojson-source) even without an ID. A separate [#410 benchmark](https://github.com/MIERUNE/ml2drender/pull/410) measured 58.5 to 0.79 ms per render for a bare marker over 100,000 visible points.
 
 ## Reproduction
 
-[The replay](edit-in-place.ts) ran at `7167192` with Node 26.13.0 and Rust 1.100 on macOS arm64. From the repository root with dependencies installed, run
+[The replay](edit-in-place.ts) ran at `b9534c9` with Node 26.13.0 and Rust 1.100 on macOS arm64. From the repository root with dependencies installed, run
 
 ```sh
 cargo build --locked -p ml2drender-wasm --profile wasm --target wasm32-unknown-unknown
 node docs/measurements/edit-in-place.ts 100000
 ```
 
-Each case discards eight moves and reports the median of the next 40. `submit` covers the session call after the style object has been built. `render` covers the call through RGBA delivery. Presentation is excluded. Every eighth frame matched a fresh session byte for byte and returned the same query results in a box around the moving point. The table shows the second of two runs on a machine that was also doing other work. The first run gave 33.92 / 17.22, 0.11 / 0.87 and 0.11 / 59.39 ms for 100,000 points in view, and one 10,000-point submission reached 6.80 ms. Treat small differences as noise.
+Each case discards eight moves and reports the median of the next 40. `submit` covers the session call after the style object has been built. `render` covers the call through RGBA delivery. Presentation is excluded. Every eighth frame matched a fresh session byte for byte and returned the same query results in a box around the moving point. The 100,000-point rows show the second of two runs. The first gave 6.96 / 1.09, 0.16 / 0.99 and 0.13 / 0.92 ms with all points in view. The smaller counts ran once. Treat small differences as noise.

@@ -6,11 +6,11 @@ status: draft
 
 # Spatial invalidation for interactive maps
 
-An edit or a pan should cost what it changes, not what the map contains. The renderer now meets that goal for some edits at a fixed camera. This issue records what it does, when it falls back to a full redraw, and what to try next. [ADR 0004](../decisions/0004-reactivity.md) defines what the user must see and be able to query. The choice of cache, spatial index and redraw strategy stays open.
+An edit or a pan should cost what it changes, not what the map contains. The renderer now meets that goal for some edits at a fixed camera. This issue records what it does, when it falls back to a full redraw, and what to try next. [ADR 0004](../decisions/0004-reactivity.md) defines what the user must see and be able to query. [ADR 0008](../decisions/0008-source-access.md) proposes that the cost of an edit follow the change, for any source. The choice of cache, spatial index and redraw strategy stays open.
 
 ## What works today
 
-The first seven steps describe `7167192`. After the first interactive edit the renderer keeps the premultiplied pixels, placed labels and query records of the settled frame. The next small edit marks the old and new footprints of the changed features as dirty rectangles, clears them and draws every layer again inside them in style order.
+This section describes `b9534c9`. After the first interactive edit the renderer keeps the premultiplied pixels, placed labels and query records of the settled frame. The next small edit marks the old and new footprints of the changed features as dirty rectangles, clears them and draws every layer again inside them in style order.
 
 | Step | Pull request |
 | --- | --- |
@@ -21,16 +21,18 @@ The first seven steps describe `7167192`. After the first interactive edit the r
 | Skip fills and lines outside the clip | [#398](https://github.com/MIERUNE/ml2drender/pull/398) |
 | Keep pattern outlines inside the clip | [#400](https://github.com/MIERUNE/ml2drender/pull/400) |
 | Derive dirty rectangles from painted extents instead of query records | [#402](https://github.com/MIERUNE/ml2drender/pull/402) |
+| Accept sizes that vary by feature or by feature state when a state changes | [#403](https://github.com/MIERUNE/ml2drender/pull/403) |
+| Update the internal tile and query records of edited features in place | [#408](https://github.com/MIERUNE/ml2drender/pull/408) |
+| Find an in-place edit without building a table of all IDs | [#409](https://github.com/MIERUNE/ml2drender/pull/409) |
+| Repaint dirty rectangles when a small source is replaced, with or without IDs | [#410](https://github.com/MIERUNE/ml2drender/pull/410) |
 
-[#403](https://github.com/MIERUNE/ml2drender/pull/403) also bounds feature-state changes when sizes vary by feature or state. For GeoJSON edits, the renderer still needs a fixed amount of padding around each affected layer’s geometry.
+In the [fixed-camera replay](../measurements/edit-in-place.md), submitting and rendering a move took about 7 ms for a point in a collection of 100,000 visible points and about 1 ms for a marker in its own source. Both measurements exclude presentation.
 
 ### Replacing a small GeoJSON source
 
 A moving marker can be a bare `Feature` without an ID. The session replaces its source data on each move. Since [#410](https://github.com/MIERUNE/ml2drender/pull/410), the renderer can reuse a retained frame by repainting the old and new footprints together. This also works for bare geometries and small collections without stable IDs.
 
 Each version of the source must have at most 32 internal feature bounds, including world copies. Clustering or a symbol layer using the source forces a full redraw. The [usual fallback rules](#when-the-whole-frame-is-drawn) still apply. This limit applies only to whole-source replacements. A patch can change a few rows of a much larger collection.
-
-In the runs reported with #391, moving a marker over 100,000 points fell from 47.92 to 1.29 ms with queries enabled. That marker had its own source. [Editing a point inside the large collection](../measurements/edit-in-place.md) is a different case and remains slow.
 
 ## When the whole frame is drawn
 
@@ -39,6 +41,7 @@ The renderer redraws everything when it cannot bound the change or when a partia
 - **Camera and output.** The camera or output size changed, the output is a tile or has a margin, the view uses the globe or another projection, the view extends past the edge of the world, or the frame exceeds 4 million pixels (16 MiB).
 - **Style.** Any visible layer is a heatmap, has layer opacity below 1 or uses a blend mode other than normal.
 - **Edited layers.** The change reaches a symbol layer or a fill with rounded corners. GeoJSON edits also fall back when a circle or line varies in size by feature.
+- **Replaced sources.** Either version exceeds the [limit on internal bounds](#replacing-a-small-geojson-source), or the source is clustered.
 - **Animation.** A fade or paint transition is running.
 - **Extent.** More than eight feature states changed at once, more than eight rectangles remain after merging, or they cover more than half of the frame.
 
@@ -48,7 +51,7 @@ The first interactive edit also draws the whole frame, because a renderer that n
 
 **Painted extent is not query extent.** Queries test a line's buffered centerline. Its miter tips, square caps, blur and antialiasing reach further. Dirty rectangles once came from query records and left stale pixels when a corner lay just outside the view. Compute them from the painted extent and widen them when uncertain.
 
-**Pixels and queries are separate results.** Correct pixels do not prove that queries are current. A fill whose pattern has no image paints nothing and returns no hits, so switching the pattern with feature state must refresh its query records although no size changed. #403 includes that fix. Compare both results with a fresh renderer.
+**Pixels and queries are separate results.** Correct pixels do not prove that queries are current. A fill whose pattern has no image paints nothing and returns no hits, so switching the pattern with feature state must refresh its query records although no size changed. #403 includes that fix. The same switch can arrive in one frame with an in-place edit, whose patch does not list the features the state changed. Compare both results with a fresh renderer.
 
 **Source layout does not decide the redraw region.** The [source abstraction proposal](source-abstraction.md) separates retrieval units and drawing batches. The renderer chooses an index and the frame determines which pixels need work. An XYZ address must not be required to describe an edit. Candidate selection may include extra features but must never omit a contributor or change draw order.
 
@@ -58,7 +61,15 @@ The first interactive edit also draws the whole frame, because a renderer that n
 
 ### Edits inside a large collection
 
-At `7167192`, moving one of 100,000 visible points took [about 31 ms to submit and 16 ms to render](../measurements/edit-in-place.md). The session scans the collection to find the change, and the renderer rebuilds the query records of the whole layer. Update the records of the edited features and select contributors to the dirty rectangles without visiting every feature. For submission, test an explicit patch from hosts that already know what changed. Grow the collection tenfold with the edit fixed, and require the edit time to stay nearly flat.
+Submission still [grows with the collection](../measurements/edit-in-place.md) because the session scans it to find the change. Test an explicit patch from hosts that already know what changed. Grow the collection tenfold with the edit fixed, and require the edit time to stay nearly flat.
+
+In-place updates apply to tiles with more than 256 features, when an edit changes at most eight rows, removes none and preserves the number of clipped features for each changed row in each tile and world copy. A point that enters or leaves a buffered tile forces a rebuild there. Measure how often real drags trigger this fallback.
+
+### Changes shared by several consumers
+
+The GeoJSON update reports changed rows with old and new bounds, without reference to drawing. The list of features patched in each tile does not outlive that step unless a retained frame and queries are both in use. An edit also discards the fill, line and symbol buckets of every tile it touches, so moving one of many polygons prepares the others again. Circles have no bucket and are evaluated on every draw.
+
+A backend that keeps geometry in GPU buffers would need more. It has to learn what changed since the revision it last read, find each feature at a stable position in its buffers, and rebuild when the history no longer reaches back that far. Feature-state and style changes need the same treatment. Leave the interface open until such a consumer exists, and avoid new code that spends this information on the CPU redraw alone.
 
 ### Pans
 
