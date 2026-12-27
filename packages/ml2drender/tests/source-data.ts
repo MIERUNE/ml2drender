@@ -254,12 +254,13 @@ export async function checkSourceData(create: (options?: InitOptions & SnapshotO
     }));
     const big0 = capture(mk(bigRaw), undefined, bigWm) as StyleSpecification;
     const bigFeats0 = (big0.sources.s as { data: { features: unknown[] } }).data.features;
-    const bigReplaced = bigRaw.with(40, {
+    const bigReplaced = bigRaw.slice();
+    bigReplaced[40] = {
       type: 'Feature' as const,
       id: 41,
       properties: { n: 999 },
       geometry: { type: 'Point' as const, coordinates: [1, 1] },
-    });
+    };
     const big1 = capture(mk(bigReplaced), big0, bigWm) as StyleSpecification;
     const bigFeats1 = (big1.sources.s as { data: { features: { properties: { n: number } }[] } }).data.features;
     assert.equal(bigFeats1[0], bigFeats0[0]);
