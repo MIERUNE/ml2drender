@@ -40,7 +40,7 @@ Each candidate should fail in a way that tells us something.
 | Tile grid that is not a quadtree | Use scales that are not powers of two or a projected CRS. | Tile borders show seams, or buckets are not reused. |
 | Windowed raster | Split a reference image into windows with the neighboring samples the filter needs. | Resampling shows the storage boundaries. |
 
-Start with an untiled vector layer drawn between MVT layers in one renderer. Its purpose is to test coordinate precision, columnar input and draw order. Do not assume that it will speed up edits. Compare it with a full scan at the same precision, and compare the GeoJSON path separately with its own tiled reference.
+Start with an untiled vector layer drawn between MVT layers in one renderer. Its purpose is to test coordinate precision, columnar input and draw order. Do not assume that it will speed up edits, which [spatial invalidation](spatial-invalidation.md) tracks for the existing path. Compare it with a full scan at the same precision, and compare the GeoJSON path separately with its own tiled reference.
 
 Then feed the same ordered batch to Wasm and to a native host. Try contiguous coordinates with offsets for parts and features, stable IDs, and attribute columns that distinguish missing values from nulls. Validate lengths and offsets once per batch. Compare an edit of one feature, keyed by ID and base revision, with replacing the whole batch. A patch against the wrong revision should trigger resynchronization. Connections, byte ranges, cancellation and scheduling stay in the host.
 
