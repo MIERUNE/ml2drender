@@ -114,6 +114,14 @@ impl Projection {
         }
     }
 
+    /// Whether `inverse` has a point here.
+    pub(crate) fn has_inverse(&self, xy: [f64; 2]) -> bool {
+        match &self.0 {
+            Method::Crs(p) => p.has_inverse(xy),
+            Method::Globe(_) => self.inverse(xy).is_some(),
+        }
+    }
+
     pub(crate) fn project_world_row(&self, lng: f64, y: f64, cache: &LatitudeCache) -> [f64; 2] {
         match &self.0 {
             Method::Crs(p) => p.project_world_row(lng, y, cache),

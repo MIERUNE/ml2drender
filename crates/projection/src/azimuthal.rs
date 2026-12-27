@@ -286,7 +286,7 @@ impl Aeqd {
         let (su1, cu1) = self.origin;
         let (su2, cu2) = reduced_latitude(self.f, sc);
         let (ss12, cc12) = (su1 * su2, cu1 * cu2);
-        let (mut excess, mut sigma, mut last) = (0.0, 0.0, None);
+        let (mut excess, mut sigma, mut last, mut change) = (0.0, 0.0, None, f64::INFINITY);
         for _ in 0..8 {
             let (sd, cd) = small_sin_cos(excess);
             let (so, co) = (sin_lam * cd + cos_lam * sd, cos_lam * cd - sin_lam * sd);
@@ -314,16 +314,29 @@ impl Aeqd {
             let cos2_alpha = 1.0 - sin_alpha * sin_alpha;
             let c2m = if cos2_alpha > 1e-15 { cs - 2.0 * ss12 / cos2_alpha } else { 0.0 };
             let next = self.longitude_excess(sin_alpha, cos2_alpha, sigma, (ss, cs), c2m);
-            let change = (next - excess).abs();
+            // Steps shrink by about the same factor (some `f`, more near the antipode), so two tell the rest.
+            let ratio = (next - excess) / change;
+            change = next - excess;
             excess = next;
-            // The next step's change would be about `f` times this one.
-            if change < 1e-11 {
+            if change.abs() < 1e-7 * ss * ss {
+                excess += change * ratio;
+                // Turn the point by what the last step changed.
+                let (sd, cd) = small_sin_cos(excess);
+                let (so, co) = (sin_lam * cd + cos_lam * sd, cos_lam * cd - sin_lam * sd);
+                let (x, y) = (cu2 * so, cu1 * su2 - su1 * cu2 * co);
+                let (ps, pc) = (ss, cs);
+                let (ss, cs) = (hypot(x, y), ss12 + cc12 * co);
+                sigma += ss * pc - cs * ps;
                 let (a, b) = self.series(cos2_alpha);
                 let k = self.b * a * (sigma - Self::arc_excess(b, (ss, cs), c2m)) / ss;
                 return [x * k, y * k];
             }
         }
         self.forward(sin_lam.atan2(cos_lam), sc.0.atan2(sc.1))
+    }
+
+    pub(super) fn contains(&self, [x, y]: [f64; 2]) -> bool {
+        hypot(x, y) < self.max
     }
 
     pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {

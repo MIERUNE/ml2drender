@@ -1195,6 +1195,11 @@ impl Warp {
         self.proj.inverse_approx(self.pixel_crs(x, y))
     }
 
+    /// Whether the projection has a point at an output pixel position.
+    fn on_projection(&self, x: f64, y: f64) -> bool {
+        self.proj.has_inverse(self.pixel_crs(x, y))
+    }
+
     fn pixel_crs(&self, x: f64, y: f64) -> [f64; 2] {
         let [x, y] = self.unturned([x, y]);
         let b = self.bbox;
@@ -1955,7 +1960,7 @@ impl Warp {
         }
         let on = |r: f64| {
             let p = at(r);
-            self.projected_lnglat(p[0] + o, p[1] + o).is_some()
+            self.on_projection(p[0] + o, p[1] + o)
         };
         let (mut lo, mut hi) = (0.0, 1.0);
         while on(hi) && hi < 1e15 {
@@ -2202,7 +2207,7 @@ impl Warp {
             let pad = GRID as f64 * std::f64::consts::FRAC_1_SQRT_2 * dx.max(dy) + guard;
             (self.proj.forward(lon, lat), (r - pad).max(0.0).powi(2), (r + pad).powi(2))
         });
-        let in_dom = |fx: f64, fy: f64| self.projected_lnglat(fx, fy).is_some();
+        let in_dom = |fx: f64, fy: f64| self.on_projection(fx, fy);
         let has_map = |fx: f64, fy: f64| self.lnglat(fx, fy).is_some();
         let j_start = (y_min + o) / GRID;
         let j_end = (y_max + o).div_ceil(GRID);

@@ -306,3 +306,20 @@ A Berlin view at zoom 15 in EPSG:3035 and EPSG:8857 is identical and takes as lo
 Over 12 panned frames, 0.75% of the pixels change in the Orthographic view, 0.46% in Robinson and 0.15% in Azimuthal Equidistant. At most 0.12% change by more than 16 of 255. Against a render at four times the resolution, the changed pixels are as close as before (mean error 11.5 for both in Orthographic, 14.8 before and 14.5 after in Robinson). At 0.1 px they are slightly further away.
 
 A ring keeps all its points if fewer than three segments would be left. A first version did not do this, and small islands lost half of their outline. The module grew by 470 bytes with `gzip -9n` (1,804,742 to 1,805,212 bytes).
+
+## Less work per point in Azimuthal Equidistant
+
+A profile of the moving-center world view at `5bb091a` had two avoidable costs.
+
+- Softening the edge of the map only asks whether a pixel is on it. This computed a longitude and latitude, and near the rim with GeographicLib. Its `hypot` uses a fused multiply-add, which wasm32 does in software, at about 11% of the frame. For this projection a point is on the map if its distance from the center is below the limit, so only that is tested now. Pixels are identical.
+- The forward series repeated until its steps were below 1e-11 rad. Each step is smaller than the last by about the same factor. The renderer now stops at 1e-7 rad, scaled down near the antipode, and adds the rest from the ratio of the last two steps. The largest error against GeographicLib in the test grid is 1.4 mm, up from 1.1 mm. The test allows 5 mm.
+
+Times are median milliseconds of the Azimuthal Equidistant world at 1400 × 800, zoom 0.67. Each is the median of three alternating runs of nine frames.
+
+| Motion | Before | After |
+| --- | ---: | ---: |
+| Still | 32.0 | 29.5 |
+| Pan | 67.3 | 43.8 |
+| Center | 115.3 | 84.5 |
+
+An earlier comparison of the steps gave 65 → 43 ms for pans and 108 → 86 ms for the moving center from the first change alone. Over 12 panned frames no channel differs by more than 1 of 255. Orthographic and Robinson frames are identical. The module grew by 599 bytes with `gzip -9n` (1,819,139 to 1,819,738 bytes). The public `forward` and `inverse` still use GeographicLib.
