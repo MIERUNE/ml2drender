@@ -13067,4 +13067,96 @@ mod tests {
         fresh.set_feature_states_json(Some(r#"[{"source":"pts","id":36,"state":{"hover":true}}]"#)).unwrap();
         assert_eq!(got, fresh.render().unwrap());
     }
+
+    #[test]
+    fn dirty_region_fill_pattern_outline_does_not_bleed_outside_clip() {
+        let mut pat = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut pat, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let mut rgba = Vec::with_capacity(4 * 4 * 4);
+            for y in 0..4u8 {
+                for x in 0..4u8 {
+                    let c = if (x + y) % 2 == 0 { [80, 120, 200, 180] } else { [200, 160, 80, 220] };
+                    rgba.extend_from_slice(&c);
+                }
+            }
+            w.write_image_data(&rgba).unwrap();
+        }
+        let make_marker = |lng: f64, lat: f64| {
+            serde_json::json!({
+                "type": "Feature",
+                "id": "m1",
+                "properties": {},
+                "geometry": {"type": "Point", "coordinates": [lng, lat]}
+            })
+        };
+        let make_style = |marker: serde_json::Value| {
+            serde_json::json!({
+                "version": 8,
+                "sources": {
+                    "polys": {
+                        "type": "geojson",
+                        "data": {
+                            "type": "FeatureCollection",
+                            "features": [{
+                                "type": "Feature",
+                                "id": 1,
+                                "properties": {},
+                                "geometry": {
+                                    "type": "Polygon",
+                                    "coordinates": [[
+                                        [-0.004, 51.496],
+                                        [0.004, 51.497],
+                                        [0.003, 51.504],
+                                        [-0.003, 51.503],
+                                        [-0.004, 51.496]
+                                    ]]
+                                }
+                            }]
+                        }
+                    },
+                    "marker": {
+                        "type": "geojson",
+                        "data": {"type": "FeatureCollection", "features": [marker]}
+                    }
+                },
+                "layers": [
+                    {"id": "bg", "type": "background", "paint": {"background-color": "#f4f4f4"}},
+                    {"id": "pat", "type": "fill", "source": "polys", "paint": {"fill-pattern": "checker"}},
+                    {"id": "marker", "type": "circle", "source": "marker", "paint": {"circle-radius": 6.0, "circle-color": "#e63946"}}
+                ]
+            })
+            .to_string()
+        };
+        let view = View {
+            center: [0.0, 51.5],
+            zoom: 14.5,
+            bearing: 0.0,
+            width: 128,
+            height: 128,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let stops = [[0.0, 51.5], [0.001, 51.5005], [-0.001, 51.499], [0.002, 51.501]];
+        let mut r = Renderer::new(&make_style(make_marker(stops[0][0], stops[0][1])), view).unwrap();
+        r.add_image("checker", &pat, 1.0, false).unwrap();
+        let _ = r.render().unwrap();
+        for (step, &[lng, lat]) in stops.iter().enumerate().skip(1) {
+            r.update_geojson("marker", &[make_marker(lng, lat)], &[]).unwrap();
+            if step >= 2 {
+                assert!(
+                    r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some(),
+                    "step {step} should use dirty region"
+                );
+            }
+            let got = r.render().unwrap();
+            let mut fresh = Renderer::new(&make_style(make_marker(lng, lat)), view).unwrap();
+            fresh.add_image("checker", &pat, 1.0, false).unwrap();
+            assert_eq!(got, fresh.render().unwrap(), "step {step} fill-pattern outline bled outside dirty rect");
+        }
+    }
 }
