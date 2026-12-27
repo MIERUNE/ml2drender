@@ -531,19 +531,24 @@ pub fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<
     if rgba.len() as u64 != width as u64 * height as u64 * 4 {
         return Err(Error::ImageEncoding(format!("{} bytes is not {width}x{height} RGBA", rgba.len())));
     }
-    let rgb: Vec<u8> = rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|p| {
-            let a = p[3] as u32;
-            [0, 1, 2].map(|i| ((p[i] as u32 * a + 127) / 255) as u8)
-        })
-        .collect();
     let mut bytes = Vec::new();
     let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, quality.clamp(1, 100));
     encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
-    encoder.encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb).map_err(|e| Error::ImageEncoding(e.to_string()))?;
+    let pixels = rgba.as_chunks::<4>().0;
+    let result = if pixels.iter().fold(255, |alpha, p| alpha & p[3]) == 255 {
+        // The encoder skips alpha, so opaque images need no flattened copy.
+        encoder.encode(rgba, w, h, jpeg_encoder::ColorType::Rgba)
+    } else {
+        let rgb: Vec<u8> = pixels
+            .iter()
+            .flat_map(|p| {
+                let a = p[3] as u32;
+                [0, 1, 2].map(|i| ((p[i] as u32 * a + 127) / 255) as u8)
+            })
+            .collect();
+        encoder.encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb)
+    };
+    result.map_err(|e| Error::ImageEncoding(e.to_string()))?;
     Ok(bytes)
 }
 
@@ -5610,6 +5615,19 @@ mod tests {
         assert_eq!(decoder.dimensions(), Some((16, 1)));
         assert!(rgb[..3].iter().all(|&v| v > 240) && rgb[rgb.len() - 3..].iter().all(|&v| v < 15));
         assert!(matches!(encode_jpeg(&rgba, 4, 3, 90), Err(Error::ImageEncoding(_))));
+    }
+
+    #[test]
+    fn opaque_jpeg_matches_encoding_from_rgb() {
+        for (w, h) in [(1, 1), (17, 5), (33, 18), (64, 48)] {
+            let rgb: Vec<u8> = (0..w as u32 * h as u32 * 3).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+            let rgba: Vec<u8> = rgb.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
+            let mut expected = Vec::new();
+            let mut encoder = jpeg_encoder::Encoder::new(&mut expected, 85);
+            encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
+            encoder.encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb).unwrap();
+            assert_eq!(encode_jpeg(&rgba, w.into(), h.into(), 85).unwrap(), expected, "{w}x{h}");
+        }
     }
 
     #[test]
