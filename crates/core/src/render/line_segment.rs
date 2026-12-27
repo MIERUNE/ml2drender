@@ -1,4 +1,4 @@
-//! Segment-based rasterizer for thin Mercator lines.
+//! Segment-based rasterizer for thin lines, in Mercator and in projected views.
 //!
 //! Avoids per-segment triangle setup, join fan tessellation, and wide SIMD setup
 //! overhead when rendering strokes without patterns, gradients,
@@ -112,6 +112,13 @@ impl Scratch {
         } else {
             self.pts.push(sp);
             self.distances.push([distance; 2]);
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_visible(&mut self, sp: [f64; 2]) {
+        if sp[0].is_finite() && sp[1].is_finite() {
+            self.push_pt(sp);
         }
     }
 
@@ -344,7 +351,7 @@ impl PathPainter {
                 scratch.pts.push(sp);
             }
         }
-        self.draw_projected_path(target, mask, is_polygon, [min_x, min_y, max_x, max_y], scratch, None);
+        self.draw_projected_path(target, mask, is_polygon, [false; 2], [min_x, min_y, max_x, max_y], scratch, None);
     }
 
     pub(super) fn draw_path(
@@ -352,6 +359,19 @@ impl PathPainter {
         target: &mut Target,
         mask: Option<&Mask>,
         is_polygon: bool,
+        scratch: &mut Scratch,
+        dash: Option<DashPaint<'_>>,
+    ) {
+        self.draw_run(target, mask, is_polygon, [false; 2], scratch, dash);
+    }
+
+    /// `draw_path` for a part of a path. An end where the path was `cut` has no cap.
+    pub(super) fn draw_run(
+        &self,
+        target: &mut Target,
+        mask: Option<&Mask>,
+        is_polygon: bool,
+        cut: [bool; 2],
         scratch: &mut Scratch,
         dash: Option<DashPaint<'_>>,
     ) {
@@ -375,14 +395,16 @@ impl PathPainter {
                 max_y = p[1];
             }
         }
-        self.draw_projected_path(target, mask, is_polygon, [min_x, min_y, max_x, max_y], scratch, dash);
+        self.draw_projected_path(target, mask, is_polygon, cut, [min_x, min_y, max_x, max_y], scratch, dash);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_projected_path(
         &self,
         target: &mut Target,
         mask: Option<&Mask>,
         is_polygon: bool,
+        cut: [bool; 2],
         [min_x, min_y, max_x, max_y]: [f64; 4],
         scratch: &mut Scratch,
         dash: Option<DashPaint<'_>>,
@@ -424,13 +446,14 @@ impl PathPainter {
         if seg_count == 0 {
             return;
         }
-        let closed = is_polygon && seg_count >= 3 && scratch.pts[0] == scratch.pts[seg_count];
+        let closed = is_polygon && cut == [false; 2] && seg_count >= 3 && scratch.pts[0] == scratch.pts[seg_count];
 
+        let caps = cut.map(|cut| if is_polygon || cut { Cap::Butt } else { self.layout.cap });
         let r = self.paint.outset;
         if target.cull {
-            self.draw_segments::<true>(target, mask, scratch, seg_count, closed, is_polygon, r, dash);
+            self.draw_segments::<true>(target, mask, scratch, seg_count, closed, caps, r, dash);
         } else {
-            self.draw_segments::<false>(target, mask, scratch, seg_count, closed, is_polygon, r, dash);
+            self.draw_segments::<false>(target, mask, scratch, seg_count, closed, caps, r, dash);
         }
     }
 
@@ -442,16 +465,15 @@ impl PathPainter {
         scratch: &Scratch,
         seg_count: usize,
         closed: bool,
-        is_polygon: bool,
+        caps: [Cap; 2],
         r: f64,
         dash: Option<DashPaint<'_>>,
     ) {
-        let cap = if is_polygon { Cap::Butt } else { self.layout.cap };
         let seam =
             closed.then(|| make_join(scratch.pts[0], scratch.dirs[seg_count - 1], scratch.dirs[0], self.layout, r));
         let mut start = match seam {
             Some((_, first)) => first,
-            None => make_cap(scratch.pts[0], scratch.dirs[0], false, cap, r),
+            None => make_cap(scratch.pts[0], scratch.dirs[0], false, caps[0], r),
         };
         for k in 0..seg_count {
             let a = scratch.pts[k];
@@ -460,7 +482,7 @@ impl PathPainter {
             let (end, next) = if k + 1 < seg_count {
                 make_join(b, u, scratch.dirs[k + 1], self.layout, r)
             } else {
-                seam.unwrap_or_else(|| (make_cap(b, u, true, cap, r), start))
+                seam.unwrap_or_else(|| (make_cap(b, u, true, caps[1], r), start))
             };
             let pattern = dash.map(|d| {
                 let from = scratch.distances[k][1];
@@ -566,6 +588,34 @@ fn make_join(pt: [f64; 2], u_prev: [f64; 2], u_next: [f64; 2], layout: ThinLayou
     };
     let cut = |include| Endpoint { clip: EndClip::half_plane(pt, [bx, by], include), shape, ext, round_pad };
     (cut(end_includes_zero), cut(!end_includes_zero))
+}
+
+/// Keep one bit per pixel center, starting at cx. Round caps have no linear cut.
+#[inline(always)]
+fn short_mask(cx: f64, cy: f64, clip: EndClip, is_end: bool) -> u32 {
+    let EndClip::HalfPlane { origin, dir, include_zero } = clip else {
+        return 0b1111;
+    };
+    // Orient the normal outwards for a strict cut and inwards for an inclusive
+    // cut. Complementing the latter selects s >= 0, including either signed zero.
+    // Adjacent segments therefore test the same four dots and take opposite bits.
+    let [dx, dy] = if is_end == include_zero { [-dir[0], -dir[1]] } else { dir };
+    let y_term = (cy - origin[1]) * dy;
+    let negative = |x: f64| u32::from((x - origin[0]) * dx + y_term < 0.0);
+    let bits = negative(cx) | negative(cx + 1.0) << 1 | negative(cx + 2.0) << 2 | negative(cx + 3.0) << 3;
+    bits ^ (0b1111 * u32::from(include_zero))
+}
+
+#[inline(always)]
+fn clip_short_span(x: i64, width: i64, cy: f64, start: EndClip, end: EndClip) -> Option<(i64, i64)> {
+    debug_assert!(x >= 0 && (1..=4).contains(&width));
+    let cx = x as usize as f64 + 0.5;
+    let bits = short_mask(cx, cy, start, false) & short_mask(cx, cy, end, true) & ((1u32 << width) - 1);
+    // A row intersected with two half-planes is still a single interval.
+    if bits == 0 {
+        return None;
+    }
+    Some((x + i64::from(bits.trailing_zeros()), x + i64::from(u32::BITS - bits.leading_zeros())))
 }
 
 /// Clip integer pixel interval `[rx0, rx1)` on row `cy` by a linear half-plane.
@@ -753,19 +803,26 @@ fn rasterize_segment<const CULL: bool>(
         }
 
         // Clip against start and end half-planes (caps and join bisectors).
-        if let EndClip::HalfPlane { origin, dir, include_zero } = start.clip {
-            (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, false, include_zero);
-            if rx0 >= rx1 {
+        let width = rx1 - rx0;
+        if width <= 4 {
+            let Some(span) = clip_short_span(rx0, width, cy, start.clip, end.clip) else {
                 continue;
+            };
+            (rx0, rx1) = span;
+        } else {
+            if let EndClip::HalfPlane { origin, dir, include_zero } = start.clip {
+                (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, false, include_zero);
+                if rx0 >= rx1 {
+                    continue;
+                }
+            }
+            if let EndClip::HalfPlane { origin, dir, include_zero } = end.clip {
+                (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, true, include_zero);
+                if rx0 >= rx1 {
+                    continue;
+                }
             }
         }
-        if let EndClip::HalfPlane { origin, dir, include_zero } = end.clip {
-            (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, true, include_zero);
-            if rx0 >= rx1 {
-                continue;
-            }
-        }
-
         let yu = y as usize;
         let (rx0, rx1, px_mask) = match mask {
             None => (rx0 as usize, rx1 as usize, None),
@@ -873,6 +930,36 @@ mod tests {
         assert_eq!(s.distances, [[0., 0.], [17000., 0.], [32., 32.]]);
         s.clear_pts();
         assert!(s.distances.is_empty());
+    }
+
+    #[test]
+    fn short_spans_match_sequential_endpoint_clips() {
+        let mut clips = vec![EndClip::None];
+        for dir in [[1., 0.], [-1., 0.], [0., 1.], [-0., -1.], [0.3, -0.7], [-1e-14, 1.]] {
+            for x in [5.5_f64.next_down(), 5.5, 5.5_f64.next_up(), 6.5] {
+                for include in [false, true] {
+                    clips.push(EndClip::half_plane([x, 2.5], dir, include));
+                }
+            }
+        }
+        for &start in &clips {
+            for &end in &clips {
+                for cy in [1.5, 2.5, 3.5] {
+                    for width in 1..=4 {
+                        let (mut lo, mut hi) = (4, 4 + width);
+                        for (clip, is_end) in [(start, false), (end, true)] {
+                            if lo >= hi {
+                                break;
+                            }
+                            if let EndClip::HalfPlane { origin, dir, include_zero } = clip {
+                                (lo, hi) = clip_half_plane(lo, hi, cy, origin, dir, is_end, include_zero);
+                            }
+                        }
+                        assert_eq!(clip_short_span(4, width, cy, start, end), (lo < hi).then_some((lo, hi)));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

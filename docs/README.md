@@ -11,10 +11,19 @@ title: ml2drender documentation
 | Open questions and proposed changes | [Issue index](issues/README.md) |
 | Rendering backends, display lists and a terminal map | [Design proposal](issues/rendering-backends.md) |
 | Renderer measurements, image quality and test coverage | [Report index](measurements/README.md) |
-| Interactive maps and the session API | [React and Svelte roadmap](issues/interactive-map-api.md) |
+| Interactive maps and the session API | [Workflow support](issues/interactive-map-roadmap.md), [ADR 0004 adoption](issues/reactivity.md) and [draft contract](issues/interactive-map-api.md) |
 | Style evaluation and renderer integration | [Integration studies](measurements/integration/README.md) |
 
-The reports come from [ml-style-vm at 833b028](https://github.com/MIERUNE/ml-style-vm/tree/833b0280710a728a5d7ed1e4e47be3052ca1dd3f/docs/render). Each report describes the revisions measured at the time. For the current public API, see the [project README](../README.md).
+Each report describes the revisions measured at the time. For the current public API, see the [project README](../README.md).
+
+## Writing for agents and humans
+
+These records are meant to give coding agents clear principles and verifiable facts to work from while staying natural and easy for humans to read and edit. Do not aim for an artificial word limit; optimize for clear, natural prose and unambiguous boundaries.
+
+- **Separate settled principles, open questions and evidence.** Keep architectural principles and rejected alternatives in `decisions/`, open problems and next checks in `issues/`, and reproducible results in `measurements/`. Mixing them makes it harder for humans to scan and causes agents to mistake old proposals for binding rules.
+- **Write natural prose that states the why.** Explain the trade-off and what not to do in plain language before diving into details. Clear reasoning prevents repeated debates and stops agents from introducing out-of-scope abstractions.
+- **Back claims with reproducible checks.** State the revision, inputs, comparison criteria and commands next to numbers so an agent can verify changes rather than guess.
+- **Keep indexes accurate.** Maintain concise summaries and current status in [index.md](index.md) and each directory's `README.md` so both people and agents can locate the right record quickly without reading unrelated files.
 
 ## Maintaining the records
 
@@ -22,7 +31,7 @@ Keep each prose paragraph on one source line and let the editor wrap it for disp
 
 Use the latest published [Open Knowledge Format (OKF) specification](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md). When a new version is published, review the changes, migrate existing records, update `okf_version` in the [bundle index](index.md) and validate the entire bundle with the matching official validator. Apply these changes together so the declared version matches the records.
 
-Each record has YAML frontmatter with `type`, `title` matching the first heading, and `status`. Use relative links to connect related records.
+Each record has YAML frontmatter with `type`, `title` matching the first heading, and `status`. Guides are maintained in place and omit `status`. Use relative links to connect related records.
 
 1. Open an `Issue` in `issues/<topic>.md` with `status: draft`. Add the question, alternatives and next check to the [issue index](issues/README.md).
 2. Record an experiment as a `Measurement` with `status: stable` under `measurements/` or `measurements/integration/`. Include the revision, inputs, reproduction steps and results. Link it from the issue.

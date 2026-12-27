@@ -15,6 +15,7 @@
 // Compare pixel values on every tile of the first series: --tiles 1024 --paired --pixels
 // Exercise larger outputs, margins and reverse traversal: --tile-grids --paired --pixels --samples 1 --report-only
 // Additional check on a busy machine: --thread-cpu measures CPU time on Node's main thread.
+// --retry-samples N replaces an above-threshold result with N fresh rounds (up to 6 for XYZ).
 // Offline OpenFreeMap snapshot (styles/*.json and cache/<URL with / replaced by %2F>): --omt <dir>
 // Optional styles/americana.json (adapted to the snapshot): --omt <dir> --tiles 1 --filter americana --paired --pixels
 import {execFileSync} from 'node:child_process';
@@ -23,7 +24,7 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSyn
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {change, legend, median, memoryChange, memoryRegressed, needsRetry, pairedChanges, workload} from './bench-report.ts';
+import {change, legend, median, memoryChange, memoryRegressed, pairedChanges, retryRepeats, workload} from './bench-report.ts';
 import {shift, tokyoNames, tokyoView} from './bench-labels.ts';
 import {renderFixture, worldTile} from './render-fixtures.ts';
 import {rgbaDiff} from './rgba-diff.ts';
@@ -93,7 +94,7 @@ interface Renderer {
 }
 // With `crs`, a projected view (`MapRenderer.projected(crs).renderView`) of the same camera.
 const draw = (r: Renderer, view: View, crs?: object) => crs ? r.projected!(crs).renderView(view) : r.renderView ? r.renderView(view) : r.render!(view);
-interface Api {MapRenderer: {init(style: object, options: object): Promise<Renderer>; prototype: Renderer}}
+interface Api {createCache?(): {dispose(): void}; MapRenderer: {init(style: object, options: object): Promise<Renderer>; prototype: Renderer}}
 
 // Synthetic styles. Fixture resources are local://<path under assets>.
 const tile = (z: number, x: number, y: number): [number, number] =>
@@ -250,10 +251,11 @@ const pyramid = (maxZoom: number, options?: Partial<Pick<Tile, 'tileSize' | 'pix
 // renderer that moves to new tiles. `keepParent` also retains one decoded overzoom parent per
 // source, so the next draw can slice a tile during needs(). `cold` times a new renderer's first render.
 // With `then`, prime one renderer with `view` before timing. With `series`, include setup once and
-// render `tiles` XYZ tiles (--tiles N overrides it).
+// render `tiles` XYZ tiles (--tiles N overrides it). `fresh` gives every tile a renderer of its own with a
+// zero TTL and, where the checkout has one, a shared cache: a tile service that keeps nothing else.
 type Case = {name: string; style: string; crs?: object; keepParent?: boolean} & (
-  {view: View; then?: View[]; cold?: boolean; series?: never; tiles?: never}
-  | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never; cold?: never}
+  {view: View; then?: View[]; cold?: boolean; series?: never; tiles?: never; fresh?: never}
+  | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never; cold?: never; fresh?: boolean}
 );
 const countOf = (c: Case) => tileCount || c.tiles || 0;
 const iconView: View = {center: berlin, zoom: 14, width: 1024, height: 1024};
@@ -273,6 +275,7 @@ const cases: Case[] = tileGrids ? [
   // One compiled style drawing many distinct XYZ tiles, as a tile server does.
   {name: 'bright z14–17, 340 XYZ', style: 'bright', ...pyramid(17)},
   {name: 'basic z14–17, 340 XYZ', style: 'basic', ...pyramid(17)},
+  {name: 'bright z14–15, 20 XYZ, new renderer each', style: 'bright', fresh: true, ...pyramid(15)},
   // The fixture sprites are 1x only, so cases with icons use DPR 1. The dense tiles span 1024 px at z15.
   {name: 'bright z14', style: 'bright', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   // Includes what a renderer prepares once: glyphs, sprites, filter and paint plans.
@@ -501,6 +504,7 @@ for (const c of selected) {
   const tiles = countOf(c);
   // See `Case`. With --zero-ttl every draw starts fresh anyway.
   const warm = !c.series && !c.then && !c.cold && !zeroTtl;
+  let repeats = 1;
   const runRound = async (i: number) => {
     // Alternate the order to spread warm-up, JIT and thermal effects.
     const order = i % 2 ? [...runs].reverse() : runs;
@@ -511,16 +515,17 @@ for (const c of selected) {
       for (const run of batch) {
         const hash = i === 0 ? createHash('sha256') : undefined;
         if (warm && run.renderer) {
-          trials.push({run, renderer: run.renderer, elapsed: 0, hash});
+          trials.push({run, renderer: run.renderer, elapsed: 0, hash, cache: undefined});
           continue;
         }
         const init = now();
-        const cache = warm ? {ttlMs: Infinity, tiles: c.keepParent ? 'parent' : 'none'} : {ttlMs: zeroTtl ? 0 : Infinity};
+        const cache = warm ? {ttlMs: Infinity, tiles: c.keepParent ? 'parent' : 'none'}
+          : c.fresh ? {ttlMs: 0, shared: run.v.api.createCache?.()} : {ttlMs: zeroTtl ? 0 : Infinity};
         const renderer = await run.v.api.MapRenderer.init(styles[c.style], {wasm: run.v.module, cache});
         const elapsed = now() - init;
         run.renderer = renderer;
         if (warm) await draw(renderer, c.view!, c.crs);
-        trials.push({run, renderer, elapsed, hash});
+        trials.push({run, renderer, elapsed: c.fresh ? 0 : elapsed, hash, cache});
       }
       if (c.series) {
         // The first sample is in baseline order. Keep only the current tile,
@@ -533,7 +538,10 @@ for (const c of selected) {
             const trial = trials[index];
             if (!trial.renderer.renderTile) throw new Error('--tiles requires renderTile');
             const start = now();
-            const image = await trial.renderer.renderTile(xyz);
+            if (c.fresh) {
+              trial.renderer = trial.run.renderer = await trial.run.v.api.MapRenderer.init(styles[c.style], {wasm: trial.run.v.module, cache: trial.cache});
+            }
+            const image = await trial.renderer.renderTile!(xyz);
             trial.elapsed += now() - start;
             if (tileGrids) {
               if (image.data.byteLength !== 1024 * 1024 * 4) throw new Error(`Unexpected RGBA size in ${c.name}`);
@@ -565,7 +573,7 @@ for (const c of selected) {
           const initial = await draw(renderer, c.view, c.crs);
           hash?.update(initial.data);
         }
-        const views = c.then ?? [c.view];
+        const views = c.then ?? Array<View>(repeats).fill(c.view);
         const start = now();
         for (const view of views) {
           const image = await draw(renderer, view, c.crs);
@@ -580,6 +588,7 @@ for (const c of selected) {
         if (hash) run.hash = hash.digest('hex');
         if (!tileGrids) run.peak = Math.max(run.peak, wasmBytes(renderer));
       }
+      for (const {cache} of trials) if (cache && 'shared' in cache) cache.shared?.dispose();
     }
   };
   for (let i = 0; i < caseSamples + caseWarmups; i++) {
@@ -593,7 +602,14 @@ for (const c of selected) {
     return {medians, pairs, ratios, spreadPercent};
   };
   let summary = summarize();
-  if (caseRetry > 0 && needsRetry(summary.ratios[0], summary.pairs[0], threshold)) {
+  const retry = caseRetry > 0 && retryRepeats(summary.ratios[0], threshold, warm, summary.medians);
+  if (retry) {
+    repeats = retry;
+    // Keep the initial RGBA hash and peak memory across both passes.
+    for (const run of runs) {
+      run.times.length = 0;
+      run.first.length = 0;
+    }
     const startRound = caseSamples + caseWarmups;
     for (let i = 0; i < caseRetry; i++) {
       await runRound(startRound + i);
@@ -627,7 +643,8 @@ for (const c of selected) {
     const faster = pairs[i].filter((d) => d < 0).length;
     return `${label} (${faster}/${pairs[i].length})`;
   });
-  rows.push(`| ${c.name} | ${medians.map((m) => m.toFixed(1)).join(' | ')} | ${changes.join(' | ')} | ${spreadPercent}% | ${same ? 'Identical' : '**Changed**'} |`);
+  const note = retry ? ` (retry ×${repeats})` : '';
+  rows.push(`| ${c.name}${note} | ${medians.map((m) => m.toFixed(1)).join(' | ')} | ${changes.join(' | ')} | ${spreadPercent}% | ${same ? 'Identical' : '**Changed**'} |`);
   if (c.series) {
     if (pixels) {
       const diffs = runs.slice(1).map((r) => `${r.changed} / ${r.maxRgba} / ${r.maxPremul}`);
@@ -669,7 +686,7 @@ Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources 
   ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. Time per tile includes initialization and the first render.`
   : 'After two warmups, each run measures a render of new tiles on a renderer that has drawn the view once and drops its tiles after each render (compiled style, sprites and glyphs stay). Parent cases keep one overzoom parent per source. Cold start measures a new renderer\'s first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 9 runs after one warmup); their time per tile includes initialization.'}
 
-Times are per render in ms. ${paired ? 'Changes use the median of paired time ratios (faster runs / total). XYZ runs alternate per tile. ' : ''}${retrySamples ? `Inconclusive regressions above ${(threshold * 100).toFixed(0)}% re-run ${retrySamples} extra rounds before failing. ` : ''}Peak WASM memory gate: ${(memoryThreshold * 100).toFixed(0)}% (>= 1 MiB). ${legend} RGBA compares the first run against ${base.name}. Node ${process.version}.`);
+Times are per render in ms. ${paired ? 'Changes use the median of paired time ratios (faster runs / total). XYZ runs alternate per tile. ' : ''}${retrySamples ? `Above ${(threshold * 100).toFixed(0)}%, only the ${retrySamples} fresh rounds count (up to 6 for XYZ). Retry ×N means N renders per timed sample for warm single views. ` : ''}Peak WASM memory gate: ${(memoryThreshold * 100).toFixed(0)}% (>= 1 MiB). ${legend} RGBA compares the first run against ${base.name}. Node ${process.version}.`);
 if (caseMemoryRegressions.length) {
   console.log(`\nPer-case peak WASM memory increases (> ${(memoryThreshold * 100).toFixed(0)}% and >= 1 MiB):\n${caseMemoryRegressions.map((s) => `- ${s}`).join('\n')}`);
 }

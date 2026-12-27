@@ -119,6 +119,22 @@ fn decode_png(mut reader: png::Reader<std::io::Cursor<&[u8]>>) -> Option<Image> 
     Some(Image { w: info.width as usize, h: info.height as usize, data })
 }
 
+/// Straight RGBA8 decoded by the host, borrowed while a resource is delivered.
+#[derive(Clone, Copy)]
+pub(crate) struct Decoded<'a> {
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) data: &'a [u8],
+}
+
+impl<'a> Decoded<'a> {
+    /// `None` unless `data` is tightly packed for a nonempty `w`×`h` image.
+    pub fn new(w: usize, h: usize, data: &'a [u8]) -> Option<Self> {
+        let len = w.checked_mul(h)?.checked_mul(4)?;
+        (len != 0 && len == data.len()).then_some(Self { w, h, data })
+    }
+}
+
 /// One mip level: premultiplied RGBA8.
 pub(crate) struct Level {
     pub(crate) w: usize,
@@ -137,6 +153,10 @@ pub enum Filter {
 }
 
 impl Texture {
+    pub(crate) fn bytes(&self) -> usize {
+        self.levels.iter().map(|l| l.px.len() * 4).sum()
+    }
+
     /// Decode a raster tile directly into its first mip level when opaque.
     pub(crate) fn decode_tile(bytes: &[u8]) -> Option<Self> {
         let img = if bytes.starts_with(b"\x89PNG") {
@@ -167,8 +187,15 @@ impl Texture {
 
     /// `premultiplyAlpha` (rounded) on upload; `mipmaps` like `gl.generateMipmap` (box filter).
     pub fn new(img: &Image, mipmaps: bool) -> Texture {
-        let px = img
-            .data
+        Self::from_rgba(img.w, img.h, &img.data, mipmaps)
+    }
+
+    pub(crate) fn from_decoded(img: Decoded<'_>, mipmaps: bool) -> Texture {
+        Self::from_rgba(img.w, img.h, img.data, mipmaps)
+    }
+
+    fn from_rgba(w: usize, h: usize, data: &[u8], mipmaps: bool) -> Texture {
+        let px = data
             .as_chunks::<4>()
             .0
             .iter()
@@ -178,7 +205,7 @@ impl Texture {
                 [m(p[0]), m(p[1]), m(p[2]), p[3]]
             })
             .collect();
-        Self::from_level(Level { w: img.w.max(1), h: img.h.max(1), px }, mipmaps)
+        Self::from_level(Level { w: w.max(1), h: h.max(1), px }, mipmaps)
     }
 
     fn from_level(base: Level, mipmaps: bool) -> Self {

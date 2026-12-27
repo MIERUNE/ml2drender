@@ -43,7 +43,7 @@ Each cell gives the median elapsed milliseconds for **four uncached tiles throug
 
 For a single 512 px tile, median decode and transfer times were 1.21 / 1.21 ms for Wasm JPEG and 0.93 / 0.92 ms for WebCodecs JPEG. For WebP they were 5.94 / 5.98 ms and 3.32 / 3.34 ms. The single-tile estimate divides each four-tile serial loop by four. The concurrent test reserves all four output buffers before awaiting any decoder, requiring 4 MiB of RGBA storage for four 512 px tiles. A real application must keep the Wasm memory views valid while copies are pending.
 
-WebCodecs matched the Wasm output exactly on these opaque lossy WebP inputs. The JPEG frames differed in 23.2–23.7% of pixels. Mean absolute error across RGB channels was 0.28–0.29 on a 0–255 scale, with a maximum of 39. The instrumented module's original Rust path matched the unmodified module. Results cover eight satellite samples per format from a single browser and exclude transparent imagery, lossless WebP, elevation data and cached frames.
+WebCodecs matched the Wasm output exactly on these opaque lossy WebP inputs, which Chrome encoded. It did not on tiles from `cwebp` (see [host image decoding](../host-image-decoding.md#why-not-imagedecoder)). The JPEG frames differed in 23.2–23.7% of pixels. Mean absolute error across RGB channels was 0.28–0.29 on a 0–255 scale, with a maximum of 39. The instrumented module's original Rust path matched the unmodified module. Results cover eight satellite samples per format from a single browser and exclude transparent imagery, lossless WebP, elevation data and cached frames.
 
 ### Reproduce the browser comparison
 

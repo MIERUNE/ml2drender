@@ -1,6 +1,6 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  createMapSession, createMercatorMotion, fitMercatorBounds, MapRenderer, transformMercatorView,
+  createCache, createMapSession, createMercatorMotion, fitMercatorBounds, MapRenderer, transformMercatorView,
   type FeatureQueryResult, type InitOptions, type LayerEdit, type MapImage, type View,
 } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
@@ -139,3 +139,13 @@ MapRenderer.init({ version: 8, sources: {}, layers: [] }, { wasm });
 MapRenderer.init('https://example.com/style.json', { wasm });
 // @ts-expect-error Style Spec version must be 8.
 MapRenderer.init({ version: 7, sources: {}, layers: [] });
+
+async function sharedRender(style: StyleSpecification) {
+  using shared = createCache({ styleBytes: 16 << 20, glyphBytes: 4 << 20 });
+  const r = await MapRenderer.init(style, {wasm, cache: {ttlMs: 0, shared}});
+  try {
+    return await r.renderTile({z: 0, x: 0, y: 0});
+  } finally {
+    r.dispose();
+  }
+}

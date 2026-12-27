@@ -1218,7 +1218,7 @@ impl Scan {
     /// Calls `f(y, x0, x1, count)` for the pixels of each row that the triangles behind `outline` cover:
     /// `Setup::runs` of each of them, with the number of covering triangles. `outline` is
     /// `triangle_outline` of triangles with corners `p`, which wind around their interior
-    /// clockwise on screen (y down) unless `mirrored`.
+    /// clockwise on screen (y down). No view mirrors the map.
     ///
     /// The outline's edges are tested like the triangles' own (`edge_cut`), and the edges they
     /// share decide nothing: the two triangles of one get exactly negated values. A triangle
@@ -1231,7 +1231,6 @@ impl Scan {
         clip: [usize; 4],
         p: &[[f64; 2]],
         outline: &[[u32; 2]],
-        mirrored: bool,
         mut f: impl FnMut(usize, usize, usize, usize),
     ) -> bool {
         const LIMIT: f64 = (1 << 20) as f64;
@@ -1255,7 +1254,7 @@ impl Scan {
                 continue;
             }
             // A left edge runs up the screen.
-            let winding = if (b[1] < a[1]) != mirrored { 1 } else { -1 };
+            let winding = if b[1] < a[1] { 1 } else { -1 };
             let (min_y, max_y) = if b[1] > a[1] { (a[1], b[1]) } else { (b[1], a[1]) };
             // Rows whose center is below the upper end and not below the lower one: a center
             // level with a corner belongs to what is above it (bottom edges are included).
@@ -1693,7 +1692,7 @@ mod tests {
         let points = [[0., 0.], [8., 0.], [8., 6.], [0., 6.], [3., 2.], [3., 4.], [5., 4.], [5., 2.]];
         let outline = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4]];
         let mut rows = Vec::new();
-        assert!(Scan::default().runs([1, 1, 7, 5], &points, &outline, false, |y, x0, x1, _| rows.push((y, x0, x1))));
+        assert!(Scan::default().runs([1, 1, 7, 5], &points, &outline, |y, x0, x1, _| rows.push((y, x0, x1))));
         assert_eq!(rows, [(1, 1, 7), (2, 1, 3), (2, 5, 7), (3, 1, 3), (3, 5, 7), (4, 1, 7)]);
     }
 

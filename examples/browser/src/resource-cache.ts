@@ -21,7 +21,7 @@ function lifetime(response: Response): number {
 
 // Each worker creates a fresh loader on a style change. The renderer already
 // coalesces concurrent requests; only completed responses are kept here.
-export function resourceLoader() {
+export function resourceLoader(maxBytes = MAX_BYTES) {
   const entries = new Map<string, { bytes: Uint8Array<ArrayBuffer>; expires: number }>();
   let size = 0;
   function drop(url: string) {
@@ -31,7 +31,8 @@ export function resourceLoader() {
       size -= entry.bytes.byteLength;
     }
   }
-  return async (url: string) => {
+  return async (url: string, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
     const now = performance.now();
     const hit = entries.get(url);
     if (hit && now < hit.expires) {
@@ -40,17 +41,18 @@ export function resourceLoader() {
       return hit.bytes;
     }
     drop(url);
-    const response = await fetch(url);
+    const response = await fetch(url, { signal });
     if (!response.ok) {
       await response.body?.cancel();
       if (response.status === 404) return null;
       throw new Error(`Resource fetch failed: HTTP ${response.status} ${url}`);
     }
-    const expires = now + lifetime(response);
+    const expires = maxBytes ? now + lifetime(response) : 0;
     const bytes = new Uint8Array(await response.arrayBuffer());
-    if (url.length <= 4096 && bytes.byteLength <= MAX_BYTES && expires > performance.now()) {
+    signal?.throwIfAborted();
+    if (url.length <= 4096 && bytes.byteLength <= maxBytes && expires > performance.now()) {
       drop(url);
-      while (entries.size >= MAX_ENTRIES || size + bytes.byteLength > MAX_BYTES) {
+      while (entries.size >= MAX_ENTRIES || size + bytes.byteLength > maxBytes) {
         drop(entries.keys().next().value!);
       }
       entries.set(url, { bytes, expires });

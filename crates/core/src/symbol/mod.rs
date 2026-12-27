@@ -6,6 +6,7 @@ mod bidi;
 mod crossfade;
 pub mod draw;
 pub mod fade;
+pub mod glyph_cache;
 pub mod glyphs;
 pub mod layout;
 #[cfg(feature = "font-faces")]

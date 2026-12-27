@@ -54,6 +54,7 @@ const allocated: number[] = [];
 const freed: number[] = [];
 let trap = false;
 let encodeTrap = false;
+let creationTrap = false;
 let instances = 0;
 try {
   WebAssembly.instantiate = (async (m: WebAssembly.Module) => {
@@ -71,6 +72,10 @@ try {
         freed.push(handle);
         api.style_free(handle);
         assert.equal(api.renderer_from_style(handle, 0, 0, 0, 0, 8, 8, 1, 0, 0), 0);
+      },
+      renderer_from_style(...args: number[]) {
+        if (creationTrap) throw new WebAssembly.RuntimeError('simulated creation trap');
+        return api.renderer_from_style(...args);
       },
       renderer_render(...args: number[]) {
         if (trap) throw new WebAssembly.RuntimeError('simulated render trap');
@@ -124,6 +129,34 @@ try {
   await uncached.renderView(small);
   assert.equal(allocated.length, before, 'reuse is opt-in');
 
+  // Pad the key without building thousands of real layers. Two of these
+  // snapshots fit together, but a third exceeds the byte budget before the
+  // four-entry limit. A hit must still refresh the eviction order.
+  const large = async (color: string, mib = 2) => {
+    const r = await MapRenderer.init({ ...background(color), name: 'x'.repeat(mib * 1024 * 1024) }, shared);
+    const result = await r.renderView(small);
+    r.dispose();
+    return result.data;
+  };
+  const start = allocated.length;
+  assert.deepEqual(await large('red'), image.data);
+  await large('blue');
+  const blue = allocated.at(-1)!;
+  await large('red');
+  assert.equal(allocated.length, start + 2);
+  await large('green');
+  assert.ok(freed.includes(blue), 'byte pressure evicts the least recently used handle');
+  await large('red');
+  assert.equal(allocated.length, start + 3);
+
+  // A single oversized style can render, but owns only a temporary handle.
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await large('red', 6), image.data);
+    assert.equal(freed.at(-1), allocated.at(-1));
+  }
+  await large('red');
+  assert.equal(allocated.length, start + 5, 'oversized styles bypass the cache without displacing hot entries');
+
   trap = true;
   await assert.rejects(red.renderView(small), WebAssembly.RuntimeError);
   trap = false;
@@ -142,7 +175,57 @@ try {
   await assert.rejects(enc.renderView(small), /crashed/);
   assert.deepEqual((await draw('red')).data, image.data);
   assert.equal(instances, 3, 'encoding trap triggers a clean replacement instance');
+
+  const freeCount = freed.length;
+  creationTrap = true;
+  await assert.rejects(large('red', 6), /simulated creation trap/);
+  creationTrap = false;
+  assert.equal(freed.length, freeCount, 'a trapped allocator must not free temporary handles');
+  assert.deepEqual((await draw('red')).data, image.data);
+  assert.equal(instances, 4);
 } finally {
   WebAssembly.instantiate = instantiate;
 }
 console.log('ok: shared style handles, eviction, opt-out and recovery');
+
+// A renderer waiting for its next resource must not hold an output that the
+// others could draw into. Each 512 px tile at 2x needs 4 MiB.
+{
+  const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+  const start = async () => {
+    const steps = ['source.json', 'tile/0/0/0'].map(url => ({
+      url, asked: Promise.withResolvers<void>(), reply: Promise.withResolvers<Uint8Array | null>(),
+    }));
+    const r = await MapRenderer.init({
+      version: 8, sources: { v: { type: 'vector', url: 'source.json' } },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': 'red' } },
+        { id: 'f', type: 'fill', source: 'v', 'source-layer': 'a' },
+      ],
+    }, { wasm, cache: { ttlMs: 0 }, loadResource: url => {
+      const step = steps.find(s => s.url === url)!;
+      step.asked.resolve();
+      return step.reply.promise;
+    } });
+    const image = r.renderTile({ z: 0, x: 0, y: 0, tileSize: 512, pixelRatio: 2 });
+    await steps[0]!.asked.promise;
+    return {
+      size: () => memory(r).buffer.byteLength,
+      source: async () => {
+        steps[0]!.reply.resolve(new TextEncoder().encode('{"tiles":["tile/{z}/{x}/{y}"],"maxzoom":0}'));
+        await steps[1]!.asked.promise;
+      },
+      tile: async () => { steps[1]!.reply.resolve(null); return (await image).data; },
+    };
+  };
+  const draws = [];
+  for (let i = 0; i < 4; i++) draws.push(await start());
+  await draws[0]!.source();
+  const reference = await draws[0]!.tile();
+  const size = draws[0]!.size();
+  // The rest now wait for tiles together, then draw one after another.
+  for (const draw of draws.slice(1)) await draw.source();
+  for (const draw of draws.slice(1).reverse()) assert.deepEqual(await draw.tile(), reference);
+  assert.equal(draws[0]!.size(), size, 'waiting renderers hold no output');
+  console.log(`ok: 4 overlapping 2x tiles in ${(size / 2 ** 20).toFixed(1)} MiB of WASM memory`);
+}

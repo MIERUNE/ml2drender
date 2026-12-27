@@ -33,12 +33,13 @@ test('abort drops queued tiles and closes late images without releasing a busy s
   obsolete.abort();
   await Promise.all(cancelled);
   const result = pool.getTile({ ...tile, source: 'roads' }, { projjson: {} }, live.signal);
-  assert.deepEqual(posted.map(m => m.kind), ['init', 'render', 'render']);
+  assert.deepEqual(posted.map(m => m.kind), ['init', 'render', 'render', 'cancel', 'cancel']);
+  assert.deepEqual(posted.slice(3), [1, 2].map(id => ({ kind: 'cancel', generation: 1, id })));
   let closed = 0;
   const bitmap = { close: () => closed++ } as ImageBitmap;
   for (const id of [1, 2]) reply({ kind: 'image', generation: 1, id, bitmap, renderMs: 0 });
   assert.equal(closed, 2);
-  assert.deepEqual(posted.map(m => m.kind), ['init', 'render', 'render', 'source']);
+  assert.deepEqual(posted.map(m => m.kind), ['init', 'render', 'render', 'cancel', 'cancel', 'source']);
   const data = new ArrayBuffer(1);
   reply({ kind: 'source', generation: 1, id: 4, data, renderMs: 0 });
   assert.equal((await result).data, data);

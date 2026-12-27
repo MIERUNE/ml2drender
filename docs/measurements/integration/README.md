@@ -5,7 +5,7 @@ title: Renderer integration
 
 # Renderer integration
 
-The [renderer roadmap](../../issues/renderer-cooperation-and-roadmap.md) tracks open questions. [ADR 0001](../../decisions/0001-gl-js-compatible-defaults-and-quality-options.md) records the rendering defaults.
+The [renderer roadmap](../../issues/renderer-cooperation-and-roadmap.md) tracks open questions. [ADR 0002](../../decisions/0002-gl-js-compatible-rendering.md) records the rendering defaults.
 
 ## Frame measurements
 
