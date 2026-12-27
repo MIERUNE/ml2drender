@@ -4291,6 +4291,128 @@ pub(crate) fn constant_layer_paint_extent(
     (pad_px.is_finite() && tr[0].is_finite() && tr[1].is_finite()).then_some((pad_px, tr))
 }
 
+/// Whether any geometry-sizing paint property of `layer` depends on `feature-state`
+/// (requiring both pre- and post-mutation dirty bounds and a per-layer `LayerIndex` refresh).
+pub(crate) fn layer_size_depends_on_feature_state(layer: &Layer) -> bool {
+    use crate::LayerType;
+    use crate::expression::{analysis::Dependencies as D, style::Paint};
+    match layer.layer_type() {
+        LayerType::Circle => {
+            layer.paint(Paint::CircleRadius).dependencies().contains(D::FEATURE_STATE)
+                || layer.paint(Paint::CircleStrokeWidth).dependencies().contains(D::FEATURE_STATE)
+        }
+        LayerType::Line => {
+            layer.paint(Paint::LineWidth).dependencies().contains(D::FEATURE_STATE)
+                || layer.paint(Paint::LineGapWidth).dependencies().contains(D::FEATURE_STATE)
+                || layer.paint(Paint::LineOffset).dependencies().contains(D::FEATURE_STATE)
+                || layer.paint(Paint::LineBlur).dependencies().contains(D::FEATURE_STATE)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `feature-state` can change what queries find in `layer`: the size of its shapes, or
+/// whether a fill's pattern resolves (`query_fill` leaves out polygons without their image).
+pub(crate) fn layer_queries_depend_on_feature_state(layer: &Layer) -> bool {
+    use crate::expression::{analysis::Dependencies as D, style::Paint};
+    layer_size_depends_on_feature_state(layer)
+        || (layer.layer_type() == &crate::LayerType::Fill
+            && layer.paint(Paint::FillPattern).dependencies().contains(D::FEATURE_STATE))
+}
+
+/// World-space translation `[tx, ty]` for a dirty-region-eligible layer type (`Circle`, `Fill`, `Line`).
+/// Returns `None` for unsupported layer types (e.g. `Symbol`, `Heatmap`) or non-finite values.
+pub(crate) fn layer_paint_translate(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Option<[f64; 2]> {
+    use crate::LayerType;
+    use crate::expression::style::Paint;
+    let kind = match layer.layer_type() {
+        LayerType::Circle => "circle",
+        LayerType::Fill => {
+            if layer.paint_properties().is_set(Paint::FillRoundedCornerDistance) {
+                return None;
+            }
+            "fill"
+        }
+        LayerType::Line => "line",
+        _ => return None,
+    };
+    let tr = ctx.translate(layer, kind, tile);
+    (tr[0].is_finite() && tr[1].is_finite()).then_some(tr)
+}
+
+/// Evaluate conservative physical-pixel paint padding for one matched source feature `f` in `layer`.
+///
+/// Returns `Ok(None)` when `f` is excluded by `layer.filter()`, `Ok(Some(pad_px))` with the
+/// conservative paint padding under the current `ctx` state, or `Err(())` when the layer is
+/// ineligible (transitioning, unsupported type, or non-finite size).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn feature_layer_paint_pad_px(
+    layer: &Layer,
+    ctx: &Ctx,
+    tile: &RenderTile,
+    extent: u32,
+    feat_index: usize,
+    f: &crate::mvt::Feature,
+    transitioning: bool,
+) -> Result<Option<f64>, ()> {
+    use crate::LayerType;
+    use crate::expression::style::{Layout, Paint};
+    if transitioning || extent == 0 {
+        return Err(());
+    }
+    let scale = EXTENT / extent as f64;
+    let canonical = Ctx::canonical(tile);
+    let mut id = f.id.clone();
+    let mut feature = ex::Feature::new(f.properties.clone());
+    feature.id = id.as_ref().map(crate::mvt::FeatureId::to_value);
+    feature.geometry_type = Some(geometry_type(f.ty));
+    let input = HostShape { geometry: &f.geometry, ty: f.ty, scale, tile: canonical };
+    let row = ex::spatial::SpatialRow::new(feat_index, &input);
+    if let Some(filter) = layer.filter() {
+        let zoom = tile.overscaled_z as f64;
+        let eval_ctx = ctx.eval_context(zoom).with_feature(&feature);
+        if !filter.evaluate_spatial(&eval_ctx, &row).is_truthy() {
+            return Ok(None);
+        }
+    }
+    let needs_geometry = ctx
+        .bucket_inputs
+        .and_then(|b| b.get(&layer.bucket_id))
+        .map_or_else(|| BucketInputs::retains_geometry(layer), |g| g.geometry_readers != 0);
+    let spatial = needs_geometry.then(|| Box::new(input.store()));
+    layer.promote_bucket_id(&mut feature);
+    if layer.promote_id.is_some() {
+        id = feature.id.clone().map(crate::mvt::FeatureId::from);
+    }
+    let bf = BucketFeature { feature, id, ty: f.ty, sort_key: 0.0, index: feat_index, spatial };
+    let dpr = ctx.transform.pixel_ratio;
+    let pad = match layer.layer_type() {
+        LayerType::Circle => {
+            let r = num(&ctx.paint(layer, Paint::CircleRadius, Some(&bf), tile));
+            let sw = num(&ctx.paint(layer, Paint::CircleStrokeWidth, Some(&bf), tile));
+            circle_paint_pad_px(r, sw, dpr).ok_or(())?
+        }
+        LayerType::Fill => {
+            if layer.paint_properties().is_set(Paint::FillRoundedCornerDistance) {
+                return Err(());
+            }
+            FILL_PAINT_PAD_PX
+        }
+        LayerType::Line => {
+            let width = num(&ctx.paint(layer, Paint::LineWidth, Some(&bf), tile));
+            let gap = num(&ctx.paint(layer, Paint::LineGapWidth, Some(&bf), tile));
+            let offset = num(&ctx.paint(layer, Paint::LineOffset, Some(&bf), tile));
+            let blur = num(&ctx.paint(layer, Paint::LineBlur, Some(&bf), tile));
+            let join = ctx.layout(layer, Layout::LineJoin, Some(&bf), tile);
+            let miter = num(&ctx.layout(layer, Layout::LineMiterLimit, Some(&bf), tile));
+            let round = num(&ctx.layout(layer, Layout::LineRoundLimit, Some(&bf), tile));
+            line_paint_pad_px(width, gap, offset, blur, join.as_str(), miter, round, dpr).ok_or(())?
+        }
+        _ => return Err(()),
+    };
+    Ok(Some(pad))
+}
+
 pub use line::{draw_line, query_line};
 
 // A map-aligned circle on a globe uses the same subdivided tangent plane
