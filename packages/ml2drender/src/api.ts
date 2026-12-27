@@ -69,11 +69,11 @@ export interface Crs {
   /**
    * PROJJSON of a geographic or projected CRS (or of a bound or compound CRS of one). Supported methods: Transverse
    * Mercator, Mercator, Pseudo Mercator, Lambert Conic Conformal, Albers Equal Area, Equidistant Conic, Polar and
-   * Oblique Stereographic, Hotine Oblique Mercator, Krovak (North Orientated), Cassini-Soldner, American Polyconic,
+   * Oblique Stereographic, Hotine Oblique Mercator, Krovak, Colombia Urban, Cassini-Soldner, American Polyconic,
    * Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical,
-   * Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Aitoff, Hammer,
-   * Eckert IV and VI, Gnomonic, Vertical Perspective (spherical), Miller Cylindrical and PROJ's Geostationary
-   * Satellite, without datum shifts.
+   * Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Aitoff, Hammer, Eckert IV
+   * and VI, Gnomonic, Vertical Perspective (spherical), Miller Cylindrical and PROJ's Geostationary Satellite, without
+   * datum shifts. Coordinates are east and north: negate those of a CRS that counts to the west or south.
    */
   projjson: object;
   /**

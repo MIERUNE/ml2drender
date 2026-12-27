@@ -233,7 +233,7 @@ impl Sinu {
 /// `(lam, phi)` whose `forward` is `xy`, by Newton's method from `guess` with a central-difference
 /// Jacobian; NaN if it does not converge (e.g. outside the projection's outline). For methods
 /// whose exact inverse is iterative anyway.
-fn newton(forward: impl Fn(f64, f64) -> [f64; 2], xy: [f64; 2], tol: f64, mut g: [f64; 2]) -> [f64; 2] {
+pub(super) fn newton(forward: impl Fn(f64, f64) -> [f64; 2], xy: [f64; 2], tol: f64, mut g: [f64; 2]) -> [f64; 2] {
     const H: f64 = 1e-7;
     for _ in 0..40 {
         let f = forward(g[0], g[1]);

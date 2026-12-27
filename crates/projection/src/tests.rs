@@ -925,3 +925,71 @@ fn azimuthal_equidistant_drawing_inverse_matches_the_exact_geodesics() {
         }
     }
 }
+
+#[test]
+fn national_grids_match_their_definitions() {
+    // PROJ 9.8.1 with the parameters of the EPSG code, or the example of EPSG Guidance Note 7-2 where PROJ has
+    // no such method (variant C) or leaves out a term (Belgium). Those are to 1 cm of rounded angles.
+    // Westings and southings are negated.
+    let bessel = r#""semi_major_axis":6377397.155,"inverse_flattening":299.1528128"#;
+    let grs80 = r#""semi_major_axis":6378137,"inverse_flattening":298.257222101"#;
+    let intl = r#""semi_major_axis":6378388,"inverse_flattening":297"#;
+    #[rustfmt::skip]
+    let cases: &[(&str, &str, &[(&str, f64)], [f64; 2], [f64; 2], f64)] = &[
+        // EPSG:2048, 9549, 5513, 31300, 2985, 6247 and ESRI:102037.
+        ("Transverse Mercator (South Orientated)", WGS84, &[("Longitude of natural origin", 19.)], [18.5, -33.9], [-46246.67499191615, -3752681.842487887], 1e-6),
+        ("Transverse Mercator (South Orientated)", WGS84, &[("Longitude of natural origin", 19.)], [20., -30.], [96488.74806621579, -3320534.4365313267], 1e-6),
+        ("Lambert Conic Conformal (1SP variant B)", grs80, &[("Latitude of natural origin", 44.3791666666667), ("Latitude of false origin", 45.1833333333333), ("Longitude of false origin", 6.81666666666667), ("Easting at false origin", 150000.), ("Northing at false origin", 50000.)], [6., 45.2], [85827.29529258815, 52172.31554202217], 1e-6),
+        ("Krovak", bessel, &[("Latitude of projection centre", 49.5), ("Longitude of origin", 24.8333333333333), ("Co-latitude of cone axis", 30.2881397527778), ("Latitude of pseudo standard parallel", 78.5), ("Scale factor on pseudo standard parallel", 0.9999)], [14.42, 50.09], [-742949.4309913641, -1042796.9661625588], 1e-6),
+        ("Lambert Conic Conformal (2SP Belgium)", intl, &[("Latitude of false origin", 90.), ("Longitude of false origin", 4.35693972222222), ("Latitude of 1st standard parallel", 49.8333333333333), ("Latitude of 2nd standard parallel", 51.1666666666667), ("Easting at false origin", 150000.01256), ("Northing at false origin", 5400088.4378)], [5.807370277777778, 50.6795725], [251763.20, 153034.13], 1e-2),
+        ("Polar Stereographic (variant C)", intl, &[("Latitude of standard parallel", -67.), ("Longitude of origin", 140.), ("Easting at false origin", 300000.), ("Northing at false origin", 200000.)], [140.0714, -66.60522777777778], [303169.52, 244055.72], 1e-2),
+        ("Colombia Urban", grs80, &[("Latitude of natural origin", 4.68048611111111), ("Longitude of natural origin", -74.1465916666667), ("False easting", 92334.879), ("False northing", 109320.965), ("Projection plane origin height", 2550.)], [-74.25, 4.8], [80859.03296027493, 122543.1742925066], 1e-6),
+        ("Orthographic (Spherical)", WGS84, &[("Latitude of natural origin", -90.)], [30., -60.], [1594534.25, 2761814.335408735], 1e-6),
+    ];
+    for &(method, ellipsoid, params, lnglat, xy, tol) in cases {
+        let p = Projection::parse(&projected(method, ellipsoid, params)).unwrap();
+        let f = p.forward(lnglat[0], lnglat[1]);
+        assert!(close(f, xy, tol), "{method}: {lnglat:?} → {f:?}, expected {xy:?}");
+        let i = p.inverse(f).unwrap();
+        assert!(close(i, lnglat, 1e-9), "{method}: {f:?} → {i:?}, expected {lnglat:?}");
+    }
+    // False origins of axes to the west and south turn with them.
+    let [m, k] = [
+        ("Transverse Mercator (South Orientated)", "Transverse Mercator"),
+        ("Lambert Conic Conformal (West Orientated)", "Lambert Conic Conformal (1SP)"),
+    ]
+    .map(|(turned, plain)| {
+        let origin = |x, y| [("Latitude of natural origin", 70.5), ("False easting", x), ("False northing", y)];
+        let south = if turned.contains("South") { -1.0 } else { 1.0 };
+        let [a, b] = [(turned, origin(100., 7.)), (plain, origin(-100., 7. * south))]
+            .map(|(m, o)| Projection::parse(&projected(m, WGS84, &o)).unwrap().forward(2., 71.));
+        (a, b)
+    });
+    assert_eq!(m.0, m.1);
+    assert_eq!(k.0, k.1);
+    // Michigan scales the ellipsoid, and with it the distances from the apex.
+    let michigan = [
+        ("Latitude of false origin", 43.3166666666667),
+        ("Latitude of 1st standard parallel", 44.1833333333333),
+        ("Latitude of 2nd standard parallel", 45.7),
+    ];
+    let scaled: Vec<_> = michigan.into_iter().chain([("Ellipsoid scaling factor", 1.0000382)]).collect();
+    let [a, b] =
+        [("Lambert Conic Conformal (2SP Michigan)", &scaled[..]), ("Lambert Conic Conformal (2SP)", &michigan)]
+            .map(|(m, o)| Projection::parse(&projected(m, WGS84, o)).unwrap().forward(-2., 45.));
+    assert!(close(a, b.map(|v| v * 1.0000382), 1e-6));
+}
+
+#[test]
+fn colombia_urban_has_one_answer_everywhere() {
+    let bogota = &[("Latitude of natural origin", 4.68), ("Projection plane origin height", 2550.)];
+    let city = Projection::parse(&projected("Colombia Urban", WGS84, bogota)).unwrap();
+    for lat in (-80..=80).step_by(10) {
+        for lng in (-180..=180).step_by(15) {
+            let [lng, lat] = [lng, lat].map(f64::from);
+            let back = city.inverse(city.forward(lng, lat)).unwrap_or_else(|| panic!("{lng} {lat}"));
+            let turn = (back[0] - lng + 180.).rem_euclid(360.) - 180.;
+            assert!(turn.abs() < 1e-8 && (back[1] - lat).abs() < 1e-8, "{lng} {lat}: {back:?}");
+        }
+    }
+}

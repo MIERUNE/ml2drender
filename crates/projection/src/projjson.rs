@@ -10,6 +10,9 @@ const CYLINDRICAL: &[(u64, &str)] = &[(8801, "lat_0"), (8823, "lat_ts"), (8802, 
 
 const WORLD: &[(u64, &str)] = &[(8802, "lon_0"), (8806, "x_0"), (8807, "y_0")];
 
+const KROVAK: &[(u64, &str)] =
+    &[(8811, "lat_0"), (8833, "lon_0"), (1036, "alpha"), (8818, "lat_ts"), (8819, "k_0"), (8806, "x_0"), (8807, "y_0")];
+
 const METHODS: &[MethodDef] = &[
     (
         9838,
@@ -106,20 +109,7 @@ const METHODS: &[MethodDef] = &[
     (1029, "Equidistant Cylindrical (Spherical)", "eqc +R_A", CYLINDRICAL),
     (1125, "Azimuthal Equidistant", "aeqd", &[(8801, "lat_0"), (8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
     (9840, "Orthographic", "ortho", &[(8801, "lat_0"), (8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
-    (
-        1041,
-        "Krovak (North Orientated)",
-        "krovak",
-        &[
-            (8811, "lat_0"),
-            (8833, "lon_0"),
-            (1036, "alpha"),
-            (8818, "lat_ts"),
-            (8819, "k_0"),
-            (8806, "x_0"),
-            (8807, "y_0"),
-        ],
-    ),
+    (1041, "Krovak (North Orientated)", "krovak", KROVAK),
     (9806, "Cassini-Soldner", "cass", &[(8801, "lat_0"), (8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
     (
         1027,
@@ -137,6 +127,66 @@ const METHODS: &[MethodDef] = &[
     (9835, "Lambert Cylindrical Equal Area", "cea", CYLINDRICAL),
     (9834, "Lambert Cylindrical Equal Area (Spherical)", "cea +R_A", CYLINDRICAL),
     (9823, "Equidistant Cylindrical (Spherical)", "eqc", CYLINDRICAL),
+    (
+        9808,
+        "Transverse Mercator (South Orientated)",
+        "tmerc +west +south",
+        &[(8801, "lat_0"), (8802, "lon_0"), (8805, "k_0"), (8806, "x_0"), (8807, "y_0")],
+    ),
+    (
+        1111,
+        "Transverse Mercator 3D",
+        "tmerc",
+        &[(8801, "lat_0"), (8802, "lon_0"), (8805, "k_0"), (8806, "x_0"), (8807, "y_0")],
+    ),
+    (
+        9826,
+        "Lambert Conic Conformal (West Orientated)",
+        "lcc +west",
+        &[(8801, "lat_0"), (8802, "lon_0"), (8805, "k_0"), (8806, "x_0"), (8807, "y_0")],
+    ),
+    (
+        1102,
+        "Lambert Conic Conformal (1SP variant B)",
+        "lcc",
+        &[(8801, "lat_1"), (8805, "k_0"), (8821, "lat_0"), (8822, "lon_0"), (8826, "x_0"), (8827, "y_0")],
+    ),
+    (
+        9803,
+        "Lambert Conic Conformal (2SP Belgium)",
+        "lcc +belgium",
+        &[(8821, "lat_0"), (8822, "lon_0"), (8823, "lat_1"), (8824, "lat_2"), (8826, "x_0"), (8827, "y_0")],
+    ),
+    (
+        1051,
+        "Lambert Conic Conformal (2SP Michigan)",
+        "lcc",
+        &[
+            (8821, "lat_0"),
+            (8822, "lon_0"),
+            (8823, "lat_1"),
+            (8824, "lat_2"),
+            (8826, "x_0"),
+            (8827, "y_0"),
+            (1038, "k_0"),
+        ],
+    ),
+    (
+        9830,
+        "Polar Stereographic (variant C)",
+        "stere +variant_c",
+        &[(8832, "lat_ts"), (8833, "lon_0"), (8826, "x_0"), (8827, "y_0")],
+    ),
+    (9819, "Krovak", "krovak +west +south", KROVAK),
+    (
+        1052,
+        "Colombia Urban",
+        "col_urban",
+        &[(8801, "lat_0"), (8802, "lon_0"), (8806, "x_0"), (8807, "y_0"), (1039, "h_0")],
+    ),
+    (0, "Orthographic (Spherical)", "ortho +sphere", &[(8801, "lat_0"), (8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
+    // Esri's name of the Hammer projection, with its own names of the parameters.
+    (0, "Hammer_Aitoff", "hammer", WORLD),
     // PROJ's own methods and parameters, without EPSG codes (0: matched by name).
     (0, "Gnomonic", "gnom", &[(8801, "lat_0"), (8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
     (0, "PROJ hammer", "hammer", &[(0, "lon_0"), (0, "x_0"), (0, "y_0"), (0, "W"), (0, "M")]),
@@ -195,6 +245,11 @@ const PARAMETER_NAMES: &[(u64, &str)] = &[
     (8835, "Longitude of topocentric origin"),
     (8836, "Ellipsoidal height of topocentric origin"),
     (8840, "Viewpoint height"),
+    (1038, "Ellipsoid scaling factor"),
+    (1039, "Projection plane origin height"),
+    (8802, "Central_Meridian"),
+    (8806, "False_Easting"),
+    (8807, "False_Northing"),
     (0, "Satellite Height"),
 ];
 

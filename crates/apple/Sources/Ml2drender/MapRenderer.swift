@@ -155,11 +155,12 @@ public enum TileMatrixSet: Sendable, Hashable {
 ///
 /// `projjson` is the PROJJSON (JSON) of a geographic or projected CRS (or of a bound or compound CRS of one).
 /// Supported methods: Transverse Mercator, Mercator, Pseudo Mercator, Lambert Conic Conformal, Albers Equal Area,
-/// Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator, Krovak (North Orientated),
-/// Cassini-Soldner, American Polyconic, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical
-/// Equal Area, Equidistant Cylindrical, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth,
-/// Winkel Tripel, Aitoff, Hammer, Eckert IV and VI,
-/// Gnomonic, Vertical Perspective (spherical), Miller Cylindrical and PROJ's Geostationary Satellite, without datum shifts.
+/// Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator, Krovak, Colombia Urban,
+/// Cassini-Soldner, American Polyconic, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal
+/// Area, Equidistant Cylindrical, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel
+/// Tripel, Aitoff, Hammer, Eckert IV and VI, Gnomonic, Vertical Perspective (spherical), Miller Cylindrical and PROJ's
+/// Geostationary Satellite, without datum shifts. Coordinates are east and north: negate those of a CRS that counts to
+/// the west or south.
 ///
 /// `tileMatrixSet` is the CRS's tile grid, which a CRS does not have by itself. Required by `renderTile`, `getTile`
 /// and `renderView` (whose zoom is the grid's); `render` of a box works without it. `name` is the name GL JS knows
