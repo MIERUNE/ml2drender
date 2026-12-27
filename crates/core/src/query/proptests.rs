@@ -80,7 +80,9 @@ proptest! {
             .collect();
         let by_grid: Vec<String> = boxes.iter().map(|&b| query(&index, b)).collect();
         // Without cells, every query scans all records.
-        index.cells.clear();
+        for layer in &mut index.layers {
+            std::sync::Arc::get_mut(layer).unwrap().cells.clear();
+        }
         for (&bounds, hits) in boxes.iter().zip(&by_grid) {
             prop_assert_eq!(hits, &query(&index, bounds), "{:?}", bounds);
         }

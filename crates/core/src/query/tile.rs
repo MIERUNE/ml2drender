@@ -1,5 +1,5 @@
 //! Tile ownership and clipping for line and fill queries.
-use super::{Bounds, FeatureIndex};
+use super::{Bounds, FeatureIndex, LayerIndex};
 use crate::render::raster::Mask;
 
 pub(super) fn overlaps(a: Bounds, b: Bounds) -> bool {
@@ -8,12 +8,15 @@ pub(super) fn overlaps(a: Bounds, b: Bounds) -> bool {
 
 impl FeatureIndex {
     pub(crate) fn begin_tile(&mut self, mask: &Mask) {
-        self.masks.push(mask.clone());
+        self.active().masks.push(mask.clone());
     }
+}
 
+impl LayerIndex {
     pub(super) fn intersects_tile(
         &self,
         mask: usize,
+        clip: Bounds,
         bounds: Bounds,
         query: Bounds,
         test: impl Fn(Bounds) -> bool,
@@ -29,7 +32,7 @@ impl FeatureIndex {
             let b = query[3].min((y1 as f64).next_down());
             l <= r && t <= b && test([l, t, r, b])
         };
-        let clip = self.clip.map(|n| n as usize);
+        let clip = clip.map(|n| n as usize);
         if let Some(rect) = mask.rectangle_clip(clip) {
             return within(rect);
         }

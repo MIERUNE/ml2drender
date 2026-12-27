@@ -1,5 +1,5 @@
 //! GL JS picks the buffered centerline. Dashes, cap and join styles only affect paint.
-use super::{Bounds, FeatureIndex, Point, Shape, tile::overlaps};
+use super::{Bounds, FeatureIndex, LayerIndex, Point, Shape, tile::overlaps};
 
 pub(super) struct Line {
     pub(super) bounds: Bounds,
@@ -14,31 +14,33 @@ impl FeatureIndex {
         if !radius.is_finite() || radius <= 0. {
             return;
         }
+        let clip = self.clip;
+        let layer = self.active();
         let empty = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         let mut bounds = empty;
-        let mut start = self.line_points.len();
+        let mut start = layer.line_points.len();
         for point in points.chain([None]) {
             if let Some([x, y]) = point
                 && x.is_finite()
                 && y.is_finite()
             {
                 bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
-                self.line_points.push([x, y]);
+                layer.line_points.push([x, y]);
                 continue;
             }
             let [l, t, r, b] = bounds;
             let bounds_px = [l - radius, t - radius, r + radius, b + radius];
-            let end = self.line_points.len();
-            if end - start >= 2 && overlaps(bounds_px, self.clip) {
-                self.shapes.push(Shape::Line(Line {
+            let end = layer.line_points.len();
+            if end - start >= 2 && overlaps(bounds_px, clip) {
+                layer.shapes.push(Shape::Line(Line {
                     bounds: bounds_px,
                     points: start..end,
                     radius,
-                    mask: self.masks.len() - 1,
+                    mask: layer.masks.len() - 1,
                 }));
                 start = end;
             } else {
-                self.line_points.truncate(start);
+                layer.line_points.truncate(start);
             }
             bounds = empty;
         }
@@ -46,9 +48,9 @@ impl FeatureIndex {
 }
 
 impl Line {
-    pub(super) fn intersects(&self, index: &FeatureIndex, query: Bounds) -> bool {
-        let points = &index.line_points[self.points.clone()];
-        index.intersects_tile(self.mask, self.bounds, query, |rect| {
+    pub(super) fn intersects(&self, layer: &LayerIndex, clip: Bounds, query: Bounds) -> bool {
+        let points = &layer.line_points[self.points.clone()];
+        layer.intersects_tile(self.mask, clip, self.bounds, query, |rect| {
             points.windows(2).any(|pair| intersects(pair[0], pair[1], self.radius, rect))
         })
     }
