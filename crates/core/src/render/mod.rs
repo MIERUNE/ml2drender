@@ -358,6 +358,57 @@ impl OrthoBend {
 /// Marks a point whose projection is not known yet. A point off the map has NaN.
 const UNPROJECTED: [f64; 2] = [f64::INFINITY; 2];
 
+/// A bucket's points in the CRS, as offsets from the first one on the map. A tile at the zoom it is
+/// drawn at spans so few pixels that `f32` places them within a small fraction of one.
+#[derive(Default)]
+struct CrsOffsets {
+    origin: Option<[f64; 2]>,
+    points: Vec<[f32; 2]>,
+}
+
+impl CrsOffsets {
+    fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    fn push(&mut self, p: [f64; 2]) {
+        if self.origin.is_none() && p[0].is_finite() && p[1].is_finite() {
+            self.origin = Some(p);
+        }
+        // Off the map stays NaN.
+        let o = self.origin.unwrap_or_default();
+        self.points.push([(p[0] - o[0]) as f32, (p[1] - o[1]) as f32]);
+    }
+
+    fn iter(&self, range: std::ops::Range<usize>) -> impl ExactSizeIterator<Item = [f64; 2]> + Clone + '_ {
+        let o = self.origin.unwrap_or_default();
+        self.points[range].iter().map(move |p| [o[0] + p[0] as f64, o[1] + p[1] as f64])
+    }
+
+    fn get(&self, i: usize) -> [f64; 2] {
+        let (o, p) = (self.origin.unwrap_or_default(), self.points[i]);
+        [o[0] + p[0] as f64, o[1] + p[1] as f64]
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.points.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    fn cache_bytes(&self) -> usize {
+        crate::cache_profile::bytes(&self.points)
+    }
+}
+
+impl FromIterator<[f64; 2]> for CrsOffsets {
+    fn from_iter<T: IntoIterator<Item = [f64; 2]>>(points: T) -> Self {
+        let points = points.into_iter();
+        let mut crs = Self { origin: None, points: Vec::with_capacity(points.size_hint().0) };
+        points.for_each(|p| crs.push(p));
+        crs
+    }
+}
+
 /// Where `densify_into` writes a path. It has projected most points to test how the path bends,
 /// so a destination can keep their CRS coordinates for the next step.
 trait PathSink {
@@ -1374,9 +1425,9 @@ struct FillBucket {
     groups: Vec<(usize, std::ops::Range<usize>)>,
     polygons: Vec<FillPolygon>,
     points: Vec<[f64; 2]>,
-    /// `points` in the CRS of the bucket's key. Empty for a tile that has a cheaper stand-in for
-    /// the projection, and `UNPROJECTED` for polygons drawn from `edge_cache`.
-    crs: Vec<[f64; 2]>,
+    /// The points in the CRS of the bucket's key, from `FillPolygon::crs` for each polygon that is
+    /// not drawn from `edge_cache`. Empty for a tile that has a cheaper stand-in for the projection.
+    crs: CrsOffsets,
     ring_lens: Vec<usize>,
     /// Indices are relative to each polygon's slice of points.
     triangles: RefCell<Vec<usize>>,
@@ -1394,7 +1445,7 @@ pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
             + bytes(&b.groups)
             + bytes(&b.polygons)
             + bytes(&b.points)
-            + bytes(&b.crs)
+            + b.crs.cache_bytes()
             + bytes(&b.ring_lens)
             + bytes(&b.triangles.borrow())
             + bytes(&b.outline.borrow())
@@ -1510,6 +1561,8 @@ fn triangle_outline(points: &[[f64; 2]], triangles: &[usize], out: &mut Vec<[u32
 
 struct FillPolygon {
     points: std::ops::Range<usize>,
+    /// Where `points` start in `FillBucket::crs`.
+    crs: u32,
     ring_lens: std::ops::Range<usize>,
     triangles: std::cell::OnceCell<std::ops::Range<usize>>,
     outline: std::cell::OnceCell<std::ops::Range<usize>>,
@@ -1682,10 +1735,16 @@ impl GeometryBucket for FillBucket {
 }
 
 impl FillBucket {
+    /// The first `n` points of a polygon in the CRS.
+    fn polygon_crs(&self, polygon: &FillPolygon, n: usize) -> impl Iterator<Item = [f64; 2]> + '_ {
+        let start = polygon.crs as usize;
+        self.crs.iter(start..start + n)
+    }
+
     /// The camera that can draw from `crs`: the points are of the tile's copy on the map.
     fn crs_warp<'a>(&self, ctx: &Ctx<'a>, tile: &RenderTile, tr: [f64; 2]) -> Option<&'a crate::reproject::Warp> {
         let on_map = |w: &&crate::reproject::Warp| w.tile_wrap(tile) == tile.wrap as f64;
-        ctx.transform.warp().filter(|_| !self.crs.is_empty() && tr == [0.0; 2]).filter(on_map)
+        ctx.transform.warp().filter(|_| self.crs.len() > 0 && tr == [0.0; 2]).filter(on_map)
     }
 
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Self {
@@ -1700,7 +1759,7 @@ impl FillBucket {
         let mut points = Vec::new();
         let mut ring_lens = Vec::new();
         let mut crs = Vec::new();
-        let mut bucket_crs = Vec::new();
+        let mut bucket_crs = CrsOffsets::default();
         let mut checked = CheckedEdges::default();
         let mut triangles = Vec::new();
         let mut indices = Vec::new();
@@ -1756,6 +1815,7 @@ impl FillBucket {
                 if projection.is_none() {
                     // Defer Mercator triangulation until a polygon is actually drawn on screen.
                     polygons.push(FillPolygon {
+                        crs: 0,
                         bounds: FillPolygon::bounds_of(&points[start..]),
                         outline: Default::default(),
                         points: start..points.len(),
@@ -1805,6 +1865,7 @@ impl FillBucket {
                     let tri_cell = std::cell::OnceCell::new();
                     let _ = tri_cell.set(triangles.len()..triangles.len());
                     polygons.push(FillPolygon {
+                        crs: 0,
                         bounds: FillPolygon::bounds_of(&points[start..]),
                         outline: Default::default(),
                         points: start..points.len(),
@@ -1917,21 +1978,19 @@ impl FillBucket {
                         outline_storage.truncate(ol_start);
                     }
                 }
+                let crs_start = bucket_crs.len() as u32;
                 if let Some((project, ..)) = projection.as_ref().filter(|_| keep_crs && !edge) {
                     crs.resize(points.len() - start, UNPROJECTED);
-                    for (q, &p) in crs.iter_mut().zip(&points[start..]) {
-                        if *q == UNPROJECTED {
-                            *q = project(p);
-                        }
+                    for (&q, &p) in crs.iter().zip(&points[start..]) {
+                        bucket_crs.push(if q == UNPROJECTED { project(p) } else { q });
                     }
-                    bucket_crs.resize(start, UNPROJECTED);
-                    bucket_crs.extend_from_slice(&crs);
                 }
                 let tri_start = triangles.len();
                 triangles.extend_from_slice(&indices);
                 let tri_cell = std::cell::OnceCell::new();
                 let _ = tri_cell.set(tri_start..triangles.len());
                 polygons.push(FillPolygon {
+                    crs: crs_start,
                     bounds: FillPolygon::bounds_of(&points[start..]),
                     ring_outline: pre_outline.get().is_some(),
                     outline: pre_outline,
@@ -1957,10 +2016,7 @@ impl FillBucket {
         groups.shrink_to_fit();
         polygons.shrink_to_fit();
         points.shrink_to_fit();
-        if !bucket_crs.is_empty() {
-            bucket_crs.resize(points.len(), UNPROJECTED);
-            bucket_crs.shrink_to_fit();
-        }
+        bucket_crs.shrink_to_fit();
         ring_lens.shrink_to_fit();
         triangles.shrink_to_fit();
         outline_storage.shrink_to_fit();
@@ -3009,8 +3065,8 @@ fn extend_screen(
 /// `extend_screen` for points already in the CRS. Kept out of `draw_fill`, whose other paths slow
 /// down when this is inlined.
 #[inline(never)]
-fn extend_from_crs(screen: &mut Vec<[f64; 2]>, warp: &crate::reproject::Warp, crs: &[[f64; 2]]) {
-    screen.extend(crs.iter().map(|&p| warp.crs_to_screen(p)));
+fn extend_from_crs(screen: &mut Vec<[f64; 2]>, warp: &crate::reproject::Warp, crs: impl Iterator<Item = [f64; 2]>) {
+    screen.extend(crs.map(|p| warp.crs_to_screen(p)));
 }
 
 /// The interior and outline must cull the same polygons in the same order when
@@ -3369,60 +3425,57 @@ pub fn draw_fill(
                 };
                 let mut ring_only = 0usize;
                 let mut owned_edge: Option<EdgeMesh> = None;
-                let (active_screen, edge_tris): (&[[f64; 2]], Option<&[usize]>) = match ctx
-                    .transform
-                    .warp()
-                    .filter(|_| polygon.edge)
-                {
-                    Some(warp) => {
-                        let edge_key = (poly_idx, tf.tile.wrap, tr_key);
-                        let cache = edge_cache.as_mut().unwrap();
-                        if !cache.entries.contains_key(&edge_key) {
-                            let mesh = edge_triangles(ctx, &to_world, tf, warp, points, ring_lens);
-                            let cost = mesh.0.len() + mesh.1.len();
-                            if cache.elements + cost <= EDGE_CACHE_MAX_ELEMENTS {
-                                cache.elements += cost;
-                                cache.entries.insert(edge_key, mesh);
+                let (active_screen, edge_tris): (&[[f64; 2]], Option<&[usize]>) =
+                    match ctx.transform.warp().filter(|_| polygon.edge) {
+                        Some(warp) => {
+                            let edge_key = (poly_idx, tf.tile.wrap, tr_key);
+                            let cache = edge_cache.as_mut().unwrap();
+                            if !cache.entries.contains_key(&edge_key) {
+                                let mesh = edge_triangles(ctx, &to_world, tf, warp, points, ring_lens);
+                                let cost = mesh.0.len() + mesh.1.len();
+                                if cache.elements + cost <= EDGE_CACHE_MAX_ELEMENTS {
+                                    cache.elements += cost;
+                                    cache.entries.insert(edge_key, mesh);
+                                } else {
+                                    owned_edge = Some(mesh);
+                                }
+                            }
+                            if let Some((v, t)) = owned_edge.as_ref() {
+                                (v.as_slice(), Some(t.as_slice()))
                             } else {
-                                owned_edge = Some(mesh);
+                                let (v, t) = &cache.entries[&edge_key];
+                                (v.as_slice(), Some(t.as_slice()))
                             }
                         }
-                        if let Some((v, t)) = owned_edge.as_ref() {
-                            (v.as_slice(), Some(t.as_slice()))
-                        } else {
-                            let (v, t) = &cache.entries[&edge_key];
-                            (v.as_slice(), Some(t.as_slice()))
-                        }
-                    }
-                    None => {
-                        screen.clear();
-                        let pts = if globe_outline.is_some() {
-                            // Only ring vertices are needed for boundary scanning and antialias outlines.
-                            let ring_count: usize = ring_lens.iter().sum();
-                            ring_only = ring_count;
-                            &points[..ring_count]
-                        } else {
-                            points
-                        };
-                        if let Some(q) = &projection.quad
-                            && is_smooth_poly
-                        {
-                            screen.extend(pts.iter().map(|&p| q.eval(p)));
-                        } else {
-                            if let Some(warp) = crs_warp {
-                                extend_from_crs(&mut screen, warp, &bucket.crs[polygon.points.clone()][..pts.len()]);
+                        None => {
+                            screen.clear();
+                            let pts = if globe_outline.is_some() {
+                                // Only ring vertices are needed for boundary scanning and antialias outlines.
+                                let ring_count: usize = ring_lens.iter().sum();
+                                ring_only = ring_count;
+                                &points[..ring_count]
                             } else {
-                                extend_screen(&mut screen, ctx.transform, pts, &to_world, to_screen);
+                                points
+                            };
+                            if let Some(q) = &projection.quad
+                                && is_smooth_poly
+                            {
+                                screen.extend(pts.iter().map(|&p| q.eval(p)));
+                            } else {
+                                if let Some(warp) = crs_warp {
+                                    extend_from_crs(&mut screen, warp, bucket.polygon_crs(polygon, pts.len()));
+                                } else {
+                                    extend_screen(&mut screen, ctx.transform, pts, &to_world, to_screen);
+                                }
                             }
+                            if reuse && opacity >= 0.01 {
+                                // Subdivision appends interior vertices after the original rings.
+                                let n = if ring_only > 0 { ring_only } else { ring_lens.iter().sum() };
+                                projected.extend_from_slice(&screen[..n]);
+                            }
+                            (screen.as_slice(), None)
                         }
-                        if reuse && opacity >= 0.01 {
-                            // Subdivision appends interior vertices after the original rings.
-                            let n = if ring_only > 0 { ring_only } else { ring_lens.iter().sum() };
-                            projected.extend_from_slice(&screen[..n]);
-                        }
-                        (screen.as_slice(), None)
-                    }
-                };
+                    };
                 if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(active_screen, target.clip) {
                     continue;
                 }
@@ -3812,7 +3865,7 @@ pub fn draw_fill(
                         screen.extend(points.iter().map(|&p| q.eval(p)));
                     } else {
                         if let Some(warp) = crs_warp.filter(|_| !polygon.edge) {
-                            extend_from_crs(&mut screen, warp, &bucket.crs[polygon.points.clone()][..points.len()]);
+                            extend_from_crs(&mut screen, warp, bucket.polygon_crs(polygon, points.len()));
                         } else {
                             extend_screen(&mut screen, ctx.transform, points, &to_world, to_screen);
                         }
@@ -4876,6 +4929,7 @@ mod tests {
         let points = [[0., 0.], [8., 0.], [8., 4.], [4., 4.], [4., 8.], [0., 8.]];
         let rings = [points.len()];
         let polygon = FillPolygon {
+            crs: 0,
             points: 0..points.len(),
             ring_lens: 0..1,
             triangles: Default::default(),
@@ -4917,6 +4971,7 @@ mod tests {
     #[test]
     fn fill_boundaries_share_storage_and_cache_failed_attempts() {
         let polygon = || FillPolygon {
+            crs: 0,
             points: 0..4,
             ring_lens: 0..1,
             triangles: std::cell::OnceCell::from(0..6),
@@ -5256,7 +5311,7 @@ mod tests {
     }
 
     #[test]
-    fn buckets_keep_exact_crs_points() {
+    fn buckets_keep_crs_points() {
         use crate::projection::test_crs::{WGS84, projected};
         use serde_json::json;
         let style = crate::style::Style::parse(json!({"layers":[{"id":"f","source":"s","type":"fill"}]}));
@@ -5303,12 +5358,17 @@ mod tests {
                     }
                 }
                 let bucket = FillBucket::new(&style.layers[0], &ctx, &tf, 0.0);
-                if !bucket.crs.is_empty() {
-                    tests += same(&bucket.crs, &bucket.points);
-                    for p in bucket.polygons.iter().filter(|p| !p.edge) {
-                        assert!(!bucket.crs[p.points.clone()].contains(&UNPROJECTED));
+                let project = Ctx::tile_projector(&warp, &tile);
+                for p in bucket.polygons.iter().filter(|p| bucket.crs.len() > 0 && !p.edge) {
+                    let points = &bucket.points[p.points.clone()];
+                    for (q, &p) in bucket.polygon_crs(p, points.len()).zip(points) {
+                        let [q, exact] = [q, project(p)].map(|p| warp.crs_to_screen(p));
+                        assert!((q[0] - exact[0]).hypot(q[1] - exact[1]) < 1e-3, "{name} {tile:?} {p:?}");
+                        tests += 1;
                     }
                 }
+                let stored: usize = bucket.polygons.iter().filter(|p| !p.edge).map(|p| p.points.len()).sum();
+                assert!([0, stored].contains(&bucket.crs.len()));
             }
             assert!(tests > 100, "{name}: {tests}");
         }
