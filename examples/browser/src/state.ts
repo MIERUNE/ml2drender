@@ -27,7 +27,7 @@ const layouts: readonly Layout[] = ['single', 'two-up', 'split', 'difference'];
 const engines: readonly Engine[] = ['continuous', 'tiles', 'gl'];
 
 export const defaults = (): State => ({
-  layout: 'single',
+  layout: 'two-up',
   style: 'demotiles',
   globe: false,
   crs: '',
