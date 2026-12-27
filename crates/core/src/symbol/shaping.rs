@@ -879,7 +879,6 @@ pub fn shape_cells(
                 bw: 0,
                 bh: 0,
                 metrics: Metrics { width: 0.0, height: 0.0, left: 0.0, top: 0.0, advance: n as f64 * column },
-                #[cfg(feature = "font-faces")]
                 double: false,
             })),
             #[cfg(feature = "font-faces")]

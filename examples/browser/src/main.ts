@@ -1,476 +1,399 @@
-import { addProtocol, type GeoJSONSource, type GeoJSONSourceSpecification, importScriptInWorkers, LngLat, Map as MapLibreMap, Popup, setWorkerUrl, type StyleSpecification } from 'maplibre-gl';
+import { setWorkerUrl, type StyleSpecification } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
-import projectionHandlerUrl from './gl-projection-handler.ts?worker&url';
-import projjsonPresets from './projjson-presets.json';
-import type { Crs } from './projections';
-import { type Crs as RendererCrs, projectedStyle } from '@ml2drender/wasm';
-import { stylePresets } from './styles';
-import { tileMargin } from './tile-options.ts';
-import { continuousView } from './continuous';
-import { crsLabel, isContinuousMode, isGlobeProjection, mapProjectionForMode, type RenderMode, workerStyleForMode } from './mode.ts';
-import { TileWorker } from './worker-client';
-
-// Match GL JS's 512px world at zoom zero. Bound per-tile memory on touch devices.
-const TILE_SIZE = matchMedia('(pointer: coarse)').matches ? 256 : 512;
-/** Output pixels per CSS pixel of the rendered tiles. At most 2: a render's memory grows with its pixels (at 3, 2.25 times as many). */
-const PIXEL_RATIO = Math.min(devicePixelRatio, 2);
-/** Sources of a Mercator map for GL JS: EPSG:3857 on GL JS's own tile grid. */
-const WEB_MERCATOR: RendererCrs = {
-  name: 'mercator',
-  projjson: projjsonPresets.find((p) => p.projjson.conversion?.method?.name === 'Popular Visualisation Pseudo Mercator')!.projjson as object,
-  tileMatrixSet: { origin: [-20037508.342789244, 20037508.342789244], extentAtZoom0: 40075016.68557849 },
-};
-/** The applied projection as ml2drender takes it. */
-const rendererCrs = (): RendererCrs | undefined => projection && {
-  name: projection.name,
-  projjson: projection.definition,
-  tileMatrixSet: { origin: projection.origin, extentAtZoom0: projection.extent },
-};
-const modeSelect = document.getElementById('mode') as HTMLSelectElement;
-const styleInput = document.getElementById('style') as HTMLTextAreaElement;
-const projInput = document.getElementById('projjson') as HTMLTextAreaElement;
-const stylePresetSelect = document.getElementById('style-preset') as HTMLSelectElement;
-const projPresetSelect = document.getElementById('projjson-preset') as HTMLSelectElement;
-const geojsonInput = document.getElementById('geojson') as HTMLTextAreaElement;
-const geojsonPresetSelect = document.getElementById('geojson-preset') as HTMLSelectElement;
-const crsNameEl = document.getElementById('crs-name')!;
-const logEl = document.getElementById('log')!;
-const statusEl = document.getElementById('status')!;
-const status = (message: string, error = false) => {
-  statusEl.textContent = message;
-  statusEl.className = error ? 'error' : '';
-};
-const fail = (error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error);
-  logEl.textContent = message;
-  status(`error: ${message}`, true);
-};
-window.addEventListener('error', (event) => fail(event.error ?? event.message));
-window.addEventListener('unhandledrejection', (event) => fail(event.reason));
-
-// Compile alongside the GL JS worker imports. Each render worker instantiates the
-// same module with its own memory. A later style application can retry a failed load.
-async function compileRenderer() {
-  const response = await fetch(document.querySelector<HTMLLinkElement>('#renderer-wasm')!.href);
-  if (!response.ok) throw new Error(`Renderer WASM: HTTP ${response.status}`);
-  return response.headers.get('content-type') === 'application/wasm'
-    ? WebAssembly.compileStreaming(response)
-    : WebAssembly.compile(await response.arrayBuffer());
-}
-let modulePromise: Promise<WebAssembly.Module> | undefined;
-function rendererModule() {
-  if (!modulePromise) {
-    modulePromise = compileRenderer().then((wasm) => {
-      tileWorker.setModule(wasm);
-      return wasm;
-    });
-    modulePromise.catch(() => { modulePromise = undefined; });
-  }
-  return modulePromise;
-}
-const tileWorker = new TileWorker();
-void rendererModule();
-let styleGeneration = 0;
-let tileRevision = 0;
-let ready = false;
-/** The applied inputs: the renderer follows these. */
-let appliedStyle: string | undefined;
-let appliedMode: RenderMode = 'raster';
-/** The applied style on the main thread, for the style GL JS draws from reprojected sources (`toStyle`). */
-let styleSnapshot: StyleSpecification | undefined;
-let margin = 0;
-// The map starts in built-in Web Mercator, which needs no custom CRS handler.
-let appliedProjJson = '';
-let projectionTools: typeof import('./projections') | undefined;
-let appliedGeojson: string | undefined;
-const emptyCollection: GeoJSONSourceSpecification['data'] = { type: 'FeatureCollection', features: [] };
-let workerGeojson: string | undefined;
-let checkData: GeoJSONSourceSpecification["data"] = emptyCollection;
-/** `checkData` cut to where the applied projection places it. */
-const overlay = () => appliedMode !== 'globe' && projection && projectionTools ? projectionTools.clipToCrs(checkData, projection) : checkData;
-/** The applied projection; undefined renders Web Mercator without reprojection. */
-let projection: Crs | undefined;
-
-const currentMode = (): RenderMode => modeSelect.value as RenderMode;
-const updateCrsLabel = () => {
-  const customName = projection ? String((projection.definition as { name?: string }).name ?? 'PROJJSON') : undefined;
-  crsNameEl.textContent = crsLabel(appliedMode, styleSnapshot, customName);
-};
-
-// Bound the sample window so long pan/zoom sessions do not grow memory indefinitely.
-const samples: { renderMs: number; roundTripMs: number }[] = [];
-let completedRenders = 0;
-let initMs: number | undefined;
-const metric = (id: string, value: string) => { document.getElementById(id)!.textContent = value; };
-const milliseconds = (value: number | undefined) => value === undefined ? '—' : `${value.toFixed(1)} ms`;
-function updateStats() {
-  const sorted = samples.map((sample) => sample.renderMs).sort((a, b) => a - b);
-  const mean = (key: 'renderMs' | 'roundTripMs') => samples.length
-    ? samples.reduce((sum, sample) => sum + sample[key], 0) / samples.length : undefined;
-  metric('stat-tiles', completedRenders.toLocaleString());
-  metric('stat-mean', milliseconds(mean('renderMs')));
-  metric('stat-p95', milliseconds(sorted[Math.ceil(sorted.length * 0.95) - 1]));
-  metric('stat-max', milliseconds(sorted.at(-1)));
-  metric('stat-roundtrip', milliseconds(mean('roundTripMs')));
-  metric('stat-init', milliseconds(initMs));
-}
-function resetStats() {
-  samples.length = 0;
-  completedRenders = 0;
-  updateStats();
-}
-document.getElementById('reset-stats')!.onclick = resetStats;
-
-/** A tile request of the current style and revision: `ml2drender[-source]://<generation>/z/x/y?revision=…`. */
-function tileRequest(requestUrl: string, signal: AbortSignal) {
-  const url = new URL(requestUrl);
-  const generation = Number(url.hostname);
-  const revision = Number(url.searchParams.get('revision'));
-  const checkActive = () => {
-    signal.throwIfAborted();
-    if (!ready || generation !== styleGeneration || revision !== tileRevision) throw new DOMException('Style changed', 'AbortError');
-  };
-  checkActive();
-  const [z, x, y] = url.pathname.slice(1).split('/').map(Number);
-  return { url, z, x, y, checkActive };
-}
-
-function recordRender(renderMs: number, started: number) {
-  samples.push({ renderMs, roundTripMs: performance.now() - started });
-  if (samples.length > 200) samples.shift();
-  completedRenders++;
-  updateStats();
-}
-
-addProtocol('ml2drender', async (request, controller) => {
-  const { z, x, y, checkActive } = tileRequest(request.url, controller.signal);
-  const started = performance.now();
-  const { bitmap, renderMs } = await tileWorker.render({ z, x, y, tileSize: TILE_SIZE, pixelRatio: PIXEL_RATIO, margin }, rendererCrs(), controller.signal);
-  try {
-    checkActive();
-    recordRender(renderMs, started);
-    return { data: bitmap };
-  } catch (error) {
-    bitmap.close();
-    throw error;
-  }
-});
-
-// GL JS mode: a source of the style reprojected onto the map's grid (see `ProjectedRenderer.toStyle`).
-addProtocol('ml2drender-source', async (request, controller) => {
-  const { url, z, x, y, checkActive } = tileRequest(request.url, controller.signal);
-  const started = performance.now();
-  const { data, renderMs } = await tileWorker.getTile({ source: url.searchParams.get('source')!, z, x, y }, rendererCrs() ?? WEB_MERCATOR, controller.signal);
-  checkActive();
-  recordRender(renderMs, started);
-  return { data };
-});
+import { createCatalog } from './catalog.ts';
+import { adjustable, type Camera, type Center, centerOf, convertCamera, covers, crsPresets, loadCrs, maxLatitude, presetFor, projectionOf, recenter, within } from './crs.ts';
+import { Difference } from './difference.ts';
+import { type Engine, Pane, type Report } from './pane.ts';
+import type { Crs } from './projections.ts';
+import { fromHash, type Layout, toHash } from './state.ts';
+import { stylePresets, withGraticule } from './styles.ts';
 
 setWorkerUrl(workerUrl);
-const emptyStyle = (): StyleSpecification => ({ version: 8, sources: {}, layers: [] });
-// The URL hash (`#zoom/lat/lng`) keeps the location across reloads and links. A CRS's zoom can be
-// below the Mercator one's at the same scale.
-const map = new MapLibreMap({
-  container: 'out',
-  style: emptyStyle(),
-  hash: true,
-  center: [0, 0],
-  zoom: 1,
-  minZoom: -2,
-  maxZoom: 22,
-  maxPitch: 0,
-  dragRotate: false,
-  pitchWithRotate: false,
-  attributionControl: false,
-});
-map.touchZoomRotate.disableRotation();
-map.keyboard.disableRotation();
-map.on('error', (event) => {
-  if (!(event.error instanceof Error && event.error.name === 'AbortError')) fail(event.error);
-});
+type Side = 'a' | 'b';
+const sides = ['a', 'b'] as const;
+const $ = <T extends HTMLElement>(selector: string, root: ParentNode = document) => root.querySelector<T>(selector)!;
+// In the order of `stylePresets`. The graticule is an option here, not a style.
+const presetKeys = ['demotiles', '', 'gsi', 'liberty'];
+const keys = presetKeys.filter(Boolean);
+let custom: string | undefined;
+const state = fromHash(location.hash, keys, crsPresets.map(({ key }) => key));
+/** The loaded CRS of `state.crs`, around `state.center`. */
+let crs: Crs | undefined;
+/** Drag the parameters of the projection instead of the map. */
+let adjusting = false;
+const projectionName = () => state.globe ? 'globe' : crs?.name ?? 'mercator';
 
-// Hovering a feature of the check overlay, or in vector mode of the style, shows its attributes.
-const popup = new Popup({ closeButton: false, closeOnClick: false, maxWidth: '320px' });
-const checkLayers = ['check-fill', 'check-line', 'check'];
-/** Layers whose features show on hover (set by `redraw`). */
-let hoverLayers = checkLayers;
-let hoverFrame: number | undefined;
-const hideHover = () => {
-  if (hoverFrame !== undefined) cancelAnimationFrame(hoverFrame);
-  hoverFrame = undefined;
-  map.getCanvas().style.cursor = '';
-  popup.remove();
-};
-map.on('mousemove', (event) => {
-  if (hoverFrame !== undefined) cancelAnimationFrame(hoverFrame);
-  hoverFrame = requestAnimationFrame(() => {
-    hoverFrame = undefined;
-    const layers = hoverLayers.filter((id) => map.getLayer(id));
-    const feature = layers.length ? map.queryRenderedFeatures(event.point, { layers })[0] : undefined;
-    if (!feature) return hideHover();
-    map.getCanvas().style.cursor = 'pointer';
-    const pre = document.createElement('pre');
-    pre.style.cssText = 'margin:0;max-height:240px;overflow:auto;font-size:11px';
-    const title = `[${feature.layer.id}${feature.sourceLayer ? ` · ${feature.sourceLayer}` : ''}]`;
-    const id = feature.id === undefined ? [] : [`id: ${feature.id}`];
-    pre.textContent = [title, ...id, ...Object.entries(feature.properties).map(([k, v]) => `${k}: ${v}`)].join('\n');
-    popup.setLngLat(event.lngLat).setDOMContent(pre).addTo(map);
-  });
-});
-map.getCanvas().addEventListener('mouseleave', hideHover);
-
-function withOverlay(style: StyleSpecification, data: GeoJSONSourceSpecification['data'], hitOnly = false): StyleSpecification {
-  let source = 'check';
-  while (Object.hasOwn(style.sources, source) ||
-         style.layers.some(l => l.id === source || l.id === source + '-line' || l.id === source + '-fill')) {
-    source += '-overlay';
-  }
-  return {
-    ...style,
-    sources: {
-      ...style.sources,
-      [source]: { type: 'geojson', data },
-    },
-    layers: [
-      ...style.layers,
-      { id: source + '-fill', type: 'fill', source, filter: ['in', ['geometry-type'], ['literal', ['Polygon', 'MultiPolygon']]], paint: { 'fill-color': '#1e6fd9', 'fill-opacity': hitOnly ? 0 : 0.2 } },
-      { id: source + '-line', type: 'line', source, filter: ['!', ['in', ['geometry-type'], ['literal', ['Point', 'MultiPoint']]]], paint: { 'line-color': '#1e6fd9', 'line-width': 1.5, 'line-opacity': hitOnly ? 0 : 1 } },
-      { id: source, type: 'circle', source, filter: ['in', ['geometry-type'], ['literal', ['Point', 'MultiPoint']]], paint: { 'circle-opacity': hitOnly ? 0 : 1, 'circle-stroke-opacity': hitOnly ? 0 : 1, 'circle-radius': 3, 'circle-color': '#1e6fd9', 'circle-stroke-color': '#fff', 'circle-stroke-width': 1 } },
-    ],
-  };
-}
-
-let stopView: (() => void) | undefined;
-
-/** Shows the rendered tiles of the applied style and projection again. */
-function redraw() {
-  if (!ready) return;
-  hideHover();
-  stopView?.();
-  stopView = undefined;
-  const continuous = isContinuousMode(appliedMode);
-  const globe = appliedMode === 'globe';
-  resetStats();
-  metric('stat-unit', continuous ? 'Frames' : 'Tiles');
-  status(continuous ? 'Rendering view…' : 'Rendering tiles…');
-  updateCrsLabel();
-  // A new URL revision bypasses GL JS's tile cache on explicit redraw.
-  const revision = `revision=${++tileRevision}${!globe && projection ? `&crs=${encodeURIComponent(projection.name)}` : ''}`;
-  const mapProjection = mapProjectionForMode(appliedMode, styleSnapshot, projection?.name);
-  map.getContainer().classList.toggle('globe', isGlobeProjection(mapProjection));
-  const crs = projection?.name ?? 'mercator';
-  const tiles: StyleSpecification = continuous
-    ? { ...emptyStyle(), projection: mapProjection }
-    : appliedMode === 'gl'
-    ? projectedStyle(styleSnapshot!, crs, (source) => `ml2drender-source://${styleGeneration}/{z}/{x}/{y}?source=${encodeURIComponent(source)}&${revision}`)
-    : {
-      version: 8,
-      projection: { type: crs },
-      sources: { rendered: { type: 'raster', tiles: [`ml2drender://${styleGeneration}/{z}/{x}/{y}?${revision}`], tileSize: TILE_SIZE, maxzoom: TILE_SIZE === 512 ? 22 : 23 } },
-      layers: [{ id: 'rendered', type: 'raster', source: 'rendered', paint: { 'raster-fade-duration': 0 } }],
-    };
-  hoverLayers = [...checkLayers, ...tiles.layers.filter((l) => l.type !== 'background' && l.id !== 'rendered').map((l) => l.id)];
-  // Continuous frames already include the overlay. Keep transparent GL layers for hit testing.
-  map.setStyle(withOverlay(tiles, overlay(), continuous), { diff: false });
-  if (continuous) {
-    stopView = continuousView(map, tileWorker, globe ? undefined : rendererCrs(), PIXEL_RATIO, recordRender, status, fail);
-  }
-}
-
-/** Loads the style input into the render workers, if it changed. */
-async function applyStyle(text = styleInput.value): Promise<boolean> {
-  const mode = currentMode();
-  const continuous = isContinuousMode(mode);
-  const sameStyleMode = mode === appliedMode || (mode !== 'globe' && appliedMode !== 'globe' && continuous === isContinuousMode(appliedMode));
-  if (ready && text === appliedStyle && sameStyleMode && (!continuous || (workerGeojson === appliedGeojson && (mode === 'globe' || projInput.value.trim() === appliedProjJson)))) {
-    appliedMode = mode;
-    return true;
-  }
-  const style: StyleSpecification = JSON.parse(text);
-  if (!style || style.version !== 8 || !style.sources || typeof style.sources !== 'object' || Array.isArray(style.sources) || !Array.isArray(style.layers)) {
-    throw new Error('Style JSON needs version: 8, a sources object and a layers array.');
-  }
-  const generation = ++styleGeneration;
-  stopView?.();
-  stopView = undefined;
-  ready = false;
-  initMs = undefined;
-  resetStats();
-  status('Initializing style and WASM…');
-  const started = performance.now();
-  await rendererModule();
-  // One bitmap per camera, so even a slow worker cannot separate points from their basemap.
-  const baseStyle = workerStyleForMode(style, mode);
-  await tileWorker.init(continuous && checkData !== emptyCollection ? withOverlay(baseStyle, checkData) : baseStyle, continuous);
-  workerGeojson = appliedGeojson;
-  appliedMode = mode;
-  if (generation !== styleGeneration) return false;
-  initMs = performance.now() - started;
-  updateStats();
-  appliedStyle = text;
-  styleSnapshot = style;
-  margin = tileMargin(style);
-  ready = true;
-  return true;
-}
-
-/** Registers the PROJJSON input (empty: Web Mercator), if it changed, keeping the view's place and scale. */
-async function applyProjection() {
-  const text = projInput.value.trim();
-  if (text === appliedProjJson) return;
-  // Applies run serially. Cache only after both the page and GL workers are ready.
-  if (!projectionTools) {
-    const [tools] = await Promise.all([
-      import('./projections'),
-      // The .mjs fragment makes GL JS import the worker script as an ES module.
-      importScriptInWorkers(`${projectionHandlerUrl}#.mjs`),
-    ]);
-    projectionTools = tools;
-  }
-  const { registerProjJson, zoomOffset } = projectionTools;
-  const next = text ? registerProjJson(text) : undefined;
-  let center = map.getCenter();
-  const prevWasProjected = appliedMode !== 'globe' && Boolean(projection);
-  const zoom = map.getZoom() - (prevWasProjected && projection ? zoomOffset(projection, center) : 0);
-  // GL JS cannot migrate its camera to a CRS without a point for the center (e.g. the far side of a
-  // geostationary view): it throws midway through loading the style. Move to the grid's center first.
-  if (appliedMode !== 'globe' && next && !next.converter.forward(center.toArray()).every(Number.isFinite)) {
-    const mid = next.converter.inverse([next.origin[0] + next.extent / 2, next.origin[1] - next.extent / 2]);
-    if (mid.every(Number.isFinite)) {
-      center = new LngLat(mid[0], mid[1]);
-      map.jumpTo({ center });
-    }
-  }
-  const nextZoom = zoom + (appliedMode !== 'globe' && next ? zoomOffset(next, center) : 0);
-  projection = next;
-  appliedProjJson = text;
-  updateCrsLabel();
-  // The projection takes effect with the style; then the same place, at about the same scale.
-  if (appliedMode !== 'globe') {
-    map.once('style.load', () => map.jumpTo({ center, zoom: Number.isFinite(nextZoom) ? nextZoom : map.getZoom() }));
-  }
-}
-
-/** Puts the GeoJSON input (empty: nothing) on the overlay, if it changed. */
-function applyGeojson() {
-  const text = geojsonInput.value.trim();
-  if (text === appliedGeojson) return;
-  checkData = text ? JSON.parse(text) : emptyCollection;
-  appliedGeojson = text;
-  if (isContinuousMode(appliedMode)) return;
-  const setData = () => (map.getSource('check') as GeoJSONSource | undefined)?.setData(overlay());
-  // A style still loading has no sources yet.
-  if (!setData()) map.once('style.load', setData);
-}
-
-/** Applies the inputs; redraws the tiles if the style or projection changed. */
-async function apply() {
-  logEl.textContent = '';
-  // First, so that a redraw below carries the new overlay; its errors do not hold back the others.
-  try {
-    applyGeojson();
-  } catch (error) {
-    fail(error);
-  }
-  try {
-    const mode = currentMode();
-    const changed = styleInput.value !== appliedStyle || projInput.value.trim() !== appliedProjJson ||
-      mode !== appliedMode || (isContinuousMode(mode) && workerGeojson !== appliedGeojson);
-    if (!await applyStyle()) return;
-    await applyProjection();
-    if (changed) redraw();
-  } catch (error) {
-    fail(error);
-  }
-}
-// One at a time, so that a slow style load cannot finish after a newer projection.
-let applying = Promise.resolve();
-const scheduleApply = () => { applying = applying.then(apply); };
-
-// Typing applies the inputs once it pauses.
+const compile = async () => WebAssembly.compileStreaming(fetch($<HTMLLinkElement>('#renderer-wasm').href));
+const wasm = compile();
+const stage = $('#stage');
+const editor = $('#editor');
+const problem = $('p', editor);
 let debounce: ReturnType<typeof setTimeout> | undefined;
-for (const input of [styleInput, projInput, geojsonInput]) {
-  input.oninput = () => {
-    clearTimeout(debounce);
-    debounce = setTimeout(scheduleApply, 500);
-  };
-}
-// The headings open and close their editors.
-for (const button of document.querySelectorAll<HTMLButtonElement>('.editor-heading button')) {
-  button.onclick = () => {
-    const body = document.getElementById(button.getAttribute('aria-controls')!)!;
-    body.hidden = !body.hidden;
-    button.setAttribute('aria-expanded', String(!body.hidden));
-  };
-}
-map.on('idle', () => {
-  if (ready && !stopView && map.isStyleLoaded() && !statusEl.classList.contains('error')) {
-    status(`Done · zoom ${map.getZoom().toFixed(2)}`);
+
+const texts = new Map<string, Promise<string>>();
+function styleText(): Promise<string> {
+  const { style } = state;
+  if (style === 'custom') return Promise.resolve(custom!);
+  let text = texts.get(style);
+  if (!text) {
+    text = stylePresets[presetKeys.indexOf(style)].load();
+    texts.set(style, text);
+    text.catch(() => texts.delete(style));
   }
+  return text;
+}
+
+const ms = (value: number) => value < 1000 ? `${value.toFixed(0)} ms` : `${(value / 1000).toFixed(1)} s`;
+function showReport(side: Side, { message, error, loadedMs, frameMs }: Report) {
+  const output = $('.stats', $(`#top-${side}`));
+  output.classList.toggle('error', !!error);
+  const parts: (string | Node)[] = [];
+  const add = (label: string, value: number) => {
+    const b = document.createElement('b');
+    b.textContent = ms(value);
+    parts.push(parts.length ? ' · ' : '', `${label} `, b);
+  };
+  if (!error && loadedMs !== undefined) add('Loaded in', loadedMs);
+  if (!error && frameMs !== undefined) add(state[side] === 'tiles' && !state.globe ? 'Tile' : 'Frame', frameMs);
+  output.replaceChildren(...(parts.length ? parts : [message]));
+}
+
+const panes = Object.fromEntries(sides.map(side =>
+  [side, new Pane(side, $('.map', $(`#pane-${side}`)), wasm, report => showReport(side, report))])) as Record<Side, Pane>;
+
+// Either map can be moved. The other follows without reporting back.
+let following = false;
+for (const side of sides) {
+  const { map } = panes[side];
+  map.jumpTo({ center: [state.camera.lng, state.camera.lat], zoom: state.camera.zoom });
+  // While the projection changes, the two cameras do not mean the same place.
+  const settled = (pane: Pane) => pane.projection === projectionName();
+  map.on('move', () => {
+    const other = panes[side === 'a' ? 'b' : 'a'];
+    if (following || !settled(panes[side]) || !settled(other)) return;
+    following = true;
+    other.map.jumpTo({ center: map.getCenter(), zoom: map.getZoom(), bearing: map.getBearing() });
+    following = false;
+  });
+  map.on('moveend', () => {
+    if (following || !settled(panes[side])) return;
+    const { lat, lng } = map.getCenter();
+    state.camera = { zoom: map.getZoom(), lat, lng };
+    save();
+  });
+}
+
+// B is always on screen.
+const showZoom = () => { $('#zoom').textContent = `Zoom ${panes.b.map.getZoom().toFixed(2)}`; };
+panes.b.map.on('move', showZoom);
+showZoom();
+
+const save = () => history.replaceState(null, '', toHash(state));
+const visible = (side: Side) => side === 'b' || state.layout !== 'single';
+
+async function draw(side: Side) {
+  if (!visible(side)) return panes[side].clear();
+  const { style } = state;
+  try {
+    const parsed: StyleSpecification = JSON.parse(await styleText());
+    if (state.style !== style) return;
+    if (parsed?.version !== 8 || !parsed.sources || !Array.isArray(parsed.layers)) throw new Error('A style needs version 8, sources and layers.');
+    await panes[side].show(state.graticule ? withGraticule(parsed) : parsed, state[side], { localFonts: state.localFonts, overlapGlyphs: state.overlapGlyphs, globe: state.globe, crs: state.globe ? undefined : crs, camera: () => state.camera });
+  } catch (error) {
+    showReport(side, { message: error instanceof Error ? error.message : String(error), error: true });
+  }
+}
+
+const catalogPanel = $('#catalog');
+const catalog = createCatalog(catalogPanel, wasm, projection => {
+  catalogPanel.hidePopover();
+  if (projection !== projectionOf(state.crs)) void setProjection(false, presetFor(projection, state.camera).key);
+});
+catalogPanel.addEventListener('toggle', event => { if ((event as ToggleEvent).newState === 'open') catalog.opened(state.crs); });
+
+let difference: Difference | undefined;
+function compare() {
+  const shown = state.layout === 'difference';
+  try {
+    if (shown) difference ??= new Difference($<HTMLCanvasElement>('#difference'));
+  } catch (error) {
+    showReport('b', { message: String(error), error: true });
+  }
+  difference?.setBackdrop(state.globe);
+  sides.forEach((side, i) => {
+    const pane = panes[side];
+    pane.onPicture = shown ? picture => difference?.update(i as 0 | 1, picture) : undefined;
+    if (shown) pane.repeatPicture();
+  });
+}
+
+function showSet(name: string, detail: string) {
+  $('#set').classList.toggle('custom', !!state.center);
+  $('#set span').textContent = name;
+  $('#set small').textContent = detail;
+}
+const degrees = (value: number, positive: string, negative: string) => `${Math.abs(value).toFixed(1)}°${value < 0 ? negative : positive}`;
+const describe = ({ lat, lng }: Center) =>
+  [...(adjustable(state.crs) === 'center' ? [degrees(lat, 'N', 'S')] : []), degrees(lng, 'E', 'W')].join(' ');
+
+const badge = (side: Side) => state[side] === 'gl' ? 'GL' : 'ML';
+
+function sync() {
+  stage.dataset.layout = state.layout;
+  stage.style.setProperty('--x', `${state.divider * 100}%`);
+  $('#divider').ariaValueNow = String(Math.round(state.divider * 100));
+  for (const [id, value] of [['layout', state.layout], ['projection', state.globe ? 'globe' : 'flat']]) {
+    for (const button of document.querySelectorAll<HTMLButtonElement>(`#${id} button[data-value]`)) button.ariaPressed = String(button.dataset.value === value);
+  }
+  const projection = projectionOf(state.crs);
+  $('#crs').textContent = projection.name;
+  const code = (key: string) => !key ? 'EPSG:3857' : key.includes(':') ? key : '';
+  const sets = $<HTMLSelectElement>('#parameters');
+  sets.replaceChildren(...projection.presets.map(({ key, name }) => new Option(code(key) ? `${name} (${code(key)})` : name, key, false, !state.center && key === state.crs)));
+  if (state.center) sets.prepend(new Option('Custom', 'custom', false, true));
+  sets.disabled = sets.length === 1;
+  const set = projection.presets.find(({ key }) => key === state.crs)!;
+  showSet(state.center ? 'Custom' : set.name, state.center ? describe(state.center) : code(set.key));
+  sets.title = state.center ? `Parameter set: based on ${set.name}` : ['Parameter set', set.detail].filter(Boolean).join(': ');
+  const adjusts = adjustable(state.crs);
+  const tool = $('#tool');
+  tool.hidden = !adjusts;
+  tool.dataset.adjusts = adjusts;
+  const active = adjusting && adjusts && !state.globe;
+  if (active) stage.dataset.adjusts = adjusts; else delete stage.dataset.adjusts;
+  for (const button of tool.querySelectorAll<HTMLButtonElement>('button')) button.ariaPressed = String((button.dataset.tool === 'adjust') === !!active);
+  const adjust = $('[data-tool=adjust]', tool);
+  adjust.title = adjust.ariaLabel = adjusts === 'center' ? 'Drag to change the center of the projection' : 'Drag to change the central meridian';
+  for (const side of sides) panes[side].map.dragPan[active ? 'disable' : 'enable']();
+  catalog.select(state.crs);
+  $<HTMLOptionElement>('#style option[value=custom]').hidden = custom === undefined;
+  $<HTMLSelectElement>('#style').value = state.style;
+  $<HTMLInputElement>('#fonts').checked = state.localFonts;
+  $<HTMLInputElement>('#early').checked = state.overlapGlyphs;
+  $('#graticule').ariaPressed = String(state.graticule);
+  $('#edit').ariaPressed = String(!editor.hidden);
+  for (const side of sides) {
+    const bar = $(`#top-${side}`);
+    const engine = state[side];
+    $(`#pane-${side}`).classList.toggle('globe', state.globe);
+    $<HTMLSelectElement>('.engine', bar).value = state.globe && engine === 'tiles' ? 'continuous' : engine;
+    $<HTMLOptionElement>('option[value=tiles]', bar).disabled = state.globe;
+    bar.dataset.engine = engine;
+    $('.side', bar).textContent = badge(side);
+  }
+  save();
+}
+
+// Resizing first lets each map draw at its new size right away.
+function apply(redraw: readonly Side[]) {
+  sync();
+  for (const side of sides) if (visible(side)) panes[side].map.resize();
+  compare();
+  for (const side of redraw) void draw(side);
+}
+
+for (const side of sides) {
+  const bar = $(`#top-${side}`);
+  bar.append($<HTMLTemplateElement>('#pane-bar').content.cloneNode(true));
+  $('.engine', bar).onchange = event => { state[side] = (event.target as HTMLSelectElement).value as Engine; apply([side]); };
+}
+const styleSelect = $<HTMLSelectElement>('#style');
+styleSelect.append(...keys.map(key => new Option(stylePresets[presetKeys.indexOf(key)].label, key)), new Option('Custom style', 'custom'));
+styleSelect.onchange = () => {
+  state.style = styleSelect.value;
+  apply(sides);
+  if (!editor.hidden) void fillEditor();
+};
+$('#fonts').onchange = event => { state.localFonts = (event.target as HTMLInputElement).checked; apply(sides); };
+$('#early').onchange = event => { state.overlapGlyphs = (event.target as HTMLInputElement).checked; apply(sides); };
+$('#reload').onclick = () => apply(sides);
+$('#graticule').onclick = () => { state.graticule = !state.graticule; apply(sides); };
+
+document.addEventListener('pointerdown', event => {
+  const options = $<HTMLDetailsElement>('#options');
+  if (!options.contains(event.target as Node)) options.open = false;
 });
 
-// Mode changes: queued behind any apply, which may be loading a style.
-modeSelect.onchange = () => {
-  applying = applying.then(async () => {
-    const prevMode = appliedMode;
-    const prevCenter = map.getCenter();
-    const prevZoom = map.getZoom();
-    if (appliedStyle !== undefined && await applyStyle(appliedStyle)) {
-      if (projection && projectionTools && (prevMode === 'globe') !== (appliedMode === 'globe')) {
-        let center = prevCenter;
-        if (appliedMode !== 'globe' && !projection.converter.forward(center.toArray()).every(Number.isFinite)) {
-          const mid = projection.converter.inverse([projection.origin[0] + projection.extent / 2, projection.origin[1] - projection.extent / 2]);
-          if (mid.every(Number.isFinite)) {
-            center = new LngLat(mid[0], mid[1]);
-            map.jumpTo({ center });
-          }
-        }
-        const delta = projectionTools.zoomOffset(projection, center);
-        const nextZoom = appliedMode === 'globe' ? prevZoom - delta : prevZoom + delta;
-        map.once('style.load', () => map.jumpTo({ center, zoom: Number.isFinite(nextZoom) ? nextZoom : map.getZoom() }));
-      }
-      redraw();
+// The icon inside a button can be the target.
+const pressed = (event: Event) => (event.target as Element).closest('button') ?? undefined;
+$('#layout').onclick = event => {
+  const layout = pressed(event)?.dataset.value as Layout | undefined;
+  if (!layout || layout === state.layout) return;
+  const wasSingle = state.layout === 'single';
+  state.layout = layout;
+  apply(wasSingle || layout === 'single' ? ['a'] : []);
+};
+$('#projection').onclick = event => {
+  const value = pressed(event)?.dataset.value;
+  if (!value || (value === 'globe') === state.globe) return;
+  void setProjection(value === 'globe', state.crs, state.center);
+};
+
+$('#parameters').onchange = event => void setProjection(false, (event.target as HTMLSelectElement).value);
+
+const mapSize = () => Math.min(panes.b.map.getContainer().clientWidth, panes.b.map.getContainer().clientHeight);
+let change = 0;
+async function setProjection(globe: boolean, key: string, center?: Center) {
+  const current = ++change;
+  try {
+    let next = key ? await loadCrs(key) : undefined;
+    if (next && center) next = await recenter(key, next, center, true);
+    const camera = await convertCamera(state.camera, state.globe ? undefined : crs, globe ? undefined : next, mapSize());
+    if (current !== change) return;
+    crs = next;
+    Object.assign(state, { globe, crs: key, center, camera });
+    apply(sides);
+  } catch (error) {
+    if (current !== change) return;
+    sync();
+    showReport('b', { message: error instanceof Error ? error.message : String(error), error: true });
+  }
+}
+
+$('#tool').onclick = event => {
+  const tool = pressed(event)?.dataset.tool;
+  if (!tool) return;
+  adjusting = tool === 'adjust';
+  sync();
+};
+
+// In a drag of the parameters the plane keeps its place on the screen, and the earth moves in it.
+let drag: { pointer: number; x: number; y: number; middle: number[]; key: string; from: Crs; wide: number; moved: boolean } | undefined;
+/** The camera at the middle of the drag in `next`. */
+const cameraIn = (next: Crs, middle: number[]): Camera => {
+  const [lng, lat] = next.converter.inverse(middle);
+  return { lng, lat, zoom: panes.b.map.getZoom() };
+};
+function endDrag() {
+  if (!drag) return;
+  const { key, from, moved, middle } = drag;
+  drag = undefined;
+  if (!moved) return;
+  const current = ++change;
+  recenter(key, from, state.center!, true).then(next => {
+    // Another projection was chosen meanwhile.
+    if (current !== change) return;
+    crs = next;
+    state.camera = cameraIn(next, middle);
+    sync();
+    for (const side of sides) {
+      $(`#pane-${side}`).classList.remove('stale');
+      if (visible(side) && !panes[side].adopt(next, () => state.camera)) void draw(side);
     }
-  }).catch(fail);
+  });
+}
+for (const side of sides) {
+  const area = $('.map', $(`#pane-${side}`));
+  area.addEventListener('pointerdown', event => {
+    // A second finger zooms.
+    if (drag) return endDrag();
+    if (!stage.dataset.adjusts || !crs || !event.isPrimary || event.button) return;
+    area.setPointerCapture(event.pointerId);
+    const { lng, lat } = state.camera;
+    const [middle, beside] = [lng, lng + 0.01].map(l => crs!.converter.forward([l, lat]));
+    // How wide a degree of longitude is on the screen, against one at the equator of Web Mercator.
+    const wide = Math.hypot(beside[0] - middle[0], beside[1] - middle[1]) / 0.01 * 360 / crs.extent;
+    drag = { pointer: event.pointerId, x: event.clientX, y: event.clientY, middle, wide, key: state.crs, from: crs, moved: false };
+  });
+  area.addEventListener('pointermove', event => {
+    if (event.pointerId !== drag?.pointer) return;
+    const { x, y, from, key, wide } = drag;
+    const [dx, dy] = [event.clientX - x, event.clientY - y];
+    if (!dx && !dy) return;
+    // The grid of a CRS is as wide as Web Mercator's.
+    const scale = 360 / (512 * 2 ** panes.b.map.getZoom());
+    const { lat, lng } = state.center ?? centerOf(key);
+    const both = adjustable(key) === 'center';
+    const most = maxLatitude(key);
+    // Near a pole a step to the side would be a full turn.
+    const turned = lng - dx * scale / Math.max(both ? Math.cos(lat * Math.PI / 180) : wide, 0.25);
+    const round = (value: number) => +value.toFixed(3);
+    Object.assign(drag, { x: event.clientX, y: event.clientY });
+    const center = { lat: both ? round(Math.min(Math.max(lat + dy * scale, -most), most)) : 0, lng: round((turned % 360 + 540) % 360 - 180) };
+    const { middle } = drag;
+    recenter(key, from, center).then(next => {
+      if (!drag) return;
+      const camera = cameraIn(next, middle);
+      // The middle of the screen has to stay on the map, not in the gap of a cone.
+      const [px, py] = next.converter.forward([camera.lng, camera.lat]);
+      if (!(Math.hypot(px - middle[0], py - middle[1]) < from.extent * 1e-7)) return;
+      drag.moved = true;
+      state.center = center;
+      showSet('Custom', describe(center));
+      for (const side of sides) if (visible(side)) $(`#pane-${side}`).classList.toggle('stale', !panes[side].preview(next, camera));
+    });
+  });
+  area.addEventListener('pointerup', event => { if (event.pointerId === drag?.pointer) endDrag(); });
+  area.addEventListener('pointercancel', event => { if (event.pointerId === drag?.pointer) endDrag(); });
+}
+
+const divider = $('#divider');
+const moveDivider = (value: number) => {
+  state.divider = Math.min(Math.max(value, 0), 1);
+  stage.style.setProperty('--x', `${state.divider * 100}%`);
+  divider.ariaValueNow = String(Math.round(state.divider * 100));
+};
+divider.onpointerdown = event => divider.setPointerCapture(event.pointerId);
+divider.onpointermove = event => {
+  if (!divider.hasPointerCapture(event.pointerId)) return;
+  const { left, width } = stage.getBoundingClientRect();
+  moveDivider((event.clientX - left) / width);
+};
+divider.onpointerup = save;
+divider.onkeydown = event => {
+  const step = { ArrowLeft: -0.02, ArrowRight: 0.02 }[event.key];
+  if (step) { moveDivider(state.divider + step); save(); }
 };
 
-// Presets fill in an input and apply it.
-stylePresetSelect.append(...stylePresets.map((p, i) => new Option(p.label, String(i))));
-stylePresetSelect.onchange = async () => {
+let code: Promise<ReturnType<typeof import('./editor.ts').createEditor>> | undefined;
+async function fillEditor() {
+  clearTimeout(debounce);
+  problem.textContent = '';
   try {
-    styleInput.value = await stylePresets[Number(stylePresetSelect.value)].load();
+    code ??= import('./editor.ts').then(({ createEditor }) => createEditor($('#code'), edited));
+    code.catch(() => { code = undefined; });
+    const { style } = state;
+    const [view, text] = await Promise.all([code, styleText()]);
+    if (style === state.style) view.setText(text);
   } catch (error) {
-    fail(error);
-    return;
+    problem.textContent = String(error);
   }
-  scheduleApply();
+}
+const toggleEditor = () => {
+  editor.hidden = !editor.hidden;
+  if (!editor.hidden) void fillEditor();
+  apply([]);
 };
-projPresetSelect.append(new Option('Web Mercator (no reprojection)', ''), ...projjsonPresets.map((p, i) => new Option(p.label, String(i))));
-projPresetSelect.onchange = () => {
-  const preset = projPresetSelect.value === '' ? undefined : projjsonPresets[Number(projPresetSelect.value)];
-  projInput.value = preset ? JSON.stringify(preset.projjson, null, 2) : '';
-  scheduleApply();
-};
-const geojsonPresets = [
-  // Natural Earth 1:50m populated places (~1,250 cities).
-  { label: 'Natural Earth populated places', url: 'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_populated_places_simple.geojson' },
-  { label: 'Natural Earth countries (polygons)', url: 'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_admin_0_countries.geojson' },
-  { label: 'Natural Earth rivers (lines)', url: 'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_rivers_lake_centerlines.geojson' },
-  { label: 'None', url: undefined },
-];
-geojsonPresetSelect.append(...geojsonPresets.map((p, i) => new Option(p.label, String(i))));
-geojsonPresetSelect.onchange = async () => {
-  const { url } = geojsonPresets[Number(geojsonPresetSelect.value)];
-  try {
-    geojsonInput.value = url ? await (await fetch(url)).text() : '';
-  } catch (error) {
-    fail(error);
-    return;
-  }
-  scheduleApply();
-};
+$('#edit').onclick = toggleEditor;
+$('button', editor).onclick = toggleEditor;
+function edited(text: string) {
+  clearTimeout(debounce);
+  debounce = setTimeout(() => {
+    try {
+      JSON.parse(text);
+    } catch (error) {
+      problem.textContent = (error as Error).message;
+      return;
+    }
+    problem.textContent = '';
+    custom = text;
+    state.style = 'custom';
+    apply(sides);
+  }, 500);
+}
 
-styleInput.value = await stylePresets[0].load();
-scheduleApply();
-void geojsonPresetSelect.onchange(new Event('change'));
+// A shared link already has the CRS's zoom.
+if (state.crs) {
+  try {
+    crs = await loadCrs(state.crs);
+    if (!adjustable(state.crs)) state.center = undefined;
+    if (state.center) crs = await recenter(state.crs, crs, state.center, true);
+    // Around another center, the area of the original parameters says nothing about the zoom.
+    if (!state.center || !covers(crs, state.camera)) state.camera = within(crs, state.camera, mapSize());
+  } catch {
+    state.crs = '';
+    state.center = undefined;
+  }
+}
+apply(sides);

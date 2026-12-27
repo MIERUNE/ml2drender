@@ -1,0 +1,24 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { defaults, fromHash, toHash } from '../src/state.ts';
+
+test('links restore the whole comparison', () => {
+  const state = defaults();
+  Object.assign(state, { layout: 'split', style: 'liberty', globe: true, divider: 0.25, camera: { zoom: 14, lat: 35.68, lng: 139.76 } });
+  Object.assign(state, { b: 'tiles', localFonts: false, overlapGlyphs: false });
+  assert.deepEqual(fromHash(toHash(state), ['demotiles', 'liberty']), state);
+});
+
+test('links restore a projection and the graticule', () => {
+  const state = { ...defaults(), crs: 'EPSG:8857', graticule: true };
+  assert.deepEqual(fromHash(toHash(state), ['demotiles'], ['EPSG:8857']), state);
+  assert.equal(fromHash(toHash(state), ['demotiles'], ['EPSG:3035']).crs, '');
+  const moved = { ...state, center: { lat: 35.7, lng: -139.7 } };
+  assert.deepEqual(fromHash(toHash(moved), ['demotiles'], ['EPSG:8857']), moved);
+});
+
+test('invalid links fall back to the defaults', () => {
+  for (const hash of ['', '#3/35/139', '#map=x/1/2&layout=grid&divider=9&style=none&a=webgpu', '#map=2/100/0']) {
+    assert.deepEqual(fromHash(hash, ['demotiles']), defaults());
+  }
+});

@@ -9,6 +9,7 @@
 //! code points that was not looked up yet.
 
 use super::glyph_cache::GlyphCache;
+use super::ideographs::is_ideograph;
 use crate::hash::HashMap;
 use crate::pbf::Reader;
 use std::cell::RefCell;
@@ -34,7 +35,7 @@ pub struct Glyph {
     pub bw: usize,
     pub bh: usize,
     pub metrics: Metrics,
-    #[cfg(feature = "font-faces")]
+    /// Drawn at 48 px per em, with a border twice as wide (`isDoubleResolution`).
     pub double: bool,
 }
 
@@ -109,17 +110,9 @@ fn padded_glyph(bytes: &[u8], metrics: Metrics, bw: usize, bh: usize) -> Option<
     for (src, row) in bytes.chunks(bw).zip(bitmap.chunks_exact_mut(stride).skip(2).take(bh)) {
         row[2..2 + src.len()].copy_from_slice(src);
     }
-    Some(Glyph {
-        bitmap,
-        bw,
-        bh,
-        metrics,
-        #[cfg(feature = "font-faces")]
-        double: false,
-    })
+    Some(Glyph { bitmap, bw, bh, metrics, double: false })
 }
 
-#[cfg(feature = "font-faces")]
 impl Glyph {
     pub(super) fn local(sdf: &[u8], metrics: Metrics) -> Option<Self> {
         // Bitmap dimensions include a double-resolution border on both sides.
@@ -176,6 +169,40 @@ struct Range {
     failed: bool,
 }
 
+/// A glyph drawn by the host with the device's fonts. Metrics use a 24 px em and exclude the padding.
+/// `sdf` has 48 px per em and six texels of padding on each side.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalGlyph<'a> {
+    pub codepoint: u32,
+    pub width: f64,
+    pub height: f64,
+    pub left: f64,
+    pub top: f64,
+    pub advance: f64,
+    pub sdf: &'a [u8],
+}
+
+impl LocalGlyph<'_> {
+    fn decode(&self) -> Option<Glyph> {
+        let &Self { width, height, left, top, advance, sdf, .. } = self;
+        let side = |v: f64| (0.0..=250.0).contains(&v) && (2. * v).fract() == 0.;
+        let valid = side(width)
+            && side(height)
+            && [left, top, advance].iter().all(|v| v.abs() <= 512.)
+            && sdf.len() == ((2. * width) as usize + 12) * ((2. * height) as usize + 12);
+        valid.then(|| Glyph::local(sdf, Metrics { width, height, left, top, advance })).flatten()
+    }
+}
+
+/// Where the missing code points of a request come from.
+#[derive(Clone, Copy, PartialEq)]
+enum Provider {
+    /// PBF glyphs, by range URL or from the host.
+    Download,
+    /// Ideographs the host draws.
+    Host,
+}
+
 /// Requests are grouped by range. Shaping only needs a single code point lookup
 /// once the section's font stack has been resolved.
 #[derive(Default)]
@@ -216,6 +243,8 @@ pub struct Glyphs {
     /// True when the host supplies glyph PBFs by font stack and code points via `provide_codepoints`.
     external: bool,
     stacks: HashMap<String, FontStack>,
+    /// The host draws ideographs instead of supplying them as PBF.
+    local_ideographs: bool,
     /// Glyphs shared with other renderers.
     cache: Option<GlyphCache>,
     /// Glyphs [`needs`](Self::needs) took from `cache` (`None`: missing in the font), held here so that
@@ -309,6 +338,14 @@ impl Glyphs {
         self.external
     }
 
+    pub fn set_local_ideographs(&mut self, local: bool) {
+        self.local_ideographs = local;
+    }
+
+    pub fn local_ideographs(&self) -> bool {
+        self.local_ideographs
+    }
+
     pub fn enabled(&self) -> bool {
         self.external || self.url.is_some() || self.has_faces()
     }
@@ -335,6 +372,21 @@ impl Glyphs {
         self.needs_by_font(deps)
     }
 
+    /// Missing ideographs that the host draws, by font stack. Declared fonts come first.
+    pub fn local_requests(&self, deps: &Dependencies) -> Vec<(String, Vec<u32>)> {
+        if !self.local_ideographs {
+            return Vec::new();
+        }
+        #[cfg(feature = "font-faces")]
+        if let Some(faces) = &self.faces
+            && faces.has_declarations()
+        {
+            let remaining = faces.requests(deps, &mut BTreeSet::new());
+            return self.missing_codepoints("", &remaining, Provider::Host);
+        }
+        self.missing_codepoints("", deps, Provider::Host)
+    }
+
     #[cfg(feature = "font-faces")]
     pub fn provide_font(&mut self, url: &str, bytes: Option<&[u8]>) {
         if let Some(faces) = self.faces.as_mut() {
@@ -359,13 +411,29 @@ impl Glyphs {
         Some(self.url.as_ref()?.replace("{fontstack}", stack).replace("{range}", &format!("{begin}-{}", begin + 255)))
     }
 
-    fn missing_codepoints(&self, cache_url: &str, deps: &Dependencies) -> Vec<(String, Vec<u32>)> {
+    fn missing_codepoints(&self, cache_url: &str, deps: &Dependencies, from: Provider) -> Vec<(String, Vec<u32>)> {
         let mut out: Vec<(String, Vec<u32>)> = Vec::new();
+        if from == Provider::Host {
+            // A failed download of the same range says nothing about the device's fonts.
+            for (stack, cps) in deps {
+                let ranges = self.stacks.get(stack).map(|f| &f.ranges);
+                let known =
+                    |cp: u32| ranges.and_then(|r| r.get(&(cp / 256))).is_some_and(|r| r.looked_up.contains(&cp));
+                let missing: Vec<u32> = cps.iter().copied().filter(|&cp| is_ideograph(cp) && !known(cp)).collect();
+                if !missing.is_empty() {
+                    out.push((stack.clone(), missing));
+                }
+            }
+            return out;
+        }
         let mut taken = self.taken.borrow_mut();
         for (stack, cps) in deps {
             let font = self.stacks.get(stack);
             let known = |cp: u32| {
-                font.and_then(|f| f.ranges.get(&(cp / 256))).is_some_and(|r| r.failed || r.looked_up.contains(&cp))
+                (self.local_ideographs && is_ideograph(cp))
+                    || font
+                        .and_then(|f| f.ranges.get(&(cp / 256)))
+                        .is_some_and(|r| r.failed || r.looked_up.contains(&cp))
             };
             let mut fallback = font.map(|f| f.fallback_letters(cps)).unwrap_or_default();
             if let Some(cache) = &self.cache {
@@ -401,14 +469,14 @@ impl Glyphs {
         if !self.external && self.url.is_none() {
             return Vec::new();
         }
-        self.missing_codepoints(self.url.as_deref().unwrap_or(""), deps)
+        self.missing_codepoints(self.url.as_deref().unwrap_or(""), deps, Provider::Download)
     }
 
     /// URLs of the ranges with code points in `deps` not looked up yet.
     pub fn needs(&self, deps: &Dependencies) -> Vec<(String, RangeNeed)> {
         let mut out: Vec<(String, RangeNeed)> = Vec::new();
         let Some(url) = &self.url else { return out };
-        for (stack, cps) in self.missing_codepoints(url, deps) {
+        for (stack, cps) in self.missing_codepoints(url, deps, Provider::Download) {
             for cp in cps {
                 let range = cp / 256;
                 match out.last_mut() {
@@ -450,6 +518,21 @@ impl Glyphs {
         }
         for cp in pending {
             font.ranges.entry(cp / 256).or_default().looked_up.insert(cp);
+        }
+    }
+
+    /// Provide ideographs of `stack` drawn by the host. They stay out of the shared cache, whose
+    /// entries stand for the bytes of a URL. Invalid glyphs are left out of the text.
+    pub fn provide_local(&mut self, stack: &str, glyphs: &[LocalGlyph]) {
+        self.settle();
+        let font = self.stacks.entry(stack.to_owned()).or_default();
+        for local in glyphs {
+            let cp = local.codepoint;
+            if font.ranges.entry(cp / 256).or_default().looked_up.insert(cp)
+                && let Some(glyph) = local.decode()
+            {
+                font.glyphs.insert(cp, Rc::new(glyph));
+            }
         }
     }
 
@@ -506,14 +589,7 @@ impl Glyphs {
     #[cfg(test)]
     pub fn insert(&mut self, stack: &str, c: char, metrics: Metrics) {
         let cp = c as u32;
-        let glyph = Glyph {
-            bitmap: Vec::new(),
-            bw: 0,
-            bh: 0,
-            #[cfg(feature = "font-faces")]
-            double: false,
-            metrics,
-        };
+        let glyph = Glyph { bitmap: Vec::new(), bw: 0, bh: 0, double: false, metrics };
         self.stacks.entry(stack.to_string()).or_default().glyphs.insert(cp, Rc::new(glyph));
     }
 }
@@ -611,14 +687,7 @@ mod tests {
         range.looked_up.extend([0xFE8F, 0xFE76]);
         font.glyphs.insert(
             0xFE8F,
-            Rc::new(Glyph {
-                bitmap: vec![],
-                bw: 0,
-                bh: 0,
-                #[cfg(feature = "font-faces")]
-                double: false,
-                metrics: Metrics::default(),
-            }),
+            Rc::new(Glyph { bitmap: vec![], bw: 0, bh: 0, double: false, metrics: Metrics::default() }),
         );
         let needs = glyphs.needs(&deps);
         assert_eq!(needs.len(), 1);
