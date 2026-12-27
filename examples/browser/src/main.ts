@@ -2,7 +2,7 @@ import { setWorkerUrl, type StyleSpecification } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import { createCatalog } from './catalog.ts';
-import { adjustable, type Camera, type Center, centerOf, convertCamera, covers, crsPresets, loadCrs, marksOf, maxLatitude, presetFor, projectionOf, recenter, within } from './crs.ts';
+import { adjustable, type Camera, type Center, centerOf, convertCamera, covers, crsPresets, hasMarks, loadCrs, marksOf, maxLatitude, presetFor, projectionOf, recenter, within } from './crs.ts';
 import { Difference } from './difference.ts';
 import { distortionSvg, indicatrices, webMercator } from './distortion.ts';
 import { guide, guideSvg, type Marks } from './guide.ts';
@@ -141,7 +141,7 @@ const describe = ({ lat, lng }: Center) =>
 
 /** What to mark in `shown`. The center itself matters only to change it. */
 function marksIn(shown: Crs | undefined): Marks | undefined {
-  if (state.globe || !shown || !adjustable(state.crs)) return undefined;
+  if (state.globe || !shown || !hasMarks(state.crs)) return undefined;
   const marks = marksOf(state.crs, shown.definition, state.center ?? centerOf(state.crs));
   if (stage.dataset.adjusts) return marks;
   return marks.meridian || marks.radius || marks.bearing !== undefined || marks.distances ? { ...marks, point: false } : undefined;

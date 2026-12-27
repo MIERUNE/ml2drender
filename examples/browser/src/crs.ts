@@ -100,11 +100,11 @@ const isGeographic = (key: string) => (definitions.get(key) as any)?.type === 'G
 
 /**
  * The parameters that can follow a drag: the center, or only the meridian in the middle where another latitude would
- * just slide the same map. Web Mercator has neither: it repeats, so this would be the same as moving the map. Nor has
- * Krovak, which is made for one country and folds over itself further out.
+ * just slide the same map. Mercator has neither: around another meridian it is the same map, moved. Nor has Krovak,
+ * which is made for one country and folds over itself further out.
  */
 export function adjustable(key: string): 'center' | 'meridian' | undefined {
-  if (!key || methodOf(key).startsWith('Krovak')) return undefined;
+  if (!key || /^(Mercator|Krovak)/.test(methodOf(key))) return undefined;
   if (isConic(key) || /Stereographic|^(Orthographic|Azimuthal Equidistant|Lambert Azimuthal Equal Area|Hotine Oblique Mercator \(variant B\))$/.test(methodOf(key))) return 'center';
   return 'meridian';
 }
@@ -171,6 +171,9 @@ function obliqueStereographic(key: string, definition: any) {
     },
   };
 }
+
+/** Whether `marksOf` covers the preset. */
+export const hasMarks = (key: string) => !!key && !methodOf(key).startsWith('Krovak');
 
 /** What the parameters of the preset `key` refer to. `definition` is that preset, or it around another `center`. */
 export function marksOf(key: string, definition: any, center: Center): Marks {
