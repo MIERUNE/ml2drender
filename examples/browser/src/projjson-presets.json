@@ -625,17 +625,17 @@
     }
   },
   {
-    "label": "JGD2024 Japan Plane Rectangular CS IX (EPSG:6677)",
+    "label": "JGD2011 Japan Plane Rectangular CS IX (EPSG:6677)",
     "projjson": {
       "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
       "type": "ProjectedCRS",
-      "name": "JGD2024 / Japan Plane Rectangular CS IX",
+      "name": "JGD2011 / Japan Plane Rectangular CS IX",
       "base_crs": {
         "type": "GeographicCRS",
-        "name": "JGD2024",
+        "name": "JGD2011",
         "datum": {
           "type": "GeodeticReferenceFrame",
-          "name": "Japanese Geodetic Datum 2024",
+          "name": "Japanese Geodetic Datum 2011",
           "ellipsoid": {
             "name": "GRS 1980",
             "semi_major_axis": 6378137,
@@ -662,7 +662,8 @@
         "id": {
           "authority": "EPSG",
           "code": 6668
-        }
+        },
+        "remarks": "Replaces JGD2000 (CRS code 4612) with effect from 21st October 2011."
       },
       "conversion": {
         "name": "Japan Plane Rectangular CS zone IX",
@@ -738,6 +739,8 @@
           }
         ]
       },
+      "scope": "Cadastre, engineering survey, topographic mapping (large and medium scale).",
+      "area": "Japan - onshore - Honshu - Tokyo-to. (Excludes offshore island areas of Tokyo-to covered by Japan Plane Rectangular Coordinate System zones XIV, XVIII and XIX).",
       "bbox": {
         "south_latitude": 29.31,
         "west_longitude": 138.4,
@@ -2872,17 +2875,17 @@
     }
   },
   {
-    "label": "Australian Albers (EPSG:3577)",
+    "label": "Australian Albers (EPSG:9473)",
     "projjson": {
       "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
       "type": "ProjectedCRS",
-      "name": "GDA94 / Australian Albers",
+      "name": "GDA2020 / Australian Albers",
       "base_crs": {
         "type": "GeographicCRS",
-        "name": "GDA94",
+        "name": "GDA2020",
         "datum": {
           "type": "GeodeticReferenceFrame",
-          "name": "Geocentric Datum of Australia 1994",
+          "name": "Geocentric Datum of Australia 2020",
           "ellipsoid": {
             "name": "GRS 1980",
             "semi_major_axis": 6378137,
@@ -2908,7 +2911,7 @@
         },
         "id": {
           "authority": "EPSG",
-          "code": 4283
+          "code": 7844
         }
       },
       "conversion": {
@@ -3004,7 +3007,7 @@
       },
       "id": {
         "authority": "EPSG",
-        "code": 3577
+        "code": 9473
       }
     }
   },
@@ -4268,126 +4271,6 @@
       "id": {
         "authority": "EPSG",
         "code": 5514
-      }
-    }
-  },
-  {
-    "label": "DHDN Soldner Berlin, Cassini (EPSG:3068)",
-    "projjson": {
-      "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
-      "type": "ProjectedCRS",
-      "name": "DHDN / Soldner Berlin",
-      "base_crs": {
-        "type": "GeographicCRS",
-        "name": "DHDN",
-        "datum": {
-          "type": "GeodeticReferenceFrame",
-          "name": "Deutsches Hauptdreiecksnetz",
-          "ellipsoid": {
-            "name": "Bessel 1841",
-            "semi_major_axis": 6377397.155,
-            "inverse_flattening": 299.1528128
-          }
-        },
-        "coordinate_system": {
-          "subtype": "ellipsoidal",
-          "axis": [
-            {
-              "name": "Geodetic latitude",
-              "abbreviation": "Lat",
-              "direction": "north",
-              "unit": "degree"
-            },
-            {
-              "name": "Geodetic longitude",
-              "abbreviation": "Lon",
-              "direction": "east",
-              "unit": "degree"
-            }
-          ]
-        },
-        "id": {
-          "authority": "EPSG",
-          "code": 4314
-        },
-        "remarks": "See also RD/83 for Saxony and PD/83 for Thuringen. For national digital cartographic purposes used across all German states."
-      },
-      "conversion": {
-        "name": "Soldner Berlin",
-        "method": {
-          "name": "Cassini-Soldner",
-          "id": {
-            "authority": "EPSG",
-            "code": 9806
-          }
-        },
-        "parameters": [
-          {
-            "name": "Latitude of natural origin",
-            "value": 52.4186482777778,
-            "unit": "degree",
-            "id": {
-              "authority": "EPSG",
-              "code": 8801
-            }
-          },
-          {
-            "name": "Longitude of natural origin",
-            "value": 13.6272036666667,
-            "unit": "degree",
-            "id": {
-              "authority": "EPSG",
-              "code": 8802
-            }
-          },
-          {
-            "name": "False easting",
-            "value": 40000,
-            "unit": "metre",
-            "id": {
-              "authority": "EPSG",
-              "code": 8806
-            }
-          },
-          {
-            "name": "False northing",
-            "value": 10000,
-            "unit": "metre",
-            "id": {
-              "authority": "EPSG",
-              "code": 8807
-            }
-          }
-        ]
-      },
-      "coordinate_system": {
-        "subtype": "Cartesian",
-        "axis": [
-          {
-            "name": "Northing",
-            "abbreviation": "x",
-            "direction": "north",
-            "unit": "metre"
-          },
-          {
-            "name": "Easting",
-            "abbreviation": "y",
-            "direction": "east",
-            "unit": "metre"
-          }
-        ]
-      },
-      "scope": "Cadastre, engineering survey, topographic mapping (large scale).",
-      "area": "Germany - Berlin.",
-      "bbox": {
-        "south_latitude": 52.33,
-        "west_longitude": 13.09,
-        "north_latitude": 52.65,
-        "east_longitude": 13.76
-      },
-      "id": {
-        "authority": "EPSG",
-        "code": 3068
       }
     }
   },
@@ -9191,6 +9074,749 @@
             "unit": "metre"
           }
         ]
+      }
+    }
+  },
+  {
+    "key": "gnomonic-pacific",
+    "label": "Gnomonic, North Pacific",
+    "projjson": {
+      "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+      "type": "ProjectedCRS",
+      "name": "Gnomonic, North Pacific",
+      "base_crs": {
+        "type": "GeographicCRS",
+        "name": "Sphere",
+        "datum": {
+          "type": "GeodeticReferenceFrame",
+          "name": "Sphere",
+          "ellipsoid": {
+            "name": "Sphere",
+            "radius": 6378137
+          }
+        },
+        "coordinate_system": {
+          "subtype": "ellipsoidal",
+          "axis": [
+            {
+              "name": "Longitude",
+              "abbreviation": "lon",
+              "direction": "east",
+              "unit": "degree"
+            },
+            {
+              "name": "Latitude",
+              "abbreviation": "lat",
+              "direction": "north",
+              "unit": "degree"
+            }
+          ]
+        }
+      },
+      "conversion": {
+        "name": "Gnomonic",
+        "method": {
+          "name": "Gnomonic"
+        },
+        "parameters": [
+          {
+            "name": "Latitude of natural origin",
+            "value": 45,
+            "unit": "degree",
+            "id": {
+              "authority": "EPSG",
+              "code": 8801
+            }
+          },
+          {
+            "name": "Longitude of natural origin",
+            "value": -175,
+            "unit": "degree",
+            "id": {
+              "authority": "EPSG",
+              "code": 8802
+            }
+          },
+          {
+            "name": "False easting",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8806
+            }
+          },
+          {
+            "name": "False northing",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8807
+            }
+          }
+        ]
+      },
+      "coordinate_system": {
+        "subtype": "Cartesian",
+        "axis": [
+          {
+            "name": "Easting",
+            "abbreviation": "E",
+            "direction": "east",
+            "unit": "metre"
+          },
+          {
+            "name": "Northing",
+            "abbreviation": "N",
+            "direction": "north",
+            "unit": "metre"
+          }
+        ]
+      },
+      "bbox": {
+        "south_latitude": 15,
+        "west_longitude": 130,
+        "north_latitude": 70,
+        "east_longitude": -115
+      }
+    }
+  },
+  {
+    "key": "gnomonic-atlantic",
+    "label": "Gnomonic, North Atlantic",
+    "projjson": {
+      "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+      "type": "ProjectedCRS",
+      "name": "Gnomonic, North Atlantic",
+      "base_crs": {
+        "type": "GeographicCRS",
+        "name": "Sphere",
+        "datum": {
+          "type": "GeodeticReferenceFrame",
+          "name": "Sphere",
+          "ellipsoid": {
+            "name": "Sphere",
+            "radius": 6378137
+          }
+        },
+        "coordinate_system": {
+          "subtype": "ellipsoidal",
+          "axis": [
+            {
+              "name": "Longitude",
+              "abbreviation": "lon",
+              "direction": "east",
+              "unit": "degree"
+            },
+            {
+              "name": "Latitude",
+              "abbreviation": "lat",
+              "direction": "north",
+              "unit": "degree"
+            }
+          ]
+        }
+      },
+      "conversion": {
+        "name": "Gnomonic",
+        "method": {
+          "name": "Gnomonic"
+        },
+        "parameters": [
+          {
+            "name": "Latitude of natural origin",
+            "value": 45,
+            "unit": "degree",
+            "id": {
+              "authority": "EPSG",
+              "code": 8801
+            }
+          },
+          {
+            "name": "Longitude of natural origin",
+            "value": -40,
+            "unit": "degree",
+            "id": {
+              "authority": "EPSG",
+              "code": 8802
+            }
+          },
+          {
+            "name": "False easting",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8806
+            }
+          },
+          {
+            "name": "False northing",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8807
+            }
+          }
+        ]
+      },
+      "coordinate_system": {
+        "subtype": "Cartesian",
+        "axis": [
+          {
+            "name": "Easting",
+            "abbreviation": "E",
+            "direction": "east",
+            "unit": "metre"
+          },
+          {
+            "name": "Northing",
+            "abbreviation": "N",
+            "direction": "north",
+            "unit": "metre"
+          }
+        ]
+      },
+      "bbox": {
+        "south_latitude": 15,
+        "west_longitude": -95,
+        "north_latitude": 70,
+        "east_longitude": 15
+      }
+    }
+  },
+  {
+    "key": "gnomonic-arctic",
+    "label": "Gnomonic, Arctic",
+    "projjson": {
+      "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+      "type": "ProjectedCRS",
+      "name": "Gnomonic, Arctic",
+      "base_crs": {
+        "type": "GeographicCRS",
+        "name": "Sphere",
+        "datum": {
+          "type": "GeodeticReferenceFrame",
+          "name": "Sphere",
+          "ellipsoid": {
+            "name": "Sphere",
+            "radius": 6378137
+          }
+        },
+        "coordinate_system": {
+          "subtype": "ellipsoidal",
+          "axis": [
+            {
+              "name": "Longitude",
+              "abbreviation": "lon",
+              "direction": "east",
+              "unit": "degree"
+            },
+            {
+              "name": "Latitude",
+              "abbreviation": "lat",
+              "direction": "north",
+              "unit": "degree"
+            }
+          ]
+        }
+      },
+      "conversion": {
+        "name": "Gnomonic",
+        "method": {
+          "name": "Gnomonic"
+        },
+        "parameters": [
+          {
+            "name": "Latitude of natural origin",
+            "value": 90,
+            "unit": "degree",
+            "id": {
+              "authority": "EPSG",
+              "code": 8801
+            }
+          },
+          {
+            "name": "Longitude of natural origin",
+            "value": 0,
+            "unit": "degree",
+            "id": {
+              "authority": "EPSG",
+              "code": 8802
+            }
+          },
+          {
+            "name": "False easting",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8806
+            }
+          },
+          {
+            "name": "False northing",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8807
+            }
+          }
+        ]
+      },
+      "coordinate_system": {
+        "subtype": "Cartesian",
+        "axis": [
+          {
+            "name": "Easting",
+            "abbreviation": "E",
+            "direction": "east",
+            "unit": "metre"
+          },
+          {
+            "name": "Northing",
+            "abbreviation": "N",
+            "direction": "north",
+            "unit": "metre"
+          }
+        ]
+      },
+      "bbox": {
+        "south_latitude": 40,
+        "west_longitude": -180,
+        "north_latitude": 90,
+        "east_longitude": 180
+      }
+    }
+  },
+  {
+    "key": "perspective-japan",
+    "label": "Vertical Perspective, Japan from 3,000 km",
+    "projjson": {
+      "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+      "type": "ProjectedCRS",
+      "name": "Vertical Perspective, Japan from 3,000 km",
+      "base_crs": {
+        "type": "GeographicCRS",
+        "name": "Sphere",
+        "datum": {
+          "type": "GeodeticReferenceFrame",
+          "name": "Sphere",
+          "ellipsoid": {
+            "name": "Sphere",
+            "radius": 6378137
+          }
+        },
+        "coordinate_system": {
+          "subtype": "ellipsoidal",
+          "axis": [
+            {
+              "name": "Longitude",
+              "abbreviation": "lon",
+              "direction": "east",
+              "unit": "degree"
+            },
+            {
+              "name": "Latitude",
+              "abbreviation": "lat",
+              "direction": "north",
+              "unit": "degree"
+            }
+          ]
+        }
+      },
+      "conversion": {
+        "name": "Vertical Perspective",
+        "method": {
+          "name": "Vertical Perspective",
+          "id": {
+            "authority": "EPSG",
+            "code": 9838
+          }
+        },
+        "parameters": [
+          {
+            "name": "Latitude of topocentric origin",
+            "value": 35,
+            "unit": "degree",
+            "id": {
+              "authority": "EPSG",
+              "code": 8834
+            }
+          },
+          {
+            "name": "Longitude of topocentric origin",
+            "value": 138,
+            "unit": "degree",
+            "id": {
+              "authority": "EPSG",
+              "code": 8835
+            }
+          },
+          {
+            "name": "Viewpoint height",
+            "value": 3000000,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8840
+            }
+          },
+          {
+            "name": "False easting",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8806
+            }
+          },
+          {
+            "name": "False northing",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8807
+            }
+          }
+        ]
+      },
+      "coordinate_system": {
+        "subtype": "Cartesian",
+        "axis": [
+          {
+            "name": "Easting",
+            "abbreviation": "E",
+            "direction": "east",
+            "unit": "metre"
+          },
+          {
+            "name": "Northing",
+            "abbreviation": "N",
+            "direction": "north",
+            "unit": "metre"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "key": "perspective-europe",
+    "label": "Vertical Perspective, Europe from 3,000 km",
+    "projjson": {
+      "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+      "type": "ProjectedCRS",
+      "name": "Vertical Perspective, Europe from 3,000 km",
+      "base_crs": {
+        "type": "GeographicCRS",
+        "name": "Sphere",
+        "datum": {
+          "type": "GeodeticReferenceFrame",
+          "name": "Sphere",
+          "ellipsoid": {
+            "name": "Sphere",
+            "radius": 6378137
+          }
+        },
+        "coordinate_system": {
+          "subtype": "ellipsoidal",
+          "axis": [
+            {
+              "name": "Longitude",
+              "abbreviation": "lon",
+              "direction": "east",
+              "unit": "degree"
+            },
+            {
+              "name": "Latitude",
+              "abbreviation": "lat",
+              "direction": "north",
+              "unit": "degree"
+            }
+          ]
+        }
+      },
+      "conversion": {
+        "name": "Vertical Perspective",
+        "method": {
+          "name": "Vertical Perspective",
+          "id": {
+            "authority": "EPSG",
+            "code": 9838
+          }
+        },
+        "parameters": [
+          {
+            "name": "Latitude of topocentric origin",
+            "value": 47,
+            "unit": "degree",
+            "id": {
+              "authority": "EPSG",
+              "code": 8834
+            }
+          },
+          {
+            "name": "Longitude of topocentric origin",
+            "value": 10,
+            "unit": "degree",
+            "id": {
+              "authority": "EPSG",
+              "code": 8835
+            }
+          },
+          {
+            "name": "Viewpoint height",
+            "value": 3000000,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8840
+            }
+          },
+          {
+            "name": "False easting",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8806
+            }
+          },
+          {
+            "name": "False northing",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8807
+            }
+          }
+        ]
+      },
+      "coordinate_system": {
+        "subtype": "Cartesian",
+        "axis": [
+          {
+            "name": "Easting",
+            "abbreviation": "E",
+            "direction": "east",
+            "unit": "metre"
+          },
+          {
+            "name": "Northing",
+            "abbreviation": "N",
+            "direction": "north",
+            "unit": "metre"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "key": "hammer",
+    "label": "World Hammer",
+    "projjson": {
+      "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+      "type": "ProjectedCRS",
+      "name": "World Hammer",
+      "base_crs": {
+        "type": "GeographicCRS",
+        "name": "Sphere",
+        "datum": {
+          "type": "GeodeticReferenceFrame",
+          "name": "Sphere",
+          "ellipsoid": {
+            "name": "Sphere",
+            "radius": 6378137
+          }
+        },
+        "coordinate_system": {
+          "subtype": "ellipsoidal",
+          "axis": [
+            {
+              "name": "Longitude",
+              "abbreviation": "lon",
+              "direction": "east",
+              "unit": "degree"
+            },
+            {
+              "name": "Latitude",
+              "abbreviation": "lat",
+              "direction": "north",
+              "unit": "degree"
+            }
+          ]
+        }
+      },
+      "conversion": {
+        "name": "Hammer",
+        "method": {
+          "name": "Hammer"
+        },
+        "parameters": [
+          {
+            "name": "Longitude of natural origin",
+            "value": 0,
+            "unit": "degree",
+            "id": {
+              "authority": "EPSG",
+              "code": 8802
+            }
+          },
+          {
+            "name": "False easting",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8806
+            }
+          },
+          {
+            "name": "False northing",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8807
+            }
+          }
+        ]
+      },
+      "coordinate_system": {
+        "subtype": "Cartesian",
+        "axis": [
+          {
+            "name": "Easting",
+            "abbreviation": "E",
+            "direction": "east",
+            "unit": "metre"
+          },
+          {
+            "name": "Northing",
+            "abbreviation": "N",
+            "direction": "north",
+            "unit": "metre"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "label": "World Eckert IV (ESRI:54012)",
+    "projjson": {
+      "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+      "type": "ProjectedCRS",
+      "name": "World_Eckert_IV",
+      "base_crs": {
+        "type": "GeographicCRS",
+        "name": "WGS 84",
+        "datum": {
+          "type": "GeodeticReferenceFrame",
+          "name": "World Geodetic System 1984",
+          "ellipsoid": {
+            "name": "WGS 84",
+            "semi_major_axis": 6378137,
+            "inverse_flattening": 298.257223563
+          }
+        },
+        "coordinate_system": {
+          "subtype": "ellipsoidal",
+          "axis": [
+            {
+              "name": "Longitude",
+              "abbreviation": "lon",
+              "direction": "east",
+              "unit": {
+                "type": "AngularUnit",
+                "name": "Degree",
+                "conversion_factor": 0.0174532925199433
+              }
+            },
+            {
+              "name": "Latitude",
+              "abbreviation": "lat",
+              "direction": "north",
+              "unit": {
+                "type": "AngularUnit",
+                "name": "Degree",
+                "conversion_factor": 0.0174532925199433
+              }
+            }
+          ]
+        }
+      },
+      "conversion": {
+        "name": "World_Eckert_IV",
+        "method": {
+          "name": "Eckert IV"
+        },
+        "parameters": [
+          {
+            "name": "Longitude of natural origin",
+            "value": 0,
+            "unit": {
+              "type": "AngularUnit",
+              "name": "Degree",
+              "conversion_factor": 0.0174532925199433
+            },
+            "id": {
+              "authority": "EPSG",
+              "code": 8802
+            }
+          },
+          {
+            "name": "False easting",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8806
+            }
+          },
+          {
+            "name": "False northing",
+            "value": 0,
+            "unit": "metre",
+            "id": {
+              "authority": "EPSG",
+              "code": 8807
+            }
+          }
+        ]
+      },
+      "coordinate_system": {
+        "subtype": "Cartesian",
+        "axis": [
+          {
+            "name": "Easting",
+            "abbreviation": "E",
+            "direction": "east",
+            "unit": "metre"
+          },
+          {
+            "name": "Northing",
+            "abbreviation": "N",
+            "direction": "north",
+            "unit": "metre"
+          }
+        ]
+      },
+      "scope": "Not known.",
+      "area": "World.",
+      "bbox": {
+        "south_latitude": -90,
+        "west_longitude": -180,
+        "north_latitude": 90,
+        "east_longitude": 180
+      },
+      "id": {
+        "authority": "ESRI",
+        "code": 54012
       }
     }
   }
