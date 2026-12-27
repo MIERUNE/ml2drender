@@ -884,6 +884,9 @@ pub struct Ctx<'a> {
     /// Inputs required by all layers sharing each layout group's buckets.
     bucket_inputs: Option<&'a HashMap<usize, BucketInputs>>,
     queryable: bool,
+    /// Lay text out in the output's character cells instead of glyphs.
+    #[cfg(feature = "scene-capture")]
+    pub cells: Option<&'a crate::scene::TextCells>,
     /// Active paint transitions at the current animation timestamp, if any.
     paint_transitions: Option<&'a crate::transition::PaintTransitions>,
 }
@@ -1032,6 +1035,8 @@ pub(crate) enum BucketKey {
     },
     Symbol {
         layout: usize,
+        #[cfg(feature = "scene-capture")]
+        cells: bool,
         wrap: i32,
         pixel_ratio: u64,
         tiled: bool,
@@ -1879,6 +1884,8 @@ impl<'a> Ctx<'a> {
             cubics: RefCell::default(),
             bucket_inputs: None,
             queryable: false,
+            #[cfg(feature = "scene-capture")]
+            cells: None,
             paint_transitions: None,
         }
     }
@@ -2854,6 +2861,7 @@ struct PreparedOutlines<'a, F> {
 }
 
 /// Returns whether anything was drawn in `Pass::Opaque`.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_fill(
     target: &mut Target,
     layer: &Layer,
@@ -2861,6 +2869,7 @@ pub fn draw_fill(
     tiles: &[TileFeatures],
     pass: Pass,
     mut index: Option<&mut crate::FeatureIndex>,
+    #[cfg(feature = "scene-capture")] mut scene: Option<&mut crate::Scene>,
 ) -> bool {
     // Capture in style order, including the outline pass of an opaque fill.
     if let Some(index) = &mut index {
@@ -2990,7 +2999,11 @@ pub fn draw_fill(
         let mut projected = Vec::new();
         let reuse = ctx.transform.is_projected() && antialias && pass == Pass::All;
         let shared = [(*first, 0..bucket.polygons.len())];
-        let groups = if shared_paint && index.is_none() { &shared[..] } else { &bucket.groups };
+        #[cfg(feature = "scene-capture")]
+        let capturing = index.is_some() || scene.is_some();
+        #[cfg(not(feature = "scene-capture"))]
+        let capturing = index.is_some();
+        let groups = if shared_paint && !capturing { &shared[..] } else { &bucket.groups };
         if !shared_paint && !transitioning && fill_scan.is_none() {
             use ex::style::Paint;
             let keys: &[Paint] = if has_outline_color {
@@ -3076,7 +3089,7 @@ pub fn draw_fill(
                 outlines.push((polygons.clone(), outline_paint, outline_size));
             }
             let skip_interior = opacity < 0.01 || pass == Pass::Translucent;
-            if skip_interior && index.is_none() {
+            if skip_interior && !capturing {
                 continue;
             }
             for poly_idx in polygons.clone() {
@@ -3147,6 +3160,27 @@ pub fn draw_fill(
                 if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(active_screen, target.clip) {
                     continue;
                 }
+                #[cfg(feature = "scene-capture")]
+                if let Some(scene) = scene.as_deref_mut()
+                    && matches!(paint, FillPaint::Pattern { .. })
+                    && opacity >= 0.01
+                {
+                    scene.require_raster(layer.index);
+                }
+                #[cfg(feature = "scene-capture")]
+                if let Some(scene) = scene.as_deref_mut()
+                    && !ctx.transform.is_projected()
+                    && let FillPaint::Color(c) = paint
+                {
+                    let outline_rgba = outline_color.map(crate::scene::rgba8);
+                    scene.push_fill(
+                        crate::scene::rgba8(c),
+                        outline_rgba,
+                        active_screen,
+                        ring_lens,
+                        rect.unwrap_or(target.clip),
+                    );
+                }
                 if let Some(index) = &mut index
                     && !ctx.transform.is_projected()
                 {
@@ -3154,6 +3188,10 @@ pub fn draw_fill(
                     if skip_interior {
                         continue;
                     }
+                }
+                #[cfg(feature = "scene-capture")]
+                if skip_interior && !ctx.transform.is_projected() {
+                    continue;
                 }
                 macro_rules! opaque_run {
                     ($px:expr) => {{
@@ -3230,8 +3268,25 @@ pub fn draw_fill(
                 } else {
                     false
                 };
-                if scanned && !ctx.transform.is_projected() {
-                    continue;
+                if scanned {
+                    // A successful boundary scan skips draw_tri, where projected
+                    // fills are normally captured. Only the ring vertices are needed.
+                    #[cfg(feature = "scene-capture")]
+                    if let Some(scene) = scene.as_deref_mut()
+                        && ctx.transform.is_projected()
+                        && let FillPaint::Color(c) = paint
+                    {
+                        scene.push_fill(
+                            crate::scene::rgba8(c),
+                            None,
+                            &active_screen[..ring_lens.iter().sum()],
+                            ring_lens,
+                            rect.unwrap_or(target.clip),
+                        );
+                    }
+                    if !ctx.transform.is_projected() {
+                        continue;
+                    }
                 }
                 let active_screen = if !scanned && ring_only > 0 {
                     extend_screen(&mut screen, ctx.transform, &points[ring_only..], &to_world, to_screen);
@@ -3250,6 +3305,13 @@ pub fn draw_fill(
                     );
                 }
                 let mut draw_tri = |p: [[f64; 2]; 3], v: [[f32; 2]; 3]| {
+                    #[cfg(feature = "scene-capture")]
+                    if let Some(scene) = scene.as_deref_mut()
+                        && ctx.transform.is_projected()
+                        && let FillPaint::Color(c) = paint
+                    {
+                        scene.push_fill_triangle(crate::scene::rgba8(c), p, rect.unwrap_or(target.clip));
+                    }
                     if let Some(index) = &mut index
                         && ctx.transform.is_projected()
                     {
@@ -3440,6 +3502,17 @@ pub fn draw_fill(
         let to_screen = |p: [f64; 2]| ctx.transform.world_to_screen(to_world(p));
         let clip_z0 = projection.clip_z0;
         for (range, paint, pattern_size) in outlines {
+            // Capture explicit projected outlines from actual ring edges, never
+            // from the interior triangles (which would expose diagonals).
+            #[cfg(feature = "scene-capture")]
+            let stroke = match paint {
+                FillPaint::Color(c)
+                    if scene.is_some() && has_outline_color && ctx.transform.is_projected() && c[3] > 0.0 =>
+                {
+                    Some(crate::scene::rgba8(c))
+                }
+                _ => None,
+            };
             let solid_blender = match paint {
                 FillPaint::Color(color) => Some(line_segment::Blender::new(color)),
                 FillPaint::Pattern { .. } => None,
@@ -3482,6 +3555,10 @@ pub fn draw_fill(
                         && (!ctx.transform.is_projected() || is_smooth_poly || pure_globe_outline)
                     {
                         let ring = &screen[start..start + len];
+                        #[cfg(feature = "scene-capture")]
+                        if let (Some(scene), Some(color)) = (scene.as_deref_mut(), stroke) {
+                            scene.push_fill([0; 4], Some(color), ring, &[len], clip_rect);
+                        }
                         for &[a, b] in ring.array_windows::<2>() {
                             raster::line_solid(target, clip_rect, outline_mask, &visible, a, b, blender);
                         }
@@ -3499,6 +3576,8 @@ pub fn draw_fill(
                         start += len;
                         continue;
                     }
+                    #[cfg(feature = "scene-capture")]
+                    let mut segments = Vec::new();
                     for i in 1..len + open as usize {
                         let (a, b) = (start + i - 1, start + i % len);
                         let (mut pa, mut pb) = (points[a], points[b]);
@@ -3541,12 +3620,29 @@ pub fn draw_fill(
                         if ctx.transform.is_projected() && bent(to_screen, pa, pb, sa, sb, BENT_MIN) {
                             continue;
                         }
+                        #[cfg(feature = "scene-capture")]
+                        if stroke.is_some() && sa.into_iter().chain(sb).all(f64::is_finite) {
+                            segments.extend([sa, sb]);
+                        }
                         let none = [[0.0; 2]; 2];
                         raster::line(target, &|x, y| mask.get(x, y) && visible(y * w + x), sa, sb, &mut |dist, t| {
                             let alpha = 1.0 - raster::smoothstep(0.0, 1.0, dist as f32);
                             let t = t as f32;
                             let v = [va[0] + (vb[0] - va[0]) * t, va[1] + (vb[1] - va[1]) * t];
                             Some(paint.shade(v, &none).map(|c| c * alpha))
+                        });
+                    }
+                    #[cfg(feature = "scene-capture")]
+                    if let (Some(scene), Some(color)) = (scene.as_deref_mut(), stroke)
+                        && !segments.is_empty()
+                    {
+                        // Two-point rings keep disjoint clipped segments separate.
+                        scene.items.push(crate::SceneItem::Fill {
+                            color: [0; 4],
+                            outline: Some(color),
+                            ring_lens: vec![2; segments.len() / 2],
+                            points: segments,
+                            clip: clip_rect,
                         });
                     }
                     start += len;
@@ -3642,6 +3738,7 @@ pub fn draw_circle(
     ctx: &Ctx,
     tiles: &[TileFeatures],
     mut index: Option<&mut crate::FeatureIndex>,
+    #[cfg(feature = "scene-capture")] mut scene: Option<&mut crate::Scene>,
 ) {
     if let Some(index) = &mut index {
         index.begin_layer(layer, target.clip);
@@ -3774,6 +3871,16 @@ pub fn draw_circle(
             if let Some(index) = &mut index {
                 index.circle(c, size);
             }
+            #[cfg(feature = "scene-capture")]
+            if let Some(scene) = scene.as_deref_mut() {
+                scene.push_circle(
+                    c,
+                    f64::from(radius) * dpr,
+                    crate::scene::rgba8(fill),
+                    crate::scene::rgba8(stroke),
+                    f64::from(stroke_width) * dpr,
+                );
+            }
             let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
             let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
             let v = q.map(|e| [e[0] as f32, e[1] as f32]);
@@ -3885,6 +3992,38 @@ fn padded_world_range(ctx: &Ctx, tile: &RenderTile) -> Option<[f64; 2]> {
     warp.world_range(tile).map(|[lo, hi]| [lo - pad, hi + pad])
 }
 
+/// A concave ring can double back along the world cut. Remove paired
+/// edges before clipping against the horizon: a tiny rounding difference
+/// between opposite crossings can otherwise trace the entire limb.
+fn clip_globe_rings(rings: &[Vec<[f64; 2]>], lo: f64, hi: f64) -> Vec<Vec<[f64; 2]>> {
+    let clipped = mvt::clip_axis(rings, GeomType::Polygon, lo, hi, 0);
+    // Preserve the original vertices unless a cut has edges in both directions.
+    let mut directions = [0u8; 2];
+    for edge in clipped.iter().flat_map(|ring| ring.windows(2)) {
+        let ([x, y], [xx, yy]) = (edge[0], edge[1]);
+        if x == xx && (x == lo || x == hi) && y != yy {
+            let seen = &mut directions[usize::from(x == hi)];
+            *seen |= if y < yy { 1 } else { 2 };
+            if *seen == 3 {
+                // Only the outer ring and holes touching a cut can share cut edges.
+                // project_screen assigns untouched holes to their projected outer rings.
+                let mut rings = clipped.into_iter();
+                let mut boundary = vec![rings.next().unwrap()];
+                let mut holes = Vec::new();
+                for ring in rings {
+                    if ring.iter().any(|p| p[0] == lo || p[0] == hi) {
+                        boundary.push(ring);
+                    } else {
+                        holes.push(ring);
+                    }
+                }
+                return crate::union(boundary).into_iter().flatten().chain(holes).collect();
+            }
+        }
+    }
+    clipped
+}
+
 /// An `edge` polygon's rings projected along the edge of the map, in output device pixels, and their
 /// triangles.
 fn edge_triangles(
@@ -3908,7 +4047,11 @@ fn edge_triangles(
     if let Some([lo, hi]) = padded_world_range(ctx, &tf.tile).map(|r| r.map(|x| x / EXTENT + tf.tile.wrap as f64))
         && rings.iter().flatten().any(|p| p[0] < lo || p[0] > hi)
     {
-        rings = mvt::clip_axis(&rings, GeomType::Polygon, lo, hi, 0);
+        rings = if warp.is_globe() {
+            clip_globe_rings(&rings, lo, hi)
+        } else {
+            mvt::clip_axis(&rings, GeomType::Polygon, lo, hi, 0)
+        };
     }
     // As densified in the bucket: the union in `project_screen` merges collinear points again,
     // and an edge with both ends off the map would lose what is on it in between.
@@ -4049,6 +4192,51 @@ fn classify_paths<'a>(rings: impl ExactSizeIterator<Item = &'a [[f64; 2]]>, max_
 mod tests {
     use super::*;
     use crate::tile::TileId;
+
+    #[test]
+    fn simple_world_cut_preserves_densified_vertices() {
+        let ring = vec![[0.5, 0.], [0.75, 0.], [1.5, 0.], [1.5, 0.5], [0.5, 0.5], [0.5, 0.]];
+        let rings = [ring];
+        assert_eq!(clip_globe_rings(&rings, 0., 1.), mvt::clip_axis(&rings, GeomType::Polygon, 0., 1., 0));
+    }
+
+    #[test]
+    fn world_cut_keeps_interior_holes_in_their_original_coordinates() {
+        let outer = vec![[0., 0.], [1.1, 0.], [1.1, 1.], [0., 1.], [0., 0.]];
+        let cut = vec![[0.9, 0.5], [0.9, 0.75], [1.1, 0.75], [1.1, 0.5], [0.9, 0.5]];
+        let inner = vec![[0.1, 0.1], [0.1, 0.2], [0.2, 0.2], [0.2, 0.1], [0.1, 0.1]];
+        let parts = clip_globe_rings(&[outer, cut, inner.clone()], 0., 1.);
+        assert_eq!(parts.len(), 2);
+        assert!(parts.contains(&inner));
+    }
+
+    #[test]
+    fn globe_world_cut_separates_disconnected_parts_before_horizon_clipping() {
+        // Two arms connected only in the tile buffer. Connecting them across
+        // the gap on the antimeridian would introduce a zero-width spike.
+        let ring = [
+            [0.75, 0.125],
+            [1.125, 0.125],
+            [1.125, 0.875],
+            [0.75, 0.875],
+            [0.75, 0.75],
+            [1.0625, 0.75],
+            [1.0625, 0.25],
+            [0.75, 0.25],
+            [0.75, 0.125],
+        ];
+        for wrap in [-1., 0., 1.] {
+            let shifted = ring.iter().map(|&[x, y]| [x + wrap, y]).collect();
+            let parts = clip_globe_rings(&[shifted], wrap, wrap + 1.);
+            assert_eq!(parts.len(), 2);
+            assert!(
+                parts.iter().all(|part| part.first() == part.last()
+                    && part.windows(2).all(|edge| (edge[0][1] - edge[1][1]).abs() < 0.2))
+            );
+            assert!(parts.iter().any(|part| part[0][1] < 0.5));
+            assert!(parts.iter().any(|part| part[0][1] > 0.5));
+        }
+    }
 
     #[test]
     fn polygon_scan_cancels_a_diagonal_with_duplicated_vertices() {

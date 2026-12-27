@@ -314,6 +314,9 @@ pub struct SymbolInstance {
     pub text_box_scale: f64,
     /// `text-variable-anchor(-offset)`: anchors with their offsets (em units).
     pub anchor_offsets: Vec<(String, P)>,
+    /// The label in character cells.
+    #[cfg(feature = "scene-capture")]
+    pub cells: Option<Arc<crate::scene::CellText>>,
 }
 
 #[derive(Clone)]
@@ -399,6 +402,9 @@ pub struct SymbolBucket {
     pub allow_vertical_placement: bool,
     /// `text-writing-mode` in order (point placement).
     pub writing_modes: Vec<WritingMode>,
+    /// Tile-space anchor points of labels that had no PBF/local glyphs (e.g. emoji in terminal styles).
+    #[cfg(feature = "scene-capture")]
+    pub fallback_labels: Vec<(P, usize)>,
 }
 
 impl SymbolBucket {
@@ -462,6 +468,13 @@ impl Resolved {
             pitch(s(crate::expression::style::Layout::TextPitchAlignment), &text_rotation_alignment);
         let icon_pitch_alignment =
             pitch(s(crate::expression::style::Layout::IconPitchAlignment), &icon_rotation_alignment);
+        // Character cells can neither turn nor follow a line.
+        #[cfg(feature = "scene-capture")]
+        let (text_rotation_alignment, text_pitch_alignment) = if ctx.cells.is_some() {
+            ("viewport".to_owned(), "viewport".to_owned())
+        } else {
+            (text_rotation_alignment, text_pitch_alignment)
+        };
         let z_order = s(crate::expression::style::Layout::SymbolZOrder);
         let sort_by_key =
             z_order != "viewport-y" && !layer.layout(crate::expression::style::Layout::SymbolSortKey).is_constant();
@@ -923,6 +936,9 @@ pub struct Builder<'a> {
     pub tiled: bool,
     /// Every glyph of the labels was looked up, so their shaping can serve later tiles.
     pub reuse_shaping: bool,
+    /// Retain raw label strings and unshaped fallback anchors for pre-rasterization scene capture.
+    #[cfg(feature = "scene-capture")]
+    pub retain_text: bool,
 }
 
 impl Builder<'_> {
@@ -974,6 +990,8 @@ impl Builder<'_> {
             sort_features_by_y: by_y && can_overlap,
             allow_vertical_placement: false,
             writing_modes: Vec::new(),
+            #[cfg(feature = "scene-capture")]
+            fallback_labels: Vec::new(),
         };
         if res.placement == "point" {
             let mut modes = Vec::new();
@@ -989,6 +1007,10 @@ impl Builder<'_> {
                 modes.push(WritingMode::Horizontal);
             }
             bucket.allow_vertical_placement = modes.contains(&WritingMode::Vertical);
+            #[cfg(feature = "scene-capture")]
+            {
+                bucket.allow_vertical_placement &= self.ctx.cells.is_none();
+            }
             bucket.writing_modes = modes;
         }
         let features = self.populate(&mut bucket, tf, &res, prepared);
@@ -1019,7 +1041,11 @@ impl Builder<'_> {
                 overscaling,
             );
         }
-        bucket.features = features.into_iter().map(|s| BucketSymbol::from_feature(s, self.tiled)).collect();
+        #[cfg(feature = "scene-capture")]
+        let keep_text = self.tiled || self.retain_text;
+        #[cfg(not(feature = "scene-capture"))]
+        let keep_text = self.tiled;
+        bucket.features = features.into_iter().map(|s| BucketSymbol::from_feature(s, keep_text)).collect();
         bucket.instances.shrink_to_fit();
         bucket.text.shrink_to_fit();
         bucket.icon.shrink_to_fit();
@@ -1141,6 +1167,15 @@ impl Builder<'_> {
         let layout_icon_size = num(&get(&inputs.next_icon));
         let line_height = num(&get(&inputs.text_line_height)) * ONE_EM;
         let along_line = res.text_along_line();
+        #[cfg(feature = "scene-capture")]
+        let cells = self.ctx.cells;
+        #[cfg(feature = "scene-capture")]
+        let cell_scale = cells.filter(|_| layout_text_size > 0.0).map_or(1.0, |c| c.size[1] / layout_text_size);
+        #[cfg(feature = "scene-capture")]
+        let (layout_text_size, layout_text_size_this_zoom) =
+            cells.map_or((layout_text_size, layout_text_size_this_zoom), |c| (c.size[1], c.size[1]));
+        #[cfg(feature = "scene-capture")]
+        let mut cell_text = None;
 
         // (justification, shaping) in insertion order.
         let mut horizontal: Vec<(&'static str, Rc<HorizontalLabel>)> = Vec::new();
@@ -1194,7 +1229,23 @@ impl Builder<'_> {
                 [s] if self.reuse_shaping && s.image.is_none() && s.scale.is_none() => Some(s),
                 _ => None,
             };
+            #[cfg(feature = "scene-capture")]
+            if let Some(c) = cells
+                && let Some((_, mut t)) = shaping::shape_cells(text, c, max_width, "center", "center", [0.0; 2])
+            {
+                t.justify = match justify {
+                    "auto" if variable.is_some() => None,
+                    "auto" => Some(shaping::justification(shaping::anchor_justification(text_anchor))),
+                    j => Some(shaping::justification(j)),
+                };
+                cell_text = Some(Arc::new(t));
+            }
             let shape_mode = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
+                #[cfg(feature = "scene-capture")]
+                if let Some(c) = cells {
+                    return shaping::shape_cells(text, c, max_width, anchor, justify, text_offset)
+                        .map(|(s, _)| Rc::new(s));
+                }
                 let shape = || shape_new(anchor, justify, mode, allow_vertical);
                 let Some(section) = plain else { return shape().map(Rc::new) };
                 let font = section.font_stack.as_deref().unwrap_or(font_stack);
@@ -1301,11 +1352,32 @@ impl Builder<'_> {
             bucket.icons_in_text |= s.icons_in_text;
         }
         if horizontal.is_empty() && vertical.is_none() && shaped_icon.is_none() {
+            #[cfg(feature = "scene-capture")]
+            if self.retain_text && feature.text.is_some() {
+                let mut capture = |pt: P| {
+                    if (0.0..=EXTENT).contains(&pt[0]) && (0.0..=EXTENT).contains(&pt[1]) {
+                        bucket.fallback_labels.push((pt, fi));
+                    }
+                };
+                if f.ty == GeomType::Polygon && res.placement == "point" {
+                    for pt in polygon_label_points(&feature.geometry) {
+                        capture(pt);
+                    }
+                } else {
+                    for line in &feature.geometry {
+                        if let Some(&pt) = line.get(line.len() / 2) {
+                            capture(pt);
+                        }
+                    }
+                }
+            }
             return;
         }
 
         // addFeature
         let text_max_size = num(&get(&inputs.max_text));
+        #[cfg(feature = "scene-capture")]
+        let text_max_size = cells.map_or(text_max_size, |c| c.size[1]);
         let icon_offset = num2(&get(&inputs.icon_offset));
         let font_scale = layout_text_size / 24.0;
         let tpr = bucket.tile_pixel_ratio;
@@ -1313,7 +1385,13 @@ impl Builder<'_> {
         let text_max_box_scale = tpr * text_max_size / 24.0;
         let icon_box_scale = tpr * layout_icon_size;
         let symbol_min_distance = tpr * num(&get(&inputs.symbol_spacing));
+        // Cells replace `text-size`, so keep the spacing in proportion to the text.
+        #[cfg(feature = "scene-capture")]
+        let symbol_min_distance = symbol_min_distance * cell_scale;
         let text_padding = num(&get(&inputs.text_padding)) * tpr;
+        // Placement keeps a column free on each side instead.
+        #[cfg(feature = "scene-capture")]
+        let text_padding = if cells.is_some() { 0.0 } else { text_padding };
         let icon_padding = match get(&inputs.icon_padding).as_ref() {
             Value::Padding(p) => p.map(|v| v * tpr),
             v => [num(v) * tpr; 4],
@@ -1368,6 +1446,8 @@ impl Builder<'_> {
             inputs,
             has_icon_text_fit: fit != "none",
             variable: &variable,
+            #[cfg(feature = "scene-capture")]
+            cells: cell_text.as_ref(),
         };
         let visible = |a: &Anchor| self.tiled || !is_outside([a.x, a.y]);
         let add_point = |bucket: &mut SymbolBucket, [x, y]: P| {
@@ -1432,8 +1512,7 @@ impl Builder<'_> {
                 }
             }
             _ if ty == GeomType::Polygon => {
-                for polygon in crate::render::classify_rings(geometry, 0) {
-                    let poi = anchors::pole_of_inaccessibility(&polygon, 16.0);
+                for poi in polygon_label_points(geometry) {
                     add_point(bucket, poi);
                 }
             }
@@ -1520,6 +1599,8 @@ impl Builder<'_> {
         let zoom = tile.overscaled_z as f64;
         let f = &feature.f;
         let text_rotate = num(&c.inputs.text_rotate.get(self.ctx, &tile, f));
+        #[cfg(feature = "scene-capture")]
+        let text_rotate = if self.ctx.cells.is_some() { 0.0 } else { text_rotate };
         let icon_rotate = num(&c.inputs.icon_rotate.get(self.ctx, &tile, f));
         let text_size = self.packed_size(&bucket.text_size, c.inputs.text, f, &tile, zoom);
         let icon_size = self.packed_size(&bucket.icon_size, c.inputs.icon, f, &tile, zoom);
@@ -1680,6 +1761,8 @@ impl Builder<'_> {
             // `SymbolInstanceArray.textBoxScale` and `TextAnchorOffsetArray.textOffset` are Float32.
             text_box_scale: c.text_box_scale as f32 as f64,
             anchor_offsets: c.variable.iter().flatten().map(|(a, o)| (a.clone(), o.map(|v| v as f32 as f64))).collect(),
+            #[cfg(feature = "scene-capture")]
+            cells: c.cells.cloned(),
         });
     }
 
@@ -1734,6 +1817,14 @@ struct AddSymbol<'a> {
     inputs: &'a LayoutInputs<'a>,
     has_icon_text_fit: bool,
     variable: &'a Option<Vec<(String, P)>>,
+    #[cfg(feature = "scene-capture")]
+    cells: Option<&'a Arc<crate::scene::CellText>>,
+}
+
+fn polygon_label_points(geometry: &[Vec<P>]) -> impl Iterator<Item = P> {
+    crate::render::classify_rings(geometry, 0)
+        .into_iter()
+        .map(|polygon| anchors::pole_of_inaccessibility(&polygon, 16.0))
 }
 
 fn is_outside(p: P) -> bool {
@@ -2213,7 +2304,15 @@ mod tests {
         };
         let tf = TileFeatures { tile, layer: &points, mask: &crate::render::raster::Mask::empty(), buckets: None };
         let glyphs = Glyphs::default();
-        let builder = Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled: true, reuse_shaping: true };
+        let builder = Builder {
+            layer: &doc.layers[0],
+            ctx: &ctx,
+            glyphs: &glyphs,
+            tiled: true,
+            reuse_shaping: true,
+            #[cfg(feature = "scene-capture")]
+            retain_text: false,
+        };
         let labels = builder.prepare_labels(&tf);
         for (label, (stack, text)) in labels.iter().zip([("Two", "east"), ("One", "WEST")]) {
             let label = label.text.as_ref().unwrap();
@@ -2269,8 +2368,16 @@ mod tests {
         );
         let layer = crate::mvt::Layer { name: "names".into(), extent: 4096, features };
         let tf = TileFeatures { tile, layer: &layer, mask: &crate::render::raster::Mask::empty(), buckets: None };
-        Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled: false, reuse_shaping: true }
-            .build(&tf, None)
+        Builder {
+            layer: &doc.layers[0],
+            ctx: &ctx,
+            glyphs: &glyphs,
+            tiled: false,
+            reuse_shaping: true,
+            #[cfg(feature = "scene-capture")]
+            retain_text: false,
+        }
+        .build(&tf, None)
     }
 
     #[test]
@@ -2303,8 +2410,16 @@ mod tests {
             let layer = crate::mvt::Layer { name: "names".into(), extent: 4096, features };
             let tile = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
             let tf = TileFeatures { tile, layer: &layer, mask: &crate::render::raster::Mask::empty(), buckets: None };
-            let bucket =
-                Builder { layer: &style.layers[0], ctx: &ctx, glyphs, tiled: false, reuse_shaping }.build(&tf, None);
+            let bucket = Builder {
+                layer: &style.layers[0],
+                ctx: &ctx,
+                glyphs,
+                tiled: false,
+                reuse_shaping,
+                #[cfg(feature = "scene-capture")]
+                retain_text: false,
+            }
+            .build(&tf, None);
             let boxes: Vec<_> = bucket.instances.iter().map(|s| format!("{:?}", s.text_box)).collect();
             (boxes, bucket.text.len())
         };
@@ -2387,8 +2502,16 @@ mod tests {
         }));
         let glyphs = Glyphs::default();
         for tiled in [false, true] {
-            let bucket = Builder { layer: &doc.layers[0], ctx: &ctx, glyphs: &glyphs, tiled, reuse_shaping: true }
-                .build(&tf, None);
+            let bucket = Builder {
+                layer: &doc.layers[0],
+                ctx: &ctx,
+                glyphs: &glyphs,
+                tiled,
+                reuse_shaping: true,
+                #[cfg(feature = "scene-capture")]
+                retain_text: false,
+            }
+            .build(&tf, None);
             assert_eq!(bucket.features.len(), 1);
             let stored = &bucket.features[0];
             assert!(stored.f.spatial.is_none());

@@ -6,7 +6,7 @@ status: draft
 
 # Rendering backends and an interactive terminal map
 
-**Design proposal.** The terminal UI, drawing interface and recording format below are ideas for experiments. The existing CPU renderer remains the default and must continue to work in pure Rust and WebAssembly without a GPU.
+The [terminal map](../../examples/terminal/README.md) is an experimental second consumer of the rendering pipeline. The backend interface and recording format are still open questions. The existing CPU renderer remains the default and must continue to work in pure Rust and WebAssembly without a GPU.
 
 ## First experiment — a terminal map
 
@@ -22,29 +22,58 @@ Use ordinary MapLibre expressions for the choice of symbol. For example, a termi
 
 ### Interaction
 
-| Input | Proposed behavior |
+| Input | Behavior |
 | --- | --- |
 | Wheel up / down | Zoom around the pointer in fractional steps |
 | Left drag | Pan |
 | Right drag | Rotate around the view center |
 | Click | Inspect the feature under the pointer |
 | Double click | Zoom in at the pointer |
-| Arrow keys or `hjkl`, `+` / `-` | Pan and zoom without a mouse |
+| Arrow keys or `wasd`, `+` / `-` | Pan and zoom without a mouse |
 | `b`, `l`, `q` | Toggle Braille, toggle labels, quit |
 
-In the CLI, enable mouse capture on supported terminals. For example, [crossterm mouse events](https://docs.rs/crossterm/latest/crossterm/event/struct.MouseEvent.html) carry a column, row and event kind. Detect double clicks in the host. Keep keyboard controls available and restore terminal settings on exit or error.
+The CLI captures mouse events in terminal cell coordinates. Detect double clicks in the host. Keep keyboard controls available and restore terminal settings on exit or error.
 
 For wheel zoom, subtract the map pane's origin and use the center of the reported cell as the anchor. Convert it to map coordinates with the old camera. Apply the zoom, then adjust the camera center so the same map point projects back to the same cell. Account for bearing and cell aspect ratio. Coalesce wheel events before drawing and avoid assuming precise trackpad deltas.
 
 The host owns input, time, resource loading and terminal output. Follow the progressive redraw model of [`Renderer::render_frame`](../../crates/core/src/lib.rs). Show available data while resources load, redraw on arrival even if the camera has stopped, and write only changed runs of cells. Keep terminal I/O out of core.
 
+## Assumptions exposed by the terminal renderer
+
+The CLI can convert a finished RGBA image to Braille or consume a [Scene](../../crates/core/src/scene.rs). The latter records operations inside CPU drawing code. Five observations constrain a future interface.
+
+| Observation | Implication for the boundary |
+| --- | --- |
+| A projected fill disappeared when the CPU scanned its boundary and skipped the triangle loop. | Emit the polygon before choosing how to rasterize its interior. |
+| Triangulation introduces internal diagonals. Drawing every triangle edge would expose them. | Preserve original rings, holes and explicit outlines separately from the mesh. |
+| SDF quads lose the original text. The terminal needs grapheme clusters and cell widths, including for text without PBF glyphs. | Have the output supply its metrics before layout, and its snapping rule before placement. |
+| Hillshade needs sampled pixels. Converting the entire frame to two colors per cell can turn a road into a solid background. | Allow a raster surface at a specific point in layer order. Keep later strokes and labels separate. |
+| Vector mode still runs CPU rasterization. The CLI uses frame alpha at the globe horizon and a terrain snapshot for shaded maps. | Make pixel production an explicit dependency. Measure the cost of rasterization separately from shared preparation. |
+
+Placing labels with SDF metrics and testing them again in cells caused two problems. A label rejected by the second test left a gap because its other candidates were gone, and picking could disagree with the visible cells. The [first layout experiment](#first-layout-experiment) replaced the second test by supplying cell metrics before placement.
+
+## Terminal rendering gaps
+
+The [capture loop](../../crates/core/src/lib.rs) marks layers that drew something needing pixels with `SceneItem::RequiresRaster`. A visible dashed line or a fill group at 25% opacity can switch the whole frame to Hybrid. The CPU already computes those pixels. The tradeoff is that unrelated roads lose the vector backend's stroke detail for that frame.
+
+| Open question | Test |
+| --- | --- |
+| Can a backend composite a single layer and keep nearby layers as paths? | Overlap two opaque polygons in one translucent group. Apply opacity once and compare the overlap with the rest of the group. Preserve dash phase across tile boundaries. |
+| How should a cell represent a partially covered label? | A later opaque solid fill currently suppresses a label if it covers any occupied cell center. Test translucent groups, patterned fills, lines, circles, raster overlays and icons. Captured frames omit symbol text, so Hybrid shows only terminal labels. Images inside text are omitted too. |
+| Can a consumer clip without a color buffer? | Compare a transparent map interior with points outside the globe. Preserve nonrectangular tile ownership when projecting adjacent tiles. |
+| Which feature did the user actually see? | Compare the CPU feature index with the final cells for wide labels, hidden candidates and overlapping roads. Preserve feature identity through batching and test the frame currently on screen. |
+| Can the host distinguish approximations from omitted operations? | Track sprite icons, line caps and joins, blur and other effects beyond the current raster marker. Check whether the host can choose a cheaper fallback. |
+| How far does an edit propagate? | Toggle one feature, replace a label and change an offscreen feature. Compare affected cells, bytes written and placement work with a full redraw. |
+
 ## Where to separate drawing from preparation
 
-Start with a small CLI prototype that converts RGBA to Braille to test input, latency and redraws. To preserve readable labels and feature identity, a second prototype should receive paths and placed symbols before rasterization.
+The two stages below are a working hypothesis. Choose the stage per layer. An SVG or terminal renderer could consume projected ground paths and still need the original height data for buildings.
 
-Share style evaluation, tile selection, projection, and placement logic where possible. Let each output supply its own text metrics. The key boundary is before geometry loses information needed by another output.
+Prepared layers can retain tile coordinates, paths, text and reusable meshes. A GPU consumer could retain these across camera changes and update transforms independently. The CPU can keep using its existing buckets. Consumers such as the terminal and SVG can use screen-space commands after projection and placement. SVG would also test dash phase, patterns, clipping and compositing.
 
-- [FillBucket](../../crates/core/src/render/mod.rs) retains rings and triangle indices. SVG can use the rings directly.
+Share style evaluation, tile selection, projection, and placement logic where possible. Let each output supply its own text metrics and position snapping. The key boundary is before geometry loses information needed by another output.
+
+- [FillBucket](../../crates/core/src/render/mod.rs) retains rings and triangle indices. Its rings are cut at tile edges, so SVG needs them [joined](#join-tile-pieces-for-export) first.
 - [LineGeom](../../crates/core/src/render/line.rs) can replace raw lines with tessellated geometry. Expose paths before that conversion for path consumers.
 - [Symbol drawing](../../crates/core/src/symbol/draw.rs) can use placed glyphs and icons. Keep label text available for terminal output. SDF glyph images alone cannot supply vector font outlines.
 
@@ -54,7 +83,74 @@ Try a private drawing interface that borrows batches of paths, circles, symbols 
 
 A display list records ordered drawing operations for replay. There is no single interchange format assumed here. Useful precedents include [SkPicture](https://api.skia.org/classSkPicture.html), [Cairo recording surfaces](https://cairographics.org/manual/cairo-Recording-Surfaces.html) and [Vello Scene](https://docs.rs/vello/latest/vello/struct.Scene.html).
 
-Make recording an optional consumer of the same batches. Only a recorder needs to retain geometry and resources beyond the draw call. Preserve layer order, clips, blend groups and optional feature IDs. A recording captures a particular view and placement result. A camera change can require new layout and placement. Defer a stable wire format until two consumers can replay the same scene.
+Make recording an optional consumer of the same batches. A self-contained recording must own its geometry and resources. Holding references to all frame buckets would defeat early eviction with `set_keep_buckets(false)`. Preserve layer order, clips, blend groups and optional feature IDs. A recording captures a particular view and placement result. A camera change can require new layout and placement. Defer a stable wire format until two consumers can replay the same scene.
+
+## Join tile pieces for export
+
+SVG and glTF exports should contain whole features, without cuts at internal tile edges. Cuts can show as hairlines in SVG, restart dashes, add line caps and leave walls inside buildings. They also make the result harder to edit.
+
+Make joining a shared step that only exports use. It runs on source geometry before projection, stroking, triangulation and wall generation. The CPU, GPU and terminal renderers keep working tile by tile. Joining holds the pieces from every tile of a source layer at once, so measure its peak memory on dense tiles.
+
+`export_vector` in [lib.rs](../../crates/core/src/lib.rs), used by `getTile`, already joins polygons this way but only clips lines to each tile.
+
+| Geometry | Rule |
+| --- | --- |
+| Polygons | Start from the `getTile` method, which takes the union of cut pieces with equal source layer and properties. It ignores IDs because some tilesets assign them per tile. |
+| Lines | New work. Clip each piece to its tile, then connect ends that meet on a shared edge and have equal source layer, properties and direction. Leave the ends separate when more than one match is possible. |
+| Points | Keep the copy in the tile that contains the point and drop buffer copies. |
+
+Equal properties do not prove that two pieces came from the same feature. Touching buildings with the same attributes can merge if both cross a tile edge. Check how often this happens in real tiles, and whether shared edges or stable IDs can separate them. Coordinates rounded differently in neighboring tiles may also need a small tolerance.
+
+Features still end at the boundary of the exported area. Choose whether glTF closes buildings there with a wall or includes the whole building.
+
+Test a polygon with a hole across four tiles, a dashed line across several edges, lines that cross exactly on an edge, and touching buildings with equal and different heights.
+
+## Candidate: glTF export
+
+A binary glTF (GLB) file could carry a styled map into Blender, three.js and other 3D tools. This is an export for a chosen area and reference zoom, closer to `getTile` than to drawing a view. It has no camera, so it would show whether prepared geometry still depends on the screen. The reader resolves occlusion, so the exporter needs no depth buffer.
+
+Start with the ground as an image from the CPU renderer, and add buildings and terrain as meshes. Drawing the ground layers into one image avoids coplanar meshes that flicker and keeps their style order.
+
+| Concern | Starting point |
+| --- | --- |
+| Line widths, text sizes and zoom expressions depend on zoom | Evaluate them at the reference zoom |
+| Buildings are cut at tile edges, which can leave internal walls | [Join the pieces](#join-tile-pieces-for-export) before building walls |
+| Mercator scale varies with latitude, and world coordinates exceed `f32` precision | Use meters around a local origin |
+| Labels have no viewpoint for placement | Omit them at first, or export only positions and text |
+
+This needs `fill-extrusion` evaluation and wall generation, a terrain mesh from DEM tiles, and a GLB writer. None of these exist yet. The first two could later serve a GPU or CPU 3D view. The export does not test reuse of GPU buffers while zoom or pitch changes, so it does not replace a GPU prototype.
+
+To check a first version, open an area with buildings across a tile edge in Blender. Confirm the heights, scale, orientation, wall normals and alignment between the ground image and the meshes.
+
+## Height and occlusion in a possible 3D prototype
+
+- Define height and occlusion rules at the interface. Keep the depth buffer private to each backend.
+- Backends resolve pixel visibility. Shared placement and picking need a point visibility query so that a hidden label cannot block another candidate or receive a click. Terrain and building occlusion need separate tests.
+- A CPU prototype would allocate depth storage only for scenes with extrusions or terrain. Pitch alone does not require it on a flat surface. Measure the Wasm high-water mark after switching back to 2D.
+
+## First layout experiment
+
+The terminal now passes [`TextCells`](../../crates/core/src/scene.rs), which holds the cell size and a function that returns the column count of each grapheme. Core treats graphemes as glyphs without bitmaps, so the existing line breaking and line layout apply. Placement snaps each candidate box to whole cells before testing it. Collision, picking and drawing then share that box.
+
+- Words stay whole when a name wraps, and a zero-width space takes priority as a break point.
+- A label that loses a collision can move to another `text-variable-anchor` position.
+- Picking matched the displayed label in every cell of 24 dense layouts, including rotated and globe views.
+- Capturing with cells requests no glyphs. Ordinary RGBA shaping and its render-test hashes are unchanged.
+
+**The boundary needs two inputs from each output: metrics and position snapping.** SVG needs no snapping, so font advances alone may be enough. That is untested.
+
+Several gaps remain:
+
+- One em is one row whatever `text-size` says. `symbol-spacing` shrinks with the text, but icon collision boxes keep their pixel size.
+- Vector mode reserves space for icons it does not draw.
+- The terminal hides labels covered by a later opaque fill after placement, so they still reserve space.
+- Vertical, rotated and line-following text becomes horizontal. Colors of individual `format` sections are ignored.
+
+## Follow-up experiment on fills without a framebuffer
+
+Start with solid fills in a flat view. Borrow projected rings, explicit outlines, clipping information and paint in style order before the CPU chooses a scan or triangle pass. Have the CLI consume these batches without allocating the CPU color target. Compare the resulting cells with the current Vector path for holes, shared tile edges and overlapping layers. Then test globe clipping with a coverage mask independent of frame alpha.
+
+Keep a record of unsupported operations such as patterned fills, dashed strokes and sprite icons. Check that the caller can identify affected layers and choose a fallback. For CPU output, require unchanged render-test verdicts and image hashes and check the existing WASM benchmarks. Measure time and peak memory on the terminal path before extending the experiment to lines or symbols.
 
 ## Checks before adoption
 
