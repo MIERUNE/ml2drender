@@ -1,0 +1,75 @@
+---
+type: Issue
+title: Spatial invalidation for interactive maps
+status: draft
+---
+
+# Spatial invalidation for interactive maps
+
+An edit or a pan should cost what it changes, not what the map contains. The renderer now meets that goal for some edits at a fixed camera. This issue records what it does, when it falls back to a full redraw, and what to try next. [ADR 0004](../decisions/0004-reactivity.md) defines what the user must see and be able to query. The choice of cache, spatial index and redraw strategy stays open.
+
+## What works today
+
+This section describes `7167192`. After the first interactive edit the renderer keeps the premultiplied pixels, placed labels and query records of the settled frame. The next small edit marks the old and new footprints of the changed features as dirty rectangles, clears them and draws every layer again inside them in style order.
+
+| Step | Pull request |
+| --- | --- |
+| Skip circles outside the clip before evaluating them | [#388](https://github.com/MIERUNE/ml2drender/pull/388) |
+| Repaint dirty rectangles after an inline GeoJSON edit | [#390](https://github.com/MIERUNE/ml2drender/pull/390) |
+| Reuse the query records of untouched layers | [#391](https://github.com/MIERUNE/ml2drender/pull/391) |
+| Repaint dirty rectangles after a feature-state change | [#392](https://github.com/MIERUNE/ml2drender/pull/392) |
+| Skip fills and lines outside the clip | [#398](https://github.com/MIERUNE/ml2drender/pull/398) |
+| Keep pattern outlines inside the clip | [#400](https://github.com/MIERUNE/ml2drender/pull/400) |
+| Derive dirty rectangles from painted extents instead of query records | [#402](https://github.com/MIERUNE/ml2drender/pull/402) |
+
+[#403](https://github.com/MIERUNE/ml2drender/pull/403) extends this to sizes that vary by feature or by feature state.
+
+In the runs reported with #391, moving a marker over 100,000 points fell from 47.92 to 1.29 ms with queries enabled. That marker had its own source. [Editing a point inside the large collection](../measurements/edit-in-place.md) is a different case and remains slow.
+
+## When the whole frame is drawn
+
+The renderer redraws everything when it cannot bound the change or when a partial redraw would save little.
+
+- **Camera and output.** The camera or output size changed, the output is a tile or has a margin, the view uses the globe or another projection, the view extends past the edge of the world, or the frame exceeds 4 million pixels (16 MiB).
+- **Style.** Any visible layer is a heatmap, has layer opacity below 1 or uses a blend mode other than normal.
+- **Edited layers.** The change reaches a symbol layer, a fill with rounded corners, or a circle or line whose size varies by feature.
+- **Animation.** A fade or paint transition is running.
+- **Extent.** More than eight feature states changed at once, more than eight rectangles remain after merging, or they cover more than half of the frame.
+
+The first interactive edit also draws the whole frame, because a renderer that never edits must not pay for retention. Single images and tile servers keep no extra pixels. They do carry the code. The Wasm size deltas reported in #390, #391 and #392 add up to 54,721 bytes before compression.
+
+## Rules that must hold
+
+**Painted extent is not query extent.** Queries test a line's buffered centerline. Its miter tips, square caps, blur and antialiasing reach further. Dirty rectangles once came from query records and left stale pixels when a corner lay just outside the view. Compute them from the painted extent and widen them when uncertain.
+
+**Pixels and queries are separate results.** Correct pixels do not prove that queries are current. A fill whose pattern has no image paints nothing and returns no hits, so switching the pattern with feature state must refresh its query records although no size changed. #403 includes that fix. Compare both results with a fresh renderer.
+
+**Source layout does not decide the redraw region.** The host supplies data in its own units, the renderer indexes them as it likes, and the frame decides which pixels need work. An XYZ address must not be required to describe an edit. Candidate selection may include extra features but must never omit a contributor or change draw order.
+
+**An index is optional.** A scan that rejects features by their bounds is correct for any collection and often fast enough. In [point experiments](../measurements/spatial-candidates.md) a coordinate scan supplied most of the saving, and building a grid for a single use cost more than scanning.
+
+## What to try next
+
+### Edits inside a large collection
+
+Moving one of 100,000 visible points takes [about 31 ms to submit and 16 ms to render](../measurements/edit-in-place.md). The session scans the collection to find the change, and the renderer rebuilds the query records of the whole layer. Update the records of the edited features and select contributors to the dirty rectangles without visiting every feature. For submission, test an explicit patch from hosts that already know what changed. Grow the collection tenfold with the edit fixed, and require the edit time to stay nearly flat.
+
+### Markers declared as one feature
+
+A source whose `data` is a bare `Feature` is replaced on every move and draws the whole frame. Compare it with a collection of one feature and patch it when the ID matches.
+
+### Pans
+
+Clipping to an exposed strip is not enough if the renderer still visits every feature, and [shifted pixels did not always match a fresh draw](../measurements/pan-regions.md) even for whole-pixel moves. Explain that difference first. Then try reusing only the pixels below the first symbol, repainting the exposed strips and placing labels across the whole view. A new tile or a departing fallback can also change pixels inside the overlap. Fractional moves need a separate quality check.
+
+### Labels, projections and output
+
+Moving a label can change collisions far from the edit, so symbol layers need a rule for how far placement changes spread. Projected views need painted bounds in output space, including both sides of a seam. Finally, a partial redraw still copies a complete RGBA image to the host. Measure that copy and the canvas upload before adding a partial transfer.
+
+## Decision criteria
+
+Compare each candidate with a full redraw under identical timed inputs. Include reversals, overlapping features, tile crossings, late resources, rotation and high DPR. Check RGBA, animation flags and the queries of the presented frame after every step. A difference of one channel value fails exact reuse unless it is explained and accepted.
+
+Measure from input to presentation as well as inside Wasm. Report p50 and p95, how often real interactions qualify, peak Wasm memory, retained bytes and the growth of the Wasm binary. Check cold renders and independent tiles for regressions. Keep the full redraw if eligibility is rare or the net gain disappears.
+
+Consider a separate ADR only if several workflows need a common contract for reporting affected regions, retaining surfaces or updating queries. A private drawing path needs only measurements and regression tests.
