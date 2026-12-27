@@ -132,7 +132,7 @@ function perspective(lat0: number, height?: number): [Unit, Unit] {
  */
 function spherical(projjson: any): Converter | undefined {
   const method: string = projjson.conversion?.method?.name ?? '';
-  const value = (name: string) => projjson.conversion.parameters?.find((p: any) => p.name === name)?.value ?? 0;
+  const value = (name: string) => projjson.conversion?.parameters?.find((p: any) => p.name === name)?.value ?? 0;
   const ellipsoid = (projjson.base_crs?.datum ?? projjson.base_crs?.datum_ensemble)?.ellipsoid;
   const a: number = ellipsoid?.radius ?? ellipsoid?.semi_major_axis;
   let lng0: number = value('Longitude of natural origin');

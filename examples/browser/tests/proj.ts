@@ -54,3 +54,16 @@ test('great circles are straight in a gnomonic map', () => {
   const off = ((q[0] - p[0]) * (middle[1] - p[1]) - (q[1] - p[1]) * (middle[0] - p[0])) / Math.hypot(q[0] - p[0], q[1] - p[1]);
   assert.ok(Math.abs(off) < 1e-3);
 });
+
+test('every preset can be converted there and back', () => {
+  for (const { label, projjson } of presets) {
+    const { south_latitude: s = -60, north_latitude: n = 60, west_longitude: w = -180, east_longitude: e = 180 } = projjson.bbox ?? {};
+    const lng0 = projjson.conversion?.parameters.find((p: any) => /^Longitude of/.test(p.name))?.value ?? 0;
+    const lat0 = projjson.conversion?.parameters.find((p: any) => /^Latitude of (natural|topocentric)/.test(p.name))?.value;
+    // In the area of use, or close to the center of a view of one side of the earth.
+    const p = projjson.bbox ? [w + ((e - w + 360) % 360 || 360) * 0.4, s + (n - s) * 0.6] : [lng0 + 5, (lat0 ?? 0) - 5];
+    const { forward, inverse } = converter(projjson);
+    const [lng, lat] = inverse(forward(p));
+    assert.ok(Math.abs(((lng - p[0]) % 360 + 540) % 360 - 180) < 1e-6 && Math.abs(lat - p[1]) < 1e-6, `${label}: ${p} came back as ${[lng, lat]}`);
+  }
+});
