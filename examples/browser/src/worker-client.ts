@@ -21,6 +21,10 @@ interface Job {
   reject: (error: unknown) => void;
 }
 
+function isMercatorTile({ request }: Job) {
+  return request.kind === 'render' && !request.crs;
+}
+
 interface Slot {
   worker: Worker;
   active: Map<number, Job>;
@@ -82,7 +86,7 @@ export class TileWorker {
           } else {
             job.resolve(response);
           }
-          this.dispatch(slot);
+          this.dispatch(slot, response.kind === 'image' && !job.signal.aborted && isMercatorTile(job));
         }
       };
       slot.worker.onerror = (event) => {
@@ -178,18 +182,23 @@ export class TileWorker {
   }
 
   /** Bound overlapping renders. A single projected tile can fill a touch device's memory. */
-  private dispatch(slot: Slot) {
+  private dispatch(slot: Slot, refilling = false) {
     if (!slot.active.size) slot.draining = false;
-    if (slot.draining || slot.active.size >= 2) return;
+    if (slot.draining) return;
+    // Start with a pair. Only a successful desktop Mercator tile can open
+    // two more slots, and only while all jobs on this worker are Mercator tiles.
+    let expand = refilling && !TOUCH && Array.from(slot.active.values()).every(isMercatorTile);
     for (const job of slot.waiting) {
+      expand &&= isMercatorTile(job);
+      if (slot.active.size >= (expand ? 4 : 2)) return;
       if (TOUCH && slot.active.size && job.request.crs) return;
       slot.waiting.delete(job);
       try {
         slot.worker.postMessage(job.request);
         slot.active.set(job.request.id, job);
-        if ((TOUCH && job.request.crs) || slot.active.size === 2) {
+        if (TOUCH && (job.request.crs || slot.active.size === 2)) {
           // Drain the touch renderer so its zero-TTL resources can be released.
-          slot.draining = TOUCH;
+          slot.draining = true;
           return;
         }
       } catch (error) {

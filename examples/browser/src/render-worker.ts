@@ -1,6 +1,7 @@
 /// <reference lib="webworker" />
 import { createCache, type Crs, type ProjectedRenderer, type InitOptions, MapRenderer, type SharedCache, type SourceTile, type Tile, type View } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
+import { frameBitmap, releaseSurface } from './bitmap.ts';
 import { resourceLoader } from './resource-cache.ts';
 import { traceResources } from './resource-timing.ts';
 
@@ -52,6 +53,7 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
   if (request.kind === 'clear' || request.kind === 'init') {
     for (const controller of jobs.values()) controller.abort();
     jobs.clear();
+    releaseSurface();
     generation = request.generation;
     renderer?.dispose();
     shared?.dispose();
@@ -111,7 +113,7 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     if (request.generation !== generation) return;
     signal.throwIfAborted();
     const renderMs = performance.now() - started;
-    const bitmap = await createImageBitmap(new ImageData(image.data, image.width, image.height));
+    const bitmap = await frameBitmap(new ImageData(image.data, image.width, image.height));
     if (request.generation !== generation || signal.aborted) {
       bitmap.close();
       signal.throwIfAborted();
