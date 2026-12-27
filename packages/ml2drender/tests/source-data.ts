@@ -188,5 +188,60 @@ export async function checkSourceData(create: (options?: InitOptions & SnapshotO
       session.dispose();
     }
   }
+  // Verify in-place featureDiff fast path, fallback on reorder/ID-swap/duplicates,
+  // and single-read lazy object capture (including undefined fields and dropped keys).
+  {
+    const wm = new WeakMap<object, unknown>();
+    const f1 = { type: 'Feature' as const, id: 1, properties: { k: 'a' }, geometry: { type: 'Point' as const, coordinates: [0, 0] } };
+    const f2 = { type: 'Feature' as const, id: 2, properties: { k: 'b' }, geometry: { type: 'Point' as const, coordinates: [1, 0] } };
+    const f3 = { type: 'Feature' as const, id: 3, properties: { k: 'c' }, geometry: { type: 'Point' as const, coordinates: [2, 0] } };
+    const mk = (features: unknown[], promoteId?: string) => ({
+      version: 8 as const,
+      sources: { s: { type: 'geojson' as const, data: { type: 'FeatureCollection' as const, features }, ...(promoteId ? { promoteId } : {}) } },
+      layers: [{ id: 'd', type: 'circle' as const, source: 's' }],
+    });
+    const s0 = capture(mk([f1, f2, f3]), undefined, wm) as StyleSpecification;
+    // Edit 1 validates IDs on s0 & s1; Edit 2 hits the fast path on s1 -> s2.
+    const f2b = { type: 'Feature' as const, id: 2, properties: { k: 'b' }, geometry: { type: 'Point' as const, coordinates: [5, 0] } };
+    const f2c = { type: 'Feature' as const, id: 2, properties: { k: 'b' }, geometry: { type: 'Point' as const, coordinates: [9, 0] } };
+    const s1 = capture(mk([f1, f2b, f3]), s0, wm) as StyleSpecification;
+    const e1 = planEdits(s0, s1)!;
+    assert.equal(e1.length, 1);
+    assert.equal((e1[0] as { diff?: { upsert: unknown[]; remove: string[] } }).diff?.upsert.length, 1);
+    const s2 = capture(mk([f1, f2c, f3]), s1, wm) as StyleSpecification;
+    const e2 = planEdits(s1, s2)!;
+    assert.equal(e2.length, 1);
+    assert.deepEqual((e2[0] as { diff?: { upsert: { id: number }[]; remove: string[] } }).diff?.remove, []);
+    assert.equal((e2[0] as { diff?: { upsert: { id: number }[]; remove: string[] } }).diff?.upsert[0]?.id, 2);
+
+    // Same-length ID swap / reorder must reject incremental diff (diff === undefined).
+    const swapped = capture(mk([f3, f2c, f1]), s2, wm) as StyleSpecification;
+    assert.equal((planEdits(s2, swapped)![0] as { diff?: unknown }).diff, undefined);
+    // Same-length duplicate ID must also reject incremental diff.
+    const dup = capture(mk([f1, { ...f2c, id: 1 }, f3]), s2, wm) as StyleSpecification;
+    assert.equal((planEdits(s2, dup)![0] as { diff?: unknown }).diff, undefined);
+    // Same-length missing ID must reject incremental diff.
+    const missing = capture(mk([f1, { type: 'Feature', properties: {}, geometry: f2c.geometry }, f3]), s2, wm) as StyleSpecification;
+    assert.equal((planEdits(s2, missing)![0] as { diff?: unknown }).diff, undefined);
+
+    // Lazy object capture must read each property at most once, even when a later key differs
+    // or an earlier key is undefined / dropped.
+    const base = capture({ a: 1, b: 2, c: 3 }) as Record<string, unknown>;
+    assert.equal(capture({ a: 1, b: 2, c: 3 }, base), base);
+    const dropped = capture({ a: 1, c: 3 }, base) as Record<string, unknown>;
+    assert.deepEqual({ ...dropped }, { a: 1, c: 3 });
+    const withUndef = capture({ a: 1, b: undefined, c: 3 }, base) as Record<string, unknown>;
+    assert.deepEqual({ ...withUndef }, { a: 1, c: 3 });
+    const reads: Record<string, number> = {};
+    const proxied = new Proxy({ a: 1, b: undefined as unknown, c: 99 }, {
+      get(target, prop: string) {
+        reads[prop] = (reads[prop] ?? 0) + 1;
+        return (target as Record<string, unknown>)[prop];
+      },
+    });
+    const capturedProxy = capture(proxied, base) as Record<string, unknown>;
+    assert.deepEqual({ ...capturedProxy }, { a: 1, c: 99 });
+    assert.deepEqual(reads, { a: 1, b: 1, c: 1 });
+  }
   console.log('ok: inline GeoJSON updates, replay, promoted IDs, displayed queries and rollback');
 }
