@@ -883,8 +883,21 @@ struct PreparedBase {
     _reservation: OutputReservation,
 }
 
-// Premultiplied settled frame retained across fixed-camera inline GeoJSON edits.
-// Never allocated on renderers that do not edit inline GeoJSON or do not retain buckets.
+/// Lazy feature-state ID → `(tile_index, feature_index)` lookup over raw resolved tiles for one
+/// `(source, source_layer, promote_id)` on a settled fixed-camera frame.
+///
+/// Kept completely separate from `query::LayerIndex` (which clips to picking bounds and omits
+/// offscreen miter spikes, fill AA outlines, and hidden features). Built only on the first
+/// `feature-state` lookup when a source layer has > 256 features across the current viewport.
+struct TileFeatureIdIndex {
+    mvt: HashMap<u64, Vec<(u16, u32)>>,
+    strings: HashMap<String, Vec<(u16, u32)>>,
+}
+
+type TileIdIndexKey = (String, Option<String>, Option<String>);
+
+// Premultiplied settled frame retained across fixed-camera interactive edits.
+// Never allocated on renderers that do not perform interactive edits or do not retain buckets.
 struct RetainedFrame {
     pixels: Vec<[u8; 4]>,
     w: usize,
@@ -892,6 +905,8 @@ struct RetainedFrame {
     placed: symbol::fade::Placed,
     /// Per-style-layer immutable query indexes from the previous frame (`queries_enabled` only).
     query_layers: Option<Vec<Option<std::sync::Arc<query::LayerIndex>>>>,
+    /// Lazy per-source-layer ID lookup for O(1) `feature-state` dirty-rect bounds on large tiles.
+    tile_id_indexes: HashMap<TileIdIndexKey, TileFeatureIdIndex>,
     /// Disjoint physical-pixel rectangles `[x0, y0, x1, y1]` waiting to be redrawn.
     /// `None` means the retained pixels already match the current state.
     dirty: Option<Vec<[usize; 4]>>,
@@ -1876,14 +1891,9 @@ impl Renderer {
         true
     }
 
-    /// Record conservative screen-space dirty rectangles for an inline GeoJSON edit on a
-    /// retained fixed-camera frame. Returns `false` when the renderer must fall back to a
-    /// full redraw.
-    pub(crate) fn record_geojson_dirty(&mut self, source_id: &str, dirty_bounds: &[[f64; 4]]) -> bool {
-        let Some((w, h)) = self.retained_frame.as_ref().map(|rf| (rf.w, rf.h)) else {
-            return false;
-        };
-        if !self.dirty_region_eligible(w, h)
+    /// Shared pre-check before recording dirty rectangles onto an existing retained frame.
+    fn can_record_dirty_on(&self, rf: &RetainedFrame) -> bool {
+        if !self.dirty_region_eligible(rf.w, rf.h)
             || self.fades.as_ref().is_some_and(|f| f.pending)
             || self.raster_fades.as_ref().is_some_and(|rf| rf.pending)
         {
@@ -1893,76 +1903,84 @@ impl Renderer {
             (self.transform.width * self.transform.pixel_ratio).round() as usize,
             (self.transform.height * self.transform.pixel_ratio).round() as usize,
         );
-        if (w, h) != (ew, eh) {
+        (rf.w, rf.h) == (ew, eh) && (!self.queries_enabled || rf.query_layers.is_some())
+    }
+
+    /// Project four Mercator world-space AABB corners through `t`, pad by `pad_px` physical pixels,
+    /// clamp to `[0, 0, w, h]`, and append to `rects` if non-empty. Returns `false` if any corner
+    /// projects to a non-finite coordinate.
+    fn push_world_dirty_rect(
+        t: &Transform,
+        corners: [[f64; 2]; 4],
+        pad_px: f64,
+        w: usize,
+        h: usize,
+        rects: &mut Vec<[usize; 4]>,
+    ) -> bool {
+        let (mut sx0, mut sy0, mut sx1, mut sy1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for wp in corners {
+            let s = t.world_to_screen(wp);
+            if !(s[0].is_finite() && s[1].is_finite()) {
+                return false;
+            }
+            sx0 = sx0.min(s[0]);
+            sy0 = sy0.min(s[1]);
+            sx1 = sx1.max(s[0]);
+            sy1 = sy1.max(s[1]);
+        }
+        let x0 = (sx0 - pad_px).floor().clamp(0.0, w as f64) as usize;
+        let y0 = (sy0 - pad_px).floor().clamp(0.0, h as f64) as usize;
+        let x1 = (sx1 + pad_px).ceil().clamp(0.0, w as f64) as usize;
+        let y1 = (sy1 + pad_px).ceil().clamp(0.0, h as f64) as usize;
+        if x0 < x1 && y0 < y1 {
+            rects.push([x0, y0, x1, y1]);
+        }
+        true
+    }
+
+    /// Coalesce dirty rectangles, enforce the count/area budget, invalidate staged base caches,
+    /// and re-install `rf` on `self`. Returning `false` drops `rf` so the next render draws fresh.
+    fn finish_dirty_rects(&mut self, mut rf: Box<RetainedFrame>, mut rects: Vec<[usize; 4]>) -> bool {
+        coalesce_dirty_rects(&mut rects);
+        let area: usize = rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum();
+        if rects.len() > 8 || area > rf.w * rf.h / 2 {
             return false;
         }
-        let mut rects = self.retained_frame.as_mut().unwrap().dirty.take().unwrap_or_default();
+        self.prepared_base = None;
+        if let Some(fades) = &mut self.fades {
+            fades.background = None;
+        }
+        rf.dirty = Some(rects);
+        self.retained_frame = Some(rf);
+        true
+    }
+
+    /// Record conservative screen-space dirty rectangles for an inline GeoJSON edit on a
+    /// retained fixed-camera frame. Returns `false` when the renderer must fall back to a
+    /// full redraw.
+    pub(crate) fn record_geojson_dirty(&mut self, source_id: &str, dirty_bounds: &[[f64; 4]]) -> bool {
+        let Some(mut rf) = self.retained_frame.take() else {
+            return false;
+        };
+        if !self.can_record_dirty_on(&rf) {
+            return false;
+        }
+        let (w, h) = (rf.w, rf.h);
+        let mut rects = rf.dirty.take().unwrap_or_default();
         let t = &self.transform;
         let ctx = self.ctx_for(t);
         let vis_ctx = self.eval_context(t.zoom);
         let dummy = render::dummy_tile();
-        let dpr = t.pixel_ratio;
         let ws = t.world_size;
-        use expression::style::{Layout, Paint};
         for (i, layer) in self.style.layers.iter().enumerate() {
             if layer.is_hidden(&vis_ctx) || layer.source() != Some(source_id) {
                 continue;
             }
-            let (pad_px, tr) = match layer.layer_type() {
-                LayerType::Circle => {
-                    if self.paint_transitions.has_layer(i)
-                        || !layer.paint(Paint::CircleRadius).is_feature_constant()
-                        || !layer.paint(Paint::CircleStrokeWidth).is_feature_constant()
-                    {
-                        return false;
-                    }
-                    let r = render::num(&ctx.eval(layer.paint(Paint::CircleRadius), None, &dummy, t.zoom));
-                    let sw = render::num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, &dummy, t.zoom));
-                    if !(r >= 0.0 && sw >= 0.0 && (r + sw).is_finite()) {
-                        return false;
-                    }
-                    ((r + sw) * dpr + 2.0, ctx.translate(layer, "circle", &dummy))
-                }
-                LayerType::Fill => {
-                    if layer.paint_properties().is_set(Paint::FillRoundedCornerDistance) {
-                        return false;
-                    }
-                    (2.0, ctx.translate(layer, "fill", &dummy))
-                }
-                LayerType::Line => {
-                    if self.paint_transitions.has_layer(i)
-                        || !layer.paint(Paint::LineWidth).is_feature_constant()
-                        || !layer.paint(Paint::LineGapWidth).is_feature_constant()
-                        || !layer.paint(Paint::LineOffset).is_feature_constant()
-                        || !layer.paint(Paint::LineBlur).is_feature_constant()
-                        || !layer.layout(Layout::LineJoin).is_feature_constant()
-                    {
-                        return false;
-                    }
-                    let width = render::num(&ctx.eval(layer.paint(Paint::LineWidth), None, &dummy, t.zoom));
-                    let gap = render::num(&ctx.eval(layer.paint(Paint::LineGapWidth), None, &dummy, t.zoom));
-                    let offset = render::num(&ctx.eval(layer.paint(Paint::LineOffset), None, &dummy, t.zoom));
-                    let blur = render::num(&ctx.eval(layer.paint(Paint::LineBlur), None, &dummy, t.zoom));
-                    let join = ctx.eval(layer.layout(Layout::LineJoin), None, &dummy, t.zoom);
-                    let miter = if join.as_str() == Some("miter") {
-                        render::num(&ctx.eval(layer.layout(Layout::LineMiterLimit), None, &dummy, t.zoom)).max(1.0)
-                    } else {
-                        1.0
-                    };
-                    if ![width, gap, offset, blur, miter].iter().all(|v| v.is_finite())
-                        || width < 0.0
-                        || gap < 0.0
-                        || blur < 0.0
-                    {
-                        return false;
-                    }
-                    (((width + gap + blur) * miter + offset.abs()) * dpr + 2.0, ctx.translate(layer, "line", &dummy))
-                }
-                _ => return false,
-            };
-            if !pad_px.is_finite() || !tr[0].is_finite() || !tr[1].is_finite() {
+            let Some((pad_px, tr)) =
+                render::constant_layer_paint_extent(layer, &ctx, &dummy, self.paint_transitions.has_layer(i))
+            else {
                 return false;
-            }
+            };
             for &[mx0, my0, mx1, my1] in dirty_bounds {
                 let corners = [
                     [mx0 * ws + tr[0], my0 * ws + tr[1]],
@@ -1970,47 +1988,22 @@ impl Renderer {
                     [mx1 * ws + tr[0], my1 * ws + tr[1]],
                     [mx0 * ws + tr[0], my1 * ws + tr[1]],
                 ];
-                let (mut sx0, mut sy0, mut sx1, mut sy1) =
-                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                for wp in corners {
-                    let s = t.world_to_screen(wp);
-                    if !(s[0].is_finite() && s[1].is_finite()) {
-                        return false;
-                    }
-                    sx0 = sx0.min(s[0]);
-                    sy0 = sy0.min(s[1]);
-                    sx1 = sx1.max(s[0]);
-                    sy1 = sy1.max(s[1]);
-                }
-                let x0 = (sx0 - pad_px).floor().clamp(0.0, w as f64) as usize;
-                let y0 = (sy0 - pad_px).floor().clamp(0.0, h as f64) as usize;
-                let x1 = (sx1 + pad_px).ceil().clamp(0.0, w as f64) as usize;
-                let y1 = (sy1 + pad_px).ceil().clamp(0.0, h as f64) as usize;
-                if x0 < x1 && y0 < y1 {
-                    rects.push([x0, y0, x1, y1]);
+                if !Self::push_world_dirty_rect(t, corners, pad_px, w, h, &mut rects) {
+                    return false;
                 }
             }
         }
-        coalesce_dirty_rects(&mut rects);
-        let area: usize = rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum();
-        if rects.len() > 8 || area > w * h / 2 {
-            return false;
-        }
-        self.prepared_base = None;
-        if let Some(fades) = &mut self.fades {
-            fades.background = None;
-        }
-        let rf = self.retained_frame.as_mut().unwrap();
-        rf.dirty = Some(rects);
+        rf.tile_id_indexes.retain(|(s, _, _), _| s != source_id);
         if self.queries_enabled && !rf.dirty_sources.iter().any(|s| s == source_id) {
             rf.dirty_sources.push(source_id.to_owned());
         }
-        true
+        self.finish_dirty_rects(rf, rects)
     }
 
     /// Record conservative screen-space dirty rectangles for changed `feature-state` entries on a
-    /// retained fixed-camera frame. Untouched layers (and all `FeatureIndex` layers, since
-    /// geometry-changing feature-state properties fall back to full redraw) are reused in O(1).
+    /// retained fixed-camera frame. Always computes paint bounds from raw source tiles (separate
+    /// from picking `query::LayerIndex`, which omits offscreen miter spikes, fill AA outlines, and
+    /// hidden features), while reusing all `FeatureIndex` layers in O(1).
     fn record_feature_state_dirty(&mut self, changed: &[(String, Option<String>, String)]) -> bool {
         if changed.is_empty() {
             return true;
@@ -2021,35 +2014,16 @@ impl Renderer {
         let Some(mut rf) = self.retained_frame.take() else {
             return false;
         };
+        if !self.can_record_dirty_on(&rf) {
+            return false;
+        }
         let (w, h) = (rf.w, rf.h);
-        if !self.dirty_region_eligible(w, h)
-            || self.fades.as_ref().is_some_and(|f| f.pending)
-            || self.raster_fades.as_ref().is_some_and(|rf| rf.pending)
-        {
-            return false;
-        }
-        let (ew, eh) = (
-            (self.transform.width * self.transform.pixel_ratio).round() as usize,
-            (self.transform.height * self.transform.pixel_ratio).round() as usize,
-        );
-        if (w, h) != (ew, eh) {
-            return false;
-        }
-        if self.queries_enabled && rf.query_layers.is_none() {
-            return false;
-        }
         let mut rects = rf.dirty.take().unwrap_or_default();
         let t = &self.transform;
         let ctx = self.ctx_for(t);
         let vis_ctx = self.eval_context(t.zoom);
         let dummy = render::dummy_tile();
-        let dpr = t.pixel_ratio;
-        let viewport_clip = [0, 0, w, h];
         let mut frame = FrameTiles::default();
-        use expression::{
-            analysis::Dependencies as D,
-            style::{Layout, Paint},
-        };
         for (i, layer) in self.style.layers.iter().enumerate() {
             if layer.is_hidden(&vis_ctx) {
                 continue;
@@ -2062,88 +2036,48 @@ impl Renderer {
             if !layer_reads_feature_state(layer) {
                 continue;
             }
-            let (extra_pad, pad_px, tr) = match layer.layer_type() {
-                LayerType::Circle => {
-                    if self.paint_transitions.has_layer(i)
-                        || layer.paint(Paint::CircleRadius).dependencies().contains(D::FEATURE_STATE)
-                        || layer.paint(Paint::CircleStrokeWidth).dependencies().contains(D::FEATURE_STATE)
-                    {
-                        return false;
-                    }
-                    if rf.query_layers.is_some() {
-                        (2.0, 0.0, [0.0; 2])
-                    } else {
-                        if !layer.paint(Paint::CircleRadius).is_feature_constant()
-                            || !layer.paint(Paint::CircleStrokeWidth).is_feature_constant()
-                        {
-                            return false;
-                        }
-                        let r = render::num(&ctx.eval(layer.paint(Paint::CircleRadius), None, &dummy, t.zoom));
-                        let sw = render::num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, &dummy, t.zoom));
-                        if !(r >= 0.0 && sw >= 0.0 && (r + sw).is_finite()) {
-                            return false;
-                        }
-                        (2.0, (r + sw) * dpr + 2.0, ctx.translate(layer, "circle", &dummy))
-                    }
-                }
-                LayerType::Fill => {
-                    if layer.paint_properties().is_set(Paint::FillRoundedCornerDistance) {
-                        return false;
-                    }
-                    (2.0, 2.0, ctx.translate(layer, "fill", &dummy))
-                }
-                LayerType::Line => {
-                    if self.paint_transitions.has_layer(i)
-                        || !layer.paint(Paint::LineWidth).is_feature_constant()
-                        || !layer.paint(Paint::LineGapWidth).is_feature_constant()
-                        || !layer.paint(Paint::LineOffset).is_feature_constant()
-                        || !layer.paint(Paint::LineBlur).is_feature_constant()
-                        || !layer.layout(Layout::LineJoin).is_feature_constant()
-                    {
-                        return false;
-                    }
-                    let width = render::num(&ctx.eval(layer.paint(Paint::LineWidth), None, &dummy, t.zoom));
-                    let gap = render::num(&ctx.eval(layer.paint(Paint::LineGapWidth), None, &dummy, t.zoom));
-                    let offset = render::num(&ctx.eval(layer.paint(Paint::LineOffset), None, &dummy, t.zoom));
-                    let blur = render::num(&ctx.eval(layer.paint(Paint::LineBlur), None, &dummy, t.zoom));
-                    let join = ctx.eval(layer.layout(Layout::LineJoin), None, &dummy, t.zoom);
-                    let miter = if join.as_str() == Some("miter") {
-                        render::num(&ctx.eval(layer.layout(Layout::LineMiterLimit), None, &dummy, t.zoom)).max(1.0)
-                    } else {
-                        1.0
-                    };
-                    if ![width, gap, offset, blur, miter].iter().all(|v| v.is_finite())
-                        || width < 0.0
-                        || gap < 0.0
-                        || blur < 0.0
-                    {
-                        return false;
-                    }
-                    let miter_pad = (width + gap + blur) * miter * dpr + 2.0;
-                    (miter_pad, miter_pad + offset.abs() * dpr, ctx.translate(layer, "line", &dummy))
-                }
-                _ => return false,
+            let Some((pad_px, tr)) =
+                render::constant_layer_paint_extent(layer, &ctx, &dummy, self.paint_transitions.has_layer(i))
+            else {
+                return false;
             };
-            if let Some(query_layers) = &rf.query_layers {
-                let Some(ql) = query_layers.get(i).and_then(|l| l.as_ref()) else {
-                    return false;
-                };
-                for (s, sl, feat_id) in changed {
-                    if s == src_id && sl.as_deref() == src_layer {
-                        ql.bounds_for_state_key(feat_id, extra_pad, viewport_clip, &mut rects);
+            let Some((name, src)) = self.sources.get_key_value(src_id) else { continue };
+            let resolved = frame.get(self, name, src);
+            let target_ids: Vec<&str> = changed
+                .iter()
+                .filter(|(s, sl, _)| s == src_id && sl.as_deref() == src_layer)
+                .map(|(_, _, id)| id.as_str())
+                .collect();
+            let push_feature =
+                |tile: &RenderTile, extent: u32, f: &mvt::Feature, rects: &mut Vec<[usize; 4]>| -> bool {
+                    if extent == 0 {
+                        return true;
                     }
-                }
-            } else {
-                if !pad_px.is_finite() || !tr[0].is_finite() || !tr[1].is_finite() {
-                    return false;
-                }
-                let Some((name, src)) = self.sources.get_key_value(src_id) else { continue };
-                let resolved = frame.get(self, name, src);
-                let target_ids: Vec<&str> = changed
-                    .iter()
-                    .filter(|(s, sl, _)| s == src_id && sl.as_deref() == src_layer)
-                    .map(|(_, _, id)| id.as_str())
-                    .collect();
+                    let Some((min, max)) = f.geometry.bounds() else {
+                        return true;
+                    };
+                    let scale = render::EXTENT / extent as f64;
+                    let to_world = ctx.tile_to_world(tile);
+                    let corners = [
+                        [min[0] as f64 * scale, min[1] as f64 * scale],
+                        [max[0] as f64 * scale, min[1] as f64 * scale],
+                        [max[0] as f64 * scale, max[1] as f64 * scale],
+                        [min[0] as f64 * scale, max[1] as f64 * scale],
+                    ]
+                    .map(|p| {
+                        let wp = to_world(p);
+                        [wp[0] + tr[0], wp[1] + tr[1]]
+                    });
+                    Self::push_world_dirty_rect(t, corners, pad_px, w, h, rects)
+                };
+
+            let total_features: usize = resolved
+                .layers
+                .iter()
+                .filter_map(|(_, layers, _)| self.source_layer(src, layer, layers.as_ref()))
+                .map(|l| l.features.len())
+                .sum();
+            if total_features <= 256 || resolved.layers.len() > u16::MAX as usize {
                 let target_mvt_ids: Vec<u64> = if layer.promote_id.is_none() {
                     target_ids.iter().filter_map(|id| id.parse::<u64>().ok()).collect()
                 } else {
@@ -2151,62 +2085,71 @@ impl Renderer {
                 };
                 for (tile, layers, _) in &resolved.layers {
                     let Some(mvt_layer) = self.source_layer(src, layer, layers.as_ref()) else { continue };
-                    if mvt_layer.extent == 0 {
-                        continue;
-                    }
-                    let scale = render::EXTENT / mvt_layer.extent as f64;
-                    let to_world = ctx.tile_to_world(tile);
                     for f in &mvt_layer.features {
                         let matched = match (&layer.promote_id, &f.id) {
                             (None, Some(mvt::FeatureId::Mvt(n))) => target_mvt_ids.contains(n),
                             _ => mvt_feature_state_key(layer, f).is_some_and(|key| target_ids.contains(&key.as_ref())),
                         };
-                        if !matched {
-                            continue;
+                        if matched && !push_feature(tile, mvt_layer.extent, f, &mut rects) {
+                            return false;
                         }
-                        let Some((min, max)) = f.geometry.bounds() else { continue };
-                        let corners = [
-                            [min[0] as f64 * scale, min[1] as f64 * scale],
-                            [max[0] as f64 * scale, min[1] as f64 * scale],
-                            [max[0] as f64 * scale, max[1] as f64 * scale],
-                            [min[0] as f64 * scale, max[1] as f64 * scale],
-                        ];
-                        let (mut sx0, mut sy0, mut sx1, mut sy1) =
-                            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                        for p in corners {
-                            let wp = to_world(p);
-                            let s = t.world_to_screen([wp[0] + tr[0], wp[1] + tr[1]]);
-                            if !(s[0].is_finite() && s[1].is_finite()) {
+                    }
+                }
+            } else {
+                let index_key: TileIdIndexKey =
+                    (src_id.to_owned(), src_layer.map(str::to_owned), layer.promote_id.clone());
+                let id_index = rf.tile_id_indexes.entry(index_key).or_insert_with(|| {
+                    let mut mvt = HashMap::default();
+                    let mut strings = HashMap::default();
+                    for (tile_idx, (_, layers, _)) in resolved.layers.iter().enumerate() {
+                        let Some(mvt_layer) = self.source_layer(src, layer, layers.as_ref()) else { continue };
+                        let Ok(t_idx) = u16::try_from(tile_idx) else { continue };
+                        for (feat_idx, f) in mvt_layer.features.iter().enumerate() {
+                            let Ok(f_idx) = u32::try_from(feat_idx) else { continue };
+                            match (&layer.promote_id, &f.id) {
+                                (None, Some(mvt::FeatureId::Mvt(n))) => {
+                                    mvt.entry(*n).or_insert_with(Vec::new).push((t_idx, f_idx));
+                                }
+                                _ => {
+                                    if let Some(key) = mvt_feature_state_key(layer, f) {
+                                        strings.entry(key.into_owned()).or_insert_with(Vec::new).push((t_idx, f_idx));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TileFeatureIdIndex { mvt, strings }
+                });
+                for &feat_id in &target_ids {
+                    if let Some(entries) = id_index.strings.get(feat_id) {
+                        for &(t_idx, f_idx) in entries {
+                            if let Some((tile, layers, _)) = resolved.layers.get(t_idx as usize)
+                                && let Some(mvt_layer) = self.source_layer(src, layer, layers.as_ref())
+                                && let Some(f) = mvt_layer.features.get(f_idx as usize)
+                                && !push_feature(tile, mvt_layer.extent, f, &mut rects)
+                            {
                                 return false;
                             }
-                            sx0 = sx0.min(s[0]);
-                            sy0 = sy0.min(s[1]);
-                            sx1 = sx1.max(s[0]);
-                            sy1 = sy1.max(s[1]);
                         }
-                        let x0 = (sx0 - pad_px).floor().clamp(0.0, w as f64) as usize;
-                        let y0 = (sy0 - pad_px).floor().clamp(0.0, h as f64) as usize;
-                        let x1 = (sx1 + pad_px).ceil().clamp(0.0, w as f64) as usize;
-                        let y1 = (sy1 + pad_px).ceil().clamp(0.0, h as f64) as usize;
-                        if x0 < x1 && y0 < y1 {
-                            rects.push([x0, y0, x1, y1]);
+                    }
+                    if layer.promote_id.is_none()
+                        && let Ok(n) = feat_id.parse::<u64>()
+                        && let Some(entries) = id_index.mvt.get(&n)
+                    {
+                        for &(t_idx, f_idx) in entries {
+                            if let Some((tile, layers, _)) = resolved.layers.get(t_idx as usize)
+                                && let Some(mvt_layer) = self.source_layer(src, layer, layers.as_ref())
+                                && let Some(f) = mvt_layer.features.get(f_idx as usize)
+                                && !push_feature(tile, mvt_layer.extent, f, &mut rects)
+                            {
+                                return false;
+                            }
                         }
                     }
                 }
             }
         }
-        coalesce_dirty_rects(&mut rects);
-        let area: usize = rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum();
-        if rects.len() > 8 || area > w * h / 2 {
-            return false;
-        }
-        self.prepared_base = None;
-        if let Some(fades) = &mut self.fades {
-            fades.background = None;
-        }
-        rf.dirty = Some(rects);
-        self.retained_frame = Some(rf);
-        true
+        self.finish_dirty_rects(rf, rects)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5221,6 +5164,7 @@ impl Renderer {
                         h,
                         placed,
                         query_layers,
+                        tile_id_indexes: HashMap::default(),
                         dirty: None,
                         dirty_sources: Vec::new(),
                     }));
@@ -5239,6 +5183,7 @@ impl Renderer {
                         h,
                         placed,
                         query_layers,
+                        tile_id_indexes: HashMap::default(),
                         dirty: None,
                         dirty_sources: Vec::new(),
                     }));
@@ -13066,5 +13011,216 @@ mod tests {
         fresh.enable_feature_queries();
         fresh.set_feature_states_json(Some(r#"[{"source":"pts","id":36,"state":{"hover":true}}]"#)).unwrap();
         assert_eq!(got, fresh.render().unwrap());
+    }
+
+    #[test]
+    fn dirty_region_offscreen_miter_tip_matches_fresh_render() {
+        // Reproduces the picking-vs-paint bounds mismatch: a width-12 miter corner at x = -7
+        // lies outside the picking radius (6px), so `query::LayerIndex` drops the line even
+        // though its miter spike paints 18 pixels inside x >= 0.
+        let view = View {
+            center: [20.0, 20.0],
+            zoom: 3.0,
+            bearing: 0.0,
+            width: 256,
+            height: 256,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let point = |x: f64, y: f64| -> [f64; 2] {
+            let lat = ((std::f64::consts::PI / 9.0).tan().asinh() - (y - 128.0) * std::f64::consts::PI / 2048.0)
+                .sinh()
+                .atan();
+            [20.0 + (x - 128.0) * 360.0 / 4096.0, lat.to_degrees()]
+        };
+        for tip in [-7.0, 10.0] {
+            let style = serde_json::json!({
+                "version": 8,
+                "sources": {
+                    "g": {
+                        "type": "geojson",
+                        "tolerance": 0,
+                        "data": {
+                            "type": "Feature",
+                            "id": 1,
+                            "properties": {},
+                            "geometry": {
+                                "type": "LineString",
+                                "coordinates": [point(tip - 50.0, 98.0), point(tip, 128.0), point(tip - 50.0, 158.0)]
+                            }
+                        }
+                    }
+                },
+                "layers": [{
+                    "id": "l",
+                    "type": "line",
+                    "source": "g",
+                    "layout": {"line-join": "miter", "line-miter-limit": 2},
+                    "paint": {
+                        "line-width": 12,
+                        "line-color": ["case", ["boolean", ["feature-state", "hover"], false], "#ff0000", "#0000ff"]
+                    }
+                }]
+            })
+            .to_string();
+            for queryable in [true, false] {
+                let mut r = Renderer::new(&style, view).unwrap();
+                if queryable {
+                    r.enable_feature_queries();
+                }
+                for (step, hover) in [false, true, false, true].into_iter().enumerate() {
+                    let states = serde_json::json!([{"source": "g", "id": 1, "state": {"hover": hover}}]).to_string();
+                    r.set_feature_states_json(Some(&states)).unwrap();
+                    if step >= 2 {
+                        assert!(
+                            r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some(),
+                            "tip={tip} queryable={queryable} step={step} should use dirty region"
+                        );
+                    }
+                    let got = r.render().unwrap();
+                    let mut fresh = Renderer::new(&style, view).unwrap();
+                    if queryable {
+                        fresh.enable_feature_queries();
+                    }
+                    fresh.set_feature_states_json(Some(&states)).unwrap();
+                    let expected = fresh.render().unwrap();
+                    assert!(expected.iter().any(|&v| v != 0), "tip={tip} should paint visible pixels");
+                    assert_eq!(got, expected, "tip={tip} queryable={queryable} hover={hover}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dirty_region_offscreen_fill_outline_and_missing_pattern_hover_match_fresh_render() {
+        let mut pat = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut pat, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[40, 140, 220, 255].repeat(16)).unwrap();
+        }
+        let view = View {
+            center: [0.0, 51.5],
+            zoom: 14.0,
+            bearing: 0.0,
+            width: 128,
+            height: 128,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let t = Transform::new(view.center, view.zoom, view.bearing, 128.0, 128.0, 1.0);
+        let to_lnglat = |sx: f64, sy: f64| -> [f64; 2] {
+            let w = t.screen_to_world([sx, sy]);
+            let lng = w[0] / t.world_size * 360.0 - 180.0;
+            let lat = (std::f64::consts::PI * (1.0 - 2.0 * w[1] / t.world_size)).sinh().atan().to_degrees();
+            [lng, lat]
+        };
+        // Polygon 1 sits at x in [-20, -0.25]: outside strict picking clip [0, 128],
+        // yet its 1px AA outline paints into pixel column x = 0.
+        // Polygon 2 sits in the center and switches fill-pattern from "" (skipped by picking)
+        // to "checker" on hover.
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {
+                "polys": {
+                    "type": "geojson",
+                    "tolerance": 0,
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "type": "Feature",
+                                "id": 1,
+                                "properties": {},
+                                "geometry": {
+                                    "type": "Polygon",
+                                    "coordinates": [[
+                                        to_lnglat(-20.0, 20.0),
+                                        to_lnglat(-0.25, 20.0),
+                                        to_lnglat(-0.25, 100.0),
+                                        to_lnglat(-20.0, 100.0),
+                                        to_lnglat(-20.0, 20.0)
+                                    ]]
+                                }
+                            },
+                            {
+                                "type": "Feature",
+                                "id": 2,
+                                "properties": {},
+                                "geometry": {
+                                    "type": "Polygon",
+                                    "coordinates": [[
+                                        to_lnglat(40.0, 40.0),
+                                        to_lnglat(72.0, 40.0),
+                                        to_lnglat(72.0, 72.0),
+                                        to_lnglat(40.0, 72.0),
+                                        to_lnglat(40.0, 40.0)
+                                    ]]
+                                }
+                            }
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#ffffff"}},
+                {
+                    "id": "edge-fill",
+                    "type": "fill",
+                    "source": "polys",
+                    "filter": ["==", ["id"], 1],
+                    "paint": {
+                        "fill-color": ["case", ["boolean", ["feature-state", "hover"], false], "#e53e3e", "#3182ce"]
+                    }
+                },
+                {
+                    "id": "pat-fill",
+                    "type": "fill",
+                    "source": "polys",
+                    "filter": ["==", ["id"], 2],
+                    "paint": {
+                        "fill-pattern": ["case", ["boolean", ["feature-state", "hover"], false], "checker", ""]
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        for queryable in [true, false] {
+            let mut r = Renderer::new(&style, view).unwrap();
+            r.add_image("checker", &pat, 1.0, false).unwrap();
+            if queryable {
+                r.enable_feature_queries();
+            }
+            let seq = [
+                serde_json::json!([]),
+                serde_json::json!([{"source": "polys", "id": 1, "state": {"hover": true}}]),
+                serde_json::json!([{"source": "polys", "id": 2, "state": {"hover": true}}]),
+                serde_json::json!([{"source": "polys", "id": 1, "state": {"hover": true}}]),
+                serde_json::json!([]),
+            ];
+            for (step, state_val) in seq.iter().enumerate() {
+                let states = state_val.to_string();
+                r.set_feature_states_json(Some(&states)).unwrap();
+                if step >= 2 {
+                    assert!(
+                        r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some(),
+                        "queryable={queryable} step={step} should use dirty region"
+                    );
+                }
+                let got = r.render().unwrap();
+                let mut fresh = Renderer::new(&style, view).unwrap();
+                fresh.add_image("checker", &pat, 1.0, false).unwrap();
+                if queryable {
+                    fresh.enable_feature_queries();
+                }
+                fresh.set_feature_states_json(Some(&states)).unwrap();
+                assert_eq!(got, fresh.render().unwrap(), "queryable={queryable} step={step}");
+            }
+        }
     }
 }
