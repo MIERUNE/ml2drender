@@ -7,6 +7,7 @@
     "dev": "node tools/local.ts dev",
     "test": "node tools/local.ts test",
     "bench": "node tools/local.ts bench",
+    "fetch-wasm": "node tools/fetch-wasm.ts",
     "bundle": "wrangler deploy --dry-run --outdir dist"
   },
   "dependencies": {

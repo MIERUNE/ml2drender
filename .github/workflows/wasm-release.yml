@@ -1,0 +1,103 @@
+# Publish the latest main-branch ml2drender_wasm.wasm to the rolling `wasm-main`
+# prerelease so Cloudflare Workers Builds can deploy without compiling Rust.
+# Uses `gh release upload --clobber` on the existing prerelease (which does not
+# trigger `publish.yml`). Optionally triggers a Workers Builds Deploy Hook if
+# the `WORKERS_DEPLOY_HOOK` secret is configured.
+name: Rolling Wasm Release
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: wasm-main
+  cancel-in-progress: false
+
+jobs:
+  publish-wasm:
+    name: Update wasm-main prerelease
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Locate successful CI run on main
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            run_id="$WORKFLOW_RUN_ID"
+            head_sha="$WORKFLOW_HEAD_SHA"
+          else
+            meta=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --event push --status success --limit 1 --json databaseId,headSha)
+            run_id=$(printf '%s' "$meta" | jq -r '.[0].databaseId // empty')
+            head_sha=$(printf '%s' "$meta" | jq -r '.[0].headSha // empty')
+            test -n "$run_id" && test -n "$head_sha"
+          fi
+          echo "id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "sha=$head_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Extract Wasm binary from CI npm artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.run.outputs.id }}
+          HEAD_SHA: ${{ steps.run.outputs.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/npm" "$RUNNER_TEMP/extract" "$RUNNER_TEMP/out"
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name npm --dir "$RUNNER_TEMP/npm"
+          tarball=$(ls "$RUNNER_TEMP/npm"/ml2drender-wasm-*.tgz | head -n 1)
+          test -f "$tarball"
+          tar -xzf "$tarball" -C "$RUNNER_TEMP/extract" package/wasm/ml2drender_wasm.wasm
+          cp "$RUNNER_TEMP/extract/package/wasm/ml2drender_wasm.wasm" "$RUNNER_TEMP/out/ml2drender_wasm.wasm"
+          sha256=$(sha256sum "$RUNNER_TEMP/out/ml2drender_wasm.wasm" | awk '{print $1}')
+          bytes=$(stat -c '%s' "$RUNNER_TEMP/out/ml2drender_wasm.wasm")
+          updated_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          jq -n \
+            --arg commit "$HEAD_SHA" \
+            --arg sha256 "$sha256" \
+            --argjson bytes "$bytes" \
+            --arg updatedAt "$updated_at" \
+            '{commit: $commit, sha256: $sha256, bytes: $bytes, updatedAt: $updatedAt}' \
+            > "$RUNNER_TEMP/out/wasm-main.json"
+          cat "$RUNNER_TEMP/out/wasm-main.json"
+
+      - name: Upload to rolling wasm-main prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.run.outputs.sha }}
+        run: |
+          notes="Rolling Wasm build from \`main\` commit \`$HEAD_SHA\` for Workers Builds and local verification."
+          if gh release view wasm-main --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/wasm-main" -f sha="$HEAD_SHA" -F force=true >/dev/null
+            gh release edit wasm-main --repo "$GITHUB_REPOSITORY" --prerelease --notes "$notes"
+            gh release upload wasm-main \
+              "$RUNNER_TEMP/out/ml2drender_wasm.wasm" \
+              "$RUNNER_TEMP/out/wasm-main.json" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create wasm-main \
+              "$RUNNER_TEMP/out/ml2drender_wasm.wasm" \
+              "$RUNNER_TEMP/out/wasm-main.json" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$HEAD_SHA" \
+              --prerelease \
+              --title "Rolling Wasm build (main)" \
+              --notes "$notes"
+          fi
+
+      - name: Trigger Workers Builds deploy hook
+        if: ${{ secrets.WORKERS_DEPLOY_HOOK != '' }}
+        env:
+          HOOK: ${{ secrets.WORKERS_DEPLOY_HOOK }}
+        run: curl -fsSL -X POST "$HOOK"

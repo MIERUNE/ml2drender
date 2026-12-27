@@ -2,5 +2,9 @@
   "name": "ml2drender-example",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "limits": { "cpu_ms": 15000 },
+  "observability": { "enabled": true },
   "vars": { "ENABLE_BENCH_CONTROLS": "0" }
 }
