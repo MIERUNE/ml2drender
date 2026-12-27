@@ -279,6 +279,15 @@ impl Geometry {
         self.parts().0
     }
 
+    /// Whether any raw vertex lies inside inclusive tile-coordinate bounds `[min_x, min_y, max_x, max_y]`.
+    #[inline]
+    pub(crate) fn any_point_in(&self, b: [i32; 4]) -> bool {
+        match self {
+            Self::Point([x, y]) => *x >= b[0] && *x <= b[2] && *y >= b[1] && *y <= b[3],
+            _ => self.parts().0.iter().any(|&[x, y]| x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]),
+        }
+    }
+
     #[cfg(test)]
     pub fn to_vec(&self) -> Vec<Vec<[i32; 2]>> {
         self.iter().map(<[_]>::to_vec).collect()
