@@ -14,6 +14,8 @@ Retrieval is already separate from drawing. The host fetches and the core decode
 
 The drawing code itself depends less on the quadtree than its input type suggests. Triangulation, line tessellation, symbol layout and rasterization work on local coordinates and screen triangles. A tile from another grid needs the same local transform and clip mask. The quadtree assumption lives mostly in coverage planning (`TileId { z, x, y }`) and in the way `TileFeatures` ties its parts together.
 
+[Spatial invalidation](spatial-invalidation.md#replacing-a-small-geojson-source) already separates the unit of data replacement from the region repainted. A host can replace a marker source in full while the renderer redraws only the old and new footprints. A future batch interface should preserve that option without requiring stable IDs for every input.
+
 ## Constraints on a batch
 
 1. **Dispatch once per batch.** A frame visits few batches per layer. Choose the format and coordinate space outside the feature loop, with no dynamic call per feature.

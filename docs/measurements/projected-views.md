@@ -361,3 +361,19 @@ After pans and center drags the totals depend on when the heap grows. Orthograph
 World frames take 0.1 to 0.5 ms longer (0.1 to 1.5%). Berlin at zoom 15 in EPSG:8857 and the ordinary Web Mercator camera differ by less than 1% in most runs, in either direction depending on the order in which the builds were created. A single order had suggested 1 to 3%, so comparisons this small need both orders.
 
 A test keeps fill points within a thousandth of a pixel of the exact projection. Such a shift decides a few ties at pixel centers differently. Over 12 panned frames of 1400 × 800, 19 to 33 pixels per frame change, mostly by 1 of 255. In all 12 frames together, 13 pixels change by more than 16 in Orthographic, 4 in Robinson and 1 in Azimuthal Equidistant. All but that last one stay within the colors of their neighbors. The module grew by 657 bytes with `gzip -9n` (1,839,813 to 1,840,470 bytes).
+
+## Packing tile points of projected lines
+
+Lines that keep projected points also keep their tile points, which later draws need for clipping and tile edges. Most are whole numbers, so buckets now store them as `i16` pairs, 4 bytes each instead of 16. Other values stay exact in a side array. Buckets with fewer than 32 points or more than a quarter of such values keep `f64`. Lines of the ordinary Web Mercator camera are unchanged, and so are tiles projected with the cubic approximation, which do not keep projected points from the build.
+
+The base is `d13321c`. The MapLibre demo tiles at zoom 0 to 2 are drawn at 1400 × 800 with background, fills and lines but no symbols. Rust allocations come from separate builds that count them, everything else from ordinary Wasm builds. Memory is the maximum in MiB during pans.
+
+| World view | Live, `f64` | Live, `i16` | Live, `f32` | Wasm, `f64` | Wasm, `i16` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Orthographic | 15.45 | 12.16 | 13.25 | 33.3 | 25.4 |
+| Robinson | 8.55 | 6.96 | 7.49 | 21.9 | 15.8 |
+| Azimuthal Equidistant | 4.64 | 3.86 | 4.12 | 13.3 | 12.9 |
+
+Storing the tile points as `f32` saved less and changed 230 pixels in 92 of 1,001 frames. With `i16` all 1,001 frames matched byte for byte.
+
+Median paired time changes were −0.5 to +0.4% for Robinson and Azimuthal Equidistant, −0.9 to +0.3% for Berlin at zoom 15 in four projected CRSs and +0.1 to +0.2% for Berlin in the ordinary camera. Orthographic was 0.8% slower in two processes, but −0.1% for pans and +0.1% for center drags in a repeat with all four build orders. The module grew by 959 bytes with `gzip -9n` (1,840,470 to 1,841,429 bytes).
