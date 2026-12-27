@@ -6,7 +6,7 @@
     "module": "esnext",
     "moduleResolution": "bundler",
     "rewriteRelativeImportExtensions": true,
-    "lib": ["es2024", "dom"],
+    "lib": ["es2024", "dom", "esnext.disposable"],
     "types": [],
     "noEmit": true,
     "skipLibCheck": true

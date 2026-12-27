@@ -5,7 +5,7 @@
 use super::raster::{self, Mask, Rgba, Target};
 use super::{Ctx, EXTENT, color, num};
 use crate::expression::Value;
-use crate::image::{Filter, Image, Texture};
+use crate::image::{Decoded, Filter, Image, Texture};
 use crate::style::Layer;
 use crate::tile::RenderTile;
 use std::cell::OnceCell;
@@ -25,7 +25,15 @@ impl Dem {
     /// `encoding`: "mapbox" (default), "terrarium" or "custom" with `factors`
     /// (red, green, blue, baseShift).
     pub fn new(img: &Image, encoding: &str, factors: [f64; 4]) -> Option<Dem> {
-        if img.w != img.h || img.w == 0 {
+        Self::from_rgba(img.w, img.h, &img.data, encoding, factors)
+    }
+
+    pub(crate) fn from_decoded(p: Decoded<'_>, encoding: &str, factors: [f64; 4]) -> Option<Dem> {
+        Self::from_rgba(p.w, p.h, p.data, encoding, factors)
+    }
+
+    fn from_rgba(w: usize, h: usize, rgba: &[u8], encoding: &str, factors: [f64; 4]) -> Option<Dem> {
+        if w != h || w == 0 || rgba.len() != w * h * 4 {
             return None;
         }
         let unpack = match encoding {
@@ -33,7 +41,7 @@ impl Dem {
             "custom" => factors.map(|f| f as f32),
             _ => [6553.6, 25.6, 0.1, 10000.0],
         };
-        let dim = img.w;
+        let dim = w;
         let stride = dim + 4;
         let mut data = Vec::with_capacity(stride * stride);
         for y in 0..stride {
@@ -43,7 +51,7 @@ impl Dem {
                     (y as isize - 2).clamp(0, dim as isize - 1) as usize,
                 );
                 let i = (sy * dim + sx) * 4;
-                data.push([img.data[i], img.data[i + 1], img.data[i + 2], img.data[i + 3]]);
+                data.push([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
             }
         }
         Some(Dem { dim, stride, data, unpack })

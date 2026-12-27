@@ -51,3 +51,19 @@ test('evict least recently used bytes and bypass oversized responses', async t =
   assert.equal(await load('a'), a);
   assert.notEqual(await load('b'), b);
 });
+
+test('cancelled response bodies do not enter the worker cache', async t => {
+  const controller = new AbortController();
+  const load = resourceLoader();
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (_: string, options: RequestInit) => {
+    if (++calls === 1) {
+      assert.equal(options.signal, controller.signal);
+      controller.abort();
+    }
+    return new Response('ok', { headers });
+  });
+  await assert.rejects(load('tile', controller.signal), { name: 'AbortError' });
+  await load('tile');
+  assert.equal(calls, 2);
+});

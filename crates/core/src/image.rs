@@ -122,9 +122,9 @@ fn decode_png(mut reader: png::Reader<std::io::Cursor<&[u8]>>) -> Option<Image> 
 /// Straight RGBA8 decoded by the host, borrowed while a resource is delivered.
 #[derive(Clone, Copy)]
 pub(crate) struct Decoded<'a> {
-    w: usize,
-    h: usize,
-    data: &'a [u8],
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) data: &'a [u8],
 }
 
 impl<'a> Decoded<'a> {
@@ -153,6 +153,10 @@ pub enum Filter {
 }
 
 impl Texture {
+    pub(crate) fn bytes(&self) -> usize {
+        self.levels.iter().map(|l| l.px.len() * 4).sum()
+    }
+
     /// Decode a raster tile directly into its first mip level when opaque.
     pub(crate) fn decode_tile(bytes: &[u8]) -> Option<Self> {
         let img = if bytes.starts_with(b"\x89PNG") {

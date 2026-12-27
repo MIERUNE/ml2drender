@@ -71,8 +71,9 @@ export interface Crs {
    * Mercator, Mercator, Pseudo Mercator, Lambert Conic Conformal, Albers Equal Area, Equidistant Conic, Polar and
    * Oblique Stereographic, Hotine Oblique Mercator, Krovak (North Orientated), Cassini-Soldner, American Polyconic,
    * Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical,
-   * Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Miller Cylindrical and
-   * PROJ's Geostationary Satellite, without datum shifts.
+   * Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Aitoff, Hammer,
+   * Eckert IV and VI, Gnomonic, Vertical Perspective (spherical), Miller Cylindrical and PROJ's Geostationary
+   * Satellite, without datum shifts.
    */
   projjson: object;
   /**
@@ -288,22 +289,23 @@ export interface InitOptions {
    * renderer and reused by later renders; the first render ttlMs or more after they started
    * being kept drops them. With 0, overlapping renders share resources in bounded batches
    * (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time, each with its own).
-   * The last render in each batch releases them.
+   * The last render in each batch releases them, except for glyphs in `cache.shared`.
    * Infinity never expires. Default: 5 minutes.
    * A Wasm session, or a renderer with onInvalidate, keeps drawing expired tiles, images and source
    * documents while it downloads them again, then asks for a redraw. Its sprites and glyphs do not expire.
    * With 0, a render also drops each layer bucket once drawn, which lowers its peak memory
    * (e.g. on Cloudflare Workers, whose 128 MB includes WASM memory, which never shrinks).
-   * Fetched bytes are not cached: rely on the HTTP cache, or cache in `loadResource`.
+   * For byte reuse across draws, rely on the HTTP cache or cache in `loadResource`.
    */
   cache?: {
     /** Milliseconds; 0 or `Infinity` included. Default: 300 000 (5 minutes). */
     ttlMs?: number;
     /**
-     * `@ml2drender/wasm` only. Reuse compiled styles across resource expiration. Default is false.
-     * With zero TTL, renderers of the same WASM module share the last four
-     * style JSON snapshots and their compiled data, including inline GeoJSON.
-     * Downloaded resources still follow ttlMs.
+     * `@ml2drender/wasm` only. Reuse compiled styles across resource expiration. Defaults to false unless an explicit Wasm cache enables it.
+     * Each Wasm instance retains up to four styles within an estimated 32 MiB
+     * budget for JSON keys, compiled data and inline GeoJSON indexes. Larger
+     * styles still render without reuse. With zero TTL, renderers of the same
+     * Wasm module share the cache. Downloaded resources still follow ttlMs.
      */
     reuseStyle?: boolean;
     /**
@@ -710,6 +712,7 @@ export class StyleSnapshot {
   readonly #inserted = new Set<string>();
   readonly #addedSources = new Map<string, SourceAdd>();
   #originalSources?: Set<string>;
+  #tileDocuments?: Set<string>;
   readonly #defaults = new Map<string, StateEdit>();
   #layers?: Map<string, LayerSpecification>;
   #replay?: string;
@@ -717,8 +720,29 @@ export class StyleSnapshot {
   #revision = 0;
 
   get revision(): number { return this.#revision; }
+  get glyphs(): string | undefined { return this.#base.glyphs; }
 
-  constructor(style: StyleSpecification) {
+  // Only a TileJSON response can unlock tile requests during a custom glyph batch.
+  isTileDocument(url: string): boolean {
+    if (!this.#tileDocuments) {
+      this.#tileDocuments = new Set();
+      for (const source of Object.values(this.#base.sources ?? {})) {
+        if ((source?.type === 'vector' || source?.type === 'raster' || source?.type === 'raster-dem') && source.url) {
+          this.#tileDocuments.add(source.url);
+        }
+      }
+    }
+    return this.#tileDocuments.has(url);
+  }
+
+  // The compiled snapshot excludes the edits replayed on a fresh core.
+  get baseLayerCount(): number { return this.#originalOrder?.length ?? this.#base.layers.length; }
+
+  /** A snapshot containing request-local overlays must never enter the style cache. */
+  readonly composed: boolean;
+
+  constructor(style: StyleSpecification, composed = false) {
+    this.composed = composed;
     this.#base = cloneStyleForProjection(style);
   }
 
@@ -741,6 +765,7 @@ export class StyleSnapshot {
       }
       if (edit.type === 'add-source' || edit.type === 'remove-source') {
         const sources = this.#base.sources;
+        this.#tileDocuments = undefined;
         this.#originalSources ??= new Set(Object.keys(sources));
         this.#sources.delete(edit.id);
         if (edit.type === 'remove-source') {
@@ -916,6 +941,7 @@ export abstract class BaseMapRenderer {
     const projjson = JSON.stringify(crs.projjson);
     const grid = crs.tileMatrixSet && JSON.stringify(crs.tileMatrixSet);
     const backend = this.#backend;
+    let unitAtZoomZero: number | undefined;
     // Tile z/x/y of the grid (0/0/0 for the grid's scale only).
     const tile = ({ z, x, y }: { z: number; x: number; y: number }) => {
       if (!grid) throw new TypeError('crs.tileMatrixSet is required for tiles and cameras');
@@ -940,7 +966,8 @@ export abstract class BaseMapRenderer {
         const [x, y] = backend.forward(projjson, lng, lat);
         if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('center is outside the CRS');
         // CRS units per CSS pixel.
-        const unit = tile({ z: 0, x: 0, y: 0 }).unit / 2 ** zoom;
+        unitAtZoomZero ??= tile({ z: 0, x: 0, y: 0 }).unit;
+        const unit = unitAtZoomZero / 2 ** zoom;
         const [w, h] = [(width / 2) * unit, (height / 2) * unit];
         // The box at bearing 0, which the core turns around its center.
         return render({ bbox: [x - w, y - h, x + w, y + h], bearing, width, height, pixelRatio, margin }, options);

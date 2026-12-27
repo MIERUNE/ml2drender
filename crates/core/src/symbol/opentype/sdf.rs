@@ -1,34 +1,44 @@
 //! Reference SDF at 2x. The texture has six pixels of border and a 16 px distance range.
 const PAD: usize = 6;
 
-fn edt(grid: &mut [f64], w: usize, h: usize, radius: usize) {
-    let pass = |data: &mut [f64], count: usize, len: usize, start: usize, stride: usize| {
-        let mut line = vec![0.; len];
-        for i in 0..count {
-            let base = i * start;
-            for (j, d) in line.iter_mut().enumerate() {
-                *d = data[base + j * stride];
-            }
-            for x in 0..len {
-                let mut best = line[x];
-                for dx in 1..=radius {
-                    let d2 = (dx * dx) as f64;
-                    if d2 >= best {
-                        break;
-                    }
-                    if x >= dx {
-                        best = best.min(d2 + line[x - dx]);
-                    }
-                    if x + dx < len {
-                        best = best.min(d2 + line[x + dx]);
-                    }
-                }
-                data[base + x * stride] = best;
-            }
+/// Squared distances up to `radius`: columns first, then rows. Whole rows shift
+/// at a time so that the inner loops vectorize.
+fn edt(grid: &mut [f32], w: usize, radius: usize) {
+    fn lower(out: &mut [f32], from: &[f32], d2: f32) {
+        for (o, &v) in out.iter_mut().zip(from) {
+            let v = v + d2;
+            *o = if v < *o { v } else { *o };
         }
-    };
-    pass(grid, w, h, 1, w);
-    pass(grid, h, w, w, 1);
+    }
+    let mut source = grid.to_vec();
+    for d in 1..=radius {
+        let (d2, offset) = ((d * d) as f32, d * w);
+        lower(grid, &source[offset..], d2);
+        lower(&mut grid[offset..], &source, d2);
+    }
+    source.copy_from_slice(grid);
+    for (out, from) in grid.chunks_exact_mut(w).zip(source.chunks_exact(w)) {
+        for d in 1..=radius {
+            let d2 = (d * d) as f32;
+            lower(out, &from[d..], d2);
+            lower(&mut out[d..], from, d2);
+        }
+    }
+}
+
+/// Squared distance to the edge by coverage, outside and inside.
+fn edge_distances(linear: bool) -> &'static [(f32, f32); 256] {
+    static TABLES: std::sync::LazyLock<[[(f32, f32); 256]; 2]> = std::sync::LazyLock::new(|| {
+        [false, true].map(|linear| {
+            std::array::from_fn(|a| {
+                let c = a as f64 / 255.;
+                let d = 0.5 - if linear { c } else { c.powf(1. / 2.2) };
+                let inner = if a == 255 { 16. } else { d.min(0.).powi(2) };
+                (d.max(0.).powi(2) as f32, inner as f32)
+            })
+        })
+    });
+    &TABLES[usize::from(linear)]
 }
 
 /// `linear` keeps coverage as the edge distance. Otherwise coverage is first raised to
@@ -38,21 +48,18 @@ pub fn encode(coverage: &[u8], w: usize, h: usize, linear: bool) -> Vec<u8> {
     let (width, height) = (w + PAD * 2, h + PAD * 2);
     let mut outer = vec![144.; width * height];
     let mut inner = vec![0.; width * height];
+    let distances = edge_distances(linear);
     for (i, &a) in coverage.iter().enumerate() {
-        if a == 0 {
-            continue;
+        if a != 0 {
+            let j = (PAD + i / w) * width + PAD + i % w;
+            (outer[j], inner[j]) = distances[a as usize];
         }
-        let j = (PAD + i / w) * width + PAD + i % w;
-        let c = f64::from(a) / 255.;
-        let d = 0.5 - if linear { c } else { c.powf(1. / 2.2) };
-        outer[j] = d.max(0.).powi(2);
-        inner[j] = if a == 255 { 16. } else { d.min(0.).powi(2) };
     }
-    edt(&mut outer, width, height, 12);
-    edt(&mut inner, width, height, 4);
+    edt(&mut outer, width, 12);
+    edt(&mut inner, width, 4);
     outer
-        .into_iter()
-        .zip(inner)
+        .iter()
+        .zip(&inner)
         .map(|(a, b)| (255. * (0.75 - (a.sqrt() - b.sqrt()) / 16.)).round_ties_even() as u8)
         .collect()
 }

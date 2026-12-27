@@ -1,4 +1,4 @@
-//! Segment-based rasterizer for thin Mercator lines.
+//! Segment-based rasterizer for thin lines, in Mercator and in projected views.
 //!
 //! Avoids per-segment triangle setup, join fan tessellation, and wide SIMD setup
 //! overhead when rendering strokes without patterns, gradients,
@@ -112,6 +112,13 @@ impl Scratch {
         } else {
             self.pts.push(sp);
             self.distances.push([distance; 2]);
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_visible(&mut self, sp: [f64; 2]) {
+        if sp[0].is_finite() && sp[1].is_finite() {
+            self.push_pt(sp);
         }
     }
 
@@ -344,7 +351,7 @@ impl PathPainter {
                 scratch.pts.push(sp);
             }
         }
-        self.draw_projected_path(target, mask, is_polygon, [min_x, min_y, max_x, max_y], scratch, None);
+        self.draw_projected_path(target, mask, is_polygon, [false; 2], [min_x, min_y, max_x, max_y], scratch, None);
     }
 
     pub(super) fn draw_path(
@@ -352,6 +359,19 @@ impl PathPainter {
         target: &mut Target,
         mask: Option<&Mask>,
         is_polygon: bool,
+        scratch: &mut Scratch,
+        dash: Option<DashPaint<'_>>,
+    ) {
+        self.draw_run(target, mask, is_polygon, [false; 2], scratch, dash);
+    }
+
+    /// `draw_path` for a part of a path. An end where the path was `cut` has no cap.
+    pub(super) fn draw_run(
+        &self,
+        target: &mut Target,
+        mask: Option<&Mask>,
+        is_polygon: bool,
+        cut: [bool; 2],
         scratch: &mut Scratch,
         dash: Option<DashPaint<'_>>,
     ) {
@@ -375,14 +395,16 @@ impl PathPainter {
                 max_y = p[1];
             }
         }
-        self.draw_projected_path(target, mask, is_polygon, [min_x, min_y, max_x, max_y], scratch, dash);
+        self.draw_projected_path(target, mask, is_polygon, cut, [min_x, min_y, max_x, max_y], scratch, dash);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_projected_path(
         &self,
         target: &mut Target,
         mask: Option<&Mask>,
         is_polygon: bool,
+        cut: [bool; 2],
         [min_x, min_y, max_x, max_y]: [f64; 4],
         scratch: &mut Scratch,
         dash: Option<DashPaint<'_>>,
@@ -424,13 +446,14 @@ impl PathPainter {
         if seg_count == 0 {
             return;
         }
-        let closed = is_polygon && seg_count >= 3 && scratch.pts[0] == scratch.pts[seg_count];
+        let closed = is_polygon && cut == [false; 2] && seg_count >= 3 && scratch.pts[0] == scratch.pts[seg_count];
 
+        let caps = cut.map(|cut| if is_polygon || cut { Cap::Butt } else { self.layout.cap });
         let r = self.paint.outset;
         if target.cull {
-            self.draw_segments::<true>(target, mask, scratch, seg_count, closed, is_polygon, r, dash);
+            self.draw_segments::<true>(target, mask, scratch, seg_count, closed, caps, r, dash);
         } else {
-            self.draw_segments::<false>(target, mask, scratch, seg_count, closed, is_polygon, r, dash);
+            self.draw_segments::<false>(target, mask, scratch, seg_count, closed, caps, r, dash);
         }
     }
 
@@ -442,16 +465,15 @@ impl PathPainter {
         scratch: &Scratch,
         seg_count: usize,
         closed: bool,
-        is_polygon: bool,
+        caps: [Cap; 2],
         r: f64,
         dash: Option<DashPaint<'_>>,
     ) {
-        let cap = if is_polygon { Cap::Butt } else { self.layout.cap };
         let seam =
             closed.then(|| make_join(scratch.pts[0], scratch.dirs[seg_count - 1], scratch.dirs[0], self.layout, r));
         let mut start = match seam {
             Some((_, first)) => first,
-            None => make_cap(scratch.pts[0], scratch.dirs[0], false, cap, r),
+            None => make_cap(scratch.pts[0], scratch.dirs[0], false, caps[0], r),
         };
         for k in 0..seg_count {
             let a = scratch.pts[k];
@@ -460,7 +482,7 @@ impl PathPainter {
             let (end, next) = if k + 1 < seg_count {
                 make_join(b, u, scratch.dirs[k + 1], self.layout, r)
             } else {
-                seam.unwrap_or_else(|| (make_cap(b, u, true, cap, r), start))
+                seam.unwrap_or_else(|| (make_cap(b, u, true, caps[1], r), start))
             };
             let pattern = dash.map(|d| {
                 let from = scratch.distances[k][1];

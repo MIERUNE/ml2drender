@@ -22,9 +22,10 @@ pub struct ProjectedView {
     /// Equal Area, Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator, Krovak (North
     /// Orientated), Cassini-Soldner, American Polyconic, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert
     /// Cylindrical Equal Area, Equidistant Cylindrical, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal,
-    /// Natural Earth, Winkel Tripel, Miller Cylindrical and PROJ's Geostationary Satellite, on any ellipsoid, without
-    /// datum shifts, in any linear unit and from any prime meridian. Coordinates are (easting, northing) / (longitude,
-    /// latitude) whatever the axis order.
+    /// Natural Earth, Winkel Tripel, Aitoff, Hammer, Eckert IV and VI,
+    /// Gnomonic, Vertical Perspective (spherical), Miller Cylindrical and PROJ's Geostationary Satellite,
+    /// without datum shifts, in any linear unit and from any prime meridian. Coordinates are (easting, northing)
+    /// / (longitude, latitude) whatever the axis order.
     pub projjson: String,
     /// `[min_x, min_y, max_x, max_y]` in CRS units (degrees for longlat): what is drawn at bearing 0.
     pub bbox: [f64; 4],
@@ -330,16 +331,19 @@ pub struct Warp {
     pub margin: usize,
     /// Mercator coordinates (world = 1, unwrapped around the reference point) of the mesh nodes,
     /// row-major; NaN outside the projection's domain. Empty when the whole view is outside.
-    nodes: Rc<[[f64; 2]]>,
+    nodes: Rc<Vec<[f64; 2]>>,
     exact: Rc<ExactPixels>,
     cols: usize,
     /// Longitudes are unwrapped to within 180° of this one.
     reference_lng: f64,
     /// Mercator x (world = 1) of the projection's central meridian; `None` for longlat.
     central_x: Option<f64>,
+    /// Whether a point and its copy a world away project to the same place (azimuthal projections).
+    folds: bool,
     /// True when every output pixel has a finite Mercator x.
     pub all_valid: bool,
     rows: Rc<crate::projection::LatitudeCache>,
+    pub(crate) grids: Rc<crate::render::SmoothGrids>,
     /// `inner_world_box`, computed once.
     inner: std::cell::OnceCell<Option<[f64; 4]>>,
     /// Device pixels per CSS pixel of the output.
@@ -357,6 +361,9 @@ pub struct Warp {
     /// Screen device pixel of the north/south pole when visible on a globe (`globeness > 0.98`).
     north_pole: Option<[f64; 2]>,
     south_pole: Option<[f64; 2]>,
+    /// Whether a PROJJSON view shows the map past Mercator's north/south limit, up to the pole.
+    /// Not where the projection puts the pole at infinity. False on a globe, which has its own caps.
+    caps: [bool; 2],
     /// `Limb::new`, computed once and shared across `without_margin`.
     limb: Rc<std::cell::OnceCell<Option<Limb>>>,
     // The padded and compact views share the projection but have different pixel indices.
@@ -365,8 +372,50 @@ pub struct Warp {
     boundary_aa: Rc<[std::cell::OnceCell<Vec<BoundaryPixel>>; 2]>,
 }
 
+/// How far past Mercator's edge (world = 1) a polar cap reaches: within millimeters of the pole.
+const POLE: f64 = 3.0;
+
+/// Whether `Warp::merc` clamped this y into a polar cap.
+fn in_cap(y: f64) -> bool {
+    y <= 1e-9 || y >= 1.0 - 2e-9
+}
+
+/// `densify` for a ring with polar caps. Past Mercator's edge, equal steps of y would be far too many:
+/// cut those segments at whole degrees instead, and further only where they bend.
+fn densify_capped(
+    ring: &[[f64; 2]],
+    densify: &impl Fn(&[[f64; 2]]) -> Vec<[f64; 2]>,
+    project: impl Fn([f64; 2]) -> [f64; 2],
+    tol: f64,
+) -> Vec<[f64; 2]> {
+    let cuts = [0.0, 86.0, 87.0, 88.0, 89.0, 89.9].map(|lat| if lat == 0.0 { 0.0 } else { tile::mercator_y(lat) });
+    let mut out: Vec<[f64; 2]> = ring.first().copied().into_iter().collect();
+    for &[a, b] in ring.array_windows::<2>() {
+        let mut ts: Vec<f64> = cuts
+            .iter()
+            .flat_map(|&y| [y, 1.0 - y])
+            .map(|y| (y - a[1]) / (b[1] - a[1]))
+            .filter(|t| *t > 0.0 && *t < 1.0)
+            .collect();
+        ts.sort_unstable_by(f64::total_cmp);
+        let mut prev = a;
+        for t in ts.into_iter().chain([1.0]) {
+            let next = if t == 1.0 { b } else { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t] };
+            let middle = (prev[1] + next[1]) / 2.0;
+            let points = if (0.0..=1.0).contains(&middle) {
+                densify(&[prev, next])
+            } else {
+                crate::render::densify(&[prev, next], f64::INFINITY, tol, &project)
+            };
+            out.extend_from_slice(&points[1..]);
+            prev = next;
+        }
+    }
+    out
+}
+
 /// One pixel straddling a non-globe projection's domain boundary (`1..=15` of 16 subpixel samples).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BoundaryPixel {
     idx: usize,
     neighbor: Option<usize>,
@@ -449,6 +498,17 @@ impl Limb {
     }
 }
 
+/// Where a view puts CRS coordinates in its output.
+#[derive(Clone, Copy)]
+pub(crate) struct ScreenFrame {
+    crs_key: u64,
+    turn: Option<(f64, f64)>,
+    /// CRS units.
+    pixel: [f64; 2],
+    /// Output pixel of the CRS's origin.
+    origin: [f64; 2],
+}
+
 impl Warp {
     /// Whether this warp renders MapLibre's globe / vertical-perspective projection.
     pub fn is_globe(&self) -> bool {
@@ -467,6 +527,39 @@ impl Warp {
         self.full_size.hash(&mut h);
         self.offset.hash(&mut h);
         h.finish()
+    }
+
+    pub(crate) fn orthographic_sphere(&self) -> Option<(f64, [f64; 2])> {
+        Some((self.proj.orthographic_sphere_radius()?, self.proj.center()))
+    }
+
+    /// How far (output pixels) what `project_screen` returned for `from` moves in this view, if only
+    /// the view's position in the CRS changed, and the frame to compare the next view with.
+    pub(crate) fn moved_from(&self, from: &ScreenFrame) -> Option<([f64; 2], ScreenFrame)> {
+        let to = self.screen_frame()?;
+        // The size of a pixel comes from the bounding box, whose rounding changes as it moves. Keep
+        // comparing with the first one, so that a slow zoom does not add up.
+        let world_px = self.proj.units_per_turn() / to.pixel[0].min(to.pixel[1]);
+        let same = |k: usize| (to.pixel[k] / from.pixel[k] - 1.0).abs() * world_px < 1e-3;
+        (to.crs_key == from.crs_key && to.turn == from.turn && same(0) && same(1)).then(|| {
+            let d = [to.origin[0] - from.origin[0], to.origin[1] - from.origin[1]];
+            (d, ScreenFrame { pixel: from.pixel, ..to })
+        })
+    }
+
+    /// `None` where geometry is cut depending on the camera: at a globe's limb, or (`fill_limit`)
+    /// around the output.
+    pub(crate) fn screen_frame(&self) -> Option<ScreenFrame> {
+        if self.globe || self.proj.edge_at_infinity() || self.is_empty() {
+            return None;
+        }
+        let b = self.bbox;
+        Some(ScreenFrame {
+            crs_key: self.crs_key,
+            turn: self.turn,
+            pixel: [(b[2] - b[0]) / self.full_size[0] as f64, (b[3] - b[1]) / self.full_size[1] as f64],
+            origin: self.crs_to_screen([0.0; 2]),
+        })
     }
 
     /// `globeness` in `(0, 1]` for a globe warp, or `0.0` for PROJJSON projected views.
@@ -605,8 +698,18 @@ impl Warp {
             (view.height as f64 * view.pixel_ratio).round().max(1.0) as usize,
         ];
         let margin = (view.margin as f64 * view.pixel_ratio).round() as usize;
-        let (mut warp, mercator) =
-            Self::build(proj, crs_key, bbox, view.bearing, out, margin, view.pixel_ratio, Some(zoom), true, globeness);
+        let (mut warp, mercator) = Self::build(
+            Rc::new(proj),
+            crs_key,
+            bbox,
+            view.bearing,
+            out,
+            margin,
+            view.pixel_ratio,
+            Some(zoom),
+            true,
+            globeness,
+        );
         warp.planet_scale = planet_scale;
         if globeness > 0.98 {
             let pole = |lat: f64| {
@@ -624,7 +727,15 @@ impl Warp {
     /// units per pixel, covering the whole output. No Mercator view when nothing
     /// of `view` is in the projection's domain (the output is then transparent).
     pub fn new(view: &ProjectedView) -> Result<(Warp, Option<View>), Error> {
-        let proj = Projection::parse(&view.projjson)?;
+        Self::for_camera(view, None)
+    }
+
+    // The caller compares the full PROJJSON before sharing CRS-dependent data.
+    pub(crate) fn for_camera(view: &ProjectedView, previous: Option<&Warp>) -> Result<(Warp, Option<View>), Error> {
+        let proj = match previous {
+            Some(warp) => Rc::clone(&warp.proj),
+            None => Rc::new(Projection::parse(&view.projjson)?),
+        };
         let b = view.bbox;
         let out = [
             (view.width as f64 * view.pixel_ratio).round() as usize,
@@ -646,12 +757,28 @@ impl Warp {
             view.projjson.hash(&mut h);
             h.finish()
         };
-        Ok(Self::build(proj, crs_key, b, view.bearing, out, margin, view.pixel_ratio, None, false, 0.0))
+        let (mut warp, camera) =
+            Self::build(proj, crs_key, b, view.bearing, out, margin, view.pixel_ratio, None, false, 0.0);
+        if let Some(previous) = previous {
+            warp.rows = Rc::clone(&previous.rows);
+            warp.grids = Rc::clone(&previous.grids);
+        }
+        Ok((warp, camera))
+    }
+
+    // Avoid retaining large, lazily populated edge and exact-pixel caches across requests.
+    pub(crate) fn can_suspend(&self) -> bool {
+        self.all_valid
+            && self.nodes.capacity() <= 18_000
+            && self.exact.slots.get().is_none()
+            && self.coverage.iter().all(|c| c.get().is_none_or(|v| v.capacity() == 0))
+            && self.boundary_aa.iter().all(|c| c.get().is_none_or(|v| v.capacity() == 0))
+            && self.limb.get().is_none_or(Option::is_none)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn build(
-        proj: Projection,
+        proj: Rc<Projection>,
         crs_key: u64,
         b: [f64; 4],
         bearing: f64,
@@ -674,7 +801,7 @@ impl Warp {
         let (cx, cy) = (size[0] as f64 / 2.0, size[1] as f64 / 2.0);
         let css_size = [size[0] as f64 / pixel_ratio, size[1] as f64 / pixel_ratio];
         let mut warp = Warp {
-            proj: Rc::new(proj),
+            proj,
             crs_key,
             bbox: b,
             turn: (bearing % 360.0 != 0.0).then_some((sin, cos)),
@@ -683,13 +810,15 @@ impl Warp {
             offset: 0,
             css_size,
             margin,
-            nodes: Rc::from([]),
+            nodes: Rc::new(Vec::new()),
             exact: Default::default(),
             cols,
             reference_lng: 0.0,
             central_x: None,
+            folds: false,
             all_valid: false,
-            rows: Rc::new(Default::default()),
+            rows: Default::default(),
+            grids: Default::default(),
             inner: Default::default(),
             pixel_ratio,
             picture_ratio: pixel_ratio,
@@ -701,7 +830,11 @@ impl Warp {
             coverage: Default::default(),
             boundary_aa: Default::default(),
             south_pole: None,
+            caps: [false; 2],
         };
+        if !globe {
+            warp.caps = [1.0, -1.0].map(|side| warp.proj.reaches_pole(side));
+        }
         let in_domain = |x: f64, y: f64| warp.lnglat(x, y);
         // Nodes by distance from the center, built and sorted only if the center is not in the domain.
         let candidates = std::iter::once_with(|| {
@@ -720,6 +853,13 @@ impl Warp {
         // The central meridian itself (not a world copy of it): `world_to_screen` measures
         // longitudes from it.
         warp.central_x = warp.proj.central_meridian().map(tile::mercator_x);
+        warp.folds = warp.central_x.is_some_and(|c| {
+            (1..20).map(|i| i as f64 / 20.0).any(|y| {
+                let [p, q, r] = [c, c + 1.0, c + 0.1].map(|x| warp.world_to_crs([x, y]));
+                // `r` tells how large the map is.
+                (p[0] - q[0]).hypot(p[1] - q[1]) < 1e-6 * (p[0] - r[0]).hypot(p[1] - r[1])
+            })
+        });
         // The zoom styles are evaluated and tiles are chosen at: CRS units per pixel read as Web
         // Mercator at the equator (OGC scale denominators), so all tiles of a grid level share it
         // wherever they are. A local scale would change across the view and seam neighboring tiles.
@@ -818,12 +958,18 @@ impl Warp {
             }
             nodes
         } else {
-            (0..rows).flat_map(|j| (0..cols).map(move |i| merc((i * GRID) as f64, (j * GRID) as f64))).collect()
+            let mut nodes = Vec::with_capacity(rows * cols);
+            for j in 0..rows {
+                for i in 0..cols {
+                    nodes.push(merc((i * GRID) as f64, (j * GRID) as f64));
+                }
+            }
+            nodes
         };
         // The box of the pixels, which are what is read of the picture, along the axes of the Mercator
         // view, which has the view's bearing. Bilinear interpolation in a finite `linear_ok` cell
         // attains its rotated extrema at the cell's four corner pixels.
-        warp.nodes = Rc::from(nodes);
+        warp.nodes = Rc::new(nodes);
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         let mut all_valid = true;
         let ref_x = tile::mercator_x(reference_lng);
@@ -869,7 +1015,11 @@ impl Warp {
                     let span = xs.iter().fold(f64::MIN, |s, &v| s.max(v)) - xs.iter().fold(f64::MAX, |s, &v| s.min(v));
                     let yspan = ys.iter().fold(f64::MIN, |s, &v| s.max(v)) - ys.iter().fold(f64::MAX, |s, &v| s.min(v));
                     let polar = warp.globe && ys.iter().any(|&v| v < 0.02 || v > 0.98);
-                    let linear_ok = if warp.globe { !polar && span <= 0.015 && yspan <= 0.015 } else { span <= 0.5 };
+                    let linear_ok = if warp.globe {
+                        !polar && span <= 0.015 && yspan <= 0.015
+                    } else {
+                        span <= 0.5 && warp.interpolates(xs, ys)
+                    };
                     if linear_ok {
                         let fx0 = ((x_lo as f64 + 0.5) / GRID as f64).fract();
                         let fx1 = ((x_hi as f64 + 0.5) / GRID as f64).fract();
@@ -942,7 +1092,7 @@ impl Warp {
             }
         }
         if !(x0 <= x1 && y0 <= y1) {
-            warp.nodes = Rc::from([]);
+            warp.nodes = Rc::new(Vec::new());
             warp.all_valid = false;
             return (warp, None);
         }
@@ -955,7 +1105,7 @@ impl Warp {
         let area = w * h;
         let scale = if area > max_area { (max_area / area).sqrt() } else { 1.0 };
         if !(w.is_finite() && h.is_finite() && scale > 0.0 && scale.is_finite()) {
-            warp.nodes = Rc::from([]);
+            warp.nodes = Rc::new(Vec::new());
             warp.all_valid = false;
             return (warp, None);
         }
@@ -997,8 +1147,10 @@ impl Warp {
             cols: self.cols,
             reference_lng: self.reference_lng,
             central_x: self.central_x,
+            folds: self.folds,
             all_valid: self.all_valid,
             rows: Rc::clone(&self.rows),
+            grids: Rc::clone(&self.grids),
             inner: Default::default(),
             limb: Rc::clone(&self.limb),
             coverage: Rc::clone(&self.coverage),
@@ -1010,6 +1162,7 @@ impl Warp {
             planet_scale: self.planet_scale,
             north_pole: self.north_pole.map(|[x, y]| [x - m as f64, y - m as f64]),
             south_pole: self.south_pole.map(|[x, y]| [x - m as f64, y - m as f64]),
+            caps: self.caps,
         }
     }
 
@@ -1029,19 +1182,23 @@ impl Warp {
         [dx * c + dy * s + hx, dy * c - dx * s + hy]
     }
 
-    /// Longitude/latitude at an output pixel position, if Mercator (or the globe) has it.
+    /// Longitude/latitude at an output pixel position, if Mercator or a polar cap has it.
     fn lnglat(&self, x: f64, y: f64) -> Option<[f64; 2]> {
-        self.projected_lnglat(x, y).filter(|p| self.globe || p[1].abs() <= tile::MAX_LAT)
+        self.projected_lnglat(x, y).filter(|p| {
+            let lat = p[1].abs();
+            self.globe || lat <= tile::MAX_LAT || (lat <= 90.0 && self.caps[usize::from(p[1] < 0.0)])
+        })
     }
 
     /// Longitude/latitude at an output pixel position, if the projection has it.
     fn projected_lnglat(&self, x: f64, y: f64) -> Option<[f64; 2]> {
+        self.proj.inverse_approx(self.pixel_crs(x, y))
+    }
+
+    fn pixel_crs(&self, x: f64, y: f64) -> [f64; 2] {
         let [x, y] = self.unturned([x, y]);
         let b = self.bbox;
-        self.proj.inverse([
-            b[0] + x / self.full_size[0] as f64 * (b[2] - b[0]),
-            b[3] - y / self.full_size[1] as f64 * (b[3] - b[1]),
-        ])
+        [b[0] + x / self.full_size[0] as f64 * (b[2] - b[0]), b[3] - y / self.full_size[1] as f64 * (b[3] - b[1])]
     }
 
     /// Mercator coordinates (world = 1) at an output pixel position; NaN where there are none.
@@ -1054,12 +1211,14 @@ impl Warp {
             return [f64::NAN; 2];
         }
         let lng = self.reference_lng + (lng - self.reference_lng + 540.0).rem_euclid(360.0) - 180.0;
-        let my = if self.globe {
-            tile::mercator_y(lat.clamp(-85.05112877980659, 85.05112877980659)).clamp(0.0, 1.0 - 1e-9)
-        } else {
-            tile::mercator_y(lat)
-        };
+        // Polar caps read the last row of tiles.
+        let my = tile::mercator_y(lat.clamp(-85.05112877980659, 85.05112877980659)).clamp(0.0, 1.0 - 1e-9);
         [tile::mercator_x(lng), my]
+    }
+
+    /// Whether a PROJJSON view shows nothing but a polar cap (at the nodes of its mesh).
+    pub(crate) fn within_polar_cap(&self) -> bool {
+        !self.globe && !self.is_empty() && self.nodes.iter().all(|p| p[1].is_nan() || in_cap(p[1]))
     }
 
     /// Whether nothing of the view is in the projection's domain.
@@ -1086,6 +1245,20 @@ impl Warp {
     /// 0.5 of it, where the projection is continuous. `None` for longlat (continuous anywhere).
     pub fn central_x(&self) -> Option<f64> {
         self.central_x
+    }
+
+    /// The part of a zoom 0 tile (x in tile units) to draw. Its buffer repeats the other side of the
+    /// world, which a globe and azimuthal projections put in the same place. Up to the map's own cut
+    /// the buffer is another copy's, and the tile masks clip it. `None` where nothing repeats.
+    pub fn world_range(&self, tile: &crate::tile::RenderTile) -> Option<[f64; 2]> {
+        use crate::render::EXTENT;
+        if tile.canonical.z != 0 {
+            None
+        } else if self.is_globe() {
+            Some([0.0, EXTENT])
+        } else {
+            self.central_x.filter(|_| self.folds).map(|c| [-0.5, 0.5].map(|d| (c + d - tile.wrap as f64) * EXTENT))
+        }
     }
 
     /// Mercator x offsets (whole worlds) that bring the range `x0..x1` within 0.5 of the central
@@ -1215,6 +1388,14 @@ impl Warp {
             let fy = y + o;
             let rows = (GRID - fy % GRID).min(h - y);
             let row_cell = fy / GRID;
+            // A strip of adjacent interior cells usually belongs to one tile.
+            // Emit it once per row, keeping mixed cells on the exact path.
+            let mut pending: Option<(usize, usize, u32)> = None;
+            let flush = |(left, right, id), emit: &mut dyn FnMut(usize, usize, usize, u32)| {
+                for j in 0..rows {
+                    emit(y + j, left, right, id);
+                }
+            };
             for i in o / GRID..(o + w).div_ceil(GRID) {
                 let k = row_cell * self.cols + i;
                 let x = (i * GRID).saturating_sub(o);
@@ -1241,14 +1422,22 @@ impl Warp {
                     });
                     safe.then(|| lookup(a))
                 };
+                if let Some((_, end, id)) = &mut pending
+                    && *end == x
+                    && common == Some(*id)
+                {
+                    *end = right;
+                    continue;
+                }
+                if let Some(run) = pending.take() {
+                    flush(run, &mut emit);
+                }
                 if let Some(id) = common {
                     if id != u32::MAX {
-                        for j in 0..rows {
-                            emit(y + j, x, right, id);
-                        }
+                        pending = Some((x, right, id));
                     }
                 } else {
-                    let sample = self.cell_sampler(i, row_cell);
+                    let (_, sample) = self.cell_sampler(i, row_cell);
                     for j in 0..rows {
                         let mut run_start = x;
                         let mut run_id = u32::MAX;
@@ -1267,6 +1456,9 @@ impl Warp {
                         }
                     }
                 }
+            }
+            if let Some(run) = pending {
+                flush(run, &mut emit);
             }
             y += rows;
         }
@@ -1399,9 +1591,19 @@ impl Warp {
         })
     }
 
+    /// Whether a mesh cell with these corners may be interpolated: not across the edge of a polar cap,
+    /// where `merc` has a crease, nor the projection's antimeridian, where geometry is cut exactly.
+    fn interpolates(&self, xs: [f64; 4], ys: [f64; 4]) -> bool {
+        let caps = ys.iter().filter(|&&y| in_cap(y)).count();
+        let side = |x: f64| self.central_x.map_or(0.0, |c| (x - c).round());
+        // Longitudes turn quickly around the pole: interpolate only as finely as on a globe.
+        let near = |&x: &f64| (x - xs[0]).abs() <= 0.0075;
+        (caps == 0 || caps == 4 && xs.iter().all(near)) && xs.iter().all(|&x| side(x) == side(xs[0]))
+    }
+
     // Prepare one mesh cell for either a single row or a whole strip of
     // tile owners. Cropped views use the original frame's pixel coordinates.
-    fn cell_sampler(&self, i: usize, j: usize) -> impl Fn(usize, usize) -> [f64; 2] + '_ {
+    fn cell_sampler(&self, i: usize, j: usize) -> (Option<bool>, impl Fn(usize, usize) -> [f64; 2] + '_) {
         let k = j * self.cols + i;
         let [a, b, c, d] = if self.is_empty() {
             [[f64::NAN; 2]; 4]
@@ -1415,11 +1617,11 @@ impl Warp {
             && if self.globe {
                 ys.iter().all(|&v| (0.02..=0.98).contains(&v)) && span(xs) <= 0.015 && span(ys) <= 0.015
             } else {
-                span(xs) <= 0.5
+                span(xs) <= 0.5 && self.interpolates(xs, ys)
             };
         let any = xs.iter().any(|v| v.is_finite()) || self.cell_touches_globe(i, j);
         let cell = if !linear && any { self.exact.cell(k, self.nodes.len()) } else { None };
-        move |x, y| {
+        let sample = move |x, y| {
             if linear {
                 let fx = ((x as f64 + 0.5) / GRID as f64).fract();
                 let fy = ((y as f64 + 0.5) / GRID as f64).fract();
@@ -1435,12 +1637,60 @@ impl Warp {
             } else {
                 [f64::NAN; 2]
             }
+        };
+        // Only interpolated and completely empty cells have known coverage.
+        let covered = if any { linear.then_some(true) } else { Some(false) };
+        (covered, sample)
+    }
+
+    /// The finite runs of pixel_world for a solid background. Batch adjacent
+    /// interpolated cells across a strip. Sample the remaining edges exactly.
+    pub(crate) fn for_each_covered_run(&self, mut emit: impl FnMut(std::ops::Range<usize>)) {
+        let [w, h] = self.size;
+        let o = self.offset;
+        for j in o / GRID..(o + h).div_ceil(GRID) {
+            let top = (j * GRID).max(o);
+            let bottom = ((j + 1) * GRID).min(o + h);
+            let mut start = o;
+            for i in o / GRID..(o + w).div_ceil(GRID) {
+                let (covered, sample) = self.cell_sampler(i, j);
+                if covered == Some(true) {
+                    continue;
+                }
+                let left = (i * GRID).max(o);
+                let right = ((i + 1) * GRID).min(o + w);
+                for y in top..bottom {
+                    let row = (y - o) * w;
+                    let mut first = start;
+                    if covered.is_none() {
+                        for x in left..right {
+                            if !sample(x, y)[0].is_finite() {
+                                if x > first {
+                                    emit(row + (first - o)..row + (x - o));
+                                }
+                                first = x + 1;
+                            }
+                        }
+                    }
+                    let end = if covered.is_none() { right } else { left };
+                    if first < end {
+                        emit(row + (first - o)..row + (end - o));
+                    }
+                }
+                start = right;
+            }
+            if start < o + w {
+                for y in top..bottom {
+                    let row = (y - o) * w;
+                    emit(row + (start - o)..row + w);
+                }
+            }
         }
     }
 
     fn world_row(&self, y: usize, left: usize, right: usize) -> impl Iterator<Item = [f64; 2]> + '_ {
         (left / GRID..right.div_ceil(GRID)).flat_map(move |i| {
-            let sample = self.cell_sampler(i, y / GRID);
+            let (_, sample) = self.cell_sampler(i, y / GRID);
             ((i * GRID).max(left)..((i + 1) * GRID).min(right)).map(move |x| sample(x, y))
         })
     }
@@ -1481,6 +1731,12 @@ impl Warp {
         split: crate::render::Split,
     ) -> Vec<Vec<[f64; 2]>> {
         use mvt::GeomType;
+        let caps = if ty == GeomType::Polygon { self.polar_caps(&geom) } else { Vec::new() };
+        let capped = !caps.is_empty();
+        if capped {
+            geom.extend(caps);
+            geom = crate::union(geom).into_iter().flatten().collect();
+        }
         if let Some(c) = self.central_x {
             let cut = ty == GeomType::Polygon && geom.iter().flatten().any(|p| (p[0] - c).abs() > 0.5);
             clip_if_needed(&mut geom, ty, c - 0.5, c + 0.5, 0);
@@ -1506,14 +1762,18 @@ impl Warp {
         let b = self.bbox;
         let tol = ((b[2] - b[0]) / self.full_size[0] as f64).min((b[3] - b[1]) / self.full_size[1] as f64)
             * crate::render::BEND_PX;
+        let limit = if ty == GeomType::Polygon { self.fill_limit() } else { None };
+        // Off the map past the limit, so that edges are not bent towards an edge at infinity.
+        let to_crs = |p: [f64; 2]| {
+            let crs = self.world_to_crs(p);
+            if limit.is_none_or(|l| l.contains(self.crs_to_screen(crs))) { crs } else { [f64::NAN; 2] }
+        };
         let densify = |line: &[[f64; 2]]| match split {
-            crate::render::Split::Even(segment) => crate::render::densify(line, segment, tol, |p| self.world_to_crs(p)),
+            crate::render::Split::Even(segment) => crate::render::densify(line, segment, tol, to_crs),
             crate::render::Split::Grid { cell, unit } => {
                 let max_d = if cell.is_finite() { cell * std::f64::consts::SQRT_2 } else { 0.0 };
                 let safe_r2 = if max_d > 0.0 { self.globe_safe_radius_sq(max_d) } else { 0.0 };
-                crate::render::densify_grid_bounded(line, cell, unit, (safe_r2, max_d * max_d), |p| {
-                    self.world_to_crs(p)
-                })
+                crate::render::densify_grid_bounded(line, cell, unit, (safe_r2, max_d * max_d), to_crs)
             }
         };
         // Output pixels, as `world_to_screen`.
@@ -1522,14 +1782,14 @@ impl Warp {
             GeomType::Point => projected.extend(geom.iter().flatten().filter_map(|&p| self.on_map(p)).map(|s| vec![s])),
             GeomType::LineString => {
                 for line in &geom {
-                    projected.extend(self.visible_runs(&densify(line), false).into_iter().map(|r| r.points));
+                    projected.extend(self.visible_runs(&densify(line), false, None).into_iter().map(|r| r.points));
                 }
             }
             GeomType::Polygon => {
                 let (mut runs, mut hidden) = (Vec::new(), Vec::new());
                 for ring in &geom {
-                    let ring = densify(ring);
-                    let mut parts = self.visible_runs(&ring, true);
+                    let ring = if capped { densify_capped(ring, &densify, to_crs, tol) } else { densify(ring) };
+                    let mut parts = self.visible_runs(&ring, true, limit);
                     match parts.as_slice() {
                         [] => hidden.push(ring),
                         // Wholly visible.
@@ -1538,7 +1798,7 @@ impl Warp {
                     }
                 }
                 if !runs.is_empty() || !hidden.is_empty() {
-                    projected.extend(self.rejoin(runs, &hidden));
+                    projected.extend(self.rejoin(runs, &hidden, limit));
                 }
             }
             GeomType::Unknown => {}
@@ -1549,11 +1809,49 @@ impl Warp {
         projected
     }
 
+    /// Rectangles (Mercator) from where `rings` are cut off at the north or south edge of the tiles
+    /// (or of their buffer) to the pole, as GL JS extends fills on a globe. Empty if the view has no
+    /// polar cap there.
+    pub(crate) fn polar_caps(&self, rings: &[Vec<[f64; 2]>]) -> Vec<Vec<[f64; 2]>> {
+        let mut caps = Vec::new();
+        for (side, sign) in [(0, 1.0), (1, -1.0)] {
+            if !self.caps[side] {
+                continue;
+            }
+            // Distance past the edge, whichever side it is on.
+            let past = |p: [f64; 2]| if side == 0 { -p[1] } else { p[1] - 1.0 };
+            let top = rings.iter().flatten().map(|&p| past(p)).fold(f64::MIN, f64::max);
+            // Below the edge, or a cap already.
+            if !(-1e-9..1.0).contains(&top) {
+                continue;
+            }
+            // Every end of an edge along the cut switches between inside and outside: collinear
+            // points, holes and rings running back along it cancel out.
+            let mut ends: Vec<f64> = rings
+                .iter()
+                .flat_map(|r| r.windows(2))
+                .filter(|e| e.iter().all(|&p| top - past(p) < 1e-7))
+                .flat_map(|e| [e[0][0], e[1][0]])
+                .collect();
+            ends.sort_unstable_by(f64::total_cmp);
+            let edge = if side == 0 { -top } else { 1.0 + top };
+            let pole = edge - sign * POLE;
+            for &[x0, x1] in ends.as_chunks::<2>().0 {
+                if x1 - x0 > 1e-12 {
+                    // The winding does not matter: the parts do not overlap.
+                    caps.push(vec![[x0, edge], [x1, edge], [x1, pole], [x0, pole], [x0, edge]]);
+                }
+            }
+        }
+        caps
+    }
+
     /// The parts of `line` (Mercator) on the map, in output pixels, each starting and ending on the
     /// domain's edge where it enters or leaves it. A `ring` (closed) that is wholly on the map is
     /// one run with no `enter`; otherwise its runs wrap around its start.
-    fn visible_runs(&self, line: &[[f64; 2]], ring: bool) -> Vec<Run> {
-        let on: Vec<Option<[f64; 2]>> = line.iter().map(|&p| self.on_map(p)).collect();
+    /// `limit` cuts the map short (`fill_limit`).
+    fn visible_runs(&self, line: &[[f64; 2]], ring: bool, limit: Option<Disk>) -> Vec<Run> {
+        let on: Vec<Option<[f64; 2]>> = line.iter().map(|&p| self.within(p, limit)).collect();
         let n = if ring { line.len().saturating_sub(1) } else { line.len() };
         if (ring || n > 1) && on[..n].iter().all(Option::is_some) {
             return vec![Run { points: on.into_iter().flatten().collect(), enter: None, leave: None }];
@@ -1567,11 +1865,11 @@ impl Warp {
                 (Some(s), Some(r)) => r.points.push(s),
                 (Some(s), None) => {
                     // Entering: from the domain's edge, unless the line starts here.
-                    let enter = (ring || k > 0).then(|| self.edge_between(line[i], line[prev], ring));
+                    let enter = (ring || k > 0).then(|| self.edge_between(line[i], line[prev], ring, limit));
                     run = Some(Run { points: enter.into_iter().chain([s]).collect(), enter, leave: None });
                 }
                 (None, Some(r)) => {
-                    let leave = self.edge_between(line[prev], line[i], ring);
+                    let leave = self.edge_between(line[prev], line[i], ring, limit);
                     r.points.push(leave);
                     r.leave = Some(leave);
                     runs.extend(run.take());
@@ -1586,11 +1884,17 @@ impl Warp {
 
     /// Output pixel position of the domain's edge between Mercator points `inside` (on the map) and
     /// `outside`.
-    fn edge_between(&self, mut inside: [f64; 2], mut outside: [f64; 2], nudge_globe_rim: bool) -> [f64; 2] {
+    fn edge_between(
+        &self,
+        mut inside: [f64; 2],
+        mut outside: [f64; 2],
+        nudge_globe_rim: bool,
+        limit: Option<Disk>,
+    ) -> [f64; 2] {
         let mut s = self.on_map(inside).unwrap_or([f64::NAN; 2]);
         for _ in 0..crate::render::EDGE_STEPS {
             let mid = [(inside[0] + outside[0]) / 2.0, (inside[1] + outside[1]) / 2.0];
-            match self.on_map(mid) {
+            match self.within(mid, limit) {
                 Some(p) => (inside, s) = (mid, p),
                 None => outside = mid,
             }
@@ -1616,13 +1920,39 @@ impl Warp {
         Some(self.crs_to_screen(self.proj.forward_continuous(lng, lat))).filter(|s| s[0].is_finite())
     }
 
+    /// Where polygons are cut in a projection whose domain has its edge at infinity: a circle well
+    /// outside the output. Followed out to the edge itself, rings take thousands of points at
+    /// coordinates whose size leaves the triangulation no precision for what is in the output.
+    fn fill_limit(&self) -> Option<Disk> {
+        if !self.proj.edge_at_infinity() {
+            return None;
+        }
+        let center = self.domain_center()?;
+        // Of the whole frame, so that a cropped warp cuts the same.
+        let o = self.offset as f64;
+        let [w, h] = self.full_size.map(|n| n as f64);
+        let corner = [[0.0, 0.0], [w, 0.0], [0.0, h], [w, h]]
+            .iter()
+            .map(|p| (p[0] - o - center[0]).hypot(p[1] - o - center[1]))
+            .fold(0.0, f64::max);
+        Some(Disk { center, radius: 2.0 * corner })
+    }
+
+    /// `on_map` of a point within `limit`.
+    fn within(&self, p: [f64; 2], limit: Option<Disk>) -> Option<[f64; 2]> {
+        self.on_map(p).filter(|&s| limit.is_none_or(|l| l.contains(s)))
+    }
+
     /// The domain's edge in direction `angle` (radians, y down) from `center`, in output pixels: the
     /// projection's, where geometry leaves the map, not Mercator's (whose polar caps would cut off
     /// e.g. a polar view's center).
-    fn edge_at(&self, center: [f64; 2], angle: f64) -> [f64; 2] {
+    fn edge_at(&self, center: [f64; 2], angle: f64, limit: Option<Disk>) -> [f64; 2] {
         let d = [angle.cos(), angle.sin()];
         let o = self.offset as f64;
         let at = |r: f64| [center[0] + d[0] * r, center[1] + d[1] * r];
+        if let Some(l) = limit {
+            return at(l.radius);
+        }
         let on = |r: f64| {
             let p = at(r);
             self.projected_lnglat(p[0] + o, p[1] + o).is_some()
@@ -1644,7 +1974,7 @@ impl Warp {
     /// along the domain's edge, clockwise on screen (the polygon's inside stays on the right, as an
     /// MVT ring keeps it), like d3-geo's clipping. With no runs, the whole edge if the `hidden` rings
     /// (Mercator) enclose the map.
-    fn rejoin(&self, runs: Vec<Run>, hidden: &[Vec<[f64; 2]>]) -> Vec<Vec<[f64; 2]>> {
+    fn rejoin(&self, runs: Vec<Run>, hidden: &[Vec<[f64; 2]>], limit: Option<Disk>) -> Vec<Vec<[f64; 2]>> {
         use std::f64::consts::TAU;
         let Some(center) = self.domain_center() else {
             // ponytail: no center to walk the edge around (not seen in supported projections):
@@ -1658,7 +1988,7 @@ impl Warp {
             let radius = ((a[0] - center[0]).powi(2) + (a[1] - center[1]).powi(2)).sqrt();
             // ponytail: at most 16384 points a turn, half a pixel off the edge up to a radius of ~10^7 px.
             let steps = ((sweep * radius.sqrt() / 2.0).ceil() as usize).clamp(1, 16384);
-            (1..steps).map(|k| self.edge_at(center, ta + sweep * k as f64 / steps as f64)).collect()
+            (1..steps).map(|k| self.edge_at(center, ta + sweep * k as f64 / steps as f64, limit)).collect()
         };
         if runs.is_empty() {
             let c = [
@@ -1668,9 +1998,10 @@ impl Warp {
             if hidden.iter().map(|r| winding(r, c)).sum::<i32>() == 0 {
                 return vec![];
             }
-            let start = self.edge_at(center, 0.0);
-            let mut ring: Vec<[f64; 2]> =
-                std::iter::once(start).chain((1..64).map(|k| self.edge_at(center, TAU * k as f64 / 64.0))).collect();
+            let start = self.edge_at(center, 0.0, limit);
+            let mut ring: Vec<[f64; 2]> = std::iter::once(start)
+                .chain((1..64).map(|k| self.edge_at(center, TAU * k as f64 / 64.0, limit)))
+                .collect();
             // Refined like an arc between each pair.
             ring = ring
                 .iter()
@@ -1774,7 +2105,7 @@ impl Warp {
                     let y_max = a[1].max(b[1]).max(c[1]).max(d[1]);
                     y_min >= 0.02 && y_max <= 0.98 && span <= 0.015 && (y_max - y_min) <= 0.015
                 } else {
-                    span <= 0.5
+                    span <= 0.5 && self.interpolates([a[0], b[0], c[0], d[0]], [a[1], b[1], c[1], d[1]])
                 };
                 if linear_ok {
                     let lx = a[0] * fy1 + c[0] * fy;
@@ -1821,14 +2152,14 @@ impl Warp {
     /// (`aligned_offset`), so they are read there.
     pub fn composite(&self, src: &mut Target, t: &Transform, dst: &mut Target) {
         let (ws, off) = (t.world_size, t.aligned_offset());
-        // On a globe, clamp polar-cap samples inside the top/bottom rendered Mercator texel row so
+        // Clamp polar-cap samples inside the top/bottom rendered Mercator texel row so
         // bilinear filtering does not blend transparent background outside `[0, world_size]`.
-        let y_eps = if self.globe { 0.5 / (ws * t.pixel_ratio).max(1.0) } else { 0.0 };
+        let y_eps = 0.5 / (ws * t.pixel_ratio).max(1.0);
         for (i, m) in self.inner_pixels() {
             if m[0].is_nan() {
                 continue;
             }
-            let my = if self.globe { m[1].clamp(y_eps, 1.0 - y_eps) } else { m[1] };
+            let my = m[1].clamp(y_eps, 1.0 - y_eps);
             let [sx, sy] = t.world_to_screen([m[0] * ws + off[0], my * ws + off[1]]);
             let px = sample(src, sx - 0.5, sy - 0.5);
             if px != [0.0; 4] {
@@ -1845,6 +2176,10 @@ impl Warp {
     }
 
     fn compute_boundary_aa(&self) -> Vec<BoundaryPixel> {
+        self.sample_boundary(self.orthographic_sphere())
+    }
+
+    fn sample_boundary(&self, sphere: Option<(f64, [f64; 2])>) -> Vec<BoundaryPixel> {
         if self.globe || self.all_valid || self.is_empty() {
             return Vec::new();
         }
@@ -1854,8 +2189,19 @@ impl Warp {
             return Vec::new();
         }
         let mut out = Vec::new();
-        // Track the projection's own domain boundary (horizon / outer meridians), not the
-        // interior ±85.05° Web Mercator polar cap cutoff.
+        // Track the projection's own domain boundary (horizon / outer meridians), not the ±85.05°
+        // Web Mercator cutoff of a projection without polar caps.
+        // On a sphere the orthographic domain is a disk. Rotation preserves the cell's
+        // half-diagonal. The larger axis scale bounds it in CRS units, even for a
+        // non-square pixel. Leave a guard for rounding at the horizon.
+        let horizon = sphere.map(|(r, [lon, lat])| {
+            let [l, b, right, t] = self.bbox;
+            let dx = (right - l).abs() / self.full_size[0] as f64;
+            let dy = (t - b).abs() / self.full_size[1] as f64;
+            let guard = self.bbox.iter().fold(r, |m, v| m.max(v.abs())) * 1e-10;
+            let pad = GRID as f64 * std::f64::consts::FRAC_1_SQRT_2 * dx.max(dy) + guard;
+            (self.proj.forward(lon, lat), (r - pad).max(0.0).powi(2), (r + pad).powi(2))
+        });
         let in_dom = |fx: f64, fy: f64| self.projected_lnglat(fx, fy).is_some();
         let has_map = |fx: f64, fy: f64| self.lnglat(fx, fy).is_some();
         let j_start = (y_min + o) / GRID;
@@ -1877,19 +2223,33 @@ impl Warp {
                 if px0 >= px1 {
                     continue;
                 }
-                // Fast skip for strictly interior cells (4 corners, 4 edge midpoints, and center valid).
+                if let Some(([ox, oy], inner, outer)) = horizon {
+                    let [x, y] = self.pixel_crs((cx0 + GRID / 2) as f64, (cy0 + GRID / 2) as f64);
+                    let d2 = (x - ox).powi(2) + (y - oy).powi(2);
+                    if d2 < inner || d2 > outer {
+                        continue;
+                    }
+                }
+                // Fast skip for cells strictly inside or outside (4 corners, 4 edge midpoints, and center agree).
                 let k = j * self.cols + i;
                 let [a, b, c, d] =
                     [self.nodes[k], self.nodes[k + 1], self.nodes[k + self.cols], self.nodes[k + self.cols + 1]];
-                if a[0].is_finite() && b[0].is_finite() && c[0].is_finite() && d[0].is_finite() {
-                    let x0f = cx0 as f64;
-                    let y0f = cy0 as f64;
-                    let xmf = x0f + GRID as f64 * 0.5;
-                    let ymf = y0f + GRID as f64 * 0.5;
-                    let x1f = x0f + GRID as f64;
-                    let y1f = y0f + GRID as f64;
-                    if in_dom(xmf, ymf) && in_dom(xmf, y0f) && in_dom(xmf, y1f) && in_dom(x0f, ymf) && in_dom(x1f, ymf)
-                    {
+                let finite = [a, b, c, d].iter().filter(|p| p[0].is_finite()).count();
+                if finite % 4 == 0 {
+                    let [x0f, y0f] = [cx0 as f64, cy0 as f64];
+                    let [xmf, ymf] = [x0f + GRID as f64 * 0.5, y0f + GRID as f64 * 0.5];
+                    let [x1f, y1f] = [x0f + GRID as f64, y0f + GRID as f64];
+                    let uniform = |inside: bool| {
+                        [(xmf, ymf), (xmf, y0f), (xmf, y1f), (x0f, ymf), (x1f, ymf)]
+                            .iter()
+                            .all(|&(x, y)| in_dom(x, y) == inside)
+                    };
+                    // Mesh nodes past the Mercator cutoff are NaN inside the domain too: test the corners themselves.
+                    let empty = || {
+                        uniform(false)
+                            && ![(x0f, y0f), (x1f, y0f), (x0f, y1f), (x1f, y1f)].iter().any(|&(x, y)| in_dom(x, y))
+                    };
+                    if if finite == 4 { uniform(true) } else { empty() } {
                         continue;
                     }
                 }
@@ -1991,6 +2351,19 @@ impl Warp {
                 }
             }
         }
+    }
+}
+
+/// A circle in output pixels.
+#[derive(Clone, Copy)]
+struct Disk {
+    center: [f64; 2],
+    radius: f64,
+}
+
+impl Disk {
+    fn contains(&self, p: [f64; 2]) -> bool {
+        (p[0] - self.center[0]).powi(2) + (p[1] - self.center[1]).powi(2) <= self.radius * self.radius
     }
 }
 
@@ -2291,9 +2664,44 @@ mod tests {
         let area = |r: &[[i32; 2]]| {
             r.windows(2).map(|w| w[0][0] as i64 * w[1][1] as i64 - w[1][0] as i64 * w[0][1] as i64).sum::<i64>() / 2
         };
-        // The disk (radius ~2084 extent units, π r² ≈ 13.6M) but for the polar caps past 85°.
+        // The disk (radius ~2084 extent units, π r² ≈ 13.6M) but for what is past 85°, where the ring ends.
         let total: i64 = rings.iter().map(area).sum();
         assert!(total > 13_000_000, "{total}: {:?}", rings.iter().map(|r| (r.len(), area(r))).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_world_past_a_gnomonic_horizon_fills_the_view_with_few_points() {
+        for (datum, lat_0) in [(test_crs::WGS84, 0.0), (test_crs::WGS84, 30.0), (test_crs::WGS84, 90.0)] {
+            for e in [5e6, 2e7] {
+                let view = ProjectedView {
+                    projjson: test_crs::projected("Gnomonic", datum, &[("Latitude of natural origin", lat_0)]),
+                    bbox: [-e, -e, e, e],
+                    bearing: 0.0,
+                    width: 512,
+                    height: 512,
+                    pixel_ratio: 1.0,
+                    margin: 0,
+                    tiled: false,
+                };
+                let (warp, _) = Warp::new(&view).unwrap();
+                let m = |lng: f64, lat: f64| [tile::mercator_x(lng), tile::mercator_y(lat)];
+                let ring = vec![m(-180.0, 85.0), m(180.0, 85.0), m(180.0, -85.0), m(-180.0, -85.0), m(-180.0, 85.0)];
+                let split = crate::render::Split::Even(1.0 / 32.0);
+                let rings = warp.project_screen(mvt::GeomType::Polygon, vec![ring], split);
+                let points = rings.iter().flatten().count();
+                assert!(points < 3000, "lat_0 {lat_0}, ±{e}: {points} points");
+                assert!(rings.iter().flatten().flatten().all(|v| v.abs() < 2048.0));
+                let mut clipped = rings;
+                for axis in 0..2 {
+                    clip_if_needed(&mut clipped, mvt::GeomType::Polygon, 0.0, 512.0, axis);
+                }
+                let area =
+                    |r: &[[f64; 2]]| r.windows(2).map(|w| w[0][0] * w[1][1] - w[1][0] * w[0][1]).sum::<f64>() / 2.0;
+                // All of it but a polar cap of 5° (radius 0.0875 of the Earth's) if in view.
+                let area = clipped.iter().map(|r| area(r)).sum::<f64>();
+                assert!(area > 0.95 * 512.0 * 512.0 && area < 512.0 * 512.0 + 1.0, "lat_0 {lat_0}, ±{e}: {area}");
+            }
+        }
     }
 
     #[test]
@@ -2629,7 +3037,7 @@ mod tests {
         for empty in [false, true] {
             if empty {
                 // Force the exact fallback used by cells with no visible corner.
-                padded.nodes = Rc::from([]);
+                padded.nodes = Rc::new(Vec::new());
             }
             let compact = padded.without_margin();
             assert!(Rc::ptr_eq(&compact.limb, &padded.limb));
@@ -2717,6 +3125,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn interior_cells_emit_one_run_per_row() {
+        let (warp, _) = Warp::new(&ProjectedView {
+            projjson: test_crs::geographic(),
+            bbox: [10., 10., 11., 11.],
+            bearing: 0.,
+            width: 139,
+            height: 51,
+            pixel_ratio: 1.,
+            margin: 3,
+            tiled: false,
+        })
+        .unwrap();
+        let warp = warp.without_margin();
+        let mut runs = Vec::new();
+        warp.for_each_owner_run(1, |_| 7, |y, x, end, id| runs.push((y, x, end, id)));
+        assert_eq!(runs, (0..51).map(|y| (y, 0, 139, 7)).collect::<Vec<_>>());
     }
 
     #[test]
@@ -2930,6 +3357,105 @@ mod tests {
                         assert!(err_px <= 0.01, "node ({i},{j}) err_px={err_px}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn projected_coverage_matches_pixel_samples_and_unpruned_boundary() {
+        for (ellipsoid, lat, bearing, ratio) in [
+            (r#""radius":6378137"#, 0.0, 0.0, 1.0),
+            (r#""radius":6378137"#, 84.0, 31.0, 1.5),
+            (r#""radius":6378137"#, -45.0, -137.0, 2.0),
+            (test_crs::WGS84, 35.0, 23.0, 1.0),
+        ] {
+            let view = ProjectedView {
+                projjson: test_crs::projected(
+                    "Orthographic",
+                    ellipsoid,
+                    &[
+                        ("Latitude of natural origin", lat),
+                        ("Longitude of natural origin", 179.99),
+                        ("False easting", 500_000.0),
+                        ("False northing", -350_000.0),
+                    ],
+                ),
+                bbox: [-9e6, -6e6, 7e6, 8e6],
+                bearing,
+                width: 131,
+                height: 93,
+                pixel_ratio: ratio,
+                margin: 11,
+                tiled: false,
+            };
+            let (full, _) = Warp::new(&view).unwrap();
+            for warp in [&full, &full.without_margin()] {
+                assert_eq!(warp.orthographic_sphere().is_some(), ellipsoid != test_crs::WGS84);
+                let mut covered = vec![false; warp.size[0] * warp.size[1]];
+                warp.for_each_covered_run(|run| {
+                    assert!(!run.is_empty());
+                    for i in run {
+                        assert!(!covered[i], "duplicate coverage at {i}");
+                        covered[i] = true;
+                    }
+                });
+                assert!(covered.iter().copied().eq(warp.pixel_world().map(|p| p[0].is_finite())));
+                let reference = warp.sample_boundary(None);
+                assert!(!reference.is_empty());
+                assert_eq!(warp.boundary_pixels(), reference);
+            }
+        }
+    }
+
+    #[test]
+    fn boundary_skips_no_pixel_of_any_domain() {
+        // Every pixel of the view, without skipping cells.
+        for (method, lat, bbox) in [
+            ("Orthographic", Some(35.0), [-9e6, -7e6, 8e6, 9e6]),
+            ("Lambert Azimuthal Equal Area", Some(52.0), [-1.6e7, -1.4e7, 1.5e7, 1.6e7]),
+            ("Azimuthal Equidistant", Some(30.0), [-2.4e7, -2.2e7, 2.3e7, 2.5e7]),
+            ("Robinson", None, [-2e7, -1.1e7, 1.9e7, 1.2e7]),
+            ("Mollweide", None, [-2.1e7, -1.1e7, 1.9e7, 1.2e7]),
+            ("Sinusoidal", None, [-2.2e7, -1.2e7, 2.1e7, 1.1e7]),
+        ] {
+            let mut params = vec![("Longitude of natural origin", 20.0)];
+            params.extend(lat.map(|v| ("Latitude of natural origin", v)));
+            for (bearing, zoom) in [(0.0, 1.0), (33.0, 1.0), (0.0, 0.15)] {
+                let view = ProjectedView {
+                    projjson: test_crs::projected(method, test_crs::WGS84, &params),
+                    bbox: bbox.map(|v| v / zoom),
+                    bearing,
+                    width: 150,
+                    height: 110,
+                    pixel_ratio: 1.0,
+                    margin: 5,
+                    tiled: false,
+                };
+                let (warp, _) = Warp::new(&view).unwrap();
+                let ([w, h], m, o) = (warp.size, warp.margin, warp.offset);
+                let inside = |x: f64, y: f64| warp.projected_lnglat(x + o as f64, y + o as f64).is_some();
+                let mut expected = Vec::new();
+                for y in m..h - m {
+                    for x in m..w - m {
+                        let [fx, fy] = [x as f64, y as f64];
+                        let center = inside(fx + 0.5, fy + 0.5);
+                        if [(0., 0.), (1., 0.), (0., 1.), (1., 1.)].iter().all(|d| inside(fx + d.0, fy + d.1) == center)
+                        {
+                            continue;
+                        }
+                        let samples = (0..16)
+                            .filter(|i| inside(fx + ((i % 4) as f64 + 0.5) / 4.0, fy + ((i / 4) as f64 + 0.5) / 4.0))
+                            .count() as u8;
+                        if samples != if center { 16 } else { 0 } {
+                            expected.push((y * w + x, samples, center));
+                        }
+                    }
+                }
+                assert!(!expected.is_empty(), "{method}");
+                let mut actual: Vec<_> =
+                    warp.boundary_pixels().iter().map(|b| (b.idx, b.cov16, b.center_inside)).collect();
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "{method} {bearing} {zoom}");
             }
         }
     }

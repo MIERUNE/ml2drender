@@ -608,9 +608,9 @@ dependencies = [
 
 [[package]]
 name = "ml-style-vm"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f25261e9147ddb626dfc72840641a32ebad6353fb7e63e9d337fdca95e5b44b"
+checksum = "3bd1c471de78d7c115f540123d20d5e386f9b9db2e7570473606e912094f8ca4"
 dependencies = [
  "crc32fast",
  "foldhash",
@@ -625,6 +625,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml2d-projection"
+version = "0.0.0"
+dependencies = [
+ "geographiclib-rs",
+ "serde_json",
+]
+
+[[package]]
 name = "ml2drender"
 version = "0.0.0"
 dependencies = [
@@ -633,7 +641,6 @@ dependencies = [
  "earcut",
  "fearless_simd",
  "flatgeom",
- "geographiclib-rs",
  "harfrust",
  "i_overlay",
  "icu_segmenter",
@@ -643,9 +650,10 @@ dependencies = [
  "libc",
  "miniz_oxide 0.8.9",
  "ml-style-vm",
+ "ml2d-projection",
  "png",
  "proptest",
- "serde",
+ "serde_core",
  "serde_json",
  "skrifa",
  "swash",
@@ -653,7 +661,6 @@ dependencies = [
  "unicode-bidi",
  "unicode-normalization",
  "unicode-properties",
- "unicode-segmentation",
  "woff2-patched",
  "zune-jpeg",
 ]

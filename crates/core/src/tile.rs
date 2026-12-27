@@ -32,10 +32,7 @@ pub fn mercator_y(lat: f64) -> f64 {
     (180.0 - (180.0 / PI) * (PI / 4.0 + lat * PI / 360.0).tan().ln()) / 360.0
 }
 
-/// Latitude (degrees) at Mercator y (world = 1), the inverse of `mercator_y`.
-pub fn mercator_lat(y: f64) -> f64 {
-    (PI * (1.0 - 2.0 * y)).sinh().atan().to_degrees()
-}
+pub use ml2d_projection::mercator_lat;
 
 /// Linear X coordinate in unit world space for the built-in `identity` projection (`-90..90` → `0..1`).
 pub fn identity_x(lng: f64) -> f64 {

@@ -15,7 +15,7 @@ const CACHE = TOUCH ? { ttlMs: 0, reuseStyle: true } : { ttlMs: Infinity };
 const WORKER_COUNT = Math.min(MAX_WORKERS, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
 
 interface Job {
-  request: Exclude<WorkerRequest, { kind: 'init' | 'clear' }>;
+  request: Exclude<WorkerRequest, { kind: 'init' | 'clear' | 'cancel' }>;
   signal: AbortSignal;
   resolve: (tile: TileImage | SourceData) => void;
   reject: (error: unknown) => void;
@@ -33,8 +33,11 @@ interface Slot {
 export class TileWorker {
   /** Worker messages arrive in order, so the module is available before the first style. */
   setModule(wasm: WebAssembly.Module) {
+    const params = new URLSearchParams(globalThis.location?.search);
+    const trace = params.get('trace') === '1';
+    const sharedGlyphs = params.get('sharedGlyphs') === '1';
     for (const slot of this.slots) {
-      slot.worker.postMessage({ kind: 'module', wasm } satisfies WorkerModule);
+      slot.worker.postMessage({ kind: 'module', wasm, trace, sharedGlyphs } satisfies WorkerModule);
     }
   }
 
@@ -149,6 +152,10 @@ export class TileWorker {
     const abort = () => {
       // A running render still owns its slot until the worker replies.
       slot.waiting.delete(job);
+      if (slot.active.has(job.request.id)) {
+        const { generation, id } = job.request;
+        slot.worker.postMessage({ kind: 'cancel', generation, id } satisfies WorkerRequest);
+      }
       reject(signal.reason);
     };
     signal.addEventListener('abort', abort, { once: true });

@@ -32,12 +32,16 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Style updates at the TypeScript session boundary](structural-edits/session.md)
 - [Inline GeoJSON submissions and frame timings](structural-edits/geojson-submit.md)
 - [MapSession verification](map-session/README.md)
+- [Session validation and compilation costs](map-session/validation.md)
 - [Feature state transfers in MapSession](map-session/feature-state.md)
 - [Unchanged feature state](feature-state-resend.md)
 - [Querying a displayed frame](feature-queries.md)
 - [Layer edit render coverage](layer-edits.md)
 - [Live layer, source and image render tests](live-layer-edits.md)
 - [Inline style replacement](set-style.md)
+- [Memory budgets for compiled Wasm styles](style-cache.md)
+- [Overlapping glyph requests with slow tiles](glyph-waterfall.md)
+- [Caches for short-lived renderers on random city tiles](short-lived-caches.md)
 - [Timed paint replay in the GL JS render tests](timed-paint.md)
 - [Updating one point in an inline GeoJSON source](geojson-updates.md)
 - [Rendering after the ml-style-vm update](ml-style-vm-d30f430.md)
@@ -57,6 +61,8 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 
 ## Globe and projections
 
+- [Projected views during pans and overlapping requests](projected-views.md)
+- [World and perspective projections against PROJ 9.9](world-projections.md)
 - [Globe atmosphere at zero pitch](globe-atmosphere.md)
 - [Globe memory and moving views](globe-motion.md)
 - [Globe geometry during repeated zooms](globe-camera-cache.md)
@@ -99,6 +105,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 
 - [Style-declared OpenType fonts](font-faces.md)
 - [Host-provided glyphs](host-glyphs.md)
+- [Tile latency with elevation and warm glyphs](demo-waterfall.md)
 - [Decoding SDF glyph ranges](glyph-pbf.md)
 - [Glyph discovery after a preview](glyph-preview.md)
 - [Japanese label benchmarks](japanese-labels.md)

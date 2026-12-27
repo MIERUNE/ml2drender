@@ -1,0 +1,18 @@
+[package]
+name = "ml2d-projection"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Map projections and coordinate transforms from PROJJSON"
+
+[features]
+test-support = []
+
+[dependencies]
+geographiclib-rs = { version = "0.2.7", default-features = false }
+serde_json.workspace = true
+
+[lints]
+workspace = true
