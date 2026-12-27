@@ -56,3 +56,34 @@ try {
 ```
 
 Compare cold and warm requests separately. Track complete response latency including encoding, the fraction of draws that issue no glyph requests, glyph batches per draw, response bytes and peak memory under real concurrency. The [random city replay](short-lived-caches.md#requests) counts how many draws needed glyphs. A decoded hit can eliminate the wait entirely, while an early request can still finish before the last tile. Include a single tile, an independent slow DEM and a late tile that introduces more characters. A second glyph batch can offset the benefit of starting early. Keep the optimization configurable until those checks pass.
+
+## Browser presentation and tile scheduling
+
+The demo uses a reusable 2D `OffscreenCanvas` per worker to transfer frames as bitmaps. The previous `createImageBitmap(ImageData)` path remains available if the canvas or transfer is unavailable or the context is lost. A style change or worker clear releases the surface. Pixel ratio and the renderer's RGBA output are unchanged.
+
+### Presentation cost
+
+A local headless Chrome 159 replay compared the production Vite worker from `2e23f8d` with the new worker using the same Wasm module. Each frame was requested from both workers in alternating order. The timer started at the main thread's render request and stopped after the receiving canvas accepted the bitmap through `bitmaprenderer`. This includes the message round trip and excludes the final browser composite, GL JS texture upload and display refresh.
+
+| Request | Pixel ratio | Previous median (ms) | New median (ms) | Worker render alone, previous → new (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Tile 512 × 512 | 1 | 2.20 | 2.00 | 1.90 → 1.90 |
+| View 1024 × 768 | 1 | 4.50 | 3.90 | 3.70 → 3.70 |
+| View 1660 × 1440 | 1 | 14.00 | 12.15 | 11.75 → 11.65 |
+| View 1024 × 768 | 2 | 12.25 | 9.50 | 9.30 → 9.00 |
+
+Use the local Bright fixtures from the [Berlin replay](glyph-waterfall.md) over loopback. Draw 14/8802/5374 repeatedly for tiles. For continuous views use the [Berlin center](../../examples/browser/replay/trajectory.ts) at z15.5 with no fade, and add 0.000015° of longitude per frame. Warm up six times, then draw 40 times. Every tenth frame, read both bitmaps back through a separate 2D canvas and exclude that pair from timing. All 16 readback pairs matched exactly. A separate uniform translucent fill gave the same sampled color. This measures a warm render loop on one browser.
+
+### Desktop tile queue
+
+Keep the original worker assignment to preserve decoded tile locality. Start two requests per worker and refill up to four ordinary Mercator tile requests after a successful image. Keep the previous limits for touch devices and projected tiles. Continuous views still use one worker.
+
+A second Chrome replay used four workers with the new bitmap path on both sides. Each trial requested 32 tiles in an 8 × 4 grid, then repeated the same grid without reinitializing the renderer. The loader reused four Berlin z14 fixtures under different tile IDs and added 8 or 95 ms of delay per vector tile. Medians cover 30 paired grids with alternating run order after one warmup. These artificial waits test scheduling under uneven arrivals.
+
+| Time from submission | Two per worker (ms) | Refill to four (ms) |
+| --- | ---: | ---: |
+| First tile | 19.65 | 19.15 |
+| Last tile | 210.65 | 157.05 |
+| Last tile on repeat | 21.45 | 20.80 |
+
+The last tile arrived earlier in 26 of 30 trials. First-tile latency varied. An earlier ten-pair run saw it rise from 18.9 to 21.6 ms. More outstanding requests can increase peak memory and network contention. Measure memory, real network traffic and display cadence separately on target devices.
