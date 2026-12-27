@@ -938,6 +938,10 @@ struct RetainedFrame {
     /// (`f64::INFINITY` if unobserved or unbounded). Enables flat-Mercator dirty-region early
     /// culling for data-driven and `feature-state`-sized circle/line layers.
     layer_max_pad: Vec<f64>,
+    /// Visible symbol style layers whose inline GeoJSON source was edited since the retained frame
+    /// was drawn; rebuilt & re-placed selectively at render time with exact old/new screen dirty
+    /// rectangles (and placement-diff rects for any colliding basemap symbol layers).
+    dirty_symbol_layers: Vec<usize>,
 }
 
 /// Merge overlapping or touching physical-pixel rectangles `[x0, y0, x1, y1]`.
@@ -2016,6 +2020,15 @@ impl Renderer {
                 continue;
             }
             let transitioning = self.paint_transitions.has_layer(i);
+            if layer.layer_type() == &LayerType::Symbol {
+                if self.collision_debug || transitioning {
+                    return false;
+                }
+                if !rf.dirty_symbol_layers.contains(&i) {
+                    rf.dirty_symbol_layers.push(i);
+                }
+                continue;
+            }
             let (pad_px, tr) = match render::constant_layer_paint_extent(layer, &ctx, &dummy, transitioning) {
                 Some(v) => v,
                 None => {
@@ -2356,6 +2369,272 @@ impl Renderer {
         self.finish_dirty_rects(rf, rects)
     }
 
+    /// Whether a symbol layer neither collides with nor displaces any other symbol layer
+    /// (point placement, no variable anchors, and every present text/icon uses `allow-overlap: always`
+    /// plus `ignore-placement: true`).
+    fn is_independent_symbol_layer(layer: &style::Layer, ctx: &render::Ctx) -> bool {
+        use expression::style::Layout;
+        let dummy = render::dummy_tile();
+        let placement = ctx.layout(layer, Layout::SymbolPlacement, None, &dummy);
+        if placement.as_str().is_some_and(|s| s != "point") {
+            return false;
+        }
+        if ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k))
+        {
+            return false;
+        }
+        if layer.layout_properties().is_set(Layout::TextField)
+            && (symbol::layout::overlap_mode(layer, ctx, &dummy, "text") != "always"
+                || !ctx.layout(layer, Layout::TextIgnorePlacement, None, &dummy).is_truthy())
+        {
+            return false;
+        }
+        if layer.layout_properties().is_set(Layout::IconImage)
+            && (symbol::layout::overlap_mode(layer, ctx, &dummy, "icon") != "always"
+                || !ctx.layout(layer, Layout::IconIgnorePlacement, None, &dummy).is_truthy())
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Incrementally rebuild edited symbol layer buckets, re-place (in isolation when all edited
+    /// symbol layers are collision-independent, or across cached basemap buckets with exact
+    /// placement diffing otherwise), and append exact old/new screen-space dirty rectangles.
+    /// Returns `false` when the renderer should fall back to a full redraw.
+    fn update_dirty_symbols(
+        &self,
+        rf: &mut RetainedFrame,
+        rects: &mut Vec<[usize; 4]>,
+        dirty_symbol_layers: &[usize],
+        w: usize,
+        h: usize,
+    ) -> bool {
+        const MAX_DIRTY_SYMBOL_INSTANCES: usize = 64;
+        if self.collision_debug || dirty_symbol_layers.is_empty() {
+            return false;
+        }
+        let mut dirty_groups: Vec<usize> = Vec::new();
+        for &layer_idx in dirty_symbol_layers {
+            let Some(si) =
+                rf.placed.leaders.get(self.style.layers[layer_idx].layout_zoom_group_index()).copied().flatten()
+            else {
+                return false;
+            };
+            if !dirty_groups.contains(&si) {
+                dirty_groups.push(si);
+            }
+        }
+        let old_total: usize =
+            dirty_groups.iter().flat_map(|&si| rf.placed.layers[si].1.iter()).map(|b| b.instances.len()).sum();
+        if old_total > MAX_DIRTY_SYMBOL_INSTANCES {
+            return false;
+        }
+        let ctx = self.ctx_for(&self.transform);
+        // 1. Collect old screen rectangles for every edited symbol group.
+        for &si in &dirty_groups {
+            let layer = &self.style.layers[rf.placed.layers[si].0];
+            if !symbol::draw::collect_dirty_rects(
+                layer,
+                &ctx,
+                &rf.placed.layers[si].1,
+                &rf.placed.placements[si],
+                (w, h),
+                |_, _| true,
+                rects,
+            ) {
+                return false;
+            }
+        }
+        // 2. Rebuild buckets ONLY for the edited symbol groups (basemap buckets stay cached).
+        let empty = mvt::Layer { name: String::new(), extent: 4096, features: vec![] };
+        let no_mask = render::raster::Mask::empty();
+        let tiled = self.tiled();
+        let mut frame = FrameTiles::default();
+        let mut new_total = 0usize;
+        for &si in &dirty_groups {
+            let index = rf.placed.layers[si].0;
+            let layer = &self.style.layers[index];
+            let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
+                return false;
+            };
+            let builder = symbol::layout::Builder {
+                layer,
+                ctx: &ctx,
+                glyphs: &self.glyphs,
+                tiled,
+                reuse_shaping: false,
+                #[cfg(feature = "scene-capture")]
+                retain_text: false,
+            };
+            let dynamic =
+                layer.filter().is_some_and(|f| f.dependencies().contains(expression::analysis::Dependencies::BEARING));
+            let mut buckets = Vec::new();
+            for (rt, tl, tile_buckets) in &frame.get(self, name, src).layers {
+                let rt = *rt;
+                let l = self.source_layer(src, layer, tl.as_ref()).unwrap_or(&empty);
+                let key = self.symbol_key(layer, rt);
+                let tf = render::TileFeatures {
+                    tile: rt,
+                    mask: &no_mask,
+                    layer: l,
+                    buckets: (!dynamic).then_some(tile_buckets),
+                };
+                buckets.push(tf.bucket_keyed(key, || builder.build(&tf, None)));
+            }
+            new_total += buckets.iter().map(|b| b.instances.len()).sum::<usize>();
+            if new_total > MAX_DIRTY_SYMBOL_INSTANCES {
+                return false;
+            }
+            rf.placed.layers[si].1 = buckets;
+        }
+        let mark_group_query_dirty = |rf: &mut RetainedFrame, group_si: usize| {
+            if !self.queries_enabled {
+                return;
+            }
+            let group_id = self.style.layers[rf.placed.layers[group_si].0].layout_zoom_group_index();
+            for &(layer_idx, grp) in &self.style.symbols {
+                if grp == group_id {
+                    rf.dirty_query_layers.insert(layer_idx, DirtyFeatures::All);
+                }
+            }
+        };
+        let all_independent = dirty_groups
+            .iter()
+            .all(|&si| Self::is_independent_symbol_layer(&self.style.layers[rf.placed.layers[si].0], &ctx));
+        if all_independent {
+            // Fast path: edited symbol groups cannot collide with or displace any other layer.
+            let placement_input: Vec<symbol::placement::LayerBuckets> = dirty_groups
+                .iter()
+                .map(|&si| symbol::placement::LayerBuckets {
+                    layer: &self.style.layers[rf.placed.layers[si].0],
+                    buckets: &rf.placed.layers[si].1,
+                    group: 0,
+                    debug: false,
+                })
+                .collect();
+            let mut queries: Vec<_> = if self.queries_enabled {
+                dirty_groups.iter().map(|&si| vec![Vec::new(); rf.placed.layers[si].1.len()]).collect()
+            } else {
+                Vec::new()
+            };
+            let (mut new_placements, _) =
+                symbol::placement::place(&ctx, &placement_input, tiled, &mut self.collision.borrow_mut(), &mut queries);
+            for (k, &si) in dirty_groups.iter().enumerate() {
+                rf.placed.placements[si] = std::mem::take(&mut new_placements[k]);
+                if self.queries_enabled
+                    && let Some(all_q) = rf.placed.queries.as_mut()
+                {
+                    Rc::make_mut(all_q)[si] = std::mem::take(&mut queries[k]);
+                }
+                let layer = &self.style.layers[rf.placed.layers[si].0];
+                if !symbol::draw::collect_dirty_rects(
+                    layer,
+                    &ctx,
+                    &rf.placed.layers[si].1,
+                    &rf.placed.placements[si],
+                    (w, h),
+                    |_, _| true,
+                    rects,
+                ) {
+                    return false;
+                }
+                mark_group_query_dirty(rf, si);
+            }
+        } else {
+            // General path: re-place all layers using cached basemap buckets and diff placements
+            // so any basemap label hidden/revealed by collision is also redrawn & re-indexed.
+            let old_placements = std::mem::take(&mut rf.placed.placements);
+            let mut groups: Vec<&str> = Vec::new();
+            let placement_input: Vec<symbol::placement::LayerBuckets> = rf
+                .placed
+                .layers
+                .iter()
+                .map(|(index, buckets)| {
+                    let layer = &self.style.layers[*index];
+                    let mut group = 0;
+                    if !self.cross_source_collisions {
+                        let src = layer.source().unwrap_or("");
+                        group = groups.iter().position(|g| *g == src).unwrap_or_else(|| {
+                            groups.push(src);
+                            groups.len() - 1
+                        }) as u32
+                            + 1;
+                    }
+                    symbol::placement::LayerBuckets { layer, buckets, group, debug: false }
+                })
+                .collect();
+            let mut new_queries: Vec<_> = if self.queries_enabled {
+                rf.placed.layers.iter().map(|(_, b)| vec![Vec::new(); b.len()]).collect()
+            } else {
+                Vec::new()
+            };
+            let (new_placements, _) = symbol::placement::place(
+                &ctx,
+                &placement_input,
+                tiled,
+                &mut self.collision.borrow_mut(),
+                &mut new_queries,
+            );
+            for &si in &dirty_groups {
+                let layer = &self.style.layers[rf.placed.layers[si].0];
+                if !symbol::draw::collect_dirty_rects(
+                    layer,
+                    &ctx,
+                    &rf.placed.layers[si].1,
+                    &new_placements[si],
+                    (w, h),
+                    |_, _| true,
+                    rects,
+                ) {
+                    return false;
+                }
+                mark_group_query_dirty(rf, si);
+            }
+            for li in 0..rf.placed.layers.len() {
+                if dirty_groups.contains(&li) {
+                    continue;
+                }
+                let old_l = &old_placements[li];
+                let new_l = &new_placements[li];
+                let any_changed = old_l.len() != new_l.len() || old_l.iter().zip(new_l).any(|(a, b)| a != b);
+                if !any_changed {
+                    continue;
+                }
+                let layer = &self.style.layers[rf.placed.layers[li].0];
+                let buckets = &rf.placed.layers[li].1;
+                if !symbol::draw::collect_dirty_rects(
+                    layer,
+                    &ctx,
+                    buckets,
+                    old_l,
+                    (w, h),
+                    |bi, ii| old_l.get(bi).and_then(|v| v.get(ii)) != new_l.get(bi).and_then(|v| v.get(ii)),
+                    rects,
+                ) {
+                    return false;
+                }
+                if !symbol::draw::collect_dirty_rects(
+                    layer,
+                    &ctx,
+                    buckets,
+                    new_l,
+                    (w, h),
+                    |bi, ii| old_l.get(bi).and_then(|v| v.get(ii)) != new_l.get(bi).and_then(|v| v.get(ii)),
+                    rects,
+                ) {
+                    return false;
+                }
+                mark_group_query_dirty(rf, li);
+            }
+            rf.placed.placements = new_placements;
+            rf.placed.queries = (!new_queries.is_empty()).then(|| Rc::new(new_queries));
+        }
+        coalesce_dirty_rects(rects);
+        let area: usize = rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum();
+        rects.len() <= 8 && area <= w * h / 2
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_dirty_regions(
         &mut self,
@@ -2581,16 +2860,34 @@ impl Renderer {
                     });
                 }
                 if !used_delta {
-                    self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| {
-                        match layer.layer_type() {
-                            LayerType::Fill => render::query_fill(layer, &ctx, tiles, viewport_clip, &mut next_index),
-                            LayerType::Line => render::query_line(layer, &ctx, tiles, viewport_clip, &mut next_index),
-                            LayerType::Circle => {
-                                render::query_circle(layer, &ctx, tiles, viewport_clip, &mut next_index)
-                            }
-                            _ => {}
+                    if layer.layer_type() == &LayerType::Symbol {
+                        if let Some(si) = rf.placed.leaders[layer.layout_zoom_group_index()]
+                            && let Some(boxes) = rf.placed.queries.as_ref().and_then(|rows| rows.get(si))
+                        {
+                            let buckets = &rf.placed.layers[si].1;
+                            next_index.begin_layer(layer, viewport_clip);
+                            next_index.symbols(&ctx, (w, h), buckets, boxes, |bi| {
+                                let (tile, layers, _) = resolved.layers.get(bi)?;
+                                debug_assert_eq!(*tile, buckets[bi].tile);
+                                self.source_layer(src, layer, layers.as_ref())
+                            });
                         }
-                    });
+                    } else {
+                        self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| {
+                            match layer.layer_type() {
+                                LayerType::Fill => {
+                                    render::query_fill(layer, &ctx, tiles, viewport_clip, &mut next_index)
+                                }
+                                LayerType::Line => {
+                                    render::query_line(layer, &ctx, tiles, viewport_clip, &mut next_index)
+                                }
+                                LayerType::Circle => {
+                                    render::query_circle(layer, &ctx, tiles, viewport_clip, &mut next_index)
+                                }
+                                _ => {}
+                            }
+                        });
+                    }
                 }
                 if let Some(built) = next_index.finish_layer() {
                     next_query_layers[i] = Some(built);
@@ -4924,25 +5221,32 @@ impl Renderer {
             && !capturing_scene
             && settled_animations
             && self.dirty_region_eligible(w, h)
-            && self
-                .retained_frame
-                .as_ref()
-                .is_some_and(|rf| rf.w == w && rf.h == h && (index.is_none() || rf.query_layers.is_some()))
+            && self.retained_frame.as_ref().is_some_and(|rf| {
+                rf.w == w
+                    && rf.h == h
+                    && (index.is_none() || rf.query_layers.is_some())
+                    && (animation.is_none() || rf.dirty_symbol_layers.is_empty())
+            })
         {
             let mut rf = self.retained_frame.take().unwrap();
-            let rects = rf.dirty.take().unwrap_or_default();
-            let dirty_sources = std::mem::take(&mut rf.dirty_sources);
-            let dirty_query_layers = std::mem::take(&mut rf.dirty_query_layers);
-            return Ok(self.render_dirty_regions(
-                rf,
-                rects,
-                dirty_sources,
-                dirty_query_layers,
-                &visible,
-                clear,
-                raster_animation,
-                index,
-            ));
+            let mut rects = rf.dirty.take().unwrap_or_default();
+            let dirty_symbol_layers = std::mem::take(&mut rf.dirty_symbol_layers);
+            let symbols_ok = dirty_symbol_layers.is_empty()
+                || self.update_dirty_symbols(&mut rf, &mut rects, &dirty_symbol_layers, w, h);
+            if symbols_ok {
+                let dirty_sources = std::mem::take(&mut rf.dirty_sources);
+                let dirty_query_layers = std::mem::take(&mut rf.dirty_query_layers);
+                return Ok(self.render_dirty_regions(
+                    rf,
+                    rects,
+                    dirty_sources,
+                    dirty_query_layers,
+                    &visible,
+                    clear,
+                    raster_animation,
+                    index,
+                ));
+            }
         }
         self.retained_frame = None;
         let t = inner_view.as_ref().unwrap_or(&self.transform);
@@ -5529,6 +5833,7 @@ impl Renderer {
                         dirty_sources: HashMap::default(),
                         dirty_query_layers: HashMap::default(),
                         layer_max_pad,
+                        dirty_symbol_layers: Vec::new(),
                     }));
                     bytes
                 } else {
@@ -5550,6 +5855,7 @@ impl Renderer {
                         dirty_sources: HashMap::default(),
                         dirty_query_layers: HashMap::default(),
                         layer_max_pad,
+                        dirty_symbol_layers: Vec::new(),
                     }));
                     bytes
                 } else {
@@ -5689,7 +5995,7 @@ impl Renderer {
         if !self.keep_buckets {
             *self.collision.borrow_mut() = None;
         }
-        let queries = (!queries.is_empty()).then(|| queries.into());
+        let queries = (!queries.is_empty()).then(|| Rc::new(queries));
         symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug, queries }
     }
 
@@ -14347,5 +14653,99 @@ mod tests {
             fresh_dd.take_feature_index().unwrap().query_json(full_req).unwrap(),
             "step 4 dd GeoJSON query mismatch"
         );
+    }
+
+    #[test]
+    fn dirty_region_symbol_pin_updates_independent_and_colliding_labels() {
+        let base_pins = vec![
+            serde_json::json!({"type":"Feature","id":1,"properties":{},"geometry":{"type":"Point","coordinates":[0.0055,51.5030]}}),
+            serde_json::json!({"type":"Feature","id":2,"properties":{},"geometry":{"type":"Point","coordinates":[0.0068,51.5036]}}),
+        ];
+        let sprite_json = br#"{"pin-a":{"width":12,"height":12,"x":0,"y":0,"pixelRatio":1},"pin-b":{"width":12,"height":12,"x":12,"y":0,"pixelRatio":1}}"#;
+        let mut rgba = vec![0u8; 24 * 12 * 4];
+        for y in 0..12 {
+            for x in 0..24 {
+                let off = (y * 24 + x) * 4;
+                rgba[off..off + 4].copy_from_slice(if x < 12 { &[220, 40, 40, 255] } else { &[40, 80, 220, 255] });
+            }
+        }
+        let sprite_png = encode_png(&rgba, 24, 12).unwrap();
+        let provide = |r: &mut Renderer| {
+            for res in r.needs() {
+                if res.url.ends_with(".json") {
+                    r.provide(&res.url, Some(sprite_json));
+                } else if res.url.ends_with(".png") {
+                    r.provide(&res.url, Some(&sprite_png));
+                }
+            }
+        };
+        let view = View {
+            center: [0.0055, 51.503],
+            zoom: 14.0,
+            bearing: 0.0,
+            width: 256,
+            height: 256,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let full_req = r#"{"bounds":[0,0,256,256]}"#;
+
+        for independent in [true, false] {
+            let make_style = |lng: f64, lat: f64| {
+                serde_json::json!({
+                    "version": 8,
+                    "sprite": "https://example.test/sprite",
+                    "sources": {
+                        "base": {"type": "geojson", "data": {"type": "FeatureCollection", "features": base_pins}},
+                        "pin": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
+                            {"type":"Feature","id":10,"properties":{},"geometry":{"type":"Point","coordinates":[lng,lat]}}
+                        ]}}
+                    },
+                    "layers": [
+                        {"id": "bg", "type": "background", "paint": {"background-color": "#ffffff"}},
+                        {"id": "base-sym", "type": "symbol", "source": "base", "layout": {"icon-image": "pin-b"}},
+                        {"id": "pin-dot", "type": "circle", "source": "pin", "paint": {"circle-radius": 5, "circle-color": "#22aa44"}},
+                        {"id": "pin-sym", "type": "symbol", "source": "pin", "layout": {
+                            "icon-image": "pin-a",
+                            "icon-allow-overlap": independent,
+                            "icon-ignore-placement": independent
+                        }}
+                    ]
+                })
+                .to_string()
+            };
+            let mut r = Renderer::new(&make_style(0.0040, 51.5025), view).unwrap();
+            r.enable_feature_queries();
+            provide(&mut r);
+            let _ = r.render().unwrap();
+            // Warmup edit to enter retained-frame mode.
+            let warm = serde_json::json!({"type":"Feature","id":10,"properties":{},"geometry":{"type":"Point","coordinates":[0.0042,51.5026]}});
+            r.update_geojson("pin", &[warm], &[]).unwrap();
+            let _ = r.render().unwrap();
+
+            // Move pin directly onto base pin 1 (causing collision hide when !independent),
+            // then move it away again (revealing base pin 1 again!).
+            for (step, (lng, lat)) in [(0.0055, 51.5030), (0.0068, 51.5036), (0.0044, 51.5027)].into_iter().enumerate()
+            {
+                let next = serde_json::json!({"type":"Feature","id":10,"properties":{},"geometry":{"type":"Point","coordinates":[lng,lat]}});
+                r.update_geojson("pin", &[next], &[]).unwrap();
+                assert!(
+                    r.retained_frame.as_ref().is_some_and(|rf| !rf.dirty_symbol_layers.is_empty()),
+                    "independent={independent} step={step} should track dirty symbol layer"
+                );
+                let px = r.render().unwrap();
+                let idx = r.take_feature_index().unwrap();
+                let mut fresh = Renderer::new(&make_style(lng, lat), view).unwrap();
+                fresh.enable_feature_queries();
+                provide(&mut fresh);
+                assert_eq!(px, fresh.render().unwrap(), "independent={independent} step={step} RGBA mismatch");
+                assert_eq!(
+                    idx.query_json(full_req).unwrap(),
+                    fresh.take_feature_index().unwrap().query_json(full_req).unwrap(),
+                    "independent={independent} step={step} query mismatch"
+                );
+            }
+        }
     }
 }
