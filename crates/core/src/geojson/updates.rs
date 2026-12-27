@@ -87,6 +87,19 @@ impl Rows {
         self.fragments.iter().flat_map(|(&(world, _), row)| row.get(&base[world]))
     }
 
+    pub(super) fn features_with_ordinals<'a>(
+        &'a self,
+        base: &'a Parts,
+    ) -> impl Iterator<Item = ((u8, usize), &'a GFeature)> {
+        self.fragments
+            .iter()
+            .flat_map(|(&(world, ordinal), row)| row.get(&base[world]).iter().map(move |f| ((world as u8, ordinal), f)))
+    }
+
+    pub(super) fn row_features<'a>(&'a self, world: usize, ordinal: usize, base: &'a Parts) -> &'a [GFeature] {
+        self.fragments.get(&(world, ordinal)).map_or(&[], |row| row.get(&base[world]))
+    }
+
     fn replace(&mut self, i: usize, parts: Parts, base: &Parts, dirty: &mut Dirty) {
         for (world, features) in parts.into_iter().enumerate() {
             if let Some(old) = self.fragments.remove(&(world, i)) {
@@ -109,6 +122,8 @@ pub(crate) struct Update {
 pub(crate) struct Dirty {
     buffer: f64,
     bounds: Vec<[f64; 4]>,
+    changed_rows: Vec<usize>,
+    had_removals: bool,
 }
 
 impl Dirty {
@@ -118,6 +133,14 @@ impl Dirty {
 
     pub(crate) fn bounds(&self) -> &[[f64; 4]] {
         &self.bounds
+    }
+
+    pub(crate) fn changed_rows(&self) -> &[usize] {
+        &self.changed_rows
+    }
+
+    pub(crate) fn had_removals(&self) -> bool {
+        self.had_removals
     }
 
     pub(crate) fn touches(&self, tile: TileId) -> bool {
@@ -199,9 +222,15 @@ impl GeoJsonIndex {
             self.hidden = None;
         }
         let rows = self.edits.as_mut().unwrap();
-        let mut dirty = Dirty { buffer: self.options.buffer / EXTENT, bounds: Vec::new() };
+        let mut dirty = Dirty {
+            buffer: self.options.buffer / EXTENT,
+            bounds: Vec::new(),
+            changed_rows: Vec::new(),
+            had_removals: false,
+        };
         for id in update.remove {
             if let Some(i) = rows.positions.remove(&id) {
+                dirty.had_removals = true;
                 rows.replace(i, Parts::default(), &self.features, &mut dirty);
             }
         }
@@ -211,6 +240,9 @@ impl GeoJsonIndex {
                 rows.next += 1;
                 i
             });
+            if !dirty.changed_rows.contains(&i) {
+                dirty.changed_rows.push(i);
+            }
             rows.replace(i, parts, &self.features, &mut dirty);
         }
         dirty
