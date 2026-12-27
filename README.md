@@ -25,7 +25,7 @@ const image = await renderer.renderView({ center: [139.767, 35.681], zoom: 5, wi
 const png = await image.toPng(); // or image.toWebp(), image.toJpeg(80); raw RGBA in image.data
 ```
 
-The renderer works out which tiles, TileJSON, sprites and glyphs it needs, and fetches them. In browsers (with Vite or similar), the bundled WASM loads automatically. Elsewhere, pass the compiled module as the `wasm` option: `await WebAssembly.compile(readFileSync(new URL(import.meta.resolve('@ml2drender/wasm/renderer.wasm'))))` in Node.js and Deno, or `import wasm from '@ml2drender/wasm/renderer.wasm'` in Cloudflare Workers (Wrangler).
+The renderer works out which tiles, TileJSON, sprites and glyphs it needs, and fetches them. In browsers (with Vite or similar), the bundled WASM loads automatically. Elsewhere, pass the compiled module as the `wasm` option: `await WebAssembly.compile(readFileSync(new URL(import.meta.resolve('@ml2drender/wasm/renderer.wasm'))))` in Node.js and Deno, or `import wasm from '@ml2drender/wasm/renderer.wasm'` in Cloudflare Workers (Wrangler). See the [Workers example](https://github.com/MIERUNE/ml2drender/tree/main/examples/cloudflare-workers) for an offline test and a deployment configuration.
 
 ### Installation
 
