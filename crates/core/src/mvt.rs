@@ -279,6 +279,31 @@ impl Geometry {
         self.parts().0
     }
 
+    /// Inclusive tile-coordinate bounds `[min, max]`, or `None` if empty.
+    pub(crate) fn bounds(&self) -> Option<([i32; 2], [i32; 2])> {
+        match self {
+            Self::Point(p) => Some((*p, *p)),
+            Self::Packed(packed) => {
+                if let Some((min, max)) = packed.cached_bounds() {
+                    return (min[0] <= max[0] && min[1] <= max[1]).then_some((min, max));
+                }
+                let decoded = packed.decoded();
+                (decoded.min[0] <= decoded.max[0] && decoded.min[1] <= decoded.max[1])
+                    .then_some((decoded.min, decoded.max))
+            }
+            Self::Ready(paths) => {
+                let mut iter = paths.points.iter().copied();
+                let first = iter.next()?;
+                let (mut min, mut max) = (first, first);
+                for [x, y] in iter {
+                    min = [min[0].min(x), min[1].min(y)];
+                    max = [max[0].max(x), max[1].max(y)];
+                }
+                Some((min, max))
+            }
+        }
+    }
+
     /// Whether any raw vertex lies inside inclusive tile-coordinate bounds `[min_x, min_y, max_x, max_y]`.
     #[inline]
     pub(crate) fn any_point_in(&self, b: [i32; 4]) -> bool {
