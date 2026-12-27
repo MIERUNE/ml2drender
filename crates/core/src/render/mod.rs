@@ -2374,6 +2374,19 @@ impl<'a> Ctx<'a> {
     /// Filter at the tile's zoom and sort by `sort_key_prop` if set.
     /// Each bucket reads the selected geometry in the form it needs.
     pub fn bucket_features(&self, layer: &Layer, tf: &TileFeatures, sort_key_prop: Option<&str>) -> Vec<BucketFeature> {
+        self.bucket_features_in_bounds(layer, tf, sort_key_prop, None)
+    }
+
+    /// Like [`Self::bucket_features`], skipping features with no raw vertex inside `raw_bounds`
+    /// (`[min_x, min_y, max_x, max_y]` in MVT tile units) before cloning properties or evaluating
+    /// filters and sort keys. When `raw_bounds` is `None`, the loop performs no bounds checks.
+    fn bucket_features_in_bounds(
+        &self,
+        layer: &Layer,
+        tf: &TileFeatures,
+        sort_key_prop: Option<&str>,
+        raw_bounds: Option<[i32; 4]>,
+    ) -> Vec<BucketFeature> {
         if tf.layer.features.is_empty() {
             return Vec::new();
         }
@@ -2426,11 +2439,15 @@ impl<'a> Ctx<'a> {
         });
         if let Some(indices) = matched {
             for &index in indices {
-                prepare(index, true);
+                if raw_bounds.is_none_or(|b| tf.layer.features[index].geometry.any_point_in(b)) {
+                    prepare(index, true);
+                }
             }
         } else {
             for index in 0..tf.layer.features.len() {
-                prepare(index, false);
+                if raw_bounds.is_none_or(|b| tf.layer.features[index].geometry.any_point_in(b)) {
+                    prepare(index, false);
+                }
             }
         }
         if sort_prop.is_some() {
@@ -3766,6 +3783,67 @@ pub(crate) fn circle_triangles(grid: &CircleGrid) -> impl Iterator<Item = ([[f64
     })
 }
 
+/// Result of mapping a padded screen clip rectangle into raw MVT tile coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawTileClip {
+    /// Entire tile is inside the padded clip (or bounds cannot be narrowed safely): skip per-feature checks.
+    All,
+    /// Padded clip misses the tile's owned `[0, EXTENT)^2` interior completely.
+    Empty,
+    /// Conservative inclusive bounds `[min_x, min_y, max_x, max_y]` in raw MVT coordinates.
+    Bounds([i32; 4]),
+}
+
+/// Conservatively map `clip` (expanded by `pad_px` physical pixels on all sides) into raw MVT
+/// integer coordinates for a flat Mercator tile translated by `tr` world pixels.
+fn circle_raw_clip(ctx: &Ctx, tf: &TileFeatures, tr: [f64; 2], clip: [usize; 4], pad_px: f64) -> RawTileClip {
+    if ctx.transform.is_projected() || tf.layer.extent == 0 || !pad_px.is_finite() || pad_px < 0.0 {
+        return RawTileClip::All;
+    }
+    let scale = EXTENT / tf.layer.extent as f64;
+    let s = ctx.tile_px(&tf.tile) / EXTENT;
+    if !(scale.is_finite() && scale > 0.0 && s.is_finite() && s > 0.0) {
+        return RawTileClip::All;
+    }
+    let o = ctx.tile_origin(&tf.tile);
+    let [x0, y0, x1, y1] = clip.map(|v| v as f64);
+    let pad = pad_px + 1.0;
+    let corners = [[x0 - pad, y0 - pad], [x1 + pad, y0 - pad], [x1 + pad, y1 + pad], [x0 - pad, y1 + pad]];
+    let (mut min_x, mut min_y, mut max_x, mut max_y) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for sc in corners {
+        let w = ctx.transform.screen_to_world(sc);
+        let tx = (w[0] - tr[0] - o[0]) / s;
+        let ty = (w[1] - tr[1] - o[1]) / s;
+        if !(tx.is_finite() && ty.is_finite()) {
+            return RawTileClip::All;
+        }
+        min_x = min_x.min(tx);
+        min_y = min_y.min(ty);
+        max_x = max_x.max(tx);
+        max_y = max_y.max(ty);
+    }
+    if max_x < 0.0 || min_x >= EXTENT || max_y < 0.0 || min_y >= EXTENT {
+        return RawTileClip::Empty;
+    }
+    if min_x <= 0.0 && max_x >= EXTENT && min_y <= 0.0 && max_y >= EXTENT {
+        return RawTileClip::All;
+    }
+    let tx0 = min_x.max(0.0);
+    let ty0 = min_y.max(0.0);
+    let tx1 = max_x.min(EXTENT);
+    let ty1 = max_y.min(EXTENT);
+    let rx0 = ((tx0 - 1.0) / scale).floor();
+    let ry0 = ((ty0 - 1.0) / scale).floor();
+    let rx1 = ((tx1 + 1.0) / scale).ceil();
+    let ry1 = ((ty1 + 1.0) / scale).ceil();
+    if [rx0, ry0, rx1, ry1].iter().all(|&v| v.is_finite() && v >= i32::MIN as f64 && v <= i32::MAX as f64) {
+        RawTileClip::Bounds([rx0 as i32, ry0 as i32, rx1 as i32, ry1 as i32])
+    } else {
+        RawTileClip::All
+    }
+}
+
 pub fn draw_circle(
     target: &mut Target,
     layer: &Layer,
@@ -3812,6 +3890,27 @@ pub fn draw_circle(
         let row = KEYS.map(|k| ctx.eval(layer.paint(k), None, &dummy, ctx.transform.zoom));
         paint_from(&row)
     });
+    let const_circle_size = (!transitioning
+        && !ctx.transform.is_projected()
+        && layer.paint(Paint::CircleRadius).is_feature_constant()
+        && layer.paint(Paint::CircleStrokeWidth).is_feature_constant())
+    .then(|| {
+        let (radius, stroke_width) = match shared {
+            Some(p) => (p.radius as f64, p.stroke_width as f64),
+            None => {
+                let dummy = dummy_tile();
+                (
+                    num(&ctx.eval(layer.paint(Paint::CircleRadius), None, &dummy, ctx.transform.zoom)),
+                    num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, &dummy, ctx.transform.zoom)),
+                )
+            }
+        };
+        (radius >= 0.0 && stroke_width >= 0.0 && (radius + stroke_width).is_finite())
+            .then_some((radius + stroke_width) * dpr)
+    })
+    .flatten();
+    #[cfg(feature = "scene-capture")]
+    let const_circle_size = if scene.is_some() { None } else { const_circle_size };
     let names = ctx.images.names();
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
@@ -3936,12 +4035,17 @@ pub fn draw_circle(
     };
     let mut batches = Vec::new();
     for tf in tiles {
-        let features = ctx.bucket_features(layer, tf, Some("circle-sort-key"));
+        let tr = ctx.translate(layer, "circle", &tf.tile);
+        let raw_bounds = match const_circle_size.map(|pad| circle_raw_clip(ctx, tf, tr, target.clip, pad)) {
+            Some(RawTileClip::Empty) => continue,
+            Some(RawTileClip::Bounds(b)) => Some(b),
+            Some(RawTileClip::All) | None => None,
+        };
+        let features = ctx.bucket_features_in_bounds(layer, tf, Some("circle-sort-key"), raw_bounds);
         if features.is_empty() {
             continue;
         }
         let to_world = ctx.tile_to_world(&tf.tile);
-        let tr = ctx.translate(layer, "circle", &tf.tile);
         if !transitioning && shared.is_none() && scan.is_none() {
             let plan = layer.circle_plan.get_or_init(|| Box::new(layer.property_plan(KEYS)));
             scan = Some(PaintScan::new(ctx, layer, plan, &env));
@@ -5724,6 +5828,131 @@ mod tests {
             assert!(rgba == reference.render().unwrap(), "zoom {zoom}");
             assert!(previous.as_ref() != Some(&rgba));
             previous = Some(rgba);
+        }
+    }
+
+    #[test]
+    fn circle_early_cull_matches_full_scan_and_queries() {
+        use crate::{Renderer, View};
+        let mut features = Vec::new();
+        for i in 0..400 {
+            let lng = -0.02 + (i % 20) as f64 * 0.002;
+            let lat = 51.48 + (i / 20) as f64 * 0.002;
+            features.push(serde_json::json!({
+                "type": "Feature",
+                "id": i + 1,
+                "properties": {"c": if i % 2 == 0 { "#e63946" } else { "#1d3557" }, "k": (i * 7) % 13, "z": 0.0},
+                "geometry": {"type": "Point", "coordinates": [lng, lat]}
+            }));
+        }
+        features.push(serde_json::json!({
+            "type": "Feature",
+            "id": 901,
+            "properties": {"c": "#2a9d8f", "k": 1, "z": 0.0},
+            "geometry": {"type": "MultiPoint", "coordinates": [[-0.015, 51.49], [0.0, 51.5], [0.015, 51.51]]}
+        }));
+        features.push(serde_json::json!({
+            "type": "Feature",
+            "id": 902,
+            "properties": {"c": "#f4a261", "k": 2, "z": 0.0},
+            "geometry": {"type": "LineString", "coordinates": [[-0.01, 51.495], [0.0, 51.5], [0.01, 51.505]]}
+        }));
+        let fc = serde_json::json!({"type": "FeatureCollection", "features": features});
+        let make_style = |radius: serde_json::Value, translate: [f64; 2], anchor: &str| {
+            serde_json::json!({
+                "version": 8,
+                "sources": {"g": {"type": "geojson", "data": fc}},
+                "layers": [{
+                    "id": "pts",
+                    "type": "circle",
+                    "source": "g",
+                    "layout": {"circle-sort-key": ["get", "k"]},
+                    "paint": {
+                        "circle-radius": radius,
+                        "circle-stroke-width": 1.5,
+                        "circle-color": ["get", "c"],
+                        "circle-opacity": 0.7,
+                        "circle-stroke-color": "#111111",
+                        "circle-translate": translate,
+                        "circle-translate-anchor": anchor
+                    }
+                }]
+            })
+            .to_string()
+        };
+        let cases = [
+            (
+                View {
+                    center: [0.0, 51.5],
+                    zoom: 14.95,
+                    bearing: 0.0,
+                    width: 16,
+                    height: 128,
+                    pixel_ratio: 1.0,
+                    margin: 0,
+                    tiled: false,
+                },
+                [0.0, 0.0],
+                "map",
+            ),
+            (
+                View {
+                    center: [0.0, 51.5],
+                    zoom: 14.95,
+                    bearing: 37.0,
+                    width: 48,
+                    height: 96,
+                    pixel_ratio: 2.0,
+                    margin: 0,
+                    tiled: false,
+                },
+                [18.0, -14.0],
+                "map",
+            ),
+            (
+                View {
+                    center: [0.0, 51.5],
+                    zoom: 14.95,
+                    bearing: -52.0,
+                    width: 48,
+                    height: 96,
+                    pixel_ratio: 2.0,
+                    margin: 0,
+                    tiled: false,
+                },
+                [-15.0, 12.0],
+                "viewport",
+            ),
+            (
+                View {
+                    center: [0.0, 51.5],
+                    zoom: 12.0,
+                    bearing: 0.0,
+                    width: 256,
+                    height: 256,
+                    pixel_ratio: 1.0,
+                    margin: 0,
+                    tiled: false,
+                },
+                [0.0, 0.0],
+                "map",
+            ),
+        ];
+        for (i, (view, tr, anchor)) in cases.into_iter().enumerate() {
+            let culled_style = make_style(serde_json::json!(4.0), tr, anchor);
+            let full_style = make_style(serde_json::json!(["+", 4.0, ["get", "z"]]), tr, anchor);
+            let mut culled = Renderer::new(&culled_style, view).unwrap();
+            let mut full = Renderer::new(&full_style, view).unwrap();
+            culled.enable_feature_queries();
+            full.enable_feature_queries();
+            let rgba_c = culled.render().unwrap();
+            let rgba_f = full.render().unwrap();
+            assert!(rgba_c.iter().any(|&b| b != 0), "case {i} should draw visible circles");
+            assert_eq!(rgba_c, rgba_f, "case {i} RGBA mismatch");
+            let req = serde_json::json!({"bounds": [0.0, 0.0, view.width as f64, view.height as f64]}).to_string();
+            let hits_c = culled.take_feature_index().unwrap().query_json(&req).unwrap();
+            let hits_f = full.take_feature_index().unwrap().query_json(&req).unwrap();
+            assert_eq!(hits_c, hits_f, "case {i} query mismatch");
         }
     }
 }
