@@ -22,6 +22,7 @@ This bundle follows the latest published [Open Knowledge Format specification](h
 * [ADR 0005](decisions/0005-projection-independent-rendering.md) - Accepted 2026-12-25 · Separate source tiles from the output projection.
 * [ADR 0006](decisions/0006-text-and-glyph-providers.md) - Accepted 2026-12-25 · Separate glyph supply from label placement.
 * [ADR 0007](decisions/0007-host-bindings.md) - Accepted 2026-12-25 · Keep rendering semantics consistent across host bindings.
+* [ADR 0008](decisions/0008-source-access.md) - Draft · Separate data access from rendering.
 
 # Open design issues
 
