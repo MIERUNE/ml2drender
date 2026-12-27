@@ -37,6 +37,13 @@ export function converter(projjson: any): Converter {
 
 const RAD = Math.PI / 180;
 
+/** The radius of the sphere with the area of a PROJJSON ellipsoid. */
+function authalicRadius({ radius, semi_major_axis: a = radius, semi_minor_axis: b, inverse_flattening: rf }: any): number {
+  const f = rf ? 1 / rf : b ? 1 - b / a : 0;
+  const e = Math.sqrt(f * (2 - f));
+  return e ? a * Math.sqrt((1 + (1 - e * e) / e * Math.atanh(e)) / 2) : a;
+}
+
 type Unit = (a: number, b: number) => [number, number];
 const NOWHERE: [number, number] = [NaN, NaN];
 
@@ -153,10 +160,7 @@ function spherical(projjson: any): Converter | undefined {
       break;
     }
     case 'Miller Cylindrical': {
-      // The sphere with the area of the ellipsoid.
-      const f = ellipsoid.inverse_flattening ? 1 / ellipsoid.inverse_flattening : 0;
-      const e = Math.sqrt(f * (2 - f));
-      if (e) radius = a * Math.sqrt((1 + (1 - e * e) / e * Math.atanh(e)) / 2);
+      radius = authalicRadius(ellipsoid);
       unit = (l, p) => [l, 1.25 * Math.log(Math.tan(Math.PI / 4 + 0.4 * p))];
       break;
     }
@@ -204,9 +208,12 @@ function projString(projjson: any): string | undefined {
   const projection = sweep ? `geos +sweep=${sweep.toLowerCase()} +h=${value('Satellite Height')}`
     : method === 'Lambert Cylindrical Equal Area' ? `cea +lat_ts=${value('Latitude of 1st standard parallel')}`
     : method === 'Equidistant Cylindrical (Spherical)' ? `eqc +lat_ts=${value('Latitude of 1st standard parallel')}`
+    : method === 'Lambert Azimuthal Equal Area (Spherical)' ? `laea +lat_0=${value('Latitude of natural origin')}`
     : method === 'Orthographic' ? `ortho +lat_0=${value('Latitude of natural origin')}`
     : undefined;
   if (!projection) return undefined;
-  const { radius, semi_major_axis: a = radius, semi_minor_axis: b = a, inverse_flattening: rf } = (projjson.base_crs.datum ?? projjson.base_crs.datum_ensemble).ellipsoid;
+  const { ellipsoid } = projjson.base_crs.datum ?? projjson.base_crs.datum_ensemble;
+  const { radius, semi_major_axis: a = radius, semi_minor_axis: b = a, inverse_flattening: rf } =
+    projection.startsWith('laea') ? { radius: authalicRadius(ellipsoid) } as any : ellipsoid;
   return `+proj=${projection} +lon_0=${value('Longitude of natural origin')} +a=${a} ${rf ? `+rf=${rf}` : `+b=${b}`} +x_0=0 +y_0=0 +to_meter=${projjson.coordinate_system?.axis?.[0]?.unit?.conversion_factor ?? 1}`;
 }

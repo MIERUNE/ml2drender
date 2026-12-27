@@ -15,6 +15,14 @@ test('the formulas of our own are those of PROJ', () => {
   near(preset('perspective-japan').forward([150, 50]), [777089.2000227997, 1551792.3021301054], 1e-5);
 });
 
+test('proj4js reads the sets for a region or a dataset like PROJ', () => {
+  // PROJ 9.8.1.
+  near(preset('lcc-japan').forward([141.35, 43.06]), [106313.57805225148, 1420479.2209294506], 1e-4);
+  near(preset('modis').forward([139.7, 35.7]), [12614863.896501817, 3969663.3555664886], 1e-4);
+  near(preset('EPSG:9311').forward([-74, 40.7]), [2148235.6301010484, -133957.88725740826], 1e-4);
+  near(preset('EPSG:5042').forward([140, -70]), [3441380.3596107913, 282229.778139106], 1e-4);
+});
+
 test('world maps go back to where they came from, up to their outline', () => {
   for (const code of ['ESRI:54012', 'hammer', 'ESRI:54042', 'ESRI:54077', 'ESRI:54003']) {
     const { forward, inverse } = preset(code);
