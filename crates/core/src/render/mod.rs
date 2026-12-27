@@ -3948,9 +3948,7 @@ pub fn query_circle(
         let sw = num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, &dummy, ctx.transform.zoom)) as f32;
         (r, sw)
     });
-    let const_pad = const_size
-        .filter(|&(r, sw)| r >= 0.0 && sw >= 0.0 && (r + sw).is_finite())
-        .map(|(r, sw)| (r + sw) as f64 * dpr);
+    let const_pad = const_size.and_then(|(r, sw)| circle_paint_pad_px(r as f64, sw as f64, dpr));
     let mut index_feature =
         |tf: &TileFeatures, to_world: &dyn Fn([f64; 2]) -> [f64; 2], tr: [f64; 2], f: &BucketFeature, size: f64| {
             for pt in tf.points_in_tile(f.index) {
@@ -4015,6 +4013,115 @@ pub fn query_circle(
     }
 }
 
+/// Conservative physical-pixel padding beyond raw feature geometry for a circle layer's
+/// painted output (radius + stroke width + subpixel/AA margin).
+pub(crate) fn circle_paint_pad_px(radius: f64, stroke_width: f64, dpr: f64) -> Option<f64> {
+    if !(radius >= 0.0 && stroke_width >= 0.0 && (radius + stroke_width).is_finite() && dpr.is_finite() && dpr > 0.0) {
+        return None;
+    }
+    Some((radius + stroke_width) * dpr + 2.0)
+}
+
+/// Conservative physical-pixel padding for a fill layer's painted output (interior + 1px AA outline).
+pub(crate) const FILL_PAINT_PAD_PX: f64 = 2.0;
+
+/// Conservative physical-pixel padding for a line layer's painted output.
+///
+/// Separate from picking (`query::LayerIndex`), which clips to the buffered centerline and omits
+/// miter spikes, blur, and antialias outlines. Matches `line.rs` extrusion bounds:
+/// - `outset = gap/2 + width * (if gap > 0 { 1 } else { 0.5 }) + 0.5 / dpr`
+/// - join extrusion is bounded by `miter_limit.max(2.05)` (miter/bevel) or `round_limit.max(2.05)`
+///   (round), which also covers `i8` extrusion quantization (`128 / 63 ≈ 2.032`) and square caps (`√2`)
+/// - offset extrusion is bounded by `|offset| * 2.05` (`MAX_OFFSET_MITER_LENGTH = 2.0`)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn line_paint_pad_px(
+    width: f64,
+    gap: f64,
+    offset: f64,
+    blur: f64,
+    join: Option<&str>,
+    miter_limit: f64,
+    round_limit: f64,
+    dpr: f64,
+) -> Option<f64> {
+    if ![width, gap, offset, blur, miter_limit, round_limit, dpr].iter().all(|v| v.is_finite())
+        || width < 0.0
+        || gap < 0.0
+        || blur < 0.0
+        || !(dpr > 0.0)
+    {
+        return None;
+    }
+    let half_stroke = if gap > 0.0 { gap * 0.5 + width } else { width * 0.5 };
+    let outset = half_stroke + 0.5 / dpr;
+    let join_scale = match join {
+        Some("miter") | Some("bevel") => miter_limit.max(2.05),
+        Some("round") => round_limit.max(2.05),
+        _ => miter_limit.max(round_limit).max(2.05),
+    };
+    let pad = (outset * join_scale + offset.abs() * 2.05 + blur) * dpr + 2.5;
+    pad.is_finite().then_some(pad)
+}
+
+/// Conservative feature-constant paint padding `(pad_px, translate_world)` for a style layer.
+/// Returns `None` when the layer's painted extent cannot be bounded conservatively without
+/// per-feature evaluation (e.g. symbol/heatmap, transitioning size, rounded fill corners,
+/// or data-driven circle/line dimensions).
+pub(crate) fn constant_layer_paint_extent(
+    layer: &Layer,
+    ctx: &Ctx,
+    tile: &RenderTile,
+    transitioning: bool,
+) -> Option<(f64, [f64; 2])> {
+    use crate::LayerType;
+    use crate::expression::style::{Layout, Paint};
+    let dpr = ctx.transform.pixel_ratio;
+    let zoom = ctx.transform.zoom;
+    let (pad_px, tr) = match layer.layer_type() {
+        LayerType::Circle => {
+            if transitioning
+                || !layer.paint(Paint::CircleRadius).is_feature_constant()
+                || !layer.paint(Paint::CircleStrokeWidth).is_feature_constant()
+            {
+                return None;
+            }
+            let r = num(&ctx.eval(layer.paint(Paint::CircleRadius), None, tile, zoom));
+            let sw = num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, tile, zoom));
+            (circle_paint_pad_px(r, sw, dpr)?, ctx.translate(layer, "circle", tile))
+        }
+        LayerType::Fill => {
+            if layer.paint_properties().is_set(Paint::FillRoundedCornerDistance) {
+                return None;
+            }
+            (FILL_PAINT_PAD_PX, ctx.translate(layer, "fill", tile))
+        }
+        LayerType::Line => {
+            if transitioning
+                || !layer.paint(Paint::LineWidth).is_feature_constant()
+                || !layer.paint(Paint::LineGapWidth).is_feature_constant()
+                || !layer.paint(Paint::LineOffset).is_feature_constant()
+                || !layer.paint(Paint::LineBlur).is_feature_constant()
+                || !layer.layout(Layout::LineJoin).is_feature_constant()
+                || !layer.layout(Layout::LineMiterLimit).is_feature_constant()
+                || !layer.layout(Layout::LineRoundLimit).is_feature_constant()
+            {
+                return None;
+            }
+            let width = num(&ctx.eval(layer.paint(Paint::LineWidth), None, tile, zoom));
+            let gap = num(&ctx.eval(layer.paint(Paint::LineGapWidth), None, tile, zoom));
+            let offset = num(&ctx.eval(layer.paint(Paint::LineOffset), None, tile, zoom));
+            let blur = num(&ctx.eval(layer.paint(Paint::LineBlur), None, tile, zoom));
+            let join = ctx.eval(layer.layout(Layout::LineJoin), None, tile, zoom);
+            let miter = num(&ctx.eval(layer.layout(Layout::LineMiterLimit), None, tile, zoom));
+            let round = num(&ctx.eval(layer.layout(Layout::LineRoundLimit), None, tile, zoom));
+            let pad = line_paint_pad_px(width, gap, offset, blur, join.as_str(), miter, round, dpr)?;
+            (pad, ctx.translate(layer, "line", tile))
+        }
+        _ => return None,
+    };
+    (pad_px.is_finite() && tr[0].is_finite() && tr[1].is_finite()).then_some((pad_px, tr))
+}
+
 pub use line::{draw_line, query_line};
 
 // A map-aligned circle on a globe uses the same subdivided tangent plane
@@ -4059,7 +4166,7 @@ fn circle_raw_clip(ctx: &Ctx, tf: &TileFeatures, tr: [f64; 2], clip: [usize; 4],
     }
     let o = ctx.tile_origin(&tf.tile);
     let [x0, y0, x1, y1] = clip.map(|v| v as f64);
-    let pad = pad_px + 1.0;
+    let pad = pad_px;
     let corners = [[x0 - pad, y0 - pad], [x1 + pad, y0 - pad], [x1 + pad, y1 + pad], [x0 - pad, y1 + pad]];
     let (mut min_x, mut min_y, mut max_x, mut max_y) =
         (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -4157,8 +4264,7 @@ pub fn draw_circle(
                 )
             }
         };
-        (radius >= 0.0 && stroke_width >= 0.0 && (radius + stroke_width).is_finite())
-            .then_some((radius + stroke_width) * dpr)
+        circle_paint_pad_px(radius, stroke_width, dpr)
     })
     .flatten();
     #[cfg(feature = "scene-capture")]
