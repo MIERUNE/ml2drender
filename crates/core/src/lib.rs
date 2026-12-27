@@ -913,7 +913,7 @@ struct RetainedFrame {
     /// Source IDs edited since the retained frame was drawn (used to rebuild only their query layers).
     dirty_sources: Vec<String>,
     /// Individual style layer indexes whose picking geometry changed (e.g. `feature-state`-driven
-    /// `circle-radius` or `line-width`), rebuilt selectively while reusing all other layers in O(1).
+    /// `circle-radius`, `line-width` or `fill-pattern`), rebuilt selectively while reusing all other layers in O(1).
     dirty_query_layers: Vec<usize>,
 }
 
@@ -2072,8 +2072,10 @@ impl Renderer {
                     (None, tr)
                 }
             };
-            let size_varies_with_state = render::layer_size_depends_on_feature_state(layer);
-            if self.queries_enabled && size_varies_with_state && !rf.dirty_query_layers.contains(&i) {
+            if self.queries_enabled
+                && render::layer_queries_depend_on_feature_state(layer)
+                && !rf.dirty_query_layers.contains(&i)
+            {
                 rf.dirty_query_layers.push(i);
             }
             let Some((name, src)) = self.sources.get_key_value(src_id) else { continue };
@@ -13527,6 +13529,12 @@ mod tests {
                 }
                 fresh.set_feature_states_json(Some(&states)).unwrap();
                 assert_eq!(got, fresh.render().unwrap(), "queryable={queryable} step={step}");
+                // The pattern also decides whether queries find polygon 2.
+                let everything = r#"{"bounds":[0,0,128,128]}"#;
+                let query = |r: &mut Renderer| r.take_feature_index().map(|i| i.query_json(everything).unwrap());
+                let hits = query(&mut r);
+                assert_eq!(hits, query(&mut fresh), "queryable={queryable} step={step}");
+                assert_eq!(hits.is_some_and(|h| h.contains("pat-fill")), queryable && step == 2);
             }
         }
     }

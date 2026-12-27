@@ -4142,6 +4142,15 @@ pub(crate) fn layer_size_depends_on_feature_state(layer: &Layer) -> bool {
     }
 }
 
+/// Whether `feature-state` can change what queries find in `layer`: the size of its shapes, or
+/// whether a fill's pattern resolves (`query_fill` leaves out polygons without their image).
+pub(crate) fn layer_queries_depend_on_feature_state(layer: &Layer) -> bool {
+    use crate::expression::{analysis::Dependencies as D, style::Paint};
+    layer_size_depends_on_feature_state(layer)
+        || (layer.layer_type() == &crate::LayerType::Fill
+            && layer.paint(Paint::FillPattern).dependencies().contains(D::FEATURE_STATE))
+}
+
 /// World-space translation `[tx, ty]` for a dirty-region-eligible layer type (`Circle`, `Fill`, `Line`).
 /// Returns `None` for unsupported layer types (e.g. `Symbol`, `Heatmap`) or non-finite values.
 pub(crate) fn layer_paint_translate(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Option<[f64; 2]> {
