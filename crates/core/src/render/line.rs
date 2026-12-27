@@ -1217,6 +1217,7 @@ impl LineBucket {
             transform.on_map(add(w, shift))
         };
         let geom = self.geom.borrow();
+        let mut unpacked = Vec::new();
         for feat_idx in feat_indices {
             let Ok(slot) = self.features.binary_search_by_key(&feat_idx, |f| f.index) else {
                 continue;
@@ -1230,7 +1231,7 @@ impl LineBucket {
                         if fl.feature_index() != slot {
                             break;
                         }
-                        for path in raw.paths(fl) {
+                        for path in raw.paths(fl, &mut unpacked) {
                             index.line_path(offset_path(path.iter().copied(), offset).map(project), radius);
                         }
                     }
