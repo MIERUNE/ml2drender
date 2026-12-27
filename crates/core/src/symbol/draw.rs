@@ -94,6 +94,83 @@ fn adjacent_tiles_follow_screen_order_at_both_bearings() {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Collect physical-pixel screen bounding boxes `[x0, y0, x1, y1]` for placed symbol instances
+/// in `buckets` matching `include(bucket_idx, instance_idx)`. Uses the exact quad projection of
+/// `draw_pass` / `draw_symbol` on a flat Mercator view, padded by 2 px for AA/rounding.
+/// Returns `false` if any projected quad coordinate is non-finite.
+pub(crate) fn collect_dirty_rects(
+    layer: &Layer,
+    ctx: &Ctx,
+    buckets: &[Rc<SymbolBucket>],
+    placements: &[Vec<InstancePlacement>],
+    (w, h): (usize, usize),
+    include: impl Fn(usize, usize) -> bool,
+    rects: &mut Vec<[usize; 4]>,
+) -> bool {
+    let Some(first) = buckets.first() else { return true };
+    let res = Resolved::for_view(layer, ctx, &first.tile);
+    let order: Vec<usize> = (0..buckets.len()).collect();
+    let t = ctx.transform;
+    let ss = screen_scale(t, w, h);
+    for is_text in [false, true] {
+        if buckets.iter().all(|b| (if is_text { &b.text } else { &b.icon }).is_empty()) {
+            continue;
+        }
+        let (items, _) = collect_pass_items(layer, ctx, 0.0, &res, buckets, placements, &order, is_text, &include);
+        for item in &items {
+            let bucket = &buckets[item.bucket];
+            let symbols = if is_text { &bucket.text } else { &bucket.icon };
+            let sym = &symbols[item.symbol];
+            let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
+            let size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
+            let font_scale = if is_text { size / 24.0 } else { size };
+            let uniform_sincos = match item.positions {
+                Positions::Uniform(_, ga) => Some((ga + item.symbol_rotation).sin_cos()),
+                _ => None,
+            };
+            let patches = bucket.quads.patches(sym.quads);
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for (qi, q) in bucket.quads(sym).iter().enumerate() {
+                let Some((pos, glyph_angle)) = item.positions.get(qi) else { continue };
+                let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
+                let mfs =
+                    [patch.min_font_scale[0] as f64 * (1.0 / 256.0), patch.min_font_scale[1] as f64 * (1.0 / 256.0)];
+                let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
+                let (tl, br) = (patch.pixel_offset_tl, patch.pixel_offset_br);
+                let (sin, cos) = uniform_sincos.unwrap_or_else(|| (glyph_angle + item.symbol_rotation).sin_cos());
+                for (ci, px) in [(0, tl), (1, [br[0], tl[1]]), (2, [tl[0], br[1]]), (3, br)] {
+                    let o = q.corners[ci];
+                    let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
+                    let v = [
+                        off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0),
+                        off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0),
+                    ];
+                    let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
+                    let sx = (pos[0] + r[0]) * ss[0];
+                    let sy = (pos[1] + r[1]) * ss[1];
+                    if !(sx.is_finite() && sy.is_finite()) {
+                        return false;
+                    }
+                    x0 = x0.min(sx);
+                    y0 = y0.min(sy);
+                    x1 = x1.max(sx);
+                    y1 = y1.max(sy);
+                }
+            }
+            if x0 <= x1 && y0 <= y1 {
+                let rx0 = (x0 - 2.0).floor().clamp(0.0, w as f64) as usize;
+                let ry0 = (y0 - 2.0).floor().clamp(0.0, h as f64) as usize;
+                let rx1 = (x1 + 2.0).ceil().clamp(0.0, w as f64) as usize;
+                let ry1 = (y1 + 2.0).ceil().clamp(0.0, h as f64) as usize;
+                if rx0 < rx1 && ry0 < ry1 {
+                    rects.push([rx0, ry0, rx1, ry1]);
+                }
+            }
+        }
+    }
+    true
+}
+
 pub fn draw_symbol_layer(
     target: &mut Target,
     layer: &Layer,
@@ -193,8 +270,7 @@ fn capture_cells(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_pass(
-    target: &mut Target,
+fn collect_pass_items(
     layer: &Layer,
     ctx: &Ctx,
     placement_margin: f64,
@@ -203,8 +279,8 @@ fn draw_pass(
     placements: &[Vec<InstancePlacement>],
     order: &[usize],
     is_text: bool,
-    #[cfg(feature = "scene-capture")] scene: Option<&mut crate::Scene>,
-) {
+    include: &impl Fn(usize, usize) -> bool,
+) -> (Vec<Item>, bool) {
     let t = ctx.transform;
     let prefix = if is_text { "text" } else { "icon" };
     let rotation_alignment = if is_text { &res.text_rotation_alignment } else { &res.icon_rotation_alignment };
@@ -223,7 +299,6 @@ fn draw_pass(
         layer.layout(key).evaluate(&ctx.eval_context(t.zoom)).is_truthy()
     };
     let has_sort_key = !layer.layout(crate::expression::style::Layout::SymbolSortKey).is_constant();
-    let is_offset = layer.layout_properties().is_set(crate::expression::style::Layout::IconOffset);
     let globe_warp = t.warp().filter(|w| w.is_globe());
     let mut sort_by_key = false;
     // Screen angle of the tile x axis (`u_rotate_symbol` / rotate-with-map label planes).
@@ -259,6 +334,9 @@ fn draw_pass(
         // Keep only visible owners. One-based indices leave zero for a hidden symbol.
         let mut owner = vec![0usize; symbols.len()];
         for (ii, inst) in bucket.instances.iter().enumerate() {
+            if !include(bi, ii) {
+                continue;
+            }
             let p = &placements[bi][ii];
             let horizontal_hidden = p.orientation == Some(WritingMode::Vertical);
             let vertical_hidden = matches!(p.orientation, Some(WritingMode::Horizontal | WritingMode::HorizontalOnly));
@@ -448,6 +526,33 @@ fn draw_pass(
     if sort_by_key {
         items.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
     }
+    (items, sort_by_key)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pass(
+    target: &mut Target,
+    layer: &Layer,
+    ctx: &Ctx,
+    placement_margin: f64,
+    res: &Resolved,
+    buckets: &[Rc<SymbolBucket>],
+    placements: &[Vec<InstancePlacement>],
+    order: &[usize],
+    is_text: bool,
+    #[cfg(feature = "scene-capture")] scene: Option<&mut crate::Scene>,
+) {
+    let t = ctx.transform;
+    let rotation_alignment = if is_text { &res.text_rotation_alignment } else { &res.icon_rotation_alignment };
+    let rotate_with_map = rotation_alignment == "map";
+    let pitch_with_map = if is_text { res.text_pitch_alignment == "map" } else { res.icon_pitch_alignment == "map" };
+    #[cfg(feature = "scene-capture")]
+    let has_variable = !res.text_along_line()
+        && ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
+    let lay_now = |n: crate::expression::style::Layout| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
+    let is_offset = layer.layout_properties().is_set(crate::expression::style::Layout::IconOffset);
+    let (items, sort_by_key) =
+        collect_pass_items(layer, ctx, placement_margin, res, buckets, placements, order, is_text, &|_, _| true);
 
     #[cfg(feature = "scene-capture")]
     if is_text && let Some(scene) = scene {

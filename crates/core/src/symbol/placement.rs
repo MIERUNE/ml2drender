@@ -250,7 +250,7 @@ impl CollisionIndex {
 }
 
 /// Where a variable-anchor label was placed (`VariableOffset`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VariableOffset {
     pub text_offset: P,
     pub width: f64,
@@ -260,7 +260,7 @@ pub struct VariableOffset {
 }
 
 /// Placement result of one symbol instance.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct InstancePlacement {
     /// Animated opacity for text and icon, or None for static rendering.
     pub fade: Option<[f32; 2]>,

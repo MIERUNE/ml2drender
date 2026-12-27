@@ -81,7 +81,7 @@ pub struct Placed {
     pub placements: Vec<Placements>,
     pub debug: Vec<DebugPlacements>,
     /// Current placement only, shared across stationary fade frames.
-    pub queries: Option<Rc<[Vec<QueryBoxes>]>>,
+    pub queries: Option<Rc<Vec<Vec<QueryBoxes>>>>,
 }
 
 impl Fades {
