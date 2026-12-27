@@ -19,13 +19,13 @@ use serde_json::Value as J;
 pub struct ProjectedView {
     /// The target CRS as PROJJSON, geographic or projected (or bound or compound: its datum shift and vertical part are
     /// ignored). Supported methods: Transverse Mercator, Mercator, Pseudo Mercator, Lambert Conic Conformal, Albers
-    /// Equal Area, Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator, Krovak (North
-    /// Orientated), Cassini-Soldner, American Polyconic, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert
-    /// Cylindrical Equal Area, Equidistant Cylindrical, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal,
-    /// Natural Earth, Winkel Tripel, Aitoff, Hammer, Eckert IV and VI,
-    /// Gnomonic, Vertical Perspective (spherical), Miller Cylindrical and PROJ's Geostationary Satellite,
-    /// without datum shifts, in any linear unit and from any prime meridian. Coordinates are (easting, northing)
-    /// / (longitude, latitude) whatever the axis order.
+    /// Equal Area, Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator, Krovak, Colombia Urban,
+    /// Cassini-Soldner, American Polyconic, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical
+    /// Equal Area, Equidistant Cylindrical, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth,
+    /// Winkel Tripel, Aitoff, Hammer, Eckert IV and VI, Gnomonic, Vertical Perspective (spherical), Miller Cylindrical
+    /// and PROJ's Geostationary Satellite, without datum shifts, in any linear unit and from any prime meridian.
+    /// Coordinates are (easting, northing) / (longitude, latitude) whatever the axis order; those of a CRS that counts
+    /// to the west or south are negated.
     pub projjson: String,
     /// `[min_x, min_y, max_x, max_y]` in CRS units (degrees for longlat): what is drawn at bearing 0.
     pub bbox: [f64; 4],

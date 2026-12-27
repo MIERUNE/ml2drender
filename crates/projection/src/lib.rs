@@ -1,7 +1,8 @@
 //! Geographic and projected coordinate systems defined by PROJJSON.
 //!
 //! All transforms use longitude and latitude in degrees and easting and northing
-//! in CRS units, independent of the declared axis order. Coordinates are taken
+//! in CRS units, independent of the declared axis order and direction: of a CRS
+//! that counts to the west or south, the negated coordinates. Coordinates are taken
 //! on the supplied ellipsoid without a datum transformation.
 //!
 //! ```
@@ -22,6 +23,7 @@ mod azimuthal;
 mod conic;
 mod cylindrical;
 mod ellipsoid;
+mod grids;
 mod perspective;
 mod projjson;
 mod transverse_mercator;
@@ -41,6 +43,7 @@ use azimuthal::{Aeqd, Laea, Ortho, Stere, Sterea};
 use conic::{Aea, Eqdc, Krovak, Lcc, Poly};
 use cylindrical::{Cass, Cea, Eqc, Merc, Mill, Omerc};
 use ellipsoid::{Ellipsoid, Meridian, hypot_fast};
+use grids::ColUrban;
 use perspective::{Geos, Perspective};
 use projjson::proj_string;
 use serde_json::Value as J;
@@ -155,6 +158,7 @@ enum Method {
     NatEarth(NatEarth),
     Wintri(Wintri),
     Mill(Mill),
+    ColUrban(ColUrban),
 }
 
 impl Projection {
@@ -197,7 +201,9 @@ impl Projection {
         let el = Ellipsoid::new(a, (f * (2.0 - f)).sqrt());
         // PROJ's spherical forms of EPSG methods: the sphere of the ellipsoid's area.
         // PROJ's series for its radius (exact to ~1e-11).
-        let el = if get("R_A").is_some() {
+        let el = if get("sphere").is_some() {
+            Ellipsoid::new(a, 0.0)
+        } else if get("R_A").is_some() {
             let es = el.e * el.e;
             Ellipsoid::new(a * (1.0 - es * (1.0 / 6.0 + es * (17.0 / 360.0 + es * 67.0 / 3024.0))), 0.0)
         } else {
@@ -209,7 +215,14 @@ impl Projection {
         let pm = num("pm")?.unwrap_or(0.0);
         let lon_0 = num("lon_0")?.unwrap_or(0.0) + pm;
         let k_0 = num("k_0")?.unwrap_or(1.0);
-        let origin = [num("x_0")?.unwrap_or(0.0), num("y_0")?.unwrap_or(0.0)];
+        let mut origin = [num("x_0")?.unwrap_or(0.0), num("y_0")?.unwrap_or(0.0)];
+        // Coordinates are east and north here: the false origin of an axis that points the other way turns with it.
+        if get("west").is_some() {
+            origin[0] = -origin[0];
+        }
+        if get("south").is_some() {
+            origin[1] = -origin[1];
+        }
         let mut p = Origin { lon_0, origin, to_meter: num("to_meter")?.unwrap_or(1.0) };
         let method = match get("proj").unwrap_or("") {
             "longlat" => Method::LongLat,
@@ -219,7 +232,12 @@ impl Projection {
             "webmerc" => Method::Merc(Merc::new(Ellipsoid::new(a, 0.0), None, 1.0)),
             "lcc" => {
                 let lat_1 = num("lat_1")?.unwrap_or(lat_0);
-                Method::Lcc(Lcc::new(el, lat_0, lat_1, num("lat_2")?.unwrap_or(lat_1), k_0))
+                let l = Lcc::new(el, lat_0, lat_1, num("lat_2")?.unwrap_or(lat_1), k_0);
+                // Belgium's variant turns the cone by 29.2985 seconds. PROJ leaves this out (~745 m).
+                if get("belgium").is_some() {
+                    p.lon_0 += 29.2985 / 3600.0 / l.n;
+                }
+                Method::Lcc(l)
             }
             "stere" => {
                 let lat_ts = num("lat_ts")?;
@@ -229,7 +247,13 @@ impl Projection {
                 if (lat_0.abs() - 90.0).abs() > 1e-9 {
                     return Err(unsupported("oblique stereographic as stere (it is sterea)"));
                 }
-                Method::Stere(Stere::new(el, lat_0, lat_ts, k_0))
+                let s = Stere::new(el, lat_0, lat_ts, k_0);
+                // Variant C has its false origin on the standard parallel instead of at the pole.
+                if get("variant_c").is_some() {
+                    let ts = lat_ts.ok_or_else(|| unsupported("Polar Stereographic without a standard parallel"))?;
+                    p.origin[1] -= s.forward(0.0, ts.to_radians())[1];
+                }
+                Method::Stere(s)
             }
             "laea" => Method::Laea(Laea::new(el, lat_0)),
             "eqearth" => Method::EqEarth(EqEarth::new(el)),
@@ -304,6 +328,7 @@ impl Projection {
                 Method::Wintri(Wintri { a: el.a, cos_phi1: lat_1.cos() })
             }
             "mill" => Method::Mill(Mill { a: el.a }),
+            "col_urban" => Method::ColUrban(ColUrban::new(el, lat_0, num("h_0")?.unwrap_or(0.0))),
             p => return Err(unsupported(format!("projection {p:?}"))),
         };
         Ok(Projection { method, p })
@@ -401,6 +426,7 @@ impl Projection {
             Method::NatEarth(m) => m.forward(lam, phi),
             Method::Wintri(m) => m.forward(lam, phi),
             Method::Mill(m) => m.forward(lam, phi),
+            Method::ColUrban(m) => m.forward(lam, phi),
         })
     }
 
@@ -485,6 +511,7 @@ impl Projection {
             Method::NatEarth(m) => m.inverse(xy),
             Method::Wintri(m) => m.inverse(xy),
             Method::Mill(m) => m.inverse(xy),
+            Method::ColUrban(m) => m.inverse(xy),
         };
         self.degrees([lam, phi])
     }
