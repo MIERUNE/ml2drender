@@ -4578,6 +4578,18 @@ pub(crate) fn feature_layer_paint_pad_px(
     Ok(Some(pad))
 }
 
+/// Optional per-layer paint-padding bound for flat-Mercator early culling:
+/// - `Observe(&mut f64)`: full-frame render that will be retained; records the maximum
+///   conservative paint padding across every drawn feature in the layer (`f64::INFINITY` if
+///   unbounded or non-finite).
+/// - `Clip(f64)`: dirty-region redraw reusing that bound (updated with post-mutation
+///   `feature-state` pads) so data-driven and `feature-state`-sized layers can cull off-clip
+///   features before building `BucketFeature`s or evaluating `PaintScan`.
+pub(crate) enum PaintPadHint<'a> {
+    Observe(&'a mut f64),
+    Clip(f64),
+}
+
 pub use line::{draw_line, query_line, query_line_subset};
 
 // A map-aligned circle on a globe uses the same subdivided tangent plane
@@ -4665,6 +4677,7 @@ pub fn draw_circle(
     ctx: &Ctx,
     tiles: &[TileFeatures],
     mut index: Option<&mut crate::FeatureIndex>,
+    mut pad_hint: Option<PaintPadHint<'_>>,
     #[cfg(feature = "scene-capture")] mut scene: Option<&mut crate::Scene>,
 ) {
     if let Some(index) = &mut index {
@@ -4725,6 +4738,21 @@ pub fn draw_circle(
     .flatten();
     #[cfg(feature = "scene-capture")]
     let const_circle_size = if scene.is_some() { None } else { const_circle_size };
+    if let Some(PaintPadHint::Observe(max_pad)) = &mut pad_hint {
+        if transitioning || ctx.transform.is_projected() {
+            **max_pad = f64::INFINITY;
+        } else if let Some(pad) = const_circle_size {
+            **max_pad = max_pad.max(pad);
+        }
+    }
+    let clip_pad_px = const_circle_size.or_else(|| match &pad_hint {
+        Some(PaintPadHint::Clip(pad)) if !transitioning && !ctx.transform.is_projected() && pad.is_finite() => {
+            Some(*pad)
+        }
+        _ => None,
+    });
+    #[cfg(feature = "scene-capture")]
+    let clip_pad_px = if scene.is_some() { None } else { clip_pad_px };
     let names = ctx.images.names();
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
@@ -4847,10 +4875,11 @@ pub fn draw_circle(
             index.finish_feature(tf, f);
         }
     };
+    let observe_per_feature = matches!(pad_hint, Some(PaintPadHint::Observe(_))) && const_circle_size.is_none();
     let mut batches = Vec::new();
     for tf in tiles {
         let tr = ctx.translate(layer, "circle", &tf.tile);
-        let raw_bounds = match const_circle_size.map(|pad| circle_raw_clip(ctx, tf, tr, target.clip, pad)) {
+        let raw_bounds = match clip_pad_px.map(|pad| circle_raw_clip(ctx, tf, tr, target.clip, pad)) {
             Some(RawTileClip::Empty) => continue,
             Some(RawTileClip::Bounds(b)) => Some(b),
             Some(RawTileClip::All) | None => None,
@@ -4864,8 +4893,8 @@ pub fn draw_circle(
             let plan = layer.circle_plan.get_or_init(|| Box::new(layer.property_plan(KEYS)));
             scan = Some(PaintScan::new(ctx, layer, plan, &env));
         }
-        let eval_paint = |scan: &mut Option<PaintScan<'_>>, f: &BucketFeature| {
-            if let Some(p) = shared {
+        let mut eval_paint = |scan: &mut Option<PaintScan<'_>>, f: &BucketFeature| {
+            let p = if let Some(p) = shared {
                 p
             } else if transitioning {
                 let row = KEYS.map(|k| ctx.paint(layer, k, Some(f), &tf.tile));
@@ -4873,7 +4902,14 @@ pub fn draw_circle(
             } else {
                 let scan = scan.as_mut().expect("circle scan initialized");
                 paint_from(scan.evaluate(f))
+            };
+            if observe_per_feature && let Some(PaintPadHint::Observe(max_pad)) = &mut pad_hint {
+                match circle_paint_pad_px(f64::from(p.radius), f64::from(p.stroke_width), dpr) {
+                    Some(pad) => **max_pad = max_pad.max(pad),
+                    None => **max_pad = f64::INFINITY,
+                }
             }
+            p
         };
         if sort_tiles {
             let paints: Vec<CirclePaint> = features.iter().map(|f| eval_paint(&mut scan, f)).collect();

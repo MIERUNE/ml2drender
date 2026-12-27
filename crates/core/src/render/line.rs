@@ -1631,6 +1631,7 @@ pub fn draw_line(
     has_gradient: bool,
     has_pattern: bool,
     mut queries: Option<&mut crate::FeatureIndex>,
+    mut pad_hint: Option<super::PaintPadHint<'_>>,
     #[cfg(feature = "scene-capture")] mut scene: Option<&mut crate::Scene>,
 ) {
     if let Some(index) = &mut queries {
@@ -1923,40 +1924,19 @@ pub fn draw_line(
             continue;
         }
 
-        // Start on the first drawable tile and reuse the scan at this paint zoom.
-        if !shared_paint && !transitioning && scan.is_none() {
-            let plan = layer.line_plan.get_or_init(|| Box::new(layer.property_plan(keys)));
-            scan = Some(super::PaintScan::new(ctx, layer, plan, &env));
-        }
-        let mut feature_paint = |f: &BucketFeature| {
-            if shared.is_some() {
-                return shared;
-            }
-            if transitioning {
-                return paint(Some(f));
-            }
-            let scan = scan.as_mut().expect("line scan initialized");
-            let row = scan.evaluate(f);
-            let opacity = num(&row[0]);
-            let values = if opacity < MIN_OPACITY {
-                None
-            } else {
-                let [width, gap, offset, blur] = [1, 2, 3, 4].map(|i| num(&row[i]));
-                Some(LinePaint { opacity, width, gap, offset, blur, c: color(&row[5], opacity) })
-            };
-            #[cfg(test)]
-            assert_eq!(values, paint(Some(f)), "{}", layer.id());
-            values
-        };
-
-        // Conservative flat-Mercator clip box when stroke geometry is feature-constant
-        // (lets us skip PaintScan and dash lookups for off-clip features).
-        let tile_miter = (clip_inv.is_some()
+        // Conservative flat-Mercator clip box when stroke geometry is feature-constant, or when
+        // a retained-frame dirty-region redraw supplies an observed upper-bound padding.
+        let const_line_layout = (clip_inv.is_some()
             && layer.layout(crate::expression::style::Layout::LineJoin).is_feature_constant()
-            && layer.layout(crate::expression::style::Layout::LineMiterLimit).is_feature_constant())
+            && layer.layout(crate::expression::style::Layout::LineMiterLimit).is_feature_constant()
+            && layer.layout(crate::expression::style::Layout::LineRoundLimit).is_feature_constant())
         .then(|| {
             let join = ctx.layout(layer, crate::expression::style::Layout::LineJoin, None, &tf.tile);
-            let limit = num(&ctx.layout(layer, crate::expression::style::Layout::LineMiterLimit, None, &tf.tile));
+            let miter = num(&ctx.layout(layer, crate::expression::style::Layout::LineMiterLimit, None, &tf.tile));
+            let round = num(&ctx.layout(layer, crate::expression::style::Layout::LineRoundLimit, None, &tf.tile));
+            (join, miter, round)
+        });
+        let tile_miter = const_line_layout.as_ref().map(|(join, limit, _)| {
             if join.as_str() == Some("miter") { limit.max(2.0) } else { limit.clamp(2.0, 4.0) }
         });
         let const_line_clip = tile_miter
@@ -1981,7 +1961,59 @@ pub fn draw_line(
                 }
                 clip_inv.as_ref()?.padded((w + g + b + o.abs()) * miter * dpr + 2.5)
             });
-        if let Some(tc) = const_line_clip
+        let effective_line_clip = const_line_clip.or_else(|| match &pad_hint {
+            Some(super::PaintPadHint::Clip(pad)) if !transitioning && pad.is_finite() => {
+                clip_inv.as_ref()?.padded(*pad)
+            }
+            _ => None,
+        });
+        let observe_line_pad = matches!(pad_hint, Some(super::PaintPadHint::Observe(_))) && const_line_clip.is_none();
+        if observe_line_pad
+            && (transitioning || const_line_layout.is_none())
+            && let Some(super::PaintPadHint::Observe(max_pad)) = &mut pad_hint
+        {
+            **max_pad = f64::INFINITY;
+        }
+        // Start on the first drawable tile and reuse the scan at this paint zoom.
+        if !shared_paint && !transitioning && scan.is_none() {
+            let plan = layer.line_plan.get_or_init(|| Box::new(layer.property_plan(keys)));
+            scan = Some(super::PaintScan::new(ctx, layer, plan, &env));
+        }
+        let mut feature_paint = |f: &BucketFeature| {
+            let values = if shared.is_some() {
+                shared
+            } else if transitioning {
+                paint(Some(f))
+            } else {
+                let scan = scan.as_mut().expect("line scan initialized");
+                let row = scan.evaluate(f);
+                let opacity = num(&row[0]);
+                let values = if opacity < MIN_OPACITY {
+                    None
+                } else {
+                    let [width, gap, offset, blur] = [1, 2, 3, 4].map(|i| num(&row[i]));
+                    Some(LinePaint { opacity, width, gap, offset, blur, c: color(&row[5], opacity) })
+                };
+                #[cfg(test)]
+                assert_eq!(values, paint(Some(f)), "{}", layer.id());
+                values
+            };
+            if observe_line_pad
+                && let Some(v) = values
+                && let Some(super::PaintPadHint::Observe(max_pad)) = &mut pad_hint
+                && let Some((join, miter, round)) = &const_line_layout
+            {
+                let p1 = super::line_paint_pad_px(v.width, v.gap, v.offset, v.blur, join.as_str(), *miter, *round, dpr);
+                let p2 = tile_miter
+                    .map(|m| (v.width.max(0.0) + v.gap.max(0.0) + v.blur.max(0.0) + v.offset.abs()) * m * dpr + 2.5);
+                match (p1, p2) {
+                    (Some(a), Some(b)) if b.is_finite() => **max_pad = max_pad.max(a.max(b)),
+                    _ => **max_pad = f64::INFINITY,
+                }
+            }
+            values
+        };
+        if let Some(tc) = effective_line_clip
             && bucket.bounds[0] <= bucket.bounds[2]
             && !super::bounds_overlap(
                 [
@@ -2013,7 +2045,7 @@ pub fn draw_line(
             let LineGeom::Raw(raw) = &*geom else { unreachable!() };
             let mut all_handled = true;
             for (li, &fl) in raw.lines.iter().enumerate() {
-                if let Some(tc) = const_line_clip
+                if let Some(tc) = effective_line_clip
                     && !bounds_i16_overlap(fl.bounds, tc)
                 {
                     continue;
@@ -2094,7 +2126,7 @@ pub fn draw_line(
             .flatten()
             .map(|w| tess.crs_points(|p| w.to_crs(p)));
         for (i, &fl) in tess.lines.iter().enumerate().skip(fallback_from) {
-            if let Some(tc) = const_line_clip
+            if let Some(tc) = effective_line_clip
                 && !bounds_i16_overlap(fl.bounds, tc)
             {
                 continue;
@@ -3447,6 +3479,7 @@ mod tests {
             false,
             false,
             None,
+            None,
             #[cfg(feature = "scene-capture")]
             None,
         );
@@ -3491,6 +3524,7 @@ mod tests {
                 22.,
                 false,
                 false,
+                None,
                 None,
                 #[cfg(feature = "scene-capture")]
                 None,
@@ -3542,6 +3576,7 @@ mod tests {
                 false,
                 false,
                 None,
+                None,
                 #[cfg(feature = "scene-capture")]
                 None,
             );
@@ -3582,6 +3617,7 @@ mod tests {
                 22.,
                 false,
                 false,
+                None,
                 None,
                 #[cfg(feature = "scene-capture")]
                 None,
@@ -3649,6 +3685,7 @@ mod tests {
                 22.,
                 false,
                 false,
+                None,
                 None,
                 #[cfg(feature = "scene-capture")]
                 None,
