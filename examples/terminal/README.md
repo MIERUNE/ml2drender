@@ -47,7 +47,7 @@ To change providers, set `sources.omt.url` to an OpenMapTiles-compatible TileJSO
 
 [OpenFreeMap](https://openfreemap.org/) © [OpenMapTiles](https://openmaptiles.org/) · Data from [OpenStreetMap](https://www.openstreetmap.org/copyright). Retain these credits when sharing output. The terminal view does not display source attribution automatically.
 
-Land use and land cover provide background colors. Forests, grassland, farmland, wetlands, sand, rock and ice remain visible inside park boundaries. Building footprints appear at z14 and outlines at z17. Roads and railways draw above these surfaces. The terminal omits a whole label if a later opaque background or solid fill covers the center of any of its cells. Holes and rectangular clips leave room for labels. Translucent fills do not tint the text.
+Land use and land cover provide background colors. Forests, grassland, farmland, wetlands, sand, rock and ice remain visible inside park boundaries. Building footprints appear at z14 and outlines at z17. Roads and railways draw above these surfaces. Motorways appear bright green below z5, sepia from z5 up to z6, and bright green again at z6 and above. The terminal omits a whole label if a later opaque background or solid fill covers the center of any of its cells. Holes and rectangular clips leave room for labels. Translucent fills do not tint the text.
 
 ### Globe view
 

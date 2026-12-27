@@ -111,7 +111,7 @@
       "id":"expressways","type":"line","source":"omt","source-layer":"transportation",
       "filter":["==","class","motorway"],
       "paint":{
-        "line-color":["step",["zoom"],"#c9893e",6,"#38dc5c"],
+        "line-color":["step",["zoom"],"#38dc5c",5,"#c9893e",6,"#38dc5c"],
         "line-width":["interpolate",["linear"],["zoom"],6,1,11,2,13,3]
       }
     },
