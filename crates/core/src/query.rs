@@ -17,7 +17,10 @@ use serde_core::{
     Deserialize, Serialize, Serializer,
     ser::{SerializeSeq, SerializeStruct},
 };
-use std::{rc::Rc, sync::Arc};
+use std::{
+    rc::Rc,
+    sync::{Arc, OnceLock},
+};
 
 // A new consumer must retain the same properties as a freshly compiled style.
 pub(super) fn supports_layer(ty: &crate::LayerType) -> bool {
@@ -259,6 +262,9 @@ pub(crate) struct LayerIndex {
     masks: Vec<crate::render::raster::Mask>,
     cells: HashMap<(u32, u32), Vec<usize>>,
     large: Vec<usize>,
+    /// Lazy state-key → record-index map, built only on the first `feature-state` lookup
+    /// on a large retained layer so repeated hover highlights are O(1).
+    by_state_key: OnceLock<HashMap<String, Vec<usize>>>,
 }
 
 impl LayerIndex {
@@ -284,6 +290,54 @@ impl LayerIndex {
             masks: Vec::new(),
             cells: HashMap::default(),
             large: Vec::new(),
+            by_state_key: OnceLock::new(),
+        }
+    }
+
+    /// Append padded output-pixel rectangles covering every indexed shape matching `state_key`.
+    pub(crate) fn bounds_for_state_key(
+        &self,
+        state_key: &str,
+        extra_pad: f64,
+        clip: [usize; 4],
+        out: &mut Vec<[usize; 4]>,
+    ) {
+        if self.records.is_empty() {
+            return;
+        }
+        let mut push_record = |rec: &Record| {
+            for shape in &self.shapes[rec.shapes.clone()] {
+                let [sx0, sy0, sx1, sy1] = shape.bounds();
+                let x0 = (sx0 - extra_pad).floor().clamp(clip[0] as f64, clip[2] as f64) as usize;
+                let y0 = (sy0 - extra_pad).floor().clamp(clip[1] as f64, clip[3] as f64) as usize;
+                let x1 = (sx1 + extra_pad).ceil().clamp(clip[0] as f64, clip[2] as f64) as usize;
+                let y1 = (sy1 + extra_pad).ceil().clamp(clip[1] as f64, clip[3] as f64) as usize;
+                if x0 < x1 && y0 < y1 {
+                    out.push([x0, y0, x1, y1]);
+                }
+            }
+        };
+        if self.records.len() <= 256 {
+            for rec in &self.records {
+                if rec.id.as_ref().is_some_and(|id| id.state_key().as_ref() == state_key) {
+                    push_record(rec);
+                }
+            }
+            return;
+        }
+        let map = self.by_state_key.get_or_init(|| {
+            let mut by_key: HashMap<String, Vec<usize>> = HashMap::default();
+            for (idx, rec) in self.records.iter().enumerate() {
+                if let Some(id) = &rec.id {
+                    by_key.entry(id.state_key().into_owned()).or_default().push(idx);
+                }
+            }
+            by_key
+        });
+        if let Some(indices) = map.get(state_key) {
+            for &idx in indices {
+                push_record(&self.records[idx]);
+            }
         }
     }
 

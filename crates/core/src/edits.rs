@@ -470,7 +470,7 @@ impl Renderer {
         source.buckets.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
         self.glyph_urls.get_mut().clear();
         *self.glyph_plan.get_mut() = None;
-        self.seen_geojson_edit = true;
+        self.seen_interactive_edit = true;
         // Refresh placement and pixels (or record bounded dirty rectangles on a retained
         // fixed-camera frame) while retaining cross-tile matching and raster transitions.
         if !self.record_geojson_dirty(id, dirty.bounds()) {
