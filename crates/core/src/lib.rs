@@ -940,7 +940,9 @@ struct RetainedFrame {
     layer_max_pad: Vec<f64>,
 }
 
-/// Merge overlapping or touching physical-pixel rectangles `[x0, y0, x1, y1]`.
+/// Merge strictly overlapping physical-pixel rectangles `[x0, y0, x1, y1]`, as well as
+/// edge-adjacent rectangles that share an exact X or Y span (never merging disjoint L-shaped
+/// strips into their full bounding box).
 fn coalesce_dirty_rects(rects: &mut Vec<[usize; 4]>) {
     let mut changed = true;
     while changed {
@@ -951,7 +953,10 @@ fn coalesce_dirty_rects(rects: &mut Vec<[usize; 4]>) {
             while j < rects.len() {
                 let a = rects[i];
                 let b = rects[j];
-                if a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3] {
+                let overlaps = a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+                let shares_edge = (a[0] == b[0] && a[2] == b[2] && (a[1] == b[3] || b[1] == a[3]))
+                    || (a[1] == b[1] && a[3] == b[3] && (a[0] == b[2] || b[0] == a[2]));
+                if overlaps || shares_edge {
                     rects[i] = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
                     rects.swap_remove(j);
                     changed = true;
@@ -2356,6 +2361,135 @@ impl Renderer {
         self.finish_dirty_rects(rf, rects)
     }
 
+    /// Whether every visible style layer at the current zoom is eligible for exact integer-pixel
+    /// scroll blitting (solid background, solid fill, solid line, or circle — no symbols, rasters,
+    /// DEMs, heatmaps, patterns, gradients, or rounded fill corners).
+    fn scroll_blit_layers_eligible(&self) -> bool {
+        use expression::style::Paint;
+        let vis_ctx = self.eval_context(self.transform.zoom);
+        for layer in &self.style.layers {
+            if layer.is_hidden(&vis_ctx) {
+                continue;
+            }
+            let props = layer.paint_properties();
+            match layer.layer_type() {
+                LayerType::Background => {
+                    if props.is_set(Paint::BackgroundPattern) {
+                        return false;
+                    }
+                }
+                LayerType::Circle => {}
+                LayerType::Fill => {
+                    if props.is_set(Paint::FillPattern) || props.is_set(Paint::FillRoundedCornerDistance) {
+                        return false;
+                    }
+                }
+                LayerType::Line => {
+                    if props.is_set(Paint::LinePattern) || props.is_set(Paint::LineGradient) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Attempt to preserve a clean retained frame across a pure flat-Mercator integer-pixel pan
+    /// by shifting `rf.pixels` in place and marking only the newly exposed 1–2 border strips as
+    /// dirty rectangles. Returns `false` if any exactness precondition fails (dropping `rf` cleanly).
+    fn try_scroll_blit(&mut self, mut rf: Box<RetainedFrame>, old_t: &Transform) -> bool {
+        if rf.dirty.is_some()
+            || !rf.dirty_sources.is_empty()
+            || !rf.dirty_query_layers.is_empty()
+            || self.fades.is_some()
+            || self.raster_fades.is_some()
+            || !self.can_record_dirty_on(&rf)
+            || !self.scroll_blit_layers_eligible()
+        {
+            return false;
+        }
+        let new_t = &self.transform;
+        if old_t.zoom != new_t.zoom
+            || old_t.bearing_deg != new_t.bearing_deg
+            || old_t.pixel_ratio != new_t.pixel_ratio
+            || old_t.width != new_t.width
+            || old_t.height != new_t.height
+            || old_t.identity != new_t.identity
+        {
+            return false;
+        }
+        let old_s = old_t.world_to_screen(old_t.center);
+        let new_s = new_t.world_to_screen(old_t.center);
+        let dx_f = new_s[0] - old_s[0];
+        let dy_f = new_s[1] - old_s[1];
+        if !(dx_f.is_finite() && dy_f.is_finite()) {
+            return false;
+        }
+        let dx = dx_f.round();
+        let dy = dy_f.round();
+        if (dx_f - dx).abs() > 1e-4 || (dy_f - dy).abs() > 1e-4 {
+            return false;
+        }
+        let (sx, sy) = (dx as isize, dy as isize);
+        if sx == 0 && sy == 0 {
+            return false;
+        }
+        let (w, h) = (rf.w, rf.h);
+        let (ax, ay) = (sx.unsigned_abs(), sy.unsigned_abs());
+        if ax >= w || ay >= h {
+            return false;
+        }
+        let overlap = (w - ax) * (h - ay);
+        if w * h - overlap > w * h / 2 {
+            return false;
+        }
+        let copy_w = w - ax;
+        let src_x0 = if sx < 0 { ax } else { 0 };
+        let dst_x0 = if sx > 0 { ax } else { 0 };
+        let shift_row = |pixels: &mut [[u8; 4]], src_y: usize, dst_y: usize| {
+            let src_start = src_y * w + src_x0;
+            let dst_start = dst_y * w + dst_x0;
+            pixels.copy_within(src_start..src_start + copy_w, dst_start);
+        };
+        if sy > 0 {
+            for dst_y in (ay..h).rev() {
+                shift_row(&mut rf.pixels, dst_y - ay, dst_y);
+            }
+        } else {
+            for dst_y in 0..(h - ay) {
+                shift_row(&mut rf.pixels, dst_y + ay, dst_y);
+            }
+        }
+        let mut rects = Vec::with_capacity(2);
+        let (y_lo, y_hi) = if sy > 0 {
+            rects.push([0, 0, w, ay]);
+            (ay, h)
+        } else if sy < 0 {
+            rects.push([0, h - ay, w, h]);
+            (0, h - ay)
+        } else {
+            (0, h)
+        };
+        if sx > 0 {
+            rects.push([0, y_lo, ax, y_hi]);
+        } else if sx < 0 {
+            rects.push([w - ax, y_lo, w, y_hi]);
+        }
+        rf.tile_id_indexes.clear();
+        // Newly exposed tiles may contain features larger than previously observed data-driven sizes.
+        rf.layer_max_pad.fill(f64::INFINITY);
+        if self.queries_enabled {
+            let vis_ctx = self.eval_context(new_t.zoom);
+            for (i, layer) in self.style.layers.iter().enumerate() {
+                if !layer.is_hidden(&vis_ctx) && query::supports_layer(layer.layer_type()) {
+                    rf.dirty_query_layers.insert(i, DirtyFeatures::All);
+                }
+            }
+        }
+        self.finish_dirty_rects(rf, rects)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_dirty_regions(
         &mut self,
@@ -2725,9 +2859,32 @@ impl Renderer {
                 self.output_space = None;
             }
         }
+        let same_pan_params = prev_view.is_some_and(|pv| {
+            self.projected.is_none()
+                && !tiled
+                && !view.tiled
+                && pv.zoom == view.zoom
+                && pv.bearing == view.bearing
+                && pv.width == view.width
+                && pv.height == view.height
+                && pv.pixel_ratio == view.pixel_ratio
+                && pv.margin == 0
+                && view.margin == 0
+        });
+        let old_transform = same_pan_params.then(|| self.transform.clone());
+        let saved_rf = if same_pan_params { self.retained_frame.take() } else { None };
         self.sync_pixel_ratio(view.pixel_ratio);
         self.clock += 1;
         self.apply_style_projection(view);
+        if let Some(old_t) = old_transform
+            && self.projected.is_none()
+            && self.scroll_blit_layers_eligible()
+        {
+            self.seen_interactive_edit = true;
+            if let Some(rf) = saved_rf {
+                let _ = self.try_scroll_blit(rf, &old_t);
+            }
+        }
     }
 
     fn sync_pixel_ratio(&mut self, pixel_ratio: f64) {
@@ -14347,5 +14504,114 @@ mod tests {
             fresh_dd.take_feature_index().unwrap().query_json(full_req).unwrap(),
             "step 4 dd GeoJSON query mismatch"
         );
+    }
+
+    #[test]
+    fn scroll_blit_integer_pans_match_fresh_renders() {
+        let mut pts = Vec::new();
+        let mut polys = Vec::new();
+        let mut lines = Vec::new();
+        for i in 0..400 {
+            let lng = 0.001 + (i % 20) as f64 * 0.00045;
+            let lat = 51.499 + (i / 20) as f64 * 0.00035;
+            pts.push(serde_json::json!({"type":"Feature","id":i+1,"properties":{},"geometry":{"type":"Point","coordinates":[lng,lat]}}));
+            let d = 0.00018;
+            polys.push(serde_json::json!({"type":"Feature","id":i+1,"properties":{},"geometry":{"type":"Polygon","coordinates":[[[lng,lat],[lng+d,lat],[lng+d,lat+d],[lng,lat+d],[lng,lat]]]}}));
+            lines.push(serde_json::json!({"type":"Feature","id":i+1,"properties":{},"geometry":{"type":"LineString","coordinates":[[lng,lat],[lng+d,lat+d]]}}));
+        }
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {
+                "pts": {"type": "geojson", "data": {"type": "FeatureCollection", "features": pts}},
+                "polys": {"type": "geojson", "data": {"type": "FeatureCollection", "features": polys}},
+                "lines": {"type": "geojson", "data": {"type": "FeatureCollection", "features": lines}}
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#ffffff"}},
+                {"id": "poly-l", "type": "fill", "source": "polys", "paint": {"fill-color": "#68d391", "fill-opacity": 0.6}},
+                {"id": "line-l", "type": "line", "source": "lines", "paint": {"line-color": "#ed8936", "line-width": 2.0}},
+                {"id": "pt-l", "type": "circle", "source": "pts", "paint": {"circle-radius": 3.5, "circle-color": "#3182ce", "circle-opacity": 0.65}}
+            ]
+        })
+        .to_string();
+
+        let pan_by = |base: View, dx_px: f64, dy_px: f64| -> View {
+            let t = Transform::new(
+                base.center,
+                base.zoom,
+                base.bearing,
+                base.width as f64,
+                base.height as f64,
+                base.pixel_ratio,
+            );
+            let (sin, cos) = (-t.bearing_rad).sin_cos();
+            let dcx = (-dx_px / base.pixel_ratio) * cos - (-dy_px / base.pixel_ratio) * sin;
+            let dcy = (-dx_px / base.pixel_ratio) * sin + (-dy_px / base.pixel_ratio) * cos;
+            let cx = (t.center[0] + dcx) / t.world_size;
+            let cy = (t.center[1] + dcy) / t.world_size;
+            let lng = cx * 360.0 - 180.0;
+            let lat = tile::mercator_lat(cy);
+            View { center: [lng, lat], ..base }
+        };
+
+        let full_req = r#"{"bounds":[0,0,256,256]}"#;
+        for (bearing, queryable) in [(0.0, false), (0.0, true), (20.0, false)] {
+            let v0 = View {
+                center: [0.0055, 51.503],
+                zoom: 14.0,
+                bearing,
+                width: 256,
+                height: 256,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            };
+            let mut r = Renderer::new(&style, v0).unwrap();
+            if queryable {
+                r.enable_feature_queries();
+            }
+            // Frame 0: cold render does NOT retain RetainedFrame.
+            let _ = r.render().unwrap();
+            assert!(r.retained_frame.is_none());
+            // First pan enables retention on Frame 1.
+            let mut cur = pan_by(v0, -8.0, 0.0);
+            r.set_view(cur);
+            let _ = r.render().unwrap();
+            assert!(r.retained_frame.is_some());
+
+            // Subsequent integer pans (east, west, south, north, diagonal) must hit scroll blitting
+            // and match a fresh render within at most 1/255 ULP rounding (0 diff on circles).
+            for (dx, dy) in [(-8.0, 0.0), (12.0, 0.0), (0.0, -6.0), (0.0, 10.0), (-8.0, 6.0)] {
+                cur = pan_by(cur, dx, dy);
+                r.set_view(cur);
+                assert!(
+                    r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some(),
+                    "bearing={bearing} q={queryable} pan ({dx},{dy}) should use scroll blit"
+                );
+                let px = r.render().unwrap();
+                let idx = r.take_feature_index();
+                let mut fresh = Renderer::new(&style, cur).unwrap();
+                if queryable {
+                    fresh.enable_feature_queries();
+                }
+                let fpx = fresh.render().unwrap();
+                let max_ch_diff = px.iter().zip(&fpx).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+                let diff_px =
+                    px.as_chunks::<4>().0.iter().zip(fpx.as_chunks::<4>().0.iter()).filter(|(a, b)| a != b).count();
+                assert!(
+                    max_ch_diff <= 1 && diff_px <= 2,
+                    "bearing={bearing} q={queryable} pan ({dx},{dy}) mismatch: max_ch_diff={max_ch_diff}, diff_px={diff_px}"
+                );
+                if let (Some(got), Some(exp)) = (idx, fresh.take_feature_index()) {
+                    assert_eq!(got.query_json(full_req).unwrap(), exp.query_json(full_req).unwrap());
+                }
+            }
+            // Fractional pan (+8.5px) must NOT scroll blit (no blur) and matches fresh byte-for-byte.
+            cur = pan_by(cur, -8.5, 0.0);
+            r.set_view(cur);
+            assert!(r.retained_frame.is_none(), "fractional pan must drop retained frame");
+            let px = r.render().unwrap();
+            assert_eq!(px, Renderer::new(&style, cur).unwrap().render().unwrap());
+        }
     }
 }
