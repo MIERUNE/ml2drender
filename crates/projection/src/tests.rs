@@ -896,3 +896,32 @@ fn rows_from_sines_match_the_projection() {
         }
     }
 }
+
+#[test]
+fn azimuthal_equidistant_drawing_inverse_matches_the_exact_geodesics() {
+    let b = 6378137.0 * (1.0 - 1.0 / 298.257223563);
+    for lat_0 in [0.0, 1e-3, 30.0, -45.0, 52.3, 89.0, 90.0, -90.0] {
+        let p =
+            Projection::from_proj_string(&format!("+proj=aeqd +lat_0={lat_0} +lon_0=20 +a=6378137 +rf=298.257223563"))
+                .unwrap();
+        // Around the origin, across the map, on both sides of the switch to `inverse` and past the rim.
+        for r in [0.0, 1e-9, 1e-5, 0.01, 0.5, 1.5, 2.5, 2.899, 2.901, 3.1, PI - 1e-4, PI + 1e-6, 4.0] {
+            for i in 0..360 {
+                let (sin, cos) = (i as f64).to_radians().sin_cos();
+                let xy = [r * b * sin, r * b * cos];
+                let (exact, fast) = (p.inverse(xy), p.inverse_approx(xy));
+                assert_eq!(exact.is_some(), fast.is_some(), "{lat_0} {r} {i}");
+                if let (Some(e), Some(f)) = (exact, fast) {
+                    // Chord between the two, in units of the radius: longitudes mean nothing at a pole.
+                    let v = |[lng, lat]: [f64; 2]| {
+                        let ((a, b), (c, d)) = (lng.to_radians().sin_cos(), lat.to_radians().sin_cos());
+                        [d * a, d * b, c]
+                    };
+                    let (e3, f3) = (v(e), v(f));
+                    let d = (0..3).map(|k| (e3[k] - f3[k]).powi(2)).sum::<f64>().sqrt() * 6378137.0;
+                    assert!(d < 5e-3, "{lat_0} {r} {i}: {d} m");
+                }
+            }
+        }
+    }
+}

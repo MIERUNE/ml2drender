@@ -10179,6 +10179,67 @@ mod tests {
     }
 
     #[test]
+    fn moved_edge_triangles_match_fresh_renders() {
+        use projection::test_crs::{WGS84, projected};
+        // Land across the edge of the map, and the antimeridian.
+        let style = r##"{"version": 8, "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
+            {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-178, -80], [178, -80], [178, 80], [60, 30], [-178, 80], [-178, -80]]]}},
+            {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[150, -20], [210, -20], [210, 30], [150, 30], [150, -20]]]}}
+        ]}}}, "layers": [
+            {"id": "a", "type": "fill", "source": "g", "paint": {"fill-color": "#2266cc", "fill-opacity": 0.6}},
+            {"id": "b", "type": "fill", "source": "g", "paint": {"fill-color": "#cc6622", "fill-opacity": 0.3, "fill-translate": [12, -8]}}
+        ]}"##;
+        for (method, lat) in [
+            ("Orthographic", Some(35.0)),
+            ("Azimuthal Equidistant", Some(30.0)),
+            ("Lambert Azimuthal Equal Area", Some(-20.0)),
+            ("Gnomonic", Some(40.0)),
+            ("Robinson", None),
+        ] {
+            let mut params = vec![("Longitude of natural origin", 40.0)];
+            params.extend(lat.map(|v| ("Latitude of natural origin", v)));
+            let projjson = projected(method, WGS84, &params);
+            // Pans, then a zoom, a bearing and pans with it, ending at a zoom too slow to notice in one step.
+            let view = |[x, y]: [f64; 2], half: f64, bearing: f64| reproject::ProjectedView {
+                projjson: projjson.clone(),
+                bbox: [x - half, y - half, x + half, y + half],
+                bearing,
+                width: 96,
+                height: 96,
+                pixel_ratio: 1.0,
+                margin: 4,
+                tiled: false,
+            };
+            let mut views = vec![
+                view([0.0, 0.0], 9e6, 0.0),
+                view([1.2345e6, -7.7e5], 9e6, 0.0),
+                view([3.1e6, 2.3e6], 9e6, 0.0),
+                view([3.1e6, 2.3e6], 7e6, 0.0),
+                view([3.1e6, 2.3e6], 7e6, 25.0),
+                view([-2.0e6, 1.1e6], 7e6, 25.0),
+            ];
+            if method == "Orthographic" {
+                views.extend((1..=20).map(|i| view([-2.0e6, 1.1e6], 7e6 * (1.0 + 2e-5 * i as f64), 25.0)));
+            }
+            let start = View::tile(0, 0, 0, 96);
+            let mut reused = Renderer::new(style, start).unwrap();
+            let last = views.len() - 1;
+            for (i, v) in views.iter().enumerate() {
+                reused.set_projected_view(v).unwrap();
+                let got = reused.render().unwrap();
+                if i > 5 && i != last {
+                    continue;
+                }
+                let mut fresh = Renderer::new(style, start).unwrap();
+                fresh.set_projected_view(v).unwrap();
+                let expected = fresh.render().unwrap();
+                let off = got.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(off <= Some(1), "{method} view {i}: {off:?}");
+            }
+        }
+    }
+
+    #[test]
     fn style_globe_projection_renders_disk_and_transitions_to_mercator() {
         let globe_style = r##"{
             "version": 8,

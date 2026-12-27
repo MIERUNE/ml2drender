@@ -1254,12 +1254,29 @@ type EdgeCacheKey = (usize, i32, [u64; 2]);
 type EdgeMesh = (Vec<[f64; 2]>, Vec<usize>);
 
 /// Single-camera cache of `edge_triangles` meshes on a `FillBucket`.
-/// Cleared whenever `Warp::screen_key` changes so pan/zoom never grows memory.
+/// Shifted when the camera only moves (`Warp::moved_from`), and cleared on any other change of
+/// `Warp::screen_key`, so that pan/zoom never grows memory.
 #[derive(Default)]
 struct EdgeCache {
     screen_key: u64,
     elements: usize,
     entries: HashMap<EdgeCacheKey, EdgeMesh>,
+    /// Of the camera of `screen_key`.
+    frame: Option<crate::reproject::ScreenFrame>,
+}
+
+impl EdgeCache {
+    /// Follow a camera that moved by `d` pixels. `fill-translate` can change in tile units meanwhile.
+    fn shift(&mut self, d: [f64; 2], tr_key: [u64; 2]) {
+        self.entries.retain(|k, _| k.2 == tr_key);
+        self.elements = 0;
+        for (points, triangles) in self.entries.values_mut() {
+            self.elements += points.len() + triangles.len();
+            for p in points {
+                *p = [p[0] + d[0], p[1] + d[1]];
+            }
+        }
+    }
 }
 
 /// A fill layer's polygons in one tile, triangulated (lazily on Mercator).
@@ -2945,14 +2962,24 @@ pub fn draw_fill(
         let to_screen = |p: [f64; 2]| ctx.transform.world_to_screen(to_world(p));
         let tr_key = if let Some(warp) = ctx.transform.warp() {
             let sk = warp.screen_key();
+            let tr_key = tr.map(|v| (v / ctx.transform.world_size).to_bits());
             if let Some(cache) = edge_cache.as_mut()
                 && cache.screen_key != sk
             {
-                cache.entries.clear();
-                cache.elements = 0;
+                cache.frame = match cache.frame.as_ref().and_then(|f| warp.moved_from(f)) {
+                    Some((d, frame)) => {
+                        cache.shift(d, tr_key);
+                        Some(frame)
+                    }
+                    None => {
+                        cache.entries.clear();
+                        cache.elements = 0;
+                        warp.screen_frame()
+                    }
+                };
                 cache.screen_key = sk;
             }
-            tr.map(|v| (v / ctx.transform.world_size).to_bits())
+            tr_key
         } else {
             [0; 2]
         };
