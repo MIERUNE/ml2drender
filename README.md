@@ -75,10 +75,13 @@ const utm = renderer.projected({
 
 await utm.renderView({ center: [139.767, 35.681], zoom: 6, bearing: 30, width: 800, height: 600 }); // a camera
 await utm.render({ bbox: [300_000, 3_900_000, 500_000, 4_100_000], size: 512 });                     // a box in CRS units
+await utm.render({ bbox: [300_000, 3_900_000, 500_000, 4_100_000], width: 800, height: 600 });      // stretched to an image size
 await utm.renderTile({ z: 3, x: 4, y: 2 });                                                         // a tile of the CRS's grid
 ```
 
 `renderView` takes `center` as lng/lat and a zoom of the `tileMatrixSet` grid. It draws the same area as MapLibre GL JS does with that `center`, `zoom` and `bearing` once the CRS is registered with `addProjection`.
+
+`render` keeps the box's aspect ratio with `size`. With `width` and `height`, the image can have another one: shapes stretch, while line widths, circles, labels, icons and patterns do not.
 
 ### MapLibre GL JS in any CRS
 

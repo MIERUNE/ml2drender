@@ -202,6 +202,10 @@ final class RenderTests: XCTestCase {
         image = try await crs.render(ProjectedBox(minX: 133.125, minY: 32, maxX: 153.125, maxY: 42, size: 64, pixelRatio: 2))
         XCTAssertEqual(at(image, 44, 32), red)
         XCTAssertEqual(at(image, 64, 32), white)
+        // An image of another aspect ratio stretches the box, not the circle (10 pixels in radius).
+        image = try await crs.render(ProjectedBox(minX: 130, minY: 32, maxX: 150, maxY: 42, width: 64, height: 128))
+        XCTAssertEqual([image.width, image.height], [64, 128])
+        XCTAssertEqual([at(image, 32, 64), at(image, 32, 76), at(image, 44, 64)], [red, white, white])
         // An unsupported CRS throws, and Mercator views still draw afterwards.
         let bonne = try renderer.projected(Crs(projjson: json(["type": "ProjectedCRS", "conversion": ["method": ["name": "Bonne"]]])))
         await assertThrows({ try await bonne.render(ProjectedBox(minX: 0, minY: 0, maxX: 1, maxY: 1, size: 64)) }, renderFailed)

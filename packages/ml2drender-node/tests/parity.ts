@@ -179,6 +179,7 @@ const cases: [string, (r: R) => Promise<unknown>][] = [
   ['render', (r) => r.render({ bbox: [-40, 10, 40, 65], size: 256 })],
   ['render across the antimeridian', (r) => r.render({ bbox: [170, -10, -170, 10], size: 128 })],
   ['projected render', (r) => r.projected({ projjson: lcc }).render({ bbox: [-3e6, -1e6, 3e6, 4e6], size: 256 })],
+  ['projected render, stretched', (r) => r.projected({ projjson: lcc }).render({ bbox: [-3e6, -1e6, 3e6, 4e6], width: 150, height: 250 })],
   ['projected renderTile', (r) => r.projected({ projjson: lcc, tileMatrixSet: grid }).renderTile({ z: 1, x: 1, y: 0 })],
   ['projected renderView', (r) => r.projected({ projjson: lcc, tileMatrixSet: grid }).renderView({ center: [0, 40], zoom: 1, bearing: -20, width: 200, height: 150 })],
   ['projected project/unproject round-trip', async (r) => {

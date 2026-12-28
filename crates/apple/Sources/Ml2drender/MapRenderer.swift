@@ -103,8 +103,11 @@ public struct LngLatBox: Sendable, Hashable {
 /// A box of a CRS (see ``MapRenderer/projected(_:)``).
 ///
 /// The box is in CRS units (degrees for longlat), easting/longitude as x whatever the CRS's axis order, with the
-/// CRS's y axis up. The image has the box's aspect ratio and `size` CSS pixels on its long side. `pixelRatio` and
-/// `margin` are those of ``View``. For a rotated view, use ``ProjectedRenderer/renderView(_:)``.
+/// CRS's y axis up. The image has the box's aspect ratio and `size` CSS pixels on its long side, or is `width` x
+/// `height` CSS pixels. If the aspect ratio of the latter is not the box's, CRS units are scaled differently in x and
+/// y: shapes stretch, while line widths, circles, labels, icons and patterns do not. The style's zoom is that
+/// of the geometric mean of the two scales. `pixelRatio` and `margin` are those of ``View``. For a rotated view, use
+/// ``ProjectedRenderer/renderView(_:)``.
 ///
 /// Vector layers are drawn with projected vertices; raster, hillshade and color-relief are rendered in Web Mercator
 /// and warped.
@@ -113,16 +116,37 @@ public struct ProjectedBox: Sendable, Hashable {
     public var minY: Double
     public var maxX: Double
     public var maxY: Double
-    public var size: Int
+    public var imageSize: ImageSize
     public var pixelRatio: Double
     public var margin: Int
 
+    /// The CSS pixels of the image of a box.
+    public enum ImageSize: Sendable, Hashable {
+        /// The box's aspect ratio, with this many pixels on the long side.
+        case longSide(Int)
+        case exact(width: Int, height: Int)
+    }
+
     public init(minX: Double, minY: Double, maxX: Double, maxY: Double, size: Int, pixelRatio: Double = 1, margin: Int = 0) {
+        self.init(minX, minY, maxX, maxY, .longSide(size), pixelRatio, margin)
+    }
+
+    public init(
+        minX: Double, minY: Double, maxX: Double, maxY: Double, width: Int, height: Int, pixelRatio: Double = 1,
+        margin: Int = 0
+    ) {
+        self.init(minX, minY, maxX, maxY, .exact(width: width, height: height), pixelRatio, margin)
+    }
+
+    private init(
+        _ minX: Double, _ minY: Double, _ maxX: Double, _ maxY: Double, _ imageSize: ImageSize, _ pixelRatio: Double,
+        _ margin: Int
+    ) {
         self.minX = minX
         self.minY = minY
         self.maxX = maxX
         self.maxY = maxY
-        self.size = size
+        self.imageSize = imageSize
         self.pixelRatio = pixelRatio
         self.margin = margin
     }
@@ -608,7 +632,11 @@ public struct ProjectedRenderer: Sendable {
     /// Fetch required resources and return a new RGBA image of `box` (CRS units). Throws
     /// ``Ml2drenderError/renderFailed(_:)`` for a CRS the renderer does not support.
     public func render(_ box: ProjectedBox) async throws -> RenderedImage {
-        let (width, height, _) = try fitSize(box.maxX - box.minX, box.maxY - box.minY, box.size)
+        let (width, height): (Int, Int)
+        switch box.imageSize {
+        case .longSide(let size): (width, height, _) = try fitSize(box.maxX - box.minX, box.maxY - box.minY, size)
+        case .exact(let w, let h): (width, height) = (w, h)
+        }
         let bbox = [box.minX, box.minY, box.maxX, box.maxY]
         return try await renderer.draw(
             coreBox(projjson: projjson, bbox: bbox, width: width, height: height, pixelRatio: box.pixelRatio, margin: box.margin)

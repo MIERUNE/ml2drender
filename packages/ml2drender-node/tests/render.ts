@@ -99,6 +99,18 @@ const offCenter = { ...lonLatBox, bbox: [133.125, 32, 153.125, 42] as [number, n
 const at = (rgba: Uint8ClampedArray, x: number, y: number) => [...rgba.subarray((y * 128 + x) * 4, (y * 128 + x) * 4 + 4)];
 const moved20 = (await crs.render(offCenter)).data;
 assert.deepEqual([at(moved20, 44, 32), at(moved20, 64, 32)], [[255, 0, 0, 255], [255, 255, 255, 255]]);
+// An image of another aspect ratio stretches the box, not the circle (10 px in radius).
+{
+  const { size: _, pixelRatio: __, ...box } = lonLatBox;
+  const tall = await crs.render({ ...box, width: 64, height: 128 });
+  assert.deepEqual([tall.width, tall.height], [64, 128]);
+  const at = (x: number, y: number) => [...tall.data.subarray((y * 64 + x) * 4, (y * 64 + x) * 4 + 4)];
+  assert.deepEqual([at(32, 64), at(32, 76), at(44, 64)], [[255, 0, 0, 255], [255, 255, 255, 255], [255, 255, 255, 255]]);
+  assert.deepEqual((await crs.render({ ...box, width: 64, height: 32, pixelRatio: 2 })).data, projected);
+  await assert.rejects(crs.render(box as any), TypeError);
+  await assert.rejects(crs.render({ ...lonLatBox, width: 64, height: 32 } as any), TypeError);
+  await assert.rejects(crs.render({ ...box, width: 64 } as any), RangeError);
+}
 // An unsupported CRS rejects, a first render in a CRS works, and Mercator views still draw afterwards.
 await assert.rejects(renderer.projected({ projjson: { type: 'ProjectedCRS', conversion: { method: { name: 'Bonne' } } } }).render(lonLatBox), /unsupported/);
 assert.throws(() => renderer.projected({ projjson: '+proj=longlat' as any }), TypeError);

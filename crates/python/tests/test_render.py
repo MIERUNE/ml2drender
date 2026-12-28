@@ -241,6 +241,15 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         east = (133.125, 32, 153.125, 42)
         image = await crs.render(ml2drender.ProjectedBox(east, 64, pixel_ratio=2))
         self.assertEqual((at(image, 44, 32), at(image, 64, 32)), (red, white))
+        # An image of another aspect ratio stretches the box, not the circle (10 pixels in radius).
+        tall = ml2drender.ProjectedBox((130, 32, 150, 42), width=64, height=128)
+        image = await crs.render(tall)
+        self.assertEqual((image.width, image.height), (64, 128))
+        self.assertEqual(tall.pixels, (64, 128))
+        self.assertEqual((at(image, 32, 64), at(image, 32, 76), at(image, 44, 64)), (red, white, white))
+        for size in ({}, {"width": 64}, {"size": 64, "width": 64, "height": 64}):
+            with self.assertRaises((TypeError, ValueError)):
+                await crs.render(ml2drender.ProjectedBox((130, 32, 150, 42), **size))
         # An unsupported CRS raises, and Mercator views still draw afterwards.
         bonne = {"type": "ProjectedCRS", "conversion": {"method": {"name": "Bonne"}}}
         with self.assertRaises(RuntimeError):

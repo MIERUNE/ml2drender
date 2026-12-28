@@ -11,7 +11,7 @@ import json
 import math
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple
 
 import httpx
@@ -107,7 +107,10 @@ class ProjectedBox:
 
     ``bbox`` is (min x, min y, max x, max y) in CRS units (degrees for longlat), easting/longitude first whatever
     the CRS's axis order, with the CRS's y axis up. The image has the box's aspect ratio and ``size`` CSS pixels on
-    its long side. ``pixel_ratio`` and ``margin`` are those of :class:`View`. For a rotated view, use
+    its long side, or is ``width`` x ``height`` CSS pixels (give one or the other). If the aspect ratio of the
+    latter is not the box's, CRS units are scaled differently in x and y: shapes stretch, while line widths,
+    circles, labels, icons and patterns do not. The style's zoom is that of the geometric mean of the two scales.
+    ``pixel_ratio`` and ``margin`` are those of :class:`View`. For a rotated view, use
     :meth:`ProjectedRenderer.render_view`.
 
     Vector layers are drawn with projected vertices; raster, hillshade and color-relief are rendered in Web
@@ -115,11 +118,18 @@ class ProjectedBox:
     """
 
     bbox: tuple[float, float, float, float]
-    size: int
+    size: int | None = None
     pixel_ratio: float = 1.0
     margin: int = 0
+    width: int | None = field(default=None, kw_only=True)
+    height: int | None = field(default=None, kw_only=True)
 
     def _css_size(self) -> tuple[int, int]:
+        if (self.size is None) == (self.width is None and self.height is None):
+            raise TypeError("a box takes either size, or width and height")
+        if self.size is None:
+            width, height, _ = _size(self.width, self.height, 1.0)
+            return width, height
         min_x, min_y, max_x, max_y = self.bbox
         width, height, _ = _fit_size(max_x - min_x, max_y - min_y, self.size)
         return width, height
