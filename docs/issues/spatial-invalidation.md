@@ -38,14 +38,14 @@ Each version of the source must have at most 32 internal feature bounds, includi
 
 The renderer redraws everything when it cannot bound the change or when a partial redraw would save little.
 
-- **Camera and output.** The camera or output size changed, the output is a tile or has a margin, the view uses the globe or another projection, the view extends past the edge of the world, or the frame exceeds 4 million pixels (16 MiB).
+- **Camera and output.** The camera changed outside an [eligible pan](#pans), the output size changed, the output is a tile or has a margin, the view uses the globe or another projection, the view extends past the edge of the world, or the frame exceeds 4 million pixels (16 MiB).
 - **Style.** Any visible layer is a heatmap, has layer opacity below 1 or uses a blend mode other than normal.
 - **Edited layers.** The change reaches a symbol layer or a fill with rounded corners. GeoJSON edits also fall back when a circle or line varies in size by feature.
 - **Replaced sources.** Either version exceeds the [limit on internal bounds](#replacing-a-small-geojson-source), or the source is clustered.
 - **Animation.** A fade or paint transition is running.
 - **Extent.** More than eight feature states changed at once, more than eight rectangles remain after merging, or they cover more than half of the frame.
 
-The first interactive edit also draws the whole frame, because a renderer that never edits must not pay for retention. Single images and tile servers keep no extra pixels. They do carry the code. The Wasm size deltas reported in #390, #391 and #392 add up to 54,721 bytes before compression.
+The first interactive edit also draws the whole frame unless an eligible pan has already retained it. Single images and tile servers keep no extra pixels. They do carry the code. The Wasm size deltas reported in #390, #391 and #392 add up to 54,721 bytes before compression.
 
 ## Rules that must hold
 
@@ -73,7 +73,15 @@ A backend that keeps geometry in GPU buffers would need more. It has to learn wh
 
 ### Pans
 
-Clipping to an exposed strip is not enough if the renderer still visits every feature, and [shifted pixels did not always match a fresh draw](../measurements/pan-regions.md) even for whole-pixel moves. Explain that difference first. Then try reusing only the pixels below the first symbol, repainting the exposed strips and placing labels across the whole view. A new tile or a departing fallback can also change pixels inside the overlap. Fractional moves need a separate quality check.
+In the browser demo, a north-up Mercator pan keeps the logical camera exact. While moving, the continuous renderer rounds the cumulative displacement from the last settled view to whole output pixels. At DPR 2 this gives half-CSS-pixel steps and a maximum error of 0.25 CSS pixels per axis. The worker sends the origin and integer displacement to Wasm together with the logical view. Both panes use the driving map's motion state. When motion ends, the renderer uses the exact center again. Ordinary `renderView` calls still use the requested center.
+
+The first eligible shift arms retention. Subsequent shifts can move the overlapping pixels and repaint the exposed strips. For direct pans the core projects from a fixed origin, scales to output pixels, then subtracts the integer offset. Both samples must have the same origin. For ordinary progressive views the core still checks that the projected shift is exactly integral. Even a few billionths of a pixel changed one channel at the edge of a circle.
+
+Direct pans can reuse circles, fills including antialiased and patterned fills, and solid or dashed lines. They compute thin stroke distances independently of the clip and resolve outline ties in the original coordinate system. Ordinary progressive pans retain the narrower eligibility rules for circles and solid fills without antialiasing. Rounded fills, line gradients and patterns, raster layers and patterns on the background still prevent reuse.
+
+Without symbols the renderer checks that neither fade clock has history to advance. If all symbols are above the geometry, the renderer can retain the pixels below them, then place and draw the symbols across the whole viewport. It skips that extra buffer for queryable maps and after interactive editing starts.
+
+[Fractional DPR and road measurements](../measurements/pan-regions.md#fractional-dpr-and-road-edges) show a lower median on Bright, with full redraws when the tile cover changes. A feature from an entering or departing tile can affect the overlap. Before relaxing that check, measure the cost of expanding the dirty area by the painted bounds of those tiles, including feature-dependent widths and translations. Compare against the same pan transform and check the final unsnapped frame separately.
 
 ### Labels, projections and output
 

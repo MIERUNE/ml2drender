@@ -398,6 +398,28 @@ pub unsafe extern "C" fn renderer_set_view(
     unsafe { &mut *r }.set_view(view);
 }
 
+/// Experimental physical-pixel navigation for the continuous browser view.
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_set_pixel_pan(
+    r: *mut Renderer,
+    lng: f64,
+    lat: f64,
+    zoom: f64,
+    width: u32,
+    height: u32,
+    pixel_ratio: f64,
+    origin_lng: f64,
+    origin_lat: f64,
+    dx: i32,
+    dy: i32,
+) {
+    let view = View { center: [lng, lat], zoom, bearing: 0., width, height, pixel_ratio, margin: 0, tiled: false };
+    unsafe { &mut *r }.set_pixel_pan(view, [origin_lng, origin_lat], [dx, dy]);
+}
+
 /// Share small projection meshes across interleaved requests.
 ///
 /// # Safety

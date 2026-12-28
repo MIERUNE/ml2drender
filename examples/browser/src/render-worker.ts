@@ -10,13 +10,15 @@ export type WorkerModule = { kind: 'module'; wasm: WebAssembly.Module; trace?: b
 /** How a pane obtains its glyphs. */
 export interface GlyphOptions { local: boolean; overlap: boolean }
 
+export type ContinuousView = View & { pan?: { origin: View['center']; dx: number; dy: number } };
+
 export type WorkerRequest =
   | { kind: 'init'; continuous?: boolean; glyphs?: GlyphOptions; symbolFadeDuration?: number; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']> }
   | { kind: 'cancel'; generation: number; id: number }
   | { kind: 'clear'; generation: number }
   /** A tile of the Web Mercator grid, or with `crs` of that CRS's grid. */
   | { kind: 'render'; generation: number; id: number; tile: Tile; crs?: Crs }
-  | { kind: 'view'; generation: number; id: number; view: View; crs?: Crs }
+  | { kind: 'view'; generation: number; id: number; view: ContinuousView; crs?: Crs }
   | { kind: 'source'; generation: number; id: number; tile: SourceTile; crs: Crs };
 
 export type WorkerResponse =
@@ -109,7 +111,9 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
       return;
     }
     const target = request.crs ? projection(active, request.crs) : active;
-    const image = request.kind === 'view' ? await target.renderView(request.view, { signal }) : await target.renderTile(request.tile, { signal });
+    const image = request.kind === 'render' ? await target.renderTile(request.tile, { signal })
+      : request.view.pan && !request.crs ? await active.renderPixelPan(request.view, request.view.pan, signal)
+      : await target.renderView(request.view, { signal });
     if (request.generation !== generation) return;
     signal.throwIfAborted();
     const renderMs = performance.now() - started;

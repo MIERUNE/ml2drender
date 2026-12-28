@@ -6,7 +6,7 @@ status: stable
 
 # Pixel reuse and feature counts during a pan
 
-Two controls for [spatial invalidation](../issues/spatial-invalidation.md) isolate different costs. The Berlin replay checks whether translated pixels match a fresh draw. The point replay measures how much work remains when drawing a narrow viewport still visits a dense tile. Neither implements incremental rendering.
+Two controls for [spatial invalidation](../issues/spatial-invalidation.md) isolate different costs. The Berlin replay checks whether translated pixels match a fresh draw. The point replay measures how much work remains when drawing a narrow viewport still visits a dense tile. Both controls predate incremental rendering. The [progressive replay](#progressive-pans-with-labels) below compares two builds with full-size outputs.
 
 ## Can the background move intact?
 
@@ -48,3 +48,90 @@ node docs/measurements/pan-regions.ts
 ```
 
 Both tests retain buckets and advance the renderer clock by 16.67 ms per draw. Nearest-rank times cover the awaited `renderView` call through RGBA delivery in Node. Worker messaging, live I/O and screen presentation are excluded. The Berlin loader uses the same Noto Sans Regular substitution as the continuous benchmark. These checks cover one zoom and density per scene and no concurrent edits.
+
+## Progressive pans with labels
+
+The [labeled replay](pan-symbols.ts) compares the Wasm build at `cb186cb6` with the initial progressive pan changes, before the direct pixel input below, on macOS arm64 and Node 26.13.0. Both renderers use the same camera, data and clock. Each row covers 80 frames at z15.25 and 1660 × 1440 output pixels. All 400 pairs matched in RGBA, loading status and fade status. The timed samples are the 36 eastward steps of eight output pixels. The comparison also covers warm-up, reversals, diagonal motion and a fractional final position.
+
+| Scene | DPR | Fade (ms) | p50 before → after (ms) | p95 before → after (ms) | Wasm memory before → after (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10,000 circles and 40 text anchors | 2 | 180 | 5.14 → 1.94 | 5.71 → 5.87 | 22.31 → 31.44 |
+| Bright, solid fills and symbols | 1 | 180 | 8.98 → 3.94 | 10.12 → 9.65 | 22.38 → 31.50 |
+| Bright, solid fills and symbols | 2 | 180 | 5.42 → 2.78 | 5.88 → 6.21 | 17.69 → 26.81 |
+| Bright, solid fills and symbols | 1 | 0 | 8.67 → 3.58 | 9.37 → 9.39 | 22.38 → 31.50 |
+| Bright, original layers | 1 | 180 | 15.42 → 15.26 | 23.68 → 24.06 | 25.75 → 25.75 |
+
+The simplified Bright removes lines and patterned fills and disables fill antialiasing. The original layers use the full redraw path. Their p95 difference in this single run does not establish a speedup. The loader substitutes Noto Sans Regular and 1× sprites when fixtures are missing. Memory is the size of each Wasm linear memory after the run. One retained premultiplied background at this resolution occupies 9.12 MiB. The candidate Wasm grew by 9,814 bytes before compression.
+
+In an earlier trial that allowed lines, one road pixel differed by one channel level in 11 diagonal frames at DPR 1. In another trial, the point replay differed at the rim of a circle after a 24-pixel move. The center projected about 3.7 × 10⁻⁹ pixels short. That version of the progressive path rejected lines and nonintegral projected shifts. The renderer can still retain a freshly drawn background for the next move.
+
+A separate Chrome check used 10,000 circles without labels at 496 × 384 CSS pixels, DPR 2. Both versions used the candidate Wasm. A 900 ms pan moved by (145.32, 56.27) CSS pixels. With snapping, all 93 and 94 moving draws requested whole-pixel shifts within 0.0001 pixels, but only 19 and 23 renders finished within 2 ms. The two unsnapped runs made 109 and 107 draws, none under 2 ms. Mean worker time fell from 5.41 to 4.57 ms and from 5.38 to 4.40 ms. Medians stayed at 5.4 ms in the first pair and went from 5.4 to 5.5 ms in the second. The final center matched exactly. These timings exclude presentation, and a fast draw is only a proxy for reuse.
+
+To repeat the Node comparison, build each checkout separately with the same toolchain and store the two binaries at distinct paths. Run the replay from the candidate checkout with the render fixtures installed.
+
+```sh
+cargo rustc --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm -- -C link-arg=--compress-relocations
+node docs/measurements/pan-symbols.ts "$BASE_WASM" "$CANDIDATE_WASM"
+```
+
+## Direct output pixel pans
+
+This first experiment kept the center in CSS pixels. The [follow-up](#fractional-dpr-and-road-edges) changes the order of scaling and translation.
+
+The continuous demo passes a gesture origin and cumulative integer displacement in output pixels to Wasm. The renderer projects the origin once per sample and offsets that position directly. Skipping samples does not change the next position. The last frame uses the exact logical camera, even if its longitude and latitude match the previous request.
+
+In Chrome, the same 10,000-circle scene without labels at DPR 2 used a 496 × 384 CSS pixel viewport at (13.405, 52.52), z15.25. Four runs repeated a 900 ms diagonal pan by (145.32, 56.27) CSS pixels. The order was round trip, direct, direct, round trip, all with the same Wasm. The round trip converts the snapped position to longitude and latitude before sending it to the worker. Times cover worker rendering during motion and exclude bitmap transfer and presentation.
+
+| Camera input | Moving draws per run | p50 (ms) | p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Round trip | 95, 95 | 5.8, 5.8 | 6.5, 6.3 |
+| Direct pixels | 96, 96 | 0.6, 0.6 | 1.0, 0.9 |
+
+The Node replay counts scrolls independently using the frame update's predecessor. It samples that diagonal at 63 evenly spaced steps and forces a fresh reference draw by changing the viewport between samples. At DPR 1 and 2 the renderer reused all 62 steps after the first move. At DPR 1.5 the first prototype reused none. The [revised transform](#fractional-dpr-and-road-edges) below fixes this. Dividing a whole output pixel by 1.5 can leave a fractional CSS displacement that fails the exact shift check. All 195 frames across the three ratios matched the reference, including the initial and settled frames.
+
+For the labeled scenes above, use the candidate twice with the same direct input. A transparent background layer after the symbols forces full rendering in the reference. All 400 pairs matched in RGBA and in loading and fade status. A separate run through ordinary `renderView` also matched the baseline in all 400 pairs.
+
+| Scene | DPR | Fade (ms) | p50 full → reuse (ms) | p95 full → reuse (ms) | Wasm memory full → reuse (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10,000 circles and 40 text anchors | 2 | 180 | 5.38 → 1.04 | 5.98 → 1.58 | 22.31 → 31.44 |
+| Bright, solid fills and symbols | 1 | 180 | 9.64 → 3.58 | 10.75 → 4.28 | 22.38 → 31.50 |
+| Bright, solid fills and symbols | 2 | 180 | 6.23 → 2.71 | 7.72 → 4.41 | 17.69 → 26.81 |
+| Bright, solid fills and symbols | 1 | 0 | 9.55 → 3.41 | 10.13 → 4.10 | 22.38 → 31.50 |
+| Bright, original layers | 1 | 180 | 15.15 → 15.12 | 18.57 → 19.59 | 25.75 → 25.75 |
+
+These are single-run timings. Absolute times varied under load. This first prototype still redrew the original road map in full. The direct input added 1,565 bytes to the initial experiment, for a total increase of 11,379 bytes over `cb186cb6` before compression. Repeat both Node checks with the builds described above.
+
+```sh
+node docs/measurements/pan-symbols.ts "$BASE_WASM" "$CANDIDATE_WASM"
+node docs/measurements/pan-symbols.ts --direct "$CANDIDATE_WASM"
+```
+
+## Fractional DPR and road edges
+
+Keeping the gesture origin fixed and applying the integer displacement **after** scaling makes the translation independent of whether one device pixel has an exact CSS representation. In the diagonal replay, DPR 1, 1.25, 1.5 and 2 each reused 62 of 62 eligible steps. All 260 frames matched fresh renders. In Chrome at DPR 1.5 the same 10,000-point pan took 4.2 → 0.5 ms at p50 and 4.4 → 0.7 ms at p95 in both pairs, comparing the first direct build above with this one. All four runs ended at the requested center.
+
+Two additional changes let the browser scroll Bright's background below its symbol layers.
+
+- At z15.25 and DPR 1, allowing roads produced a one-channel difference in 11 diagonal frames. Drawing only lines reproduced it. A thin segment accumulated distances in single precision from the start of a clipped row. During direct pans, each pixel now computes its distance from the segment itself.
+- At z16 and DPR 1, outlines still differed in 21 frames of a shorter replay. The fill-only replay reproduced this and lines alone matched. On a pixel boundary, translating before rounding could move the outline by one pixel. Solid and patterned outlines now resolve the tie in the gesture's original coordinates.
+
+After porting the experiment to `6ee003c8`, we reran the Node 26.13.0 replay on macOS arm64. The table uses the same 36 eastward steps as above with original Bright layers, including roads, water patterns and labels. The reference draws the full view using the **same direct pan transform**. Integer CSS dimensions round the target output width to 1661 pixels at DPR 1.5. Times are for Node through Wasm RGBA delivery. Memory is the final Wasm linear memory for each renderer.
+
+| Zoom | DPR | p50 full → reuse (ms) | p95 full → reuse (ms) | Memory full → reuse (MiB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 15.25 | 1 | 17.54 → 3.96 | 21.67 → 4.96 | 25.75 → 34.88 |
+| 15.25 | 1.25 | 12.59 → 3.09 | 14.07 → 12.47 | 20.50 → 36.38 |
+| 15.25 | 1.5 | 11.12 → 3.11 | 13.40 → 11.79 | 18.00 → 27.13 |
+| 15.25 | 2 | 9.76 → 2.87 | 10.55 → 3.44 | 18.00 → 27.13 |
+| 16 | 1 | 11.33 → 4.54 | 16.07 → 5.29 | 20.50 → 29.63 |
+| 16 | 2 | 7.26 → 3.00 | 9.36 → 3.75 | 24.81 → 27.13 |
+
+At z15.25 the tile cover changes at 72 pixels east for DPR 1.25 and 88 for DPR 1.5. A separate run without the symbol layers showed the missing predecessor at exactly that step in all three sequences. This accounts for a slow frame in each sequence even though the median improved. The retained background itself costs about 9.12 MiB. Wasm memory can grow by more when other allocations move. The Wasm binary grew from 5,155,295 bytes at `6ee003c8` to 5,165,219 bytes before compression (+9,924 bytes).
+
+The expanded replay compares 80 frames for each combination of seven zooms (15, 15.25, 15.5, 16, 16.75, 17 and 17.33) and four DPRs. All 2,240 original Bright pairs matched in RGBA, loading and fade status. Ordinary `renderView` matched `6ee003c8` for all 400 pairs of the original five cases. Run from the candidate checkout with the same fixtures and build commands as above.
+
+```sh
+node docs/measurements/pan-symbols.ts --direct "$CANDIDATE_WASM" --matrix
+```
+
+The comparison against a fresh draw isolates errors from **reuse**. Changing the pan transform itself changes some moving frames relative to the previous experimental build. In a separate full-versus-full comparison at z16 and DPR 1.5, the largest difference involved 1,932 of 2,391,840 pixels in a frame, with a maximum channel delta of 35. The fill-only run reproduced the sensitivity. Returning to the unsnapped camera at rest removed the difference. Keep the direct input experimental and confined to navigation.

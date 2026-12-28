@@ -291,6 +291,7 @@ impl Blender {
 
 /// Parameters shared by all segments of one feature.
 struct SegPaint {
+    stable: bool,
     outset: f64,
     outset_f: f32,
     outset_sq: f32,
@@ -310,8 +311,16 @@ pub(super) struct PathPainter {
 }
 
 impl PathPainter {
-    pub(super) fn new(clip: [usize; 4], layout: ThinLayout, c: Rgba, outset_px: f64, blur_px: f64) -> Self {
+    pub(super) fn new(
+        clip: [usize; 4],
+        layout: ThinLayout,
+        c: Rgba,
+        outset_px: f64,
+        blur_px: f64,
+        stable: bool,
+    ) -> Self {
         let paint = SegPaint {
+            stable,
             outset: outset_px,
             outset_f: outset_px as f32,
             outset_sq: (outset_px * outset_px) as f32,
@@ -886,7 +895,7 @@ fn rasterize_segment<const CULL: bool>(
         let cx0 = rx0 as f64 + 0.5;
         let perp0 = ((cx0 - a[0]) * nx + (cy - a[1]) * ny) as f32;
 
-        if flat_both && pattern.is_none() {
+        if !paint.stable && flat_both && pattern.is_none() {
             shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, yu, perp0, p_step, paint);
             continue;
         }
@@ -898,7 +907,7 @@ fn rasterize_segment<const CULL: bool>(
         let need_start = !matches!(start.shape, EndShape::Flat) && (aa0 < 0.0 || aa0 + span_dx < 0.0);
         let need_end = !matches!(end.shape, EndShape::Flat) && (ab0 > 0.0 || ab0 + span_dx > 0.0);
 
-        if !need_start && !need_end && pattern.is_none() {
+        if !paint.stable && !need_start && !need_end && pattern.is_none() {
             shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, yu, perp0, p_step, paint);
             continue;
         }
@@ -907,12 +916,22 @@ fn rasterize_segment<const CULL: bool>(
         let mut along_a = aa0;
         let mut along_b = ab0;
         for (k, px) in row_px.iter_mut().enumerate() {
-            let p = perp;
-            let aa = along_a;
-            let ab = along_b;
-            perp += p_step;
-            along_a += u_step;
-            along_b += u_step;
+            // A clipped span starts at a different pixel. Accumulating from
+            // that pixel in f32 changes edge coverage when the clip moves.
+            let (p, aa, ab) = if paint.stable {
+                let cx = cx0 + k as f64;
+                (
+                    ((cx - a[0]) * nx + (cy - a[1]) * ny) as f32,
+                    ((cx - a[0]) * ux + (cy - a[1]) * uy) as f32,
+                    ((cx - b[0]) * ux + (cy - b[1]) * uy) as f32,
+                )
+            } else {
+                let values = (perp, along_a, along_b);
+                perp += p_step;
+                along_a += u_step;
+                along_b += u_step;
+                values
+            };
             let dist = if aa < 0.0 {
                 match start.shape {
                     EndShape::Flat => p.abs(),
@@ -1129,12 +1148,34 @@ mod tests {
     }
 
     #[test]
+    fn pan_stroke_coverage_is_independent_of_the_clip_start() {
+        let draw = |x| {
+            let mut t = Target::new(512, 32);
+            let layout = ThinLayout { cap: Cap::Round, join: Join::Round, miter_limit: 2.0, round_limit: 1.05 };
+            let painter = PathPainter::new([x, 0, 512, 32], layout, [1.; 4], 2.5, 1., true);
+            let mut scratch = Scratch::default();
+            scratch.pts.extend_from_slice(&[[1.25, 5.25], [511.5, 5.75]]);
+            painter.draw_path(&mut t, None, false, &mut scratch, None);
+            t.px
+        };
+        let full = draw(0);
+        assert!(full.iter().any(|p| (1..255).contains(&p[3])));
+        for x in [17, 83, 255, 507] {
+            let clipped = draw(x);
+            for y in 0..32 {
+                let span = y * 512 + x..(y + 1) * 512;
+                assert_eq!(full[span.clone()], clipped[span], "clip at {x}, row {y}");
+            }
+        }
+    }
+
+    #[test]
     fn translucent_join_has_no_double_blended_pixels() {
         // A 90-degree polyline with 0.5 opacity should never exceed alpha ~128 anywhere.
         let mut t = Target::new(32, 32);
         let layout = ThinLayout { cap: Cap::Round, join: Join::Round, miter_limit: 2.0, round_limit: 1.05 };
         let c = [0.5, 0.0, 0.0, 0.5];
-        let painter = PathPainter::new([0, 0, 32, 32], layout, c, 2.5, 1.0);
+        let painter = PathPainter::new([0, 0, 32, 32], layout, c, 2.5, 1.0, false);
         let mut scratch = Scratch::default();
         scratch.pts.extend_from_slice(&[[6.0, 16.0], [16.0, 16.0], [16.0, 26.0]]);
         painter.draw_path(&mut t, None, false, &mut scratch, None);

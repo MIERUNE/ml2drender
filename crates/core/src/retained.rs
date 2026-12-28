@@ -5,10 +5,57 @@
 //! Tile storage, cross-tile fade history and output buffer capacity have independent lifetimes.
 
 use super::{
-    FeatureIndex, FeatureStateKey, FrameOutput, FrameTiles, FrameUpdate, HashMap, LayerType, MAX_DIRTY_STATES,
-    RasterFades, Rc, RenderTile, Renderer, ResolvedTiles, Source, TileId, Transform, expression, geojson, hash, mvt,
-    query, render, style, symbol,
+    Data, FeatureIndex, FeatureStateKey, FrameOutput, FrameTiles, FrameUpdate, HashMap, LayerType, MAX_DIRTY_STATES,
+    RasterFades, Rc, RenderTile, Renderer, ResolvedTiles, Source, SourceKind, TileId, Transform, expression, geojson,
+    hash, mvt, query, render, style, symbol,
 };
+
+// Pixels below a trailing run of symbols. Never use these as a complete
+// RetainedFrame: the symbols still need global placement and fresh drawing.
+pub(super) struct PanBackground {
+    pub(super) stop: usize,
+    pub(super) pixels: Vec<[u8; 4]>,
+    // A second view change before drawing must discard the pending shift.
+    pub(super) shift: Option<(isize, isize)>,
+}
+
+/// Move the overlap in place. The two exposed strips never overlap.
+pub(super) fn scroll_pixels(pixels: &mut [[u8; 4]], w: usize, h: usize, sx: isize, sy: isize) -> Vec<[usize; 4]> {
+    let (ax, ay) = (sx.unsigned_abs(), sy.unsigned_abs());
+    let copy_w = w - ax;
+    let src_x0 = if sx < 0 { ax } else { 0 };
+    let dst_x0 = if sx > 0 { ax } else { 0 };
+    let shift_row = |pixels: &mut [[u8; 4]], src_y: usize, dst_y: usize| {
+        let src_start = src_y * w + src_x0;
+        let dst_start = dst_y * w + dst_x0;
+        pixels.copy_within(src_start..src_start + copy_w, dst_start);
+    };
+    if sy > 0 {
+        for dst_y in (ay..h).rev() {
+            shift_row(pixels, dst_y - ay, dst_y);
+        }
+    } else {
+        for dst_y in 0..(h - ay) {
+            shift_row(pixels, dst_y + ay, dst_y);
+        }
+    }
+    let mut rects = Vec::with_capacity(2);
+    let (y_lo, y_hi) = if sy > 0 {
+        rects.push([0, 0, w, ay]);
+        (ay, h)
+    } else if sy < 0 {
+        rects.push([0, h - ay, w, h]);
+        (0, h - ay)
+    } else {
+        (0, h)
+    };
+    if sx > 0 {
+        rects.push([0, y_lo, ax, y_hi]);
+    } else if sx < 0 {
+        rects.push([w - ax, y_lo, w, y_hi]);
+    }
+    rects
+}
 
 const MAX_QUERY_ROWS: usize = 32;
 
@@ -176,6 +223,7 @@ impl Renderer {
     }
 
     pub(super) fn invalidate_placement(&mut self) {
+        self.pan_background = None;
         self.retained_frame = None;
         if let Some(fades) = &mut self.fades {
             fades.invalidate_frame();
@@ -252,12 +300,15 @@ impl Renderer {
     }
 
     pub(super) fn dirty_region_eligible(&self, w: usize, h: usize) -> bool {
+        (self.seen_interactive_edit || self.retain_for_pan) && self.can_retain_pixels(w, h)
+    }
+
+    pub(super) fn can_retain_pixels(&self, w: usize, h: usize) -> bool {
         #[cfg(feature = "scene-capture")]
         if self.scene_capture {
             return false;
         }
-        if !(self.seen_interactive_edit || self.retain_for_pan)
-            || !self.keep_buckets
+        if !self.keep_buckets
             || self.view.tiled
             || self.view.margin != 0
             || self.preview
@@ -918,38 +969,97 @@ impl Renderer {
         coalesce_within_budget(rects, w, h)
     }
 
-    /// Whether every visible style layer at the current zoom is eligible for exact integer-pixel
-    /// scroll blitting (solid background, solid fill, solid line, or circle — no symbols, rasters,
-    /// DEMs, heatmaps, patterns, gradients, or rounded fill corners).
-    pub(super) fn scroll_blit_layers_eligible(&self) -> bool {
+    /// How many layers can move with a whole-pixel pan. After the first
+    /// symbol, only more symbols are allowed so a later opaque pass cannot
+    /// bake pixels into the background.
+    pub(super) fn scrollable_layers(&self) -> Option<usize> {
         use expression::style::Paint;
         let vis_ctx = self.eval_context(self.transform.zoom);
-        for layer in &self.style.layers {
-            if layer.is_hidden(&vis_ctx) {
+        let progressive = self.fades.is_some() || self.raster_fades.is_some();
+        let mut stop = self.style.layers.len();
+        let mut geometry = false;
+        for (i, layer) in self.style.layers.iter().enumerate() {
+            // A hidden symbol may still be fading out at this zoom.
+            let symbol = layer.layer_type() == &LayerType::Symbol;
+            if !(symbol && progressive) && layer.is_hidden(&vis_ctx) {
                 continue;
             }
+            if symbol {
+                stop = stop.min(i);
+                continue;
+            }
+            if i >= stop {
+                return None;
+            }
+            geometry |= layer.layer_type() != &LayerType::Background;
             let props = layer.paint_properties();
             match layer.layer_type() {
                 LayerType::Background => {
                     if props.is_set(Paint::BackgroundPattern) {
-                        return false;
+                        return None;
                     }
                 }
                 LayerType::Circle => {}
                 LayerType::Fill => {
-                    if props.is_set(Paint::FillPattern) || props.is_set(Paint::FillRoundedCornerDistance) {
-                        return false;
+                    if (self.transform.pan.is_none() && props.is_set(Paint::FillPattern))
+                        || props.is_set(Paint::FillRoundedCornerDistance)
+                    {
+                        return None;
+                    }
+                    // Only direct pans anchor the outline tie break to the gesture.
+                    if progressive && self.transform.pan.is_none() {
+                        let aa = layer.paint(Paint::FillAntialias);
+                        if !aa.is_constant() || aa.evaluate(&vis_ctx).is_truthy() {
+                            return None;
+                        }
                     }
                 }
                 LayerType::Line => {
-                    if props.is_set(Paint::LinePattern) || props.is_set(Paint::LineGradient) {
-                        return false;
+                    // Direct pans compute stroke distances independently of clip edges.
+                    if (progressive && self.transform.pan.is_none())
+                        || props.is_set(Paint::LinePattern)
+                        || props.is_set(Paint::LineGradient)
+                    {
+                        return None;
                     }
                 }
-                _ => return false,
+                _ => return None,
             }
         }
-        true
+        (geometry || stop == self.style.layers.len()).then_some(stop)
+    }
+
+    pub(super) fn progressive_pan_matches(&self, old: &Transform, (sx, sy): (isize, isize)) -> bool {
+        // Reprojecting a snapped camera from lon/lat can leave a few billionths
+        // of a pixel. Even that can change rounding on the rim of a circle.
+        let new = &self.transform;
+        let exact = match (old.pan, new.pan) {
+            (Some(a), Some(b)) => {
+                a.origin == b.origin
+                    && a.offset[0] as i64 - b.offset[0] as i64 == sx as i64
+                    && a.offset[1] as i64 - b.offset[1] as i64 == sy as i64
+            }
+            (None, None) => {
+                (old.center[0] - new.center[0]) * new.pixel_ratio == sx as f64
+                    && (old.center[1] - new.center[1]) * new.pixel_ratio == sy as f64
+            }
+            _ => false,
+        };
+        if new.bearing_deg != 0.0 || !exact {
+            return false;
+        }
+        // A circle from a newly visible tile can reach into the overlap, even
+        // when its center is outside the exposed strip. Also check departing tiles.
+        self.sources.values().all(|src| {
+            let size = match &src.data {
+                Data::Tiled(tj) if src.kind == SourceKind::Vector => tj.tile_size,
+                Data::GeoJson { .. } => 512.0,
+                _ => return true,
+            };
+            let z = old.covering_zoom(size, false);
+            old.tile_bounds(z, Self::viewport_box(old, z), [0.; 2])
+                == new.tile_bounds(z, Self::viewport_box(new, z), [0.; 2])
+        })
     }
 
     // Check overlap before paying to retain the first frame of a pan.
@@ -1011,40 +1121,7 @@ impl Renderer {
         }
         let new_t = &self.transform;
         let (w, h) = (rf.w, rf.h);
-        let (ax, ay) = (sx.unsigned_abs(), sy.unsigned_abs());
-        let copy_w = w - ax;
-        let src_x0 = if sx < 0 { ax } else { 0 };
-        let dst_x0 = if sx > 0 { ax } else { 0 };
-        let shift_row = |pixels: &mut [[u8; 4]], src_y: usize, dst_y: usize| {
-            let src_start = src_y * w + src_x0;
-            let dst_start = dst_y * w + dst_x0;
-            pixels.copy_within(src_start..src_start + copy_w, dst_start);
-        };
-        let pixels = Rc::make_mut(&mut rf.pixels);
-        if sy > 0 {
-            for dst_y in (ay..h).rev() {
-                shift_row(pixels, dst_y - ay, dst_y);
-            }
-        } else {
-            for dst_y in 0..(h - ay) {
-                shift_row(pixels, dst_y + ay, dst_y);
-            }
-        }
-        let mut rects = Vec::with_capacity(2);
-        let (y_lo, y_hi) = if sy > 0 {
-            rects.push([0, 0, w, ay]);
-            (ay, h)
-        } else if sy < 0 {
-            rects.push([0, h - ay, w, h]);
-            (0, h - ay)
-        } else {
-            (0, h)
-        };
-        if sx > 0 {
-            rects.push([0, y_lo, ax, y_hi]);
-        } else if sx < 0 {
-            rects.push([w - ax, y_lo, w, y_hi]);
-        }
+        let rects = scroll_pixels(Rc::make_mut(&mut rf.pixels).as_mut_slice(), w, h, sx, sy);
         rf.shift = [sx, sy];
         rf.tile_id_indexes.clear();
         // Another set of tiles is in view, with other borders.
@@ -1062,24 +1139,20 @@ impl Renderer {
         self.finish_dirty_rects(rf, rects)
     }
 
-    pub(super) fn render_dirty_regions(
-        &mut self,
-        mut rf: Box<RetainedFrame>,
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_regions<'a>(
+        &'a self,
+        target: &mut render::raster::Target,
+        ctx: &render::Ctx,
+        frame: &mut FrameTiles<'a>,
+        placed: &symbol::fade::Placed,
+        layer_max_pad: &[f64],
+        rects: &[[usize; 4]],
         visible: &[bool],
         clear: Option<[u8; 4]>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
-        index: Option<Box<FeatureIndex>>,
-    ) -> FrameOutput {
-        let rects = rf.dirty.take().unwrap_or_default();
-        let dirty_sources = std::mem::take(&mut rf.dirty_sources);
-        let dirty_query_layers = std::mem::take(&mut rf.dirty_query_layers);
-        let (w, h) = (rf.w, rf.h);
-        let ctx = self.ctx_for(&self.transform);
-        ctx.reuse_dem_tiles(std::mem::take(&mut rf.dems));
-        // The host normally releases its output before drawing again.
-        let pixels = Rc::make_mut(&mut rf.pixels);
-        let mut target = render::raster::Target::from_pixels(w, h, std::mem::take(pixels));
-        let mut frame = FrameTiles::default();
+    ) {
+        let (w, h) = (target.w, target.h);
         let clear_px = clear.unwrap_or_default();
         // With no dirty pixels, the previous raster cover is still visible but
         // no draw call will mark it for RasterFades::prune.
@@ -1092,30 +1165,30 @@ impl Renderer {
         }
         let start_layer = usize::from(clear.is_some());
         // Clear before blending so no operation reads straight RGBA as premultiplied.
-        for &rect in &rects {
+        for &rect in rects {
             let [x0, y0, x1, y1] = rect;
             for y in y0..y1 {
                 let row = y * w;
                 target.px[row + x0..row + x1].fill(clear_px);
             }
             target.clip = rect;
-            for (i, layer) in self.style.layers.iter().enumerate().skip(start_layer) {
+            for (i, layer) in self.style.layers.iter().enumerate().take(visible.len()).skip(start_layer) {
                 if !visible[i] {
                     continue;
                 }
                 match layer.layer_type() {
                     LayerType::Background => {
-                        let _ = render::draw_background(&mut target, layer, &ctx, render::Pass::All);
+                        let _ = render::draw_background(target, layer, ctx, render::Pass::All);
                     }
                     LayerType::Symbol => {
-                        if let Some(si) = rf.placed.leaders[layer.layout_zoom_group_index()] {
+                        if let Some(si) = placed.leaders[layer.layout_zoom_group_index()] {
                             symbol::draw::draw_symbol_layer(
-                                &mut target,
+                                target,
                                 layer,
-                                &ctx,
+                                ctx,
                                 0.0,
-                                &rf.placed.layers[si].1,
-                                &rf.placed.placements[si],
+                                &placed.layers[si].1,
+                                &placed.placements[si],
                                 #[cfg(feature = "scene-capture")]
                                 None,
                             );
@@ -1123,15 +1196,15 @@ impl Renderer {
                     }
                     LayerType::Hillshade | LayerType::ColorRelief => {
                         if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
-                            let _ = self.draw_dem_layer(&mut target, layer, &ctx, src, w, h);
+                            let _ = self.draw_dem_layer(target, layer, ctx, src, w, h);
                         }
                     }
                     LayerType::Raster => {
                         if let Some(src) = layer.source().and_then(|s| self.sources.get(s))
-                            && let Some(params) = render::raster_layer::RasterParams::new(layer, &ctx)
+                            && let Some(params) = render::raster_layer::RasterParams::new(layer, ctx)
                         {
                             let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
-                            let _ = self.draw_raster(&mut target, &params, &ctx, src, i, ra);
+                            let _ = self.draw_raster(target, &params, ctx, src, i, ra);
                         }
                     }
                     LayerType::Fill | LayerType::Line | LayerType::Circle => {
@@ -1142,12 +1215,12 @@ impl Renderer {
                             continue;
                         };
                         let resolved = frame.get(self, name, src);
-                        let pad = rf.layer_max_pad.get(i).copied().map(render::PaintPadHint::Clip);
-                        self.with_tiles(resolved, &ctx, src, layer, (w, h, rect), |tiles| {
+                        let pad = layer_max_pad.get(i).copied().map(render::PaintPadHint::Clip);
+                        self.with_tiles(resolved, ctx, src, layer, (w, h, rect), |tiles| {
                             self.draw_vector_layer(
-                                &mut target,
+                                target,
                                 layer,
-                                &ctx,
+                                ctx,
                                 src,
                                 tiles,
                                 render::Pass::All,
@@ -1161,6 +1234,42 @@ impl Renderer {
                     _ => {}
                 }
             }
+        }
+    }
+
+    pub(super) fn render_dirty_regions(
+        &mut self,
+        mut rf: Box<RetainedFrame>,
+        visible: &[bool],
+        clear: Option<[u8; 4]>,
+        raster_animation: Option<(&mut RasterFades, f64)>,
+        index: Option<Box<FeatureIndex>>,
+    ) -> FrameOutput {
+        let rects = rf.dirty.take().unwrap_or_default();
+        let dirty_sources = std::mem::take(&mut rf.dirty_sources);
+        let dirty_query_layers = std::mem::take(&mut rf.dirty_query_layers);
+        let (w, h) = (rf.w, rf.h);
+        let ctx = self.ctx_for(&self.transform);
+        ctx.reuse_dem_tiles(std::mem::take(&mut rf.dems));
+        // The host normally releases its output before drawing again.
+        let pixels = Rc::make_mut(&mut rf.pixels);
+        let mut target = render::raster::Target::from_pixels(w, h, std::mem::take(pixels));
+        let mut frame = FrameTiles::default();
+        self.paint_regions(
+            &mut target,
+            &ctx,
+            &mut frame,
+            &rf.placed,
+            &rf.layer_max_pad,
+            &rects,
+            visible,
+            clear,
+            raster_animation,
+        );
+        // Only completed frames contain straight RGBA. A scrolling background
+        // still needs premultiplied pixels for the symbols drawn on top.
+        for &rect in &rects {
+            target.clip = rect;
             target.finish_clip(clear.is_some());
         }
         rf.dems = ctx.take_dem_tiles();
