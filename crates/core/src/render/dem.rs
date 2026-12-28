@@ -8,7 +8,7 @@ use super::{Ctx, EXTENT, color, num};
 use crate::expression::Value;
 use crate::image::{Decoded, Filter, Image, Texture};
 use crate::style::Layer;
-use crate::tile::RenderTile;
+use crate::tile::{RenderTile, TileId};
 use std::cell::OnceCell;
 use std::f32::consts::PI;
 
@@ -839,8 +839,8 @@ pub fn draw_direct_hillshade<'a>(
     }
     let cos_lut = mercator_cos_lat_lut();
     let mut cursor = TileCursor::<(&'a Texture, f32, f32)>::new();
-    let load_slope = |z: u8, dem: &'a DemTile| -> (&'a Texture, f32, f32) {
-        let tex = dem.slopes(z as f64, false);
+    let load_slope = |id: TileId, dem: &'a DemTile| -> (&'a Texture, f32, f32) {
+        let tex = dem.slopes(id.z as f64, false);
         let sw = (dem.dem.dim + 2) as f32;
         (tex, (sw - 2.0) / sw, 1.0 / sw)
     };
@@ -918,7 +918,7 @@ pub fn draw_direct_hillshade<'a>(
             use core::arch::wasm32::*;
             while col + 4 <= inner_w {
                 let mut ok = true;
-                let mut shared: Option<(u8, u32, u32, &'a Texture)> = None;
+                let mut shared: Option<(TileId, &'a Texture)> = None;
                 let mut tp0 = [0.0f32; 4];
                 let mut tp1 = [0.0f32; 4];
                 let mut inv = [0.0f32; 4];
@@ -932,20 +932,20 @@ pub fn draw_direct_hillshade<'a>(
                         break;
                     };
                     let (tex, a, b) = hit.value;
-                    if let Some((sz, sx, sy, _)) = shared {
-                        if sz != hit.z || sx != hit.tx || sy != hit.ty {
+                    if let Some((id, _)) = shared {
+                        if id != hit.id {
                             ok = false;
                             break;
                         }
                     } else {
-                        shared = Some((hit.z, hit.tx, hit.ty, tex));
+                        shared = Some((hit.id, tex));
                     }
                     let (u, v) = hit.uv();
                     tp0[j] = u * a + b;
                     tp1[j] = v * a + b;
                     inv[j] = 8.0 / mercator_cos_lat_with(cos_lut, my);
                 }
-                if ok && let Some((_, _, _, tex)) = shared {
+                if ok && let Some((_, tex)) = shared {
                     let rot = local_vp.then(|| {
                         let mut ct = [0.0f32; 4];
                         let mut st = [0.0f32; 4];
@@ -1032,7 +1032,7 @@ pub fn draw_direct_color_relief<'a>(
             let f = f32x4_splat;
             while col + 4 <= inner_w {
                 let mut ok = true;
-                let mut shared: Option<(u8, u32, u32, &Dem)> = None;
+                let mut shared: Option<(TileId, &Dem)> = None;
                 let mut su = [0.0f32; 4];
                 let mut sv = [0.0f32; 4];
                 for j in 0..4 {
@@ -1045,13 +1045,13 @@ pub fn draw_direct_color_relief<'a>(
                         break;
                     };
                     let dem = hit.value;
-                    if let Some((sz, sx, sy, _)) = shared {
-                        if sz != hit.z || sx != hit.tx || sy != hit.ty {
+                    if let Some((id, _)) = shared {
+                        if id != hit.id {
                             ok = false;
                             break;
                         }
                     } else {
-                        shared = Some((hit.z, hit.tx, hit.ty, dem));
+                        shared = Some((hit.id, dem));
                     }
                     let (u, v) = hit.uv();
                     let inv_stride = 1.0 / dem.stride as f32;
@@ -1059,7 +1059,7 @@ pub fn draw_direct_color_relief<'a>(
                     su[j] = (u * dim + 2.0) * inv_stride;
                     sv[j] = (v * dim + 2.0) * inv_stride;
                 }
-                if ok && let Some((_, _, _, dem)) = shared {
+                if ok && let Some((_, dem)) = shared {
                     let px = x4::sample_pixels_raw::<3>(
                         (&dem.data, dem.stride, dem.stride, ramp.filter),
                         f32x4(su[0], su[1], su[2], su[3]),

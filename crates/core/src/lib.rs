@@ -77,6 +77,7 @@ pub use view::MercatorCamera;
 pub mod reproject;
 
 use hash::HashMap;
+use render::raster_layer::ParentFade;
 use retained::{PanBackground, RetainedFrame, Scroll};
 use serde_json::Value as J;
 use source::{
@@ -356,13 +357,13 @@ impl RasterFades {
         duration_ms: f64,
         now_ms: f64,
         clock: u64,
-    ) -> HashMap<TileId, (TileId, Rc<image::Texture>, f32)> {
+    ) -> HashMap<TileId, ParentFade> {
         let min_z = match &src.data {
             Data::Tiled(tj) => tj.minzoom,
             _ => 0,
         };
         let duration_ok = duration_ms.is_finite() && duration_ms > 0.0;
-        let mut out: HashMap<TileId, (TileId, Rc<image::Texture>, f32)> = HashMap::default();
+        let mut out = HashMap::default();
         let history = self.rendered.entry(layer).or_default();
         history.drawn = true;
         let mut visible = hash::HashSet::default();
@@ -386,7 +387,10 @@ impl RasterFades {
                 if t < 1.0 {
                     fade.end_ms = fade.started_ms + duration_ms;
                     self.pending = true;
-                    out.insert(data_id, (fade.parent_id, Rc::clone(&fade.parent_tex), t as f32));
+                    out.insert(
+                        data_id,
+                        ParentFade { parent_id: fade.parent_id, tex: Rc::clone(&fade.parent_tex), t: t as f32 },
+                    );
                 } else {
                     self.active.remove(&key);
                 }
@@ -425,7 +429,10 @@ impl RasterFades {
                     },
                 );
                 self.pending = true;
-                out.insert(data_id, (parent_id, parent_tex, ((now_ms - started_ms) / duration_ms) as f32));
+                out.insert(
+                    data_id,
+                    ParentFade { parent_id, tex: parent_tex, t: ((now_ms - started_ms) / duration_ms) as f32 },
+                );
             }
         }
 
@@ -461,7 +468,7 @@ impl RasterFades {
             let weight = (1. - (now_ms - d.started_ms) / duration_ms).clamp(0., 1.);
             stamp(&mut src.last_used.borrow_mut(), child, clock);
             resolved.push((d.tile, child));
-            out.insert(child, (d.parent, Rc::clone(tex), weight as f32));
+            out.insert(child, ParentFade { parent_id: d.parent, tex: Rc::clone(tex), t: weight as f32 });
             self.pending = true;
             true
         });
@@ -4055,19 +4062,8 @@ impl Renderer {
             if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster)
                 && matches!(src.data, Data::Tiled(_))
             {
-                let mut resolved = self.resolve(src).0;
-                let fades = match &mut raster_animation {
-                    Some((rf, now_ms)) => {
-                        rf.resolve_fades(i, &mut resolved, src, params.fade_duration, *now_ms, self.clock)
-                    }
-                    None => HashMap::default(),
-                };
-                let fade_refs: HashMap<TileId, render::raster_layer::ParentFade<'_>> = fades
-                    .iter()
-                    .map(|(&id, (parent_id, tex, t))| {
-                        (id, render::raster_layer::ParentFade { tex: tex.as_ref(), parent_id: *parent_id, t: *t })
-                    })
-                    .collect();
+                let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
+                let (resolved, fades) = self.resolve_raster(src, i, params.fade_duration, ra);
                 let tiles: Vec<_> = resolved
                     .iter()
                     .filter_map(|(_, id)| match src.tiles.get(id) {
@@ -4076,10 +4072,10 @@ impl Renderer {
                     })
                     .collect();
                 if *blend == render::raster::LayerBlend::Normal {
-                    render::raster_layer::draw_direct_tiled(o, wp, &tiles, params, &fade_refs);
+                    render::raster_layer::draw_direct_tiled(o, wp, &tiles, params, &fades);
                 } else {
                     let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
-                    if render::raster_layer::draw_direct_tiled(&mut off, wp, &tiles, params, &fade_refs) {
+                    if render::raster_layer::draw_direct_tiled(&mut off, wp, &tiles, params, &fades) {
                         o.composite(&off, 1.0, *blend);
                     }
                 }
@@ -4662,6 +4658,22 @@ impl Renderer {
         }
     }
 
+    /// Both raster paths need the same visible and departing tiles for the current frame.
+    fn resolve_raster(
+        &self,
+        src: &Source,
+        layer_index: usize,
+        duration_ms: f64,
+        raster_animation: Option<(&mut RasterFades, f64)>,
+    ) -> (Vec<(RenderTile, TileId)>, HashMap<TileId, ParentFade>) {
+        let mut resolved = self.resolve(src).0;
+        let fades = match raster_animation {
+            Some((rf, now_ms)) => rf.resolve_fades(layer_index, &mut resolved, src, duration_ms, now_ms, self.clock),
+            None => HashMap::default(),
+        };
+        (resolved, fades)
+    }
+
     /// Whether a quad was submitted, so an empty picture needs no warp.
     fn draw_raster(
         &self,
@@ -4672,7 +4684,7 @@ impl Renderer {
         layer_index: usize,
         raster_animation: Option<(&mut RasterFades, f64)>,
     ) -> bool {
-        use render::raster_layer::{ParentFade, Quad, draw_quad};
+        use render::raster_layer::{Quad, draw_quad};
         let (w, h) = (target.w, target.h);
         if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
             let Some((id, corners)) = image_tile(coordinates, ctx.transform.identity) else { return false };
@@ -4694,23 +4706,13 @@ impl Renderer {
             }
             return true;
         }
-        let mut resolved = self.resolve(src).0;
-        let fades = match raster_animation {
-            Some((rf, now_ms)) => {
-                rf.resolve_fades(layer_index, &mut resolved, src, params.fade_duration, now_ms, self.clock)
-            }
-            None => HashMap::default(),
-        };
+        let (resolved, fades) = self.resolve_raster(src, layer_index, params.fade_duration, raster_animation);
         let masks = ctx.raster_masks(&resolved, w, h);
         let mut drawn = false;
         for (i, (rt, data_id)) in resolved.iter().enumerate() {
             if let Some(Some(TileData::Raster(tex))) = src.tiles.get(data_id) {
                 drawn = true;
-                let fade = fades.get(data_id).map(|(parent_id, parent_tex, t)| ParentFade {
-                    tex: parent_tex,
-                    parent_id: *parent_id,
-                    t: *t,
-                });
+                let fade = fades.get(data_id);
                 draw_quad(target, ctx, &Quad::tile(*rt), tex, params, masks.as_ref().map(|m| &m[i]), fade);
             }
         }

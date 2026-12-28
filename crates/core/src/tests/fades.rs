@@ -672,6 +672,35 @@ fn static_and_tiled_renders_never_fade_rasters() {
 }
 
 #[test]
+fn globe_scanline_switches_between_settled_and_fading_tiles() {
+    let (style, red, blue, view) = raster_fade_fixture(Some(300.));
+    let mut style: J = serde_json::from_str(&style).unwrap();
+    style["projection"] = serde_json::json!({"type":"globe"});
+    let view = View { center: [0., 45.], ..view };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.needs();
+    r.provide("/tile/0/0/0", Some(&red));
+    r.render_frame_ms(0, Some(0.), 0.).unwrap();
+
+    r.set_view(View { zoom: 1., ..view });
+    for res in r.needs() {
+        if res.url != "/tile/1/1/0" {
+            r.provide(&res.url, Some(&blue));
+        }
+    }
+    r.render_frame_ms(0, Some(100.), 0.).unwrap();
+    r.provide("/tile/1/1/0", Some(&blue));
+    r.render_frame_ms(0, Some(300.), 0.).unwrap();
+    let (rgba, pending) = r.render_frame_ms(0, Some(450.), 0.).unwrap();
+    assert!(pending);
+    let pixels = rgba.as_chunks::<4>().0;
+    for y in [63, 64] {
+        assert_eq!(pixels[y * 128 + 32], [0, 0, 255, 255]);
+        assert_eq!(pixels[y * 128 + 96], [128, 0, 128, 255]);
+    }
+}
+
+#[test]
 fn raster_crossfade_works_in_globe_direct_path_and_alongside_symbol_fade() {
     let style = serde_json::json!({
         "version": 8,
