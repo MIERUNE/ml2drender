@@ -452,7 +452,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         }
         capturedOverlays = copy ?? prevList;
       } else {
-        capturedOverlays = capture(rawOverlays, base?.input.overlays, immutable) as readonly MapOverlay[] | undefined;
+        // Capture as a snapshot field so that reordered overlays are matched by scope.
+        capturedOverlays = (capture({ overlays: rawOverlays }, base?.input, immutable) as Partial<MapSnapshot>).overlays;
       }
       const capturedView = capture(view, base?.input.view, immutable) as View;
       const capturedGlobalState = capture(globalState, base?.input.globalState, immutable) as Record<string, unknown> | undefined;
