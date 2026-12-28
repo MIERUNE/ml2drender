@@ -1,4 +1,4 @@
-import type { Attribution, InitOptions, ReadonlyView, RenderedImage, View } from './api.ts';
+import { resourceBytes, type Attribution, type InitOptions, type ReadonlyView, type RenderedImage, type View } from './api.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
 import type { MapOverlay } from './overlays.ts';
 import type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry } from './query.ts';
@@ -378,7 +378,10 @@ export function createWorkerSession(
         }
         const controller = new AbortController();
         loaders.set(msg.id, controller);
-        void loadResource(msg.url, controller.signal).then(
+        // Validate before posting so even a non-cloneable loader result goes
+        // through the normal error response rather than stranding the request.
+        const load = async () => resourceBytes(await loadResource(msg.url, controller.signal), msg.url);
+        void load().then(
           bytes => {
             loaders.delete(msg.id);
             if (!disposed && !controller.signal.aborted) {
