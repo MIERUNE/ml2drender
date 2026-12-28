@@ -939,6 +939,37 @@ pub(crate) fn sort_usize_by(order: &mut [usize], mut cmp: impl FnMut(usize, usiz
     inner(order, &mut cmp);
 }
 
+/// Compact stable sort for cold or small slices, sharing the single `sort_usize_by`
+/// instantiation instead of monomorphizing Rust's driftsort/ipnsort for each element type.
+pub(crate) fn sort_cold_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering) {
+    let n = slice.len();
+    if n <= 1 {
+        return;
+    }
+    if n <= 32 {
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && cmp(&slice[j - 1], &slice[j]) == std::cmp::Ordering::Greater {
+                slice.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        return;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    sort_usize_by(&mut order, |a, b| cmp(&slice[a], &slice[b]));
+    for start in 0..n {
+        let mut cur = start;
+        while order[cur] != start {
+            let next = order[cur];
+            slice.swap(cur, next);
+            order[cur] = cur;
+            cur = next;
+        }
+        order[cur] = cur;
+    }
+}
+
 /// The union of polygon rings (MVT orientation: outer rings positive in y-down coordinates, holes
 /// negative): its polygons, each an outer ring and its holes, closed, in the same orientation.
 fn union(rings: Vec<Vec<[f64; 2]>>) -> Vec<Vec<Vec<[f64; 2]>>> {
@@ -982,18 +1013,23 @@ impl CompiledStyle {
     }
 
     fn check(style_json: &str, rejects: impl Fn(expression::style::DiagnosticCode) -> bool) -> Result<(), Error> {
-        use expression::style::{Severity, validate};
         let mut document: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
-        let errors: Vec<_> =
-            validate(&document).into_iter().filter(|d| d.severity == Severity::Error && rejects(d.code)).collect();
-        if !errors.is_empty() {
-            return Err(Error::StyleDiagnostics(errors.into()));
-        }
+        Self::check_document(&document, rejects)?;
         // Hold sources to the rules for adding one by an edit.
         if let Some(J::Object(sources)) = document.get_mut("sources").map(J::take) {
             for (id, source) in sources {
                 edits::check_source(&id, source)?;
             }
+        }
+        Ok(())
+    }
+
+    fn check_document(document: &J, rejects: impl Fn(expression::style::DiagnosticCode) -> bool) -> Result<(), Error> {
+        use expression::style::{Severity, validate};
+        let errors: Vec<_> =
+            validate(document).into_iter().filter(|d| d.severity == Severity::Error && rejects(d.code)).collect();
+        if !errors.is_empty() {
+            return Err(Error::StyleDiagnostics(errors.into()));
         }
         Ok(())
     }
@@ -1004,22 +1040,25 @@ impl CompiledStyle {
     /// `ml2drender:source-filters`. A layer then draws the features passing both its own filter and its source's, also
     /// after layer edits. Exported tiles are not filtered.
     pub fn compile(style_json: &str) -> Result<Self, Error> {
-        Self::compile_using(style_json, style::Style::parse)
+        Self::compile_using(style_json, false, style::Style::parse)
     }
 
     /// Snapshot host glyphs before running inline source filters. A change of
     /// host or font set needs a new compiled style. No font data is global.
     #[cfg(feature = "font-faces")]
     pub fn compile_with_local_glyphs(style_json: &str, glyphs: &LocalGlyphs) -> Result<Self, Error> {
-        Self::compile_using(style_json, |json| {
+        Self::compile_using(style_json, false, |json| {
             let mut style = style::Style::parse(json);
             symbol::opentype::FontFaces::attach(&mut style, glyphs);
             style
         })
     }
 
-    fn compile_using(style_json: &str, parse: impl FnOnce(J) -> style::Style) -> Result<Self, Error> {
+    fn compile_using(style_json: &str, checked: bool, parse: impl FnOnce(J) -> style::Style) -> Result<Self, Error> {
         let mut json: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
+        if checked {
+            Self::check_document(&json, |_| true)?;
+        }
         let source_filters = source_filters::SourceFilters::apply(&mut json)?;
         let mut sources = HashMap::default();
         let mut promote_ids: HashMap<String, PromoteId> = HashMap::default();
@@ -1056,12 +1095,15 @@ impl CompiledStyle {
         for (id, mut src) in sources_json {
             // Full styles are lenient. Keep valid entries of a mixed promoteId
             // map here, while standalone source edits reject invalid entries.
-            if src["type"] == "vector"
+            if !checked
+                && src["type"] == "vector"
                 && let Some(J::Object(map)) = src.get_mut("promoteId")
             {
                 map.retain(|_, v| v.is_string());
             }
-            let (source, promote) = CompiledSource::from_source(VmSource::from_json(src), identity_proj, script_check);
+            // A checked session can move the parsed source straight into its index.
+            let parsed = if checked { edits::check_source(&id, src)? } else { VmSource::from_json(src) };
+            let (source, promote) = CompiledSource::from_source(parsed, identity_proj, script_check);
             if let Some(promote) = promote {
                 promote_ids.insert(id.clone(), promote);
             }
@@ -1198,6 +1240,13 @@ impl Renderer {
     /// The style's own `center`/`zoom`/`bearing` are ignored; `view` decides the camera.
     pub fn new(style_json: &str, view: View) -> Result<Self, Error> {
         let compiled = CompiledStyle::compile(style_json)?;
+        Ok(Self::build(compiled.style, compiled.sources, view))
+    }
+
+    /// Validate and initialize a session base style from one JSON parse.
+    /// Ordinary rendering via [`Renderer::new`] remains lenient.
+    pub fn new_checked(style_json: &str, view: View) -> Result<Self, Error> {
+        let compiled = CompiledStyle::compile_using(style_json, true, style::Style::parse)?;
         Ok(Self::build(compiled.style, compiled.sources, view))
     }
 
@@ -4789,4 +4838,28 @@ fn crop(mut rgba: Vec<u8>, w: usize, margin: usize) -> Vec<u8> {
     }
     rgba.truncate(width * height * 4);
     rgba
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::sort_cold_by;
+
+    #[test]
+    fn sort_cold_by_matches_stable_slice_sort() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in [0, 1, 2, 3, 5, 16, 31, 32, 33, 48, 80] {
+            let input: Vec<(u32, usize)> = (0..n).map(|i| ((next() % 7) as u32, i)).collect();
+            let mut actual = input.clone();
+            let mut expected = input;
+            sort_cold_by(&mut actual, |a, b| a.0.cmp(&b.0));
+            expected.sort_by_key(|a| a.0);
+            assert_eq!(actual, expected, "mismatch at len={n}");
+        }
+    }
 }

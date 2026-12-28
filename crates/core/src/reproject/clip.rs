@@ -142,7 +142,7 @@ impl Warp {
                 .filter(|e| e.iter().all(|&p| top - past(p) < 1e-7))
                 .flat_map(|e| [e[0][0], e[1][0]])
                 .collect();
-            ends.sort_unstable_by(f64::total_cmp);
+            crate::sort_cold_by(&mut ends, f64::total_cmp);
             let edge = if side == 0 { -top } else { 1.0 + top };
             let pole = edge - sign * POLE;
             for &[x0, x1] in ends.as_chunks::<2>().0 {

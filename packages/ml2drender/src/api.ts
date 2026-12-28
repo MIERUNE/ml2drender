@@ -438,6 +438,8 @@ export interface Backend extends CameraMath {
   validateOverlay(json: string): void;
   /** Reject a complete style with any invalid declaration. `setStyle` skips those. */
   validateStyle(json: string): void;
+  /** Check and materialize the unmodified initial base, or return false for separate validation. */
+  initializeValidated?(): boolean;
   /** The initial declarations and successful edits for this style. */
   readonly snapshot: StyleSnapshot;
   /** The view's RGBA pixels, after loading the resources it needs. */

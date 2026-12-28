@@ -89,8 +89,7 @@ pub(super) struct DirectTiles<T> {
 impl<T: Copy> DirectTiles<T> {
     pub(super) fn build<S>(tiles: &[(TileId, S)], mut value: impl FnMut(&S) -> T) -> Self {
         let mut zooms: Vec<u8> = tiles.iter().map(|(id, _)| id.z).collect();
-        zooms.sort_unstable();
-        zooms.reverse();
+        crate::sort_cold_by(&mut zooms, |a, b| b.cmp(a));
         zooms.dedup();
         let single_zoom = (zooms.len() == 1).then_some(zooms[0]);
         let mut by_id: HashMap<(u8, u32, u32), T> = HashMap::default();

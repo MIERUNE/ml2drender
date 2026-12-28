@@ -584,7 +584,7 @@ pub(crate) fn evict_old<K: Copy + Ord + std::hash::Hash>(
     }
     let excess = last_used.len() - MAX_CACHED_TILES;
     let mut old: Vec<_> = last_used.iter().filter(|&(_, &t)| t < keep_since).map(|(&id, &t)| (t, id)).collect();
-    old.sort_unstable();
+    crate::sort_cold_by(&mut old, Ord::cmp);
     let evicted: hash::HashSet<_> = old.into_iter().take(excess).map(|(_, id)| id).collect();
     last_used.retain(|id, _| !evicted.contains(id));
     evicted

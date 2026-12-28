@@ -531,7 +531,7 @@ pub fn place(
                 }
             }
             if res.sort_by_key {
-                parts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                crate::sort_cold_by(&mut parts, |a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
             }
             Some((res, parts))
         })
@@ -603,7 +603,7 @@ pub fn place(
                 (x, placers[&(li, bi)].proj.world(inst.anchor), text)
             })
             .collect();
-        keyed.sort_by(|(a, aa, at), (b, ba, bt)| {
+        crate::sort_cold_by(&mut keyed, |(a, aa, at), (b, ba, bt)| {
             a.0.cmp(&b.0)
                 .then(b.1.flags.cmp(&a.1.flags))
                 .then(b.1.min_section.cmp(&a.1.min_section))
@@ -1277,9 +1277,9 @@ pub fn sorted_symbol_indexes(bucket: &SymbolBucket, angle: f64) -> Rc<[usize]> {
         .collect();
     let mut order: Rc<[usize]> = (0..bucket.instances.len()).collect();
     let source_index = |i: usize| bucket.features[bucket.instances[i].feature].f.index;
-    Rc::get_mut(&mut order)
-        .unwrap()
-        .sort_by(|&a, &b| ys[a].cmp(&ys[b]).then_with(|| source_index(b).cmp(&source_index(a))));
+    crate::sort_usize_by(Rc::get_mut(&mut order).unwrap(), |a, b| {
+        ys[a].cmp(&ys[b]).then_with(|| source_index(b).cmp(&source_index(a)))
+    });
     bucket.viewport_order.replace(Some((key, Rc::clone(&order))));
     order
 }

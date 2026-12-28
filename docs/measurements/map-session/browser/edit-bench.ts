@@ -6,17 +6,17 @@ const cache = new TextEncoder().encode(JSON.stringify({ type: 'FeatureCollection
 function assert(ok: unknown, message: string): asserts ok {
   if (!ok) throw new Error(message);
 }
-async function load(url: string) {
+export async function load(url: string) {
   assert(url === parksURL, 'Unexpected resource');
   return cache;
 }
 const point = (id: number, x: number, y: number): Point => ({
   type: 'Feature', id, properties: {}, geometry: { type: 'Point', coordinates: xy(x, y) as [number, number] },
 });
-const pixels = (canvas: HTMLCanvasElement) =>
+export const pixels = (canvas: HTMLCanvasElement) =>
   canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data;
 
-async function verify(canvas: HTMLCanvasElement, features: Point[], execution: Execution) {
+export async function verify(canvas: HTMLCanvasElement, features: Point[], execution: Execution) {
   const map = createEditMap(canvas, load, execution);
   const id = features.length - 1;
   const probes = [-210, -140, -70, 0, 70, 140, 210];

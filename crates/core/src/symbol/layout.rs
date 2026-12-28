@@ -805,7 +805,7 @@ pub fn glyph_dependencies(
             }
         }
         if !extra.is_empty() {
-            extra.sort_unstable();
+            crate::sort_cold_by(&mut extra, u32::cmp);
             extra.dedup();
             set.extend(extra);
         }

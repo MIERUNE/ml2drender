@@ -240,12 +240,12 @@ impl Style {
             *i = destination[*i];
             *i < n
         });
-        self.state_readers.sort_unstable_by_key(|e| e.0);
+        crate::sort_cold_by(&mut self.state_readers, |a, b| a.0.cmp(&b.0));
         self.symbols.retain_mut(|(i, _)| {
             *i = destination[*i];
             *i < n
         });
-        self.symbols.sort_unstable();
+        crate::sort_cold_by(&mut self.symbols, Ord::cmp);
         destination
     }
 

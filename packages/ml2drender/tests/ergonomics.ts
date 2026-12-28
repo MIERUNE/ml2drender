@@ -201,6 +201,54 @@ const centerPixel = (data: Uint8ClampedArray, size: number) => {
 };
 const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 64 };
 
+// Initial validation must reject bad geometry before publication. On success
+// the checked renderer is reused for the first draw, including its query index.
+{
+  const instantiate = WebAssembly.instantiate;
+  let legacy = false;
+  const calls: string[] = [];
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+    const { exports } = await instantiate(module);
+    const wrapped = { ...exports };
+    if (legacy) delete wrapped.renderer_new_checked;
+    for (const name of ['validate_style', 'renderer_new', 'renderer_new_checked']) {
+      const fn = wrapped[name];
+      if (typeof fn === 'function') wrapped[name] = (...args: number[]) => {
+        calls.push(name);
+        return fn(...args);
+      };
+    }
+    return { exports: wrapped };
+  });
+  const run = async () => {
+    const session = complete({ queryable: true });
+    try {
+      const style = structuredClone(polygonStyle);
+      style.sources.s = { type: 'geojson', data: { type: 'Point', coordinates: [0] } };
+      const rejected = await session.submit({ style, view });
+      assert.equal(rejected.status, 'rejected');
+      assert.equal(await session.render(), undefined);
+      calls.length = 0;
+      assert.equal((await session.submit({ style: polygonStyle, view })).status, 'applied');
+      const frame = await session.render();
+      assert.ok(frame && session.present(frame, () => {}));
+      assert.deepEqual(calls, legacy ? ['validate_style', 'renderer_new'] : ['renderer_new_checked']);
+      const hits = session.presented.getSnapshot()!.queryRenderedFeatures([32, 32]);
+      assert.equal(hits.features[0].properties.kind, 'a');
+      return { rejected, hits, data: frame.image.data };
+    } finally {
+      session.dispose();
+    }
+  };
+  try {
+    const checked = await run();
+    legacy = true;
+    assert.deepEqual(await run(), checked);
+  } finally {
+    spy.mock.restore();
+  }
+}
+
 // Dragging a drawn feature must not restart the downloads of the map below it.
 {
   const tile = Promise.withResolvers<Uint8Array | null>();

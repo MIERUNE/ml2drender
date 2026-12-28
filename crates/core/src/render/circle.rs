@@ -90,7 +90,7 @@ pub(super) fn query_circle(
             offset = end;
         }
     }
-    runs.sort_by(|(_, _, _, a, _), (_, _, _, b, _)| {
+    crate::sort_cold_by(&mut runs, |(_, _, _, a, _), (_, _, _, b, _)| {
         a[0].sort_key.partial_cmp(&b[0].sort_key).unwrap_or(std::cmp::Ordering::Equal)
     });
     for (tf, to_world, tr, run, sizes) in runs {
@@ -441,7 +441,7 @@ pub fn draw_circle(
             offset = end;
         }
     }
-    runs.sort_by(|(_, _, _, a, _), (_, _, _, b, _)| {
+    crate::sort_cold_by(&mut runs, |(_, _, _, a, _), (_, _, _, b, _)| {
         a[0].sort_key.partial_cmp(&b[0].sort_key).unwrap_or(std::cmp::Ordering::Equal)
     });
     for (tf, to_world, tr, run, paints) in runs {

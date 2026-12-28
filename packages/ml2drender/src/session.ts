@@ -684,9 +684,16 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         if (input.style !== previous?.input.style) validateBase(backend, input.style, previous?.input.style);
       };
       // Edits are checked as they apply. Anything else needs the whole declaration checked.
-      if (!edits?.length || editBase !== base) checkBase();
+      // Only the exact base used to initialize this backend can be checked in place.
+      // An overlay or a superseding submission may require a different declaration.
+      const initialized = !previous && !editBase && edits?.length === 0 && next === style && next === input.style
+        && typeof next.sources === 'object' && !Array.isArray(next.sources)
+        && !Object.hasOwn(next, 'ml2drender:source-filters') && staged?.initializeValidated?.();
+      if (!initialized && (!edits?.length || editBase !== base)) checkBase();
       if (request.composed && checkFragments) validateOverlays(backend, input, previous?.input);
-      if (edits === null) {
+      if (initialized) {
+        // The checked constructor has already installed the complete declaration.
+      } else if (edits === null) {
         backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
       } else if (edits.length) {
         try {
