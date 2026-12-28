@@ -112,6 +112,18 @@ function changesEscaping(before: MapSnapshot | undefined, next: MapSnapshot): bo
     || Object.keys(style.state ?? {}).some(reserved));
 }
 
+/** Whether a download that `before` started could belong to something else in `after`. Inline
+ * GeoJSON downloads nothing, so editing it while tiles load keeps their downloads. */
+function changesDownloads(before: StyleSpecification, after: StyleSpecification): boolean {
+  if (before.sprite !== after.sprite || before.glyphs !== after.glyphs) return true;
+  if (before.sources === after.sources) return false;
+  const a = before.sources ?? {}, b = after.sources ?? {};
+  const loads = (source: StyleSpecification['sources'][string] | undefined) =>
+    !!source && !(source.type === 'geojson' && typeof source.data === 'object');
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])]
+    .some(id => a[id] !== b[id] && (loads(a[id]) || loads(b[id])));
+}
+
 function compose(input: MapSnapshot, previous?: Composition): Composition {
   if (input.overlays !== undefined && !Array.isArray(input.overlays)) {
     throw new OverlayError('overlays', 'Expected an array of overlays');
@@ -228,9 +240,11 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const view = { center, zoom, width, height, bearing, pixelRatio, margin };
       path = 'snapshot';
       const overlays = Array.isArray(next.overlays) && !next.overlays.length ? undefined : next.overlays;
-      const input = capture({ style, overlays, view, globalState, featureState }, current?.input, immutable) as MapSnapshot;
+      // Until the first submission is applied, share with the one still waiting for Wasm.
+      const base = current ?? pending;
+      const input = capture({ style, overlays, view, globalState, featureState }, base?.input, immutable) as MapSnapshot;
       path = 'images';
-      const images = captureImages(next.images, current?.images, immutable);
+      const images = captureImages(next.images, base?.images, immutable);
       const queued = pending?.input;
       const repeated = queued && capture(input, queued) as MapSnapshot;
       const sameImages = equalImages(images, pending?.images);
@@ -291,9 +305,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       // A style write and an image patch can each fail. Stage a combined
       // change, and replay overrides when replacing the underlying sprite.
       const stageImages = style !== base && (!sameImages || (request.images && base?.sprite !== style.sprite));
-      if (!previous || stageImages || (previous.draws && !reusable) || (previous.loading && (
-        base?.sources !== style.sources || base.sprite !== style.sprite || base.glyphs !== style.glyphs
-      ))) {
+      if (!previous || stageImages || (previous.draws && !reusable)
+        || (previous.loading && changesDownloads(previous.style, style))) {
         // A staged backend can reuse the plain base across requests. Apply
         // scoped overlays as private edits, including after an async supersession.
         if (reuseBase && (previous?.input.overlays?.length || request.input.overlays?.length)) {

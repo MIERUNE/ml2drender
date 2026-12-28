@@ -127,6 +127,48 @@ const centerPixel = (data: Uint8ClampedArray, size: number) => {
 };
 const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 64 };
 
+// Dragging a drawn feature must not restart the downloads of the map below it.
+{
+  const tile = Promise.withResolvers<Uint8Array | null>();
+  let loads = 0, aborts = 0, instances = 0;
+  const instantiate = WebAssembly.instantiate;
+  WebAssembly.instantiate = ((module: WebAssembly.Module) => {
+    instances++;
+    return instantiate(module);
+  }) as typeof WebAssembly.instantiate;
+  const session = createMapSession({ wasm, loadResource: (_, signal) => {
+    loads++;
+    signal?.addEventListener('abort', () => { aborts++; });
+    return tile.promise;
+  } });
+  const shape = (x: number): StyleSpecification['sources'][string] => ({
+    type: 'geojson', data: { type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [x, 0] } },
+  });
+  const map = (x: number, extra = {}): StyleSpecification => ({ version: 8,
+    sources: { tiles: { type: 'vector', tiles: ['test://{z}/{x}/{y}'], maxzoom: 0 }, drawn: shape(x), ...extra },
+    layers: [{ id: 'roads', type: 'line', source: 'tiles', 'source-layer': 'roads' },
+      { id: 'drawn', type: 'circle', source: 'drawn', paint: { 'circle-radius': 8, 'circle-color': 'red' } }] });
+  const view = { center: [0, 0] as [number, number], width: 64, height: 64, zoom: 0 };
+  try {
+    for (const x of [90, 45, 0]) {
+      assert.equal((await session.submit({ style: map(x), view })).status, 'applied');
+      assert.ok((await session.render())?.image.isLoading);
+    }
+    // An added inline source downloads nothing either.
+    assert.equal((await session.submit({ style: map(0, { more: shape(0) }), view })).status, 'applied');
+    assert.ok((await session.render())?.image.isLoading);
+    assert.deepEqual([instances, loads, aborts], [1, 1, 0]);
+    tile.resolve(null);
+    await nextTurn();
+    const frame = await session.render();
+    assert.ok(frame && !frame.image.isLoading);
+    assert.deepEqual(centerPixel(frame.image.data, 64), [255, 0, 0, 255]);
+  } finally {
+    WebAssembly.instantiate = instantiate;
+    session.dispose();
+  }
+}
+
 // Count the actual transfers, including the retry after a stale feature state revision.
 for (const legacy of [false, true]) {
   const instantiate = WebAssembly.instantiate;
@@ -380,6 +422,103 @@ for (const legacy of [false, true]) {
   assert.deepEqual(centerPixel((await session.render())!.image.data, 64), [255, 0, 0, 255]);
   assert.equal(downloads, 2);
   session.dispose();
+}
+
+// Dragging an inline marker must keep both the loaded polygon and the pending
+// point. The original download still has to invalidate the latest revision.
+for (const diff of [false, true]) {
+  const slow = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  const loads: string[] = [];
+  let notifications = 0;
+  const session = createMapSession({
+    wasm, progressive: true,
+    loadResource: async url => {
+      loads.push(url);
+      if (url === 'slow') return slow.promise;
+      const source = polygonStyle.sources.s;
+      assert.ok(source.type === 'geojson');
+      return new TextEncoder().encode(JSON.stringify(source.data));
+    },
+  });
+  const style = (lon: number): StyleSpecification => {
+    const geometry = { type: 'Point' as const, coordinates: [lon, 0] };
+    return {
+      ...polygonStyle,
+      sources: {
+        s: { type: 'geojson', data: 'polygon' },
+        remote: { type: 'geojson', data: 'slow' },
+        marker: { type: 'geojson', data: diff ? {
+          type: 'FeatureCollection', features: [{ type: 'Feature', id: 1, properties: {}, geometry }],
+        } : geometry },
+      },
+      layers: [
+        ...polygonStyle.layers,
+        { id: 'marker', type: 'circle', source: 'marker', paint: { 'circle-color': '#00ff00' } },
+        { id: 'remote', type: 'circle', source: 'remote', paint: { 'circle-color': '#0000ff' } },
+      ],
+    };
+  };
+  try {
+    session.subscribe(() => { notifications++; });
+    assert.equal((await session.submit({ style: style(10), view })).status, 'applied');
+    assert.ok((await session.render())?.image.isLoading);
+    await nextTurn();
+    for (const lon of [0, 10]) {
+      assert.equal((await session.submit({ style: style(lon), view })).status, 'applied');
+      const frame = await session.render();
+      assert.ok(frame?.image.isLoading);
+      assert.equal(loads.length, 2, 'an inline edit must not restart either request');
+      assert.deepEqual(centerPixel(frame.image.data, 64), lon === 0 ? [0, 255, 0, 255] : [255, 0, 0, 255]);
+    }
+    const before = notifications;
+    slow.resolve(new TextEncoder().encode(JSON.stringify({ type: 'Point', coordinates: [0, 0] })));
+    await nextTurn();
+    assert.equal(notifications, before + 1);
+    const ready = await session.render();
+    assert.ok(ready && !ready.image.isLoading);
+    assert.deepEqual(centerPixel(ready.image.data, 64), [0, 0, 255, 255]);
+    assert.deepEqual(loads.sort(), ['polygon', 'slow']);
+  } finally {
+    session.dispose();
+  }
+}
+
+// Editing text on an inline overlay can change the required glyph range.
+// Share a range while it is needed and ignore its late failure after it changes.
+{
+  const old = Promise.withResolvers<null>();
+  const current = Promise.withResolvers<null>();
+  const urls: string[] = [];
+  const errors: unknown[] = [];
+  const session = createMapSession({
+    wasm, progressive: true, onError: error => errors.push(error),
+    loadResource: url => { urls.push(url); return urls.length === 1 ? old.promise : current.promise; },
+  });
+  const style: StyleSpecification = { version: 8, glyphs: 'fonts/{fontstack}/{range}.pbf', sources: {}, layers: [] };
+  try {
+    for (const text of ['A', 'B', '東']) {
+      const result = await session.submit({ style, view, overlays: [{ scope: 'labels', style: {
+        sources: { p: { type: 'geojson', data: {
+          type: 'Feature', properties: { text }, geometry: { type: 'Point', coordinates: [0, 0] },
+        } } },
+        layers: [{ id: 'label', type: 'symbol', source: 'p', layout: {
+          'text-field': ['get', 'text'], 'text-font': ['Test'],
+        } }],
+      } }] });
+      assert.equal(result.status, 'applied');
+      assert.ok((await session.render())?.image.isLoading);
+    }
+    assert.deepEqual(urls, ['fonts/Test/0-255.pbf', 'fonts/Test/26368-26623.pbf']);
+    old.reject(new Error('obsolete range'));
+    await nextTurn();
+    assert.deepEqual(errors, []);
+    assert.ok((await session.render())?.image.isLoading);
+    current.resolve(null);
+    await nextTurn();
+    assert.equal((await session.render())?.image.isLoading, false);
+  } finally {
+    session.dispose();
+  }
 }
 
 // A preview waits for notification. A replacement must stop listening to the
