@@ -15,14 +15,15 @@ use crate::tile::{self, Transform};
 use crate::{Error, View};
 
 mod clip;
-mod grid;
 mod limb;
+mod view;
 
 pub(super) use clip::clip_if_needed;
 #[cfg(test)]
 use clip::mvt_order;
-pub use grid::{ProjectedView, TileMatrix, TileMatrixSet};
 use limb::{BoundaryPixel, Limb};
+pub use ml2d_projection::{TileMatrix, TileMatrixSet};
+pub use view::ProjectedView;
 
 /// Pure-globe parameters plus the affine map from CRS CSS pixels to inner output device pixels.
 #[derive(Clone, Copy, Debug)]

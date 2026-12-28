@@ -1044,7 +1044,7 @@ pub unsafe extern "C" fn tile_matrix(
             1
         }
         Err(e) => {
-            set_out(e.to_string().into_bytes());
+            set_out(ml2drender::Error::from(e).to_string().into_bytes());
             0
         }
     }

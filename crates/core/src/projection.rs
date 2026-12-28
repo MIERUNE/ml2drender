@@ -59,9 +59,7 @@ impl Projection {
     /// PROJJSON of a geographic or projected CRS (or of a bound or compound CRS of one, its datum
     /// shift and vertical part ignored).
     pub fn parse(projjson: &str) -> Result<Projection, Error> {
-        ml2d_projection::Projection::parse(projjson)
-            .map(|crs| Self(Method::Crs(crs)))
-            .map_err(|e| Error::Unsupported(e.to_string()))
+        Ok(Self(Method::Crs(ml2d_projection::Projection::parse(projjson)?)))
     }
 
     /// MapLibre GL JS's vertical-perspective globe (and its transition to Web Mercator), returning

@@ -1,42 +1,11 @@
-//! OGC 2D TileMatrixSet / MapLibre quad grid parsing and [`ProjectedView`] builders.
+//! OGC 2D TileMatrixSet and MapLibre quad tile grids.
 
-use crate::projection::Projection;
-use crate::{Error, View};
+use crate::projjson::northing_first;
+use crate::{Error, unsupported};
 use serde_json::Value as J;
 
-/// A target-CRS view: what [`crate::Renderer::set_projected_view`] renders.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProjectedView {
-    /// The target CRS as PROJJSON, geographic or projected (or bound or compound: its datum shift and vertical part are
-    /// ignored). Supported methods: Transverse Mercator, Mercator, Pseudo Mercator, Lambert Conic Conformal, Albers
-    /// Equal Area, Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator, Krovak, Colombia Urban,
-    /// Cassini-Soldner, American Polyconic, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical
-    /// Equal Area, Equidistant Cylindrical, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth,
-    /// Winkel Tripel, Aitoff, Hammer, Eckert IV and VI, Gnomonic, Vertical Perspective (spherical), Miller Cylindrical
-    /// and PROJ's Geostationary Satellite, without datum shifts, in any linear unit and from any prime meridian.
-    /// Coordinates are (easting, northing) / (longitude, latitude) whatever the axis order; those of a CRS that counts
-    /// to the west or south are negated.
-    pub projjson: String,
-    /// `[min_x, min_y, max_x, max_y]` in CRS units (degrees for longlat): what is drawn at bearing 0.
-    pub bbox: [f64; 4],
-    /// Degrees the view is turned around the center of `bbox`, like a Mercator camera's: the
-    /// direction that many degrees clockwise from the CRS's y axis is up.
-    pub bearing: f64,
-    /// CSS pixels; the output is `round(width*pixel_ratio)` × `round(height*pixel_ratio)`. An aspect ratio other
-    /// than that of `bbox` stretches shapes, but not line widths, circles, labels, icons and patterns; the zoom
-    /// is that of the geometric mean of the two scales.
-    pub width: u32,
-    pub height: u32,
-    pub pixel_ratio: f64,
-    /// CSS pixels rendered around the view before cropping to the requested output size.
-    pub margin: u32,
-    /// The view is one tile of a grid of equal, unrotated views (set by [`ProjectedView::tile`]):
-    /// labels are placed so that the tiles join (see [`View::tiled`]).
-    pub tiled: bool,
-}
-
-/// The tile grid of a CRS, which a CRS does not have by itself: tiles z/x/y (x east, y south) for
-/// [`ProjectedView::tile`], and the scale of [`ProjectedView::camera`]'s zoom.
+/// The tile grid of a CRS, which a CRS does not have by itself: tiles `z/x/y` (x east, y south)
+/// and the zoom-0 scale for a MapLibre camera.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TileMatrixSet {
     /// MapLibre GL JS's (`addProjection`): tile 0/0/0 is the square of side `extent_at_zoom0` whose
@@ -68,7 +37,7 @@ impl TileMatrixSet {
     /// `matrixWidth`, `matrixHeight` and `cornerOfOrigin` are read). OGC points of origin are in
     /// the CRS's axis order: `orderedAxes` when it names them (Lat/Lon, N/E), else `projjson`'s.
     pub fn parse(json: &str, projjson: &str) -> Result<TileMatrixSet, Error> {
-        let bad = |m: &str| Error::Unsupported(format!("tile matrix set: {m}"));
+        let bad = |m: &str| unsupported(format!("tile matrix set: {m}"));
         let j: J = json.parse().map_err(|e: serde_json::Error| bad(&e.to_string()))?;
         let num = |v: &J, name: &str| {
             v[name].as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(&format!("{name} must be a finite number")))
@@ -88,10 +57,7 @@ impl TileMatrixSet {
         let northing_first = match j["orderedAxes"][0].as_str().map(str::to_ascii_lowercase).as_deref() {
             Some("lat" | "latitude" | "n" | "northing") => true,
             Some("lon" | "long" | "longitude" | "e" | "easting") => false,
-            _ => {
-                let crs: J = projjson.parse().unwrap_or_default();
-                matches!(crs["coordinate_system"]["axis"][0]["direction"].as_str(), Some("north" | "south"))
-            }
+            _ => northing_first(projjson),
         };
         let size = |m: &J, name: &str| {
             m[name]
@@ -133,9 +99,10 @@ impl TileMatrixSet {
         Ok(TileMatrixSet::Matrices(matrices))
     }
 
-    /// The box of tile `z/x/y` in CRS units, and its height over its width.
+    /// The box of tile `z/x/y` in CRS units (`[min_x, min_y, max_x, max_y]`), and its height over
+    /// its width.
     pub fn tile(&self, z: u32, x: u32, y: u32) -> Result<([f64; 4], f64), Error> {
-        let outside = || Error::Unsupported(format!("tile {z}/{x}/{y} is not of the grid"));
+        let outside = || unsupported(format!("tile {z}/{x}/{y} is not of the grid"));
         match self {
             TileMatrixSet::Quad { origin, extent_at_zoom0 } => {
                 if z > 30 || x >> z != 0 || y >> z != 0 {
@@ -156,8 +123,8 @@ impl TileMatrixSet {
         }
     }
 
-    /// CRS units of a CSS pixel of [`ProjectedView::camera`] at zoom 0, where a tile of the first
-    /// level is 512 CSS pixels wide (tile 0/0/0 of GL JS's grid).
+    /// CRS units of a CSS pixel of a MapLibre camera at zoom 0, where a tile of the first level is
+    /// 512 CSS pixels wide (tile 0/0/0 of GL JS's grid).
     pub fn unit_at_zoom0(&self) -> f64 {
         match self {
             TileMatrixSet::Quad { extent_at_zoom0, .. } => extent_at_zoom0 / 512.0,
@@ -166,62 +133,56 @@ impl TileMatrixSet {
     }
 }
 
-impl ProjectedView {
-    /// `bbox` in an image of its aspect ratio, `size` CSS pixels on the long side (at least one on
-    /// the short side). An empty or infinite `bbox` is left for `set_projected_view` to reject.
-    pub fn fit(projjson: &str, bbox: [f64; 4], size: u32, pixel_ratio: f64, margin: u32) -> Self {
-        let (dx, dy) = (bbox[2] - bbox[0], bbox[3] - bbox[1]);
-        let scale = size as f64 / dx.max(dy);
-        let side = |d: f64| ((d * scale).round() as u32).max(size.min(1));
-        ProjectedView {
-            projjson: projjson.to_owned(),
-            bbox,
-            bearing: 0.0,
-            width: side(dx),
-            height: side(dy),
-            pixel_ratio,
-            margin,
-            tiled: false,
-        }
+#[cfg(test)]
+mod tests {
+    use super::TileMatrixSet;
+    use crate::test_crs;
+
+    #[test]
+    fn quad_grid_tiles_and_bounds() {
+        let grid = TileMatrixSet::parse(r#"{"origin":[130,42],"extentAtZoom0":8}"#, "").unwrap();
+        assert_eq!(grid.tile(2, 1, 3).unwrap(), ([132.0, 34.0, 134.0, 36.0], 1.0));
+        assert_eq!(grid.unit_at_zoom0(), 8.0 / 512.0);
+        assert!(grid.tile(2, 4, 0).is_err());
+        assert!(grid.tile(31, 0, 0).is_err());
     }
 
-    /// Tile `z/x/y` of `grid`, `tile_size` CSS pixels wide (and as high as the tile's aspect ratio
-    /// makes it; square in GL JS's grid) (cf. [`View::tile`]).
-    pub fn tile(projjson: &str, grid: &TileMatrixSet, z: u32, x: u32, y: u32, tile_size: u32) -> Result<Self, Error> {
-        let (bbox, aspect) = grid.tile(z, x, y)?;
-        Ok(ProjectedView {
-            projjson: projjson.to_owned(),
-            bbox,
-            bearing: 0.0,
-            width: tile_size,
-            height: ((tile_size as f64 * aspect).round() as u32).max(1),
-            pixel_ratio: 1.0,
-            margin: 0,
-            tiled: true,
-        })
-    }
+    #[test]
+    fn ogc_grid_axes_and_compound_crs() {
+        let geographic = test_crs::geographic();
+        let level = |z: u32| {
+            let n = 1u64 << z;
+            format!(
+                r#"{{"id":"{z}","cellSize":{},"pointOfOrigin":[-180,90],"tileWidth":256,"tileHeight":256,"matrixWidth":{},"matrixHeight":{n}}}"#,
+                0.703125 / n as f64,
+                2 * n
+            )
+        };
+        let crs84 = format!(r#"{{"orderedAxes":["Lon","Lat"],"tileMatrices":[{},{}]}}"#, level(0), level(1));
+        let grid = TileMatrixSet::parse(&crs84, &geographic).unwrap();
+        assert_eq!(grid.tile(0, 1, 0).unwrap(), ([0.0, -90.0, 180.0, 90.0], 1.0));
+        assert_eq!(grid.tile(1, 3, 1).unwrap().0, [90.0, -90.0, 180.0, 0.0]);
+        assert!(grid.tile(0, 2, 0).is_err() && grid.tile(0, 0, 1).is_err() && grid.tile(2, 0, 0).is_err());
+        assert_eq!(grid.unit_at_zoom0(), 180.0 / 512.0);
 
-    /// MapLibre GL JS's camera in the CRS on `grid`: `view.center` (lng/lat) in the middle, a tile of
-    /// the grid's first level (tile 0/0/0 of GL JS's) 512 CSS pixels wide at zoom 0, turned around the
-    /// center by `view.bearing`.
-    pub fn camera(projjson: &str, grid: &TileMatrixSet, view: &View) -> Result<Self, Error> {
-        let [x, y] = Projection::parse(projjson)?.forward(view.center[0], view.center[1]);
-        if !(x.is_finite() && y.is_finite()) {
-            return Err(Error::Unsupported(format!("center {:?} is outside the CRS", view.center)));
+        // CompoundCRS and BoundCRS unwrap to the horizontal CRS before inspecting axis direction.
+        let m = r#"{"tileMatrices":[{"cellSize":1,"pointOfOrigin":[-90,-180],"cornerOfOrigin":"bottomLeft","tileWidth":10,"tileHeight":20,"matrixWidth":36,"matrixHeight":9}]}"#;
+        let compound = r#"{"type":"CompoundCRS","components":[{"type":"GeographicCRS","coordinate_system":{"axis":[{"direction":"north"},{"direction":"east"}]}},{"type":"VerticalCRS"}]}"#;
+        let bound = r#"{"type":"BoundCRS","source_crs":{"type":"ProjectedCRS","coordinate_system":{"axis":[{"direction":"north"},{"direction":"east"}]}}}"#;
+        for crs in [compound, bound] {
+            let grid = TileMatrixSet::parse(m, crs).unwrap();
+            assert_eq!(grid.tile(0, 2, 1).unwrap(), ([-160.0, -70.0, -150.0, -50.0], 2.0));
         }
-        // CRS units per CSS pixel.
-        let unit = grid.unit_at_zoom0() / 2f64.powf(view.zoom);
-        let (w, h) = (view.width as f64 / 2.0 * unit, view.height as f64 / 2.0 * unit);
-        Ok(ProjectedView {
-            projjson: projjson.to_owned(),
-            // The box at bearing 0, which the view turns around its center.
-            bbox: [x - w, y - h, x + w, y + h],
-            bearing: view.bearing,
-            width: view.width,
-            height: view.height,
-            pixel_ratio: view.pixel_ratio,
-            margin: view.margin,
-            tiled: false,
-        })
+
+        let refused = [
+            r#"{"tileMatrices":[]}"#,
+            r#"{"tileMatrices":[{"cellSize":0,"pointOfOrigin":[0,0],"tileWidth":1,"tileHeight":1,"matrixWidth":1,"matrixHeight":1}]}"#,
+            r#"{"tileMatrices":[{"cellSize":1,"pointOfOrigin":[0,0],"tileWidth":1,"tileHeight":1,"matrixWidth":2,"matrixHeight":1,"variableMatrixWidths":[{"coalesce":2,"minTileRow":0,"maxTileRow":0}]}]}"#,
+            r#"{"origin":[0,0],"extentAtZoom0":-1}"#,
+            r#"{"origin":[0],"extentAtZoom0":1}"#,
+        ];
+        for json in refused {
+            assert!(TileMatrixSet::parse(json, &geographic).is_err(), "{json}");
+        }
     }
 }

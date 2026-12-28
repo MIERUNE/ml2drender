@@ -105,8 +105,8 @@ pub fn validate_style(style: String) -> Result<()> {
     ml2drender::CompiledStyle::validate(&style).map_err(error)
 }
 
-fn error(e: ml2drender::Error) -> Error {
-    Error::from_reason(e.to_string())
+fn error(e: impl Into<ml2drender::Error>) -> Error {
+    Error::from_reason(e.into().to_string())
 }
 
 /// Small value copy. Point queries never need to wait for a render on the thread pool.
