@@ -109,6 +109,8 @@ pub struct Style {
     pub(crate) next_bucket: usize,
     pub(crate) promote_ids: Rc<HashMap<String, crate::PromoteId>>,
     pub(crate) identity_proj: bool,
+    /// Already part of the layers' filters. Edits need them again.
+    pub(crate) source_filters: Option<Rc<crate::source_filters::SourceFilters>>,
     // Only layers that read global state or could not be fully compiled.
     pub state_readers: Vec<StateReader>,
     // (layer index, placement group), in drawing order.
@@ -176,6 +178,7 @@ impl Style {
             next_bucket: layers.len(),
             promote_ids: Default::default(),
             identity_proj: false,
+            source_filters: None,
             layers,
             state_readers,
             symbols,

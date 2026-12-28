@@ -10,7 +10,7 @@ import functools
 import json
 import math
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple
 
@@ -462,6 +462,15 @@ class MapRenderer:
     last two release layer buckets and keep the style, TileJSON, sprites and glyphs until ``cache_ttl`` expires.
     With ``cache_ttl=0`` everything is dropped, whatever ``cache_tiles`` is.
 
+    ``source_filters`` are filters of vector and GeoJSON sources by source ID. Each is added to the filter of every
+    layer that draws the source, so a condition on the data need not be repeated in the style. To change it between
+    renders, read ``global-state`` and pass ``global_state`` (a default can be declared in the style's ``state``):
+    this rebuilds the layers of the source, but does not load or decode tiles again. A filter is an expression, or
+    one in the older syntax; ``pitch``, ``bearing``, ``distance-from-center`` and ``feature-state`` are not available.
+    Clusters are filtered like other features, once made. IDs the style does not have are ignored.
+    :meth:`ProjectedRenderer.get_tile` and :meth:`ProjectedRenderer.to_style` leave the data and the style as they
+    are.
+
     Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list. Renders of one
     renderer overlap: while one waits for resources, others fetch theirs, and a resource several of them need is
     fetched once. Not thread-safe: use it from one thread. Requires asyncio. Decoding and drawing run
@@ -474,6 +483,7 @@ class MapRenderer:
         load_resource: Loader | None = None,
         cache_ttl: float = 300.0,
         cache_tiles: TileRetention = "lru",
+        source_filters: Mapping[str, Any] | None = None,
     ) -> None:
         if not isinstance(style, dict) or not isinstance(style.get("layers"), list):
             raise TypeError("style must be a dict with a layers list")
@@ -481,7 +491,10 @@ class MapRenderer:
             _nonnegative(cache_ttl, "cache_ttl")
         if cache_tiles not in ("lru", "parent", "none"):
             raise TypeError("cache_tiles must be 'lru', 'parent' or 'none'")
-        self._style_json = json.dumps(style)
+        if source_filters is not None and not isinstance(source_filters, Mapping):
+            raise TypeError("source_filters must be a mapping of filters by source ID")
+        filters = {"ml2drender:source-filters": dict(source_filters)} if source_filters else {}
+        self._style_json = json.dumps(style | filters)
         # A snapshot, for `to_style`.
         self._style = copy.deepcopy(style)
         self._load = load_resource

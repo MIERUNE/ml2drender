@@ -211,6 +211,27 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(moved[(16 * 64 + 32) * 4 :][:4], bytes([255, 255, 255, 255]))
         self.assertEqual(loaded, ["test://points.geojson"])
 
+    async def test_source_filters(self):
+        style = copy.deepcopy(STYLE)
+        style["sources"]["points"]["data"] = {
+            "type": "Feature",
+            "properties": {"start": 1900},
+            "geometry": {"type": "Point", "coordinates": [140, 37]},
+        }
+        style["layers"][1]["filter"] = ["has", "start"]
+        started = {"points": ["<=", ["get", "start"], ["global-state", "year"]]}
+        view = ml2drender.View((140, 37), 3, 8, 8)
+        plain = ml2drender.MapRenderer(style)
+        with_point = (await plain.render_view(view)).data
+        renderer = ml2drender.MapRenderer(style, source_filters=started)
+        for year, drawn in ((1899, False), (1900, True)):
+            image = await renderer.render_view(view, global_state={"year": year})
+            self.assertEqual(image.data == with_point, drawn)
+        with self.assertRaises(TypeError):
+            ml2drender.MapRenderer(style, source_filters=["has", "start"])
+        with self.assertRaises(RuntimeError):
+            await ml2drender.MapRenderer(style, source_filters={"points": ["unknown"]}).render_view(view)
+
     async def test_projected(self):
         # Longitude/latitude: the point is in the middle of 130..150 E, 32..42 N.
         longlat = {

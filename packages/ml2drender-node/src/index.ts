@@ -12,7 +12,7 @@ import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/featu
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
-  fetchResource, type InitOptions, type RenderResult, styleJson, StyleSnapshot, throwIfAborted,
+  fetchResource, type InitOptions, type RenderResult, sourceFiltersJson, styleJson, StyleSnapshot, throwIfAborted,
   type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention,
 } from '../../ml2drender/src/api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
@@ -114,13 +114,14 @@ class NativeBackend implements Backend {
   readonly #clock: () => number;
   readonly #tiles: TileRetention;
   readonly #queryable: boolean;
+  readonly sourceFilters?: string;
   /** The reused core (none with a TTL of 0). */
   #core: { native: NativeRenderer; createdAt: number; lastGlobalState?: string | null } | undefined;
   /** The core of the render in progress. */
   #running: NativeRenderer | undefined;
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean) {
+  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean, sourceFilters?: string) {
     this.#style = style;
     this.snapshot = snapshot;
     this.#loadResource = loadResource;
@@ -128,6 +129,7 @@ class NativeBackend implements Backend {
     this.#clock = clock;
     this.#tiles = tiles;
     this.#queryable = queryable;
+    this.sourceFilters = sourceFilters;
   }
 
   async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
@@ -371,7 +373,8 @@ export class MapRenderer extends BaseMapRenderer {
 
 function createBackend(style: StyleSpecification, options: InitOptions, queryable = false) {
   const ttlMs = cacheTtl(options);
-  return new NativeBackend(styleJson(style), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable);
+  const filters = sourceFiltersJson(options);
+  return new NativeBackend(styleJson(style, filters), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, filters);
 }
 
 /** Create a declarative map session. The first submission initializes the renderer. */

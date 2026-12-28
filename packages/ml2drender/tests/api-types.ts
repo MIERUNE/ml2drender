@@ -85,6 +85,8 @@ async function mercatorPngs(renderer: MapRenderer): Promise<Uint8Array<ArrayBuff
 }
 
 async function wrongPath(renderer: MapRenderer) {
+  // @ts-expect-error An unknown operator.
+  await MapRenderer.init({ version: 8, sources: {}, layers: [] }, { sourceFilters: { roads: ['is', 'a', 1] } });
   // @ts-expect-error A CRS box renders with `projected(crs).render`.
   await renderer.renderView({ bbox: [300000, 3900000, 400000, 4000000], width: 512, height: 512 });
   // @ts-expect-error A Mercator camera renders with `renderView`.
