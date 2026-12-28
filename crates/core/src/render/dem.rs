@@ -12,6 +12,15 @@ use crate::tile::RenderTile;
 use std::cell::OnceCell;
 use std::f32::consts::PI;
 
+// GL JS packs ramp stops with JS numbers, then decodes both stops and DEM samples in f32.
+fn dem_factors(encoding: &str, factors: [f64; 4]) -> [f64; 4] {
+    match encoding {
+        "terrarium" => [256.0, 1.0, 1.0 / 256.0, 32768.0],
+        "custom" => factors,
+        _ => [6553.6, 25.6, 0.1, 10000.0],
+    }
+}
+
 /// Decoded DEM tile: RGB texels with a 2px border (edge-replicated until backfilled).
 #[derive(Clone)]
 pub struct Dem {
@@ -37,11 +46,7 @@ impl Dem {
         if w != h || w == 0 || rgba.len() != w * h * 4 {
             return None;
         }
-        let unpack = match encoding {
-            "terrarium" => [256.0, 1.0, 1.0 / 256.0, 32768.0],
-            "custom" => factors.map(|f| f as f32),
-            _ => [6553.6, 25.6, 0.1, 10000.0],
-        };
+        let unpack = dem_factors(encoding, factors).map(|v| v as f32);
         let dim = w;
         let stride = dim + 4;
         let mut data = Vec::with_capacity(stride * stride);
@@ -603,7 +608,7 @@ mod simd {
 /// `color-relief-color` as a ramp: elevation stops and their colors (`_createColorRamp`), only
 /// from a top-level `interpolate` (anything else draws transparent).
 pub struct ColorRamp {
-    elevations: Vec<f64>,
+    elevations: Vec<f32>,
     /// Premultiplied on upload, from unpremultiplied bytes (`RGBAImage.setPixel`).
     colors: Vec<[u8; 4]>,
     opacity: f32,
@@ -620,7 +625,8 @@ pub fn ramp_texel(c: &crate::expression::color::Color) -> [u8; 4] {
 }
 
 impl ColorRamp {
-    pub fn new(layer: &Layer, ctx: &Ctx) -> ColorRamp {
+    pub fn new(layer: &Layer, ctx: &Ctx, encoding: &str, factors: [f64; 4]) -> ColorRamp {
+        let factors = dem_factors(encoding, factors);
         let t = super::dummy_tile();
         let prop = layer.paint(crate::expression::style::Paint::ColorReliefColor);
         let mut elevations = Vec::new();
@@ -631,12 +637,12 @@ impl ColorRamp {
             for &l in labels {
                 let g = ctx.eval_context(ctx.transform.zoom).with_elevation(l);
                 let c = prop.evaluate_color(&g).unwrap_or(crate::expression::color::Color::TRANSPARENT);
-                elevations.push(l);
+                elevations.push(encoded_stop(l, factors));
                 colors.push(ramp_texel(&c));
             }
         }
         if elevations.is_empty() {
-            elevations.push(0.0);
+            elevations.push(encoded_stop(0.0, factors));
             colors.push([0; 4]);
         }
         if elevations.len() < 2 {
@@ -654,16 +660,51 @@ impl ColorRamp {
             },
         }
     }
+
+    fn lookup(&self, el: f32) -> ([u8; 4], [u8; 4], f32) {
+        let stops = &self.elevations;
+        let n = stops.len();
+        // Binary search for the stops around the elevation.
+        let (mut l, mut r) = (0usize, n - 1);
+        let (mut el_l, mut el_r) = (stops[l], stops[r]);
+        while r - l > 1 {
+            let m = (l + r) / 2;
+            if el < stops[m] {
+                r = m;
+                el_r = stops[m];
+            } else {
+                l = m;
+                el_l = stops[m];
+            }
+        }
+        let x = (l as f32 + (el - el_l) / (el_r - el_l) + 0.5) / n as f32;
+        // GPUs sample a NaN coordinate (equal stops: 0 / 0) as 0.
+        // A sample above or below a collapsed interval gives +/- infinity.
+        // Clamp before converting to integer texel indices.
+        let x = if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
+        let t = x * n as f32 - 0.5;
+        let i0 = t.floor();
+        let c = |i: i64| self.colors[i.clamp(0, n as i64 - 1) as usize];
+        (c(i0 as i64), c(i0 as i64 + 1), t - i0)
+    }
+}
+
+// Round-trip each stop through the source encoding once per layer, before drawing any tiles.
+fn encoded_stop(v: f64, factors: [f64; 4]) -> f32 {
+    let [r, g, b] = pack(v, factors).map(f32::from);
+    let [x, y, z, shift] = factors.map(|f| f as f32);
+    r * x + g * y + b * z - shift
 }
 
 /// `packDEMData`: an elevation in the DEM's 8-bit encoding.
-fn pack(v: f64, u: [f32; 4]) -> [u8; 3] {
-    let f = u.map(|x| x as f64);
+fn pack(v: f64, f: [f64; 4]) -> [u8; 3] {
     let min = [f[0], f[1], f[2]].into_iter().filter(|&x| x != 0.0).fold(f64::INFINITY, f64::min);
     if min == f64::INFINITY {
         return [0; 3];
     }
-    let scaled = ((v + f[3]) / min).round();
+    let scaled = (v + f[3]) / min;
+    // Math.round chooses the higher integer at negative half steps as well.
+    let scaled = if scaled.fract() == -0.5 { scaled.ceil() } else { scaled.round() };
     let ch = |factor: f64| if factor == 0.0 { 0 } else { ((scaled * min / factor).floor() % 256.0) as i64 as u8 };
     [ch(f[0]), ch(f[1]), ch(f[2])]
 }
@@ -679,9 +720,6 @@ pub fn draw_color_relief_tile(
 ) {
     let u = dem.unpack;
     let unpack = |p: [f32; 3]| p[0] * 255.0 * u[0] + p[1] * 255.0 * u[1] + p[2] * 255.0 * u[2] - u[3];
-    // Elevation stops round-trip through the 8-bit encoding.
-    let stops: Vec<f32> = ramp.elevations.iter().map(|&e| pack(e, u).map(|b| b as f32 / 255.0)).map(unpack).collect();
-    let n = stops.len();
     let stride = dem.stride as f32;
     // The DEM texture (`premultiply: false`), filtered on the encoded bytes.
     let texel = |x: i64, y: i64| {
@@ -707,30 +745,8 @@ pub fn draw_color_relief_tile(
     };
     let scale = (stride - 4.0) / stride;
     let eps = 2.0 / stride;
-    let lookup = |el: f32| {
-        // Binary search for the stops around the elevation.
-        let (mut l, mut r) = (0usize, n - 1);
-        let (mut el_l, mut el_r) = (stops[l], stops[r]);
-        while r - l > 1 {
-            let m = (l + r) / 2;
-            if el < stops[m] {
-                r = m;
-                el_r = stops[m];
-            } else {
-                l = m;
-                el_l = stops[m];
-            }
-        }
-        let x = (l as f32 + (el - el_l) / (el_r - el_l) + 0.5) / n as f32;
-        // GPUs sample a NaN coordinate (equal stops: 0 / 0) as 0.
-        let x = if x.is_nan() { 0.0 } else { x };
-        let t = x * n as f32 - 0.5;
-        let i0 = t.floor();
-        let c = |i: i64| ramp.colors[i.clamp(0, n as i64 - 1) as usize];
-        (c(i0 as i64), c(i0 as i64 + 1), t - i0)
-    };
     let mut shade = |v: &[f32; 2]| {
-        let (a, b, f) = lookup(unpack(sample(v[0] * scale + eps, v[1] * scale + eps)));
+        let (a, b, f) = ramp.lookup(unpack(sample(v[0] * scale + eps, v[1] * scale + eps)));
         Some(std::array::from_fn(|i| (a[i] as f32 / 255.0 * (1.0 - f) + b[i] as f32 / 255.0 * f) * ramp.opacity))
     };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -746,7 +762,7 @@ pub fn draw_color_relief_tile(
             let part = |i: usize| f32x4_mul(px[i], f(u[i]));
             let el = f32x4_sub(f32x4_add(f32x4_add(part(0), part(1)), part(2)), f(u[3]));
             // Each lane can land in a different interval of the elevation ramp.
-            let texels = x4::lanes(el).map(lookup);
+            let texels = x4::lanes(el).map(|el| ramp.lookup(el));
             let channels = |pixels: [[u8; 4]; 4]| {
                 let [a, b, c, d] = pixels.map(u32::from_ne_bytes);
                 k.channels_raw::<4>(u32x4(a, b, c, d))
@@ -979,9 +995,7 @@ pub fn draw_direct_color_relief<'a>(
     tiles: &[(crate::tile::TileId, &'a DemTile)],
     ramp: &ColorRamp,
 ) -> bool {
-    let stops: Vec<f32> = ramp.elevations.iter().map(|&v| v as f32).collect();
-    let n_stops = stops.len();
-    if tiles.is_empty() || n_stops < 2 || ramp.opacity == 0.0 {
+    if tiles.is_empty() || ramp.opacity == 0.0 {
         return false;
     }
     let Some((inner_w, inner_h, m)) = inner_dims(warp) else {
@@ -991,26 +1005,6 @@ pub fn draw_direct_color_relief<'a>(
     let globe = warp.is_globe();
     let mut row_world: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut cursor = TileCursor::<&'a Dem>::new();
-    let lookup = |el: f32| {
-        let (mut l, mut r) = (0usize, n_stops - 1);
-        let (mut el_l, mut el_r) = (stops[l], stops[r]);
-        while r - l > 1 {
-            let mid = (l + r) / 2;
-            if el < stops[mid] {
-                r = mid;
-                el_r = stops[mid];
-            } else {
-                l = mid;
-                el_l = stops[mid];
-            }
-        }
-        let x = (l as f32 + (el - el_l) / (el_r - el_l) + 0.5) / n_stops as f32;
-        let x = if x.is_nan() { 0.0 } else { x };
-        let t = x * n_stops as f32 - 0.5;
-        let i0 = t.floor();
-        let c = |i: i64| ramp.colors[i.clamp(0, n_stops as i64 - 1) as usize];
-        (c(i0 as i64), c(i0 as i64 + 1), t - i0)
-    };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let k_simd = super::x4::K::new();
     for row in 0..inner_h {
@@ -1052,7 +1046,7 @@ pub fn draw_direct_color_relief<'a>(
             };
             let up = dem.unpack;
             let el = rgb[0] * 255.0 * up[0] + rgb[1] * 255.0 * up[1] + rgb[2] * 255.0 * up[2] - up[3];
-            let (a, b, frac) = lookup(el);
+            let (a, b, frac) = ramp.lookup(el);
             let out: Rgba = std::array::from_fn(|i| {
                 (a[i] as f32 / 255.0 * (1.0 - frac) + b[i] as f32 / 255.0 * frac) * ramp.opacity
             });
@@ -1102,7 +1096,7 @@ pub fn draw_direct_color_relief<'a>(
                     let u = dem.unpack;
                     let part = |i: usize| f32x4_mul(px[i], f(u[i]));
                     let el = f32x4_sub(f32x4_add(f32x4_add(part(0), part(1)), part(2)), f(u[3]));
-                    let texels = x4::lanes(el).map(&lookup);
+                    let texels = x4::lanes(el).map(|el| ramp.lookup(el));
                     let channels = |pixels: [[u8; 4]; 4]| {
                         let [a, b, c, d] = pixels.map(u32::from_ne_bytes);
                         k_simd.channels_raw::<4>(u32x4(a, b, c, d))
@@ -1137,6 +1131,27 @@ pub fn draw_direct_color_relief<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_relief_handles_coincident_encoded_stops() {
+        let mapbox = dem_factors("mapbox", [0.; 4]);
+        // Packing with the shader's f32 scale would move the lower stop down one step.
+        let elevations = [99.95, 100.05].map(|e| encoded_stop(e, mapbox));
+        assert_eq!(elevations, [100., 100.]);
+        let ramp = ColorRamp {
+            elevations: elevations.to_vec(),
+            colors: vec![[0, 0, 0, 255], [255; 4]],
+            opacity: 1.,
+            filter: Filter::Nearest,
+        };
+        for (sample, expected) in [(99., 0), (100., 0), (101., 255)] {
+            let (a, b, mix) = ramp.lookup(sample);
+            assert!(mix.is_finite());
+            assert_eq!((a[0], b[0]), (expected, expected));
+        }
+        // Math.round(-1.5) = -1 for a signed custom scale.
+        assert_eq!(pack(-1.5, [0., 0., 1., 0.]), [0, 0, 255]);
+    }
 
     #[test]
     fn flat_dem_has_no_slope() {

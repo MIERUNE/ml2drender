@@ -16,10 +16,16 @@ The [original audit](https://github.com/MIERUNE/ml2drender/blob/d5350b44/docs/is
 | --- | --- | --- |
 | Frame retention | #418 added integer pans, #423 preserved raster fades on empty redraws, #426 shared vector drawing and reused DEM inputs, #442 moved renderer tests out of `lib.rs`, and #464 shared retained output with the host. | Keep the full draw and partial redraw paths in agreement when extending a layer type. Check both picking modes. |
 | Source lifetime | #424 kept downloads across inline edits. #438 fixed stale export geometry and #439 removed stale expiry and slice records. | Track the typed source and tile invalidation work in [#459](https://github.com/MIERUNE/ml2drender/pull/459) separately from frame reuse. Check tile retention across source replacement. |
-| Drawing and picking | #429 fixed projected DEM occlusion and reduced scratch storage. #435 shared symbol ordering, #443 unified full and subset indexing, and #448 shared projected tile lookup and Jacobian helpers. | Verify packed and unpacked paths against the same edited-line query cases. Check color-relief stops and scene capture at the antimeridian separately. |
+| Drawing and picking | #429 fixed projected DEM occlusion and reduced scratch storage. #435 shared symbol ordering, #443 unified full and subset indexing, and #448 shared projected tile lookup and Jacobian helpers. | Verify packed and unpacked paths against the same edited-line query cases. Check scene capture at the antimeridian. |
 | Bindings | #431 added Node disposal. #437 addressed Python and Apple cancellation and ref layers. #457 fixed Node worker lifetime and cancellation. #425 and #454 reused projection parsing. #453 added per-source attribution and shared Python renderers across threads. | Compare the camera helpers across bindings on the same extents, rounding boundaries and margins before moving them. |
 | Runtime cost | #428 reduced allocations and constant evaluation. #430 kept unrelated glyph plans, #445 deferred heatmap buffers, #447 reduced boundary copies, and #452 reused scratch and streamed query JSON. Progressive pans now silence tile arrivals outside the current gaps. | Measure symbol layout scan creation across tiles before changing the lifetime of a scan. |
 | Structure and size | #451 split reprojection code and moved `TileMatrixSet` into the projection crate. #434 and #446 reduced Wasm size. | Use the [Wasm measurements](../measurements/wasm-functions.md) and paired render times to evaluate further changes. |
+
+### Color relief across views
+
+Resolved after the audit. Mercator, globe and projected views now share a color ramp whose stops are packed once per layer using the source DEM encoding. Packing uses double precision and sampling uses single precision. This can change Mercator colors close to half steps as well as direct rendering with closely spaced stops. For example, a uniform 100 m Mapbox tile with a black-to-white ramp from 99.96 to 100.06 m should sample black in every view. The old globe path sampled gray.
+
+Run `cargo test -p ml2drender --lib uniform_dem_uses_the_same_color_stops_in_every_view` for Mapbox and Terrarium, and `cargo test -p ml2drender --lib color_relief_handles_coincident_encoded_stops` for boundaries that collapse to a single value. With the GL JS fixtures installed, run `cargo run -p ml2drender-cli -- render-tests color-relief` to check the reference images.
 
 ## Frame invalidation
 

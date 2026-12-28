@@ -1440,6 +1440,55 @@ fn views_of_a_pole_ask_for_few_tiles() {
 }
 
 #[test]
+fn uniform_dem_uses_the_same_color_stops_in_every_view() {
+    let view = View { center: [11., 17.], zoom: 2., width: 64, height: 64, tiled: false, ..View::tile(0, 0, 0, 64) };
+    let projected = reproject::ProjectedView {
+        projjson: test_crs::geographic(),
+        bbox: [9., 15., 13., 19.],
+        bearing: 0.,
+        width: 64,
+        height: 64,
+        pixel_ratio: 1.,
+        margin: 0,
+        tiled: false,
+    };
+    // Both tiles encode a flat 100 m surface. Only the quantization of the stops differs.
+    for (encoding, rgb, low, high) in
+        [("mapbox", [1, 138, 136, 255], 99.96, 100.06), ("terrarium", [128, 100, 0, 255], 99.999, 100.003)]
+    {
+        let png = encode_png(&rgb.repeat(64 * 64), 64, 64).unwrap();
+        for (a, b, expected) in [(low, high, 0), (99., 101., 128)] {
+            for mode in ["mercator", "globe", "projected"] {
+                let projection = if mode == "globe" { "globe" } else { "mercator" };
+                let style = serde_json::json!({
+                    "version": 8, "projection": {"type": projection},
+                    "sources": {"dem": {"type":"raster-dem", "encoding":encoding,
+                        "tiles":["/dem/{z}/{x}/{y}.png"], "tileSize":64, "maxzoom":1}},
+                    "layers": [{"id":"relief","type":"color-relief","source":"dem","paint":{
+                        "color-relief-color":["interpolate",["linear"],["elevation"],a,"black",b,"white"],
+                        "resampling":"nearest"
+                    }}]
+                });
+                let mut renderer = Renderer::new(&style.to_string(), view).unwrap();
+                if mode == "projected" {
+                    renderer.set_projected_view(&projected).unwrap();
+                }
+                for need in renderer.needs() {
+                    renderer.provide(&need.url, Some(&png));
+                }
+                let rgba = renderer.render().unwrap();
+                let center = (32 * 64 + 32) * 4;
+                assert_eq!(
+                    &rgba[center..center + 4],
+                    &[expected, expected, expected, 255],
+                    "{encoding} {mode} {a}..{b}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn projected_dem_hillshade_and_color_relief_render_directly() {
     let crs = test_crs::projected(
         "Polar Stereographic (variant B)",

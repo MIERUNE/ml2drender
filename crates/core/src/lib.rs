@@ -4670,6 +4670,12 @@ impl Renderer {
             .collect()
     }
 
+    fn color_relief_ramp(layer: &style::Layer, ctx: &render::Ctx, src: &Source) -> Option<render::dem::ColorRamp> {
+        let Data::Tiled(tj) = &src.data else { return None };
+        (layer.layer_type() == &LayerType::ColorRelief)
+            .then(|| render::dem::ColorRamp::new(layer, ctx, tj.encoding.as_str(), src.dem_factors))
+    }
+
     fn draw_direct_dem_layer(
         &self,
         target: &mut render::raster::Target,
@@ -4686,7 +4692,7 @@ impl Renderer {
         } else {
             None
         };
-        let ramp = (layer.layer_type() == &LayerType::ColorRelief).then(|| render::dem::ColorRamp::new(layer, ctx));
+        let ramp = Self::color_relief_ramp(layer, ctx, src);
         let resolved = self.resolve(src).0;
         let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || {
             self.backfilled_dems(src, &resolved).into_iter().map(|d| d.map(render::dem::DemTile::new)).collect()
@@ -4723,7 +4729,7 @@ impl Renderer {
         } else {
             None
         };
-        let ramp = (layer.layer_type() == &LayerType::ColorRelief).then(|| render::dem::ColorRamp::new(layer, ctx));
+        let ramp = Self::color_relief_ramp(layer, ctx, src);
         let resolved = self.resolve(src).0;
         // The resolved tiles of a source are fixed for one render, so the source id keys them.
         let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || {
