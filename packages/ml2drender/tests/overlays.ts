@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import type { Backend } from '../src/api.ts';
 import type { InitOptions, MapOverlay, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification, View } from '../src/index.ts';
 import { composeStyle, recoverOverlays, validateOverlays } from '../src/overlays.ts';
-import { capture, planEdits } from '../src/snapshot.ts';
+import { createSession } from '../src/session.ts';
+import { capture, planEdits, type StyleEdit } from '../src/snapshot.ts';
 import { checkOverlayBindings } from './overlay-bindings.ts';
 
 const view: View = { center: [0, 0], zoom: 0, width: 128, height: 64 };
@@ -142,7 +143,28 @@ async function checkRecovery(create: Create) {
   }
 }
 
+/** Reordering overlays keeps their captured branches, with or without version tokens. */
+async function checkReorder() {
+  const edits: StyleEdit[][] = [];
+  const backend = {
+    snapshot: { revision: 0 }, validateStyle() {}, validateOverlay() {}, dispose() {},
+    editLayers(_: string, captured: StyleEdit[]) { edits.push(captured); },
+    setStyle() { assert.fail('unexpected replacement'); },
+  };
+  for (const sourceVersions of [undefined, { points: 1 }]) {
+    const session = createSession(async () => backend as unknown as Backend, {});
+    const overlay = (scope: string) => ({ scope, style: points(0, 'red'), sourceVersions });
+    const base = background('red', 'bg');
+    await session.submit({ view, style: base, overlays: [overlay('a'), overlay('b')] });
+    edits.length = 0;
+    assert.equal((await session.submit({ view, style: base, overlays: [overlay('b'), overlay('a')] })).status, 'applied');
+    assert.deepEqual(edits.flat().map(edit => edit.type), ['move-layer']);
+    session.dispose();
+  }
+}
+
 export async function checkOverlays(create: Create) {
+  await checkReorder();
   await checkRecovery(create);
   checkReuse();
   const session = create({ cache: { ttlMs: 0 } });
