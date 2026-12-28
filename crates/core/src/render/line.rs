@@ -2221,6 +2221,12 @@ struct VertexScratch {
     point_of: Vec<u32>,
     broken: Vec<bool>,
     turns: Vec<(f64, f64)>,
+    thin_pts: Vec<(P, f64, f64)>,
+    thin_paths: Vec<(usize, usize)>,
+    thin_ends: Vec<End>,
+    along: Vec<f64>,
+    along_anchors: Vec<f64>,
+    dash_shift: Vec<f64>,
 }
 
 /// The rotation (sin, cos) from tile to screen of a line at each of its `points` (tile and projected
@@ -2409,7 +2415,17 @@ fn draw_feature(
                 join,
                 dash: dash.map(|d| (d, sdfgamma, floorwidth_f, scale_x)),
             };
-            if thin.draw(target, tf.mask, ctx, b, to_world, tr) {
+            if thin.draw(
+                target,
+                tf.mask,
+                ctx,
+                b,
+                to_world,
+                tr,
+                &mut scratch.thin_pts,
+                &mut scratch.thin_paths,
+                &mut scratch.thin_ends,
+            ) {
                 return;
             }
         }
@@ -2421,7 +2437,19 @@ fn draw_feature(
     let all_near = rotations.is_some() && tile_smooth && b.vertices.iter().all(|v| near_tile(v.pos));
     let needs_along = rotations.is_some() && scale_x != 0.0;
     let needs_broken = rotations.is_some() && !all_near;
-    let VertexScratch { screen, extruded_x, points, starts, point_of, broken, turns } = scratch;
+    let VertexScratch {
+        screen,
+        extruded_x,
+        points,
+        starts,
+        point_of,
+        broken,
+        turns,
+        along,
+        along_anchors,
+        dash_shift,
+        ..
+    } = scratch;
     screen.clear();
     if clip_antimeridian && globe_warp.is_none() {
         let tile_px = ctx.tile_px(&tf.tile);
@@ -2532,21 +2560,30 @@ fn draw_feature(
         return;
     }
     // Projected: the distance on the output, in pixels of the integer zoom like `linesofar * tileratio`.
-    let along = needs_along.then(|| {
-        edge_anchored(points, starts, scale_x / tileratio / dpr / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)))
-    });
+    let has_along = needs_along;
+    if has_along {
+        edge_anchored_into(
+            points,
+            starts,
+            scale_x / tileratio / dpr / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)),
+            along,
+            along_anchors,
+        );
+    }
     // Dashes are measured along the offset line, longer or shorter than the line at its turns
     // (`a_offset_distance`): the dash texture x to subtract per vertex. `offset / u_ratio` is the
     // offset in tile units; projected, it is the offset in pixels of the integer zoom.
-    let dash_shift = (dash.is_some() && offset != 0.0).then(|| {
-        let k = match &along {
-            Some(_) => offset / tileratio / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)) * scale_x,
+    let has_dash_shift = dash.is_some() && offset != 0.0;
+    if has_dash_shift {
+        let k = if has_along {
+            offset / tileratio / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)) * scale_x
+        } else {
             // GL JS scales tileSize by the overscale factor, so u_ratio
             // uses the canonical tile width in screen pixels.
-            None => offset * EXTENT / ctx.tile_px(&tf.tile) * scale_x,
+            offset * EXTENT / ctx.tile_px(&tf.tile) * scale_x
         };
-        offset_distances(b, along.is_none()).into_iter().map(|d| d * k).collect::<Vec<f64>>()
-    });
+        offset_distances_into(b, !has_along, k, dash_shift);
+    }
     let opacity_f = opacity as f32;
     // Projected: segments across a singularity of the projection are left out (see `bent`).
     broken.clear();
@@ -2661,10 +2698,8 @@ fn draw_feature(
         let vary = [0, 1, 2].map(|k| {
             let i = t[k];
             let v = &b.vertices[i];
-            let x = match &along {
-                Some(a) => a[point_of[i] as usize],
-                None => v.linesofar * scale_x,
-            } - dash_shift.as_ref().map_or(0.0, |s| s[i]);
+            let x = if has_along { along[point_of[i] as usize] } else { v.linesofar * scale_x }
+                - if has_dash_shift { dash_shift[i] } else { 0.0 };
             [if v.round { 1.0 } else { 0.0 }, if v.up { 1.0 } else { -1.0 }, x as f32, v.uv_x, tx[k]]
         });
         #[cfg(any(
@@ -2743,6 +2778,7 @@ enum End {
 }
 
 impl ThinLine<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &self,
         target: &mut Target,
@@ -2751,6 +2787,9 @@ impl ThinLine<'_> {
         b: LineSlice<'_>,
         to_world: &impl Fn(P) -> P,
         tr: P,
+        pts: &mut Vec<(P, f64, f64)>,
+        paths: &mut Vec<(usize, usize)>,
+        ends: &mut Vec<End>,
     ) -> bool {
         let k = ctx.transform.pixel_ratio;
         let r = self.outset * k;
@@ -2758,17 +2797,20 @@ impl ThinLine<'_> {
             let w = to_world(pos);
             ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
         };
-        let Some((pts, paths)) = thin_points(b, project) else { return false };
-        let mut ends = Vec::with_capacity(pts.len());
-        for &(s, e) in &paths {
+        if !thin_points_into(b, project, pts, paths) {
+            return false;
+        }
+        ends.clear();
+        ends.reserve(pts.len());
+        for &(s, e) in paths.iter() {
             let first = ends.len();
-            if !self.ends(&pts[s..e], r, &mut ends) {
+            if !self.ends(&pts[s..e], r, ends) {
                 return false;
             }
             debug_assert_eq!(ends.len() - first, e - s);
         }
         let solid = raster::opaque_pixel(self.c);
-        for &(s, e) in &paths {
+        for &(s, e) in paths.iter() {
             for i in s..e - 1 {
                 let (a, _, la) = pts[i];
                 let (bp, lb, _) = pts[i + 1];
@@ -3039,10 +3081,17 @@ impl ThinLine<'_> {
 }
 
 /// The screen points of each path of `b` with the line distance arriving at and leaving each
-/// point, and each path's range in them, or `None` if a point does not project.
-fn thin_points(b: LineSlice<'_>, project: impl Fn(P) -> P) -> Option<(Vec<(P, f64, f64)>, Vec<(usize, usize)>)> {
-    let mut paths = Vec::new();
-    let mut pts: Vec<(P, f64, f64)> = Vec::with_capacity(b.vertices.len() / 2);
+/// point, and each path's range in them, written into reusable buffers. Returns `false` if a
+/// point does not project.
+fn thin_points_into(
+    b: LineSlice<'_>,
+    project: impl Fn(P) -> P,
+    pts: &mut Vec<(P, f64, f64)>,
+    paths: &mut Vec<(usize, usize)>,
+) -> bool {
+    paths.clear();
+    pts.clear();
+    pts.reserve(b.vertices.len() / 2);
     for path in b.paths() {
         let first = pts.len();
         let mut last: Option<P> = None;
@@ -3058,7 +3107,7 @@ fn thin_points(b: LineSlice<'_>, project: impl Fn(P) -> P) -> Option<(Vec<(P, f6
             last = Some(v.pos);
             let p = project(v.pos);
             if !(p[0].is_finite() && p[1].is_finite()) {
-                return None;
+                return false;
             }
             pts.push((p, v.linesofar, v.linesofar));
         }
@@ -3068,17 +3117,24 @@ fn thin_points(b: LineSlice<'_>, project: impl Fn(P) -> P) -> Option<(Vec<(P, f6
         }
         paths.push((first, pts.len()));
     }
-    Some((pts, paths))
+    true
+}
+
+#[cfg(test)]
+fn thin_points(b: LineSlice<'_>, project: impl Fn(P) -> P) -> Option<(Vec<(P, f64, f64)>, Vec<(usize, usize)>)> {
+    let (mut pts, mut paths) = (Vec::new(), Vec::new());
+    thin_points_into(b, project, &mut pts, &mut paths).then_some((pts, paths))
 }
 
 /// `addOffsetDistances`: per vertex, how much longer the `line-offset` line is than the line up to
-/// it, per unit of offset (times the line's `linesofar` per distance if `scaled`). Between two
-/// vertices of a segment, the offset line is longer by the change in how far their offset vectors
-/// reach along it; the vertices of a join share a position and add nothing.
-fn offset_distances(b: LineSlice<'_>, scaled: bool) -> Vec<f64> {
-    let mut out = Vec::with_capacity(b.vertices.len());
-    for (k, path) in b.paths().enumerate() {
-        let scale = if scaled { b.line_scales[k] } else { 1.0 };
+/// it, per unit of offset (times the line's `linesofar` per distance if `scaled`), scaled by `k`
+/// into `out`. Between two vertices of a segment, the offset line is longer by the change in how
+/// far their offset vectors reach along it; the vertices of a join share a position and add nothing.
+fn offset_distances_into(b: LineSlice<'_>, scaled: bool, k: f64, out: &mut Vec<f64>) {
+    out.clear();
+    out.reserve(b.vertices.len());
+    for (idx, path) in b.paths().enumerate() {
+        let scale = if scaled { b.line_scales[idx] } else { 1.0 };
         let mut d = 0.0;
         let mut prev: Option<(P, P)> = None;
         for v in path {
@@ -3090,10 +3146,16 @@ fn offset_distances(b: LineSlice<'_>, scaled: bool) -> Vec<f64> {
                     d += ((o[0] - po[0]) * dx + (o[1] - po[1]) * dy) / (dx * dx + dy * dy).sqrt();
                 }
             }
-            out.push(d * scale);
+            out.push(d * scale * k);
             prev = Some((v.pos, o));
         }
     }
+}
+
+#[cfg(test)]
+fn offset_distances(b: LineSlice<'_>, scaled: bool) -> Vec<f64> {
+    let mut out = Vec::new();
+    offset_distances_into(b, scaled, 1.0, &mut out);
     out
 }
 
@@ -3101,7 +3163,7 @@ fn offset_distances(b: LineSlice<'_>, scaled: bool) -> Vec<f64> {
 /// Tiles clip lines at their own buffer, so counting from the clipped start would break the pattern
 /// at tile edges: instead it starts at each crossing of the tile edge, stretched to a whole number
 /// of repeats between crossings. Lines without crossings count from their start as usual.
-fn edge_anchored(points: &[(P, P, f64)], starts: &[usize], k: f64) -> Vec<f64> {
+fn edge_anchored_into(points: &[(P, P, f64)], starts: &[usize], k: f64, out: &mut Vec<f64>, anchors: &mut Vec<f64>) {
     let inside = |p: P| (0.0..=EXTENT).contains(&p[0]) && (0.0..=EXTENT).contains(&p[1]);
     // Where a → b (one inside the tile, one outside) crosses the tile edge, as a fraction of a → b.
     let crossing = |a: P, b: P| {
@@ -3116,14 +3178,16 @@ fn edge_anchored(points: &[(P, P, f64)], starts: &[usize], k: f64) -> Vec<f64> {
         }
         if inside(a) { t1 } else { t0 }
     };
-    let mut out = Vec::with_capacity(points.len());
+    out.clear();
+    out.reserve(points.len());
     for (l, &s) in starts.iter().enumerate() {
         let line = &points[s..starts.get(l + 1).copied().unwrap_or(points.len())];
-        let anchors: Vec<f64> = line
-            .windows(2)
-            .filter(|w| inside(w[0].0) != inside(w[1].0))
-            .map(|w| (w[0].2 + (w[1].2 - w[0].2) * crossing(w[0].0, w[1].0)) * k)
-            .collect();
+        anchors.clear();
+        anchors.extend(
+            line.windows(2)
+                .filter(|w| inside(w[0].0) != inside(w[1].0))
+                .map(|w| (w[0].2 + (w[1].2 - w[0].2) * crossing(w[0].0, w[1].0)) * k),
+        );
         if anchors.is_empty() {
             out.extend(line.iter().map(|p| p.2 * k));
             continue;
@@ -3149,6 +3213,12 @@ fn edge_anchored(points: &[(P, P, f64)], starts: &[usize], k: f64) -> Vec<f64> {
             out.push(base + (x - anchors[i]) * stretch);
         }
     }
+}
+
+#[cfg(test)]
+fn edge_anchored(points: &[(P, P, f64)], starts: &[usize], k: f64) -> Vec<f64> {
+    let (mut out, mut anchors) = (Vec::new(), Vec::new());
+    edge_anchored_into(points, starts, k, &mut out, &mut anchors);
     out
 }
 
