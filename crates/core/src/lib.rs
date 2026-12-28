@@ -651,8 +651,8 @@ pub struct Renderer {
     clock: u64,
     prepared_base: Option<Box<PreparedBase>>,
     seen_interactive_edit: bool,
-    // Unlike an edit, a pan only warrants retention while consecutive views overlap.
-    retain_for_pan: bool,
+    // A small pan or a filter state change opts in only until the camera is rebuilt.
+    retain_for_view: bool,
     retained_frame: Option<Box<RetainedFrame>>,
     pan_background: Option<Box<PanBackground>>,
     // Anchor and absolute offset for a demo pan.
@@ -1234,7 +1234,7 @@ impl Renderer {
             clock: 0,
             prepared_base: None,
             seen_interactive_edit: false,
-            retain_for_pan: false,
+            retain_for_view: false,
             retained_frame: None,
             pan_background: None,
             pixel_pan: None,
@@ -1437,7 +1437,7 @@ impl Renderer {
     }
 
     fn rebuild_transform(&mut self) {
-        self.retain_for_pan = false;
+        self.retain_for_view = false;
         self.invalidate_frame();
         *self.glyph_plan.get_mut() = None;
         let v = self.view;
@@ -1607,7 +1607,7 @@ impl Renderer {
             && let Some(stop) = self.scrollable_layers()
         {
             if stop == self.style.layers.len() {
-                self.retain_for_pan = true;
+                self.retain_for_view = true;
                 if let Some(rf) = saved_rf
                     && let Some(scroll) = self.pan_scroll(&old_t, shift)
                 {
@@ -1673,11 +1673,15 @@ impl Renderer {
         for (index, state_keys) in &self.style.state_readers {
             let layer = &self.style.layers[*index];
             let (bucket_dirty, visibility_dirty, paint_dirty) = match state_keys {
-                Some(keys) => (
-                    intersects(&keys.filter) || intersects(&keys.layout),
-                    intersects(&keys.visibility),
-                    intersects(&keys.paint),
-                ),
+                Some(keys) => {
+                    let filter_changed = intersects(&keys.filter);
+                    // The first override can be a one-shot render. On a later filter
+                    // change keep the new settled pixels for repeat draws of this view.
+                    if filter_changed && self.global_state.is_some() {
+                        self.retain_for_view = true;
+                    }
+                    (filter_changed || intersects(&keys.layout), intersects(&keys.visibility), intersects(&keys.paint))
+                }
                 None => (true, true, true),
             };
             let is_symbol = *layer.layer_type() == LayerType::Symbol;
