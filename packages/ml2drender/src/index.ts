@@ -2,7 +2,7 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
   abortReason, type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
-  coreView, fetchResource, mercatorY, type ReadonlyView, type InitOptions as CommonInitOptions, renderedImage, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson,
+  coreView, fetchResource, mercatorY, type ReadonlyView, type InitOptions as CommonInitOptions, pixelSize, renderedImage, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson,
   styleJson, StyleSnapshot, type View,
   type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention, warnFailure,
 } from './api.ts';
@@ -35,8 +35,8 @@ export {
 } from './motion.ts';
 export {
   attachMapCanvas, createCanvasPresenter,
-  type MapCanvasController, type MapCanvasOptions, type MapCanvasProjection, type CanvasPresenter, type DisplayPresenter,
-  type ViewportSize,
+  type MapCanvasController, type MapCanvasOptions, type MapCanvasProjection, type MapCanvasSession,
+  type CanvasPresenter, type DisplayPresenter, type ViewportSize,
 } from './browser.ts';
 export type { MapOverlay } from './overlays.ts';
 export {
@@ -579,6 +579,16 @@ function discardInstance(module: WebAssembly.Module | undefined, instance: Promi
   brokenInstances.add(w);
   styles.delete(w);
   if (instances.get(module) === instance) instances.delete(module);
+}
+
+/** One allocation in 32-bit Wasm holds less than 2 GiB, at 4 bytes per pixel. */
+const MAX_PIXELS = 2 ** 29 - 1;
+
+/** Reject a picture that would crash the instance. The core has its own limit for projected views. */
+function assertDrawable(view: CoreView | CoreBox): void {
+  const { width, height } = pixelSize(view);
+  if ('projjson' in view || width * height <= MAX_PIXELS) return;
+  throw new RangeError(`The image would be ${width} x ${height} device pixels. WebAssembly can draw at most ${MAX_PIXELS} pixels (about 23170 x 23170). Draw it in smaller parts`);
 }
 
 /** The arguments of `renderer_new` and `renderer_set_view` (the camera of a box is set by `setView`). */
@@ -1154,6 +1164,7 @@ class WasmBackend implements Backend {
     finish: (handle: number, oldest: number) => number,
   ): Promise<Uint8Array<ArrayBuffer>> {
     throwIfAborted(signal);
+    assertDrawable(view);
     const w = this.wasm;
     const core = this.acquire(viewArgs(view));
     const ticket = ++this.lastTicket;

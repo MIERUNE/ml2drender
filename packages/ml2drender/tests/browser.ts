@@ -5,6 +5,7 @@ import {
   attachMapCanvas, createCanvasPresenter,
   type DisplayFrame, type DisplayPresenter, type DisplaySession, type MapCanvasOptions,
   type MapFrame, type MapSession, type PresentedMap, type RenderedImage, type View,
+  type WorkerMapSession, type WorkerPresentedMap,
 } from '../src/index.ts';
 import { recordUpdate } from '../src/frame-update.ts';
 
@@ -674,6 +675,59 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
     assert.deepEqual([committed, commits, drawn, scheduled.size], [false, 3, 2, 0]);
     assert.equal(disposals, 0, 'controller must not dispose a caller-supplied presenter');
   }
+}
+
+// 6. WorkerMapSession attaches directly to attachMapCanvas without adapters.
+{
+  const canvas = mockCanvas(320, 240);
+  const scheduled = new Map<number, FrameRequestCallback>();
+  let nextId = 1;
+  const runFrame = async () => {
+    const entries = [...scheduled.entries()];
+    scheduled.clear();
+    for (const [, cb] of entries) cb(0);
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+  let view: Required<View> = {
+    center: [10, 20], zoom: 2, bearing: 0, width: 320, height: 240, pixelRatio: 1, margin: 0,
+  };
+  let displayed: WorkerPresentedMap | undefined;
+  let seq = 0;
+  const workerSession: WorkerMapSession = {
+    presented: { getSnapshot: () => displayed, subscribe: () => () => {} },
+    async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+    subscribe: () => () => {},
+    async render() { return makeMapFrame(++seq, makeImage(320, 240)); },
+    presentFrame(frame, commit) {
+      commit();
+      displayed = {
+        revision: frame.revision,
+        sequence: frame.sequence,
+        view,
+        async project() { return null; },
+        async unproject() { return null; },
+        async queryRenderedFeatures() { return { features: [], truncated: false }; },
+      };
+      return true;
+    },
+    present(frame, draw) { return this.presentFrame(frame, () => draw(frame.image)); },
+    dispose() {},
+  };
+
+  let proposed: View | undefined;
+  const controller = attachMapCanvas(workerSession, canvas as unknown as HTMLCanvasElement, {
+    projection: 'globe',
+    onViewChange: v => { proposed = v; view = { ...view, ...v }; },
+    scheduleFrame: cb => { const id = nextId++; scheduled.set(id, cb); return id; },
+    cancelFrame: id => { scheduled.delete(id); },
+  });
+  await runFrame();
+  assert.equal(canvas.puts.length, 1);
+  assert.equal(displayed?.sequence, 1);
+  canvas.dispatch('wheel', { deltaMode: 0, deltaY: -150, clientX: 200, clientY: 100 });
+  assert.ok(proposed && proposed.zoom > 2, 'gestures read view from WorkerMapSession.presented');
+  controller.dispose();
+  assert.equal(canvas.listenerCount(), 0);
 }
 
 console.log('ok: browser canvas presenter, rAF scheduling, resize, gestures, inertia and teardown');

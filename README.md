@@ -668,7 +668,7 @@ Each one fetches what it needs and resolves to a `RenderedImage` of all the styl
 
 All of them also accept two options:
 
-- `pixelRatio` (default 1): the output has CSS px × `pixelRatio` pixels.
+- `pixelRatio` (default 1): the output has CSS px × `pixelRatio` pixels. `@ml2drender/wasm` draws at most 2^29 − 1 pixels, about 23170 × 23170. Projected views are limited to 16384 pixels on each side, margin included.
 - `margin` (default 0): extra CSS px drawn on every side and then cropped, so that labels near the edge are placed as in a larger map. `renderTile` does not need it.
 
 The `renderTile` methods place labels so that tiles rendered separately join, like MapLibre Native's tile mode: a point label crossing a tile border is drawn whole in both tiles or in neither. Point labels crossing a border are placed first, from the vector tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut at the border. Each tile then needs only the vector tiles under it, as long as their buffers hold the point labels reaching into it (Planetiler's OpenMapTiles profile keeps 64–256 px for POIs and places). The other methods place labels for the image alone, as MapLibre GL JS does, so labels near a tile's border may differ from `renderView` of the same area.
