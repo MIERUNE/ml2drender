@@ -12,17 +12,22 @@ Maps should keep their styling when a host changes how it [supplies features](00
 
 ## Proposed decision
 
-Use the MapLibre Style Spec as the common language for map appearance. Compatibility with the Style Spec is a strength of the engine. Its expressive power is not the engine's upper limit. Prefer standard properties and expressions. A host can translate another authoring format into ordinary layers. Keep data access, edit permissions, cache policy and backend selection in host or renderer APIs.
+Use the MapLibre Style Spec as the common language for map appearance. Preserve compatibility while allowing the engine to support capabilities beyond the spec. Backends may choose where and when to evaluate expressions as long as they preserve the style's semantics. For example, a WebGPU backend may interpolate values in a shader.
 
-An adapter that expands another format into standard layers owns the mapping back to it, including diagnostic paths, incremental edits and query results. The renderer and the VM see only the expanded style.
+Consider these options in order.
 
-Only extend the style for a visual rule that standard layers cannot express. Give each extension a distinct namespace and require explicit opt-in. Preserve the meaning of standard declarations. Define a conversion to a valid GL JS style, document any loss of appearance and test both the extension and its fallback with reference images.
+1. Express the appearance with standard properties and expressions.
+2. Translate other authoring formats or composite symbols into standard layers. The adapter maps diagnostic paths, incremental edits and query results back to the original document. The renderer and the VM see only the expanded style.
+3. Use host or renderer APIs for data access, edit permissions, cache policy and backend selection.
+4. Extend the style only for visual rules that standard layers cannot express.
 
-Put each extension behind a feature flag that is off by default. Enabling it must not change the output of a style that does not use it. Do not add source types as style extensions. A host that reads another format supplies its features through the boundary in [ADR 0008](0008-source-access.md).
+Keep formats such as GeoParquet behind the [source boundary in ADR 0008](0008-source-access.md). If an authoring format declares a custom source type, the host adapter gives it a distinct namespace, requires explicit opt-in and validates the declaration. The adapter keeps the original declaration and translates it into a supported source before rendering. The VM's `Source::Unsupported` retains only the type name.
+
+Give each visual extension a distinct namespace and a feature flag that is off by default. Preserve the meaning of standard declarations. Enabling an extension must leave styles that do not use it unchanged. Define a conversion to a valid GL JS style, document any loss of appearance and test both the extension and its fallback with reference images.
 
 Keep renderer-specific names, feature flags and drawing rules in ml2drender. The renderer rejects disabled or unsupported declarations in its extension namespace and reports their original paths. It extracts enabled declarations before passing the standard style to [ml-style-vm](0003-style-evaluation-boundary.md). For an extension that uses standard expressions, the renderer supplies the property specification to `compile_property_expression`. The VM owns expression semantics, type checking and dependency analysis. Use only operators defined by the Style Spec.
 
-[ADR 0003](0003-style-evaluation-boundary.md) decides which component evaluates a style. This ADR decides which language styles are written in and how it may grow. The VM's [host independence decision](https://github.com/MIERUNE/ml-style-vm/blob/main/docs/decisions/0001-host-independence.md) sets the same boundary from its side.
+[ADR 0003](0003-style-evaluation-boundary.md) divides responsibility for style evaluation between the VM and the renderer. This ADR defines the common style language and when to extend it. The VM's [ADR 0001 on host independence](https://github.com/MIERUNE/ml-style-vm/blob/main/docs/decisions/0001-host-independence.md) explains why renderer-specific rules stay with the host.
 
 ## Evidence and consequences
 
