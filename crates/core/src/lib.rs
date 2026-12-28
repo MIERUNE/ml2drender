@@ -4685,7 +4685,6 @@ impl Renderer {
         } else {
             None
         };
-        let ramp = (layer.layer_type() == &LayerType::ColorRelief).then(|| render::dem::ColorRamp::new(layer, ctx));
         let resolved = self.resolve(src).0;
         let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || {
             self.backfilled_dems(src, &resolved).into_iter().map(|d| d.map(render::dem::DemTile::new)).collect()
@@ -4700,8 +4699,9 @@ impl Renderer {
         }
         if let Some(params) = &hillshade {
             render::dem::draw_direct_hillshade(target, warp, &tiles, params)
-        } else if let Some(ramp) = &ramp {
-            render::dem::draw_direct_color_relief(target, warp, &tiles, ramp)
+        } else if layer.layer_type() == &LayerType::ColorRelief {
+            let ramp = render::dem::ColorRamp::new(layer, ctx, &tiles[0].1.dem);
+            render::dem::draw_direct_color_relief(target, warp, &tiles, &ramp)
         } else {
             false
         }
@@ -4722,12 +4722,13 @@ impl Renderer {
         } else {
             None
         };
-        let ramp = (layer.layer_type() == &LayerType::ColorRelief).then(|| render::dem::ColorRamp::new(layer, ctx));
         let resolved = self.resolve(src).0;
         // The resolved tiles of a source are fixed for one render, so the source id keys them.
         let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || {
             self.backfilled_dems(src, &resolved).into_iter().map(|d| d.map(render::dem::DemTile::new)).collect()
         });
+        // All tiles from a source share their DEM encoding.
+        let mut ramp = None;
         let masks = ctx.raster_masks(&resolved, w, h);
         let mut drawn = false;
         for (i, (t, _)) in resolved.iter().enumerate() {
@@ -4736,8 +4737,8 @@ impl Renderer {
             let mask = masks.as_ref().map(|m| &m[i]);
             if let Some(params) = &hillshade {
                 render::dem::draw_hillshade_tile(target, ctx, t, dem, params, mask);
-            }
-            if let Some(ramp) = &ramp {
+            } else if layer.layer_type() == &LayerType::ColorRelief {
+                let ramp = ramp.get_or_insert_with(|| render::dem::ColorRamp::new(layer, ctx, &dem.dem));
                 render::dem::draw_color_relief_tile(target, ctx, t, &dem.dem, ramp, mask);
             }
         }
