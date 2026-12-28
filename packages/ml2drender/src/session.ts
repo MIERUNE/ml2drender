@@ -102,6 +102,10 @@ export interface PresentedMap {
   readonly sequence: number;
   /** The requested view with defaults filled in. Queries include the renderer's camera constraints. */
   readonly view: Required<ReadonlyView>;
+  /** Source credits for this frame, in first visible layer order. Treat `html` as untrusted. */
+  readonly attributions: readonly Attribution[];
+  /** Whether resources were missing when this frame was drawn. It stays true after a failed download. */
+  readonly isLoading: boolean;
   /** Degrees to CSS pixels from the top left. Offscreen points are valid. Hidden globe points return null. */
   project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
   /** CSS pixels to degrees. Returns null where the projection has no inverse. */
@@ -364,9 +368,10 @@ function softwareFrame(backend: Backend, input: CoreView, result: RenderResult, 
   });
 }
 
-function presentation({ revision, sequence, view }: DisplayFrame, camera: ScreenCamera, query?: FrameQuery): PresentedMap {
+function presentation(frame: DisplayFrame, camera: ScreenCamera, query?: FrameQuery): PresentedMap {
+  const { revision, sequence, view, attributions, isLoading } = frame;
   return Object.freeze<PresentedMap>({
-    revision, sequence, view,
+    revision, sequence, view, attributions, isLoading,
     project: ([lng, lat]) => camera.project(lng, lat),
     unproject: ([x, y]) => camera.unproject(x, y),
     queryRenderedFeatures: query?.query ?? disabled,

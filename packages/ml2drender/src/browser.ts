@@ -636,6 +636,13 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     if (keyboard) canvas.addEventListener('keydown', onKeyDown);
   }
 
+  // A restored canvas is blank, so the next draw must upload every pixel.
+  function redrawRestored() {
+    presenter.reset();
+    scheduleDraw();
+  }
+  canvas.addEventListener('contextrestored', redrawRestored);
+
   // Trigger an initial draw if the session already has a revision waiting to render.
   scheduleDraw();
 
@@ -670,6 +677,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
         if (keyboard) canvas.removeEventListener('keydown', onKeyDown);
       }
       pointers.clear();
+      canvas.removeEventListener('contextrestored', redrawRestored);
       if (ownsPresenter) presenter.dispose();
     },
   };

@@ -267,6 +267,11 @@ export async function checkOverlays(create: Create) {
       { scope: 'pins:/1', source: 'points', html: '© points' },
     ]);
     assert.equal((await credited.readImage()).attributions, credited.attributions);
+    // The store lists the credits of the picture on screen, not of a frame still being prepared.
+    assert.equal(warm.presented.getSnapshot(), undefined);
+    assert.ok(warm.present(credited, () => {}));
+    assert.equal(warm.presented.getSnapshot()?.attributions, credited.attributions);
+    assert.equal(warm.presented.getSnapshot()?.isLoading, false);
     state.selected = false;
     await warm.submit(scoped);
     assert.deepEqual(await sample(warm, 32, 64, 96), [blue, green, green]);
