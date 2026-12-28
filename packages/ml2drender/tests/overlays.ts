@@ -138,6 +138,63 @@ async function checkRecovery(create: Create) {
   }
 }
 
+/** An overlay that stays invalid costs nothing while the rest of the map changes. */
+async function checkFailureReuse() {
+  let checks = 0, reads = 0, trap = false;
+  const backend = {
+    snapshot: { revision: 0 }, validateStyle() {}, editLayers() {}, setStyle() {}, dispose() {},
+    validateOverlay(json: string) {
+      checks++;
+      if (trap) throw new WebAssembly.RuntimeError('unreachable');
+      if (json.includes('"bad')) throw new Error('style error: bad');
+    },
+  };
+  const style = background('red', 'bg');
+  const { sources: { points: source }, layers: [layer] } = points(0, 'red');
+  const pins = (color: string, version?: number) => ({
+    scope: 'pins', sourceVersions: version === undefined ? undefined : { points: version },
+    style: { sources: { points: { type: 'geojson' as const, get data() {
+      reads++;
+      return (source as { data: GeoJSON.Feature }).data;
+    } } }, layers: [{ ...layer, paint: { 'circle-color': color } }] },
+  }) as MapOverlay;
+  for (const version of [undefined, 1]) {
+    for (const recovery of ['omitted', 'retained'] as const) {
+      const session = createSession(async () => backend as unknown as Backend, { overlayErrorPolicy: 'retain-last-valid' });
+      let x = 0;
+      const submit = async (...overlays: MapOverlay[]) => {
+        checks = reads = 0;
+        const outcome = await session.submit({ view: { ...view, center: [++x, 0] }, style, overlays });
+        assert.ok(outcome.status === 'applied', JSON.stringify(outcome));
+        return outcome.diagnostics.map(d => [d.path, d.recovery]);
+      };
+      if (recovery === 'retained') assert.deepEqual(await submit(pins('red', version)), []);
+      assert.deepEqual(await submit(pins('bad', version)), [['overlays[0].style', recovery]]);
+      assert.equal(checks, 1);
+
+      const other = { scope: 'other', style: points(0, 'red') };
+      assert.deepEqual(await submit(pins('bad', version)), [['overlays[0].style', recovery]]);
+      assert.equal(checks, 0, 'a camera move does not check the invalid overlay again');
+      if (version) assert.equal(reads, 0, 'its unchanged source is not scanned either');
+      assert.deepEqual(await submit(other, pins('bad', version)), [['overlays[1].style', recovery]]);
+      assert.equal(checks, 1, 'only the new overlay is checked');
+
+      assert.deepEqual(await submit(pins('bad2', version)), [['overlays[0].style', recovery]]);
+      assert.equal(checks, 1, 'a changed overlay is checked');
+      assert.deepEqual(await submit(pins('blue', version)), []);
+      assert.equal(checks, 1, 'a repaired overlay is checked');
+      if (version) assert.equal(reads, 0, 'the failed submission vouches for its own source');
+
+      // Only a declaration error belongs to the overlay.
+      trap = true;
+      const failed = await session.submit({ view, style, overlays: [pins('green', version)] });
+      trap = false;
+      assert.ok(failed.status === 'rejected' && failed.diagnostics[0].message === 'unreachable');
+      session.dispose();
+    }
+  }
+}
+
 /** Reordering overlays keeps their captured branches, with or without version tokens. */
 async function checkReorder() {
   const edits: StyleEdit[][] = [];
@@ -160,6 +217,7 @@ async function checkReorder() {
 
 export async function checkOverlays(create: Create) {
   await checkReorder();
+  await checkFailureReuse();
   await checkRecovery(create);
   checkReuse();
   const session = create({ cache: { ttlMs: 0 } });

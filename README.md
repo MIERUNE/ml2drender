@@ -321,6 +321,8 @@ effect on the next valid submission. Removing a scope forgets its previous conte
 Missing sources still suspend their layers. Invalid base styles, ambiguous scopes,
 capture errors such as non-finite numbers, and failures of the combined map still reject
 the whole submission. Separate validation can add work when changing large inline sources.
+An overlay that stays invalid is not checked again until it changes. Give its large sources
+version tokens to skip scanning them too.
 
 #### Declare runtime images
 
