@@ -20,6 +20,9 @@ export interface MapSnapshot {
    * options change. Omit it for normal capture. With immutable inputs, also replace
    * changed objects and arrays, including their ancestors. */
   sourceVersions?: Readonly<Record<string, RevisionToken>>;
+  /** Named drawing slots mapping slot names to base style layer IDs (or candidate layer IDs
+   * tried in order). Overlays can target a slot via `slot` instead of hardcoding basemap layer IDs. */
+  slots?: Readonly<Record<string, string | readonly string[]>>;
   /** Independently scoped fragments, in drawing order at each base layer anchor. */
   overlays?: readonly MapOverlay[];
   /** Icons and patterns shared with overlays. A runtime image takes precedence
@@ -221,8 +224,11 @@ function compose(input: MapSnapshot, pitchUnsupported: boolean, previous?: Compo
   const overlays = input.overlays ?? [];
   const old = before?.overlays ?? [];
   const sameScopes = overlays.length === old.length && overlays.every((o, i) => o?.scope === old[i].scope);
-  const sameStyle = before?.style === input.style && sameScopes
-    && overlays.every((o, i) => o.style === old[i].style && o.beforeId === old[i].beforeId);
+  const sameStyle = before?.style === input.style && before?.slots === input.slots && sameScopes
+    && overlays.every((o, i) => o.style === old[i].style
+      && o.beforeId === old[i].beforeId
+      && o.slot === old[i].slot
+      && o.baseSources === old[i].baseSources);
   const sameGlobalState = !!before && before.globalState === input.globalState
     && sameScopes && overlays.every((o, i) => o.globalState === old[i].globalState);
   const sameFeatureState = !!before && before.featureState === input.featureState
@@ -400,6 +406,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const view = { center, zoom, width, height, bearing, pixelRatio, margin };
       path = 'snapshot';
       const rawOverlays = Array.isArray(next.overlays) && !next.overlays.length ? undefined : next.overlays;
+      const rawSlots = next.slots && typeof next.slots === 'object' && !Array.isArray(next.slots)
+        && !Object.values(next.slots).some(v => v !== undefined) ? undefined : next.slots;
       // Until the first submission is applied, share with the one still waiting for Wasm.
       const base = current ?? pending;
       path = 'sourceVersions';
@@ -424,6 +432,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const capturedStyle = baseVersions
         ? captureStyle(style, base?.input.style, reuseBaseSource, immutable) as StyleSpecification
         : capture(style, base?.input.style, immutable) as StyleSpecification;
+      const capturedSlots = capture(rawSlots, base?.input.slots, immutable) as MapSnapshot['slots'];
       if (hasVersionedOverlay && Array.isArray(rawOverlays)) {
         const prevList = base?.input.overlays;
         const prevByScope = prevList ? new Map(prevList.map(o => [o.scope, o])) : undefined;
@@ -476,6 +485,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const capturedGlobalState = capture(globalState, base?.input.globalState, immutable) as Record<string, unknown> | undefined;
       const capturedFeatureState = capture(featureState, base?.input.featureState, immutable) as readonly FeatureState[] | undefined;
       const input: MapSnapshot = base && capturedStyle === base.input.style
+        && capturedSlots === base.input.slots
         && capturedOverlays === base.input.overlays
         && capturedView === base.input.view
         && capturedGlobalState === base.input.globalState
@@ -483,6 +493,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         ? base.input
         : Object.assign(Object.create(null), {
           style: capturedStyle,
+          ...(capturedSlots !== undefined ? { slots: capturedSlots } : {}),
           ...(capturedOverlays !== undefined ? { overlays: capturedOverlays } : {}),
           view: capturedView,
           ...(capturedGlobalState !== undefined ? { globalState: capturedGlobalState } : {}),
@@ -492,7 +503,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       path = 'images';
       const images = captureImages(next.images, base?.images, immutable);
       const queued = pending?.input;
-      const sameStyle = !!queued && sameValue(input.style, queued.style) && sameValue(input.overlays, queued.overlays);
+      const sameStyle = !!queued && sameValue(input.style, queued.style)
+        && sameValue(input.slots, queued.slots) && sameValue(input.overlays, queued.overlays);
       const sameImages = equalImages(images, pending?.images);
       if (pending && sameImages && sameStyle && pending.pitchUnsupported === pitchUnsupported
         && sameValue(input.view, queued.view)
@@ -581,7 +593,9 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       // backend and publishing its matching view and state.
       const edits = changesEscaping(editInput, input) ? null
         : editBase ? planEdits(editBase, next) : (next === style ? [] : null);
-      const checkFragments = next !== base && (!edits?.length || diagnostics.some(d => d.code === 'missing-source'));
+      const baseSourcesChanged = input.style.sources !== previous?.input.style.sources
+        && !!input.overlays?.some(o => o.baseSources?.length);
+      const checkFragments = next !== base && (!edits?.length || diagnostics.some(d => d.code === 'missing-source') || baseSourcesChanged);
       const checkBase = () => {
         if (input.style !== previous?.input.style) validateBase(backend, input.style, previous?.input.style);
       };

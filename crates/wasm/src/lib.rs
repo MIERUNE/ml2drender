@@ -990,18 +990,56 @@ pub extern "C" fn xy_ptr() -> *const f64 {
     XY.with(|xy| xy.as_ptr() as *const f64)
 }
 
+// Copy out the camera immediately on the host, before the next use of xy_ptr.
+fn set_camera(view: Option<ml2drender::MercatorCamera>) -> u32 {
+    let Some(v) = view else { return 0 };
+    XY.with_borrow_mut(|xy| {
+        *xy = [v.lng, v.y, v.zoom, v.width.into(), v.height.into(), 0.0];
+    });
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tile_camera(z: u32, x: u32, y: u32, size: u32) -> u32 {
+    set_camera(ml2drender::MercatorCamera::checked_tile(z, x, y, size))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fit_lng_lat(west: f64, south: f64, east: f64, north: f64, size: u32) -> u32 {
+    set_camera(ml2drender::MercatorCamera::fit_lng_lat([west, south, east, north], size))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fit_size(dx: f64, dy: f64, size: u32) {
+    let [w, h] = ProjectedView::fit_size(dx, dy, size);
+    set_xy([w.into(), h.into()]);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn camera_bbox(x: f64, y: f64, zoom: f64, unit: f64, width: u32, height: u32) {
+    let bbox = ProjectedView::camera_bbox([x, y], zoom, unit, width, height);
+    XY.with_borrow_mut(|xy| xy[..4].copy_from_slice(&bbox));
+}
+
 fn set_xy(p: [f64; 2]) -> u32 {
     XY.with(|xy| xy.borrow_mut()[..2].copy_from_slice(&p));
     (p[0].is_finite() && p[1].is_finite()) as u32
 }
 
-/// Current source attributions as JSON in the output buffer.
+/// Current source attributions as JSON in the output buffer. Returns the byte length (0 when empty,
+/// leaving the output buffer untouched).
 ///
 /// # Safety
 /// `r` must be a live renderer handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn renderer_attributions(r: *const Renderer) {
-    set_out(unsafe { &*r }.attributions_json().into_bytes());
+pub unsafe extern "C" fn renderer_attributions(r: *const Renderer) -> u32 {
+    let json = unsafe { &*r }.attributions_json();
+    if json == "[]" {
+        return 0;
+    }
+    let len = json.len() as u32;
+    set_out(json.into_bytes());
+    len
 }
 
 /// The two values resolved by the renderer for the submitted view, at

@@ -1,8 +1,10 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  createCache, createMapSession, createMercatorMotion, fitMercatorBounds, MapRenderer, transformMercatorView,
-  type DisplaySession, type FeatureQueryResult, type InitOptions, type LayerEdit, type MapImage,
-  type RevisionToken, type SessionDiagnosticCode, type View,
+  attachMapCanvas, createCache, createCanvasPresenter, createMapSession, createMercatorMotion, createOverlayCollector,
+  fitMercatorBounds, MapRenderer, transformMercatorView,
+  type BrowserMapController, type CanvasPresenter, type DisplaySession, type FeatureQueryResult, type FeatureState, type InitOptions,
+  type LayerEdit, type MapImage, type OverlayCollector, type OverlayRegistration, type RevisionToken,
+  type SessionDiagnosticCode, type View,
 } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
 
@@ -29,7 +31,14 @@ function pick(): FeatureQueryResult | undefined {
   const submitted = session.submit({
     style: { version: 8, sources: {}, layers: [] },
     sourceVersions: { pts: token },
-    overlays: [{ scope: 'pins', style: { sources: {}, layers: [] }, sourceVersions: { pts: 1 } }],
+    slots: { 'below-labels': ['place_label', 'road_label'], top: 'water' },
+    overlays: [{
+      scope: 'pins',
+      baseSources: ['openmaptiles'],
+      slot: 'below-labels',
+      style: { sources: {}, layers: [] },
+      sourceVersions: { pts: 1 },
+    }],
     view: moved,
     images: { pin, badge },
   });
@@ -77,6 +86,14 @@ async function pngResponse() {
 const utm = { type: 'ProjectedCRS', name: 'WGS 84 / UTM zone 54N' /* ... */ };
 // The CRS as registered with GL JS's `addProjection`, on the same tile grid.
 const crs = { name: 'EPSG:32654', projjson: utm, tileMatrixSet: { origin: [-2000000, 6000000] as [number, number], extentAtZoom0: 4000000 } };
+
+async function readonlyInputs(renderer: MapRenderer, center: readonly [number, number], featureState: readonly FeatureState[]) {
+  const utmRenderer = renderer.projected(crs);
+  const point = utmRenderer.project(center);
+  await renderer.renderTile({ z: 0, x: 0, y: 0 }, { featureState });
+  return point && utmRenderer.unproject(point);
+}
+void readonlyInputs;
 
 async function projectedPngs(renderer: MapRenderer): Promise<Uint8Array<ArrayBuffer>[]> {
   const utmRenderer = renderer.projected(crs);
@@ -180,3 +197,33 @@ async function sharedRender(style: StyleSpecification) {
     r.dispose();
   }
 }
+
+function collectedOverlays() {
+  const collector: OverlayCollector = createOverlayCollector();
+  const reg: OverlayRegistration = collector.register(
+    { scope: 'pins', style: { sources: {}, layers: [] } },
+    { order: 1, key: 'pins' },
+  );
+  const stop = collector.subscribe(list => { void list.length; });
+  reg.set({ scope: 'pins', style: { sources: {}, layers: [] } });
+  const overlays = collector.getSnapshot();
+  stop();
+  reg.dispose();
+  collector.dispose();
+  return overlays;
+}
+void collectedOverlays;
+
+function browserHost(canvas: HTMLCanvasElement) {
+  const session = createMapSession({ wasm });
+  const presenter: CanvasPresenter = createCanvasPresenter(canvas);
+  const controller: BrowserMapController = attachMapCanvas(session, canvas, {
+    onViewChange(next) { void next.zoom; },
+    onResize(size) { void size.pixelRatio; },
+  });
+  controller.scheduleDraw();
+  controller.dispose();
+  presenter.dispose();
+  session.dispose();
+}
+void browserHost;

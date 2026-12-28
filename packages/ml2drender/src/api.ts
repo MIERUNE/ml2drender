@@ -209,7 +209,7 @@ export interface RenderOptions {
   /** Values for `["global-state", key]`; omitted keys fall back to the style's `state` defaults. */
   globalState?: Record<string, unknown>;
   /** Values for `["feature-state", key]` on matching features. */
-  featureState?: FeatureState[];
+  featureState?: readonly FeatureState[];
   /** Abort in-flight resource fetches and skip rendering if aborted before drawing starts. */
   signal?: AbortSignal;
 }
@@ -243,11 +243,11 @@ export interface ProjectedRenderer {
    * Project `[lng, lat]` (degrees) into CRS units (`[x, y]`), or `null` where the CRS has no point
    * (e.g. the far side of an orthographic or geostationary view).
    */
-  project(lngLat: [lng: number, lat: number]): [x: number, y: number] | null;
+  project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
   /**
    * Unproject CRS units `[x, y]` into `[lng, lat]` (degrees), or `null` where the inverse has no point.
    */
-  unproject(xy: [x: number, y: number]): [lng: number, lat: number] | null;
+  unproject(xy: readonly [x: number, y: number]): [lng: number, lat: number] | null;
   /**
    * Fetch the data of `tile.source` and return it in tile `z/x/y` of the CRS's grid, for MapLibre GL JS to draw the
    * style in the CRS from (see `toStyle`), not a picture of the map:
@@ -419,8 +419,18 @@ export interface RenderResult {
   index?: FeatureIndex;
 }
 
+type Camera = [lng: number, worldY: number, zoom: number, width: number, height: number];
+
+/** Numeric camera operations. These do not mutate the renderer or access its resource cache. */
+export interface CameraMath {
+  tileCamera(z: number, x: number, y: number, size: number): Camera | null;
+  fitLngLat(west: number, south: number, east: number, north: number, size: number): Camera | null;
+  fitSize(dx: number, dy: number, size: number): [width: number, height: number];
+  cameraBbox(x: number, y: number, zoom: number, unit: number, width: number, height: number): CoreBox['bbox'];
+}
+
 /** What a package runs the core on. Its errors reach the caller as they are. */
-export interface Backend {
+export interface Backend extends CameraMath {
   /** Validate a local overlay before structural changes reach the renderer. */
   validateOverlay(json: string): void;
   /** Reject a complete style with any invalid declaration. `setStyle` skips those. */
@@ -549,20 +559,22 @@ function sizeArgs({ width, height, pixelRatio = 1 }: { width: number; height: nu
   return [width, height, pixelRatio];
 }
 
-function tileView({ z, x, y, tileSize = 256, pixelRatio, margin }: Tile): View {
-  const n = 2 ** z;
+function cameraView([lng, worldY, zoom, width, height]: Camera, { pixelRatio, margin }: Tile | LngLatBox): View {
+  return { center: [lng, mercatorLat(worldY)], zoom, width, height, pixelRatio, margin };
+}
+
+function isUint32(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
+function tileView(backend: CameraMath, tile: Tile): View {
+  const { z, x, y, tileSize = 256 } = tile;
   if (!Number.isInteger(z) || z < 0 || z > 30) throw new RangeError('z must be an integer in 0..=30');
-  if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= n || y >= n) throw new RangeError('x and y must be integers in 0..2^z');
   if (!Number.isInteger(tileSize) || tileSize < 1) throw new RangeError('tileSize must be a positive integer');
-  return {
-    center: [((x + 0.5) / n) * 360 - 180, mercatorLat((y + 0.5) / n)],
-    // MapLibre's zoom puts the world in 512 CSS pixels at zoom 0.
-    zoom: z + Math.log2(tileSize / 512),
-    width: tileSize,
-    height: tileSize,
-    pixelRatio,
-    margin,
-  };
+  if (tileSize > 0xffffffff) throw new RangeError('width must be a positive uint32 integer');
+  const camera = [x, y].every(isUint32) ? backend.tileCamera(z, x, y, tileSize) : null;
+  if (!camera) throw new RangeError('x and y must be integers in 0..2^z');
+  return cameraView(camera, tile);
 }
 
 const MAX_LAT = 85.0511287798066;
@@ -577,29 +589,9 @@ export function mercatorLat(y: number): number {
   return Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180 / Math.PI;
 }
 
-function fitLngLat({ bbox: [west, south, east, north], size, pixelRatio, margin }: LngLatBox): View {
-  if (east < west) east += 360;
-  const [y0, y1] = [mercatorY(north), mercatorY(south)];
-  if (!(east > west && y1 > y0)) throw new RangeError('bbox must be [west, south, east, north] with a non-empty area');
-  const [dx, dy] = [(east - west) / 360, y1 - y0];
-  const [width, height, scale] = fitSize(dx, dy, size);
-  const lng = (west + east) / 2;
-  return {
-    center: [lng > 180 ? lng - 360 : lng, mercatorLat((y0 + y1) / 2)],
-    // `scale` is CSS pixels per world.
-    zoom: Math.log2(scale / 512),
-    width,
-    height,
-    pixelRatio,
-    margin,
-  };
-}
-
-/** Width and height of a `dx` x `dy` box with `size` on the long side (at least 1 on the short one), and the scale. */
-function fitSize(dx: number, dy: number, size: number): [width: number, height: number, scale: number] {
-  if (!Number.isInteger(size) || size < 1 || size > 0xffffffff) throw new RangeError('size must be a positive uint32 integer');
-  const scale = size / Math.max(dx, dy);
-  return [Math.max(1, Math.round(dx * scale)), Math.max(1, Math.round(dy * scale)), scale];
+function longSide(size: number): number {
+  if (!isUint32(size) || size === 0) throw new RangeError('size must be a positive uint32 integer');
+  return size;
 }
 
 function marginArg(value = 0): number {
@@ -981,12 +973,15 @@ export abstract class BaseMapRenderer {
    * alone, as GL JS does.
    */
   async renderTile(tile: Tile, options?: RenderOptions): Promise<RenderedImage> {
-    return this.#draw(coreView(tileView(tile), true), coreState(options), options?.signal);
+    return this.#draw(coreView(tileView(this.#backend, tile), true), coreState(options), options?.signal);
   }
 
   /** `renderView` of a longitude/latitude box, `box.size` CSS pixels on the long side. */
   async render(box: LngLatBox, options?: RenderOptions): Promise<RenderedImage> {
-    return this.renderView(fitLngLat(box), options);
+    const [west, south, east, north] = box.bbox;
+    const camera = this.#backend.fitLngLat(west, south, east, north, longSide(box.size));
+    if (!camera) throw new RangeError('bbox must be [west, south, east, north] with a non-empty area');
+    return this.renderView(cameraView(camera, box), options);
   }
 
   /** This renderer drawing in `crs`, on its tile grid. Resources fetched for one CRS serve the others too. */
@@ -999,7 +994,7 @@ export abstract class BaseMapRenderer {
     // Tile z/x/y of the grid (0/0/0 for the grid's scale only).
     const tile = ({ z, x, y }: { z: number; x: number; y: number }) => {
       if (!grid) throw new TypeError('crs.tileMatrixSet is required for tiles and cameras');
-      if (![z, x, y].every((v) => Number.isInteger(v) && v >= 0 && v < 2 ** 32)) throw new RangeError('z, x and y must be non-negative integers');
+      if (![z, x, y].every(isUint32)) throw new RangeError('z, x and y must be non-negative integers');
       return backend.tileMatrix(projjson, grid, z, x, y);
     };
     const render = async (view: SizedBox, options?: RenderOptions) => this.#draw(coreBox(projjson, view), coreState(options), options?.signal);
@@ -1011,7 +1006,7 @@ export abstract class BaseMapRenderer {
           throw new TypeError('a box takes either size, or width and height');
         }
         const [minX, minY, maxX, maxY] = bbox;
-        const [width, height] = box.size === undefined ? [box.width, box.height] : fitSize(maxX - minX, maxY - minY, box.size);
+        const [width, height] = box.size === undefined ? [box.width, box.height] : backend.fitSize(maxX - minX, maxY - minY, longSide(box.size));
         return render({ bbox, width, height, pixelRatio, margin }, options);
       },
       renderTile: async ({ tileSize = 256, pixelRatio, margin, ...zxy }, options) => {
@@ -1023,12 +1018,9 @@ export abstract class BaseMapRenderer {
         if (![lng, lat, zoom, bearing].every(Number.isFinite)) throw new RangeError('center, zoom and bearing must be finite');
         const [x, y] = backend.forward(projjson, lng, lat);
         if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('center is outside the CRS');
-        // CRS units per CSS pixel.
         unitAtZoomZero ??= tile({ z: 0, x: 0, y: 0 }).unit;
-        const unit = unitAtZoomZero / 2 ** zoom;
-        const [w, h] = [(width / 2) * unit, (height / 2) * unit];
-        // The box at bearing 0, which the core turns around its center.
-        return render({ bbox: [x - w, y - h, x + w, y + h], bearing, width, height, pixelRatio, margin }, options);
+        const bbox = backend.cameraBbox(x, y, zoom, unitAtZoomZero, width, height);
+        return render({ bbox, bearing, width, height, pixelRatio, margin }, options);
       },
       project: ([lng, lat]) => {
         if (!Number.isFinite(lng) || !Number.isFinite(lat)) throw new RangeError('lng and lat must be finite');

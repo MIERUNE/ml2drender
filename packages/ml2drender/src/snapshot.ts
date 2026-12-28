@@ -27,6 +27,10 @@ function captureField(value: unknown, base: unknown, immutable?: WeakMap<object,
 // per-element `WeakMap.get` lookups with a direct reference check.
 const immutableArraySource = new WeakMap<readonly unknown[], readonly unknown[]>();
 
+// A shared empty prototype lets V8 share shapes across GeoJSON rows. Keep the
+// prototype chain free of inherited keys and setters, including __proto__.
+const recordPrototype = Object.freeze(Object.create(null));
+
 function captureRecord(
   value: Fields,
   base: unknown,
@@ -34,11 +38,11 @@ function captureRecord(
   captureEntry: (key: string, field: unknown, prev: unknown) => unknown,
 ): Fields {
   const previous = base && typeof base === 'object' && !Array.isArray(base) ? base as Fields : undefined;
-  let result: Fields | undefined = previous === undefined ? Object.create(null) : undefined;
+  let result: Fields | undefined = previous === undefined ? Object.create(recordPrototype) : undefined;
   let count = 0;
   let skipped: Set<string> | undefined;
   const materialize = (stopKey?: string): Fields => {
-    const out: Fields = Object.create(null);
+    const out: Fields = Object.create(recordPrototype);
     for (const prevKey in value) {
       if (prevKey === stopKey) break;
       if (!Object.hasOwn(value, prevKey) || skipped?.has(prevKey)) continue;

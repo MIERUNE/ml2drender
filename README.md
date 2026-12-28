@@ -561,11 +561,16 @@ await session.submit({ style: nightStyle, view, overlays: [pins] });
 await session.submit({ style: nightStyle, view }); // Remove the overlay and its state.
 ```
 
-- `beforeId` names a base layer. Fragments at the same anchor follow array order.
-  A missing anchor moves the fragment to the end until the anchor returns.
-- A layer can refer only to local sources and local `ref` parents. A missing local
-  source suspends its layers with diagnostics. Supplying the source activates them.
-  Duplicate scopes, duplicate local layer IDs and invalid overlay expressions reject the update.
+- `beforeId` names a base layer, or `slot` names an anchor defined on `MapSnapshot.slots`
+  (a base layer ID or a list of candidate IDs tried in order). Specify either `slot` or
+  `beforeId`, not both. Fragments at the same resolved anchor follow array order. A missing
+  slot or anchor moves the fragment to the end until it returns.
+- By default a layer refers only to local sources and local `ref` parents. Pass
+  `baseSources: ['openmaptiles']` to let overlay layers read declared base sources without
+  copying them (names cannot collide with local sources, and `overlay.featureState` remains
+  scoped). A missing local or declared base source suspends its layers with diagnostics until
+  the source appears. Duplicate scopes, duplicate local layer IDs and invalid overlay
+  expressions reject the update.
 - Top-level overrides affect the base. Each overlay has its own `globalState` and
   `featureState`. Omitting a global override restores the local default.
   All fragments share the base projection, glyphs, sprites and

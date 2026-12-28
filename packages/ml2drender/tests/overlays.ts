@@ -3,6 +3,7 @@ import type { Backend } from '../src/api.ts';
 import type { InitOptions, MapOverlay, MapSession, MapSnapshot, StyleSpecification, View } from '../src/index.ts';
 import { composeStyle, validateOverlays } from '../src/overlays.ts';
 import { capture, planEdits } from '../src/snapshot.ts';
+import { checkOverlayBindings } from './overlay-bindings.ts';
 
 const view: View = { center: [0, 0], zoom: 0, width: 128, height: 64 };
 const red = [255, 0, 0, 255], green = [0, 255, 0, 255], blue = [0, 0, 255, 255], clear = [0, 0, 0, 0];
@@ -204,5 +205,6 @@ export async function checkOverlays(create: (options?: InitOptions) => MapSessio
   assert.deepEqual(await sample(map, 32, 64), [clear, blue]);
   assert.equal(loads, 2);
   map.dispose();
+  await checkOverlayBindings(create);
   console.log('ok: isolated overlay IDs and state, refs, missing sources, atomic rejection, anchor order and late base A');
 }

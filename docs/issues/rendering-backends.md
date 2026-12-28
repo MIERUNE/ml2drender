@@ -105,6 +105,10 @@ Features still end at the boundary of the exported area. Choose whether glTF clo
 
 Test a polygon with a hole across four tiles, a dashed line across several edges, lines that cross exactly on an edge, and touching buildings with equal and different heights.
 
+## Candidate: SVG export
+
+SVG output is a still image of one view, for printing, editing and embedding. It belongs with `MapRenderer`. Animation is out of scope: draw transitions and fades in their settled state, and use the raster renderer for moving maps and video frames.
+
 ## Candidate: glTF export
 
 A binary glTF (GLB) file could carry a styled map into Blender, three.js and other 3D tools. This is an export for a chosen area and reference zoom, closer to `getTile` than to drawing a view. It has no camera, so it would show whether prepared geometry still depends on the screen. The reader resolves occlusion, so the exporter needs no depth buffer.
@@ -126,7 +130,9 @@ To check a first version, open an area with buildings across a tile edge in Blen
 
 - Define height and occlusion rules at the interface. Keep the depth buffer private to each backend.
 - Backends resolve pixel visibility. Shared placement and picking need a point visibility query so that a hidden label cannot block another candidate or receive a click. Terrain and building occlusion need separate tests.
-- A CPU prototype would allocate depth storage only for scenes with extrusions or terrain. Pitch alone does not require it on a flat surface. Measure the Wasm high-water mark after switching back to 2D.
+- **Flat-plane `pitch` without depth**: tilting a flat 2D map needs no depth buffer (draw in style order and clip above the horizon behind `sky`). Main requirements beyond `pitch = 0` are frustum multi-zoom tile coverage, near-plane and horizon clipping, perspective-correct (`1/w`) varying interpolation or triangle subdivision, `*-pitch-alignment` / `*-pitch-scale` with pitched label planes, and bypassing affine scroll-blitting. A minimal prototype can reuse the existing `reproject::Warp` path without affecting `pitch = 0` SIMD paths.
+- **Lazy CPU depth buffer for extrusions, terrain and future 3D meshes**: `fill-extrusion` practically requires a depth buffer for concave/courtyard self-occlusion, overlapping `fill-extrusion-base` geometry and single-pass translucent `fill-extrusion-opacity`. Allocate depth storage lazily only when a scene includes extrusions, terrain or 3D meshes (512² is 1 MiB at `f32` or 512 KiB at `u16`), and measure the Wasm high-water mark after switching back to 2D. Once perspective projection and lazy depth storage exist, the same pure-Rust CPU triangle rasterizer can also draw draped terrain and low-to-medium poly 3D meshes (e.g. future MapLibre `model` / glTF landmark layers) for GPU-less static snapshots and headless tests, while dense 3D Tiles and 60 fps interactive PBR belong on a GPU backend.
+- **Ambient occlusion**: analytic height/ground attenuation (such as `fill-extrusion-vertical-gradient` and ground-contact darkening) is nearly free for interactive frames. For concave corners, narrow streets and general 3D meshes, an optional screen-space ambient occlusion (SSAO) pass over the same depth buffer—computed at half resolution with a depth-aware separable bilateral blur using `fearless_simd`—is feasible on CPU for static exports or high-quality modes when the extra frame cost is acceptable.
 
 ## First layout experiment
 
@@ -151,6 +157,14 @@ Several gaps remain:
 Start with solid fills in a flat view. Borrow projected rings, explicit outlines, clipping information and paint in style order before the CPU chooses a scan or triangle pass. Have the CLI consume these batches without allocating the CPU color target. Compare the resulting cells with the current Vector path for holes, shared tile edges and overlapping layers. Then test globe clipping with a coverage mask independent of frame alpha.
 
 Keep a record of unsupported operations such as patterned fills, dashed strokes and sprite icons. Check that the caller can identify affected layers and choose a fallback. For CPU output, require unchanged render-test verdicts and image hashes and check the existing WASM benchmarks. Measure time and peak memory on the terminal path before extending the experiment to lines or symbols.
+
+## Open questions for GPU / surface sessions
+
+Separating display presentation from CPU RGBA readback (`DisplaySession` / `DisplayFrame`) leaves three backend-specific questions open before implementing a GPU or surface backend:
+
+- **Releasing skipped frames**: when a rendered GPU frame is overtaken before `presentFrame()` (or never presented), relying on garbage collection can hold swapchain textures or command resources too long. Decide whether `DisplayFrame` needs an explicit `dispose()` / release hook or automatic retirement once a newer frame is rendered/presented.
+- **Supplying the rendering target**: decide how a host passes and resizes a surface or canvas (e.g. WebGPU `GPUCanvasContext`, native window handle, or offscreen texture) without leaking platform surface types into core or breaking headless sessions.
+- **Incremental and dirty-region updates on GPU surfaces**: decide how partial invalidation interacts with GPU presentation (whether cached GPU vertex/tile buffers redraw the viewport cheaply on every frame, or whether swapchain preservation / scissor-rect updates are needed for large scenes).
 
 ## Checks before adoption
 

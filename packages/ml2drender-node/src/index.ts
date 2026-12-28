@@ -11,7 +11,7 @@ import { createRequire } from 'node:module';
 import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/feature-state.ts';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
+  type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
   fetchResource, type InitOptions, type RenderResult, sourceFiltersJson, styleJson, StyleSnapshot, throwIfAborted,
   type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention,
 } from '../../ml2drender/src/api.ts';
@@ -34,6 +34,9 @@ export {
   createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
 } from '../../ml2drender/src/motion.ts';
 export type { MapOverlay } from '../../ml2drender/src/overlays.ts';
+export {
+  createOverlayCollector, type OverlayCollector, type OverlayOrderOptions, type OverlayRegistration,
+} from '../../ml2drender/src/collector.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from '../../ml2drender/src/query.ts';
 
 export type {
@@ -73,7 +76,7 @@ interface NativeRenderer {
   dispose(): void;
 }
 
-interface Binding {
+interface Binding extends CameraMath {
   Renderer: new (style: string) => NativeRenderer;
   validateOverlay(style: string): void;
   validateStyle(style: string): void;
@@ -108,6 +111,11 @@ const binding = load();
 
 /** The core in the addon, one render at a time. */
 class NativeBackend implements Backend {
+  readonly tileCamera = binding.tileCamera;
+  readonly fitLngLat = binding.fitLngLat;
+  readonly fitSize = binding.fitSize;
+  readonly cameraBbox = binding.cameraBbox;
+
   #style: string;
   #images?: ImageSet;
   snapshot: StyleSnapshot;
@@ -143,7 +151,8 @@ class NativeBackend implements Backend {
       view, null, state ?? { globalState: null, featureState: null }, signal, async (native) => {
         if (frame) camera = native.screenCamera() ?? undefined;
         const pixels = await native.render(0);
-        attributions = JSON.parse(native.attributions());
+        const raw = native.attributions();
+        attributions = raw === '[]' ? [] : JSON.parse(raw);
         if (this.#queryable) index = native.takeFeatureIndex();
         return pixels;
       },
