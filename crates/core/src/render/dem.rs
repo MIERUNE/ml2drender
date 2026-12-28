@@ -603,7 +603,7 @@ mod simd {
 /// `color-relief-color` as a ramp: elevation stops and their colors (`_createColorRamp`), only
 /// from a top-level `interpolate` (anything else draws transparent).
 pub struct ColorRamp {
-    elevations: Vec<f64>,
+    elevations: Vec<f32>,
     /// Premultiplied on upload, from unpremultiplied bytes (`RGBAImage.setPixel`).
     colors: Vec<[u8; 4]>,
     opacity: f32,
@@ -620,7 +620,7 @@ pub fn ramp_texel(c: &crate::expression::color::Color) -> [u8; 4] {
 }
 
 impl ColorRamp {
-    pub fn new(layer: &Layer, ctx: &Ctx) -> ColorRamp {
+    pub fn new(layer: &Layer, ctx: &Ctx, dem: &Dem) -> ColorRamp {
         let t = super::dummy_tile();
         let prop = layer.paint(crate::expression::style::Paint::ColorReliefColor);
         let mut elevations = Vec::new();
@@ -631,7 +631,9 @@ impl ColorRamp {
             for &l in labels {
                 let g = ctx.eval_context(ctx.transform.zoom).with_elevation(l);
                 let c = prop.evaluate_color(&g).unwrap_or(crate::expression::color::Color::TRANSPARENT);
-                elevations.push(l);
+                // GL JS uploads the stops with the same encoding as the DEM.
+                let rgb = pack(l, dem.unpack).map(|b| b as f32 / 255.0);
+                elevations.push(dem.decode_rgb(rgb));
                 colors.push(ramp_texel(&c));
             }
         }
@@ -653,6 +655,67 @@ impl ColorRamp {
                 Filter::Linear
             },
         }
+    }
+
+    #[inline]
+    fn lookup(&self, el: f32) -> ([u8; 4], [u8; 4], f32) {
+        let stops = &self.elevations;
+        let n = stops.len();
+        // Binary search for the stops around the elevation.
+        let (mut l, mut r) = (0usize, n - 1);
+        let (mut el_l, mut el_r) = (stops[l], stops[r]);
+        while r - l > 1 {
+            let m = (l + r) / 2;
+            if el < stops[m] {
+                r = m;
+                el_r = stops[m];
+            } else {
+                l = m;
+                el_l = stops[m];
+            }
+        }
+        let x = (l as f32 + (el - el_l) / (el_r - el_l) + 0.5) / n as f32;
+        // Coincident stops produce NaN at the stop and infinities outside.
+        // Sample NaN at the first texel and clamp infinities to the texture edges.
+        let t = (x * n as f32 - 0.5).max(0.0).min((n - 1) as f32);
+        let i = t as usize;
+        (self.colors[i], self.colors[(i + 1).min(n - 1)], t - i as f32)
+    }
+
+    #[inline]
+    fn sample(&self, dem: &Dem, x: f32, y: f32) -> Rgba {
+        let (a, b, f) = self.lookup(dem.decode_rgb(dem.sample_rgb(x, y, self.filter)));
+        std::array::from_fn(|i| (a[i] as f32 / 255.0 * (1.0 - f) + b[i] as f32 / 255.0 * f) * self.opacity)
+    }
+}
+
+impl Dem {
+    fn decode_rgb(&self, p: [f32; 3]) -> f32 {
+        let u = self.unpack;
+        p[0] * 255.0 * u[0] + p[1] * 255.0 * u[1] + p[2] * 255.0 * u[2] - u[3]
+    }
+
+    fn sample_rgb(&self, x: f32, y: f32, filter: Filter) -> [f32; 3] {
+        // The DEM texture (`premultiply: false`), filtered on the encoded bytes.
+        let texel = |x: i64, y: i64| {
+            let (x, y) = (x.clamp(0, self.stride as i64 - 1) as usize, y.clamp(0, self.stride as i64 - 1) as usize);
+            let p = self.data[y * self.stride + x];
+            [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0]
+        };
+
+        if filter == Filter::Nearest {
+            return texel(x.floor() as i64, y.floor() as i64);
+        }
+        let (x, y) = (x - 0.5, y - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let (a, b, c, d) = (
+            texel(x0 as i64, y0 as i64),
+            texel(x0 as i64 + 1, y0 as i64),
+            texel(x0 as i64, y0 as i64 + 1),
+            texel(x0 as i64 + 1, y0 as i64 + 1),
+        );
+        std::array::from_fn(|k| (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy)
     }
 }
 
@@ -677,67 +740,16 @@ pub fn draw_color_relief_tile(
     ramp: &ColorRamp,
     mask: Option<&Mask>,
 ) {
-    let u = dem.unpack;
-    let unpack = |p: [f32; 3]| p[0] * 255.0 * u[0] + p[1] * 255.0 * u[1] + p[2] * 255.0 * u[2] - u[3];
-    // Elevation stops round-trip through the 8-bit encoding.
-    let stops: Vec<f32> = ramp.elevations.iter().map(|&e| pack(e, u).map(|b| b as f32 / 255.0)).map(unpack).collect();
-    let n = stops.len();
     let stride = dem.stride as f32;
-    // The DEM texture (`premultiply: false`), filtered on the encoded bytes.
-    let texel = |x: i64, y: i64| {
-        let (x, y) = (x.clamp(0, dem.stride as i64 - 1) as usize, y.clamp(0, dem.stride as i64 - 1) as usize);
-        let p = dem.data[y * dem.stride + x];
-        [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0]
-    };
-    let sample = |s: f32, t: f32| -> [f32; 3] {
-        let (x, y) = (s * stride, t * stride);
-        if ramp.filter == Filter::Nearest {
-            return texel(x.floor() as i64, y.floor() as i64);
-        }
-        let (x, y) = (x - 0.5, y - 0.5);
-        let (x0, y0) = (x.floor(), y.floor());
-        let (fx, fy) = (x - x0, y - y0);
-        let (a, b, c, d) = (
-            texel(x0 as i64, y0 as i64),
-            texel(x0 as i64 + 1, y0 as i64),
-            texel(x0 as i64, y0 as i64 + 1),
-            texel(x0 as i64 + 1, y0 as i64 + 1),
-        );
-        std::array::from_fn(|k| (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy)
-    };
     let scale = (stride - 4.0) / stride;
     let eps = 2.0 / stride;
-    let lookup = |el: f32| {
-        // Binary search for the stops around the elevation.
-        let (mut l, mut r) = (0usize, n - 1);
-        let (mut el_l, mut el_r) = (stops[l], stops[r]);
-        while r - l > 1 {
-            let m = (l + r) / 2;
-            if el < stops[m] {
-                r = m;
-                el_r = stops[m];
-            } else {
-                l = m;
-                el_l = stops[m];
-            }
-        }
-        let x = (l as f32 + (el - el_l) / (el_r - el_l) + 0.5) / n as f32;
-        // GPUs sample a NaN coordinate (equal stops: 0 / 0) as 0.
-        let x = if x.is_nan() { 0.0 } else { x };
-        let t = x * n as f32 - 0.5;
-        let i0 = t.floor();
-        let c = |i: i64| ramp.colors[i.clamp(0, n as i64 - 1) as usize];
-        (c(i0 as i64), c(i0 as i64 + 1), t - i0)
-    };
-    let mut shade = |v: &[f32; 2]| {
-        let (a, b, f) = lookup(unpack(sample(v[0] * scale + eps, v[1] * scale + eps)));
-        Some(std::array::from_fn(|i| (a[i] as f32 / 255.0 * (1.0 - f) + b[i] as f32 / 255.0 * f) * ramp.opacity))
-    };
+    let mut shade = |v: &[f32; 2]| Some(ramp.sample(dem, (v[0] * scale + eps) * stride, (v[1] * scale + eps) * stride));
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         use super::x4;
         use core::arch::wasm32::*;
         let f = f32x4_splat;
+        let u = dem.unpack;
         let op_over_255 = f(ramp.opacity / 255.0);
         let mut shade4 = |v: &[v128; 2], k: &x4::K| {
             let uv = |x| f32x4_add(f32x4_mul(x, f(scale)), f(eps));
@@ -746,7 +758,7 @@ pub fn draw_color_relief_tile(
             let part = |i: usize| f32x4_mul(px[i], f(u[i]));
             let el = f32x4_sub(f32x4_add(f32x4_add(part(0), part(1)), part(2)), f(u[3]));
             // Each lane can land in a different interval of the elevation ramp.
-            let texels = x4::lanes(el).map(lookup);
+            let texels = x4::lanes(el).map(|el| ramp.lookup(el));
             let channels = |pixels: [[u8; 4]; 4]| {
                 let [a, b, c, d] = pixels.map(u32::from_ne_bytes);
                 k.channels_raw::<4>(u32x4(a, b, c, d))
@@ -979,9 +991,7 @@ pub fn draw_direct_color_relief<'a>(
     tiles: &[(crate::tile::TileId, &'a DemTile)],
     ramp: &ColorRamp,
 ) -> bool {
-    let stops: Vec<f32> = ramp.elevations.iter().map(|&v| v as f32).collect();
-    let n_stops = stops.len();
-    if tiles.is_empty() || n_stops < 2 || ramp.opacity == 0.0 {
+    if tiles.is_empty() || ramp.opacity == 0.0 {
         return false;
     }
     let Some((inner_w, inner_h, m)) = inner_dims(warp) else {
@@ -991,26 +1001,6 @@ pub fn draw_direct_color_relief<'a>(
     let globe = warp.is_globe();
     let mut row_world: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut cursor = TileCursor::<&'a Dem>::new();
-    let lookup = |el: f32| {
-        let (mut l, mut r) = (0usize, n_stops - 1);
-        let (mut el_l, mut el_r) = (stops[l], stops[r]);
-        while r - l > 1 {
-            let mid = (l + r) / 2;
-            if el < stops[mid] {
-                r = mid;
-                el_r = stops[mid];
-            } else {
-                l = mid;
-                el_l = stops[mid];
-            }
-        }
-        let x = (l as f32 + (el - el_l) / (el_r - el_l) + 0.5) / n_stops as f32;
-        let x = if x.is_nan() { 0.0 } else { x };
-        let t = x * n_stops as f32 - 0.5;
-        let i0 = t.floor();
-        let c = |i: i64| ramp.colors[i.clamp(0, n_stops as i64 - 1) as usize];
-        (c(i0 as i64), c(i0 as i64 + 1), t - i0)
-    };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let k_simd = super::x4::K::new();
     for row in 0..inner_h {
@@ -1029,34 +1019,7 @@ pub fn draw_direct_color_relief<'a>(
             let dim = dem.dim as f32;
             let s = u * dim + 2.0;
             let t = v * dim + 2.0;
-            let texel = |x: i64, y: i64| {
-                let (x, y) = (x.clamp(0, dem.stride as i64 - 1) as usize, y.clamp(0, dem.stride as i64 - 1) as usize);
-                let px = dem.data[y * dem.stride + x];
-                [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0]
-            };
-            let rgb = if ramp.filter == Filter::Nearest {
-                texel(s.floor() as i64, t.floor() as i64)
-            } else {
-                let (x, y) = (s - 0.5, t - 0.5);
-                let (x0, y0) = (x.floor(), y.floor());
-                let (fx, fy) = (x - x0, y - y0);
-                let (a, b, c, d) = (
-                    texel(x0 as i64, y0 as i64),
-                    texel(x0 as i64 + 1, y0 as i64),
-                    texel(x0 as i64, y0 as i64 + 1),
-                    texel(x0 as i64 + 1, y0 as i64 + 1),
-                );
-                std::array::from_fn(|k| {
-                    (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy
-                })
-            };
-            let up = dem.unpack;
-            let el = rgb[0] * 255.0 * up[0] + rgb[1] * 255.0 * up[1] + rgb[2] * 255.0 * up[2] - up[3];
-            let (a, b, frac) = lookup(el);
-            let out: Rgba = std::array::from_fn(|i| {
-                (a[i] as f32 / 255.0 * (1.0 - frac) + b[i] as f32 / 255.0 * frac) * ramp.opacity
-            });
-            dst.blend(row_base + c_idx, out);
+            dst.blend(row_base + c_idx, ramp.sample(dem, s, t));
         };
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
@@ -1102,7 +1065,7 @@ pub fn draw_direct_color_relief<'a>(
                     let u = dem.unpack;
                     let part = |i: usize| f32x4_mul(px[i], f(u[i]));
                     let el = f32x4_sub(f32x4_add(f32x4_add(part(0), part(1)), part(2)), f(u[3]));
-                    let texels = x4::lanes(el).map(&lookup);
+                    let texels = x4::lanes(el).map(|el| ramp.lookup(el));
                     let channels = |pixels: [[u8; 4]; 4]| {
                         let [a, b, c, d] = pixels.map(u32::from_ne_bytes);
                         k_simd.channels_raw::<4>(u32x4(a, b, c, d))
