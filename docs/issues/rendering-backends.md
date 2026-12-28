@@ -105,6 +105,10 @@ Features still end at the boundary of the exported area. Choose whether glTF clo
 
 Test a polygon with a hole across four tiles, a dashed line across several edges, lines that cross exactly on an edge, and touching buildings with equal and different heights.
 
+## Candidate: SVG export
+
+SVG output is a still image of one view, for printing, editing and embedding. It belongs with `MapRenderer`. Animation is out of scope: draw transitions and fades in their settled state, and use the raster renderer for moving maps and video frames.
+
 ## Candidate: glTF export
 
 A binary glTF (GLB) file could carry a styled map into Blender, three.js and other 3D tools. This is an export for a chosen area and reference zoom, closer to `getTile` than to drawing a view. It has no camera, so it would show whether prepared geometry still depends on the screen. The reader resolves occlusion, so the exporter needs no depth buffer.
