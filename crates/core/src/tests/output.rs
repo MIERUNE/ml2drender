@@ -220,6 +220,24 @@ fn output_reservation_is_bounded_and_released_on_cancellation() {
 }
 
 #[test]
+fn heatmap_margin_preserves_fractional_pixel_dimensions() {
+    let style = r#"{"version":8,"sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+        "layers":[{"id":"heat","type":"heatmap","source":"s"}]}"#;
+    // 62 * 1.75 rounds up to 109. Adding the margin in CSS pixels first
+    // makes the padded width 118.49999999999999 instead of 118.5.
+    for (width, height, ratio, margin, w, h) in
+        [(62, 64, 1.75, 3, 109, 112), (64, 62, 1.75, 3, 112, 109), (35, 64, 0.7, 1, 25, 45)]
+    {
+        let view =
+            View { center: [0., 0.], zoom: 3., width, height, pixel_ratio: ratio, margin, bearing: 0., tiled: false };
+        let mut renderer = Renderer::new(style, view).unwrap();
+        let rgba = renderer.render().unwrap();
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        encode_png(&rgba, w, h).unwrap();
+    }
+}
+
+#[test]
 fn png_roundtrip_preserves_rgba_dimensions_and_margin_crop() {
     let style = r##"{"version":8,"sources":{"p":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},"layers":[{"id":"bg","type":"background","paint":{"background-color":"rgba(32,64,128,0.5)"}},{"id":"point","type":"circle","source":"p","paint":{"circle-radius":10,"circle-color":"rgba(255,0,0,0.5)"}}]}"##;
     for pixel_ratio in [1.0, 1.5, 2.0] {

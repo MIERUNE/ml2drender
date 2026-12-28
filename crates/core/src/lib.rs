@@ -2090,8 +2090,7 @@ impl Renderer {
                         .layers
                         .remove(0);
                 let t = &self.transform;
-                let (mw, mh) =
-                    ((t.width * t.pixel_ratio).round() as usize, (t.height * t.pixel_ratio).round() as usize);
+                let [mw, mh] = t.pixel_size();
                 let mut picture = render::raster::Target::new(mw, mh);
                 let ctx = self.ctx();
                 if let Some(params) = render::raster_layer::RasterParams::new(&layer, &ctx) {
@@ -2434,7 +2433,7 @@ impl Renderer {
             // Within a millionth of a pixel of the centers, in case one is on a tile's edge.
             let e = margin + 0.5 - 1e-6;
             // The target's size (`render`), whole pixels.
-            let (w, h) = ((t.width * t.pixel_ratio).round(), (t.height * t.pixel_ratio).round());
+            let [w, h] = t.pixel_size().map(|n| n as f64);
             let off = t.aligned_offset();
             t.covering_tiles_of(cover_z, [e, e, w - e, h - e], [-off[0], -off[1]])
         } else if src.kind == SourceKind::RasterDem {
@@ -3377,7 +3376,7 @@ impl Renderer {
             return Err(Error::NotReady);
         }
         let t = &self.transform;
-        let (w, h) = ((t.width * t.pixel_ratio).round() as usize, (t.height * t.pixel_ratio).round() as usize);
+        let [w, h] = t.pixel_size();
         let ctx = self.ctx();
         let eval = self.eval_context(t.zoom);
         let mut layers = self.style.layers.iter().filter(|l| !l.is_hidden(&eval));
@@ -3647,7 +3646,7 @@ impl Renderer {
             view
         });
         let t = inner_view.as_ref().unwrap_or(t);
-        let (w, h) = ((t.width * t.pixel_ratio).round() as usize, (t.height * t.pixel_ratio).round() as usize);
+        let [w, h] = t.pixel_size();
         let margin = if compact { 0 } else { (self.view.margin as f64 * t.pixel_ratio).round() as usize };
         let direct_raster = |l: &style::Layer| {
             warp.is_some()
