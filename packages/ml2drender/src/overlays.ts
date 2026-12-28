@@ -239,6 +239,17 @@ function readBaseSources(
   return set.size ? set : undefined;
 }
 
+function checkShape(overlay: MapOverlay, path: string, anchors: ReadonlySet<string>, slots: MapSnapshot['slots']) {
+  const { style } = overlay;
+  if (!style || !Array.isArray(style.layers) || !style.sources || typeof style.sources !== 'object' || Array.isArray(style.sources)) {
+    throw new OverlayError(path + '.style', 'Expected sources and a layers array');
+  }
+  return {
+    anchor: resolveAnchor(overlay, path, anchors, slots),
+    borrowed: readBaseSources(overlay, path, style.sources),
+  };
+}
+
 export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) {
   const { style: base, overlays } = input;
   const slots = validateSlots(input.slots);
@@ -259,11 +270,7 @@ export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) 
     }
     const { scope, style } = overlay;
     scopes.add(scope);
-    if (!style || !Array.isArray(style.layers) || !style.sources || typeof style.sources !== 'object' || Array.isArray(style.sources)) {
-      throw new OverlayError(path + '.style', 'Expected sources and a layers array');
-    }
-    const anchor = resolveAnchor(overlay, path, anchors, slots);
-    const borrowed = readBaseSources(overlay, path, style.sources);
+    const { anchor, borrowed } = checkShape(overlay, path, anchors, slots);
     unsupportedDiagnostics(style, `${path}.style`, diagnostics);
     append(sources, scope, style.sources);
     append(state, scope, style.state);
@@ -387,6 +394,41 @@ export function validateBase(backend: Backend, style: StyleSpecification, previo
   backend.validateStyle(checkable(style, previous));
 }
 
+function checkStyle(
+  backend: Backend,
+  overlay: MapOverlay,
+  baseSources: StyleSpecification['sources'],
+  old?: MapOverlay['style'],
+) {
+  const { sources, layers, state } = overlay.style;
+  let mergedSources = sources;
+  if (overlay.baseSources?.length) {
+    mergedSources = Object.assign(Object.create(null), sources);
+    for (const id of overlay.baseSources) {
+      if (Object.hasOwn(baseSources, id)) {
+        const src = baseSources[id];
+        // Base sources are validated separately by validateBase; strip inline GeoJSON data.
+        mergedSources[id] = src.type === 'geojson' && typeof src.data !== 'string'
+          ? { ...src, data: { type: 'FeatureCollection', features: [] } } : src;
+      }
+    }
+  }
+  backend.validateOverlay(checkable({ version: 8, sources: mergedSources, layers, state }, old));
+}
+
+function sameBorrowedSources(
+  overlay: MapOverlay,
+  old: MapOverlay | undefined,
+  baseSources: StyleSpecification['sources'],
+  prevBaseSources: StyleSpecification['sources'],
+): boolean {
+  const borrowed = overlay.baseSources;
+  return (!borrowed?.length && !old?.baseSources?.length)
+    || (old?.baseSources === borrowed && borrowed!.every(id =>
+      (Object.hasOwn(baseSources, id) ? baseSources[id] : undefined)
+      === (Object.hasOwn(prevBaseSources, id) ? prevBaseSources[id] : undefined)));
+}
+
 // The ordinary renderer accepts lenient full styles. Check overlay declarations
 // separately before a replacement, or when an inactive layer evades edit validation.
 export function validateOverlays(backend: Backend, next: MapSnapshot, previous?: MapSnapshot) {
@@ -395,29 +437,66 @@ export function validateOverlays(backend: Backend, next: MapSnapshot, previous?:
   const prevBaseSources = previous?.style.sources ?? {};
   for (const [index, overlay] of (next.overlays ?? []).entries()) {
     const old = checked.get(overlay.scope);
-    const borrowed = overlay.baseSources;
-    const sameBorrowed = (!borrowed?.length && !old?.baseSources?.length)
-      || (old?.baseSources === borrowed && borrowed!.every(id =>
-        (Object.hasOwn(baseSources, id) ? baseSources[id] : undefined)
-        === (Object.hasOwn(prevBaseSources, id) ? prevBaseSources[id] : undefined)));
-    if (old && old.style === overlay.style && sameBorrowed) continue;
+    if (old && old.style === overlay.style && sameBorrowedSources(overlay, old, baseSources, prevBaseSources)) continue;
     try {
-      const { sources, layers, state } = overlay.style;
-      let mergedSources = sources;
-      if (borrowed?.length) {
-        mergedSources = Object.assign(Object.create(null), sources);
-        for (const id of borrowed) {
-          if (Object.hasOwn(baseSources, id)) {
-            const src = baseSources[id];
-            // Base sources are validated separately by validateBase; strip inline GeoJSON data.
-            mergedSources[id] = src.type === 'geojson' && typeof src.data !== 'string'
-              ? { ...src, data: { type: 'FeatureCollection', features: [] } } : src;
-          }
-        }
-      }
-      backend.validateOverlay(checkable({ version: 8, sources: mergedSources, layers, state }, old?.style));
+      checkStyle(backend, overlay, baseSources, old?.style);
     } catch (error) {
       throw new OverlayError(`overlays[${index}].style`, (error as Error).message);
     }
   }
+}
+
+/** Resolve each scope against the last applied declaration before composing a single edit batch. */
+export function recoverOverlays(backend: Backend, next: MapSnapshot, previous?: MapSnapshot) {
+  const slots = validateSlots(next.slots);
+  const anchors = new Set(next.style.layers.map(layer => layer.id));
+  const baseSources = next.style.sources ?? {};
+  const prevBaseSources = previous?.style.sources ?? {};
+  const old = new Map(previous?.overlays?.map(o => [o.scope, o]));
+  const seen = new Set<string>();
+  const failures: (SessionDiagnostic & { scope: string })[] = [];
+  const overlays: MapOverlay[] = [];
+  const indices: number[] = [];
+  for (const [index, overlay] of (next.overlays ?? []).entries()) {
+    const scope = overlay?.scope;
+    const path = `overlays[${index}]`;
+    if (!scope || typeof scope !== 'string' || seen.has(scope)) {
+      throw new OverlayError(path + '.scope', 'Expected a unique, nonempty overlay scope');
+    }
+    seen.add(scope);
+    const prior = old.get(scope);
+    const sameBorrowed = sameBorrowedSources(overlay, prior, baseSources, prevBaseSources);
+    let field = path;
+    try {
+      if (overlay !== prior || !sameBorrowed) {
+        checkShape(overlay, path, anchors, slots);
+        validateState(overlay);
+        if (overlay.style !== prior?.style || !sameBorrowed) {
+          field += '.style';
+          checkStyle(backend, overlay, baseSources, prior?.style);
+        }
+      }
+      overlays.push(overlay);
+    } catch (error) {
+      // Only declaration errors can be attributed to this scope. A backend failure
+      // (e.g. a trap) must reject the request, even if it happened during validation.
+      if (!(error instanceof Error)) throw error;
+      if (field !== path && !error.message.startsWith('style error:')) throw error;
+      const retainable = prior && (overlay !== prior || sameBorrowed);
+      failures.push(Object.freeze({
+        code: 'invalid', scope, path: error instanceof OverlayError ? error.path : field,
+        message: error.message, recovery: retainable ? 'retained' : 'omitted',
+      }));
+      if (!retainable) continue;
+      overlays.push(prior);
+    }
+    indices.push(index);
+  }
+  if (!failures.length) return { input: next, failures, indices };
+  const same = overlays.length === (previous?.overlays?.length ?? 0)
+    && overlays.every((o, i) => o === previous?.overlays?.[i]);
+  return {
+    input: { ...next, overlays: same ? previous?.overlays : overlays.length ? overlays : undefined },
+    failures, indices,
+  };
 }

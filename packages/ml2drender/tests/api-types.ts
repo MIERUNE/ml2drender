@@ -21,7 +21,7 @@ async function display(session: DisplaySession = createMapSession({ wasm })) {
 }
 
 function pick(): FeatureQueryResult | undefined {
-  const session = createMapSession({ queryable: true, wasm });
+  const session = createMapSession({ queryable: true, wasm, overlayErrorPolicy: 'retain-last-valid' });
   const displayed = session.presented.getSnapshot();
   const initial = fitMercatorBounds([170, -10, -170, 10], { width: 640, height: 480, padding: { left: 48 } });
   const moved: View = transformMercatorView(displayed?.view ?? initial, { from: [5, 8], to: [15, 9] });

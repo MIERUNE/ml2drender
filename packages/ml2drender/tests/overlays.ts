@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import type { Backend } from '../src/api.ts';
-import type { InitOptions, MapOverlay, MapSession, MapSnapshot, StyleSpecification, View } from '../src/index.ts';
-import { composeStyle, validateOverlays } from '../src/overlays.ts';
+import type { InitOptions, MapOverlay, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification, View } from '../src/index.ts';
+import { composeStyle, recoverOverlays, validateOverlays } from '../src/overlays.ts';
 import { capture, planEdits } from '../src/snapshot.ts';
 import { checkOverlayBindings } from './overlay-bindings.ts';
 
@@ -37,6 +37,14 @@ async function sample(session: MapSession, ...xs: number[]) {
 
 /** A change to one overlay leaves the others alone. */
 function checkReuse() {
+  const fields = JSON.parse('{"__proto__":{"x":1},"constructor":2,"toString":3}');
+  const copy = capture(fields) as Record<string, unknown>;
+  assert.equal(copy.x, undefined);
+  assert.equal(JSON.stringify(copy), JSON.stringify(fields));
+  assert.equal(capture(fields, copy), copy);
+  delete fields.constructor;
+  assert.equal(Object.hasOwn(capture(fields, copy) as object, 'constructor'), false);
+
   const overlay = (scope: string, radius: number): MapOverlay => ({ scope, style: {
     state: { on: { default: 1 } },
     sources: { p: { type: 'geojson', data: { type: 'Point', coordinates: [0, 0] } } },
@@ -60,9 +68,82 @@ function checkReuse() {
   const backend = { validateOverlay: (json: string) => { checked.push(json); } } as Backend;
   validateOverlays(backend, snapshot([overlay('c', 3), overlay('a', 2), overlay('b', 1)], second), second);
   assert.equal(checked.length, 1, 'only the added overlay is checked');
+
+  // Non-style backend failures (e.g. Wasm traps) must propagate instead of recovering the scope.
+  const trapping = { validateOverlay: () => { throw new Error('wasm trap'); } } as unknown as Backend;
+  assert.throws(() => recoverOverlays(trapping, snapshot([overlay('a', 1)])), /wasm trap/);
 }
 
-export async function checkOverlays(create: (options?: InitOptions) => MapSession) {
+type Create = (options?: InitOptions & SnapshotOptions) => MapSession;
+
+async function checkRecovery(create: Create) {
+  const session = create({ overlayErrorPolicy: 'retain-last-valid', queryable: true });
+  const style: StyleSpecification = { version: 8, sources: {}, layers: [] };
+  const pins: MapOverlay = {
+    scope: 'pins', style: points(0, 'red'), sourceVersions: { points: 1 },
+    featureState: [{ source: 'points', id: 42, state: { selected: true } }],
+  };
+  const invalid = points(-22.5, 'red');
+  invalid.layers[0].paint = { 'circle-opacity': -1 };
+  const broken: MapOverlay = { scope: 'pins', style: invalid, sourceVersions: { points: 2 } };
+  const waiting = { scope: 'waiting', style: { ...points(0, 'red'), sources: {} } };
+  const other = { scope: 'other', style: points(22.5, '#00ff00') };
+  try {
+    const first = await session.submit({ view, style, overlays: [broken, waiting, other] });
+    assert.ok(first.status === 'applied', JSON.stringify(first));
+    assert.ok(first.diagnostics.some(d => d.scope === 'pins' && d.recovery === 'omitted'));
+    assert.ok(first.diagnostics.some(d => d.path === 'overlays[1].style.layers[0].source' && d.code === 'missing-source'));
+    assert.deepEqual(await sample(session, 32, 64, 96), [clear, clear, green]);
+
+    const valid = { view, style, overlays: [pins, other] };
+    assert.equal((await session.submit(valid)).status, 'applied');
+    const frame = (await session.render())!;
+    assert.ok(session.present(frame, () => {}));
+    const before = session.presented.getSnapshot()!;
+    const moved = { ...view, center: [11.25, 0] as [number, number] };
+    const otherRed = { ...other, style: points(22.5, 'red') };
+    const next = { view: moved, style, overlays: [broken, otherRed] };
+    const outcome = await session.submit(next);
+    assert.ok(outcome.status === 'applied');
+    assert.equal(outcome.revision, before.revision + 1);
+    assert.deepEqual(outcome.diagnostics.map(d => [d.scope, d.code, d.recovery]), [['pins', 'invalid', 'retained']]);
+    assert.equal(session.presented.getSnapshot(), before);
+    assert.deepEqual(await sample(session, 16, 48, 80), [clear, blue, red]);
+    assert.ok(session.present((await session.render())!, () => {}));
+    assert.equal(session.presented.getSnapshot()!.queryRenderedFeatures([48, 32]).features[0].scope, 'pins');
+
+    const repeated = await session.submit(next);
+    assert.ok(repeated.status === 'unchanged' && repeated.revision === outcome.revision);
+    assert.equal(repeated.diagnostics[0].recovery, 'retained');
+    const badState = { ...pins, featureState: [{ source: '', id: 42, state: {} }] };
+    const both = await session.submit({ ...next, overlays: [badState, { ...broken, scope: 'new' }, otherRed] });
+    assert.ok(both.status === 'unchanged');
+    assert.deepEqual(both.diagnostics.map(d => d.recovery), ['retained', 'omitted']);
+    const restored = await session.submit({ ...next, overlays: [pins, otherRed] });
+    assert.ok(restored.status === 'unchanged' && !restored.diagnostics.length);
+
+    // The broken declaration's token must not vouch for the retained source.
+    const repaired = { ...broken, style: points(-22.5, '#00ff00') };
+    const fixed = await session.submit({ ...next, overlays: [repaired, otherRed] });
+    assert.ok(fixed.status === 'applied' && !fixed.diagnostics.length);
+    assert.deepEqual(await sample(session, 16, 48, 80), [green, clear, red]);
+    assert.equal((await session.submit({ view, style: invalid, overlays: [broken] })).status, 'rejected');
+    assert.equal((await session.submit({ view, style, overlays: [pins, broken] })).status, 'rejected');
+    assert.deepEqual(await sample(session, 16, 48, 80), [green, clear, red]);
+
+    const removed = session.submit({ view, style });
+    const badBase = session.submit({ view, style: invalid, overlays: [broken] });
+    assert.deepEqual((await Promise.all([removed, badBase])).map(o => o.status), ['applied', 'rejected']);
+    const again = await session.submit({ view, style, overlays: [broken] });
+    assert.ok(again.status === 'unchanged' && again.diagnostics[0].recovery === 'omitted');
+    assert.deepEqual(await sample(session, 32, 64, 96), [clear, clear, clear]);
+  } finally {
+    session.dispose();
+  }
+}
+
+export async function checkOverlays(create: Create) {
+  await checkRecovery(create);
   checkReuse();
   const session = create({ cache: { ttlMs: 0 } });
   const state = { selected: true };

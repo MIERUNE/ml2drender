@@ -20,6 +20,12 @@ Preserve the workflows and their observable guarantees as the API evolves. When 
 
 Apply one session policy to initial styles, incremental edits and replacements. The [style evaluator](0003-style-evaluation-boundary.md) diagnoses declarations and expressions. The renderer checks source support and inline geometry. A declaration must receive the same decision regardless of the update path. Apply the newest valid declaration atomically. Keep earlier pending candidates when a newer one could fail independently. Returning to the applied declaration cancels pending changes. If a patch has a stale base or an unsupported edit, rebuild from the captured declaration.
 
+By default, invalid overlays reject the entire submission. An editor can opt into
+`overlayErrorPolicy: 'retain-last-valid'` to resolve a failed overlay against its
+last applied scope before publishing a single effective declaration. Report every
+retained or omitted scope. Invalid base styles and ambiguous scope identities still
+block publication. Compare settled pixels and hits against the effective declaration.
+
 Reuse each result while its inputs remain valid. A revision orders updates but cannot by itself establish which geometry, placement or pixels changed. When dependencies are uncertain, recompute. Given the same resources, settled pixels and hit tests must match a fresh session. During animation, preserve compatible transitions and compare against a replay of the same timed inputs.
 
 If a frame is updated in parts, [spatial invalidation](../issues/spatial-invalidation.md) must cover both the old and new effects of a change, including any indirect changes to label placement, compositing and hit tests.
