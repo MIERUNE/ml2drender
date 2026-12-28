@@ -1685,7 +1685,7 @@ fn retained_translucent_pixels_are_converted_once_across_pans() {
         r.set_view(view(dx, dy));
         assert!(r.retained_frame.as_ref().unwrap().dirty.is_some());
         assert_eq!(r.render().unwrap(), expected);
-        assert_eq!(r.retained_frame.as_ref().unwrap().pixels.as_flattened(), expected);
+        assert_eq!(r.retained_frame.as_ref().unwrap().rgba(), expected);
         assert_eq!(r.render().unwrap(), expected);
     }
 }

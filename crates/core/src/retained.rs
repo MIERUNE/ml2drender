@@ -1,17 +1,33 @@
-//! Plan partial redraws of a settled frame. Edits contribute conservative bounds,
-//! symbol placement refines them at draw time, and a pan can reuse an exact
-//! integer-pixel overlap. If the bounds or the cost are uncertain, redraw in full.
-//! Replay uses the same layer drawing and picking paths as a full render.
+//! Retained frames, partial redraws and invalidation.
+//!
+//! Full invalidation drops the prepared base, settled pixels and symbol placement.
+//! Glyph arrivals preserve the base. Bounded edits redraw both the old and new extents.
+//! Tile storage, cross-tile fade history and output buffer capacity have independent lifetimes.
 
 use super::{
     FeatureIndex, FeatureStateKey, FrameOutput, FrameTiles, FrameUpdate, HashMap, LayerType, MAX_DIRTY_STATES,
-    RasterFades, Rc, RenderTile, Renderer, ResolvedTiles, Source, TileId, Transform, expression, hash,
-    layer_reads_feature_state, mvt, mvt_feature_state_key, query, render, style, symbol,
+    RasterFades, Rc, RenderTile, Renderer, ResolvedTiles, Source, TileId, Transform, expression, geojson, hash, mvt,
+    query, render, style, symbol,
 };
+
+const MAX_QUERY_ROWS: usize = 32;
+
+/// Lazy feature-state ID → `(tile_index, feature_index)` lookup over raw resolved tiles for one
+/// `(source, source_layer, promote_id)` on a settled fixed-camera frame.
+///
+/// Kept completely separate from `query::LayerIndex` (which clips to picking bounds and omits
+/// offscreen miter spikes, fill AA outlines, and hidden features). Built only on the first
+/// `feature-state` lookup when a source layer has > 256 features across the current viewport.
+struct TileFeatureIdIndex {
+    mvt: HashMap<u64, Vec<(u16, u32)>>,
+    strings: HashMap<String, Vec<(u16, u32)>>,
+}
+
+type TileIdIndexKey = (String, Option<String>, Option<String>);
 
 /// Scope of query-layer invalidation for one edited source on a retained fixed-camera frame.
 pub(super) enum DirtyFeatures {
-    /// Full layer index rebuild required (changed slots or too many patches).
+    /// Full layer index rebuild required (insert/remove/cross-tile move or more than MAX_QUERY_ROWS rows).
     All,
     /// Exact `(canonical_tile, feat_idx)` slots patched in place without shifting other indexes.
     Patched(Vec<(TileId, usize)>),
@@ -20,9 +36,9 @@ pub(super) enum DirtyFeatures {
 // Settled straight RGBA, ready to copy or scroll without another alpha conversion.
 // Never allocated on renderers that do not perform interactive edits or do not retain buckets.
 pub(super) struct RetainedFrame {
-    pub(super) pixels: Rc<Vec<[u8; 4]>>,
-    pub(super) w: usize,
-    pub(super) h: usize,
+    pixels: Rc<Vec<[u8; 4]>>,
+    w: usize,
+    h: usize,
     placed: symbol::fade::Placed,
     /// Per-style-layer immutable query indexes from the previous frame (`queries_enabled` only).
     pub(super) query_layers: Option<Vec<Option<std::sync::Arc<query::LayerIndex>>>>,
@@ -55,6 +71,11 @@ pub(super) struct RetainedFrame {
 }
 
 impl RetainedFrame {
+    #[cfg(test)]
+    pub(super) fn rgba(&self) -> &[u8] {
+        self.pixels.as_flattened()
+    }
+
     /// A frame whose pixels match the current state.
     pub(super) fn settled(
         pixels: Rc<Vec<[u8; 4]>>,
@@ -81,19 +102,6 @@ impl RetainedFrame {
         })
     }
 }
-
-/// Lazy feature-state ID → `(tile_index, feature_index)` lookup over raw resolved tiles for one
-/// `(source, source_layer, promote_id)` on a settled fixed-camera frame.
-///
-/// Kept completely separate from `query::LayerIndex` (which clips to picking bounds and omits
-/// offscreen miter spikes, fill AA outlines, and hidden features). Built only on the first
-/// `feature-state` lookup when a source layer has > 256 features across the current viewport.
-struct TileFeatureIdIndex {
-    mvt: HashMap<u64, Vec<(u16, u32)>>,
-    strings: HashMap<String, Vec<(u16, u32)>>,
-}
-
-type TileIdIndexKey = (String, Option<String>, Option<String>);
 
 /// Merge strictly overlapping physical-pixel rectangles `[x0, y0, x1, y1]`, as well as
 /// edge-adjacent rectangles that share an exact X or Y span (never merging disjoint L-shaped
@@ -129,21 +137,41 @@ fn coalesce_dirty_rects(rects: &mut Vec<[usize; 4]>) {
 const MAX_SCANNED_FEATURES: usize = 256;
 
 /// Merge the rectangles. Whether few and small enough remain to redraw only them in a `w` x `h` frame.
-pub(super) fn coalesce_within_budget(rects: &mut Vec<[usize; 4]>, w: usize, h: usize) -> bool {
+fn coalesce_within_budget(rects: &mut Vec<[usize; 4]>, w: usize, h: usize) -> bool {
     coalesce_dirty_rects(rects);
     let area: usize = rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum();
     rects.len() <= 8 && area <= w * h / 2
 }
 
-impl DirtyFeatures {
-    const MAX_PATCHES: usize = 32;
+fn layer_reads_feature_state(layer: &style::Layer) -> bool {
+    layer
+        .paint_properties()
+        .values()
+        .any(|p| p.dependencies().contains(expression::analysis::Dependencies::FEATURE_STATE))
+}
 
+fn mvt_feature_state_key<'a>(layer: &style::Layer, f: &'a mvt::Feature) -> Option<std::borrow::Cow<'a, str>> {
+    if let Some(key) = &layer.promote_id {
+        let props = &f.properties;
+        let val = match props.get(key) {
+            Some(value) => Some(geojson::promoted_id(value.to_value())),
+            None if props.get("cluster").is_some_and(|v| v.to_value().is_truthy()) => {
+                props.get("cluster_id").map(|v| expression::Value::Number(v.to_value().to_js_number()))
+            }
+            None => None,
+        }?;
+        return Some(mvt::FeatureId::from(val).state_key().into_owned().into());
+    }
+    f.id.as_ref().map(mvt::FeatureId::state_key)
+}
+
+impl DirtyFeatures {
     fn record<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Self>, key: K, patched: Option<Vec<(TileId, usize)>>) {
         let change = patched.map_or(Self::All, Self::Patched);
         if let Some(existing) = map.get_mut(&key) {
             existing.include(&change);
         } else {
-            let over_budget = matches!(&change, Self::Patched(slots) if slots.len() > Self::MAX_PATCHES);
+            let over_budget = matches!(&change, Self::Patched(slots) if slots.len() > MAX_QUERY_ROWS);
             map.insert(key, if over_budget { Self::All } else { change });
         }
     }
@@ -156,7 +184,7 @@ impl DirtyFeatures {
         };
         for &slot in extra {
             if !slots.contains(&slot) {
-                if slots.len() == Self::MAX_PATCHES {
+                if slots.len() == MAX_QUERY_ROWS {
                     *self = Self::All;
                     return;
                 }
@@ -177,9 +205,209 @@ impl DirtyFeatures {
 }
 
 impl Renderer {
+    // Keep fade history for cross-tile matching, but never reuse pixels
+    // across changes to the camera, resources or rendering options.
+    // State setters must also invalidate placements and background pixels,
+    // even when a paint-only update leaves all geometry buckets valid.
+    pub(super) fn invalidate_frame(&mut self) {
+        self.prepared_base = None;
+        self.invalidate_placement();
+    }
+
+    pub(super) fn invalidate_placement(&mut self) {
+        self.retained_frame = None;
+        if let Some(fades) = &mut self.fades {
+            fades.invalidate_frame();
+        }
+    }
+
+    // Glyphs cannot change the layers below the first symbol. Keep a waiting preview.
+    // A shared URL also supplying scene data is invalidated separately by provide_resource.
+    pub(super) fn glyphs_arrived(&mut self) {
+        if let Some(fades) = &mut self.fades
+            && fades.waiting_for_glyphs
+        {
+            self.retained_frame = None;
+            fades.placed = None;
+        } else {
+            self.invalidate_placement();
+        }
+    }
+
+    // Only a real edit opts a renderer into retaining future settled frames.
+    // If even one change cannot be bounded, abandon the entire partial update.
+    pub(super) fn after_interactive_edit(&mut self, record: impl FnOnce(&mut Self) -> bool) {
+        self.seen_interactive_edit = true;
+        if self.retained_frame.is_none() || !record(self) {
+            self.invalidate_frame();
+        }
+    }
+
+    /// Apply an edit that changes something. `changed` lists the edited features if they are few
+    /// enough to redraw on their own. A size that reads the state moves the painted extent, so
+    /// both the old and the new one are recorded.
+    pub(super) fn edit_feature_states(
+        &mut self,
+        changed: Option<&[FeatureStateKey]>,
+        edit: impl FnOnce(&mut render::FeatureStates),
+    ) {
+        if let Some(changed) = changed
+            && self.has_feature_state_size_layer(changed)
+        {
+            // On failure this drops the retained frame, and the second pass falls back.
+            let _ = self.record_feature_state_dirty(changed);
+        }
+        edit(&mut self.feature_states);
+        self.after_interactive_edit(|r| changed.is_some_and(|keys| r.record_feature_state_dirty(keys)));
+    }
+
+    // A failure after taking the frame discards it. The caller then does a full draw
+    // with the original picking index and animation state.
+    pub(super) fn prepare_redraw(
+        &self,
+        rf: &mut RetainedFrame,
+        w: usize,
+        h: usize,
+        picking: bool,
+        animating: bool,
+    ) -> bool {
+        if rf.w != w
+            || rf.h != h
+            || (picking && rf.query_layers.is_none())
+            || (animating && !rf.dirty_symbol_layers.is_empty())
+            || !self.dirty_region_eligible(w, h)
+        {
+            return false;
+        }
+        if !rf.dirty_symbol_layers.is_empty() {
+            let mut rects = rf.dirty.take().unwrap_or_default();
+            let layers = std::mem::take(&mut rf.dirty_symbol_layers);
+            if !self.update_dirty_symbols(rf, &mut rects, &layers, w, h) {
+                return false;
+            }
+            rf.dirty = Some(rects);
+        }
+        true
+    }
+
+    pub(super) fn dirty_region_eligible(&self, w: usize, h: usize) -> bool {
+        #[cfg(feature = "scene-capture")]
+        if self.scene_capture {
+            return false;
+        }
+        if !(self.seen_interactive_edit || self.retain_for_pan)
+            || !self.keep_buckets
+            || self.view.tiled
+            || self.view.margin != 0
+            || self.preview
+            || self.collision_debug
+            || self.active_warp().is_some()
+            || w == 0
+            || h == 0
+            || w.saturating_mul(h) > 4 * 1024 * 1024
+            || !self.paint_transitions.is_empty()
+        {
+            return false;
+        }
+        // Dirty bounds are in the canonical world. A wrapped tile can paint a second
+        // copy outside those bounds, so keep the full redraw for such views.
+        let t = &self.transform;
+        if !t.identity {
+            let (x, y) = (t.width * t.pixel_ratio, t.height * t.pixel_ratio);
+            if [[0.0, 0.0], [x, 0.0], [x, y], [0.0, y]]
+                .iter()
+                .any(|&p| !(0.0..=t.world_size).contains(&t.screen_to_world(p)[0]))
+            {
+                return false;
+            }
+        }
+        let ctx = self.eval_context(self.transform.zoom);
+        for layer in &self.style.layers {
+            if layer.is_hidden(&ctx) {
+                continue;
+            }
+            if layer.layer_type() == &LayerType::Heatmap
+                || self.layer_opacity(layer).is_some_and(|o| o < 1.0)
+                || self.layer_blend(layer) != render::raster::LayerBlend::Normal
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Shared pre-check before recording dirty rectangles onto an existing retained frame.
+    fn can_record_dirty_on(&self, rf: &RetainedFrame) -> bool {
+        if !self.dirty_region_eligible(rf.w, rf.h)
+            || self.fades.as_ref().is_some_and(|f| f.pending)
+            || self.raster_fades.as_ref().is_some_and(|rf| rf.pending)
+        {
+            return false;
+        }
+        let (ew, eh) = (
+            (self.transform.width * self.transform.pixel_ratio).round() as usize,
+            (self.transform.height * self.transform.pixel_ratio).round() as usize,
+        );
+        (rf.w, rf.h) == (ew, eh) && (!self.queries_enabled || rf.query_layers.is_some())
+    }
+
+    /// Project four Mercator world-space AABB corners through `t`, pad by `pad_px` physical pixels,
+    /// clamp to `[0, 0, w, h]`, and append to `rects` if non-empty. Returns `false` if any corner
+    /// projects to a non-finite coordinate.
+    fn push_world_dirty_rect(
+        t: &Transform,
+        corners: [[f64; 2]; 4],
+        pad_px: f64,
+        w: usize,
+        h: usize,
+        rects: &mut Vec<[usize; 4]>,
+    ) -> bool {
+        let (mut sx0, mut sy0, mut sx1, mut sy1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for wp in corners {
+            let s = t.world_to_screen(wp);
+            if !(s[0].is_finite() && s[1].is_finite()) {
+                return false;
+            }
+            sx0 = sx0.min(s[0]);
+            sy0 = sy0.min(s[1]);
+            sx1 = sx1.max(s[0]);
+            sy1 = sy1.max(s[1]);
+        }
+        let x0 = (sx0 - pad_px).floor().clamp(0.0, w as f64) as usize;
+        let y0 = (sy0 - pad_px).floor().clamp(0.0, h as f64) as usize;
+        let x1 = (sx1 + pad_px).ceil().clamp(0.0, w as f64) as usize;
+        let y1 = (sy1 + pad_px).ceil().clamp(0.0, h as f64) as usize;
+        if x0 < x1 && y0 < y1 {
+            rects.push([x0, y0, x1, y1]);
+        }
+        true
+    }
+
+    /// Coalesce dirty rectangles, enforce the count/area budget, invalidate staged base caches,
+    /// and re-install `rf` on `self`. Returning `false` drops `rf` so the next render draws fresh.
+    fn finish_dirty_rects(&mut self, mut rf: Box<RetainedFrame>, mut rects: Vec<[usize; 4]>) -> bool {
+        if !coalesce_within_budget(&mut rects, rf.w, rf.h) {
+            return false;
+        }
+        self.prepared_base = None;
+        if let Some(fades) = &mut self.fades {
+            fades.background = None;
+        }
+        rf.dirty = Some(rects);
+        self.retained_frame = Some(rf);
+        true
+    }
+
+    /// Record conservative screen-space dirty rectangles for an inline GeoJSON edit on a
+    /// retained fixed-camera frame. Returns `false` when the renderer must fall back to a
+    /// full redraw.
+    pub(super) fn record_geojson_dirty(&mut self, source_id: &str, dirty_bounds: &[[f64; 4]]) -> bool {
+        self.record_patched_geojson_dirty(source_id, dirty_bounds, None)
+    }
+
     /// Like `record_geojson_dirty`. With `patched_features`, only those features of the source's
     /// tiles changed, and its query layers can be updated instead of rebuilt.
-    pub(crate) fn record_patched_geojson_dirty(
+    pub(super) fn record_patched_geojson_dirty(
         &mut self,
         source_id: &str,
         dirty_bounds: &[[f64; 4]],
@@ -288,7 +516,7 @@ impl Renderer {
     /// Whether any visible style layer affected by `changed` has a geometry-sizing property
     /// depending on `feature-state` (requiring a pre-mutation dirty-rect pass before applying the
     /// new state so both old and new painted extents are covered).
-    pub(super) fn has_feature_state_size_layer(&self, changed: &[FeatureStateKey]) -> bool {
+    fn has_feature_state_size_layer(&self, changed: &[FeatureStateKey]) -> bool {
         if changed.is_empty() || self.retained_frame.is_none() {
             return false;
         }
@@ -309,7 +537,7 @@ impl Renderer {
     /// hidden features). Supports feature-constant sizes, data-driven sizes (evaluated per matched
     /// feature), and `feature-state`-driven size changes (via pre- and post-mutation passes),
     /// reusing untouched `FeatureIndex` layers in O(1).
-    pub(super) fn record_feature_state_dirty(&mut self, changed: &[FeatureStateKey]) -> bool {
+    fn record_feature_state_dirty(&mut self, changed: &[FeatureStateKey]) -> bool {
         if changed.is_empty() {
             return true;
         }
@@ -499,7 +727,7 @@ impl Renderer {
     /// symbol layers are collision-independent, or across cached basemap buckets with exact
     /// placement diffing otherwise), and append exact old/new screen-space dirty rectangles.
     /// Returns `false` when the renderer should fall back to a full redraw.
-    pub(super) fn update_dirty_symbols(
+    fn update_dirty_symbols(
         &self,
         rf: &mut RetainedFrame,
         rects: &mut Vec<[usize; 4]>,
@@ -846,12 +1074,12 @@ impl Renderer {
     pub(super) fn render_dirty_regions(
         &mut self,
         mut rf: Box<RetainedFrame>,
-        rects: Vec<[usize; 4]>,
         visible: &[bool],
         clear: Option<[u8; 4]>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
         index: Option<Box<FeatureIndex>>,
     ) -> FrameOutput {
+        let rects = rf.dirty.take().unwrap_or_default();
         let (w, h) = (rf.w, rf.h);
         let ctx = self.ctx_for(&self.transform);
         ctx.reuse_dem_tiles(std::mem::take(&mut rf.dems));
@@ -1053,7 +1281,6 @@ impl Renderer {
         *pixels = target.px;
         let update = FrameUpdate { shift: std::mem::take(&mut rf.shift), rects };
         let rgba = FrameOutput::Retained(Rc::clone(&rf.pixels), Some(update));
-        rf.dirty = None;
         rf.dirty_sources.clear();
         rf.dirty_query_layers.clear();
         self.retained_frame = Some(rf);
@@ -1064,12 +1291,26 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{Renderer, View, expression};
 
-    const TILE: TileId = TileId { z: 0, x: 0, y: 0 };
+    #[test]
+    fn redraw_budget_counts_merged_rectangles_and_includes_half_the_frame() {
+        let mut rects = vec![[0, 0, 4, 10], [3, 0, 5, 10]];
+        assert!(super::coalesce_within_budget(&mut rects, 10, 10));
+        assert_eq!(rects, [[0, 0, 5, 10]]);
+        rects.push([7, 0, 8, 1]);
+        assert!(!super::coalesce_within_budget(&mut rects, 10, 10));
+
+        let mut rects = (0..8).map(|x| [x * 2, 0, x * 2 + 1, 1]).collect();
+        assert!(super::coalesce_within_budget(&mut rects, 20, 20));
+        rects.push([16, 0, 17, 1]);
+        assert!(!super::coalesce_within_budget(&mut rects, 20, 20));
+    }
 
     #[test]
     fn source_patches_stay_shared_when_a_layer_exceeds_the_budget() {
+        use super::{DirtyFeatures, TileId};
+        const TILE: TileId = TileId { z: 0, x: 0, y: 0 };
         let source = DirtyFeatures::Patched(vec![(TILE, 0), (TILE, 1)]);
         let mut large = DirtyFeatures::Patched((2..33).map(|i| (TILE, i)).collect());
         assert!(matches!(DirtyFeatures::for_layer(Some(&source), Some(&mut large)), Some(DirtyFeatures::All)));
@@ -1085,32 +1326,77 @@ mod tests {
     }
 
     #[test]
-    fn repeated_edits_count_each_slot_once_and_never_downgrade_a_rebuild() {
-        let mut edits = HashMap::default();
-        DirtyFeatures::record(&mut edits, 0, Some((0..31).map(|i| (TILE, i)).collect()));
-        DirtyFeatures::record(&mut edits, 0, Some(vec![(TILE, 30), (TILE, 31)]));
-        assert!(matches!(&edits[&0], DirtyFeatures::Patched(slots) if slots.len() == 32));
-        DirtyFeatures::record(&mut edits, 0, Some(vec![(TILE, 32)]));
-        assert!(matches!(edits[&0], DirtyFeatures::All));
-        DirtyFeatures::record(&mut edits, 0, Some(vec![(TILE, 1)]));
-        assert!(matches!(edits[&0], DirtyFeatures::All));
-
-        DirtyFeatures::record(&mut edits, 1, Some((0..33).map(|i| (TILE, i)).collect()));
-        assert!(matches!(edits[&1], DirtyFeatures::All));
-        DirtyFeatures::record(&mut edits, 2, Some(vec![(TILE, 0)]));
-        DirtyFeatures::record(&mut edits, 2, None);
-        assert!(matches!(edits[&2], DirtyFeatures::All));
+    fn query_budget_counts_distinct_rows_across_edits_and_stays_invalidated() {
+        use super::{DirtyFeatures, HashMap, TileId};
+        let mut dirty = HashMap::default();
+        let tile = TileId { z: 0, x: 0, y: 0 };
+        let rows = (0..super::MAX_QUERY_ROWS).map(|i| (tile, i)).collect();
+        DirtyFeatures::record(&mut dirty, 0, Some(rows));
+        DirtyFeatures::record(&mut dirty, 0, Some(vec![(tile, 0)]));
+        assert!(matches!(&dirty[&0], DirtyFeatures::Patched(v) if v.len() == super::MAX_QUERY_ROWS));
+        DirtyFeatures::record(&mut dirty, 0, Some(vec![(tile, super::MAX_QUERY_ROWS)]));
+        assert!(matches!(dirty[&0], DirtyFeatures::All));
+        DirtyFeatures::record(&mut dirty, 0, Some(vec![(tile, 1)]));
+        assert!(matches!(dirty[&0], DirtyFeatures::All));
     }
 
     #[test]
-    fn budget_counts_merged_area_without_filling_pan_corners() {
-        let mut strips = vec![[0, 0, 10, 2], [0, 2, 2, 10]];
-        assert!(coalesce_within_budget(&mut strips, 10, 10));
-        assert_eq!(strips.len(), 2);
-        let mut half = vec![[0, 0, 4, 10], [3, 0, 5, 10]];
-        assert!(coalesce_within_budget(&mut half, 10, 10));
-        assert_eq!(half, [[0, 0, 5, 10]]);
-        half.push([5, 0, 6, 10]);
-        assert!(!coalesce_within_budget(&mut half, 10, 10));
+    fn feature_state_edits_keep_old_and_new_footprints_until_draw() {
+        let style = r#"{"version":8,"sources":{"s":{"type":"geojson","data":{
+            "type":"Feature","id":1,"properties":{},"geometry":{"type":"Point","coordinates":[0,51.5]}
+        }}},"layers":[{"id":"pin","type":"circle","source":"s","paint":{
+            "circle-radius":["case",["boolean",["feature-state","large"],false],24,3]
+        }}]}"#;
+        let view = View {
+            center: [0., 51.5],
+            zoom: 14.,
+            width: 256,
+            height: 256,
+            tiled: false,
+            margin: 0,
+            ..View::tile(0, 0, 0, 256)
+        };
+        let large = r#"[{"source":"s","id":1,"state":{"large":true}}]"#;
+        let draw = |r: &mut Renderer| {
+            let px = r.render().unwrap();
+            let hits = r.take_feature_index().unwrap().query_json(r#"{"bounds":[140,125,143,131]}"#).unwrap();
+            (px, hits)
+        };
+        let mut r = Renderer::new(style, view).unwrap();
+        r.enable_feature_queries();
+        let small = draw(&mut r);
+        assert!(r.retained_frame.is_none());
+        let mut revision = r.sync_feature_states_json(0, large).unwrap();
+        let big = draw(&mut r);
+        assert_ne!(small.0, big.0);
+        assert_ne!(small.1, big.1);
+
+        // Neither a stale patch nor a semantic no-op should dirty the settled frame.
+        assert_eq!(r.sync_feature_states_json(revision + 1, "[]").unwrap(), 0);
+        revision = r.sync_feature_states_json(revision, large).unwrap();
+        assert!(r.retained_frame.as_ref().unwrap().dirty.is_none());
+        r.sync_feature_states_json(revision, r#"[{"source":"s","id":1,"state":null}]"#).unwrap();
+        assert!(r.retained_frame.as_ref().unwrap().dirty.is_some());
+        assert_eq!(draw(&mut r), small);
+
+        let mut state = expression::Object::new();
+        state.insert("large".into(), expression::Value::Bool(true));
+        r.set_feature_state("s", None, "1", &state);
+        assert_eq!(draw(&mut r), big);
+        r.remove_feature_state("s", None, Some("1"), Some("large"));
+        assert!(r.retained_frame.as_ref().unwrap().dirty.is_some());
+        assert_eq!(draw(&mut r), small);
+        r.set_feature_states_json(Some(large)).unwrap();
+        assert_eq!(draw(&mut r), big);
+        r.clear_feature_states();
+        assert!(r.retained_frame.as_ref().unwrap().dirty.is_some());
+        assert_eq!(draw(&mut r), small);
+
+        // An unbounded removal invalidates the whole frame, but retention stays enabled.
+        r.set_feature_states_json(Some(large)).unwrap();
+        r.remove_feature_state("s", None, None, None);
+        assert!(r.retained_frame.is_none());
+        assert_eq!(draw(&mut r), small);
+        assert!(r.retained_frame.is_some());
     }
 }

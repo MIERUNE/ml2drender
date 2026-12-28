@@ -67,7 +67,7 @@ pub use symbol::{
 pub mod reproject;
 
 use hash::HashMap;
-use retained::{RetainedFrame, coalesce_within_budget};
+use retained::RetainedFrame;
 use serde_json::Value as J;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -1156,28 +1156,6 @@ fn diff_feature_states(
     Some(out)
 }
 
-fn layer_reads_feature_state(layer: &style::Layer) -> bool {
-    layer
-        .paint_properties()
-        .values()
-        .any(|p| p.dependencies().contains(expression::analysis::Dependencies::FEATURE_STATE))
-}
-
-fn mvt_feature_state_key<'a>(layer: &style::Layer, f: &'a mvt::Feature) -> Option<std::borrow::Cow<'a, str>> {
-    if let Some(key) = &layer.promote_id {
-        let props = &f.properties;
-        let val = match props.get(key) {
-            Some(value) => Some(geojson::promoted_id(value.to_value())),
-            None if props.get("cluster").is_some_and(|v| v.to_value().is_truthy()) => {
-                props.get("cluster_id").map(|v| expression::Value::Number(v.to_value().to_js_number()))
-            }
-            None => None,
-        }?;
-        return Some(mvt::FeatureId::from(val).state_key().into_owned().into());
-    }
-    f.id.as_ref().map(mvt::FeatureId::state_key)
-}
-
 fn json_feature_id_key(id: Option<&J>) -> Option<String> {
     match id? {
         J::String(s) => Some(s.clone()),
@@ -1899,137 +1877,6 @@ impl Renderer {
         }
     }
 
-    // Keep fade history for cross-tile matching, but never reuse pixels
-    // across changes to the camera, resources or rendering options.
-    // State setters must also invalidate placements and background pixels,
-    // even when a paint-only update leaves all geometry buckets valid.
-    fn invalidate_frame(&mut self) {
-        self.prepared_base = None;
-        self.invalidate_placement();
-    }
-
-    fn invalidate_placement(&mut self) {
-        self.retained_frame = None;
-        if let Some(fades) = &mut self.fades {
-            fades.invalidate_frame();
-        }
-    }
-
-    fn dirty_region_eligible(&self, w: usize, h: usize) -> bool {
-        #[cfg(feature = "scene-capture")]
-        if self.scene_capture {
-            return false;
-        }
-        if !(self.seen_interactive_edit || self.retain_for_pan)
-            || !self.keep_buckets
-            || self.view.tiled
-            || self.view.margin != 0
-            || self.preview
-            || self.collision_debug
-            || self.active_warp().is_some()
-            || w == 0
-            || h == 0
-            || w.saturating_mul(h) > 4 * 1024 * 1024
-            || !self.paint_transitions.is_empty()
-        {
-            return false;
-        }
-        // Dirty bounds are in the canonical world. A wrapped tile can paint a second
-        // copy outside those bounds, so keep the full redraw for such views.
-        let t = &self.transform;
-        if !t.identity {
-            let (x, y) = (t.width * t.pixel_ratio, t.height * t.pixel_ratio);
-            if [[0.0, 0.0], [x, 0.0], [x, y], [0.0, y]]
-                .iter()
-                .any(|&p| !(0.0..=t.world_size).contains(&t.screen_to_world(p)[0]))
-            {
-                return false;
-            }
-        }
-        let ctx = self.eval_context(self.transform.zoom);
-        for layer in &self.style.layers {
-            if layer.is_hidden(&ctx) {
-                continue;
-            }
-            if layer.layer_type() == &LayerType::Heatmap
-                || self.layer_opacity(layer).is_some_and(|o| o < 1.0)
-                || self.layer_blend(layer) != render::raster::LayerBlend::Normal
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Shared pre-check before recording dirty rectangles onto an existing retained frame.
-    fn can_record_dirty_on(&self, rf: &RetainedFrame) -> bool {
-        if !self.dirty_region_eligible(rf.w, rf.h)
-            || self.fades.as_ref().is_some_and(|f| f.pending)
-            || self.raster_fades.as_ref().is_some_and(|rf| rf.pending)
-        {
-            return false;
-        }
-        let (ew, eh) = (
-            (self.transform.width * self.transform.pixel_ratio).round() as usize,
-            (self.transform.height * self.transform.pixel_ratio).round() as usize,
-        );
-        (rf.w, rf.h) == (ew, eh) && (!self.queries_enabled || rf.query_layers.is_some())
-    }
-
-    /// Project four Mercator world-space AABB corners through `t`, pad by `pad_px` physical pixels,
-    /// clamp to `[0, 0, w, h]`, and append to `rects` if non-empty. Returns `false` if any corner
-    /// projects to a non-finite coordinate.
-    fn push_world_dirty_rect(
-        t: &Transform,
-        corners: [[f64; 2]; 4],
-        pad_px: f64,
-        w: usize,
-        h: usize,
-        rects: &mut Vec<[usize; 4]>,
-    ) -> bool {
-        let (mut sx0, mut sy0, mut sx1, mut sy1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for wp in corners {
-            let s = t.world_to_screen(wp);
-            if !(s[0].is_finite() && s[1].is_finite()) {
-                return false;
-            }
-            sx0 = sx0.min(s[0]);
-            sy0 = sy0.min(s[1]);
-            sx1 = sx1.max(s[0]);
-            sy1 = sy1.max(s[1]);
-        }
-        let x0 = (sx0 - pad_px).floor().clamp(0.0, w as f64) as usize;
-        let y0 = (sy0 - pad_px).floor().clamp(0.0, h as f64) as usize;
-        let x1 = (sx1 + pad_px).ceil().clamp(0.0, w as f64) as usize;
-        let y1 = (sy1 + pad_px).ceil().clamp(0.0, h as f64) as usize;
-        if x0 < x1 && y0 < y1 {
-            rects.push([x0, y0, x1, y1]);
-        }
-        true
-    }
-
-    /// Coalesce dirty rectangles, enforce the count/area budget, invalidate staged base caches,
-    /// and re-install `rf` on `self`. Returning `false` drops `rf` so the next render draws fresh.
-    fn finish_dirty_rects(&mut self, mut rf: Box<RetainedFrame>, mut rects: Vec<[usize; 4]>) -> bool {
-        if !coalesce_within_budget(&mut rects, rf.w, rf.h) {
-            return false;
-        }
-        self.prepared_base = None;
-        if let Some(fades) = &mut self.fades {
-            fades.background = None;
-        }
-        rf.dirty = Some(rects);
-        self.retained_frame = Some(rf);
-        true
-    }
-
-    /// Record conservative screen-space dirty rectangles for an inline GeoJSON edit on a
-    /// retained fixed-camera frame. Returns `false` when the renderer must fall back to a
-    /// full redraw.
-    pub(crate) fn record_geojson_dirty(&mut self, source_id: &str, dirty_bounds: &[[f64; 4]]) -> bool {
-        self.record_patched_geojson_dirty(source_id, dirty_bounds, None)
-    }
-
     fn rebuild_transform(&mut self) {
         self.retain_for_pan = false;
         self.invalidate_frame();
@@ -2337,27 +2184,6 @@ impl Renderer {
                 obj.insert(k.to_owned(), v.clone());
             }
         });
-    }
-
-    /// Apply an edit that changes something. `changed` lists the edited features if they are few
-    /// enough to redraw on their own. A size that reads the state moves the painted extent, so
-    /// both the old and the new one are recorded.
-    fn edit_feature_states(
-        &mut self,
-        changed: Option<&[FeatureStateKey]>,
-        edit: impl FnOnce(&mut render::FeatureStates),
-    ) {
-        if let Some(changed) = changed
-            && self.has_feature_state_size_layer(changed)
-        {
-            // On failure this drops the retained frame, and the second pass falls back.
-            let _ = self.record_feature_state_dirty(changed);
-        }
-        edit(&mut self.feature_states);
-        self.seen_interactive_edit = true;
-        if !changed.is_some_and(|changed| self.record_feature_state_dirty(changed)) {
-            self.invalidate_frame();
-        }
     }
 
     /// Remove `feature-state` entries matching `(source, source_layer, id, key)`, mirroring
@@ -3324,17 +3150,6 @@ impl Renderer {
         self.glyphs.provide_codepoints(font, codepoints, bytes);
     }
 
-    fn glyphs_arrived(&mut self) {
-        if let Some(fades) = &mut self.fades
-            && fades.waiting_for_glyphs
-        {
-            self.retained_frame = None;
-            fades.placed = None;
-        } else {
-            self.invalidate_placement();
-        }
-    }
-
     /// Mark every downloaded tile, image and source document as out of date. Renders keep using
     /// them, so nothing disappears. `stale()` lists those to download again, and `provide()`
     /// replaces them. Sprites and glyphs do not expire.
@@ -3838,16 +3653,8 @@ impl Renderer {
         // A range can change metrics and collision outcomes. Drop the
         // placement before decoding, but keep an eligible preview background.
         let glyph_key = self.glyph_urls.get_mut().remove(url);
-        if glyph_key.is_some()
-            && let Some(fades) = &mut self.fades
-            && fades.waiting_for_glyphs
-        {
-            self.retained_frame = None;
-            fades.placed = None;
-        } else if glyph_key.is_some() {
-            // Registered PBF ranges cannot change pixels below the first symbol.
-            // A shared URL that also supplies scene data invalidates those below.
-            self.invalidate_placement();
+        if glyph_key.is_some() {
+            self.glyphs_arrived();
         } else {
             self.invalidate_frame();
         }
@@ -4323,32 +4130,16 @@ impl Renderer {
                 }
             })
         };
-        if !settled_animations {
-            self.retained_frame = None;
-        }
-        if prepare.is_none()
+        if let Some(mut rf) = self.retained_frame.take()
+            && prepare.is_none()
             && prefix.is_none()
             && draw_warp.is_none()
             && !capturing_scene
             && settled_animations
-            && self.dirty_region_eligible(w, h)
-            && self.retained_frame.as_ref().is_some_and(|rf| {
-                rf.w == w
-                    && rf.h == h
-                    && (index.is_none() || rf.query_layers.is_some())
-                    && (animation.is_none() || rf.dirty_symbol_layers.is_empty())
-            })
+            && self.prepare_redraw(&mut rf, w, h, index.is_some(), animation.is_some())
         {
-            let mut rf = self.retained_frame.take().unwrap();
-            let mut rects = rf.dirty.take().unwrap_or_default();
-            let dirty_symbol_layers = std::mem::take(&mut rf.dirty_symbol_layers);
-            let symbols_ok = dirty_symbol_layers.is_empty()
-                || self.update_dirty_symbols(&mut rf, &mut rects, &dirty_symbol_layers, w, h);
-            if symbols_ok {
-                return Ok(self.render_dirty_regions(rf, rects, &visible, clear, raster_animation, index));
-            }
+            return Ok(self.render_dirty_regions(rf, &visible, clear, raster_animation, index));
         }
-        self.retained_frame = None;
         let t = inner_view.as_ref().unwrap_or(&self.transform);
         let ctx = self.ctx_for(t);
         let out_transform = draw_warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
