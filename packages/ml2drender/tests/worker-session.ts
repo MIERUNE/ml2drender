@@ -167,6 +167,7 @@ const view: View = { center: [0, 0], zoom: 12, width: 128, height: 64, margin: 0
 {
   const { port1, port2 } = new MessageChannel();
   const fetched: string[] = [];
+  let cached: ArrayBuffer | undefined;
   let aborted = false;
   let releasePending: (() => void) | undefined;
 
@@ -176,10 +177,15 @@ const view: View = { center: [0, 0], zoom: 12, width: 128, height: 64, margin: 0
   const worker = createWorkerSession(port1, {
     loadResource(url, signal) {
       fetched.push(url);
-      if (url === 'https://example.test/data.geojson') {
+      if (url === 'https://example.test/invalid.geojson') return Promise.resolve(() => {}) as never;
+      if (url === 'https://example.test/data.geojson' || url === 'https://example.test/buffer.geojson') {
         const bytes = new TextEncoder().encode(JSON.stringify({
           type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [0, 0] },
         }));
+        if (url.endsWith('/buffer.geojson')) {
+          cached = bytes.buffer;
+          return Promise.resolve(cached);
+        }
         return Promise.resolve(bytes);
       }
       return new Promise((_resolve, reject) => {
@@ -202,6 +208,15 @@ const view: View = { center: [0, 0], zoom: 12, width: 128, height: 64, margin: 0
     const frame = await worker.render();
     assert.ok(frame);
     assert.deepEqual(fetched, ['https://example.test/data.geojson']);
+
+    assert.equal((await worker.submit({ style: remoteStyle('https://example.test/buffer.geojson'), view })).status, 'applied');
+    const buffered = await worker.render();
+    assert.ok(buffered);
+    assert.deepEqual(buffered.image.data, frame.image.data);
+    assert.ok(cached && cached.byteLength > 0, 'the host retains its ArrayBuffer');
+
+    assert.equal((await worker.submit({ style: remoteStyle('https://example.test/invalid.geojson'), view })).status, 'applied');
+    await assert.rejects(() => worker.render(), /loadResource must resolve/);
 
     // Start a render against a hanging URL, then dispose the worker session: the host loader signal aborts.
     assert.equal((await worker.submit({ style: remoteStyle('https://example.test/hang.geojson'), view })).status, 'applied');
