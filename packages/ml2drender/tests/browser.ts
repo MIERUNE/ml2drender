@@ -402,6 +402,21 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
     assert.deepEqual(hints.at(-1), start);
     // The 5.4 px gesture must reach the application without rounding.
     assert.ok(Math.abs((start.center[0] - view.center[0]) * (512 * 2 ** start.zoom) / 360 - 5.4) < 1e-9);
+    if (end === 'pointerup') {
+      // A controlled host can change the viewport without an onResize callback.
+      let x = 60.4;
+      for (const change of [{ width: 240 }, { height: 120 }, { pixelRatio: 1.5 }]) {
+        view = { ...view, ...change };
+        const origin = view;
+        for (const dx of [2.1, 3.3]) {
+          x += dx;
+          canvas.dispatch('pointermove', { ...pointer, clientX: x });
+          await run();
+          assert.deepEqual(hints.at(-1), origin, 'keep the new grid for subsequent moves');
+        }
+      }
+    }
+    const beforeRelease = proposals;
     if (end === 'pinch') canvas.dispatch('pointerdown', { ...pointer, pointerId: 2 });
     else canvas.dispatch(end === 'inertia' ? 'pointerup' : end, pointer);
     if (end === 'inertia') {
@@ -412,7 +427,7 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
     }
     await run();
     assert.equal(hints.at(-1), undefined, end);
-    if (end !== 'inertia') assert.equal(proposals, 1, 'settlement only needs a draw');
+    if (end !== 'inertia') assert.equal(proposals, beforeRelease, 'settlement only needs a draw');
   } finally { host.dispose(); }
 }
 

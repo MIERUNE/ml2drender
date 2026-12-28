@@ -494,7 +494,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     samples.push({ t, x: point[0], y: point[1] });
     const cutoff = t - 100;
     while (samples.length > 2 && samples[0].t < cutoff) samples.shift();
-    if (pixelPan) panOrigin ??= dragStartView;
+    if (pixelPan) panOrigin = dragStartView;
     propose(transformMercatorView(dragStartView, { from: dragStartPoint, to: point }));
   }
 
