@@ -5,21 +5,41 @@
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use std::sync::Mutex;
 
 fn error(e: ml2drender::Error) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
 }
 
+/// A standalone core with no shared style, caches or feature indexes.
+struct Isolated(ml2drender::Renderer);
+
+// SAFETY: As in the Node binding, the core is created from JSON and owns its
+// entire Rc graph. The binding accepts and returns only values and bytes, so
+// no Rc survives outside this owner. Keep this wrapper private and revisit
+// this invariant before adding shared caches or returning core objects.
+unsafe impl Send for Isolated {}
+
 /// A style fixed at creation, drawn for a view (`set_view` or `set_projected_view`) once the
 /// resources it `needs` are provided.
-#[pyclass(unsendable)]
-struct Renderer(ml2drender::Renderer);
+#[pyclass]
+struct Renderer(Mutex<Isolated>);
+
+impl Renderer {
+    // The mutex makes the Python object Sync without making the core Sync.
+    // PyO3 already grants an exclusive borrow for each method, so no locking
+    // or waiting while holding the GIL is necessary.
+    fn core(&mut self) -> &mut ml2drender::Renderer {
+        &mut self.0.get_mut().unwrap().0
+    }
+}
 
 #[pymethods]
 impl Renderer {
     #[new]
     fn new(style: &str) -> PyResult<Self> {
-        Ok(Renderer(ml2drender::Renderer::new(style, ml2drender::View::tile(0, 0, 0, 256)).map_err(error)?))
+        let core = ml2drender::Renderer::new(style, ml2drender::View::tile(0, 0, 0, 256)).map_err(error)?;
+        Ok(Renderer(Mutex::new(Isolated(core))))
     }
 
     /// Point the renderer at a Web Mercator camera (`ml2drender::View`), keeping the resources it has.
@@ -37,7 +57,7 @@ impl Renderer {
         tiled: bool,
     ) {
         let center = [lng, lat];
-        self.0.set_view(ml2drender::View { center, zoom, bearing, width, height, pixel_ratio, margin, tiled });
+        self.core().set_view(ml2drender::View { center, zoom, bearing, width, height, pixel_ratio, margin, tiled });
     }
 
     /// Point the renderer at a box of the CRS `projjson` (PROJJSON text) turned around its center by
@@ -56,66 +76,66 @@ impl Renderer {
     ) -> PyResult<()> {
         let view =
             ml2drender::reproject::ProjectedView { projjson, bbox, bearing, width, height, pixel_ratio, margin, tiled };
-        self.0.set_projected_view(&view).map_err(error)
+        self.core().set_projected_view(&view).map_err(error)
     }
 
     /// The source `export_tile` returns (see `ml2drender::Renderer::set_export_source`); None for none.
     fn set_export_source(&mut self, source: Option<&str>) -> PyResult<()> {
-        self.0.set_export_source(source).map_err(error)
+        self.core().set_export_source(source).map_err(error)
     }
 
     /// Runtime `["global-state", ...]` overrides as a JSON object; None restores style defaults.
     #[pyo3(signature = (json))]
     fn set_global_state(&mut self, json: Option<&str>) -> PyResult<()> {
-        self.0.set_global_state_json(json).map_err(error)
+        self.core().set_global_state_json(json).map_err(error)
     }
 
     /// Runtime `["feature-state", ...]` overrides as a JSON array of entries; None clears them.
     #[pyo3(signature = (json))]
     fn set_feature_states(&mut self, json: Option<&str>) -> PyResult<()> {
-        self.0.set_feature_states_json(json).map_err(error)
+        self.core().set_feature_states_json(json).map_err(error)
     }
 
     fn set_keep_buckets(&mut self, keep: bool) {
-        self.0.set_keep_buckets(keep);
+        self.core().set_keep_buckets(keep);
     }
 
     /// See `ml2drender::Renderer::trim_tiles`.
     fn trim_tiles(&mut self, keep_parent: bool) {
-        self.0.trim_tiles(keep_parent);
+        self.core().trim_tiles(keep_parent);
     }
 
     /// For overlapping renders (see `ml2drender::Renderer::set_ticket`): tiles needed or provided
     /// from now on are kept for render `ticket`.
     fn set_ticket(&mut self, ticket: u64) {
-        self.0.set_ticket(ticket);
+        self.core().set_ticket(ticket);
     }
 
-    fn attributions(&self) -> Vec<(&str, &str)> {
-        self.0.attributions().into_iter().map(|a| (a.source, a.html)).collect()
+    fn attributions(&mut self) -> Vec<(&str, &str)> {
+        self.core().attributions().into_iter().map(|a| (a.source, a.html)).collect()
     }
 
     /// URLs of the resources still needed before `render`.
-    fn needs(&self) -> Vec<String> {
-        self.0.needs().into_iter().map(|r| r.url).collect()
+    fn needs(&mut self) -> Vec<String> {
+        self.core().needs().into_iter().map(|r| r.url).collect()
     }
 
     /// The bytes of `url`, or None for a missing resource (like HTTP 404).
     #[pyo3(signature = (url, data))]
     fn provide(&mut self, url: &str, data: Option<&[u8]>) {
-        self.0.provide(url, data);
+        self.core().provide(url, data);
     }
 
     /// RGBA8 pixels, row by row, keeping the tiles of renders with tickets from `oldest` on (0:
     /// none).
     fn render<'py>(&mut self, py: Python<'py>, oldest: u64) -> PyResult<Bound<'py, PyBytes>> {
-        Ok(PyBytes::new(py, &self.0.render_retaining(oldest).map_err(error)?))
+        Ok(PyBytes::new(py, &self.core().render_retaining(oldest).map_err(error)?))
     }
 
     /// The export source's tile (see `ml2drender::Renderer::export_tile`), keeping tiles like
     /// `render`.
     fn export_tile<'py>(&mut self, py: Python<'py>, oldest: u64) -> PyResult<Bound<'py, PyBytes>> {
-        Ok(PyBytes::new(py, &self.0.export_tile(oldest).map_err(error)?))
+        Ok(PyBytes::new(py, &self.core().export_tile(oldest).map_err(error)?))
     }
 }
 

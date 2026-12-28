@@ -43,9 +43,27 @@ asyncio.run(main())
 
 HTTP 404 means a missing resource (an empty vector tile, or a raster tile replaced by its parent). Other HTTP and network errors propagate as HTTPX exceptions. Resource URLs are used exactly as the style writes them, so make `glyphs`, `sprite` and TileJSON URLs absolute.
 
-One `httpx.AsyncClient` is shared by the renders in progress of a renderer and closed when none is left, with redirects enabled and HTTPX's default timeouts and connection limits. Resources within each stage are fetched concurrently. A failed or cancelled render cancels and awaits its outstanding loads that no other render waits for. Decoding and drawing still run synchronously on the calling thread; the asynchronous API covers resource I/O and encoding (on a thread, without the GIL).
+### Threads and event loops
 
-A `MapRenderer` keeps the resources and tiles it has decoded, so later images load only what is missing, for `cache_ttl` seconds. Renders of one renderer overlap: while one waits for resources, others fetch theirs, and a resource several of them need is fetched once. Fetched bytes are not cached.
+You can call one `MapRenderer` or its `ProjectedRenderer` from multiple threads. Each thread runs its own asyncio event loop. For example, a worker can draw a tile after another thread has already used the renderer.
+
+```python
+def draw_tile(tile):
+    return asyncio.run(renderer.render_tile(tile))
+
+
+image = await asyncio.to_thread(draw_tile, ml2drender.Tile(5, 28, 12, tile_size=512))
+```
+
+Overlapping draws on one event loop share a core and in-flight resource requests. The default loader opens one `httpx.AsyncClient` per active loop and closes it after that loop's last draw. It follows redirects and uses HTTPX's default timeouts and connection limits. A failed or cancelled draw cancels and awaits only the loads that no other draw needs.
+
+Concurrent loops use separate cores and can fetch the same URL independently. Each additional active loop can therefore increase peak memory. Between draws the renderer keeps at most one idle core, so sequential calls can reuse decoded resources even when the thread changes. The usual `cache_ttl` and `cache_tiles` limits apply. The renderer does not cache fetched bytes.
+
+Decoding and drawing run synchronously on the calling thread. This API does not promise parallel CPU execution. Image encoding runs on a worker thread without the GIL.
+
+### Custom loaders
+
+If you share a renderer across threads, your loader must work on all calling threads and event loops. Keep loop-bound objects such as an open `httpx.AsyncClient` on their own loop. The example below uses a single loop.
 
 For authentication, caching, custom timeouts or non-HTTP sources, pass an async `load_resource(url)` returning `bytes` or `None` for a missing resource. Raise for other failures; the exception propagates out of the render. The loader must allow concurrent calls and cancellation. For example, inside an async function, to reuse an authenticated client:
 
@@ -67,7 +85,7 @@ async with httpx.AsyncClient(headers={"Authorization": "Bearer ..."}, follow_red
 
 | | |
 |---|---|
-| `MapRenderer(style, load_resource=None, cache_ttl=300.0, cache_tiles="lru")` | A renderer of `style` (the style JSON as a `dict`), fixed for its life. `load_resource` is an optional async `load_resource(url) -> bytes \| None`. Decoded resources are reused by renders within `cache_ttl` seconds of when they started being kept; `0` disables reuse (and lowers peak memory), `math.inf` never expires. `cache_tiles` is what is kept when the last overlapping render finishes: the tile cache (`"lru"`), at most one overzoom vector parent per source (`"parent"`) or no tiles (`"none"`); the last two release layer buckets and keep the style, TileJSON, sprites and glyphs until `cache_ttl` expires. Not thread-safe. Requires asyncio. |
+| `MapRenderer(style, load_resource=None, cache_ttl=300.0, cache_tiles="lru")` | A renderer of `style` (the style JSON as a `dict`), fixed for its life. `load_resource` is an optional async `load_resource(url) -> bytes \| None`. Decoded resources are reused by renders within `cache_ttl` seconds of when they started being kept; `0` disables reuse (and lowers peak memory), `math.inf` never expires. `cache_tiles` is what is kept when the last overlapping render finishes: the tile cache (`"lru"`), at most one overzoom vector parent per source (`"parent"`) or no tiles (`"none"`); the last two release layer buckets and keep the style, TileJSON, sprites and glyphs until `cache_ttl` expires. Requires asyncio. See [Threads and event loops](#threads-and-event-loops). |
 | `await renderer.render_view(view, *, global_state=None, feature_state=None)` | A `RenderedImage` of the Web Mercator camera `view`, after loading the resources it needs. Optional `global_state` (`dict`) and `feature_state` (sequence of `FeatureState`) override `["global-state", ...]` and `["feature-state", ...]` for this render. |
 | `await renderer.render_tile(tile, *, global_state=None, feature_state=None)` | A `RenderedImage` of the XYZ tile `tile`. Its labels are placed so that tiles join (see below). |
 | `await renderer.render(box, *, global_state=None, feature_state=None)` | A `RenderedImage` of the `LngLatBox` `box`. |

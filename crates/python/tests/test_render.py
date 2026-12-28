@@ -6,7 +6,7 @@ import json
 import math
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Barrier, BrokenBarrierError, Thread
+from threading import Barrier, BrokenBarrierError, Event, Thread
 
 import httpx
 import ml2drender
@@ -176,6 +176,57 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(loaded), loads)
         with self.assertRaises(ValueError):
             ml2drender.MapRenderer(STYLE, cache_ttl=-1)
+
+    async def test_idle_core_moves_between_threads(self):
+        style = copy.deepcopy(STYLE)
+        style["sources"]["points"]["attribution"] = "© points"
+        style["state"] = {"bg": {"default": "#ffffff"}}
+        style["layers"][0]["paint"]["background-color"] = ["global-state", "bg"]
+        view = ml2drender.View((140, 37), 4, 64, 32)
+        loaded = []
+
+        async def counting(url):
+            loaded.append(url)
+            return await load(url)
+
+        for ttl, count in [(math.inf, 1), (0, 3)]:
+            loaded.clear()
+            renderer = ml2drender.MapRenderer(style, counting, cache_ttl=ttl)
+            first = await renderer.render_view(view)
+            changed = await asyncio.to_thread(asyncio.run, renderer.render_view(view, global_state={"bg": "#112233"}))
+            self.assertEqual(changed.data[:4], bytes([17, 34, 51, 255]))
+            self.assertEqual(changed.attributions, (ml2drender.Attribution("points", "© points"),))
+            self.assertEqual(await renderer.render_view(view), first)
+            self.assertEqual(len(loaded), count)
+
+    async def test_cancelling_one_loop_leaves_the_other_running(self):
+        main = asyncio.get_running_loop()
+        started = asyncio.Event()
+        waiting = Event()
+        release = Event()
+
+        async def gated(url):
+            if asyncio.get_running_loop() is main:
+                started.set()
+                await asyncio.Event().wait()
+            waiting.set()
+            if not await asyncio.to_thread(release.wait, 5):
+                raise TimeoutError("worker was never released")
+            return await load(url)
+
+        view = ml2drender.View((140, 37), 4, 64, 32)
+        renderer = ml2drender.MapRenderer(STYLE, gated)
+        first = asyncio.create_task(renderer.render_view(view))
+        await asyncio.wait_for(started.wait(), 5)
+        second = asyncio.create_task(asyncio.to_thread(asyncio.run, renderer.render_view(view)))
+        try:
+            self.assertTrue(await asyncio.to_thread(waiting.wait, 5))
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+        finally:
+            release.set()
+        self.assertEqual((await second).data, await render(STYLE, view, load))
 
     async def test_cache_tiles(self):
         # Tiles 2/x/0 are overzoomed from 1/0/0 (x < 2) or 1/1/0 (x = 2).
@@ -539,6 +590,18 @@ class HttpRenderTest(unittest.IsolatedAsyncioTestCase):
             "maxzoom": 0,
         }
         self.assertEqual(await render(style, self.view), self.empty)
+
+    async def test_http_loads_are_shared_only_within_each_loop(self):
+        type(self).barrier = Barrier(2, timeout=5)
+        path = "/parallel/loops"
+        renderer = ml2drender.MapRenderer(self.style(path))
+
+        async def pair():
+            return await asyncio.gather(renderer.render_view(self.view), renderer.render_view(self.view))
+
+        local, worker = await asyncio.gather(pair(), asyncio.to_thread(asyncio.run, pair()))
+        self.assertEqual([image.data for image in local + worker], [self.expected] * 4)
+        self.assertEqual(self.requests.count(path), 2)
 
     async def test_default_http_loads_overlap(self):
         type(self).barrier = Barrier(2, timeout=2)

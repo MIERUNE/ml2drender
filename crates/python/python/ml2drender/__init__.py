@@ -12,6 +12,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any, Literal, NamedTuple
 
 import httpx
@@ -450,7 +451,7 @@ class MapRenderer:
 
     ``load_resource`` is an async ``load_resource(url)`` returning bytes, or None for a missing resource (HTTP 404);
     its exceptions propagate out of the render. By default resources are fetched with HTTPX, one
-    ``httpx.AsyncClient`` shared by the renders in progress, with redirects enabled; HTTP and network errors other
+    ``httpx.AsyncClient`` shared by renders on the same event loop, with redirects enabled; HTTP and network errors other
     than 404 propagate. URLs are passed through as written in the style; use absolute URLs.
 
     Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept and reused by later renders; the
@@ -463,10 +464,12 @@ class MapRenderer:
     last two release layer buckets and keep the style, TileJSON, sprites and glyphs until ``cache_ttl`` expires.
     With ``cache_ttl=0`` everything is dropped, whatever ``cache_tiles`` is.
 
-    Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list. Renders of one
-    renderer overlap: while one waits for resources, others fetch theirs, and a resource several of them need is
-    fetched once. Not thread-safe: use it from one thread. Requires asyncio. Decoding and drawing run
-    synchronously on the calling thread; the asynchronous API covers resource I/O and encoding.
+    Requires asyncio. Calls may come from different threads. Overlapping renders on one event loop share
+    resource requests. Concurrent loops use independent cores and HTTP clients. Between renders one idle core
+    can be reused on any thread. A custom loader must support all calling threads and event loops.
+    Decoding and drawing run synchronously on the calling thread.
+
+    Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list.
     """
 
     def __init__(
@@ -488,16 +491,10 @@ class MapRenderer:
         self._load = load_resource
         self._ttl = cache_ttl
         self._tiles = cache_tiles
-        # The core new renders use, until its TTL expires (with a TTL of 0: until no render uses it, or after
-        # `_OVERLAP_RENDERS` renders).
-        self._current: _Slot | None = None
-        # Tickets of the renders in progress, increasing (a dict keeps their order): the core keeps the tiles they
-        # need.
-        self._tickets: dict[int, None] = {}
-        self._last_ticket = 0
-        # The default loader's client, shared by the renders in progress.
-        self._client: httpx.AsyncClient | None = None
-        self._running = 0
+        # Only the handoff of an idle core and the loop registry need synchronization.
+        self._lock = Lock()
+        self._active: dict[asyncio.AbstractEventLoop, _Batch] = {}
+        self._idle: _Slot | None = None
 
     async def render_view(
         self,
@@ -555,19 +552,45 @@ class MapRenderer:
         source: str | None,
         state: _CoreState | None = None,
     ) -> tuple[bytes, tuple[Attribution, ...]]:
-        slot = self._acquire()
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            batch = self._active.get(loop)
+            if batch is None:
+                batch = self._active[loop] = _Batch(self._idle)
+                self._idle = None
+        batch.running += 1
+        try:
+            return await self._run_in_loop(batch, view, source, state)
+        finally:
+            batch.running -= 1
+            if not batch.running:
+                # Detach before awaiting close. A new draw can start during that await.
+                with self._lock:
+                    del self._active[loop]
+                    if batch.current is not None and not batch.current.pending:
+                        self._idle = batch.current
+                if batch.client is not None:
+                    await batch.client.aclose()
+
+    async def _run_in_loop(
+        self,
+        batch: "_Batch",
+        view: _CoreView | _CoreBox,
+        source: str | None,
+        state: _CoreState | None,
+    ) -> tuple[bytes, tuple[Attribution, ...]]:
+        slot = self._acquire(batch)
         native = slot.native
-        self._last_ticket += 1
-        ticket = self._last_ticket
-        self._tickets[ticket] = None
-        self._running += 1
+        slot.uses += 1
+        ticket = slot.uses
+        slot.tickets[ticket] = None
         core_failed = False
         try:
             load = self._load
             if load is None:
-                if self._client is None:
-                    self._client = httpx.AsyncClient(follow_redirects=True)
-                load = functools.partial(_fetch, self._client)
+                if batch.client is None:
+                    batch.client = httpx.AsyncClient(follow_redirects=True)
+                load = functools.partial(_fetch, batch.client)
             # Each batch reveals the next: sources, then tiles, then glyph ranges or raster parents. Other renders
             # move the core's view while this one awaits resources, so each round sets it again.
             round = 0
@@ -612,24 +635,20 @@ class MapRenderer:
                     await asyncio.gather(*abandoned, return_exceptions=True)
                     raise
                 round += 1
-            # Keep the tiles of every render in progress (the first ticket is the oldest).
-            oldest = next(iter(self._tickets))
+            # Keep the tiles of every render on this core (the first ticket is the oldest).
+            oldest = next(iter(slot.tickets))
             core_failed = True
             if source is not None:
                 return native.export_tile(oldest), ()
             return native.render(oldest), tuple(Attribution(*entry) for entry in native.attributions())
         except BaseException:
             # Only discard the core if a native call itself failed and may have left it inconsistent.
-            if core_failed and self._current is slot:
-                self._current = None
+            if core_failed and batch.current is slot:
+                batch.current = None
             raise
         finally:
-            del self._tickets[ticket]
-            self._release(slot)
-            self._running -= 1
-            if self._running == 0 and self._client is not None:
-                client, self._client = self._client, None
-                await client.aclose()
+            del slot.tickets[ticket]
+            self._release(batch, slot)
 
     @staticmethod
     def _share_load(slot: "_Slot", url: str, ticket: int, load: Loader) -> "_Load":
@@ -645,6 +664,10 @@ class MapRenderer:
         async def complete() -> None:
             try:
                 data = await load(url)
+                # A loader can swallow cancellation. A detached load must never
+                # write into a core that another loop may have acquired.
+                if slot.pending.get(url) is not shared:
+                    return
                 slot.native.set_ticket(shared.ticket)
                 slot.native.provide(url, data)
             finally:
@@ -655,37 +678,43 @@ class MapRenderer:
         slot.pending[url] = shared
         return shared
 
-    def _acquire(self) -> "_Slot":
+    def _acquire(self, batch: "_Batch") -> "_Slot":
         """The current core, replaced once older than the cache TTL. With a TTL of 0, renders that overlap share one
         (up to ``_OVERLAP_RENDERS``), dropped when the last of them ends."""
         now = time.monotonic()
-        slot = self._current
+        slot = batch.current
         if slot is not None and (
             slot.uses >= _OVERLAP_RENDERS if self._ttl == 0 else now - slot.created_at >= self._ttl
         ):
-            slot = self._current = None
+            slot = batch.current = None
         if slot is None:
             native = _native.Renderer(self._style_json)
             if self._ttl == 0 or self._tiles != "lru":
                 # A core that discards buckets after each render drops them as soon as they are drawn.
                 native.set_keep_buckets(False)
-            slot = self._current = _Slot(native, now)
-        slot.active += 1
-        slot.uses += 1
+            slot = batch.current = _Slot(native, now)
         return slot
 
-    def _release(self, slot: "_Slot") -> None:
-        slot.active -= 1
-        if slot.active != 0 or self._current is not slot:
+    def _release(self, batch: "_Batch", slot: "_Slot") -> None:
+        if slot.tickets or batch.current is not slot:
             return
         if self._ttl == 0:
-            self._current = None
+            batch.current = None
         elif self._tiles != "lru":
             slot.native.trim_tiles(self._tiles == "parent")
 
 
 # Zero-TTL renders sharing one core: it keeps what every one of them needs, so too many would raise peak memory.
 _OVERLAP_RENDERS = 16
+
+
+class _Batch:
+    """Renders overlapping on one event loop, possibly across a cache expiry."""
+
+    def __init__(self, current: "_Slot | None") -> None:
+        self.current = current
+        self.running = 0
+        self.client: httpx.AsyncClient | None = None
 
 
 class _Load:
@@ -704,8 +733,8 @@ class _Slot:
     def __init__(self, native: _native.Renderer, created_at: float) -> None:
         self.native = native
         self.created_at = created_at
-        # Renders using it, and renders that have used it.
-        self.active = 0
+        # Ordered tickets belong to this core and keep increasing across handoffs.
+        self.tickets: dict[int, None] = {}
         self.uses = 0
         self.pending: dict[str, _Load] = {}
         self.global_state: str | None = None
