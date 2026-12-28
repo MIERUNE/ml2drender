@@ -19,7 +19,7 @@ export { type CacheOptions, createCache, type SharedCache } from './shared-cache
 export type {
   MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
 } from './session.ts';
-export { projectedStyle } from './api.ts';
+export { type Attribution, projectedStyle } from './api.ts';
 export { fitMercatorBounds, transformMercatorView, type MercatorFitOptions, type MercatorTransform } from './camera.ts';
 export {
   createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
@@ -28,7 +28,7 @@ export type { MapOverlay } from './overlays.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
 
 export type {
-  Attribution, Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
+  Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
   ReadonlyView, RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from './api.ts';
 
