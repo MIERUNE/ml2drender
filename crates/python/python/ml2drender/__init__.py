@@ -9,10 +9,10 @@ import copy
 import functools
 import json
 import math
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from threading import Lock
 from typing import Any, Literal, NamedTuple
 
 import httpx
@@ -464,12 +464,12 @@ class MapRenderer:
     last two release layer buckets and keep the style, TileJSON, sprites and glyphs until ``cache_ttl`` expires.
     With ``cache_ttl=0`` everything is dropped, whatever ``cache_tiles`` is.
 
-    Requires asyncio. Calls may come from different threads. Overlapping renders on one event loop share
-    resource requests. Concurrent loops use independent cores and HTTP clients. Between renders one idle core
-    can be reused on any thread. A custom loader must support all calling threads and event loops.
-    Decoding and drawing run synchronously on the calling thread.
+    Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list. Renders of one
+    renderer can overlap on the same asyncio event loop and share in-flight resource requests.
 
-    Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list.
+    Calls may come from different threads. Concurrent loops use independent cores and HTTP clients. Between
+    renders one idle core can be reused on any thread. A custom loader must support all calling threads and
+    event loops. Decoding and drawing run synchronously on the calling thread.
     """
 
     def __init__(
@@ -492,7 +492,7 @@ class MapRenderer:
         self._ttl = cache_ttl
         self._tiles = cache_tiles
         # Only the handoff of an idle core and the loop registry need synchronization.
-        self._lock = Lock()
+        self._lock = threading.Lock()
         self._active: dict[asyncio.AbstractEventLoop, _Batch] = {}
         self._idle: _Slot | None = None
 
