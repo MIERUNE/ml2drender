@@ -17,7 +17,14 @@ function pick(): FeatureQueryResult | undefined {
   const submitted = session.submit({
     style: { version: 8, sources: {}, layers: [] },
     sourceVersions: { pts: token },
-    overlays: [{ scope: 'pins', style: { sources: {}, layers: [] }, sourceVersions: { pts: 1 } }],
+    slots: { 'below-labels': ['place_label', 'road_label'], top: 'water' },
+    overlays: [{
+      scope: 'pins',
+      baseSources: ['openmaptiles'],
+      slot: 'below-labels',
+      style: { sources: {}, layers: [] },
+      sourceVersions: { pts: 1 },
+    }],
     view: moved,
     images: { pin, badge },
   });
