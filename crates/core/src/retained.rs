@@ -1,13 +1,86 @@
 //! Plan partial redraws of a settled frame. Edits contribute conservative bounds,
 //! symbol placement refines them at draw time, and a pan can reuse an exact
 //! integer-pixel overlap. If the bounds or the cost are uncertain, redraw in full.
-//! The renderer owns the pixel buffer and replays the accepted rectangles.
+//! Replay uses the same layer drawing and picking paths as a full render.
 
 use super::{
-    DirtyFeatures, FeatureStateKey, FrameTiles, HashMap, LayerType, MAX_DIRTY_STATES, Rc, Renderer, ResolvedTiles,
-    RetainedFrame, Source, TileId, Transform, expression, layer_reads_feature_state, mvt, mvt_feature_state_key,
-    render, style, symbol,
+    FeatureIndex, FeatureStateKey, FrameOutput, FrameTiles, FrameUpdate, HashMap, LayerType, MAX_DIRTY_STATES,
+    RasterFades, Rc, RenderTile, Renderer, ResolvedTiles, Source, TileId, Transform, expression, hash,
+    layer_reads_feature_state, mvt, mvt_feature_state_key, query, render, style, symbol,
 };
+
+/// Scope of query-layer invalidation for one edited source on a retained fixed-camera frame.
+pub(super) enum DirtyFeatures {
+    /// Full layer index rebuild required (changed slots or too many patches).
+    All,
+    /// Exact `(canonical_tile, feat_idx)` slots patched in place without shifting other indexes.
+    Patched(Vec<(TileId, usize)>),
+}
+
+// Settled straight RGBA, ready to copy or scroll without another alpha conversion.
+// Never allocated on renderers that do not perform interactive edits or do not retain buckets.
+pub(super) struct RetainedFrame {
+    pub(super) pixels: Rc<Vec<[u8; 4]>>,
+    pub(super) w: usize,
+    pub(super) h: usize,
+    placed: symbol::fade::Placed,
+    /// Per-style-layer immutable query indexes from the previous frame (`queries_enabled` only).
+    pub(super) query_layers: Option<Vec<Option<std::sync::Arc<query::LayerIndex>>>>,
+    /// Lazy per-source-layer ID lookup for O(1) `feature-state` dirty-rect bounds on large tiles.
+    tile_id_indexes: HashMap<TileIdIndexKey, TileFeatureIdIndex>,
+    /// Disjoint physical-pixel rectangles `[x0, y0, x1, y1]` waiting to be redrawn.
+    /// `None` means the retained pixels already match the current state.
+    pub(super) dirty: Option<Vec<[usize; 4]>>,
+    /// Shift already applied to the retained pixels since the last output.
+    shift: [isize; 2],
+    /// Edited sources and whether their tiles were patched in place (allowing O(1) delta query
+    /// updates) or need a full per-layer query rebuild.
+    pub(super) dirty_sources: HashMap<String, DirtyFeatures>,
+    /// Individual style layer indexes whose picking geometry changed (e.g. `feature-state`-driven
+    /// `circle-radius`, `line-width` or `fill-pattern`), with matched `(tile, feat_idx)` pairs for
+    /// O(1) delta query updates or `All` when exceeding the delta cap.
+    dirty_query_layers: HashMap<usize, DirtyFeatures>,
+    /// Conservative maximum physical-pixel paint padding observed per style layer across the
+    /// retained full-frame render and any subsequent `feature-state` or GeoJSON edits
+    /// (`f64::INFINITY` if unobserved or unbounded). Enables flat-Mercator dirty-region early
+    /// culling for data-driven and `feature-state`-sized circle/line layers.
+    pub(super) layer_max_pad: Vec<f64>,
+    /// Visible symbol style layers whose inline GeoJSON source was edited since the retained frame
+    /// was drawn; rebuilt & re-placed selectively at render time with exact old/new screen dirty
+    /// rectangles (and placement-diff rects for any colliding basemap symbol layers).
+    pub(super) dirty_symbol_layers: Vec<usize>,
+    /// Hillshade and color-relief inputs. They depend only on the view and the DEM tiles. A pan
+    /// clears them, and any other change to these drops this frame.
+    pub(super) dems: render::DemTiles,
+}
+
+impl RetainedFrame {
+    /// A frame whose pixels match the current state.
+    pub(super) fn settled(
+        pixels: Rc<Vec<[u8; 4]>>,
+        (w, h): (usize, usize),
+        placed: symbol::fade::Placed,
+        query_layers: Option<Vec<Option<std::sync::Arc<query::LayerIndex>>>>,
+        layer_max_pad: Vec<f64>,
+        dems: render::DemTiles,
+    ) -> Box<Self> {
+        Box::new(Self {
+            pixels,
+            w,
+            h,
+            placed,
+            query_layers,
+            tile_id_indexes: HashMap::default(),
+            dirty: None,
+            shift: [0, 0],
+            dirty_sources: HashMap::default(),
+            dirty_query_layers: HashMap::default(),
+            layer_max_pad,
+            dirty_symbol_layers: Vec::new(),
+            dems,
+        })
+    }
+}
 
 /// Lazy feature-state ID → `(tile_index, feature_index)` lookup over raw resolved tiles for one
 /// `(source, source_layer, promote_id)` on a settled fixed-camera frame.
@@ -15,12 +88,12 @@ use super::{
 /// Kept completely separate from `query::LayerIndex` (which clips to picking bounds and omits
 /// offscreen miter spikes, fill AA outlines, and hidden features). Built only on the first
 /// `feature-state` lookup when a source layer has > 256 features across the current viewport.
-pub(super) struct TileFeatureIdIndex {
+struct TileFeatureIdIndex {
     mvt: HashMap<u64, Vec<(u16, u32)>>,
     strings: HashMap<String, Vec<(u16, u32)>>,
 }
 
-pub(super) type TileIdIndexKey = (String, Option<String>, Option<String>);
+type TileIdIndexKey = (String, Option<String>, Option<String>);
 
 /// Merge strictly overlapping physical-pixel rectangles `[x0, y0, x1, y1]`, as well as
 /// edge-adjacent rectangles that share an exact X or Y span (never merging disjoint L-shaped
@@ -94,7 +167,7 @@ impl DirtyFeatures {
 
     /// Source edits apply to every layer. The layer's own edits are consumed once,
     /// so use their storage for the union and leave the shared source list intact.
-    pub(super) fn for_layer<'a>(source: Option<&'a Self>, layer: Option<&'a mut Self>) -> Option<&'a Self> {
+    fn for_layer<'a>(source: Option<&'a Self>, layer: Option<&'a mut Self>) -> Option<&'a Self> {
         let Some(layer) = layer else { return source };
         if let Some(source) = source {
             layer.include(source);
@@ -701,6 +774,292 @@ impl Renderer {
         }
         Some((sx, sy))
     }
+
+    /// Attempt to preserve a clean retained frame across a pure flat-Mercator integer-pixel pan
+    /// by shifting `rf.pixels` in place and marking only the newly exposed 1–2 border strips as
+    /// dirty rectangles. Returns `false` if any exactness precondition fails (dropping `rf` cleanly).
+    pub(super) fn try_scroll_blit(&mut self, mut rf: Box<RetainedFrame>, (sx, sy): (isize, isize)) -> bool {
+        if rf.dirty.is_some()
+            || !rf.dirty_sources.is_empty()
+            || !rf.dirty_query_layers.is_empty()
+            // A progressive host creates both clocks even for solid vector layers.
+            // Only scroll when neither clock has any history to advance.
+            || self.fades.as_ref().is_some_and(|f| f.has_history())
+            || self.raster_fades.as_ref().is_some_and(|f| f.pending || !f.rendered.is_empty() || !f.active.is_empty())
+            || !self.can_record_dirty_on(&rf)
+        {
+            return false;
+        }
+        let new_t = &self.transform;
+        let (w, h) = (rf.w, rf.h);
+        let (ax, ay) = (sx.unsigned_abs(), sy.unsigned_abs());
+        let copy_w = w - ax;
+        let src_x0 = if sx < 0 { ax } else { 0 };
+        let dst_x0 = if sx > 0 { ax } else { 0 };
+        let shift_row = |pixels: &mut [[u8; 4]], src_y: usize, dst_y: usize| {
+            let src_start = src_y * w + src_x0;
+            let dst_start = dst_y * w + dst_x0;
+            pixels.copy_within(src_start..src_start + copy_w, dst_start);
+        };
+        let pixels = Rc::make_mut(&mut rf.pixels);
+        if sy > 0 {
+            for dst_y in (ay..h).rev() {
+                shift_row(pixels, dst_y - ay, dst_y);
+            }
+        } else {
+            for dst_y in 0..(h - ay) {
+                shift_row(pixels, dst_y + ay, dst_y);
+            }
+        }
+        let mut rects = Vec::with_capacity(2);
+        let (y_lo, y_hi) = if sy > 0 {
+            rects.push([0, 0, w, ay]);
+            (ay, h)
+        } else if sy < 0 {
+            rects.push([0, h - ay, w, h]);
+            (0, h - ay)
+        } else {
+            (0, h)
+        };
+        if sx > 0 {
+            rects.push([0, y_lo, ax, y_hi]);
+        } else if sx < 0 {
+            rects.push([w - ax, y_lo, w, y_hi]);
+        }
+        rf.shift = [sx, sy];
+        rf.tile_id_indexes.clear();
+        // Another set of tiles is in view, with other borders.
+        rf.dems.clear();
+        // Newly exposed tiles may contain features larger than previously observed data-driven sizes.
+        rf.layer_max_pad.fill(f64::INFINITY);
+        if self.queries_enabled {
+            let vis_ctx = self.eval_context(new_t.zoom);
+            for (i, layer) in self.style.layers.iter().enumerate() {
+                if !layer.is_hidden(&vis_ctx) && query::supports_layer(layer.layer_type()) {
+                    rf.dirty_query_layers.insert(i, DirtyFeatures::All);
+                }
+            }
+        }
+        self.finish_dirty_rects(rf, rects)
+    }
+
+    pub(super) fn render_dirty_regions(
+        &mut self,
+        mut rf: Box<RetainedFrame>,
+        rects: Vec<[usize; 4]>,
+        visible: &[bool],
+        clear: Option<[u8; 4]>,
+        mut raster_animation: Option<(&mut RasterFades, f64)>,
+        index: Option<Box<FeatureIndex>>,
+    ) -> FrameOutput {
+        let (w, h) = (rf.w, rf.h);
+        let ctx = self.ctx_for(&self.transform);
+        ctx.reuse_dem_tiles(std::mem::take(&mut rf.dems));
+        // The host normally releases its output before drawing again.
+        let pixels = Rc::make_mut(&mut rf.pixels);
+        let mut target = render::raster::Target::from_pixels(w, h, std::mem::take(pixels));
+        let mut frame = FrameTiles::default();
+        let clear_px = clear.unwrap_or_default();
+        // With no dirty pixels, the previous raster cover is still visible but
+        // no draw call will mark it for RasterFades::prune.
+        if rects.is_empty()
+            && let Some((fades, _)) = &mut raster_animation
+        {
+            for history in fades.rendered.values_mut() {
+                history.drawn = true;
+            }
+        }
+        let start_layer = usize::from(clear.is_some());
+        // Clear before blending so no operation reads straight RGBA as premultiplied.
+        for &rect in &rects {
+            let [x0, y0, x1, y1] = rect;
+            for y in y0..y1 {
+                let row = y * w;
+                target.px[row + x0..row + x1].fill(clear_px);
+            }
+            target.clip = rect;
+            for (i, layer) in self.style.layers.iter().enumerate().skip(start_layer) {
+                if !visible[i] {
+                    continue;
+                }
+                match layer.layer_type() {
+                    LayerType::Background => {
+                        let _ = render::draw_background(&mut target, layer, &ctx, render::Pass::All);
+                    }
+                    LayerType::Symbol => {
+                        if let Some(si) = rf.placed.leaders[layer.layout_zoom_group_index()] {
+                            symbol::draw::draw_symbol_layer(
+                                &mut target,
+                                layer,
+                                &ctx,
+                                0.0,
+                                &rf.placed.layers[si].1,
+                                &rf.placed.placements[si],
+                                #[cfg(feature = "scene-capture")]
+                                None,
+                            );
+                        }
+                    }
+                    LayerType::Hillshade | LayerType::ColorRelief => {
+                        if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
+                            let _ = self.draw_dem_layer(&mut target, layer, &ctx, src, w, h);
+                        }
+                    }
+                    LayerType::Raster => {
+                        if let Some(src) = layer.source().and_then(|s| self.sources.get(s))
+                            && let Some(params) = render::raster_layer::RasterParams::new(layer, &ctx)
+                        {
+                            let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
+                            let _ = self.draw_raster(&mut target, &params, &ctx, src, i, ra);
+                        }
+                    }
+                    LayerType::Fill | LayerType::Line | LayerType::Circle => {
+                        if self.layer_opacity(layer).unwrap_or(1.0) == 0.0 {
+                            continue;
+                        }
+                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
+                            continue;
+                        };
+                        let resolved = frame.get(self, name, src);
+                        let pad = rf.layer_max_pad.get(i).copied().map(render::PaintPadHint::Clip);
+                        self.with_tiles(resolved, &ctx, src, layer, (w, h, rect), |tiles| {
+                            self.draw_vector_layer(
+                                &mut target,
+                                layer,
+                                &ctx,
+                                src,
+                                tiles,
+                                render::Pass::All,
+                                None,
+                                pad,
+                                #[cfg(feature = "scene-capture")]
+                                None,
+                            );
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            target.finish_clip(clear.is_some());
+        }
+        rf.dems = ctx.take_dem_tiles();
+        if let Some(mut next_index) = index {
+            let viewport_clip = [0, 0, w, h];
+            next_index.set_clip(viewport_clip);
+            let prev_layers = rf.query_layers.as_deref().unwrap_or(&[]);
+            let mut next_query_layers = vec![None; self.style.layers.len()];
+            for (i, layer) in self.style.layers.iter().enumerate() {
+                if !visible[i] || !query::supports_layer(layer.layer_type()) {
+                    continue;
+                }
+                let source_dirty = layer.source().and_then(|s| rf.dirty_sources.get(s));
+                let prev_layer = prev_layers.get(i).and_then(|l| l.as_ref());
+                let Some(dirty) = DirtyFeatures::for_layer(source_dirty, rf.dirty_query_layers.get_mut(&i)) else {
+                    if let Some(prev) = prev_layer {
+                        next_index.push_layer(std::sync::Arc::clone(prev));
+                        next_query_layers[i] = Some(std::sync::Arc::clone(prev));
+                    }
+                    continue;
+                };
+                if self.layer_opacity(layer).unwrap_or(1.0) == 0.0 {
+                    continue;
+                }
+                let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
+                    continue;
+                };
+                let resolved = frame.get(self, name, src);
+                let const_sort_key = match layer.layer_type() {
+                    LayerType::Circle => layer.layout(expression::style::Layout::CircleSortKey).is_feature_constant(),
+                    LayerType::Fill => layer.layout(expression::style::Layout::FillSortKey).is_feature_constant(),
+                    LayerType::Line => layer.layout(expression::style::Layout::LineSortKey).is_feature_constant(),
+                    _ => false,
+                };
+                let mut used_delta = false;
+                if let (Some(prev), DirtyFeatures::Patched(patched)) = (prev_layer, dirty)
+                    && const_sort_key
+                {
+                    self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| {
+                        let tile_order: Vec<RenderTile> = tiles.iter().map(|tf| tf.tile).collect();
+                        if let Some((base, existing_tombstones)) = prev.delta_base(&tile_order) {
+                            let mut tombstones: hash::HashSet<(RenderTile, usize)> =
+                                existing_tombstones.cloned().unwrap_or_default();
+                            for &(tid, feat_idx) in patched {
+                                for &rt in &tile_order {
+                                    if rt.canonical == tid {
+                                        tombstones.insert((rt, feat_idx));
+                                    }
+                                }
+                            }
+                            if tombstones.len() <= 64 {
+                                let mut subset: Vec<(RenderTile, usize)> = tombstones.iter().copied().collect();
+                                let rank =
+                                    |tile: RenderTile| tile_order.iter().position(|&t| t == tile).unwrap_or(usize::MAX);
+                                // Bounded to <= 64 items; insertion sort avoids a dedicated ipnsort instantiation.
+                                for i in 1..subset.len() {
+                                    let item = subset[i];
+                                    let key = (rank(item.0), item.1);
+                                    let mut j = i;
+                                    while j > 0 && (rank(subset[j - 1].0), subset[j - 1].1) > key {
+                                        subset[j] = subset[j - 1];
+                                        j -= 1;
+                                    }
+                                    subset[j] = item;
+                                }
+                                next_index.begin_delta_layer(layer, viewport_clip, base, tile_order, tombstones);
+                                render::query_vector_layer(
+                                    layer,
+                                    &ctx,
+                                    tiles,
+                                    viewport_clip,
+                                    Some(&subset),
+                                    &mut next_index,
+                                );
+                                used_delta = true;
+                            }
+                        }
+                    });
+                }
+                if !used_delta {
+                    if layer.layer_type() == &LayerType::Symbol {
+                        if let Some(si) = rf.placed.leaders[layer.layout_zoom_group_index()]
+                            && let Some(boxes) = rf.placed.queries.as_ref().and_then(|rows| rows.get(si))
+                        {
+                            let buckets = &rf.placed.layers[si].1;
+                            next_index.begin_layer(layer, viewport_clip);
+                            next_index.symbols(&ctx, (w, h), buckets, boxes, &|bi| {
+                                let (tile, layers, _) = resolved.layers.get(bi)?;
+                                debug_assert_eq!(*tile, buckets[bi].tile);
+                                self.source_layer(src, layer, layers.as_ref())
+                            });
+                        }
+                    } else {
+                        next_index.begin_layer(layer, viewport_clip);
+                        self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| {
+                            render::query_vector_layer(layer, &ctx, tiles, viewport_clip, None, &mut next_index);
+                        });
+                    }
+                }
+                if let Some(built) = next_index.finish_layer() {
+                    next_query_layers[i] = Some(built);
+                }
+            }
+            next_index.finish();
+            rf.query_layers = Some(next_query_layers);
+            self.feature_index = Some(next_index);
+        } else {
+            rf.query_layers = None;
+            self.feature_index = None;
+        }
+        *pixels = target.px;
+        let update = FrameUpdate { shift: std::mem::take(&mut rf.shift), rects };
+        let rgba = FrameOutput::Retained(Rc::clone(&rf.pixels), Some(update));
+        rf.dirty = None;
+        rf.dirty_sources.clear();
+        rf.dirty_query_layers.clear();
+        self.retained_frame = Some(rf);
+        self.last_frame_used_depth = false;
+        rgba
+    }
 }
 
 #[cfg(test)]
@@ -712,8 +1071,7 @@ mod tests {
     #[test]
     fn source_patches_stay_shared_when_a_layer_exceeds_the_budget() {
         let source = DirtyFeatures::Patched(vec![(TILE, 0), (TILE, 1)]);
-        let slots = |start| DirtyFeatures::Patched((start..33).map(|i| (TILE, i)).collect());
-        let mut large = slots(2);
+        let mut large = DirtyFeatures::Patched((2..33).map(|i| (TILE, i)).collect());
         assert!(matches!(DirtyFeatures::for_layer(Some(&source), Some(&mut large)), Some(DirtyFeatures::All)));
 
         let mut small = DirtyFeatures::Patched(vec![(TILE, 1), (TILE, 3)]);

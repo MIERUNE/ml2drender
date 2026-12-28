@@ -665,7 +665,7 @@ fn a_state_change_and_a_patch_in_one_frame_refresh_every_query_box() {
             r.update_geojson("tool", &[square(2, 10.)], &[]).unwrap();
         }
         let frame = r.retained_frame.as_ref().unwrap();
-        assert!(matches!(frame.dirty_sources["tool"], crate::DirtyFeatures::Patched(_)));
+        assert!(matches!(frame.dirty_sources["tool"], crate::retained::DirtyFeatures::Patched(_)));
         let mut fresh = open(10.);
         fresh.set_feature_states_json(on).unwrap();
         assert!(r.render().unwrap() == fresh.render().unwrap());
