@@ -135,3 +135,26 @@ node docs/measurements/pan-symbols.ts --direct "$CANDIDATE_WASM" --matrix
 ```
 
 The comparison against a fresh draw isolates errors from **reuse**. Changing the pan transform itself changes some moving frames relative to the previous experimental build. In a separate full-versus-full comparison at z16 and DPR 1.5, the largest difference involved 1,932 of 2,391,840 pixels in a frame, with a maximum channel delta of 35. The fill-only run reproduced the sensitivity. Returning to the unsnapped camera at rest removed the difference. Keep the direct input experimental and confined to navigation.
+
+## Crossing tile boundaries
+
+The previous replay exposed a long frame each time the view gained or lost a tile. A second experiment compares `b268999e` with a build that expands the repainted strips at those edges. Both renderers receive the same direct pan input. These numbers measure Wasm rendering through RGBA delivery in Node 26.13.0 on macOS arm64. The local fixtures do not model network latency or presentation.
+
+Each run uses original Bright at z15.25 and the output dimensions above. It repeats twelve eastward steps of eight physical pixels twelve times. The view crosses a boundary once per pass, at step 9 for DPR 1.25 and step 11 for DPR 1.5. The table reports the median of three runs for each statistic. The p50 and p95 columns include all 144 timed steps per run. The crossing column uses just the twelve boundary steps.
+
+| DPR | p50 (ms) | p95 (ms) | Crossing median (ms) | First crossing (ms) | Wasm memory (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1.25 | 3.23 → 3.19 | 12.52 → 3.72 | 12.65 → 3.37 | 13.23 → 3.31 | 36.38 → 36.38 |
+| 1.5 | 3.06 → 3.12 | 11.43 → 3.58 | 11.47 → 3.30 | 16.48 → 8.41 | 27.13 → 27.13 |
+
+At DPR 1.5 the first crossing requested five glyph ranges. Expanding the strips alone left two slow frames because a glyph preview discarded the background. The renderer now keeps a valid background during a direct pan when only glyphs are missing. It still places labels again on delivery. The first crossing remains more expensive than subsequent ones. The Wasm binary grew by 2,232 bytes before compression over `b268999e`.
+
+The crossing replay also compares against full draws at the same positions. All 394 pairs matched in RGBA, loading and fade status. A second replay puts each corner of a smaller viewport near the intersection of the four Berlin tiles. It crosses edges separately and together, reverses direction and ends with an unsnapped view. All 1,040 pairs matched at four zooms and four DPRs. The seven-zoom Bright matrix still matched on all 2,240 pairs.
+
+Build both binaries as above. Use the `b268999e` build as `BASE_WASM` and run from the candidate checkout.
+
+```sh
+node docs/measurements/pan-symbols.ts "$BASE_WASM" "$CANDIDATE_WASM" --crossings
+node docs/measurements/pan-symbols.ts --direct "$CANDIDATE_WASM" --crossings
+node docs/measurements/pan-symbols.ts --direct "$CANDIDATE_WASM" --corners
+```

@@ -16,45 +16,57 @@ pub(super) struct PanBackground {
     pub(super) stop: usize,
     pub(super) pixels: Vec<[u8; 4]>,
     // A second view change before drawing must discard the pending shift.
-    pub(super) shift: Option<(isize, isize)>,
+    pub(super) pending: Option<Scroll>,
 }
 
-/// Move the overlap in place. The two exposed strips never overlap.
-pub(super) fn scroll_pixels(pixels: &mut [[u8; 4]], w: usize, h: usize, sx: isize, sy: isize) -> Vec<[usize; 4]> {
-    let (ax, ay) = (sx.unsigned_abs(), sy.unsigned_abs());
-    let copy_w = w - ax;
-    let src_x0 = if sx < 0 { ax } else { 0 };
-    let dst_x0 = if sx > 0 { ax } else { 0 };
-    let shift_row = |pixels: &mut [[u8; 4]], src_y: usize, dst_y: usize| {
-        let src_start = src_y * w + src_x0;
-        let dst_start = dst_y * w + dst_x0;
-        pixels.copy_within(src_start..src_start + copy_w, dst_start);
-    };
-    if sy > 0 {
-        for dst_y in (ay..h).rev() {
-            shift_row(pixels, dst_y - ay, dst_y);
-        }
-    } else {
-        for dst_y in 0..(h - ay) {
-            shift_row(pixels, dst_y + ay, dst_y);
+// Physical pixels to repaint at each edge, including paint from tiles that
+// were visible in only one of the two views.
+pub(super) struct Scroll {
+    delta: (isize, isize),
+    edges: [usize; 4],
+}
+
+impl Scroll {
+    pub(super) fn new((x, y): (isize, isize)) -> Self {
+        Self {
+            delta: (x, y),
+            edges: [x.max(0) as usize, y.max(0) as usize, (-x).max(0) as usize, (-y).max(0) as usize],
         }
     }
-    let mut rects = Vec::with_capacity(2);
-    let (y_lo, y_hi) = if sy > 0 {
-        rects.push([0, 0, w, ay]);
-        (ay, h)
-    } else if sy < 0 {
-        rects.push([0, h - ay, w, h]);
-        (0, h - ay)
-    } else {
-        (0, h)
-    };
-    if sx > 0 {
-        rects.push([0, y_lo, ax, y_hi]);
-    } else if sx < 0 {
-        rects.push([w - ax, y_lo, w, y_hi]);
+
+    /// Move the overlap in place. The four edge strips stay disjoint so
+    /// translucent corners are painted exactly once.
+    pub(super) fn apply(self, pixels: &mut [[u8; 4]], w: usize, h: usize) -> Vec<[usize; 4]> {
+        let (sx, sy) = self.delta;
+        let [left, top, right, bottom] = self.edges;
+        let copy_w = w - left - right;
+        // Each inset already includes the exposed part of the shift.
+        let mut copy_row = |y: usize| {
+            let dst = y * w + left;
+            let src = (y as isize - sy) as usize * w + (left as isize - sx) as usize;
+            pixels.copy_within(src..src + copy_w, dst);
+        };
+        let rows = top..h - bottom;
+        if sy > 0 {
+            rows.rev().for_each(&mut copy_row);
+        } else {
+            rows.for_each(&mut copy_row);
+        }
+        let mut rects = Vec::with_capacity(4);
+        if top > 0 {
+            rects.push([0, 0, w, top]);
+        }
+        if bottom > 0 {
+            rects.push([0, h - bottom, w, h]);
+        }
+        if left > 0 {
+            rects.push([0, top, left, h - bottom]);
+        }
+        if right > 0 {
+            rects.push([w - right, top, w, h - bottom]);
+        }
+        rects
     }
-    rects
 }
 
 const MAX_QUERY_ROWS: usize = 32;
@@ -1029,10 +1041,13 @@ impl Renderer {
         (geometry || stop == self.style.layers.len()).then_some(stop)
     }
 
-    pub(super) fn progressive_pan_matches(&self, old: &Transform, (sx, sy): (isize, isize)) -> bool {
+    pub(super) fn pan_scroll(&self, old: &Transform, (sx, sy): (isize, isize)) -> Option<Scroll> {
         // Reprojecting a snapped camera from lon/lat can leave a few billionths
         // of a pixel. Even that can change rounding on the rim of a circle.
         let new = &self.transform;
+        if old.pan.is_none() && new.pan.is_none() && self.fades.is_none() && self.raster_fades.is_none() {
+            return Some(Scroll::new((sx, sy)));
+        }
         let exact = match (old.pan, new.pan) {
             (Some(a), Some(b)) => {
                 a.origin == b.origin
@@ -1046,20 +1061,68 @@ impl Renderer {
             _ => false,
         };
         if new.bearing_deg != 0.0 || !exact {
-            return false;
+            return None;
         }
-        // A circle from a newly visible tile can reach into the overlap, even
-        // when its center is outside the exposed strip. Also check departing tiles.
-        self.sources.values().all(|src| {
+        let mut scroll = Scroll::new((sx, sy));
+        let mut extra = [0usize; 4];
+        for (id, src) in &self.sources {
             let size = match &src.data {
                 Data::Tiled(tj) if src.kind == SourceKind::Vector => tj.tile_size,
                 Data::GeoJson { .. } => 512.0,
-                _ => return true,
+                _ => continue,
             };
             let z = old.covering_zoom(size, false);
-            old.tile_bounds(z, Self::viewport_box(old, z), [0.; 2])
-                == new.tile_bounds(z, Self::viewport_box(new, z), [0.; 2])
-        })
+            let viewport = Self::viewport_box(old, z);
+            let a = old.tile_bounds(z, viewport, [0.; 2])?;
+            let b = new.tile_bounds(z, viewport, [0.; 2])?;
+            if a == b {
+                continue;
+            }
+            // Missing children can expose an entire fallback parent. Only
+            // cross boundaries on the fixed grid with ordinary tile masks.
+            if new.pan.is_none() || src.tiles.values().any(Option::is_none) {
+                return None;
+            }
+            // Fills and lines are clipped to their unshifted tile masks,
+            // regardless of width or translation. Circle centers belong to
+            // a tile but their paint can extend across its boundary.
+            let ctx = self.ctx_for(new);
+            let vis = self.eval_context(new.zoom);
+            let mut reach = 0_f64;
+            for (i, layer) in self.style.layers.iter().enumerate() {
+                if layer.layer_type() != &LayerType::Circle || layer.source() != Some(id) || layer.is_hidden(&vis) {
+                    continue;
+                }
+                let (pad, tr) = render::constant_layer_paint_extent(
+                    layer,
+                    &ctx,
+                    &render::dummy_tile(),
+                    self.paint_transitions.has_layer(i),
+                )?;
+                reach = reach.max(pad + tr[0].abs().max(tr[1].abs()) * new.pixel_ratio);
+            }
+            // A changing tile lies outside the old or new viewport on
+            // this side. Include the cover epsilon and output size rounding.
+            let pad = (reach + viewport[0] + 0.5).ceil() as usize;
+            for edge in 0..4 {
+                if a[edge] != b[edge] {
+                    extra[edge] = extra[edge].max(pad);
+                }
+            }
+        }
+        if extra != [0; 4] {
+            for (edge, pad) in scroll.edges.iter_mut().zip(extra) {
+                *edge = edge.checked_add(pad)?;
+            }
+            let [l, t, r, b] = scroll.edges;
+            let w = (new.width * new.pixel_ratio).round() as usize;
+            let h = (new.height * new.pixel_ratio).round() as usize;
+            let overlap = w.checked_sub(l)?.checked_sub(r)? * h.checked_sub(t)?.checked_sub(b)?;
+            if w * h - overlap > w * h / 2 {
+                return None;
+            }
+        }
+        Some(scroll)
     }
 
     // Check overlap before paying to retain the first frame of a pan.
@@ -1105,9 +1168,9 @@ impl Renderer {
     }
 
     /// Attempt to preserve a clean retained frame across a pure flat-Mercator integer-pixel pan
-    /// by shifting `rf.pixels` in place and marking only the newly exposed 1–2 border strips as
+    /// by shifting `rf.pixels` in place and marking exposed or affected border strips as
     /// dirty rectangles. Returns `false` if any exactness precondition fails (dropping `rf` cleanly).
-    pub(super) fn try_scroll_blit(&mut self, mut rf: Box<RetainedFrame>, (sx, sy): (isize, isize)) -> bool {
+    pub(super) fn try_scroll_blit(&mut self, mut rf: Box<RetainedFrame>, scroll: Scroll) -> bool {
         if rf.dirty.is_some()
             || !rf.dirty_sources.is_empty()
             || !rf.dirty_query_layers.is_empty()
@@ -1121,8 +1184,8 @@ impl Renderer {
         }
         let new_t = &self.transform;
         let (w, h) = (rf.w, rf.h);
-        let rects = scroll_pixels(Rc::make_mut(&mut rf.pixels).as_mut_slice(), w, h, sx, sy);
-        rf.shift = [sx, sy];
+        rf.shift = scroll.delta.into();
+        let rects = scroll.apply(Rc::make_mut(&mut rf.pixels).as_mut_slice(), w, h);
         rf.tile_id_indexes.clear();
         // Another set of tiles is in view, with other borders.
         rf.dems.clear();

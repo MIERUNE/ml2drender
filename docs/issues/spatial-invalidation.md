@@ -81,7 +81,7 @@ Direct pans can reuse circles, fills including antialiased and patterned fills, 
 
 Without symbols the renderer checks that neither fade clock has history to advance. If all symbols are above the geometry, the renderer can retain the pixels below them, then place and draw the symbols across the whole viewport. It skips that extra buffer for queryable maps and after interactive editing starts.
 
-[Fractional DPR and road measurements](../measurements/pan-regions.md#fractional-dpr-and-road-edges) show a lower median on Bright, with full redraws when the tile cover changes. A feature from an entering or departing tile can affect the overlap. Before relaxing that check, measure the cost of expanding the dirty area by the painted bounds of those tiles, including feature-dependent widths and translations. Compare against the same pan transform and check the final unsnapped frame separately.
+The [first fractional DPR replay](../measurements/pan-regions.md#fractional-dpr-and-road-edges) fell back to a full draw whenever the tile cover changed. The [boundary experiment](../measurements/pan-regions.md#crossing-tile-boundaries) widens only the affected edge strips on direct pans. Tile masks clip fills and lines. Circles can reach past a tile edge, so the strips include their radius, stroke and translation. The renderer falls back when it cannot bound the reach, a cached missing tile could expose a parent, or the strips cover more than half the output. A glyph-only preview can preserve the background during motion. Changing geometry still invalidates it.
 
 ### Labels, projections and output
 
