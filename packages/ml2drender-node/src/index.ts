@@ -3,7 +3,8 @@
  *
  * A {@link MapRenderer} draws views of a style, fetching the resources they need (or loading them through
  * `loadResource`). The work (decoding, drawing, encoding) runs on libuv's thread pool, so the JavaScript thread
- * stays free and several renderers draw in parallel; renders of one renderer take turns.
+ * stays free and several renderers draw in parallel; overlapping renders of one renderer fetch resources
+ * concurrently and share in-flight downloads while native calls on one core take turns.
  *
  * @module
  */
@@ -11,7 +12,7 @@ import { createRequire } from 'node:module';
 import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/feature-state.ts';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
+  abortReason, type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
   fetchResource, type InitOptions, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson, styleJson, StyleSnapshot, throwIfAborted,
   type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention, warnFailure,
 } from '../../ml2drender/src/api.ts';
@@ -62,6 +63,7 @@ interface NativeRenderer {
   setStyle(style: string): void;
   syncImages(base: number, json: string, data: Uint8Array): number;
   applyLayerEdits(json: string): void;
+  setTicket(ticket: number): void;
   setKeepBuckets(keep: boolean): void;
   /** Drop tiles (all, or all but one overzoom vector parent per source) and layer buckets. */
   trimTiles(keepParent: boolean): void;
@@ -112,7 +114,25 @@ function load(): Binding {
 
 const binding = load();
 
-/** The core in the addon, one render at a time. */
+interface PendingFetch {
+  readonly controller: AbortController;
+  promise: Promise<void>;
+  waiters: number;
+  maxTicket: number;
+}
+
+interface Core {
+  readonly native: NativeRenderer;
+  readonly createdAt: number;
+  lastGlobalState?: string | null;
+  inFlight: number;
+  retired: boolean;
+  lock: Promise<unknown>;
+  readonly tickets: Set<number>;
+  readonly pending: Map<string, PendingFetch>;
+}
+
+/** The core in the addon. Overlapping renders fetch concurrently and share one core's cache. */
 class NativeBackend implements Backend {
   readonly tileCamera = binding.tileCamera;
   readonly fitLngLat = binding.fitLngLat;
@@ -131,10 +151,11 @@ class NativeBackend implements Backend {
   readonly #queryable: boolean;
   readonly sourceFilters?: string;
   /** The reused core (none with a TTL of 0). */
-  #core: { native: NativeRenderer; createdAt: number; lastGlobalState?: string | null } | undefined;
-  /** The core of the render in progress. */
-  #running: NativeRenderer | undefined;
-  #queue: Promise<unknown> = Promise.resolve();
+  #core: Core | undefined;
+  #ticket = 0;
+  readonly #activeRenders = new Set<Promise<unknown>>();
+  #writes: Promise<void> = Promise.resolve();
+  #pendingWrites = 0;
 
   constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean, sourceFilters?: string, onResourceError?: InitOptions['onResourceError']) {
     this.#style = style;
@@ -152,10 +173,10 @@ class NativeBackend implements Backend {
     let attributions: RenderResult['attributions'] = [];
     let camera: ScreenCamera | undefined;
     let index: FeatureIndex | undefined;
-    const bytes = await this.#enqueue(
-      view, null, state ?? { globalState: null, featureState: null }, signal, async (native) => {
+    const bytes = await this.#startRender(
+      view, null, state ?? { globalState: null, featureState: null }, signal, async (native, oldest) => {
         if (frame) camera = native.screenCamera() ?? undefined;
-        const pixels = await native.render(0);
+        const pixels = await native.render(oldest);
         const raw = native.attributions();
         attributions = raw === '[]' ? [] : JSON.parse(raw);
         if (this.#queryable) index = native.takeFeatureIndex();
@@ -166,7 +187,7 @@ class NativeBackend implements Backend {
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
-    return this.#enqueue(box, source, undefined, signal, (native) => native.exportTile(0));
+    return this.#startRender(box, source, undefined, signal, (native, oldest) => native.exportTile(oldest));
   }
 
   encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>> {
@@ -201,11 +222,18 @@ class NativeBackend implements Backend {
 
   enqueueWrite(write: () => void): Promise<void> {
     this.#assertUsable();
-    const result = this.#queue.then(() => {
+    this.#pendingWrites++;
+    const previous = this.#writes;
+    const result = previous.then(async () => {
+      if (this.#activeRenders.size > 0) {
+        await Promise.allSettled([...this.#activeRenders]);
+      }
       this.#assertUsable();
       write();
+    }).finally(() => {
+      this.#pendingWrites--;
     });
-    this.#queue = result.catch(() => {});
+    this.#writes = result.catch(() => {});
     return result;
   }
 
@@ -224,64 +252,178 @@ class NativeBackend implements Backend {
       this.#core.lastGlobalState = undefined;
       forgetFeatureState(this.#core.native);
     } else {
-      const native = this.#createNative(json);
-      this.#replaceCore(native, now);
-      this.#release(native);
+      const core = this.#makeCore(this.#createNative(json), now);
+      this.#replaceCore(core);
+      this.#releaseCore(core);
     }
     this.#style = json;
     this.snapshot = snapshot;
   }
 
   editLayers(json: string, captured?: readonly StyleEdit[]): void {
-    const native = this.#acquire();
+    const core = this.#acquire();
     try {
-      native.applyLayerEdits(json);
+      core.native.applyLayerEdits(json);
     } finally {
-      this.#release(native);
+      this.#releaseCore(core);
     }
     const edits = this.snapshot.record(json, captured);
-    if (edits.some(e => e.type === 'remove-source')) forgetFeatureState(native);
+    if (edits.some(e => e.type === 'remove-source')) forgetFeatureState(core.native);
   }
 
   prepare(): void {
-    const native = this.#acquire();
-    this.#release(native);
+    const core = this.#acquire();
+    this.#releaseCore(core);
   }
 
   setImages(images: ImageSet | undefined): void {
-    const native = this.#acquire();
+    const core = this.#acquire();
     try {
-      syncImages(native, images, (base, json, data) => native.syncImages(base, json, data));
+      syncImages(core.native, images, (base, json, data) => core.native.syncImages(base, json, data));
     } finally {
-      this.#release(native);
+      this.#releaseCore(core);
     }
     this.#images = images;
   }
 
   dispose(): void {
     this.#disposed = true;
-    const native = this.#core?.native;
+    const core = this.#core;
     this.#core = undefined;
-    if (native) this.#release(native);
+    if (core) {
+      core.retired = true;
+      if (core.inFlight === 0) core.native.dispose();
+    }
   }
 
   #assertUsable(): void {
     if (this.#disposed) throw new Error('Renderer has been disposed');
   }
 
-  #enqueue(
+  #startRender(
     view: CoreView | CoreBox,
     source: string | null,
     state: CoreState | undefined,
     signal: AbortSignal | undefined,
-    finish: (native: NativeRenderer) => Promise<Uint8Array<ArrayBuffer>>,
+    finish: (native: NativeRenderer, oldest: number) => Promise<Uint8Array<ArrayBuffer>>,
   ): Promise<Uint8Array<ArrayBuffer>> {
     this.#assertUsable();
     throwIfAborted(signal);
-    // The native renderer takes one call at a time and has one view.
-    const result = this.#queue.then(() => this.#run(view, source, state, signal, finish));
-    this.#queue = result.catch(() => {});
-    return result;
+    const run = async () => {
+      while (this.#pendingWrites > 0) {
+        await this.#writes;
+        this.#assertUsable();
+        throwIfAborted(signal);
+      }
+      const promise = this.#run(view, source, state, signal, finish);
+      this.#activeRenders.add(promise);
+      try {
+        return await promise;
+      } finally {
+        this.#activeRenders.delete(promise);
+      }
+    };
+    return run();
+  }
+
+  #withNative<T>(core: Core, fn: () => Promise<T> | T): Promise<T> {
+    const next = core.lock.then(async () => {
+      try {
+        return await fn();
+      } catch (error) {
+        if (this.#core === core) {
+          core.retired = true;
+          this.#core = undefined;
+        }
+        throw error;
+      }
+    });
+    core.lock = next.catch(() => {});
+    return next;
+  }
+
+  #applyRequest(
+    core: Core,
+    view: CoreView | CoreBox,
+    source: string | null,
+    state: CoreState | undefined,
+    ticket: number,
+  ): void {
+    const { native } = core;
+    native.setTicket(ticket);
+    if ('projjson' in view) native.setProjectedView(view);
+    else native.setView(view);
+    if (state !== undefined) {
+      if (core.lastGlobalState !== state.globalState) {
+        native.setGlobalState(state.globalState);
+        core.lastGlobalState = state.globalState;
+      }
+      syncFeatureState(native, state.featureState, (base, json) => {
+        if (native.syncFeatureStates) return native.syncFeatureStates(base, json);
+        native.setFeatureStates(json || null);
+        return 0;
+      });
+    }
+    native.setExportSource(source);
+  }
+
+  #fetch(core: Core, url: string, ticket: number, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
+    let entry = core.pending.get(url);
+    if (entry) {
+      entry.waiters++;
+      if (ticket > entry.maxTicket) entry.maxTicket = ticket;
+    } else {
+      const controller = new AbortController();
+      const created: PendingFetch = { controller, promise: Promise.resolve(), waiters: 1, maxTicket: ticket };
+      created.promise = Promise.resolve()
+        .then(() => this.#loadResource(url, controller.signal))
+        .then(async (loaded) => {
+          if (controller.signal.aborted || this.#disposed || core.inFlight === 0) return;
+          const bytes = resourceBytes(loaded, url);
+          const failures = await this.#withNative(core, async () => {
+            if (controller.signal.aborted || this.#disposed || core.inFlight === 0) return null;
+            core.native.setTicket(created.maxTicket);
+            return core.native.provide(url, bytes);
+          });
+          if (failures && this.#onResourceError) {
+            for (const failure of JSON.parse(failures) as ResourceFailure[]) this.#onResourceError(failure);
+          }
+        })
+        .finally(() => {
+          if (core.pending.get(url) === created) core.pending.delete(url);
+        });
+      created.promise.catch(() => {});
+      core.pending.set(url, created);
+      entry = created;
+    }
+    if (!signal) return entry.promise;
+    const active = entry;
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        active.waiters--;
+        if (active.waiters === 0) {
+          if (core.pending.get(url) === active) core.pending.delete(url);
+          active.controller.abort(abortReason(signal));
+        }
+        reject(abortReason(signal));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      active.promise.then(() => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      });
+    });
   }
 
   async #run(
@@ -289,64 +431,49 @@ class NativeBackend implements Backend {
     source: string | null,
     state: CoreState | undefined,
     signal: AbortSignal | undefined,
-    finish: (native: NativeRenderer) => Promise<Uint8Array<ArrayBuffer>>,
+    finish: (native: NativeRenderer, oldest: number) => Promise<Uint8Array<ArrayBuffer>>,
   ): Promise<Uint8Array<ArrayBuffer>> {
     this.#assertUsable();
     throwIfAborted(signal);
-    const native = this.#running = this.#acquire();
-    // An abort between successful native calls leaves the core reusable.
-    let inNativeCall = true;
+    const core = this.#acquireForRender();
+    const ticket = ++this.#ticket;
+    core.tickets.add(ticket);
     try {
-      if ('projjson' in view) native.setProjectedView(view);
-      else native.setView(view);
-      if (state !== undefined) {
-        const tracked = this.#core?.native === native ? this.#core : undefined;
-        if (!tracked || tracked.lastGlobalState !== state.globalState) {
-          native.setGlobalState(state.globalState);
-          if (tracked) tracked.lastGlobalState = state.globalState;
-        }
-        syncFeatureState(native, state.featureState, (base, json) => {
-          if (native.syncFeatureStates) return native.syncFeatureStates(base, json);
-          native.setFeatureStates(json || null);
-          return 0;
-        });
-      }
-      native.setExportSource(source);
       for (let round = 0; ; round++) {
         throwIfAborted(signal);
         this.#assertUsable();
-        inNativeCall = true;
-        const urls = await native.needs();
-        inNativeCall = false;
+        const step = await this.#withNative(core, async () => {
+          if (signal?.aborted || this.#disposed) return { kind: 'cancelled' as const };
+          this.#applyRequest(core, view, source, state, ticket);
+          const urls = await core.native.needs();
+          if (urls.length > 0) return { kind: 'fetch' as const, urls };
+          if (signal?.aborted || this.#disposed) return { kind: 'cancelled' as const };
+          let oldest = ticket;
+          for (const t of core.tickets) if (t < oldest) oldest = t;
+          return { kind: 'done' as const, bytes: await finish(core.native, oldest) };
+        });
         throwIfAborted(signal);
         this.#assertUsable();
-        if (urls.length === 0) break;
+        if (step.kind === 'done') return step.bytes;
+        if (step.kind === 'cancelled') continue;
         if (round >= 32) throw new Error('Resource requests did not settle');
-        const resources = await Promise.all(urls.map(async (url) => resourceBytes(await this.#loadResource(url, signal), url)));
-        // Only fetching overlaps. Check for cancellation between worker tasks.
-        for (let i = 0; i < urls.length; i++) {
-          throwIfAborted(signal);
-          this.#assertUsable();
-          inNativeCall = true;
-          const failures = await native.provide(urls[i], resources[i]);
-          inNativeCall = false;
-          if (failures && this.#onResourceError) {
-            for (const failure of JSON.parse(failures) as ResourceFailure[]) this.#onResourceError(failure);
-          }
-        }
+        await Promise.all(step.urls.map(url => this.#fetch(core, url, ticket, signal)));
       }
-      inNativeCall = true;
-      const result = await finish(native);
-      // Renders take turns, so each is the last one in progress.
-      if (this.#core?.native === native && this.#tiles !== 'lru') native.trimTiles(this.#tiles === 'parent');
-      return result;
-    } catch (error) {
-      // A core whose call failed may be inconsistent (e.g. after a panic): the next render gets a new one.
-      if (inNativeCall && this.#core?.native === native) this.#core = undefined;
-      throw error;
     } finally {
-      this.#running = undefined;
-      this.#release(native);
+      core.tickets.delete(ticket);
+      core.inFlight--;
+      if (core.inFlight === 0) {
+        const cleanup = core.lock.then(() => {
+          if (core.inFlight > 0) return;
+          if (core.retired || this.#core !== core) {
+            core.native.dispose();
+          } else if (this.#tiles !== 'lru') {
+            core.native.trimTiles(this.#tiles === 'parent');
+          }
+        });
+        core.lock = cleanup.catch(() => {});
+        await cleanup;
+      }
     }
   }
 
@@ -361,27 +488,50 @@ class NativeBackend implements Backend {
     return native;
   }
 
-  /** The current core, replaced once older than the cache TTL. With a TTL of 0, each render gets its own. */
-  #acquire(): NativeRenderer {
+  #makeCore(native: NativeRenderer, createdAt: number): Core {
+    return {
+      native,
+      createdAt,
+      lastGlobalState: null,
+      inFlight: 0,
+      retired: this.#ttlMs === 0,
+      lock: Promise.resolve(),
+      tickets: new Set(),
+      pending: new Map(),
+    };
+  }
+
+  /** The current core, replaced once older than the cache TTL. With a TTL of 0, each call gets its own. */
+  #acquire(): Core {
     const now = this.#clock();
-    if (this.#core && now - this.#core.createdAt < this.#ttlMs) return this.#core.native;
+    if (this.#core && now - this.#core.createdAt < this.#ttlMs) return this.#core;
     const native = this.#createNative(this.#style);
     const editsJson = this.snapshot.replay;
     if (editsJson) native.applyLayerEdits(editsJson);
-    this.#replaceCore(native, now);
-    return native;
+    const core = this.#makeCore(native, now);
+    this.#replaceCore(core);
+    return core;
   }
 
-  /** Keep `native` for later renders, unless the TTL is 0. */
-  #replaceCore(native: NativeRenderer, now: number): void {
-    const old = this.#core?.native;
-    this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now, lastGlobalState: null };
-    if (old) this.#release(old);
+  #acquireForRender(): Core {
+    const core = this.#acquire();
+    core.inFlight++;
+    return core;
   }
 
-  /** Free a core that neither later renders nor the one in progress use. */
-  #release(native: NativeRenderer): void {
-    if (this.#core?.native !== native && this.#running !== native) native.dispose();
+  /** Keep `core` for later renders, unless the TTL is 0. */
+  #replaceCore(core: Core): void {
+    const old = this.#core;
+    this.#core = this.#ttlMs === 0 ? undefined : core;
+    if (old) {
+      old.retired = true;
+      if (old.inFlight === 0) old.native.dispose();
+    }
+  }
+
+  /** Free a core acquired synchronously for a write when TTL is 0. */
+  #releaseCore(core: Core): void {
+    if (this.#core !== core && core.inFlight === 0) core.native.dispose();
   }
 }
 
