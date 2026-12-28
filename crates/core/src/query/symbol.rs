@@ -52,12 +52,12 @@ struct Hit<'a> {
 
 // Share the sort implementations across full and partial redraws with different source accessors.
 fn sort_by_rank(hits: &mut [Hit<'_>]) {
-    hits.sort_unstable_by_key(|h| h.rank);
+    crate::sort_cold_by(hits, |a, b| a.rank.cmp(&b.rank));
 }
 
 fn sort_by_key(hits: &mut [Hit<'_>]) {
     let key = |h: &Hit| h.feature.sort_key.unwrap_or_default();
-    hits.sort_by(|a, b| key(a).total_cmp(&key(b)));
+    crate::sort_cold_by(hits, |a, b| key(a).total_cmp(&key(b)));
 }
 
 impl FeatureIndex {

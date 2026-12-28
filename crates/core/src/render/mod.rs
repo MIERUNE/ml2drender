@@ -3063,7 +3063,7 @@ pub fn draw_fill(
                             }
                         }
                         let key = |&(a, b, n): &(usize, usize, bool)| (a.min(b), a.max(b), n);
-                        pole_edges.sort_unstable_by_key(key);
+                        crate::sort_cold_by(&mut pole_edges, |a, b| key(a).cmp(&key(b)));
                         let mut i = 0;
                         while i < pole_edges.len() {
                             let k = key(&pole_edges[i]);
@@ -3309,8 +3309,7 @@ fn projected_masks(
     central_x: Option<f64>,
 ) -> Vec<Mask> {
     let mut zooms: Vec<u8> = tiles.iter().map(|t| t.canonical.z).collect();
-    zooms.sort_unstable();
-    zooms.reverse();
+    crate::sort_cold_by(&mut zooms, |a, b| b.cmp(a));
     zooms.dedup();
     // (z, x across world copies, y) → tile index.
     let index: HashMap<(u8, i64, i64), usize> = tiles
@@ -3938,7 +3937,7 @@ fn classify_paths<'a>(rings: impl ExactSizeIterator<Item = &'a [[f64; 2]]>, max_
         .into_iter()
         .map(|mut p| {
             if max_rings > 1 && p.len() > max_rings {
-                p[1..].sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                crate::sort_cold_by(&mut p[1..], |a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
                 p.truncate(max_rings);
             }
             p.into_iter().map(|(_, r)| r).collect()

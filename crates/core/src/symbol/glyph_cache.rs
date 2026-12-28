@@ -175,7 +175,7 @@ impl Store {
         let target = self.limit - self.limit / 8;
         let mut entries: Vec<_> =
             self.fonts.values().flat_map(|font| font.values().map(|e| (e.used, e.size()))).collect();
-        entries.sort_unstable_by_key(|&(used, _)| used);
+        crate::sort_cold_by(&mut entries, |a, b| a.0.cmp(&b.0));
         // Glyphs of one request share a time and go together.
         let (mut size, mut oldest) = (self.size, 0);
         for (used, bytes) in entries {

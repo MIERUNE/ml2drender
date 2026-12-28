@@ -930,6 +930,37 @@ pub(crate) fn sort_usize_by(order: &mut [usize], mut cmp: impl FnMut(usize, usiz
     inner(order, &mut cmp);
 }
 
+/// Compact stable sort for cold or small slices, sharing the single `sort_usize_by`
+/// instantiation instead of monomorphizing Rust's driftsort/ipnsort for each element type.
+pub(crate) fn sort_cold_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering) {
+    let n = slice.len();
+    if n <= 1 {
+        return;
+    }
+    if n <= 32 {
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && cmp(&slice[j - 1], &slice[j]) == std::cmp::Ordering::Greater {
+                slice.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        return;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    sort_usize_by(&mut order, |a, b| cmp(&slice[a], &slice[b]));
+    for start in 0..n {
+        let mut cur = start;
+        while order[cur] != start {
+            let next = order[cur];
+            slice.swap(cur, next);
+            order[cur] = cur;
+            cur = next;
+        }
+        order[cur] = cur;
+    }
+}
+
 /// The union of polygon rings (MVT orientation: outer rings positive in y-down coordinates, holes
 /// negative): its polygons, each an outer ring and its holes, closed, in the same orientation.
 fn union(rings: Vec<Vec<[f64; 2]>>) -> Vec<Vec<Vec<[f64; 2]>>> {
@@ -4758,4 +4789,28 @@ fn crop(mut rgba: Vec<u8>, w: usize, margin: usize) -> Vec<u8> {
     }
     rgba.truncate(width * height * 4);
     rgba
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::sort_cold_by;
+
+    #[test]
+    fn sort_cold_by_matches_stable_slice_sort() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in [0, 1, 2, 3, 5, 16, 31, 32, 33, 48, 80] {
+            let input: Vec<(u32, usize)> = (0..n).map(|i| ((next() % 7) as u32, i)).collect();
+            let mut actual = input.clone();
+            let mut expected = input;
+            sort_cold_by(&mut actual, |a, b| a.0.cmp(&b.0));
+            expected.sort_by_key(|a| a.0);
+            assert_eq!(actual, expected, "mismatch at len={n}");
+        }
+    }
 }

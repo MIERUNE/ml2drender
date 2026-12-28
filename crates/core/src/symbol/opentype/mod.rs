@@ -59,7 +59,7 @@ fn parse_variations(value: Option<&Value>) -> Variations {
             (tag.iter().all(|b| (b' '..=b'~').contains(b)) && value.is_finite()).then_some((tag, value.to_bits()))
         })
         .collect();
-    settings.sort_unstable_by_key(|s| s.0);
+    crate::sort_cold_by(&mut settings, |a, b| a.0.cmp(&b.0));
     settings
 }
 
@@ -87,7 +87,7 @@ fn parse_range(s: &str) -> Option<RangeInclusive<u32>> {
 }
 
 fn merge_ranges(mut ranges: Vec<RangeInclusive<u32>>) -> Vec<RangeInclusive<u32>> {
-    ranges.sort_unstable_by_key(|r| *r.start());
+    crate::sort_cold_by(&mut ranges, |a, b| a.start().cmp(b.start()));
     ranges.dedup_by(|next, last| {
         let joined = *next.start() <= *last.end();
         if joined {

@@ -290,7 +290,7 @@ impl Assembler {
             offset = next;
         }
         let at = adjustment_at?;
-        records.sort_unstable_by_key(|r| r.0);
+        crate::sort_cold_by(&mut records, |a, b| a.0.cmp(&b.0));
         if records.windows(2).any(|w| w[0].0 == w[1].0) {
             return None;
         }
