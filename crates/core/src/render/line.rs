@@ -6,6 +6,7 @@ use crate::expression::{Value, style::Paint};
 use crate::mvt::GeomType;
 use crate::style::Layer;
 use std::ops::Range;
+use std::rc::Rc;
 
 const EXTRUDE_SCALE: f64 = 63.0;
 const COS_HALF_SHARP_CORNER: f64 = 0.7933533402912352; // cos(75° / 2)
@@ -1991,7 +1992,7 @@ pub fn draw_line(
         }
         // Start on the first drawable tile and reuse the scan at this paint zoom.
         if !shared_paint && !transitioning && scan.is_none() {
-            let plan = layer.line_plan.get_or_init(|| Box::new(layer.property_plan(keys)));
+            let plan = layer.line_plan.get_or_init(|| Rc::new(layer.property_plan(keys)));
             scan = Some(super::PaintScan::new(ctx, layer, plan, &env));
         }
         let mut feature_paint = |f: &BucketFeature| {

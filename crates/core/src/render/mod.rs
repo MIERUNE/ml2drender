@@ -3354,7 +3354,7 @@ pub fn draw_fill(
             } else {
                 &[Paint::FillOpacity, Paint::FillColor]
             };
-            let plan = layer.fill_plan.get_or_init(|| Box::new(layer.property_plan(keys.iter().copied())));
+            let plan = layer.fill_plan.get_or_init(|| Rc::new(layer.property_plan(keys.iter().copied())));
             fill_scan = Some(PaintScan::new(ctx, layer, plan, &env));
         }
         for (i, polygons) in groups {
@@ -4890,7 +4890,7 @@ pub fn draw_circle(
         }
         let to_world = ctx.tile_to_world(&tf.tile);
         if !transitioning && shared.is_none() && scan.is_none() {
-            let plan = layer.circle_plan.get_or_init(|| Box::new(layer.property_plan(KEYS)));
+            let plan = layer.circle_plan.get_or_init(|| Rc::new(layer.property_plan(KEYS)));
             scan = Some(PaintScan::new(ctx, layer, plan, &env));
         }
         let mut eval_paint = |scan: &mut Option<PaintScan<'_>>, f: &BucketFeature| {

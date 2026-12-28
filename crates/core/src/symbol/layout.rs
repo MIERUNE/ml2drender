@@ -712,7 +712,7 @@ fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyl
         .flatten()
     };
     let mut text_scan = if style.has_text && dynamic().next().is_some() {
-        let plan = layer.text_field_plan.get_or_init(|| Box::new(layer.property_plan(dynamic())));
+        let plan = layer.text_field_plan.get_or_init(|| Rc::new(layer.property_plan(dynamic())));
         let scan = plan.scan(&env);
         Some(scan)
     } else {
@@ -1073,7 +1073,7 @@ impl Builder<'_> {
             let plan = self
                 .layer
                 .icon_sort_plan
-                .get_or_init(|| Box::new(self.layer.property_plan([Layout::IconImage, Layout::SymbolSortKey])));
+                .get_or_init(|| Rc::new(self.layer.property_plan([Layout::IconImage, Layout::SymbolSortKey])));
             let env = self.ctx.eval_environment(tile.overscaled_z as f64).with_image_lookup(&lookup);
             let scan = plan.scan(&env);
             Some(scan)

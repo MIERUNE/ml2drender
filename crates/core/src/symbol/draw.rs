@@ -860,7 +860,7 @@ impl<'a: 'env, 'env> PassPaint<'a, 'env> {
             let halo_const = props[3]
                 .is_feature_constant()
                 .then(|| num(&ctx.eval(props[3], None, &bucket.tile, ctx.transform.zoom)));
-            let plan = slot.get_or_init(|| Box::new(layer.property_plan(keys)));
+            let plan = slot.get_or_init(|| Rc::new(layer.property_plan(keys)));
             Self { halo_const, kind: PassPaintKind::Scan(crate::render::PaintScan::new(ctx, layer, plan, env)) }
         }
     }

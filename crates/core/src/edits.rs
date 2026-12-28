@@ -1405,6 +1405,32 @@ mod tests {
     }
 
     #[test]
+    fn detaching_a_style_keeps_only_unchanged_property_plans() {
+        let mut doc = example();
+        doc["sources"]["s"]["data"]["properties"] = json!({"tone":"blue","other":"green"});
+        for i in 0..2 {
+            doc["layers"][i]["paint"]["fill-color"] = json!(["get", "tone"]);
+        }
+        let view = View::tile(0, 0, 0, 128);
+        let compiled = CompiledStyle::compile(&doc.to_string()).unwrap();
+        let mut r = Renderer::from_style(&compiled, view);
+        let original = r.render().unwrap();
+        let unchanged = compiled.style.layers[0].fill_plan.get().unwrap();
+        let edited = compiled.style.layers[1].fill_plan.get().unwrap();
+
+        let color = json!(["get", "other"]);
+        r.set_paint_property("b", "fill-color", color.clone()).unwrap();
+        assert!(Rc::ptr_eq(unchanged, r.style.layers[0].fill_plan.get().unwrap()));
+        assert!(r.style.layers[1].fill_plan.get().is_none());
+        let updated = r.render().unwrap();
+        assert!(!Rc::ptr_eq(edited, r.style.layers[1].fill_plan.get().unwrap()));
+        doc["layers"][1]["paint"]["fill-color"] = color;
+        assert!(updated != original);
+        assert!(updated == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+        assert!(original == Renderer::from_style(&compiled, view).render().unwrap());
+    }
+
+    #[test]
     fn first_successful_edit_detaches_only_its_renderer() {
         let view = View::tile(0, 0, 0, 64);
         let compiled = CompiledStyle::compile(&example().to_string()).unwrap();
