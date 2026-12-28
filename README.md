@@ -524,6 +524,10 @@ zoom limits and the style's evaluated projection. Mercator preserves explicit lo
 An offscreen position can have valid coordinates. Hidden globe points and pixels beyond the globe
 return `null`. The explicit CRS API on `ProjectedRenderer` uses CRS units instead.
 
+The displayed map also has the `attributions` and `isLoading` of its frame. Use them for a credit line
+that matches the picture and for a loading indicator. See [source attribution](#source-attribution) before
+inserting the HTML. `isLoading` stays true after a failed download.
+
 React can read `useSyncExternalStore(subscribe, getSnapshot)`. In Svelte, bind
 `const presented = session.presented` and read `$presented` in markup.
 
