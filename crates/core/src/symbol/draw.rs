@@ -122,8 +122,7 @@ pub(crate) fn collect_dirty_rects(
         if buckets.iter().all(|b| (if is_text { &b.text } else { &b.icon }).is_empty()) {
             continue;
         }
-        let (items, _) =
-            collect_pass_items(layer, ctx, 0.0, &res, buckets, placements, &order, is_text, include, false);
+        let (items, _) = collect_pass_items(layer, ctx, 0.0, &res, buckets, placements, &order, is_text, include);
         for item in &items {
             let bucket = &buckets[item.bucket];
             let symbols = if is_text { &bucket.text } else { &bucket.icon };
@@ -292,7 +291,6 @@ fn collect_pass_items(
     order: &[usize],
     is_text: bool,
     include: Option<&dyn Fn(usize, usize) -> bool>,
-    ordered: bool,
 ) -> (Vec<Item>, bool) {
     let t = ctx.transform;
     let prefix = if is_text { "text" } else { "icon" };
@@ -317,106 +315,11 @@ fn collect_pass_items(
     // Screen angle of the tile x axis (`u_rotate_symbol` / rotate-with-map label planes).
     let map_angle = t.bearing_rad;
     let mut items: Vec<Item> = Vec::new();
-    let mut selected: Vec<(usize, usize)> = Vec::new();
     for &bi in order {
         let bucket = &buckets[bi];
         let symbols = if is_text { &bucket.text } else { &bucket.icon };
         if symbols.is_empty() {
             continue;
-        }
-        // When filtering to a subset (e.g. dirty-rect collection for a few moved pins),
-        // skip untouched buckets entirely and avoid allocating a full-bucket `owner` table
-        // on point layers.
-        selected.clear();
-        let mut owner: Vec<usize> = Vec::new();
-        let sparse = include.is_some() && !along_line;
-        if let Some(include) = include {
-            let mut any = false;
-            for (ii, inst) in bucket.instances.iter().enumerate() {
-                if !include(bi, ii) {
-                    continue;
-                }
-                any = true;
-                let p = &placements[bi][ii];
-                let horizontal_hidden = p.orientation == Some(WritingMode::Vertical);
-                let vertical_hidden =
-                    matches!(p.orientation, Some(WritingMode::Horizontal | WritingMode::HorizontalOnly));
-                if sparse {
-                    if is_text {
-                        let used = p.variable.as_ref().map(|v| {
-                            match (p.orientation, shaping::anchor_justification(&v.anchor)) {
-                                (Some(WritingMode::Vertical), _) => inst.vertical_text,
-                                (_, "right") => inst.text[0],
-                                (_, "center") => inst.text[1],
-                                _ => inst.text[2],
-                            }
-                        });
-                        let in_use = |s: usize| !has_variable || matches!(used, Some(None)) || used == Some(Some(s));
-                        let [a, b, c] = inst.text;
-                        for s in [a, b.filter(|_| b != a), c.filter(|_| c != a && c != b)].into_iter().flatten() {
-                            if p.text && !horizontal_hidden && in_use(s) {
-                                selected.push((s, ii));
-                            }
-                        }
-                        if let Some(s) = inst.vertical_text
-                            && p.text
-                            && !vertical_hidden
-                            && in_use(s)
-                        {
-                            selected.push((s, ii));
-                        }
-                    } else {
-                        let use_horizontal = !(has_icon_text_fit && inst.vertical_icon.is_some() && horizontal_hidden);
-                        if let Some(s) = inst.icon
-                            && p.icon
-                            && use_horizontal
-                        {
-                            selected.push((s, ii));
-                        }
-                        if let Some(s) = inst.vertical_icon
-                            && p.icon
-                            && !use_horizontal
-                        {
-                            selected.push((s, ii));
-                        }
-                    }
-                } else {
-                    if owner.is_empty() {
-                        owner.resize(symbols.len(), 0);
-                    }
-                    if is_text {
-                        let used = p.variable.as_ref().map(|v| {
-                            match (p.orientation, shaping::anchor_justification(&v.anchor)) {
-                                (Some(WritingMode::Vertical), _) => inst.vertical_text,
-                                (_, "right") => inst.text[0],
-                                (_, "center") => inst.text[1],
-                                _ => inst.text[2],
-                            }
-                        });
-                        let in_use = |s: usize| !has_variable || matches!(used, Some(None)) || used == Some(Some(s));
-                        for s in inst.text.iter().flatten() {
-                            let visible = p.text && !horizontal_hidden && in_use(*s);
-                            if visible || owner[*s] != 0 {
-                                owner[*s] = ii + 1;
-                            }
-                        }
-                        if let Some(s) = inst.vertical_text {
-                            owner[s] = if p.text && !vertical_hidden && in_use(s) { ii + 1 } else { 0 };
-                        }
-                    } else {
-                        let use_horizontal = !(has_icon_text_fit && inst.vertical_icon.is_some() && horizontal_hidden);
-                        if let Some(s) = inst.icon {
-                            owner[s] = if p.icon && use_horizontal { ii + 1 } else { 0 };
-                        }
-                        if let Some(s) = inst.vertical_icon {
-                            owner[s] = if p.icon && !use_horizontal { ii + 1 } else { 0 };
-                        }
-                    }
-                }
-            }
-            if !any || (sparse && selected.is_empty()) {
-                continue;
-            }
         }
         let tile = bucket.tile;
         let to_tile = EXTENT / ctx.tile_px(&tile);
@@ -439,42 +342,44 @@ fn collect_pass_items(
         let projector = LineProjector::new_with_pitch(ctx, bucket, translation, pitch_with_map && along_line);
         let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
         let text_size = &bucket.text_size;
-        if include.is_none() {
-            // Keep only visible owners. One-based indices leave zero for a hidden symbol.
-            owner.resize(symbols.len(), 0);
-            for (ii, inst) in bucket.instances.iter().enumerate() {
-                let p = &placements[bi][ii];
-                let horizontal_hidden = p.orientation == Some(WritingMode::Vertical);
-                let vertical_hidden =
-                    matches!(p.orientation, Some(WritingMode::Horizontal | WritingMode::HorizontalOnly));
-                if is_text {
-                    // `markUsedJustification`: the shaping of the placed anchor's justification (or
-                    // the vertical one); without such a shaping every shaping stays in use.
-                    let used =
-                        p.variable.as_ref().map(|v| match (p.orientation, shaping::anchor_justification(&v.anchor)) {
-                            (Some(WritingMode::Vertical), _) => inst.vertical_text,
-                            (_, "right") => inst.text[0],
-                            (_, "center") => inst.text[1],
-                            _ => inst.text[2],
-                        });
-                    let in_use = |s: usize| !has_variable || matches!(used, Some(None)) || used == Some(Some(s));
-                    for s in inst.text.iter().flatten() {
-                        let visible = p.text && !horizontal_hidden && in_use(*s);
-                        if visible || owner[*s] != 0 {
-                            owner[*s] = ii + 1;
-                        }
+        // Keep only visible owners. One-based indices leave zero for a hidden symbol.
+        let mut owner = vec![0usize; symbols.len()];
+        for (ii, inst) in bucket.instances.iter().enumerate() {
+            if let Some(include) = include
+                && !include(bi, ii)
+            {
+                continue;
+            }
+            let p = &placements[bi][ii];
+            let horizontal_hidden = p.orientation == Some(WritingMode::Vertical);
+            let vertical_hidden = matches!(p.orientation, Some(WritingMode::Horizontal | WritingMode::HorizontalOnly));
+            if is_text {
+                // `markUsedJustification`: the shaping of the placed anchor's justification (or
+                // the vertical one); without such a shaping every shaping stays in use.
+                let used =
+                    p.variable.as_ref().map(|v| match (p.orientation, shaping::anchor_justification(&v.anchor)) {
+                        (Some(WritingMode::Vertical), _) => inst.vertical_text,
+                        (_, "right") => inst.text[0],
+                        (_, "center") => inst.text[1],
+                        _ => inst.text[2],
+                    });
+                let in_use = |s: usize| !has_variable || matches!(used, Some(None)) || used == Some(Some(s));
+                for s in inst.text.iter().flatten() {
+                    let visible = p.text && !horizontal_hidden && in_use(*s);
+                    if visible || owner[*s] != 0 {
+                        owner[*s] = ii + 1;
                     }
-                    if let Some(s) = inst.vertical_text {
-                        owner[s] = if p.text && !vertical_hidden && in_use(s) { ii + 1 } else { 0 };
-                    }
-                } else {
-                    let use_horizontal = !(has_icon_text_fit && inst.vertical_icon.is_some() && horizontal_hidden);
-                    if let Some(s) = inst.icon {
-                        owner[s] = if p.icon && use_horizontal { ii + 1 } else { 0 };
-                    }
-                    if let Some(s) = inst.vertical_icon {
-                        owner[s] = if p.icon && !use_horizontal { ii + 1 } else { 0 };
-                    }
+                }
+                if let Some(s) = inst.vertical_text {
+                    owner[s] = if p.text && !vertical_hidden && in_use(s) { ii + 1 } else { 0 };
+                }
+            } else {
+                let use_horizontal = !(has_icon_text_fit && inst.vertical_icon.is_some() && horizontal_hidden);
+                if let Some(s) = inst.icon {
+                    owner[s] = if p.icon && use_horizontal { ii + 1 } else { 0 };
+                }
+                if let Some(s) = inst.vertical_icon {
+                    owner[s] = if p.icon && !use_horizontal { ii + 1 } else { 0 };
                 }
             }
         }
@@ -513,10 +418,9 @@ fn collect_pass_items(
                 }
             }
         }
-        let sorted = (ordered && !sparse && bucket.sort_features_by_y)
-            .then(|| super::placement::sorted_symbol_indexes(bucket, map_angle));
-        let natural = if sparse || sorted.is_some() { 0..0 } else { 0..symbols.len() };
-        let ordered_iter = sorted.iter().flat_map(|order| order.iter()).flat_map(|&ii| {
+        let sorted = bucket.sort_features_by_y.then(|| super::placement::sorted_symbol_indexes(bucket, map_angle));
+        let natural = if sorted.is_some() { 0..0 } else { 0..symbols.len() };
+        let ordered = sorted.iter().flat_map(|order| order.iter()).flat_map(|&ii| {
             let inst = &bucket.instances[ii];
             let indices = if is_text {
                 // Several justifications may point to the same horizontal symbol.
@@ -527,8 +431,8 @@ fn collect_pass_items(
             };
             indices.into_iter().flatten()
         });
-        let dense_iter = natural.chain(ordered_iter).filter_map(|si| owner[si].checked_sub(1).map(|ii| (si, ii)));
-        for (si, ii) in selected.iter().copied().chain(dense_iter) {
+        for si in natural.chain(ordered) {
+            let Some(ii) = owner[si].checked_sub(1) else { continue };
             let sym = &symbols[si];
             let inst = &bucket.instances[ii];
             let placement = &placements[bi][ii];
@@ -632,7 +536,7 @@ fn collect_pass_items(
             });
         }
     }
-    if ordered && sort_by_key {
+    if sort_by_key {
         sort_items(&mut items);
     }
     (items, sort_by_key)
@@ -661,7 +565,7 @@ fn draw_pass(
     let lay_now = |n: crate::expression::style::Layout| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
     let is_offset = layer.layout_properties().is_set(crate::expression::style::Layout::IconOffset);
     let (items, sort_by_key) =
-        collect_pass_items(layer, ctx, placement_margin, res, buckets, placements, order, is_text, None, true);
+        collect_pass_items(layer, ctx, placement_margin, res, buckets, placements, order, is_text, None);
 
     #[cfg(feature = "scene-capture")]
     if is_text && let Some(scene) = scene {
