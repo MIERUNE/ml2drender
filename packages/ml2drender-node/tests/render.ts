@@ -3,6 +3,7 @@
 // Run: node tests/render.ts (after pnpm build:native)
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { createMapSession, createMercatorMotion, fitMercatorBounds, type InitOptions, MapRenderer, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from '../../ml2drender/tests/camera.ts';
@@ -195,5 +196,58 @@ try {
   assert.deepEqual(await render(vectorStyle), missing);
 } finally {
   await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+}
+
+// Cores are freed once no render needs them. V8 does not see their memory, so garbage collection comes late.
+{
+  const addon = createRequire(import.meta.url)(`../native/ml2drender.${process.platform}-${process.arch}.node`);
+  const live = new Set<object>();
+  const count = () => live.size;
+  const { setView, setStyle, applyLayerEdits, dispose } = addon.Renderer.prototype;
+  const track = (method: (...args: unknown[]) => unknown) => function (this: object, ...args: unknown[]) {
+    live.add(this);
+    return method.apply(this, args);
+  };
+  Object.assign(addon.Renderer.prototype, {
+    setView: track(setView), setStyle: track(setStyle), applyLayerEdits: track(applyLayerEdits),
+    dispose(this: object) { live.delete(this); dispose.call(this); },
+  });
+  const loadResource = async () => points;
+  const edits = [{ type: 'paint' as const, id: 'points', property: 'circle-radius', value: 6 }];
+
+  const once = await MapRenderer.init(style, { cache: { ttlMs: 0 }, loadResource });
+  await Promise.all([once.renderView(view), once.renderView(view)]);
+  await once.editLayers(edits);
+  await once.renderView(view);
+  await once.setStyle(style);
+  assert.equal(count(), 0, 'a TTL of 0 keeps no core');
+
+  const kept = await MapRenderer.init(style, { cache: { ttlMs: 20 }, loadResource });
+  await kept.renderView(view);
+  const [first] = live;
+  await new Promise(resolve => setTimeout(resolve, 30));
+  await kept.renderView(view);
+  assert.ok(count() === 1 && !live.has(first), 'an expired core is freed when replaced');
+  kept.dispose();
+  kept.dispose();
+  assert.equal(count(), 0, 'dispose frees an idle core');
+
+  // The render in progress keeps its core until it ends.
+  let respond!: (bytes: Uint8Array<ArrayBuffer>) => void;
+  let requested!: () => void;
+  const waiting = new Promise<void>(resolve => { requested = resolve; });
+  const busy = await MapRenderer.init(style, { loadResource: () => new Promise(resolve => { respond = resolve; requested(); }) });
+  const interrupted = assert.rejects(busy.renderView(view), /disposed/);
+  await waiting;
+  busy.dispose();
+  assert.equal(count(), 1);
+  respond(points);
+  await interrupted;
+  assert.equal(count(), 0, 'the core is freed when that render ends');
+
+  const failing = await MapRenderer.init(style, { cache: { ttlMs: 0 }, loadResource: async () => { throw new Error('offline'); } });
+  await assert.rejects(failing.renderView(view), /offline/);
+  assert.equal(count(), 0, 'a failed render frees its core');
+  Object.assign(addon.Renderer.prototype, { setView, setStyle, applyLayerEdits, dispose });
 }
 console.log('ok: native addon renders');
