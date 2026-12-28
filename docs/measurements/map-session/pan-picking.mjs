@@ -37,6 +37,7 @@ async function compare(pixelRatio, fade, check, queryable = true, zoom = 15.25) 
   let time = 0;
   async function draw(dx, dy, moving, measure) {
     const view = transformMercatorView(panOrigin, { from: [0, 0], to: [dx, dy] });
+    const compareFrame = check && (mode !== 'settled' || !moving);
     const outputs = [];
     for (const { session, times, cpu } of runs) {
       const before = measure && process.threadCpuUsage();
@@ -50,14 +51,14 @@ async function compare(pixelRatio, fade, check, queryable = true, zoom = 15.25) 
         const { user, system } = process.threadCpuUsage(before);
         cpu.push((user + system) / 1000);
       }
-      if (check) {
+      if (compareFrame) {
         const map = session.presented.getSnapshot();
         const hits = [undefined, [248, 192], [[0, 0], [21, 384]], [[470, 275], [496, 384]]]
           .map(region => JSON.stringify(map.queryRenderedFeatures(region).features));
         outputs.push({ hits, data: Buffer.from(frame.image.data), loading: frame.isLoading, fade: frame.needsRedraw });
       }
     }
-    if (check) {
+    if (compareFrame) {
       const [a, b] = outputs;
       const where = JSON.stringify({ zoom, pixelRatio, fade, dx, dy, time });
       assert(a.data.equals(b.data), 'RGBA ' + where);
@@ -79,7 +80,7 @@ async function compare(pixelRatio, fade, check, queryable = true, zoom = 15.25) 
         await draw(x, y, true, false);
       }
       await draw(90, 68, false, false);
-      console.log({ zoom, pixelRatio, fade, pairs: time / 16 });
+      console.log({ zoom, pixelRatio, fade, pairs: mode === 'settled' ? 2 : time / 16 });
     } else {
       for (let pass = 0; pass <= 6; pass++) {
         runs.reverse();
@@ -99,12 +100,12 @@ async function compare(pixelRatio, fade, check, queryable = true, zoom = 15.25) 
     for (const { session } of runs) session.dispose();
   }
 }
-assert(['all', 'check', 'time'].includes(mode));
+assert(['all', 'check', 'settled', 'time'].includes(mode));
 if (mode !== 'time') {
   for (const zoom of [15, 15.25, 16, 17.33]) {
     for (const ratio of [1, 1.25, 1.5, 2]) for (const fade of [0, 180]) await compare(ratio, fade, true, true, zoom);
   }
 }
-if (mode !== 'check') {
+if (mode === 'time' || mode === 'all') {
   for (const ratio of [1, 2]) for (const pick of [true, false]) await compare(ratio, 0, false, pick);
 }

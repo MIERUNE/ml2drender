@@ -1082,10 +1082,10 @@ impl Renderer {
 
     /// How many layers can move with a whole-pixel pan. After the first
     /// symbol, only more symbols are allowed so a later opaque pass cannot
-    /// bake pixels into the background.
-    pub(super) fn scrollable_layers(&self) -> Option<usize> {
+    /// bake pixels into the background. `direct` pans are anchored to a gesture.
+    pub(super) fn scrollable_layers(&self, zoom: f64, direct: bool) -> Option<usize> {
         use expression::style::Paint;
-        let vis_ctx = self.eval_context(self.transform.zoom);
+        let vis_ctx = self.eval_context(zoom);
         let progressive = self.fades.is_some() || self.raster_fades.is_some();
         let mut stop = self.style.layers.len();
         let mut geometry = false;
@@ -1112,13 +1112,11 @@ impl Renderer {
                 }
                 LayerType::Circle => {}
                 LayerType::Fill => {
-                    if (self.transform.pan.is_none() && props.is_set(Paint::FillPattern))
-                        || props.is_set(Paint::FillRoundedCornerDistance)
-                    {
+                    if (!direct && props.is_set(Paint::FillPattern)) || props.is_set(Paint::FillRoundedCornerDistance) {
                         return None;
                     }
                     // Only direct pans anchor the outline tie break to the gesture.
-                    if progressive && self.transform.pan.is_none() {
+                    if progressive && !direct {
                         let aa = layer.paint(Paint::FillAntialias);
                         if !aa.is_constant() || aa.evaluate(&vis_ctx).is_truthy() {
                             return None;
@@ -1127,9 +1125,7 @@ impl Renderer {
                 }
                 LayerType::Line => {
                     // Direct pans compute stroke distances independently of clip edges.
-                    if (progressive && self.transform.pan.is_none())
-                        || props.is_set(Paint::LinePattern)
-                        || props.is_set(Paint::LineGradient)
+                    if (progressive && !direct) || props.is_set(Paint::LinePattern) || props.is_set(Paint::LineGradient)
                     {
                         return None;
                     }
@@ -1138,6 +1134,12 @@ impl Renderer {
             }
         }
         (geometry || stop == self.style.layers.len()).then_some(stop)
+    }
+
+    /// Edited maps retain the full frame. Direct pixel pans can rebuild
+    /// the picking index independently of the pixels below the symbols.
+    pub(super) fn can_keep_background(&self, direct: bool) -> bool {
+        !self.seen_interactive_edit && (direct || !self.queries_enabled)
     }
 
     pub(super) fn pan_scroll(&self, old: &Transform, (sx, sy): (isize, isize)) -> Option<Scroll> {

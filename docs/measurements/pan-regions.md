@@ -219,28 +219,29 @@ A separate Node CPU profile of the hinted DPR 2 runs used a Wasm build with func
 
 ## Pixel pans with labels and picking
 
-This comparison keeps the pixel pan hint on in both builds. The baseline at `21b0f3d` redraws the entire queryable map. The candidate scrolls one premultiplied image below the symbols, paints the exposed strips and rebuilds the vector picking index across the whole viewport in style order. Symbol placement, fades and symbol hits still use the whole view. An index handed to an earlier frame stays independent. The optimization requires a valid direct pan and eligible vector layers below all symbols. Interactive edits disable this background cache.
+This comparison keeps the pixel pan hint on in both builds. The timing baseline at `57e1cdd` redraws the entire queryable map at the exact requested center. During a direct pan, the candidate snaps the displayed center by up to half an output pixel per axis. The candidate scrolls one premultiplied image below the symbols, paints the exposed strips and rebuilds the vector picking index across the whole viewport in style order. Symbol placement, fades and symbol hits still use the whole view. An index handed to an earlier frame stays independent. The optimization requires a valid direct pan and eligible vector layers below all symbols. Interactive edits disable this background cache.
 
 The Berlin Bright replay above ran on Node 26.13, macOS arm64, with the same 496 × 384 CSS viewport at z15.25. The table gives the median of three processes for each statistic, in milliseconds. Each process interleaves both builds and reverses their order on alternate passes. It times 378 moves per build after warm-up, from submission through presentation with an empty draw callback. Times exclude query calls, settlement, canvas upload and browser compositing.
 
 | DPR | Picking | Wall p50, before → after | Wall p95, before → after | Thread CPU p50, before → after | Wasm MiB, before → after |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | On | 2.596 → 1.333 | 4.615 → 2.677 | 2.589 → 1.329 | 8.75 → 10.44 |
-| 2 | On | 5.475 → 2.111 | 9.402 → 4.373 | 5.245 → 2.098 | 12.19 → 16.56 |
-| 1 | Off | 0.776 → 0.782 | 2.128 → 2.153 | 0.768 → 0.776 | 7.44 → 7.44 |
-| 2 | Off | 1.452 → 1.445 | 3.252 → 3.269 | 1.443 → 1.435 | 14.69 → 14.69 |
+| 1 | On | 1.665 → 0.854 | 1.886 → 1.067 | 1.663 → 0.854 | 8.75 → 10.44 |
+| 2 | On | 3.425 → 1.381 | 3.722 → 1.598 | 3.421 → 1.382 | 12.19 → 16.56 |
+| 1 | Off | 0.458 → 0.457 | 0.594 → 0.572 | 0.459 → 0.458 | 7.44 → 7.44 |
+| 2 | Off | 0.892 → 0.878 | 1.124 → 1.087 | 0.894 → 0.878 | 14.69 → 14.69 |
 
-Picking improved in all three processes. Machine load varied substantially. At DPR 2 with picking, baseline wall p95 ranged from 8.23 to 32.72 ms. The small changes with picking off varied in direction. Wasm memory is linear-memory capacity at the end of each run. The extra RGBA image itself holds 0.73 MiB at DPR 1 and 2.91 MiB at DPR 2, subject to the existing 16 MiB cap. The SIMD module grew by 558 bytes, or 324 bytes with gzip level 9.
+With picking enabled, median wall time fell in all three processes. Wasm memory is linear-memory capacity at the end of each run. The extra RGBA image itself holds 0.73 MiB at DPR 1 and 2.91 MiB at DPR 2, subject to the existing 16 MiB cap. The SIMD module grew by 446 bytes, or 279 bytes with gzip level 9.
 
-A separate correctness run compared 800 frame pairs across zooms 15, 15.25, 16 and 17.33, DPR 1, 1.25, 1.5 and 2, and fade durations 0 and 180 ms. It included direction reversals, crossing both viewport edges with a tile intersection and settling on the exact camera. RGBA, loading and redraw flags matched. All 3,200 ordered feature comparisons matched across viewport, point and two box queries.
+For a full redraw at the same displayed center, the correctness run uses `3e93721`, which honors the pan hint while redrawing the queryable background. It compared 800 frame pairs across zooms 15, 15.25, 16 and 17.33, DPR 1, 1.25, 1.5 and 2, and fade durations 0 and 180 ms. It included direction reversals, crossing both viewport edges with a tile intersection and settling on the exact camera. RGBA, loading and redraw flags matched. All 3,200 ordered feature comparisons matched across viewport, point and two box queries. A second check against the timing baseline compared the initial and settled frames of all 32 paths. Both builds agreed on these exact views.
 
 Build each revision in its own checkout and pass both modules to [pan-picking.mjs](map-session/pan-picking.mjs). Use the Berlin assets and fallbacks from [pan-symbols.ts](pan-symbols.ts). Run the checks and timings in separate processes.
 
 ```sh
 cargo rustc --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm -- -C link-arg=--compress-relocations
-# In the candidate checkout, set BASE_WASM to the baseline .wasm file.
+# Run from the candidate checkout with FULL_WASM from 3e93721 and BASE_WASM from 57e1cdd.
 candidate=target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm
-for mode in check time time time; do
+node docs/measurements/map-session/pan-picking.mjs "$FULL_WASM" "$candidate" fixtures/render/assets check
+for mode in settled time time time; do
   node docs/measurements/map-session/pan-picking.mjs "$BASE_WASM" "$candidate" fixtures/render/assets "$mode"
 done
 ```
