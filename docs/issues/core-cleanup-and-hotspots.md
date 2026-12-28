@@ -26,12 +26,12 @@ These are localized inefficiencies with straightforward fixes and no architectur
 
 ### Rendering and geometry hot paths
 
-- **`GridIndex` O(N^2) per-query allocations.** `GridIndex::hit_test` and `hit_test_circle` (`crates/core/src/symbol/placement.rs`, L115-116, L154-155) allocate and zero-fill `vec![false; self.boxes.len()]` and `vec![false; self.circles.len()]` on every single collision query. Replace them with a `u32` generation counter and reusable `seen: Vec<u32>` buffers (skipping deduplication altogether when a query touches only one grid cell).
+- **`GridIndex` O(N^2) per-query allocations.** `GridIndex::hit_test` and `hit_test_circle` (`crates/core/src/symbol/placement.rs`, L115-116, L154-155) allocate and zero-fill `vec![false; self.boxes.len()]` and `vec![false; self.circles.len()]` on every single collision query. Measured in #430: removing the lists makes no measurable difference with 24 label layers. Testing an entry twice has no side effects, so #430 drops them without a replacement.
 - **Feature-constant properties re-evaluated inside per-feature loops.**
   - In `draw_fill` (`crates/core/src/render/mod.rs`, L3365-3416), when `shared_paint` is true and feature queries are enabled (`capturing`), `fill_scan` is skipped and every feature falls back to calling `ctx.paint(...)` for constant fill colors and opacities.
   - In `draw_line` (`crates/core/src/render/line.rs`, L1791) calling `LineBucket::capture` (L1113-1180), any data-driven color forces per-feature VM evaluation of constant `line-width`, `line-gap-width` and `line-offset`, while the inner `project` closure recomputes `world_range(&tf.tile)` and `tile_px(&tf.tile)` per vertex.
   - Feature-constant `fill-pattern` and `line-pattern` (`render/mod.rs`, L3421-3427; `render/line.rs`, L2347-2358), thin-line layout properties (`render/line.rs`, L2408-2425) and fractional-zoom `dash_width` (`render/line.rs`, L2255-2267) are likewise evaluated per feature instead of hoisted once per tile or layer.
-- **Unconditional basemap `glyph_plan` invalidation on GeoJSON edits.** `commit_geojson` (`crates/core/src/edits.rs`, L511-512) clears `glyph_urls` and `glyph_plan` even when no symbol layer consumes the edited source, causing every circle, line or fill drag frame to rescan all basemap symbol layers in `ensure_glyph_plan`. Guard it with `affects_symbols`, matching `publish_source_data` (L117-135).
+- **Unconditional basemap `glyph_plan` invalidation on GeoJSON edits.** `commit_geojson` (`crates/core/src/edits.rs`, L511-512) clears `glyph_urls` and `glyph_plan` even when no symbol layer consumes the edited source, causing every circle, line or fill drag frame to rescan all basemap symbol layers in `ensure_glyph_plan`. #430 guards it with the check that `publish_source_data` uses.
 - **Avoidable clipping work, per-triangle allocations and unclipped compositing.**
   - `geojson.rs` (L348-354, L455-456) clips along X before checking Y bounds, and `clip_line` (L730) runs `sqrt()` on every segment even for polygon rings and when `line_metrics` is false.
   - `clip_tri_x` (`render/mod.rs`, L4947-4974) and `query::intersects_triangle` (`query.rs`, L212-239) allocate temporary `Vec`s per clipped triangle; fixed stack arrays of length 5 and 7 avoid every heap allocation (matching `#421`).
@@ -84,13 +84,14 @@ These refactors reduce ongoing maintenance cost and prepare the core for [ADR 00
 
 ## Second audit
 
-A separate audit of the same revision `1c1751f` confirmed several items above. Three pull requests address some of them:
+A separate audit of the same revision `1c1751f` confirmed several items above. Four pull requests address some of them:
 
 | Pull request | Items | Result |
 | --- | --- | --- |
 | #424 | Progressive inline GeoJSON edits | Moving a point for 85 frames over loading tiles creates 1 Wasm instance instead of 85 and aborts no downloads instead of 336. Before the fix, loading never finished. |
 | #425 | Projection parsing in Node | Converting consecutive points of one CRS takes 0.46 µs per point instead of 11.6 µs. `TileMatrixSet` parsing is unchanged. |
 | #426 | Shared fill, line and circle dispatch, heatmaps with zero opacity, repeated DEM preparation | Redrawing one moved point over 512 px hillshade tiles takes 0.08 ms instead of 2.33 ms (native). Retained frames keep the prepared tiles. The buffers inside `Dem::prepare` are unchanged. |
+| #430 | `glyph_plan` invalidation, `GridIndex` allocations | Moving one point under 24 label layers takes about 1.8 ms per frame instead of 2.4 ms (Wasm). All of the gain comes from `glyph_plan`. Panning is unchanged. |
 
 It also found these items by reading the code. None has been measured or reproduced:
 
@@ -103,7 +104,7 @@ It also found these items by reading the code. None has been measured or reprodu
 
 One suspicion was wrong. Dirty rectangles evaluate `line-miter-limit` at the map zoom and buckets at the tile zoom, but this leaves no stale pixels: the 8-bit extrusion limits a join to about 2.03 times the half width, and the padding always allows 2.05.
 
-Next, measure the `glyph_plan` and `GridIndex` items. Both run while a user edits or pans. `ensure_glyph_plan` already skips tiles with finished symbol buckets, so its cost may be smaller than a full label scan. Split `lib.rs` after #426 merges.
+Next, split `lib.rs` after #426 merges.
 
 ## Proposed execution batches and verification
 
@@ -112,7 +113,7 @@ Execute the work in small, independently verifiable pull requests rather than on
 | Batch | Scope | Verification |
 | --- | --- | --- |
 | 1. Correctness & cache hygiene | `session.ts` progressive-load check, `SourceKind` + unified `Source` clear methods, `dem.rs` scalar occlusion check, Python/Apple cancellation & `toStyle` fixes (`RasterFades` offscreen/retention already landed in `#423`) | Regression unit tests for each bug, full `cargo test --locked`, JS/Python/Apple test suites |
-| 2. Core hot-path & memory wins | `GridIndex` generation stamps, constant-paint hoisting (`draw_fill`, `LineBucket::capture`, patterns, thin lines), `commit_geojson` `affects_symbols`, stack triangle clipping, `geojson.rs` Y-cull/`sqrt`, `Target::composite` clip, zero-clone unpremultiply, `Dem`/`heatmap`/`Mask` memory cuts, `Rc<PropertyPlan>`, `export_tile` / `transition` / `query` alloc cuts | Zero pixel diff across render-tests and interactive replays, paired Wasm timing & peak linear-memory comparison, cold first-render non-regression |
+| 2. Core hot-path & memory wins | constant-paint hoisting (`draw_fill`, `LineBucket::capture`, patterns, thin lines), stack triangle clipping, `geojson.rs` Y-cull/`sqrt`, `Target::composite` clip, zero-clone unpremultiply, `Dem`/`heatmap`/`Mask` memory cuts, `Rc<PropertyPlan>`, `export_tile` / `transition` / `query` alloc cuts | Zero pixel diff across render-tests and interactive replays, paired Wasm timing & peak linear-memory comparison, cold first-render non-regression |
 | 3. Host boundary & session overhead | `withBytes` zero-len short-circuit, `provide_decoded` single-copy, `images.ts` dirty tracking, queued `submit()` capture fix, `overlays.ts` caching & fallback fixes, `CompiledStyle::check` single source parse, `TileMatrixSet`/`Projection` caching, Apple/Python FFI copy fixes | Paired session/tile replays, Wasm binary size check (raw and `gzip -9`), `pnpm -r typecheck` |
 | 4. Structural decomposition | Move `lib.rs` inline tests to submodules, extract `retained.rs` and `source.rs`, unify `render_inner`/`render_dirty_regions` dispatch, move shared binding geometry/`toStyle` into `crates/core`, Node concurrent fetches | Behavior-preserving diffs, full workspace + `wasm32-unknown-unknown` clippy `-D warnings`, cross-binding parity tests |
 | 5. Wasm binary size cuts | Erase closure generics in `collect_dirty_rects`/`collect_pass_items`/`FeatureIndex::symbols`, consolidate cold `core::slice::sort` instantiations, audit `serde_json` `float_roundtrip`, and follow up upstream in `ml-style-vm` (`LayerScan::batch_with_host` deduplication and `intl::nfd` small sort) | Stripped `ml2drender_wasm.wasm` raw and `gzip -9` diff, zero pixel diff across render-tests, paired Wasm render timing non-regression |
