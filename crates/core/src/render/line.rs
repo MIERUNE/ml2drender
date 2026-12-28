@@ -559,13 +559,20 @@ impl Dash {
         let tx = u * w - 0.5;
         let x0 = tx.floor();
         let fx = tx - x0;
-        let xi = |x: f32| (x as i64).rem_euclid(LINE_ATLAS_WIDTH as i64) as usize;
-        let (a, b) = (xi(x0), xi(x0 + 1.0));
+        let a = (x0 as i64).rem_euclid(LINE_ATLAS_WIDTH as i64) as usize;
+        // Wrap the next texel in integer space. If x0 is too large for f32 to represent
+        // x0 + 1 exactly, tx has no fractional bits and the second texel has zero weight.
+        let b = (a + 1) % LINE_ATLAS_WIDTH;
+        let row = |y: usize| self.rows[y][a] as f32 * (1.0 - fx) + self.rows[y][b] as f32 * fx;
+        // Branch on the atlas shape, which is constant across the stroke. A round cap
+        // can hit row zero too, but testing its coordinate would branch per pixel.
+        if self.n == 0 && !r.is_nan() {
+            return row(0) / 255.0;
+        }
         let r = r.clamp(0.0, (2 * self.n) as f32);
-        let y0 = r.floor() as usize;
+        let y0 = r as usize; // Clamped to nonnegative rows, so truncation gives the floor.
         let y1 = (y0 + 1).min(2 * self.n);
         let fy = r - y0 as f32;
-        let row = |y: usize| self.rows[y][a] as f32 * (1.0 - fx) + self.rows[y][b] as f32 * fx;
         (row(y0) * (1.0 - fy) + row(y1) * fy) / 255.0
     }
 }
@@ -3809,6 +3816,46 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn dash_neighbors_match_float_sampling_at_large_phases() {
+        let mut dash = make_dash(&[2., 1.], false);
+        // Compare with wrapping each texel separately after adding one in float space.
+        dash.rows[0] = std::array::from_fn(|i| i as u8);
+        let width = LINE_ATLAS_WIDTH as f32;
+        let limit = (1 << f32::MANTISSA_DIGITS) as f32 / width;
+        for u in [0.1, 1.25, limit.next_down(), limit, limit.next_up(), 2. * limit, 1e12, 1e24] {
+            for phase in [u, -u] {
+                let tx = phase * width - 0.5;
+                let x = tx.floor();
+                let f = tx - x;
+                let texel = |x: f32| (x as i64).rem_euclid(LINE_ATLAS_WIDTH as i64) as f32;
+                let expected = (texel(x) * (1. - f) + texel(x + 1.) * f) / 255.;
+                assert_eq!(dash.sample(phase, 0.), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn dash_first_row_interpolates_across_the_repeat_boundary() {
+        for round in [false, true] {
+            let dash = make_dash(&[2., 1.], round);
+            let width = LINE_ATLAS_WIDTH as f32;
+            let row = &dash.rows[0];
+            let seam = (row[LINE_ATLAS_WIDTH - 1] as f32 + row[0] as f32) * 0.5 / 255.;
+            assert!(dash.sample(0., f32::NAN).is_nan());
+            assert_eq!(dash.sample(0., -1.), seam);
+            if round {
+                let mid = (row[0] as f32 + dash.rows[1][0] as f32) * 0.5 / 255.;
+                assert_eq!(dash.sample(0.5 / width, 0.5), mid);
+            }
+            for period in [-1., 0., 1.] {
+                assert_eq!(dash.sample(period, -0.), seam);
+                assert_eq!(dash.sample(period + 0.5 / width, 0.), row[0] as f32 / 255.);
+                assert_eq!(dash.sample(period - 0.5 / width, 0.), row[LINE_ATLAS_WIDTH - 1] as f32 / 255.);
+            }
+        }
+    }
+
     #[test]
     fn zero_length_gaps_and_dashes_coalesce_adjacent_runs() {
         let dash = make_dash(&[1., 0., 2., 1., 0., 2.], false);
