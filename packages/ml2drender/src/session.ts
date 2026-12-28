@@ -124,6 +124,29 @@ function changesDownloads(before: StyleSpecification, after: StyleSpecification)
     .some(id => a[id] !== b[id] && (loads(a[id]) || loads(b[id])));
 }
 
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameValue(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const oa = a as Record<string, unknown>, ob = b as Record<string, unknown>;
+  let count = 0;
+  for (const key in oa) {
+    if (!Object.hasOwn(oa, key)) continue;
+    count++;
+    if (!Object.hasOwn(ob, key) || !sameValue(oa[key], ob[key])) return false;
+  }
+  for (const key in ob) {
+    if (!Object.hasOwn(ob, key)) continue;
+    if (--count < 0) return false;
+  }
+  return count === 0;
+}
+
 function compose(input: MapSnapshot, previous?: Composition): Composition {
   if (input.overlays !== undefined && !Array.isArray(input.overlays)) {
     throw new OverlayError('overlays', 'Expected an array of overlays');
@@ -134,10 +157,25 @@ function compose(input: MapSnapshot, previous?: Composition): Composition {
   const sameScopes = overlays.length === old.length && overlays.every((o, i) => o?.scope === old[i].scope);
   const sameStyle = before?.style === input.style && sameScopes
     && overlays.every((o, i) => o.style === old[i].style && o.beforeId === old[i].beforeId);
-  const sameState = before && before.globalState === input.globalState && before.featureState === input.featureState
-    && sameScopes && overlays.every((o, i) => o.globalState === old[i].globalState && o.featureState === old[i].featureState);
+  const sameGlobalState = !!before && before.globalState === input.globalState
+    && sameScopes && overlays.every((o, i) => o.globalState === old[i].globalState);
+  const sameFeatureState = !!before && before.featureState === input.featureState
+    && sameScopes && overlays.every((o, i) => o.featureState === old[i].featureState);
   const { style, diagnostics } = previous && sameStyle ? previous : composeStyle(input, previous?.style);
-  const state = previous && sameState ? previous.state : coreState(composeState(input), 'captured');
+  let state: CoreState;
+  if (previous && sameGlobalState && sameFeatureState) {
+    state = previous.state;
+  } else if (previous && (sameGlobalState || sameFeatureState)) {
+    const partial = composeState(input, { global: !sameGlobalState, feature: !sameFeatureState });
+    state = {
+      globalState: sameGlobalState ? previous.state.globalState
+        : coreState({ globalState: partial.globalState }, 'captured').globalState,
+      featureState: sameFeatureState ? previous.state.featureState
+        : coreState({ featureState: partial.featureState }, 'captured').featureState,
+    };
+  } else {
+    state = coreState(composeState(input), 'captured');
+  }
   return { input, style, state, diagnostics };
 }
 
@@ -246,9 +284,14 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       path = 'images';
       const images = captureImages(next.images, base?.images, immutable);
       const queued = pending?.input;
-      const repeated = queued && capture(input, queued) as MapSnapshot;
+      const sameStyle = !!queued && sameValue(input.style, queued.style) && sameValue(input.overlays, queued.overlays);
       const sameImages = equalImages(images, pending?.images);
-      if (pending && sameImages && repeated === queued) return pending.promise;
+      if (pending && sameImages && sameStyle
+        && sameValue(input.view, queued.view)
+        && sameValue(input.globalState, queued.globalState)
+        && sameValue(input.featureState, queued.featureState)) {
+        return pending.promise;
+      }
       if (current && input === current.input && images === current.images) {
         // Returning to A while B is pending must also cancel B.
         cancel('superseded');
@@ -265,7 +308,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       // Only the style and images can still fail. Keep an unvalidated B as a fallback for C,
       // unless both would pass or fail together. A long wait then holds one entry per style.
       let fallback = pending;
-      if (fallback && sameImages && repeated!.style === queued!.style && repeated!.overlays === queued!.overlays) {
+      if (fallback && sameImages && sameStyle) {
         fallback.resolve({ status: 'superseded' });
         fallback = fallback.fallback;
       }

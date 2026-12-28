@@ -207,6 +207,7 @@ interface Core {
   createdAt: number;
   active: number;
   sharingViews?: boolean;
+  hasExportSource: boolean;
   retired: boolean;
   subscriptions?: Map<Promise<void>, Subscription>;
   backgroundErrors?: Map<string, unknown>;
@@ -373,6 +374,14 @@ const PART_BYTES = 1 << 20;
 const WOFF2_SIGNATURE = 0x774f4632; // wOF2
 
 function withBytes<T>(w: WasmExports, bytes: Uint8Array, call: (ptr: number, len: number) => T): T {
+  if (bytes.length === 0) {
+    try {
+      return call(0, 0);
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
+      throw error;
+    }
+  }
   const ptr = w.alloc(bytes.length);
   new Uint8Array(w.memory.buffer, ptr, bytes.length).set(bytes);
   try {
@@ -926,10 +935,10 @@ class WasmBackend implements Backend {
   }
 
   /** Point a core at `view`. */
-  private setView(handle: number, view: CoreView | CoreBox) {
+  private setView(handle: number, view: CoreView | CoreBox, projjsonBytes?: Uint8Array) {
     if (!('projjson' in view)) return this.wasm.renderer_set_view(handle, ...viewArgs(view));
     const { bbox, bearing, width, height, pixelRatio, margin, tiled } = view;
-    const ok = this.withText(view.projjson, (ptr, len) =>
+    const ok = this.withBytes(projjsonBytes ?? encoder.encode(view.projjson), (ptr, len) =>
       this.wasm.renderer_set_projected_view(handle, ptr, len, ...bbox, bearing, width, height, pixelRatio, margin, Number(tiled)));
     check(this.wasm, ok);
   }
@@ -996,13 +1005,17 @@ class WasmBackend implements Backend {
         w.renderer_reuse_projected_views(core.handle, 1);
         core.sharingViews = true;
       }
+      const projjsonBytes = 'projjson' in view ? encoder.encode(view.projjson) : undefined;
       // Other renders may move the camera while this one awaits resources.
       for (let round = 0; ; round++) {
         throwIfAborted(signal);
         this.assertUsable();
-        this.setView(core.handle, view);
+        this.setView(core.handle, view, projjsonBytes);
         if (state !== undefined) this.setState(core, state);
-        check(this.wasm, this.withBytes(source, (ptr, len) => w.renderer_set_export_source(core.handle, ptr, len)));
+        if (source.length > 0 || core.hasExportSource) {
+          check(this.wasm, this.withBytes(source, (ptr, len) => w.renderer_set_export_source(core.handle, ptr, len)));
+          core.hasExportSource = source.length > 0;
+        }
         w.renderer_set_ticket(core.handle, ticket);
         if (this.ideographs && !source.length) this.drawIdeographs(core, this.ideographs);
         const urlCount = w.renderer_needs(core.handle);
@@ -1149,7 +1162,8 @@ class WasmBackend implements Backend {
         if (created.glyphWaiters) for (const draw of created.glyphWaiters) draw.remember(url, bytes);
         const format = bytes && this.hostImages?.format(bytes);
         const losslessWebp = format === 'image/webp' && isSimpleLosslessWebp(bytes!);
-        const wanted = format && withText(w, url, (ptr, len) =>
+        const urlBytes = encoder.encode(url);
+        const wanted = format && withBytes(w, urlBytes, (ptr, len) =>
           [...waiters.keys()].some(target => {
             if (released(target)) return false;
             const kind = w.renderer_wants_pixels?.(target.handle, ptr, len) ?? 0;
@@ -1157,7 +1171,7 @@ class WasmBackend implements Backend {
           }));
         const image = wanted ? await this.hostImages!.decode(bytes!, format!, controller.signal) : undefined;
         if (cancelled()) return;
-        withText(w, url, (urlPtr, urlLen) => {
+        withBytes(w, urlBytes, (urlPtr, urlLen) => {
           const providePart = w.renderer_provide_part;
           if (bytes && bytes.length > PART_BYTES && providePart &&
               new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0) === WOFF2_SIGNATURE) {
@@ -1324,7 +1338,10 @@ class WasmBackend implements Backend {
     try {
       const editsJson = this.snapshot.replay;
       if (editsJson) check(w, this.withText(editsJson, (ptr, len) => this.wasm.renderer_apply_layer_edits(handle, ptr, len)));
-      const core = { handle, createdAt: this.clock(), active: 0, retired: false, uses: 0, pending, pendingGlyphs, lastGlobalState: null };
+      const core: Core = {
+        handle, createdAt: this.clock(), active: 0, hasExportSource: false, retired: false,
+        uses: 0, pending, pendingGlyphs, lastGlobalState: null,
+      };
       if (this.images) this.writeImages(core, this.images);
       return core;
     } catch (error) {
