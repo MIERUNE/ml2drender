@@ -90,7 +90,9 @@ export async function checkSourceFilters({ init, createMapSession }: Entry): Pro
   await assert.rejects(render({ sourceFilters: { s: ['unknown'] } }), /source "s"/);
   await assert.rejects(render({ sourceFilters: { s: ['<', ['pitch'], 10] } }), /pitch/);
   const legacy = { ...style, layers: [{ ...style.layers[0], filter: ['==', 'class', null] } as any] };
-  await assert.rejects(render({ sourceFilters }, legacy), /layer "a"/);
+  assert.deepEqual(drawn(await render({ sourceFilters: { s: true } }, legacy)), drawn(await render({}, legacy)));
+  assert.deepEqual(drawn(await render({ sourceFilters }, legacy)), []);
+  assert.deepEqual(drawn(await render({ sourceFilters: { s: ['==', 'class', null] } })), []);
   console.log('ok: source filters');
 }
 
