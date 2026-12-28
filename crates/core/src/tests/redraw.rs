@@ -2337,6 +2337,22 @@ fn dirty_share(r: &Renderer) -> Option<f64> {
 }
 
 #[test]
+fn partial_redraw_restores_the_same_background_as_a_full_draw() {
+    for color in ["#345678", "rgba(12,34,56,0.5)"] {
+        let mut style = recolor_style(0.);
+        style["layers"][0]["paint"]["background-color"] = serde_json::json!(color);
+        let mut r = Renderer::new(&style.to_string(), recolor_view()).unwrap();
+        r.set_paint_property("area", "fill-color", "red").unwrap();
+        r.render().unwrap();
+        r.set_paint_property("area", "fill-opacity", 0.).unwrap();
+        let partial = r.render_output(0).unwrap();
+        assert!(matches!(&partial, FrameOutput::Retained(_, Some(update)) if !update.rects.is_empty()));
+        r.invalidate_frame();
+        assert!(partial.as_bytes() == r.render().unwrap(), "{color}");
+    }
+}
+
+#[test]
 fn recoloring_a_small_layer_repaints_only_its_shapes() {
     let mut r = Renderer::new(&recolor_style(0.0).to_string(), recolor_view()).unwrap();
     r.render().unwrap();

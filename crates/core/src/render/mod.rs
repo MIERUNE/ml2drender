@@ -334,6 +334,7 @@ pub struct Ctx<'a> {
     pub script_check: &'a (dyn Fn(&str) -> bool + Sync),
     pub images: &'a crate::sprite::ImageMap,
     global_state: Option<&'a ex::GlobalState>,
+    pub(crate) source_state: Option<ex::GlobalState>,
     feature_states: Option<&'a FeatureStates>,
     // A context borrows one immutable transform and lives for one render. Keeping the
     // cache here avoids stale masks after a camera clamp or a change in resolved tiles.
@@ -344,6 +345,9 @@ pub struct Ctx<'a> {
     dems: RefCell<DemTiles>,
     /// `rotations` by tile.
     rotations: RefCell<HashMap<RenderTile, Rc<RotationGrid>>>,
+    // One slot per wire feature, shared by layers reading the same source and MVT layer.
+    // A bounded scan or a layer batch can leave rows unevaluated for a later layer.
+    source_matches: RefCell<SourceMatches>,
     /// One result per source layer and tile. RenderTile includes the filter zoom.
     filter_matches: RefCell<HashMap<(usize, RenderTile), ex::plan::Matches>>,
     /// `(tile_smoothness, tile_screen_quad)` by tile.
@@ -541,6 +545,8 @@ impl BucketKey {
 /// Camera-independent bucket data of one tile, by layout group. It lives as long as the tile's
 /// data stays cached, so later renders of other views reuse it.
 pub type TileBuckets = RefCell<HashMap<BucketKey, Rc<dyn std::any::Any>>>;
+
+type SourceMatches = HashMap<(usize, RenderTile, String), Vec<Option<bool>>>;
 
 /// A tile's features for one style layer, with its clip mask.
 pub struct TileFeatures<'a> {
@@ -762,11 +768,13 @@ impl<'a> Ctx<'a> {
             #[cfg(feature = "font-faces")]
             script_check: &crate::symbol::is_supported_script,
             global_state: None,
+            source_state: None,
             feature_states: None,
             masks: RefCell::new(HashMap::default()),
             tiles_inside: RefCell::new(HashMap::default()),
             dems: RefCell::new(HashMap::default()),
             rotations: RefCell::default(),
+            source_matches: RefCell::default(),
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
             cubics: RefCell::default(),
@@ -1235,25 +1243,43 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    // Edits can inspect both the old and new value at the same index. Only bucket scans
+    // of immutable tiles can share results by row.
+    fn passes_filters(&self, layer: &Layer, zoom: f64, feature: &ex::Feature, row: &ex::spatial::SpatialRow) -> bool {
+        layer.source_filter.as_ref().is_none_or(|source| {
+            source.expression.evaluate_spatial(&self.source_context(zoom).with_feature(feature), row).is_truthy()
+        }) && layer.filter().is_none_or(|filter| {
+            filter.evaluate_spatial(&self.eval_context(zoom).with_feature(feature), row).is_truthy()
+        })
+    }
+
+    fn source_context(&self, zoom: f64) -> ex::EvalContext<'a> {
+        let ctx = self.eval_context(zoom);
+        match &self.source_state {
+            Some(state) => ctx.with_global_state(state.clone()),
+            None => ctx,
+        }
+    }
+
     /// Prepare one source feature `index` in `tf` as a `BucketFeature`, returning `None` if
-    /// excluded by `layer.filter()`.
+    /// excluded by either filter.
     pub(crate) fn prepare_bucket_feature(
         &self,
         layer: &Layer,
         tf: &TileFeatures,
         index: usize,
     ) -> Option<BucketFeature> {
-        self.prepare_feature(layer, tf, index, layer.filter().map(|f| &**f))
+        self.prepare_feature(layer, tf, index, true)
     }
 
-    /// `prepare_bucket_feature` with another filter, or none.
+    /// `prepare_bucket_feature`, applying the layer's and the source's filters only if `filtered`.
     #[inline]
     pub(crate) fn prepare_feature(
         &self,
         layer: &Layer,
         tf: &TileFeatures,
         index: usize,
-        filter: Option<&ex::Expression>,
+        filtered: bool,
     ) -> Option<BucketFeature> {
         let f = tf.layer.features.get(index)?;
         let zoom = tf.tile.overscaled_z as f64;
@@ -1265,11 +1291,8 @@ impl<'a> Ctx<'a> {
         feature.geometry_type = Some(geometry_type(f.ty));
         let input = HostShape { geometry: &f.geometry, ty: f.ty, scale, tile: canonical };
         let row = ex::spatial::SpatialRow::new(index, &input);
-        if let Some(filter) = filter {
-            let ctx = self.eval_context(zoom).with_feature(&feature);
-            if !filter.evaluate_spatial(&ctx, &row).is_truthy() {
-                return None;
-            }
+        if filtered && !self.passes_filters(layer, zoom, &feature, &row) {
+            return None;
         }
         let needs_geometry = self
             .bucket_inputs
@@ -1314,7 +1337,25 @@ impl<'a> Ctx<'a> {
             .bucket_inputs
             .and_then(|b| b.get(&layer.bucket_id))
             .map_or_else(|| BucketInputs::retains_geometry(layer), |g| g.geometry_readers != 0);
+        let mut cache;
+        let mut source_cache = if let Some(source) = &layer.source_filter {
+            cache = self.source_matches.borrow_mut();
+            let rows = cache
+                .entry((source.index, tf.tile, tf.layer.name.clone()))
+                .or_insert_with(|| vec![None; tf.layer.features.len()]);
+            Some((&source.expression, rows))
+        } else {
+            None
+        };
         let mut prepare = |index: usize, accepted: bool| {
+            let pending = match &mut source_cache {
+                Some((filter, rows)) => match rows[index] {
+                    Some(false) => return,
+                    Some(true) => None,
+                    None => Some((*filter, &mut rows[index])),
+                },
+                None => None,
+            };
             let f = &tf.layer.features[index];
             let mut id = f.id.clone();
             let mut feature = ex::Feature::new(f.properties.clone());
@@ -1322,6 +1363,14 @@ impl<'a> Ctx<'a> {
             feature.geometry_type = Some(geometry_type(f.ty));
             let input = HostShape { geometry: &f.geometry, ty: f.ty, scale, tile: canonical };
             let row = ex::spatial::SpatialRow::new(index, &input);
+            if let Some((source, slot)) = pending {
+                let ctx = self.source_context(zoom).with_feature(&feature);
+                let pass = source.evaluate_spatial(&ctx, &row).is_truthy();
+                *slot = Some(pass);
+                if !pass {
+                    return;
+                }
+            }
             if !accepted && let Some(filter) = filter {
                 let ctx = self.eval_context(zoom).with_feature(&feature);
                 if !filter.evaluate_spatial(&ctx, &row).is_truthy() {
@@ -1823,7 +1872,7 @@ pub(crate) fn layer_paint_translate(layer: &Layer, ctx: &Ctx, tile: &RenderTile)
 
 /// Evaluate conservative physical-pixel paint padding for one matched source feature `f` in `layer`.
 ///
-/// Returns `Ok(None)` when `f` is excluded by `layer.filter()`, `Ok(Some(pad_px))` with the
+/// Returns `Ok(None)` when `f` is excluded by either filter, `Ok(Some(pad_px))` with the
 /// conservative paint padding under the current `ctx` state, or `Err(())` when the layer is
 /// ineligible (transitioning, unsupported type, or non-finite size).
 #[allow(clippy::too_many_arguments)]
@@ -1849,12 +1898,8 @@ pub(crate) fn feature_layer_paint_pad_px(
     feature.geometry_type = Some(geometry_type(f.ty));
     let input = HostShape { geometry: &f.geometry, ty: f.ty, scale, tile: canonical };
     let row = ex::spatial::SpatialRow::new(feat_index, &input);
-    if let Some(filter) = layer.filter() {
-        let zoom = tile.overscaled_z as f64;
-        let eval_ctx = ctx.eval_context(zoom).with_feature(&feature);
-        if !filter.evaluate_spatial(&eval_ctx, &row).is_truthy() {
-            return Ok(None);
-        }
+    if !ctx.passes_filters(layer, tile.overscaled_z as f64, &feature, &row) {
+        return Ok(None);
     }
     let needs_geometry = ctx
         .bucket_inputs
@@ -3336,6 +3381,56 @@ mod tests {
         assert_eq!(by_id.len(), 1);
         assert_eq!(by_id[0].index, 1);
         assert_eq!(ctx.filter_matches.borrow().len(), 1);
+    }
+
+    #[test]
+    fn source_matches_are_lazy_and_scoped_to_one_tile_layer() {
+        use serde_json::json;
+        let doc = json!({
+            "version":8, "ml2drender:source-filters":{"s":["==",["id"],1],"other":false},
+            "sources":{"s":{"type":"vector","tiles":["t"]},"other":{"type":"vector","tiles":["u"]}},
+            "layers":[
+                {"id":"a","source":"s","source-layer":"a","type":"circle"},
+                {"id":"again","source":"s","source-layer":"a","type":"circle","filter":["has","x"]},
+                {"id":"b","source":"s","source-layer":"b","type":"circle"},
+                {"id":"other","source":"other","source-layer":"a","type":"circle"}
+            ]
+        });
+        let compiled = crate::CompiledStyle::compile(&doc.to_string()).unwrap();
+        let layers = &compiled.style.layers;
+        let transform = Transform::new([0., 0.], 0., 0., 32., 32., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let points = |name: &str, ids: [i32; 2]| mvt::Layer {
+            name: name.into(),
+            extent: 4096,
+            features: ids
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    let Value::Object(o) = Value::from_json(&json!({"x": i})) else { unreachable!() };
+                    mvt::Feature {
+                        id: Some(mvt::FeatureId::Number(id as f64)),
+                        ty: GeomType::Point,
+                        properties: ex::Properties::Object(o),
+                        geometry: mvt::Geometry::from_paths(vec![vec![[10 * i as i32, 0]]]),
+                    }
+                })
+                .collect(),
+        };
+        let a = points("a", [2, 1]);
+        let b = points("b", [1, 2]);
+        let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &a, buckets: None };
+        assert!(ctx.bucket_features_in_bounds(&layers[0], &tf, None, Some([0, 0, 2, 2])).is_empty());
+        assert_eq!(ctx.source_matches.borrow().values().next().unwrap(), &[Some(false), None]);
+        let indices = |i: usize, tile: &TileFeatures| {
+            ctx.bucket_features(&layers[i], tile, None).iter().map(|f| f.index).collect::<Vec<_>>()
+        };
+        assert_eq!(indices(1, &tf), [1]);
+        assert_eq!(ctx.source_matches.borrow().len(), 1);
+        assert!(indices(3, &tf).is_empty());
+        assert_eq!(indices(2, &TileFeatures { layer: &b, ..tf }), [0]);
+        assert_eq!(ctx.source_matches.borrow().len(), 3);
     }
 
     #[test]

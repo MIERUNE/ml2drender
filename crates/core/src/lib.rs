@@ -16,6 +16,7 @@ mod cache_profile;
 #[cfg(test)]
 #[path = "../examples/support/camera.rs"]
 mod camera;
+mod draw_view;
 mod edits;
 mod failures;
 pub use failures::ResourceFailure;
@@ -1052,26 +1053,30 @@ impl CompiledStyle {
     /// `ml2drender:source-filters`. A layer then draws the features passing both its own filter and its source's, also
     /// after layer edits. Exported tiles are not filtered.
     pub fn compile(style_json: &str) -> Result<Self, Error> {
-        Self::compile_using(style_json, false, style::Style::parse)
+        Self::compile_using(style_json, false, style::Style::parse_with_filters)
     }
 
     /// Snapshot host glyphs before running inline source filters. A change of
     /// host or font set needs a new compiled style. No font data is global.
     #[cfg(feature = "font-faces")]
     pub fn compile_with_local_glyphs(style_json: &str, glyphs: &LocalGlyphs) -> Result<Self, Error> {
-        Self::compile_using(style_json, false, |json| {
-            let mut style = style::Style::parse(json);
+        Self::compile_using(style_json, false, |json, filters| {
+            let mut style = style::Style::parse_with_filters(json, filters)?;
             symbol::opentype::FontFaces::attach(&mut style, glyphs);
-            style
+            Ok(style)
         })
     }
 
-    fn compile_using(style_json: &str, checked: bool, parse: impl FnOnce(J) -> style::Style) -> Result<Self, Error> {
+    fn compile_using(
+        style_json: &str,
+        checked: bool,
+        parse: impl FnOnce(J, serde_json::Map<String, J>) -> Result<style::Style, Error>,
+    ) -> Result<Self, Error> {
         let mut json: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
         if checked {
             Self::check_document(&json, |_| true)?;
         }
-        let source_filters = source_filters::SourceFilters::apply(&mut json)?;
+        let source_filters = source_filters::SourceFilters::take(&mut json)?;
         let mut sources = HashMap::default();
         let mut promote_ids: HashMap<String, PromoteId> = HashMap::default();
         // Moved out of the style, which keeps only what layers need; raw source JSON and inline
@@ -1099,7 +1104,7 @@ impl CompiledStyle {
         // Inline GeoJSON filters can consult the style's font declarations.
         // Otherwise release the source JSON before allocating the layer plans.
         #[cfg(feature = "font-faces")]
-        let mut style = parse(json);
+        let mut style = parse(json, source_filters)?;
         #[cfg(feature = "font-faces")]
         let script_check = style.script_check();
         #[cfg(not(feature = "font-faces"))]
@@ -1122,7 +1127,7 @@ impl CompiledStyle {
             sources.insert(id, source);
         }
         #[cfg(not(feature = "font-faces"))]
-        let mut style = parse(json);
+        let mut style = parse(json, source_filters)?;
         let mut consumers = HashMap::default();
         for layer in &mut style.layers {
             let spec = &layer.spec;
@@ -1143,6 +1148,9 @@ impl CompiledStyle {
                     .fold(f64::NEG_INFINITY, f64::max);
                 let queryable = layers.iter().any(|l| query::supports_layer(l.layer_type()));
                 let mut keys = PropertyKeys::for_layers(layers);
+                if let Some(filter) = style.source_filters.get(id) {
+                    filter.include_properties(&mut keys);
+                }
                 // Promotion and the cluster fallback read keys outside expressions.
                 if let (PropertyKeys::Known(keys), Some(id)) = (&mut keys, promote) {
                     keys.extend([id.to_owned(), "cluster".into(), "cluster_id".into()]);
@@ -1153,7 +1161,6 @@ impl CompiledStyle {
         }
         style.promote_ids = Rc::new(promote_ids);
         style.identity_proj = identity_proj;
-        style.source_filters = source_filters.map(Rc::new);
         Ok(Self { style: Rc::new(style), sources })
     }
 }
@@ -1258,7 +1265,7 @@ impl Renderer {
     /// Validate and initialize a session base style from one JSON parse.
     /// Ordinary rendering via [`Renderer::new`] remains lenient.
     pub fn new_checked(style_json: &str, view: View) -> Result<Self, Error> {
-        let compiled = CompiledStyle::compile_using(style_json, true, style::Style::parse)?;
+        let compiled = CompiledStyle::compile_using(style_json, true, style::Style::parse_with_filters)?;
         Ok(Self::build(compiled.style, compiled.sources, view))
     }
 
@@ -1733,7 +1740,8 @@ impl Renderer {
 
     /// Override `["global-state", ...]` values for subsequent renders. Keys absent from `state`
     /// still fall back to the style's declared `state` defaults; `None` restores all defaults.
-    /// GeoJSON source filters and cluster properties read `global-state` as null, as in GL JS.
+    /// Host source filters use the same overrides as layers. The GeoJSON source's own
+    /// `filter` and cluster properties read `global-state` as null, as in GL JS.
     /// Clears cached layer buckets only for layout groups whose filter or layout reads a changed
     /// key (and label plans when a symbol layer's filter, layout, or visibility reads a changed
     /// key), keeping paint-only updates bucket-warm along with decoded tiles, sprites and glyphs.
@@ -3035,6 +3043,7 @@ impl Renderer {
             ctx.keep_label_text = self.label_reports;
         }
         ctx.text_quality = self.text_quality;
+        ctx.source_state = self.style.source_filters.state(self.global_state.as_ref());
         #[cfg(feature = "scene-capture")]
         {
             ctx.cells = self.active_cells();
@@ -3757,85 +3766,35 @@ impl Renderer {
         if let Some(oldest) = evict_before {
             self.evict(oldest);
         }
-        let t = &self.transform;
-        let visible_ctx = self.eval_context(t.zoom);
+        let visible_ctx = self.eval_context(self.transform.zoom);
         let mut visible: Vec<bool> = self.style.layers.iter().map(|l| !l.is_hidden(&visible_ctx)).collect();
-        // In a projected view the Mercator picture (rasters and DEMs) is warped into `out` before
-        // each layer drawn directly (and at the end); those layers are drawn with `out_ctx`.
-        let warp = self.active_warp().cloned();
-        let has_heatmap =
-            self.style.layers.iter().zip(&visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap);
-        // Resolve sources and place labels on the padded view. Only the drawing
-        // camera loses the margin. Heatmaps still need their surrounding samples.
-        let compact = warp.is_none() && self.view.margin != 0 && !has_heatmap;
-        let compact_projected = warp.as_ref().is_some_and(|w| w.margin != 0) && !has_heatmap;
-        let draw_warp = match &warp {
-            Some(w) if compact_projected => Some(Rc::new(w.without_margin())),
-            other => other.clone(),
-        };
-        let inner_view = compact.then(|| {
-            let mut view = t.clone();
-            view.set_margin(0);
-            view
-        });
-        let t = inner_view.as_ref().unwrap_or(t);
-        let [w, h] = t.pixel_size();
-        let margin = if compact { 0 } else { (self.view.margin as f64 * t.pixel_ratio).round() as usize };
-        let direct_raster = |l: &style::Layer| {
-            warp.is_some()
-                && l.layer_type() == &LayerType::Raster
-                && l.source()
-                    .and_then(|s| self.sources.get(s))
-                    .is_some_and(|src| matches!(src.data, Data::Tiled(_) | Data::Image { .. }))
-        };
-        let direct = |l: &style::Layer| {
-            warp.is_some()
-                && (matches!(
-                    l.layer_type(),
-                    LayerType::Symbol
-                        | LayerType::Fill
-                        | LayerType::Line
-                        | LayerType::Circle
-                        | LayerType::Background
-                        | LayerType::Heatmap
-                        | LayerType::Hillshade
-                        | LayerType::ColorRelief
-                ) || direct_raster(l))
-        };
-        // The Mercator picture, unless a projected view has no layer drawn in it.
-        let mercator_drawn = warp.is_none() || self.style.layers.iter().zip(&visible).any(|(l, v)| *v && !direct(l));
-        #[cfg(feature = "scene-capture")]
-        let capturing_scene = self.scene_capture;
-        #[cfg(not(feature = "scene-capture"))]
-        let capturing_scene = false;
+        let retained = self.retained_frame.take();
+        let view = draw_view::DrawView::new(self, &visible);
+        let [w, h] = view.size;
         let settled_animations = !animation.as_ref().is_some_and(|(f, _)| f.pending) && self.can_retain_transitions();
-        let clear = {
-            let ctx = self.ctx_for(t);
-            let out_transform = draw_warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
-            let out_ctx = out_transform.as_ref().map(|ot| self.ctx_for(ot));
-            let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
-            self.style.layers.first().filter(|l| visible[0] && l.layer_type() == &LayerType::Background).and_then(|l| {
-                match &draw_warp {
-                    None => render::background_clear(l, &ctx, w, h),
-                    Some(dw) => render::background_clear(l, out_ctx, dw.size[0], dw.size[1]),
-                }
-            })
-        };
         // Check the view and visible layers once. Placement and drawing can still
         // start fades, so only a settled result may become the next retained frame.
         let can_retain = prepare.is_none() && settled_animations && self.dirty_region_eligible(w, h);
-        if let Some(mut rf) = self.retained_frame.take()
+        if let Some(mut rf) = retained
             && can_retain
             && prefix.is_none()
             && self.prepare_redraw(&mut rf, w, h, index.is_some(), animation.is_some())
         {
-            return Ok(self.render_dirty_regions(rf, &visible, clear, raster_animation, index));
+            return Ok(self.render_dirty_regions(rf, &visible, raster_animation, index));
         }
-        let t = inner_view.as_ref().unwrap_or(&self.transform);
+        let t = view.camera.as_ref();
+        let draw_warp = view.warp.as_deref();
+        let mercator_drawn = draw_warp.is_none()
+            || self.style.layers.iter().zip(&visible).any(|(layer, visible)| *visible && !self.draws_directly(layer));
+        #[cfg(feature = "scene-capture")]
+        let capturing_scene = self.scene_capture;
+        #[cfg(not(feature = "scene-capture"))]
+        let capturing_scene = false;
         let ctx = self.ctx_for(t);
-        let out_transform = draw_warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
+        let out_transform = view.warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
         let out_ctx = out_transform.as_ref().map(|ot| self.ctx_for(ot));
         let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
+        let clear = self.frame_clear(&visible, out_ctx, view.output_size());
         let mut frame = FrameTiles::default();
         if let Some(base) = &mut pan
             && let Some(scroll) = base.pending.take()
@@ -3879,45 +3838,8 @@ impl Renderer {
                 .map(|(i, px)| (*i, px))
         });
         let start = prefix.as_ref().map_or_else(|| background.map_or(0, |(i, _)| i), |base| base.next_layer);
-        // A heatmap can still need its margin, or a fade can supply pixels.
-        // Drop a mismatched reservation before allocating any other target.
-        let [ow, oh] = draw_warp.as_ref().map_or([w, h], |dw| dw.size);
-        let mut reserved = space.filter(|v| background.is_none() && v.pixels.capacity() == ow * oh);
-        // Restore pixels only in the final drawing target. The intermediate
-        // Mercator picture may have a different resolution and margin.
-        let mut output = |w, h| match background {
-            Some((_, pixels)) => render::raster::Target::from_pixels(w, h, pixels.clone()),
-            None => match reserved.take() {
-                Some(FrameSpace { mut pixels, depth, .. }) => {
-                    pixels.resize(w * h, clear.unwrap_or_default());
-                    let mut target = render::raster::Target::from_pixels(w, h, pixels);
-                    target.occ = depth;
-                    target
-                }
-                None => render::raster::Target::cleared(w, h, clear.unwrap_or_default()),
-            },
-        };
-        let mut target = if let Some(base) = prefix {
-            render::raster::Target::from_pixels(w, h, base.pixels)
-        } else if warp.is_none() {
-            output(w, h)
-        } else if mercator_drawn {
-            render::raster::Target::new(w, h)
-        } else {
-            render::raster::Target::new(0, 0)
-        };
-        // Triangles skip the margin, which is cropped. Not the Mercator picture of a projected
-        // view: the warp reads it around each output pixel.
-        let inner =
-            |t: &mut render::raster::Target, m: usize| t.clip = [m, m, t.w.saturating_sub(m), t.h.saturating_sub(m)];
-        if warp.is_none() {
-            inner(&mut target, margin);
-        }
-        let mut out = draw_warp.as_ref().map(|dw| {
-            let mut o = output(dw.size[0], dw.size[1]);
-            inner(&mut o, dw.margin);
-            o
-        });
+        let (mut target, mut out) =
+            view.targets(mercator_drawn, prefix, background.map(|(_, px)| px.as_slice()), space, clear);
         #[cfg(feature = "scene-capture")]
         if self.scene_capture {
             let (sw, sh) = out.as_ref().map_or((target.w, target.h), |o| (o.w, o.h));
@@ -3933,25 +3855,14 @@ impl Renderer {
         } else {
             Vec::new()
         };
-        let placement_transform =
-            compact_projected.then(|| self.transform.reprojected(Rc::clone(warp.as_ref().unwrap())));
-        let placement_ctx =
-            if compact { Some(self.ctx()) } else { placement_transform.as_ref().map(|pt| self.ctx_for(pt)) };
-        let placement_margin = if compact {
-            self.transform.margin()
-        } else if compact_projected {
-            let pw = warp.as_ref().unwrap();
-            pw.margin as f64 / pw.pixel_ratio
-        } else {
-            0.0
-        };
+        let placement_margin = view.placement.as_deref().map_or(0.0, Transform::margin);
         let mut placed = if prepare.is_some() {
             symbol::fade::Placed::default()
         } else {
-            animation
-                .as_ref()
-                .and_then(|(f, _)| f.placed.clone())
-                .unwrap_or_else(|| self.place_symbols(placement_ctx.as_ref().unwrap_or(out_ctx), &mut frame))
+            animation.as_ref().and_then(|(f, _)| f.placed.clone()).unwrap_or_else(|| {
+                let placement = view.placement.as_deref().map(|t| self.ctx_for(t));
+                self.place_symbols(placement.as_ref().unwrap_or(out_ctx), &mut frame)
+            })
         };
         let mut save = None;
         if let Some((fades, time)) = &mut animation {
@@ -3968,7 +3879,7 @@ impl Renderer {
                 && start == 0
                 && index.is_none()
                 && !capturing_scene
-                && draw_warp.as_ref().is_none_or(|w| w.is_globe() && !mercator_drawn)
+                && draw_warp.is_none_or(|w| w.is_globe() && !mercator_drawn)
                 && out.as_ref().unwrap_or(&target).px.len() <= 4 * 1024 * 1024
                 && !self.style.layers.iter().any(|l| l.layer_type() == &LayerType::Heatmap)
             {
@@ -3986,7 +3897,7 @@ impl Renderer {
         // Never bake later opaque layers into the snapshot. After resuming, draw
         // all remaining layers in style order without a depth buffer.
         let opaque_visible = prepare.as_ref().map_or(&visible[..], |(stop, _)| &visible[..*stop]);
-        let opaque_drawn = match &draw_warp {
+        let opaque_drawn = match draw_warp {
             None if start != 0 => vec![false; self.style.layers.len()],
             None => self.opaque_pass(&mut target, &ctx, opaque_visible, &mut frame, clear.is_some()),
             Some(_) => {
@@ -4000,9 +3911,8 @@ impl Renderer {
         let used_depth = !target.occ.is_empty();
         // Only layers strictly below the highest occluder can be hidden.
         let top_opaque = opaque_drawn.iter().rposition(|&drawn| drawn).unwrap_or(0);
-        // In a projected view, layers drawn from vertices go straight into `out` (through `out_ctx`).
-        // Rasters and DEMs are drawn in Mercator into `target`, which is warped into
-        // `out` before the next layer drawn directly, and at the end.
+        // Composite any intermediate Mercator pixels before the next direct layer
+        // and once more at the end. Direct rasters and DEMs already draw into `out`.
         let mut warped_pending = false;
         // Without `keep_buckets`: the last layer drawing each (source, layout group)'s buckets.
         let mut last_bucket_use: HashMap<(&str, usize), (usize, bool)> = HashMap::default();
@@ -4023,13 +3933,11 @@ impl Renderer {
         // Anti-alias non-globe projection domain boundaries once immediately after the last visible
         // surface layer (non-`Circle` / non-`Symbol`), so interleaved surface layers above earlier
         // markers are still covered while top markers/labels stay crisp and unclipped.
-        let boundary_aa_before =
-            draw_warp.as_ref().filter(|w| !w.is_globe() && !w.all_valid && !w.is_empty()).and_then(|_| {
-                self.style.layers.iter().enumerate().skip(start).rev().find_map(|(idx, l)| {
-                    (visible[idx] && !matches!(l.layer_type(), LayerType::Circle | LayerType::Symbol))
-                        .then_some(idx + 1)
-                })
-            });
+        let boundary_aa_before = draw_warp.filter(|w| !w.is_globe() && !w.all_valid && !w.is_empty()).and_then(|_| {
+            self.style.layers.iter().enumerate().skip(start).rev().find_map(|(idx, l)| {
+                (visible[idx] && !matches!(l.layer_type(), LayerType::Circle | LayerType::Symbol)).then_some(idx + 1)
+            })
+        });
         let mut boundary_aa_done = false;
         // Only layers drawn in the opaque pass need distinct depths. A cleared
         // background, if present, is removed from this count at index zero.
@@ -4065,7 +3973,7 @@ impl Renderer {
             }
             if boundary_aa_before == Some(i)
                 && !boundary_aa_done
-                && let (Some(wp), Some(o)) = (&draw_warp, &mut out)
+                && let (Some(wp), Some(o)) = (draw_warp, &mut out)
             {
                 if warped_pending {
                     wp.composite(&mut target, t, o);
@@ -4094,7 +4002,7 @@ impl Renderer {
             if !visible[i] {
                 continue;
             }
-            let direct = direct(layer);
+            let direct = draw_warp.is_some() && self.draws_directly(layer);
             // A skipped raster must not split a pending Mercator picture or allocate a blend target.
             let raster = if layer.layer_type() == &LayerType::Raster {
                 let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
@@ -4109,13 +4017,13 @@ impl Renderer {
             {
                 scene.require_raster(i);
             }
-            let blended_raster = warp.is_some()
+            let blended_raster = draw_warp.is_some()
                 && raster.as_ref().is_some_and(|(_, _, blend)| *blend != render::raster::LayerBlend::Normal);
-            if let (Some(wp), Some(o), true) = (&draw_warp, &mut out, (direct || blended_raster) && warped_pending) {
+            if let (Some(wp), Some(o), true) = (draw_warp, &mut out, (direct || blended_raster) && warped_pending) {
                 wp.composite(&mut target, t, o);
                 warped_pending = false;
             }
-            if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster)
+            if let (Some(wp), Some(o), Some((src, params, blend))) = (draw_warp, &mut out, &raster)
                 && matches!(src.data, Data::Tiled(_))
             {
                 let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
@@ -4137,7 +4045,7 @@ impl Renderer {
                 }
                 continue;
             }
-            if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster)
+            if let (Some(wp), Some(o), Some((src, params, blend))) = (draw_warp, &mut out, &raster)
                 && let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data
             {
                 let corners = coordinates.map(|c| [tile::mercator_x(c[0]), tile::mercator_y(c[1])]);
@@ -4152,7 +4060,7 @@ impl Renderer {
                 }
                 continue;
             }
-            if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster)
+            if let (Some(wp), Some(o), Some((src, params, blend))) = (draw_warp, &mut out, &raster)
                 && blended_raster
             {
                 // Draw alone into the Mercator picture, warp, then blend into the map.
@@ -4237,12 +4145,13 @@ impl Renderer {
             }
             if layer.layer_type() == &LayerType::Hillshade || layer.layer_type() == &LayerType::ColorRelief {
                 if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
-                    let drawn = if let Some(wp) = &draw_warp {
+                    let drawn = if let Some(wp) = draw_warp {
                         self.draw_direct_dem_layer(main, wp, layer, lctx, src)
                     } else {
                         self.draw_dem_layer(main, layer, lctx, src, lw, lh)
                     };
-                    warped_pending |= draw_warp.is_none() && warp.is_some() && drawn;
+                    #[cfg(not(feature = "scene-capture"))]
+                    let _ = drawn;
                     #[cfg(feature = "scene-capture")]
                     if let Some(scene) = scene.as_mut() {
                         let hillshade = layer.layer_type() == &LayerType::Hillshade;
@@ -4279,7 +4188,7 @@ impl Renderer {
                 let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
                 if blend == render::raster::LayerBlend::Normal {
                     let drawn = self.draw_raster(main, &params, lctx, src, i, ra);
-                    warped_pending |= warp.is_some() && drawn;
+                    warped_pending |= draw_warp.is_some() && drawn;
                 } else {
                     let mut off = render::raster::Target { clip: main.clip, ..render::raster::Target::new(lw, lh) };
                     if self.draw_raster(&mut off, &params, lctx, src, i, ra) {
@@ -4361,7 +4270,7 @@ impl Renderer {
         }
         target.occ = Vec::new();
         target.cull = false;
-        match (&draw_warp, &mut out) {
+        match (draw_warp, &mut out) {
             (Some(wp), Some(o)) => {
                 if warped_pending {
                     wp.composite(&mut target, t, o);
@@ -4391,10 +4300,8 @@ impl Renderer {
         let dems = if retain_after { ctx.take_dem_tiles() } else { Default::default() };
         let query_layers =
             retain_after.then(|| index.as_deref().map(|idx| idx.snapshot_layers(self.style.layers.len()))).flatten();
-        let (mut output, margin) = match (draw_warp, out) {
-            (Some(warp), Some(out)) => (out, warp.margin),
-            _ => (target, margin),
-        };
+        let mut output = out.unwrap_or(target);
+        let margin = view.margin;
         output.finish_clip(clear.is_some());
         let w = output.w;
         let rgba = if retain_after {

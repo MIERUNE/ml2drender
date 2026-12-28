@@ -403,8 +403,8 @@ class MapRenderer:
     last two release layer buckets and keep the style, TileJSON, sprites and glyphs until ``cache_ttl`` expires.
     With ``cache_ttl=0`` everything is dropped, whatever ``cache_tiles`` is.
 
-    ``source_filters`` are filters of vector and GeoJSON sources by source ID. Each is added to the filter of every
-    layer that draws the source, so a condition on the data need not be repeated in the style. To change it between
+    ``source_filters`` are filters of vector and GeoJSON sources by source ID. A feature must pass both the source
+    filter and the layer filter. Each filter is evaluated independently. To change the source filter's value between
     renders, read ``global-state`` and pass ``global_state`` (a default can be declared in the style's ``state``):
     this rebuilds the layers of the source, but does not load or decode tiles again. A filter is an expression, or
     one in the older syntax; ``pitch``, ``bearing``, ``distance-from-center`` and ``feature-state`` are not available.

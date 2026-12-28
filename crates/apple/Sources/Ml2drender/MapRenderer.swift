@@ -376,8 +376,8 @@ public actor MapRenderer {
     private var lastTicket: UInt64 = 0
 
     /// Throws ``Ml2drenderError/invalidArgument(_:)`` if `style` is not a JSON object with a `layers` array.
-    /// `sourceFilters` is a JSON object of filters of vector and GeoJSON sources by source ID. Each is added to the
-    /// filter of every layer that draws the source, so a condition on the data need not be repeated in the style. A
+    /// `sourceFilters` is a JSON object of filters of vector and GeoJSON sources by source ID. A feature must pass
+    /// both the source filter and the layer filter. Each filter is evaluated independently. A
     /// filter is an expression, or one in the older syntax; `pitch`, `bearing`, `distance-from-center` and
     /// `feature-state` are not available. Clusters are filtered like other features, once made. IDs the style does not
     /// have are ignored. ``ProjectedRenderer/getTile(_:)`` and ``ProjectedRenderer/toStyle(tiles:)`` leave the data
