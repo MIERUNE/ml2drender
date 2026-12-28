@@ -180,7 +180,7 @@ interface WasmExports extends CacheExports {
   renderer_provide_part?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, total: number): void;
   renderer_render_frame(handle: number, oldest: number, time: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
-  renderer_attributions?(handle: number): void;
+  renderer_attributions?(handle: number): number | void;
   renderer_render(handle: number, oldest: number): number;
   renderer_set_export_source(handle: number, ptr: number, len: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
@@ -682,8 +682,8 @@ class WasmBackend implements Backend {
       (handle, oldest) => {
         // Read metadata before render replaces the shared output buffer with RGBA.
         if (this.wasm.renderer_attributions) {
-          this.wasm.renderer_attributions(handle);
-          attributions = JSON.parse(outputText(this.wasm));
+          const len = this.wasm.renderer_attributions(handle);
+          attributions = len === 0 ? [] : JSON.parse(outputText(this.wasm));
         }
         const result = (this.onInvalidate || this.fadeDuration || nowMs !== undefined) && !view.tiled
           ? this.wasm.renderer_render_frame_ms?.(handle, oldest, nowMs ?? performance.now(), this.fadeDuration)

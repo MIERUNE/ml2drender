@@ -11,9 +11,61 @@ pub(crate) const PROPERTY: &str = "ml2drender:source-filters";
 #[derive(Clone)]
 pub(crate) struct SourceFilters(Map<String, J>);
 
+/// Matches `ml-style-vm`'s expression nesting limit (`MAX_JSON_DEPTH = 128`).
+const MAX_JSON_DEPTH: usize = 128;
+
+fn within_depth(value: &J, remaining: usize) -> bool {
+    match value {
+        J::Array(a) => remaining > 0 && a.iter().all(|v| within_depth(v, remaining - 1)),
+        J::Object(o) => remaining > 0 && o.values().all(|v| within_depth(v, remaining - 1)),
+        _ => true,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterSyntax {
+    Expression,
+    Legacy,
+    Either,
+}
+
+fn filter_syntax(input: &J) -> FilterSyntax {
+    if input.is_boolean() {
+        return FilterSyntax::Either;
+    }
+    let Some((operator, arguments)) = input.as_array().and_then(|a| a.split_first()) else {
+        return FilterSyntax::Legacy;
+    };
+    match (operator.as_str().unwrap_or_default(), arguments) {
+        ("has", []) => FilterSyntax::Legacy,
+        ("has", [key, ..]) if matches!(key.as_str(), Some("$id" | "$type")) => FilterSyntax::Legacy,
+        ("has", [_]) => FilterSyntax::Either,
+        ("in", [needle, first, ..]) if !needle.is_string() || first.is_array() => FilterSyntax::Expression,
+        ("in" | "!in" | "!has" | "none", _) => FilterSyntax::Legacy,
+        ("==" | "!=" | ">" | ">=" | "<" | "<=", [left, right]) if !left.is_array() && !right.is_array() => {
+            FilterSyntax::Legacy
+        }
+        ("any" | "all", children) => {
+            let mut result = FilterSyntax::Either;
+            for child in children {
+                match filter_syntax(child) {
+                    FilterSyntax::Expression => return FilterSyntax::Expression,
+                    FilterSyntax::Legacy => result = FilterSyntax::Legacy,
+                    FilterSyntax::Either => {}
+                }
+            }
+            result
+        }
+        _ => FilterSyntax::Expression,
+    }
+}
+
 /// `filter` as an expression, so that it can be combined with others. MapLibre reads a whole filter as either an
 /// expression or the older syntax, whose operators mean something else.
 fn expression(filter: J) -> Option<J> {
+    if filter_syntax(&filter) != FilterSyntax::Legacy && within_depth(&filter, MAX_JSON_DEPTH) {
+        return Some(filter);
+    }
     let mut style = json!({ "layers": [{ "type": "circle", "filter": filter }] });
     migrate(&mut style).skipped.is_empty().then(|| style["layers"][0]["filter"].take())
 }
@@ -80,12 +132,45 @@ impl SourceFilters {
         Ok(json!(["all", filter, own]))
     }
 
-    /// The edits to make for `edits` of the declared style. `source_of` a layer before them.
+    /// The edits to make for `edits` of the declared style, or `None` when no edit touches a
+    /// filtered source. `source_of` a layer before them.
     pub fn apply_to_edits<'a>(
         &self,
         edits: &[LayerEdit<'a>],
         source_of: impl Fn(&str) -> Option<String>,
-    ) -> Result<Vec<LayerEdit<'a>>, Error> {
+    ) -> Result<Option<Vec<LayerEdit<'a>>>, Error> {
+        let mut added_sources: HashMap<&str, &str> = HashMap::new();
+        let mut touches_filtered = false;
+        for edit in edits {
+            match edit {
+                LayerEdit::AddLayer { layer, .. } => {
+                    if let Some(source) = layer["source"].as_str() {
+                        if self.0.contains_key(source) {
+                            touches_filtered = true;
+                            break;
+                        }
+                        if let Some(id) = layer["id"].as_str() {
+                            added_sources.insert(id, source);
+                        }
+                    }
+                }
+                LayerEdit::Filter { id, .. } => {
+                    let source = added_sources.get(id).copied();
+                    let is_filtered = match source {
+                        Some(s) => self.0.contains_key(s),
+                        None => source_of(id).is_some_and(|s| self.0.contains_key(&s)),
+                    };
+                    if is_filtered {
+                        touches_filtered = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !touches_filtered {
+            return Ok(None);
+        }
         let mut added = HashMap::new();
         let mut edits = edits.to_vec();
         for edit in &mut edits {
@@ -104,7 +189,7 @@ impl SourceFilters {
                 _ => {}
             }
         }
-        Ok(edits)
+        Ok(Some(edits))
     }
 }
 
@@ -246,5 +331,43 @@ mod tests {
         let mut legacy = style(json!({"s": true}));
         legacy["layers"][0]["filter"] = json!(["==", "class", null]);
         assert!(error(legacy).contains("layer \"a\""));
+    }
+
+    #[test]
+    fn expression_fast_path_matches_migrate_and_edits_skip_unrelated_clones() {
+        let cases = [
+            json!(true),
+            json!(false),
+            json!(["==", ["get", "class"], "road"]),
+            json!(["all", ["==", ["get", "a"], 1], ["has", "b"]]),
+            json!(["in", ["get", "class"], ["literal", ["a", "b"]]]),
+            json!(["==", "class", "road"]),
+            json!(["!has", "start"]),
+            json!(["has", "$type"]),
+            json!(["in", "class", "a", "b"]),
+            json!(["all", ["==", "class", "a"], ["has", "b"]]),
+            json!(["==", "class", null]),
+        ];
+        for filter in cases {
+            let mut style = json!({ "layers": [{ "type": "circle", "filter": filter.clone() }] });
+            let expected = migrate(&mut style).skipped.is_empty().then(|| style["layers"][0]["filter"].take());
+            assert_eq!(expression(filter.clone()), expected, "{filter}");
+        }
+        // Overly deep filters still fall through and are rejected like `migrate`.
+        let mut deep = json!(true);
+        for _ in 0..=MAX_JSON_DEPTH {
+            deep = json!(["!", deep]);
+        }
+        assert_eq!(expression(deep), None);
+
+        // Paint-only and unfiltered-source edits return `Ok(None)` without cloning the edit batch.
+        let mut s = style(json!({"s": during_year()}));
+        let filters = SourceFilters::apply(&mut s).unwrap().unwrap();
+        let paint_only = [LayerEdit::paint("a", crate::Paint::CircleOpacity, json!(0.5))];
+        assert!(filters.apply_to_edits(&paint_only, |_| Some("s".into())).unwrap().is_none());
+        let unfiltered = [LayerEdit::filter("x", json!(["==", "class", "a"]))];
+        assert!(filters.apply_to_edits(&unfiltered, |_| Some("other".into())).unwrap().is_none());
+        let filtered = [LayerEdit::filter("a", json!(["==", "class", "a"]))];
+        assert!(filters.apply_to_edits(&filtered, |_| Some("s".into())).unwrap().is_some());
     }
 }
