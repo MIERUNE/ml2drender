@@ -1,13 +1,13 @@
 //! Segment-based rasterizer for thin lines, in Mercator and in projected views.
 //!
 //! Avoids per-segment triangle setup, join fan tessellation, and wide SIMD setup
-//! overhead when rendering strokes without patterns, gradients,
-//! gap-width, or offset.
+//! overhead when rendering strokes without patterns, gradients or gap-width.
 //!
 //! Adjacent segments at a join are partitioned by the exact angle bisector
 //! (`u_prev + u_next`) with complementary half-plane tie-breaking, so no pixel
 //! (including AA fringes and translucent strokes) is blended twice or skipped.
 
+use super::line::MAX_OFFSET_MITER_LENGTH;
 use super::raster::{self, Mask, Rgba, Target};
 
 /// Maximum outer radius (`halfwidth * dpr + 0.5`, in device pixels) handled by
@@ -91,6 +91,17 @@ pub(super) struct Scratch {
     // Incoming and outgoing distance can differ at a restart, even at the same point.
     distances: Vec<[f64; 2]>,
     simplified: Vec<[f64; 2]>,
+    shifted: Vec<[f64; 2]>,
+    shifted_dirs: Vec<[f64; 2]>,
+}
+
+/// `line-offset`, in device pixels.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Shift {
+    /// Distance to the right of the line's direction.
+    pub by: f64,
+    /// How far from a hairpin its segments leave the offset line for the shortened corner.
+    pub corner: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -175,6 +186,86 @@ impl Scratch {
     }
 }
 
+impl Scratch {
+    /// Move the line sideways as `Builder::add_line` and the vertex shader do. A segment keeps its
+    /// original direction in `dirs`, also where its offset ends up running backwards. Only next to
+    /// a hairpin, whose offset corner is shortened, do segments get a new one.
+    fn shift(&mut self, shift: Shift, layout: ThinLayout, closed: bool) {
+        let count = self.dirs.len();
+        let right = |u: [f64; 2]| [-u[1], u[0]];
+        let lerp = |a: [f64; 2], b: [f64; 2], t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        self.shifted.clear();
+        self.shifted_dirs.clear();
+        let (pts, dirs) = (&mut self.shifted, &mut self.shifted_dirs);
+        // Whether the segment being drawn leaves its original direction.
+        let mut tilted = false;
+        let mut push = |p: [f64; 2], normal: [f64; 2], tilt: [bool; 2], next: Option<[f64; 2]>| {
+            let p = [p[0] + normal[0] * shift.by, p[1] + normal[1] * shift.by];
+            if (tilted || tilt[0])
+                && let (Some(from), Some(dir)) = (pts.last(), dirs.last_mut())
+            {
+                let d = [p[0] - from[0], p[1] - from[1]];
+                let len = (d[0] * d[0] + d[1] * d[1]).sqrt();
+                if len > 1e-9 {
+                    *dir = [d[0] / len, d[1] / len];
+                }
+            }
+            tilted = tilt[1];
+            pts.push(p);
+            dirs.extend(next);
+        };
+        // The length of the current segment behind the last pushed point.
+        let mut used = 0.0;
+        for i in 0..=count {
+            let p = self.pts[i];
+            let before = if i > 0 { Some(self.dirs[i - 1]) } else { closed.then(|| self.dirs[count - 1]) };
+            let after = if i < count { Some(self.dirs[i]) } else { closed.then(|| self.dirs[0]) };
+            let next = if i < count { after } else { None };
+            let (Some(u), Some(v)) = (before, after) else {
+                push(p, right(before.or(after).unwrap()), [false; 2], next);
+                continue;
+            };
+            // `|u + v| = 2 cos(turn / 2)`, so the miter is `2 / |u + v|` long.
+            let sum = [u[0] + v[0], u[1] + v[1]];
+            let len2 = sum[0] * sum[0] + sum[1] * sum[1];
+            const SHORTENED: f64 = 4.0 / (MAX_OFFSET_MITER_LENGTH * MAX_OFFSET_MITER_LENGTH);
+            if len2 >= SHORTENED {
+                push(p, right([sum[0] * 2.0 / len2, sum[1] * 2.0 / len2]), [false; 2], next);
+                used = 0.0;
+                continue;
+            }
+            let len = len2.sqrt();
+            let miter = 2.0 / len;
+            let corner = if len > 0.0 { right(sum).map(|c| c * MAX_OFFSET_MITER_LENGTH / len) } else { [0.0; 2] };
+            let fallback = if layout.join == Join::Miter && miter <= layout.miter_limit {
+                0.0
+            } else {
+                super::line::offset_fallback(miter)
+            };
+            let near = |u| lerp(super::line::offset_near_join(right(u), corner), right(u), fallback);
+            let distance = |a: [f64; 2], b: [f64; 2]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+            let ends = [lerp(corner, right(u), fallback), lerp(corner, right(v), fallback)];
+            if i > 0 {
+                if distance(self.pts[i - 1], p) - used > 2.0 * shift.corner {
+                    push([p[0] - u[0] * shift.corner, p[1] - u[1] * shift.corner], near(u), [false; 2], Some(u));
+                }
+                push(p, ends[0], [true; 2], (next.is_some() || fallback > 0.0).then_some(v));
+            }
+            if i == 0 || fallback > 0.0 {
+                push(p, ends[1], [true; 2], next);
+            }
+            used = 0.0;
+            if i < count && distance(self.pts[i + 1], p) > 2.0 * shift.corner {
+                used = shift.corner;
+                push([p[0] + v[0] * used, p[1] + v[1] * used], near(v), [true, false], next);
+            }
+        }
+        std::mem::swap(&mut self.pts, &mut self.shifted);
+        std::mem::swap(&mut self.dirs, &mut self.shifted_dirs);
+        debug_assert_eq!(self.pts.len(), self.dirs.len() + 1);
+    }
+}
+
 /// Linear half-plane clip at a segment endpoint.
 #[derive(Clone, Copy)]
 enum EndClip {
@@ -210,6 +301,17 @@ struct Endpoint {
     shape: EndShape,
     ext: f64,
     round_pad: bool,
+}
+
+impl Endpoint {
+    /// The same cut, bounding a segment from its other side.
+    fn flipped(self) -> Self {
+        let clip = match self.clip {
+            EndClip::HalfPlane { origin, dir, include_zero } => EndClip::half_plane(origin, dir, !include_zero),
+            EndClip::None => EndClip::None,
+        };
+        Self { clip, shape: EndShape::Flat, ..self }
+    }
 }
 
 /// Per-feature premultiplied alpha blender with constants hoisted outside the pixel loop.
@@ -306,6 +408,7 @@ struct SegPaint {
 pub(super) struct PathPainter {
     paint: SegPaint,
     layout: ThinLayout,
+    shift: Shift,
     max_pad: f64,
     clip_f: [f64; 4],
 }
@@ -317,6 +420,7 @@ impl PathPainter {
         c: Rgba,
         outset_px: f64,
         blur_px: f64,
+        shift: Shift,
         stable: bool,
     ) -> Self {
         let paint = SegPaint {
@@ -330,9 +434,10 @@ impl PathPainter {
             blender: Blender::new(c),
             clip,
         };
-        let max_pad = outset_px * if layout.join == Join::Miter { layout.miter_limit.max(1.0) } else { 1.5 };
+        let max_pad = outset_px * if layout.join == Join::Miter { layout.miter_limit.max(1.0) } else { 1.5 }
+            + shift.by.abs() * MAX_OFFSET_MITER_LENGTH;
         let clip_f = [clip[0] as f64 + 0.5, clip[1] as f64 + 0.5, clip[2] as f64 - 0.5, clip[3] as f64 - 0.5];
-        Self { paint, layout, max_pad, clip_f }
+        Self { paint, layout, shift, max_pad, clip_f }
     }
 
     /// Return false without touching the target if any path needs tessellation.
@@ -501,6 +606,11 @@ impl PathPainter {
             return;
         }
         let closed = is_polygon && cut == [false; 2] && seg_count >= 3 && scratch.pts[0] == scratch.pts[seg_count];
+        if self.shift.by != 0.0 {
+            debug_assert!(dash.is_none(), "dashes are measured along the offset line");
+            scratch.shift(self.shift, self.layout, closed);
+        }
+        let seg_count = scratch.dirs.len();
 
         let caps = cut.map(|cut| if is_polygon || cut { Cap::Butt } else { self.layout.cap });
         let r = self.paint.outset;
@@ -544,7 +654,12 @@ impl PathPainter {
                 let length = (b[0] - a[0]) * u[0] + (b[1] - a[1]) * u[1];
                 (d, from, (to - from) / length, length)
             });
-            rasterize_segment::<CULL>(target, mask, &self.paint, a, b, u, start, end, pattern);
+            if self.shift.by != 0.0 && (b[0] - a[0]) * u[0] + (b[1] - a[1]) * u[1] < 0.0 {
+                // The inside of a tight turn: the offset line runs back between the same two cuts.
+                rasterize_segment::<CULL>(target, mask, &self.paint, b, a, u, end.flipped(), start.flipped(), None);
+            } else {
+                rasterize_segment::<CULL>(target, mask, &self.paint, a, b, u, start, end, pattern);
+            }
             start = next;
         }
     }
@@ -1041,6 +1156,62 @@ mod tests {
         assert!(dropped > 3000, "{dropped}");
     }
 
+    fn shifted(points: &[[f64; 2]], by: f64, closed: bool, join: Join) -> Scratch {
+        let mut s = Scratch::default();
+        points.iter().for_each(|&p| s.push_pt(p));
+        for p in points.array_windows::<2>() {
+            let d = [p[1][0] - p[0][0], p[1][1] - p[0][1]];
+            let len = d[0].hypot(d[1]);
+            s.dirs.push([d[0] / len, d[1] / len]);
+        }
+        let layout = ThinLayout { cap: Cap::Butt, join, miter_limit: 2.0, round_limit: 1.05 };
+        s.shift(Shift { by, corner: 15.0 }, layout, closed);
+        assert_eq!(s.pts.len(), s.dirs.len() + 1);
+        s
+    }
+
+    fn assert_points(actual: &[[f64; 2]], expected: &[[f64; 2]]) {
+        let near = |(a, b): (&[f64; 2], &[f64; 2])| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9;
+        assert!(actual.len() == expected.len() && actual.iter().zip(expected).all(near), "{actual:?}");
+    }
+
+    #[test]
+    fn shifted_lines_meet_where_their_offset_segments_cross() {
+        let corner = [[0., 0.], [10., 0.], [10., 10.]];
+        assert_points(&shifted(&corner, 2.0, false, Join::Miter).pts, &[[0., 2.], [8., 2.], [8., 10.]]);
+        assert_points(&shifted(&corner, -2.0, false, Join::Miter).pts, &[[0., -2.], [12., -2.], [12., 10.]]);
+        let ring = [[0., 0.], [10., 0.], [10., 10.], [0., 10.], [0., 0.]];
+        let inside = [[2., 2.], [8., 2.], [8., 8.], [2., 8.], [2., 2.]];
+        assert_points(&shifted(&ring, 2.0, true, Join::Miter).pts, &inside);
+        // Past the middle of the ring its segments run backwards, but keep their directions.
+        let over = shifted(&ring, 7.0, true, Join::Miter);
+        assert_points(&over.pts, &[[7., 7.], [3., 7.], [3., 3.], [7., 3.], [7., 7.]]);
+        assert_eq!(over.dirs[0], [1., 0.]);
+    }
+
+    #[test]
+    fn shifted_hairpins_shorten_their_corner_like_the_tessellated_line() {
+        for (back, join) in [
+            ([0.0, 60.0], Join::Miter),
+            ([0.0, 20.0], Join::Bevel),
+            ([0.0, 2.0], Join::Round),
+            ([0.0, 0.0], Join::Miter),
+        ] {
+            let points = [[0., 0.], [100., 0.], back];
+            for by in [-3.0, 3.0] {
+                let s = shifted(&points, by, false, join);
+                // Every point stays within the longest offset miter, and each segment runs forward.
+                for (p, d) in s.pts.array_windows::<2>().zip(&s.dirs) {
+                    let along = (p[1][0] - p[0][0]) * d[0] + (p[1][1] - p[0][1]) * d[1];
+                    assert!(along > -1e-9 && (d[0].hypot(d[1]) - 1.0).abs() < 1e-9, "{:?}", s.pts);
+                }
+                let corner = s.pts[2];
+                assert!((corner[0] - 100.0).hypot(corner[1]) <= by.abs() * MAX_OFFSET_MITER_LENGTH + 1e-9);
+                assert_points(&s.pts[..1], &[[0., by]]);
+            }
+        }
+    }
+
     #[test]
     fn simplified_lines_keep_hairpins_and_small_rings() {
         let simplify = |points: &[[f64; 2]]| {
@@ -1152,7 +1323,7 @@ mod tests {
         let draw = |x| {
             let mut t = Target::new(512, 32);
             let layout = ThinLayout { cap: Cap::Round, join: Join::Round, miter_limit: 2.0, round_limit: 1.05 };
-            let painter = PathPainter::new([x, 0, 512, 32], layout, [1.; 4], 2.5, 1., true);
+            let painter = PathPainter::new([x, 0, 512, 32], layout, [1.; 4], 2.5, 1., Shift::default(), true);
             let mut scratch = Scratch::default();
             scratch.pts.extend_from_slice(&[[1.25, 5.25], [511.5, 5.75]]);
             painter.draw_path(&mut t, None, false, &mut scratch, None);
@@ -1175,7 +1346,7 @@ mod tests {
         let mut t = Target::new(32, 32);
         let layout = ThinLayout { cap: Cap::Round, join: Join::Round, miter_limit: 2.0, round_limit: 1.05 };
         let c = [0.5, 0.0, 0.0, 0.5];
-        let painter = PathPainter::new([0, 0, 32, 32], layout, c, 2.5, 1.0, false);
+        let painter = PathPainter::new([0, 0, 32, 32], layout, c, 2.5, 1.0, Shift::default(), false);
         let mut scratch = Scratch::default();
         scratch.pts.extend_from_slice(&[[6.0, 16.0], [16.0, 16.0], [16.0, 26.0]]);
         painter.draw_path(&mut t, None, false, &mut scratch, None);

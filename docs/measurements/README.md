@@ -98,6 +98,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Sampling repeated dashes on roads](dash-sampling.md)
 - [Wasm SIMD line profile on Americana](wasm-lines/README.md)
 - [Clipping thin line segments](thin-line-clipping.md)
+- [Thin lines with `line-offset`](thin-offset-lines.md)
 - [Skipping offscreen Mercator lines](mercator-line-clipping.md)
 - [Empty line buckets](empty-line-buckets.md)
 - [Empty fill groups](fill-empty-groups.md)

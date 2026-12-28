@@ -1753,6 +1753,8 @@ fn fractional_dpr_pan_reuses_roads_and_patterned_fills_below_symbols() {
             {"id":"bg","type":"background","paint":{"background-color":"white"}},
             {"id":"fill","type":"fill","source":"area","paint":{"fill-pattern":"stripes"}},
             {"id":"road","type":"line","source":"area","paint":{"line-width":2.5,"line-color":"blue"}},
+            {"id":"verge","type":"line","source":"area","paint":{
+                "line-width":1.2,"line-offset":4,"line-opacity":0.4}},
             {"id":"pin","type":"symbol","source":"area","layout":{"icon-image":"stripes"}}
         ]
     })

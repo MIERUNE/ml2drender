@@ -13,7 +13,7 @@ const EXTRUDE_SCALE: f64 = 63.0;
 const COS_HALF_SHARP_CORNER: f64 = 0.7933533402912352; // cos(75° / 2)
 const SHARP_CORNER_OFFSET: f64 = 15.0;
 const DEG_PER_TRIANGLE: f64 = 20.0;
-const MAX_OFFSET_MITER_LENGTH: f64 = 2.0;
+pub(super) const MAX_OFFSET_MITER_LENGTH: f64 = 2.0;
 const OFFSET_FALLBACK_START: f64 = 3.0;
 const OFFSET_FALLBACK_END: f64 = 8.0;
 const MAX_LINE_DISTANCE: f64 = 32768.0; // 2^(15 - 1) / LINE_DISTANCE_SCALE (1/2)
@@ -224,8 +224,7 @@ impl Builder {
         if join == "bevel" {
             miter_limit = 1.05;
         }
-        let sharp_corner_offset =
-            if overscaling <= 16.0 { SHARP_CORNER_OFFSET * EXTENT / (512.0 * overscaling) } else { 0.0 };
+        let sharp_corner_offset = sharp_corner_offset(overscaling);
         let mut current: Option<P> = None;
         let mut prev_vertex: Option<P>;
         let mut prev_normal: Option<P> = None;
@@ -267,8 +266,7 @@ impl Builder {
             let is_sharp = cos_half < COS_HALF_SHARP_CORNER && prev_vertex.is_some() && next_vertex.is_some();
             let turns_left = pn[0] * nn[1] - pn[1] * nn[0] > 0.0;
             let offset_normal = mult(join_normal, miter_length.min(MAX_OFFSET_MITER_LENGTH));
-            let fallback = ((miter_length - OFFSET_FALLBACK_START) / (OFFSET_FALLBACK_END - OFFSET_FALLBACK_START))
-                .clamp(0.0, 1.0);
+            let fallback = offset_fallback(miter_length);
 
             if is_sharp && i > 0 {
                 let pv = prev_vertex.unwrap();
@@ -410,11 +408,26 @@ impl Builder {
     }
 }
 
+/// How much larger a tile is drawn than the source's last zoom level intends.
+fn overscaling(tile: &crate::tile::RenderTile) -> f64 {
+    2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32)
+}
+
+/// Tile units from a sharp corner to the extra vertices that `add_line` puts on its segments.
+fn sharp_corner_offset(overscaling: f64) -> f64 {
+    if overscaling <= 16.0 { SHARP_CORNER_OFFSET * EXTENT / (512.0 * overscaling) } else { 0.0 }
+}
+
+/// How far an offset hairpin turns from its shortened corner to the normals of its segments.
+pub(super) fn offset_fallback(miter_length: f64) -> f64 {
+    ((miter_length - OFFSET_FALLBACK_START) / (OFFSET_FALLBACK_END - OFFSET_FALLBACK_START)).clamp(0.0, 1.0)
+}
+
 /// `offsetNormalNearJoin`: the vector `line-offset` moves a vertex on a segment close to a join
 /// along, `normal` being the segment's unit normal and `offset_normal` the join's. The vertex moves
 /// along the segment as far as the offset corner does, or a corner offset past it folds the offset
 /// line back on itself, and stays one `line-offset` away from the segment.
-fn offset_near_join(normal: P, offset_normal: P) -> P {
+pub(super) fn offset_near_join(normal: P, offset_normal: P) -> P {
     let across = offset_normal[0] * normal[0] + offset_normal[1] * normal[1];
     let mut along = sub(offset_normal, mult(normal, across));
     let max_along = (MAX_OFFSET_MITER_LENGTH * MAX_OFFSET_MITER_LENGTH - 1.0).sqrt();
@@ -904,7 +917,7 @@ impl LineBucket {
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, prefer_raw: bool) -> Self {
         let mut features = ctx.bucket_features(layer, tf, Some("line-sort-key"));
         let mut paths = super::BucketPaths::default();
-        let overscaling = 2f64.powi(tf.tile.overscaled_z as i32 - tf.tile.canonical.z as i32);
+        let overscaling = overscaling(&tf.tile);
         let shared_layout = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
             .iter()
             .all(|&name| layer.layout(name).is_feature_constant());
@@ -1626,9 +1639,10 @@ pub fn draw_line(
         let warped = projected.map(|warp| WarpedTile::new(warp, &tf.tile));
         let can_thin_warped = can_thin_base && warped.is_some() && tr == [0.0, 0.0];
         let shared_thin_layout = ((can_thin_tile || can_thin_warped) && shared_layout).then(|| thin_layout_for(None));
-        let thin_painter_for = |values: LinePaint, layout: super::line_segment::ThinLayout| {
+        let thin_painter_for = |values: LinePaint, layout: super::line_segment::ThinLayout, solid: bool| {
             if values.gap != 0.0
-                || values.offset != 0.0
+                // Projected views and dashes measure an offset line along its tessellation.
+                || !(values.offset == 0.0 || (can_thin_layer && solid && values.offset.is_finite()))
                 || !(values.width > 0.0 && values.width.is_finite())
                 || !(values.blur >= 0.0 && values.blur.is_finite())
                 || !layout.is_eligible()
@@ -1643,12 +1657,17 @@ pub fn draw_line(
                 && blur_px > 0.0
                 && (blur_px as f32).is_normal()
             {
+                let shift = super::line_segment::Shift {
+                    by: values.offset * dpr,
+                    corner: sharp_corner_offset(overscaling(&tf.tile)) * ctx.tile_px(&tf.tile) * dpr / EXTENT,
+                };
                 Some(super::line_segment::PathPainter::new(
                     tile_clip,
                     layout,
                     values.c,
                     outset_px,
                     blur_px,
+                    shift,
                     ctx.transform.pan.is_some(),
                 ))
             } else {
@@ -1658,7 +1677,7 @@ pub fn draw_line(
         let shared_thin_painter = if tile_dash == Some(None)
             && let (Some(values), Some(layout)) = (shared, shared_thin_layout)
         {
-            thin_painter_for(values, layout)
+            thin_painter_for(values, layout, true)
         } else {
             None
         };
@@ -1721,8 +1740,10 @@ pub fn draw_line(
 
         // Fast path: every feature in this tile shares one thin solid painter.
         if let (Some(painter), Some(affine)) = (shared_thin_painter.as_ref(), tile_affine) {
-            let thin_clip =
-                shared.and_then(|v| clip_inv.as_ref().and_then(|inv| inv.padded((v.width * 0.5 + v.blur) * dpr + 2.5)));
+            let thin_clip = shared.and_then(|v| {
+                let pad = v.width * 0.5 + v.blur + v.offset.abs() * MAX_OFFSET_MITER_LENGTH;
+                clip_inv.as_ref().and_then(|inv| inv.padded(pad * dpr + 2.5))
+            });
             if let Some(tc) = thin_clip
                 && bucket.bounds[0] <= bucket.bounds[2]
                 && !super::bounds_overlap(
@@ -1948,7 +1969,7 @@ pub fn draw_line(
                 }
                 let index = tile_dash.unwrap_or_else(|| dash_index(&mut dashes, Some(f)));
                 if index.is_none()
-                    && let Some(painter) = thin_painter_for(values, thin_layout)
+                    && let Some(painter) = thin_painter_for(values, thin_layout, true)
                 {
                     for path in raw.paths(fl, &mut unpacked) {
                         painter.draw_raw_path(target, tile_row_mask, affine, path, fl.is_polygon(), &mut seg_scratch);
@@ -1977,7 +1998,8 @@ pub fn draw_line(
                     continue;
                 }
                 let index = tile_dash.unwrap_or_else(|| dash_index(&mut dashes, Some(f)));
-                let Some(painter) = index.is_none().then(|| thin_painter_for(values, thin_layout)).flatten() else {
+                let Some(painter) = index.is_none().then(|| thin_painter_for(values, thin_layout, true)).flatten()
+                else {
                     fallback_from = li;
                     all_handled = false;
                     break;
@@ -2032,7 +2054,7 @@ pub fn draw_line(
                 && (index.is_none() || values.width * dpr <= 3.0)
                 && let Some(layout) = shared_thin_layout.or_else(|| index.map(|_| thin_layout_for(Some(f))))
                 && (index.is_none() || layout.cap != super::line_segment::Cap::Square)
-                && let Some(painter) = thin_painter_for(values, layout)
+                && let Some(painter) = thin_painter_for(values, layout, index.is_none())
             {
                 // Keep the tessellated distances for the atlas, including tile-edge restarts.
                 let dash = index.and_then(|i| {
@@ -2075,7 +2097,7 @@ pub fn draw_line(
             if let Some(warped) = thin_warp
                 && index.is_none()
                 && let Some(layout) = shared_thin_layout
-                && let Some(painter) = thin_painter_for(values, layout)
+                && let Some(painter) = thin_painter_for(values, layout, true)
             {
                 warped.draw_feature(&painter, target, tile_row_mask, &geom, i, &mut warped_scratch, &mut seg_scratch);
                 continue;
@@ -3243,6 +3265,28 @@ mod tests {
         let view = View { center: [0., 0.], zoom: 3., tiled: false, ..View::tile(0, 0, 0, 128) };
         let mut renderer = Renderer::new(&style.to_string(), view).unwrap();
         renderer.render().unwrap().as_chunks::<4>().0.iter().map(|p| p[3]).collect()
+    }
+
+    #[test]
+    fn thin_offset_lines_are_drawn_beside_their_source() {
+        use crate::{Renderer, View};
+        // One pixel at zoom 3, and right of an eastward line is south.
+        let row = |offset: f64, y: f64| {
+            let style = serde_json::json!({"version":8,
+                "sources":{"s":{"type":"geojson","data":{"type":"Feature","properties":{},"geometry":
+                    {"type":"LineString","coordinates":[[-20, 0], [20, 0]]}}}},
+                "layers":[{"id":"line","type":"line","source":"s",
+                    "paint":{"line-width":2,"line-offset":offset}}]});
+            let view = View { center: [0., 0.], zoom: 3., tiled: false, ..View::tile(0, 0, 0, 128) };
+            let pixels = Renderer::new(&style.to_string(), view).unwrap().render().unwrap();
+            pixels[((64.0 + y) as usize * 128 + 64) * 4 + 3]
+        };
+        for offset in [-6.0, 0.0, 6.0] {
+            for y in -9..9 {
+                let covered = (f64::from(y) + 0.5 - offset).abs() < 1.0;
+                assert_eq!(row(offset, y.into()), if covered { 255 } else { 0 }, "offset {offset}, row {y}");
+            }
+        }
     }
 
     #[test]
