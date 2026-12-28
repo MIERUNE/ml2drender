@@ -20,6 +20,11 @@ mod frame_bench;
 pub(crate) mod geojson;
 mod hash;
 mod image;
+#[cfg(not(target_arch = "wasm32"))]
+mod isolated;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use isolated::IsolatedRenderer;
 mod mvt;
 mod pbf;
 mod projection;

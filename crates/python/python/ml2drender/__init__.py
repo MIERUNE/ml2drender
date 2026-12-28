@@ -469,7 +469,7 @@ class MapRenderer:
 
     Calls may come from different threads. Concurrent loops use independent cores and HTTP clients. Between
     renders one idle core can be reused on any thread. A custom loader must support all calling threads and
-    event loops. Decoding and drawing run synchronously on the calling thread.
+    event loops. Decoding and drawing release the GIL but run synchronously on the calling thread.
     """
 
     def __init__(

@@ -59,7 +59,7 @@ Overlapping draws on one event loop share a core and in-flight resource requests
 
 Concurrent loops use separate cores and can fetch the same URL independently. Each additional active loop can therefore increase peak memory. Between draws the renderer keeps at most one idle core, so sequential calls can reuse decoded resources even when the thread changes. The usual `cache_ttl` and `cache_tiles` limits apply. The renderer does not cache fetched bytes.
 
-Decoding and drawing run synchronously on the calling thread. This API does not promise parallel CPU execution. Image encoding runs on a worker thread without the GIL.
+Style compilation, resource discovery, decoding, rendering and tile export release the GIL during the Rust work. They run synchronously on the calling thread, so the same event loop still waits for them. Other Python threads can run during that work. Image encoding uses a worker thread.
 
 ### Custom loaders
 
