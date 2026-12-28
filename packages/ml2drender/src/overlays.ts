@@ -66,13 +66,21 @@ function expressions<T>(value: T, scope: string): T {
 
 type Layer = StyleSpecification['layers'][number];
 
-// Captured layer objects are immutable and private to the session. Changing
-// one overlay must not walk all the expressions of the underlying map again.
-const baseLayers = new WeakMap<Layer, Layer>();
+// Captured objects are immutable and private to the session, so each keeps its renamed form while it
+// stays in the same scope. A change to one fragment must not rename the others again.
+const renamed = new WeakMap<object, { scope: string; value: object }>();
 
-function scopedLayer(layer: Layer, scope: string): Layer {
-  const cached = !scope && baseLayers.get(layer);
-  if (cached) return cached;
+function scoped<T extends object>(original: T, scope: string, rename: (original: T, scope: string) => T): T {
+  // Leave a malformed declaration for the validator.
+  if (!original || typeof original !== 'object') return original;
+  const known = renamed.get(original);
+  if (known?.scope === scope) return known.value as T;
+  const value = rename(original, scope);
+  renamed.set(original, { scope, value });
+  return value;
+}
+
+function renameLayer(layer: Layer, scope: string): Layer {
   const mapped: Record<string, unknown> = { ...layer, id: name(scope, layer.id) };
   for (const key of ['source', 'ref'] as const) {
     const id = mapped[key];
@@ -81,7 +89,6 @@ function scopedLayer(layer: Layer, scope: string): Layer {
   for (const key of ['layout', 'paint', 'filter']) {
     if (key in mapped) mapped[key] = expressions(mapped[key], scope);
   }
-  if (!scope) baseLayers.set(layer, mapped as Layer);
   return mapped as Layer;
 }
 
@@ -104,7 +111,7 @@ export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) 
   append(state, '', base.state);
   const diagnostics: SessionDiagnostic[] = [];
   const anchors = new Set(base.layers.map(layer => layer.id));
-  const groups = new Map<string | undefined, Layer[]>();
+  const groups = new Map<string | undefined, { layer: Layer; scope: string }[]>();
   const scopes = new Set<string>();
   for (const [index, overlay] of overlays.entries()) {
     const path = `overlays[${index}]`;
@@ -141,51 +148,45 @@ export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) 
         }));
         continue;
       }
-      group.push(scopedLayer(layer, scope));
+      group.push({ layer, scope });
     }
   }
 
   const layers: Layer[] = [];
   let byId: Map<string, Layer> | undefined;
-  function insert(group?: Layer[]) {
-    if (!group) return;
-    for (const layer of group) {
+  function insert(anchor?: string) {
+    for (const { layer: original, scope } of groups.get(anchor) ?? []) {
+      const layer = scoped(original, scope, renameLayer);
       let old = previous?.layers[layers.length];
       if (previous && old?.id !== layer.id) {
         byId ??= new Map(previous.layers.map(l => [l.id, l]));
         old = byId.get(layer.id);
       }
-      layers.push(old?.id === layer.id ? capture(layer, old) as Layer : layer);
+      // Share the parts that did not change, so that the planner can skip them.
+      const shared = old?.id === layer.id ? capture(layer, old) as Layer : layer;
+      if (shared !== layer) renamed.set(original, { scope, value: shared });
+      layers.push(shared);
     }
   }
   for (const layer of base.layers) {
-    insert(groups.get(layer.id));
-    layers.push(scopedLayer(layer, ''));
+    insert(layer.id);
+    layers.push(scoped(layer, '', renameLayer));
   }
-  insert(groups.get(undefined));
+  insert();
   const old = previous ?? base;
   const style: StyleSpecification = {
     ...base, sources: reuse(sources, old.sources), layers,
   };
   if (base.state || Object.keys(state).length) style.state = reuse(state, old.state);
-  if (base.projection) style.projection = expressions(base.projection, '');
-  if (base.sky) style.sky = expressions(base.sky, '');
-  if (base.light) style.light = expressions(base.light, '');
-  if (base.terrain?.source?.startsWith('@')) style.terrain = { ...base.terrain, source: name('', base.terrain.source) };
+  if (base.projection) style.projection = scoped(base.projection, '', expressions);
+  if (base.sky) style.sky = scoped(base.sky, '', expressions);
+  if (base.light) style.light = scoped(base.light, '', expressions);
+  if (base.terrain?.source?.startsWith('@')) style.terrain = scoped(base.terrain, '', renameSource);
   return { style, diagnostics: Object.freeze(diagnostics) };
 }
 
-// Reuse the scoped entry while a captured feature stays in the same fragment.
-// Captures are private to the session and may be shared across revisions.
-const scopedFeatures = new WeakMap<FeatureState, { scope: string; entry: FeatureState }>();
-
-function scopedFeature(scope: string, entry: FeatureState) {
-  if (!scope && !entry.source.startsWith('@')) return entry;
-  const cached = scopedFeatures.get(entry);
-  if (cached?.scope === scope) return cached.entry;
-  const mapped = { ...entry, source: name(scope, entry.source) };
-  scopedFeatures.set(entry, { scope, entry: mapped });
-  return mapped;
+function renameSource<T extends { source: string }>(item: T, scope: string): T {
+  return { ...item, source: name(scope, item.source) };
 }
 
 export function composeState(input: MapSnapshot) {
@@ -196,7 +197,7 @@ export function composeState(input: MapSnapshot) {
     validateState(fragment);
     append(globalState, scope, fragment.globalState);
     for (const entry of fragment.featureState ?? []) {
-      featureState.push(scopedFeature(scope, entry));
+      featureState.push(scope || entry.source.startsWith('@') ? scoped(entry, scope, renameSource) : entry);
     }
   }
   add('', input);
@@ -227,11 +228,13 @@ export function validateBase(backend: Backend, style: StyleSpecification, previo
 // The ordinary renderer accepts lenient full styles. Check overlay declarations
 // separately before a replacement, or when an inactive layer evades edit validation.
 export function validateOverlays(backend: Backend, next: MapSnapshot, previous?: MapSnapshot) {
+  const checked = new Map(previous?.overlays?.map(overlay => [overlay.scope, overlay.style]));
   for (const [index, overlay] of (next.overlays ?? []).entries()) {
-    if (previous?.overlays?.[index]?.style === overlay.style) continue;
+    const old = checked.get(overlay.scope);
+    if (old === overlay.style) continue;
     try {
       const { sources, layers, state } = overlay.style;
-      backend.validateOverlay(checkable({ version: 8, sources, layers, state }, previous?.overlays?.[index]?.style));
+      backend.validateOverlay(checkable({ version: 8, sources, layers, state }, old));
     } catch (error) {
       throw new OverlayError(`overlays[${index}].style`, (error as Error).message);
     }

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import type { Backend } from '../src/api.ts';
 import type { InitOptions, MapOverlay, MapSession, MapSnapshot, StyleSpecification, View } from '../src/index.ts';
+import { composeStyle, validateOverlays } from '../src/overlays.ts';
+import { capture, planEdits } from '../src/snapshot.ts';
 
 const view: View = { center: [0, 0], zoom: 0, width: 128, height: 64 };
 const red = [255, 0, 0, 255], green = [0, 255, 0, 255], blue = [0, 0, 255, 255], clear = [0, 0, 0, 0];
@@ -31,7 +34,35 @@ async function sample(session: MapSession, ...xs: number[]) {
   });
 }
 
+/** A change to one overlay leaves the others alone. */
+function checkReuse() {
+  const overlay = (scope: string, radius: number): MapOverlay => ({ scope, style: {
+    state: { on: { default: 1 } },
+    sources: { p: { type: 'geojson', data: { type: 'Point', coordinates: [0, 0] } } },
+    layers: [{ id: 'dot', type: 'circle', source: 'p', paint: { 'circle-radius': radius, 'circle-opacity': ['global-state', 'on'] } }],
+  } });
+  // A base key with the reserved prefix is escaped too.
+  const style: StyleSpecification = { version: 8, sources: {}, layers: [], state: { '@sky': { default: 'red' } },
+    sky: { 'sky-color': ['global-state', '@sky'] } };
+  const snapshot = (overlays: MapOverlay[], previous?: MapSnapshot) =>
+    capture({ view: { center: [0, 0], zoom: 0, width: 1, height: 1 }, style, overlays }, previous) as MapSnapshot;
+  const first = snapshot([overlay('a', 1), overlay('b', 1)]);
+  const before = composeStyle(first).style;
+  const second = snapshot([overlay('a', 2), overlay('b', 1)], first);
+  const after = composeStyle(second, before).style;
+  assert.notEqual(after.layers[0], before.layers[0]);
+  assert.equal(after.layers[1], before.layers[1]);
+  assert.equal(after.sky, before.sky);
+  assert.deepEqual(planEdits(before, after)!.map(edit => edit.type), ['paint']);
+
+  const checked: string[] = [];
+  const backend = { validateOverlay: (json: string) => { checked.push(json); } } as Backend;
+  validateOverlays(backend, snapshot([overlay('c', 3), overlay('a', 2), overlay('b', 1)], second), second);
+  assert.equal(checked.length, 1, 'only the added overlay is checked');
+}
+
 export async function checkOverlays(create: (options?: InitOptions) => MapSession) {
+  checkReuse();
   const session = create({ cache: { ttlMs: 0 } });
   const state = { selected: true };
   const overlay: MapOverlay = {
