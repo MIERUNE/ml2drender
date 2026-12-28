@@ -18,6 +18,8 @@ use std::{
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+    static LAST_TILE_MATRIX: RefCell<Option<(String, String, TileMatrixSet)>> = const { RefCell::new(None) };
+    static LAST_PROJECTION: RefCell<Option<(String, Projection)>> = const { RefCell::new(None) };
 }
 
 #[repr(C)]
@@ -268,11 +270,17 @@ pub unsafe extern "C" fn ml2d_tile_matrix(
 ) -> bool {
     let (projjson, grid) = unsafe { (text(projjson, projjson_len), text(grid, grid_len)) };
     bool_result(|| {
-        let grid = TileMatrixSet::parse(&grid, &projjson)?;
-        let (b, aspect) = grid.tile(z, x, y)?;
-        let out = unsafe { std::slice::from_raw_parts_mut(out, 6) };
-        out.copy_from_slice(&[b[0], b[1], b[2], b[3], aspect, grid.unit_at_zoom0()]);
-        Ok(())
+        LAST_TILE_MATRIX.with_borrow_mut(|last| {
+            if last.as_ref().is_none_or(|(p, g, _)| p != projjson.as_ref() || g != grid.as_ref()) {
+                let parsed = TileMatrixSet::parse(&grid, &projjson)?;
+                *last = Some((projjson.into_owned(), grid.into_owned(), parsed));
+            }
+            let parsed = &last.as_ref().unwrap().2;
+            let (b, aspect) = parsed.tile(z, x, y)?;
+            let out = unsafe { std::slice::from_raw_parts_mut(out, 6) };
+            out.copy_from_slice(&[b[0], b[1], b[2], b[3], aspect, parsed.unit_at_zoom0()]);
+            Ok(())
+        })
     })
 }
 
@@ -285,9 +293,15 @@ pub unsafe extern "C" fn ml2d_tile_matrix(
 pub unsafe extern "C" fn ml2d_project(projjson: *const u8, len: usize, lng: f64, lat: f64, out: *mut f64) -> bool {
     let projjson = unsafe { text(projjson, len) };
     bool_result(|| {
-        let point = Projection::parse(&projjson)?.forward(lng, lat);
-        unsafe { std::slice::from_raw_parts_mut(out, 2) }.copy_from_slice(&point);
-        Ok(())
+        LAST_PROJECTION.with_borrow_mut(|last| {
+            if last.as_ref().is_none_or(|(key, _)| key != projjson.as_ref()) {
+                let projection = Projection::parse(&projjson)?;
+                *last = Some((projjson.into_owned(), projection));
+            }
+            let point = last.as_ref().unwrap().1.forward(lng, lat);
+            unsafe { std::slice::from_raw_parts_mut(out, 2) }.copy_from_slice(&point);
+            Ok(())
+        })
     })
 }
 
@@ -330,6 +344,41 @@ pub unsafe extern "C" fn ml2d_encode_jpeg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_tile_matrix_and_projection_switch_and_reject_invalid_inputs() {
+        let proj = r#"{"type":"GeographicCRS","name":"WGS 84","datum":{"type":"GeodeticReferenceFrame","name":"WGS 84","ellipsoid":{"name":"WGS 84","semi_major_axis":6378137,"inverse_flattening":298.257223563}},"coordinate_system":{"subtype":"ellipsoidal","axis":[{"name":"Longitude","abbreviation":"lon","direction":"east","unit":"degree"},{"name":"Latitude","abbreviation":"lat","direction":"north","unit":"degree"}]}}"#;
+        let grid_a = r#"{"origin":[-180,90],"extentAtZoom0":360}"#;
+        let grid_b = r#"{"origin":[-90,45],"extentAtZoom0":180}"#;
+
+        let mut out = [0.0; 6];
+        assert!(unsafe {
+            ml2d_tile_matrix(proj.as_ptr(), proj.len(), grid_a.as_ptr(), grid_a.len(), 1, 0, 0, out.as_mut_ptr())
+        });
+        assert_eq!(out[..4], [-180.0, -90.0, 0.0, 90.0]);
+        // Second call on the same (proj, grid) hits the cache and computes tile 1/1/0.
+        assert!(unsafe {
+            ml2d_tile_matrix(proj.as_ptr(), proj.len(), grid_a.as_ptr(), grid_a.len(), 1, 1, 0, out.as_mut_ptr())
+        });
+        assert_eq!(out[..4], [0.0, -90.0, 180.0, 90.0]);
+        // Invalid grid returns false without poisoning the cache.
+        let bad = b"{}";
+        assert!(!unsafe {
+            ml2d_tile_matrix(proj.as_ptr(), proj.len(), bad.as_ptr(), bad.len(), 0, 0, 0, out.as_mut_ptr())
+        });
+        // Switching grid updates the cache.
+        assert!(unsafe {
+            ml2d_tile_matrix(proj.as_ptr(), proj.len(), grid_b.as_ptr(), grid_b.len(), 0, 0, 0, out.as_mut_ptr())
+        });
+        assert_eq!(out[..4], [-90.0, -135.0, 90.0, 45.0]);
+
+        let mut pt = [0.0; 2];
+        assert!(unsafe { ml2d_project(proj.as_ptr(), proj.len(), 139.7, 35.7, pt.as_mut_ptr()) });
+        assert!((pt[0] - 139.7).abs() < 1e-12 && (pt[1] - 35.7).abs() < 1e-12);
+        assert!(unsafe { ml2d_project(proj.as_ptr(), proj.len(), -74.0, 40.7, pt.as_mut_ptr()) });
+        assert!((pt[0] + 74.0).abs() < 1e-12 && (pt[1] - 40.7).abs() < 1e-12);
+        assert!(!unsafe { ml2d_project(bad.as_ptr(), bad.len(), 0.0, 0.0, pt.as_mut_ptr()) });
+    }
 
     #[test]
     fn text_borrows_utf8_and_replaces_invalid_bytes() {
