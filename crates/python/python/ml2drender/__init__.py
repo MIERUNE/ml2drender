@@ -577,7 +577,7 @@ class ProjectedRenderer:
         """:meth:`render` of MapLibre GL JS's camera in the CRS (registered with ``addProjection``): ``center`` in
         degrees, a tile of the grid's first level (tile 0/0/0 of a :class:`TileMatrixSet`) 512 CSS pixels wide at
         zoom 0, turned around ``center`` by ``bearing``. Raises ``TypeError`` without a ``tile_matrix_set`` and
-        ``ValueError`` for a center outside the CRS."""
+        ``ValueError`` for a center outside the CRS or a zoom that produces an empty or non-finite box."""
         lng, lat = view.center
         if not all(math.isfinite(v) for v in (lng, lat, view.zoom, view.bearing)):
             raise ValueError("center, zoom and bearing must be finite")
@@ -589,6 +589,9 @@ class ProjectedRenderer:
             self._unit_at_zoom_zero = self._tile(0, 0, 0)[2]
         _size(view.width, view.height, view.pixel_ratio)
         bbox = _native.camera_bbox(x, y, view.zoom, self._unit_at_zoom_zero, view.width, view.height)
+        # At extreme zooms the two projected edges can round to the same coordinate.
+        if bbox[0] >= bbox[2] or bbox[1] >= bbox[3]:
+            raise ValueError("zoom is out of range")
         box = _core_box(
             self._projjson,
             bbox,
