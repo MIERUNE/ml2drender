@@ -60,6 +60,9 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
     let shared_radius = shared(Paint::HeatmapRadius);
     // On a globe, all world-wrap copies of a canonical tile map onto the same sphere; splat each once.
     let mut seen_tiles = crate::hash::HashSet::default();
+    // Reuse up to four vertices across all 18 triangles per globe point.
+    // Allocate only when a triangle reaches the visible hemisphere.
+    let mut clipped: Vec<([f64; 2], [f32; 2])> = Vec::new();
     for tf in tiles {
         if globe_warp.is_some() && !seen_tiles.insert(tf.tile.canonical) {
             continue;
@@ -106,7 +109,7 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
                         if verts.iter().all(|v| v.1 < 0.0) {
                             return;
                         }
-                        let mut clipped: Vec<([f64; 2], [f32; 2])> = Vec::with_capacity(4);
+                        clipped.clear();
                         for i in 0..3 {
                             let a = verts[i];
                             let b = verts[(i + 1) % 3];
