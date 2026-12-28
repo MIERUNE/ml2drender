@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   createCanvasPresenter, createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession,
-  type StyleSpecification, type View, type WorkerPresentedMap,
+  type ResourceFailure, type StyleSpecification, type View, type WorkerPresentedMap,
 } from '../src/index.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
@@ -192,6 +192,36 @@ const view: View = { center: [0, 0], zoom: 12, width: 128, height: 64, margin: 0
   } finally {
     worker.dispose();
     stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// Resources that the worker could not read reach the host, which warns by default.
+for (const explicit of [true, false]) {
+  const { port1, port2 } = new MessageChannel();
+  const stopServer = serveWorkerSession(port2, context => createMapSession({ ...context, wasm, progressive: false }));
+  const failures: ResourceFailure[] = [];
+  const warnings: unknown[] = [];
+  const { warn } = console;
+  console.warn = message => warnings.push(message);
+  const worker = createWorkerSession(port1, {
+    loadResource: async () => new TextEncoder().encode('<!doctype html>'),
+    ...(explicit && { onResourceError: failure => failures.push(failure) }),
+  });
+  try {
+    const style: StyleSpecification = {
+      version: 8, sources: { g: { type: 'geojson', data: 'g.json' } }, layers: [{ id: 'g', type: 'circle', source: 'g' }],
+    };
+    await worker.submit({ style, view });
+    assert.ok(await worker.render());
+    const message = 'Could not read GeoJSON g.json: the response is an HTML or XML document';
+    assert.deepEqual(failures, explicit ? [{ url: 'g.json', kind: 'geojson', message }] : []);
+    assert.deepEqual(warnings, explicit ? [] : [message]);
+  } finally {
+    console.warn = warn;
+    worker.dispose();
+    stopServer();
     port1.close();
     port2.close();
   }
