@@ -709,8 +709,6 @@ impl FeatureLines {
 #[derive(Default)]
 struct RawLines {
     points: TilePoints,
-    /// `points` in the CRS of the bucket's key, from the first projected draw.
-    crs: std::cell::OnceCell<super::CrsOffsets>,
     /// Start index of each path relative to its feature's first point.
     path_starts: Vec<u32>,
     lines: Vec<FeatureLines>,
@@ -844,12 +842,7 @@ pub(super) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
     let b = bucket.downcast_ref::<LineBucket>().expect("unsupported replay bucket");
     bytes(&b.features)
         + match &*b.geom.borrow() {
-            LineGeom::Raw(g) => {
-                g.points.cache_bytes()
-                    + bytes(&g.path_starts)
-                    + bytes(&g.lines)
-                    + g.crs.get().map_or(0, super::CrsOffsets::cache_bytes)
-            }
+            LineGeom::Raw(g) => g.points.cache_bytes() + bytes(&g.path_starts) + bytes(&g.lines),
             LineGeom::Tessellated(g) => {
                 bytes(&g.vertices)
                     + bytes(&g.line_starts)
@@ -968,13 +961,7 @@ impl LineBucket {
             let bounds = super::point_bounds(points.iter());
             path_starts.shrink_to_fit();
             lines.shrink_to_fit();
-            let raw = if warp.is_some() {
-                crs.shrink_to_fit();
-                debug_assert_eq!(crs.len(), points.len());
-                RawLines { points: TilePoints::projected(points), crs: crs.into(), path_starts, lines }
-            } else {
-                RawLines { points: TilePoints::plain(points), crs: Default::default(), path_starts, lines }
-            };
+            let raw = RawLines { points: TilePoints::new(points, warp.map(|_| crs)), path_starts, lines };
             return Self { features, geom: std::cell::RefCell::new(LineGeom::Raw(raw)), overscaling, bounds };
         }
 
@@ -1306,7 +1293,7 @@ impl<'a> WarpedTile<'a> {
         match geom {
             LineGeom::Raw(raw) => {
                 let fl = raw.lines[i];
-                let crs = cache.then(|| raw.crs.get_or_init(|| raw.points.iter().map(|p| self.to_crs(p)).collect()));
+                let crs = cache.then(|| raw.points.crs(|p| self.to_crs(p)));
                 for range in raw.ranges(fl) {
                     path.clear();
                     raw.points.extend_mapped(range, path, |k, p| screen(p, crs.map(|c| c.get(k))));
@@ -3499,7 +3486,7 @@ mod tests {
         let [a, m, b] = [0., 4096., 8192.].map(|x| q.eval([x, 4096.]));
         assert!(target.px[m[1] as usize * 512 + m[0] as usize][3] > 0);
         assert!(((a[1] + b[1]) * 0.5 - m[1]).abs() > super::super::BEND_PX);
-        assert!(raw.points.iter().any(|p| p == [4096., 4096.]));
+        assert!(raw.paths(raw.lines[0], &mut Vec::new()).any(|path| path.contains(&[4096., 4096.])));
     }
 
     #[test]
@@ -4012,7 +3999,7 @@ mod tests {
         points[41][0] = -32768.;
         points[72][1] = 374.25;
         let raw = RawLines {
-            points: TilePoints::projected(points.clone()),
+            points: TilePoints::new(points.clone(), Some(points.iter().copied().collect())),
             path_starts: vec![0, 0, 10, 41],
             ..Default::default()
         };
