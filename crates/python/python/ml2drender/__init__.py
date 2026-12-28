@@ -128,7 +128,10 @@ class ProjectedBox:
             width, height, _ = _size(self.width, self.height, 1.0)
             return width, height
         min_x, min_y, max_x, max_y = self.bbox
-        return _native.fit_size(max_x - min_x, max_y - min_y, _long_side(self.size))
+        dx, dy = max_x - min_x, max_y - min_y
+        if not (math.isfinite(dx) and math.isfinite(dy)):
+            raise ValueError("bbox must have finite extents")
+        return _native.fit_size(dx, dy, _long_side(self.size))
 
     @property
     def pixels(self) -> tuple[int, int]:

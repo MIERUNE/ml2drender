@@ -150,6 +150,21 @@ const loadResource = async (url: string) => {
 };
 const renderers = [await WasmRenderer.init(style, { wasm, loadResource }), await NodeRenderer.init(style, { loadResource })];
 
+// Compare fitted images with explicit reference cameras shared with Rust, Python and Swift.
+const cameras = JSON.parse(readFileSync(new URL('../../../crates/core/tests/camera-cases.json', import.meta.url), 'utf8'));
+for (const r of renderers) {
+  for (const { bbox, size, ...view } of cameras) {
+    const options = { pixelRatio: 1.5, margin: 2 };
+    const fitted = await r.render({ bbox, size, ...options });
+    const explicit = await r.renderView({ ...view, ...options });
+    assert.deepEqual([fitted.width, fitted.height], [explicit.width, explicit.height]);
+    assert.deepEqual(fitted.data, explicit.data, JSON.stringify(bbox));
+  }
+  for (const tile of [{ x: 1 }, { x: 2 ** 32 }, { tileSize: 2 ** 32 }]) {
+    await assert.rejects(r.renderTile({ z: 0, x: 0, y: 0, ...tile }), RangeError);
+  }
+}
+
 // Capture metadata with the pixels even when a second draw changes the current view.
 {
   const html = '<a href="https://example.org/">© 地図</a>';

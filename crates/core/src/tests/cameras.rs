@@ -14,6 +14,47 @@ fn tile_view() {
 }
 
 #[test]
+fn checked_xyz_bounds() {
+    let last = (1 << 30) - 1;
+    let v = View::checked_tile(30, last, last, 256).unwrap();
+    assert!(v.tiled);
+    assert_eq!(v.zoom, 29.);
+    for (z, x, y, size) in [(31, 0, 0, 1), (32, 0, 0, 1), (1, 2, 0, 1), (0, 0, 1, 1), (0, 0, 0, 0)] {
+        assert!(View::checked_tile(z, x, y, size).is_none());
+    }
+}
+
+#[test]
+fn fit_lng_lat_matches_host_cameras() {
+    // Reference cameras from the original host formulas. The bindings render these same cases.
+    let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../tests/camera-cases.json")).unwrap();
+    for case in cases {
+        let bbox = serde_json::from_value(case["bbox"].clone()).unwrap();
+        let v = View::fit_lng_lat(bbox, case["size"].as_u64().unwrap() as u32).unwrap();
+        assert_eq!(case["width"], v.width);
+        assert_eq!(case["height"], v.height);
+        for i in 0..2 {
+            assert!((v.center[i] - case["center"][i].as_f64().unwrap()).abs() < 1e-10, "{bbox:?}");
+        }
+        assert!((v.zoom - case["zoom"].as_f64().unwrap()).abs() < 1e-10, "{bbox:?}");
+        assert!(!v.tiled);
+    }
+    for bbox in [[0., 86., 1., 90.], [10., 0., 10., 1.], [0., 1., 1., 0.], [180., 0., -180., 1.]] {
+        assert!(View::fit_lng_lat(bbox, 256).is_none());
+    }
+    assert!(View::fit_lng_lat([0., 0., 1., 1.], 0).is_none());
+}
+
+#[test]
+fn projected_camera_uses_css_pixels() {
+    use crate::reproject::ProjectedView;
+
+    assert_eq!(ProjectedView::fit_size(2., 1., 5), [5, 3]);
+    assert_eq!(ProjectedView::fit_size(1., 100., 5), [1, 5]);
+    assert_eq!(ProjectedView::camera_bbox([20., 40.], 1., 0.5, 100, 60), [7.5, 32.5, 32.5, 47.5]);
+}
+
+#[test]
 fn line_cache_matches_fresh_after_dpr_round_trip() {
     // At DPR 2 the 5 px line needs triangles. At DPR 1 it uses the segment painter.
     // Cover both the shared painter and per-feature paint, and both bucket creation orders.

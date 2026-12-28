@@ -202,6 +202,30 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(urls, ["test://points.geojson"])
     }
 
+    func testSharedCameras() async throws {
+        struct Camera: Decodable {
+            let bbox, center: [Double]
+            let size, width, height: Int
+            let zoom: Double
+        }
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../core/tests/camera-cases.json")
+        let renderer = try MapRenderer(style: style, loadResource: loadPoints)
+        for c in try JSONDecoder().decode([Camera].self, from: Data(contentsOf: url)) {
+            let fitted = try await renderer.render(LngLatBox(
+                west: c.bbox[0], south: c.bbox[1], east: c.bbox[2], north: c.bbox[3], size: c.size, pixelRatio: 1.5, margin: 2
+            ))
+            let explicit = try await renderer.renderView(View(
+                center: LngLat(c.center[0], c.center[1]), zoom: c.zoom, width: c.width, height: c.height, pixelRatio: 1.5, margin: 2
+            ))
+            XCTAssertEqual([fitted.width, fitted.height], [explicit.width, explicit.height])
+            XCTAssertEqual(fitted.data, explicit.data)
+        }
+        for tile in [Tile(z: 0, x: 1, y: 0), Tile(z: 0, x: 1 << 32, y: 0), Tile(z: 0, x: 0, y: 0, tileSize: 1 << 32)] {
+            await assertThrows({ try await renderer.renderTile(tile) }, invalidArgument)
+        }
+    }
+
     func testSourceFilters() async throws {
         let box = LngLatBox(west: 130, south: 32, east: 150, north: 42, size: 64)
         let drawn = try await MapRenderer(style: style, loadResource: loadPoints).render(box)
