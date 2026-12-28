@@ -25,9 +25,13 @@ mod hash;
 mod image;
 #[cfg(not(target_arch = "wasm32"))]
 mod isolated;
+#[cfg(feature = "label-reports")]
+mod label_reports;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use isolated::IsolatedRenderer;
+#[cfg(feature = "label-reports")]
+pub use label_reports::{Blocker, LabelOutcome, LabelReport};
 mod mvt;
 mod pbf;
 mod projection;
@@ -615,6 +619,11 @@ pub struct Renderer {
     captured_scene: Option<Scene>,
     #[cfg(feature = "scene-capture")]
     text_cells: Option<TextCells>,
+    #[cfg(feature = "label-reports")]
+    label_reports: bool,
+    /// The label asked about while rendering for `explain_label`.
+    #[cfg(feature = "label-reports")]
+    label_query: std::cell::RefCell<Option<label_reports::LabelQuery>>,
     fades: Option<Box<symbol::fade::Fades>>,
     raster_fades: Option<Box<RasterFades>>,
     paint_transitions: transition::PaintTransitions,
@@ -1220,6 +1229,10 @@ impl Renderer {
             captured_scene: None,
             #[cfg(feature = "scene-capture")]
             text_cells: None,
+            #[cfg(feature = "label-reports")]
+            label_reports: false,
+            #[cfg(feature = "label-reports")]
+            label_query: Default::default(),
             fades: None,
             raster_fades: None,
             paint_transitions: Default::default(),
@@ -2931,6 +2944,10 @@ impl Renderer {
 
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
         let mut ctx = render::Ctx::new(transform, self.sprites.images());
+        #[cfg(feature = "label-reports")]
+        {
+            ctx.keep_label_text = self.label_reports;
+        }
         ctx.text_quality = self.text_quality;
         #[cfg(feature = "scene-capture")]
         {
@@ -4451,6 +4468,8 @@ impl Renderer {
             &mut self.collision.borrow_mut(),
             &mut queries,
         );
+        #[cfg(feature = "label-reports")]
+        self.report_labels(ctx, frame, &symbol_layers, &leaders, &placements);
         // The draw pass only reads the placements. In low-memory mode let
         // it reuse the grid's allocations before building the other layers.
         if !self.keep_buckets {

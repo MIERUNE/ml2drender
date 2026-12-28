@@ -46,6 +46,8 @@ pub struct GridIndex {
     height: f64,
     x_scale: f64,
     y_scale: f64,
+    #[cfg(feature = "label-reports")]
+    pub trace: super::trace::Trace,
 }
 
 impl GridIndex {
@@ -59,6 +61,8 @@ impl GridIndex {
         self.box_cells.iter_mut().chain(&mut self.circle_cells).for_each(Vec::clear);
         self.boxes.clear();
         self.circles.clear();
+        #[cfg(feature = "label-reports")]
+        self.trace.reset();
     }
 
     pub fn new(width: f64, height: f64, cell: f64) -> GridIndex {
@@ -74,6 +78,8 @@ impl GridIndex {
             height,
             x_scale: x_cells as f64 / width,
             y_scale: y_cells as f64 / height,
+            #[cfg(feature = "label-reports")]
+            trace: Default::default(),
         }
     }
 
@@ -91,6 +97,8 @@ impl GridIndex {
             self.box_cells[c].push(uid);
         }
         self.boxes.push((b, mode, group));
+        #[cfg(feature = "label-reports")]
+        self.trace.add_box();
     }
 
     pub fn insert_circle(&mut self, mode: Overlap, group: u32, x: f64, y: f64, r: f64) {
@@ -99,6 +107,8 @@ impl GridIndex {
             self.circle_cells[c].push(uid);
         }
         self.circles.push(([x, y, r], mode, group));
+        #[cfg(feature = "label-reports")]
+        self.trace.add_circle();
     }
 
     /// An entry that spans several cells may be tested once in each. That costs less than
@@ -125,6 +135,8 @@ impl GridIndex {
                     && (group == 0 || g == group)
                     && !overlap_allowed(mode, key)
                 {
+                    #[cfg(feature = "label-reports")]
+                    self.trace.hit_box(uid);
                     return true;
                 }
             }
@@ -134,6 +146,8 @@ impl GridIndex {
                     && (group == 0 || g == group)
                     && !overlap_allowed(mode, key)
                 {
+                    #[cfg(feature = "label-reports")]
+                    self.trace.hit_circle(uid);
                     return true;
                 }
             }
@@ -153,6 +167,8 @@ impl GridIndex {
                     && (group == 0 || g == group)
                     && !overlap_allowed(mode, key)
                 {
+                    #[cfg(feature = "label-reports")]
+                    self.trace.hit_box(uid);
                     return true;
                 }
             }
@@ -160,6 +176,8 @@ impl GridIndex {
                 let (c, key, g) = self.circles[uid];
                 let (dx, dy, rr) = (x - c[0], y - c[1], r + c[2]);
                 if rr * rr > dx * dx + dy * dy && (group == 0 || g == group) && !overlap_allowed(mode, key) {
+                    #[cfg(feature = "label-reports")]
+                    self.trace.hit_circle(uid);
                     return true;
                 }
             }
@@ -220,6 +238,30 @@ impl CollisionIndex {
         (index.screen_right, index.screen_bottom, index.grid_right, index.grid_bottom) =
             (width + padding, height + padding, w, h);
         index
+    }
+
+    #[cfg(feature = "label-reports")]
+    fn begin(&mut self, owner: super::trace::Owner) {
+        self.grid.trace.begin(owner);
+        self.ignored.trace.begin(owner);
+    }
+
+    /// The area a symbol instance takes, in CSS px of the image and its margin.
+    #[cfg(feature = "label-reports")]
+    pub fn bounds(&self, owner: super::trace::Owner) -> Option<[f64; 4]> {
+        let mut out: Option<[f64; 4]> = None;
+        for grid in [&self.grid, &self.ignored] {
+            let boxes = grid.trace.boxes_of(owner).map(|i| grid.boxes[i].0);
+            let circles = grid.trace.circles_of(owner).map(|i| {
+                let [x, y, r] = grid.circles[i].0;
+                [x - r, y - r, x + r, y + r]
+            });
+            for b in boxes.chain(circles) {
+                let b = b.map(|v| v - self.padding);
+                out = Some(out.map_or(b, |o| [o[0].min(b[0]), o[1].min(b[1]), o[2].max(b[2]), o[3].max(b[3])]));
+            }
+        }
+        out
     }
 
     fn inside_grid(&self, b: [f64; 4]) -> bool {
@@ -578,6 +620,8 @@ pub fn place(
             let p = &placers[&(li, bi)];
             let debug_slot = debug_out.get_mut(li).and_then(|l| l.get_mut(bi)).map(|b| &mut b[i]);
             let query = queries.get_mut(li).map(|b| &mut b[bi]);
+            #[cfg(feature = "label-reports")]
+            index.begin((li, bi, i));
             let placed = p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, query, Some(ts));
             // Labels with variable anchors try their other anchors in the second pass.
             if !placed && p.has_variable_anchors {
@@ -595,6 +639,8 @@ pub fn place(
                 if !seen.contains(&(li, bi, i)) {
                     let debug_slot = debug_out.get_mut(li).and_then(|l| l.get_mut(bi)).map(|b| &mut b[i]);
                     let query = queries.get_mut(li).map(|b| &mut b[bi]);
+                    #[cfg(feature = "label-reports")]
+                    index.begin((li, bi, i));
                     p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, query, tile.as_ref());
                 }
             }
@@ -884,6 +930,19 @@ impl<'a> BucketPlacer<'a> {
     ) -> ([f64; 4], bool, bool) {
         const PERSPECTIVE_RATIO_CUTOFF: f64 = 0.6;
         let (bx, occluded, persp_ratio) = self.project_box_with_status(b, p, shift);
+        #[cfg(feature = "label-reports")]
+        {
+            use super::trace::Reason;
+            let trace = &index.grid.trace;
+            trace.set_icon(std::ptr::eq(p, &self.icon_params));
+            if occluded || persp_ratio < PERSPECTIVE_RATIO_CUTOFF {
+                trace.reject(Reason::Hidden);
+            } else if self.avoid_edges.is_some_and(|e| !inside_tile(bx, e)) {
+                trace.reject(Reason::TileEdge);
+            } else if !index.inside_grid(bx) {
+                trace.reject(Reason::Outside);
+            }
+        }
         let placeable = !occluded
             && persp_ratio >= PERSPECTIVE_RATIO_CUTOFF
             && self.avoid_edges.is_none_or(|e| inside_tile(bx, e))
@@ -902,6 +961,8 @@ impl<'a> BucketPlacer<'a> {
         mode: Overlap,
         shift: Option<P>,
     ) -> ([f64; 4], bool, bool) {
+        #[cfg(feature = "label-reports")]
+        index.grid.trace.set_icon(false);
         #[cfg(feature = "scene-capture")]
         if let (Some(cells), Some(text)) = (self.ctx.cells, &_inst.cells) {
             return self.place_cells(index, b, mode, shift, cells, text);
@@ -1080,6 +1141,8 @@ impl<'a> BucketPlacer<'a> {
             if anchor_occluded {
                 place_text = false;
                 text_occluded = true;
+                #[cfg(feature = "label-reports")]
+                index.grid.trace.reject(super::trace::Reason::Hidden);
             } else {
                 let circle_persp = if tr == [0.0, 0.0] {
                     anchor_persp.map_or((1., 1.), |(_, pr, _, corr)| (pr, corr))
@@ -1273,6 +1336,8 @@ fn place_circles(
             let b = [cx - radius, cy - radius, cx + radius, cy + radius];
             in_grid |= index.inside_grid(b);
             if avoid_edges.is_some_and(|e| !inside_tile(b, e)) {
+                #[cfg(feature = "label-reports")]
+                index.grid.trace.reject(super::trace::Reason::TileEdge);
                 return (vec![], true);
             }
             if mode != Overlap::Always && index.grid.hit_test_circle(cx, cy, radius, mode, group) {
