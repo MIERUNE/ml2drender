@@ -21,18 +21,17 @@ fn f16(x: f32) -> f32 {
     (x / step).round_ties_even() * step
 }
 
-/// The `heatmap-color` ramp: 256 texels over `heatmap-density` 0..1 (`renderColorRamp`).
-fn color_ramp(layer: &Layer, ctx: &Ctx) -> Vec<[u8; 4]> {
+/// The `heatmap-color` ramp: 256 texels over `heatmap-density` 0..1 (`renderColorRamp`),
+/// pre-normalized to `[0.0, 1.0]` per channel.
+fn color_ramp(layer: &Layer, ctx: &Ctx) -> [[f32; 4]; 256] {
     let prop = layer.paint(Paint::HeatmapColor);
-    (0..256)
-        .map(|i| {
-            let g = ctx.eval_context(ctx.transform.zoom).with_heatmap_density(i as f64 / 255.0);
-            match prop.evaluate_color(&g) {
-                Some(c) => ramp_texel(&c),
-                None => [0; 4],
-            }
-        })
-        .collect()
+    std::array::from_fn(|i| {
+        let g = ctx.eval_context(ctx.transform.zoom).with_heatmap_density(i as f64 / 255.0);
+        match prop.evaluate_color(&g) {
+            Some(c) => ramp_texel(&c).map(|v| v as f32 / 255.0),
+            None => [0.0; 4],
+        }
+    })
 }
 
 /// The heatmap's premultiplied color per canvas pixel (to blend in layer order, and again over
@@ -50,9 +49,9 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
     if w4 == 0 || h4 == 0 {
         return Vec::new();
     }
-    let mut out = vec![[0.0; 4]; target.w * target.h];
     let (sx, sy) = (w4 as f64 / target.w as f64, h4 as f64 / target.h as f64);
-    let mut density = vec![0f32; w4 * h4];
+    let mut density: Vec<f32> = Vec::new();
+    let mut any_density = false;
     let globe_warp = t.warp().filter(|w| w.is_globe());
     // A transition can still depend on a feature through the previous value.
     let shared = |key| !ctx.has_paint_transition_key(layer.index, key) && layer.paint(key).is_feature_constant();
@@ -89,6 +88,9 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
             }
             let radius = tile_radius.unwrap_or_else(|| radius(Some(f)));
             for p in tf.points_in_tile(f.index) {
+                if density.is_empty() {
+                    density.resize(w4 * h4, 0.0);
+                }
                 if let Some(warp) = globe_warp {
                     // GL JS `heatmap.vertex.glsl` (`GLOBE`) + `CircleBucket` (`granularity = 3`: `[0, 2, 5, 7]/7*2-1`),
                     // clipped in clip space against the globe horizon plane (`clip_d >= 0`).
@@ -143,7 +145,11 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
                                 });
                                 let d = -0.5 * 3.0 * 3.0 * (v[0] * v[0] + v[1] * v[1]);
                                 let i = y * w4 + x;
-                                density[i] = f16(density[i] + f16(val0 * d.exp()));
+                                let next = f16(density[i] + f16(val0 * d.exp()));
+                                if next != 0.0 {
+                                    density[i] = next;
+                                    any_density = true;
+                                }
                             });
                         }
                     };
@@ -194,7 +200,11 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
                         });
                         let d = -0.5 * 3.0 * 3.0 * (v[0] * v[0] + v[1] * v[1]);
                         let i = y * w4 + x;
-                        density[i] = f16(density[i] + f16(val0 * d.exp()));
+                        let next = f16(density[i] + f16(val0 * d.exp()));
+                        if next != 0.0 {
+                            density[i] = next;
+                            any_density = true;
+                        }
                     });
                 }
             }
@@ -206,33 +216,52 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
         let tx = u * 256.0 - 0.5;
         let i0 = tx.floor();
         let f = tx - i0;
-        let c = |i: i64| ramp[i.clamp(0, 255) as usize].map(|v| v as f32 / 255.0);
+        let c = |i: i64| ramp[i.clamp(0, 255) as usize];
         let (a, b) = (c(i0 as i64), c(i0 as i64 + 1));
         std::array::from_fn(|k| a[k] * (1.0 - f) + b[k] * f)
     };
+    // Empty regions can be colored by a custom ramp.
+    let color = |d| ramp_at(d).map(|v| v * opacity);
+    let empty = color(0.);
+    let mut globe_pixels = globe_warp.filter(|w| w.size == [target.w, target.h]).map(|w| w.pixel_world());
+    if !any_density {
+        if empty == [0.0; 4] {
+            return Vec::new();
+        }
+        let mut out = vec![[0.0; 4]; target.w * target.h];
+        match globe_pixels {
+            Some(gp) => {
+                for (pixel, world) in out.iter_mut().zip(gp) {
+                    if world[0].is_finite() {
+                        *pixel = empty;
+                    }
+                }
+            }
+            None => out.fill(empty),
+        }
+        return out;
+    }
     let sample_axis = |p: usize, size: usize, texels: usize| {
         let u = (p as f32 + 0.5) / size as f32 * texels as f32 - 0.5;
         let i = u.floor() as i64;
         let clamp = |x: i64| x.clamp(0, texels as i64 - 1) as usize;
         (clamp(i), clamp(i + 1), u - u.floor())
     };
-    // Empty regions can be colored by a custom ramp.
-    let color = |d| ramp_at(d).map(|v| v * opacity);
-    let empty = color(0.);
+    let xs: Vec<_> = (0..target.w).map(|x| sample_axis(x, target.w, w4)).collect();
+    let mut out = vec![[0.0; 4]; target.w * target.h];
     let row = |y: usize| &density[y * w4..(y + 1) * w4];
-    let mut globe_pixels = globe_warp.filter(|w| w.size == [target.w, target.h]).map(|w| w.pixel_world());
     for y in 0..target.h {
         let (y0, y1, fy) = sample_axis(y, target.h, h4);
         let (a, b) = (row(y0), row(y1));
-        for x in 0..target.w {
+        let dst = &mut out[y * target.w..(y + 1) * target.w];
+        for (pixel, &(x0, x1, fx)) in dst.iter_mut().zip(&xs) {
             if let Some(gp) = globe_pixels.as_mut()
                 && !gp.next().unwrap()[0].is_finite()
             {
                 continue;
             }
-            let (x0, x1, fx) = sample_axis(x, target.w, w4);
             let d = (a[x0] * (1.0 - fx) + a[x1] * fx) * (1.0 - fy) + (b[x0] * (1.0 - fx) + b[x1] * fx) * fy;
-            out[y * target.w + x] = if d == 0. { empty } else { color(d) };
+            *pixel = if d == 0. { empty } else { color(d) };
         }
     }
     out
@@ -310,6 +339,49 @@ mod tests {
         }
         style["layers"][0]["paint"]["heatmap-weight"] = json!(0);
         assert!(draw(&style).as_chunks::<4>().0.iter().all(|&p| p == [255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn empty_heatmap_handles_transparent_and_custom_zero_ramps() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+
+        let empty_source = json!({"type": "geojson", "data": {"type": "FeatureCollection", "features": []}});
+        let transparent = json!({
+            "version": 8,
+            "sources": {"s": empty_source},
+            "layers": [{"id": "heat", "type": "heatmap", "source": "s", "paint": {
+                "heatmap-color": ["interpolate", ["linear"], ["heatmap-density"], 0, "rgba(0,0,0,0)", 1, "blue"]
+            }}]
+        });
+        let view = View { width: 64, height: 64, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let rgba = Renderer::new(&transparent.to_string(), view).unwrap().render().unwrap();
+        assert!(rgba.iter().all(|&b| b == 0));
+
+        // On a globe with a non-transparent zero-density color, only pixels inside the globe disc are colored.
+        let globe_custom = json!({
+            "version": 8,
+            "projection": {"type": "globe"},
+            "sources": {"s": empty_source},
+            "layers": [{"id": "heat", "type": "heatmap", "source": "s", "paint": {
+                "heatmap-color": ["interpolate", ["linear"], ["heatmap-density"], 0, "red", 1, "blue"]
+            }}]
+        });
+        let globe_view = View {
+            center: [0.0, 0.0],
+            zoom: 0.0,
+            bearing: 0.0,
+            width: 256,
+            height: 256,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let globe_rgba = Renderer::new(&globe_custom.to_string(), globe_view).unwrap().render().unwrap();
+        // Corner pixel (0, 0) is space outside the globe; center pixel (128, 128) is on the globe.
+        assert_eq!(&globe_rgba[..4], &[0, 0, 0, 0]);
+        let center = (128 * 256 + 128) * 4;
+        assert_eq!(&globe_rgba[center..center + 4], &[255, 0, 0, 255]);
     }
 
     #[test]
