@@ -454,6 +454,7 @@ fn tile_ratio_routes_late_responses_to_the_requested_density() {
     assert_eq!(r.needs(), [Resource { url: "/t".into() }]);
     r.set_view(View { pixel_ratio: 1.5, ..view });
     assert_eq!(r.needs(), [Resource { url: "/t@2x".into() }]);
+    assert!(r.progressive_needs().1.is_empty(), "the pending 1x tile cannot fill a 2x gap");
     let red = encode_png(&[255, 0, 0, 255].repeat(16), 4, 4).unwrap();
     r.provide("/t", Some(&red));
     assert_eq!(r.needs(), [Resource { url: "/t@2x".into() }]);

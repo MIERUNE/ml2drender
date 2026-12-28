@@ -2682,6 +2682,46 @@ impl Renderer {
         self.frame_needs().resources
     }
 
+    /// Like `needs`, plus outstanding URLs that may fill a gap at another zoom.
+    /// The host keeps listening for these without requesting them again.
+    #[doc(hidden)]
+    pub fn progressive_needs(&self) -> (Vec<Resource>, Vec<String>) {
+        let needs = self.needs();
+        let requested = self.requested.borrow();
+        // frame_needs emits sorted URLs. Direct requests already get a listener.
+        let mut previous =
+            requested.iter().filter(|(url, _)| needs.binary_search_by(|n| n.url.cmp(url)).is_err()).peekable();
+        if needs.is_empty() || previous.peek().is_none() {
+            return (needs, Vec::new());
+        }
+
+        // Resolve URLs through the same canonical targets as provide(). One URL
+        // may serve several tiles, including tiles from different sources.
+        let mut gaps = HashMap::<(&str, bool), Vec<TileId>>::default();
+        for resource in &needs {
+            if let Some(targets) = requested.get(&resource.url) {
+                for (id, tile, dense) in targets {
+                    gaps.entry((id.as_str(), *dense)).or_default().push(*tile);
+                }
+            }
+        }
+        let overlaps = |id: &str, tile: TileId, dense: bool| {
+            gaps.get(&(id, dense)).is_some_and(|tiles| {
+                tiles.iter().any(|gap| {
+                    let z = gap.z.min(tile.z);
+                    gap.parent_at(z) == tile.parent_at(z)
+                })
+            })
+        };
+        let mut previews = Vec::new();
+        for (url, targets) in previous {
+            if targets.iter().any(|(id, tile, dense)| overlaps(id, *tile, *dense)) {
+                previews.push(url.clone());
+            }
+        }
+        (needs, previews)
+    }
+
     /// Missing glyph code points grouped by font stack when external glyph loading is enabled
     /// (`set_external_glyphs(true)`).
     pub fn glyph_needs(&self) -> Vec<(String, Vec<u32>)> {

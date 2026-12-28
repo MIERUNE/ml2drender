@@ -125,7 +125,8 @@ export interface InitOptions extends CommonInitOptions {
    * Default: 0 (static). Requires a positive cache TTL. Render again while isFading is true. */
   symbolFadeDuration?: number;
   /** Opt into progressive non-tiled views. Redraw on notification to pick up
-   * loaded resources or receive a background error. After setStyle or
+   * loaded resources or receive a background error. Panning away silences
+   * pending tiles unless they overlap a gap at another zoom. After setStyle or
    * editLayers succeeds, only URLs still needed by the current view can
    * trigger notifications or surface queued errors.
    * Requires retained tiles and a positive TTL. Use one renderer per camera
@@ -174,6 +175,7 @@ interface WasmExports extends CacheExports {
   renderer_local_glyph_needs?(handle: number): number;
   renderer_provide_local_glyphs?(handle: number, fontPtr: number, fontLen: number, dataPtr: number, dataLen: number): number;
   renderer_needs(handle: number): number;
+  renderer_progressive_needs?(handle: number): number;
   renderer_glyph_needs?(handle: number): number;
   renderer_prepare_base?(handle: number): number;
   renderer_discard_base?(handle: number, ticket: number): void;
@@ -1105,8 +1107,18 @@ class WasmBackend implements Backend {
         }
         w.renderer_set_ticket(core.handle, ticket);
         if (this.ideographs && !source.length) this.drawIdeographs(core, this.ideographs);
-        const urlCount = w.renderer_needs(core.handle);
+        const subscriptions = notify && core.subscriptions;
+        const progressive = subscriptions?.size ? w.renderer_progressive_needs : undefined;
+        const urlCount = (progressive ?? w.renderer_needs)(core.handle);
         const urls = urlCount ? outputText(w).split('\n') : [];
+        if (progressive && subscriptions) {
+          // Only keep listening for possible previews. follow() renews direct
+          // and stale requests below, including a pan back to a pending tile.
+          const previews = urls.length > urlCount ? new Set(urls.splice(urlCount)) : undefined;
+          for (const sub of subscriptions.values()) {
+            if (sub.url !== undefined) sub.needed = previews?.has(sub.url) ?? false;
+          }
+        }
         // In a blocking draw, a batch before the last tile with labels would only add another.
         const wait = arrivals?.loadingGlyphs ||
           (overlap && urls.length > 0 && this.loadGlyphs && w.renderer_labels_pending!(core.handle));

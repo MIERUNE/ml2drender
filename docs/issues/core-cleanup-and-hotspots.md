@@ -18,7 +18,7 @@ The [original audit](https://github.com/MIERUNE/ml2drender/blob/d5350b44/docs/is
 | Source lifetime | #424 kept downloads across inline edits. #438 fixed stale export geometry and #439 removed stale expiry and slice records. | Track the typed source and tile invalidation work in [#459](https://github.com/MIERUNE/ml2drender/pull/459) separately from frame reuse. Check tile retention across source replacement. |
 | Drawing and picking | #429 fixed projected DEM occlusion and reduced scratch storage. #435 shared symbol ordering, #443 unified full and subset indexing, and #448 shared projected tile lookup and Jacobian helpers. | Verify packed and unpacked paths against the same edited-line query cases. Check color-relief stops and scene capture at the antimeridian separately. |
 | Bindings | #431 added Node disposal. #437 addressed Python and Apple cancellation and ref layers. #457 fixed Node worker lifetime and cancellation. #425 and #454 reused projection parsing. #453 added per-source attribution and shared Python renderers across threads. | Compare the camera helpers across bindings on the same extents, rounding boundaries and margins before moving them. |
-| Runtime cost | #428 reduced allocations and constant evaluation. #430 kept unrelated glyph plans, #445 deferred heatmap buffers, #447 reduced boundary copies, and #452 reused scratch and streamed query JSON. | Measure symbol layout scan creation across tiles before changing the lifetime of a scan. Check whether departed tiles still contribute to progressive previews. |
+| Runtime cost | #428 reduced allocations and constant evaluation. #430 kept unrelated glyph plans, #445 deferred heatmap buffers, #447 reduced boundary copies, and #452 reused scratch and streamed query JSON. Progressive pans now silence tile arrivals outside the current gaps. | Measure symbol layout scan creation across tiles before changing the lifetime of a scan. |
 | Structure and size | #451 split reprojection code and moved `TileMatrixSet` into the projection crate. #434 and #446 reduced Wasm size. | Use the [Wasm measurements](../measurements/wasm-functions.md) and paired render times to evaluate further changes. |
 
 ## Frame invalidation
@@ -125,13 +125,14 @@ A separate audit of the same revision `1c1751f` confirmed several items above. F
 | #426 | Shared fill, line and circle dispatch, heatmaps with zero opacity, repeated DEM preparation | Redrawing one moved point over 512 px hillshade tiles takes 0.08 ms instead of 2.33 ms (native). Retained frames keep the prepared tiles. The buffers inside `Dem::prepare` are unchanged. |
 | #430 | `glyph_plan` invalidation, `GridIndex` allocations | Moving one point under 24 label layers takes about 1.8 ms per frame instead of 2.4 ms (Wasm). All of the gain comes from `glyph_plan`. Panning is unchanged. |
 
-It also found these items by reading the code. None has been measured or reproduced:
+A progressive pan across 64 adjacent tiles at z7 exposed another source of redundant work. With one tile per 64 px view and all responses delayed until the last view, redrawing on each notification produced 64 extra frames. Keeping notifications for current requests and overlapping preview tiles reduced this to one extra frame. All 64 downloads still completed.
+
+The following items from the audit were based on code inspection alone.
 
 - **Node frees renderers only on garbage collection.** `Renderer` in `crates/napi/src/lib.rs` has no `dispose`, and the package only drops its reference. Tiles and buckets stay allocated after `dispose()`, cache expiry and every `ttlMs: 0` render. Measure resident memory over a few hundred renders first.
 - **Color-relief stops differ between views.** Flat Mercator rounds elevation stops through the DEM encoding. Direct drawing for globe and projected views (`render/dem.rs`) uses the raw values, so colors near a stop can differ. Check both against GL JS before changing either.
 - **Scene capture handles the globe antimeridian differently.** `capture_scene` (`render/line.rs`) drops points outside the tile on a globe and ignores `world_range` elsewhere. `capture` does the opposite. This affects only the `scene-capture` feature.
 - **`ThinLine` is almost unreachable.** `PathPainter` handles most thin lines first. Building a layout per feature for solid lines could remove about 400 lines, but it changes the edges of lines with data-driven joins or caps.
 - **`Warp::owners` is used only by tests.** Production code uses `for_each_owner_run`.
-- **Tiles that left the view still trigger redraws.** Progressive renders keep the subscription of a departed tile. A tile from the previous zoom can still improve a preview, so clear only subscriptions whose tile no longer overlaps the view.
 
 One suspicion was wrong. Dirty rectangles evaluate `line-miter-limit` at the map zoom and buckets at the tile zoom, but this leaves no stale pixels: the 8-bit extrusion limits a join to about 2.03 times the half width, and the padding always allows 2.05.
