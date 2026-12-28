@@ -28,7 +28,7 @@ export type { MapOverlay } from './overlays.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
 
 export type {
-  Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
+  Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
   ReadonlyView, RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from './api.ts';
 

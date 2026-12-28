@@ -88,14 +88,32 @@ export interface Crs {
  * symbol) are drawn in it with projected vertices; raster, hillshade and color-relief are rendered in Web Mercator
  * and warped.
  */
-export interface ProjectedBox {
+export type ProjectedBox = ProjectedArea & (
+  | {
+    /** Positive integer CSS pixels of the image's long side; the image has the box's aspect ratio. */
+    size: number;
+    width?: undefined;
+    height?: undefined;
+  }
+  | {
+    size?: undefined;
+    /**
+     * Positive integer CSS pixels of the image. If its aspect ratio is not the box's, CRS units are scaled
+     * differently in x and y: shapes stretch, while line widths, circles, labels, icons and patterns do not. The style's
+     * zoom is that of the geometric mean of the two scales.
+     */
+    width: number;
+    height: number;
+  }
+);
+
+/** What a {@link ProjectedBox} covers, without the size of its image. */
+export interface ProjectedArea {
   /**
    * In CRS units (degrees for longlat), always easting/longitude first whatever the CRS's axis order; the CRS's y
    * axis is up. For a rotated view, use `renderView`.
    */
   bbox: [minX: number, minY: number, maxX: number, maxY: number];
-  /** Positive integer CSS pixels of the image's long side; the image has the box's aspect ratio. */
-  size: number;
   /** Output pixels per CSS pixel. Default: 1. */
   pixelRatio?: number;
   /** Non-negative integer CSS pixels of extra coverage, cropped from the output. Default: 0. */
@@ -477,7 +495,7 @@ export function coreView(view: ReadonlyView, tiled: boolean): CoreView {
 }
 
 /** A box turned around its center by `bearing` degrees (`renderView`), at `width` x `height` CSS pixels. */
-type SizedBox = Omit<ProjectedBox, 'size'> & { bearing?: number; width: number; height: number; tiled?: boolean };
+type SizedBox = ProjectedArea & { bearing?: number; width: number; height: number; tiled?: boolean };
 
 function coreBox(projjson: string, view: SizedBox): CoreBox {
   const margin = marginArg(view.margin);
@@ -951,9 +969,13 @@ export abstract class BaseMapRenderer {
     const render = async (view: SizedBox, options?: RenderOptions) => this.#draw(coreBox(projjson, view), coreState(options), options?.signal);
     return {
       crs,
-      render: async ({ bbox, size, pixelRatio, margin }, options) => {
+      render: async (box, options) => {
+        const { bbox, pixelRatio, margin } = box;
+        if ((box.size === undefined) === (box.width === undefined && box.height === undefined)) {
+          throw new TypeError('a box takes either size, or width and height');
+        }
         const [minX, minY, maxX, maxY] = bbox;
-        const [width, height] = fitSize(maxX - minX, maxY - minY, size);
+        const [width, height] = box.size === undefined ? [box.width, box.height] : fitSize(maxX - minX, maxY - minY, box.size);
         return render({ bbox, width, height, pixelRatio, margin }, options);
       },
       renderTile: async ({ tileSize = 256, pixelRatio, margin, ...zxy }, options) => {

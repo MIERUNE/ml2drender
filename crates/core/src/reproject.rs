@@ -32,7 +32,9 @@ pub struct ProjectedView {
     /// Degrees the view is turned around the center of `bbox`, like a Mercator camera's: the
     /// direction that many degrees clockwise from the CRS's y axis is up.
     pub bearing: f64,
-    /// CSS pixels; the output is `round(width*pixel_ratio)` × `round(height*pixel_ratio)`.
+    /// CSS pixels; the output is `round(width*pixel_ratio)` × `round(height*pixel_ratio)`. An aspect ratio other
+    /// than that of `bbox` stretches shapes, but not line widths, circles, labels, icons and patterns; the zoom
+    /// is that of the geometric mean of the two scales.
     pub width: u32,
     pub height: u32,
     pub pixel_ratio: f64,
