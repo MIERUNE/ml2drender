@@ -20,7 +20,7 @@ interface CapturedImage {
 
 export type ImageSet = Readonly<Record<string, CapturedImage>>;
 
-function equalBytes(a: Uint8Array | Uint8ClampedArray, b: Uint8Array) {
+export function equalBytes(a: Uint8Array | Uint8ClampedArray, b: Uint8Array) {
   if (a === b) return true;
   if (a.length !== b.length) return false;
   let i = 0;

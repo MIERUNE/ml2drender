@@ -457,15 +457,27 @@ export function validateOverlays(backend: Backend, next: MapSnapshot, previous?:
   }
 }
 
-/** Resolve each scope against the last applied declaration before composing a single edit batch. */
-export function recoverOverlays(backend: Backend, next: MapSnapshot, previous?: MapSnapshot) {
+/** An overlay that failed in the latest submission. Kept apart from the applied declaration. */
+export interface FailedOverlay {
+  overlay: MapOverlay;
+  /** Why the backend refused its style, with the base sources seen by that check. */
+  style?: { error: Error; baseSources: StyleSpecification['sources'] };
+}
+
+/** Resolve each scope against the last applied declaration before composing a single edit batch.
+ * `failed` holds the invalid overlays of the latest submission. Checking a style can be slow, so
+ * an unchanged one keeps its verdict. */
+export function recoverOverlays(
+  backend: Backend, next: MapSnapshot, previous?: MapSnapshot, failed?: ReadonlyMap<string, FailedOverlay>,
+) {
   const slots = validateSlots(next.slots);
   const anchors = new Set(next.style.layers.map(layer => layer.id));
   const baseSources = next.style.sources ?? {};
   const prevBaseSources = previous?.style.sources ?? {};
   const old = new Map(previous?.overlays?.map(o => [o.scope, o]));
   const seen = new Set<string>();
-  const failures: (SessionDiagnostic & { scope: string })[] = [];
+  const failures = new Map<string, FailedOverlay>();
+  const diagnostics: SessionDiagnostic[] = [];
   const overlays: MapOverlay[] = [];
   const indices: number[] = [];
   for (const [index, overlay] of (next.overlays ?? []).entries()) {
@@ -477,6 +489,7 @@ export function recoverOverlays(backend: Backend, next: MapSnapshot, previous?: 
     seen.add(scope);
     const prior = old.get(scope);
     const sameBorrowed = sameBorrowedSources(overlay, prior, baseSources, prevBaseSources);
+    const known = failed?.get(scope);
     let field = path;
     try {
       if (overlay !== prior || !sameBorrowed) {
@@ -484,6 +497,8 @@ export function recoverOverlays(backend: Backend, next: MapSnapshot, previous?: 
         validateState(overlay);
         if (overlay.style !== prior?.style || !sameBorrowed) {
           field += '.style';
+          if (known?.style && known.overlay.style === overlay.style
+            && sameBorrowedSources(overlay, known.overlay, baseSources, known.style.baseSources)) throw known.style.error;
           checkStyle(backend, overlay, baseSources, prior?.style);
         }
       }
@@ -494,7 +509,8 @@ export function recoverOverlays(backend: Backend, next: MapSnapshot, previous?: 
       if (!(error instanceof Error)) throw error;
       if (field !== path && !error.message.startsWith('style error:')) throw error;
       const retainable = prior && (overlay !== prior || sameBorrowed);
-      failures.push(Object.freeze({
+      failures.set(scope, { overlay, style: field === path ? undefined : { error, baseSources } });
+      diagnostics.push(Object.freeze({
         code: 'invalid', scope, path: error instanceof OverlayError ? error.path : field,
         message: error.message, recovery: retainable ? 'retained' : 'omitted',
       }));
@@ -503,11 +519,11 @@ export function recoverOverlays(backend: Backend, next: MapSnapshot, previous?: 
     }
     indices.push(index);
   }
-  if (!failures.length) return { input: next, failures, indices };
+  if (!failures.size) return { input: next, failures, diagnostics, indices };
   const same = overlays.length === (previous?.overlays?.length ?? 0)
     && overlays.every((o, i) => o === previous?.overlays?.[i]);
   return {
     input: { ...next, overlays: same ? previous?.overlays : overlays.length ? overlays : undefined },
-    failures, indices,
+    failures, diagnostics, indices,
   };
 }

@@ -12,15 +12,18 @@ type Listener = (event: any) => void;
 function mockCanvas(width = 200, height = 100) {
   const listeners = new Map<string, Set<Listener>>();
   const puts: { dx: number; dy: number; dirty?: [number, number, number, number] }[] = [];
+  const images: ImageData[] = [];
   let rect = { left: 10, top: 20, width, height };
   const ctx = {
-    putImageData(_img: ImageData, dx: number, dy: number, sx?: number, sy?: number, sw?: number, sh?: number) {
+    putImageData(img: ImageData, dx: number, dy: number, sx?: number, sy?: number, sw?: number, sh?: number) {
+      images.push(img);
       puts.push(sx !== undefined ? { dx, dy, dirty: [sx, sy!, sw!, sh!] } : { dx, dy });
     },
   };
   const canvas = {
     width: 0,
     height: 0,
+    style: { touchAction: '' },
     getContext(kind: string) { return kind === '2d' ? ctx : null; },
     getBoundingClientRect() { return rect; },
     setRect(w: number, h: number) { rect = { left: 10, top: 20, width: w, height: h }; },
@@ -45,15 +48,16 @@ function mockCanvas(width = 200, height = 100) {
       return total;
     },
     puts,
+    images,
   };
   return canvas;
 }
 
-function makeImage(w: number, h: number): RenderedImage {
+function makeImage(w: number, h: number, data = new Uint8ClampedArray(w * h * 4)): RenderedImage {
   return {
     width: w,
     height: h,
-    data: new Uint8ClampedArray(w * h * 4),
+    data,
     attributions: [],
     isLoading: false,
     isFading: false,
@@ -90,6 +94,23 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   attachUpdate(img3, [0, 0, 8, 8], t2);
   presenter.draw(img3);
   assert.deepEqual(canvas.puts[2], { dx: 0, dy: 0 });
+  assert.notEqual(canvas.images[0], canvas.images[1]);
+
+  // Reusing the same backing ArrayBuffer (as with SessionOptions.reusePixelBuffer) reuses ImageData.
+  const sharedBuf = new ArrayBuffer(64 * 32 * 4);
+  const reused1 = makeImage(64, 32, new Uint8ClampedArray(sharedBuf));
+  const reused2 = makeImage(64, 32, new Uint8ClampedArray(sharedBuf));
+  const tr1 = attachUpdate(reused1, [0, 0, 64, 32]);
+  presenter.draw(reused1);
+  attachUpdate(reused2, [2, 4, 12, 16], tr1);
+  presenter.draw(reused2);
+  assert.equal(canvas.images[3], canvas.images[4]);
+  assert.deepEqual(canvas.puts[4], { dx: 0, dy: 0, dirty: [2, 4, 10, 12] });
+
+  // Swapping dimensions with the same byte length allocates a fresh ImageData wrapper.
+  const swapped = makeImage(32, 64, new Uint8ClampedArray(sharedBuf));
+  presenter.draw(swapped);
+  assert.notEqual(canvas.images[4], canvas.images[5]);
 
   presenter.dispose();
   assert.equal(canvas.listenerCount(), 0);
@@ -289,6 +310,73 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   controller.dispose();
   assert.equal(roDisconnected, true);
   assert.equal(canvas.listenerCount(), 0);
+}
+
+// 4. Pixel ratio changes without a resize, border and padding, and touch-action.
+{
+  const globals = globalThis as any;
+  const saved = { matchMedia: globals.matchMedia, getComputedStyle: globals.getComputedStyle, devicePixelRatio: globals.devicePixelRatio };
+  const queries: { media: string; listeners: Set<() => void> }[] = [];
+  globals.matchMedia = (media: string) => {
+    const query = { media, listeners: new Set<() => void>() };
+    queries.push(query);
+    return {
+      matches: false,
+      addEventListener: (_: string, fn: () => void) => query.listeners.add(fn),
+      removeEventListener: (_: string, fn: () => void) => query.listeners.delete(fn),
+    };
+  };
+  globals.getComputedStyle = () => ({
+    borderLeftWidth: '10px', borderTopWidth: '20px', borderRightWidth: '10px', borderBottomWidth: '20px',
+    paddingLeft: '5px', paddingTop: '6px', paddingRight: '5px', paddingBottom: '4px',
+  });
+  globals.devicePixelRatio = 1;
+  try {
+    const session: MapSession = {
+      presented: { getSnapshot: () => undefined, subscribe: () => () => {} },
+      async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+      subscribe: () => () => {},
+      async render() { return undefined; },
+      present: () => false,
+      dispose() {},
+    };
+    const start: View = { center: [0, 0], zoom: 4, bearing: 0, width: 400, height: 300, pixelRatio: 1 };
+    let view = start;
+    const resizes: unknown[] = [];
+    const canvas = mockCanvas(430, 350);
+    const attach = () => attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+      getView: () => view,
+      onViewChange: v => { view = v; },
+      onResize: size => resizes.push(size),
+      scheduleFrame: () => 1,
+      cancelFrame: () => {},
+    });
+    const controller = attach();
+    assert.deepEqual(resizes, [{ width: 400, height: 300, pixelRatio: 1 }], 'border and padding are not part of the map');
+    for (const ratio of [2, 1.5]) {
+      globals.devicePixelRatio = ratio;
+      for (const fn of [...queries.at(-1)!.listeners]) fn();
+      assert.deepEqual(resizes.at(-1), { width: 400, height: 300, pixelRatio: ratio });
+      assert.equal(queries.at(-1)!.media, `(resolution: ${ratio}dppx)`);
+    }
+    assert.equal(resizes.length, 3);
+
+    // The canvas starts at (10, 20), so its content center is (225, 196). Zooming there keeps the center.
+    canvas.dispatch('wheel', { deltaMode: 0, deltaY: -150, clientX: 225, clientY: 196 });
+    assert.ok(view.zoom > start.zoom);
+    assert.ok(Math.abs(view.center[0]) < 1e-9 && Math.abs(view.center[1]) < 1e-9);
+
+    assert.equal(canvas.style.touchAction, 'none');
+    controller.dispose();
+    assert.equal(canvas.style.touchAction, '');
+    assert.equal(queries.reduce((n, q) => n + q.listeners.size, 0), 0);
+
+    canvas.style.touchAction = 'pan-y';
+    attach().dispose();
+    assert.equal(canvas.style.touchAction, 'pan-y', 'an application value is kept');
+  } finally {
+    Object.assign(globals, saved);
+  }
 }
 
 console.log('ok: browser canvas presenter, rAF scheduling, resize, gestures, inertia and teardown');
