@@ -500,6 +500,12 @@ pub unsafe extern "C" fn renderer_set_external_glyphs(r: *mut Renderer, enabled:
     unsafe { &mut *r }.set_external_glyphs(enabled != 0);
 }
 
+fn write_urls(needs: &[ml2drender::Resource], previews: &[String]) -> usize {
+    let urls = needs.iter().map(|n| n.url.as_str()).chain(previews.iter().map(String::as_str));
+    set_out(urls.collect::<Vec<_>>().join("\n").into_bytes());
+    needs.len()
+}
+
 /// Writes the needed URLs, newline-separated, to the output buffer; returns their count.
 ///
 /// # Safety
@@ -507,9 +513,19 @@ pub unsafe extern "C" fn renderer_set_external_glyphs(r: *mut Renderer, enabled:
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_needs(r: *mut Renderer) -> usize {
     clear_out();
-    let needs = unsafe { &*r }.needs();
-    set_out(needs.iter().map(|n| n.url.as_str()).collect::<Vec<_>>().join("\n").into_bytes());
-    needs.len()
+    write_urls(&unsafe { &*r }.needs(), &[])
+}
+
+/// Writes the same URL list and count as `renderer_needs`, followed in
+/// the output buffer by preview URLs to keep watching (excluded from the count).
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_progressive_needs(r: *mut Renderer) -> usize {
+    clear_out();
+    let (needs, previews) = unsafe { &*r }.progressive_needs();
+    write_urls(&needs, &previews)
 }
 
 /// Prepare the base of a static tile waiting on glyphs.
@@ -657,9 +673,7 @@ pub unsafe extern "C" fn renderer_expire(r: *mut Renderer) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_stale(r: *mut Renderer) -> usize {
     clear_out();
-    let stale = unsafe { &*r }.stale();
-    set_out(stale.iter().map(|n| n.url.as_str()).collect::<Vec<_>>().join("\n").into_bytes());
-    stale.len()
+    write_urls(&unsafe { &*r }.stale(), &[])
 }
 
 /// `found == 0` means the host could not fetch the URL.
