@@ -12,7 +12,7 @@ Maps should keep their styling when a host changes how it [supplies features](00
 
 ## Proposed decision
 
-Use the MapLibre Style Spec as the common language for map appearance. Prefer standard properties and expressions. A host can translate another authoring format into ordinary layers. Keep data access, edit permissions, cache policy and backend selection in host or renderer APIs.
+Use the MapLibre Style Spec as the common language for map appearance. Compatibility with the Style Spec is a strength of the engine. Its expressive power is not the engine's upper limit. Prefer standard properties and expressions. A host can translate another authoring format into ordinary layers. Keep data access, edit permissions, cache policy and backend selection in host or renderer APIs.
 
 An adapter that expands another format into standard layers owns the mapping back to it, including diagnostic paths, incremental edits and query results. The renderer and the VM see only the expanded style.
 
