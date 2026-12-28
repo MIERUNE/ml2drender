@@ -382,8 +382,11 @@ impl GeoJsonIndex {
                 out.push(points.map(tp));
             }
         };
-        let horizontal = clip(source, x0, x1, Axis::X)?;
-        let f = clip(&horizontal, y0, y1, Axis::Y)?;
+        if source.max_y < y0 || source.min_y >= y1 {
+            return None;
+        }
+        let horizontal = clip(source, x0, x1, Axis::X, self.options.line_metrics)?;
+        let f = clip(&horizontal, y0, y1, Axis::Y, self.options.line_metrics)?;
         let (ty, geometry) = match &f.geom {
             Geom::Points(ps) => match ps.as_slice() {
                 [] => return None,
@@ -472,8 +475,11 @@ impl GeoJsonIndex {
         };
         let mut features = Vec::new();
         for source in input {
-            let Some(horizontal) = clip(source, x0, x1, Axis::X) else { continue };
-            let Some(f) = clip(&horizontal, y0, y1, Axis::Y) else { continue };
+            if source.max_y < y0 || source.min_y >= y1 {
+                continue;
+            }
+            let Some(horizontal) = clip(source, x0, x1, Axis::X, true) else { continue };
+            let Some(f) = clip(&horizontal, y0, y1, Axis::Y, true) else { continue };
             let (ty, geometry) = match &f.geom {
                 Geom::Points(ps) => match ps.as_slice() {
                     [] => continue,
@@ -636,10 +642,11 @@ fn with_bbox(row: usize, id: Option<Value>, geom: Geom, props: Arc<Object>) -> G
 fn wrap(features: Vec<GFeature>, options: &Options) -> Parts {
     if !options.identity {
         let b = options.buffer / EXTENT;
+        let metrics = options.line_metrics;
         let copies = |start, end, dx| {
             features
                 .iter()
-                .filter_map(|f| clip(f, start, end, Axis::X))
+                .filter_map(|f| clip(f, start, end, Axis::X, metrics))
                 .map(|f| shift(f.into_owned(), dx))
                 .collect::<Vec<_>>()
         };
@@ -648,7 +655,7 @@ fn wrap(features: Vec<GFeature>, options: &Options) -> Parts {
         if !left.is_empty() || !right.is_empty() {
             let center = features
                 .into_iter()
-                .filter_map(|f| match clip(&f, -b, 1.0 + b, Axis::X)? {
+                .filter_map(|f| match clip(&f, -b, 1.0 + b, Axis::X, metrics)? {
                     Cow::Borrowed(_) => Some(f),
                     Cow::Owned(clipped) => Some(clipped),
                 })
@@ -678,7 +685,7 @@ enum Axis {
 }
 
 /// Borrow geometry fully inside the interval. Only crossing features need new coordinates.
-fn clip(f: &GFeature, start: f64, end: f64, axis: Axis) -> Option<Cow<'_, GFeature>> {
+fn clip(f: &GFeature, start: f64, end: f64, axis: Axis, track_metrics: bool) -> Option<Cow<'_, GFeature>> {
     let (min, max) = if axis == Axis::X { (f.min_x, f.max_x) } else { (f.min_y, f.max_y) };
     if min >= start && max < end {
         return Some(Cow::Borrowed(f));
@@ -692,7 +699,7 @@ fn clip(f: &GFeature, start: f64, end: f64, axis: Axis) -> Option<Cow<'_, GFeatu
         Geom::Lines(ls) => {
             let mut nl = Vec::new();
             for l in ls {
-                clip_line(l, &mut nl, start, end, axis, false);
+                clip_line(l, &mut nl, start, end, axis, false, track_metrics);
             }
             Geom::Lines(nl)
         }
@@ -701,7 +708,7 @@ fn clip(f: &GFeature, start: f64, end: f64, axis: Axis) -> Option<Cow<'_, GFeatu
                 .map(|poly| {
                     let mut np = Vec::new();
                     for r in poly {
-                        clip_line(r, &mut np, start, end, axis, true);
+                        clip_line(r, &mut np, start, end, axis, true, false);
                     }
                     np
                 })
@@ -717,7 +724,7 @@ fn clip(f: &GFeature, start: f64, end: f64, axis: Axis) -> Option<Cow<'_, GFeatu
     (!empty).then(|| Cow::Owned(with_bbox(f.row, f.id.clone(), geom, f.props.clone())))
 }
 
-fn clip_line(g: &Slice, out: &mut Vec<Slice>, start: f64, end: f64, axis: Axis, is_polygon: bool) {
+fn clip_line(g: &Slice, out: &mut Vec<Slice>, start: f64, end: f64, axis: Axis, is_polygon: bool, track_metrics: bool) {
     let new_slice = || Slice { points: vec![], size: g.size, start: g.start, end: g.end };
     let mut slice = new_slice();
     let pts = &g.points;
@@ -733,22 +740,27 @@ fn clip_line(g: &Slice, out: &mut Vec<Slice>, start: f64, end: f64, axis: Axis, 
             t
         }
     };
+    let measure = track_metrics && !is_polygon;
     let mut len = g.start;
     let mut t = 0.0;
     for i in 0..pts.len().saturating_sub(1) {
         let (p, q) = (&pts[i], &pts[i + 1]);
         let (a, b) = (ax_of(p), ax_of(q));
-        let seg_len = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt();
+        let seg_len = if measure { ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt() } else { 0.0 };
         let mut exited = false;
         if a < start {
             if b >= start {
                 t = intersect(&mut slice, p, q, start);
-                slice.start = len + seg_len * t;
+                if measure {
+                    slice.start = len + seg_len * t;
+                }
             }
         } else if a > end {
             if b <= end {
                 t = intersect(&mut slice, p, q, end);
-                slice.start = len + seg_len * t;
+                if measure {
+                    slice.start = len + seg_len * t;
+                }
             }
         } else {
             slice.points.push(*p);
@@ -762,10 +774,14 @@ fn clip_line(g: &Slice, out: &mut Vec<Slice>, start: f64, end: f64, axis: Axis, 
             exited = true;
         }
         if !is_polygon && exited {
-            slice.end = len + seg_len * t;
+            if measure {
+                slice.end = len + seg_len * t;
+            }
             out.push(std::mem::replace(&mut slice, new_slice()));
         }
-        len += seg_len;
+        if measure {
+            len += seg_len;
+        }
     }
     if let Some(last) = pts.last() {
         let a = ax_of(last);

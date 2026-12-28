@@ -220,26 +220,37 @@ impl Circle {
 // Every triangle lies in one quadrant, so the nearest point to the origin is
 // on a clipped edge. A point query can leave an edge of length zero.
 fn intersects_triangle(p: [[f64; 2]; 3], uv: [[f32; 2]; 3], bounds: Bounds) -> bool {
-    let mut polygon: Vec<[f64; 4]> = (0..3).map(|i| [p[i][0], p[i][1], uv[i][0] as f64, uv[i][1] as f64]).collect();
-    let mut clipped = Vec::new();
+    let mut polygon = [[0.0f64; 4]; 7];
+    for i in 0..3 {
+        polygon[i] = [p[i][0], p[i][1], uv[i][0] as f64, uv[i][1] as f64];
+    }
+    let mut len = 3usize;
+    let mut clipped = [[0.0f64; 4]; 7];
     for (i, edge) in bounds.into_iter().enumerate() {
         let axis = i % 2;
         let inside = |v: [f64; 4]| if i < 2 { v[axis] >= edge } else { v[axis] <= edge };
-        let Some(mut a) = polygon.last().copied() else { return false };
-        for &b in &polygon {
+        if len == 0 {
+            return false;
+        }
+        let mut a = polygon[len - 1];
+        let mut clen = 0usize;
+        for &b in &polygon[..len] {
             if inside(a) != inside(b) {
                 let t = (edge - a[axis]) / (b[axis] - a[axis]);
-                clipped.push(std::array::from_fn(|k| a[k] + t * (b[k] - a[k])));
+                clipped[clen] = std::array::from_fn(|k| a[k] + t * (b[k] - a[k]));
+                clen += 1;
             }
             if inside(b) {
-                clipped.push(b);
+                clipped[clen] = b;
+                clen += 1;
             }
             a = b;
         }
-        std::mem::swap(&mut polygon, &mut clipped);
-        clipped.clear();
+        polygon = clipped;
+        len = clen;
     }
-    polygon.iter().zip(polygon.iter().cycle().skip(1)).any(|(a, b)| {
+    let poly = &polygon[..len];
+    poly.iter().zip(poly.iter().cycle().skip(1)).any(|(a, b)| {
         let (u, v) = (a[2], a[3]);
         let (du, dv) = (b[2] - u, b[3] - v);
         let len2 = du * du + dv * dv;

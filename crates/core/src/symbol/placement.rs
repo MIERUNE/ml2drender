@@ -40,6 +40,9 @@ pub struct GridIndex {
     circle_cells: Vec<Vec<usize>>,
     boxes: Vec<([f64; 4], Overlap, u32)>,
     circles: Vec<([f64; 3], Overlap, u32)>,
+    box_seen: std::cell::RefCell<Vec<u32>>,
+    circle_seen: std::cell::RefCell<Vec<u32>>,
+    stamp: std::cell::Cell<u32>,
     x_cells: usize,
     y_cells: usize,
     width: f64,
@@ -68,6 +71,9 @@ impl GridIndex {
             circle_cells: vec![Vec::new(); x_cells * y_cells],
             boxes: Vec::new(),
             circles: Vec::new(),
+            box_seen: std::cell::RefCell::new(Vec::new()),
+            circle_seen: std::cell::RefCell::new(Vec::new()),
+            stamp: std::cell::Cell::new(0),
             x_cells,
             y_cells,
             width,
@@ -77,26 +83,57 @@ impl GridIndex {
         }
     }
 
-    fn cells(&self, x1: f64, y1: f64, x2: f64, y2: f64) -> impl Iterator<Item = usize> + use<> {
+    fn cell_bounds(&self, x1: f64, y1: f64, x2: f64, y2: f64) -> (usize, usize, usize, usize) {
         let cx = |x: f64, s: f64, n: usize| ((x * s).floor().max(0.0) as usize).min(n - 1);
-        let (cx1, cy1) = (cx(x1, self.x_scale, self.x_cells), cx(y1, self.y_scale, self.y_cells));
-        let (cx2, cy2) = (cx(x2, self.x_scale, self.x_cells), cx(y2, self.y_scale, self.y_cells));
-        let n = self.x_cells;
-        (cx1..=cx2).flat_map(move |x| (cy1..=cy2).map(move |y| n * y + x))
+        (
+            cx(x1, self.x_scale, self.x_cells),
+            cx(y1, self.y_scale, self.y_cells),
+            cx(x2, self.x_scale, self.x_cells),
+            cx(y2, self.y_scale, self.y_cells),
+        )
+    }
+
+    fn next_stamp(&self, box_seen: &mut Vec<u32>, circle_seen: &mut Vec<u32>) -> u32 {
+        let next = self.stamp.get().wrapping_add(1);
+        let stamp = if next == 0 {
+            box_seen.fill(0);
+            circle_seen.fill(0);
+            1
+        } else {
+            next
+        };
+        self.stamp.set(stamp);
+        if box_seen.len() < self.boxes.len() {
+            box_seen.resize(self.boxes.len(), 0);
+        }
+        if circle_seen.len() < self.circles.len() {
+            circle_seen.resize(self.circles.len(), 0);
+        }
+        stamp
     }
 
     pub fn insert(&mut self, mode: Overlap, group: u32, b: [f64; 4]) {
         let uid = self.boxes.len();
-        for c in self.cells(b[0], b[1], b[2], b[3]) {
-            self.box_cells[c].push(uid);
+        let (cx1, cy1, cx2, cy2) = self.cell_bounds(b[0], b[1], b[2], b[3]);
+        let n = self.x_cells;
+        for y in cy1..=cy2 {
+            let row = n * y;
+            for x in cx1..=cx2 {
+                self.box_cells[row + x].push(uid);
+            }
         }
         self.boxes.push((b, mode, group));
     }
 
     pub fn insert_circle(&mut self, mode: Overlap, group: u32, x: f64, y: f64, r: f64) {
         let uid = self.circles.len();
-        for c in self.cells(x - r, y - r, x + r, y + r) {
-            self.circle_cells[c].push(uid);
+        let (cx1, cy1, cx2, cy2) = self.cell_bounds(x - r, y - r, x + r, y + r);
+        let n = self.x_cells;
+        for cy in cy1..=cy2 {
+            let row = n * cy;
+            for cx in cx1..=cx2 {
+                self.circle_cells[row + cx].push(uid);
+            }
         }
         self.circles.push(([x, y, r], mode, group));
     }
@@ -112,34 +149,52 @@ impl GridIndex {
             return true;
         }
         let eps = 1e-6;
-        let mut seen_box = vec![false; self.boxes.len()];
-        let mut seen_circle = vec![false; self.circles.len()];
-        for cell in self.cells(x1, y1, x2, y2) {
-            for &uid in &self.box_cells[cell] {
-                if std::mem::replace(&mut seen_box[uid], true) {
-                    continue;
+        let (cx1, cy1, cx2, cy2) = self.cell_bounds(x1, y1, x2, y2);
+        let test_box = |uid: usize| {
+            let (o, key, g) = self.boxes[uid];
+            x1 <= o[2] + eps
+                && y1 <= o[3] + eps
+                && x2 >= o[0] - eps
+                && y2 >= o[1] - eps
+                && (group == 0 || g == group)
+                && !overlap_allowed(mode, key)
+        };
+        let test_circle = |uid: usize| {
+            let (c, key, g) = self.circles[uid];
+            circle_and_rect(c[0], c[1], c[2], x1, y1, x2, y2)
+                && (group == 0 || g == group)
+                && !overlap_allowed(mode, key)
+        };
+        if cx1 == cx2 && cy1 == cy2 {
+            let cell = self.x_cells * cy1 + cx1;
+            return self.box_cells[cell].iter().any(|&uid| test_box(uid))
+                || self.circle_cells[cell].iter().any(|&uid| test_circle(uid));
+        }
+        let mut seen_box = self.box_seen.borrow_mut();
+        let mut seen_circle = self.circle_seen.borrow_mut();
+        let stamp = self.next_stamp(&mut seen_box, &mut seen_circle);
+        let n = self.x_cells;
+        for cy in cy1..=cy2 {
+            let row = n * cy;
+            for cx in cx1..=cx2 {
+                let cell = row + cx;
+                for &uid in &self.box_cells[cell] {
+                    if seen_box[uid] == stamp {
+                        continue;
+                    }
+                    seen_box[uid] = stamp;
+                    if test_box(uid) {
+                        return true;
+                    }
                 }
-                let (o, key, g) = self.boxes[uid];
-                if x1 <= o[2] + eps
-                    && y1 <= o[3] + eps
-                    && x2 >= o[0] - eps
-                    && y2 >= o[1] - eps
-                    && (group == 0 || g == group)
-                    && !overlap_allowed(mode, key)
-                {
-                    return true;
-                }
-            }
-            for &uid in &self.circle_cells[cell] {
-                if std::mem::replace(&mut seen_circle[uid], true) {
-                    continue;
-                }
-                let (c, key, g) = self.circles[uid];
-                if circle_and_rect(c[0], c[1], c[2], x1, y1, x2, y2)
-                    && (group == 0 || g == group)
-                    && !overlap_allowed(mode, key)
-                {
-                    return true;
+                for &uid in &self.circle_cells[cell] {
+                    if seen_circle[uid] == stamp {
+                        continue;
+                    }
+                    seen_circle[uid] = stamp;
+                    if test_circle(uid) {
+                        return true;
+                    }
                 }
             }
         }
@@ -151,29 +206,48 @@ impl GridIndex {
         if x2 < 0.0 || x1 > self.width || y2 < 0.0 || y1 > self.height {
             return false;
         }
-        let mut seen_box = vec![false; self.boxes.len()];
-        let mut seen_circle = vec![false; self.circles.len()];
-        for cell in self.cells(x1, y1, x2, y2) {
-            for &uid in &self.box_cells[cell] {
-                if std::mem::replace(&mut seen_box[uid], true) {
-                    continue;
+        let (cx1, cy1, cx2, cy2) = self.cell_bounds(x1, y1, x2, y2);
+        let test_box = |uid: usize| {
+            let (o, key, g) = self.boxes[uid];
+            circle_and_rect(x, y, r, o[0], o[1], o[2], o[3])
+                && (group == 0 || g == group)
+                && !overlap_allowed(mode, key)
+        };
+        let test_circle = |uid: usize| {
+            let (c, key, g) = self.circles[uid];
+            let (dx, dy, rr) = (x - c[0], y - c[1], r + c[2]);
+            rr * rr > dx * dx + dy * dy && (group == 0 || g == group) && !overlap_allowed(mode, key)
+        };
+        if cx1 == cx2 && cy1 == cy2 {
+            let cell = self.x_cells * cy1 + cx1;
+            return self.box_cells[cell].iter().any(|&uid| test_box(uid))
+                || self.circle_cells[cell].iter().any(|&uid| test_circle(uid));
+        }
+        let mut seen_box = self.box_seen.borrow_mut();
+        let mut seen_circle = self.circle_seen.borrow_mut();
+        let stamp = self.next_stamp(&mut seen_box, &mut seen_circle);
+        let n = self.x_cells;
+        for cy in cy1..=cy2 {
+            let row = n * cy;
+            for cx in cx1..=cx2 {
+                let cell = row + cx;
+                for &uid in &self.box_cells[cell] {
+                    if seen_box[uid] == stamp {
+                        continue;
+                    }
+                    seen_box[uid] = stamp;
+                    if test_box(uid) {
+                        return true;
+                    }
                 }
-                let (o, key, g) = self.boxes[uid];
-                if circle_and_rect(x, y, r, o[0], o[1], o[2], o[3])
-                    && (group == 0 || g == group)
-                    && !overlap_allowed(mode, key)
-                {
-                    return true;
-                }
-            }
-            for &uid in &self.circle_cells[cell] {
-                if std::mem::replace(&mut seen_circle[uid], true) {
-                    continue;
-                }
-                let (c, key, g) = self.circles[uid];
-                let (dx, dy, rr) = (x - c[0], y - c[1], r + c[2]);
-                if rr * rr > dx * dx + dy * dy && (group == 0 || g == group) && !overlap_allowed(mode, key) {
-                    return true;
+                for &uid in &self.circle_cells[cell] {
+                    if seen_circle[uid] == stamp {
+                        continue;
+                    }
+                    seen_circle[uid] = stamp;
+                    if test_circle(uid) {
+                        return true;
+                    }
                 }
             }
         }
