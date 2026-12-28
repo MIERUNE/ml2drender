@@ -109,7 +109,8 @@ impl BitSet {
     }
 }
 
-/// Premultiplied RGBA8 framebuffer, row-major, top row first.
+/// Row-major RGBA8 framebuffer, top row first. Only the active clip is drawable
+/// and premultiplied. Pixels outside it may already contain straight RGBA.
 pub struct Target {
     #[cfg(feature = "render-tests")]
     pub(crate) overdraw: bool,
@@ -368,23 +369,48 @@ impl Target {
         self.set_opaque(i);
     }
 
-    /// Non-premultiplied RGBA like the render-test harness produces from `readPixels`:
-    /// each channel divided by alpha and truncated into a `Uint8Array`.
-    pub fn into_unpremultiplied(mut self) -> Vec<u8> {
-        cfg_select! {
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ) => {
-                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
-                    super::simd::unpremultiply(simd, &mut self.px));
-            }
-            _ => unpremultiply(&mut self.px),
+    /// Finish a freshly painted clip exactly once. A retained frame keeps the
+    /// result in straight RGBA until the next redraw clears that region.
+    pub(crate) fn finish_clip(&mut self, opaque: bool) {
+        // Source-over and the supported blends preserve an opaque backdrop.
+        if opaque {
+            debug_assert!(self.px.iter().all(|p| p[3] == 255));
+            return;
         }
+        let [x0, y0, x1, y1] = self.clip;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let rows = &mut self.px[y0 * self.w..y1 * self.w];
+        if x0 == 0 && x1 == self.w {
+            unpremultiply_slice(rows);
+        } else {
+            for row in rows.chunks_exact_mut(self.w) {
+                unpremultiply_slice(&mut row[x0..x1]);
+            }
+        }
+    }
+
+    pub fn into_unpremultiplied(mut self) -> Vec<u8> {
+        unpremultiply_slice(&mut self.px);
         // A pixel array and its flattened bytes have the same layout. Reuse the framebuffer
         // allocation for the returned image instead of holding both full-size buffers.
         self.px.into_flattened()
+    }
+}
+
+/// Match readPixels in the render-test harness, including Uint8Array truncation.
+fn unpremultiply_slice(pixels: &mut [[u8; 4]]) {
+    cfg_select! {
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            target_arch = "x86_64",
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+        ) => {
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                super::simd::unpremultiply(simd, pixels));
+        }
+        _ => unpremultiply(pixels),
     }
 }
 

@@ -5,7 +5,7 @@
 //! A settled interactive frame also contains labels, so neither exception applies.
 //! Tile eviction and raster crossfade history have independent lifetimes.
 
-use super::{LayerType, OutputReservation, Renderer, RetainedFrame, coalesce_within_budget};
+use super::{LayerType, OutputReservation, Renderer};
 
 impl Renderer {
     // Keep fade history for cross-tile matching, but never reuse pixels
@@ -38,7 +38,8 @@ impl Renderer {
         self.invalidate_placement();
     }
 
-    /// Local, external and URL-backed glyphs all affect the same placement.
+    /// Glyphs alone cannot change the layers below the first symbol. A shared URL
+    /// that also supplies scene data is invalidated separately by provide_resource.
     pub(super) fn glyphs_arrived(&mut self) {
         if let Some(fades) = &mut self.fades
             && fades.waiting_for_glyphs
@@ -48,21 +49,6 @@ impl Renderer {
         } else {
             self.invalidate_placement();
         }
-    }
-
-    /// Coalesce dirty rectangles, enforce the count/area budget, invalidate staged base caches,
-    /// and re-install `rf` on `self`. Returning `false` drops `rf` so the next render draws fresh.
-    pub(super) fn finish_dirty_rects(&mut self, mut rf: Box<RetainedFrame>, mut rects: Vec<[usize; 4]>) -> bool {
-        if !coalesce_within_budget(&mut rects, rf.w, rf.h) {
-            return false;
-        }
-        self.prepared_base = None;
-        if let Some(fades) = &mut self.fades {
-            fades.background = None;
-        }
-        rf.dirty = Some(rects);
-        self.retained_frame = Some(rf);
-        true
     }
 
     /// Release the waiting output of a cancelled draw on a retained renderer.

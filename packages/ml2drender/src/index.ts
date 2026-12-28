@@ -10,9 +10,11 @@ import { Arrivals, glyphPattern } from './arrivals.ts';
 import { canDrawIdeographs, defaultLang, type IdeographFont, type Ideographs, loadIdeographs } from './ideographs.ts';
 import type { StyleEdit } from './snapshot.ts';
 import { HostImages, isSimpleLosslessWebp } from './host-images.ts';
+import { recordUpdate } from './frame-update.ts';
 import { syncImages, type ImageSet } from './images.ts';
 import { brokenInstances, type CacheExports, type SharedCache, Styles, WasmCache } from './shared-cache.ts';
 
+export { getFrameUpdate, type FrameUpdate } from './frame-update.ts';
 export type { MapImage } from './images.ts';
 export { type CacheOptions, createCache, type SharedCache } from './shared-cache.ts';
 
@@ -131,6 +133,7 @@ interface WasmExports extends CacheExports {
   dealloc(ptr: number, len: number): void;
   out_ptr(): number;
   out_len(): number;
+  out_update?(): number;
   clear_out?(): void;
   style_compile(ptr: number, len: number): number;
   validate_overlay(ptr: number, len: number): number;
@@ -204,6 +207,7 @@ type ViewArgs = [lng: number, lat: number, zoom: number, bearing: number, width:
 
 /** A WASM renderer shared by overlapping renders; freed once retired and idle. */
 interface Core {
+  previousOutput?: symbol;
   handle: number;
   createdAt: number;
   active: number;
@@ -1083,9 +1087,16 @@ class WasmBackend implements Backend {
       }
       // Tickets increase, so the first in the set is the oldest in progress.
       const oldest = this.tickets.values().next().value!;
-      check(this.wasm, finish(core.handle, oldest));
-      // Own the bytes before another render can overwrite or grow WASM memory.
-      return withOutput(this.wasm, bytes => bytes.slice());
+      // Link successive outputs in actual draw order, even if a caller drops a frame.
+      const previous = core.previousOutput;
+      core.previousOutput = undefined;
+      check(w, finish(core.handle, oldest));
+      const update = !view.tiled && !source.length && w.out_update?.();
+      return withOutput(w, bytes => {
+        const copy = bytes.slice();
+        if (update) core.previousOutput = recordUpdate(copy.buffer, w.memory.buffer, update, previous);
+        return copy;
+      });
     } catch (error) {
       arrivals?.close();
       // Mark the instance before release tries to trim tiles or free the core.
