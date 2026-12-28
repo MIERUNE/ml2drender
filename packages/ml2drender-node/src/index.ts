@@ -24,7 +24,7 @@ export type { MapImage } from '../../ml2drender/src/images.ts';
 export type {
   MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
 } from '../../ml2drender/src/session.ts';
-export { projectedStyle } from '../../ml2drender/src/api.ts';
+export { type Attribution, projectedStyle } from '../../ml2drender/src/api.ts';
 export {
   fitMercatorBounds, transformMercatorView, type MercatorFitOptions, type MercatorTransform,
 } from '../../ml2drender/src/camera.ts';
@@ -43,8 +43,8 @@ export type {
 /** The addon's sans-IO renderer. Calls on one renderer must not overlap. */
 interface NativeRenderer {
   setView(view: CoreView): void;
+  attributions(): string;
   screenCamera(): ScreenCamera | null;
-  attributions(): string[];
   enableFeatureQueries(): void;
   takeFeatureIndex(): FeatureIndex;
   /** Throws for a CRS the renderer does not support. */
@@ -134,19 +134,19 @@ class NativeBackend implements Backend {
   }
 
   async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
+    let attributions: RenderResult['attributions'] = [];
     let camera: ScreenCamera | undefined;
     let index: FeatureIndex | undefined;
-    let attributions: string[] = [];
     const bytes = await this.#enqueue(
       view, null, state ?? { globalState: null, featureState: null }, signal, async (native) => {
         if (frame) camera = native.screenCamera() ?? undefined;
-        attributions = native.attributions();
         const pixels = await native.render(0);
+        attributions = JSON.parse(native.attributions());
         if (this.#queryable) index = native.takeFeatureIndex();
         return pixels;
       },
     );
-    return { bytes, isLoading: false, isFading: false, attributions, camera, index };
+    return { bytes, isLoading: false, isFading: false, camera, index, attributions };
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {

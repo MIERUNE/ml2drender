@@ -10,7 +10,7 @@ const red = [255, 0, 0, 255], green = [0, 255, 0, 255], blue = [0, 0, 255, 255],
 function points(lng: number, color: string, id = 'points'): StyleSpecification {
   return {
     version: 8,
-    sources: { [id]: { type: 'geojson', data: {
+    sources: { [id]: { type: 'geojson', attribution: '© points', data: {
       type: 'Feature', id: 42, properties: {}, geometry: { type: 'Point', coordinates: [lng, 0] },
     } } },
     state: { [id]: { default: color } },
@@ -84,6 +84,11 @@ export async function checkOverlays(create: (options?: InitOptions) => MapSessio
     };
     await warm.submit(scoped);
     assert.deepEqual(await sample(warm, 32, 64, 96), [blue, blue, green]);
+    assert.deepEqual((await warm.render())?.image.attributions, [
+      { source: 'points', html: '© points' },
+      { scope: 'pins', source: 'points', html: '© points' },
+      { scope: 'pins:/1', source: 'points', html: '© points' },
+    ]);
     state.selected = false;
     await warm.submit(scoped);
     assert.deepEqual(await sample(warm, 32, 64, 96), [blue, green, green]);

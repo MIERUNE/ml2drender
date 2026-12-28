@@ -270,24 +270,29 @@ export interface ProjectedRenderer {
 }
 
 
+/** A single source's attribution for a rendered image. */
+export interface Attribution {
+  /** Source ID within the base style or overlay. */
+  readonly source: string;
+  /** Original, unsanitized HTML from the style or TileJSON. */
+  readonly html: string;
+  /** Overlay scope, omitted for base style sources. */
+  readonly scope?: string;
+}
+
 /**
  * A rendered RGBA image, with encoders. They run inside WASM (`@ml2drender/wasm`) or on libuv's thread pool
  * (`@ml2drender/node`); don't modify `data` until they resolve.
  */
 export interface RenderedImage {
+  /** One credit per attributed source in first visible layer order, independent of pixel coverage. */
+  readonly attributions: readonly Attribution[];
   /** Pixels: CSS pixels × `pixelRatio`. */
   width: number;
   /** Pixels: CSS pixels × `pixelRatio`. */
   height: number;
   /** Row-major, 8-bit RGBA pixels. */
   data: Uint8ClampedArray<ArrayBuffer>;
-  /**
-   * Attributions of the sources that layers visible at the view's zoom draw, in drawing order: HTML or text, as the
-   * style or the source's TileJSON declares it, so sanitize or escape it before adding it to a page. As in MapLibre
-   * GL JS's attribution control, one that is part of another is left out.
-   * While `isLoading`, some can be missing.
-   */
-  readonly attributions: readonly string[];
   /** Whether this frame was drawn with missing resources (progressive mode with `onInvalidate`). */
   readonly isLoading: boolean;
   /** Whether this frame needs another render to advance symbol or raster fades. */
@@ -406,10 +411,10 @@ export interface FeatureIndex {
 
 /** Result of one backend render, with its own per-frame progressive/fade status. */
 export interface RenderResult {
+  attributions: readonly Attribution[];
   bytes: Uint8Array<ArrayBuffer>;
   isLoading: boolean;
   isFading: boolean;
-  attributions: string[];
   camera?: ScreenCamera;
   index?: FeatureIndex;
 }
@@ -1049,12 +1054,12 @@ export abstract class BaseMapRenderer {
 }
 
 export function renderedImage(backend: Backend, view: CoreView | CoreBox, result: RenderResult): RenderedImage {
-  const { bytes, isLoading, isFading, attributions } = result;
+  const { bytes, isLoading, isFading } = result;
   const width = Math.round(view.width * view.pixelRatio);
   const height = Math.round(view.height * view.pixelRatio);
   const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return {
-    width, height, data, attributions, isLoading, isFading,
+    width, height, data, isLoading, isFading, attributions: result.attributions,
     toPng: async () => backend.encode(bytes, width, height, 'png'),
     toWebp: async () => backend.encode(bytes, width, height, 'webp'),
     toJpeg: async (quality) => {
