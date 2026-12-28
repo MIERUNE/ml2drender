@@ -57,9 +57,11 @@ pub(super) struct ThinLayout {
 }
 
 impl ThinLayout {
+    const MAX_MITER: f64 = 4.0;
+
     /// Returns true if this layout can be rasterized without unbounded miter spikes.
     pub(super) fn is_eligible(&self) -> bool {
-        self.join != Join::Miter || (self.miter_limit.is_finite() && self.miter_limit <= 4.0)
+        self.join != Join::Miter || (self.miter_limit.is_finite() && self.miter_limit <= Self::MAX_MITER)
     }
 }
 
@@ -666,10 +668,38 @@ impl PathPainter {
             Some((_, first)) => first,
             None => make_cap(scratch.pts[0], ends[0], false, caps[0], r),
         };
+        // Offset paths can extend far past the tile. Test the shifted points, including
+        // inserted hairpin vertices, before building joins or checking for crossed cuts.
+        // The strip bounds scale with the length of the shifted direction. Allow
+        // for small deviations from unit length and keep longer ones unconditionally.
+        const MAX_DIR_LEN: f64 = 1.25;
+        let pad = ThinLayout::MAX_MITER * MAX_DIR_LEN * r;
+        let [left, top, right, bottom] = self.clip_f;
+        let outside = |[x, y]: [f64; 2]| {
+            (x < left - pad) as u8
+                | ((x > right + pad) as u8) << 1
+                | ((y < top - pad) as u8) << 2
+                | ((y > bottom + pad) as u8) << 3
+        };
+        let mut previous = if shifted { outside(scratch.pts[0]) } else { 0 };
+        let mut skipped = false;
         for k in 0..seg_count {
             let a = scratch.pts[k];
             let b = scratch.pts[k + 1];
             let u = scratch.dirs[k];
+            if shifted {
+                let side = outside(b);
+                let common = previous & side;
+                previous = side;
+                if common != 0 && u[0] * u[0] + u[1] * u[1] <= MAX_DIR_LEN * MAX_DIR_LEN {
+                    skipped = true;
+                    continue;
+                }
+                if skipped {
+                    start = make_join(a, turns[k - 1], turns[k], self.layout, r).1;
+                    skipped = false;
+                }
+            }
             let (end, next) = if k + 1 < seg_count {
                 make_join(b, turns[k], turns[k + 1], self.layout, r)
             } else {
@@ -697,6 +727,7 @@ impl PathPainter {
 /// The corners of a segment that the parallel strip between two cuts does not describe: the cuts
 /// cross inside the stroke, or the segment leaves the direction `turn` that its corners belong to.
 /// In the order of the vertices in GL JS: right and left of the start, right and left of the end.
+#[inline(always)]
 fn twisted_quad(
     a: [f64; 2],
     b: [f64; 2],
@@ -1421,6 +1452,36 @@ mod tests {
                     let in_end = x >= e0 && x < e1;
                     let in_start = x >= s0 && x < s1;
                     assert_ne!(in_end, in_start, "overlap or gap at ({x},{y}) for ({a0},{a1})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_lines_reenter_the_clip_with_their_original_joins() {
+        // Both endpoints of a crossing can be outside. The next visible segment
+        // must still meet the previous one, also when the path closes at a seam.
+        let path = [[4., 8.], [6., 14.], [58., 18.], [56., 30.], [54., 32.], [8., 42.], [4., 8.]];
+        for join in [Join::Miter, Join::Round, Join::Bevel] {
+            for closed in [false, true] {
+                for by in [-2., 2.] {
+                    let draw = |cull: bool| {
+                        let mut target = Target::new(64, 48);
+                        let layout = ThinLayout { cap: Cap::Butt, join, miter_limit: 4., round_limit: 1.05 };
+                        let shift = Shift { by, axis: [1., 0.], corner: 15. };
+                        let mut painter = PathPainter::new([20, 4, 44, 44], layout, [1.; 4], 1.5, 1., shift, false);
+                        if !cull {
+                            // Keep the pixel clip but let every segment reach the rasterizer.
+                            painter.clip_f = [0., 0., 64., 48.];
+                        }
+                        let mut scratch = Scratch::default();
+                        scratch.pts.extend_from_slice(&path);
+                        painter.draw_path(&mut target, None, closed, &mut scratch, None);
+                        target.px
+                    };
+                    let expected = draw(false);
+                    assert!(expected.iter().any(|p| p[3] != 0));
+                    assert_eq!(draw(true), expected);
                 }
             }
         }
