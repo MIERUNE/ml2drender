@@ -46,7 +46,7 @@ This covers `*-color` and `*-opacity` of these layers and the circle stroke. Oth
 
 The renderer redraws everything when it cannot bound the change or when a partial redraw would save little.
 
-- **Camera and output.** The camera changed outside an [eligible pan](#pans), the output size changed, the output is a tile or has a margin, the view uses the globe or another projection, the view extends past the edge of the world, or the frame exceeds 4 million pixels (16 MiB).
+- **Camera and output.** The camera changed outside an [eligible pan](#pans), the output size changed, the output is a tile or has a margin, the view uses the globe or another projection, the view extends past the edge of the world, or the frame exceeds 16 million pixels (64 MiB).
 - **Style.** Any visible layer is a heatmap, has layer opacity below 1 or uses a blend mode other than normal.
 - **Edited layers.** The change reaches a symbol layer or a fill with rounded corners. GeoJSON edits also fall back when a circle or line varies in size by feature.
 - **Replaced sources.** Either version exceeds the [limit on internal bounds](#replacing-a-small-geojson-source), or the source is clustered.
