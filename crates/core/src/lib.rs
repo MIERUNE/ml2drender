@@ -19,6 +19,7 @@ mod camera;
 mod edits;
 #[cfg(test)]
 mod frame_bench;
+mod frame_cache;
 pub(crate) mod geojson;
 mod hash;
 mod image;
@@ -2647,9 +2648,7 @@ impl Renderer {
     pub fn set_external_glyphs(&mut self, enabled: bool) {
         if self.glyphs.external() != enabled {
             self.glyphs.set_external(enabled);
-            self.glyph_urls.get_mut().clear();
-            *self.glyph_plan.get_mut() = None;
-            self.invalidate_placement();
+            self.glyph_source_changed();
         }
     }
 
@@ -2658,9 +2657,7 @@ impl Renderer {
     pub fn set_local_ideographs(&mut self, enabled: bool) {
         if self.glyphs.local_ideographs() != enabled {
             self.glyphs.set_local_ideographs(enabled);
-            self.glyph_urls.get_mut().clear();
-            *self.glyph_plan.get_mut() = None;
-            self.invalidate_placement();
+            self.glyph_source_changed();
         }
     }
 
@@ -3540,65 +3537,6 @@ impl Renderer {
         result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending) || raster_pending || paint_pending))
     }
 
-    /// Release the waiting output of a cancelled draw on a retained renderer.
-    #[doc(hidden)]
-    pub fn discard_base(&mut self, ticket: u64) {
-        if self.prepared_base.as_ref().is_some_and(|base| base.ticket == ticket) {
-            self.prepared_base = None;
-        }
-    }
-
-    /// Paint the portion below labels while a static tile waits for glyphs.
-    #[doc(hidden)]
-    pub fn prepare_base(&mut self) -> bool {
-        // A pixel-only prefix cannot replay the geometry into a captured scene.
-        #[cfg(feature = "scene-capture")]
-        if self.scene_capture {
-            return false;
-        }
-        if !self.tiled()
-            || self.projected.is_some()
-            || self.export.is_some()
-            || self.queries_enabled
-            || !self.paint_transitions.is_empty()
-            || self.fades.is_some()
-            || self.raster_fades.is_some()
-            || self.prepared_base.is_some()
-            || (self.view.width as f64 * self.view.pixel_ratio).round()
-                * (self.view.height as f64 * self.view.pixel_ratio).round()
-                > 1_048_576.
-            || !self.frame_needs().glyph_only
-        {
-            return false;
-        }
-        let ctx = self.eval_context(self.transform.zoom);
-        // Heatmaps carry state across layers that a pixel snapshot cannot restore.
-        let mut stop = None;
-        for (i, layer) in self.style.layers.iter().enumerate() {
-            if layer.is_hidden(&ctx) {
-                continue;
-            }
-            match layer.layer_type() {
-                LayerType::Symbol => {
-                    stop.get_or_insert(i);
-                }
-                LayerType::Heatmap => return false,
-                _ => {}
-            }
-        }
-        let Some(stop) = stop.filter(|i| *i > 0) else { return false };
-        // Another renderer may have started since this draw reserved its frame.
-        // Never allocate a second waiting output or queue behind the first one.
-        let reservation = self
-            .output_space
-            .as_mut()
-            .and_then(std::cell::OnceCell::get_mut)
-            .and_then(|space| space.reservation.take())
-            .or_else(OutputReservation::acquire);
-        let Some(reservation) = reservation else { return false };
-        self.render_inner(None, None, None, Some((stop, reservation))).is_ok() && self.prepared_base.is_some()
-    }
-
     fn render_inner(
         &mut self,
         evict_before: Option<u64>,
@@ -3711,12 +3649,15 @@ impl Renderer {
                 }
             })
         };
-        if let Some(mut rf) = self.retained_frame.take()
-            && prepare.is_none()
-            && prefix.is_none()
+        // Reusing and replacing a frame require the same view and visible layers.
+        let can_retain = prepare.is_none()
             && draw_warp.is_none()
             && !capturing_scene
             && settled_animations
+            && self.dirty_region_eligible(w, h);
+        if let Some(mut rf) = self.retained_frame.take()
+            && can_retain
+            && prefix.is_none()
             && self.prepare_redraw(&mut rf, w, h, index.is_some(), animation.is_some())
         {
             return Ok(self.render_dirty_regions(rf, &visible, clear, raster_animation, index));
@@ -3801,12 +3742,7 @@ impl Renderer {
             let (sw, sh) = out.as_ref().map_or((target.w, target.h), |o| (o.w, o.h));
             scene = Some(Scene::new(sw, sh));
         }
-        let retain_after = prepare.is_none()
-            && draw_warp.is_none()
-            && !capturing_scene
-            && settled_animations
-            && self.dirty_region_eligible(w, h)
-            && target.px.len() == w * h;
+        let retain_after = can_retain && target.px.len() == w * h;
         let mut layer_max_pad: Vec<f64> = if retain_after {
             let mut v = vec![0.0; self.style.layers.len()];
             for slot in v.iter_mut().take(start) {

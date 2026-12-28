@@ -212,37 +212,46 @@ fn mvt_feature_state_key<'a>(layer: &style::Layer, f: &'a mvt::Feature) -> Optio
     f.id.as_ref().map(mvt::FeatureId::state_key)
 }
 
-impl Renderer {
-    // Keep fade history for cross-tile matching, but never reuse pixels
-    // across changes to the camera, resources or rendering options.
-    // State setters must also invalidate placements and background pixels,
-    // even when a paint-only update leaves all geometry buckets valid.
-    pub(super) fn invalidate_frame(&mut self) {
-        self.prepared_base = None;
-        self.invalidate_placement();
-    }
-
-    pub(super) fn invalidate_placement(&mut self) {
-        self.pan_background = None;
-        self.retained_frame = None;
-        if let Some(fades) = &mut self.fades {
-            fades.invalidate_frame();
-        }
-    }
-
-    // Glyphs cannot change the layers below the first symbol. Keep a waiting preview.
-    // A shared URL also supplying scene data is invalidated separately by provide_resource.
-    pub(super) fn glyphs_arrived(&mut self) {
-        if let Some(fades) = &mut self.fades
-            && fades.waiting_for_glyphs
-        {
-            self.retained_frame = None;
-            fades.placed = None;
+impl DirtyFeatures {
+    fn record<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Self>, key: K, patched: Option<Vec<(TileId, usize)>>) {
+        let change = patched.map_or(Self::All, Self::Patched);
+        if let Some(existing) = map.get_mut(&key) {
+            existing.include(&change);
         } else {
-            self.invalidate_placement();
+            let over_budget = matches!(&change, Self::Patched(slots) if slots.len() > MAX_QUERY_ROWS);
+            map.insert(key, if over_budget { Self::All } else { change });
         }
     }
 
+    /// A rebuild wins over any number of patches. Stop at the first slot over budget.
+    fn include(&mut self, other: &Self) {
+        let (Self::Patched(slots), Self::Patched(extra)) = (&mut *self, other) else {
+            *self = Self::All;
+            return;
+        };
+        for &slot in extra {
+            if !slots.contains(&slot) {
+                if slots.len() == MAX_QUERY_ROWS {
+                    *self = Self::All;
+                    return;
+                }
+                slots.push(slot);
+            }
+        }
+    }
+
+    /// Source edits apply to every layer. The layer's own edits are consumed once,
+    /// so use their storage for the union and leave the shared source list intact.
+    fn for_layer<'a>(source: Option<&'a Self>, layer: Option<&'a mut Self>) -> Option<&'a Self> {
+        let Some(layer) = layer else { return source };
+        if let Some(source) = source {
+            layer.include(source);
+        }
+        Some(layer)
+    }
+}
+
+impl Renderer {
     // Only a real edit opts a renderer into retaining future settled frames.
     // If even one change cannot be bounded, abandon the entire partial update.
     pub(super) fn after_interactive_edit(&mut self, record: impl FnOnce(&mut Self) -> bool) {
@@ -270,6 +279,7 @@ impl Renderer {
         self.after_interactive_edit(|r| changed.is_some_and(|keys| r.record_feature_state_dirty(keys)));
     }
 
+    // The caller has already checked eligibility for this view and its visible layers.
     // A failure after taking the frame discards it. The caller then does a full draw
     // with the original picking index and animation state.
     pub(super) fn prepare_redraw(
@@ -284,7 +294,6 @@ impl Renderer {
             || rf.h != h
             || (picking && rf.query_layers.is_none())
             || (animating && !rf.dirty_symbol_layers.is_empty())
-            || !self.dirty_region_eligible(w, h)
         {
             return false;
         }
@@ -520,39 +529,9 @@ impl Renderer {
         }
         rf.tile_id_indexes.retain(|(s, _, _), _| s != source_id);
         if self.queries_enabled {
-            Self::record_dirty_features(&mut rf.dirty_sources, source_id.to_owned(), patched_features);
+            DirtyFeatures::record(&mut rf.dirty_sources, source_id.to_owned(), patched_features);
         }
         self.finish_dirty_rects(rf, rects)
-    }
-
-    fn record_dirty_features<K: Eq + std::hash::Hash>(
-        map: &mut HashMap<K, DirtyFeatures>,
-        key: K,
-        patched: Option<Vec<(TileId, usize)>>,
-    ) {
-        match (map.get_mut(&key), patched) {
-            (Some(DirtyFeatures::All), _) => {}
-            (Some(DirtyFeatures::Patched(existing)), Some(new_patched)) => {
-                for pair in new_patched {
-                    if !existing.contains(&pair) {
-                        existing.push(pair);
-                    }
-                }
-                if existing.len() > MAX_QUERY_ROWS {
-                    map.insert(key, DirtyFeatures::All);
-                }
-            }
-            (Some(_), None) | (None, None) => {
-                map.insert(key, DirtyFeatures::All);
-            }
-            (None, Some(new_patched)) => {
-                if new_patched.len() > MAX_QUERY_ROWS {
-                    map.insert(key, DirtyFeatures::All);
-                } else {
-                    map.insert(key, DirtyFeatures::Patched(new_patched));
-                }
-            }
-        }
     }
 
     /// Whether any visible style layer affected by `changed` has a geometry-sizing property
@@ -699,7 +678,7 @@ impl Renderer {
                 }
             }
             if !query_patched.is_empty() {
-                Self::record_dirty_features(&mut rf.dirty_query_layers, i, Some(query_patched));
+                DirtyFeatures::record(&mut rf.dirty_query_layers, i, Some(query_patched));
             }
             if observed_pad > 0.0
                 && let Some(slot) = rf.layer_max_pad.get_mut(i)
@@ -1246,8 +1225,6 @@ impl Renderer {
         index: Option<Box<FeatureIndex>>,
     ) -> FrameOutput {
         let rects = rf.dirty.take().unwrap_or_default();
-        let dirty_sources = std::mem::take(&mut rf.dirty_sources);
-        let dirty_query_layers = std::mem::take(&mut rf.dirty_query_layers);
         let (w, h) = (rf.w, rf.h);
         let ctx = self.ctx_for(&self.transform);
         ctx.reuse_dem_tiles(std::mem::take(&mut rf.dems));
@@ -1282,34 +1259,14 @@ impl Renderer {
                 if !visible[i] || !query::supports_layer(layer.layer_type()) {
                     continue;
                 }
-                let source_dirty = layer.source().and_then(|s| dirty_sources.get(s));
-                let layer_dirty = dirty_query_layers.get(&i);
-                let merged_patched: Vec<(TileId, usize)>;
-                let patched_slice: Option<&[(TileId, usize)]> = match (source_dirty, layer_dirty) {
-                    (None, None) => {
-                        if let Some(prev) = prev_layers.get(i).and_then(|l| l.as_ref()) {
-                            next_index.push_layer(std::sync::Arc::clone(prev));
-                            next_query_layers[i] = Some(std::sync::Arc::clone(prev));
-                        }
-                        continue;
+                let source_dirty = layer.source().and_then(|s| rf.dirty_sources.get(s));
+                let prev_layer = prev_layers.get(i).and_then(|l| l.as_ref());
+                let Some(dirty) = DirtyFeatures::for_layer(source_dirty, rf.dirty_query_layers.get_mut(&i)) else {
+                    if let Some(prev) = prev_layer {
+                        next_index.push_layer(std::sync::Arc::clone(prev));
+                        next_query_layers[i] = Some(std::sync::Arc::clone(prev));
                     }
-                    (Some(DirtyFeatures::All), _) | (_, Some(DirtyFeatures::All)) => None,
-                    (Some(DirtyFeatures::Patched(a)), None) => Some(a.as_slice()),
-                    (None, Some(DirtyFeatures::Patched(b))) => Some(b.as_slice()),
-                    (Some(DirtyFeatures::Patched(a)), Some(DirtyFeatures::Patched(b))) => {
-                        let mut combined = a.clone();
-                        for &pair in b {
-                            if !combined.contains(&pair) {
-                                combined.push(pair);
-                            }
-                        }
-                        if combined.len() > MAX_QUERY_ROWS {
-                            None
-                        } else {
-                            merged_patched = combined;
-                            Some(merged_patched.as_slice())
-                        }
-                    }
+                    continue;
                 };
                 if self.layer_opacity(layer).unwrap_or(1.0) == 0.0 {
                     continue;
@@ -1318,7 +1275,6 @@ impl Renderer {
                     continue;
                 };
                 let resolved = frame.get(self, name, src);
-                let prev_layer = prev_layers.get(i).and_then(|l| l.as_ref());
                 let const_sort_key = match layer.layer_type() {
                     LayerType::Circle => layer.layout(expression::style::Layout::CircleSortKey).is_feature_constant(),
                     LayerType::Fill => layer.layout(expression::style::Layout::FillSortKey).is_feature_constant(),
@@ -1326,7 +1282,7 @@ impl Renderer {
                     _ => false,
                 };
                 let mut used_delta = false;
-                if let (Some(prev), Some(patched)) = (prev_layer, patched_slice)
+                if let (Some(prev), DirtyFeatures::Patched(patched)) = (prev_layer, dirty)
                     && const_sort_key
                 {
                     self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| {
@@ -1404,6 +1360,8 @@ impl Renderer {
         *pixels = target.px;
         let update = FrameUpdate { shift: std::mem::take(&mut rf.shift), rects };
         let rgba = FrameOutput::Retained(Rc::clone(&rf.pixels), Some(update));
+        rf.dirty_sources.clear();
+        rf.dirty_query_layers.clear();
         self.retained_frame = Some(rf);
         self.last_frame_used_depth = false;
         rgba
@@ -1429,17 +1387,35 @@ mod tests {
     }
 
     #[test]
+    fn source_patches_stay_shared_when_a_layer_exceeds_the_budget() {
+        use super::{DirtyFeatures, TileId};
+        const TILE: TileId = TileId { z: 0, x: 0, y: 0 };
+        let source = DirtyFeatures::Patched(vec![(TILE, 0), (TILE, 1)]);
+        let mut large = DirtyFeatures::Patched((2..33).map(|i| (TILE, i)).collect());
+        assert!(matches!(DirtyFeatures::for_layer(Some(&source), Some(&mut large)), Some(DirtyFeatures::All)));
+
+        let mut small = DirtyFeatures::Patched(vec![(TILE, 1), (TILE, 3)]);
+        let Some(DirtyFeatures::Patched(merged)) = DirtyFeatures::for_layer(Some(&source), Some(&mut small)) else {
+            panic!("the second layer still fits");
+        };
+        assert_eq!(merged.len(), 3);
+        assert!([0, 1, 3].iter().all(|&i| merged.contains(&(TILE, i))));
+        assert!(std::ptr::eq(DirtyFeatures::for_layer(Some(&source), None).unwrap(), &source));
+        assert!(DirtyFeatures::for_layer(None, None).is_none());
+    }
+
+    #[test]
     fn query_budget_counts_distinct_rows_across_edits_and_stays_invalidated() {
         use super::{DirtyFeatures, HashMap, TileId};
         let mut dirty = HashMap::default();
         let tile = TileId { z: 0, x: 0, y: 0 };
         let rows = (0..super::MAX_QUERY_ROWS).map(|i| (tile, i)).collect();
-        Renderer::record_dirty_features(&mut dirty, 0, Some(rows));
-        Renderer::record_dirty_features(&mut dirty, 0, Some(vec![(tile, 0)]));
+        DirtyFeatures::record(&mut dirty, 0, Some(rows));
+        DirtyFeatures::record(&mut dirty, 0, Some(vec![(tile, 0)]));
         assert!(matches!(&dirty[&0], DirtyFeatures::Patched(v) if v.len() == super::MAX_QUERY_ROWS));
-        Renderer::record_dirty_features(&mut dirty, 0, Some(vec![(tile, super::MAX_QUERY_ROWS)]));
+        DirtyFeatures::record(&mut dirty, 0, Some(vec![(tile, super::MAX_QUERY_ROWS)]));
         assert!(matches!(dirty[&0], DirtyFeatures::All));
-        Renderer::record_dirty_features(&mut dirty, 0, Some(vec![(tile, 1)]));
+        DirtyFeatures::record(&mut dirty, 0, Some(vec![(tile, 1)]));
         assert!(matches!(dirty[&0], DirtyFeatures::All));
     }
 
