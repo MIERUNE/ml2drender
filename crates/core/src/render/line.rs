@@ -1123,6 +1123,8 @@ impl LineBucket {
         let transform = ctx.transform;
         let to_world = ctx.tile_to_world(&tf.tile);
         let globe = transform.warp().filter(|w| w.is_globe());
+        let world_range = if globe.is_none() { transform.warp().and_then(|w| w.world_range(&tf.tile)) } else { None };
+        let px_scale = world_range.map(|_| EXTENT / ctx.tile_px(&tf.tile));
         let dimensions = |f: &BucketFeature| {
             let value = |key| num(&ctx.paint(layer, key, Some(f), &tf.tile));
             let (width, gap, offset) = match shared {
@@ -1146,9 +1148,8 @@ impl LineBucket {
             // display a wrapped copy whose world x lies outside [0, world_size].
             // A globe draws the buffer where a stroke crosses the antimeridian. The tile
             // masks keep the two sides apart.
-            if globe.is_none()
-                && let Some([lo, hi]) = transform.warp().and_then(|w| w.world_range(&tf.tile))
-                && !(lo..=hi).contains(&(p[0] + shift[0] * EXTENT / ctx.tile_px(&tf.tile)))
+            if let (Some([lo, hi]), Some(scale)) = (world_range, px_scale)
+                && !(lo..=hi).contains(&(p[0] + shift[0] * scale))
             {
                 return None;
             }
@@ -1179,6 +1180,7 @@ impl LineBucket {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn capture_subset(
         &self,
         index: &mut crate::FeatureIndex,
@@ -1186,15 +1188,21 @@ impl LineBucket {
         ctx: &Ctx,
         tf: &TileFeatures,
         tr: P,
+        shared: Option<LinePaint>,
         feat_indices: impl Iterator<Item = usize>,
     ) {
         index.begin_tile(tf.mask);
         let transform = ctx.transform;
         let to_world = ctx.tile_to_world(&tf.tile);
         let globe = transform.warp().filter(|w| w.is_globe());
+        let world_range = if globe.is_none() { transform.warp().and_then(|w| w.world_range(&tf.tile)) } else { None };
+        let px_scale = world_range.map(|_| EXTENT / ctx.tile_px(&tf.tile));
         let dimensions = |f: &BucketFeature| {
             let value = |key| num(&ctx.paint(layer, key, Some(f), &tf.tile));
-            let (width, gap, offset) = (value(Paint::LineWidth), value(Paint::LineGapWidth), value(Paint::LineOffset));
+            let (width, gap, offset) = match shared {
+                Some(p) => (p.width, p.gap, p.offset),
+                None => (value(Paint::LineWidth), value(Paint::LineGapWidth), value(Paint::LineOffset)),
+            };
             let half = if gap > 0. { gap / 2. + width } else { width / 2. };
             (if width > 0. { half * transform.pixel_ratio } else { 0. }, offset)
         };
@@ -1208,9 +1216,8 @@ impl LineBucket {
             } else {
                 add(tr, delta)
             };
-            if globe.is_none()
-                && let Some([lo, hi]) = transform.warp().and_then(|w| w.world_range(&tf.tile))
-                && !(lo..=hi).contains(&(p[0] + shift[0] * EXTENT / ctx.tile_px(&tf.tile)))
+            if let (Some([lo, hi]), Some(scale)) = (world_range, px_scale)
+                && !(lo..=hi).contains(&(p[0] + shift[0] * scale))
             {
                 return None;
             }
@@ -1552,9 +1559,8 @@ impl<'a> WarpedTile<'a> {
     }
 }
 
-pub fn query_line(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], clip: [usize; 4], index: &mut crate::FeatureIndex) {
-    index.begin_layer(layer, clip);
-    let shared_dims = (!ctx.has_paint_transition(layer.index)
+fn shared_line_dims(layer: &Layer, ctx: &Ctx) -> Option<LinePaint> {
+    (!ctx.has_paint_transition(layer.index)
         && [Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset]
             .iter()
             .all(|&k| layer.paint(k).is_feature_constant()))
@@ -1568,7 +1574,12 @@ pub fn query_line(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], clip: [usize
             blur: 0.0,
             c: [0.0; 4],
         }
-    });
+    })
+}
+
+pub fn query_line(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], clip: [usize; 4], index: &mut crate::FeatureIndex) {
+    index.begin_layer(layer, clip);
+    let shared_dims = shared_line_dims(layer, ctx);
     for tf in tiles {
         let tile_clip = tf.mask.rectangle_clip(clip).unwrap_or(clip);
         if tile_clip[0] >= tile_clip[2] || tile_clip[1] >= tile_clip[3] {
@@ -1607,6 +1618,7 @@ pub fn query_line_subset(
     subset: &[(crate::RenderTile, usize)],
     index: &mut crate::FeatureIndex,
 ) {
+    let shared_dims = shared_line_dims(layer, ctx);
     for tf in tiles {
         let mut feat_indices = subset.iter().filter(|&&(t, _)| t == tf.tile).map(|&(_, i)| i).peekable();
         if feat_indices.peek().is_none() {
@@ -1631,7 +1643,7 @@ pub fn query_line_subset(
             }
         };
         let tr = ctx.translate(layer, "line", &tf.tile);
-        bucket.capture_subset(index, layer, ctx, tf, tr, feat_indices);
+        bucket.capture_subset(index, layer, ctx, tf, tr, shared_dims, feat_indices);
     }
 }
 
@@ -1663,16 +1675,27 @@ pub fn draw_line(
     ];
     let transitioning = ctx.has_paint_transition(layer.index);
     let shared_paint = !transitioning && keys.iter().all(|&key| layer.paint(key).is_feature_constant());
+    let shared_dims = shared_line_dims(layer, ctx);
     let shared_layout = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
         .iter()
         .all(|&name| layer.layout(name).is_feature_constant());
+    let pattern_prop = layer.paint(Paint::LinePattern);
+    let const_pattern = (has_pattern && pattern_prop.is_feature_constant()).then(|| {
+        let dummy = super::dummy_tile();
+        let v = ctx.eval(pattern_prop, None, &dummy, ctx.transform.zoom.floor());
+        super::pattern::image_name(&v).and_then(|n| ctx.images.get(n))
+    });
+    let floor_zoom = ctx.transform.zoom.floor();
+    let const_floor_width = (!transitioning && layer.paint(Paint::LineWidth).is_feature_constant()).then(|| {
+        let dummy = super::dummy_tile();
+        num(&ctx.eval_paint(layer, layer.paint(Paint::LineWidth), None, &dummy, floor_zoom))
+    });
     let env = ctx.eval_environment(ctx.transform.zoom);
     let mut scan = None;
     // Dash textures by dasharray and cap (MapLibre's LineAtlas).
     let mut dashes = Vec::new();
     let dash = layer.paint(crate::expression::style::Paint::LineDasharray);
     let shared_dash = dash.is_feature_constant();
-    let floor_zoom = ctx.transform.zoom.floor();
     let is_mercator = ctx.transform.warp().is_none();
     let projected = ctx.transform.warp().filter(|w| !w.is_globe());
     let bounded_projection = projected.is_some_and(|w| w.bounded_aspect());
@@ -1805,7 +1828,10 @@ pub fn draw_line(
             }
         };
         if let Some(index) = &mut queries {
-            bucket.capture(index, layer, ctx, tf, tr, shared);
+            bucket.capture(index, layer, ctx, tf, tr, shared.or(shared_dims));
+        }
+        if matches!(const_pattern, Some(None)) {
+            continue;
         }
         #[cfg(feature = "scene-capture")]
         if let Some(scene) = scene.as_deref_mut()
@@ -2161,7 +2187,7 @@ pub fn draw_line(
                 // Keep the tessellated distances for the atlas, including tile-edge restarts.
                 let dash = index.and_then(|i| {
                     let texture = dashes[i].texture();
-                    let width = dash_width(ctx, layer, f, tf, floor_zoom, values.width);
+                    let width = dash_width(ctx, layer, f, tf, floor_zoom, values.width, const_floor_width);
                     let gamma = (1.0 / dpr / texture.length) as f32;
                     (!texture.is_solid(gamma, width as f32)).then_some(super::line_segment::DashPaint {
                         texture,
@@ -2222,6 +2248,9 @@ pub fn draw_line(
                 dpr,
                 gradient.as_ref(),
                 has_pattern,
+                const_pattern,
+                const_floor_width,
+                shared_thin_layout,
                 projected.map(|_| rotations.as_ref()),
                 tile_smooth,
                 tile_quad,
@@ -2252,17 +2281,27 @@ struct LinePaint {
 }
 
 // A stroke can grow from zero between integer zooms. Avoid infinite texture coordinates.
-fn dash_width(ctx: &Ctx, layer: &Layer, f: &BucketFeature, tf: &TileFeatures, floor_zoom: f64, width: f64) -> f64 {
+fn dash_width(
+    ctx: &Ctx,
+    layer: &Layer,
+    f: &BucketFeature,
+    tf: &TileFeatures,
+    floor_zoom: f64,
+    width: f64,
+    const_floor_width: Option<f64>,
+) -> f64 {
     if floor_zoom == ctx.transform.zoom {
         return width;
     }
-    let w = num(&ctx.eval_paint(
-        layer,
-        layer.paint(crate::expression::style::Paint::LineWidth),
-        Some(f),
-        &tf.tile,
-        floor_zoom,
-    ));
+    let w = const_floor_width.unwrap_or_else(|| {
+        num(&ctx.eval_paint(
+            layer,
+            layer.paint(crate::expression::style::Paint::LineWidth),
+            Some(f),
+            &tf.tile,
+            floor_zoom,
+        ))
+    });
     if w > 0.0 { w } else { width }
 }
 
@@ -2337,6 +2376,9 @@ fn draw_feature(
     dpr: f64,
     gradient: Option<&Gradient>,
     has_pattern: bool,
+    const_pattern: Option<Option<&std::rc::Rc<crate::sprite::StyleImage>>>,
+    const_floor_width: Option<f64>,
+    shared_thin_layout: Option<super::line_segment::ThinLayout>,
     rotations: Option<&super::RotationGrid>,
     tile_smooth: bool,
     tile_quad: Option<super::TileScreenQuad>,
@@ -2345,13 +2387,15 @@ fn draw_feature(
     let LinePaint { opacity, width, gap, offset, blur, c } = paint;
     let floor_zoom = ctx.transform.zoom.floor();
     let pattern = if has_pattern {
-        let prop = layer.paint(crate::expression::style::Paint::LinePattern);
-        let v = if prop.is_feature_constant() {
-            ctx.eval(prop, None, &tf.tile, floor_zoom)
-        } else {
-            ctx.eval_paint(layer, prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
+        let img = match const_pattern {
+            Some(img) => img,
+            None => {
+                let prop = layer.paint(crate::expression::style::Paint::LinePattern);
+                let v = ctx.eval_paint(layer, prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64);
+                super::pattern::image_name(&v).and_then(|n| ctx.images.get(n))
+            }
         };
-        match super::pattern::image_name(&v).and_then(|n| ctx.images.get(n)) {
+        match img {
             Some(img) => Some(img),
             None => return,
         }
@@ -2384,8 +2428,11 @@ fn draw_feature(
     let blur2 = (blur + 1.0 / dpr) as f32;
     let (outset_f, inset_f) = (outset as f32, inset as f32);
     // Dash texture x per vertex: distance in pixels at the integer tile zoom, in dash periods.
-    let floorwidth =
-        if dash.is_none() && pattern.is_none() { width } else { dash_width(ctx, layer, f, tf, floor_zoom, width) };
+    let floorwidth = if dash.is_none() && pattern.is_none() {
+        width
+    } else {
+        dash_width(ctx, layer, f, tf, floor_zoom, width, const_floor_width)
+    };
     let (sdfgamma, scale_x) = match (&dash, pattern) {
         // The gradient variant of the shader omits the device pixel ratio.
         (Some(d), _) => {
@@ -2415,30 +2462,51 @@ fn draw_feature(
         && gradient.is_none()
         && offset == 0.0
         && gapwidth == 0.0
-        && let Some(cap_round) =
-            match ctx.layout(layer, crate::expression::style::Layout::LineCap, Some(f), &tf.tile).as_str() {
+    {
+        let thin_opts = if let Some(layout) = shared_thin_layout {
+            let cap_round = match layout.cap {
+                super::line_segment::Cap::Butt => Some(false),
+                super::line_segment::Cap::Round => Some(true),
+                super::line_segment::Cap::Square => None,
+            };
+            cap_round.map(|cap_round| {
+                let join = match layout.join {
+                    super::line_segment::Join::Round => Join::Round(layout.round_limit),
+                    super::line_segment::Join::Bevel => Join::Miter(1.05),
+                    super::line_segment::Join::Miter => Join::Miter(layout.miter_limit),
+                };
+                (cap_round, join)
+            })
+        } else {
+            let l = |name| ctx.layout(layer, name, Some(f), &tf.tile);
+            let cap_round = match l(crate::expression::style::Layout::LineCap).as_str() {
                 Some("butt") | None => Some(false),
                 Some("round") => Some(true),
                 _ => None,
-            }
-    {
-        let l = |name| ctx.layout(layer, name, Some(f), &tf.tile);
-        let thin = ThinLine {
-            outset,
-            inset,
-            blur2,
-            c,
-            cap_round,
-            polygon: f.ty == GeomType::Polygon,
-            join: match l(crate::expression::style::Layout::LineJoin).as_str() {
-                Some("round") => Join::Round(num(&l(crate::expression::style::Layout::LineRoundLimit))),
-                Some("bevel") => Join::Miter(1.05),
-                _ => Join::Miter(num(&l(crate::expression::style::Layout::LineMiterLimit))),
-            },
-            dash: dash.map(|d| (d, sdfgamma, floorwidth_f, scale_x)),
+            };
+            cap_round.map(|cap_round| {
+                let join = match l(crate::expression::style::Layout::LineJoin).as_str() {
+                    Some("round") => Join::Round(num(&l(crate::expression::style::Layout::LineRoundLimit))),
+                    Some("bevel") => Join::Miter(1.05),
+                    _ => Join::Miter(num(&l(crate::expression::style::Layout::LineMiterLimit))),
+                };
+                (cap_round, join)
+            })
         };
-        if thin.draw(target, tf.mask, ctx, b, to_world, tr) {
-            return;
+        if let Some((cap_round, join)) = thin_opts {
+            let thin = ThinLine {
+                outset,
+                inset,
+                blur2,
+                c,
+                cap_round,
+                polygon: f.ty == GeomType::Polygon,
+                join,
+                dash: dash.map(|d| (d, sdfgamma, floorwidth_f, scale_x)),
+            };
+            if thin.draw(target, tf.mask, ctx, b, to_world, tr) {
+                return;
+            }
         }
     }
     let near_tile = |p: [f64; 2]| {

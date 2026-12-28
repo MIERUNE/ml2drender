@@ -3328,12 +3328,30 @@ pub fn draw_fill(
     let outline_hidden = constant_opaque && antialias && !has_outline_color;
     let mut covered = raster::BitSet::zeroed(if outline_hidden && pass == Pass::All { target.w * target.h } else { 0 });
     let pattern_prop = layer.paint(crate::expression::style::Paint::FillPattern);
+    let const_pattern = (has_pattern && pattern_prop.is_feature_constant()).then(|| {
+        let dummy = dummy_tile();
+        let v = ctx.eval(pattern_prop, None, &dummy, ctx.transform.zoom.floor());
+        pattern::image_name(&v).and_then(|n| ctx.images.get(n))
+    });
+    if matches!(const_pattern, Some(None)) {
+        return false;
+    }
     // Shared layouts can have different paint, so combine groups only at draw time.
     let shared_paint = !transitioning
         && !has_pattern
         && layer.paint(crate::expression::style::Paint::FillColor).is_feature_constant()
         && layer.paint(crate::expression::style::Paint::FillOpacity).is_feature_constant()
         && (!has_outline_color || layer.paint(crate::expression::style::Paint::FillOutlineColor).is_feature_constant());
+    let shared_fill_paint = shared_paint.then(|| {
+        let dummy = dummy_tile();
+        let opacity = num(&ctx.paint(layer, crate::expression::style::Paint::FillOpacity, None, &dummy));
+        let color_value = ctx.paint(layer, crate::expression::style::Paint::FillColor, None, &dummy);
+        let fill_color = color(&color_value, opacity);
+        let outline_color = has_outline_color.then(|| {
+            color(&ctx.paint(layer, crate::expression::style::Paint::FillOutlineColor, None, &dummy), opacity)
+        });
+        (opacity, fill_color, None, outline_color)
+    });
     // Holding all edges until the outline pass took more memory than the buckets.
     let mut prepared = Vec::new();
     let names = ctx.images.names();
@@ -3454,7 +3472,9 @@ pub fn draw_fill(
                 continue;
             }
             let f = &bucket.features[*i];
-            let (opacity, fill_color, tint_color, outline_color) = if let Some(scan) = fill_scan.as_mut() {
+            let (opacity, fill_color, tint_color, outline_color) = if let Some(values) = shared_fill_paint {
+                values
+            } else if let Some(scan) = fill_scan.as_mut() {
                 let row = scan.evaluate(f);
                 let opacity = num(&row[0]);
                 let fill_color = color(&row[1], opacity);
@@ -3497,13 +3517,14 @@ pub fn draw_fill(
                 (opacity, fill_color, tint_color, outline_color)
             };
             let paint = if has_pattern {
-                // Cross-faded "to" image: the integer zoom, or the tile zoom when data-driven.
-                let v = if pattern_prop.is_feature_constant() {
-                    ctx.eval(pattern_prop, None, &tf.tile, ctx.transform.zoom.floor())
-                } else {
-                    ctx.eval_paint(layer, pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
+                let img = match const_pattern {
+                    Some(img) => img,
+                    None => {
+                        let v = ctx.eval_paint(layer, pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64);
+                        pattern::image_name(&v).and_then(|n| ctx.images.get(n))
+                    }
                 };
-                let Some(img) = pattern::image_name(&v).and_then(|n| ctx.images.get(n)) else { continue };
+                let Some(img) = img else { continue };
                 FillPaint::Pattern { img, tint: tint_color.unwrap(), opacity: opacity as f32 }
             } else {
                 FillPaint::Color(fill_color)
@@ -3560,7 +3581,17 @@ pub fn draw_fill(
                             let edge_key = (poly_idx, tf.tile.wrap, tr_key);
                             let cache = edge_cache.as_mut().unwrap();
                             if !cache.entries.contains_key(&edge_key) {
-                                let mesh = edge_triangles(ctx, &to_world, tf, warp, points, ring_lens);
+                                let mesh = edge_triangles(
+                                    ctx,
+                                    &to_world,
+                                    tf,
+                                    warp,
+                                    points,
+                                    ring_lens,
+                                    earcut.get_or_insert_with(earcut::Earcut::new),
+                                    &mut earcut_holes,
+                                    &mut earcut_indices,
+                                );
                                 let cost = mesh.0.len() + mesh.1.len();
                                 if cache.elements + cost <= EDGE_CACHE_MAX_ELEMENTS {
                                     cache.elements += cost;
@@ -3835,9 +3866,13 @@ pub fn draw_fill(
                             if let Some([lo, hi]) = clip_z0
                                 && tri.iter().any(|q| q[0] < lo || q[0] > hi)
                             {
-                                let clipped = clip_tri_x(tri, v, lo, hi);
+                                let (clipped_buf, clipped_len) = clip_tri_x(tri, v, lo, hi);
+                                let clipped = &clipped_buf[..clipped_len];
                                 if clipped.len() >= 3 {
-                                    let sc: Vec<[f64; 2]> = clipped.iter().map(|(q, _)| to_screen(*q)).collect();
+                                    let mut sc = [[0.0; 2]; 5];
+                                    for (slot, (q, _)) in sc.iter_mut().zip(clipped) {
+                                        *slot = to_screen(*q);
+                                    }
                                     for k in 1..clipped.len() - 1 {
                                         let cp = [sc[0], sc[k], sc[k + 1]];
                                         let ct = [clipped[0].0, clipped[k].0, clipped[k + 1].0];
@@ -4189,6 +4224,14 @@ pub fn query_fill(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], clip: [usize
     index.begin_layer(layer, clip);
     let has_pattern = layer.paint_properties().is_set(crate::expression::style::Paint::FillPattern);
     let pattern_prop = layer.paint(crate::expression::style::Paint::FillPattern);
+    let const_pattern_ok = (has_pattern && pattern_prop.is_feature_constant()).then(|| {
+        let dummy = dummy_tile();
+        let v = ctx.eval(pattern_prop, None, &dummy, ctx.transform.zoom.floor());
+        pattern::image_name(&v).and_then(|n| ctx.images.get(n)).is_some()
+    });
+    if const_pattern_ok == Some(false) {
+        return;
+    }
     let mut screen = Vec::new();
     for tf in tiles {
         let bucket = tf
@@ -4213,12 +4256,8 @@ pub fn query_fill(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], clip: [usize
                 continue;
             }
             let f = &bucket.features[*i];
-            if has_pattern {
-                let v = if pattern_prop.is_feature_constant() {
-                    ctx.eval(pattern_prop, None, &tf.tile, ctx.transform.zoom.floor())
-                } else {
-                    ctx.eval_paint(layer, pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
-                };
+            if has_pattern && const_pattern_ok.is_none() {
+                let v = ctx.eval_paint(layer, pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64);
                 if pattern::image_name(&v).and_then(|n| ctx.images.get(n)).is_none() {
                     continue;
                 }
@@ -4251,6 +4290,14 @@ pub fn query_fill_subset(
 ) {
     let has_pattern = layer.paint_properties().is_set(crate::expression::style::Paint::FillPattern);
     let pattern_prop = layer.paint(crate::expression::style::Paint::FillPattern);
+    let const_pattern_ok = (has_pattern && pattern_prop.is_feature_constant()).then(|| {
+        let dummy = dummy_tile();
+        let v = ctx.eval(pattern_prop, None, &dummy, ctx.transform.zoom.floor());
+        pattern::image_name(&v).and_then(|n| ctx.images.get(n)).is_some()
+    });
+    if const_pattern_ok == Some(false) {
+        return;
+    }
     let mut screen = Vec::new();
     for tf in tiles {
         let mut feat_indices = subset.iter().filter(|&&(t, _)| t == tf.tile).map(|&(_, i)| i).peekable();
@@ -4286,12 +4333,8 @@ pub fn query_fill_subset(
                 continue;
             }
             let f = &bucket.features[slot];
-            if has_pattern {
-                let v = if pattern_prop.is_feature_constant() {
-                    ctx.eval(pattern_prop, None, &tf.tile, ctx.transform.zoom.floor())
-                } else {
-                    ctx.eval_paint(layer, pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
-                };
+            if has_pattern && const_pattern_ok.is_none() {
+                let v = ctx.eval_paint(layer, pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64);
                 if pattern::image_name(&v).and_then(|n| ctx.images.get(n)).is_none() {
                     continue;
                 }
@@ -5048,32 +5091,40 @@ pub fn draw_circle(
 }
 
 /// Clip a tile-space triangle (carrying its varying) to `x ∈ [lo, hi]` for zoom-0 globe antimeridian clipping.
-fn clip_tri_x(tri: [[f64; 2]; 3], vary: [[f32; 2]; 3], lo: f64, hi: f64) -> Vec<([f64; 2], [f32; 2])> {
-    let mut poly: Vec<([f64; 2], [f32; 2])> = tri.into_iter().zip(vary).collect();
+fn clip_tri_x(tri: [[f64; 2]; 3], vary: [[f32; 2]; 3], lo: f64, hi: f64) -> ([([f64; 2], [f32; 2]); 5], usize) {
+    let mut poly = [([0.0; 2], [0.0; 2]); 5];
+    for i in 0..3 {
+        poly[i] = (tri[i], vary[i]);
+    }
+    let mut len = 3usize;
+    let mut out = [([0.0; 2], [0.0; 2]); 5];
     for &(bound, keep_ge) in &[(lo, true), (hi, false)] {
-        let mut out = Vec::with_capacity(poly.len() + 1);
-        for i in 0..poly.len() {
+        let mut out_len = 0usize;
+        for i in 0..len {
             let (pa, va) = poly[i];
-            let (pb, vb) = poly[(i + 1) % poly.len()];
+            let (pb, vb) = poly[(i + 1) % len];
             let ia = if keep_ge { pa[0] >= bound } else { pa[0] <= bound };
             let ib = if keep_ge { pb[0] >= bound } else { pb[0] <= bound };
             if ia {
-                out.push((pa, va));
+                out[out_len] = (pa, va);
+                out_len += 1;
             }
             if ia != ib {
                 let t = (bound - pa[0]) / (pb[0] - pa[0]);
                 let p = [bound, pa[1] + (pb[1] - pa[1]) * t];
                 let tf = t as f32;
                 let v = [va[0] + (vb[0] - va[0]) * tf, va[1] + (vb[1] - va[1]) * tf];
-                out.push((p, v));
+                out[out_len] = (p, v);
+                out_len += 1;
             }
         }
         poly = out;
-        if poly.len() < 3 {
+        len = out_len;
+        if len < 3 {
             break;
         }
     }
-    poly
+    (poly, len)
 }
 
 /// `Warp::world_range` for fills, whose two ends overlap by half a pixel in a projected view: their
@@ -5118,6 +5169,7 @@ fn clip_globe_rings(rings: &[Vec<[f64; 2]>], lo: f64, hi: f64) -> Vec<Vec<[f64; 
 
 /// An `edge` polygon's rings projected along the edge of the map, in output device pixels, and their
 /// triangles.
+#[allow(clippy::too_many_arguments)]
 fn edge_triangles(
     ctx: &Ctx,
     to_world: impl Fn([f64; 2]) -> [f64; 2],
@@ -5125,6 +5177,9 @@ fn edge_triangles(
     warp: &crate::reproject::Warp,
     points: &[[f64; 2]],
     ring_lens: &[usize],
+    earcut: &mut earcut::Earcut<f64>,
+    holes: &mut Vec<usize>,
+    indices: &mut Vec<usize>,
 ) -> (Vec<[f64; 2]>, Vec<usize>) {
     let ws = ctx.transform.world_size;
     let mut start = 0;
@@ -5155,9 +5210,6 @@ fn edge_triangles(
     };
     let rings = warp.project_screen(GeomType::Polygon, rings, split);
     let (mut points, mut triangles) = (Vec::new(), Vec::new());
-    let mut earcut = earcut::Earcut::new();
-    let mut holes = Vec::new();
-    let mut indices = Vec::new();
     for polygon in classify_ring_indices(&rings, usize::MAX) {
         let base = points.len();
         holes.clear();
@@ -5168,7 +5220,7 @@ fn edge_triangles(
             points.extend_from_slice(&rings[j]);
         }
         indices.clear();
-        earcut.earcut_slice(&points[base..], &holes, &mut indices);
+        earcut.earcut_slice(&points[base..], holes, indices);
         triangles.extend(indices.iter().map(|&i| base + i));
     }
     (points, triangles)

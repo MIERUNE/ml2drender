@@ -623,6 +623,11 @@ impl Target {
         if opacity == 0.0 {
             return;
         }
+        let [x0, y0, x1, y1] = self.clip;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let full = x0 == 0 && y0 == 0 && x1 == self.w && y1 == self.h;
         if mode == LayerBlend::Normal && (0.0..=1.0).contains(&opacity) {
             cfg_select! {
                 any(
@@ -630,30 +635,55 @@ impl Target {
                     target_arch = "x86_64",
                     all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
                 ) => {
-                    let occ = self.cull.then_some((self.occ.as_slice(), self.layer));
-                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
-                        super::simd::composite_normal(simd, &mut self.px, &layer.px, occ, opacity));
+                    if full {
+                        let occ = self.cull.then_some((self.occ.as_slice(), self.layer));
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                            super::simd::composite_normal(simd, &mut self.px, &layer.px, occ, opacity));
+                    } else {
+                        let w = self.w;
+                        let cull = self.cull;
+                        let layer_depth = self.layer;
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            for y in y0..y1 {
+                                let range = y * w + x0..y * w + x1;
+                                let occ = cull.then(|| (&self.occ[range.clone()], layer_depth));
+                                super::simd::composite_normal(
+                                    simd,
+                                    &mut self.px[range.clone()],
+                                    &layer.px[range],
+                                    occ,
+                                    opacity,
+                                );
+                            }
+                        });
+                    }
                     return;
                 }
                 _ => {}
             }
         }
-        for (i, p) in layer.px.iter().enumerate() {
-            if p[3] == 0 || !self.visible(i) {
-                continue;
+        let w = self.w;
+        for y in y0..y1 {
+            let row = y * w;
+            for x in x0..x1 {
+                let i = row + x;
+                let p = &layer.px[i];
+                if p[3] == 0 || !self.visible(i) {
+                    continue;
+                }
+                let s = p.map(|c| c as f32 / 255.0 * opacity);
+                // Like the shader, discard alpha that underflowed when applying opacity
+                // before blend modes unpremultiply the source.
+                if s[3] == 0.0 {
+                    continue;
+                }
+                if mode == LayerBlend::Normal {
+                    self.blend(i, s);
+                    continue;
+                }
+                let d = self.px[i].map(|c| c as f32 / 255.0);
+                self.px[i] = mode.apply(s, d).map(|v| round(v.clamp(0.0, 1.0) * 255.0) as u8);
             }
-            let s = p.map(|c| c as f32 / 255.0 * opacity);
-            // Like the shader, discard alpha that underflowed when applying opacity
-            // before blend modes unpremultiply the source.
-            if s[3] == 0.0 {
-                continue;
-            }
-            if mode == LayerBlend::Normal {
-                self.blend(i, s);
-                continue;
-            }
-            let d = self.px[i].map(|c| c as f32 / 255.0);
-            self.px[i] = mode.apply(s, d).map(|v| round(v.clamp(0.0, 1.0) * 255.0) as u8);
         }
     }
 }
@@ -673,8 +703,8 @@ enum Coverage {
         y: [usize; 2],
     },
     /// One contiguous interval per scanline, including empty rows.
-    Rows(Vec<Range<usize>>),
-    Pixels(BitSet),
+    Rows(Arc<Vec<Range<usize>>>),
+    Pixels(Arc<BitSet>),
     /// The pixels whose entry in a row-major map shared by disjoint masks is this one's index.
     // Presented fill indexes can outlive the renderer and move to the host thread.
     Owner(Arc<Vec<u32>>, u32),
@@ -748,7 +778,7 @@ impl Mask {
         });
         match dense {
             Some(pixels) => dense_masks(pixels),
-            None => rows.into_iter().map(|r| Mask { w, h, coverage: Coverage::Rows(r) }).collect(),
+            None => rows.into_iter().map(|r| Mask { w, h, coverage: Coverage::Rows(Arc::new(r)) }).collect(),
         }
     }
 
@@ -791,7 +821,7 @@ impl Mask {
                 run.end = x + 1;
             }
         }
-        rows.into_iter().map(|r| Mask { w, h, coverage: Coverage::Rows(r) }).collect()
+        rows.into_iter().map(|r| Mask { w, h, coverage: Coverage::Rows(Arc::new(r)) }).collect()
     }
 
     /// An area `[x0, y0, x1, y1)` containing every covered pixel, found without a scan.
@@ -850,7 +880,7 @@ impl Mask {
                     let row = self.clip_run(y, 0, self.w).unwrap();
                     bits.set_range(y * self.w + row.start..y * self.w + row.end);
                 }
-                self.coverage = Coverage::Pixels(bits);
+                self.coverage = Coverage::Pixels(Arc::new(bits));
             }
             Coverage::Owner(owners, i) => {
                 let mut bits = BitSet::zeroed(self.w * self.h);
@@ -859,12 +889,12 @@ impl Mask {
                         bits.set(idx);
                     }
                 }
-                self.coverage = Coverage::Pixels(bits);
+                self.coverage = Coverage::Pixels(Arc::new(bits));
             }
             Coverage::Pixels(_) => {}
         }
         let Coverage::Pixels(bits) = &mut self.coverage else { unreachable!() };
-        bits
+        Arc::make_mut(bits)
     }
 
     pub fn subtract(&mut self, other: &Mask) {
@@ -917,11 +947,11 @@ impl Mask {
         }
         // A rotated tile usually covers one interval per row. Check the
         // actual triangle runs so even a folded quad preserves any gaps.
-        let mut mask = Mask { w, h, coverage: Coverage::Rows(vec![0..0; h]) };
+        let mut mask = Mask { w, h, coverage: Coverage::Rows(Arc::new(vec![0..0; h])) };
         for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
             for_each_run(w, h, tri, |y, x0, x1| {
                 if let Coverage::Rows(rows) = &mut mask.coverage {
-                    let run = &mut rows[y];
+                    let run = &mut Arc::make_mut(rows)[y];
                     if run.start == run.end {
                         *run = x0..x1;
                         return;
