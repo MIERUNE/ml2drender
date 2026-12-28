@@ -479,7 +479,7 @@ impl crate::Renderer {
         // Buckets can retain both resolved icons and features selected by image expressions.
         // Keep decoded source tiles. Rebuild derived data before the next frame.
         for src in self.sources.values_mut() {
-            src.buckets.get_mut().clear();
+            src.clear_buckets();
         }
         *self.glyph_plan.get_mut() = None;
         self.fades = None;
