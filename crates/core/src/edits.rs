@@ -50,18 +50,17 @@ impl Source {
                 (PropertyKeys::Known(keys), PropertyKeys::Known(extra)) => keys.extend(extra),
                 _ => req.keys = PropertyKeys::All,
             }
-            self.tiles.clear();
-            self.other_density.clear();
         }
         if !more_zoom && !more_keys {
             return false;
         }
         // A cached overzoom slice can omit entire layers beyond their old maximum.
         req.max_zoom = req.max_zoom.max(layer.max_zoom());
-        self.vector_layers.get_mut().clear();
-        self.geojson_tile_rows.get_mut().clear();
-        self.slice_last_used.get_mut().clear();
-        self.buckets.get_mut().clear();
+        if more_keys {
+            self.clear_tiles();
+        } else {
+            self.clear_derived();
+        }
         true
     }
 }
@@ -122,11 +121,7 @@ impl Renderer {
             let bounds = index.all_bounds(MAX_REPLACED_FEATURES).zip(replacement.all_bounds(MAX_REPLACED_FEATURES));
             dirty.push(bounds.map(|(old, new)| (id, [old, new].concat())));
             *index = replacement;
-            src.vector_layers.get_mut().clear();
-            src.geojson_tile_rows.get_mut().clear();
-            src.buckets.get_mut().clear();
-            src.last_used.get_mut().clear();
-            src.slice_last_used.get_mut().clear();
+            src.clear_tiles();
         }
         if affects_symbols {
             self.fades = None;

@@ -356,75 +356,37 @@ impl Source {
         }
         let can_reuse_tiles =
             def.ty != "vector" || old.all_layers || requirements_cover(&old.requirements, &def.requirements);
-        match (old.data, def.data) {
-            (Data::Tiled(old_tj), Data::Tiled(new_tj)) if old.origin.is_none() && old_tj == new_tj => Self {
-                #[cfg(feature = "render-tests")]
-                paused_cover: None,
-                ty: def.ty,
-                dem_factors: def.dem_factors,
-                data: Data::Tiled(new_tj),
-                origin: None,
-                stale: false,
+        // Slices and buckets are always built again.
+        let reuse_tiles = |def: CompiledSource| {
+            let next = Self::from_compiled(def);
+            if !can_reuse_tiles {
+                return next;
+            }
+            Self {
                 stale_tiles: old.stale_tiles,
-                tiles: if can_reuse_tiles { old.tiles } else { HashMap::default() },
-                other_density: if can_reuse_tiles { old.other_density } else { HashMap::default() },
-                vector_layers: Default::default(),
-                geojson_tile_rows: Default::default(),
-                buckets: Default::default(),
-                last_used: if can_reuse_tiles { old.last_used } else { Default::default() },
-                slice_last_used: Default::default(),
-                all_layers: can_reuse_tiles && old.all_layers,
-                requirements: def.requirements,
-            },
+                tiles: old.tiles,
+                other_density: old.other_density,
+                last_used: old.last_used,
+                all_layers: old.all_layers,
+                ..next
+            }
+        };
+        match (old.data, &def.data) {
+            (Data::Tiled(old_tj), Data::Tiled(new_tj)) if old.origin.is_none() && old_tj == *new_tj => reuse_tiles(def),
             (old_data @ Data::Tiled(_), Data::Pending(new_url, PendingConfig::TileJson(new_ov)))
                 if old.origin.as_ref().is_some_and(|(u, config)| {
-                    *u == new_url && matches!(config, PendingConfig::TileJson(ov) if *ov == new_ov)
+                    u == new_url && matches!(config, PendingConfig::TileJson(ov) if ov == new_ov)
                 }) =>
             {
-                Self {
-                    #[cfg(feature = "render-tests")]
-                    paused_cover: None,
-                    ty: def.ty,
-                    dem_factors: def.dem_factors,
-                    data: old_data,
-                    origin: old.origin,
-                    stale: old.stale,
-                    stale_tiles: old.stale_tiles,
-                    tiles: if can_reuse_tiles { old.tiles } else { HashMap::default() },
-                    other_density: if can_reuse_tiles { old.other_density } else { HashMap::default() },
-                    vector_layers: Default::default(),
-                    geojson_tile_rows: Default::default(),
-                    buckets: Default::default(),
-                    last_used: if can_reuse_tiles { old.last_used } else { Default::default() },
-                    slice_last_used: Default::default(),
-                    all_layers: can_reuse_tiles && old.all_layers,
-                    requirements: def.requirements,
-                }
+                Self { data: old_data, origin: old.origin, stale: old.stale, ..reuse_tiles(def) }
             }
             (Data::Image { url: old_url, texture: Some(tex), .. }, Data::Image { url: new_url, coordinates, .. })
-                if old_url == new_url =>
+                if old_url == *new_url =>
             {
-                Self {
-                    ty: def.ty,
-                    dem_factors: def.dem_factors,
-                    data: Data::Image { url: new_url, coordinates, texture: Some(tex) },
-                    origin: None,
-                    stale: old.stale,
-                    stale_tiles: Default::default(),
-                    tiles: HashMap::default(),
-                    other_density: HashMap::default(),
-                    vector_layers: Default::default(),
-                    geojson_tile_rows: Default::default(),
-                    buckets: Default::default(),
-                    last_used: Default::default(),
-                    #[cfg(feature = "render-tests")]
-                    paused_cover: None,
-                    slice_last_used: Default::default(),
-                    all_layers: false,
-                    requirements: def.requirements,
-                }
+                let data = Data::Image { url: old_url, coordinates: *coordinates, texture: Some(tex) };
+                Self { data, stale: old.stale, ..Self::from_compiled(def) }
             }
-            (_, new_data) => Self::from_compiled(CompiledSource { data: new_data, ..def }),
+            _ => Self::from_compiled(def),
         }
     }
 }
@@ -455,14 +417,24 @@ impl Source {
             }
         }
         self.data = next;
+        self.clear_tiles();
+    }
+
+    /// Drop the tiles, in both densities, and everything built from them.
+    fn clear_tiles(&mut self) {
         self.tiles.clear();
         self.other_density.clear();
         self.stale_tiles.clear();
+        self.last_used.get_mut().clear();
+        self.clear_derived();
+    }
+
+    /// Drop what is built from the tiles: slices and layer buckets.
+    fn clear_derived(&mut self) {
         self.vector_layers.get_mut().clear();
         self.geojson_tile_rows.get_mut().clear();
-        self.buckets.get_mut().clear();
-        self.last_used.get_mut().clear();
         self.slice_last_used.get_mut().clear();
+        self.buckets.get_mut().clear();
     }
 
     fn expire_tiles(&mut self) {
@@ -1739,10 +1711,7 @@ impl Renderer {
             {
                 Some(src) if src.ty == "vector" && !src.all_layers => {
                     src.all_layers = true;
-                    src.tiles.clear();
-                    src.other_density.clear();
-                    src.vector_layers.get_mut().clear();
-                    src.geojson_tile_rows.get_mut().clear();
+                    src.clear_tiles();
                 }
                 Some(_) => {}
                 None => self.export = None,
@@ -3220,10 +3189,7 @@ impl Renderer {
                         swapped_raster = true;
                     }
                     std::mem::swap(&mut src.tiles, &mut src.other_density);
-                    src.vector_layers.get_mut().clear();
-                    src.geojson_tile_rows.get_mut().clear();
-                    src.buckets.get_mut().clear();
-                    src.slice_last_used.get_mut().clear();
+                    src.clear_derived();
                 }
             }
             if swapped_raster {
@@ -3740,10 +3706,7 @@ impl Renderer {
             if src.ty == "vector" && !src.all_layers {
                 // Decoded with the style's layers only.
                 src.all_layers = true;
-                src.tiles.clear();
-                src.other_density.clear();
-                src.vector_layers.get_mut().clear();
-                src.geojson_tile_rows.get_mut().clear();
+                src.clear_tiles();
                 *self.glyph_plan.get_mut() = None;
             }
         }
@@ -3975,10 +3938,7 @@ impl Renderer {
             src.other_density.clear();
             src.tiles.retain(|id, _| Some(*id) == parent);
             src.last_used.get_mut().retain(|id, _| Some(*id) == parent);
-            slices.clear();
-            src.vector_layers.get_mut().clear();
-            src.geojson_tile_rows.get_mut().clear();
-            src.buckets.get_mut().clear();
+            src.clear_derived();
         }
     }
 

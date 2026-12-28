@@ -48,11 +48,7 @@ impl Renderer {
             // Existing constant-paint fill and line buckets can lack individual feature IDs.
             src.buckets.get_mut().clear();
             if !src.all_layers && retain_properties(&mut src.requirements) {
-                src.tiles.clear();
-                src.other_density.clear();
-                src.vector_layers.get_mut().clear();
-                src.geojson_tile_rows.get_mut().clear();
-                src.slice_last_used.get_mut().clear();
+                src.clear_tiles();
                 *self.glyph_plan.get_mut() = None;
             }
         }
