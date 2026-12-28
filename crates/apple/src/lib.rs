@@ -10,6 +10,7 @@
 
 use ml2drender::{Projection, Renderer, View, reproject::ProjectedView, reproject::TileMatrixSet};
 use std::{
+    borrow::Cow,
     cell::RefCell,
     ffi::{CString, c_char},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -62,8 +63,10 @@ unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } }
 }
 
-unsafe fn text(ptr: *const u8, len: usize) -> String {
-    String::from_utf8_lossy(unsafe { bytes(ptr, len) }).into_owned()
+// Swift supplies UTF-8. Borrow it for this call, preserving lossy decoding for other C callers.
+// The input must remain readable and immutable for 'a.
+unsafe fn text<'a>(ptr: *const u8, len: usize) -> Cow<'a, str> {
+    String::from_utf8_lossy(unsafe { bytes(ptr, len) })
 }
 
 /// The message of the last error on this thread; valid until the next error on it.
@@ -147,7 +150,7 @@ pub unsafe extern "C" fn ml2d_renderer_set_projected_view(
     margin: u32,
     tiled: bool,
 ) -> bool {
-    let projjson = unsafe { text(projjson, projjson_len) };
+    let projjson = unsafe { text(projjson, projjson_len) }.into_owned();
     let bbox = [min_x, min_y, max_x, max_y];
     let view = ProjectedView { projjson, bbox, bearing, width, height, pixel_ratio, margin, tiled };
     let r = unsafe { &mut *r };
@@ -264,10 +267,10 @@ pub unsafe extern "C" fn ml2d_tile_matrix(
     out: *mut f64,
 ) -> bool {
     let (projjson, grid) = unsafe { (text(projjson, projjson_len), text(grid, grid_len)) };
-    let out = unsafe { std::slice::from_raw_parts_mut(out, 6) };
     bool_result(|| {
         let grid = TileMatrixSet::parse(&grid, &projjson)?;
         let (b, aspect) = grid.tile(z, x, y)?;
+        let out = unsafe { std::slice::from_raw_parts_mut(out, 6) };
         out.copy_from_slice(&[b[0], b[1], b[2], b[3], aspect, grid.unit_at_zoom0()]);
         Ok(())
     })
@@ -281,9 +284,9 @@ pub unsafe extern "C" fn ml2d_tile_matrix(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ml2d_project(projjson: *const u8, len: usize, lng: f64, lat: f64, out: *mut f64) -> bool {
     let projjson = unsafe { text(projjson, len) };
-    let out = unsafe { std::slice::from_raw_parts_mut(out, 2) };
     bool_result(|| {
-        out.copy_from_slice(&Projection::parse(&projjson)?.forward(lng, lat));
+        let point = Projection::parse(&projjson)?.forward(lng, lat);
+        unsafe { std::slice::from_raw_parts_mut(out, 2) }.copy_from_slice(&point);
         Ok(())
     })
 }
@@ -322,4 +325,19 @@ pub unsafe extern "C" fn ml2d_encode_jpeg(
 ) -> Ml2dBytes {
     let rgba = unsafe { bytes(rgba, len) };
     bytes_result(|| ml2drender::encode_jpeg(rgba, width, height, quality))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_borrows_utf8_and_replaces_invalid_bytes() {
+        let url = "test://東京/🗺".as_bytes();
+        let value = unsafe { text(url.as_ptr(), url.len()) };
+        assert_eq!(value.as_ptr(), url.as_ptr());
+        assert_eq!(unsafe { text(std::ptr::null(), 0) }, "");
+        let invalid = [0xff, b'a'];
+        assert_eq!(unsafe { text(invalid.as_ptr(), invalid.len()) }, "�a");
+    }
 }
