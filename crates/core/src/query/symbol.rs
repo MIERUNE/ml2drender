@@ -67,7 +67,7 @@ impl FeatureIndex {
         (width, height): (usize, usize),
         buckets: &[Rc<SymbolBucket>],
         boxes: &[QueryBoxes],
-        source: impl Fn(usize) -> Option<&'a mvt::Layer>,
+        source: &dyn Fn(usize) -> Option<&'a mvt::Layer>,
     ) {
         let [sx, sy] = screen_scale(ctx.transform, width, height);
         let x = |v: f64| width as f64 * 0.5 + v * sx;

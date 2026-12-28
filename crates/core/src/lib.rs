@@ -1368,6 +1368,15 @@ fn image_warp(c: &[[f64; 2]; 4]) -> [f64; 3] {
     [px, py, blend]
 }
 
+/// Stable sort for small index lists (tile orders, layer lists) without
+/// monomorphizing `slice::sort_by` at every call site.
+pub(crate) fn sort_usize_by(order: &mut [usize], mut cmp: impl FnMut(usize, usize) -> std::cmp::Ordering) {
+    fn inner(order: &mut [usize], cmp: &mut dyn FnMut(usize, usize) -> std::cmp::Ordering) {
+        order.sort_by(|&a, &b| cmp(a, b));
+    }
+    inner(order, &mut cmp);
+}
+
 /// The union of polygon rings (MVT orientation: outer rings positive in y-down coordinates, holes
 /// negative): its polygons, each an outer ring and its holes, closed, in the same orientation.
 fn union(rings: Vec<Vec<[f64; 2]>>) -> Vec<Vec<Vec<[f64; 2]>>> {
@@ -2464,7 +2473,7 @@ impl Renderer {
                 &rf.placed.layers[si].1,
                 &rf.placed.placements[si],
                 (w, h),
-                |_, _| true,
+                None,
                 rects,
             ) {
                 return false;
@@ -2558,7 +2567,7 @@ impl Renderer {
                     &rf.placed.layers[si].1,
                     &rf.placed.placements[si],
                     (w, h),
-                    |_, _| true,
+                    None,
                     rects,
                 ) {
                     return false;
@@ -2590,7 +2599,7 @@ impl Renderer {
                     &rf.placed.layers[si].1,
                     &new_placements[si],
                     (w, h),
-                    |_, _| true,
+                    None,
                     rects,
                 ) {
                     return false;
@@ -2609,26 +2618,13 @@ impl Renderer {
                 }
                 let layer = &self.style.layers[rf.placed.layers[li].0];
                 let buckets = &rf.placed.layers[li].1;
-                if !symbol::draw::collect_dirty_rects(
-                    layer,
-                    &ctx,
-                    buckets,
-                    old_l,
-                    (w, h),
-                    |bi, ii| old_l.get(bi).and_then(|v| v.get(ii)) != new_l.get(bi).and_then(|v| v.get(ii)),
-                    rects,
-                ) {
+                let changed = |bi: usize, ii: usize| {
+                    old_l.get(bi).and_then(|v| v.get(ii)) != new_l.get(bi).and_then(|v| v.get(ii))
+                };
+                if !symbol::draw::collect_dirty_rects(layer, &ctx, buckets, old_l, (w, h), Some(&changed), rects) {
                     return false;
                 }
-                if !symbol::draw::collect_dirty_rects(
-                    layer,
-                    &ctx,
-                    buckets,
-                    new_l,
-                    (w, h),
-                    |bi, ii| old_l.get(bi).and_then(|v| v.get(ii)) != new_l.get(bi).and_then(|v| v.get(ii)),
-                    rects,
-                ) {
+                if !symbol::draw::collect_dirty_rects(layer, &ctx, buckets, new_l, (w, h), Some(&changed), rects) {
                     return false;
                 }
                 mark_group_query_dirty(rf, li);
@@ -2950,7 +2946,17 @@ impl Renderer {
                                 let mut subset: Vec<(RenderTile, usize)> = tombstones.iter().copied().collect();
                                 let rank =
                                     |tile: RenderTile| tile_order.iter().position(|&t| t == tile).unwrap_or(usize::MAX);
-                                subset.sort_unstable_by_key(|&(t, idx)| (rank(t), idx));
+                                // Bounded to <= 64 items; insertion sort avoids a dedicated ipnsort instantiation.
+                                for i in 1..subset.len() {
+                                    let item = subset[i];
+                                    let key = (rank(item.0), item.1);
+                                    let mut j = i;
+                                    while j > 0 && (rank(subset[j - 1].0), subset[j - 1].1) > key {
+                                        subset[j] = subset[j - 1];
+                                        j -= 1;
+                                    }
+                                    subset[j] = item;
+                                }
                                 next_index.begin_delta_layer(layer, viewport_clip, base, tile_order, tombstones);
                                 match layer.layer_type() {
                                     LayerType::Fill => render::query_fill_subset(
@@ -2986,7 +2992,7 @@ impl Renderer {
                         {
                             let buckets = &rf.placed.layers[si].1;
                             next_index.begin_layer(layer, viewport_clip);
-                            next_index.symbols(&ctx, (w, h), buckets, boxes, |bi| {
+                            next_index.symbols(&ctx, (w, h), buckets, boxes, &|bi| {
                                 let (tile, layers, _) = resolved.layers.get(bi)?;
                                 debug_assert_eq!(*tile, buckets[bi].tile);
                                 self.source_layer(src, layer, layers.as_ref())
@@ -3690,7 +3696,7 @@ impl Renderer {
         let dems = self.backfilled_dems(src, &resolved);
         // Highest zoom first, for the fallback parents of missing tiles.
         let mut order: Vec<usize> = (0..resolved.len()).filter(|&i| dems[i].is_some()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(resolved[i].0.canonical.z));
+        sort_usize_by(&mut order, |a, b| resolved[b].0.canonical.z.cmp(&resolved[a].0.canonical.z));
         let mut rgba = Vec::with_capacity(warp.size[0] * warp.size[1] * 4);
         let mut last = 0;
         for m in warp.pixel_world() {
@@ -5676,7 +5682,7 @@ impl Renderer {
                     {
                         let resolved = frame.get(self, name, src);
                         index.begin_layer(layer, main.clip);
-                        index.symbols(lctx, (lw, lh), &placed.layers[i].1, boxes, |bi| {
+                        index.symbols(lctx, (lw, lh), &placed.layers[i].1, boxes, &|bi| {
                             let (tile, layers, _) = resolved.layers.get(bi)?;
                             debug_assert_eq!(*tile, placed.layers[i].1[bi].tile);
                             self.source_layer(src, layer, layers.as_ref())

@@ -257,7 +257,7 @@ impl Style {
             *i = destination[*i];
             *i < n
         });
-        self.symbols.sort_unstable_by_key(|e| e.0);
+        self.symbols.sort_unstable();
         destination
     }
 

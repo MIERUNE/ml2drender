@@ -312,7 +312,8 @@ pub fn draw_direct_tiled<'a>(
         return false;
     }
     let mut zooms: Vec<u8> = tiles.iter().map(|(id, _)| id.z).collect();
-    zooms.sort_unstable_by(|a, b| b.cmp(a));
+    zooms.sort_unstable();
+    zooms.reverse();
     zooms.dedup();
     let mut by_id: crate::hash::HashMap<(u8, u32, u32), &'a Texture> = crate::hash::HashMap::default();
     for &(id, tex) in tiles {

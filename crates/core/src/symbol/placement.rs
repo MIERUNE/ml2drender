@@ -560,10 +560,11 @@ pub fn place(
             let res = Resolved::for_view(lb.layer, ctx, &first.tile);
             // Tiles in placement order: higher zoom first, then wrap, z, x, y.
             let mut order: Vec<usize> = (0..lb.buckets.len()).collect();
-            order.sort_by_key(|&i| {
+            let key = |i: usize| {
                 let tl = &lb.buckets[i].tile;
                 (std::cmp::Reverse(tl.overscaled_z), tl.wrap, tl.overscaled_z, tl.canonical.x, tl.canonical.y)
-            });
+            };
+            crate::sort_usize_by(&mut order, |a, b| key(a).cmp(&key(b)));
             // Bucket parts: whole buckets, or sort-key ranges sorted across tiles.
             let mut parts: Vec<(f64, usize, usize, usize)> = Vec::new();
             for &bi in &order {
