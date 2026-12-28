@@ -1659,6 +1659,38 @@ fn dirty_region_symbol_pin_updates_independent_and_colliding_labels() {
 }
 
 #[test]
+fn retained_translucent_pixels_are_converted_once_across_pans() {
+    let style = r##"{
+        "version": 8, "sources": {},
+        "layers": [{"id":"bg", "type":"background",
+                    "paint":{"background-color":"#e37423", "background-opacity":0.5}}]
+    }"##;
+    let view = |dx: f64, dy: f64| View {
+        center: [dx * 360.0 / 8192.0, tile::mercator_lat(0.5 + dy / 8192.0)],
+        zoom: 4.0,
+        bearing: 0.0,
+        width: 79,
+        height: 61,
+        pixel_ratio: 1.0,
+        margin: 0,
+        tiled: false,
+    };
+    let mut r = Renderer::new(style, view(0.0, 0.0)).unwrap();
+    let expected = r.render().unwrap();
+    assert!(expected[0] > expected[3] && expected[3] > 0);
+    r.set_view(view(1.0, 0.0));
+    assert_eq!(r.render().unwrap(), expected);
+    // Exercise a narrow strip, full-width rows, then both strips at once.
+    for (dx, dy) in [(4.0, 0.0), (4.0, 3.0), (-1.0, -1.0)] {
+        r.set_view(view(dx, dy));
+        assert!(r.retained_frame.as_ref().unwrap().dirty.is_some());
+        assert_eq!(r.render().unwrap(), expected);
+        assert_eq!(r.retained_frame.as_ref().unwrap().pixels.as_flattened(), expected);
+        assert_eq!(r.render().unwrap(), expected);
+    }
+}
+
+#[test]
 fn scroll_blit_integer_pans_match_fresh_renders() {
     let mut pts = Vec::new();
     let mut polys = Vec::new();

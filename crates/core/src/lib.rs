@@ -937,10 +937,41 @@ enum DirtyFeatures {
     Patched(Vec<(TileId, usize)>),
 }
 
-// Premultiplied settled frame retained across fixed-camera interactive edits.
+/// Output for bindings that copy the image into host memory. A snapshot can
+/// outlive its renderer. Holding it across a redraw triggers copy-on-write.
+#[doc(hidden)]
+pub enum FrameOutput {
+    Owned(Vec<u8>),
+    Retained(Rc<Vec<[u8; 4]>>, Option<FrameUpdate>),
+}
+
+/// Changes since the preceding output of this renderer, in physical pixels.
+#[doc(hidden)]
+pub struct FrameUpdate {
+    pub shift: [isize; 2],
+    pub rects: Vec<[usize; 4]>,
+}
+
+impl FrameOutput {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Retained(pixels, _) => pixels.as_flattened(),
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Retained(pixels, _) => Rc::unwrap_or_clone(pixels).into_flattened(),
+        }
+    }
+}
+
+// Settled straight RGBA, ready to copy or scroll without another alpha conversion.
 // Never allocated on renderers that do not perform interactive edits or do not retain buckets.
 struct RetainedFrame {
-    pixels: Vec<[u8; 4]>,
+    pixels: Rc<Vec<[u8; 4]>>,
     w: usize,
     h: usize,
     placed: symbol::fade::Placed,
@@ -951,6 +982,8 @@ struct RetainedFrame {
     /// Disjoint physical-pixel rectangles `[x0, y0, x1, y1]` waiting to be redrawn.
     /// `None` means the retained pixels already match the current state.
     dirty: Option<Vec<[usize; 4]>>,
+    /// Shift already applied to the retained pixels since the last output.
+    shift: [isize; 2],
     /// Edited sources and whether their tiles were patched in place (allowing O(1) delta query
     /// updates) or need a full per-layer query rebuild.
     dirty_sources: HashMap<String, DirtyFeatures>,
@@ -975,7 +1008,7 @@ struct RetainedFrame {
 impl RetainedFrame {
     /// A frame whose pixels match the current state.
     fn settled(
-        pixels: Vec<[u8; 4]>,
+        pixels: Rc<Vec<[u8; 4]>>,
         (w, h): (usize, usize),
         placed: symbol::fade::Placed,
         query_layers: Option<Vec<Option<std::sync::Arc<query::LayerIndex>>>>,
@@ -990,6 +1023,7 @@ impl RetainedFrame {
             query_layers,
             tile_id_indexes: HashMap::default(),
             dirty: None,
+            shift: [0, 0],
             dirty_sources: HashMap::default(),
             dirty_query_layers: HashMap::default(),
             layer_max_pad,
@@ -2755,8 +2789,10 @@ impl Renderer {
         if rf.dirty.is_some()
             || !rf.dirty_sources.is_empty()
             || !rf.dirty_query_layers.is_empty()
-            || self.fades.is_some()
-            || self.raster_fades.is_some()
+            // A progressive host creates both clocks even for solid vector layers.
+            // Only scroll when neither clock has any history to advance.
+            || self.fades.as_ref().is_some_and(|f| f.has_history())
+            || self.raster_fades.as_ref().is_some_and(|f| f.pending || !f.rendered.is_empty() || !f.active.is_empty())
             || !self.can_record_dirty_on(&rf)
         {
             return false;
@@ -2772,13 +2808,14 @@ impl Renderer {
             let dst_start = dst_y * w + dst_x0;
             pixels.copy_within(src_start..src_start + copy_w, dst_start);
         };
+        let pixels = Rc::make_mut(&mut rf.pixels);
         if sy > 0 {
             for dst_y in (ay..h).rev() {
-                shift_row(&mut rf.pixels, dst_y - ay, dst_y);
+                shift_row(pixels, dst_y - ay, dst_y);
             }
         } else {
             for dst_y in 0..(h - ay) {
-                shift_row(&mut rf.pixels, dst_y + ay, dst_y);
+                shift_row(pixels, dst_y + ay, dst_y);
             }
         }
         let mut rects = Vec::with_capacity(2);
@@ -2796,6 +2833,7 @@ impl Renderer {
         } else if sx < 0 {
             rects.push([w - ax, y_lo, w, y_hi]);
         }
+        rf.shift = [sx, sy];
         rf.tile_id_indexes.clear();
         // Another set of tiles is in view, with other borders.
         rf.dems.clear();
@@ -2823,11 +2861,13 @@ impl Renderer {
         clear: Option<[u8; 4]>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
         index: Option<Box<FeatureIndex>>,
-    ) -> Vec<u8> {
+    ) -> FrameOutput {
         let (w, h) = (rf.w, rf.h);
         let ctx = self.ctx_for(&self.transform);
         ctx.reuse_dem_tiles(std::mem::take(&mut rf.dems));
-        let mut target = render::raster::Target::from_pixels(w, h, std::mem::take(&mut rf.pixels));
+        // The host normally releases its output before drawing again.
+        let pixels = Rc::make_mut(&mut rf.pixels);
+        let mut target = render::raster::Target::from_pixels(w, h, std::mem::take(pixels));
         let mut frame = FrameTiles::default();
         let clear_px = clear.unwrap_or_default();
         // With no dirty pixels, the previous raster cover is still visible but
@@ -2840,7 +2880,8 @@ impl Renderer {
             }
         }
         let start_layer = usize::from(clear.is_some());
-        for rect in rects {
+        // Clear before blending so no operation reads straight RGBA as premultiplied.
+        for &rect in &rects {
             let [x0, y0, x1, y1] = rect;
             for y in y0..y1 {
                 let row = y * w;
@@ -2909,6 +2950,7 @@ impl Renderer {
                     _ => {}
                 }
             }
+            target.finish_clip(clear.is_some());
         }
         rf.dems = ctx.take_dem_tiles();
         if let Some(mut next_index) = index {
@@ -3039,13 +3081,9 @@ impl Renderer {
             rf.query_layers = None;
             self.feature_index = None;
         }
-        let rgba = if clear.is_some() {
-            debug_assert!(target.px.iter().all(|p| p[3] == 255));
-            target.px.as_flattened().to_vec()
-        } else {
-            render::raster::Target::from_pixels(w, h, target.px.clone()).into_unpremultiplied()
-        };
-        rf.pixels = target.px;
+        *pixels = target.px;
+        let update = FrameUpdate { shift: std::mem::take(&mut rf.shift), rects };
+        let rgba = FrameOutput::Retained(Rc::clone(&rf.pixels), Some(update));
         rf.dirty = None;
         rf.dirty_sources.clear();
         rf.dirty_query_layers.clear();
@@ -5051,6 +5089,12 @@ impl Renderer {
     /// `render`, keeping the cached tiles needed by tickets `oldest` and later (see `set_ticket`);
     /// 0 is `render`.
     pub fn render_retaining(&mut self, oldest: u64) -> Result<Vec<u8>, Error> {
+        self.render_output(oldest).map(FrameOutput::into_bytes)
+    }
+
+    /// Like [Self::render_retaining], with shareable output for bindings.
+    #[doc(hidden)]
+    pub fn render_output(&mut self, oldest: u64) -> Result<FrameOutput, Error> {
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
@@ -5064,6 +5108,12 @@ impl Renderer {
     /// in units of one symbol fade duration. Pass `None` to disable fades.
     /// For independent raster and symbol fades, use [Self::render_frame_ms].
     pub fn render_frame(&mut self, oldest: u64, time: Option<f64>) -> Result<(Vec<u8>, bool), Error> {
+        self.render_frame_output(oldest, time).map(|(frame, pending)| (frame.into_bytes(), pending))
+    }
+
+    /// Like [Self::render_frame], with shareable output for bindings.
+    #[doc(hidden)]
+    pub fn render_frame_output(&mut self, oldest: u64, time: Option<f64>) -> Result<(FrameOutput, bool), Error> {
         self.render_frame_with_clocks(oldest, time.filter(|t| t.is_finite()), None)
     }
 
@@ -5086,6 +5136,18 @@ impl Renderer {
         now_ms: Option<f64>,
         symbol_fade_duration: f64,
     ) -> Result<(Vec<u8>, bool), Error> {
+        self.render_frame_ms_output(oldest, now_ms, symbol_fade_duration)
+            .map(|(frame, pending)| (frame.into_bytes(), pending))
+    }
+
+    /// Like [Self::render_frame_ms], with shareable output for bindings.
+    #[doc(hidden)]
+    pub fn render_frame_ms_output(
+        &mut self,
+        oldest: u64,
+        now_ms: Option<f64>,
+        symbol_fade_duration: f64,
+    ) -> Result<(FrameOutput, bool), Error> {
         let now_ms = now_ms.filter(|t| t.is_finite());
         let symbol_time = now_ms
             .filter(|_| symbol_fade_duration.is_finite() && symbol_fade_duration > 0.0)
@@ -5099,9 +5161,9 @@ impl Renderer {
         oldest: u64,
         symbol_time: Option<f64>,
         now_ms: Option<f64>,
-    ) -> Result<(Vec<u8>, bool), Error> {
+    ) -> Result<(FrameOutput, bool), Error> {
         if self.tiled() {
-            return self.render_retaining(oldest).map(|rgba| (rgba, false));
+            return self.render_output(oldest).map(|rgba| (rgba, false));
         }
         let pending = self.frame_needs();
         let glyph_only = pending.glyph_only;
@@ -5225,7 +5287,7 @@ impl Renderer {
         animation: Option<(&mut symbol::fade::Fades, f64)>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
         prepare: Option<(usize, OutputReservation)>,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<FrameOutput, Error> {
         let prefix = self.prepared_base.take().filter(|base| {
             base.ticket == self.clock
                 && prepare.is_none()
@@ -5253,7 +5315,7 @@ impl Renderer {
             {
                 self.captured_scene = None;
             }
-            return Ok(vec![0; len]);
+            return Ok(FrameOutput::Owned(vec![0; len]));
         }
         if let Some(oldest) = evict_before {
             self.evict(oldest);
@@ -5549,7 +5611,7 @@ impl Renderer {
                         pixels: target.px,
                         _reservation: reservation,
                     }));
-                    return Ok(Vec::new());
+                    return Ok(FrameOutput::Owned(Vec::new()));
                 }
             }
             opaque_above -= usize::from(opaque_drawn[i]);
@@ -5893,37 +5955,20 @@ impl Renderer {
         let dems = if retain_after { ctx.take_dem_tiles() } else { Default::default() };
         let query_layers =
             retain_after.then(|| index.as_deref().map(|idx| idx.snapshot_layers(self.style.layers.len()))).flatten();
-        let (rgba, w, margin) = match (draw_warp, out) {
-            (Some(warp), Some(out)) if clear.is_some() => {
-                debug_assert!(out.px.iter().all(|p| p[3] == 255));
-                (out.px.into_flattened(), warp.size[0], warp.margin)
-            }
-            (Some(warp), Some(out)) => (out.into_unpremultiplied(), warp.size[0], warp.margin),
-            // Source-over and the supported layer blends preserve an opaque
-            // backdrop. Straight and premultiplied RGBA are then identical.
-            _ if clear.is_some() => {
-                debug_assert!(target.px.iter().all(|p| p[3] == 255));
-                let rgba = if retain_after {
-                    let bytes = target.px.as_flattened().to_vec();
-                    self.retained_frame =
-                        Some(RetainedFrame::settled(target.px, (w, h), placed, query_layers, layer_max_pad, dems));
-                    bytes
-                } else {
-                    target.px.into_flattened()
-                };
-                (rgba, w, margin)
-            }
-            _ => {
-                let rgba = if retain_after {
-                    let bytes = render::raster::Target::from_pixels(w, h, target.px.clone()).into_unpremultiplied();
-                    self.retained_frame =
-                        Some(RetainedFrame::settled(target.px, (w, h), placed, query_layers, layer_max_pad, dems));
-                    bytes
-                } else {
-                    target.into_unpremultiplied()
-                };
-                (rgba, w, margin)
-            }
+        let (mut output, margin) = match (draw_warp, out) {
+            (Some(warp), Some(out)) => (out, warp.margin),
+            _ => (target, margin),
+        };
+        output.finish_clip(clear.is_some());
+        let w = output.w;
+        let rgba = if retain_after {
+            debug_assert_eq!(margin, 0);
+            let pixels = Rc::new(output.px);
+            self.retained_frame =
+                Some(RetainedFrame::settled(Rc::clone(&pixels), (w, h), placed, query_layers, layer_max_pad, dems));
+            FrameOutput::Retained(pixels, None)
+        } else {
+            FrameOutput::Owned(crop(output.px.into_flattened(), w, margin))
         };
         self.last_frame_used_depth = used_depth;
         self.feature_index = index;
@@ -5931,7 +5976,7 @@ impl Renderer {
         {
             self.captured_scene = scene;
         }
-        Ok(crop(rgba, w, margin))
+        Ok(rgba)
     }
 
     /// Draws a fill, line or circle layer. `pass` applies to fills, `pad` to lines and circles.

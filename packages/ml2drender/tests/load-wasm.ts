@@ -30,3 +30,24 @@ test('building a GL style does not require wasm or mutate the input', () => {
   assert.deepEqual(result.sources.roads, { type: 'vector', tiles: ['local/roads'] });
   assert.deepEqual(input.sources.roads.tiles, ['original']);
 });
+
+test('edits to a returned image do not change retained pixels on the next pan', async () => {
+  const map = await MapRenderer.init({
+    version: 8, sources: {}, layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': '#904030', 'background-opacity': 0.5 } },
+    ],
+  }, { wasm: await WebAssembly.compile(bytes) });
+  const draw = (dx: number) => map.renderView({
+    center: [dx * 360 / 8192, 0], zoom: 4, width: 64, height: 64, margin: 0,
+  });
+  const first = await draw(0);
+  const retained = await draw(1);
+  assert.deepEqual(retained.data, first.data);
+  retained.data.fill(0);
+  const moved = await draw(3);
+  map.dispose();
+  assert.deepEqual(moved.data, first.data);
+  assert.ok(moved.data[3] > 0);
+  assert.ok(retained.data.every(byte => byte === 0));
+  assert.deepEqual(await moved.toPng(), await first.toPng());
+});
