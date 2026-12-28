@@ -6,6 +6,7 @@ import json
 import math
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Barrier, BrokenBarrierError, Event, Lock, Thread, get_ident
 from unittest.mock import patch
 
@@ -56,6 +57,32 @@ def two_sources(first, second):
 
 
 class RenderTest(unittest.IsolatedAsyncioTestCase):
+    async def test_xyz_latitude_rounding(self):
+        # A one-ULP change in center latitude can change the rectangle's antialiasing.
+        fixture = Path(__file__).resolve().parents[2] / "core/tests/tile-rounding.json"
+        renderer = ml2drender.MapRenderer(json.loads(fixture.read_text()))
+        lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * 5375.5 / 16384))))
+        image = await renderer.render_tile(tile(14, 8802, 5375, 512))
+        view = await renderer.render_view(ml2drender.View((13.414306640625, lat), 14, 512, 512))
+        self.assertEqual(image.data[(256 * 512 + 256) * 4 + 3], 255)
+        self.assertEqual(image.data, view.data)
+
+    async def test_shared_cameras(self):
+        renderer = ml2drender.MapRenderer(STYLE, load)
+        cases = Path(__file__).resolve().parents[2] / "core/tests/camera-cases.json"
+        for case in json.loads(cases.read_text()):
+            with self.subTest(bbox=case["bbox"]):
+                box = ml2drender.LngLatBox(tuple(case["bbox"]), case["size"], pixel_ratio=1.5, margin=2)
+                view = ml2drender.View(
+                    tuple(case["center"]), case["zoom"], case["width"], case["height"], pixel_ratio=1.5, margin=2
+                )
+                self.assertEqual(box.pixels, view.pixels)
+                self.assertEqual((await renderer.render(box)).data, (await renderer.render_view(view)).data)
+        for request in [tile(0, 1, 0), tile(0, 2**32, 0), tile(0, 0, 0, 2**32)]:
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                await renderer.render_tile(request)
+        self.assertEqual(ml2drender.ProjectedBox((0, 0, 2, 1), 5, pixel_ratio=1.5).pixels, (8, 5))
+
     async def test_pixels_before_rendering(self):
         renderer = ml2drender.MapRenderer(STYLE, load)
         view = ml2drender.View((140, 37), 3, 11, 7, bearing=30, pixel_ratio=1.5, margin=3)
@@ -77,6 +104,8 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
             ml2drender.View((0, 0), 1, 0, 1),
             ml2drender.Tile(0, 0, 0, pixel_ratio=math.nan),
             ml2drender.LngLatBox((10, 0, 10, 1), 128),
+            ml2drender.ProjectedBox((0, 0, math.inf, 1), 128),
+            ml2drender.ProjectedBox((-1e308, 0, 1e308, 1), 128),
             ml2drender.ProjectedBox((0, 0, 1, 0), 128),
             ml2drender.ProjectedBox((0, 0, 1, 1), 0),
         ]:

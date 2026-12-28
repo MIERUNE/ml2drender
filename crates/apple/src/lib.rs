@@ -1,7 +1,7 @@
 //! C-ABI of the `ml2drender` renderer for Apple platforms (a static library in an XCFramework,
 //! see `scripts/build-apple.sh`; the header is `include/ml2drender.h`). The same sans-IO API as
 //! `crates/napi` and `crates/python`'s `_native`; the Swift package (`swift/`, a port of the
-//! JavaScript packages' `api.ts`) checks views, computes tiles and cameras, and drives it.
+//! JavaScript packages' `api.ts`) checks view arguments and drives it.
 //!
 //! A renderer is used from one thread at a time. Byte results are owned `Ml2dBytes` the caller
 //! frees with `ml2d_bytes_free`; a null `ptr` (or a false return) is an error, whose message
@@ -258,6 +258,53 @@ pub unsafe extern "C" fn ml2d_renderer_render(r: *mut Renderer, oldest: u64) -> 
 pub unsafe extern "C" fn ml2d_renderer_export_tile(r: *mut Renderer, oldest: u64) -> Ml2dBytes {
     let r = unsafe { &mut *r };
     bytes_result(|| r.export_tile(oldest))
+}
+
+/// Static camera with longitude in degrees and normalized Mercator y. Zero width marks an invalid input.
+#[repr(C)]
+#[derive(Default)]
+pub struct Ml2dCamera {
+    lng: f64,
+    y: f64,
+    zoom: f64,
+    width: u32,
+    height: u32,
+}
+
+fn camera(v: ml2drender::MercatorCamera) -> Ml2dCamera {
+    Ml2dCamera { lng: v.lng, y: v.y, zoom: v.zoom, width: v.width, height: v.height }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ml2d_tile_camera(z: u32, x: u32, y: u32, size: u32) -> Ml2dCamera {
+    ml2drender::MercatorCamera::checked_tile(z, x, y, size).map(camera).unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ml2d_fit_lng_lat(west: f64, south: f64, east: f64, north: f64, size: u32) -> Ml2dCamera {
+    ml2drender::MercatorCamera::fit_lng_lat([west, south, east, north], size).map(camera).unwrap_or_default()
+}
+
+/// # Safety
+/// `out` must hold two uint32 values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_fit_size(dx: f64, dy: f64, size: u32, out: *mut u32) {
+    unsafe { out.cast::<[u32; 2]>().write(ProjectedView::fit_size(dx, dy, size)) };
+}
+
+/// # Safety
+/// `out` must hold four doubles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_camera_bbox(
+    x: f64,
+    y: f64,
+    zoom: f64,
+    unit: f64,
+    width: u32,
+    height: u32,
+    out: *mut f64,
+) {
+    unsafe { out.cast::<[f64; 4]>().write(ProjectedView::camera_bbox([x, y], zoom, unit, width, height)) };
 }
 
 /// Tile `z/x/y` of the grid `grid` (JSON text, see `TileMatrixSet::parse`) of the CRS `projjson`

@@ -36,18 +36,30 @@ pub struct ProjectedView {
 }
 
 impl ProjectedView {
+    /// CSS dimensions for a projected extent, using the same rounding as [Self::fit].
+    pub fn fit_size(dx: f64, dy: f64, size: u32) -> [u32; 2] {
+        let (width, height, _) = crate::view::fit_size(dx, dy, size);
+        [width, height]
+    }
+
+    /// Bounds at zero bearing for an already projected center. The grid supplies
+    /// `unit_at_zoom0` in CRS units per CSS pixel. Rotation happens during drawing.
+    pub fn camera_bbox([x, y]: [f64; 2], zoom: f64, unit_at_zoom0: f64, width: u32, height: u32) -> [f64; 4] {
+        let unit = unit_at_zoom0 / 2f64.powf(zoom);
+        let (w, h) = (width as f64 / 2.0 * unit, height as f64 / 2.0 * unit);
+        [x - w, y - h, x + w, y + h]
+    }
+
     /// `bbox` in an image of its aspect ratio, `size` CSS pixels on the long side (at least one on
     /// the short side). An empty or infinite `bbox` is left for `set_projected_view` to reject.
     pub fn fit(projjson: &str, bbox: [f64; 4], size: u32, pixel_ratio: f64, margin: u32) -> Self {
-        let (dx, dy) = (bbox[2] - bbox[0], bbox[3] - bbox[1]);
-        let scale = size as f64 / dx.max(dy);
-        let side = |d: f64| ((d * scale).round() as u32).max(size.min(1));
+        let [width, height] = Self::fit_size(bbox[2] - bbox[0], bbox[3] - bbox[1], size);
         ProjectedView {
             projjson: projjson.to_owned(),
             bbox,
             bearing: 0.0,
-            width: side(dx),
-            height: side(dy),
+            width,
+            height,
             pixel_ratio,
             margin,
             tiled: false,
@@ -78,13 +90,9 @@ impl ProjectedView {
         if !(x.is_finite() && y.is_finite()) {
             return Err(Error::Unsupported(format!("center {:?} is outside the CRS", view.center)));
         }
-        // CRS units per CSS pixel.
-        let unit = grid.unit_at_zoom0() / 2f64.powf(view.zoom);
-        let (w, h) = (view.width as f64 / 2.0 * unit, view.height as f64 / 2.0 * unit);
         Ok(ProjectedView {
             projjson: projjson.to_owned(),
-            // The box at bearing 0, which the view turns around its center.
-            bbox: [x - w, y - h, x + w, y + h],
+            bbox: Self::camera_bbox([x, y], view.zoom, grid.unit_at_zoom0(), view.width, view.height),
             bearing: view.bearing,
             width: view.width,
             height: view.height,

@@ -1,6 +1,6 @@
 //! Python bindings of the `ml2drender` renderer: the same sans-IO API as `crates/napi` and
-//! `crates/wasm`. The Python package (a port of the JavaScript packages' `api.ts`) checks views,
-//! computes tiles and cameras, and drives `Renderer` with asynchronous resource fetching.
+//! `crates/wasm`. The Python package (a port of the JavaScript packages' `api.ts`) checks view arguments
+//! and drives `Renderer` with asynchronous resource fetching.
 
 use ml2drender::IsolatedRenderer;
 use pyo3::exceptions::PyRuntimeError;
@@ -141,6 +141,30 @@ impl Renderer {
     }
 }
 
+fn camera(v: ml2drender::MercatorCamera) -> (f64, f64, f64, u32, u32) {
+    (v.lng, v.y, v.zoom, v.width, v.height)
+}
+
+#[pyfunction]
+fn tile_camera(z: u32, x: u32, y: u32, size: u32) -> Option<(f64, f64, f64, u32, u32)> {
+    ml2drender::MercatorCamera::checked_tile(z, x, y, size).map(camera)
+}
+
+#[pyfunction]
+fn fit_lng_lat(bbox: [f64; 4], size: u32) -> Option<(f64, f64, f64, u32, u32)> {
+    ml2drender::MercatorCamera::fit_lng_lat(bbox, size).map(camera)
+}
+
+#[pyfunction]
+fn fit_size(dx: f64, dy: f64, size: u32) -> (u32, u32) {
+    ml2drender::reproject::ProjectedView::fit_size(dx, dy, size).into()
+}
+
+#[pyfunction]
+fn camera_bbox(x: f64, y: f64, zoom: f64, unit: f64, width: u32, height: u32) -> (f64, f64, f64, f64) {
+    ml2drender::reproject::ProjectedView::camera_bbox([x, y], zoom, unit, width, height).into()
+}
+
 /// Tile `z/x/y` of the grid `grid` (JSON text, see `ml2drender::reproject::TileMatrixSet::parse`)
 /// of the CRS `projjson` (PROJJSON text): its box (min x, min y, max x, max y), its height over its
 /// width, and the grid's CRS units per CSS pixel of a camera at zoom 0. Raises for a grid it does
@@ -208,6 +232,10 @@ fn encode_jpeg<'py>(
 #[pyo3(name = "_native")]
 fn ml2drender_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Renderer>()?;
+    m.add_function(wrap_pyfunction!(tile_camera, m)?)?;
+    m.add_function(wrap_pyfunction!(fit_lng_lat, m)?)?;
+    m.add_function(wrap_pyfunction!(fit_size, m)?)?;
+    m.add_function(wrap_pyfunction!(camera_bbox, m)?)?;
     m.add_function(wrap_pyfunction!(tile_matrix, m)?)?;
     m.add_function(wrap_pyfunction!(project, m)?)?;
     m.add_function(wrap_pyfunction!(encode_png, m)?)?;

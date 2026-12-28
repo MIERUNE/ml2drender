@@ -52,6 +52,16 @@ Ml2dBytes ml2d_renderer_render(Ml2dRenderer *r, uint64_t oldest);
 // The export source's tile, keeping tiles like ml2d_renderer_render. Call when needs is empty.
 Ml2dBytes ml2d_renderer_export_tile(Ml2dRenderer *r, uint64_t oldest);
 
+// Longitude in degrees, normalized Mercator y and CSS dimensions. A zero width indicates an invalid tile or box.
+typedef struct {
+    double lng, y, zoom;
+    uint32_t width, height;
+} Ml2dCamera;
+Ml2dCamera ml2d_tile_camera(uint32_t z, uint32_t x, uint32_t y, uint32_t size);
+Ml2dCamera ml2d_fit_lng_lat(double west, double south, double east, double north, uint32_t size);
+void ml2d_fit_size(double dx, double dy, uint32_t size, uint32_t out[2]);
+void ml2d_camera_bbox(double x, double y, double zoom, double unit, uint32_t width, uint32_t height, double out[4]);
+
 // Tile z/x/y of the grid (JSON text) of the CRS projjson into out[6]: min x, min y, max x, max y, height over
 // width, CRS units per CSS pixel at zoom 0. False on error.
 bool ml2d_tile_matrix(const uint8_t *projjson, size_t projjson_len, const uint8_t *grid, size_t grid_len, uint32_t z,

@@ -54,6 +54,7 @@ mod tile;
 mod transition;
 #[cfg(test)]
 mod vector_tests;
+mod view;
 pub use projection::Projection;
 pub use query::FeatureIndex;
 pub use render::TextQuality;
@@ -68,6 +69,7 @@ pub use symbol::{
     glyphs::Metrics as LocalGlyphMetrics,
     opentype::{LocalFont, LocalGlyphs},
 };
+pub use view::MercatorCamera;
 pub mod reproject;
 
 use hash::HashMap;
@@ -171,25 +173,6 @@ pub struct View {
     /// neighbor tiles instead, and the tile is the same as without when the buffers hold them.
     /// Otherwise labels are placed for the view alone, as GL JS does.
     pub tiled: bool,
-}
-
-impl View {
-    /// The XYZ tile `z/x/y` rendered as a `tile_size`-pixel square image (`tiled`).
-    pub fn tile(z: u8, x: u32, y: u32, tile_size: u32) -> Self {
-        let n = (1u64 << z) as f64;
-        let lng = (x as f64 + 0.5) / n * 360.0 - 180.0;
-        let lat = tile::mercator_lat((y as f64 + 0.5) / n);
-        Self {
-            center: [lng, lat],
-            zoom: z as f64 + (tile_size as f64 / 512.0).log2(),
-            bearing: 0.0,
-            width: tile_size,
-            height: tile_size,
-            pixel_ratio: 1.0,
-            margin: 0,
-            tiled: true,
-        }
-    }
 }
 
 /// The finest zoom of the tiles behind a projected view that shows nothing but a polar cap.
@@ -2325,38 +2308,49 @@ impl Renderer {
     /// Visibility depends on zoom and layout, not pixel coverage or tile availability.
     /// Read this with the same view and state as the rendered image.
     pub fn attributions(&self) -> Vec<Attribution<'_>> {
-        if self.export.is_some()
-            || self.active_warp().is_some_and(|w| w.is_empty())
-            || !self.sources.values().any(|s| s.attribution.is_some())
-        {
+        if self.export.is_some() || self.active_warp().is_some_and(|w| w.is_empty()) {
+            return Vec::new();
+        }
+        let remaining = self
+            .sources
+            .values()
+            .filter(|s| s.attribution.as_deref().is_some_and(|html| !html.trim().is_empty()))
+            .count();
+        if remaining == 0 {
             return Vec::new();
         }
         let ctx = self.eval_context(self.transform.zoom);
         let mut seen = hash::HashSet::default();
-        self.style
-            .layers
-            .iter()
-            .filter_map(|layer| {
-                let id = layer.source()?;
-                let html = self.sources.get(id)?.attribution.as_deref()?;
-                if matches!(
-                    layer.layer_type(),
-                    LayerType::Background | LayerType::FillExtrusion | LayerType::Unsupported(_)
-                ) || seen.contains(id)
-                    || layer.is_hidden(&ctx)
-                    || html.trim().is_empty()
-                {
-                    return None;
-                }
-                seen.insert(id);
-                Some(Attribution { source: id, html })
-            })
-            .collect()
+        let mut out = Vec::with_capacity(remaining);
+        for layer in &self.style.layers {
+            let Some(id) = layer.source() else { continue };
+            let Some(html) = self.sources.get(id).and_then(|s| s.attribution.as_deref()) else { continue };
+            if matches!(
+                layer.layer_type(),
+                LayerType::Background | LayerType::FillExtrusion | LayerType::Unsupported(_)
+            ) || seen.contains(id)
+                || html.trim().is_empty()
+                || layer.is_hidden(&ctx)
+            {
+                continue;
+            }
+            seen.insert(id);
+            out.push(Attribution { source: id, html });
+            if out.len() == remaining {
+                break;
+            }
+        }
+        out
     }
 
     /// Serialize individual attributions for hosts that exchange JSON.
     pub fn attributions_json(&self) -> String {
-        serde_json::to_string(&self.attributions()).expect("string fields are serializable")
+        let attrs = self.attributions();
+        if attrs.is_empty() {
+            "[]".to_owned()
+        } else {
+            serde_json::to_string(&attrs).expect("string fields are serializable")
+        }
     }
 
     /// Sources referenced by layers visible at the current zoom.

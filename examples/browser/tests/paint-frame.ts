@@ -109,3 +109,40 @@ test('the presenter only patches a matching frame on an intact canvas', async ()
     session.dispose();
   }
 });
+
+test('the presenter reuses its ImageData wrapper when reusePixelBuffer is enabled', async () => {
+  const images: ImageData[] = [];
+  const calls: number[][] = [];
+  const canvas = Object.assign(new EventTarget(), { width: 0, height: 0 });
+  const presenter = canvasPresenter({
+    canvas,
+    putImageData(image: ImageData, ...args: number[]) {
+      images.push(image);
+      calls.push(args);
+    },
+  } as unknown as CanvasRenderingContext2D);
+  Object.assign(globalThis, { ImageData: class {} });
+  const session = createMapSession({ wasm, immutable: true, reusePixelBuffer: true });
+  const view = {center: [0, 0] as [number, number], zoom: 4, width: 128, height: 128};
+  async function move(x: number) {
+    await session.submit({view, style: {
+      version: 8, sources: {p: {type: 'geojson', data: {type: 'Point', coordinates: [x * 360 / 8192, 0]}}},
+      layers: [{id: 'dot', type: 'circle', source: 'p'}],
+    }});
+    const frame = await session.render();
+    assert.ok(frame);
+    calls.length = 0;
+    assert.ok(session.present(frame, presenter.draw));
+  }
+  try {
+    await move(0);
+    await move(1);
+    await move(2);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].length, 6);
+    assert.equal(images[1], images[2]);
+  } finally {
+    presenter.dispose();
+    session.dispose();
+  }
+});

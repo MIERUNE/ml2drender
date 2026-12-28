@@ -4,6 +4,7 @@
 use super::glyphs::{Glyph, parse};
 use crate::hash::HashMap;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 /// Estimated bytes of an entry besides its bitmap: the map slot, the `Rc` and the bitmap's allocation.
@@ -68,7 +69,30 @@ impl GlyphCache {
     /// stay as they are, and nothing is evicted: stops at the first that does not fit and returns false.
     /// The first of `cps` are kept longest when space runs out later.
     pub fn preload(&self, url: &str, stack: &str, cps: &[u32], pbf: &[u8]) -> bool {
-        let glyphs = parse(pbf, &cps.iter().copied().collect());
+        if cps.is_empty() {
+            return true;
+        }
+        // Inspect the cache before decoding the PBF so already-cached code points and full caches
+        // skip protobuf decoding and SDF bitmap allocations completely.
+        let missing: BTreeSet<u32> = {
+            let store = self.0.borrow();
+            let existing = store.fonts.iter().find(|((u, s), _)| u == url && s == stack).map(|(_, f)| f);
+            let mut missing = BTreeSet::new();
+            for &cp in cps {
+                if existing.is_none_or(|font| !font.contains_key(&cp)) {
+                    missing.insert(cp);
+                }
+            }
+            if missing.is_empty() {
+                return true;
+            }
+            let font_overhead = if existing.is_none() { ENTRY_BYTES + url.len() + stack.len() } else { 0 };
+            if store.size + font_overhead + ENTRY_BYTES > store.limit {
+                return false;
+            }
+            missing
+        };
+        let mut glyphs = parse(pbf, &missing);
         let key = (url.to_owned(), stack.to_owned());
         let mut store = self.0.borrow_mut();
         let Store { fonts, limit, size, clock } = &mut *store;
@@ -79,7 +103,7 @@ impl GlyphCache {
         let (mut added, mut fits) = (vec![], true);
         for &cp in cps {
             if let std::collections::hash_map::Entry::Vacant(slot) = font.entry(cp) {
-                let entry = Entry { glyph: glyphs.get(&cp).cloned(), used: 0 };
+                let entry = Entry { glyph: glyphs.remove(&cp), used: 0 };
                 fits = *size + entry.size() <= *limit;
                 if !fits {
                     break;
@@ -247,6 +271,11 @@ mod tests {
         cache.insert("u", "B", std::iter::once((1, glyph(200))));
         let left = known(&cache, "u", "A");
         assert!(left.len() > 25 && left.iter().any(|k| k.0 == 1) && left.iter().all(|k| k.0 != 40), "{left:?}");
+
+        // Empty or already-cached code points short-circuit without touching PBF bytes or size.
+        assert!(all.preload("u", "A", &[], &[]));
+        assert!(all.preload("u", "A", &cps, &[0xff, 0xff, 0xff]));
+        assert_eq!(all.size(), full);
     }
 
     #[test]

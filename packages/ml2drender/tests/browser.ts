@@ -1,0 +1,294 @@
+// Framework-neutral browser host controller and 2D canvas presenter tests.
+// Run: node tests/browser.ts
+import assert from 'node:assert/strict';
+import {
+  attachMapCanvas, createCanvasPresenter,
+  type MapFrame, type MapSession, type PresentedMap, type RenderedImage, type View,
+} from '../src/index.ts';
+import { recordUpdate } from '../src/frame-update.ts';
+
+type Listener = (event: any) => void;
+
+function mockCanvas(width = 200, height = 100) {
+  const listeners = new Map<string, Set<Listener>>();
+  const puts: { dx: number; dy: number; dirty?: [number, number, number, number] }[] = [];
+  let rect = { left: 10, top: 20, width, height };
+  const ctx = {
+    putImageData(_img: ImageData, dx: number, dy: number, sx?: number, sy?: number, sw?: number, sh?: number) {
+      puts.push(sx !== undefined ? { dx, dy, dirty: [sx, sy!, sw!, sh!] } : { dx, dy });
+    },
+  };
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext(kind: string) { return kind === '2d' ? ctx : null; },
+    getBoundingClientRect() { return rect; },
+    setRect(w: number, h: number) { rect = { left: 10, top: 20, width: w, height: h }; },
+    addEventListener(type: string, fn: Listener) {
+      let set = listeners.get(type);
+      if (!set) listeners.set(type, set = new Set());
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: Listener) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type: string, event: Record<string, unknown> = {}) {
+      let prevented = false;
+      const full = { type, preventDefault() { prevented = true; }, ...event };
+      for (const fn of [...(listeners.get(type) ?? [])]) fn(full);
+      return prevented;
+    },
+    listenerCount(type?: string) {
+      if (type) return listeners.get(type)?.size ?? 0;
+      let total = 0;
+      for (const set of listeners.values()) total += set.size;
+      return total;
+    },
+    puts,
+  };
+  return canvas;
+}
+
+function makeImage(w: number, h: number): RenderedImage {
+  return {
+    width: w,
+    height: h,
+    data: new Uint8ClampedArray(w * h * 4),
+    attributions: [],
+    isLoading: false,
+    isFading: false,
+    async toPng() { return new Uint8Array(); },
+    async toWebp() { return new Uint8Array(); },
+    async toJpeg() { return new Uint8Array(); },
+  };
+}
+
+function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx = 0, dy = 0): symbol {
+  return recordUpdate(img.data.buffer, { dx, dy, count: rects.length / 4, rects: new Uint32Array(rects) }, previous);
+}
+
+// 1. CanvasPresenter patches dirty rects on stationary updates and resets on contextrestored or throw.
+{
+  const canvas = mockCanvas();
+  const presenter = createCanvasPresenter(canvas as unknown as HTMLCanvasElement);
+  const img1 = makeImage(64, 64);
+  const t1 = attachUpdate(img1, [0, 0, 64, 64]);
+  presenter.draw(img1);
+  assert.equal(canvas.width, 64);
+  assert.equal(canvas.height, 64);
+  assert.deepEqual(canvas.puts, [{ dx: 0, dy: 0 }]);
+
+  // Stationary dirty-rect patch uses putImageData with dirty rect arguments.
+  const img2 = makeImage(64, 64);
+  const t2 = attachUpdate(img2, [4, 8, 20, 24], t1);
+  presenter.draw(img2);
+  assert.deepEqual(canvas.puts[1], { dx: 0, dy: 0, dirty: [4, 8, 16, 16] });
+
+  // contextrestored forces a full upload even when tokens match.
+  canvas.dispatch('contextrestored');
+  const img3 = makeImage(64, 64);
+  attachUpdate(img3, [0, 0, 8, 8], t2);
+  presenter.draw(img3);
+  assert.deepEqual(canvas.puts[2], { dx: 0, dy: 0 });
+
+  presenter.dispose();
+  assert.equal(canvas.listenerCount(), 0);
+}
+
+// 2. Coalesced rAF draw loop, mid-render invalidation preservation, fade stop, and error isolation.
+{
+  const canvas = mockCanvas();
+  let clock = 1000;
+  const scheduled = new Map<number, FrameRequestCallback>();
+  let nextId = 1;
+  const runFrame = () => {
+    const entries = [...scheduled.entries()];
+    scheduled.clear();
+    for (const [, cb] of entries) cb(clock);
+  };
+
+  const subs = new Set<() => void>();
+  let renderCalls = 0;
+  let presentedCount = 0;
+  let nextResolve: ((frame: MapFrame | undefined) => void) | undefined;
+  let failNext = false;
+  let nextFading = false;
+  let seq = 0;
+
+  const session: MapSession = {
+    presented: { getSnapshot: () => undefined, subscribe: () => () => {} },
+    async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+    subscribe(fn) { subs.add(fn); return () => { subs.delete(fn); }; },
+    render() {
+      renderCalls++;
+      if (failNext) {
+        failNext = false;
+        return Promise.reject(new Error('render-boom'));
+      }
+      return new Promise(resolve => { nextResolve = resolve; });
+    },
+    present(frame, draw) {
+      presentedCount++;
+      draw(frame.image);
+      return true;
+    },
+    dispose() {},
+  };
+
+  const errors: unknown[] = [];
+  const controller = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+    now: () => clock,
+    scheduleFrame: cb => { const id = nextId++; scheduled.set(id, cb); return id; },
+    cancelFrame: id => { scheduled.delete(id); },
+    onError: err => errors.push(err),
+  });
+
+  // Multiple notifications coalesce into one scheduled rAF.
+  for (const fn of subs) fn();
+  for (const fn of subs) fn();
+  assert.equal(scheduled.size, 1);
+
+  runFrame();
+  assert.equal(renderCalls, 1);
+
+  // An invalidation arriving mid-render must schedule a follow-up draw after completion.
+  for (const fn of subs) fn();
+  nextResolve!({ revision: 1, sequence: ++seq, image: makeImage(32, 32), needsRedraw: false });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(presentedCount, 1);
+  assert.equal(scheduled.size, 1);
+
+  // Follow-up frame with needsRedraw: true schedules one more animation frame; then stops when false.
+  runFrame();
+  assert.equal(renderCalls, 2);
+  nextFading = true;
+  nextResolve!({ revision: 1, sequence: ++seq, image: makeImage(32, 32), needsRedraw: nextFading });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(scheduled.size, 1);
+
+  runFrame();
+  assert.equal(renderCalls, 3);
+  nextResolve!({ revision: 1, sequence: ++seq, image: makeImage(32, 32), needsRedraw: false });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(scheduled.size, 0, 'idle session must not keep polling rAF');
+
+  // Render errors report to onError and do not trigger an infinite retry loop.
+  failNext = true;
+  controller.scheduleDraw();
+  runFrame();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(errors.length, 1);
+  assert.equal(scheduled.size, 0);
+
+  controller.dispose();
+  assert.equal(subs.size, 0);
+  assert.equal(canvas.listenerCount(), 0);
+}
+
+// 3. ResizeObserver, pointer drag + inertia, pinch, wheel, double-click, keyboard, and reduced motion.
+{
+  const canvas = mockCanvas(400, 300);
+  let clock = 0;
+  let reduced = false;
+  let dpr = 2;
+  const scheduled = new Map<number, FrameRequestCallback>();
+  let nextId = 1;
+  const step = (dt: number) => {
+    clock += dt;
+    const entries = [...scheduled.entries()];
+    scheduled.clear();
+    for (const [, cb] of entries) cb(clock);
+  };
+
+  let currentView: View = { center: [0, 0], zoom: 4, bearing: 0, width: 400, height: 300, pixelRatio: 2 };
+  const proposals: View[] = [];
+  const resizes: { width: number; height: number; pixelRatio: number }[] = [];
+  let roCallback: ((entries: any[]) => void) | undefined;
+  let roDisconnected = false;
+  class MockRO {
+    constructor(cb: (entries: any[]) => void) { roCallback = cb; }
+    observe() {}
+    unobserve() {}
+    disconnect() { roDisconnected = true; }
+  }
+
+  const fakeSession: MapSession = {
+    presented: { getSnapshot: () => ({ view: currentView } as unknown as PresentedMap), subscribe: () => () => {} },
+    async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+    subscribe: () => () => {},
+    async render() { return undefined; },
+    present: () => false,
+    dispose() {},
+  };
+
+  const controller = attachMapCanvas(fakeSession, canvas as unknown as HTMLCanvasElement, {
+    getView: () => currentView,
+    onViewChange: v => { currentView = v; proposals.push(v); },
+    onResize: size => { resizes.push(size); currentView = { ...currentView, ...size }; },
+    now: () => clock,
+    reducedMotion: () => reduced,
+    pixelRatio: () => dpr,
+    scheduleFrame: cb => { const id = nextId++; scheduled.set(id, cb); return id; },
+    cancelFrame: id => { scheduled.delete(id); },
+    ResizeObserver: MockRO as unknown as typeof ResizeObserver,
+  });
+
+  // Initial resize reported once.
+  assert.deepEqual(resizes, [{ width: 400, height: 300, pixelRatio: 2 }]);
+  roCallback!([{ contentRect: { width: 400, height: 300 } }]);
+  assert.equal(resizes.length, 1, 'duplicate size is ignored');
+  dpr = 1;
+  roCallback!([{ contentRect: { width: 500, height: 300 } }]);
+  assert.deepEqual(resizes[1], { width: 500, height: 300, pixelRatio: 1 });
+
+  // Pointer drag pans east when dragging left, and releases with inertia animation.
+  const startLng = currentView.center[0];
+  canvas.dispatch('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 210, clientY: 170 });
+  clock += 16;
+  canvas.dispatch('pointermove', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 160, clientY: 170 });
+  assert.ok(currentView.center[0] > startLng, 'dragging left pans east');
+  const lngAtRelease = currentView.center[0];
+  clock += 16;
+  canvas.dispatch('pointerup', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 160, clientY: 170 });
+  step(50);
+  assert.ok(currentView.center[0] > lngAtRelease, 'inertia continues panning after release');
+
+  // Wheel zooms in around cursor and prevents default scrolling.
+  const zoomBeforeWheel = currentView.zoom;
+  const wheelPrevented = canvas.dispatch('wheel', { deltaMode: 0, deltaY: -150, clientX: 260, clientY: 170 });
+  assert.equal(wheelPrevented, true);
+  assert.ok(currentView.zoom > zoomBeforeWheel);
+
+  // Two-finger pinch doubles zoom when distance doubles.
+  const zoomBeforePinch = currentView.zoom;
+  canvas.dispatch('pointerdown', { pointerId: 10, pointerType: 'touch', button: 0, clientX: 210, clientY: 170 });
+  canvas.dispatch('pointerdown', { pointerId: 11, pointerType: 'touch', button: 0, clientX: 310, clientY: 170 });
+  canvas.dispatch('pointermove', { pointerId: 11, pointerType: 'touch', button: 0, clientX: 410, clientY: 170 });
+  assert.ok(Math.abs(currentView.zoom - (zoomBeforePinch + 1)) < 1e-6);
+  canvas.dispatch('pointerup', { pointerId: 10, pointerType: 'touch', button: 0, clientX: 210, clientY: 170 });
+  canvas.dispatch('pointerup', { pointerId: 11, pointerType: 'touch', button: 0, clientX: 410, clientY: 170 });
+
+  // Reduced motion: double-click and keyboard jump immediately without animation frames.
+  reduced = true;
+  scheduled.clear();
+  const zoomBeforeDbl = currentView.zoom;
+  canvas.dispatch('dblclick', { clientX: 260, clientY: 170, shiftKey: false });
+  assert.ok(Math.abs(currentView.zoom - (zoomBeforeDbl + 1)) < 1e-6);
+  assert.equal(scheduled.size, 0);
+
+  const keyPrevented = canvas.dispatch('keydown', { key: '-', shiftKey: false });
+  assert.equal(keyPrevented, true);
+  assert.ok(Math.abs(currentView.zoom - zoomBeforeDbl) < 1e-6);
+
+  // Teardown removes every listener and disconnects ResizeObserver.
+  controller.dispose();
+  controller.dispose();
+  assert.equal(roDisconnected, true);
+  assert.equal(canvas.listenerCount(), 0);
+}
+
+console.log('ok: browser canvas presenter, rAF scheduling, resize, gestures, inertia and teardown');
