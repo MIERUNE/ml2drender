@@ -150,6 +150,34 @@ const loadResource = async (url: string) => {
 };
 const renderers = [await WasmRenderer.init(style, { wasm, loadResource }), await NodeRenderer.init(style, { loadResource })];
 
+// Compare fitted images with explicit reference cameras shared with Rust, Python and Swift.
+const cameras = JSON.parse(readFileSync(new URL('../../../crates/core/tests/camera-cases.json', import.meta.url), 'utf8'));
+for (const r of renderers) {
+  for (const { bbox, size, ...view } of cameras) {
+    const options = { pixelRatio: 1.5, margin: 2 };
+    const fitted = await r.render({ bbox, size, ...options });
+    const explicit = await r.renderView({ ...view, ...options });
+    assert.deepEqual([fitted.width, fitted.height], [explicit.width, explicit.height]);
+    assert.deepEqual(fitted.data, explicit.data, JSON.stringify(bbox));
+  }
+  for (const tile of [{ x: 1 }, { x: 2 ** 32 }, { tileSize: 2 ** 32 }]) {
+    await assert.rejects(r.renderTile({ z: 0, x: 0, y: 0, ...tile }), RangeError);
+  }
+}
+
+// In 14/8802/5375 this rectangle has edges at y=100 and 400. Moving the
+// center by one ULP changes their antialiasing. Match the original JS view.
+{
+  const rect = JSON.parse(readFileSync(new URL('../../../crates/core/tests/tile-rounding.json', import.meta.url), 'utf8'));
+  const lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * 5375.5 / 16384))) * 180 / Math.PI;
+  for (const r of [await WasmRenderer.init(rect, { wasm }), await NodeRenderer.init(rect)]) {
+    const tile = await r.renderTile({ z: 14, x: 8802, y: 5375, tileSize: 512 });
+    const view = await r.renderView({ center: [13.414306640625, lat], zoom: 14, width: 512, height: 512 });
+    assert.equal(tile.data[(256 * 512 + 256) * 4 + 3], 255);
+    assert.ok(tile.data.every((value, i) => value === view.data[i]), 'XYZ latitude rounding');
+  }
+}
+
 // Capture metadata with the pixels even when a second draw changes the current view.
 {
   const html = '<a href="https://example.org/">© 地図</a>';

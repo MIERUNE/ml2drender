@@ -71,6 +71,20 @@ class Renderer:
     def export_tile(self, oldest: int) -> bytes:
         """The export source's data in the view's box (an MVT or a PNG), keeping tiles like :meth:`render`."""
 
+def tile_camera(z: int, x: int, y: int, size: int) -> tuple[float, float, float, int, int] | None:
+    """Longitude, normalized Mercator y, zoom and CSS dimensions of an XYZ tile."""
+
+def fit_lng_lat(bbox: tuple[float, float, float, float], size: int) -> tuple[float, float, float, int, int] | None:
+    """Same values as tile_camera for a geographic box, or None for an empty extent."""
+
+def fit_size(dx: float, dy: float, size: int) -> tuple[int, int]:
+    """CSS dimensions of a projected extent with size on the longer side."""
+
+def camera_bbox(
+    x: float, y: float, zoom: float, unit: float, width: int, height: int
+) -> tuple[float, float, float, float]:
+    """Unrotated projected bounds around a CRS point."""
+
 def tile_matrix(
     projjson: str, grid: str, z: int, x: int, y: int
 ) -> tuple[tuple[float, float, float, float], float, float]:

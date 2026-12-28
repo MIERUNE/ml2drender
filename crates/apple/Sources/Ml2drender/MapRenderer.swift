@@ -261,7 +261,6 @@ public struct RenderedImage: Sendable, Hashable {
     }
 }
 
-private let maxLat = 85.0511287798066
 private let uint32Max = Int(UInt32.max)
 
 /// JavaScript's `Math.round` (halves up, as the core rounds sizes), not Swift's (halves away from zero).
@@ -308,18 +307,20 @@ private func coreBox(
 
 private func tileView(_ tile: Tile) throws -> View {
     guard (0...30).contains(tile.z) else { throw invalid("z must be an integer in 0..=30") }
-    let n = 1 << tile.z
-    guard (0..<n).contains(tile.x), (0..<n).contains(tile.y) else { throw invalid("x and y must be integers in 0..2^z") }
     guard tile.tileSize >= 1 else { throw invalid("tileSize must be a positive integer") }
-    let lat = atan(sinh(Double.pi * (1 - 2 * (Double(tile.y) + 0.5) / Double(n)))) * 180 / .pi
+    guard let size = UInt32(exactly: tile.tileSize) else { throw invalid("width must be a positive uint32 integer") }
+    let boundsError = "x and y must be integers in 0..2^z"
+    guard let x = UInt32(exactly: tile.x), let y = UInt32(exactly: tile.y) else { throw invalid(boundsError) }
+    let camera = ml2d_tile_camera(UInt32(tile.z), x, y, size)
+    guard camera.width > 0 else { throw invalid(boundsError) }
+    return cameraView(camera, tile.pixelRatio, tile.margin)
+}
+
+private func cameraView(_ camera: Ml2dCamera, _ pixelRatio: Double, _ margin: Int) -> View {
+    let lat = atan(sinh(Double.pi * (1 - 2 * camera.y))) * 180 / .pi
     return View(
-        center: LngLat((Double(tile.x) + 0.5) / Double(n) * 360 - 180, lat),
-        // MapLibre's zoom puts the world in 512 CSS pixels at zoom 0.
-        zoom: Double(tile.z) + log2(Double(tile.tileSize) / 512),
-        width: tile.tileSize,
-        height: tile.tileSize,
-        pixelRatio: tile.pixelRatio,
-        margin: tile.margin
+        center: LngLat(camera.lng, lat), zoom: camera.zoom, width: Int(camera.width), height: Int(camera.height),
+        pixelRatio: pixelRatio, margin: margin
     )
 }
 
@@ -330,33 +331,15 @@ private func roundedSide(_ side: Double, _ name: String) throws -> Int {
     return Int(rounded)
 }
 
-/// Width and height of a `dx` x `dy` box with `size` on the long side (at least 1 on the short one), and the scale.
-private func fitSize(_ dx: Double, _ dy: Double, _ size: Int) throws -> (width: Int, height: Int, scale: Double) {
-    guard (1...uint32Max).contains(size) else { throw invalid("size must be a positive uint32 integer") }
-    let long = max(dx, dy)
-    let scale = long > 0 ? Double(size) / long : .nan
-    return (try roundedSide(dx * scale, "width"), try roundedSide(dy * scale, "height"), scale)
+private func longSide(_ size: Int) throws -> UInt32 {
+    guard let side = UInt32(exactly: size), side > 0 else { throw invalid("size must be a positive uint32 integer") }
+    return side
 }
 
 private func fitLngLat(_ box: LngLatBox) throws -> View {
-    let west = box.west
-    let east = box.east < west ? box.east + 360 : box.east
-    let (south, north) = (max(-maxLat, min(maxLat, box.south)), max(-maxLat, min(maxLat, box.north)))
-    guard east > west, north > south else { throw invalid("bbox must be (west, south, east, north) with a non-empty area") }
-    // Web Mercator y in world units (0 at the north edge, 1 at the south edge).
-    func my(_ lat: Double) -> Double { (1 - log(tan(.pi / 4 + lat * .pi / 360)) / .pi) / 2 }
-    let (y0, y1) = (my(north), my(south))
-    let (width, height, scale) = try fitSize((east - west) / 360, y1 - y0, box.size)
-    let lng = (west + east) / 2
-    return View(
-        center: LngLat(lng > 180 ? lng - 360 : lng, atan(sinh(.pi * (1 - (y0 + y1)))) * 180 / .pi),
-        // `scale` is CSS pixels per world.
-        zoom: log2(scale / 512),
-        width: width,
-        height: height,
-        pixelRatio: box.pixelRatio,
-        margin: box.margin
-    )
+    let camera = ml2d_fit_lng_lat(box.west, box.south, box.east, box.north, try longSide(box.size))
+    guard camera.width > 0 else { throw invalid("bbox must be (west, south, east, north) with a non-empty area") }
+    return cameraView(camera, box.pixelRatio, box.margin)
 }
 
 /// Render a MapLibre style (style JSON) as static 2D RGBA images.
@@ -665,7 +648,10 @@ public struct ProjectedRenderer: Sendable {
     public func render(_ box: ProjectedBox) async throws -> RenderedImage {
         let (width, height): (Int, Int)
         switch box.imageSize {
-        case .longSide(let size): (width, height, _) = try fitSize(box.maxX - box.minX, box.maxY - box.minY, size)
+        case .longSide(let size):
+            var dimensions = [UInt32](repeating: 0, count: 2)
+            ml2d_fit_size(box.maxX - box.minX, box.maxY - box.minY, try longSide(size), &dimensions)
+            (width, height) = (Int(dimensions[0]), Int(dimensions[1]))
         case .exact(let w, let h): (width, height) = (w, h)
         }
         let bbox = [box.minX, box.minY, box.maxX, box.maxY]
@@ -701,13 +687,13 @@ public struct ProjectedRenderer: Sendable {
         }
         let (x, y) = try project(projjson: projjson, lng: view.center.lng, lat: view.center.lat)
         guard x.isFinite, y.isFinite else { throw invalid("center is outside the CRS") }
-        // CRS units per CSS pixel.
-        let unit = try tile(0, 0, 0).unit / pow(2, view.zoom)
-        let (w, h) = (Double(view.width) / 2 * unit, Double(view.height) / 2 * unit)
-        // The box at bearing 0, which the core turns around its center.
+        let unit = try tile(0, 0, 0).unit
+        try checkSize(view.width, view.height, view.pixelRatio)
+        var bbox = [Double](repeating: 0, count: 4)
+        ml2d_camera_bbox(x, y, view.zoom, unit, UInt32(view.width), UInt32(view.height), &bbox)
         return try await renderer.draw(
             coreBox(
-                projjson: projjson, bbox: [x - w, y - h, x + w, y + h], width: view.width, height: view.height,
+                projjson: projjson, bbox: bbox, width: view.width, height: view.height,
                 pixelRatio: view.pixelRatio, margin: view.margin, bearing: view.bearing
             )
         )

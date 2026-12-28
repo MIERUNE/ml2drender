@@ -11,7 +11,7 @@ import { createRequire } from 'node:module';
 import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/feature-state.ts';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
+  type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
   fetchResource, type InitOptions, type RenderResult, sourceFiltersJson, styleJson, StyleSnapshot, throwIfAborted,
   type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention,
 } from '../../ml2drender/src/api.ts';
@@ -73,7 +73,7 @@ interface NativeRenderer {
   dispose(): void;
 }
 
-interface Binding {
+interface Binding extends CameraMath {
   Renderer: new (style: string) => NativeRenderer;
   validateOverlay(style: string): void;
   validateStyle(style: string): void;
@@ -108,6 +108,11 @@ const binding = load();
 
 /** The core in the addon, one render at a time. */
 class NativeBackend implements Backend {
+  readonly tileCamera = binding.tileCamera;
+  readonly fitLngLat = binding.fitLngLat;
+  readonly fitSize = binding.fitSize;
+  readonly cameraBbox = binding.cameraBbox;
+
   #style: string;
   #images?: ImageSet;
   snapshot: StyleSnapshot;

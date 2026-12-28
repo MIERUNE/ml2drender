@@ -202,6 +202,43 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(urls, ["test://points.geojson"])
     }
 
+    func testXYZLatitudeRounding() async throws {
+        // A one-ULP change in center latitude can change the rectangle's antialiasing.
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../core/tests/tile-rounding.json")
+        let renderer = try MapRenderer(style: Data(contentsOf: url))
+        let y = 5375.5 / 16384.0
+        let lat = atan(sinh(Double.pi * (1 - 2 * y))) * 180 / .pi
+        let tile = try await renderer.renderTile(Tile(z: 14, x: 8802, y: 5375, tileSize: 512))
+        let view = try await renderer.renderView(View(center: LngLat(13.414306640625, lat), zoom: 14, width: 512, height: 512))
+        XCTAssertEqual(at(tile, 256, 256)[3], 255)
+        XCTAssertEqual(tile.data, view.data)
+    }
+
+    func testSharedCameras() async throws {
+        struct Camera: Decodable {
+            let bbox, center: [Double]
+            let size, width, height: Int
+            let zoom: Double
+        }
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../core/tests/camera-cases.json")
+        let renderer = try MapRenderer(style: style, loadResource: loadPoints)
+        for c in try JSONDecoder().decode([Camera].self, from: Data(contentsOf: url)) {
+            let fitted = try await renderer.render(LngLatBox(
+                west: c.bbox[0], south: c.bbox[1], east: c.bbox[2], north: c.bbox[3], size: c.size, pixelRatio: 1.5, margin: 2
+            ))
+            let explicit = try await renderer.renderView(View(
+                center: LngLat(c.center[0], c.center[1]), zoom: c.zoom, width: c.width, height: c.height, pixelRatio: 1.5, margin: 2
+            ))
+            XCTAssertEqual([fitted.width, fitted.height], [explicit.width, explicit.height])
+            XCTAssertEqual(fitted.data, explicit.data)
+        }
+        for tile in [Tile(z: 0, x: 1, y: 0), Tile(z: 0, x: 1 << 32, y: 0), Tile(z: 0, x: 0, y: 0, tileSize: 1 << 32)] {
+            await assertThrows({ try await renderer.renderTile(tile) }, invalidArgument)
+        }
+    }
+
     func testSourceFilters() async throws {
         let box = LngLatBox(west: 130, south: 32, east: 150, north: 42, size: 64)
         let drawn = try await MapRenderer(style: style, loadResource: loadPoints).render(box)

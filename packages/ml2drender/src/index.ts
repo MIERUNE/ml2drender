@@ -1,7 +1,7 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
-  abortReason, type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
+  abortReason, type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
   fetchResource, type InitOptions as CommonInitOptions, type RenderResult, sourceFiltersJson, styleJson, StyleSnapshot,
   type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
 } from './api.ts';
@@ -199,6 +199,10 @@ interface WasmExports extends CacheExports {
   projection_forward(handle: number, lng: number, lat: number): number;
   projection_inverse(handle: number, x: number, y: number): number;
   projection_free(handle: number): void;
+  tile_camera(z: number, x: number, y: number, size: number): number;
+  fit_lng_lat(west: number, south: number, east: number, north: number, size: number): number;
+  fit_size(dx: number, dy: number, size: number): void;
+  camera_bbox(x: number, y: number, zoom: number, unit: number, width: number, height: number): void;
   tile_matrix(projjsonPtr: number, projjsonLen: number, gridPtr: number, gridLen: number, z: number, x: number, y: number): number;
   xy_ptr(): number;
 }
@@ -713,6 +717,39 @@ class WasmBackend implements Backend {
         : format === 'webp' ? w.encode_webp(ptr, len, width, height) : w.encode_jpeg(ptr, len, width, height, format.quality));
       check(this.wasm, ok);
       return withOutput(this.wasm, bytes => bytes.slice());
+    });
+  }
+
+  private readCamera(ok: number): ReturnType<CameraMath['tileCamera']> {
+    if (!ok) return null;
+    const w = this.wasm;
+    const [lng, worldY, zoom, width, height] = new Float64Array(w.memory.buffer, w.xy_ptr(), 5);
+    return [lng, worldY, zoom, width, height];
+  }
+
+  tileCamera(z: number, x: number, y: number, size: number) {
+    return this.guardWasm(() => this.readCamera(this.wasm.tile_camera(z, x, y, size)));
+  }
+
+  fitLngLat(west: number, south: number, east: number, north: number, size: number) {
+    return this.guardWasm(() => this.readCamera(this.wasm.fit_lng_lat(west, south, east, north, size)));
+  }
+
+  fitSize(dx: number, dy: number, size: number): [number, number] {
+    return this.guardWasm(() => {
+      const w = this.wasm;
+      w.fit_size(dx, dy, size);
+      const [width, height] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
+      return [width, height];
+    });
+  }
+
+  cameraBbox(x: number, y: number, zoom: number, unit: number, width: number, height: number): CoreBox['bbox'] {
+    return this.guardWasm(() => {
+      const w = this.wasm;
+      w.camera_bbox(x, y, zoom, unit, width, height);
+      const [minX, minY, maxX, maxY] = new Float64Array(w.memory.buffer, w.xy_ptr(), 4);
+      return [minX, minY, maxX, maxY];
     });
   }
 
