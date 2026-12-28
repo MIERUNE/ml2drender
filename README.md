@@ -243,7 +243,7 @@ await update({ style, view, globalState: { selectedId } });
 ```
 
 - `submit({ style, view, globalState, featureState, images })` publishes one revision, independently of tile loading.
-  Omitted state overrides are cleared. An invalid update leaves the previous revision available.
+  Omitted state overrides are cleared. A rejected update leaves the previous revision available.
   Equal inputs return `unchanged`. A newer valid input supersedes a pending submission, even when returning
   to the currently applied value. If the newer input is rejected, the last valid submission still applies.
   Equal pending submissions share a promise.
@@ -291,6 +291,36 @@ submissions, a fresh `Symbol()` per data version avoids collisions with a restar
 counter. Keep the same symbol while the source stays unchanged. Strings and finite numbers
 also work. With `immutable: true`, changing the token alone cannot signal an in-place edit.
 Replace changed objects and arrays all the way up to the snapshot.
+
+When submitting from a reactive effect, read the token from reactive state and update
+it together with the data. A skipped source may no longer register its nested properties
+as dependencies of the effect.
+
+#### Keep valid overlays while editing a style
+
+By default, a bad overlay rejects the entire submission. For an editor where a broken
+paint expression should still allow panning, use the following option.
+
+```ts
+const session = createMapSession({ overlayErrorPolicy: 'retain-last-valid' });
+const result = await session.submit(snapshot);
+if ('diagnostics' in result) {
+  for (const issue of result.diagnostics) {
+    console.warn(issue.scope, issue.recovery, issue.path, issue.message);
+  }
+}
+```
+
+The session validates changed overlays separately and applies the resulting map in one
+revision. A scoped style or state validation error reports `code: 'invalid'` and either
+`recovery: 'retained'` (reuse that scope's last applied style, anchor and state) or
+`'omitted'` (no applied version). Overlay order follows the new declaration. An unchanged
+effective map returns `unchanged` with the current diagnostics. A corrected scope takes
+effect on the next valid submission. Removing a scope forgets its previous content.
+
+Missing sources still suspend their layers. Invalid base styles, ambiguous scopes,
+capture errors such as non-finite numbers, and failures of the combined map still reject
+the whole submission. Separate validation can add work when changing large inline sources.
 
 #### Declare runtime images
 
@@ -528,7 +558,8 @@ await session.submit({ style: nightStyle, view }); // Remove the overlay and its
   A missing anchor moves the fragment to the end until the anchor returns.
 - A layer can refer only to local sources and local `ref` parents. A missing local
   source suspends its layers with diagnostics. Supplying the source activates them.
-  Duplicate scopes, duplicate local layer IDs and invalid overlay expressions reject the update.
+  Duplicate scopes always reject the update. Duplicate local layer IDs and invalid expressions
+  reject it by default. Editors can [recover individual overlays](#keep-valid-overlays-while-editing-a-style).
 - Top-level overrides affect the base. Each overlay has its own `globalState` and
   `featureState`. Omitting a global override restores the local default.
   All fragments share the base projection, glyphs, sprites and

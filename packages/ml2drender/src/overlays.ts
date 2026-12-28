@@ -159,6 +159,15 @@ function unsupportedDiagnostics(
   }
 }
 
+function checkShape({ style, beforeId }: MapOverlay, path: string) {
+  if (!style || !Array.isArray(style.layers) || !style.sources || typeof style.sources !== 'object' || Array.isArray(style.sources)) {
+    throw new OverlayError(path + '.style', 'Expected sources and a layers array');
+  }
+  if (beforeId !== undefined && typeof beforeId !== 'string') {
+    throw new OverlayError(path + '.beforeId', 'Expected a base layer ID');
+  }
+}
+
 export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) {
   const { style: base, overlays } = input;
   const diagnostics: SessionDiagnostic[] = [];
@@ -178,12 +187,7 @@ export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) 
     }
     const { scope, style, beforeId } = overlay;
     scopes.add(scope);
-    if (!style || !Array.isArray(style.layers) || !style.sources || typeof style.sources !== 'object' || Array.isArray(style.sources)) {
-      throw new OverlayError(path + '.style', 'Expected sources and a layers array');
-    }
-    if (beforeId !== undefined && typeof beforeId !== 'string') {
-      throw new OverlayError(path + '.beforeId', 'Expected a base layer ID');
-    }
+    checkShape(overlay, path);
     unsupportedDiagnostics(style, `${path}.style`, diagnostics);
     append(sources, scope, style.sources);
     append(state, scope, style.state);
@@ -304,10 +308,62 @@ export function validateOverlays(backend: Backend, next: MapSnapshot, previous?:
     const old = checked.get(overlay.scope);
     if (old === overlay.style) continue;
     try {
-      const { sources, layers, state } = overlay.style;
-      backend.validateOverlay(checkable({ version: 8, sources, layers, state }, old));
+      checkStyle(backend, overlay.style, old);
     } catch (error) {
       throw new OverlayError(`overlays[${index}].style`, (error as Error).message);
     }
   }
+}
+
+function checkStyle(backend: Backend, { sources, layers, state }: MapOverlay['style'], old?: MapOverlay['style']) {
+  backend.validateOverlay(checkable({ version: 8, sources, layers, state }, old));
+}
+
+/** Resolve each scope against the last applied declaration before composing a single edit batch. */
+export function recoverOverlays(backend: Backend, next: MapSnapshot, previous?: MapSnapshot) {
+  const old = new Map(previous?.overlays?.map(o => [o.scope, o]));
+  const seen = new Set<string>();
+  const failures: (SessionDiagnostic & { scope: string })[] = [];
+  const overlays: MapOverlay[] = [];
+  const indices: number[] = [];
+  for (const [index, overlay] of (next.overlays ?? []).entries()) {
+    const scope = overlay?.scope;
+    const path = `overlays[${index}]`;
+    if (!scope || typeof scope !== 'string' || seen.has(scope)) {
+      throw new OverlayError(path + '.scope', 'Expected a unique, nonempty overlay scope');
+    }
+    seen.add(scope);
+    const prior = old.get(scope);
+    let field = path;
+    try {
+      if (overlay !== prior) {
+        checkShape(overlay, path);
+        validateState(overlay);
+        if (overlay.style !== prior?.style) {
+          field += '.style';
+          checkStyle(backend, overlay.style, prior?.style);
+        }
+      }
+      overlays.push(overlay);
+    } catch (error) {
+      // Only declaration errors can be attributed to this scope. A backend failure
+      // (e.g. a trap) must reject the request, even if it happened during validation.
+      if (!(error instanceof Error)) throw error;
+      if (field !== path && !error.message.startsWith('style error:')) throw error;
+      failures.push(Object.freeze({
+        code: 'invalid', scope, path: error instanceof OverlayError ? error.path : field,
+        message: error.message, recovery: prior ? 'retained' : 'omitted',
+      }));
+      if (!prior) continue;
+      overlays.push(prior);
+    }
+    indices.push(index);
+  }
+  if (!failures.length) return { input: next, failures, indices };
+  const same = overlays.length === (previous?.overlays?.length ?? 0)
+    && overlays.every((o, i) => o === previous?.overlays?.[i]);
+  return {
+    input: { ...next, overlays: same ? previous?.overlays : overlays.length ? overlays : undefined },
+    failures, indices,
+  };
 }
