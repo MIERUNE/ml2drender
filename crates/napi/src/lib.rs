@@ -54,18 +54,26 @@ pub struct ProjectedView {
     pub tiled: bool,
 }
 
+thread_local! {
+    static LAST_TILE_MATRIX: RefCell<Option<(String, String, ml2drender::reproject::TileMatrixSet)>> =
+        const { RefCell::new(None) };
+    static LAST_PROJECTION: RefCell<Option<(String, ml2drender::Projection)>> = const { RefCell::new(None) };
+}
+
 /// Tile `z/x/y` of the grid `grid` (JSON text, see `ml2drender::reproject::TileMatrixSet::parse`) of the CRS
 /// `projjson` (PROJJSON text): its box (min x, min y, max x, max y), its height over its width, and the grid's CRS
 /// units per CSS pixel of a camera at zoom 0. Throws for a grid it does not read or a tile not of it.
 #[napi]
 pub fn tile_matrix(projjson: String, grid: String, z: u32, x: u32, y: u32) -> Result<Vec<f64>> {
-    let grid = ml2drender::reproject::TileMatrixSet::parse(&grid, &projjson).map_err(error)?;
-    let (b, aspect) = grid.tile(z, x, y).map_err(error)?;
-    Ok(vec![b[0], b[1], b[2], b[3], aspect, grid.unit_at_zoom0()])
-}
-
-thread_local! {
-    static LAST_PROJECTION: RefCell<Option<(String, ml2drender::Projection)>> = const { RefCell::new(None) };
+    LAST_TILE_MATRIX.with_borrow_mut(|last| {
+        if last.as_ref().is_none_or(|(p, g, _)| *p != projjson || *g != grid) {
+            let parsed = ml2drender::reproject::TileMatrixSet::parse(&grid, &projjson).map_err(error)?;
+            *last = Some((projjson, grid, parsed));
+        }
+        let parsed = &last.as_ref().unwrap().2;
+        let (b, aspect) = parsed.tile(z, x, y).map_err(error)?;
+        Ok(vec![b[0], b[1], b[2], b[3], aspect, parsed.unit_at_zoom0()])
+    })
 }
 
 /// Hosts convert many points of one CRS in a row. Parse its definition once.

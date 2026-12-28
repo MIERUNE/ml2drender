@@ -5,6 +5,13 @@
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use std::cell::RefCell;
+
+thread_local! {
+    static LAST_TILE_MATRIX: RefCell<Option<(String, String, ml2drender::reproject::TileMatrixSet)>> =
+        const { RefCell::new(None) };
+    static LAST_PROJECTION: RefCell<Option<(String, ml2drender::Projection)>> = const { RefCell::new(None) };
+}
 
 fn error(e: impl Into<ml2drender::Error>) -> PyErr {
     PyRuntimeError::new_err(e.into().to_string())
@@ -121,17 +128,29 @@ impl Renderer {
 /// not read or a tile not of it.
 #[pyfunction]
 fn tile_matrix(projjson: &str, grid: &str, z: u32, x: u32, y: u32) -> PyResult<([f64; 4], f64, f64)> {
-    let grid = ml2drender::reproject::TileMatrixSet::parse(grid, projjson).map_err(error)?;
-    let (bbox, aspect) = grid.tile(z, x, y).map_err(error)?;
-    Ok((bbox, aspect, grid.unit_at_zoom0()))
+    LAST_TILE_MATRIX.with_borrow_mut(|last| {
+        if last.as_ref().is_none_or(|(p, g, _)| p != projjson || g != grid) {
+            let parsed = ml2drender::reproject::TileMatrixSet::parse(grid, projjson).map_err(error)?;
+            *last = Some((projjson.to_owned(), grid.to_owned(), parsed));
+        }
+        let parsed = &last.as_ref().unwrap().2;
+        let (bbox, aspect) = parsed.tile(z, x, y).map_err(error)?;
+        Ok((bbox, aspect, parsed.unit_at_zoom0()))
+    })
 }
 
 /// (lng, lat) in degrees in the CRS `projjson` (PROJJSON text); NaN where the CRS has no point.
 /// Raises for a CRS the core does not support.
 #[pyfunction]
 fn project(projjson: &str, lng: f64, lat: f64) -> PyResult<(f64, f64)> {
-    let [x, y] = ml2drender::Projection::parse(projjson).map_err(error)?.forward(lng, lat);
-    Ok((x, y))
+    LAST_PROJECTION.with_borrow_mut(|last| {
+        if last.as_ref().is_none_or(|(key, _)| key != projjson) {
+            let projection = ml2drender::Projection::parse(projjson).map_err(error)?;
+            *last = Some((projjson.to_owned(), projection));
+        }
+        let [x, y] = last.as_ref().unwrap().1.forward(lng, lat);
+        Ok((x, y))
+    })
 }
 
 /// Encodes without the GIL (the bytes are immutable), so that `asyncio.to_thread` runs in parallel.
