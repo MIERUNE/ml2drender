@@ -82,6 +82,18 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(request=request), self.assertRaises(ValueError):
                 _ = request.pixels
 
+    async def test_attributions_belong_to_each_image(self):
+        style = two_sources("test://points.geojson", "test://points.geojson")
+        html = "<b>© 地図</b>"
+        for source in style["sources"].values():
+            source["attribution"] = html
+        style["layers"][-1]["minzoom"] = 2
+        renderer = ml2drender.MapRenderer(style, load)
+        near, far = await asyncio.gather(renderer.render_tile(tile(4, 1, 1)), renderer.render_tile(tile(1, 0, 0)))
+        points = ml2drender.Attribution("points", html)
+        self.assertEqual(near.attributions, (points, ml2drender.Attribution("other", html)))
+        self.assertEqual(far.attributions, (points,))
+
     async def test_render_tile(self):
         renderer = ml2drender.MapRenderer(STYLE, load)
         image = await renderer.render_tile(ml2drender.Tile(5, 28, 12, pixel_ratio=2))

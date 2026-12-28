@@ -75,6 +75,10 @@ final class Core {
     /// Tiles needed or provided from now on are kept for render `ticket` (see ``render(retaining:)``).
     func setTicket(_ ticket: UInt64) { ml2d_renderer_set_ticket(handle, ticket) }
 
+    func attributions() throws -> [Attribution] {
+        try JSONDecoder().decode([Attribution].self, from: take(ml2d_renderer_attributions(handle)))
+    }
+
     func needs() throws -> [String] {
         let list = try take(ml2d_renderer_needs(handle))
         return list.isEmpty ? [] : String(decoding: list, as: UTF8.self).components(separatedBy: "\n")

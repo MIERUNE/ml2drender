@@ -35,7 +35,7 @@ export type { MapOverlay } from '../../ml2drender/src/overlays.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from '../../ml2drender/src/query.ts';
 
 export type {
-  Crs, FeatureState, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer,
+  Attribution, Crs, FeatureState, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer,
   QuadTileMatrixSet, ReadonlyView, RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet,
   TileRetention, View,
 } from '../../ml2drender/src/api.ts';
@@ -43,6 +43,7 @@ export type {
 /** The addon's sans-IO renderer. Calls on one renderer must not overlap. */
 interface NativeRenderer {
   setView(view: CoreView): void;
+  attributions(): string;
   screenCamera(): ScreenCamera | null;
   enableFeatureQueries(): void;
   takeFeatureIndex(): FeatureIndex;
@@ -131,17 +132,19 @@ class NativeBackend implements Backend {
   }
 
   async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
+    let attributions: RenderResult['attributions'] = [];
     let camera: ScreenCamera | undefined;
     let index: FeatureIndex | undefined;
     const bytes = await this.#enqueue(
       view, null, state ?? { globalState: null, featureState: null }, signal, async (native) => {
         if (frame) camera = native.screenCamera() ?? undefined;
         const pixels = await native.render(0);
+        attributions = JSON.parse(native.attributions());
         if (this.#queryable) index = native.takeFeatureIndex();
         return pixels;
       },
     );
-    return { bytes, isLoading: false, isFading: false, camera, index };
+    return { bytes, isLoading: false, isFading: false, camera, index, attributions };
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {

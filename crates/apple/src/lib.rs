@@ -197,6 +197,15 @@ pub unsafe extern "C" fn ml2d_renderer_set_ticket(r: *mut Renderer, ticket: u64)
     unsafe { &mut *r }.set_ticket(ticket);
 }
 
+/// Current source attributions as JSON.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_attributions(r: *const Renderer) -> Ml2dBytes {
+    bytes_result(|| Ok(unsafe { &*r }.attributions_json().into_bytes()))
+}
+
 /// The URLs still needed, newline-separated; empty when the renderer is ready.
 ///
 /// # Safety

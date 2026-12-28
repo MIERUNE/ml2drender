@@ -19,6 +19,7 @@ import httpx
 from . import _native
 
 __all__ = [
+    "Attribution",
     "Crs",
     "FeatureState",
     "LngLatBox",
@@ -208,6 +209,14 @@ class SourceTile:
 
 
 @dataclass(frozen=True)
+class Attribution:
+    """A source ID and its original, unsanitized attribution HTML from the style or TileJSON."""
+
+    source: str
+    html: str
+
+
+@dataclass(frozen=True)
 class RenderedImage:
     """A rendered image: ``width`` x ``height`` pixels (CSS pixels times ``pixel_ratio``) of non-premultiplied RGBA8
     ``data``, row by row. The encoders run on a thread without the GIL."""
@@ -215,6 +224,8 @@ class RenderedImage:
     width: int
     height: int
     data: bytes
+    attributions: tuple[Attribution, ...] = ()
+    """One credit per attributed source in first visible layer order, independent of pixel coverage."""
 
     async def to_png(self) -> bytes:
         """Lossless RGBA8 PNG."""
@@ -534,16 +545,16 @@ class MapRenderer:
         return ProjectedRenderer(self, crs)
 
     async def _draw(self, view: _CoreView | _CoreBox, state: _CoreState) -> RenderedImage:
-        data = await self._run(view, None, state)
+        data, attributions = await self._run(view, None, state)
         width, height = _pixels(view.width, view.height, view.pixel_ratio)
-        return RenderedImage(width, height, data)
+        return RenderedImage(width, height, data, attributions)
 
     async def _run(
         self,
         view: _CoreView | _CoreBox,
         source: str | None,
         state: _CoreState | None = None,
-    ) -> bytes:
+    ) -> tuple[bytes, tuple[Attribution, ...]]:
         slot = self._acquire()
         native = slot.native
         self._last_ticket += 1
@@ -604,7 +615,9 @@ class MapRenderer:
             # Keep the tiles of every render in progress (the first ticket is the oldest).
             oldest = next(iter(self._tickets))
             core_failed = True
-            return native.export_tile(oldest) if source is not None else native.render(oldest)
+            if source is not None:
+                return native.export_tile(oldest), ()
+            return native.render(oldest), tuple(Attribution(*entry) for entry in native.attributions())
         except BaseException:
             # Only discard the core if a native call itself failed and may have left it inconsistent.
             if core_failed and self._current is slot:
@@ -815,7 +828,8 @@ class ProjectedRenderer:
         if not isinstance(tile.source, str) or not tile.source:
             raise TypeError("source must be a source id")
         box = _core_box(self._projjson, self._tile(tile.z, tile.x, tile.y)[0], 512, 512, 1.0, 0)
-        return await self._renderer._run(box, tile.source)
+        data, _ = await self._renderer._run(box, tile.source)
+        return data
 
     def to_style(self, tiles: Callable[[str], str]) -> dict[str, Any]:
         """The style for MapLibre GL JS to draw in the CRS (registered with ``addProjection`` as ``crs.name``) from

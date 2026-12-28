@@ -39,6 +39,8 @@ void ml2d_renderer_trim_tiles(Ml2dRenderer *r, bool keep_parent);
 // set it before each call of the render).
 void ml2d_renderer_set_ticket(Ml2dRenderer *r, uint64_t ticket);
 
+// JSON array of source IDs and attribution HTML for the current view.
+Ml2dBytes ml2d_renderer_attributions(const Ml2dRenderer *r);
 // URLs still needed, newline-separated; empty when ready.
 Ml2dBytes ml2d_renderer_needs(Ml2dRenderer *r);
 // Bytes of a URL from needs; found = false for a missing resource (like HTTP 404).

@@ -6,7 +6,7 @@ import {
 import { capture, planEdits } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
 import { disabled, FrameQuery, type FeatureQueryOptions, type FeatureQueryResult, type QueryGeometry } from './query.ts';
-import { type MapOverlay, OverlayError, composeState, composeStyle, validateBase, validateOverlays } from './overlays.ts';
+import { type MapOverlay, OverlayError, localName, composeState, composeStyle, validateBase, validateOverlays } from './overlays.ts';
 
 /** One complete declaration. Omitted overrides cease to apply. */
 export interface MapSnapshot {
@@ -412,6 +412,13 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         result.index?.dispose();
         throw new Error('Expected a style camera');
       }
+      const composed = !!active.input.overlays?.length;
+      if (composed) {
+        result.attributions = result.attributions.map(({ source: name, html }) => {
+          const [scope, source] = localName(name);
+          return scope ? { scope, source, html } : { source, html };
+        });
+      }
       const image = renderedImage(active.backend, active.view, result);
       active.loading = image.isLoading;
       const frame = Object.freeze({ revision: active.revision, sequence: ticket, image, needsRedraw: image.isFading });
@@ -420,7 +427,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         if (displayed && ticket <= displayed.sequence) {
           result.index.dispose();
         } else {
-          query = new FrameQuery(result.index, frame, active.view, !!active.input.overlays?.length, pendingQueries);
+          query = new FrameQuery(result.index, frame, active.view, composed, pendingQueries);
         }
       }
       frames.set(frame, { camera: result.camera, query });

@@ -202,6 +202,11 @@ impl Renderer {
     }
 
     #[napi]
+    pub fn attributions(&self) -> Result<String> {
+        with(self.shared()?, |r| r.attributions_json())
+    }
+
+    #[napi]
     pub fn screen_camera(&self) -> Result<Option<ScreenCamera>> {
         with(self.shared()?, |r| r.screen_camera().map(ScreenCamera))
     }

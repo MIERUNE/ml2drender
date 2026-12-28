@@ -954,6 +954,15 @@ fn set_xy(p: [f64; 2]) -> u32 {
     (p[0].is_finite() && p[1].is_finite()) as u32
 }
 
+/// Current source attributions as JSON in the output buffer.
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_attributions(r: *const Renderer) {
+    set_out(unsafe { &*r }.attributions_json().into_bytes());
+}
+
 /// The two values resolved by the renderer for the submitted view, at
 /// `xy_ptr`: clamped zoom and globe weight (0 for Mercator, -1 for identity).
 ///

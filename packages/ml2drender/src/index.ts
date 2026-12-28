@@ -28,7 +28,7 @@ export type { MapOverlay } from './overlays.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
 
 export type {
-  Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
+  Attribution, Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
   ReadonlyView, RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from './api.ts';
 
@@ -177,6 +177,7 @@ interface WasmExports extends CacheExports {
   renderer_provide_part?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, total: number): void;
   renderer_render_frame(handle: number, oldest: number, time: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
+  renderer_attributions?(handle: number): void;
   renderer_render(handle: number, oldest: number): number;
   renderer_set_export_source(handle: number, ptr: number, len: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
@@ -634,6 +635,7 @@ class WasmBackend implements Backend {
 
   async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
     const nowMs = frame?.nowMs;
+    let attributions: RenderResult['attributions'] = [];
     let camera: ScreenCamera | undefined;
     let index: FeatureIndex | undefined;
     let fading = false;
@@ -648,6 +650,11 @@ class WasmBackend implements Backend {
         this.isLoading = isLoading;
       },
       (handle, oldest) => {
+        // Read metadata before render replaces the shared output buffer with RGBA.
+        if (this.wasm.renderer_attributions) {
+          this.wasm.renderer_attributions(handle);
+          attributions = JSON.parse(outputText(this.wasm));
+        }
         const result = (this.onInvalidate || this.fadeDuration || nowMs !== undefined) && !view.tiled
           ? this.wasm.renderer_render_frame_ms?.(handle, oldest, nowMs ?? performance.now(), this.fadeDuration)
             ?? this.wasm.renderer_render_frame(handle, oldest, this.fadeDuration ? (nowMs ?? performance.now()) / this.fadeDuration : NaN)
@@ -659,7 +666,7 @@ class WasmBackend implements Backend {
         return result;
       },
     );
-    return { bytes, isLoading: loading, isFading: fading, camera, index };
+    return { bytes, isLoading: loading, isFading: fading, camera, index, attributions };
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {

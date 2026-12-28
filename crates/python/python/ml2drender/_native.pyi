@@ -53,6 +53,8 @@ class Renderer:
     def set_ticket(self, ticket: int) -> None:
         """For renders overlapping on one renderer, each with an increasing ticket set before each of its calls:
         tiles needed or provided from now on are kept for render ``ticket``."""
+    def attributions(self) -> list[tuple[str, str]]:
+        """Source IDs and raw attribution HTML for the current view."""
     def needs(self) -> list[str]:
         """URLs still needed before :meth:`render`.
 

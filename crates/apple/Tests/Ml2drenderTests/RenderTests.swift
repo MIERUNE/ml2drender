@@ -67,6 +67,21 @@ actor Calls {
 }
 
 final class RenderTests: XCTestCase {
+    func testAttributionsBelongToEachImage() async throws {
+        var object = styleObject
+        let html = "<b>© 地図</b>"
+        object["sources"] = ["points": ["type": "geojson", "data": "test://points.geojson", "attribution": html]]
+        var layer = pointsLayer
+        layer["minzoom"] = 2
+        object["layers"] = [layer]
+        let renderer = try MapRenderer(style: json(object), loadResource: loadPoints)
+        let near = try await renderer.renderTile(Tile(z: 4, x: 1, y: 1))
+        let far = try await renderer.renderTile(Tile(z: 1, x: 0, y: 0))
+        XCTAssertEqual(near.attributions.map { $0.source }, ["points"])
+        XCTAssertEqual(near.attributions.map { $0.html }, [html])
+        XCTAssert(far.attributions.isEmpty)
+    }
+
     func testRenderTile() async throws {
         let renderer = try MapRenderer(style: style, loadResource: loadPoints)
         let image = try await renderer.renderTile(Tile(z: 5, x: 28, y: 12, pixelRatio: 2))

@@ -32,6 +32,8 @@ async def main():
 
     renderer = ml2drender.MapRenderer(style)
     image = await renderer.render_tile(ml2drender.Tile(5, 28, 12, tile_size=512))
+    for credit in image.attributions:
+        print(credit.source, credit.html)
     # or a camera: await renderer.render_view(ml2drender.View((139.767, 35.681), zoom=5, width=512, height=512))
     Path("tile.png").write_bytes(await image.to_png())
 
@@ -75,6 +77,7 @@ async with httpx.AsyncClient(headers={"Authorization": "Bearer ..."}, follow_red
 | `Tile(z, x, y, tile_size=256, pixel_ratio=1.0, margin=0)` | An XYZ tile, `tile_size` CSS pixels square. |
 | `LngLatBox(bbox, size, pixel_ratio=1.0, margin=0)` | A (west, south, east, north) box in degrees, `size` CSS pixels on its long side; `west > east` crosses the antimeridian. |
 | `RenderedImage` | `width` and `height` in pixels, `data` (non-premultiplied RGBA8 `bytes`, row by row), and the encoders `await to_png()` (lossless), `await to_webp()` (lossless) and `await to_jpeg(quality)` (1–100, flattened over black). |
+| `image.attributions` | A tuple of `Attribution` objects in first visible layer order. Each has a `source` ID and the original, unsanitized `html` from the style or TileJSON. The style takes precedence. Zoom and layout visibility determine which sources count, even if no features draw. Each source with a nonblank credit appears once. Different sources can have the same text. |
 | `Crs(projjson, tile_matrix_set=None, name=None)` | A CRS: `projjson` is the PROJJSON as a `dict` (for the supported methods, see [Projected coordinate reference systems](https://github.com/Kanahiro/ml2drender#projected-coordinate-reference-systems)); anything else raises `TypeError`. `tile_matrix_set` is the CRS's tile grid, which tiles and cameras need: a `TileMatrixSet`, or an OGC 2D TileMatrixSet (2.0) as a `dict`. `name` is the name MapLibre GL JS knows it by (`addProjection`), which `to_style` needs. |
 | `TileMatrixSet(origin, extent_at_zoom0)` | MapLibre GL JS's tile grid for a CRS (`addProjection`): tile 0/0/0 is a square of side `extent_at_zoom0` whose top-left corner is `origin` (min x, max y), in CRS units. Each zoom level splits every tile into four. Use it when the tiles are shown by MapLibre GL JS (pass the grid given to `addProjection`). Use an OGC 2D TileMatrixSet `dict` for a published grid, or for one this form cannot describe: scales not halved at each level, tiles not square or not 2^z × 2^z, a fixed list of levels. |
 | `await projected.render(box)` | A `RenderedImage` of the `ProjectedBox` `box`. An unsupported CRS raises `RuntimeError`. |
