@@ -65,7 +65,7 @@ pub(crate) fn screen_scale(t: &Transform, width: usize, height: usize) -> P {
 }
 
 /// Draw higher zooms first, then top to bottom and left to right on screen.
-pub(crate) fn tile_draw_order(transform: &Transform) -> impl Fn(&RenderTile, &RenderTile) -> std::cmp::Ordering {
+fn tile_draw_order(transform: &Transform) -> impl Fn(&RenderTile, &RenderTile) -> std::cmp::Ordering {
     // Transform already stores the negative of the camera bearing.
     let (sin, cos) = transform.bearing_rad.sin_cos();
     let rotated = move |tile: &RenderTile| {
@@ -76,6 +76,12 @@ pub(crate) fn tile_draw_order(transform: &Transform) -> impl Fn(&RenderTile, &Re
         let (ra, rb) = (rotated(a), rotated(b));
         b.overscaled_z.cmp(&a.overscaled_z).then(ra.1.total_cmp(&rb.1)).then(ra.0.total_cmp(&rb.0))
     }
+}
+
+/// Drawing and picking sort different subsets of the same buckets. Preserve the input order on ties.
+pub(crate) fn sort_bucket_indices(order: &mut [usize], buckets: &[Rc<SymbolBucket>], transform: &Transform) {
+    let compare = tile_draw_order(transform);
+    order.sort_by(|&a, &b| compare(&buckets[a].tile, &buckets[b].tile));
 }
 
 #[test]
@@ -190,9 +196,8 @@ pub fn draw_symbol_layer(
             default
         }
     };
-    let compare = tile_draw_order(ctx.transform);
     let mut order: Vec<usize> = (0..buckets.len()).collect();
-    order.sort_by(|&a, &b| compare(&buckets[a].tile, &buckets[b].tile));
+    sort_bucket_indices(&mut order, buckets, ctx.transform);
     if constant_or(crate::expression::style::Paint::IconOpacity, 1.0) != 0.0 {
         draw_pass(
             target,
@@ -267,6 +272,12 @@ fn capture_cells(
             scene.items.push(crate::SceneItem::CellLabel { layer_id, cell, text, justify, color, halo });
         }
     }
+}
+
+// Keep the stable sort independent of the caller's inclusion predicate. Otherwise each
+// instantiation of collect_pass_items brings its own sort into the Wasm binary.
+fn sort_items(items: &mut [Item]) {
+    items.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -524,7 +535,7 @@ fn collect_pass_items(
         }
     }
     if sort_by_key {
-        items.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
+        sort_items(&mut items);
     }
     (items, sort_by_key)
 }
