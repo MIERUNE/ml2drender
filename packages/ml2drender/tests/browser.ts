@@ -364,6 +364,58 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   assert.equal(canvas.listenerCount(), 0);
 }
 
+// A paused or cancelled drag needs an exact final render even without a new submission.
+for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia', 'pinch']) {
+  const canvas = mockCanvas();
+  const start: View = { center: [5, 10], zoom: 5, width: 200, height: 100 };
+  let view = start;
+  let proposals = 0;
+  let tick: FrameRequestCallback | undefined;
+  let clock = 0;
+  const hints: unknown[] = [];
+  const session = {
+    subscribe() { return () => {}; },
+    async render(_time, hint) { hints.push(hint?.panOrigin); return undefined; },
+  } as MapSession;
+  const host = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+    getView: () => view,
+    onViewChange(v) { proposals++; view = v; host.scheduleDraw(); },
+    pixelPan: true, inertia: end === 'inertia', reducedMotion: () => false,
+    now: () => clock,
+    scheduleFrame(cb) { tick = cb; return 1; },
+    cancelFrame() { tick = undefined; },
+  });
+  async function run() {
+    const cb = tick;
+    tick = undefined;
+    assert.ok(cb);
+    cb(clock);
+    await Promise.resolve();
+  }
+  try {
+    await run();
+    const pointer = { pointerId: 1, button: 0, clientX: 55, clientY: 55 };
+    canvas.dispatch('pointerdown', pointer);
+    clock = 20;
+    canvas.dispatch('pointermove', { ...pointer, clientX: 60.4 });
+    await run();
+    assert.deepEqual(hints.at(-1), start);
+    // The 5.4 px gesture must reach the application without rounding.
+    assert.ok(Math.abs((start.center[0] - view.center[0]) * (512 * 2 ** start.zoom) / 360 - 5.4) < 1e-9);
+    if (end === 'pinch') canvas.dispatch('pointerdown', { ...pointer, pointerId: 2 });
+    else canvas.dispatch(end === 'inertia' ? 'pointerup' : end, pointer);
+    if (end === 'inertia') {
+      clock = 36;
+      await run();
+      assert.deepEqual(hints.at(-1), start);
+      clock = 2500;
+    }
+    await run();
+    assert.equal(hints.at(-1), undefined, end);
+    if (end !== 'inertia') assert.equal(proposals, 1, 'settlement only needs a draw');
+  } finally { host.dispose(); }
+}
+
 // 4. Pixel ratio changes without a resize, border and padding, and touch-action.
 {
   const globals = globalThis as any;

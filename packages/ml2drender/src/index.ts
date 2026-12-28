@@ -2,10 +2,11 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
   abortReason, type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
-  coreView, fetchResource, type InitOptions as CommonInitOptions, renderedImage, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson,
+  coreView, fetchResource, mercatorY, type ReadonlyView, type InitOptions as CommonInitOptions, renderedImage, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson,
   styleJson, StyleSnapshot, type View,
   type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention, warnFailure,
 } from './api.ts';
+import { constrainY, worldSize } from './camera.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 import { Arrivals, glyphPattern } from './arrivals.ts';
 import { canDrawIdeographs, defaultLang, type IdeographFont, type Ideographs, loadIdeographs } from './ideographs.ts';
@@ -21,7 +22,7 @@ export type { CacheOptions, SharedCache } from './shared-cache.ts';
 
 export type {
   DisplayFrame, DisplaySession, MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore,
-  RevisionToken, SessionDiagnostic, SessionDiagnosticCode, SnapshotOptions, SubmitOutcome,
+  RenderHints, RevisionToken, SessionDiagnostic, SessionDiagnosticCode, SnapshotOptions, SubmitOutcome,
 } from './session.ts';
 export { type Attribution, projectedStyle } from './api.ts';
 export { fitMercatorBounds, transformMercatorView, type MercatorFitOptions, type MercatorTransform } from './camera.ts';
@@ -163,6 +164,7 @@ interface WasmExports extends CacheExports {
   renderer_set_pixel_pan?(handle: number, lng: number, lat: number, zoom: number, width: number, height: number,
     pixelRatio: number, originLng: number, originLat: number, dx: number, dy: number): void;
   renderer_screen_camera(handle: number): number;
+  renderer_screen_center?(handle: number): number;
   renderer_enable_feature_queries(handle: number): void;
   renderer_take_feature_index(handle: number): number;
   feature_index_query(index: number, ptr: number, len: number): number;
@@ -228,6 +230,23 @@ interface WasmExports extends CacheExports {
 }
 
 type PixelPan = { origin: View['center']; dx: number; dy: number };
+
+// Always measure from the gesture start. Dropped frames and fractional DPR must
+// not accumulate rounding errors. Rust validates the result against its camera.
+function panView(view: CoreView, start: ReadonlyView): CoreView & { pan?: PixelPan } {
+  if (view.tiled || view.bearing || view.margin || start.bearing || start.margin
+      || start.zoom !== view.zoom || start.width !== view.width || start.height !== view.height
+      || (start.pixelRatio ?? 1) !== view.pixelRatio) return view;
+  const [lng, lat] = start.center;
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) return view;
+  const world = worldSize(view.zoom);
+  const scale = world * view.pixelRatio;
+  const y = (latitude: number) => constrainY(mercatorY(latitude), view.height, world);
+  const dx = Math.round((view.lng - lng) / 360 * scale);
+  const dy = Math.round((y(view.lat) - y(lat)) * scale);
+  if (dx !== (dx | 0) || dy !== (dy | 0)) return view;
+  return { ...view, pan: { origin: [lng, lat], dx, dy } };
+}
 
 /** `tiled`: 1 for a tile of a grid, whose labels are placed so that the tiles join (the core's `View::tiled`). */
 type ViewArgs = [lng: number, lat: number, zoom: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number];
@@ -570,7 +589,11 @@ function viewArgs(view: CoreView | CoreBox): ViewArgs {
 function screenCamera(w: WasmExports, handle: number, view: CoreView): ScreenCamera {
   if (!w.renderer_screen_camera(handle)) throw new Error('Expected a style camera');
   const [zoom, weight] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
-  const { lng, lat, bearing, width, height, pixelRatio } = view;
+  const { bearing, width, height, pixelRatio } = view;
+  // The requested view stays logical. Capture the actual center for picking
+  // before another render can change this handle.
+  const [lng, lat] = 'pan' in view && w.renderer_screen_center?.(handle)
+    ? new Float64Array(w.memory.buffer, w.xy_ptr(), 2) : [view.lng, view.lat];
   function point(inverse: number, x: number, y: number): [number, number] | null {
     if (brokenInstances.has(w)) throw new Error('The renderer crashed earlier');
     if (!w.screen_point(lng, lat, zoom, bearing, width, height, pixelRatio, weight, inverse, x, y)) return null;
@@ -700,6 +723,9 @@ class WasmBackend implements Backend {
 
   async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
     const nowMs = frame?.nowMs;
+    if (frame?.panOrigin && this.wasm.renderer_screen_center && this.wasm.renderer_set_pixel_pan && !('projjson' in view)) {
+      view = panView(view, frame.panOrigin);
+    }
     let attributions: RenderResult['attributions'] = [];
     let camera: ScreenCamera | undefined;
     let index: FeatureIndex | undefined;

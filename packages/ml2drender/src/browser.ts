@@ -67,6 +67,9 @@ export interface MapCanvasOptions<P extends DisplayPresenter = DisplayPresenter>
   dragRotate?: boolean;
   /** Enable drag pan inertia on pointer release. Disabled automatically under reduced motion. Default true. */
   inertia?: boolean;
+  /** Snap north-up Mercator drags and their inertia to whole output pixels.
+   * The final draw uses the exact requested center. Default false. */
+  pixelPan?: boolean;
   /** Enable double-click zoom. Default true. */
   doubleClickZoom?: boolean;
   /** Enable arrow and +/- keyboard navigation on a focused canvas. Default true.
@@ -257,6 +260,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   const interactive = options.interactive !== false && !!onViewChange;
   const dragRotate = options.dragRotate !== false;
   const inertia = options.inertia !== false;
+  const pixelPan = options.pixelPan === true;
   const doubleClickZoom = options.doubleClickZoom !== false;
   const keyboard = options.keyboard !== false;
   const isReducedMotion = options.reducedMotion ?? defaultReducedMotion;
@@ -273,6 +277,13 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   let frameId: number | undefined;
   let activeAnimation: MercatorAnimation | undefined;
   let lastSize: ViewportSize | undefined;
+  let panOrigin: ReadonlyView | undefined;
+
+  function settlePan() {
+    if (!panOrigin) return;
+    panOrigin = undefined;
+    scheduleDraw();
+  }
 
   function requestFrame() {
     if (disposed || frameId !== undefined) return;
@@ -280,6 +291,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   }
 
   function stopMotion() {
+    settlePan();
     activeAnimation = undefined;
     motion.cancel();
   }
@@ -290,6 +302,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
 
   function animate(animation: MercatorAnimation) {
     if (disposed) return;
+    settlePan();
     activeAnimation = animation;
     requestFrame();
   }
@@ -306,7 +319,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     busy = true;
     let needsRedraw = false;
     try {
-      const frame = await session.render(now());
+      const frame = await session.render(now(), panOrigin ? { panOrigin } : undefined);
       if (disposed) return;
       if (frame) {
         // Even a frame that was not shown can belong to a fade that needs the next one.
@@ -333,6 +346,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     if (disposed) return;
     if (activeAnimation) {
       const sample = activeAnimation.sample(now());
+      if (!sample || sample.done) settlePan();
       if (!sample) {
         activeAnimation = undefined;
       } else {
@@ -401,7 +415,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   function beginSingleDrag(point: [number, number], rotate: boolean) {
     const view = getView();
     if (!view) return;
-    dragStartView = view;
+    dragStartView = pixelPan ? { ...view, center: [...view.center] } : view;
     dragStartPoint = point;
     rotating = rotate && dragRotate;
     samples = rotating ? [] : [{ t: now(), x: point[0], y: point[1] }];
@@ -480,6 +494,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     samples.push({ t, x: point[0], y: point[1] });
     const cutoff = t - 100;
     while (samples.length > 2 && samples[0].t < cutoff) samples.shift();
+    if (pixelPan) panOrigin ??= dragStartView;
     propose(transformMercatorView(dragStartView, { from: dragStartPoint, to: point }));
   }
 
@@ -514,9 +529,13 @@ export function attachMapCanvas<P extends DisplayPresenter>(
         if (view && dt > 0 && Math.hypot(dx, dy) > 2) {
           const vx = dx / dt;
           const vy = dy / dt;
-          if (Math.hypot(vx, vy) > 40) animate(motion.panInertia(view, [vx, vy], now()));
+          if (Math.hypot(vx, vy) > 40) {
+            activeAnimation = motion.panInertia(view, [vx, vy], now());
+            requestFrame();
+          }
         }
       }
+      if (!activeAnimation) settlePan();
       samples = [];
     }
   }
@@ -594,6 +613,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     canvas.addEventListener('pointermove', onPointerMove);
     canvas.addEventListener('pointerup', onPointerEnd);
     canvas.addEventListener('pointercancel', onPointerEnd);
+    if (pixelPan) canvas.addEventListener('lostpointercapture', onPointerEnd);
     canvas.addEventListener('contextmenu', onContextMenu);
     canvas.addEventListener('wheel', onWheel, { passive: false });
     if (doubleClickZoom) canvas.addEventListener('dblclick', onDoubleClick);
@@ -635,6 +655,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
         canvas.removeEventListener('pointermove', onPointerMove);
         canvas.removeEventListener('pointerup', onPointerEnd);
         canvas.removeEventListener('pointercancel', onPointerEnd);
+        if (pixelPan) canvas.removeEventListener('lostpointercapture', onPointerEnd);
         canvas.removeEventListener('contextmenu', onContextMenu);
         canvas.removeEventListener('wheel', onWheel);
         if (doubleClickZoom) canvas.removeEventListener('dblclick', onDoubleClick);

@@ -158,3 +158,40 @@ node docs/measurements/pan-symbols.ts "$BASE_WASM" "$CANDIDATE_WASM" --crossings
 node docs/measurements/pan-symbols.ts --direct "$CANDIDATE_WASM" --crossings
 node docs/measurements/pan-symbols.ts --direct "$CANDIDATE_WASM" --corners
 ```
+
+## MapSession and canvas drag replay
+
+On 2026-12-29, the opt-in session experiment used a fixed gesture origin in `attachMapCanvas` and sent each applied center as a cumulative displacement in physical pixels. Set `pixelPan: true` on the canvas controller to use it for north-up Mercator drags and their inertia. A host driving a direct or worker session can call `session.render(now, { panOrigin: startView })` while moving, then call `session.render(now)` once at rest even if the latest submission was unchanged.
+
+During the gesture, the displayed center may differ from the requested position by up to half an output pixel on each axis. The presented view retains the requested camera. Projection, unprojection and feature picking use the displayed camera. Rotation, margin, a changed zoom or viewport, other projections and older Wasm builds without the effective center export use the ordinary camera.
+
+### Measurements
+
+The [canvas replay](map-session/pixel-pan.mjs) uses 10,000 GeoJSON points without labels, a 496 × 384 CSS pixel canvas at z15.25 and a drag of (145.32, 56.27) CSS pixels over 63 pointer moves. Both modes enable immutable snapshots and host pixel buffer reuse. Tests used macOS arm64, headless Chrome 159 and the same local SIMD Wasm build based on `9695173`. Two ABBA runs per case gave four trials per mode. Each entry is the median of that mode's four per-trial percentiles, in milliseconds.
+
+| DPR | Picking | Ordinary p50 | Pixel pan p50 | Ordinary p95 | Pixel pan p95 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Off | 1.95 | 0.40 | 2.10 | 0.45 |
+| 1.5 | Off | 2.75 | 0.40 | 3.00 | 0.50 |
+| 2 | Off | 3.55 | 0.55 | 3.90 | 0.65 |
+| 2 | On | 4.05 | 1.30 | 4.45 | 1.55 |
+
+Each sample starts at synthetic pointer dispatch and ends after the session publishes the presented frame. The replay drives the controller's scheduled callback after submission within the same animation frame. It includes Wasm rendering, buffer transfer and the 2D canvas upload call. It excludes waiting for the next refresh, compositor work, the final exact draw and feature query calls. Picking enables index construction. The first moving frame establishes the grid. Each enabled trial reused the next 62 frames, compared with zero shifts in ordinary mode. All 32 settled canvas images matched fresh draws byte for byte. The Wasm export added 199 bytes before compression and 39 bytes with Node gzip level 9.
+
+### Reproduction
+
+Build the Wasm package, serve the repository root with TypeScript modules transpiled to JavaScript and open a blank page on that origin. Run the following in the browser console with the tab in the foreground. The page needs space for a 496 × 384 canvas.
+
+```js
+const { replay } = await import('/docs/measurements/map-session/pixel-pan.mjs');
+const wasm = await WebAssembly.compileStreaming(fetch('/packages/ml2drender/wasm/ml2drender_wasm.wasm'));
+for (let run = 0; run < 2; run++) {
+  for (const [ratio, picking] of [[2, false], [1.5, false], [1, false], [2, true]]) {
+    for (const enabled of [false, true, true, false]) {
+      console.log(await replay(wasm, ratio, enabled, picking));
+    }
+  }
+}
+```
+
+Run `node packages/ml2drender/tests/pixel-pan.ts` for retained versus fresh renders on the same grid, including fractional pixel ratios, picking, projection and the exact final camera. Run `node packages/ml2drender/tests/browser.ts` for drag, cancellation, lost capture, pinch and inertia handoff.

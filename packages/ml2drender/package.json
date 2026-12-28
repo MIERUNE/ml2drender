@@ -27,7 +27,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "node tests/load-wasm.ts && node tests/single-flight.ts && node tests/shared-instance.ts && node tests/shared-cache.ts && node tests/load-glyphs.ts && node tests/ideographs.ts && node tests/arrivals.ts && node tests/projected-view.ts && node tests/source-filters.ts && node tests/unsupported-layers.ts && node tests/collector.ts && node tests/browser.ts && node tests/ergonomics.ts && node tests/large-resource.ts && node tests/host-images.ts && node tests/reuse-pixel-buffer.ts && node tests/worker-session.ts",
+    "test": "node tests/load-wasm.ts && node tests/single-flight.ts && node tests/shared-instance.ts && node tests/shared-cache.ts && node tests/load-glyphs.ts && node tests/ideographs.ts && node tests/arrivals.ts && node tests/projected-view.ts && node tests/source-filters.ts && node tests/unsupported-layers.ts && node tests/collector.ts && node tests/browser.ts && node tests/ergonomics.ts && node tests/large-resource.ts && node tests/host-images.ts && node tests/reuse-pixel-buffer.ts && node tests/pixel-pan.ts && node tests/worker-session.ts",
     "docs": "typedoc"
   },
   "dependencies": {
