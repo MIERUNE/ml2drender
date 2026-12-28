@@ -49,3 +49,29 @@ node docs/measurements/edit-in-place.ts 100000
 ```
 
 Each case discards eight moves and reports the median of the next 40. `submit` covers the session call after the style object has been built. `render` covers the call through RGBA delivery. Presentation is excluded. Every eighth frame matched a fresh session byte for byte and returned the same query results in a box around the moving point. The 100,000-point rows show the second of two runs. The first gave 6.96 / 1.09, 0.16 / 0.99 and 0.13 / 0.92 ms with all points in view. The smaller counts ran once. Treat small differences as noise.
+
+## First edit
+
+The [first-edit replay](first-edit.ts) compares `671f41c` with sparse row replacements. All points are visible in one immutable, queryable collection. The moving point draws last in a contrasting color. Each session opens the map, moves the point once, then moves it eleven more times. Every frame matched the control in RGBA and ordered query IDs at both the old and new positions. The first move also matched a fresh draw.
+
+| Points | Build | Open | First submit | First render and present | First total | Repeat |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | Control | 39.71 | 5.38 | 8.65 | 13.94 | 0.86 |
+| 10,000 | Sparse | 39.50 | 2.23 | 8.74 | 11.00 | 0.88 |
+| 100,000 | Control | 500.36 | 42.18 | 75.62 | 117.81 | 2.20 |
+| 100,000 | Sparse | 506.12 | 7.98 | 76.37 | 84.16 | 2.22 |
+
+With 100,000 points the first submission saved about 34 ms. For same-position replacements the session checks ID uniqueness once with a set. Both sides keep numeric IDs as numbers. The renderer builds the ID lookup on demand and [stores changes separately](geojson-updates.md#how-the-index-changes). The first edit still requires a full render. Small differences at open and on subsequent moves are inconclusive.
+
+Wasm linear memory grew from 16.25 to 18.31 MiB on the first edit at 10,000 points in both builds. At 100,000 points both already used 141.19 MiB at publication, above a 128 MB isolate budget. These are allocated pages at frame boundaries, excluding the JS heap. The module grew by 9,263 bytes, or 2,866 with `gzip -9n`.
+
+Measurements used macOS arm64, Node 26.13.0, Rust 1.100.1, a 512 × 512 view at z14 and DPR 1. Values are independent medians in milliseconds over eleven pairs with alternating order after one warm-up per build. Repeat uses each session's median of eleven moves. Timing includes assembling the declaration from prebuilt features through presentation, excluding Wasm compilation and queries. The table uses the run after concurrent builds finished.
+
+Build both checkouts with the Cargo command above. From the candidate checkout, set `control` to the path of the checkout at `671f41c` and run
+
+```sh
+wasm=target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm
+for count in 10000 100000; do
+  node --expose-gc docs/measurements/first-edit.ts "$control" "$control/$wasm" "$wasm" 11 "$count"
+done
+```

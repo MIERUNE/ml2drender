@@ -180,14 +180,18 @@ function featureDiff(old: object, source: Extract<Source, { type: 'geojson' }>):
   // Match the Rust row table and feature state. Numeric 7 aliases string "7".
   const promote = source.promoteId;
   const promoteKey = promote ?? null;
-  function key(feature: Fields): string | undefined {
+  function key(feature: Fields): string | number | undefined {
     if (feature?.type !== 'Feature') return;
     const id = promote === undefined ? feature.id : (feature.properties as Fields | null)?.[promote];
-    if (typeof id === 'string' || Number.isSafeInteger(id)) return String(id);
+    if (typeof id === 'number' && Number.isSafeInteger(id)) return id;
+    if (typeof id === 'string') {
+      const n = Number(id);
+      return Number.isSafeInteger(n) && String(n) === id ? n : id;
+    }
   }
-  // Fast path: when `a` already has verified-unique IDs and `b` replaces a few
-  // features in place at the same indexes with unchanged IDs, avoid building a Map.
-  if (a.length === b.length && validFeatureIds.get(a) === promoteKey) {
+  // Replacements in the same slots only require unique IDs, even on the
+  // first edit. Check density before allocating anything proportional to size.
+  if (a.length === b.length) {
     const upsert: object[] = [];
     let inPlace = true;
     for (let i = 0; i < b.length; i++) {
@@ -201,19 +205,20 @@ function featureDiff(old: object, source: Extract<Source, { type: 'geojson' }>):
       if (upsert.length > limit) return;
     }
     if (inPlace) {
+      if (validFeatureIds.get(a) !== promoteKey) {
+        const seen = new Set<string | number>();
+        for (const feature of a) {
+          const id = key(feature);
+          if (id === undefined || seen.has(id)) return;
+          seen.add(id);
+        }
+        validFeatureIds.set(a, promoteKey);
+      }
       validFeatureIds.set(b, promoteKey);
       return { upsert, remove: [] };
     }
   }
-  // Avoid allocating the ID table when most rows moved on the map.
-  // Do not count rows that only shifted after a deletion.
-  if (a.length === b.length && b.length > limit) {
-    let changed = 0;
-    for (let i = 0; i < b.length; i++) {
-      if (a[i] !== b[i] && key(a[i]) === key(b[i]) && ++changed > limit) return;
-    }
-  }
-  const positions = new Map<string, number>();
+  const positions = new Map<string | number, number>();
   for (let i = 0; i < a.length; i++) {
     const id = key(a[i]);
     if (id === undefined || positions.has(id)) return;
@@ -242,7 +247,7 @@ function featureDiff(old: object, source: Extract<Source, { type: 'geojson' }>):
     positions.set(id, -1); // A second occurrence fails the order check.
   }
   const remove: string[] = [];
-  for (const [id, pos] of positions) if (pos >= 0) remove.push(id);
+  for (const [id, pos] of positions) if (pos >= 0) remove.push(String(id));
   if (upsert.length + remove.length <= limit) {
     validFeatureIds.set(b, promoteKey);
     return { upsert, remove };

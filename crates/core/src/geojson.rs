@@ -72,7 +72,7 @@ pub struct GeoJsonIndex {
     options: Options,
     cluster: Option<Rc<crate::supercluster::ClusterIndex>>,
     // Only features with no center-world geometry need a separately retained ID.
-    hidden: Option<Rc<Vec<(usize, String)>>>,
+    hidden: Option<Rc<Vec<(usize, updates::Id)>>>,
     edits: Option<Box<updates::Rows>>,
 }
 

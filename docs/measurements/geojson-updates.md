@@ -10,9 +10,9 @@ The [native example](https://github.com/MIERUNE/ml2drender/blob/b8b9f02dd619a5f6
 
 ## How the index changes
 
-The first edit builds the ID and drawing-order tables. Each renderer keeps its own changes while the compiled style retains the original geometry. A feature with null geometry keeps its place in the source. The index stores the west, center and east fragments in drawing order so a feature crossing the antimeridian can change all its copies together.
+The [first edit](edit-in-place.md#first-edit) builds a lookup from feature ID to source row. Each renderer records only the rows it changes. When building a tile it merges those rows with the original geometry in source order, separately for each world copy. An empty replacement hides the previous geometry. A feature with null geometry keeps its place in the source.
 
-An edit invalidates cached vector layers and buckets whose buffered tile intersects the old or new bounds. Drawing an affected tile still scans the collection. The benchmark includes this cost only in the last column. A source filter or cluster can change membership outside the edited row, so these options disable incremental updates.
+The old and new bounds identify the affected tiles. A cached tile with row ordinals can be patched in place when the number of clipped features stays the same. Rebuilding a tile still scans the collection. A source filter or cluster can change membership outside the edited row, so these options disable incremental updates.
 
 ## Reproduction
 
