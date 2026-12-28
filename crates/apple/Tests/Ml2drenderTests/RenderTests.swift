@@ -271,6 +271,10 @@ final class RenderTests: XCTestCase {
         image = try await crs.render(ProjectedBox(minX: 130, minY: 32, maxX: 150, maxY: 42, width: 64, height: 128))
         XCTAssertEqual([image.width, image.height], [64, 128])
         XCTAssertEqual([at(image, 32, 64), at(image, 32, 76), at(image, 44, 64)], [red, white, white])
+        for (maxX, maxY) in [(Double.nan, 1.0), (.infinity, 1), (0, 0), (1, 0), (-1, 1)] {
+            await assertThrows({ try await crs.render(ProjectedBox(minX: 0, minY: 0, maxX: maxX, maxY: maxY, size: 64)) }, invalidArgument)
+        }
+        await assertThrows({ try await crs.render(ProjectedBox(minX: -1e308, minY: 0, maxX: 1e308, maxY: 1, size: 64)) }, invalidArgument)
         // An unsupported CRS throws, and Mercator views still draw afterwards.
         let bonne = try renderer.projected(Crs(projjson: json(["type": "ProjectedCRS", "conversion": ["method": ["name": "Bonne"]]])))
         await assertThrows({ try await bonne.render(ProjectedBox(minX: 0, minY: 0, maxX: 1, maxY: 1, size: 64)) }, renderFailed)
