@@ -910,3 +910,29 @@ fn expired_missing_ancestors_are_requested_again() {
     r.provide("/1/0/0", Some(&png([0, 0, 255, 255])));
     assert_eq!(r.render().unwrap()[..4], [0, 0, 255, 255]);
 }
+
+#[test]
+fn a_tile_reloaded_for_export_replaces_what_was_built_from_the_last_one() {
+    let square = |x: i32| vec![[x, 1024], [x + 512, 1024], [x + 512, 1536], [x, 1536], [x, 1024]];
+    for (kind, layer) in [("fill", "p"), ("line", "p"), ("circle", "p")] {
+        let paint = json!({format!("{kind}-color"): ["match", ["get", "c"], "a", "red", "blue"]});
+        let style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+            "layers":[{"id":"a","type":kind,"source":"s","source-layer":layer,"paint":paint}]})
+        .to_string();
+        let data = |x: i32, c: &str| tile(mvt::GeomType::Polygon, square(x), &[("c", Value::from(c))]);
+        let view = View::tile(0, 0, 0, 256);
+        let mut r = Renderer::new(&style, view).unwrap();
+        r.provide(&request(&r), Some(&data(512, "a")));
+        let old = r.render().unwrap();
+        // The export needs layers the style does not use, so the tile is requested again.
+        r.set_export_source(Some("s")).unwrap();
+        r.provide(&request(&r), Some(&data(2560, "b")));
+        r.set_export_source(None).unwrap();
+        assert!(r.needs().is_empty());
+        let mut fresh = Renderer::new(&style, view).unwrap();
+        fresh.provide(&request(&fresh), Some(&data(2560, "b")));
+        let expected = fresh.render().unwrap();
+        assert!(old != expected);
+        assert!(r.render().unwrap() == expected, "{kind}");
+    }
+}
