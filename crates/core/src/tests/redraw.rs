@@ -2411,3 +2411,71 @@ fn recolored_frames_match_full_redraws() {
     }
     assert!(in_place > 300, "{in_place} frames reused pixels");
 }
+
+/// A color can change without an interactive edit. Pans during its transition must not
+/// carry an earlier color along below the symbols.
+#[test]
+fn pans_during_a_color_transition_match_full_redraws() {
+    let style = |color: serde_json::Value| {
+        serde_json::json!({
+            "version": 8,
+            "transition": {"duration": 300, "delay": 0},
+            "state": {"color": {"default": "#f00"}},
+            "sources": {"area": {"type": "geojson", "data": {"type": "Polygon",
+                "coordinates": [[[-0.16, 0.07], [0.18, 0.04], [0.13, -0.05], [-0.16, 0.07]]]}}},
+            "layers": [
+                {"id": "fill", "type": "fill", "source": "area", "paint": {"fill-color": color}},
+                {"id": "pin", "type": "symbol", "source": "area", "layout": {"icon-image": "pin"}}
+            ]
+        })
+        .to_string()
+    };
+    let initial = View {
+        center: [0., 0.],
+        zoom: 8.,
+        bearing: 0.,
+        width: 128,
+        height: 96,
+        pixel_ratio: 1.,
+        margin: 0,
+        tiled: false,
+    };
+    for replace_style in [false, true] {
+        let first =
+            if replace_style { serde_json::json!("#f00") } else { serde_json::json!(["global-state", "color"]) };
+        let make = || {
+            let mut r = Renderer::new(&style(first.clone()), initial).unwrap();
+            let png = encode_png(&[0, 255, 0, 255].repeat(16), 4, 4).unwrap();
+            r.add_image("pin", &png, 1., false).unwrap();
+            r
+        };
+        let mut pair = [make(), make()];
+        let size = pair[0].transform.world_size;
+        let mut reused = 0;
+        for step in 0..14 {
+            if step == 4 {
+                for r in &mut pair {
+                    if replace_style {
+                        r.set_compiled_style(&CompiledStyle::compile(&style(serde_json::json!("#00f"))).unwrap());
+                    } else {
+                        let state = std::collections::BTreeMap::from([("color", "#00f")]);
+                        r.set_global_state_json(Some(&serde_json::to_string(&state).unwrap())).unwrap();
+                    }
+                }
+            }
+            let v = View { center: [step as f64 * 360. / size, 0.], ..initial };
+            let mut frames = Vec::new();
+            for (i, r) in pair.iter_mut().enumerate() {
+                r.set_pixel_pan(v, initial.center, [step, 0]);
+                if i == 1 {
+                    r.invalidate_frame();
+                }
+                reused += usize::from(r.pan_background.as_ref().is_some_and(|b| !b.pixels.is_empty()));
+                frames.push(r.render_frame_ms(0, Some(step as f64 * 50.), 180.).unwrap());
+            }
+            assert_eq!(frames[0].1, frames[1].1, "replace {replace_style}, step {step}");
+            assert!(frames[0].0 == frames[1].0, "replace {replace_style}, step {step}");
+        }
+        assert!(reused > 0, "replace {replace_style}");
+    }
+}
