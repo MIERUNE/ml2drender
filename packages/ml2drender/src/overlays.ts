@@ -2,7 +2,7 @@ import {
   type Backend, type FeatureState, type StyleSpecification,
   validateState,
 } from './api.ts';
-import type { MapSnapshot, SessionDiagnostic } from './session.ts';
+import type { MapSnapshot, RevisionToken, SessionDiagnostic } from './session.ts';
 import { capture } from './snapshot.ts';
 
 /** An independently owned Style Spec fragment. All IDs and state keys are local. */
@@ -10,6 +10,11 @@ export interface MapOverlay {
   /** Stable nonempty identity, unique in this snapshot. */
   scope: string;
   style: Pick<StyleSpecification, 'sources' | 'layers' | 'state'>;
+  /** Optional per-source version tokens for `style.sources` in this scope. When a source's
+   * token matches the previous submission's token for the same source ID, capture reuses the
+   * previously captured source without scanning its inline data. Change the token for any
+   * data or option change. Immutable inputs still require new objects and arrays. */
+  sourceVersions?: Readonly<Record<string, RevisionToken>>;
   /** A layer ID in the base style. Append while the anchor is absent. */
   beforeId?: string;
   globalState?: Record<string, unknown>;
@@ -102,14 +107,67 @@ function reuse<T>(next: Record<string, T>, old?: Record<string, T>) {
   return old && keys.length === Object.keys(old).length && keys.every(key => next[key] === old[key]) ? old : next;
 }
 
+const SUPPORTED_LAYERS = new Set([
+  'background', 'fill', 'line', 'circle', 'symbol', 'raster', 'heatmap', 'hillshade', 'color-relief',
+]);
+const SUPPORTED_SOURCES = new Set(['vector', 'raster', 'raster-dem', 'geojson', 'image']);
+
+function unsupportedDiagnostics(
+  style: Pick<StyleSpecification, 'sources' | 'layers'> & { terrain?: unknown },
+  prefix: string,
+  diagnostics: SessionDiagnostic[],
+): void {
+  if ('terrain' in style && style.terrain !== undefined && style.terrain !== null) {
+    diagnostics.push(Object.freeze({
+      path: `${prefix}.terrain`,
+      message: 'Terrain is not supported in 2D rendering',
+      code: 'unsupported' as const,
+    }));
+  }
+  if (style.sources && typeof style.sources === 'object' && !Array.isArray(style.sources)) {
+    for (const [id, source] of Object.entries(style.sources)) {
+      if (source && typeof source === 'object' && typeof source.type === 'string' && !SUPPORTED_SOURCES.has(source.type)) {
+        diagnostics.push(Object.freeze({
+          path: `${prefix}.sources.${id}.type`,
+          message: `Unsupported source type "${source.type}"`,
+          code: 'unsupported' as const,
+        }));
+      }
+    }
+  }
+  if (Array.isArray(style.layers)) {
+    let byId: Map<string, Layer> | undefined;
+    for (const [i, layer] of style.layers.entries()) {
+      if (!layer || typeof layer !== 'object') continue;
+      let type = (layer as { type?: unknown }).type;
+      let field = 'type';
+      if (typeof type !== 'string' && 'ref' in layer && typeof layer.ref === 'string') {
+        byId ??= new Map(
+          style.layers.filter((l): l is Layer => !!l && typeof l.id === 'string').map(l => [l.id, l]),
+        );
+        type = (byId.get(layer.ref) as { type?: unknown } | undefined)?.type;
+        field = 'ref';
+      }
+      if (typeof type === 'string' && !SUPPORTED_LAYERS.has(type)) {
+        diagnostics.push(Object.freeze({
+          path: `${prefix}.layers[${i}].${field}`,
+          message: `Unsupported layer type "${type}"`,
+          code: 'unsupported' as const,
+        }));
+      }
+    }
+  }
+}
+
 export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) {
   const { style: base, overlays } = input;
-  if (!overlays?.length) return { style: base, diagnostics: Object.freeze([]) };
+  const diagnostics: SessionDiagnostic[] = [];
+  unsupportedDiagnostics(base, 'style', diagnostics);
+  if (!overlays?.length) return { style: base, diagnostics: Object.freeze(diagnostics) };
   const sources: StyleSpecification['sources'] = Object.create(null);
   const state: NonNullable<StyleSpecification['state']> = Object.create(null);
   append(sources, '', base.sources);
   append(state, '', base.state);
-  const diagnostics: SessionDiagnostic[] = [];
   const anchors = new Set(base.layers.map(layer => layer.id));
   const groups = new Map<string | undefined, { layer: Layer; scope: string }[]>();
   const scopes = new Set<string>();
@@ -126,6 +184,7 @@ export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) 
     if (beforeId !== undefined && typeof beforeId !== 'string') {
       throw new OverlayError(path + '.beforeId', 'Expected a base layer ID');
     }
+    unsupportedDiagnostics(style, `${path}.style`, diagnostics);
     append(sources, scope, style.sources);
     append(state, scope, style.state);
     const anchor = beforeId !== undefined && anchors.has(beforeId) ? beforeId : undefined;
@@ -145,6 +204,7 @@ export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) 
         diagnostics.push(Object.freeze({
           path: `${path}.style.layers[${i}].${parent === layer ? 'source' : 'ref'}`,
           message: `Layer "${layer.id}" is waiting for source "${parent.source}" in scope "${scope}"`,
+          code: 'missing-source' as const,
         }));
         continue;
       }

@@ -1,7 +1,8 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   createCache, createMapSession, createMercatorMotion, fitMercatorBounds, MapRenderer, transformMercatorView,
-  type FeatureQueryResult, type FeatureState, type InitOptions, type LayerEdit, type MapImage, type View,
+  type FeatureQueryResult, type FeatureState, type InitOptions, type LayerEdit, type MapImage, type RevisionToken,
+  type SessionDiagnosticCode, type View,
 } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
 
@@ -12,7 +13,20 @@ function pick(): FeatureQueryResult | undefined {
   const moved: View = transformMercatorView(displayed?.view ?? initial, { from: [5, 8], to: [15, 9] });
   const pin: MapImage = { data: new Uint8Array([0, 0, 255, 255]), width: 1, height: 1, pixelRatio: 2 };
   const badge: MapImage = { data: new Uint8Array([1, 2, 3]), sdf: true };
-  void session.submit({ style: { version: 8, sources: {}, layers: [] }, view: moved, images: { pin, badge } });
+  const token: RevisionToken = Symbol('v1');
+  const submitted = session.submit({
+    style: { version: 8, sources: {}, layers: [] },
+    sourceVersions: { pts: token },
+    overlays: [{ scope: 'pins', style: { sources: {}, layers: [] }, sourceVersions: { pts: 1 } }],
+    view: moved,
+    images: { pin, badge },
+  });
+  void submitted.then((outcome) => {
+    if (outcome.status === 'applied' || outcome.status === 'unchanged' || outcome.status === 'rejected') {
+      const codes: SessionDiagnosticCode[] = outcome.diagnostics.map(d => d.code);
+      void codes;
+    }
+  });
   // @ts-expect-error Raw image dimensions must be supplied together.
   const incomplete: MapImage = { data: pin.data, width: 1 };
   moved.center[0] = 170;

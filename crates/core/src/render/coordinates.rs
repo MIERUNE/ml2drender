@@ -1,5 +1,6 @@
 //! Bucket coordinates. Consumers see tile or CRS points in f64 regardless of storage.
 
+use std::cell::OnceCell;
 use std::ops::Range;
 
 type P = [f64; 2];
@@ -9,64 +10,67 @@ type P = [f64; 2];
 pub(super) struct TilePoints(Storage);
 
 enum Storage {
-    Plain(Box<[P]>),
-    Packed(Box<PackedPath>),
+    Plain { points: Box<[P]>, crs: OnceCell<CrsOffsets> },
+    Packed { path: PackedPath, crs: CrsOffsets },
 }
 
 impl Default for TilePoints {
     fn default() -> Self {
-        Self::plain(Vec::new())
+        Self::new(Vec::new(), None)
     }
 }
 
 impl TilePoints {
-    pub(super) fn plain(points: Vec<P>) -> Self {
-        Self(Storage::Plain(points.into_boxed_slice()))
+    /// Only pack paths that already have projected offsets. Preserve those offsets
+    /// even if the number of exceptional coordinates rules out packing.
+    pub(super) fn new(points: Vec<P>, crs: Option<CrsOffsets>) -> Self {
+        let crs = if let Some(mut crs) = crs {
+            debug_assert_eq!(points.len(), crs.len());
+            crs.shrink_to_fit();
+            if let Some(path) = PackedPath::encode(&points) {
+                return Self(Storage::Packed { path, crs });
+            }
+            OnceCell::from(crs)
+        } else {
+            OnceCell::new()
+        };
+        Self(Storage::Plain { points: points.into_boxed_slice(), crs })
     }
 
-    pub(super) fn projected(points: Vec<P>) -> Self {
-        match PackedPath::encode(&points) {
-            Some(packed) => Self(Storage::Packed(packed)),
-            None => Self::plain(points),
+    pub(super) fn crs(&self, project: impl Fn(P) -> P) -> &CrsOffsets {
+        match &self.0 {
+            Storage::Plain { points, crs } => crs.get_or_init(|| points.iter().copied().map(project).collect()),
+            Storage::Packed { crs, .. } => crs,
         }
     }
 
     pub(super) fn slice<'a>(&'a self, range: Range<usize>, scratch: &'a mut Vec<P>) -> &'a [P] {
         match &self.0 {
-            Storage::Plain(points) => &points[range],
-            Storage::Packed(packed) => {
+            Storage::Plain { points, .. } => &points[range],
+            Storage::Packed { path, .. } => {
                 scratch.clear();
-                scratch.extend(range.map(|k| packed.get(k)));
+                scratch.extend(range.map(|k| path.get(k)));
                 scratch
             }
         }
-    }
-
-    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = P> + '_ {
-        let len = match &self.0 {
-            Storage::Plain(points) => points.len(),
-            Storage::Packed(packed) => packed.words.len(),
-        };
-        (0..len).map(|k| match &self.0 {
-            Storage::Plain(points) => points[k],
-            Storage::Packed(packed) => packed.get(k),
-        })
     }
 
     /// Map a path directly into the destination, selecting the representation once per path.
     /// The index is absolute so that it also addresses the bucket's projected points.
     pub(super) fn extend_mapped<T>(&self, range: Range<usize>, out: &mut Vec<T>, map: impl Fn(usize, P) -> T) {
         match &self.0 {
-            Storage::Plain(points) => out.extend(range.map(|k| map(k, points[k]))),
-            Storage::Packed(packed) => out.extend(range.map(|k| map(k, packed.get(k)))),
+            Storage::Plain { points, .. } => out.extend(range.map(|k| map(k, points[k]))),
+            Storage::Packed { path, .. } => out.extend(range.map(|k| map(k, path.get(k)))),
         }
     }
 
     #[cfg(test)]
     pub(super) fn cache_bytes(&self) -> usize {
         match &self.0 {
-            Storage::Plain(points) => size_of_val(&**points),
-            Storage::Packed(p) => size_of_val(&**p) + size_of_val(&*p.words) + size_of_val(&*p.exceptions),
+            Storage::Plain { points, crs } => size_of_val(&**points) + crs.get().map_or(0, CrsOffsets::cache_bytes),
+            Storage::Packed { path, crs } => {
+                size_of_val(&*path.words) + size_of_val(&*path.exceptions) + crs.cache_bytes()
+            }
         }
     }
 }
@@ -78,7 +82,7 @@ struct PackedPath {
 }
 
 impl PackedPath {
-    fn encode(points: &[P]) -> Option<Box<Self>> {
+    fn encode(points: &[P]) -> Option<Self> {
         // Keep small paths and buckets with more than 25% escapes uncompressed.
         if points.len() < 32 {
             return None;
@@ -98,7 +102,7 @@ impl PackedPath {
                 exceptions.push(p);
             }
         }
-        Some(Box::new(Self { words: words.into_boxed_slice(), exceptions: exceptions.into_boxed_slice() }))
+        Some(Self { words: words.into_boxed_slice(), exceptions: exceptions.into_boxed_slice() })
     }
 
     #[inline]
@@ -192,20 +196,39 @@ mod tests {
     fn tile_points_preserve_ranges_and_absolute_indices() {
         let mut points: Vec<P> = (0..100).map(|k| [k as f64, 7.]).collect();
         points[37][0] = 1.125;
-        let plain = TilePoints::plain(points.clone());
-        let packed = TilePoints::projected(points.clone());
-        assert!(matches!(packed.0, Storage::Packed(_)));
+        let plain = TilePoints::new(points.clone(), None);
+        let packed = TilePoints::new(points.clone(), Some(points.iter().copied().collect()));
+        assert!(matches!(packed.0, Storage::Packed { .. }));
         let mut scratch = Vec::new();
         assert_eq!(plain.slice(30..70, &mut scratch), &points[30..70]);
         assert_eq!(scratch.capacity(), 0);
         for stored in [&plain, &packed] {
-            assert!(stored.iter().eq(points.iter().copied()));
+            assert_eq!(stored.slice(0..points.len(), &mut scratch), points);
             for range in [30..70, 35..39, 44..44] {
                 assert_eq!(stored.slice(range.clone(), &mut scratch), &points[range.clone()]);
                 let mut out = Vec::new();
                 stored.extend_mapped(range.clone(), &mut out, |k, p| (k, p));
                 assert!(out.into_iter().eq(range.map(|k| (k, points[k]))));
             }
+        }
+    }
+
+    #[test]
+    fn tile_points_project_once_even_when_packing_falls_back() {
+        let project = |[x, y]: P| [2. * x, y + 3.];
+        for (fraction, precomputed) in [(0., false), (0., true), (0.25, true)] {
+            let points: Vec<P> = (0..128).map(|x| [x as f64 + fraction, 27.]).collect();
+            let offsets = precomputed.then(|| points.iter().copied().map(project).collect());
+            let stored = TilePoints::new(points.clone(), offsets);
+            assert_eq!(matches!(stored.0, Storage::Packed { .. }), precomputed && fraction == 0.);
+            let crs = stored.crs(|p| {
+                assert!(!precomputed, "recomputed supplied offsets");
+                project(p)
+            });
+            assert!(std::ptr::eq(crs, stored.crs(|_| panic!("already projected"))));
+            let mut out = Vec::new();
+            stored.extend_mapped(40..45, &mut out, |k, p| (p, crs.get(k)));
+            assert!(out.into_iter().eq(points[40..45].iter().map(|&p| (p, project(p)))));
         }
     }
 
