@@ -18,7 +18,9 @@ pub struct Dem {
     dim: usize,
     stride: usize,
     data: Vec<[u8; 4]>,
-    /// red, green, blue factors and base shift.
+    /// GL JS packs ramp stops with JS numbers before the shader samples in f32.
+    pack_factors: [f64; 4],
+    /// Red, green, blue factors and base shift for pixel sampling.
     unpack: [f32; 4],
 }
 
@@ -37,11 +39,12 @@ impl Dem {
         if w != h || w == 0 || rgba.len() != w * h * 4 {
             return None;
         }
-        let unpack = match encoding {
+        let pack_factors = match encoding {
             "terrarium" => [256.0, 1.0, 1.0 / 256.0, 32768.0],
-            "custom" => factors.map(|f| f as f32),
+            "custom" => factors,
             _ => [6553.6, 25.6, 0.1, 10000.0],
         };
+        let unpack = pack_factors.map(|f| f as f32);
         let dim = w;
         let stride = dim + 4;
         let mut data = Vec::with_capacity(stride * stride);
@@ -55,7 +58,7 @@ impl Dem {
                 data.push([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
             }
         }
-        Some(Dem { dim, stride, data, unpack })
+        Some(Dem { dim, stride, data, pack_factors, unpack })
     }
 
     fn idx(&self, x: isize, y: isize) -> usize {
@@ -632,7 +635,7 @@ impl ColorRamp {
                 let g = ctx.eval_context(ctx.transform.zoom).with_elevation(l);
                 let c = prop.evaluate_color(&g).unwrap_or(crate::expression::color::Color::TRANSPARENT);
                 // GL JS uploads the stops with the same encoding as the DEM.
-                let rgb = pack(l, dem.unpack).map(|b| b as f32 / 255.0);
+                let rgb = pack(l, dem.pack_factors).map(|b| b as f32 / 255.0);
                 elevations.push(dem.decode_rgb(rgb));
                 colors.push(ramp_texel(&c));
             }
@@ -720,13 +723,14 @@ impl Dem {
 }
 
 /// `packDEMData`: an elevation in the DEM's 8-bit encoding.
-fn pack(v: f64, u: [f32; 4]) -> [u8; 3] {
-    let f = u.map(|x| x as f64);
+fn pack(v: f64, f: [f64; 4]) -> [u8; 3] {
     let min = [f[0], f[1], f[2]].into_iter().filter(|&x| x != 0.0).fold(f64::INFINITY, f64::min);
     if min == f64::INFINITY {
         return [0; 3];
     }
-    let scaled = ((v + f[3]) / min).round();
+    let scaled = (v + f[3]) / min;
+    // Math.round chooses the higher integer even for negative ties.
+    let scaled = if scaled.fract() == -0.5 { scaled.ceil() } else { scaled.round() };
     let ch = |factor: f64| if factor == 0.0 { 0 } else { ((scaled * min / factor).floor() % 256.0) as i64 as u8 };
     [ch(f[0]), ch(f[1]), ch(f[2])]
 }
@@ -1100,6 +1104,14 @@ pub fn draw_direct_color_relief<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_dem_rounds_negative_half_steps_toward_positive_infinity() {
+        let factors = [0., 0., 1., 0.];
+        assert_eq!(pack(-1.5, factors), [0, 0, 255]);
+        assert_eq!(pack(-1.51, factors), [0, 0, 254]);
+        assert_eq!(pack(1.5, factors), [0, 0, 2]);
+    }
 
     #[test]
     fn flat_dem_has_no_slope() {
