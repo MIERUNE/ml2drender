@@ -1,0 +1,5 @@
+{
+  "extends": "../../../../packages/ml2drender/tsconfig.json",
+  "compilerOptions": { "types": ["svelte", "vite/client"], "allowImportingTsExtensions": true },
+  "include": ["*.ts"]
+}

@@ -1,0 +1,29 @@
+* {box-sizing:border-box}
+body {margin:0;background:#f4f5f1;color:#172e31;font:15px system-ui,sans-serif}
+main {width:min(800px,94vw);margin:3vh auto 4vh}
+header,section,fieldset {display:flex;align-items:center;gap:14px;flex-wrap:wrap;justify-content:space-between}
+small {font:700 11px monospace;letter-spacing:1.8px;color:#13675f}
+h1,h2,p {margin:0}
+h1 {letter-spacing:-1.4px;font-size:34px}
+h2 {font-size:20px}
+h2 span,p,.selection {font-size:13px;color:#536968;font-weight:400}
+output {color:#006b5c;background:#e0eee6;padding:6px 12px;border-radius:24px;font-size:13px}
+.failed {color:#9d3600}
+fieldset {border:0;padding:0;margin:16px 0;justify-content:flex-start}
+label {font-weight:600;font-size:13px}
+button,select {background:white;color:inherit;font:inherit;padding:8px 10px;border:1px solid #bdcdca;border-radius:6px;cursor:pointer}
+select {margin-left:8px}
+.selection {margin-left:auto}
+.map {position:relative;border-radius:12px;overflow:hidden;box-shadow:0 1px 6px #15282920}
+canvas {width:100%;height:auto;display:block;touch-action:none;cursor:grab}
+canvas:active {cursor:grabbing}
+.zoom {display:grid;position:absolute;right:14px;bottom:14px;gap:4px;font-size:20px}
+.zoom button {width:38px;padding:4px}
+section {margin:22px 0 14px}
+.compare {background:#075e54;color:white;border:0;padding:11px 16px;font-weight:600}
+button:disabled {opacity:.65;cursor:default}
+.results {overflow-x:auto}
+table {width:100%;text-align:right;font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap;border-collapse:collapse}
+td,th {padding:10px 8px;border-top:1px solid #ccd6d0}
+th:first-child,td:first-child {text-align:left}
+th {font-size:12px;color:#516564}
