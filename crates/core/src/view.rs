@@ -98,9 +98,14 @@ impl MercatorCamera {
     }
 }
 
+/// CSS pixels added to a fitted side before rounding, far above the floating-point error of a box at
+/// any tile zoom. Without it a side of exactly n.5 (two tiles at an odd size) rounds up or down with
+/// the platform's `tan` and `ln`, so Wasm and native builds return different sizes.
+const SIDE_TOLERANCE: f64 = 1e-3;
+
 /// Preserve the unrounded scale for zoom even when the short side rounds up to one pixel.
 pub(crate) fn fit_size(dx: f64, dy: f64, size: u32) -> (u32, u32, f64) {
     let scale = size as f64 / dx.max(dy);
-    let side = |d: f64| ((d * scale).round() as u32).max(size.min(1));
+    let side = |d: f64| ((d * scale + SIDE_TOLERANCE).round() as u32).max(size.min(1));
     (side(dx), side(dy), scale)
 }

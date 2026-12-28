@@ -83,6 +83,21 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
                 await renderer.render_tile(request)
         self.assertEqual(ml2drender.ProjectedBox((0, 0, 2, 1), 5, pixel_ratio=1.5).pixels, (8, 5))
 
+    async def test_box_sizes(self):
+        # Sides of exactly n.5 px, which the platform's math library must not decide.
+        renderer = ml2drender.MapRenderer(STYLE, load)
+        ellipsoid = {"semi_major_axis": 6378137, "inverse_flattening": 298.257223563}
+        longlat = renderer.projected(ml2drender.Crs({"type": "GeographicCRS", "datum": {"ellipsoid": ellipsoid}}))
+        cases = Path(__file__).resolve().parents[2] / "core/tests/box-sizes.json"
+        for case in json.loads(cases.read_text()):
+            with self.subTest(case=case):
+                projected = case.get("projected", False)
+                make_box = ml2drender.ProjectedBox if projected else ml2drender.LngLatBox
+                box = make_box(tuple(case["bbox"]), case["size"])
+                self.assertEqual(box.pixels, (case["width"], case["height"]))
+                image = await (longlat if projected else renderer).render(box)
+                self.assertEqual((image.width, image.height), box.pixels)
+
     async def test_pixels_before_rendering(self):
         renderer = ml2drender.MapRenderer(STYLE, load)
         view = ml2drender.View((140, 37), 3, 11, 7, bearing=30, pixel_ratio=1.5, margin=3)

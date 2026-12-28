@@ -59,6 +59,30 @@ fn fit_lng_lat_matches_host_cameras() {
     assert!(View::fit_lng_lat([0., 0., 1., 1.], 0).is_none());
 }
 
+/// Mostly two tiles at an odd size, whose short side is exactly n.5. Every binding renders these too,
+/// as the platform's math library decides the last bits.
+#[test]
+fn box_sizes_do_not_depend_on_the_math_library() {
+    let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../tests/box-sizes.json")).unwrap();
+    for case in cases {
+        let bbox: [f64; 4] = serde_json::from_value(case["bbox"].clone()).unwrap();
+        let size = case["size"].as_u64().unwrap() as u32;
+        let [width, height] = if case["projected"] == true {
+            crate::reproject::ProjectedView::fit_size(bbox[2] - bbox[0], bbox[3] - bbox[1], size)
+        } else {
+            let v = View::fit_lng_lat(bbox, size).unwrap();
+            [v.width, v.height]
+        };
+        assert_eq!(case["width"], width, "{case}");
+        assert_eq!(case["height"], height, "{case}");
+    }
+    for i in 0..4 {
+        let mut bbox = [0., 0., 10., 10.];
+        bbox[i] = f64::NAN;
+        assert!(View::fit_lng_lat(bbox, 256).is_none());
+    }
+}
+
 #[test]
 fn projected_camera_uses_css_pixels() {
     use crate::reproject::ProjectedView;

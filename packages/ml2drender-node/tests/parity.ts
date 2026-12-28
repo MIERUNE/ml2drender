@@ -152,7 +152,13 @@ const renderers = [await WasmRenderer.init(style, { wasm, loadResource }), await
 
 // Compare fitted images with explicit reference cameras shared with Rust, Python and Swift.
 const cameras = JSON.parse(readFileSync(new URL('../../../crates/core/tests/camera-cases.json', import.meta.url), 'utf8'));
+const longlat = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
+const boxSizes = JSON.parse(readFileSync(new URL('../../../crates/core/tests/box-sizes.json', import.meta.url), 'utf8'));
 for (const r of renderers) {
+  for (const { bbox, size, projected, width, height } of boxSizes) {
+    const image = await (projected ? r.projected({ projjson: longlat }) : r).render({ bbox, size });
+    assert.deepEqual([image.width, image.height], [width, height], `${bbox} at ${size}`);
+  }
   for (const { bbox, size, ...view } of cameras) {
     const options = { pixelRatio: 1.5, margin: 2 };
     const fitted = await r.render({ bbox, size, ...options });
@@ -207,7 +213,6 @@ for (const r of renderers) {
 }
 
 
-const longlat = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
 const lcc = {
   type: 'ProjectedCRS',
   base_crs: { datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257222101 } } },
