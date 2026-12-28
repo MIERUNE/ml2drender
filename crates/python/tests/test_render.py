@@ -184,11 +184,13 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         previous = loop.get_task_factory()
         view = ml2drender.View((140, 37), 4, 64, 32)
         expected = await render(STYLE, view, load)
-        renderer = ml2drender.MapRenderer(STYLE, load)
         try:
             loop.set_task_factory(asyncio.eager_task_factory)
-            self.assertEqual((await renderer.render_view(view)).data, expected)
-            self.assertEqual((await renderer.render_view(view)).data, expected)
+            for limit in (0, 2):
+                renderer = ml2drender.MapRenderer(STYLE, load, max_workers=limit)
+                images = await asyncio.gather(renderer.render_view(view), renderer.render_view(view))
+                for image in images:
+                    self.assertEqual(image.data, expected)
         finally:
             loop.set_task_factory(previous)
 
@@ -239,6 +241,37 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         first, _, second = await asyncio.gather(renderer.render_view(view), fail(), renderer.render_view(view))
         self.assertEqual(first.data, second.data)
         self.assertEqual(first.data, (await renderer.render_view(view)).data)
+
+    async def test_tiles_of_one_url_do_not_wait_for_another_draw(self):
+        for max_workers in (0, 1, 2):
+            with self.subTest(max_workers=max_workers):
+                await self._draw_tiles_of_one_url(max_workers)
+
+    async def _draw_tiles_of_one_url(self, max_workers):
+        style = {
+            "version": 8,
+            "sources": {
+                "same": {"type": "vector", "tiles": ["test://same"]},
+                "own": {"type": "vector", "tiles": ["test://{z}/{x}/{y}"]},
+            },
+            "layers": [{"id": s, "type": "fill", "source": s, "source-layer": "a"} for s in ("same", "own")],
+        }
+        waiting = asyncio.Event()
+        proceed = asyncio.Event()
+
+        async def slow(url):
+            if url == "test://1/0/0":
+                waiting.set()
+                await proceed.wait()
+
+        renderer = ml2drender.MapRenderer(style, slow, max_workers=max_workers)
+        first = asyncio.create_task(renderer.render_tile(ml2drender.Tile(1, 0, 0, tile_size=512)))
+        await waiting.wait()
+        try:
+            await asyncio.wait_for(renderer.render_tile(ml2drender.Tile(1, 1, 1, tile_size=512)), 5)
+        finally:
+            proceed.set()
+            await first
 
     async def test_idle_core_moves_between_threads(self):
         style = copy.deepcopy(STYLE)
@@ -305,17 +338,18 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
             loaded.append(url)
             return metadata if url == "metadata" else bytes([26, 5, 10, 1, 108, 120, 2])
 
-        for tiles, parent_loads in [("none", 3), ("parent", 2), ("lru", 1)]:
-            loaded.clear()
-            renderer = ml2drender.MapRenderer(style, counting, cache_tiles=tiles)
-            await asyncio.gather(*(renderer.render_tile(tile(2, x, 0, 512)) for x in (0, 1)))
-            self.assertEqual(loaded, ["metadata", "t/1/0/0"])
-            for x in (1, 2, 0):
-                await renderer.render_tile(tile(2, x, 0, 512))
-            with self.subTest(cache_tiles=tiles):
-                self.assertEqual(loaded.count("metadata"), 1)
-                self.assertEqual(loaded.count("t/1/0/0"), parent_loads)
-                self.assertEqual(loaded.count("t/1/1/0"), 1)
+        for limit in (0, 2):
+            for tiles, parent_loads in [("none", 3), ("parent", 2), ("lru", 1)]:
+                loaded.clear()
+                renderer = ml2drender.MapRenderer(style, counting, cache_tiles=tiles, max_workers=limit)
+                await asyncio.gather(*(renderer.render_tile(tile(2, x, 0, 512)) for x in (0, 1)))
+                self.assertEqual(loaded, ["metadata", "t/1/0/0"])
+                for x in (1, 2, 0):
+                    await renderer.render_tile(tile(2, x, 0, 512))
+                with self.subTest(cache_tiles=tiles, max_workers=limit):
+                    self.assertEqual(loaded.count("metadata"), 1)
+                    self.assertEqual(loaded.count("t/1/0/0"), parent_loads)
+                    self.assertEqual(loaded.count("t/1/1/0"), 1)
         with self.assertRaises(TypeError):
             ml2drender.MapRenderer(STYLE, cache_tiles="all")
 
@@ -353,6 +387,14 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         for year, drawn in ((1899, False), (1900, True)):
             image = await renderer.render_view(view, global_state={"year": year})
             self.assertEqual(image.data == with_point, drawn)
+        # Alternate years on both warm workers. A filter must follow the draw's state.
+        style["sources"]["points"]["attribution"] = "© points"
+        threaded = ml2drender.MapRenderer(style, source_filters=started, max_workers=2)
+        years = (1899, 1900, 1900, 1899)
+        images = await asyncio.gather(*(threaded.render_view(view, global_state={"year": year}) for year in years))
+        for year, image in zip(years, images, strict=True):
+            self.assertEqual(image.data == with_point, year >= 1900)
+            self.assertEqual(image.attributions, (ml2drender.Attribution("points", "© points"),))
         with self.assertRaises(TypeError):
             ml2drender.MapRenderer(style, source_filters=["has", "start"])
         with self.assertRaises(RuntimeError):
@@ -673,6 +715,39 @@ class WorkerTest(unittest.IsolatedAsyncioTestCase):
                 await draw
             image = await retry
         self.assertEqual(image.data, await render_tile(STYLE, request, load))
+
+    async def test_fast_load_reaches_an_already_running_draw(self):
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = Event()
+        calls = []
+        needs = ml2drender._native.Renderer.needs
+
+        async def immediate(url):
+            calls.append(url)
+            return await load(url)
+
+        def gated(core):
+            if not entered.is_set():
+                loop.call_soon_threadsafe(entered.set)
+                self.assertTrue(release.wait(5))
+            return needs(core)
+
+        renderer = ml2drender.MapRenderer(STYLE, immediate, max_workers=2)
+        view = ml2drender.View((140, 37), 4, 64, 32)
+        with patch.object(ml2drender._native.Renderer, "needs", gated):
+            first = asyncio.create_task(renderer.render_view(view))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                second = await asyncio.wait_for(renderer.render_view(view), 5)
+            finally:
+                release.set()
+            self.assertEqual(await first, second)
+        self.assertEqual(calls, ["test://points.geojson"])
+        # Both cores now have the same decoded data, even after the download is gone.
+        again = await asyncio.gather(renderer.render_view(view), renderer.render_view(view))
+        self.assertEqual(again, [second, second])
+        self.assertEqual(len(calls), 1)
 
     async def test_workers_share_download_until_last_waiter(self):
         loop = asyncio.get_running_loop()

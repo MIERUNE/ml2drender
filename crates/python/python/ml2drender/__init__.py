@@ -6,18 +6,16 @@ Python names; this module is a port of their ``api.ts``.
 
 import asyncio
 import copy
-import functools
 import json
 import math
-import threading
-import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, NamedTuple, TypeVar
-
-import httpx
+from typing import Any, NamedTuple
 
 from . import _native
+from ._workers import Loader as Loader
+from ._workers import RenderPool as _RenderPool
+from ._workers import TileRetention, _CoreBox, _CoreState, _CoreView
 
 __all__ = [
     "Attribution",
@@ -34,9 +32,6 @@ __all__ = [
     "TileRetention",
     "View",
 ]
-
-Loader = Callable[[str], Awaitable[bytes | None]]
-TileRetention = Literal["lru", "parent", "none"]
 
 
 @dataclass(frozen=True)
@@ -254,41 +249,6 @@ class RenderedImage:
         return await asyncio.to_thread(_native.encode_jpeg, self.data, self.width, self.height, quality)
 
 
-class _CoreView(NamedTuple):
-    """A Mercator camera, checked, as ``_native.Renderer.set_view`` takes it; ``tiled`` for a tile of the grid."""
-
-    lng: float
-    lat: float
-    zoom: float
-    bearing: float
-    width: int
-    height: int
-    pixel_ratio: float
-    margin: int
-    tiled: bool
-
-
-class _CoreBox(NamedTuple):
-    """A box of a CRS (PROJJSON text) turned around its center by ``bearing``, checked, as
-    ``_native.Renderer.set_projected_view`` takes it."""
-
-    projjson: str
-    bbox: tuple[float, float, float, float]
-    bearing: float
-    width: int
-    height: int
-    pixel_ratio: float
-    margin: int
-    tiled: bool
-
-
-class _CoreState(NamedTuple):
-    """Serialized per-render state overrides (None restores defaults / clears)."""
-
-    global_state: str | None
-    feature_state: str | None
-
-
 def _core_state(
     global_state: dict[str, Any] | None,
     feature_state: Sequence[FeatureState] | None,
@@ -448,14 +408,6 @@ def _fit_lng_lat(box: LngLatBox) -> View:
     )
 
 
-async def _fetch(client: httpx.AsyncClient, url: str) -> bytes | None:
-    response = await client.get(url)
-    if response.status_code == 404:
-        return None
-    response.raise_for_status()
-    return response.content
-
-
 class MapRenderer:
     """Render a MapLibre style (the style JSON as a dict) as static 2D RGBA images.
 
@@ -466,8 +418,8 @@ class MapRenderer:
 
     Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept and reused by later renders; the
     first render ``cache_ttl`` seconds or more after they started being kept drops them. 0 disables reuse (and
-    drops each layer bucket once drawn, lowering peak memory), ``math.inf`` never expires. Fetched bytes are not
-    cached.
+    drops each layer bucket once drawn, lowering peak memory), ``math.inf`` never expires. Only overlapping
+    draws can share fetched bytes.
 
     ``cache_tiles`` is the tile retention when the last overlapping render finishes: ``"lru"`` (default) keeps the
     tile cache, ``"parent"`` keeps at most one overzoom vector parent per source, ``"none"`` drops all tiles. The
@@ -513,20 +465,11 @@ class MapRenderer:
             raise TypeError("cache_tiles must be 'lru', 'parent' or 'none'")
         if not _int(max_workers) or max_workers < 0:
             raise ValueError("max_workers must be a non-negative integer")
-        self._max_workers = max_workers
         if source_filters is not None and not isinstance(source_filters, Mapping):
             raise TypeError("source_filters must be a mapping of filters by source ID")
         filters = {"ml2drender:source-filters": dict(source_filters)} if source_filters else {}
-        self._style_json = json.dumps(style | filters)
-        # A snapshot, for `to_style`.
-        self._style = copy.deepcopy(style)
-        self._load = load_resource
-        self._ttl = cache_ttl
-        self._tiles = cache_tiles
-        # Only the handoff of an idle core and the loop registry need synchronization.
-        self._lock = threading.Lock()
-        self._active: dict[asyncio.AbstractEventLoop, _Batch] = {}
-        self._idle: list[_Slot] = []
+        self._pool = _RenderPool(json.dumps(style | filters), load_resource, cache_ttl, cache_tiles, max_workers)
+        self._style = copy.deepcopy(style)  # Snapshot for to_style, without renderer options.
 
     async def render_view(
         self,
@@ -574,299 +517,9 @@ class MapRenderer:
         return ProjectedRenderer(self, crs)
 
     async def _draw(self, view: _CoreView | _CoreBox, state: _CoreState) -> RenderedImage:
-        data, attributions = await self._run(view, None, state)
+        data, attributions = await self._pool.run(view, None, state)
         width, height = _pixels(view.width, view.height, view.pixel_ratio)
-        return RenderedImage(width, height, data, attributions)
-
-    async def _run(
-        self,
-        view: _CoreView | _CoreBox,
-        source: str | None,
-        state: _CoreState | None = None,
-    ) -> tuple[bytes, tuple[Attribution, ...]]:
-        loop = asyncio.get_running_loop()
-        with self._lock:
-            batch = self._active.get(loop)
-            if batch is None:
-                batch = self._active[loop] = _Batch(self._idle, self._max_workers)
-                self._idle = []
-        worker = batch.acquire()
-        worker.active += 1
-        try:
-            return await self._run_in_loop(batch, worker, view, source, state)
-        finally:
-            worker.active -= 1
-            if not any(w.active for w in batch.workers):
-                # Only idle cores move between loops. Leave locks, tasks and HTTP on this loop.
-                # A smaller batch may leave some workers unused past their cache lifetime.
-                now = time.monotonic()
-                idle = [
-                    w.current
-                    for w in batch.workers
-                    if w.current is not None
-                    and not w.current.failed
-                    and not w.current.pending
-                    and now - w.current.created_at < self._ttl
-                ]
-                with self._lock:
-                    del self._active[loop]
-                    if idle:
-                        self._idle = idle
-                if batch.client is not None:
-                    await batch.client.aclose()
-
-    def _step(
-        self,
-        slot: "_Slot",
-        view: _CoreView | _CoreBox,
-        source: str | None,
-        state: _CoreState | None,
-        ticket: int,
-        oldest: int,
-    ) -> list[str] | tuple[bytes, tuple[Attribution, ...]]:
-        """One exclusive core operation from restoring the view through needs or the final draw."""
-        if slot.native is None:
-            slot.native = _native.Renderer(self._style_json)
-            if self._ttl == 0 or self._tiles != "lru":
-                slot.native.set_keep_buckets(False)
-        native = slot.native
-        if isinstance(view, _CoreBox):
-            native.set_projected_view(*view)
-        else:
-            native.set_view(*view)
-        g_state = None if state is None else state.global_state
-        f_state = None if state is None else state.feature_state
-        if slot.global_state != g_state:
-            native.set_global_state(g_state)
-            slot.global_state = g_state
-        if slot.feature_state != f_state:
-            native.set_feature_states(f_state)
-            slot.feature_state = f_state
-        native.set_export_source(source)
-        native.set_ticket(ticket)
-        urls = native.needs()
-        if urls:
-            return urls
-        if source is not None:
-            return native.export_tile(oldest), ()
-        return native.render(oldest), tuple(Attribution(*entry) for entry in native.attributions())
-
-    async def _run_in_loop(
-        self,
-        batch: "_Batch",
-        worker: "_Worker",
-        view: _CoreView | _CoreBox,
-        source: str | None,
-        state: _CoreState | None,
-    ) -> tuple[bytes, tuple[Attribution, ...]]:
-        slot = self._acquire(worker)
-        slot.uses += 1
-        ticket = slot.uses
-        slot.tickets[ticket] = None
-        try:
-            load = self._load
-            for round in range(33):
-                # The oldest live ticket keeps data for other views during their resource waits.
-                oldest = next(iter(slot.tickets))
-                step = functools.partial(self._step, slot, view, source, state, ticket, oldest)
-                result = await worker.call(slot, step)
-                if isinstance(result, tuple):
-                    return result
-                if round == 32:
-                    break
-                if load is None:
-                    if batch.client is None:
-                        batch.client = httpx.AsyncClient(follow_redirects=True)
-                    load = functools.partial(_fetch, batch.client)
-                loads = []
-                try:
-                    for url in result:
-                        loads.append(self._share_load(batch, worker, slot, url, ticket, load))
-                    # Wait leaves shared loads running if this render is cancelled.
-                    done, _ = await asyncio.wait([s.task for s in loads], return_when=asyncio.FIRST_EXCEPTION)
-                    for task in done:
-                        task.result()
-                except BaseException:
-                    abandoned = []
-                    for shared in loads:
-                        shared.waiters -= 1
-                        if shared.waiters == 0:
-                            if slot.pending.get(shared.url) is shared:
-                                del slot.pending[shared.url]
-                            shared.task.cancel()
-                            abandoned.append(shared.task)
-                    await asyncio.gather(*abandoned, return_exceptions=True)
-                    raise
-            raise RuntimeError("resource requests did not settle")
-        finally:
-            del slot.tickets[ticket]
-            if worker.current is slot:
-                if slot.failed or (not slot.tickets and self._ttl == 0):
-                    worker.current = None
-                elif not slot.tickets and self._tiles != "lru" and slot.native is not None:
-                    await worker.call(slot, functools.partial(slot.native.trim_tiles, self._tiles == "parent"))
-
-    @staticmethod
-    def _share_load(batch: "_Batch", worker: "_Worker", slot: "_Slot", url: str, ticket: int, load: Loader) -> "_Load":
-        """The load of ``url`` into ``slot``'s core, shared by the renders that need it. It is provided once, for
-        the newest of them, so that the core keeps it until they have all drawn."""
-        shared = slot.pending.get(url)
-        if shared is not None:
-            shared.ticket = max(shared.ticket, ticket)
-            shared.waiters += 1
-            return shared
-        shared = _Load(url, ticket)
-
-        async def complete() -> None:
-            try:
-                data = await batch.fetch(url, load)
-                # A loader can swallow cancellation. A detached load must never
-                # write into a core that another loop may have acquired.
-                if slot.pending.get(url) is not shared:
-                    return
-
-                def deliver() -> None:
-                    assert slot.native is not None
-                    slot.native.set_ticket(shared.ticket)
-                    slot.native.provide(url, data)
-
-                await worker.call(slot, deliver)
-            finally:
-                if slot.pending.get(url) is shared:
-                    del slot.pending[url]
-
-        # With an eager task factory complete() can also finish inside create_task().
-        slot.pending[url] = shared
-        coro = complete()
-        try:
-            shared.task = asyncio.create_task(coro)
-        except BaseException:
-            coro.close()
-            slot.pending.pop(url, None)
-            raise
-        return shared
-
-    def _acquire(self, worker: "_Worker") -> "_Slot":
-        now = time.monotonic()
-        slot = worker.current
-        if (
-            slot is None
-            or slot.failed
-            or (slot.uses >= _OVERLAP_RENDERS if self._ttl == 0 else now - slot.created_at >= self._ttl)
-        ):
-            slot = worker.current = _Slot(now)
-        return slot
-
-
-# Zero-TTL renders sharing one core: it keeps what every one of them needs, so too many would raise peak memory.
-_OVERLAP_RENDERS = 16
-_T = TypeVar("_T")
-
-
-class _Worker:
-    """One core at a time. Its loop owns the queue and the pool owns the threads."""
-
-    def __init__(self, current: "_Slot | None", offload: bool) -> None:
-        self.current = current
-        self.active = 0
-        self.lock = asyncio.Lock() if offload else None
-
-    async def call(self, slot: "_Slot", operation: Callable[[], _T]) -> _T:
-        if self.lock is None:
-            return self._execute(slot, operation)
-        async with self.lock:
-            future = asyncio.get_running_loop().run_in_executor(None, self._execute, slot, operation)
-            # A running executor job cannot be stopped. Keep exclusive access until it finishes,
-            # even if a task is cancelled repeatedly, then propagate cancellation.
-            try:
-                return await asyncio.shield(future)
-            except asyncio.CancelledError:
-                while not future.done():
-                    try:
-                        await asyncio.wait((future,))
-                    except asyncio.CancelledError:
-                        continue
-                if not future.cancelled():
-                    future.exception()
-                raise
-
-    @staticmethod
-    def _execute(slot: "_Slot", operation: Callable[[], _T]) -> _T:
-        try:
-            return operation()
-        except BaseException:
-            # It may have left the core inconsistent, or only had bad arguments: later renders get a new core, while
-            # those already on this one go on.
-            slot.failed = True
-            raise
-
-
-class _Batch:
-    """Renders overlapping on one event loop, possibly across a cache expiry."""
-
-    def __init__(self, idle: list["_Slot"], limit: int) -> None:
-        self.limit = limit
-        self.workers = [_Worker(slot, bool(limit)) for slot in idle]
-        self.client: httpx.AsyncClient | None = None
-        self.downloads: dict[str, _Download] = {}
-
-    def acquire(self) -> _Worker:
-        worker = min(self.workers, key=lambda w: w.active, default=None)
-        if worker is None or (worker.active and len(self.workers) < self.limit):
-            worker = _Worker(None, bool(self.limit))
-            self.workers.append(worker)
-        return worker
-
-    async def fetch(self, url: str, load: Loader) -> bytes | None:
-        # Each core decodes once, but a download in progress can serve several cores.
-        if self.limit <= 1:
-            return await load(url)
-        download = self.downloads.get(url)
-        if download is None:
-            download = self.downloads[url] = _Download(asyncio.ensure_future(load(url)))
-        download.waiters += 1
-        try:
-            return await asyncio.shield(download.task)
-        finally:
-            download.waiters -= 1
-            if not download.waiters:
-                del self.downloads[url]
-                if not download.task.done():
-                    download.task.cancel()
-                    await asyncio.gather(download.task, return_exceptions=True)
-                elif not download.task.cancelled():
-                    download.task.exception()  # The last waiter may have been cancelled as the load failed.
-
-
-class _Download:
-    def __init__(self, task: asyncio.Future[bytes | None]) -> None:
-        self.task = task
-        self.waiters = 0
-
-
-class _Load:
-    """A load shared by renders; ``ticket`` is the newest of them."""
-
-    def __init__(self, url: str, ticket: int) -> None:
-        self.url = url
-        self.ticket = ticket
-        self.waiters = 1
-        self.task: asyncio.Task[None]
-
-
-class _Slot:
-    """A core and the loads in flight for it."""
-
-    def __init__(self, created_at: float) -> None:
-        self.native: _native.Renderer | None = None
-        self.failed = False
-        self.created_at = created_at
-        # Ordered tickets belong to this core and keep increasing across handoffs.
-        self.tickets: dict[int, None] = {}
-        self.uses = 0
-        self.pending: dict[str, _Load] = {}
-        self.global_state: str | None = None
-        self.feature_state: str | None = None
+        return RenderedImage(width, height, data, tuple(Attribution(*entry) for entry in attributions))
 
 
 class ProjectedRenderer:
@@ -985,7 +638,7 @@ class ProjectedRenderer:
         if not isinstance(tile.source, str) or not tile.source:
             raise TypeError("source must be a source id")
         box = _core_box(self._projjson, self._tile(tile.z, tile.x, tile.y)[0], 512, 512, 1.0, 0)
-        data, _ = await self._renderer._run(box, tile.source)
+        data, _ = await self._renderer._pool.run(box, tile.source)
         return data
 
     def to_style(self, tiles: Callable[[str], str]) -> dict[str, Any]:

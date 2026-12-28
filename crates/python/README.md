@@ -65,7 +65,7 @@ Style compilation, resource discovery, decoding, rendering and tile export relea
 
 Workers start on demand. Each keeps its own decoded resources under `cache_ttl` and `cache_tiles`. More workers can increase memory use and repeat decoding. Start with one worker for a responsive application and measure larger batches before increasing the limit.
 
-Loaders always run on the calling loop. Overlapping requests for the same URL on that loop share one download, even across workers. The renderer does not cache fetched bytes. The default loader opens an `httpx.AsyncClient` on the first request and closes it after the loop's last draw. It follows redirects and uses HTTPX's default timeouts and connection limits. A failed or cancelled draw cancels and awaits only the loads that no other draw needs.
+Loaders always run on the calling loop. Overlapping requests for the same URL on that loop share one download, even across workers. For draws already in progress, workers can also share up to 1 MiB of completed responses across 128 URLs while a slower worker discovers what it needs. A new draw clears those responses. The default loader opens an `httpx.AsyncClient` on the first request and closes it after the loop's last draw. It follows redirects and uses HTTPX's default timeouts and connection limits. A failed or cancelled draw cancels and awaits only the loads that no other draw needs.
 
 You can call a `MapRenderer` or its `ProjectedRenderer` from multiple threads. Concurrent event loops have separate workers and HTTP clients and may fetch the same URL independently. Between batches the renderer can reuse idle cores across threads, keeping at most `max(1, max_workers)` cores in total.
 
